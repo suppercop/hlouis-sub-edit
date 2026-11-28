@@ -14,6 +14,7 @@ pub mod owner_defaults;
 mod spell_sync;
 pub mod style_manager_bridge;
 pub mod transport;
+mod ui_state_sync;
 pub mod visual_tools_bridge;
 
 use ass_core::{
@@ -114,6 +115,7 @@ pub struct EditorApp {
     pub vad_cache: timing_controller::AsyncVadCache,
     last_audio_inactive_line: Option<usize>,
     spell_sync: spell_sync::SpellSync,
+    ui_state_persist: ui_state_sync::UiStatePersistence,
     /// Creates native video/audio providers (None = pure-Rust fallbacks only).
     pub factory: Option<Box<dyn media::MediaFactory>>,
     /// Native file dialogs (None = menu open/save commands report that no dialog is available).
@@ -169,6 +171,7 @@ impl EditorApp {
             vad_cache: timing_controller::AsyncVadCache::new(),
             last_audio_inactive_line: None,
             spell_sync: spell_sync::SpellSync::default(),
+            ui_state_persist: ui_state_sync::UiStatePersistence::default(),
             factory: None,
             file_dialogs: None,
             video_path: None,
@@ -179,6 +182,7 @@ impl EditorApp {
             visual_drag: visual_tools_bridge::VisualDragSession::default(),
         };
         dialogs_extra_bridge::sync_video_details_from_provider(&mut app);
+        app.init_ui_state_fingerprint();
         app
     }
 
@@ -461,6 +465,7 @@ impl EditorApp {
             self.spellcheck.load_user_dir(Path::new(dir));
         }
         self.spellcheck.set_user_words(&sc.user_dictionary);
+        self.restore_ui_state_from_settings();
     }
 
     /// Re-synchronizes grid, edit box, and style manager lists from `shell.doc`.
@@ -1068,6 +1073,7 @@ impl EditorApp {
         );
         visual_tools_bridge::process_pending_visual_events(self);
         dialogs_extra_bridge::process_pending_extra_actions(self);
+        self.poll_persist_ui_state();
 
         // Process any dropped files from the OS (video / audio / subtitles by extension).
         let dropped = std::mem::take(&mut self.shell.dropped_files);
@@ -1166,6 +1172,7 @@ impl EditorApp {
                 self.close_prompt_open = false;
                 match self.save_or_save_as() {
                     Ok(true) => {
+                        self.flush_ui_state_save();
                         self.close_confirmed = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
@@ -1177,6 +1184,7 @@ impl EditorApp {
             }
             CloseChoice::Discard => {
                 self.close_prompt_open = false;
+                self.flush_ui_state_save();
                 self.close_confirmed = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }

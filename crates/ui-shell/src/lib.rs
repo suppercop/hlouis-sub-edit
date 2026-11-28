@@ -1228,6 +1228,32 @@ impl AppShell {
                         self.execute_command("subtitle/export");
                         ui.close();
                     }
+                    ui.separator();
+                    if ui.button("Open Video...").clicked() {
+                        self.execute_command("video/open");
+                        ui.close();
+                    }
+                    if ui.button("Close Video").clicked() {
+                        self.execute_command("video/close");
+                        ui.close();
+                    }
+                    if ui.button("Open Audio...").clicked() {
+                        self.execute_command("audio/open");
+                        ui.close();
+                    }
+                    if ui.button("Close Audio").clicked() {
+                        self.execute_command("audio/close");
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Open Keyframes...").clicked() {
+                        self.execute_command("video/keyframes/open");
+                        ui.close();
+                    }
+                    if ui.button("Close Keyframes").clicked() {
+                        self.execute_command("video/keyframes/close");
+                        ui.close();
+                    }
                 });
                 ui.menu_button(self.catalog.get("menu-edit").unwrap_or("Edit"), |ui| {
                     if ui.button("Undo").clicked() {
@@ -1342,6 +1368,15 @@ impl AppShell {
                     }
                 });
                 ui.menu_button(self.catalog.get("menu-video").unwrap_or("Video"), |ui| {
+                    if ui.button("Open Video...").clicked() {
+                        self.execute_command("video/open");
+                        ui.close();
+                    }
+                    if ui.button("Close Video").clicked() {
+                        self.execute_command("video/close");
+                        ui.close();
+                    }
+                    ui.separator();
                     if ui.button("Jump To...").clicked() {
                         self.execute_command("video/jump");
                         ui.close();
@@ -1390,9 +1425,16 @@ impl AppShell {
                         ui.close();
                     }
                     ui.separator();
+                    if ui.button("Zoom Fit").clicked() {
+                        self.video.zoom_mode = ui_video::ZoomMode::Fit;
+                        self.video_split = VideoSplit::Auto;
+                        ui.close();
+                    }
                     for (tenths, label) in [
-                        (375u16, "37.5%"),
+                        (250u16, "25%"),
+                        (375, "37.5%"),
                         (500, "50%"),
+                        (750, "75%"),
                         (1000, "100%"),
                         (1500, "150%"),
                         (2000, "200%"),
@@ -1400,11 +1442,21 @@ impl AppShell {
                         if ui.button(format!("Zoom {label}")).clicked() {
                             self.video.zoom_tenths = tenths;
                             self.video.zoom_mode = ui_video::ZoomMode::Fixed;
+                            self.video_split = VideoSplit::Auto;
                             ui.close();
                         }
                     }
                 });
                 ui.menu_button(self.catalog.get("menu-audio").unwrap_or("Audio"), |ui| {
+                    if ui.button("Open Audio...").clicked() {
+                        self.execute_command("audio/open");
+                        ui.close();
+                    }
+                    if ui.button("Close Audio").clicked() {
+                        self.execute_command("audio/close");
+                        ui.close();
+                    }
+                    ui.separator();
                     if ui.button("Waveform Mode").clicked() {
                         self.audio.spectrum_mode = false;
                         ui.close();
@@ -1738,6 +1790,31 @@ impl AppShell {
                     && self.video.display_aspect.is_finite()
                     && self.video.display_aspect > 0.0)
                     .then_some(self.video.display_aspect);
+                // In Fixed zoom mode (25% minimum), shrink the video panel to match the zoomed
+                // video dimensions (like Aegisub) so the audio, edit box, and grid get the space.
+                self.layout_state.preferred_video_size = if self.playback.is_some()
+                    && self.video_split == VideoSplit::Auto
+                    && self.video.zoom_mode == ui_video::ZoomMode::Fixed
+                {
+                    let vw = self.video.display.video_w.max(1.0) as f32;
+                    let vh = self.video.display.video_h.max(1.0) as f32;
+                    let aspect = if self.video.display_aspect.is_finite()
+                        && self.video.display_aspect > 0.0
+                    {
+                        self.video.display_aspect
+                    } else {
+                        vw / vh
+                    };
+                    let scale = (f32::from(self.video.zoom_tenths.max(250)) / 1000.0).max(0.25);
+                    let draw_h = vh * scale;
+                    let draw_w = draw_h * aspect;
+                    Some((
+                        layout::VIDEO_PANEL_CHROME_W + draw_w,
+                        layout::VIDEO_PANEL_CHROME_H + draw_h,
+                    ))
+                } else {
+                    None
+                };
                 let comp = self
                     .layout_state
                     .compute_logical(avail.width().max(320.0), avail.height().max(240.0));

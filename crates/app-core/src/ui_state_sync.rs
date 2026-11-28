@@ -1,0 +1,358 @@
+//! Persists and restores UI state (audio zoom/volume/mode, layout splitters, video zoom,
+//! window geometry, and last-used dialog options) via [`settings::AppSettings::ui_state`].
+//!
+//! Writes are debounced (`500 ms`) and dispatched to a dedicated background thread so saving
+//! settings never blocks the UI thread or adds measurable per-frame overhead.
+
+use crate::EditorApp;
+use dialogs_model::DialogsState;
+use edit_ops::SortKey;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+use ui_dialogs_extra::{ExportFormat, FramerateTransformMode};
+use ui_video::ZoomMode;
+
+const SETTINGS_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+
+/// Per-app bookkeeping for debounced, off-UI-thread settings persistence.
+#[derive(Debug, Default)]
+pub(crate) struct UiStatePersistence {
+    last_fingerprint: Option<u64>,
+    dirty_since: Option<Instant>,
+    writer_tx: Option<mpsc::Sender<(PathBuf, String)>>,
+}
+
+impl UiStatePersistence {
+    fn send_async(&mut self, path: PathBuf, json: String) {
+        if self.writer_tx.is_none() {
+            let (tx, rx) = mpsc::channel::<(PathBuf, String)>();
+            let _ = thread::Builder::new()
+                .name("hlouis-settings-save".to_owned())
+                .spawn(move || {
+                    while let Ok(mut item) = rx.recv() {
+                        // Drain any newer queued writes for the same path so we only write the latest.
+                        while let Ok(newer) = rx.try_recv() {
+                            item = newer;
+                        }
+                        let (dest, body) = item;
+                        let _ = write_atomic(&dest, &body);
+                    }
+                });
+            self.writer_tx = Some(tx);
+        }
+        if let Some(ref tx) = self.writer_tx {
+            let _ = tx.send((path, json));
+        }
+    }
+}
+
+fn write_atomic(dest: &std::path::Path, body: &str) -> std::io::Result<()> {
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = dest.with_extension("json.tmp");
+    fs::write(&tmp, body)?;
+    fs::rename(&tmp, dest)?;
+    Ok(())
+}
+
+#[inline]
+fn hash_u64(mut h: u64, v: u64) -> u64 {
+    h ^= v;
+    h.wrapping_mul(0x0100_0000_01b3)
+}
+
+#[inline]
+fn hash_f32(h: u64, v: f32) -> u64 {
+    hash_u64(h, u64::from(v.to_bits()))
+}
+
+#[inline]
+fn hash_opt_f32(h: u64, v: Option<f32>) -> u64 {
+    match v {
+        Some(x) => hash_f32(hash_u64(h, 1), x),
+        None => hash_u64(h, 0),
+    }
+}
+
+#[inline]
+fn hash_str(mut h: u64, s: &str) -> u64 {
+    for &b in s.as_bytes() {
+        h = hash_u64(h, u64::from(b));
+    }
+    hash_u64(h, 0xFF)
+}
+
+fn sort_key_to_str(k: SortKey) -> &'static str {
+    match k {
+        SortKey::Start => "Start",
+        SortKey::End => "End",
+        SortKey::Style => "Style",
+        SortKey::Actor => "Actor",
+        SortKey::Effect => "Effect",
+        SortKey::Layer => "Layer",
+    }
+}
+
+fn sort_key_from_str(s: &str) -> SortKey {
+    match s {
+        "End" => SortKey::End,
+        "Style" => SortKey::Style,
+        "Actor" => SortKey::Actor,
+        "Effect" => SortKey::Effect,
+        "Layer" => SortKey::Layer,
+        _ => SortKey::Start,
+    }
+}
+
+impl EditorApp {
+    /// Initializes the baseline UI-state fingerprint right after constructing [`EditorApp`].
+    pub(crate) fn init_ui_state_fingerprint(&mut self) {
+        self.ui_state_persist.last_fingerprint = Some(self.compute_ui_state_fingerprint());
+    }
+
+    /// Computes a zero-allocation FNV-1a fingerprint of all persisted UI state fields.
+    fn compute_ui_state_fingerprint(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let aud = &self.shell.audio;
+        h = hash_u64(h, aud.viewport.ms_per_px.to_bits());
+        h = hash_f32(h, aud.v_zoom);
+        h = hash_f32(h, aud.volume);
+        h = hash_u64(h, u64::from(aud.spectrum_mode));
+
+        let lay = &self.shell.layout_state;
+        h = hash_f32(h, lay.top_height_ratio);
+        h = hash_f32(h, lay.video_width_ratio);
+        h = hash_f32(h, lay.audio_height_ratio);
+
+        let vid = &self.shell.video;
+        h = hash_u64(h, u64::from(vid.zoom_mode == ZoomMode::Fit));
+        h = hash_u64(h, u64::from(vid.zoom_tenths));
+
+        let ui_st = &self.shell.settings.ui_state;
+        h = hash_opt_f32(h, ui_st.window_width);
+        h = hash_opt_f32(h, ui_st.window_height);
+        h = hash_opt_f32(h, ui_st.window_x);
+        h = hash_opt_f32(h, ui_st.window_y);
+        h = hash_u64(h, u64::from(ui_st.window_maximized));
+
+        // Dialog states (shift times, TPP, resample, find/replace, sort, export).
+        let d = &self.shell.dialogs.models;
+        h = hash_u64(h, u64::from(d.shift_times.time_cs));
+        h = hash_u64(h, u64::from(d.shift_times.frames));
+        h = hash_u64(h, d.shift_times.mode as u64);
+        h = hash_u64(h, d.shift_times.direction as u64);
+        h = hash_u64(h, u64::from(d.tpp.enable_lead_in));
+        h = hash_u64(h, u64::from(d.tpp.lead_in_ms));
+        h = hash_u64(h, u64::from(d.tpp.enable_lead_out));
+        h = hash_u64(h, u64::from(d.tpp.lead_out_ms));
+        h = hash_u64(h, u64::from(d.tpp.enable_adjacent));
+        h = hash_u64(h, u64::from(d.tpp.enable_keyframes));
+        h = hash_u64(h, u64::from(d.resample.dest_x));
+        h = hash_u64(h, u64::from(d.resample.dest_y));
+        h = hash_u64(h, d.resample.ar_mode as u64);
+        h = hash_str(h, &d.find_replace.query);
+        h = hash_str(h, &d.find_replace.replacement);
+        h = hash_u64(h, u64::from(d.find_replace.case_sensitive));
+        h = hash_u64(h, u64::from(d.find_replace.use_regex));
+
+        let s = &self.shell.sort_dialog;
+        h = hash_str(h, sort_key_to_str(s.key));
+        h = hash_u64(h, u64::from(s.reverse));
+        h = hash_u64(h, u64::from(s.selected_only));
+
+        let ex = &self.shell.export_dialog.options;
+        h = hash_u64(h, u64::from(ex.format == ExportFormat::Srt));
+        h = hash_u64(h, u64::from(ex.framerate.enabled));
+        h = hash_u64(
+            h,
+            u64::from(ex.framerate.mode == FramerateTransformMode::VfrToCfr),
+        );
+        h = hash_u64(h, ex.framerate.input_fps.to_bits());
+        h = hash_u64(h, ex.framerate.output_fps.to_bits());
+        h = hash_u64(h, u64::from(ex.framerate.reverse));
+        h = hash_u64(h, u64::from(ex.clean_info.enabled));
+        h = hash_u64(h, u64::from(ex.clean_info.strip_project_garbage));
+        h = hash_u64(h, u64::from(ex.clean_info.strip_extra_info_keys));
+        h = hash_u64(h, u64::from(ex.clean_info.strip_unused_styles));
+        h = hash_u64(h, u64::from(ex.clean_info.strip_comments));
+
+        h
+    }
+
+    /// Restores all persisted UI state from `self.shell.settings.ui_state` onto the live shell.
+    pub fn restore_ui_state_from_settings(&mut self) {
+        let u = &self.shell.settings.ui_state;
+        self.shell.audio.viewport.ms_per_px = u.audio_h_zoom_ms_per_px.clamp(0.25, 200.0);
+        self.shell.audio.v_zoom = u.audio_v_zoom.clamp(0.1, 8.0);
+        self.shell.audio.volume = u.audio_volume.clamp(0.0, 2.0);
+        self.shell.audio.spectrum_mode = u.audio_spectrum_mode;
+
+        self.shell.layout_state.top_height_ratio = u.top_height_ratio.clamp(0.15, 0.88);
+        self.shell.layout_state.video_width_ratio = u.video_width_ratio.clamp(0.15, 0.88);
+        self.shell.layout_state.audio_height_ratio = u.audio_height_ratio.clamp(0.15, 0.88);
+
+        self.shell.video.zoom_mode = if u.video_zoom_fit {
+            ZoomMode::Fit
+        } else {
+            ZoomMode::Fixed
+        };
+        self.shell.video.zoom_tenths = u.video_zoom_tenths.clamp(250, 4000);
+
+        if let Some(ref raw) = u.dialogs_json
+            && let Ok(restored) = DialogsState::load_json(raw)
+        {
+            self.shell.dialogs.models = restored;
+        }
+
+        self.shell.sort_dialog.key = sort_key_from_str(&u.sort_key);
+        self.shell.sort_dialog.reverse = u.sort_reverse;
+        self.shell.sort_dialog.selected_only = u.sort_selected_only;
+
+        let ex = &mut self.shell.export_dialog.options;
+        ex.format = if u.export_format.eq_ignore_ascii_case("Srt") {
+            ExportFormat::Srt
+        } else {
+            ExportFormat::Ass
+        };
+        ex.framerate.enabled = u.export_fps_enabled;
+        ex.framerate.mode = if u.export_fps_mode.eq_ignore_ascii_case("VfrToCfr") {
+            FramerateTransformMode::VfrToCfr
+        } else {
+            FramerateTransformMode::CfrToCfr
+        };
+        if u.export_input_fps.is_finite() && u.export_input_fps > 0.0 {
+            ex.framerate.input_fps = u.export_input_fps;
+        }
+        if u.export_output_fps.is_finite() && u.export_output_fps > 0.0 {
+            ex.framerate.output_fps = u.export_output_fps;
+        }
+        ex.framerate.reverse = u.export_fps_reverse;
+        ex.clean_info.enabled = u.export_clean_enabled;
+        ex.clean_info.strip_project_garbage = u.export_strip_garbage;
+        ex.clean_info.strip_extra_info_keys = u.export_strip_extra_info;
+        ex.clean_info.strip_unused_styles = u.export_strip_unused_styles;
+        ex.clean_info.strip_comments = u.export_strip_comments;
+
+        self.ui_state_persist.last_fingerprint = Some(self.compute_ui_state_fingerprint());
+        self.ui_state_persist.dirty_since = None;
+    }
+
+    /// Snapshots live UI state into `self.shell.settings.ui_state`.
+    pub fn snapshot_ui_state_into_settings(&mut self) {
+        let dialogs_val = self.shell.dialogs.models.save_json().ok();
+        let u = &mut self.shell.settings.ui_state;
+        u.audio_h_zoom_ms_per_px = self.shell.audio.viewport.ms_per_px;
+        u.audio_v_zoom = self.shell.audio.v_zoom;
+        u.audio_volume = self.shell.audio.volume;
+        u.audio_spectrum_mode = self.shell.audio.spectrum_mode;
+        self.shell.settings.audio.spectrum = self.shell.audio.spectrum_mode;
+
+        u.top_height_ratio = self.shell.layout_state.top_height_ratio;
+        u.video_width_ratio = self.shell.layout_state.video_width_ratio;
+        u.audio_height_ratio = self.shell.layout_state.audio_height_ratio;
+
+        u.video_zoom_fit = self.shell.video.zoom_mode == ZoomMode::Fit;
+        u.video_zoom_tenths = self.shell.video.zoom_tenths.clamp(250, 4000);
+
+        u.dialogs_json = dialogs_val;
+
+        sort_key_to_str(self.shell.sort_dialog.key).clone_into(&mut u.sort_key);
+        u.sort_reverse = self.shell.sort_dialog.reverse;
+        u.sort_selected_only = self.shell.sort_dialog.selected_only;
+
+        let ex = &self.shell.export_dialog.options;
+        u.export_format = match ex.format {
+            ExportFormat::Ass => "Ass".to_owned(),
+            ExportFormat::Srt => "Srt".to_owned(),
+        };
+        u.export_fps_enabled = ex.framerate.enabled;
+        u.export_fps_mode = match ex.framerate.mode {
+            FramerateTransformMode::CfrToCfr => "CfrToCfr".to_owned(),
+            FramerateTransformMode::VfrToCfr => "VfrToCfr".to_owned(),
+        };
+        u.export_input_fps = ex.framerate.input_fps;
+        u.export_output_fps = ex.framerate.output_fps;
+        u.export_fps_reverse = ex.framerate.reverse;
+        u.export_clean_enabled = ex.clean_info.enabled;
+        u.export_strip_garbage = ex.clean_info.strip_project_garbage;
+        u.export_strip_extra_info = ex.clean_info.strip_extra_info_keys;
+        u.export_strip_unused_styles = ex.clean_info.strip_unused_styles;
+        u.export_strip_comments = ex.clean_info.strip_comments;
+    }
+
+    /// Records the OS window geometry into `settings.ui_state` (for host apps / `eframe`).
+    pub fn capture_window_geometry(
+        &mut self,
+        width: f32,
+        height: f32,
+        x: Option<f32>,
+        y: Option<f32>,
+        maximized: bool,
+    ) {
+        let u = &mut self.shell.settings.ui_state;
+        if width.is_finite() && width >= 200.0 {
+            u.window_width = Some(width);
+        }
+        if height.is_finite() && height >= 150.0 {
+            u.window_height = Some(height);
+        }
+        if let Some(px) = x
+            && px.is_finite()
+        {
+            u.window_x = Some(px);
+        }
+        if let Some(py) = y
+            && py.is_finite()
+        {
+            u.window_y = Some(py);
+        }
+        u.window_maximized = maximized;
+    }
+
+    /// Per-frame zero-allocation check: when any persisted UI state changes, schedules a debounced
+    /// off-UI-thread save to `self.settings_path`.
+    pub(crate) fn poll_persist_ui_state(&mut self) {
+        let fp = self.compute_ui_state_fingerprint();
+        match self.ui_state_persist.last_fingerprint {
+            None => {
+                self.ui_state_persist.last_fingerprint = Some(fp);
+            }
+            Some(prev) if prev != fp => {
+                self.ui_state_persist.last_fingerprint = Some(fp);
+                self.snapshot_ui_state_into_settings();
+                self.ui_state_persist.dirty_since = Some(Instant::now());
+            }
+            Some(_) => {}
+        }
+
+        if let Some(since) = self.ui_state_persist.dirty_since
+            && since.elapsed() >= SETTINGS_SAVE_DEBOUNCE
+        {
+            self.ui_state_persist.dirty_since = None;
+            if let Some(path) = self.settings_path.clone()
+                && let Ok(json) = self.shell.settings.save_json()
+            {
+                self.ui_state_persist.send_async(path, json);
+            }
+        }
+    }
+
+    /// Synchronously flushes any pending UI-state changes to `self.settings_path` (call on close
+    /// or in deterministic tests).
+    pub fn flush_ui_state_save(&mut self) {
+        self.snapshot_ui_state_into_settings();
+        self.ui_state_persist.last_fingerprint = Some(self.compute_ui_state_fingerprint());
+        self.ui_state_persist.dirty_since = None;
+        if let Some(ref path) = self.settings_path
+            && let Ok(json) = self.shell.settings.save_json()
+        {
+            let _ = write_atomic(path, &json);
+        }
+    }
+}

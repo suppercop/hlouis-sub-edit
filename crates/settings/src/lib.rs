@@ -356,6 +356,79 @@ impl Default for AdvancedPrefs {
     }
 }
 
+/// Persisted UI workspace state (restored on start, debounced on change).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct UiStatePrefs {
+    pub audio_h_zoom_ms_per_px: f64,
+    pub audio_v_zoom: f32,
+    pub audio_volume: f32,
+    pub audio_spectrum_mode: bool,
+    pub top_height_ratio: f32,
+    pub video_width_ratio: f32,
+    pub audio_height_ratio: f32,
+    pub video_zoom_fit: bool,
+    pub video_zoom_tenths: u16,
+    pub window_width: Option<f32>,
+    pub window_height: Option<f32>,
+    pub window_x: Option<f32>,
+    pub window_y: Option<f32>,
+    pub window_maximized: bool,
+    /// Last-used options for shift times, TPP, resample, find/replace, select, and jump dialogs.
+    pub dialogs_json: Option<String>,
+    pub sort_key: String,
+    pub sort_reverse: bool,
+    pub sort_selected_only: bool,
+    pub export_format: String,
+    pub export_fps_enabled: bool,
+    pub export_fps_mode: String,
+    pub export_input_fps: f64,
+    pub export_output_fps: f64,
+    pub export_fps_reverse: bool,
+    pub export_clean_enabled: bool,
+    pub export_strip_garbage: bool,
+    pub export_strip_extra_info: bool,
+    pub export_strip_unused_styles: bool,
+    pub export_strip_comments: bool,
+}
+
+impl Default for UiStatePrefs {
+    fn default() -> Self {
+        Self {
+            audio_h_zoom_ms_per_px: 5.0,
+            audio_v_zoom: 1.0,
+            audio_volume: 1.0,
+            audio_spectrum_mode: true,
+            top_height_ratio: 0.62,
+            video_width_ratio: 0.52,
+            audio_height_ratio: 0.52,
+            video_zoom_fit: true,
+            video_zoom_tenths: 1000,
+            window_width: None,
+            window_height: None,
+            window_x: None,
+            window_y: None,
+            window_maximized: false,
+            dialogs_json: None,
+            sort_key: "Start".to_owned(),
+            sort_reverse: false,
+            sort_selected_only: false,
+            export_format: "Ass".to_owned(),
+            export_fps_enabled: false,
+            export_fps_mode: "CfrToCfr".to_owned(),
+            export_input_fps: 24_000.0 / 1_001.0,
+            export_output_fps: 25.0,
+            export_fps_reverse: false,
+            export_clean_enabled: true,
+            export_strip_garbage: true,
+            export_strip_extra_info: true,
+            export_strip_unused_styles: false,
+            export_strip_comments: false,
+        }
+    }
+}
+
 /// Root settings struct with schema versioning and unknown-field preservation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -371,6 +444,7 @@ pub struct AppSettings {
     pub paths: PathsPrefs,
     pub spellcheck: SpellcheckPrefs,
     pub advanced: AdvancedPrefs,
+    pub ui_state: UiStatePrefs,
     /// Unknown top-level fields from newer/custom versions preserved verbatim on save.
     #[serde(flatten)]
     pub unknown: Map<String, Value>,
@@ -390,6 +464,7 @@ impl Default for AppSettings {
             paths: PathsPrefs::default(),
             spellcheck: SpellcheckPrefs::default(),
             advanced: AdvancedPrefs::default(),
+            ui_state: UiStatePrefs::default(),
             unknown: Map::new(),
         }
     }
@@ -505,6 +580,14 @@ impl AppSettings {
         self.autosave.interval_seconds = self.autosave.interval_seconds.clamp(5, 3600);
         self.autosave.keep_count = self.autosave.keep_count.clamp(1, 200);
         self.advanced.log_max_entries = self.advanced.log_max_entries.clamp(100, 500_000);
+        self.ui_state.audio_h_zoom_ms_per_px =
+            self.ui_state.audio_h_zoom_ms_per_px.clamp(0.25, 200.0);
+        self.ui_state.audio_v_zoom = self.ui_state.audio_v_zoom.clamp(0.1, 8.0);
+        self.ui_state.audio_volume = self.ui_state.audio_volume.clamp(0.0, 2.0);
+        self.ui_state.top_height_ratio = self.ui_state.top_height_ratio.clamp(0.15, 0.88);
+        self.ui_state.video_width_ratio = self.ui_state.video_width_ratio.clamp(0.15, 0.88);
+        self.ui_state.audio_height_ratio = self.ui_state.audio_height_ratio.clamp(0.15, 0.88);
+        self.ui_state.video_zoom_tenths = self.ui_state.video_zoom_tenths.clamp(250, 4000);
     }
 
     /// Imports preferences from an [`aegisub_config::ImportedSettings`] snapshot.

@@ -660,7 +660,7 @@ pub fn show_video_panel(
                 (rect.width(), rect.width() / video_aspect)
             }
         } else {
-            let scale = (f32::from(state.zoom_tenths) / 1000.0).max(0.05);
+            let scale = (f32::from(state.zoom_tenths.max(250)) / 1000.0).max(0.25);
             (vh * scale * video_aspect, vh * scale)
         };
         let video_rect = Rect::from_center_size(rect.center(), Vec2::new(draw_w, draw_h));
