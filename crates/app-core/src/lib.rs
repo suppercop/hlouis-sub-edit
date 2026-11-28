@@ -28,8 +28,8 @@ use autosave::{
 use document::{CommitType, DocumentController};
 use edit_ops::{
     PasteOverMask, SortKey, build_inserted_event, copy_lines, cut_lines, delete_selected,
-    duplicate_selected, insert_after, insert_before, paste_lines, paste_over, stable_sort,
-    toggle_comment_selected,
+    duplicate_selected, insert_after, insert_before, move_selection_down, move_selection_up,
+    paste_lines, paste_over, stable_sort, swap_lines, toggle_comment_selected,
 };
 use egui::{Order, Ui};
 use hlouis_tools::{build_style_counts, clean_whitespace, quick_select_by_style};
@@ -462,6 +462,10 @@ impl EditorApp {
     pub fn sync_ui_from_doc(&mut self) {
         self.last_audio_inactive_line = None;
         self.shell.grid.sync_from_script(self.shell.doc.script());
+        self.shell
+            .grid
+            .model
+            .set_selection(self.shell.doc.active_line(), self.shell.doc.selection());
         self.shell.editbox.active_line = None;
         let styles: Vec<String> = self
             .shell
@@ -569,9 +573,24 @@ impl EditorApp {
                 self.commit_and_sync("duplicate lines", cmd, CommitType::ORDER)?;
             }
             "edit/line/delete" => {
+                let first_sel = sel.iter().copied().min().unwrap_or(0);
                 let cmd = delete_selected(self.shell.doc.script(), &sel)
                     .map_err(|e| AppError::Edit(e.to_string()))?;
                 self.commit_and_sync("delete lines", cmd, CommitType::ORDER)?;
+                let rem = self
+                    .shell
+                    .doc
+                    .script()
+                    .events_section()
+                    .map_or(0, ass_core::EventsSection::event_count);
+                if rem > 0 {
+                    let next = first_sel.min(rem - 1);
+                    self.shell.doc.set_selection(Some(next), &[next]);
+                    self.shell.grid.model.set_selection(Some(next), &[next]);
+                } else {
+                    self.shell.doc.set_selection(None, &[]);
+                    self.shell.grid.model.set_selection(None, &[]);
+                }
             }
             "edit/line/copy" => {
                 self.clipboard = copy_lines(self.shell.doc.script(), &sel)
@@ -618,8 +637,55 @@ impl EditorApp {
                     .map_err(|e| AppError::Edit(e.to_string()))?;
                 self.commit_and_sync("sort by style", cmd, CommitType::ORDER)?;
             }
+            "subtitle/select/all" => {
+                self.shell.grid.model.select_all();
+                let all = self.shell.grid.model.selected_indices();
+                let act = self
+                    .shell
+                    .grid
+                    .model
+                    .active_row()
+                    .or_else(|| all.first().copied());
+                self.shell.doc.set_selection(act, &all);
+            }
+            "grid/swap" => {
+                let mut sorted: Vec<usize> = sel.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                if sorted.len() == 2 {
+                    let cmd = swap_lines(self.shell.doc.script(), sorted[0], sorted[1])
+                        .map_err(|e| AppError::Edit(e.to_string()))?;
+                    self.commit_and_sync("swap lines", cmd, CommitType::ORDER)?;
+                }
+            }
+            "grid/move/up" => {
+                let cmd = move_selection_up(self.shell.doc.script(), &sel)
+                    .map_err(|e| AppError::Edit(e.to_string()))?;
+                self.commit_and_sync("move lines up", cmd, CommitType::ORDER)?;
+                let shifted: Vec<usize> = sel.iter().map(|&i| i.saturating_sub(1)).collect();
+                let act = self.shell.doc.active_line().map(|i| i.saturating_sub(1));
+                self.shell.doc.set_selection(act, &shifted);
+                self.shell.grid.model.set_selection(act, &shifted);
+            }
+            "grid/move/down" => {
+                let count = self
+                    .shell
+                    .doc
+                    .script()
+                    .events_section()
+                    .map_or(0, ass_core::EventsSection::event_count);
+                let cmd = move_selection_down(self.shell.doc.script(), &sel)
+                    .map_err(|e| AppError::Edit(e.to_string()))?;
+                self.commit_and_sync("move lines down", cmd, CommitType::ORDER)?;
+                let max_idx = count.saturating_sub(1);
+                let shifted: Vec<usize> = sel.iter().map(|&i| (i + 1).min(max_idx)).collect();
+                let act = self.shell.doc.active_line().map(|i| (i + 1).min(max_idx));
+                self.shell.doc.set_selection(act, &shifted);
+                self.shell.grid.model.set_selection(act, &shifted);
+            }
             "edit/line/join/concatenate" => {
                 let sel_set: BTreeSet<usize> = sel.iter().copied().collect();
+                let first = sel_set.iter().next().copied();
                 let cmd = join_lines(
                     self.shell.doc.script(),
                     &sel_set,
@@ -629,6 +695,83 @@ impl EditorApp {
                 )
                 .map_err(|e| AppError::Edit(e.to_string()))?;
                 self.commit_and_sync("join lines", cmd, CommitType::ORDER)?;
+                if let Some(f) = first {
+                    self.shell.doc.set_selection(Some(f), &[f]);
+                    self.shell.grid.model.set_selection(Some(f), &[f]);
+                }
+            }
+            "edit/line/join/keep_first" => {
+                let sel_set: BTreeSet<usize> = sel.iter().copied().collect();
+                let first = sel_set.iter().next().copied();
+                let cmd = join_lines(self.shell.doc.script(), &sel_set, &JoinMode::KeepFirst)
+                    .map_err(|e| AppError::Edit(e.to_string()))?;
+                self.commit_and_sync("join lines (keep first)", cmd, CommitType::ORDER)?;
+                if let Some(f) = first {
+                    self.shell.doc.set_selection(Some(f), &[f]);
+                    self.shell.grid.model.set_selection(Some(f), &[f]);
+                }
+            }
+            "edit/line/join/as_karaoke" => {
+                let sel_set: BTreeSet<usize> = sel.iter().copied().collect();
+                let first = sel_set.iter().next().copied();
+                let cmd = join_lines(self.shell.doc.script(), &sel_set, &JoinMode::AsKaraoke)
+                    .map_err(|e| AppError::Edit(e.to_string()))?;
+                self.commit_and_sync("join lines (as karaoke)", cmd, CommitType::ORDER)?;
+                if let Some(f) = first {
+                    self.shell.doc.set_selection(Some(f), &[f]);
+                    self.shell.grid.model.set_selection(Some(f), &[f]);
+                }
+            }
+            "time/continuous/start" | "time/continuous/end" => {
+                let change_start = cmd_id == "time/continuous/start";
+                let mut sorted = sel.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                if sorted.len() >= 2
+                    && let Some(sec) = self.shell.doc.script().events_section()
+                {
+                    let mut cmds = Vec::new();
+                    for pair in sorted.windows(2) {
+                        let (a_idx, b_idx) = (pair[0], pair[1]);
+                        if let (Some(a), Some(b)) = (sec.get_event(a_idx), sec.get_event(b_idx)) {
+                            if change_start {
+                                let mut after = b.clone();
+                                after.set_start(a.end());
+                                if after.end() < after.start() {
+                                    after.set_end(after.start());
+                                }
+                                if after != *b {
+                                    cmds.push(EditCommand::ModifyEvent {
+                                        index: b_idx,
+                                        before: Box::new(b.clone()),
+                                        after: Box::new(after),
+                                    });
+                                }
+                            } else {
+                                let mut after = a.clone();
+                                after.set_end(b.start());
+                                if after.start() > after.end() {
+                                    after.set_start(after.end());
+                                }
+                                if after != *a {
+                                    cmds.push(EditCommand::ModifyEvent {
+                                        index: a_idx,
+                                        before: Box::new(a.clone()),
+                                        after: Box::new(after),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if !cmds.is_empty() {
+                        let batch = if cmds.len() == 1 {
+                            cmds.remove(0)
+                        } else {
+                            EditCommand::Batch(cmds)
+                        };
+                        self.commit_and_sync("make times continuous", batch, CommitType::TIMES)?;
+                    }
+                }
             }
             "edit/line/split/video" => {
                 let cmd = split_line(self.shell.doc.script(), active, SplitMode::ByHardNewline)
@@ -640,6 +783,10 @@ impl EditorApp {
                 if !rep.selection.is_empty() {
                     self.shell
                         .doc
+                        .set_selection(rep.active_line, &rep.selection);
+                    self.shell
+                        .grid
+                        .model
                         .set_selection(rep.active_line, &rep.selection);
                 }
                 self.shell.status_message = rep.message_en;
@@ -780,6 +927,7 @@ impl EditorApp {
         let vec_sel: Vec<usize> = matched.into_iter().collect();
         let active = vec_sel.first().copied();
         self.shell.doc.set_selection(active, &vec_sel);
+        self.shell.grid.model.set_selection(active, &vec_sel);
         Ok(vec_sel.len())
     }
 

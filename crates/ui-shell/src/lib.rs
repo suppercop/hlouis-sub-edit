@@ -660,11 +660,24 @@ impl AppShell {
             "app/display/standard" => self.layout_state.mode = ViewMode::VideoAndSubs,
             "app/display/audio_subs" => self.layout_state.mode = ViewMode::AudioAndSubs,
             "app/display/subs" => self.layout_state.mode = ViewMode::SubsOnly,
+            "subtitle/select/all" => {
+                self.grid.model.select_all();
+                let sel = self.grid.model.selected_indices();
+                let act = self
+                    .grid
+                    .model
+                    .active_row()
+                    .or_else(|| sel.first().copied());
+                self.doc.set_selection(act, &sel);
+            }
             "hlouis/select_by_style" => {
                 let active = self.doc.active_line().unwrap_or(0);
                 let report = quick_select_by_style(self.doc.script(), active, false);
                 if !report.selection.is_empty() {
                     self.doc
+                        .set_selection(report.active_line, &report.selection);
+                    self.grid
+                        .model
                         .set_selection(report.active_line, &report.selection);
                 }
                 self.status_message = if self.catalog.locale() == Locale::Vi {
@@ -1407,7 +1420,11 @@ impl AppShell {
                     ) {
                         match act {
                             GridAction::SelectionChanged { active } => {
-                                if let Some(row) = active {
+                                let sel = self.grid.model.selected_indices();
+                                let act_row = active.or_else(|| sel.first().copied());
+                                if !sel.is_empty() {
+                                    self.doc.set_selection(act_row, &sel);
+                                } else if let Some(row) = act_row {
                                     self.doc.set_selection(Some(row), &[row]);
                                 }
                             }

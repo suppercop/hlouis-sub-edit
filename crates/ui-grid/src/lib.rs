@@ -1171,8 +1171,17 @@ pub fn show_subtitle_grid(
                     active: state.model.active_row(),
                 });
             }
+            // Right-clicking an unselected row selects it; right-clicking an already-selected
+            // row preserves the multi-selection so context-menu actions apply to all selected rows.
+            if resp.secondary_clicked() && !state.model.is_selected(row_idx) {
+                state.model.click(row_idx);
+                action = Some(GridAction::SelectionChanged {
+                    active: state.model.active_row(),
+                });
+            }
 
             // Context menu with all Aegisub grid actions + HLouis submenu.
+            let sel_count = state.model.selected_count();
             resp.context_menu(|ui| {
                 ui.with_layout(Layout::top_down_justified(Align::LEFT), |ui| {
                     if ui.button("Insert (before)").clicked() {
@@ -1236,6 +1245,42 @@ pub fn show_subtitle_grid(
                             ui.close();
                         }
                     });
+                    ui.separator();
+                    if ui
+                        .add_enabled(sel_count == 2, egui::Button::new("Swap Lines"))
+                        .clicked()
+                    {
+                        action = Some(GridAction::Command("grid/swap"));
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(sel_count >= 2, egui::Button::new("Join (concatenate)"))
+                        .clicked()
+                    {
+                        action = Some(GridAction::Command("edit/line/join/concatenate"));
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(sel_count >= 2, egui::Button::new("Join (keep first)"))
+                        .clicked()
+                    {
+                        action = Some(GridAction::Command("edit/line/join/keep_first"));
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(sel_count >= 2, egui::Button::new("Join (as Karaoke)"))
+                        .clicked()
+                    {
+                        action = Some(GridAction::Command("edit/line/join/as_karaoke"));
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(sel_count >= 1, egui::Button::new("Delete Lines"))
+                        .clicked()
+                    {
+                        action = Some(GridAction::Command("edit/line/delete"));
+                        ui.close();
+                    }
                 });
             });
         }

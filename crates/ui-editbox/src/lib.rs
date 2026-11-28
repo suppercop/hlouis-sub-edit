@@ -862,6 +862,47 @@ fn editable_combo(
     changed
 }
 
+/// Commits a field mutation across all currently selected events (or `fallback_line` if
+/// selection is empty) as a single undoable command (`ModifyEvent` or `Batch`).
+fn commit_field_for_selection(
+    doc: &mut DocumentController,
+    fallback_line: usize,
+    desc: &str,
+    mut mutate: impl FnMut(&mut AssEvent),
+) {
+    let mut indices: Vec<usize> = doc.selection().to_vec();
+    if indices.is_empty() {
+        indices.push(fallback_line);
+    }
+    indices.sort_unstable();
+    indices.dedup();
+    let mut cmds = Vec::with_capacity(indices.len());
+    if let Some(sec) = doc.script().events_section() {
+        for idx in indices {
+            if let Some(before) = sec.get_event(idx) {
+                let mut after = before.clone();
+                mutate(&mut after);
+                if after != *before {
+                    cmds.push(EditCommand::ModifyEvent {
+                        index: idx,
+                        before: Box::new(before.clone()),
+                        after: Box::new(after),
+                    });
+                }
+            }
+        }
+    }
+    if cmds.is_empty() {
+        return;
+    }
+    let cmd = if cmds.len() == 1 {
+        cmds.remove(0)
+    } else {
+        EditCommand::Batch(cmds)
+    };
+    let _ = doc.commit(desc, cmd, CommitType::TEXT);
+}
+
 /// Renders the full Aegisub 3.5.1 (3.2.2-style) Edit Box panel into `ui`.
 /// Returns `true` if the active line was modified on this frame.
 #[allow(clippy::too_many_lines)]
@@ -911,21 +952,14 @@ pub fn show_edit_box(
             )
             .changed()
         {
-            let mut after = ev_snapshot.clone();
-            after.set_kind(if is_comment {
+            let kind = if is_comment {
                 EventKind::Comment
             } else {
                 EventKind::Dialogue
+            };
+            commit_field_for_selection(doc, line_idx, "toggle comment", |ev| {
+                ev.set_kind(kind);
             });
-            let _ = doc.commit(
-                "toggle comment",
-                EditCommand::ModifyEvent {
-                    index: line_idx,
-                    before: Box::new(ev_snapshot.clone()),
-                    after: Box::new(after),
-                },
-                CommitType::TEXT,
-            );
             changed = true;
         }
 
@@ -949,17 +983,10 @@ pub fn show_edit_box(
                 }
             });
         if state.style_buf != prev_style {
-            let mut after = ev_snapshot.clone();
-            after.set_style(state.style_buf.clone());
-            let _ = doc.commit(
-                "change style",
-                EditCommand::ModifyEvent {
-                    index: line_idx,
-                    before: Box::new(ev_snapshot.clone()),
-                    after: Box::new(after),
-                },
-                CommitType::TEXT,
-            );
+            let new_style = state.style_buf.clone();
+            commit_field_for_selection(doc, line_idx, "change style", |ev| {
+                ev.set_style(new_style.clone());
+            });
             changed = true;
         }
         if ui
@@ -986,17 +1013,10 @@ pub fn show_edit_box(
             doc.script(),
             autocomplete_actors,
         ) {
-            let mut after = ev_snapshot.clone();
-            after.set_name(state.actor_buf.clone());
-            let _ = doc.commit(
-                "change actor",
-                EditCommand::ModifyEvent {
-                    index: line_idx,
-                    before: Box::new(ev_snapshot.clone()),
-                    after: Box::new(after),
-                },
-                CommitType::TEXT,
-            );
+            let new_actor = state.actor_buf.clone();
+            commit_field_for_selection(doc, line_idx, "change actor", |ev| {
+                ev.set_name(new_actor.clone());
+            });
             changed = true;
         }
 
@@ -1009,17 +1029,10 @@ pub fn show_edit_box(
             doc.script(),
             autocomplete_effects,
         ) {
-            let mut after = ev_snapshot.clone();
-            after.set_effect(state.effect_buf.clone());
-            let _ = doc.commit(
-                "change effect",
-                EditCommand::ModifyEvent {
-                    index: line_idx,
-                    before: Box::new(ev_snapshot.clone()),
-                    after: Box::new(after),
-                },
-                CommitType::TEXT,
-            );
+            let new_effect = state.effect_buf.clone();
+            commit_field_for_selection(doc, line_idx, "change effect", |ev| {
+                ev.set_effect(new_effect.clone());
+            });
             changed = true;
         }
 
@@ -1039,17 +1052,9 @@ pub fn show_edit_box(
     // ── Row 2 (Aegisub): Layer spin box (no "L:") | Start | End | Duration | plain Margin L R V
     ui.horizontal(|ui| {
         if layer_spin_box(ui, &mut layer, palette) {
-            let mut after = ev_snapshot.clone();
-            after.set_layer(layer);
-            let _ = doc.commit(
-                "change layer",
-                EditCommand::ModifyEvent {
-                    index: line_idx,
-                    before: Box::new(ev_snapshot.clone()),
-                    after: Box::new(after),
-                },
-                CommitType::TEXT,
-            );
+            commit_field_for_selection(doc, line_idx, "change layer", |ev| {
+                ev.set_layer(layer);
+            });
             changed = true;
         }
         let enter_pressed = ui.input(|i| i.key_pressed(Key::Enter));
@@ -1126,19 +1131,11 @@ pub fn show_edit_box(
             .on_hover_text("Vertical margin")
             .changed();
         if margins_changed {
-            let mut after = ev_snapshot.clone();
-            after.set_margin_l(ml);
-            after.set_margin_r(mr);
-            after.set_margin_v(mv);
-            let _ = doc.commit(
-                "change margins",
-                EditCommand::ModifyEvent {
-                    index: line_idx,
-                    before: Box::new(ev_snapshot.clone()),
-                    after: Box::new(after),
-                },
-                CommitType::TEXT,
-            );
+            commit_field_for_selection(doc, line_idx, "change margins", |ev| {
+                ev.set_margin_l(ml);
+                ev.set_margin_r(mr);
+                ev.set_margin_v(mv);
+            });
             changed = true;
         }
     });
