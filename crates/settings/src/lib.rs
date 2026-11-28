@@ -430,7 +430,7 @@ impl Default for UiStatePrefs {
 }
 
 /// Root settings struct with schema versioning and unknown-field preservation.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     pub schema_version: u32,
@@ -448,6 +448,29 @@ pub struct AppSettings {
     /// Unknown top-level fields from newer/custom versions preserved verbatim on save.
     #[serde(flatten)]
     pub unknown: Map<String, Value>,
+}
+
+impl Serialize for AppSettings {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        let mut map = serializer.serialize_map(Some(12 + self.unknown.len()))?;
+        map.serialize_entry("schema_version", &self.schema_version)?;
+        map.serialize_entry("general", &self.general)?;
+        map.serialize_entry("appearance", &self.appearance)?;
+        map.serialize_entry("interface", &self.interface)?;
+        map.serialize_entry("audio", &self.audio)?;
+        map.serialize_entry("video", &self.video)?;
+        map.serialize_entry("timing", &self.timing)?;
+        map.serialize_entry("autosave", &self.autosave)?;
+        map.serialize_entry("paths", &self.paths)?;
+        map.serialize_entry("spellcheck", &self.spellcheck)?;
+        map.serialize_entry("advanced", &self.advanced)?;
+        map.serialize_entry("ui_state", &self.ui_state)?;
+        for (k, v) in &self.unknown {
+            map.serialize_entry(k, v)?;
+        }
+        map.end()
+    }
 }
 
 impl Default for AppSettings {
@@ -528,17 +551,372 @@ impl AppSettings {
     ///
     /// # Errors
     /// Returns [`SettingsError::Json`] if serialization fails.
+    #[allow(clippy::too_many_lines)]
     pub fn save_json(&self) -> Result<String, SettingsError> {
-        // Pre-sized buffer: pretty JSON of the full settings tree is a few KiB, so this avoids the
-        // repeated geometric reallocations of `to_string_pretty` (starts at 128 bytes).
-        let mut buf = Vec::with_capacity(8 * 1024);
-        serde_json::to_writer_pretty(&mut buf, self)?;
-        String::from_utf8(buf).map_err(|e| {
-            SettingsError::Json(serde_json::Error::io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                e,
-            )))
-        })
+        use std::fmt::Write as _;
+
+        #[inline]
+        fn push_bool(out: &mut String, v: bool) {
+            out.push_str(if v { "true" } else { "false" });
+        }
+
+        #[inline]
+        fn push_str_json(out: &mut String, s: &str) -> Result<(), SettingsError> {
+            if !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
+                out.push('"');
+                out.push_str(s);
+                out.push('"');
+                return Ok(());
+            }
+            out.push_str(&serde_json::to_string(s)?);
+            Ok(())
+        }
+
+        #[inline]
+        fn push_opt_str(out: &mut String, v: Option<&str>) -> Result<(), SettingsError> {
+            if let Some(s) = v {
+                push_str_json(out, s)
+            } else {
+                out.push_str("null");
+                Ok(())
+            }
+        }
+
+        #[inline]
+        fn push_f64(out: &mut String, v: f64) {
+            if !v.is_finite() {
+                out.push_str("null");
+                return;
+            }
+            let start = out.len();
+            let _ = write!(out, "{v}");
+            if !out.as_bytes()[start..]
+                .iter()
+                .any(|&b| b == b'.' || b == b'e' || b == b'E')
+            {
+                out.push_str(".0");
+            }
+        }
+
+        #[inline]
+        fn push_f32(out: &mut String, v: f32) {
+            if !v.is_finite() {
+                out.push_str("null");
+                return;
+            }
+            let start = out.len();
+            let _ = write!(out, "{v}");
+            if !out.as_bytes()[start..]
+                .iter()
+                .any(|&b| b == b'.' || b == b'e' || b == b'E')
+            {
+                out.push_str(".0");
+            }
+        }
+
+        #[inline]
+        fn push_opt_f32(out: &mut String, v: Option<f32>) {
+            if let Some(x) = v {
+                push_f32(out, x);
+            } else {
+                out.push_str("null");
+            }
+        }
+
+        #[inline]
+        fn push_opt_rgba(out: &mut String, v: Option<[u8; 4]>) {
+            if let Some([r, g, b, a]) = v {
+                let _ = write!(
+                    out,
+                    "[\n      {r},\n      {g},\n      {b},\n      {a}\n    ]"
+                );
+            } else {
+                out.push_str("null");
+            }
+        }
+
+        let mut out = String::with_capacity(4096);
+        let _ = write!(
+            out,
+            "{{\n  \"schema_version\": {},\n  \"general\": {{\n    \"language\": ",
+            self.schema_version
+        );
+        push_str_json(&mut out, &self.general.language)?;
+        out.push_str(",\n    \"check_for_updates\": ");
+        push_bool(&mut out, self.general.check_for_updates);
+        let _ = write!(
+            out,
+            ",\n    \"max_recent_files\": {},\n    \"undo_levels\": {}\n  }},\n  \"appearance\": {{\n    \"theme_mode\": \"",
+            self.general.max_recent_files, self.general.undo_levels
+        );
+        out.push_str(match self.appearance.theme_mode {
+            ThemeMode::System => "System",
+            ThemeMode::Light => "Light",
+            ThemeMode::Dark => "Dark",
+            ThemeMode::EyeComfortLight => "EyeComfortLight",
+            ThemeMode::EyeComfortDark => "EyeComfortDark",
+        });
+        let _ = write!(
+            out,
+            "\",\n    \"eye_comfort_strength\": {},\n    \"eye_comfort_schedule_enabled\": ",
+            self.appearance.eye_comfort_strength
+        );
+        push_bool(&mut out, self.appearance.eye_comfort_schedule_enabled);
+        let _ = write!(
+            out,
+            ",\n    \"eye_comfort_from_min\": {},\n    \"eye_comfort_to_min\": {},\n    \"show_performance_overlay\": ",
+            self.appearance.eye_comfort_from_min, self.appearance.eye_comfort_to_min
+        );
+        push_bool(&mut out, self.appearance.show_performance_overlay);
+        out.push_str(",\n    \"grid_font_face\": ");
+        push_str_json(&mut out, &self.appearance.grid_font_face)?;
+        let _ = write!(
+            out,
+            ",\n    \"grid_font_size\": {},\n    \"edit_box_font_face\": ",
+            self.appearance.grid_font_size
+        );
+        push_str_json(&mut out, &self.appearance.edit_box_font_face)?;
+        let _ = write!(
+            out,
+            ",\n    \"edit_box_font_size\": {}\n  }},\n  \"interface\": {{\n    \"show_toolbar\": ",
+            self.appearance.edit_box_font_size
+        );
+        push_bool(&mut out, self.interface.show_toolbar);
+        out.push_str(",\n    \"show_video\": ");
+        push_bool(&mut out, self.interface.show_video);
+        out.push_str(",\n    \"show_audio\": ");
+        push_bool(&mut out, self.interface.show_audio);
+        let _ = write!(
+            out,
+            ",\n    \"hide_overrides_mode\": {},\n    \"hidden_tag_marker\": \"",
+            self.interface.hide_overrides_mode
+        );
+        out.push_str(match self.interface.hidden_tag_marker {
+            HiddenTagMarker::AegisubCircle => "AegisubCircle",
+            HiddenTagMarker::SmallDot => "SmallDot",
+            HiddenTagMarker::AegisubSun => "AegisubSun",
+            HiddenTagMarker::None => "None",
+        });
+        out.push_str("\",\n    \"hide_karaoke_only_markers\": ");
+        push_bool(&mut out, self.interface.hide_karaoke_only_markers);
+        out.push_str(",\n    \"show_col_layer\": ");
+        push_bool(&mut out, self.interface.show_col_layer);
+        out.push_str(",\n    \"show_col_actor\": ");
+        push_bool(&mut out, self.interface.show_col_actor);
+        out.push_str(",\n    \"show_col_effect\": ");
+        push_bool(&mut out, self.interface.show_col_effect);
+        out.push_str(",\n    \"show_col_margins\": ");
+        push_bool(&mut out, self.interface.show_col_margins);
+        out.push_str(",\n    \"show_col_cps\": ");
+        push_bool(&mut out, self.interface.show_col_cps);
+        out.push_str(",\n    \"grid_header_color\": ");
+        push_opt_rgba(&mut out, self.interface.grid_header_color);
+        out.push_str(",\n    \"grid_line_num_color\": ");
+        push_opt_rgba(&mut out, self.interface.grid_line_num_color);
+
+        out.push_str("\n  },\n  \"audio\": {\n    \"provider\": ");
+        push_str_json(&mut out, &self.audio.provider)?;
+        out.push_str(",\n    \"spectrum\": ");
+        push_bool(&mut out, self.audio.spectrum);
+        let _ = write!(
+            out,
+            ",\n    \"spectrum_quality\": {},\n    \"spectrum_cutoff\": {},\n    \"medusa_hotkeys\": ",
+            self.audio.spectrum_quality, self.audio.spectrum_cutoff
+        );
+        push_bool(&mut out, self.audio.medusa_hotkeys);
+        out.push_str(",\n    \"auto_focus\": ");
+        push_bool(&mut out, self.audio.auto_focus);
+        out.push_str(",\n    \"auto_commit\": ");
+        push_bool(&mut out, self.audio.auto_commit);
+        let _ = write!(
+            out,
+            ",\n    \"lead_in_ms\": {},\n    \"lead_out_ms\": {},\n    \"cache_ram_mb\": {},\n    \"auto_snap_keyframes\": ",
+            self.audio.lead_in_ms, self.audio.lead_out_ms, self.audio.cache_ram_mb
+        );
+        push_bool(&mut out, self.audio.auto_snap_keyframes);
+        out.push_str(",\n    \"snap_to_lines\": ");
+        push_bool(&mut out, self.audio.snap_to_lines);
+        let _ = write!(
+            out,
+            ",\n    \"snap_distance_px\": {},\n    \"smart_timing\": ",
+            self.audio.snap_distance_px
+        );
+        push_bool(&mut out, self.audio.smart_timing);
+
+        out.push_str("\n  },\n  \"video\": {\n    \"provider\": ");
+        push_str_json(&mut out, &self.video.provider)?;
+        out.push_str(",\n    \"subtitle_provider\": ");
+        push_str_json(&mut out, &self.video.subtitle_provider)?;
+        let _ = write!(
+            out,
+            ",\n    \"default_zoom_idx\": {},\n    \"fast_jump_step\": {},\n    \"check_script_res\": {},\n    \"detached_video\": ",
+            self.video.default_zoom_idx, self.video.fast_jump_step, self.video.check_script_res
+        );
+        push_bool(&mut out, self.video.detached_video);
+        let _ = write!(
+            out,
+            ",\n    \"detached_video_x\": {},\n    \"detached_video_y\": {},\n    \"detached_video_w\": {},\n    \"detached_video_h\": {},\n    \"idle_preindex_siblings\": ",
+            self.video.detached_video_x,
+            self.video.detached_video_y,
+            self.video.detached_video_w,
+            self.video.detached_video_h
+        );
+        push_bool(&mut out, self.video.idle_preindex_siblings);
+        let _ = write!(
+            out,
+            ",\n    \"index_cache_max_mb\": {}\n  }},\n  \"timing\": {{\n    \"default_duration_ms\": {},\n    \"enable_lead_in\": ",
+            self.video.index_cache_max_mb, self.timing.default_duration_ms
+        );
+        push_bool(&mut out, self.timing.enable_lead_in);
+        out.push_str(",\n    \"enable_lead_out\": ");
+        push_bool(&mut out, self.timing.enable_lead_out);
+        out.push_str(",\n    \"enable_adjacent\": ");
+        push_bool(&mut out, self.timing.enable_adjacent);
+        out.push_str(",\n    \"enable_keyframe\": ");
+        push_bool(&mut out, self.timing.enable_keyframe);
+        let _ = write!(
+            out,
+            ",\n    \"adjacent_threshold_ms\": {},\n    \"adjacent_bias\": ",
+            self.timing.adjacent_threshold_ms
+        );
+        push_f64(&mut out, self.timing.adjacent_bias);
+        let _ = write!(
+            out,
+            ",\n    \"key_start_before\": {},\n    \"key_start_after\": {},\n    \"key_end_before\": {},\n    \"key_end_after\": {}\n  }},\n  \"autosave\": {{\n    \"enabled\": ",
+            self.timing.key_start_before,
+            self.timing.key_start_after,
+            self.timing.key_end_before,
+            self.timing.key_end_after
+        );
+        push_bool(&mut out, self.autosave.enabled);
+        let _ = write!(
+            out,
+            ",\n    \"interval_seconds\": {},\n    \"on_every_change\": ",
+            self.autosave.interval_seconds
+        );
+        push_bool(&mut out, self.autosave.on_every_change);
+        out.push_str(",\n    \"backup_enabled\": ");
+        push_bool(&mut out, self.autosave.backup_enabled);
+        let _ = write!(
+            out,
+            ",\n    \"keep_count\": {}\n  }},\n  \"paths\": {{\n    \"autosave_dir\": ",
+            self.autosave.keep_count
+        );
+        push_str_json(&mut out, &self.paths.autosave_dir)?;
+        out.push_str(",\n    \"autobackup_dir\": ");
+        push_str_json(&mut out, &self.paths.autobackup_dir)?;
+        out.push_str(",\n    \"styles_catalog_dir\": ");
+        push_str_json(&mut out, &self.paths.styles_catalog_dir)?;
+
+        out.push_str("\n  },\n  \"spellcheck\": {\n    \"enabled\": ");
+        push_bool(&mut out, self.spellcheck.enabled);
+        out.push_str(",\n    \"language\": ");
+        push_str_json(&mut out, &self.spellcheck.language)?;
+        out.push_str(",\n    \"tone_style\": ");
+        push_str_json(&mut out, &self.spellcheck.tone_style)?;
+        out.push_str(",\n    \"dict_dir\": ");
+        push_opt_str(&mut out, self.spellcheck.dict_dir.as_deref())?;
+        out.push_str(",\n    \"user_dictionary\": ");
+        if self.spellcheck.user_dictionary.is_empty() {
+            out.push_str("[]");
+        } else {
+            out.push_str("[\n");
+            for (idx, word) in self.spellcheck.user_dictionary.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(",\n");
+                }
+                out.push_str("      ");
+                push_str_json(&mut out, word)?;
+            }
+            out.push_str("\n    ]");
+        }
+
+        let _ = write!(
+            out,
+            "\n  }},\n  \"advanced\": {{\n    \"worker_threads\": {},\n    \"hardware_decode\": ",
+            self.advanced.worker_threads
+        );
+        push_bool(&mut out, self.advanced.hardware_decode);
+        let _ = write!(
+            out,
+            ",\n    \"log_max_entries\": {}\n  }},\n  \"ui_state\": {{\n    \"audio_h_zoom_ms_per_px\": ",
+            self.advanced.log_max_entries
+        );
+        push_f64(&mut out, self.ui_state.audio_h_zoom_ms_per_px);
+        out.push_str(",\n    \"audio_v_zoom\": ");
+        push_f32(&mut out, self.ui_state.audio_v_zoom);
+        out.push_str(",\n    \"audio_volume\": ");
+        push_f32(&mut out, self.ui_state.audio_volume);
+        out.push_str(",\n    \"audio_spectrum_mode\": ");
+        push_bool(&mut out, self.ui_state.audio_spectrum_mode);
+        out.push_str(",\n    \"top_height_ratio\": ");
+        push_f32(&mut out, self.ui_state.top_height_ratio);
+        out.push_str(",\n    \"video_width_ratio\": ");
+        push_f32(&mut out, self.ui_state.video_width_ratio);
+        out.push_str(",\n    \"audio_height_ratio\": ");
+        push_f32(&mut out, self.ui_state.audio_height_ratio);
+        out.push_str(",\n    \"video_zoom_fit\": ");
+        push_bool(&mut out, self.ui_state.video_zoom_fit);
+        let _ = write!(
+            out,
+            ",\n    \"video_zoom_tenths\": {},\n    \"window_width\": ",
+            self.ui_state.video_zoom_tenths
+        );
+        push_opt_f32(&mut out, self.ui_state.window_width);
+        out.push_str(",\n    \"window_height\": ");
+        push_opt_f32(&mut out, self.ui_state.window_height);
+        out.push_str(",\n    \"window_x\": ");
+        push_opt_f32(&mut out, self.ui_state.window_x);
+        out.push_str(",\n    \"window_y\": ");
+        push_opt_f32(&mut out, self.ui_state.window_y);
+        out.push_str(",\n    \"window_maximized\": ");
+        push_bool(&mut out, self.ui_state.window_maximized);
+        out.push_str(",\n    \"dialogs_json\": ");
+        push_opt_str(&mut out, self.ui_state.dialogs_json.as_deref())?;
+        out.push_str(",\n    \"sort_key\": ");
+        push_str_json(&mut out, &self.ui_state.sort_key)?;
+        out.push_str(",\n    \"sort_reverse\": ");
+        push_bool(&mut out, self.ui_state.sort_reverse);
+        out.push_str(",\n    \"sort_selected_only\": ");
+        push_bool(&mut out, self.ui_state.sort_selected_only);
+        out.push_str(",\n    \"export_format\": ");
+        push_str_json(&mut out, &self.ui_state.export_format)?;
+        out.push_str(",\n    \"export_fps_enabled\": ");
+        push_bool(&mut out, self.ui_state.export_fps_enabled);
+        out.push_str(",\n    \"export_fps_mode\": ");
+        push_str_json(&mut out, &self.ui_state.export_fps_mode)?;
+        out.push_str(",\n    \"export_input_fps\": ");
+        push_f64(&mut out, self.ui_state.export_input_fps);
+        out.push_str(",\n    \"export_output_fps\": ");
+        push_f64(&mut out, self.ui_state.export_output_fps);
+        out.push_str(",\n    \"export_fps_reverse\": ");
+        push_bool(&mut out, self.ui_state.export_fps_reverse);
+        out.push_str(",\n    \"export_clean_enabled\": ");
+        push_bool(&mut out, self.ui_state.export_clean_enabled);
+        out.push_str(",\n    \"export_strip_garbage\": ");
+        push_bool(&mut out, self.ui_state.export_strip_garbage);
+        out.push_str(",\n    \"export_strip_extra_info\": ");
+        push_bool(&mut out, self.ui_state.export_strip_extra_info);
+        out.push_str(",\n    \"export_strip_unused_styles\": ");
+        push_bool(&mut out, self.ui_state.export_strip_unused_styles);
+        out.push_str(",\n    \"export_strip_comments\": ");
+        push_bool(&mut out, self.ui_state.export_strip_comments);
+        out.push_str("\n  }");
+
+        for (k, v) in &self.unknown {
+            out.push_str(",\n  ");
+            push_str_json(&mut out, k)?;
+            out.push_str(": ");
+            let rendered = serde_json::to_string_pretty(v)?;
+            for (li, line) in rendered.lines().enumerate() {
+                if li > 0 {
+                    out.push_str("\n  ");
+                }
+                out.push_str(line);
+            }
+        }
+        out.push_str("\n}");
+        Ok(out)
     }
 
     /// Applies forward schema migrations (e.g. v1 -> v2).
@@ -777,5 +1155,30 @@ mod tests {
         s.audio.snap_distance_px = 500;
         s.validate_and_clamp();
         assert_eq!(s.audio.snap_distance_px, 64);
+    }
+
+    #[test]
+    fn save_json_matches_serde_pretty_output() {
+        let def = AppSettings::default();
+        assert_eq!(
+            def.save_json().expect("save default"),
+            serde_json::to_string_pretty(&def).expect("serde default"),
+        );
+
+        let mut custom = AppSettings::default();
+        custom.general.language = "vi_VN \"quoted\"\\path\n".to_owned();
+        custom.interface.grid_header_color = None;
+        custom.spellcheck.dict_dir = Some(r"C:\dicts\vi".to_owned());
+        custom.spellcheck.user_dictionary = vec!["Aegisub".to_owned(), "hlouis".to_owned()];
+        custom.ui_state.window_width = Some(1440.0);
+        custom.ui_state.dialogs_json = Some(r#"{"shift":100}"#.to_owned());
+        custom.unknown.insert(
+            "future_plugin".to_owned(),
+            serde_json::json!({"enabled": true, "level": 3}),
+        );
+        assert_eq!(
+            custom.save_json().expect("save custom"),
+            serde_json::to_string_pretty(&custom).expect("serde custom"),
+        );
     }
 }
