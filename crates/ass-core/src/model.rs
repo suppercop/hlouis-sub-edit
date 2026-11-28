@@ -1011,6 +1011,9 @@ impl EventsSection {
     }
 
     /// Reorders parsed `AssEvent` entries in-place according to `order`, where `after[dst] = before[order[dst]]`.
+    ///
+    /// # Errors
+    /// Returns [`crate::AssError::InvalidPermutation`] if `order` does not match the event count or is not a valid permutation.
     pub fn permute_events(&mut self, order: &[usize]) -> Result<(), crate::AssError> {
         let n = order.len();
         let all_events = self.entries.len() == n
@@ -1073,6 +1076,9 @@ impl EventsSection {
     }
 
     /// Removes all events at sorted strictly-ascending logical indices in O(N) time.
+    ///
+    /// # Errors
+    /// Returns [`crate::AssError::EventIndexOutOfRange`] if `sorted_indices` is not strictly ascending or contains an index out of bounds.
     pub fn remove_events_by_sorted_indices(
         &mut self,
         sorted_indices: &[usize],
@@ -1129,6 +1135,9 @@ impl EventsSection {
     }
 
     /// Inserts `(logical_index, event)` pairs (sorted strictly ascending by `logical_index`) in O(N).
+    ///
+    /// # Errors
+    /// Returns [`crate::AssError::EventIndexOutOfRange`] if `items` is not strictly ascending by index or any target index exceeds the resulting event count.
     pub fn insert_events_sorted(
         &mut self,
         items: &[(usize, AssEvent)],

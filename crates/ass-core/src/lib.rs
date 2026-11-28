@@ -4,7 +4,6 @@
 //! This crate has zero GUI or native FFI dependencies.
 
 #![forbid(unsafe_code)]
-#![allow(clippy::missing_errors_doc)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod charset;
