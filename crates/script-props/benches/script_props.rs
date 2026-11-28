@@ -1,5 +1,6 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use script_props::{check_resolution_mismatch, ResCheckPolicy, ScriptProperties};
+use criterion::{Criterion, criterion_group, criterion_main};
+use script_props::{ResCheckPolicy, ScriptProperties, check_resolution_mismatch};
+use std::hint::black_box;
 
 fn bench_script_props(c: &mut Criterion) {
     let mut script = ass_core::parse_ass(

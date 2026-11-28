@@ -185,12 +185,12 @@ fn pop_due_playback_frame(
         }
     }
 
-    if let Some(due) = latest_due.as_ref() {
-        if !wrapped {
-            let lateness = target_pts_ms - (due.pts_ms as f64);
-            if lateness > frame_interval_ms * 1.5 && rendered_frames > 0 {
-                result.dropped_count += 1;
-            }
+    if let Some(due) = latest_due.as_ref()
+        && !wrapped
+    {
+        let lateness = target_pts_ms - (due.pts_ms as f64);
+        if lateness > frame_interval_ms * 1.5 && rendered_frames > 0 {
+            result.dropped_count += 1;
         }
     }
     result.due_frame = latest_due;
@@ -791,10 +791,10 @@ impl SpikeApp {
         self.video_metrics.dropped_frames += step.dropped_count;
 
         if let Some(due) = step.due_frame {
-            if let Some(wb) = self.windowed_bench.as_mut() {
-                if matches!(wb.phase, BenchPhase::VideoPlayCollect) {
-                    wb.libass_play_hist.record(f64::from(due.render_ms));
-                }
+            if let Some(wb) = self.windowed_bench.as_mut()
+                && matches!(wb.phase, BenchPhase::VideoPlayCollect)
+            {
+                wb.libass_play_hist.record(f64::from(due.render_ms));
             }
             self.upload_ready_frame(&due, eframe_frame);
             self.player.recycle_buffer(due.rgba);
@@ -1318,10 +1318,10 @@ impl SpikeApp {
                 seek_focused = seek_resp.has_focus();
                 let submit =
                     seek_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if ui.button(self.i18n.tr("btn-seek")).clicked() || submit {
-                    if let Ok(target) = self.seek_input.trim().parse::<usize>() {
-                        self.seek_to_frame(target);
-                    }
+                if (ui.button(self.i18n.tr("btn-seek")).clicked() || submit)
+                    && let Ok(target) = self.seek_input.trim().parse::<usize>()
+                {
+                    self.seek_to_frame(target);
                 }
             });
 
@@ -1703,13 +1703,12 @@ impl SpikeApp {
         let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
             let text_str = text.as_str();
             let wrap_bits = wrap_width.to_bits();
-            if let Some(cached) = cache.as_ref() {
-                if cached.wrap_bits == wrap_bits
-                    && cached.is_dark == palette.is_dark
-                    && cached.text == text_str
-                {
-                    return Arc::clone(&cached.galley);
-                }
+            if let Some(cached) = cache.as_ref()
+                && cached.wrap_bits == wrap_bits
+                && cached.is_dark == palette.is_dark
+                && cached.text == text_str
+            {
+                return Arc::clone(&cached.galley);
             }
             let job = syntax::build_layout_job_with_scratch(
                 text_str,
@@ -2162,10 +2161,8 @@ impl eframe::App for SpikeApp {
         if scrolled {
             self.scroll_hist.record(cpu_ms);
         }
-        if record_bench_scroll {
-            if let Some(wb) = self.windowed_bench.as_mut() {
-                wb.scroll_cpu_hist.record(cpu_ms);
-            }
+        if record_bench_scroll && let Some(wb) = self.windowed_bench.as_mut() {
+            wb.scroll_cpu_hist.record(cpu_ms);
         }
         self.ui_frame_count = self.ui_frame_count.saturating_add(1);
 
@@ -2357,12 +2354,13 @@ fn configure_fonts(ctx: &egui::Context) {
 fn main() -> anyhow::Result<()> {
     let process_start = Instant::now();
     let mut cli = CliOptions::parse();
-    if cli.bench != BenchMode::None && cli.video.is_none() {
-        if let Some(env_vid) = std::env::var_os("HLOUIS_TEST_VIDEO") {
-            let p = PathBuf::from(env_vid);
-            if p.exists() {
-                cli.video = Some(p);
-            }
+    if cli.bench != BenchMode::None
+        && cli.video.is_none()
+        && let Some(env_vid) = std::env::var_os("HLOUIS_TEST_VIDEO")
+    {
+        let p = PathBuf::from(env_vid);
+        if p.exists() {
+            cli.video = Some(p);
         }
     }
     if cli.bench == BenchMode::Headless {

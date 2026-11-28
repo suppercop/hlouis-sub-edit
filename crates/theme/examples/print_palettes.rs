@@ -2,7 +2,7 @@
 //! Run with: `cargo run -p theme --example print_palettes > palettes.html`
 
 use std::fmt::Write as _;
-use theme::{contrast, palette, BaseTheme, ThemeSpec};
+use theme::{BaseTheme, ThemeSpec, contrast, palette};
 
 fn main() {
     let specs = [

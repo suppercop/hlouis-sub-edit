@@ -78,7 +78,7 @@ pub struct bs_audio_props {
     pub channel_layout: u64,
 }
 
-extern "C" {
+unsafe extern "C" {
     pub fn bs_partial_index_create() -> *mut bs_partial_index;
     pub fn bs_partial_index_free(p: *mut bs_partial_index);
     pub fn bs_partial_index_len(p: *const bs_partial_index) -> i64;

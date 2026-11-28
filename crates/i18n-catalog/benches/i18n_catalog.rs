@@ -1,5 +1,6 @@
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use i18n_catalog::{Catalog, Locale};
+use std::hint::black_box;
 
 fn bench_i18n_catalog(c: &mut Criterion) {
     let vi = Catalog::for_locale(Locale::Vi);

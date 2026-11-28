@@ -1,8 +1,8 @@
 //! Fixture and unit tests for `crates/keyframes`.
 
 use keyframes::{
-    parse_keyframes, parse_timecodes, write_aegisub_keyframes, write_plain_keyframes,
-    KeyframeFormat, TimeType, Timecodes,
+    KeyframeFormat, TimeType, Timecodes, parse_keyframes, parse_timecodes, write_aegisub_keyframes,
+    write_plain_keyframes,
 };
 use std::path::Path;
 

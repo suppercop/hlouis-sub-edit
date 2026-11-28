@@ -1,9 +1,10 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
 use eframe::egui;
 use egui::{FontId, Pos2, Rect, Vec2};
 use hlouis_sub_edit::grid::GridState;
 use hlouis_sub_edit::syntax;
 use hlouis_sub_edit::theme::ThemePalette;
+use std::hint::black_box;
 use std::time::Duration;
 
 fn bench_grid_and_syntax(c: &mut Criterion) {

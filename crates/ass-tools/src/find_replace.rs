@@ -8,7 +8,7 @@
 //! - Returns a single `EditCommand::Batch` so Replace All is undoable in one step.
 
 use crate::ToolsError;
-use ass_core::{scan_override_block, EditCommand, RawOverrideItem, ScriptFile};
+use ass_core::{EditCommand, RawOverrideItem, ScriptFile, scan_override_block};
 use regex::RegexBuilder;
 use std::collections::BTreeSet;
 
@@ -41,6 +41,9 @@ pub struct FindReplaceOptions<'a> {
 }
 
 /// Runs Find & Replace across `script` and returns `(EditCommand::Batch, replacement_count)`.
+///
+/// # Errors
+/// Returns [`ToolsError`] if the search regex is invalid.
 pub fn find_and_replace(
     script: &ScriptFile,
     opts: FindReplaceOptions<'_>,
@@ -72,10 +75,10 @@ pub fn find_and_replace(
     let mut total_replacements = 0usize;
 
     for (idx, ev) in events_sec.events().enumerate() {
-        if let SearchScope::Selected(sel) = opts.scope {
-            if !sel.contains(&idx) {
-                continue;
-            }
+        if let SearchScope::Selected(sel) = opts.scope
+            && !sel.contains(&idx)
+        {
+            continue;
         }
 
         let current_val = match opts.field {
@@ -164,10 +167,9 @@ fn replace_skipping_tags(
                     name: "p",
                     raw_args,
                 } = item
+                    && let Ok(lvl) = raw_args.trim().parse::<u32>()
                 {
-                    if let Ok(lvl) = raw_args.trim().parse::<u32>() {
-                        drawing_level = lvl;
-                    }
+                    drawing_level = lvl;
                 }
             });
             i = next;

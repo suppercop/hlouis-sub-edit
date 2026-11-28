@@ -1,7 +1,8 @@
 //! Criterion benchmark converting 200,000 frames (CFR and VFR, target < 10 ms).
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
 use keyframes::{TimeType, Timecodes};
+use std::hint::black_box;
 
 fn bench_keyframes(c: &mut Criterion) {
     let cfr = Timecodes::from_cfr(24_000, 1_001).expect("cfr");

@@ -112,18 +112,17 @@ fn coverage_cache() -> &'static Mutex<HashMap<CoverageKey, Arc<Coverage>>> {
 }
 
 fn coverage_for(font: &ffi::Font, key: Option<&CoverageKey>) -> Option<Arc<Coverage>> {
-    if let Some(key) = key {
-        if let Ok(cache) = coverage_cache().lock() {
-            if let Some(c) = cache.get(key) {
-                return Some(Arc::clone(c));
-            }
-        }
+    if let Some(key) = key
+        && let Ok(cache) = coverage_cache().lock()
+        && let Some(c) = cache.get(key)
+    {
+        return Some(Arc::clone(c));
     }
     let cov = Arc::new(Coverage::from_ranges(&font.unicode_ranges()?));
-    if let Some(key) = key {
-        if let Ok(mut cache) = coverage_cache().lock() {
-            cache.insert(key.clone(), Arc::clone(&cov));
-        }
+    if let Some(key) = key
+        && let Ok(mut cache) = coverage_cache().lock()
+    {
+        cache.insert(key.clone(), Arc::clone(&cov));
     }
     Some(cov)
 }
@@ -213,10 +212,10 @@ impl DWriteFontProvider {
     /// Fails if DirectWrite cannot create the font collection.
     pub fn with_sources(sources: &FontSources) -> Result<Self, FontsDwriteError> {
         let mut files = Vec::new();
-        if sources.user_fonts {
-            if let Some(dir) = user_fonts_dir() {
-                font_files_in(&dir, &mut files);
-            }
+        if sources.user_fonts
+            && let Some(dir) = user_fonts_dir()
+        {
+            font_files_in(&dir, &mut files);
         }
         for dir in &sources.dirs {
             font_files_in(dir, &mut files);

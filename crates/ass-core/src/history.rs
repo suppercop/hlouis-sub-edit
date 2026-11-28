@@ -1,9 +1,9 @@
 //! Command-based undo/redo history over [`ScriptFile`] with text-edit coalescing
 //! and a bounded memory budget.
 
+use crate::AssError;
 use crate::model::{AssEvent, AssStyle, RawSection, ScriptFile, Section};
 use crate::time::AssTime;
-use crate::AssError;
 use std::collections::VecDeque;
 
 /// Default memory cap for undo + redo stacks (64 MiB).
@@ -549,8 +549,8 @@ impl UndoHistory {
         cmd.apply(script)?;
         self.clear_redo();
 
-        if self.coalescing_open {
-            if let (
+        if self.coalescing_open
+            && let (
                 Some(last),
                 EditCommand::ModifyEventText {
                     index,
@@ -558,27 +558,23 @@ impl UndoHistory {
                     ..
                 },
             ) = (self.undo_stack.back_mut(), &cmd)
-            {
-                if let EditCommand::ModifyEventText {
-                    index: prev_index,
-                    after: prev_after,
-                    ..
-                } = &mut last.cmd
-                {
-                    if *prev_index == *index {
-                        let old_bytes = last.bytes;
-                        prev_after.clone_from(new_after);
-                        let new_bytes = last.cmd.approx_bytes();
-                        last.bytes = new_bytes;
-                        self.used_bytes = self
-                            .used_bytes
-                            .saturating_sub(old_bytes)
-                            .saturating_add(new_bytes);
-                        self.evict_oldest_if_over_budget();
-                        return Ok(());
-                    }
-                }
-            }
+            && let EditCommand::ModifyEventText {
+                index: prev_index,
+                after: prev_after,
+                ..
+            } = &mut last.cmd
+            && *prev_index == *index
+        {
+            let old_bytes = last.bytes;
+            prev_after.clone_from(new_after);
+            let new_bytes = last.cmd.approx_bytes();
+            last.bytes = new_bytes;
+            self.used_bytes = self
+                .used_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
+            self.evict_oldest_if_over_budget();
+            return Ok(());
         }
 
         self.coalescing_open = matches!(cmd, EditCommand::ModifyEventText { .. });
@@ -938,21 +934,27 @@ Dialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,Three
         history
             .execute(&mut script, cmd)
             .expect("apply attachments");
-        assert!(script
-            .sections
-            .iter()
-            .any(|s| matches!(s, Section::Fonts(r) if r == &fonts_sec)));
+        assert!(
+            script
+                .sections
+                .iter()
+                .any(|s| matches!(s, Section::Fonts(r) if r == &fonts_sec))
+        );
 
         history.undo(&mut script).expect("undo attachments");
-        assert!(!script
-            .sections
-            .iter()
-            .any(|s| matches!(s, Section::Fonts(_))));
+        assert!(
+            !script
+                .sections
+                .iter()
+                .any(|s| matches!(s, Section::Fonts(_)))
+        );
 
         history.redo(&mut script).expect("redo attachments");
-        assert!(script
-            .sections
-            .iter()
-            .any(|s| matches!(s, Section::Fonts(r) if r == &fonts_sec)));
+        assert!(
+            script
+                .sections
+                .iter()
+                .any(|s| matches!(s, Section::Fonts(r) if r == &fonts_sec))
+        );
     }
 }

@@ -6,16 +6,16 @@
 //! refers to.
 
 use std::path::Path;
-use windows::core::{Interface, Result, BOOL, HSTRING, PCWSTR};
 use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE,
+    DWRITE_FONT_PROPERTY, DWRITE_FONT_PROPERTY_ID_FULL_NAME,
+    DWRITE_FONT_PROPERTY_ID_POSTSCRIPT_NAME, DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME,
+    DWRITE_FONT_STRETCH, DWRITE_FONT_STYLE, DWRITE_FONT_WEIGHT, DWRITE_UNICODE_RANGE,
     DWriteCreateFactory, IDWriteFactory6, IDWriteFont, IDWriteFontCollection, IDWriteFontFace,
     IDWriteFontFace1, IDWriteFontFile, IDWriteFontSet, IDWriteFontSetBuilder2,
-    IDWriteLocalFontFileLoader, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_FAMILY_MODEL_WEIGHT_STRETCH_STYLE, DWRITE_FONT_PROPERTY,
-    DWRITE_FONT_PROPERTY_ID_FULL_NAME, DWRITE_FONT_PROPERTY_ID_POSTSCRIPT_NAME,
-    DWRITE_FONT_PROPERTY_ID_WIN32_FAMILY_NAME, DWRITE_FONT_STRETCH, DWRITE_FONT_STYLE,
-    DWRITE_FONT_WEIGHT, DWRITE_UNICODE_RANGE,
+    IDWriteLocalFontFileLoader,
 };
+use windows::core::{BOOL, HSTRING, Interface, PCWSTR, Result};
 
 /// Style of a DirectWrite font face.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -167,10 +167,10 @@ impl Collection {
             if unsafe { subset.GetFontCount() } == 0 {
                 continue;
             }
-            if let Ok(sub) = Self::from_set(self.factory.clone(), subset) {
-                if sub.family_count() > 0 {
-                    return Some(sub);
-                }
+            if let Ok(sub) = Self::from_set(self.factory.clone(), subset)
+                && sub.family_count() > 0
+            {
+                return Some(sub);
             }
         }
         None

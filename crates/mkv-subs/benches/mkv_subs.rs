@@ -1,9 +1,10 @@
 //! Criterion benchmark on a generated skip-heavy 40-track MKV (37 SRT tracks + large video blocks)
 //! to verify zero-allocation block skipping throughput against the 1.5 GB < 3 s budget.
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
+use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use mkv_subs::ebml::id;
 use mkv_subs::extract_tracks;
+use std::hint::black_box;
 use std::io::Cursor;
 
 fn encode_id(element_id: u32, out: &mut Vec<u8>) {

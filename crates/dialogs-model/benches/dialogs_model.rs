@@ -1,5 +1,6 @@
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use dialogs_model::DialogsState;
+use std::hint::black_box;
 
 fn bench_dialogs_model(c: &mut Criterion) {
     c.bench_function("dialogs_model_field_update_and_validate", |b| {

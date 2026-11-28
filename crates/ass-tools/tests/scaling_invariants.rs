@@ -61,10 +61,10 @@ static GLOBAL: ffi::CountingAlloc = ffi::CountingAlloc;
 
 use ass_core::{AssEvent, AssTime, EventEntry, ScriptFile};
 use ass_tools::{
-    find_and_replace, resample_resolution, select_lines, shift_times, timing_post_process,
     AdjacentLinkConfig, FindReplaceOptions, KeyframeSnapConfig, MatchMode, ResampleOptions,
     SearchField, SearchScope, SelectField, SelectLinesOptions, SelectionAction, ShiftAffect,
-    ShiftAmount, ShiftDirection, ShiftOptions, ShiftTarget, TppOptions,
+    ShiftAmount, ShiftDirection, ShiftOptions, ShiftTarget, TppOptions, find_and_replace,
+    resample_resolution, select_lines, shift_times, timing_post_process,
 };
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};

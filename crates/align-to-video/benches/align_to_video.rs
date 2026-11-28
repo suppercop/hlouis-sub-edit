@@ -1,5 +1,6 @@
-use align_to_video::{align_to_video, AlignOptions, AlignScratch};
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use align_to_video::{AlignOptions, AlignScratch, align_to_video};
+use criterion::{Criterion, criterion_group, criterion_main};
+use std::hint::black_box;
 
 fn bench_align_to_video(c: &mut Criterion) {
     let width = 1920usize;

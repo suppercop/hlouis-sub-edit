@@ -60,7 +60,7 @@ mod ffi {
 #[global_allocator]
 static GLOBAL: ffi::CountingAlloc = ffi::CountingAlloc;
 
-use hlouis_sub_edit::grid::{format_ass_time_inline, GridState, SelectionSet};
+use hlouis_sub_edit::grid::{GridState, SelectionSet, format_ass_time_inline};
 use hlouis_sub_edit::syntax::{self, HighlightSpan};
 
 #[test]

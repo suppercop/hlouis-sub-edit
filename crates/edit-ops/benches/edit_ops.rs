@@ -1,10 +1,11 @@
 use ass_core::ScriptFile;
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
 use edit_ops::{
-    delete_selected, event_metrics, paste_lines, stable_sort, stable_sort_in_place, CpsOptions,
-    SortKey,
+    CpsOptions, SortKey, delete_selected, event_metrics, paste_lines, stable_sort,
+    stable_sort_in_place,
 };
 use std::fmt::Write as _;
+use std::hint::black_box;
 
 fn build_20k_script() -> ScriptFile {
     let mut raw = String::with_capacity(20_000 * 80);

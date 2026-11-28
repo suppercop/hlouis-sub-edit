@@ -1,5 +1,6 @@
 use audio_cache::{AudioCache, AudioCacheConfig, DEFAULT_BLOCK_FRAMES};
-use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
+use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+use std::hint::black_box;
 
 fn bench_audio_cache(c: &mut Criterion) {
     // 60 seconds of 48 kHz stereo i16 (~11.5 MB) hot in RAM for random 100 ms read bench.

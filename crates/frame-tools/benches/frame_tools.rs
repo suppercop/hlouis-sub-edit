@@ -1,8 +1,9 @@
 use ass_core::ScriptFile;
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
 use frame_tools::{snap_to_video_frames_in_place, transform_framerate_in_place};
 use keyframes::Timecodes;
 use std::fmt::Write as _;
+use std::hint::black_box;
 
 fn build_20k_script() -> ScriptFile {
     let mut raw = String::with_capacity(20_000 * 96);

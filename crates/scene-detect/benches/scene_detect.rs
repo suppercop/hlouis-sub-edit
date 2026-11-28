@@ -1,5 +1,6 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
 use scene_detect::{SceneDetectConfig, SceneDetector};
+use std::hint::black_box;
 
 fn bench_scene_detect(c: &mut Criterion) {
     let width = 1920usize;

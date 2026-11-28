@@ -14,19 +14,19 @@ mod provider;
 mod quick;
 
 pub use bestsource::{
-    track_types, BestSourceAudio, BestSourceOptions, BestSourceProvider, IndexCache, PlanarFormat,
-    PlanarFrame,
+    BestSourceAudio, BestSourceOptions, BestSourceProvider, IndexCache, PlanarFormat, PlanarFrame,
+    track_types,
 };
 pub use ffi::bestsource::PartialIndex;
 pub use ffi::win::{
-    process_cpu_time, process_memory_bytes, set_current_thread_priority, ThreadPriority,
+    ThreadPriority, process_cpu_time, process_memory_bytes, set_current_thread_priority,
 };
 pub use index_store::IndexStore;
-pub use preindex::{list_sibling_videos, PreindexHandle, PreindexProgress};
+pub use preindex::{PreindexHandle, PreindexProgress, list_sibling_videos};
 pub use provider::{
-    background_decode_threads, open_video, AudioInfo, AudioProvider, AudioUpgradeStatus, FastOpen,
-    HybridOptions, HybridVideo, IndexPhase, IndexProgress, ProviderKind, UpgradeStatus,
-    VideoProvider,
+    AudioInfo, AudioProvider, AudioUpgradeStatus, FastOpen, HybridOptions, HybridVideo, IndexPhase,
+    IndexProgress, ProviderKind, UpgradeStatus, VideoProvider, background_decode_threads,
+    open_video,
 };
 pub use quick::QuickVideo;
 
@@ -108,18 +108,17 @@ mod ffi {
         FFMS_CreateIndexer, FFMS_CreateVideoSource, FFMS_DestroyIndex, FFMS_DestroyVideoSource,
         FFMS_DoIndexing2, FFMS_ErrorInfo, FFMS_GetFirstTrackOfType, FFMS_GetFrame,
         FFMS_GetFrameInfo, FFMS_GetNumFrames, FFMS_GetPixFmt, FFMS_GetTimeBase,
-        FFMS_GetTrackFromVideo, FFMS_GetVersion, FFMS_GetVideoProperties, FFMS_Index, FFMS_Init,
-        FFMS_SetLogLevel, FFMS_SetOutputFormatV2, FFMS_SetProgressCallback,
-        FFMS_TrackTypeIndexSettings, FFMS_VideoProperties, FFMS_VideoSource, FFMS_IEH_ABORT,
-        FFMS_LOG_WARNING, FFMS_RESIZER_FAST_BILINEAR, FFMS_SEEK_NORMAL, FFMS_TYPE_AUDIO,
-        FFMS_TYPE_VIDEO,
+        FFMS_GetTrackFromVideo, FFMS_GetVersion, FFMS_GetVideoProperties, FFMS_IEH_ABORT,
+        FFMS_Index, FFMS_Init, FFMS_LOG_WARNING, FFMS_RESIZER_FAST_BILINEAR, FFMS_SEEK_NORMAL,
+        FFMS_SetLogLevel, FFMS_SetOutputFormatV2, FFMS_SetProgressCallback, FFMS_TYPE_AUDIO,
+        FFMS_TYPE_VIDEO, FFMS_TrackTypeIndexSettings, FFMS_VideoProperties, FFMS_VideoSource,
     };
     use std::ffi::{CStr, CString};
     use std::os::raw::{c_char, c_int, c_void};
     use std::path::Path;
     use std::ptr::NonNull;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Once;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     static FFMS_INIT: Once = Once::new();
 

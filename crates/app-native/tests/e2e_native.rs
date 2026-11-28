@@ -7,7 +7,7 @@
 //! test is skipped with a visible message when no ffmpeg is available.
 
 use app_core::EditorApp;
-use app_native::{native_editor, InstantClock};
+use app_native::{InstantClock, native_editor};
 use ass_core::parse_ass;
 use egui::Vec2;
 use egui_kittest::Harness;

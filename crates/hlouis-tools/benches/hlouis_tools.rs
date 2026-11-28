@@ -1,7 +1,8 @@
 use ass_core::{AssEvent, AssTime, ScriptFile};
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use hlouis_tools::{CleanOptions, build_style_counts, clean_whitespace, quick_select_by_style};
 use std::collections::BTreeSet;
+use std::hint::black_box;
 
 fn make_200k_script() -> ScriptFile {
     let mut script = ScriptFile::new_default();

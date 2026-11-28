@@ -1,6 +1,7 @@
 use ass_core::parse_ass;
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use std::fmt::Write as _;
+use std::hint::black_box;
 use template_doctor::lint_script;
 
 fn make_2000_templates() -> ass_core::ScriptFile {

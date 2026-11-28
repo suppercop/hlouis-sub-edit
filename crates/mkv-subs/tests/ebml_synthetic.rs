@@ -3,10 +3,10 @@
 //! plus the ignored `HLOUIS_MKV_MULTISUB` real-file integration test.
 
 use ass_core::AssTime;
-use flate2::write::ZlibEncoder;
 use flate2::Compression;
+use flate2::write::ZlibEncoder;
 use mkv_subs::ebml::id;
-use mkv_subs::{extract_tracks, list_tracks, preview_track, MkvError, SubtitleCodec, TrackType};
+use mkv_subs::{MkvError, SubtitleCodec, TrackType, extract_tracks, list_tracks, preview_track};
 use std::io::{Cursor, Write};
 use std::sync::atomic::AtomicBool;
 

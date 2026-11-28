@@ -86,15 +86,15 @@ pub fn count_text_metrics(text: &str, options: CpsOptions) -> (usize, usize, usi
         let b = bytes[pos];
 
         // Override tag block `{...}`
-        if b == b'{' {
-            if let Some(rel_end) = bytes[pos + 1..].iter().position(|&c| c == b'}') {
-                let tag_block = &bytes[pos + 1..pos + 1 + rel_end];
-                update_drawing_mode(tag_block, &mut in_drawing);
-                pos += rel_end + 2;
-                continue;
-            }
-            // Unclosed `{` is treated as plain text by libass/Aegisub.
+        if b == b'{'
+            && let Some(rel_end) = bytes[pos + 1..].iter().position(|&c| c == b'}')
+        {
+            let tag_block = &bytes[pos + 1..pos + 1 + rel_end];
+            update_drawing_mode(tag_block, &mut in_drawing);
+            pos += rel_end + 2;
+            continue;
         }
+        // Unclosed `{` is treated as plain text by libass/Aegisub.
 
         // Escape sequences `\N`, `\n`, `\h`
         if b == b'\\' && pos + 1 < len {

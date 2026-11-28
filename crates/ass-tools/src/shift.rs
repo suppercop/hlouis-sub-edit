@@ -55,11 +55,14 @@ pub struct ShiftOptions<'a> {
 }
 
 /// Builds an atomic [`EditCommand::Batch`] shifting timestamps according to `opts`.
+///
+/// # Errors
+/// Returns [`ToolsError`] if shifting by frame fails without valid timecodes.
 pub fn shift_times(script: &ScriptFile, opts: ShiftOptions<'_>) -> Result<EditCommand, ToolsError> {
-    if let ShiftAmount::Frames { frame_times_cs, .. } = opts.amount {
-        if frame_times_cs.is_empty() {
-            return Err(ToolsError::EmptyFrameTable);
-        }
+    if let ShiftAmount::Frames { frame_times_cs, .. } = opts.amount
+        && frame_times_cs.is_empty()
+    {
+        return Err(ToolsError::EmptyFrameTable);
     }
 
     let Some(events_sec) = script.events_section() else {

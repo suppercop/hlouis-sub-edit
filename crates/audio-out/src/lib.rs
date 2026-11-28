@@ -22,9 +22,9 @@ pub use ffi::{cycles_per_second, process_cpu_cycles, process_cpu_time};
 pub use source::PcmSource;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use engine::{position_at, Engine, Shared};
-use std::sync::atomic::Ordering;
+use engine::{Engine, Shared, position_at};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 

@@ -11,8 +11,8 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 pub use version::{
-    parse_github_releases_json, parse_github_releases_with_skipped, ReleaseChannel, ReleaseInfo,
-    SemVer, UpdateCheckState, VersionError,
+    ReleaseChannel, ReleaseInfo, SemVer, UpdateCheckState, VersionError,
+    parse_github_releases_json, parse_github_releases_with_skipped,
 };
 
 /// Log severity level.
@@ -158,10 +158,11 @@ impl LogRingBuffer {
             if entry.level < min_level {
                 continue;
             }
-            if let Some(src) = source_filter {
-                if !src.is_empty() && entry.source != src {
-                    continue;
-                }
+            if let Some(src) = source_filter
+                && !src.is_empty()
+                && entry.source != src
+            {
+                continue;
             }
             if !q_lower.is_empty() && !contains_ascii_icase(entry.message.as_bytes(), &q_lower) {
                 continue;

@@ -1,6 +1,7 @@
 use ass_core::{AssEvent, AssTime, EditCommand, ScriptFile};
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use document::{ChangeNotification, CommitType, DocumentController, DocumentListener};
+use std::hint::black_box;
 
 struct SinkListener(u64);
 impl DocumentListener for SinkListener {

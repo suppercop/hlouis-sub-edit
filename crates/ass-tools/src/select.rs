@@ -53,6 +53,9 @@ pub struct SelectLinesOptions<'a> {
 }
 
 /// Evaluates Select Lines against `script` and returns the resulting selection set.
+///
+/// # Errors
+/// Returns [`ToolsError`] if the selection regex is invalid.
 pub fn select_lines(
     script: &ScriptFile,
     current_selection: &BTreeSet<usize>,

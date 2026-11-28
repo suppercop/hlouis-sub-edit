@@ -1,7 +1,8 @@
 use audio_view::{
-    build_frame_layout, AudioFrameInput, AudioFrameLayout, AudioViewport, TimelineMarkerIndex,
+    AudioFrameInput, AudioFrameLayout, AudioViewport, TimelineMarkerIndex, build_frame_layout,
 };
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
+use std::hint::black_box;
 use timing_controller::{TimeRangeMs, VideoPositionMarker};
 
 fn bench_audio_view(c: &mut Criterion) {

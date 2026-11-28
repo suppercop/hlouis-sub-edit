@@ -16,16 +16,16 @@ pub mod tpp;
 
 use thiserror::Error;
 
-pub use find_replace::{find_and_replace, FindReplaceOptions, SearchField, SearchScope};
-pub use join_split::{join_lines, split_line, JoinMode, SplitMode};
+pub use find_replace::{FindReplaceOptions, SearchField, SearchScope, find_and_replace};
+pub use join_split::{JoinMode, SplitMode, join_lines, split_line};
 pub use karaoke::{
-    merge_syllables, parse_karaoke_syllables, rebuild_karaoke_line, set_syllable_duration,
-    split_syllable, KaraokeSyllable,
+    KaraokeSyllable, merge_syllables, parse_karaoke_syllables, rebuild_karaoke_line,
+    set_syllable_duration, split_syllable,
 };
-pub use resample::{resample_resolution, AspectRatioMode, ResampleOptions};
-pub use select::{select_lines, MatchMode, SelectField, SelectLinesOptions, SelectionAction};
-pub use shift::{shift_times, ShiftAffect, ShiftAmount, ShiftDirection, ShiftOptions, ShiftTarget};
-pub use tpp::{timing_post_process, AdjacentLinkConfig, KeyframeSnapConfig, TppOptions};
+pub use resample::{AspectRatioMode, ResampleOptions, resample_resolution};
+pub use select::{MatchMode, SelectField, SelectLinesOptions, SelectionAction, select_lines};
+pub use shift::{ShiftAffect, ShiftAmount, ShiftDirection, ShiftOptions, ShiftTarget, shift_times};
+pub use tpp::{AdjacentLinkConfig, KeyframeSnapConfig, TppOptions, timing_post_process};
 
 /// Errors returned by `ass-tools` operations.
 #[derive(Debug, Error)]
@@ -40,6 +40,8 @@ pub enum ToolsError {
     EmptyFrameTable,
     #[error("invalid target resolution {0}x{1} (must be > 0)")]
     InvalidResolution(u32, u32),
-    #[error("the script's {key} is `{value}`, which is not a positive integer; set it or pass an explicit source resolution")]
+    #[error(
+        "the script's {key} is `{value}`, which is not a positive integer; set it or pass an explicit source resolution"
+    )]
     InvalidSourceResolution { key: &'static str, value: String },
 }

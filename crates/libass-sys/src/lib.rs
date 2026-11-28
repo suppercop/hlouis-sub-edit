@@ -65,7 +65,7 @@ pub type AssMessageCallback = Option<
     unsafe extern "C" fn(level: c_int, fmt: *const c_char, args: *mut c_void, data: *mut c_void),
 >;
 
-extern "C" {
+unsafe extern "C" {
     pub fn ass_library_version() -> c_int;
     pub fn ass_library_init() -> *mut ASS_Library;
     pub fn ass_library_done(priv_: *mut ASS_Library);

@@ -10,9 +10,9 @@ pub mod timecodes;
 use thiserror::Error;
 
 pub use keyframe_io::{
-    parse_keyframes, write_aegisub_keyframes, write_plain_keyframes, KeyframeFormat,
+    KeyframeFormat, parse_keyframes, write_aegisub_keyframes, write_plain_keyframes,
 };
-pub use timecodes::{parse_timecodes, TimeType, Timecodes};
+pub use timecodes::{TimeType, Timecodes, parse_timecodes};
 
 /// Errors returned by `keyframes` parsers and converters.
 #[derive(Debug, Error)]

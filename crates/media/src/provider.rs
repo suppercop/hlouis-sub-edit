@@ -1,8 +1,8 @@
 //! The common media provider traits and runtime provider selection.
 
-use crate::bestsource::{track_types, BestSourceAudio, BestSourceOptions, BestSourceProvider};
+use crate::bestsource::{BestSourceAudio, BestSourceOptions, BestSourceProvider, track_types};
 use crate::ffi::bestsource::PartialIndex;
-use crate::ffi::win::{set_current_thread_priority, ThreadPriority};
+use crate::ffi::win::{ThreadPriority, set_current_thread_priority};
 use crate::index_store::IndexStore;
 use crate::quick::QuickVideo;
 use crate::{FfmsVideo, MediaError, VideoInfo};
@@ -351,21 +351,21 @@ impl HybridVideo {
         let bg_cancel = Arc::new(AtomicBool::new(false));
         let mut cached_audio: Option<BestSourceAudio> = None;
 
-        if let Some(store) = &opts.store {
-            if store.has_index(path) {
-                if let Ok(bs) = BestSourceProvider::open_cached_only(path, &bs_opts) {
-                    let _ = store.touch(path);
-                    return Self::finish_with_cached_video(
-                        path,
-                        opts,
-                        bs,
-                        &audio_opts,
-                        progress,
-                        bg_cancel,
-                    );
-                }
-                cached_audio = salvage_cached_audio(store, path, opts.index_audio, &audio_opts);
+        if let Some(store) = &opts.store
+            && store.has_index(path)
+        {
+            if let Ok(bs) = BestSourceProvider::open_cached_only(path, &bs_opts) {
+                let _ = store.touch(path);
+                return Self::finish_with_cached_video(
+                    path,
+                    opts,
+                    bs,
+                    &audio_opts,
+                    progress,
+                    bg_cancel,
+                );
             }
+            cached_audio = salvage_cached_audio(store, path, opts.index_audio, &audio_opts);
         }
 
         let partial = PartialIndex::new()?;
@@ -674,10 +674,11 @@ impl HybridVideo {
     }
 
     fn join_worker_if_idle(&mut self) {
-        if self.video_pending.is_none() && self.audio_pending.is_none() {
-            if let Some(w) = self.worker.take() {
-                let _ = w.join();
-            }
+        if self.video_pending.is_none()
+            && self.audio_pending.is_none()
+            && let Some(w) = self.worker.take()
+        {
+            let _ = w.join();
         }
     }
 
@@ -690,14 +691,14 @@ impl HybridVideo {
         let cancel = AtomicBool::new(false);
         let fallback: Option<(Box<dyn VideoProvider>, String)> = match self.active.kind() {
             ProviderKind::BestSource => {
-                if let Ok(mut ff) = FfmsVideo::open_with_progress(&self.path, &cancel, |_, _| {}) {
-                    if ff.decode_frame_into(frame_index, out_rgba).is_ok() {
-                        let msg = format!("BestSource decode failed ({err}); fell back to FFMS2.");
-                        self.active = Box::new(ff);
-                        self.runtime_fallback_error = Some(err);
-                        self.fallback_notice = Some(msg);
-                        return self.active.decode_frame_into(frame_index, out_rgba);
-                    }
+                if let Ok(mut ff) = FfmsVideo::open_with_progress(&self.path, &cancel, |_, _| {})
+                    && ff.decode_frame_into(frame_index, out_rgba).is_ok()
+                {
+                    let msg = format!("BestSource decode failed ({err}); fell back to FFMS2.");
+                    self.active = Box::new(ff);
+                    self.runtime_fallback_error = Some(err);
+                    self.fallback_notice = Some(msg);
+                    return self.active.decode_frame_into(frame_index, out_rgba);
                 }
                 QuickVideo::open(&self.path, self.video_track, 4)
                     .ok()
@@ -721,14 +722,14 @@ impl HybridVideo {
             ProviderKind::Ffms2 => None,
         };
 
-        if let Some((mut fb, msg)) = fallback {
-            if let Ok(pts) = fb.decode_frame_into(frame_index, out_rgba) {
-                self.active = fb;
-                self.partial = None;
-                self.runtime_fallback_error = Some(err);
-                self.fallback_notice = Some(msg);
-                return Ok(pts);
-            }
+        if let Some((mut fb, msg)) = fallback
+            && let Ok(pts) = fb.decode_frame_into(frame_index, out_rgba)
+        {
+            self.active = fb;
+            self.partial = None;
+            self.runtime_fallback_error = Some(err);
+            self.fallback_notice = Some(msg);
+            return Ok(pts);
         }
         Err(err)
     }
@@ -909,11 +910,11 @@ fn spawn_index_worker(args: WorkerArgs) -> Result<JoinHandle<()>, MediaError> {
                     }
                 },
             );
-            if res.is_ok() {
-                if let Some(store) = &args.store {
-                    let _ = store.touch(&args.path);
-                    let _ = store.enforce_limit_preserving(Some(&args.path));
-                }
+            if res.is_ok()
+                && let Some(store) = &args.store
+            {
+                let _ = store.touch(&args.path);
+                let _ = store.enforce_limit_preserving(Some(&args.path));
             }
             if let Some(vtx) = &args.vtx {
                 let _ = vtx.send(res);

@@ -1,5 +1,6 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use render::{blend_rgba_mask, AssBitmap, AssSubRenderer};
+use criterion::{Criterion, criterion_group, criterion_main};
+use render::{AssBitmap, AssSubRenderer, blend_rgba_mask};
+use std::hint::black_box;
 use std::time::Duration;
 
 const SAMPLE_ASS: &str = "\
@@ -26,21 +27,20 @@ fn bench_render(c: &mut Criterion) {
         .measurement_time(Duration::from_secs(3))
         .sample_size(40);
 
-    if let Ok(mut renderer) = AssSubRenderer::new(1920, 1080) {
-        if renderer.load_ass_memory(SAMPLE_ASS).is_ok() {
-            let mut frame = vec![64u8; 1920 * 1080 * 4];
-            let _ = renderer.render_and_blend_rgba(500, &mut frame, 1920, 1080);
+    if let Ok(mut renderer) = AssSubRenderer::new(1920, 1080)
+        && renderer.load_ass_memory(SAMPLE_ASS).is_ok()
+    {
+        let mut frame = vec![64u8; 1920 * 1080 * 4];
+        let _ = renderer.render_and_blend_rgba(500, &mut frame, 1920, 1080);
 
-            let mut step = 0i64;
-            group.bench_function("libass_render_blend_1080p", |b| {
-                b.iter(|| {
-                    step = (step + 42) % 4_000;
-                    let stats =
-                        renderer.render_and_blend_rgba(1_000 + step, &mut frame, 1920, 1080);
-                    black_box(stats.is_ok());
-                });
+        let mut step = 0i64;
+        group.bench_function("libass_render_blend_1080p", |b| {
+            b.iter(|| {
+                step = (step + 42) % 4_000;
+                let stats = renderer.render_and_blend_rgba(1_000 + step, &mut frame, 1920, 1080);
+                black_box(stats.is_ok());
             });
-        }
+        });
     }
 
     let mask = vec![160u8; 1280 * 140];

@@ -9,7 +9,7 @@ ass-core = { path = "../ass-core" }
 thiserror.workspace = true
 
 [dev-dependencies]
-criterion = "0.5"
+criterion.workspace = true
 tempfile = "3"
 
 [[bench]]

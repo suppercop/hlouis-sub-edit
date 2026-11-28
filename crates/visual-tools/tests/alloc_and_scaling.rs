@@ -3,8 +3,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
-use visual_tools::vector_clip::VectorClipPath;
 use visual_tools::Vec2;
+use visual_tools::vector_clip::VectorClipPath;
 
 struct CountingAlloc;
 

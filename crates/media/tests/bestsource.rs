@@ -9,8 +9,8 @@ use media::{
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 fn ffmpeg() -> Option<PathBuf> {
     tool("ffmpeg", "HLOUIS_FFMPEG")
@@ -132,11 +132,7 @@ const VFR_FRAMES: usize = 96;
 
 fn vfr_expected_ms(i: usize) -> i64 {
     let i = i64::try_from(i).expect("small index");
-    if i < 48 {
-        i * 40
-    } else {
-        1920 + (i - 48) * 20
-    }
+    if i < 48 { i * 40 } else { 1920 + (i - 48) * 20 }
 }
 
 /// 48 frames at 40 ms then 48 frames at 20 ms (true VFR in Matroska, 1 ms timebase).

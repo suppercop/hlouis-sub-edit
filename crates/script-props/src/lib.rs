@@ -172,12 +172,12 @@ impl ScriptProperties {
             return (props, warnings);
         };
         for key in ["PlayResX", "PlayResY", "LayoutResX", "LayoutResY"] {
-            if let Some(v) = info.get(key) {
-                if v.trim().parse::<u32>().is_err() {
-                    warnings.push(format!(
-                        "`{key}: {v}` is not a valid resolution; it was ignored"
-                    ));
-                }
+            if let Some(v) = info.get(key)
+                && v.trim().parse::<u32>().is_err()
+            {
+                warnings.push(format!(
+                    "`{key}: {v}` is not a valid resolution; it was ignored"
+                ));
             }
         }
         if let Some(v) = info.get("Title") {
@@ -552,9 +552,11 @@ PlayResY: 720
         let after_undo = ScriptProperties::from_script(&script);
         assert_eq!(after_undo.play_res_x, 1280);
         assert!(!after_undo.kerning);
-        assert!(script
-            .script_info()
-            .is_some_and(|i| i.get("Kerning").is_none()));
+        assert!(
+            script
+                .script_info()
+                .is_some_and(|i| i.get("Kerning").is_none())
+        );
         assert!(history.redo(&mut script).expect("redo"));
         assert_eq!(ScriptProperties::from_script(&script).play_res_x, 1920);
     }

@@ -102,10 +102,10 @@ impl HotkeyEditorState {
     #[must_use]
     pub fn preview_conflict(&self, commands: &CommandRegistry) -> Option<String> {
         let chord = self.build_chord()?;
-        if let Some(existing) = commands.lookup(self.context, chord) {
-            if self.selected_command.as_deref() != Some(existing) {
-                return Some(existing.to_owned());
-            }
+        if let Some(existing) = commands.lookup(self.context, chord)
+            && self.selected_command.as_deref() != Some(existing)
+        {
+            return Some(existing.to_owned());
         }
         None
     }
@@ -310,10 +310,10 @@ pub fn show_hotkeys_editor_page(
                     {
                         editor.selected_command = Some(cmd.id.to_owned());
                     }
-                    if let Some(&first_chord) = bound_chords.first() {
-                        if ui.small_button("Unbind").clicked() {
-                            unbind_chord = Some(first_chord);
-                        }
+                    if let Some(&first_chord) = bound_chords.first()
+                        && ui.small_button("Unbind").clicked()
+                    {
+                        unbind_chord = Some(first_chord);
                     }
                 });
             }

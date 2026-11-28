@@ -1,7 +1,8 @@
 use commands::CommandRegistry;
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use i18n_catalog::{Catalog, Locale};
 use settings::AppSettings;
+use std::hint::black_box;
 use theme::ThemeSpec;
 use ui_dialogs::{ActiveDialog, DialogHostState, show_active_dialog};
 

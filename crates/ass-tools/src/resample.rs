@@ -17,7 +17,7 @@
 //!   `\pbo`, including tags nested inside `\t(...)`) plus `\p>0` vector drawing coordinates.
 
 use crate::ToolsError;
-use ass_core::{scan_override_block, AssStyle, EditCommand, RawOverrideItem, ScriptFile};
+use ass_core::{AssStyle, EditCommand, RawOverrideItem, ScriptFile, scan_override_block};
 use std::fmt::Write as _;
 
 /// Aspect-ratio handling mode matching Aegisub 3.5.1's Resample Resolution dialog.
@@ -288,6 +288,9 @@ fn resolve_color_converter(script: &ScriptFile, opts: &ResampleOptions) -> Optio
 /// Returns one atomic [`EditCommand::Batch`] updating `[Script Info]` (`PlayResX`, `PlayResY`,
 /// `LayoutResX`/`LayoutResY` when present, and `YCbCr Matrix` when requested), all `[V4+ Styles]`,
 /// and all `[Events]`. Does not mutate `script` until the returned command is executed.
+///
+/// # Errors
+/// Returns [`ToolsError`] if source or destination dimensions are zero.
 pub fn resample_resolution(
     script: &ScriptFile,
     opts: &ResampleOptions,
@@ -387,14 +390,14 @@ pub fn resample_resolution(
                     before: Box::new(ev.clone()),
                     after: Box::new(after),
                 });
-            } else if let Some(t) = new_text {
-                if t != ev.text() {
-                    cmds.push(EditCommand::ModifyEventText {
-                        index: idx,
-                        before: ev.text().to_owned(),
-                        after: t,
-                    });
-                }
+            } else if let Some(t) = new_text
+                && t != ev.text()
+            {
+                cmds.push(EditCommand::ModifyEventText {
+                    index: idx,
+                    before: ev.text().to_owned(),
+                    after: t,
+                });
             }
         }
     }
@@ -408,10 +411,11 @@ fn resolve_source_res(
     script: &ScriptFile,
     override_res: Option<(u32, u32)>,
 ) -> Result<(u32, u32), ToolsError> {
-    if let Some((x, y)) = override_res {
-        if x > 0 && y > 0 {
-            return Ok((x, y));
-        }
+    if let Some((x, y)) = override_res
+        && x > 0
+        && y > 0
+    {
+        return Ok((x, y));
     }
     let read = |key: &'static str, default: u32| -> Result<u32, ToolsError> {
         match script.script_info().and_then(|s| s.get(key)) {
@@ -514,10 +518,10 @@ fn resample_event_text(text: &str, state: ResampleState) -> Option<String> {
             let (next, closed) = scan_override_block(text, i + 1, |item| match item {
                 RawOverrideItem::Comment(c) => out.push_str(c),
                 RawOverrideItem::Tag { name, raw_args } => {
-                    if name == "p" {
-                        if let Ok(lvl) = raw_args.trim().parse::<u32>() {
-                            drawing_level = lvl;
-                        }
+                    if name == "p"
+                        && let Ok(lvl) = raw_args.trim().parse::<u32>()
+                    {
+                        drawing_level = lvl;
                     }
                     write_resampled_tag(&mut out, name, raw_args, state, &mut changed, 0);
                 }
@@ -584,30 +588,30 @@ fn write_resampled_tag(
             }
         }
         "move" => {
-            if let Some((vals, count)) = parse_paren_f64_up_to_6(raw_args) {
-                if count == 4 || count == 6 {
-                    *changed = true;
-                    out.push('(');
-                    write_num(out, vals[0] * s.rx + s.shift_x);
+            if let Some((vals, count)) = parse_paren_f64_up_to_6(raw_args)
+                && (count == 4 || count == 6)
+            {
+                *changed = true;
+                out.push('(');
+                write_num(out, vals[0] * s.rx + s.shift_x);
+                out.push(',');
+                write_num(out, vals[1] * s.ry + s.shift_y);
+                out.push(',');
+                write_num(out, vals[2] * s.rx + s.shift_x);
+                out.push(',');
+                write_num(out, vals[3] * s.ry + s.shift_y);
+                if count == 6 {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let a = vals[4].round() as i64;
+                    #[allow(clippy::cast_possible_truncation)]
+                    let b = vals[5].round() as i64;
                     out.push(',');
-                    write_num(out, vals[1] * s.ry + s.shift_y);
+                    write_i64_ascii(out, a);
                     out.push(',');
-                    write_num(out, vals[2] * s.rx + s.shift_x);
-                    out.push(',');
-                    write_num(out, vals[3] * s.ry + s.shift_y);
-                    if count == 6 {
-                        #[allow(clippy::cast_possible_truncation)]
-                        let a = vals[4].round() as i64;
-                        #[allow(clippy::cast_possible_truncation)]
-                        let b = vals[5].round() as i64;
-                        out.push(',');
-                        write_i64_ascii(out, a);
-                        out.push(',');
-                        write_i64_ascii(out, b);
-                    }
-                    out.push(')');
-                    return;
+                    write_i64_ascii(out, b);
                 }
+                out.push(')');
+                return;
             }
         }
         "clip" | "iclip" => {
@@ -622,10 +626,10 @@ fn write_resampled_tag(
             }
         }
         "c" | "1c" | "2c" | "3c" | "4c" => {
-            if let Some(conv) = s.color_conv {
-                if write_converted_override_colour(out, raw_args, conv, changed) {
-                    return;
-                }
+            if let Some(conv) = s.color_conv
+                && write_converted_override_colour(out, raw_args, conv, changed)
+            {
+                return;
             }
         }
         "fs" | "bord" | "ybord" | "shad" | "yshad" | "be" | "blur" | "pbo" => {
@@ -1013,7 +1017,7 @@ fn write_num(out: &mut String, v: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ass_core::{parse_ass, UndoHistory};
+    use ass_core::{UndoHistory, parse_ass};
 
     #[test]
     fn resamples_720p_to_1080p_styles_tags_and_drawings_and_undoes() {
@@ -1077,12 +1081,14 @@ Dialogue: 0,0:00:05.00,0:00:08.00,Default,,0,0,0,,{\\p1\\pbo10}m 0 0 l 100 0 100
         assert_eq!(script.script_info().unwrap().get("LayoutResY"), Some("720"));
         assert_eq!(script.script_info().unwrap().get("YCbCr Matrix"), None);
         assert!((script.styles().next().unwrap().fontsize() - 40.0).abs() < 1e-6);
-        assert!(script
-            .events()
-            .next()
-            .unwrap()
-            .text()
-            .contains(r"\pos(640,360)"));
+        assert!(
+            script
+                .events()
+                .next()
+                .unwrap()
+                .text()
+                .contains(r"\pos(640,360)")
+        );
 
         // Redo restores all header, style, and event mutations.
         history.redo(&mut script).expect("redo");
@@ -1195,12 +1201,14 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\c&H00FF00&\\1c&H0000FF&\\2c
         let st_restored = script.styles().next().unwrap();
         assert_eq!(st_restored.primary_colour(), "&H0000FF00");
         assert_eq!(st_restored.secondary_colour(), "&H400000FF");
-        assert!(script
-            .events()
-            .next()
-            .unwrap()
-            .text()
-            .contains(r"\t(0,500,\3c&H00FF00&)"));
+        assert!(
+            script
+                .events()
+                .next()
+                .unwrap()
+                .text()
+                .contains(r"\t(0,500,\3c&H00FF00&)")
+        );
 
         // In-gamut colours (80, 160, 120) round-trip TV.601 -> TV.709 -> TV.601 within <= 2/255.
         let conv_601_709 = YcbcrConverter::new(
@@ -1220,8 +1228,8 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\c&H00FF00&\\1c&H0000FF&\\2c
     }
 
     #[test]
-    fn drawings_omit_border_shift_and_stretch_uncompensated_while_clips_and_nonzero_event_margins_shift(
-    ) {
+    fn drawings_omit_border_shift_and_stretch_uncompensated_while_clips_and_nonzero_event_margins_shift()
+     {
         // 4:3 (640x480) -> 16:9 (1280x720) AddBorders: r = 1.5, border_x = 160, border_y = 0.
         let raw = "\
 [Script Info]

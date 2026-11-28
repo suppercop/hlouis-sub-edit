@@ -1,9 +1,10 @@
 //! Criterion benchmark: 20,000-line (~2 MB) autosave end-to-end incl. fsync (< 30 ms)
 //! and caller-thread snapshot hand-off (< 1 ms).
 
-use ass_core::{serialize_ass_bytes, AssEvent, AssTime, EventEntry, ScriptFile};
-use autosave::{write_autosave_now, AutosaveConfig, AutosaveWorker};
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use ass_core::{AssEvent, AssTime, EventEntry, ScriptFile, serialize_ass_bytes};
+use autosave::{AutosaveConfig, AutosaveWorker, write_autosave_now};
+use criterion::{Criterion, criterion_group, criterion_main};
+use std::hint::black_box;
 
 fn generate_20k_bytes() -> Vec<u8> {
     let mut script = ScriptFile::new_default();

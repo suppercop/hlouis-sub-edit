@@ -60,7 +60,7 @@ mod ffi {
 static GLOBAL: ffi::CountingAlloc = ffi::CountingAlloc;
 
 use ass_core::{AssEvent, AssTime, EventEntry, ScriptFile};
-use edit_ops::{delete_selected, stable_sort, SortKey};
+use edit_ops::{SortKey, delete_selected, stable_sort};
 use std::time::{Duration, Instant};
 
 fn build_script(n: usize) -> ScriptFile {

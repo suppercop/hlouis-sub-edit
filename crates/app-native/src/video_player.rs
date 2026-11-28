@@ -10,7 +10,7 @@ use render::AssSubRenderer;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -776,14 +776,14 @@ fn poll_exact_index(
                 state.generation = state.generation.wrapping_add(1);
                 emit_seek_frame(state, state.current_frame, evt_tx, queued_frames, ctx);
             }
-            if still_indexing {
-                if let Some(p) = state.video.as_ref().and_then(HybridVideo::index_progress) {
-                    let _ = evt_tx.send(PlayerEvent::ExactIndexing {
-                        phase: p.phase,
-                        fraction: p.fraction,
-                        eta_secs: p.eta.map(|d| d.as_secs()),
-                    });
-                }
+            if still_indexing
+                && let Some(p) = state.video.as_ref().and_then(HybridVideo::index_progress)
+            {
+                let _ = evt_tx.send(PlayerEvent::ExactIndexing {
+                    phase: p.phase,
+                    fraction: p.fraction,
+                    eta_secs: p.eta.map(|d| d.as_secs()),
+                });
             }
             ctx.request_repaint();
             return;
@@ -796,20 +796,20 @@ fn poll_exact_index(
         UpgradeStatus::Pending | UpgradeStatus::Done => {}
     }
 
-    if let Some(video) = state.video.as_mut() {
-        if state.last_exact_report.elapsed() >= EXACT_POLL_INTERVAL {
-            state.last_exact_report = Instant::now();
-            if let Some(p) = video
-                .index_progress()
-                .filter(|p| !(state.audio_reported && p.phase == IndexPhase::Audio))
-            {
-                let _ = evt_tx.send(PlayerEvent::ExactIndexing {
-                    phase: p.phase,
-                    fraction: p.fraction,
-                    eta_secs: p.eta.map(|d| d.as_secs()),
-                });
-                ctx.request_repaint();
-            }
+    if let Some(video) = state.video.as_mut()
+        && state.last_exact_report.elapsed() >= EXACT_POLL_INTERVAL
+    {
+        state.last_exact_report = Instant::now();
+        if let Some(p) = video
+            .index_progress()
+            .filter(|p| !(state.audio_reported && p.phase == IndexPhase::Audio))
+        {
+            let _ = evt_tx.send(PlayerEvent::ExactIndexing {
+                phase: p.phase,
+                fraction: p.fraction,
+                eta_secs: p.eta.map(|d| d.as_secs()),
+            });
+            ctx.request_repaint();
         }
     }
 }
@@ -902,10 +902,8 @@ fn handle_command(
             } else if cap_changed {
                 state.preindex_attempted = false;
             }
-            if cap_changed {
-                if let Some(store) = configured_store(index_cache_max_mb) {
-                    let _ = store.enforce_limit_preserving(state.current_video_path.as_deref());
-                }
+            if cap_changed && let Some(store) = configured_store(index_cache_max_mb) {
+                let _ = store.enforce_limit_preserving(state.current_video_path.as_deref());
             }
         }
         PlayerCmd::OpenVideo {
@@ -951,21 +949,21 @@ fn handle_command(
             }
         }
         PlayerCmd::NextKeyframe => {
-            if let Some(video) = state.video.as_ref() {
-                if let Some(kf) = video.next_keyframe(state.current_frame) {
-                    state.playing = false;
-                    state.generation = state.generation.wrapping_add(1);
-                    emit_seek_frame(state, kf, evt_tx, queued_frames, ctx);
-                }
+            if let Some(video) = state.video.as_ref()
+                && let Some(kf) = video.next_keyframe(state.current_frame)
+            {
+                state.playing = false;
+                state.generation = state.generation.wrapping_add(1);
+                emit_seek_frame(state, kf, evt_tx, queued_frames, ctx);
             }
         }
         PlayerCmd::PrevKeyframe => {
-            if let Some(video) = state.video.as_ref() {
-                if let Some(kf) = video.prev_keyframe(state.current_frame) {
-                    state.playing = false;
-                    state.generation = state.generation.wrapping_add(1);
-                    emit_seek_frame(state, kf, evt_tx, queued_frames, ctx);
-                }
+            if let Some(video) = state.video.as_ref()
+                && let Some(kf) = video.prev_keyframe(state.current_frame)
+            {
+                state.playing = false;
+                state.generation = state.generation.wrapping_add(1);
+                emit_seek_frame(state, kf, evt_tx, queued_frames, ctx);
             }
         }
     }

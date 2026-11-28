@@ -2,10 +2,10 @@
 
 use crate::ffi::bestsource::{self as raw, OpenArgs, PartialIndex, RawBsAudio, RawBsVideo};
 use crate::provider::{AudioInfo, AudioProvider, ProviderKind, VideoProvider};
-use crate::{pts_to_ms_rounded, MediaError, VideoInfo};
+use crate::{MediaError, VideoInfo, pts_to_ms_rounded};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// Where `BestSource` keeps its on-disk index.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

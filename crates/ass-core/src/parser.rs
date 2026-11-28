@@ -1,9 +1,9 @@
 //! Lossless, fault-tolerant ASS parser.
 
-use crate::charset::{decode_bytes, DetectedEncoding};
+use crate::charset::{DetectedEncoding, decode_bytes};
 use crate::model::{
-    AssEvent, AssStyle, EventEntry, EventKind, EventsSection, KeyValueEntry, KeyValueSection,
-    LineEnding, RawSection, ScriptFile, Section, StyleEntry, StylesSection, DEFAULT_STYLE_FORMAT,
+    AssEvent, AssStyle, DEFAULT_STYLE_FORMAT, EventEntry, EventKind, EventsSection, KeyValueEntry,
+    KeyValueSection, LineEnding, RawSection, ScriptFile, Section, StyleEntry, StylesSection,
 };
 use crate::time::AssTime;
 use crate::{ParseOutcome, ParseWarning};
@@ -280,11 +280,7 @@ fn parse_format_columns(raw_line: &str) -> Option<Vec<String>> {
         .map(|c| c.trim().to_owned())
         .filter(|c| !c.is_empty())
         .collect();
-    if cols.is_empty() {
-        None
-    } else {
-        Some(cols)
-    }
+    if cols.is_empty() { None } else { Some(cols) }
 }
 
 fn parse_style_line(
@@ -301,12 +297,12 @@ fn parse_style_line(
         sec.entries.push(StyleEntry::Comment(raw_line.to_owned()));
         return;
     }
-    if sec.raw_format_line.is_none() {
-        if let Some(cols) = parse_format_columns(raw_line) {
-            sec.format = cols;
-            sec.raw_format_line = Some(raw_line.to_owned());
-            return;
-        }
+    if sec.raw_format_line.is_none()
+        && let Some(cols) = parse_format_columns(raw_line)
+    {
+        sec.format = cols;
+        sec.raw_format_line = Some(raw_line.to_owned());
+        return;
     }
     let Some(rest) = raw_line
         .strip_prefix("Style:")
@@ -413,13 +409,13 @@ fn parse_event_line(
         sec.entries.push(EventEntry::Comment(raw_line.to_owned()));
         return;
     }
-    if sec.raw_format_line.is_none() {
-        if let Some(cols) = parse_format_columns(raw_line) {
-            *default_fmt = is_default_event_format(&cols);
-            sec.format = cols;
-            sec.raw_format_line = Some(raw_line.to_owned());
-            return;
-        }
+    if sec.raw_format_line.is_none()
+        && let Some(cols) = parse_format_columns(raw_line)
+    {
+        *default_fmt = is_default_event_format(&cols);
+        sec.format = cols;
+        sec.raw_format_line = Some(raw_line.to_owned());
+        return;
     }
 
     let (kind, rest) = if let Some(r) = raw_line.strip_prefix("Dialogue:") {

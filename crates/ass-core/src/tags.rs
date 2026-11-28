@@ -357,58 +357,58 @@ pub fn parse_karaoke_tag(name: &str, raw_args: &str) -> Option<(KaraokeKind, i64
 pub fn parse_tag_args(name: &str, raw_args: &str) -> TagArgs {
     match name {
         "pos" | "org" => {
-            if let Some(nums) = parse_paren_f64_list(raw_args) {
-                if nums.len() == 2 {
-                    return TagArgs::Point {
-                        x: nums[0],
-                        y: nums[1],
-                    };
-                }
+            if let Some(nums) = parse_paren_f64_list(raw_args)
+                && nums.len() == 2
+            {
+                return TagArgs::Point {
+                    x: nums[0],
+                    y: nums[1],
+                };
             }
         }
         "move" => {
-            if let Some(nums) = parse_paren_f64_list(raw_args) {
-                if nums.len() == 4 || nums.len() == 6 {
-                    #[allow(clippy::cast_possible_truncation)]
-                    let (t1, t2) = if nums.len() == 6 {
-                        (Some(nums[4].round() as i64), Some(nums[5].round() as i64))
-                    } else {
-                        (None, None)
-                    };
-                    return TagArgs::Move {
-                        x1: nums[0],
-                        y1: nums[1],
-                        x2: nums[2],
-                        y2: nums[3],
-                        t1,
-                        t2,
-                    };
-                }
+            if let Some(nums) = parse_paren_f64_list(raw_args)
+                && (nums.len() == 4 || nums.len() == 6)
+            {
+                #[allow(clippy::cast_possible_truncation)]
+                let (t1, t2) = if nums.len() == 6 {
+                    (Some(nums[4].round() as i64), Some(nums[5].round() as i64))
+                } else {
+                    (None, None)
+                };
+                return TagArgs::Move {
+                    x1: nums[0],
+                    y1: nums[1],
+                    x2: nums[2],
+                    y2: nums[3],
+                    t1,
+                    t2,
+                };
             }
         }
         "fad" => {
-            if let Some(nums) = parse_paren_i64_list(raw_args) {
-                if nums.len() == 2 {
-                    return TagArgs::Fad {
-                        t1: nums[0],
-                        t2: nums[1],
-                    };
-                }
+            if let Some(nums) = parse_paren_i64_list(raw_args)
+                && nums.len() == 2
+            {
+                return TagArgs::Fad {
+                    t1: nums[0],
+                    t2: nums[1],
+                };
             }
         }
         "fade" => {
-            if let Some(nums) = parse_paren_i64_list(raw_args) {
-                if nums.len() == 7 {
-                    return TagArgs::Fade {
-                        a1: nums[0],
-                        a2: nums[1],
-                        a3: nums[2],
-                        t1: nums[3],
-                        t2: nums[4],
-                        t3: nums[5],
-                        t4: nums[6],
-                    };
-                }
+            if let Some(nums) = parse_paren_i64_list(raw_args)
+                && nums.len() == 7
+            {
+                return TagArgs::Fade {
+                    a1: nums[0],
+                    a2: nums[1],
+                    a3: nums[2],
+                    t1: nums[3],
+                    t2: nums[4],
+                    t3: nums[5],
+                    t4: nums[6],
+                };
             }
         }
         "clip" | "iclip" => {
@@ -448,25 +448,25 @@ pub fn parse_tag_args(name: &str, raw_args: &str) -> TagArgs {
 
 fn parse_clip_args(inverted: bool, raw_args: &str) -> Option<TagArgs> {
     let inner = strip_outer_parens(raw_args)?;
-    if let Some(nums) = parse_f64_csv(inner) {
-        if nums.len() == 4 {
-            return Some(TagArgs::ClipRect {
-                inverted,
-                x1: nums[0],
-                y1: nums[1],
-                x2: nums[2],
-                y2: nums[3],
-            });
-        }
+    if let Some(nums) = parse_f64_csv(inner)
+        && nums.len() == 4
+    {
+        return Some(TagArgs::ClipRect {
+            inverted,
+            x1: nums[0],
+            y1: nums[1],
+            x2: nums[2],
+            y2: nums[3],
+        });
     }
-    if let Some((scale_str, cmds)) = inner.split_once(',') {
-        if let Ok(scale) = scale_str.trim().parse::<u32>() {
-            return Some(TagArgs::ClipVector {
-                inverted,
-                scale,
-                commands: cmds.trim().to_owned(),
-            });
-        }
+    if let Some((scale_str, cmds)) = inner.split_once(',')
+        && let Ok(scale) = scale_str.trim().parse::<u32>()
+    {
+        return Some(TagArgs::ClipVector {
+            inverted,
+            scale,
+            commands: cmds.trim().to_owned(),
+        });
     }
     Some(TagArgs::ClipVector {
         inverted,

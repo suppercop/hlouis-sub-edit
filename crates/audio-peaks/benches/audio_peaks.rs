@@ -2,7 +2,8 @@
 //! 10 s first-screen (< 5 ms), 2000-px column query (< 0.2 ms), and full 24-min STFT (< 1.2 s).
 
 use audio_peaks::{PeakBucket, SpectrumBuilder, SpectrumConfig, WaveformPyramid};
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
+use std::hint::black_box;
 
 const SAMPLE_RATE: u32 = 48_000;
 const EPISODE_FRAMES: usize = 24 * 60 * 48_000; // 69,120,000 stereo frames

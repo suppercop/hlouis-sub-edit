@@ -269,16 +269,16 @@ impl SceneDetector {
 
         let mut confirmed_keyframe = None;
 
-        if let Some(was_flash) = self.resolve_pending_candidate(num_px, &mut confirmed_keyframe) {
-            if was_flash {
-                return Ok(FrameMetrics {
-                    frame_index: frame_idx,
-                    sad_norm,
-                    hist_diff,
-                    intra_ratio,
-                    confirmed_keyframe: None,
-                });
-            }
+        if let Some(was_flash) = self.resolve_pending_candidate(num_px, &mut confirmed_keyframe)
+            && was_flash
+        {
+            return Ok(FrameMetrics {
+                frame_index: frame_idx,
+                sad_norm,
+                hist_diff,
+                intra_ratio,
+                confirmed_keyframe: None,
+            });
         }
 
         let baseline = self.rolling_baseline();
@@ -308,11 +308,11 @@ impl SceneDetector {
     /// Finalizes the stream, flushing any unconfirmed trailing candidate, and returns all
     /// detected keyframe numbers.
     pub fn finish(&mut self) -> &[u32] {
-        if let Some(cand) = self.pending_candidate.take() {
-            if cand.saturating_sub(self.last_keyframe) >= self.config.min_scene_len {
-                self.keyframes.push(cand);
-                self.last_keyframe = cand;
-            }
+        if let Some(cand) = self.pending_candidate.take()
+            && cand.saturating_sub(self.last_keyframe) >= self.config.min_scene_len
+        {
+            self.keyframes.push(cand);
+            self.last_keyframe = cand;
         }
         &self.keyframes
     }

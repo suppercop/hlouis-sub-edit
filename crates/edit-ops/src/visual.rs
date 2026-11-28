@@ -64,18 +64,16 @@ impl ScriptCoords {
             if let Some(v) = info
                 .get("PlayResX")
                 .and_then(|s| s.trim().parse::<f64>().ok())
+                && v > 0.0
             {
-                if v > 0.0 {
-                    rx = v;
-                }
+                rx = v;
             }
             if let Some(v) = info
                 .get("PlayResY")
                 .and_then(|s| s.trim().parse::<f64>().ok())
+                && v > 0.0
             {
-                if v > 0.0 {
-                    ry = v;
-                }
+                ry = v;
             }
         }
         let vw = video_w.max(1.0);
@@ -845,59 +843,58 @@ pub fn upsert_tag_replacing_into(
     out: &mut String,
 ) {
     out.clear();
-    if let Some(rest) = src.strip_prefix('{') {
-        if let Some(close) = rest.find('}') {
-            let body = &rest[..close];
+    if let Some(rest) = src.strip_prefix('{')
+        && let Some(close) = rest.find('}')
+    {
+        let body = &rest[..close];
 
-            // Frame-accurate `\t(...)` handling: if `rel_window` is provided and an active `\t`
-            // block contains `tag_name` (or `also_remove`) and `rel_ms > t1`, update inside `\t`.
-            if let Some((rel_ms, dur_ms)) = rel_window {
-                if let Some((abs_s, abs_e)) =
-                    find_active_transform_tag_span(body, tag_name, also_remove, rel_ms, dur_ms)
-                {
-                    out.push('{');
-                    out.push_str(&body[..abs_s]);
-                    out.push_str(tag_with_value);
-                    out.push_str(&body[abs_e..]);
-                    out.push_str(&rest[close..]);
-                    return;
-                }
-            }
-
-            // Top-level tag replacement (ignoring tags inside `\t(...)`).
-            let mut primary = find_top_level_tag_span(body, tag_name);
-            let alt = also_remove.and_then(|a| find_top_level_tag_span(body, a));
-            if primary.is_none() {
-                primary = alt;
-            }
-
+        // Frame-accurate `\t(...)` handling: if `rel_window` is provided and an active `\t`
+        // block contains `tag_name` (or `also_remove`) and `rel_ms > t1`, update inside `\t`.
+        if let Some((rel_ms, dur_ms)) = rel_window
+            && let Some((abs_s, abs_e)) =
+                find_active_transform_tag_span(body, tag_name, also_remove, rel_ms, dur_ms)
+        {
             out.push('{');
-            if let Some((s, e)) = primary {
-                if let Some((as_, ae)) = alt.filter(|pair| *pair != (s, e)) {
-                    // Replace `primary` and strip `alt`.
-                    if as_ < s {
-                        out.push_str(&body[..as_]);
-                        out.push_str(&body[ae..s]);
-                        out.push_str(tag_with_value);
-                        out.push_str(&body[e..]);
-                    } else {
-                        out.push_str(&body[..s]);
-                        out.push_str(tag_with_value);
-                        out.push_str(&body[e..as_]);
-                        out.push_str(&body[ae..]);
-                    }
-                } else {
-                    out.push_str(&body[..s]);
-                    out.push_str(tag_with_value);
-                    out.push_str(&body[e..]);
-                }
-            } else {
-                out.push_str(body);
-                out.push_str(tag_with_value);
-            }
+            out.push_str(&body[..abs_s]);
+            out.push_str(tag_with_value);
+            out.push_str(&body[abs_e..]);
             out.push_str(&rest[close..]);
             return;
         }
+
+        // Top-level tag replacement (ignoring tags inside `\t(...)`).
+        let mut primary = find_top_level_tag_span(body, tag_name);
+        let alt = also_remove.and_then(|a| find_top_level_tag_span(body, a));
+        if primary.is_none() {
+            primary = alt;
+        }
+
+        out.push('{');
+        if let Some((s, e)) = primary {
+            if let Some((as_, ae)) = alt.filter(|pair| *pair != (s, e)) {
+                // Replace `primary` and strip `alt`.
+                if as_ < s {
+                    out.push_str(&body[..as_]);
+                    out.push_str(&body[ae..s]);
+                    out.push_str(tag_with_value);
+                    out.push_str(&body[e..]);
+                } else {
+                    out.push_str(&body[..s]);
+                    out.push_str(tag_with_value);
+                    out.push_str(&body[e..as_]);
+                    out.push_str(&body[ae..]);
+                }
+            } else {
+                out.push_str(&body[..s]);
+                out.push_str(tag_with_value);
+                out.push_str(&body[e..]);
+            }
+        } else {
+            out.push_str(body);
+            out.push_str(tag_with_value);
+        }
+        out.push_str(&rest[close..]);
+        return;
     }
 
     out.push('{');
@@ -1005,38 +1002,38 @@ fn parse_tags_in_body(body: &str, out: &mut ParsedVisualTags, collect_transforms
         }
         let raw = &body[start + 1..j];
         if let Some(inner) = raw.strip_prefix("pos(").and_then(|r| r.strip_suffix(')')) {
-            if let Some((a, b)) = inner.split_once(',') {
-                if let (Ok(x), Ok(y)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
-                    out.pos = Some(Point2::new(x, y));
-                }
+            if let Some((a, b)) = inner.split_once(',')
+                && let (Ok(x), Ok(y)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>())
+            {
+                out.pos = Some(Point2::new(x, y));
             }
         } else if let Some(inner) = raw.strip_prefix("move(").and_then(|r| r.strip_suffix(')')) {
             let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-            if parts.len() == 4 || parts.len() == 6 {
-                if let (Ok(x1), Ok(y1), Ok(x2), Ok(y2)) = (
+            if (parts.len() == 4 || parts.len() == 6)
+                && let (Ok(x1), Ok(y1), Ok(x2), Ok(y2)) = (
                     parts[0].parse::<f64>(),
                     parts[1].parse::<f64>(),
                     parts[2].parse::<f64>(),
                     parts[3].parse::<f64>(),
-                ) {
-                    let (t1, t2) = if parts.len() == 6 {
-                        (parts[4].parse::<i64>().ok(), parts[5].parse::<i64>().ok())
-                    } else {
-                        (None, None)
-                    };
-                    out.move_tag = Some(MoveSpec {
-                        p1: Point2::new(x1, y1),
-                        p2: Point2::new(x2, y2),
-                        t1,
-                        t2,
-                    });
-                }
+                )
+            {
+                let (t1, t2) = if parts.len() == 6 {
+                    (parts[4].parse::<i64>().ok(), parts[5].parse::<i64>().ok())
+                } else {
+                    (None, None)
+                };
+                out.move_tag = Some(MoveSpec {
+                    p1: Point2::new(x1, y1),
+                    p2: Point2::new(x2, y2),
+                    t1,
+                    t2,
+                });
             }
         } else if let Some(inner) = raw.strip_prefix("org(").and_then(|r| r.strip_suffix(')')) {
-            if let Some((a, b)) = inner.split_once(',') {
-                if let (Ok(x), Ok(y)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
-                    out.org = Some(Point2::new(x, y));
-                }
+            if let Some((a, b)) = inner.split_once(',')
+                && let (Ok(x), Ok(y)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>())
+            {
+                out.org = Some(Point2::new(x, y));
             }
         } else if let Some(val) = raw.strip_prefix("frz") {
             if let Ok(v) = val.trim().parse::<f64>() {
@@ -1069,19 +1066,21 @@ fn parse_tags_in_body(body: &str, out: &mut ParsedVisualTags, collect_transforms
             .strip_prefix("an")
             .filter(|v| !v.starts_with(|c: char| c.is_ascii_alphabetic()))
         {
-            if let Ok(v) = val.trim().parse::<u8>() {
-                if (1..=9).contains(&v) {
-                    out.an = Some(v);
-                }
+            if let Ok(v) = val.trim().parse::<u8>()
+                && (1..=9).contains(&v)
+            {
+                out.an = Some(v);
             }
         } else if let Some(inner) = raw.strip_prefix("clip(").and_then(|r| r.strip_suffix(')')) {
             parse_clip_payload(inner, false, out);
         } else if let Some(inner) = raw.strip_prefix("iclip(").and_then(|r| r.strip_suffix(')')) {
             parse_clip_payload(inner, true, out);
-        } else if collect_transforms && raw.starts_with("t(") && raw.ends_with(')') {
-            if let Some(tb) = parse_transform_block(body, start, j) {
-                out.transforms.push(tb);
-            }
+        } else if collect_transforms
+            && raw.starts_with("t(")
+            && raw.ends_with(')')
+            && let Some(tb) = parse_transform_block(body, start, j)
+        {
+            out.transforms.push(tb);
         }
         i = j;
     }
@@ -1089,23 +1088,23 @@ fn parse_tags_in_body(body: &str, out: &mut ParsedVisualTags, collect_transforms
 
 fn parse_clip_payload(inner: &str, inverted: bool, out: &mut ParsedVisualTags) {
     let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-    if parts.len() == 4 {
-        if let (Ok(x1), Ok(y1), Ok(x2), Ok(y2)) = (
+    if parts.len() == 4
+        && let (Ok(x1), Ok(y1), Ok(x2), Ok(y2)) = (
             parts[0].parse::<f64>(),
             parts[1].parse::<f64>(),
             parts[2].parse::<f64>(),
             parts[3].parse::<f64>(),
-        ) {
-            out.rect_clip = Some(RectClipSpec {
-                x1,
-                y1,
-                x2,
-                y2,
-                inverted,
-            });
-            out.vector_clip = None;
-            return;
-        }
+        )
+    {
+        out.rect_clip = Some(RectClipSpec {
+            x1,
+            y1,
+            x2,
+            y2,
+            inverted,
+        });
+        out.vector_clip = None;
+        return;
     }
     if !inner.trim().is_empty() {
         out.vector_clip = Some(VectorClipSpec {
@@ -1171,7 +1170,7 @@ fn parse_transform_block(body: &str, start: usize, end: usize) -> Option<Transfo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ass_core::{parse_ass, AssTime};
+    use ass_core::{AssTime, parse_ass};
 
     fn sample_script(line: &str) -> ScriptFile {
         let src = format!(

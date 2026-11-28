@@ -12,9 +12,9 @@
 //!   - `ByHardNewline`: splits on `\N` segments, distributing duration proportionally by visible chars.
 //!   - `ByKaraoke`: splits at each `\k`/`\kf`/`\K`/`\ko` syllable using exact syllable centisecond timings.
 
-use crate::karaoke::parse_karaoke_syllables;
 use crate::ToolsError;
-use ass_core::{scan_override_block, AssEvent, AssTime, EditCommand, ScriptFile};
+use crate::karaoke::parse_karaoke_syllables;
+use ass_core::{AssEvent, AssTime, EditCommand, ScriptFile, scan_override_block};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
@@ -42,6 +42,9 @@ pub enum SplitMode {
 
 /// Joins the selected logical event indices into a single event at the lowest selected index,
 /// deleting the remaining selected events as one atomic [`EditCommand::Batch`].
+///
+/// # Errors
+/// Returns [`ToolsError`] if fewer than two lines are selected or an index is out of range.
 pub fn join_lines(
     script: &ScriptFile,
     selected: &BTreeSet<usize>,
@@ -125,6 +128,9 @@ pub fn join_lines(
 
 /// Splits the event at `index` according to `mode`, returning one atomic [`EditCommand::Batch`].
 /// If the line cannot be split into 2+ pieces (e.g. no `\N` or no karaoke tags), returns an empty batch.
+///
+/// # Errors
+/// Returns [`ToolsError`] if `index` is out of range or the line cannot be split in `mode`.
 pub fn split_line(
     script: &ScriptFile,
     index: usize,
@@ -205,10 +211,9 @@ fn split_by_hard_newline(ev: &AssEvent) -> Vec<(AssTime, AssTime, String)> {
                     name: "p",
                     raw_args,
                 } = item
+                    && let Ok(lvl) = raw_args.trim().parse::<u32>()
                 {
-                    if let Ok(lvl) = raw_args.trim().parse::<u32>() {
-                        drawing_level = lvl;
-                    }
+                    drawing_level = lvl;
                 }
             });
             seg.push_str(&text[i..next]);
@@ -308,10 +313,9 @@ fn visible_chars_len(text: &str) -> usize {
                     name: "p",
                     raw_args,
                 } = item
+                    && let Ok(lvl) = raw_args.trim().parse::<u32>()
                 {
-                    if let Ok(lvl) = raw_args.trim().parse::<u32>() {
-                        drawing_level = lvl;
-                    }
+                    drawing_level = lvl;
                 }
             });
             i = next;

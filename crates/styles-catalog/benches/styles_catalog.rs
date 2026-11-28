@@ -1,7 +1,8 @@
 use ass_core::{AssStyle, ScriptFile};
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
 use std::fmt::Write as _;
-use styles_catalog::{import_styles, rename_style, ConflictPolicy};
+use std::hint::black_box;
+use styles_catalog::{ConflictPolicy, import_styles, rename_style};
 
 fn build_20k_script_for_rename() -> ScriptFile {
     let mut raw = String::with_capacity(20_000 * 80);

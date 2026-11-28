@@ -4,7 +4,7 @@
 
 use crate::ffi::bestsource::{PartialIndex, RawBsQuick};
 use crate::provider::{ProviderKind, VideoProvider};
-use crate::{pts_to_ms_rounded, MediaError, VideoInfo};
+use crate::{MediaError, VideoInfo, pts_to_ms_rounded};
 use std::path::Path;
 
 /// Approximate, index-free video provider that upgrades frame-by-frame to exact seeking as a

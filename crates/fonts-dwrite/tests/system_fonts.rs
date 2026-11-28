@@ -1,6 +1,6 @@
 //! Integration tests against fonts that ship with every Windows 10/11 (and Windows Server) install.
 
-use fonts::{check_fonts, FontProvider, FontSpec, WEIGHT_BOLD, WEIGHT_NORMAL};
+use fonts::{FontProvider, FontSpec, WEIGHT_BOLD, WEIGHT_NORMAL, check_fonts};
 use fonts_dwrite::{DWriteFontProvider, FontSources, Slant};
 use std::collections::BTreeSet;
 use std::time::Instant;

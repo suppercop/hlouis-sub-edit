@@ -1,7 +1,8 @@
 use ass_core::{AssEvent, AssTime};
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
 use karaoke_timing::KaraokeTimingController;
 use std::fmt::Write as _;
+use std::hint::black_box;
 
 fn build_200_syllable_event() -> AssEvent {
     let mut text = String::with_capacity(200 * 12);

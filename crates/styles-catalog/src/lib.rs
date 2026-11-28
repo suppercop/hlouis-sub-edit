@@ -126,10 +126,10 @@ impl StyleCatalog {
         let mut changed = 0usize;
 
         for st in script.styles() {
-            if let Some(ref f) = filter {
-                if !f.contains(st.name()) {
-                    continue;
-                }
+            if let Some(ref f) = filter
+                && !f.contains(st.name())
+            {
+                continue;
             }
             if let Some(&idx) = existing.get(st.name()) {
                 match policy {
@@ -172,10 +172,10 @@ pub fn list_catalogs(catalog_dir: &Path) -> Result<Vec<String>, StylesCatalogErr
     for entry in fs::read_dir(catalog_dir)? {
         let entry = entry?;
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("sty") {
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                names.push(stem.to_owned());
-            }
+        if path.extension().and_then(|e| e.to_str()) == Some("sty")
+            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+        {
+            names.push(stem.to_owned());
         }
     }
     names.sort();
@@ -328,26 +328,24 @@ pub fn rename_style(
         after: Box::new(after_style),
     });
 
-    if propagate_to_events {
-        if let Some(ev_sec) = script.events_section() {
-            for (idx, ev) in ev_sec.events().enumerate() {
-                let style_matches = ev.style() == old_name;
-                let replaced_text = replace_r_tag_style(ev.text(), old_name, new_name);
-                if style_matches || replaced_text.is_some() {
-                    let before = ev.clone();
-                    let mut after = before.clone();
-                    if style_matches {
-                        after.set_style(new_name);
-                    }
-                    if let Some(new_text) = replaced_text {
-                        after.set_text(new_text);
-                    }
-                    cmds.push(EditCommand::ModifyEvent {
-                        index: idx,
-                        before: Box::new(before),
-                        after: Box::new(after),
-                    });
+    if propagate_to_events && let Some(ev_sec) = script.events_section() {
+        for (idx, ev) in ev_sec.events().enumerate() {
+            let style_matches = ev.style() == old_name;
+            let replaced_text = replace_r_tag_style(ev.text(), old_name, new_name);
+            if style_matches || replaced_text.is_some() {
+                let before = ev.clone();
+                let mut after = before.clone();
+                if style_matches {
+                    after.set_style(new_name);
                 }
+                if let Some(new_text) = replaced_text {
+                    after.set_text(new_text);
+                }
+                cmds.push(EditCommand::ModifyEvent {
+                    index: idx,
+                    before: Box::new(before),
+                    after: Box::new(after),
+                });
             }
         }
     }

@@ -1,5 +1,6 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
 use spectrum::{ColorLut, SpectrumCache, SpectrumColorScheme, SpectrumQuality};
+use std::hint::black_box;
 use theme::ThemeSpec;
 
 fn bench_spectrum(c: &mut Criterion) {

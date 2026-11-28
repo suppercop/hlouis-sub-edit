@@ -1,6 +1,7 @@
 use ass_core::{AssEvent, AssTime, ScriptFile};
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use i18n_catalog::{Catalog, Locale};
+use std::hint::black_box;
 use theme::ThemeSpec;
 use ui_grid::{SubtitleGridState, show_subtitle_grid};
 

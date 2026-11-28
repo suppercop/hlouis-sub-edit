@@ -12,17 +12,17 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ass_core::{AssEvent, AssTime, EventKind, ScriptFile};
 use karaskel::{
-    collect_head, preprocess_script_into, KaraskelOutput, KaraskelSyllable, PreprocessedLine,
-    ScriptMeta, TextExtents,
+    KaraskelOutput, KaraskelSyllable, PreprocessedLine, ScriptMeta, TextExtents, collect_head,
+    preprocess_script_into,
 };
 use mlua::{Function, HookTriggers, Lua, Table, Value, VmState};
-use template_doctor::{lint_script, Diagnostic, Severity};
+use template_doctor::{Diagnostic, Severity, lint_script};
 use thiserror::Error;
 
 /// Configuration & sandbox limits for [`KaraTemplater`].
@@ -159,10 +159,11 @@ pub fn strip_fx_lines(script: &mut ScriptFile) -> usize {
                 removed += 1;
                 continue;
             }
-            if ev.kind() == EventKind::Comment && eff.eq_ignore_ascii_case("karaoke") {
-                if let Some(ev_mut) = ev_sec.get_event_mut(i) {
-                    ev_mut.set_kind(EventKind::Dialogue);
-                }
+            if ev.kind() == EventKind::Comment
+                && eff.eq_ignore_ascii_case("karaoke")
+                && let Some(ev_mut) = ev_sec.get_event_mut(i)
+            {
+                ev_mut.set_kind(EventKind::Dialogue);
             }
         }
     }
@@ -439,13 +440,14 @@ impl KaraTemplater {
 
         // 5. Execute `code once` lines.
         for pt in &parsed_templates {
-            if pt.kind == RuleKind::Code && pt.once {
-                if let Some(f) = compiled_codes.get(&pt.line_index) {
-                    f.call::<()>(()).map_err(|e| KaraError::LuaError {
-                        line_index: pt.line_index,
-                        message: e.to_string(),
-                    })?;
-                }
+            if pt.kind == RuleKind::Code
+                && pt.once
+                && let Some(f) = compiled_codes.get(&pt.line_index)
+            {
+                f.call::<()>(()).map_err(|e| KaraError::LuaError {
+                    line_index: pt.line_index,
+                    message: e.to_string(),
+                })?;
             }
         }
 
@@ -478,13 +480,15 @@ impl KaraTemplater {
 
             // Run matching `code line` blocks.
             for pt in &parsed_templates {
-                if pt.kind == RuleKind::Code && pt.is_line && style_matches(pt, orig_ev.style()) {
-                    if let Some(f) = compiled_codes.get(&pt.line_index) {
-                        f.call::<()>(()).map_err(|e| KaraError::LuaError {
-                            line_index: pt.line_index,
-                            message: e.to_string(),
-                        })?;
-                    }
+                if pt.kind == RuleKind::Code
+                    && pt.is_line
+                    && style_matches(pt, orig_ev.style())
+                    && let Some(f) = compiled_codes.get(&pt.line_index)
+                {
+                    f.call::<()>(()).map_err(|e| KaraError::LuaError {
+                        line_index: pt.line_index,
+                        message: e.to_string(),
+                    })?;
                 }
             }
 
@@ -529,10 +533,10 @@ impl KaraTemplater {
                         if pt.noblank && syl_text.trim().is_empty() {
                             continue;
                         }
-                        if let Some(ref req_fx) = pt.fx {
-                            if karaskel_out.syllable_fx(syl) != req_fx {
-                                continue;
-                            }
+                        if let Some(ref req_fx) = pt.fx
+                            && karaskel_out.syllable_fx(syl) != req_fx
+                        {
+                            continue;
                         }
                         set_syl_globals(&lua, line, syl, syl_text)?;
 
@@ -541,13 +545,12 @@ impl KaraTemplater {
                             if cp.kind == RuleKind::Code
                                 && cp.is_syl
                                 && style_matches(cp, orig_ev.style())
+                                && let Some(f) = compiled_codes.get(&cp.line_index)
                             {
-                                if let Some(f) = compiled_codes.get(&cp.line_index) {
-                                    f.call::<()>(()).map_err(|e| KaraError::LuaError {
-                                        line_index: cp.line_index,
-                                        message: e.to_string(),
-                                    })?;
-                                }
+                                f.call::<()>(()).map_err(|e| KaraError::LuaError {
+                                    line_index: cp.line_index,
+                                    message: e.to_string(),
+                                })?;
                             }
                         }
 
@@ -895,7 +898,8 @@ fn create_sandbox(config: &EngineConfig) -> Result<Lua, KaraError> {
             }
             Ok(VmState::Continue)
         },
-    );
+    )
+    .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
 
     Ok(lua)
 }
@@ -1207,11 +1211,11 @@ fn parse_template_line(
             "nokeepbreak" => pt.nokeepbreak = true,
             "all" => pt.all = true,
             "loop" => {
-                if let Some(next) = tokens.get(i + 1) {
-                    if let Ok(n) = next.parse::<usize>() {
-                        pt.loops = n.max(1);
-                        i += 1;
-                    }
+                if let Some(next) = tokens.get(i + 1)
+                    && let Ok(n) = next.parse::<usize>()
+                {
+                    pt.loops = n.max(1);
+                    i += 1;
                 }
             }
             "fx" => {
@@ -1299,7 +1303,7 @@ fn parse_template_segments(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ass_core::{parse_ass, AssStyle};
+    use ass_core::{AssStyle, parse_ass};
     use karaskel::TextMetric;
 
     struct MonoExtents;
@@ -1352,9 +1356,11 @@ mod tests {
         let (s1, r1) = run_ass(&ass1);
         assert_eq!(r1.generated_fx_lines, 2);
         assert!(fx_lines(&s1)[0].text().contains("\\t(0,500,\\fscx120)}ka"));
-        assert!(fx_lines(&s1)[1]
-            .text()
-            .contains("\\t(500,1000,\\fscx120)}ra"));
+        assert!(
+            fx_lines(&s1)[1]
+                .text()
+                .contains("\\t(500,1000,\\fscx120)}ra")
+        );
 
         // 2. retime("syl", 0, 0) + fade
         let ass2 = format!(

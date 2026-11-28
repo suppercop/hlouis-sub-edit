@@ -1,5 +1,6 @@
 use commands::{CommandRegistry, HotkeyContext, KeyChord};
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
+use std::hint::black_box;
 
 fn bench_commands(c: &mut Criterion) {
     c.bench_function("commands_build_registry", |b| {

@@ -3,7 +3,7 @@
 //! Parsing a line into [`KaraokeSyllable`]s and rebuilding it with [`rebuild_karaoke_line`]
 //! reproduces the original ASS `Text` byte-for-byte when no syllable is mutated.
 
-use ass_core::{parse_karaoke_tag, scan_override_block, KaraokeKind, RawOverrideItem};
+use ass_core::{KaraokeKind, RawOverrideItem, parse_karaoke_tag, scan_override_block};
 
 /// A single karaoke syllable (or leading untimed prefix) parsed from an ASS line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,10 +53,10 @@ pub fn parse_karaoke_syllables(text: &str) -> Vec<KaraokeSyllable> {
                 let start = i + 1;
                 let mut has_karaoke = false;
                 let (next, closed) = scan_override_block(text, start, |item| {
-                    if let RawOverrideItem::Tag { name, raw_args } = item {
-                        if parse_karaoke_tag(name, raw_args).is_some() {
-                            has_karaoke = true;
-                        }
+                    if let RawOverrideItem::Tag { name, raw_args } = item
+                        && parse_karaoke_tag(name, raw_args).is_some()
+                    {
+                        has_karaoke = true;
                     }
                 });
                 state.push_override(i, start, next, closed, has_karaoke);

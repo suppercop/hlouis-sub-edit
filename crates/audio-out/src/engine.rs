@@ -8,8 +8,8 @@
 use crate::source::PcmSource;
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Resampler};
-use std::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 use std::time::Instant;
 
 /// Source frames fed to the resampler per chunk (≈ 21 ms at 48 kHz).
@@ -564,9 +564,10 @@ mod tests {
         let f = zero_cross_freq(&out, 2, 48_000);
         assert!((f - 1_000.0).abs() < 5.0, "measured {f} Hz");
         // Mono fans out to both device channels.
-        assert!(out
-            .chunks_exact(2)
-            .all(|fr| (fr[0] - fr[1]).abs() < f32::EPSILON));
+        assert!(
+            out.chunks_exact(2)
+                .all(|fr| (fr[0] - fr[1]).abs() < f32::EPSILON)
+        );
         // Output is aligned: tone starts within a few frames of the range start.
         let onset = out
             .chunks_exact(2)

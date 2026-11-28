@@ -1,5 +1,6 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
 use log_window::{LogLevel, LogRecord, RingLogBuffer};
+use std::hint::black_box;
 
 fn bench_log_window(c: &mut Criterion) {
     let buf = RingLogBuffer::new(4096);

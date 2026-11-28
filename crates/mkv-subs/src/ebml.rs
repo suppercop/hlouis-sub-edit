@@ -109,6 +109,9 @@ pub struct EbmlReader<R: Read + Seek> {
 
 impl<R: Read + Seek> EbmlReader<R> {
     /// Wraps `reader` in a 64 KiB `BufReader` and records its total byte length.
+    ///
+    /// # Errors
+    /// Returns [`MkvError`] if seeking or determining stream length fails.
     pub fn new(mut reader: R) -> Result<Self, MkvError> {
         let len = reader.seek(SeekFrom::End(0))?;
         let pos = reader.seek(SeekFrom::Start(0))?;
@@ -141,6 +144,9 @@ impl<R: Read + Seek> EbmlReader<R> {
     }
 
     /// Seeks to absolute byte offset `target`.
+    ///
+    /// # Errors
+    /// Returns [`MkvError`] on I/O failure.
     pub fn seek_to(&mut self, target: u64) -> Result<(), MkvError> {
         if target == self.pos {
             return Ok(());
@@ -158,6 +164,9 @@ impl<R: Read + Seek> EbmlReader<R> {
     }
 
     /// Skips `count` bytes forward without reading or allocating payload buffers.
+    ///
+    /// # Errors
+    /// Returns [`MkvError`] on I/O failure or unexpected EOF.
     pub fn skip(&mut self, count: u64) -> Result<(), MkvError> {
         if count == 0 {
             return Ok(());
@@ -174,6 +183,9 @@ impl<R: Read + Seek> EbmlReader<R> {
     }
 
     /// Reads exactly `buf.len()` bytes.
+    ///
+    /// # Errors
+    /// Returns [`MkvError`] on I/O failure or unexpected EOF.
     pub fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), MkvError> {
         self.inner.read_exact(buf)?;
         self.pos = self.pos.saturating_add(buf.len() as u64);
@@ -181,6 +193,9 @@ impl<R: Read + Seek> EbmlReader<R> {
     }
 
     /// Reads a single byte, returning `Ok(None)` at EOF.
+    ///
+    /// # Errors
+    /// Returns [`MkvError`] on I/O failure.
     pub fn read_u8_opt(&mut self) -> Result<Option<u8>, MkvError> {
         if self.pos >= self.len {
             return Ok(None);
@@ -197,6 +212,9 @@ impl<R: Read + Seek> EbmlReader<R> {
     }
 
     /// Reads an EBML element header (ID + VINT size), returning `Ok(None)` at EOF or `limit`.
+    ///
+    /// # Errors
+    /// Returns [`MkvError`] on malformed EBML element headers or I/O failure.
     pub fn read_header(&mut self, limit: u64) -> Result<Option<ElementHeader>, MkvError> {
         if self.pos >= limit || self.pos >= self.len {
             return Ok(None);
@@ -216,6 +234,9 @@ impl<R: Read + Seek> EbmlReader<R> {
     }
 
     /// Reads a 1-to-4 byte EBML Element ID (keeping marker bits).
+    ///
+    /// # Errors
+    /// Returns [`MkvError`] on invalid EBML VINT ID or I/O failure.
     pub fn read_element_id(&mut self) -> Result<Option<u32>, MkvError> {
         let Some(first) = self.read_u8_opt()? else {
             return Ok(None);
@@ -240,6 +261,9 @@ impl<R: Read + Seek> EbmlReader<R> {
     }
 
     /// Reads a 1-to-8 byte EBML VINT data size (`None` if unknown size — all data bits set to 1).
+    ///
+    /// # Errors
+    /// Returns [`MkvError`] on invalid EBML VINT size or I/O failure.
     pub fn read_vint_size(&mut self) -> Result<Option<u64>, MkvError> {
         let Some(first) = self.read_u8_opt()? else {
             return Err(MkvError::MalformedEbml(
@@ -277,6 +301,9 @@ impl<R: Read + Seek> EbmlReader<R> {
 
     /// Reads an unsigned EBML VINT (used for track numbers inside `Block`/`SimpleBlock`),
     /// returning `(value, bytes_consumed)`.
+    ///
+    /// # Errors
+    /// Returns [`MkvError`] on invalid EBML VINT integer or I/O failure.
     pub fn read_vint_uint(&mut self) -> Result<(u64, u64), MkvError> {
         let Some(first) = self.read_u8_opt()? else {
             return Err(MkvError::MalformedEbml(
@@ -307,6 +334,9 @@ impl<R: Read + Seek> EbmlReader<R> {
     }
 
     /// Reads a big-endian unsigned integer of `size` bytes (`0..=8`).
+    ///
+    /// # Errors
+    /// Returns [`MkvError`] if `size > 8` or on I/O failure.
     pub fn read_uint(&mut self, size: u64) -> Result<u64, MkvError> {
         if size > 8 {
             return Err(MkvError::MalformedEbml(format!(
@@ -322,6 +352,9 @@ impl<R: Read + Seek> EbmlReader<R> {
     }
 
     /// Reads `size` bytes into a `Vec<u8>`.
+    ///
+    /// # Errors
+    /// Returns [`MkvError`] if the element exceeds safety limits or on I/O failure.
     pub fn read_bytes(&mut self, size: u64) -> Result<Vec<u8>, MkvError> {
         let n = usize::try_from(size)
             .map_err(|_| MkvError::MalformedEbml(format!("payload size {size} too large")))?;
@@ -333,6 +366,9 @@ impl<R: Read + Seek> EbmlReader<R> {
     }
 
     /// Reads `size` bytes as a UTF-8 string, trimming trailing NUL bytes per Matroska spec.
+    ///
+    /// # Errors
+    /// Returns [`MkvError`] if the bytes are not valid UTF-8 or on I/O failure.
     pub fn read_string(&mut self, size: u64) -> Result<String, MkvError> {
         let mut bytes = self.read_bytes(size)?;
         while bytes.last() == Some(&0) {

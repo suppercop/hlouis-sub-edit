@@ -9,7 +9,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use ass_core::{
-    parse_text_blocks, AssStyle, EscapeKind, EventKind, OverrideItem, ScriptFile, TextBlock,
+    AssStyle, EscapeKind, EventKind, OverrideItem, ScriptFile, TextBlock, parse_text_blocks,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -530,9 +530,11 @@ Comment: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,note
         let report = check_fonts(&script, &MockFontProvider::default());
         assert!(!report.is_conclusive());
         assert!(report.warnings.contains(&FontCheckWarning::NoRenderedText));
-        assert!(report.warnings[0]
-            .to_string()
-            .contains("no fonts were checked"));
+        assert!(
+            report.warnings[0]
+                .to_string()
+                .contains("no fonts were checked")
+        );
     }
 
     #[test]

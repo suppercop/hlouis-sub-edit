@@ -1,12 +1,12 @@
 //! Single-pass Matroska subtitle extractor, lacing/compression decoder, ASS/SRT/WebVTT converter,
 //! and Cues-accelerated preview API.
 
-use crate::ebml::{id, is_segment_top_level_id, EbmlReader};
-use crate::tracks::{
-    read_metadata, CompressionAlgo, ContentEncodingInfo, MkvMetadata, SubtitleCodec, TrackInfo,
-};
 use crate::MkvError;
-use ass_core::{parse_ass_bytes, parse_srt, AssEvent, AssTime, EventEntry, EventKind, ScriptFile};
+use crate::ebml::{EbmlReader, id, is_segment_top_level_id};
+use crate::tracks::{
+    CompressionAlgo, ContentEncodingInfo, MkvMetadata, SubtitleCodec, TrackInfo, read_metadata,
+};
+use ass_core::{AssEvent, AssTime, EventEntry, EventKind, ScriptFile, parse_ass_bytes, parse_srt};
 use flate2::read::ZlibDecoder;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek};
@@ -37,6 +37,9 @@ struct RawSubPacket {
 ///
 /// Non-selected blocks (video, audio, other subtitles) are skipped by `Seek` after reading only
 /// their track-number VINT, with zero payload allocation.
+///
+/// # Errors
+/// Returns [`MkvError`] if the Matroska stream is malformed, cancelled, or fails I/O.
 pub fn extract_tracks<R: Read + Seek>(
     reader: R,
     track_numbers: &[u64],
@@ -88,6 +91,9 @@ pub fn extract_tracks<R: Read + Seek>(
 ///
 /// Uses `Cues` to jump directly to cued clusters when the track is indexed in `Cues`, and stops
 /// early as soon as `max_events` packets have been collected without scanning the entire file.
+///
+/// # Errors
+/// Returns [`MkvError`] if the Matroska stream is malformed, cancelled, or fails I/O.
 pub fn preview_track<R: Read + Seek>(
     reader: R,
     track_number: u64,
@@ -113,20 +119,20 @@ pub fn preview_track<R: Read + Seek>(
                 continue;
             }
             ebml.seek_to(cluster_pos)?;
-            if let Some(hdr) = ebml.read_header(meta.segment_end)? {
-                if hdr.id == id::CLUSTER {
-                    scan_cluster(
-                        &mut ebml,
-                        hdr.end_pos().map(|e| e.min(meta.segment_end)),
-                        meta.segment_end,
-                        meta.timestamp_scale_ns,
-                        &selected_set,
-                        &selected,
-                        &mut packets,
-                        Some(limit),
-                        cancel,
-                    )?;
-                }
+            if let Some(hdr) = ebml.read_header(meta.segment_end)?
+                && hdr.id == id::CLUSTER
+            {
+                scan_cluster(
+                    &mut ebml,
+                    hdr.end_pos().map(|e| e.min(meta.segment_end)),
+                    meta.segment_end,
+                    meta.timestamp_scale_ns,
+                    &selected_set,
+                    &selected,
+                    &mut packets,
+                    Some(limit),
+                    cancel,
+                )?;
             }
         }
     } else {
@@ -260,13 +266,12 @@ fn scan_cluster<R: Read + Seek>(
             }
         }
 
-        if let Some(max_ev) = early_stop_limit {
-            if selected_set
+        if let Some(max_ev) = early_stop_limit
+            && selected_set
                 .iter()
                 .all(|t| packets.get(t).is_some_and(|v| v.len() >= max_ev))
-            {
-                break;
-            }
+        {
+            break;
         }
     }
 

@@ -1,4 +1,5 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
+use std::hint::black_box;
 use timing_controller::{DialogueTimingController, DragTarget, SnapIndex, TimingControllerConfig};
 
 fn bench_timing_controller(c: &mut Criterion) {

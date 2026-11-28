@@ -1,7 +1,8 @@
 use ass_core::{AssStyle, ScriptFile};
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use karaskel::{preprocess_script_into, KaraskelOutput, TextExtents, TextMetric};
+use criterion::{Criterion, criterion_group, criterion_main};
+use karaskel::{KaraskelOutput, TextExtents, TextMetric, preprocess_script_into};
 use std::fmt::Write as _;
+use std::hint::black_box;
 
 struct FastMockExtents;
 impl TextExtents for FastMockExtents {

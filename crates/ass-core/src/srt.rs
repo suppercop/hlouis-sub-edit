@@ -1,8 +1,8 @@
 //! `SubRip` (`.srt`) reader and writer with HTML-style formatting <-> ASS override conversion.
 
-use crate::charset::{decode_bytes, DetectedEncoding};
+use crate::charset::{DetectedEncoding, decode_bytes};
 use crate::model::{AssEvent, EventEntry, EventKind, LineEnding, ScriptFile};
-use crate::tags::{parse_text_blocks, EscapeKind, OverrideItem, TextBlock};
+use crate::tags::{EscapeKind, OverrideItem, TextBlock, parse_text_blocks};
 use crate::time::AssTime;
 use crate::{ParseOutcome, ParseWarning};
 use std::fmt::Write as _;
@@ -387,6 +387,8 @@ mod tests {
         let written = write_srt(&outcome.value);
         assert!(written.contains("00:00:01,000 --> 00:00:03,500"));
         assert!(written.contains("<i>Hello</i> <b>World</b>"));
-        assert!(written.contains("<font color=\"#FF8000\">Orange</font> <u>line</u>\r\nSecond row"));
+        assert!(
+            written.contains("<font color=\"#FF8000\">Orange</font> <u>line</u>\r\nSecond row")
+        );
     }
 }

@@ -1,5 +1,6 @@
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use frame_cache::FrameCache;
+use std::hint::black_box;
 use std::sync::Arc;
 
 fn bench_frame_cache(c: &mut Criterion) {

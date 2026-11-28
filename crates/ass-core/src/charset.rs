@@ -1,8 +1,8 @@
 //! Charset detection and decoding (BOM, UTF-8, and `chardetng` + `encoding_rs` fallback).
 
-use chardetng::EncodingDetector;
+use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
 use encoding_rs::{
-    Encoding, BIG5, GB18030, GBK, ISO_8859_2, UTF_16BE, UTF_16LE, UTF_8, WINDOWS_1250,
+    BIG5, Encoding, GB18030, GBK, ISO_8859_2, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1250,
     WINDOWS_1252, WINDOWS_1254, WINDOWS_1257, WINDOWS_1258,
 };
 
@@ -74,9 +74,9 @@ pub fn decode_bytes(bytes: &[u8]) -> (String, DetectedEncoding) {
     }
 
     // 3. Heuristic detection via chardetng + encoding_rs.
-    let mut detector = EncodingDetector::new();
+    let mut detector = EncodingDetector::new(Iso2022JpDetection::Allow);
     detector.feed(bytes, true);
-    let mut enc: &'static Encoding = detector.guess(None, true);
+    let mut enc: &'static Encoding = detector.guess(None, Utf8Detection::Allow);
 
     // `chardetng` does not distinguish Windows-1258 from single-byte Latin encodings
     // (especially on short 1-3 word Vietnamese lines like "Việt" or "được không").

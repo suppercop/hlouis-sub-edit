@@ -7,7 +7,7 @@
 
 use crate::TimeRangeMs;
 use std::f32::consts::PI;
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::thread;
 
 /// Detected speech interval in milliseconds (`start_ms < end_ms`).
@@ -205,11 +205,11 @@ pub fn detect_speech_segments(
     // Merge gaps shorter than `merge_gap_ms` (default 250 ms).
     let mut merged: Vec<SpeechSegment> = Vec::with_capacity(raw_segments.len());
     for seg in raw_segments {
-        if let Some(last) = merged.last_mut() {
-            if seg.start_ms - last.end_ms < cfg.merge_gap_ms {
-                last.end_ms = last.end_ms.max(seg.end_ms);
-                continue;
-            }
+        if let Some(last) = merged.last_mut()
+            && seg.start_ms - last.end_ms < cfg.merge_gap_ms
+        {
+            last.end_ms = last.end_ms.max(seg.end_ms);
+            continue;
         }
         merged.push(seg);
     }

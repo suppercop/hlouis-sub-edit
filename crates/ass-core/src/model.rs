@@ -331,11 +331,10 @@ impl KeyValueSection {
                 value: existing,
                 ..
             } = entry
+                && k.eq_ignore_ascii_case(&key_s)
             {
-                if k.eq_ignore_ascii_case(&key_s) {
-                    *existing = val_s;
-                    return;
-                }
+                *existing = val_s;
+                return;
             }
         }
         let insert_pos = self
@@ -879,10 +878,11 @@ impl EventsSection {
     pub(crate) fn refresh_all_events_cache(&mut self) -> bool {
         let key_len = self.entries.len();
         let key_ptr = self.entries.as_ptr() as usize;
-        if let Some((len, ptr, all_ev)) = self.layout_cache {
-            if len == key_len && ptr == key_ptr {
-                return all_ev;
-            }
+        if let Some((len, ptr, all_ev)) = self.layout_cache
+            && len == key_len
+            && ptr == key_ptr
+        {
+            return all_ev;
         }
         let all_ev = self
             .entries
@@ -931,15 +931,14 @@ impl EventsSection {
         if self.cached_all_events() == Some(true) {
             return (idx < self.entries.len()).then_some(idx);
         }
-        if let Some(EventEntry::Event(_)) = self.entries.get(idx) {
-            if self
+        if let Some(EventEntry::Event(_)) = self.entries.get(idx)
+            && self
                 .entries
                 .iter()
                 .take(idx)
                 .all(|e| matches!(e, EventEntry::Event(_)))
-            {
-                return Some(idx);
-            }
+        {
+            return Some(idx);
         }
         self.entries
             .iter()
@@ -1088,10 +1087,10 @@ impl EventsSection {
         }
         let mut prev = None;
         for &idx in sorted_indices {
-            if let Some(p) = prev {
-                if idx <= p {
-                    return Err(crate::AssError::EventIndexOutOfRange(idx));
-                }
+            if let Some(p) = prev
+                && idx <= p
+            {
+                return Err(crate::AssError::EventIndexOutOfRange(idx));
             }
             prev = Some(idx);
         }
@@ -1105,10 +1104,10 @@ impl EventsSection {
         } else {
             self.event_count()
         };
-        if let Some(&last) = sorted_indices.last() {
-            if last >= ev_count {
-                return Err(crate::AssError::EventIndexOutOfRange(last));
-            }
+        if let Some(&last) = sorted_indices.last()
+            && last >= ev_count
+        {
+            return Err(crate::AssError::EventIndexOutOfRange(last));
         }
 
         let mut k = 0usize;
@@ -1159,10 +1158,10 @@ impl EventsSection {
             if *idx >= total_after {
                 return Err(crate::AssError::EventIndexOutOfRange(*idx));
             }
-            if let Some(p) = prev {
-                if *idx <= p {
-                    return Err(crate::AssError::EventIndexOutOfRange(*idx));
-                }
+            if let Some(p) = prev
+                && *idx <= p
+            {
+                return Err(crate::AssError::EventIndexOutOfRange(*idx));
             }
             prev = Some(*idx);
         }

@@ -1,5 +1,6 @@
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use egui::FontId;
+use std::hint::black_box;
 use syntax_highlight::IncrementalTokenizer;
 use theme::ThemeSpec;
 use ui_editbox::build_highlighted_layout_job;

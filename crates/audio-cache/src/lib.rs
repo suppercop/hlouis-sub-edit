@@ -134,13 +134,13 @@ impl<S: PcmSample> Drop for CacheInner<S> {
         self.spill_file = None;
         if let Some(ref p) = self.spill_path {
             // Drop cannot return an error; a leaked spill file is reported rather than ignored.
-            if let Err(e) = std::fs::remove_file(p) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!(
-                        "audio-cache: could not remove spill file {}: {e}",
-                        p.display()
-                    );
-                }
+            if let Err(e) = std::fs::remove_file(p)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!(
+                    "audio-cache: could not remove spill file {}: {e}",
+                    p.display()
+                );
             }
         }
     }
@@ -354,14 +354,14 @@ impl<S: PcmSample> AudioCache<S> {
             return Ok(());
         };
         inner.ram_bytes = inner.ram_bytes.saturating_sub(data.len() * S::BYTES);
-        if let Some(ref mut file) = inner.spill_file {
-            if !inner.slots[idx].on_disk {
-                let offset = (idx as u64) * (self.block_bytes as u64);
-                file.seek(SeekFrom::Start(offset))?;
-                S::write_le_bytes(&data, &mut inner.io_scratch);
-                file.write_all(&inner.io_scratch)?;
-                inner.slots[idx].on_disk = true;
-            }
+        if let Some(ref mut file) = inner.spill_file
+            && !inner.slots[idx].on_disk
+        {
+            let offset = (idx as u64) * (self.block_bytes as u64);
+            file.seek(SeekFrom::Start(offset))?;
+            S::write_le_bytes(&data, &mut inner.io_scratch);
+            file.write_all(&inner.io_scratch)?;
+            inner.slots[idx].on_disk = true;
         }
         Ok(())
     }
@@ -406,7 +406,7 @@ fn copy_range_from_slots<S: PcmSample>(
             (usize::try_from(block_frames).unwrap_or(1) - in_block).min(total_frames - written);
 
         let dst = &mut out[written * ch..(written + take) * ch];
-        if let Some(Some(ref data)) = slots.get(b_idx).map(|s| &s.data) {
+        if let Some(Some(data)) = slots.get(b_idx).map(|s| &s.data) {
             let src_start = in_block * ch;
             let src_end = (src_start + take * ch).min(data.len());
             if src_start < src_end {

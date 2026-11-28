@@ -176,47 +176,46 @@ fn rewrite_single_tag(
     // 4. \t(t1, t2, [accel,] \tags)
     if let Some(inner) = raw.strip_prefix("t(").and_then(|s| s.strip_suffix(')')) {
         let parts: Vec<&str> = inner.splitn(4, ',').collect();
-        if parts.len() >= 3 {
-            if let (Ok(t1), Ok(t2)) = (
+        if parts.len() >= 3
+            && let (Ok(t1), Ok(t2)) = (
                 parts[0].trim().parse::<i64>(),
                 parts[1].trim().parse::<i64>(),
-            ) {
-                let nt1 = (convert_time_ms(old_start_ms + t1, input, output) - new_start_ms).max(0);
-                let nt2 = (convert_time_ms(old_start_ms + t2, input, output) - new_start_ms).max(0);
-                let mut s = String::with_capacity(raw.len() + 8);
-                let _ = write!(s, "\\t({nt1},{nt2},{}", parts[2]);
-                if parts.len() == 4 {
-                    s.push(',');
-                    s.push_str(parts[3]);
-                }
-                s.push(')');
-                return Some(s);
+            )
+        {
+            let nt1 = (convert_time_ms(old_start_ms + t1, input, output) - new_start_ms).max(0);
+            let nt2 = (convert_time_ms(old_start_ms + t2, input, output) - new_start_ms).max(0);
+            let mut s = String::with_capacity(raw.len() + 8);
+            let _ = write!(s, "\\t({nt1},{nt2},{}", parts[2]);
+            if parts.len() == 4 {
+                s.push(',');
+                s.push_str(parts[3]);
             }
+            s.push(')');
+            return Some(s);
         }
     }
 
     // 5. Karaoke tags: \kf, \ko, \kt, \k, \K
     for prefix in ["kf", "ko", "kt", "k", "K"] {
-        if let Some(val_str) = raw.strip_prefix(prefix) {
-            if !val_str.is_empty() && val_str.as_bytes()[0].is_ascii_digit() {
-                if let Ok(cs) = val_str.trim().parse::<i64>() {
-                    if prefix == "kt" {
-                        let nt = (convert_time_ms(old_start_ms + cs * 10, input, output)
-                            - new_start_ms)
-                            .max(0);
-                        let ncs = (nt + 5) / 10;
-                        *kara_old_ms = old_start_ms + cs * 10;
-                        *kara_new_ms = new_start_ms + ncs * 10;
-                        return Some(format!("\\kt{ncs}"));
-                    }
-                    let next_old = *kara_old_ms + cs * 10;
-                    let next_new = convert_time_ms(next_old, input, output);
-                    let dur_cs = ((next_new - *kara_new_ms).max(0) + 5) / 10;
-                    *kara_old_ms = next_old;
-                    *kara_new_ms += dur_cs * 10;
-                    return Some(format!("\\{prefix}{dur_cs}"));
-                }
+        if let Some(val_str) = raw.strip_prefix(prefix)
+            && !val_str.is_empty()
+            && val_str.as_bytes()[0].is_ascii_digit()
+            && let Ok(cs) = val_str.trim().parse::<i64>()
+        {
+            if prefix == "kt" {
+                let nt =
+                    (convert_time_ms(old_start_ms + cs * 10, input, output) - new_start_ms).max(0);
+                let ncs = (nt + 5) / 10;
+                *kara_old_ms = old_start_ms + cs * 10;
+                *kara_new_ms = new_start_ms + ncs * 10;
+                return Some(format!("\\kt{ncs}"));
             }
+            let next_old = *kara_old_ms + cs * 10;
+            let next_new = convert_time_ms(next_old, input, output);
+            let dur_cs = ((next_new - *kara_new_ms).max(0) + 5) / 10;
+            *kara_old_ms = next_old;
+            *kara_new_ms += dur_cs * 10;
+            return Some(format!("\\{prefix}{dur_cs}"));
         }
     }
 

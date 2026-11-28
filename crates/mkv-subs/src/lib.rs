@@ -12,10 +12,10 @@ pub mod tracks;
 
 use thiserror::Error;
 
-pub use extract::{extract_tracks, preview_track, ExtractedTrack};
+pub use extract::{ExtractedTrack, extract_tracks, preview_track};
 pub use tracks::{
-    list_tracks, CompressionAlgo, ContentEncodingInfo, MkvMetadata, SubtitleCodec, TrackInfo,
-    TrackType,
+    CompressionAlgo, ContentEncodingInfo, MkvMetadata, SubtitleCodec, TrackInfo, TrackType,
+    list_tracks,
 };
 
 /// Errors returned by `mkv-subs`.
@@ -29,7 +29,9 @@ pub enum MkvError {
     MalformedEbml(String),
     #[error("track {0} not found in Matroska container")]
     TrackNotFound(u64),
-    #[error("track {track} uses unsupported subtitle codec `{codec}` (image subtitles cannot be converted to text)")]
+    #[error(
+        "track {track} uses unsupported subtitle codec `{codec}` (image subtitles cannot be converted to text)"
+    )]
     UnsupportedCodec { track: u64, codec: String },
     #[error("track {track} produced 0 subtitle events: {reason}")]
     EmptyTrack { track: u64, reason: String },

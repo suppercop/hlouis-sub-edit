@@ -14,7 +14,7 @@ use ass_core::{AssEvent, AssTime, EditCommand, EventKind, ScriptFile};
 use std::fmt::Write as _;
 use thiserror::Error;
 
-pub use cps::{count_text_metrics, event_metrics, CpsOptions, LineMetrics};
+pub use cps::{CpsOptions, LineMetrics, count_text_metrics, event_metrics};
 
 /// Errors returned by `edit-ops`.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -159,11 +159,7 @@ pub fn build_inserted_event(
         let s = cur.end();
         let e = if idx + 1 < count {
             let next_start = sec.get_event(idx + 1).map_or(s, AssEvent::start);
-            if next_start < s {
-                s
-            } else {
-                next_start
-            }
+            if next_start < s { s } else { next_start }
         } else {
             AssTime::from_cs(s.as_cs().saturating_add(default_cs))
         };
@@ -172,11 +168,7 @@ pub fn build_inserted_event(
         let e = cur.start();
         let s = if idx > 0 {
             let prev_end = sec.get_event(idx - 1).map_or(e, AssEvent::end);
-            if prev_end > e {
-                e
-            } else {
-                prev_end
-            }
+            if prev_end > e { e } else { prev_end }
         } else {
             AssTime::from_cs(e.as_cs().saturating_sub(default_cs))
         };
@@ -314,10 +306,10 @@ fn is_strictly_ascending_in_bounds(selected: &[usize], count: usize) -> bool {
         if idx >= count {
             return false;
         }
-        if let Some(p) = prev {
-            if idx <= p {
-                return false;
-            }
+        if let Some(p) = prev
+            && idx <= p
+        {
+            return false;
         }
         prev = Some(idx);
     }

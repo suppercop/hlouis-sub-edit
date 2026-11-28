@@ -1,8 +1,9 @@
 //! Criterion benchmark for parsing, serializing, and undo/redo on a 20,000-line ASS script.
 
-use ass_core::{parse_ass, serialize_ass, AssTime, EditCommand, UndoHistory};
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use ass_core::{AssTime, EditCommand, UndoHistory, parse_ass, serialize_ass};
+use criterion::{Criterion, criterion_group, criterion_main};
 use std::fmt::Write as _;
+use std::hint::black_box;
 
 fn generate_20k_ass_script() -> String {
     let mut out = String::with_capacity(2_400_000);

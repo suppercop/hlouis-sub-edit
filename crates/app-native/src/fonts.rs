@@ -1,7 +1,7 @@
 //! DirectWrite font availability and a synchronous libass [`SubtitleRenderer`].
 
 use app_core::media::{FontProvider, SubtitleBBox, SubtitleRenderer};
-use ass_core::{serialize_ass, ScriptFile};
+use ass_core::{ScriptFile, serialize_ass};
 use fonts::FontSpec;
 use fonts_dwrite::DWriteFontProvider;
 use render::AssSubRenderer;

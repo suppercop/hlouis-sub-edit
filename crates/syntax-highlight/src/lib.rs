@@ -597,19 +597,19 @@ pub fn format_grid_text_into(raw: &str, cfg: &GridDisplayConfig, out: &mut Strin
             let mut truncated = false;
 
             while pos < len {
-                if bytes[pos] == b'{' {
-                    if let Some(rel_close) = bytes[pos + 1..].iter().position(|&c| c == b'}') {
-                        if cfg.mode == TagDisplayMode::Simplify {
-                            if emitted_chars >= max_chars {
-                                truncated = true;
-                                break;
-                            }
-                            out.push(cfg.simplify_marker);
-                            emitted_chars += 1;
+                if bytes[pos] == b'{'
+                    && let Some(rel_close) = bytes[pos + 1..].iter().position(|&c| c == b'}')
+                {
+                    if cfg.mode == TagDisplayMode::Simplify {
+                        if emitted_chars >= max_chars {
+                            truncated = true;
+                            break;
                         }
-                        pos += rel_close + 2;
-                        continue;
+                        out.push(cfg.simplify_marker);
+                        emitted_chars += 1;
                     }
+                    pos += rel_close + 2;
+                    continue;
                 }
 
                 // Find next `{` (or end of string) and copy plain segment with char-limit check.
@@ -678,18 +678,22 @@ mod tests {
         let line = r"{comment\an8\kf45\pos(10,20)\clip(m 0 0 l 10 10)\bogus}Hi\N{\p1}m 0 0 l 5 5{\p0}ok{unclosed";
         let toks = tokenize(line);
 
-        assert!(toks
-            .iter()
-            .any(|t| t.kind == TokenKind::Comment && &line[t.start..t.end] == "comment"));
-        assert!(toks
-            .iter()
-            .any(|t| t.kind == TokenKind::TagName && &line[t.start..t.end] == r"\an"));
-        assert!(toks
-            .iter()
-            .any(|t| t.kind == TokenKind::KaraokeTag && &line[t.start..t.end] == r"\kf"));
-        assert!(toks
-            .iter()
-            .any(|t| t.kind == TokenKind::Escape && &line[t.start..t.end] == r"\N"));
+        assert!(
+            toks.iter()
+                .any(|t| t.kind == TokenKind::Comment && &line[t.start..t.end] == "comment")
+        );
+        assert!(
+            toks.iter()
+                .any(|t| t.kind == TokenKind::TagName && &line[t.start..t.end] == r"\an")
+        );
+        assert!(
+            toks.iter()
+                .any(|t| t.kind == TokenKind::KaraokeTag && &line[t.start..t.end] == r"\kf")
+        );
+        assert!(
+            toks.iter()
+                .any(|t| t.kind == TokenKind::Escape && &line[t.start..t.end] == r"\N")
+        );
         assert!(
             toks.iter()
                 .any(|t| t.kind == TokenKind::DrawingCommand
@@ -698,12 +702,14 @@ mod tests {
         assert!(toks.iter().any(
             |t| t.kind == TokenKind::DrawingCommand && &line[t.start..t.end] == "m 0 0 l 10 10"
         ));
-        assert!(toks
-            .iter()
-            .any(|t| t.kind == TokenKind::Error && &line[t.start..t.end] == r"\bogus"));
-        assert!(toks
-            .iter()
-            .any(|t| t.kind == TokenKind::Error && &line[t.start..t.end] == "{unclosed"));
+        assert!(
+            toks.iter()
+                .any(|t| t.kind == TokenKind::Error && &line[t.start..t.end] == r"\bogus")
+        );
+        assert!(
+            toks.iter()
+                .any(|t| t.kind == TokenKind::Error && &line[t.start..t.end] == "{unclosed")
+        );
     }
 
     #[test]
@@ -731,18 +737,22 @@ mod tests {
     fn tokenizes_tags_recursively_inside_t_transform() {
         let line = r"{\t(0,500,\fs60\1c&H00FF00&\clip(m 0 0 l 20 20))}Hi";
         let toks = tokenize(line);
-        assert!(toks
-            .iter()
-            .any(|t| t.kind == TokenKind::TagName && &line[t.start..t.end] == r"\t"));
-        assert!(toks
-            .iter()
-            .any(|t| t.kind == TokenKind::TagName && &line[t.start..t.end] == r"\fs"));
-        assert!(toks
-            .iter()
-            .any(|t| t.kind == TokenKind::TagValue && &line[t.start..t.end] == "60"));
-        assert!(toks
-            .iter()
-            .any(|t| t.kind == TokenKind::TagName && &line[t.start..t.end] == r"\1c"));
+        assert!(
+            toks.iter()
+                .any(|t| t.kind == TokenKind::TagName && &line[t.start..t.end] == r"\t")
+        );
+        assert!(
+            toks.iter()
+                .any(|t| t.kind == TokenKind::TagName && &line[t.start..t.end] == r"\fs")
+        );
+        assert!(
+            toks.iter()
+                .any(|t| t.kind == TokenKind::TagValue && &line[t.start..t.end] == "60")
+        );
+        assert!(
+            toks.iter()
+                .any(|t| t.kind == TokenKind::TagName && &line[t.start..t.end] == r"\1c")
+        );
         assert!(toks.iter().any(
             |t| t.kind == TokenKind::DrawingCommand && &line[t.start..t.end] == "m 0 0 l 20 20"
         ));

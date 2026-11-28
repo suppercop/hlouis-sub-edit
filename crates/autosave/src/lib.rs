@@ -14,7 +14,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -109,13 +109,13 @@ pub fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), AutosaveError> {
     fs::create_dir_all(parent).map_err(|e| classify_io_err(parent.to_path_buf(), e))?;
 
     // Fail fast if an existing target is marked read-only.
-    if let Ok(meta) = fs::metadata(dest) {
-        if meta.permissions().readonly() {
-            return Err(AutosaveError::ReadOnlyTarget {
-                path: dest.to_path_buf(),
-                source: std::io::Error::new(ErrorKind::PermissionDenied, "target is read-only"),
-            });
-        }
+    if let Ok(meta) = fs::metadata(dest)
+        && meta.permissions().readonly()
+    {
+        return Err(AutosaveError::ReadOnlyTarget {
+            path: dest.to_path_buf(),
+            source: std::io::Error::new(ErrorKind::PermissionDenied, "target is read-only"),
+        });
     }
 
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -225,13 +225,13 @@ impl Drop for SessionLock {
     fn drop(&mut self) {
         // Drop cannot return an error; a stale lock only triggers the (visible) recovery prompt
         // next start, so report it on stderr instead of ignoring it.
-        if let Err(e) = fs::remove_file(&self.lock_path) {
-            if e.kind() != ErrorKind::NotFound {
-                eprintln!(
-                    "autosave: could not remove session lock {}: {e}",
-                    self.lock_path.display()
-                );
-            }
+        if let Err(e) = fs::remove_file(&self.lock_path)
+            && e.kind() != ErrorKind::NotFound
+        {
+            eprintln!(
+                "autosave: could not remove session lock {}: {e}",
+                self.lock_path.display()
+            );
         }
     }
 }
@@ -511,15 +511,14 @@ fn prune_old_autosaves(
     {
         let entry = entry.map_err(|e| classify_io_err(autosave_dir.to_path_buf(), e))?;
         let path = entry.path();
-        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            if !name.starts_with('.')
-                && name.starts_with(&prefix)
-                && Path::new(name)
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("ass"))
-            {
-                files.push(path);
-            }
+        if let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && !name.starts_with('.')
+            && name.starts_with(&prefix)
+            && Path::new(name)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("ass"))
+        {
+            files.push(path);
         }
     }
 
@@ -529,13 +528,13 @@ fn prune_old_autosaves(
         let to_remove = files.len() - max_keep;
         let mut first_failure: Option<AutosaveError> = None;
         for old in &files[..to_remove] {
-            if let Err(e) = fs::remove_file(old) {
-                if first_failure.is_none() {
-                    first_failure = Some(AutosaveError::PruneFailed {
-                        path: old.clone(),
-                        source: e,
-                    });
-                }
+            if let Err(e) = fs::remove_file(old)
+                && first_failure.is_none()
+            {
+                first_failure = Some(AutosaveError::PruneFailed {
+                    path: old.clone(),
+                    source: e,
+                });
             }
         }
         if let Some(err) = first_failure {

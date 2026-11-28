@@ -1,7 +1,8 @@
 use audio_peaks::PeakBucket;
 use audio_view::TimelineMarkerIndex;
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use i18n_catalog::{Catalog, Locale};
+use std::hint::black_box;
 use theme::ThemeSpec;
 use ui_audio::{AudioColumnProvider, AudioPanelState, show_audio_panel};
 

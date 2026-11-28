@@ -1,7 +1,7 @@
 //! Matroska track metadata, `SeekHead`, `Info`, `Tracks`, and `Cues` parsing with no track-count limit.
 
-use crate::ebml::{id, EbmlReader};
 use crate::MkvError;
+use crate::ebml::{EbmlReader, id};
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 
@@ -126,6 +126,9 @@ pub struct MkvMetadata {
 }
 
 /// Lists all tracks in a Matroska stream with no track-count limit.
+///
+/// # Errors
+/// Returns [`MkvError`] if the Matroska container header or Tracks element is malformed.
 pub fn list_tracks<R: Read + Seek>(reader: R) -> Result<Vec<TrackInfo>, MkvError> {
     let mut ebml = EbmlReader::new(reader)?;
     let meta = read_metadata(&mut ebml, false)?;
@@ -234,45 +237,43 @@ pub(crate) fn read_metadata<R: Read + Seek>(
     }
 
     // 4. Follow SeekHead pointers for any metadata located after Clusters (e.g. Cues or late Tracks).
-    if !saw_info {
-        if let Some(&pos) = seek_targets.get(&id::INFO) {
-            if pos < segment_end {
-                reader.seek_to(pos)?;
-                if let Some(hdr) = reader.read_header(segment_end)? {
-                    if hdr.id == id::INFO {
-                        let end = hdr.end_pos().map_or(segment_end, |e| e.min(segment_end));
-                        if let Some(scale) = parse_info(reader, end)? {
-                            timestamp_scale_ns = scale;
-                        }
-                    }
-                }
+    if !saw_info
+        && let Some(&pos) = seek_targets.get(&id::INFO)
+        && pos < segment_end
+    {
+        reader.seek_to(pos)?;
+        if let Some(hdr) = reader.read_header(segment_end)?
+            && hdr.id == id::INFO
+        {
+            let end = hdr.end_pos().map_or(segment_end, |e| e.min(segment_end));
+            if let Some(scale) = parse_info(reader, end)? {
+                timestamp_scale_ns = scale;
             }
         }
     }
-    if !saw_tracks {
-        if let Some(&pos) = seek_targets.get(&id::TRACKS) {
-            if pos < segment_end {
-                reader.seek_to(pos)?;
-                if let Some(hdr) = reader.read_header(segment_end)? {
-                    if hdr.id == id::TRACKS {
-                        let end = hdr.end_pos().map_or(segment_end, |e| e.min(segment_end));
-                        parse_tracks(reader, end, &mut tracks)?;
-                    }
-                }
-            }
+    if !saw_tracks
+        && let Some(&pos) = seek_targets.get(&id::TRACKS)
+        && pos < segment_end
+    {
+        reader.seek_to(pos)?;
+        if let Some(hdr) = reader.read_header(segment_end)?
+            && hdr.id == id::TRACKS
+        {
+            let end = hdr.end_pos().map_or(segment_end, |e| e.min(segment_end));
+            parse_tracks(reader, end, &mut tracks)?;
         }
     }
-    if load_cues && !saw_cues {
-        if let Some(&pos) = seek_targets.get(&id::CUES) {
-            if pos < segment_end {
-                reader.seek_to(pos)?;
-                if let Some(hdr) = reader.read_header(segment_end)? {
-                    if hdr.id == id::CUES {
-                        let end = hdr.end_pos().map_or(segment_end, |e| e.min(segment_end));
-                        parse_cues(reader, end, segment_data_start, &mut cue_clusters_by_track)?;
-                    }
-                }
-            }
+    if load_cues
+        && !saw_cues
+        && let Some(&pos) = seek_targets.get(&id::CUES)
+        && pos < segment_end
+    {
+        reader.seek_to(pos)?;
+        if let Some(hdr) = reader.read_header(segment_end)?
+            && hdr.id == id::CUES
+        {
+            let end = hdr.end_pos().map_or(segment_end, |e| e.min(segment_end));
+            parse_cues(reader, end, segment_data_start, &mut cue_clusters_by_track)?;
         }
     }
 
@@ -301,11 +302,11 @@ fn parse_seek_head<R: Read + Seek>(
                 let sub_end = sub.end_pos().map_or(elem_end, |e| e.min(elem_end));
                 match sub.id {
                     id::SEEK_ID => {
-                        if let Some(sz) = sub.size {
-                            if sz <= 4 {
-                                let v = reader.read_uint(sz)?;
-                                target_id = u32::try_from(v).ok();
-                            }
+                        if let Some(sz) = sub.size
+                            && sz <= 4
+                        {
+                            let v = reader.read_uint(sz)?;
+                            target_id = u32::try_from(v).ok();
                         }
                     }
                     id::SEEK_POSITION => {
@@ -317,10 +318,10 @@ fn parse_seek_head<R: Read + Seek>(
                 }
                 reader.seek_to(sub_end)?;
             }
-            if let (Some(tid), Some(rp)) = (target_id, rel_pos) {
-                if let Some(abs) = segment_data_start.checked_add(rp) {
-                    out.entry(tid).or_insert(abs);
-                }
+            if let (Some(tid), Some(rp)) = (target_id, rel_pos)
+                && let Some(abs) = segment_data_start.checked_add(rp)
+            {
+                out.entry(tid).or_insert(abs);
             }
         }
         reader.seek_to(elem_end)?;
@@ -335,10 +336,10 @@ fn parse_info<R: Read + Seek>(
     let mut scale = None;
     while let Some(hdr) = reader.read_header(end)? {
         let elem_end = hdr.end_pos().map_or(end, |e| e.min(end));
-        if hdr.id == id::TIMESTAMP_SCALE {
-            if let Some(sz) = hdr.size {
-                scale = Some(reader.read_uint(sz)?);
-            }
+        if hdr.id == id::TIMESTAMP_SCALE
+            && let Some(sz) = hdr.size
+        {
+            scale = Some(reader.read_uint(sz)?);
         }
         reader.seek_to(elem_end)?;
     }
@@ -352,10 +353,10 @@ fn parse_tracks<R: Read + Seek>(
 ) -> Result<(), MkvError> {
     while let Some(hdr) = reader.read_header(end)? {
         let elem_end = hdr.end_pos().map_or(end, |e| e.min(end));
-        if hdr.id == id::TRACK_ENTRY {
-            if let Some(track) = parse_track_entry(reader, elem_end)? {
-                tracks.push(track);
-            }
+        if hdr.id == id::TRACK_ENTRY
+            && let Some(track) = parse_track_entry(reader, elem_end)?
+        {
+            tracks.push(track);
         }
         reader.seek_to(elem_end)?;
     }
@@ -569,12 +570,12 @@ fn parse_cues<R: Read + Seek>(
                         }
                         reader.seek_to(pos_end)?;
                     }
-                    if let (Some(t), Some(rel)) = (track, cluster_rel) {
-                        if let Some(abs) = segment_data_start.checked_add(rel) {
-                            let list = out.entry(t).or_default();
-                            if list.last() != Some(&abs) {
-                                list.push(abs);
-                            }
+                    if let (Some(t), Some(rel)) = (track, cluster_rel)
+                        && let Some(abs) = segment_data_start.checked_add(rel)
+                    {
+                        let list = out.entry(t).or_default();
+                        if list.last() != Some(&abs) {
+                            list.push(abs);
                         }
                     }
                 }

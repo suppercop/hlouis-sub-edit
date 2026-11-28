@@ -1274,10 +1274,10 @@ fn encode_key_name(name: &str) -> Option<u16> {
 }
 
 fn decode_key_name(code: u16, vietnamese: bool) -> String {
-    if (32..127).contains(&code) {
-        if let Ok(b) = u8::try_from(code) {
-            return char::from(b).to_string();
-        }
+    if (32..127).contains(&code)
+        && let Ok(b) = u8::try_from(code)
+    {
+        return char::from(b).to_string();
     }
     match code {
         256 => (if vietnamese { "Phím cách" } else { "Space" }).to_owned(),
@@ -1389,14 +1389,14 @@ impl CommandRegistry {
     /// mapped to a different command in that same context.
     pub fn bind(&mut self, context: HotkeyContext, chord: KeyChord, command_id: &str) {
         let table = &mut self.bindings[context as usize];
-        if let Some(prev) = table.get(&chord) {
-            if prev != command_id {
-                self.conflicts.push(HotkeyConflict {
-                    context,
-                    chord,
-                    commands: vec![prev.clone(), command_id.to_owned()],
-                });
-            }
+        if let Some(prev) = table.get(&chord)
+            && prev != command_id
+        {
+            self.conflicts.push(HotkeyConflict {
+                context,
+                chord,
+                commands: vec![prev.clone(), command_id.to_owned()],
+            });
         }
         table.insert(chord, command_id.to_owned());
     }
@@ -1434,15 +1434,15 @@ impl CommandRegistry {
         if let Some(cmd) = self.bindings[context as usize].get(&chord) {
             return Some(cmd.as_str());
         }
-        if context != HotkeyContext::Default {
-            if let Some(cmd) = self.bindings[HotkeyContext::Default as usize].get(&chord) {
-                return Some(cmd.as_str());
-            }
+        if context != HotkeyContext::Default
+            && let Some(cmd) = self.bindings[HotkeyContext::Default as usize].get(&chord)
+        {
+            return Some(cmd.as_str());
         }
-        if context != HotkeyContext::Always {
-            if let Some(cmd) = self.bindings[HotkeyContext::Always as usize].get(&chord) {
-                return Some(cmd.as_str());
-            }
+        if context != HotkeyContext::Always
+            && let Some(cmd) = self.bindings[HotkeyContext::Always as usize].get(&chord)
+        {
+            return Some(cmd.as_str());
         }
         None
     }

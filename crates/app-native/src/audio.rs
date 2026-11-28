@@ -7,7 +7,7 @@ use audio_cache::{AudioCache, AudioCacheConfig};
 use audio_out::{AudioOutput, PcmSource};
 use audio_peaks::{PeakBucket, WaveformPyramid};
 use media::{
-    track_types, AudioProvider as _, BestSourceAudio, BestSourceOptions, IndexStore, MediaError,
+    AudioProvider as _, BestSourceAudio, BestSourceOptions, IndexStore, MediaError, track_types,
 };
 use spectrum::{ColorLut, SpectrumCache, SpectrumColorScheme, SpectrumQuality};
 use std::cell::RefCell;

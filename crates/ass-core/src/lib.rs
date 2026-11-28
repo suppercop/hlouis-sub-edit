@@ -17,8 +17,8 @@ pub mod time;
 
 use thiserror::Error;
 
-pub use charset::{decode_bytes, DetectedEncoding};
-pub use history::{EditCommand, EventTimeChange, UndoHistory, DEFAULT_MAX_HISTORY_BYTES};
+pub use charset::{DetectedEncoding, decode_bytes};
+pub use history::{DEFAULT_MAX_HISTORY_BYTES, EditCommand, EventTimeChange, UndoHistory};
 pub use model::{
     AssEvent, AssStyle, EventEntry, EventKind, EventsSection, KeyValueEntry, KeyValueSection,
     LineEnding, RawSection, ScriptFile, Section, StyleEntry, StylesSection,
@@ -27,9 +27,9 @@ pub use parser::{parse_ass, parse_ass_bytes};
 pub use serializer::{serialize_ass, serialize_ass_bytes};
 pub use srt::{parse_srt, parse_srt_bytes, write_srt};
 pub use tags::{
+    EscapeKind, KaraokeKind, OverrideItem, OverrideTag, RawOverrideItem, TagArgs, TextBlock,
     parse_karaoke_tag, parse_tag_args, parse_text_blocks, scan_override_block,
-    serialize_text_blocks, EscapeKind, KaraokeKind, OverrideItem, OverrideTag, RawOverrideItem,
-    TagArgs, TextBlock,
+    serialize_text_blocks,
 };
 pub use time::AssTime;
 
