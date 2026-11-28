@@ -194,6 +194,10 @@ pub fn show_preferences_dialog(
                     ui.checkbox(&mut settings.audio.spectrum, "Default to Spectrum mode");
                     ui.checkbox(&mut settings.audio.medusa_hotkeys, "Enable Medusa numpad hotkeys");
                     ui.checkbox(&mut settings.audio.auto_commit, "Auto-commit timing changes");
+                    ui.checkbox(
+                        &mut settings.audio.smart_timing,
+                        "Smart timing (snap new/untimed lines to speech)",
+                    );
                     ui.separator();
                     ui.checkbox(
                         &mut settings.audio.auto_snap_keyframes,

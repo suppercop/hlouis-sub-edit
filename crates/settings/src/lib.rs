@@ -168,6 +168,8 @@ pub struct AudioPrefs {
     pub auto_snap_keyframes: bool,
     pub snap_to_lines: bool,
     pub snap_distance_px: u32,
+    /// Smart timing: snap newly inserted or untimed lines to the next speech segment via VAD.
+    pub smart_timing: bool,
 }
 
 impl Default for AudioPrefs {
@@ -186,6 +188,7 @@ impl Default for AudioPrefs {
             auto_snap_keyframes: true,
             snap_to_lines: true,
             snap_distance_px: 10,
+            smart_timing: true,
         }
     }
 }

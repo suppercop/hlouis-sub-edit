@@ -110,6 +110,8 @@ pub struct EditorApp {
     pub renderer: Box<dyn SubtitleRenderer>,
     pub fonts: Box<dyn FontProvider>,
     pub spellcheck: spellcheck::AsyncSpellChecker,
+    /// Off-UI-thread voice activity detection cache for smart timing (cached per audio file).
+    pub vad_cache: timing_controller::AsyncVadCache,
     last_audio_inactive_line: Option<usize>,
     spell_sync: spell_sync::SpellSync,
     /// Creates native video/audio providers (None = pure-Rust fallbacks only).
@@ -164,6 +166,7 @@ impl EditorApp {
             renderer: Box::new(PlainTextBoxRenderer),
             fonts,
             spellcheck: spellcheck::AsyncSpellChecker::with_bundled(),
+            vad_cache: timing_controller::AsyncVadCache::new(),
             last_audio_inactive_line: None,
             spell_sync: spell_sync::SpellSync::default(),
             factory: None,
@@ -400,6 +403,9 @@ impl EditorApp {
         let markers = TimelineMarkerIndex::new(Vec::new(), Vec::new());
         self.shell.attach_audio(dur, markers);
         self.audio = Some(Box::new(wav));
+        self.audio_path = Some(wav_path.to_path_buf());
+        self.vad_cache.clear();
+        self.maybe_kickoff_vad_for_audio();
         Ok(())
     }
 
@@ -542,23 +548,46 @@ impl EditorApp {
                     .events_section()
                     .map_or(0, ass_core::EventsSection::event_count);
                 let (new_idx, cmd) = if count == 0 {
-                    let ev = build_inserted_event(
+                    let mut ev = build_inserted_event(
                         self.shell.doc.script(),
                         0,
                         true,
                         self.shell.settings.timing.default_duration_ms,
                     );
+                    if let Some(snapped) = self.smart_time_after(0) {
+                        ev.set_start(AssTime::from_ms_rounded(
+                            snapped.start_ms.max(0).cast_unsigned(),
+                        ));
+                        ev.set_end(AssTime::from_ms_rounded(
+                            snapped.end_ms.max(0).cast_unsigned(),
+                        ));
+                    }
                     let cmd = insert_before(self.shell.doc.script(), 0, ev)
                         .map_err(|e| AppError::Edit(e.to_string()))?;
                     (0, cmd)
                 } else {
                     let target_idx = active.min(count - 1);
-                    let ev = build_inserted_event(
+                    let prev_end_ms = self
+                        .shell
+                        .doc
+                        .script()
+                        .events_section()
+                        .and_then(|s| s.get_event(target_idx))
+                        .map_or(0, |e| i64::from(e.end().as_cs()) * 10);
+                    let mut ev = build_inserted_event(
                         self.shell.doc.script(),
                         target_idx,
                         true,
                         self.shell.settings.timing.default_duration_ms,
                     );
+                    if let Some(snapped) = self.smart_time_after(prev_end_ms) {
+                        ev.set_start(AssTime::from_ms_rounded(
+                            snapped.start_ms.max(0).cast_unsigned(),
+                        ));
+                        ev.set_end(AssTime::from_ms_rounded(
+                            snapped.end_ms.max(0).cast_unsigned(),
+                        ));
+                    }
                     let cmd = insert_after(self.shell.doc.script(), target_idx, ev)
                         .map_err(|e| AppError::Edit(e.to_string()))?;
                     (target_idx + 1, cmd)
@@ -887,6 +916,13 @@ impl EditorApp {
                         .map_err(|e| AppError::Document(e.to_string()))?;
                     self.sync_ui_from_doc();
                 }
+            }
+            "audio/commit/next" => {
+                let prev_end_ms = self.shell.audio.active_selection.end_ms.max(0);
+                self.execute_command("audio/commit")?;
+                let next_idx = active + 1;
+                self.select_line(next_idx);
+                self.apply_smart_timing_to_untimed_line(next_idx, prev_end_ms);
             }
             _ => {
                 if !visual_tools_bridge::try_run_visual_command(self, cmd_id) {

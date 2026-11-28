@@ -324,13 +324,13 @@ impl AudioPanelState {
         let wave_rms = brighten_color(wave_peak, 34);
         let zero_line_col = blend_color(bg_base, rgba(palette.border), 0.42);
 
-        // Perceptual eye-comfort stops used when spectrum mode falls back to peak columns.
+        // Eye-comfort high-contrast stops matching the STFT spectrum palette.
         let stops: [Color32; 5] = [
-            Color32::from_rgb(18, 34, 62),
-            Color32::from_rgb(26, 78, 108),
-            Color32::from_rgb(64, 132, 126),
-            Color32::from_rgb(176, 136, 74),
-            Color32::from_rgb(226, 206, 168),
+            Color32::from_rgb(10, 18, 42),
+            Color32::from_rgb(20, 68, 122),
+            Color32::from_rgb(56, 182, 188),
+            Color32::from_rgb(164, 232, 208),
+            Color32::from_rgb(242, 244, 210),
         ];
 
         let max_y_f = (height_px - 1) as f32;
@@ -495,8 +495,16 @@ fn brighten_color(c: Color32, amount: u8) -> Color32 {
 fn role_color(role: ColorRole, pal: &Palette) -> Color32 {
     match role {
         ColorRole::SelectionFill => {
-            let s = rgba(pal.audio_selection);
-            Color32::from_rgba_unmultiplied(s.r(), s.g(), s.b(), 82)
+            // Clearly visible translucent indigo-violet highlight over dark spectra (Aegisub-style),
+            // or boosted theme selection tint on light backgrounds.
+            let bg_luma =
+                u16::from(pal.audio_bg.r) + u16::from(pal.audio_bg.g) + u16::from(pal.audio_bg.b);
+            if bg_luma < 384 {
+                Color32::from_rgba_unmultiplied(96, 68, 198, 102)
+            } else {
+                let s = rgba(pal.audio_selection);
+                Color32::from_rgba_unmultiplied(s.r(), s.g(), s.b(), 112)
+            }
         }
         ColorRole::VideoFrameArea => rgba(pal.audio_selection),
         ColorRole::InactiveFill => {
@@ -2352,8 +2360,8 @@ mod tests {
                 vis.end_ms - vis.start_ms >= 6_000,
                 "visible span too small: {vis:?}"
             );
-            let sel_rgb = ui_theme::rgba(pal.audio_selection);
-            let sel = Color32::from_rgba_unmultiplied(sel_rgb.r(), sel_rgb.g(), sel_rgb.b(), 82);
+            let sel = role_color(ColorRole::SelectionFill, &pal);
+            assert!(sel.a() >= 96, "selection overlay must be clearly visible");
             let has_fill = shapes.iter().any(|s| {
                 matches!(s, egui::epaint::Shape::Rect(r) if r.fill == sel && r.rect.width() > 20.0)
             });

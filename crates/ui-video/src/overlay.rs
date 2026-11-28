@@ -1057,27 +1057,53 @@ pub fn paint_visual_overlay_impl(
 
     match state.active_tool {
         ActiveVisualTool::Cross => {
-            let center = if let Some([sx, sy]) = state.overlay.hover_script_pos {
-                state.overlay.script_to_screen(video_rect, sx, sy)
-            } else {
-                video_rect.center()
-            };
-            let cx = snap_px(center.x, pixels_per_point);
-            let cy = snap_px(center.y, pixels_per_point);
-            painter.line_segment(
-                [
-                    Pos2::new(video_rect.left(), cy),
-                    Pos2::new(video_rect.right(), cy),
-                ],
-                cross_stroke,
-            );
-            painter.line_segment(
-                [
-                    Pos2::new(cx, video_rect.top()),
-                    Pos2::new(cx, video_rect.bottom()),
-                ],
-                cross_stroke,
-            );
+            // Aegisub Standard mode: draw crosshair + script coordinates ONLY while hovering
+            // over the video frame; draw nothing when the pointer leaves.
+            if let Some([sx, sy]) = state.overlay.hover_script_pos {
+                let center = state.overlay.script_to_screen(video_rect, sx, sy);
+                if video_rect.contains(center) {
+                    let cx = snap_px(center.x, pixels_per_point);
+                    let cy = snap_px(center.y, pixels_per_point);
+                    painter.line_segment(
+                        [
+                            Pos2::new(video_rect.left(), cy),
+                            Pos2::new(video_rect.right(), cy),
+                        ],
+                        cross_stroke,
+                    );
+                    painter.line_segment(
+                        [
+                            Pos2::new(cx, video_rect.top()),
+                            Pos2::new(cx, video_rect.bottom()),
+                        ],
+                        cross_stroke,
+                    );
+                    #[allow(clippy::cast_possible_truncation)]
+                    let label = format!("{}, {}", sx.round() as i64, sy.round() as i64);
+                    let galley = painter.layout_no_wrap(
+                        label,
+                        egui::FontId::monospace(11.0),
+                        Color32::from_rgb(245, 245, 248),
+                    );
+                    let pad = Vec2::new(4.0, 2.0);
+                    let box_size = galley.size() + pad * 2.0;
+                    let mut lx = cx + 8.0;
+                    if lx + box_size.x > video_rect.right() - 2.0 {
+                        lx = (cx - 8.0 - box_size.x).max(video_rect.left() + 2.0);
+                    }
+                    let mut ly = cy + 8.0;
+                    if ly + box_size.y > video_rect.bottom() - 2.0 {
+                        ly = (cy - 8.0 - box_size.y).max(video_rect.top() + 2.0);
+                    }
+                    let bg_rect = Rect::from_min_size(Pos2::new(lx, ly), box_size);
+                    painter.rect_filled(
+                        bg_rect,
+                        2.0,
+                        Color32::from_rgba_unmultiplied(16, 18, 24, 210),
+                    );
+                    painter.galley(bg_rect.min + pad, galley, Color32::WHITE);
+                }
+            }
         }
         ActiveVisualTool::Drag => {
             if state.overlay.has_move {

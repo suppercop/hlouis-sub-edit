@@ -9,8 +9,14 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod vad;
+
 use ass_core::{AssEvent, AssTime, EditCommand, ScriptFile};
 use keyframes::{TimeType, Timecodes};
+pub use vad::{
+    detect_speech_segments, detect_speech_segments_i16, snap_next_speech_segment, AsyncVadCache,
+    SpeechSegment, VadConfig,
+};
 
 /// Which inactive lines' markers are displayed on the audio timeline (mirrors Aegisub
 /// `Audio/Inactive Lines Display Mode`).

@@ -154,19 +154,20 @@ fn green_color(t: f32) -> Rgba8 {
     }
 }
 
-/// Modern perceptual, eye-comfort colour ramp: smooth luminance progression without harsh
-/// pure-white glare or saturated neon clipping, gently anchored to the theme's `audio_bg`.
+/// Eye-comfort high-contrast colour ramp: true deep dark noise floor so background silence stays
+/// black/near-black, rising steeply into crisp indigo/cobalt, bright cyan-mint harmonics, and
+/// soft luminous ice-cream peaks without harsh glare.
 fn perceptual_color(t: f32, palette: &Palette) -> Rgba8 {
     let t = t.clamp(0.0, 1.0);
-    // Floor integrates subtly with dark/eye-comfort backgrounds while keeping deep contrast.
-    let floor = lerp_rgba(Rgba8::rgb(11, 15, 26), palette.audio_bg, 0.25);
+    // Keep the noise floor truly dark even on tinted themes so speech harmonics pop cleanly.
+    let floor = lerp_rgba(Rgba8::rgb(4, 6, 12), palette.audio_bg, 0.12);
     let stops: [(f32, Rgba8); 6] = [
         (0.00, floor),
-        (0.24, Rgba8::rgb(18, 34, 62)),
-        (0.48, Rgba8::rgb(26, 78, 108)),
-        (0.72, Rgba8::rgb(64, 132, 126)),
-        (0.88, Rgba8::rgb(176, 136, 74)),
-        (1.00, Rgba8::rgb(226, 206, 168)),
+        (0.18, Rgba8::rgb(10, 18, 42)),
+        (0.42, Rgba8::rgb(20, 68, 122)),
+        (0.68, Rgba8::rgb(56, 182, 188)),
+        (0.86, Rgba8::rgb(164, 232, 208)),
+        (1.00, Rgba8::rgb(242, 244, 210)),
     ];
     for w in stops.windows(2) {
         let (t0, c0) = w[0];
@@ -566,7 +567,7 @@ impl RealtimeSpectrumRenderer {
         F: FnMut(usize, usize, &mut Vec<i16>),
     {
         self.auto_samples_scratch.clear();
-        let probes = 24usize.min(spec.width_px).max(1);
+        let probes = 32usize.min(spec.width_px).max(1);
         let span_ms = (spec.end_ms - spec.start_ms).max(1) as f64;
         let sr_f = f64::from(spec.sample_rate.max(1));
 
@@ -576,24 +577,26 @@ impl RealtimeSpectrumRenderer {
             let center_s = ((t_ms.max(0.0) * sr_f) / 1_000.0) as usize;
             self.compute_column_db(center_s, read_samples);
             for &db in &self.bin_db[1..] {
-                if db > -105.0 {
+                if db > -110.0 {
                     self.auto_samples_scratch.push(db);
                 }
             }
         }
 
         if self.auto_samples_scratch.len() < 16 {
-            self.auto_db_floor = -84.0;
+            self.auto_db_floor = -72.0;
             self.auto_db_ceil = -16.0;
             return;
         }
         self.auto_samples_scratch.sort_unstable_by(f32::total_cmp);
         let n = self.auto_samples_scratch.len();
-        let p15 = self.auto_samples_scratch[(n * 15) / 100];
-        let p99 = self.auto_samples_scratch[(n * 99) / 100];
+        // Pin the per-clip 55th-percentile ambient noise floor to dark 0.0 so background noise
+        // stays truly dark while speech formants and harmonics span the bright upper range.
+        let p55 = self.auto_samples_scratch[(n * 55) / 100];
+        let p995 = self.auto_samples_scratch[((n * 995) / 1000).min(n - 1)];
 
-        let floor = (p15 - 6.0).clamp(SPECTRUM_MIN_DBFS, -48.0);
-        let ceil = (p99 + 10.0).clamp(floor + 36.0, SPECTRUM_MAX_DBFS);
+        let floor = p55.clamp(SPECTRUM_MIN_DBFS, -32.0);
+        let ceil = (p995 + 2.0).clamp(floor + 28.0, SPECTRUM_MAX_DBFS);
         self.auto_db_floor = floor;
         self.auto_db_ceil = ceil;
     }
@@ -647,7 +650,7 @@ impl RealtimeSpectrumRenderer {
                 let (b0, b1, alpha) = self.row_bins[y];
                 let db = self.bin_db[b0] * (1.0 - alpha) + self.bin_db[b1] * alpha;
                 let linear = ((db + boost_db - floor_db) * inv_span).clamp(0.0, 1.0);
-                let norm = linear.powf(1.55);
+                let norm = linear.powf(2.1);
                 let idx = (norm * 255.0) as usize;
                 out_rgba[y * spec.width_px + x] = lut.normal[idx.min(255)];
             }
@@ -835,5 +838,78 @@ mod tests {
             &mut out,
         );
         assert_eq!(calls, 8);
+    }
+
+    #[test]
+    fn realtime_spectrum_keeps_noise_floor_dark_and_harmonics_bright() {
+        let sr = 48_000u32;
+        let len = sr as usize; // 1 second
+        let mut seed = 42u32;
+        let pcm: Vec<i16> = (0..len)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = ((seed >> 8) as f32 / 8_388_608.0 - 1.0) * 0.015;
+                let t = i as f32 / sr as f32;
+                // Speech burst in middle (0.3..0.7s) at 440/880/1320 Hz; quiet noise outside.
+                let sig = if (0.3..0.7).contains(&t) {
+                    0.35 * (2.0 * PI * 440.0 * t).sin()
+                        + 0.20 * (2.0 * PI * 880.0 * t).sin()
+                        + 0.12 * (2.0 * PI * 1320.0 * t).sin()
+                } else {
+                    0.0
+                };
+                ((sig + noise).clamp(-1.0, 1.0) * 32_767.0) as i16
+            })
+            .collect();
+        let pal = theme::palette(ThemeSpec::Dark);
+        let lut = ColorLut::build(SpectrumColorScheme::Perceptual, &pal);
+        let mut renderer = RealtimeSpectrumRenderer::new(512);
+        let spec = SpectrumViewportSpec {
+            start_ms: 0,
+            end_ms: 1000,
+            width_px: 120,
+            height_px: 64,
+            sample_rate: sr,
+            v_zoom: 1.0,
+        };
+        let mut out = vec![Rgba8::rgb(0, 0, 0); spec.width_px * spec.height_px];
+        renderer.render_columns_range_with(
+            spec,
+            0..spec.width_px,
+            &lut,
+            |s0, count, dst| {
+                dst.clear();
+                let s1 = (s0 + count).min(pcm.len());
+                if s0 < s1 {
+                    dst.extend_from_slice(&pcm[s0..s1]);
+                }
+            },
+            &mut out,
+        );
+        // Quiet region (x = 10, t ~ 83 ms) should be dark across most rows.
+        let mut quiet_dark = 0usize;
+        for y in 0..spec.height_px {
+            let px = out[y * spec.width_px + 10];
+            if u16::from(px.r) + u16::from(px.g) + u16::from(px.b) < 75 {
+                quiet_dark += 1;
+            }
+        }
+        assert!(
+            quiet_dark > spec.height_px * 3 / 4,
+            "expected dark noise floor in quiet column, got {quiet_dark}/{}",
+            spec.height_px
+        );
+        // Active harmonic region (x = 60, t ~ 500 ms) must have bright harmonic peaks.
+        let peak_luma = (0..spec.height_px)
+            .map(|y| {
+                let px = out[y * spec.width_px + 60];
+                (u16::from(px.r) + u16::from(px.g) + u16::from(px.b)) / 3
+            })
+            .max()
+            .unwrap_or(0);
+        assert!(
+            peak_luma >= 130,
+            "expected bright speech harmonic, got {peak_luma}"
+        );
     }
 }
