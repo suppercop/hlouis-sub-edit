@@ -84,26 +84,35 @@ impl std::fmt::Debug for CachedGridRowGalleys {
 
 const SPELL_ERROR_COLOUR: Color32 = Color32::from_rgb(224, 52, 52);
 
-/// Horizontal extents `(x0, x1, soft)` of every flagged span inside `galley` (single row).
-fn spell_underlines(
+/// Populates horizontal extents `(x0, x1, soft)` of every flagged span inside `galley`
+/// (reusing `out` and walking UTF-8 char offsets in a single forward pass).
+fn fill_spell_underlines(
     txt: &str,
     spans: &[SpellSpan],
     galley: &egui::Galley,
-) -> Vec<(f32, f32, bool)> {
-    let mut out = Vec::with_capacity(spans.len());
+    out: &mut Vec<(f32, f32, bool)>,
+) {
+    out.clear();
+    let mut prev_byte = 0usize;
+    let mut prev_char = 0usize;
     for sp in spans {
         let start = sp.range.start.min(txt.len());
         let end = sp.range.end.min(txt.len());
         if end <= start || !txt.is_char_boundary(start) || !txt.is_char_boundary(end) {
             continue;
         }
-        let c0 = txt[..start].chars().count();
+        let c0 = if start >= prev_byte {
+            prev_char + txt[prev_byte..start].chars().count()
+        } else {
+            txt[..start].chars().count()
+        };
         let c1 = c0 + txt[start..end].chars().count();
+        prev_byte = end;
+        prev_char = c1;
         let x0 = galley.pos_from_cursor(egui::text::CCursor::new(c0)).min.x;
         let x1 = galley.pos_from_cursor(egui::text::CCursor::new(c1)).min.x;
         out.push((x0, x1, sp.soft));
     }
-    out
 }
 
 /// Action emitted by the subtitle grid (mouse/keyboard selection or context menu).
@@ -146,6 +155,8 @@ pub struct SpellSpan {
 #[derive(Debug, Clone)]
 struct RowSpell {
     spans: Vec<SpellSpan>,
+    galley_ptr: usize,
+    underlines: Vec<(f32, f32, bool)>,
 }
 
 /// Spell-check underline state of the grid (filled by `app-core`, painted by the Text column).
@@ -169,12 +180,16 @@ impl GridSpell {
             if r.spans != spans {
                 r.spans.clear();
                 r.spans.extend_from_slice(spans);
+                r.galley_ptr = 0;
+                r.underlines.clear();
             }
         } else {
             self.rows.insert(
                 row,
                 RowSpell {
                     spans: spans.to_vec(),
+                    galley_ptr: 0,
+                    underlines: Vec::new(),
                 },
             );
         }
@@ -1245,12 +1260,20 @@ pub fn show_subtitle_grid(
                         let gx = cx + 4.0;
                         let gy = cy - gsize.y * 0.5;
                         if state.spell.enabled
-                            && let Some(rs) = state.spell.rows.get(&row_idx)
+                            && let Some(rs) = state.spell.rows.get_mut(&row_idx)
                         {
+                            let gptr = std::sync::Arc::as_ptr(&cell_galley) as usize;
+                            if rs.galley_ptr != gptr {
+                                fill_spell_underlines(
+                                    &row.display_text,
+                                    &rs.spans,
+                                    &cell_galley,
+                                    &mut rs.underlines,
+                                );
+                                rs.galley_ptr = gptr;
+                            }
                             let uy = snap_px(row_rect.bottom() - 3.0, ppp);
-                            for (x0, x1, soft) in
-                                spell_underlines(&row.display_text, &rs.spans, &cell_galley)
-                            {
+                            for &(x0, x1, soft) in &rs.underlines {
                                 let stroke = if soft {
                                     Stroke::new(1.0, soft_col)
                                 } else {

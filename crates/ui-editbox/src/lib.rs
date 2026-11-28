@@ -60,7 +60,25 @@ struct CachedEditGalley {
     use_monospace: bool,
     pal_sig: [u32; 9],
     generation: u64,
+    spell_sig: u64,
     galley: Arc<Galley>,
+}
+
+#[inline]
+fn spell_errors_sig(errors: &[SpellErrorInfo]) -> u64 {
+    if errors.is_empty() {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for e in errors {
+        h ^= e.start as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        h ^= e.end as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        h ^= u64::from(e.soft);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 impl std::fmt::Debug for CachedEditGalley {
@@ -1391,16 +1409,17 @@ pub fn show_edit_box(
     } else {
         &[]
     };
+    let spell_sig = spell_errors_sig(active_spell);
     let output = {
         let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
             let s = text.as_str();
             let wrap_bits = wrap_width.to_bits();
-            if active_spell.is_empty()
-                && let Some(ref c) = galley_cache
+            if let Some(ref c) = galley_cache
                 && c.generation == generation
                 && c.wrap_width_bits == wrap_bits
                 && c.use_monospace == use_monospace
                 && c.pal_sig == pal_sig
+                && c.spell_sig == spell_sig
                 && c.text == s
             {
                 return Arc::clone(&c.galley);
@@ -1422,6 +1441,7 @@ pub fn show_edit_box(
                 old.use_monospace = use_monospace;
                 old.pal_sig = pal_sig;
                 old.generation = generation;
+                old.spell_sig = spell_sig;
                 old.galley = Arc::clone(&g);
                 old
             } else {
@@ -1431,14 +1451,11 @@ pub fn show_edit_box(
                     use_monospace,
                     pal_sig,
                     generation,
+                    spell_sig,
                     galley: Arc::clone(&g),
                 }
             };
-            if active_spell.is_empty() {
-                galley_cache = Some(cached_text);
-            } else {
-                galley_cache = None;
-            }
+            galley_cache = Some(cached_text);
             g
         };
 

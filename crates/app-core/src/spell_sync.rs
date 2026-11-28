@@ -3,21 +3,32 @@
 //!
 //! An unchanged frame costs one `try_recv` and a handful of integer compares: grid rows are only
 //! re-requested when they scroll into view, their text changes, or the dictionary / language /
-//! tone-style revision changes, and results are applied per delivered row.
+//! tone-style revision changes, and rapid typing on the active line is debounced so background
+//! spell-check work never contends with keystroke frames.
 
 use crate::EditorApp;
 use spellcheck::{MisspelledSpan, SpanKind, SpellLanguage, ToneStyle};
 use std::ops::Range;
+use std::time::{Duration, Instant};
 use ui_editbox::{SpellContextAction, SpellErrorInfo};
 use ui_grid::SpellSpan;
 
 /// Grid rows are checked under `GRID_KEY_BASE + row` so they never collide with the active line.
 pub(crate) const GRID_KEY_BASE: usize = 1_000_000_000;
 
-/// Language + tone style resolved from settings / `[Script Info]`, cached per document revision.
+/// Debounce window before queueing a background spell-check while actively typing on the same line.
+const ACTIVE_TYPING_DEBOUNCE: Duration = Duration::from_millis(150);
+
+/// Debounce window before queueing a newly scrolled viewport so rapid scrolling does not flood
+/// the background spell-check worker.
+const GRID_SCROLL_DEBOUNCE: Duration = Duration::from_millis(80);
+
+/// Language + tone style resolved from settings / `[Script Info]`, cached without per-keystroke
+/// allocations or `RwLock` acquisitions.
 #[derive(Debug, Clone)]
 struct ResolvedCfg {
-    doc_rev: u64,
+    info_lang_src: Option<String>,
+    info_tone_src: Option<String>,
     lang_src: String,
     tone_src: String,
     lang: SpellLanguage,
@@ -28,7 +39,11 @@ struct ResolvedCfg {
 #[derive(Debug, Default)]
 pub(crate) struct SpellSync {
     active_key: Option<(usize, u64, u64)>,
+    active_last_idx: Option<usize>,
+    active_dirty_since: Option<Instant>,
+    active_grid_pending: bool,
     grid_key: Option<(Range<usize>, u64)>,
+    grid_pending_vis: Option<(Range<usize>, Instant)>,
     cfg: Option<ResolvedCfg>,
     updated: Vec<usize>,
     dirty: Vec<usize>,
@@ -39,7 +54,10 @@ impl SpellSync {
     /// Forces the next frame to refresh the edit box and the whole visible grid.
     pub(crate) fn reset_keys(&mut self) {
         self.active_key = None;
+        self.active_dirty_since = None;
+        self.active_grid_pending = false;
         self.grid_key = None;
+        self.grid_pending_vis = None;
     }
 }
 
@@ -74,24 +92,34 @@ impl EditorApp {
         self.shell.active_tone_style()
     }
 
-    /// Refreshes the cached language/tone pair when the document or the settings changed.
+    /// Refreshes the cached language/tone pair only when `[Script Info]` overrides or settings
+    /// actually changed (zero allocations and zero `RwLock` traffic during normal typing).
     fn refresh_cfg(&mut self) {
-        let doc_rev = self.shell.doc.revision();
+        let info = self.shell.doc.script().script_info();
+        let info_lang = info.and_then(|i| i.get("Spellcheck Language"));
+        let info_tone = info.and_then(|i| i.get("Spellcheck Tone Style"));
         let sc = &self.shell.settings.spellcheck;
         let fresh = self.spell_sync.cfg.as_ref().is_some_and(|c| {
-            c.doc_rev == doc_rev && c.lang_src == sc.language && c.tone_src == sc.tone_style
+            c.info_lang_src.as_deref() == info_lang
+                && c.info_tone_src.as_deref() == info_tone
+                && c.lang_src == sc.language
+                && c.tone_src == sc.tone_style
         });
         if fresh {
             return;
         }
+        let prev_tone = self.spell_sync.cfg.as_ref().map(|c| c.tone);
         let cfg = ResolvedCfg {
-            doc_rev,
+            info_lang_src: info_lang.map(str::to_owned),
+            info_tone_src: info_tone.map(str::to_owned),
             lang_src: sc.language.clone(),
             tone_src: sc.tone_style.clone(),
             lang: self.active_spell_language(),
             tone: self.active_tone_style(),
         };
-        self.spellcheck.set_tone_style(cfg.tone);
+        if prev_tone != Some(cfg.tone) {
+            self.spellcheck.set_tone_style(cfg.tone);
+        }
         self.spell_sync.cfg = Some(cfg);
     }
 
@@ -140,9 +168,37 @@ impl EditorApp {
             self.shell.doc.commit_id(),
             self.spellcheck.dict_rev(),
         );
-        if !active_arrived && self.spell_sync.active_key == Some(key) {
+        let switched_line = self.spell_sync.active_last_idx != Some(active_idx);
+        let key_changed = self.spell_sync.active_key != Some(key);
+
+        if !active_arrived && !key_changed && self.spell_sync.active_dirty_since.is_none() {
             return;
         }
+
+        // During rapid typing on the same active line, debounce background queueing so the
+        // worker thread does not churn on intermediate keystrokes or contend with UI frames.
+        if !active_arrived && key_changed && !switched_line {
+            self.spell_sync.active_key = Some(key);
+            self.spell_sync.active_dirty_since = Some(Instant::now());
+            self.spell_sync.active_grid_pending = true;
+            if !self.shell.editbox.spell_errors.is_empty() {
+                self.shell.editbox.spell_errors.clear();
+            }
+            return;
+        }
+
+        if let Some(since) = self.spell_sync.active_dirty_since
+            && !active_arrived
+            && !switched_line
+        {
+            if since.elapsed() < ACTIVE_TYPING_DEBOUNCE {
+                return;
+            }
+            self.spell_sync.active_dirty_since = None;
+        } else if switched_line {
+            self.spell_sync.active_dirty_since = None;
+        }
+
         let Some(cfg) = self.spell_sync.cfg.take() else {
             return;
         };
@@ -154,17 +210,18 @@ impl EditorApp {
         out.extend(spans.iter().map(to_info));
         self.spell_sync.cfg = Some(cfg);
         self.spell_sync.active_key = Some(key);
+        self.spell_sync.active_last_idx = Some(active_idx);
     }
 
-    fn sync_grid_spell(&mut self) {
+    fn sync_grid_spell(&mut self, active_idx: usize) {
         let Some(cfg) = self.spell_sync.cfg.take() else {
             return;
         };
-        self.sync_grid_spell_with(&cfg.lang);
+        self.sync_grid_spell_with(&cfg.lang, active_idx);
         self.spell_sync.cfg = Some(cfg);
     }
 
-    fn sync_grid_spell_with(&mut self, lang: &SpellLanguage) {
+    fn sync_grid_spell_with(&mut self, lang: &SpellLanguage, active_idx: usize) {
         let vis = self.shell.grid.spell.last_visible_range.clone();
         let all_dirty = self.shell.grid.spell.take_all_dirty();
         let mut dirty = std::mem::take(&mut self.spell_sync.dirty);
@@ -174,15 +231,48 @@ impl EditorApp {
             self.spell_sync.dirty = dirty;
             return;
         }
+        let defer_active = self.spell_sync.active_dirty_since.is_some();
+        if !defer_active && self.spell_sync.active_grid_pending {
+            self.spell_sync.active_grid_pending = false;
+            if vis.contains(&active_idx) {
+                self.refresh_grid_row(active_idx, lang);
+            }
+        }
         let grid_key = (vis.clone(), self.spellcheck.dict_rev());
-        if all_dirty || self.spell_sync.grid_key.as_ref() != Some(&grid_key) {
+        let viewport_changed = self.spell_sync.grid_key.as_ref() != Some(&grid_key);
+        if all_dirty || (viewport_changed && self.spell_sync.grid_key.is_none()) {
+            self.spell_sync.grid_pending_vis = None;
             for row in vis.clone() {
+                if defer_active && row == active_idx {
+                    continue;
+                }
                 self.refresh_grid_row(row, lang);
             }
             self.spell_sync.grid_key = Some(grid_key);
+        } else if viewport_changed {
+            // Debounce scroll viewport changes so rapid scrolling / jumps do not flood the worker.
+            let ready = match &self.spell_sync.grid_pending_vis {
+                Some((pending_vis, since)) if *pending_vis == vis => {
+                    since.elapsed() >= GRID_SCROLL_DEBOUNCE
+                }
+                _ => {
+                    self.spell_sync.grid_pending_vis = Some((vis.clone(), Instant::now()));
+                    false
+                }
+            };
+            if ready {
+                self.spell_sync.grid_pending_vis = None;
+                for row in vis.clone() {
+                    if defer_active && row == active_idx {
+                        continue;
+                    }
+                    self.refresh_grid_row(row, lang);
+                }
+                self.spell_sync.grid_key = Some(grid_key);
+            }
         } else {
             for &row in &dirty {
-                if vis.contains(&row) {
+                if vis.contains(&row) && !(defer_active && row == active_idx) {
                     self.refresh_grid_row(row, lang);
                 }
             }
@@ -221,7 +311,7 @@ impl EditorApp {
         let active_arrived = arrived && updated.contains(&active_idx);
         self.spell_sync.updated = updated;
         self.sync_active_line_spell(active_idx, active_arrived);
-        self.sync_grid_spell();
+        self.sync_grid_spell(active_idx);
     }
 
     /// Synchronously populates spell-check underlines for the active line and currently visible
@@ -269,6 +359,10 @@ impl EditorApp {
             self.shell.doc.commit_id(),
             self.spellcheck.dict_rev(),
         ));
+        self.spell_sync.active_last_idx = Some(active_idx);
+        self.spell_sync.active_dirty_since = None;
+        self.spell_sync.active_grid_pending = false;
+        self.spell_sync.grid_pending_vis = None;
         self.spell_sync.grid_key = Some((vis.start..end, self.spellcheck.dict_rev()));
     }
 }

@@ -13,7 +13,7 @@ pub use tokenize::{WordToken, extract_words};
 pub use tone::{ToneChange, ToneStyle, convert_word, find_tone_changes, normalize_tone_marks};
 
 use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 use std::path::Path;
 use std::sync::{Arc, RwLock, mpsc};
 use std::thread;
@@ -446,26 +446,35 @@ impl SpellChecker {
     }
 }
 
-struct CheckRequest {
+/// Cache key for a checked subtitle line: `(line_idx, text_hash, language, dict_rev, max_suggestions)`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SpellCacheKey {
     line_idx: usize,
-    fingerprint: u64,
-    text: String,
+    text_hash: u64,
     lang: SpellLanguage,
+    dict_rev: u64,
     max_suggestions: usize,
 }
 
+const MAX_CACHE_ENTRIES: usize = 4096;
+
+struct CheckRequest {
+    key: SpellCacheKey,
+    text: String,
+}
+
 struct CheckResponse {
-    line_idx: usize,
-    fingerprint: u64,
+    key: SpellCacheKey,
     spans: Vec<MisspelledSpan>,
 }
 
-/// Non-blocking off-UI-thread spell checker with a per-line cache so typing latency is unaffected.
+/// Non-blocking off-UI-thread spell checker with a per-line cache keyed by
+/// `(line index, text hash, language)` so typing latency is unaffected.
 pub struct AsyncSpellChecker {
     checker: Arc<RwLock<SpellChecker>>,
     req_tx: mpsc::Sender<CheckRequest>,
     res_rx: mpsc::Receiver<CheckResponse>,
-    cache: HashMap<usize, (u64, Vec<MisspelledSpan>)>,
+    cache: HashMap<SpellCacheKey, Vec<MisspelledSpan>>,
     in_flight: HashMap<usize, u64>,
     dict_rev: u64,
 }
@@ -482,19 +491,35 @@ impl AsyncSpellChecker {
         let _ = thread::Builder::new()
             .name("hlouis-spellcheck".to_owned())
             .spawn(move || {
-                while let Ok(req) = req_rx.recv() {
-                    let spans = worker_checker.read().map_or_default(|c| {
-                        c.check_line(&req.text, &req.lang, req.max_suggestions)
-                    });
-                    if res_tx
-                        .send(CheckResponse {
-                            line_idx: req.line_idx,
-                            fingerprint: req.fingerprint,
-                            spans,
-                        })
-                        .is_err()
-                    {
-                        break;
+                let mut pending: Vec<CheckRequest> = Vec::with_capacity(32);
+                while let Ok(first) = req_rx.recv() {
+                    pending.clear();
+                    pending.push(first);
+                    // Drain queued requests and coalesce duplicates per line_idx so rapid typing
+                    // never wastes CPU on obsolete intermediate keystrokes.
+                    while let Ok(next) = req_rx.try_recv() {
+                        if let Some(slot) = pending
+                            .iter_mut()
+                            .find(|r| r.key.line_idx == next.key.line_idx)
+                        {
+                            *slot = next;
+                        } else {
+                            pending.push(next);
+                        }
+                    }
+                    for req in pending.drain(..) {
+                        let spans = worker_checker.read().map_or_default(|c| {
+                            c.check_line(&req.text, &req.key.lang, req.key.max_suggestions)
+                        });
+                        if res_tx
+                            .send(CheckResponse {
+                                key: req.key,
+                                spans,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
                     }
                 }
             });
@@ -550,12 +575,17 @@ impl AsyncSpellChecker {
     pub fn poll_results_collect(&mut self, updated_lines: &mut Vec<usize>) -> bool {
         let mut updated = false;
         while let Ok(res) = self.res_rx.try_recv() {
-            updated_lines.push(res.line_idx);
-            if self.in_flight.get(&res.line_idx) == Some(&res.fingerprint) {
-                self.in_flight.remove(&res.line_idx);
+            let line_idx = res.key.line_idx;
+            updated_lines.push(line_idx);
+            if self.in_flight.get(&line_idx) == Some(&res.key.text_hash) {
+                self.in_flight.remove(&line_idx);
             }
-            self.cache
-                .insert(res.line_idx, (res.fingerprint, res.spans));
+            if res.key.dict_rev == self.dict_rev {
+                if self.cache.len() >= MAX_CACHE_ENTRIES {
+                    self.cache.clear();
+                }
+                self.cache.insert(res.key, res.spans);
+            }
             updated = true;
         }
         updated
@@ -583,20 +613,22 @@ impl AsyncSpellChecker {
         lang: &SpellLanguage,
         max_suggestions: usize,
     ) -> Option<&[MisspelledSpan]> {
-        let fp = fingerprint_line(ass_text, lang, self.dict_rev, max_suggestions);
-        if let Some((cached_fp, _)) = self.cache.get(&line_idx)
-            && *cached_fp == fp
-        {
-            return self.cache.get(&line_idx).map(|(_, spans)| spans.as_slice());
+        let text_hash = hash_text_fnv1a(ass_text);
+        let key = SpellCacheKey {
+            line_idx,
+            text_hash,
+            lang: lang.clone(),
+            dict_rev: self.dict_rev,
+            max_suggestions,
+        };
+        if self.cache.contains_key(&key) {
+            return self.cache.get(&key).map(Vec::as_slice);
         }
-        if self.in_flight.get(&line_idx) != Some(&fp) {
-            self.in_flight.insert(line_idx, fp);
+        if self.in_flight.get(&line_idx) != Some(&text_hash) {
+            self.in_flight.insert(line_idx, text_hash);
             let _ = self.req_tx.send(CheckRequest {
-                line_idx,
-                fingerprint: fp,
+                key,
                 text: ass_text.to_owned(),
-                lang: lang.clone(),
-                max_suggestions,
             });
         }
         None
@@ -610,14 +642,26 @@ impl AsyncSpellChecker {
         lang: &SpellLanguage,
         max_suggestions: usize,
     ) -> &[MisspelledSpan] {
-        let fp = fingerprint_line(ass_text, lang, self.dict_rev, max_suggestions);
-        let spans = self
-            .checker
-            .read()
-            .map_or_default(|c| c.check_line(ass_text, lang, max_suggestions));
-        self.in_flight.remove(&line_idx);
-        self.cache.insert(line_idx, (fp, spans));
-        self.cache.get(&line_idx).map_or(&[], |(_, s)| s.as_slice())
+        let text_hash = hash_text_fnv1a(ass_text);
+        let key = SpellCacheKey {
+            line_idx,
+            text_hash,
+            lang: lang.clone(),
+            dict_rev: self.dict_rev,
+            max_suggestions,
+        };
+        if !self.cache.contains_key(&key) {
+            let spans = self
+                .checker
+                .read()
+                .map_or_default(|c| c.check_line(ass_text, lang, max_suggestions));
+            self.in_flight.remove(&line_idx);
+            if self.cache.len() >= MAX_CACHE_ENTRIES {
+                self.cache.clear();
+            }
+            self.cache.insert(key.clone(), spans);
+        }
+        self.cache.get(&key).map_or(&[], Vec::as_slice)
     }
 
     /// Adds a word to the persistent user dictionary and invalidates the cache.
@@ -672,13 +716,14 @@ impl AsyncSpellChecker {
     }
 }
 
-fn fingerprint_line(text: &str, lang: &SpellLanguage, dict_rev: u64, max_sug: usize) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    dict_rev.hash(&mut h);
-    lang.hash(&mut h);
-    max_sug.hash(&mut h);
-    text.hash(&mut h);
-    h.finish()
+#[inline]
+fn hash_text_fnv1a(text: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in text.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 #[cfg(test)]
@@ -837,6 +882,26 @@ mod tests {
         assert!(
             found,
             "background spellcheck worker did not deliver cached result"
+        );
+    }
+
+    #[test]
+    fn cache_is_keyed_by_line_index_text_hash_and_language() {
+        let mut async_checker = AsyncSpellChecker::with_bundled();
+        let line = "This subtitl is wrong.";
+        let en = async_checker.check_sync_cached(7, line, &SpellLanguage::En, 0);
+        assert_eq!(en.len(), 1);
+        let none = async_checker.check_sync_cached(7, line, &SpellLanguage::None, 0);
+        assert!(none.is_empty());
+        // Switching back to English hits the cached entry immediately without re-queueing.
+        let hit = async_checker.get_or_queue_ready(7, line, &SpellLanguage::En, 0);
+        assert!(hit.is_some());
+        assert_eq!(hit.map(<[MisspelledSpan]>::len), Some(1));
+        // Different line index misses until checked.
+        assert!(
+            async_checker
+                .get_or_queue_ready(8, line, &SpellLanguage::En, 0)
+                .is_none()
         );
     }
 }
