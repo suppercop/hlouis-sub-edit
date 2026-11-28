@@ -66,14 +66,6 @@ jobs:
       - uses: ./.github/actions/setup-rust-native
         with:
           cache-prefix: bench
-      - name: Restore main benchmark baseline
-        if: github.ref != 'refs/heads/main'
-        uses: actions/cache/restore@v4
-        with:
-          path: target/criterion
-          key: bench-baseline-v1-${{ runner.os }}-${{ github.event.pull_request.base.sha || github.sha }}
-          restore-keys: |
-            bench-baseline-v1-${{ runner.os }}-
       - name: Run Criterion benchmarks and check regressions + CI ceilings
         shell: pwsh
         run: |
@@ -87,6 +79,9 @@ jobs:
           }
           $pkgArgs = @($pkgSpec -split '\s+' | Where-Object { $_ -ne '' })
           Write-Host "Benchmarking scope: $($pkgArgs -join ' ')"
+          if (Test-Path "target/criterion") {
+              Remove-Item -Recurse -Force "target/criterion"
+          }
           if ($isMain) {
               cargo bench @pkgArgs --bench '*' -- --save-baseline main
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -113,9 +108,107 @@ jobs:
                   }
               }
           } else {
+              # Measure base and PR on the exact same runner to eliminate cross-runner hardware variance.
+              $repoRoot = (Get-Location).Path
+              $parentDir = Split-Path -Parent $repoRoot
+              $baseWorktree = Join-Path $parentDir "base-bench-wt"
+              $baseTargetDir = Join-Path $parentDir "base-bench-target"
+              $baseSha = "${{ github.event.pull_request.base.sha }}"
+              if ([string]::IsNullOrWhiteSpace($baseSha)) {
+                  $baseSha = "origin/$baseRef"
+              }
+              $null = git cat-file -e "$baseSha^{commit}" 2>$null
+              if ($LASTEXITCODE -ne 0) {
+                  $baseSha = "origin/$baseRef"
+              }
+              Write-Host "Measuring base commit '$baseSha' on the same runner in worktree '$baseWorktree'..."
+
+              if (Test-Path $baseWorktree) {
+                  git worktree remove --force $baseWorktree 2>$null
+                  if (Test-Path $baseWorktree) { Remove-Item -Recurse -Force $baseWorktree }
+              }
+              if (Test-Path $baseTargetDir) {
+                  Remove-Item -Recurse -Force $baseTargetDir
+              }
+
+              $nativeJunction = $null
+              try {
+                  git worktree add --detach $baseWorktree $baseSha
+                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+                  $srcNative = Join-Path $repoRoot ".native"
+                  if (Test-Path $srcNative) {
+                      $nativeJunction = Join-Path $baseWorktree ".native"
+                      if (-not (Test-Path $nativeJunction)) {
+                          New-Item -ItemType Junction -Path $nativeJunction -Target $srcNative | Out-Null
+                      }
+                  }
+
+                  # Filter PR package list to crates that exist with [[bench]] in the base commit
+                  # so PRs adding a new benchmarked crate do not fail the base run.
+                  $basePkgArgs = @()
+                  if ($pkgArgs -contains "--workspace") {
+                      $basePkgArgs = @("--workspace")
+                  } else {
+                      $baseBenchPkgs = New-Object System.Collections.Generic.HashSet[string]
+                      foreach ($toml in Get-ChildItem -Path (Join-Path $baseWorktree "crates") -Filter "Cargo.toml" -Depth 1) {
+                          $rawToml = Get-Content -Raw $toml.FullName
+                          if ($rawToml -notmatch '\[\[bench\]\]') { continue }
+                          if ($rawToml -match '(?m)^\s*name\s*=\s*"([^"]+)"') {
+                              [void]$baseBenchPkgs.Add($Matches[1])
+                          }
+                      }
+                      for ($i = 0; $i -lt $pkgArgs.Count; $i++) {
+                          if ($pkgArgs[$i] -eq "-p" -and ($i + 1) -lt $pkgArgs.Count) {
+                              $pkg = $pkgArgs[$i + 1]
+                              if ($baseBenchPkgs.Contains($pkg)) {
+                                  $basePkgArgs += "-p"
+                                  $basePkgArgs += $pkg
+                              } else {
+                                  Write-Host "Skipping new crate '$pkg' in base worktree (not present with [[bench]] at $baseSha)."
+                              }
+                              $i++
+                          }
+                      }
+                  }
+
+                  if ($basePkgArgs.Count -gt 0) {
+                      Write-Host "Base benchmarking scope: $($basePkgArgs -join ' ')"
+                      $prevTargetDir = $env:CARGO_TARGET_DIR
+                      Push-Location $baseWorktree
+                      try {
+                          $env:CARGO_TARGET_DIR = $baseTargetDir
+                          cargo bench @basePkgArgs --bench '*' -- --save-baseline main
+                          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                      } finally {
+                          Pop-Location
+                          if ($null -eq $prevTargetDir) {
+                              Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+                          } else {
+                              $env:CARGO_TARGET_DIR = $prevTargetDir
+                          }
+                      }
+                      $baseCriterion = Join-Path $baseTargetDir "criterion"
+                      if (Test-Path $baseCriterion) {
+                          New-Item -ItemType Directory -Force -Path "target" | Out-Null
+                          Copy-Item -Recurse -Force $baseCriterion "target/criterion"
+                      }
+                  } else {
+                      Write-Host "No overlapping benchmarked crates in base commit; skipping base run."
+                  }
+              } finally {
+                  if ($nativeJunction -and (Test-Path $nativeJunction)) {
+                      (Get-Item -Force $nativeJunction).Delete()
+                  }
+                  git worktree remove --force $baseWorktree 2>$null
+                  if (Test-Path $baseTargetDir) {
+                      Remove-Item -Recurse -Force $baseTargetDir -ErrorAction SilentlyContinue
+                  }
+              }
+
               cargo bench @pkgArgs --bench '*' -- --save-baseline pr
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-              # Retry once if ceiling exceeded (runner noise), then hard-fail on second breach.
+              # Retry once if regression or ceiling check failed (runner noise), then hard-fail on second breach.
               for ($attempt = 1; $attempt -le 2; $attempt++) {
                   try {
                       ./scripts/compare-benches.ps1 `
@@ -129,8 +222,8 @@ jobs:
                       break
                   } catch {
                       if ($attempt -eq 1) {
-                          Write-Host "::warning::Bench ceiling check failed on first attempt: $_"
-                          Write-Host "Retrying benchmark run once to filter runner noise..."
+                          Write-Host "::warning::Bench check failed on first attempt: $_"
+                          Write-Host "Retrying PR benchmark run once to filter runner noise..."
                           cargo bench @pkgArgs --bench '*' -- --save-baseline pr
                           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
                       } else {
@@ -139,12 +232,6 @@ jobs:
                   }
               }
           }
-      - name: Save main benchmark baseline cache
-        if: github.ref == 'refs/heads/main'
-        uses: actions/cache/save@v4
-        with:
-          path: target/criterion
-          key: bench-baseline-v1-${{ runner.os }}-${{ github.sha }}
       - name: Upload benchmark results artifact
         if: always()
         uses: actions/upload-artifact@v4
