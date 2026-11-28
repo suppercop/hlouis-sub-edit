@@ -1,7 +1,9 @@
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use egui::{Pos2, Rect, Vec2};
 use theme::ThemeSpec;
-use ui_video::{ActiveVisualTool, VideoPanelState, paint_visual_overlay};
+use ui_video::{
+    ActiveVisualTool, VideoPanelState, drag_vector_clip_vertex_step, paint_visual_overlay,
+};
 use visual_tools::Vec2 as V2;
 
 fn bench_ui_video(c: &mut Criterion) {
@@ -22,6 +24,27 @@ fn bench_ui_video(c: &mut Criterion) {
 
     c.bench_function("ui_video_overlay_500_point_clip", |b| {
         b.iter(|| {
+            let out = ctx.run_ui(raw_input.clone(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let painter = ui.painter_at(vr);
+                    paint_visual_overlay(&painter, vr, 1920.0, 1080.0, &mut state, &pal, 1.0);
+                });
+            });
+            black_box(out.shapes.len());
+        });
+    });
+
+    // Dragging a vertex on a 500-point vector clip (hit/update + tag serialize + paint <= 1 ms).
+    state.dragging_vertex = Some(250);
+    let mut tick = 0u32;
+    c.bench_function("ui_video_drag_500_point_vector_clip", |b| {
+        b.iter(|| {
+            tick = tick.wrapping_add(1);
+            let px = vr.left() + 120.0 + (f32::from((tick % 200) as u16) * 1.5);
+            let py = vr.top() + 140.0 + ((f32::from((tick % 100) as u16) * 0.06).sin() * 40.0);
+            let moved = drag_vector_clip_vertex_step(&mut state, vr, Pos2::new(px, py));
+            black_box(moved);
+            black_box(state.overlay.vclip_tag_scratch.len());
             let out = ctx.run_ui(raw_input.clone(), |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
                     let painter = ui.painter_at(vr);

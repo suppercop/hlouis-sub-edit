@@ -5,9 +5,11 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod hotkeys_editor;
+
 use aegisub_config::import_config_json;
 use commands::CommandRegistry;
-use egui::{ScrollArea, Ui};
+use egui::Ui;
 use i18n_catalog::Catalog;
 use settings::{AppSettings, HiddenTagMarker, ThemeMode};
 use std::fs;
@@ -60,6 +62,7 @@ pub struct PreferencesDialogState {
     pub active_page: PrefsPage,
     pub aegisub_config_path: PathBuf,
     pub hotkey_filter: String,
+    pub hotkey_editor: hotkeys_editor::HotkeyEditorState,
     pub import_status: Option<String>,
 }
 
@@ -69,6 +72,7 @@ impl Default for PreferencesDialogState {
             active_page: PrefsPage::General,
             aegisub_config_path: default_aegisub_config_path(),
             hotkey_filter: String::new(),
+            hotkey_editor: hotkeys_editor::HotkeyEditorState::default(),
             import_status: None,
         }
     }
@@ -124,7 +128,7 @@ pub fn show_preferences_dialog(
     state: &mut PreferencesDialogState,
     settings: &mut AppSettings,
     theme_ctl: &mut ThemeController,
-    commands: &CommandRegistry,
+    commands: &mut CommandRegistry,
     catalog: &Catalog,
 ) -> PrefsDialogAction {
     let mut action = PrefsDialogAction::None;
@@ -327,19 +331,13 @@ pub fn show_preferences_dialog(
                     );
                 }
                 PrefsPage::Hotkeys => {
-                    ui.heading(catalog.get("prefs-page-hotkeys").unwrap_or("Hotkeys"));
-                    ui.text_edit_singleline(&mut state.hotkey_filter);
-                    let q = state.hotkey_filter.to_ascii_lowercase();
-                    ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
-                        for cmd in commands::COMMANDS.iter().take(64) {
-                            if q.is_empty() || cmd.id.to_ascii_lowercase().contains(&q) {
-                                ui.label(format!("{} — {}", cmd.id, cmd.ftl_name));
-                            }
-                        }
-                        if !commands.conflicts().is_empty() {
-                            ui.label(format!("Conflicts detected: {}", commands.conflicts().len()));
-                        }
-                    });
+                    hotkeys_editor::show_hotkeys_editor_page(
+                        ui,
+                        &mut state.hotkey_filter,
+                        &mut state.hotkey_editor,
+                        commands,
+                        catalog,
+                    );
                 }
                 PrefsPage::Backup => {
                     ui.heading(
@@ -415,7 +413,7 @@ mod tests {
         assert_eq!(settings.audio.lead_out_ms, 350);
 
         let mut theme_ctl = ThemeController::new(ThemeSpec::Dark, FontConfig::default());
-        let commands = CommandRegistry::new_default();
+        let mut commands = CommandRegistry::new_default();
         let cat = Catalog::for_locale(Locale::En);
         let mut state = PreferencesDialogState {
             aegisub_config_path: cfg_path,
@@ -431,7 +429,7 @@ mod tests {
                     &mut state,
                     &mut settings,
                     &mut theme_ctl,
-                    &commands,
+                    &mut commands,
                     &cat,
                 );
             });

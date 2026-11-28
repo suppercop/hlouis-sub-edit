@@ -1,0 +1,410 @@
+//! Extra Aegisub 3.5.1 tool dialogs (`egui 0.37`) for Patch 68b:
+//! - Attachments Manager (embedded `[Fonts]` and `[Graphics]`: attach, extract, delete)
+//! - Missing Fonts Check (missing fonts only, via [`FontAvailability`] / `FontProvider`)
+//! - Charset Detection + Choose Encoding dialog
+//! - Paste-Over dialog (`edit_ops::PasteOverMask`)
+//! - Sort Lines dialog (`edit_ops::SortKey`)
+
+#![forbid(unsafe_code)]
+#![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+pub mod attachments;
+pub mod encoding;
+pub mod export;
+pub mod fonts_check;
+pub mod paste_over;
+pub mod sort;
+pub mod split_cursor;
+pub mod video_details;
+pub mod ycbcr_mismatch;
+
+pub use attachments::{
+    AttachmentEntry, AttachmentKind, AttachmentsAction, AttachmentsDialogState, ass_uudecode,
+    ass_uuencode, attach_bytes, build_attach_command, build_delete_attachment_command,
+    delete_attachment, extract_attachment_bytes, list_attachments, show_attachments_manager,
+};
+pub use encoding::{
+    CharsetInspection, ChooseEncodingAction, ChooseEncodingState, ENCODING_CHOICES, decode_viscii,
+    decode_with_encoding, inspect_charset, show_choose_encoding,
+};
+pub use export::{
+    CleanScriptInfoConfig, ExportDialogAction, ExportDialogState, ExportFormat, ExportOptions,
+    ExportSummary, FramerateTransformConfig, FramerateTransformMode, build_exported_script,
+    build_exported_script_with_timecodes, export_script_to_path,
+    export_script_to_path_with_timecodes, export_script_to_string,
+    export_script_to_string_with_timecodes, show_export_dialog,
+};
+pub use fonts_check::{FontAvailability, FontsCheckAction, FontsCheckState, show_fonts_check};
+pub use paste_over::{PasteOverAction, PasteOverState, show_paste_over};
+pub use sort::{SortDialogAction, SortDialogState, show_sort_dialog};
+pub use split_cursor::resolve_split_byte_offset;
+pub use video_details::{VideoDetailsInfo, show_video_details};
+pub use ycbcr_mismatch::{
+    YCbCrMismatchAction, YCbCrMismatchInfo, build_set_ycbcr_command, detect_ycbcr_mismatch,
+    show_ycbcr_mismatch,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ass_core::ScriptFile;
+    use egui::Vec2;
+    use egui_kittest::Harness;
+    use i18n_catalog::{Catalog, Locale};
+    use std::path::PathBuf;
+    use theme::{BaseTheme, ThemeSpec};
+    use ui_theme::{FontConfig, ThemeController};
+
+    struct TestFontProvider;
+    impl FontAvailability for TestFontProvider {
+        fn has_font(&self, family: &str) -> bool {
+            family.eq_ignore_ascii_case("Arial")
+        }
+    }
+
+    fn sample_script() -> ScriptFile {
+        ass_core::parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n\
+             [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\
+             Style: Fancy,MissingFontPro,42,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1\n\n\
+             [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Hello Tiếng Việt\n\
+             Dialogue: 0,0:00:04.00,0:00:06.00,Fancy,,0,0,0,,Sign text\n",
+        )
+        .value
+    }
+
+    #[test]
+    fn attachments_uuencode_attach_extract_delete_roundtrip() {
+        for len in [0usize, 1, 2, 3, 4, 61, 128, 255] {
+            let payload: Vec<u8> = (0..len).map(|i| ((i * 37) % 256) as u8).collect();
+            let lines = ass_uuencode(&payload);
+            let decoded = ass_uudecode(&lines).expect("uudecode");
+            assert_eq!(decoded, payload);
+        }
+
+        let mut script = sample_script();
+        let font_bytes = b"OTTO\x00\x01font-data-payload-1234567890";
+        let gfx_bytes = b"\x89PNG\r\n\x1a\ngraphic-bytes";
+        attach_bytes(
+            &mut script,
+            AttachmentKind::Font,
+            "MyFont_0.ttf",
+            font_bytes,
+        );
+        attach_bytes(&mut script, AttachmentKind::Graphic, "logo.png", gfx_bytes);
+
+        let entries = list_attachments(&script);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(
+            extract_attachment_bytes(&script, AttachmentKind::Font, "MyFont_0.ttf")
+                .expect("extract font"),
+            font_bytes
+        );
+        assert_eq!(
+            extract_attachment_bytes(&script, AttachmentKind::Graphic, "logo.png")
+                .expect("extract graphic"),
+            gfx_bytes
+        );
+
+        assert!(delete_attachment(
+            &mut script,
+            AttachmentKind::Font,
+            "MyFont_0.ttf"
+        ));
+        assert_eq!(list_attachments(&script).len(), 1);
+        assert!(delete_attachment(
+            &mut script,
+            AttachmentKind::Graphic,
+            "logo.png"
+        ));
+        assert_eq!(list_attachments(&script).len(), 0);
+    }
+
+    #[test]
+    fn charset_inspection_detects_utf8_certain_and_non_utf8_unsure() {
+        let utf8 = inspect_charset(
+            "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Tiếng Việt".as_bytes(),
+        );
+        assert!(utf8.is_certain);
+        assert_eq!(utf8.detected.name, "UTF-8");
+
+        // Clean multi-byte Shift-JIS -> confident auto-open without prompting
+        let sjis_bytes: &[u8] = &[0x82, 0xB1, 0x82, 0xF1, 0x82, 0xC9, 0x82, 0xBF, 0x82, 0xCD];
+        let sjis = inspect_charset(sjis_bytes);
+        assert!(sjis.is_certain);
+        assert_eq!(sjis.detected.name, "Shift_JIS");
+
+        // Single-byte ambiguous Latin without BOM -> unsure -> prompt user
+        let latin = inspect_charset(b"Caf\xe9");
+        assert!(!latin.is_certain);
+
+        // VISCII decoding (RFC 1456): 0xF0 = 'đ', 0xAA = 'ế'
+        let (viscii_text, viscii_err) = decode_with_encoding(&[0xF0, 0xAA], "VISCII");
+        assert!(!viscii_err);
+        assert_eq!(viscii_text, "đế");
+
+        let mut st = ChooseEncodingState::from_bytes(
+            PathBuf::from("episode.ass"),
+            sjis_bytes.to_vec(),
+            sjis.detected.name,
+        );
+        "Shift_JIS".clone_into(&mut st.selected_encoding);
+        st.refresh_preview();
+        assert_eq!(
+            st.preview_lines.first().map(String::as_str),
+            Some("こんにちは")
+        );
+    }
+
+    #[test]
+    fn fonts_check_reports_missing_fonts_only() {
+        let script = sample_script();
+        let mut st = FontsCheckState::default();
+        st.run_check(&script, &TestFontProvider);
+        let rep = st.report.as_ref().expect("report");
+        assert_eq!(rep.used_fonts.len(), 2);
+        assert_eq!(rep.missing_fonts.len(), 1);
+        assert_eq!(rep.missing_fonts[0].spec.family, "MissingFontPro");
+        assert_eq!(rep.missing_glyphs.len(), 0);
+    }
+
+    #[test]
+    fn kittest_all_68b_dialogs_render_100_and_200_dpi_in_all_themes() {
+        let mut script = sample_script();
+        attach_bytes(&mut script, AttachmentKind::Font, "Sample.ttf", b"fontdata");
+        let catalog = Catalog::for_locale(Locale::En);
+        let configs: &[(Vec2, f32)] = &[
+            (Vec2::new(560.0, 420.0), 1.0),
+            (Vec2::new(560.0, 420.0), 2.0),
+        ];
+        let themes = [
+            ThemeSpec::Light,
+            ThemeSpec::Dark,
+            ThemeSpec::EyeComfort {
+                base: BaseTheme::Dark,
+                strength: 65,
+            },
+        ];
+
+        for &(size, ppp) in configs {
+            for spec in themes {
+                let script_c = script.clone();
+                let cat_c = catalog.clone();
+                let mut att = AttachmentsDialogState {
+                    headless_no_rfd: true,
+                    ..AttachmentsDialogState::default()
+                };
+                let mut fchk = FontsCheckState::default();
+                let mut enc = ChooseEncodingState::from_bytes(
+                    PathBuf::from("legacy.ass"),
+                    b"Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Test\n".to_vec(),
+                    "windows-1252",
+                );
+                let mut po = PasteOverState::default();
+                let mut srt = SortDialogState::default();
+                let theme_ctrl = ThemeController::new(spec, FontConfig::default());
+                let mut installed = false;
+
+                let mut harness = Harness::builder()
+                    .with_size(size)
+                    .with_pixels_per_point(ppp)
+                    .with_accessibility_check(false)
+                    .build_ui(move |ui| {
+                        if !installed {
+                            theme_ctrl.install_fonts(ui.ctx());
+                            theme_ctrl.apply_style(ui.ctx());
+                            installed = true;
+                        }
+                        let _ = show_attachments_manager(ui, &mut att, &script_c, &cat_c);
+                        let _ = show_fonts_check(
+                            ui,
+                            &mut fchk,
+                            &script_c,
+                            Some(&TestFontProvider),
+                            &cat_c,
+                        );
+                        let _ = show_choose_encoding(ui, &mut enc, &cat_c);
+                        let _ = show_paste_over(ui, &mut po, 3, 2, &cat_c);
+                        let _ = show_sort_dialog(ui, &mut srt, 2, &cat_c);
+                    });
+                harness.run();
+            }
+        }
+    }
+
+    #[test]
+    fn video_details_ycbcr_mismatch_and_export_filters_work() {
+        let info = VideoDetailsInfo::default();
+        assert_eq!(info.aspect_ratio_label(), "16:9 (1.778)");
+        assert_eq!(info.duration_label(), "00:16:41.000");
+
+        let mut script = ass_core::parse_ass(
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nYCbCr Matrix: TV.601\nCustomHeader: dropme\n\n[Aegisub Project Garbage]\nLast Style Storage: Default\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\nStyle: Unused,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:10.00,0:00:20.00,Default,,0,0,0,,Hello\nComment: 0,0:00:20.00,0:00:25.00,Default,,0,0,0,,Note\n",
+        )
+        .value;
+
+        let mismatch = detect_ycbcr_mismatch(&script, script_props::YCbCrMatrix::Tv709, 1920, 1080)
+            .expect("mismatch");
+        assert_eq!(mismatch.script_matrix, script_props::YCbCrMatrix::Tv601);
+        let cmd = build_set_ycbcr_command(&script, script_props::YCbCrMatrix::Tv709);
+        cmd.apply(&mut script).expect("apply ycbcr");
+        assert!(
+            detect_ycbcr_mismatch(&script, script_props::YCbCrMatrix::Tv709, 1920, 1080).is_none()
+        );
+
+        let opts = ExportOptions {
+            format: ExportFormat::Ass,
+            framerate: FramerateTransformConfig {
+                enabled: true,
+                mode: FramerateTransformMode::CfrToCfr,
+                input_fps: 25.0,
+                output_fps: 50.0,
+                reverse: false,
+            },
+            clean_info: CleanScriptInfoConfig {
+                enabled: true,
+                strip_project_garbage: true,
+                strip_unused_styles: true,
+                strip_comments: true,
+                strip_extra_info_keys: true,
+            },
+        };
+        let (exported, summary) = build_exported_script(&script, &opts);
+        assert!(summary.stripped_garbage);
+        assert_eq!(summary.removed_unused_styles, 1);
+        assert_eq!(summary.removed_comments, 1);
+        assert_eq!(summary.output_events, 1);
+        assert_eq!(summary.output_styles, 1);
+        // 25 -> 50 fps halves timestamps: 10.00s -> 5.00s (500 cs), 20.00s -> 10.00s (1000 cs)
+        let ev = exported.events().next().expect("ev");
+        assert_eq!(ev.start().as_cs(), 500);
+        assert_eq!(ev.end().as_cs(), 1000);
+        assert!(
+            exported
+                .script_info()
+                .expect("info")
+                .get("CustomHeader")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn kittest_68c_dialogs_render_100_and_200_dpi_in_all_themes() {
+        let script = sample_script();
+        let catalog = Catalog::for_locale(Locale::En);
+        let info = VideoDetailsInfo::default();
+        let mismatch = YCbCrMismatchInfo::default();
+        for &(size, ppp) in &[
+            (Vec2::new(540.0, 420.0), 1.0),
+            (Vec2::new(540.0, 420.0), 2.0),
+        ] {
+            for spec in [
+                ThemeSpec::Light,
+                ThemeSpec::Dark,
+                ThemeSpec::EyeComfort {
+                    base: BaseTheme::Dark,
+                    strength: 65,
+                },
+            ] {
+                let script_c = script.clone();
+                let cat_c = catalog.clone();
+                let info_c = info.clone();
+                let mis_c = mismatch.clone();
+                let mut exp = ExportDialogState {
+                    headless_no_rfd: true,
+                    ..ExportDialogState::default()
+                };
+                let theme_ctrl = ThemeController::new(spec, FontConfig::default());
+                let mut installed = false;
+                let mut harness = Harness::builder()
+                    .with_size(size)
+                    .with_pixels_per_point(ppp)
+                    .with_accessibility_check(false)
+                    .build_ui(move |ui| {
+                        if !installed {
+                            theme_ctrl.install_fonts(ui.ctx());
+                            theme_ctrl.apply_style(ui.ctx());
+                            installed = true;
+                        }
+                        let _ = show_video_details(ui, &info_c, &cat_c);
+                        let _ = show_ycbcr_mismatch(ui, &mis_c, &cat_c);
+                        let _ = show_export_dialog(ui, &mut exp, &script_c, None, &cat_c);
+                    });
+                harness.run();
+            }
+        }
+    }
+
+    #[test]
+    fn split_cursor_handles_vietnamese_diacritics_tag_blocks_and_no_cursor_word_boundary() {
+        // 1. Cursor in middle of Vietnamese word with diacritics ("Tiếng Việt")
+        let vi = "Tiếng Việt";
+        let pos_vi = resolve_split_byte_offset(vi, Some(3));
+        assert!(vi.is_char_boundary(pos_vi));
+        assert_eq!(&vi[..pos_vi], "Tiế");
+        assert_eq!(&vi[pos_vi..], "ng Việt");
+
+        // 2. Cursor right after an override tag block
+        let tagged = r"{\b1\i1}Xin chào bạn";
+        let after_tag_chars = r"{\b1\i1}".chars().count();
+        let pos_after = resolve_split_byte_offset(tagged, Some(after_tag_chars));
+        assert_eq!(&tagged[..pos_after], r"{\b1\i1}");
+        assert_eq!(&tagged[pos_after..], "Xin chào bạn");
+
+        // Cursor strictly inside `{...}` snaps safely right after `}`
+        let pos_inside = resolve_split_byte_offset(tagged, Some(3));
+        assert_eq!(&tagged[..pos_inside], r"{\b1\i1}");
+
+        // 3. No cursor (invoked from grid): nearest word boundary to middle, outside `{...}`
+        let grid_line = r"{\an8\pos(960,80)}Một hai ba bốn năm";
+        let pos_none = resolve_split_byte_offset(grid_line, None);
+        assert!(grid_line.is_char_boundary(pos_none));
+        assert!(pos_none >= r"{\an8\pos(960,80)}".len());
+        assert!(grid_line[pos_none..].starts_with(' '));
+    }
+
+    #[test]
+    fn clean_script_info_defaults_keep_unused_styles_and_comments_and_vfr_export_works() {
+        let script = ass_core::parse_ass(
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nExtraKey: bye\n\n[Aegisub Project Garbage]\nLast Style Storage: Default\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\nStyle: Unused,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hello\nComment: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Keep comment by default\n",
+        )
+        .value;
+
+        let default_opts = ExportOptions::default();
+        assert!(!default_opts.clean_info.strip_unused_styles);
+        assert!(!default_opts.clean_info.strip_comments);
+        let (cleaned, summary) = build_exported_script(&script, &default_opts);
+        assert!(summary.stripped_garbage);
+        assert_eq!(summary.removed_unused_styles, 0);
+        assert_eq!(summary.removed_comments, 0);
+        assert_eq!(summary.output_events, 2);
+        assert_eq!(summary.output_styles, 2);
+        assert!(
+            cleaned
+                .script_info()
+                .expect("info")
+                .get("ExtraKey")
+                .is_none()
+        );
+
+        // VFR (loaded timecodes) -> CFR 25 fps
+        let tc = keyframes::Timecodes::from_cfr(24, 1).expect("cfr 24");
+        let vfr_opts = ExportOptions {
+            format: ExportFormat::Ass,
+            framerate: FramerateTransformConfig {
+                enabled: true,
+                mode: FramerateTransformMode::VfrToCfr,
+                input_fps: 24.0,
+                output_fps: 25.0,
+                reverse: false,
+            },
+            clean_info: CleanScriptInfoConfig::default(),
+        };
+        let (vfr_out, _) = build_exported_script_with_timecodes(&script, &vfr_opts, Some(&tc));
+        let ev0 = vfr_out.events().next().expect("ev0");
+        assert_eq!(ev0.start().as_cs(), 96);
+    }
+}

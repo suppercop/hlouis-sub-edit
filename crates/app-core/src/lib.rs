@@ -8,9 +8,12 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod bench_scenarios;
+pub mod dialogs_extra_bridge;
 pub mod media;
 pub mod owner_defaults;
+pub mod style_manager_bridge;
 pub mod transport;
+pub mod visual_tools_bridge;
 
 use ass_core::{
     AssEvent, AssStyle, AssTime, EditCommand, EventKind, ScriptFile, parse_ass, serialize_ass,
@@ -27,9 +30,9 @@ use autosave::{
 };
 use document::{CommitType, DocumentController};
 use edit_ops::{
-    PasteOverMask, SortKey, build_inserted_event, copy_lines, cut_lines, delete_selected,
-    duplicate_selected, insert_after, insert_before, move_selection_down, move_selection_up,
-    paste_lines, paste_over, stable_sort, swap_lines, toggle_comment_selected,
+    SortKey, build_inserted_event, copy_lines, cut_lines, delete_selected, duplicate_selected,
+    insert_after, insert_before, move_selection_down, move_selection_up, paste_lines, stable_sort,
+    swap_lines, toggle_comment_selected,
 };
 use egui::{Order, Ui};
 use hlouis_tools::{build_style_counts, clean_whitespace, quick_select_by_style};
@@ -116,6 +119,7 @@ pub struct EditorApp {
     pub notice: Option<String>,
     pub transport: transport::TransportState,
     pub(crate) keyframe_ms: Vec<i64>,
+    pub visual_drag: visual_tools_bridge::VisualDragSession,
 }
 
 impl EditorApp {
@@ -138,8 +142,10 @@ impl EditorApp {
             (0..60).map(|i| i * 500).collect(),
         );
         shell.attach_audio(synth_audio.duration_ms(), markers);
+        let fonts: Box<dyn FontProvider> = Box::new(BasicFontProvider::default());
+        shell.available_fonts = fonts.available_fonts();
         let base_dir = std::env::temp_dir().join("hlouis-sub-edit");
-        Self {
+        let mut app = Self {
             shell,
             current_path: None,
             mkv_source_path: None,
@@ -153,7 +159,7 @@ impl EditorApp {
             video: Box::new(dummy_video),
             audio: Some(Box::new(synth_audio)),
             renderer: Box::new(PlainTextBoxRenderer),
-            fonts: Box::new(BasicFontProvider::default()),
+            fonts,
             last_audio_inactive_line: None,
             factory: None,
             file_dialogs: None,
@@ -162,7 +168,10 @@ impl EditorApp {
             notice: None,
             transport: transport::TransportState::default(),
             keyframe_ms: Vec::new(),
-        }
+            visual_drag: visual_tools_bridge::VisualDragSession::default(),
+        };
+        dialogs_extra_bridge::sync_video_details_from_provider(&mut app);
+        app
     }
 
     /// Resets the editor to a fresh blank ASS script.
@@ -195,30 +204,8 @@ impl EditorApp {
             self.open_wav_audio(path)?;
             return Ok(());
         }
-        if ext == "srt" {
-            let raw = fs::read_to_string(path)?;
-            let script = parse_srt_to_script(&raw)?;
-            self.shell.doc = DocumentController::new(script);
-            self.current_path = None;
-            let stem = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("imported");
-            self.shell.script_name = format!("{stem}.ass");
-            self.sync_ui_from_doc();
-            return Ok(());
-        }
-
-        let doc =
-            DocumentController::open_file(path).map_err(|e| AppError::Document(e.to_string()))?;
-        self.shell.doc = doc;
-        self.current_path = Some(path.to_path_buf());
         self.close_confirmed = false;
-        if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-            name.clone_into(&mut self.shell.script_name);
-        }
-        self.sync_ui_from_doc();
-        Ok(())
+        dialogs_extra_bridge::open_subtitle_with_charset_check(self, path)
     }
 
     /// Saves the active script to `current_path` atomically (creating an autobackup if enabled).
@@ -608,14 +595,8 @@ impl EditorApp {
                 self.commit_and_sync("paste lines", cmd, CommitType::ORDER)?;
             }
             "edit/line/paste/over" => {
-                let cmd = paste_over(
-                    self.shell.doc.script(),
-                    &sel,
-                    &self.clipboard,
-                    PasteOverMask::all(),
-                )
-                .map_err(|e| AppError::Edit(e.to_string()))?;
-                self.commit_and_sync("paste over", cmd, CommitType::TEXT)?;
+                self.shell.clipboard_preview_lines = self.clipboard.lines().count();
+                self.shell.dialogs.open = Some(ActiveDialog::PasteOver);
             }
             "edit/line/comment/toggle" => {
                 let cmd = toggle_comment_selected(self.shell.doc.script(), &sel)
@@ -773,10 +754,35 @@ impl EditorApp {
                     }
                 }
             }
-            "edit/line/split/video" => {
+            "edit/line/split/video" | "edit/line/split/by_newline" => {
                 let cmd = split_line(self.shell.doc.script(), active, SplitMode::ByHardNewline)
                     .map_err(|e| AppError::Edit(e.to_string()))?;
                 self.commit_and_sync("split line", cmd, CommitType::ORDER)?;
+            }
+            "edit/line/split/estimate" | "edit/line/split/preserve" => {
+                let text = self
+                    .shell
+                    .doc
+                    .script()
+                    .events_section()
+                    .and_then(|s| s.get_event(active))
+                    .map_or("", AssEvent::text);
+                let byte_pos = ui_dialogs_extra::resolve_split_byte_offset(
+                    text,
+                    self.shell.editbox.cursor_char_index(),
+                );
+                let cmd = split_line(
+                    self.shell.doc.script(),
+                    active,
+                    SplitMode::AtCursor(byte_pos),
+                )
+                .map_err(|e| AppError::Edit(e.to_string()))?;
+                self.commit_and_sync("split line (estimate times)", cmd, CommitType::ORDER)?;
+            }
+            "edit/line/split/by_karaoke" => {
+                let cmd = split_line(self.shell.doc.script(), active, SplitMode::ByKaraoke)
+                    .map_err(|e| AppError::Edit(e.to_string()))?;
+                self.commit_and_sync("split line (karaoke)", cmd, CommitType::ORDER)?;
             }
             "hlouis/select_by_style" => {
                 let rep = quick_select_by_style(self.shell.doc.script(), active, false);
@@ -870,7 +876,9 @@ impl EditorApp {
                 }
             }
             _ => {
-                self.shell.execute_command(cmd_id);
+                if !visual_tools_bridge::try_run_visual_command(self, cmd_id) {
+                    self.shell.execute_command(cmd_id);
+                }
             }
         }
         Ok(())
@@ -990,13 +998,25 @@ impl EditorApp {
     pub fn show(&mut self, ui: &mut Ui, clock: &dyn Clock) {
         self.media_pre_show(clock);
         self.sync_audio_snap_and_spans();
+        visual_tools_bridge::sync_video_overlay_from_doc(self);
         let vid_adapter = VideoSupplierAdapter(self.video.as_ref());
         let aud_adapter = self.audio.as_deref().map(AudioColumnAdapter);
         let aud_ref: Option<&dyn ui_audio::AudioColumnProvider> = aud_adapter
             .as_ref()
             .map(|a| a as &dyn ui_audio::AudioColumnProvider);
 
-        self.shell.show(ui, Some(&vid_adapter), aud_ref, clock);
+        let style_preview = style_manager_bridge::SubtitleRendererPreview(self.renderer.as_ref());
+        let font_bridge = dialogs_extra_bridge::FontProviderBridge(self.fonts.as_ref());
+        self.shell.show_with_providers(
+            ui,
+            Some(&vid_adapter),
+            aud_ref,
+            Some(&style_preview),
+            Some(&font_bridge),
+            clock,
+        );
+        visual_tools_bridge::process_pending_visual_events(self);
+        dialogs_extra_bridge::process_pending_extra_actions(self);
 
         // Process any dropped files from the OS (video / audio / subtitles by extension).
         let dropped = std::mem::take(&mut self.shell.dropped_files);

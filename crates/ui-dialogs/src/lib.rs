@@ -60,6 +60,12 @@ pub enum ActiveDialog {
     HlouisCleanWhitespace,
     KaraokeTemplater,
     TemplateDoctor,
+    Attachments,
+    ChooseEncoding,
+    PasteOver,
+    SortLines,
+    VideoDetails,
+    Export,
 }
 
 impl ActiveDialog {
@@ -88,6 +94,12 @@ impl ActiveDialog {
             Self::HlouisCleanWhitespace => ("dlg-hlouis-clean-title", "HLouis · Clean Whitespace"),
             Self::KaraokeTemplater => ("dlg-kara-title", "Apply Karaoke Template"),
             Self::TemplateDoctor => ("dlg-doctor-title", "Automation · Template Doctor"),
+            Self::Attachments => ("dlg-attachments-title", "Attachment Manager"),
+            Self::ChooseEncoding => ("dlg-encoding-title", "Choose Encoding"),
+            Self::PasteOver => ("dlg-paste-over-title", "Paste Lines Over"),
+            Self::SortLines => ("dlg-sort-title", "Sort Lines"),
+            Self::VideoDetails => ("dlg-video-details-title", "Video Details"),
+            Self::Export => ("dlg-export-title", "Export Subtitles"),
         };
         catalog.get(key).unwrap_or(fallback).to_owned()
     }
@@ -98,9 +110,13 @@ impl ActiveDialog {
         match self {
             Self::StyleManager | Self::Preferences | Self::MkvImport => Vec2::new(660.0, 440.0),
             Self::StyleEditor => Vec2::new(560.0, 460.0),
-            Self::TemplateDoctor | Self::Hotkeys | Self::LogWindow | Self::KaraokeTemplater => {
-                Vec2::new(520.0, 360.0)
-            }
+            Self::TemplateDoctor
+            | Self::Hotkeys
+            | Self::LogWindow
+            | Self::KaraokeTemplater
+            | Self::Attachments
+            | Self::ChooseEncoding
+            | Self::Export => Vec2::new(520.0, 360.0),
             _ => Vec2::new(430.0, 290.0),
         }
     }
@@ -1188,6 +1204,12 @@ pub fn show_active_dialog(
                 }
             });
         }
+        ActiveDialog::Attachments
+        | ActiveDialog::ChooseEncoding
+        | ActiveDialog::PasteOver
+        | ActiveDialog::SortLines
+        | ActiveDialog::VideoDetails
+        | ActiveDialog::Export => {}
         ActiveDialog::TemplateDoctor => {
             let safe_count = host
                 .template_diags

@@ -9,6 +9,8 @@
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod layout_presets;
+
 use ass_core::ScriptFile;
 use audio_view::TimelineMarkerIndex;
 use commands::{CommandRegistry, HotkeyContext, KeyChord};
@@ -22,15 +24,31 @@ use perf_metrics::PerfMetrics;
 use playback::{Clock, PlaybackConfig, PlaybackController};
 use settings::{AppSettings, ThemeMode};
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use template_doctor::{fix_all_safe, lint_script};
 use theme::{BaseTheme, Palette, ThemeSpec};
 use ui_audio::{AudioColumnProvider, AudioPanelState, show_audio_panel};
 use ui_dialogs::{ActiveDialog, DialogAction, DialogHostState, show_active_dialog};
+use ui_dialogs_extra::{
+    AttachmentsAction, AttachmentsDialogState, ChooseEncodingAction, ChooseEncodingState,
+    ExportDialogAction, ExportDialogState, FontAvailability, FontsCheckAction, FontsCheckState,
+    PasteOverAction, PasteOverState, SortDialogAction, SortDialogState, VideoDetailsInfo,
+    YCbCrMismatchAction, YCbCrMismatchInfo, build_attach_command, build_delete_attachment_command,
+    build_set_ycbcr_command, detect_ycbcr_mismatch, resolve_split_byte_offset,
+    show_attachments_manager, show_choose_encoding, show_export_dialog, show_fonts_check,
+    show_paste_over, show_sort_dialog, show_video_details, show_ycbcr_mismatch,
+};
 use ui_editbox::{EditBoxState, show_edit_box};
 use ui_grid::{GridAction, SubtitleGridState, show_subtitle_grid};
 use ui_mkv_import::{MkvImportAction, MkvImportDialogState, show_mkv_import_dialog};
-use ui_preferences::{PreferencesDialogState, PrefsDialogAction, show_preferences_dialog};
+use ui_preferences::{
+    PreferencesDialogState, PrefsDialogAction, PrefsPage, show_preferences_dialog,
+};
+use ui_style_manager::{
+    StyleEditorAction, StyleEditorState, StyleManagerState, StyleManagerUiAction,
+    StylePreviewTarget, show_style_editor, show_styles_manager,
+};
 use ui_theme::icon_atlas::{IconAtlasBuilder, slot_uv};
 use ui_theme::{FontConfig, ThemeController, rgba, snap_px};
 use ui_video::{VideoFrameSupplier, VideoPanelState, show_video_panel};
@@ -67,6 +85,7 @@ pub enum VideoSplit {
 }
 
 /// Full application shell state combining all UI panels, document, playback, settings, and telemetry.
+#[allow(clippy::struct_excessive_bools)]
 pub struct AppShell {
     pub doc: DocumentController,
     pub settings: AppSettings,
@@ -88,6 +107,26 @@ pub struct AppShell {
     pub dialogs: DialogHostState,
     pub prefs_dialog: PreferencesDialogState,
     pub mkv_dialog: MkvImportDialogState,
+    pub style_manager: StyleManagerState,
+    pub style_editor: StyleEditorState,
+    pub available_fonts: Vec<String>,
+    pub attachments_dialog: AttachmentsDialogState,
+    pub fonts_check: FontsCheckState,
+    pub choose_encoding: ChooseEncodingState,
+    pub paste_over: PasteOverState,
+    pub sort_dialog: SortDialogState,
+    pub video_details: VideoDetailsInfo,
+    pub ycbcr_mismatch: YCbCrMismatchInfo,
+    pub export_dialog: ExportDialogState,
+    pub loaded_timecodes: Option<Timecodes>,
+    pub loaded_keyframes: Vec<u32>,
+    pub keyframes_path: Option<PathBuf>,
+    pub timecodes_path: Option<PathBuf>,
+    pub layout_presets: layout_presets::LayoutPresetManager,
+    pub headless_no_rfd: bool,
+    pub clipboard_preview_lines: usize,
+    pub pending_paste_over: Option<edit_ops::PasteOverMask>,
+    pub pending_encoding_open: Option<(PathBuf, String)>,
     pub metrics: PerfMetrics,
     pub command_palette_open: bool,
     pub command_palette_query: String,
@@ -518,6 +557,26 @@ impl AppShell {
             dialogs,
             prefs_dialog: PreferencesDialogState::default(),
             mkv_dialog: MkvImportDialogState::default(),
+            style_manager: StyleManagerState::default(),
+            style_editor: StyleEditorState::default(),
+            available_fonts: Vec::new(),
+            attachments_dialog: AttachmentsDialogState::default(),
+            fonts_check: FontsCheckState::default(),
+            choose_encoding: ChooseEncodingState::default(),
+            paste_over: PasteOverState::default(),
+            sort_dialog: SortDialogState::default(),
+            video_details: VideoDetailsInfo::default(),
+            ycbcr_mismatch: YCbCrMismatchInfo::default(),
+            export_dialog: ExportDialogState::default(),
+            loaded_timecodes: None,
+            loaded_keyframes: Vec::new(),
+            keyframes_path: None,
+            timecodes_path: None,
+            layout_presets: layout_presets::LayoutPresetManager::default(),
+            headless_no_rfd: false,
+            clipboard_preview_lines: 0,
+            pending_paste_over: None,
+            pending_encoding_open: None,
             metrics: PerfMetrics::default(),
             command_palette_open: false,
             command_palette_query: String::new(),
@@ -566,6 +625,8 @@ impl AppShell {
         width: u32,
         height: u32,
     ) {
+        self.loaded_timecodes = Some(timecodes.clone());
+        self.loaded_keyframes.clone_from(&keyframes);
         self.playback = Some(PlaybackController::new(
             timecodes,
             frame_count,
@@ -583,6 +644,10 @@ impl AppShell {
 
     /// Detaches the active video source and clears playback state.
     pub fn detach_video(&mut self) {
+        self.loaded_timecodes = None;
+        self.loaded_keyframes.clear();
+        self.keyframes_path = None;
+        self.timecodes_path = None;
         self.playback = None;
         self.video = VideoPanelState::new(0, 0);
         self.audio.video_marker_ms = None;
@@ -592,6 +657,74 @@ impl AppShell {
     pub fn attach_audio(&mut self, duration_ms: i64, markers: TimelineMarkerIndex) {
         self.audio = AudioPanelState::new(duration_ms.max(0));
         self.audio_markers = markers;
+    }
+
+    /// Loads external keyframes (Aegisub/XviD/x264/x265) from `path`.
+    ///
+    /// # Errors
+    /// Returns an error string if reading or parsing `path` fails.
+    pub fn open_keyframes_from_path(&mut self, path: &Path) -> Result<usize, String> {
+        let raw = fs::read_to_string(path).map_err(|e| format!("read keyframes failed: {e}"))?;
+        let (kfs, _fmt) =
+            keyframes::parse_keyframes(&raw).map_err(|e| format!("parse keyframes failed: {e}"))?;
+        let count = kfs.len();
+        self.loaded_keyframes = kfs;
+        self.keyframes_path = Some(path.to_path_buf());
+        self.status_message = format!("Loaded {count} keyframe(s) from {}", path.display());
+        Ok(count)
+    }
+
+    /// Saves current loaded keyframes to `path` in Aegisub `# keyframe format v1`.
+    ///
+    /// # Errors
+    /// Returns an error string if writing `path` fails.
+    pub fn save_keyframes_to_path(&self, path: &Path) -> Result<usize, String> {
+        let content = keyframes::write_aegisub_keyframes(&self.loaded_keyframes, None);
+        fs::write(path, content.as_bytes()).map_err(|e| format!("save keyframes failed: {e}"))?;
+        Ok(self.loaded_keyframes.len())
+    }
+
+    /// Closes/clears external keyframes.
+    pub fn close_keyframes(&mut self) {
+        self.loaded_keyframes.clear();
+        self.keyframes_path = None;
+        "Closed keyframes.".clone_into(&mut self.status_message);
+    }
+
+    /// Loads external VFR/CFR timecodes (`v1`/`v2`) from `path`.
+    ///
+    /// # Errors
+    /// Returns an error string if reading or parsing `path` fails.
+    pub fn open_timecodes_from_path(&mut self, path: &Path) -> Result<(), String> {
+        let raw = fs::read_to_string(path).map_err(|e| format!("read timecodes failed: {e}"))?;
+        let tc =
+            keyframes::parse_timecodes(&raw).map_err(|e| format!("parse timecodes failed: {e}"))?;
+        self.loaded_timecodes = Some(tc);
+        self.timecodes_path = Some(path.to_path_buf());
+        self.status_message = format!("Loaded timecodes from {}", path.display());
+        Ok(())
+    }
+
+    /// Saves loaded timecodes to `path` in Matroska timecode format v2.
+    ///
+    /// # Errors
+    /// Returns an error string if no timecodes are loaded or writing fails.
+    pub fn save_timecodes_to_path(&self, path: &Path) -> Result<usize, String> {
+        let tc = self
+            .loaded_timecodes
+            .as_ref()
+            .ok_or_else(|| "no timecodes loaded".to_owned())?;
+        let frames = self.video_details.frame_count.max(1) as usize;
+        let content = tc.write_v2(frames.min(200_000));
+        fs::write(path, content.as_bytes()).map_err(|e| format!("save timecodes failed: {e}"))?;
+        Ok(frames)
+    }
+
+    /// Closes/clears external timecodes.
+    pub fn close_timecodes(&mut self) {
+        self.loaded_timecodes = None;
+        self.timecodes_path = None;
+        "Closed timecodes.".clone_into(&mut self.status_message);
     }
 
     /// Detaches the active audio source and clears timeline markers.
@@ -622,6 +755,7 @@ impl AppShell {
     }
 
     /// Dispatches a canonical command ID (from menus, toolbar, context menu, palette, or hotkey).
+    #[allow(clippy::too_many_lines)]
     pub fn execute_command(&mut self, cmd_id: &str) {
         match cmd_id {
             "edit/undo" => {
@@ -644,12 +778,175 @@ impl AppShell {
             "tool/line/select" => self.dialogs.open = Some(ActiveDialog::SelectLines),
             "tool/resample" => self.dialogs.open = Some(ActiveDialog::Resample),
             "tool/styles_manager" => self.dialogs.open = Some(ActiveDialog::StyleManager),
-            "tool/style_editor" => self.dialogs.open = Some(ActiveDialog::StyleEditor),
+            "tool/style_editor" => {
+                let active_style = self
+                    .doc
+                    .active_line()
+                    .and_then(|i| {
+                        self.doc
+                            .script()
+                            .events_section()
+                            .and_then(|s| s.get_event(i))
+                    })
+                    .map(|ev| ev.style().to_owned());
+                self.style_editor.load_from_script(
+                    self.doc.script(),
+                    active_style.as_deref(),
+                    false,
+                );
+                self.dialogs.open = Some(ActiveDialog::StyleEditor);
+            }
             "subtitle/properties" => self.dialogs.open = Some(ActiveDialog::Properties),
-            "tool/fonts_collector" => self.dialogs.open = Some(ActiveDialog::FontsCheck),
+            "tool/fonts_collector" => {
+                self.fonts_check.report = None;
+                self.dialogs.open = Some(ActiveDialog::FontsCheck);
+            }
+            "subtitle/attachment" => self.dialogs.open = Some(ActiveDialog::Attachments),
+            "edit/line/paste/over" => self.dialogs.open = Some(ActiveDialog::PasteOver),
+            "subtitle/sort/dialog" => self.dialogs.open = Some(ActiveDialog::SortLines),
+            "subtitle/export" => self.dialogs.open = Some(ActiveDialog::Export),
+            "video/details" => self.dialogs.open = Some(ActiveDialog::VideoDetails),
+            "video/ycbcr_check" => {
+                if let Some(info) = detect_ycbcr_mismatch(
+                    self.doc.script(),
+                    self.video_details.ycbcr_matrix,
+                    self.video_details.width,
+                    self.video_details.height,
+                ) {
+                    self.ycbcr_mismatch = info;
+                    self.dialogs.open = Some(ActiveDialog::MismatchPrompt);
+                } else {
+                    "YCbCr Matrix matches video.".clone_into(&mut self.status_message);
+                }
+            }
+            "edit/line/join/concatenate"
+            | "edit/line/join/keep_first"
+            | "edit/line/join/as_karaoke" => {
+                let sel: BTreeSet<usize> = self.doc.selection().iter().copied().collect();
+                let mode = match cmd_id {
+                    "edit/line/join/keep_first" => ass_tools::JoinMode::KeepFirst,
+                    "edit/line/join/as_karaoke" => ass_tools::JoinMode::AsKaraoke,
+                    _ => ass_tools::JoinMode::Concatenate {
+                        separator: r"\N".to_owned(),
+                    },
+                };
+                if let Ok(cmd) = ass_tools::join_lines(self.doc.script(), &sel, &mode) {
+                    let _ = self
+                        .doc
+                        .commit("join lines", cmd, document::CommitType::ORDER);
+                    self.grid.sync_from_script(self.doc.script());
+                }
+            }
+            "edit/line/split/by_newline"
+            | "edit/line/split/video"
+            | "edit/line/split/estimate"
+            | "edit/line/split/preserve"
+            | "edit/line/split/by_karaoke" => {
+                let active = self.doc.active_line().unwrap_or(0);
+                let mode = match cmd_id {
+                    "edit/line/split/by_karaoke" => ass_tools::SplitMode::ByKaraoke,
+                    "edit/line/split/estimate" | "edit/line/split/preserve" => {
+                        let text = self
+                            .doc
+                            .script()
+                            .events_section()
+                            .and_then(|s| s.get_event(active))
+                            .map_or("", ass_core::AssEvent::text);
+                        let byte_pos =
+                            resolve_split_byte_offset(text, self.editbox.cursor_char_index());
+                        ass_tools::SplitMode::AtCursor(byte_pos)
+                    }
+                    _ => ass_tools::SplitMode::ByHardNewline,
+                };
+                if let Ok(cmd) = ass_tools::split_line(self.doc.script(), active, mode) {
+                    let _ = self
+                        .doc
+                        .commit("split line", cmd, document::CommitType::ORDER);
+                    self.grid.sync_from_script(self.doc.script());
+                }
+            }
             "video/jump" => self.dialogs.open = Some(ActiveDialog::JumpTo),
             "app/options" => self.dialogs.open = Some(ActiveDialog::Preferences),
-            "app/hotkeys" => self.dialogs.open = Some(ActiveDialog::Hotkeys),
+            "app/hotkeys" => {
+                self.prefs_dialog.active_page = PrefsPage::Hotkeys;
+                self.dialogs.open = Some(ActiveDialog::Preferences);
+            }
+            "video/detach" => {
+                let next = !self.layout_state.detached_video.detached;
+                self.layout_state.detached_video.detached = next;
+                self.settings.video.detached_video = next;
+                if next {
+                    self.layout_state.detached_video.x =
+                        self.settings.video.detached_video_x as f32;
+                    self.layout_state.detached_video.y =
+                        self.settings.video.detached_video_y as f32;
+                    self.layout_state.detached_video.w =
+                        self.settings.video.detached_video_w as f32;
+                    self.layout_state.detached_video.h =
+                        self.settings.video.detached_video_h as f32;
+                }
+                self.status_message = if next {
+                    "Detached video window.".to_owned()
+                } else {
+                    "Re-attached video panel.".to_owned()
+                };
+            }
+            "app/layout/reset" => {
+                let _ = self
+                    .layout_presets
+                    .apply_preset("Classic 3.2.2 (Default)", &mut self.layout_state);
+                "Restored Classic 3.2.2 layout.".clone_into(&mut self.status_message);
+            }
+            "video/keyframes/open" => {
+                if !self.headless_no_rfd
+                    && let Some(p) = rfd::FileDialog::new()
+                        .set_title("Open Keyframes")
+                        .add_filter("Keyframes", &["txt", "log", "stats", "pass"])
+                        .pick_file()
+                    && let Err(e) = self.open_keyframes_from_path(&p)
+                {
+                    self.status_message = e;
+                }
+            }
+            "video/keyframes/save" => {
+                if !self.headless_no_rfd
+                    && let Some(p) = rfd::FileDialog::new()
+                        .set_title("Save Keyframes")
+                        .add_filter("Aegisub Keyframes", &["txt"])
+                        .save_file()
+                {
+                    match self.save_keyframes_to_path(&p) {
+                        Ok(n) => self.status_message = format!("Saved {n} keyframe(s)."),
+                        Err(e) => self.status_message = e,
+                    }
+                }
+            }
+            "video/keyframes/close" => self.close_keyframes(),
+            "video/timecodes/open" => {
+                if !self.headless_no_rfd
+                    && let Some(p) = rfd::FileDialog::new()
+                        .set_title("Open Timecodes")
+                        .add_filter("Timecodes", &["txt"])
+                        .pick_file()
+                    && let Err(e) = self.open_timecodes_from_path(&p)
+                {
+                    self.status_message = e;
+                }
+            }
+            "video/timecodes/save" => {
+                if !self.headless_no_rfd
+                    && let Some(p) = rfd::FileDialog::new()
+                        .set_title("Save Timecodes")
+                        .add_filter("Timecodes v2", &["txt"])
+                        .save_file()
+                {
+                    match self.save_timecodes_to_path(&p) {
+                        Ok(n) => self.status_message = format!("Saved {n} frame timecodes."),
+                        Err(e) => self.status_message = e,
+                    }
+                }
+            }
+            "video/timecodes/close" => self.close_timecodes(),
             "subtitle/open/video" => self.dialogs.open = Some(ActiveDialog::MkvImport),
             "app/about" => self.dialogs.open = Some(ActiveDialog::About),
             "app/log" => self.dialogs.open = Some(ActiveDialog::LogWindow),
@@ -711,12 +1008,46 @@ impl AppShell {
     }
 
     /// Renders one complete application frame into `ui` with strict repaint discipline.
-    #[allow(clippy::too_many_lines)]
     pub fn show(
         &mut self,
         ui: &mut Ui,
         video_supplier: Option<&dyn VideoFrameSupplier>,
         audio_provider: Option<&dyn AudioColumnProvider>,
+        clock: &dyn Clock,
+    ) {
+        self.show_with_style_preview(ui, video_supplier, audio_provider, None, clock);
+    }
+
+    /// Renders one complete application frame into `ui`, wiring `style_preview` into the
+    /// Style Editor live preview pane.
+    pub fn show_with_style_preview(
+        &mut self,
+        ui: &mut Ui,
+        video_supplier: Option<&dyn VideoFrameSupplier>,
+        audio_provider: Option<&dyn AudioColumnProvider>,
+        style_preview: Option<&dyn StylePreviewTarget>,
+        clock: &dyn Clock,
+    ) {
+        self.show_with_providers(
+            ui,
+            video_supplier,
+            audio_provider,
+            style_preview,
+            None,
+            clock,
+        );
+    }
+
+    /// Renders one complete application frame into `ui`, wiring optional `style_preview` and
+    /// `font_provider` into the Style Editor and Missing Fonts Check dialogs.
+    #[allow(clippy::too_many_lines)]
+    pub fn show_with_providers(
+        &mut self,
+        ui: &mut Ui,
+        video_supplier: Option<&dyn VideoFrameSupplier>,
+        audio_provider: Option<&dyn AudioColumnProvider>,
+        style_preview: Option<&dyn StylePreviewTarget>,
+        font_provider: Option<&dyn FontAvailability>,
         clock: &dyn Clock,
     ) {
         let ctx = ui.ctx().clone();
@@ -881,6 +1212,14 @@ impl AppShell {
                         self.execute_command("subtitle/properties");
                         ui.close();
                     }
+                    if ui.button("Attachment Manager...").clicked() {
+                        self.execute_command("subtitle/attachment");
+                        ui.close();
+                    }
+                    if ui.button("Export Subtitles...").clicked() {
+                        self.execute_command("subtitle/export");
+                        ui.close();
+                    }
                 });
                 ui.menu_button(self.catalog.get("menu-edit").unwrap_or("Edit"), |ui| {
                     if ui.button("Undo").clicked() {
@@ -891,6 +1230,39 @@ impl AppShell {
                         self.execute_command("edit/redo");
                         ui.close();
                     }
+                    ui.separator();
+                    if ui.button("Paste Lines Over...").clicked() {
+                        self.execute_command("edit/line/paste/over");
+                        ui.close();
+                    }
+                    ui.menu_button("Join Lines", |ui| {
+                        if ui.button("Concatenate").clicked() {
+                            self.execute_command("edit/line/join/concatenate");
+                            ui.close();
+                        }
+                        if ui.button("Keep First").clicked() {
+                            self.execute_command("edit/line/join/keep_first");
+                            ui.close();
+                        }
+                        if ui.button("As Karaoke").clicked() {
+                            self.execute_command("edit/line/join/as_karaoke");
+                            ui.close();
+                        }
+                    });
+                    ui.menu_button("Split Line", |ui| {
+                        if ui.button("At Cursor (Estimate Times)").clicked() {
+                            self.execute_command("edit/line/split/estimate");
+                            ui.close();
+                        }
+                        if ui.button("By \\N Line Break").clicked() {
+                            self.execute_command("edit/line/split/by_newline");
+                            ui.close();
+                        }
+                        if ui.button("By Karaoke").clicked() {
+                            self.execute_command("edit/line/split/by_karaoke");
+                            ui.close();
+                        }
+                    });
                     ui.separator();
                     if ui.button("Find and Replace...").clicked() {
                         self.execute_command("edit/find_replace");
@@ -916,7 +1288,11 @@ impl AppShell {
                             self.execute_command("tool/line/select");
                             ui.close();
                         }
-                        if ui.button("Fonts Collector...").clicked() {
+                        if ui.button("Sort Lines...").clicked() {
+                            self.execute_command("subtitle/sort/dialog");
+                            ui.close();
+                        }
+                        if ui.button("Fonts Check...").clicked() {
                             self.execute_command("tool/fonts_collector");
                             ui.close();
                         }
@@ -950,6 +1326,49 @@ impl AppShell {
                 ui.menu_button(self.catalog.get("menu-video").unwrap_or("Video"), |ui| {
                     if ui.button("Jump To...").clicked() {
                         self.execute_command("video/jump");
+                        ui.close();
+                    }
+                    if ui.button("Video Details...").clicked() {
+                        self.execute_command("video/details");
+                        ui.close();
+                    }
+                    if ui.button("Check YCbCr Matrix...").clicked() {
+                        self.execute_command("video/ycbcr_check");
+                        ui.close();
+                    }
+                    let detach_lbl = if self.layout_state.detached_video.detached {
+                        "Re-attach Video"
+                    } else {
+                        "Detach Video"
+                    };
+                    if ui.button(detach_lbl).clicked() {
+                        self.execute_command("video/detach");
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Open Keyframes...").clicked() {
+                        self.execute_command("video/keyframes/open");
+                        ui.close();
+                    }
+                    if ui.button("Save Keyframes...").clicked() {
+                        self.execute_command("video/keyframes/save");
+                        ui.close();
+                    }
+                    if ui.button("Close Keyframes").clicked() {
+                        self.execute_command("video/keyframes/close");
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Open Timecodes...").clicked() {
+                        self.execute_command("video/timecodes/open");
+                        ui.close();
+                    }
+                    if ui.button("Save Timecodes...").clicked() {
+                        self.execute_command("video/timecodes/save");
+                        ui.close();
+                    }
+                    if ui.button("Close Timecodes").clicked() {
+                        self.execute_command("video/timecodes/close");
                         ui.close();
                     }
                     ui.separator();
@@ -1012,6 +1431,48 @@ impl AppShell {
                         self.execute_command("app/display/subs");
                         ui.close();
                     }
+                    ui.menu_button("Layout Presets", |ui| {
+                        let names: Vec<(String, bool)> = self
+                            .layout_presets
+                            .presets
+                            .iter()
+                            .map(|p| (p.name.clone(), p.builtin))
+                            .collect();
+                        for (name, builtin) in names {
+                            ui.horizontal(|ui| {
+                                let active = self.layout_presets.active_preset == name;
+                                if ui.selectable_label(active, &name).clicked() {
+                                    let _ = self
+                                        .layout_presets
+                                        .apply_preset(&name, &mut self.layout_state);
+                                    ui.close();
+                                }
+                                if !builtin && ui.small_button("Delete").clicked() {
+                                    let _ = self.layout_presets.delete_preset(&name);
+                                }
+                            });
+                        }
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut self.layout_presets.new_preset_name,
+                                )
+                                .hint_text("Preset name...")
+                                .desired_width(110.0),
+                            );
+                            if ui.button("Save").clicked() {
+                                let n = self.layout_presets.new_preset_name.clone();
+                                if self.layout_presets.save_preset(&n, self.layout_state) {
+                                    self.layout_presets.new_preset_name.clear();
+                                }
+                            }
+                        });
+                        if ui.button("Reset Classic 3.2.2").clicked() {
+                            self.execute_command("app/layout/reset");
+                            ui.close();
+                        }
+                    });
                     ui.separator();
                     ui.menu_button(if is_vi { "Giao diện" } else { "Theme" }, |ui| {
                         if ui.button("Light").clicked() {
@@ -1389,10 +1850,12 @@ impl AppShell {
                     }
                     if self.editbox.edit_style_requested {
                         self.editbox.edit_style_requested = false;
-                        self.dialogs
-                            .style_editor
-                            .name
-                            .clone_from(&self.editbox.style_buf);
+                        let target_name = self.editbox.style_buf.clone();
+                        self.style_editor.load_from_script(
+                            self.doc.script(),
+                            Some(target_name.as_str()),
+                            false,
+                        );
                         self.dialogs.open = Some(ActiveDialog::StyleEditor);
                     }
                 }
@@ -1499,6 +1962,114 @@ impl AppShell {
                 self.last_pane_rects = rects;
             });
 
+        // 3b. Detached video OS window (multi-viewport) with in-canvas fallback for headless/kittest.
+        if self.layout_state.detached_video.detached {
+            let dv = self.layout_state.detached_video;
+            #[allow(clippy::if_not_else)]
+            if !ctx.embed_viewports() {
+                let vp_id = egui::ViewportId::from_hash_of("hlouis_detached_video_viewport");
+                let builder = egui::ViewportBuilder::default()
+                    .with_title("Video")
+                    .with_position(Pos2::new(dv.x, dv.y))
+                    .with_inner_size([dv.w.max(240.0), dv.h.max(180.0)])
+                    .with_min_inner_size([240.0, 180.0]);
+                let mut reattach = false;
+                let mut new_rect: Option<(f32, f32, f32, f32)> = None;
+                ctx.show_viewport_immediate(vp_id, builder, |vp_ui, _class| {
+                    if vp_ui.ctx().input(|i| i.viewport().close_requested()) {
+                        reattach = true;
+                    }
+                    vp_ui.ctx().input(|i| {
+                        if let Some(outer) = i.viewport().outer_rect
+                            && let Some(inner) = i.viewport().inner_rect
+                        {
+                            new_rect = Some((
+                                outer.min.x,
+                                outer.min.y,
+                                inner.width().max(240.0),
+                                inner.height().max(180.0),
+                            ));
+                        }
+                    });
+                    egui::CentralPanel::default().show(vp_ui, |ui| {
+                        if let (Some(vs), Some(pb)) = (video_supplier, self.playback.as_mut()) {
+                            let _ = show_video_panel(
+                                ui,
+                                &mut self.video,
+                                vs,
+                                pb,
+                                clock,
+                                &pal,
+                                &self.catalog,
+                            );
+                        } else {
+                            ui.centered_and_justified(|ui| {
+                                ui.label(
+                                    self.catalog
+                                        .get("video-no-video")
+                                        .unwrap_or("No video loaded"),
+                                );
+                            });
+                        }
+                    });
+                });
+                if let Some((x, y, w, h)) = new_rect {
+                    self.layout_state.detached_video.x = x;
+                    self.layout_state.detached_video.y = y;
+                    self.layout_state.detached_video.w = w;
+                    self.layout_state.detached_video.h = h;
+                    self.settings.video.detached_video_x = x.round() as i32;
+                    self.settings.video.detached_video_y = y.round() as i32;
+                    #[allow(clippy::cast_sign_loss)]
+                    {
+                        self.settings.video.detached_video_w = w.round().max(240.0) as u32;
+                        self.settings.video.detached_video_h = h.round().max(180.0) as u32;
+                    }
+                }
+                if reattach {
+                    self.layout_state.detached_video.detached = false;
+                    self.settings.video.detached_video = false;
+                }
+            } else {
+                let mut detached_open = true;
+                let frame = egui::Frame::window(ui.style())
+                    .fill(rgba(pal.dialog_bg))
+                    .stroke(Stroke::new(1.0, rgba(pal.border)));
+                egui::Window::new("Video")
+                    .id(ui.make_persistent_id("hlouis_detached_video_win"))
+                    .open(&mut detached_open)
+                    .frame(frame)
+                    .default_pos(Pos2::new(dv.x, dv.y))
+                    .default_size(Vec2::new(dv.w.min(640.0), dv.h.min(380.0)))
+                    .resizable(true)
+                    .show(ctx, |ui| {
+                        if let (Some(vs), Some(pb)) = (video_supplier, self.playback.as_mut()) {
+                            let _ = show_video_panel(
+                                ui,
+                                &mut self.video,
+                                vs,
+                                pb,
+                                clock,
+                                &pal,
+                                &self.catalog,
+                            );
+                        } else {
+                            ui.centered_and_justified(|ui| {
+                                ui.label(
+                                    self.catalog
+                                        .get("video-no-video")
+                                        .unwrap_or("No video loaded"),
+                                );
+                            });
+                        }
+                    });
+                if !detached_open {
+                    self.layout_state.detached_video.detached = false;
+                    self.settings.video.detached_video = false;
+                }
+            }
+        }
+
         // 4. Active modal dialog window (localized title, centered, opaque foreground frame).
         if let Some(active_dlg) = self.dialogs.open {
             let title = active_dlg.title(&self.catalog);
@@ -1508,6 +2079,16 @@ impl AppShell {
             let mut dialog_action: Option<DialogAction> = None;
             let mut prefs_action = PrefsDialogAction::None;
             let mut mkv_action = MkvImportAction::None;
+            let mut style_mgr_action = StyleManagerUiAction::None;
+            let mut style_ed_action = StyleEditorAction::None;
+            let mut att_action = AttachmentsAction::None;
+            let mut fonts_action = FontsCheckAction::None;
+            let mut enc_action = ChooseEncodingAction::None;
+            let mut paste_over_action = PasteOverAction::None;
+            let mut sort_action = SortDialogAction::None;
+            let mut video_details_close = false;
+            let mut ycbcr_action = YCbCrMismatchAction::None;
+            let mut export_action = ExportDialogAction::None;
 
             let frame = egui::Frame::window(ui.style())
                 .fill(rgba(pal.dialog_bg))
@@ -1530,13 +2111,86 @@ impl AppShell {
                             &mut self.prefs_dialog,
                             &mut self.settings,
                             &mut self.theme,
-                            &self.commands,
+                            &mut self.commands,
                             &self.catalog,
                         );
                     }
                     ActiveDialog::MkvImport => {
                         mkv_action =
                             show_mkv_import_dialog(ui, &mut self.mkv_dialog, &self.catalog);
+                    }
+                    ActiveDialog::StyleManager => {
+                        style_mgr_action = show_styles_manager(
+                            ui,
+                            &mut self.style_manager,
+                            self.doc.script(),
+                            &self.catalog,
+                        );
+                    }
+                    ActiveDialog::StyleEditor => {
+                        style_ed_action = show_style_editor(
+                            ui,
+                            &mut self.style_editor,
+                            self.doc.script(),
+                            &self.available_fonts,
+                            style_preview,
+                            &pal,
+                            &self.catalog,
+                        );
+                    }
+                    ActiveDialog::Attachments => {
+                        att_action = show_attachments_manager(
+                            ui,
+                            &mut self.attachments_dialog,
+                            self.doc.script(),
+                            &self.catalog,
+                        );
+                    }
+                    ActiveDialog::FontsCheck => {
+                        fonts_action = show_fonts_check(
+                            ui,
+                            &mut self.fonts_check,
+                            self.doc.script(),
+                            font_provider,
+                            &self.catalog,
+                        );
+                    }
+                    ActiveDialog::ChooseEncoding => {
+                        enc_action =
+                            show_choose_encoding(ui, &mut self.choose_encoding, &self.catalog);
+                    }
+                    ActiveDialog::PasteOver => {
+                        paste_over_action = show_paste_over(
+                            ui,
+                            &mut self.paste_over,
+                            self.clipboard_preview_lines,
+                            self.doc.selection().len(),
+                            &self.catalog,
+                        );
+                    }
+                    ActiveDialog::SortLines => {
+                        sort_action = show_sort_dialog(
+                            ui,
+                            &mut self.sort_dialog,
+                            self.doc.selection().len(),
+                            &self.catalog,
+                        );
+                    }
+                    ActiveDialog::VideoDetails => {
+                        video_details_close =
+                            show_video_details(ui, &self.video_details, &self.catalog);
+                    }
+                    ActiveDialog::MismatchPrompt => {
+                        ycbcr_action = show_ycbcr_mismatch(ui, &self.ycbcr_mismatch, &self.catalog);
+                    }
+                    ActiveDialog::Export => {
+                        export_action = show_export_dialog(
+                            ui,
+                            &mut self.export_dialog,
+                            self.doc.script(),
+                            self.loaded_timecodes.as_ref(),
+                            &self.catalog,
+                        );
                     }
                     _ => {
                         dialog_action = show_active_dialog(
@@ -1586,6 +2240,54 @@ impl AppShell {
             if let Some(act) = dialog_action {
                 self.handle_dialog_action(&act);
             }
+            self.handle_style_manager_action(style_mgr_action);
+            self.handle_style_editor_action(style_ed_action);
+            self.handle_extra_dialog_actions(
+                att_action,
+                &fonts_action,
+                enc_action,
+                paste_over_action,
+                sort_action,
+            );
+            if video_details_close {
+                self.dialogs.open = None;
+            }
+            match ycbcr_action {
+                YCbCrMismatchAction::None => {}
+                YCbCrMismatchAction::SetHeaderToVideo(mat) => {
+                    let cmd = build_set_ycbcr_command(self.doc.script(), mat);
+                    let _ = self.doc.commit(
+                        "update YCbCr Matrix",
+                        cmd,
+                        document::CommitType::SCRIPT_INFO,
+                    );
+                    self.status_message = format!("Set YCbCr Matrix to {}", mat.as_str());
+                    self.dialogs.open = None;
+                }
+                YCbCrMismatchAction::SetHeaderNone => {
+                    let cmd =
+                        build_set_ycbcr_command(self.doc.script(), script_props::YCbCrMatrix::None);
+                    let _ = self.doc.commit(
+                        "clear YCbCr Matrix",
+                        cmd,
+                        document::CommitType::SCRIPT_INFO,
+                    );
+                    "Set YCbCr Matrix to None".clone_into(&mut self.status_message);
+                    self.dialogs.open = None;
+                }
+                YCbCrMismatchAction::KeepScript => self.dialogs.open = None,
+            }
+            match export_action {
+                ExportDialogAction::None => {}
+                ExportDialogAction::Exported {
+                    path_display,
+                    lines,
+                } => {
+                    self.status_message = format!("Exported {lines} line(s) to {path_display}");
+                    self.dialogs.open = None;
+                }
+                ExportDialogAction::Close => self.dialogs.open = None,
+            }
         }
 
         // 5. Command Palette (Ctrl+Shift+P) incl. HLouis & Template Doctor commands.
@@ -1614,6 +2316,209 @@ impl AppShell {
                 self.command_palette_open = false;
                 self.execute_command(id);
             }
+        }
+    }
+
+    fn sync_script_style_names(&mut self) {
+        let names: Vec<String> = self
+            .doc
+            .script()
+            .styles()
+            .map(|st| st.name().to_owned())
+            .collect();
+        if !names.is_empty() {
+            self.dialogs.script_styles = names;
+        }
+    }
+
+    fn handle_style_manager_action(&mut self, act: StyleManagerUiAction) {
+        match act {
+            StyleManagerUiAction::None => {}
+            StyleManagerUiAction::CommitScriptEdit {
+                description,
+                command,
+            } => {
+                if let Err(err) =
+                    self.doc
+                        .commit(description, command, document::CommitType::STYLES)
+                {
+                    self.status_message = format!("Style update failed: {err}");
+                } else {
+                    self.grid.sync_from_script(self.doc.script());
+                    self.sync_script_style_names();
+                }
+            }
+            StyleManagerUiAction::OpenScriptStyleEditor(name) => {
+                self.style_editor
+                    .load_from_script(self.doc.script(), Some(name.as_str()), true);
+                self.dialogs.open = Some(ActiveDialog::StyleEditor);
+            }
+            StyleManagerUiAction::OpenStorageStyleEditor {
+                catalog_name,
+                index,
+                style,
+            } => {
+                self.style_editor =
+                    StyleEditorState::for_storage_style(catalog_name, index, &style);
+                self.dialogs.open = Some(ActiveDialog::StyleEditor);
+            }
+            StyleManagerUiAction::Close => {
+                self.dialogs.open = None;
+            }
+        }
+    }
+
+    fn handle_style_editor_action(&mut self, act: StyleEditorAction) {
+        match act {
+            StyleEditorAction::None => {}
+            StyleEditorAction::CommitScriptEdit {
+                description,
+                command,
+                updated_name,
+                close,
+            } => {
+                if let Err(err) =
+                    self.doc
+                        .commit(description, command, document::CommitType::STYLES)
+                {
+                    self.style_editor.error_message = Some(err.to_string());
+                } else {
+                    self.grid.sync_from_script(self.doc.script());
+                    self.sync_script_style_names();
+                    self.status_message = format!("Updated style '{updated_name}'");
+                    if close {
+                        self.dialogs.open = if self.style_editor.return_to_manager {
+                            Some(ActiveDialog::StyleManager)
+                        } else {
+                            None
+                        };
+                    }
+                }
+            }
+            StyleEditorAction::CommitStorageEdit {
+                catalog_name,
+                index,
+                style,
+                close,
+            } => {
+                let name = style.name().to_owned();
+                self.style_manager
+                    .update_storage_style(&catalog_name, index, style);
+                self.status_message = format!("Updated storage style '{name}'");
+                if close {
+                    self.dialogs.open = Some(ActiveDialog::StyleManager);
+                }
+            }
+            StyleEditorAction::Cancel => {
+                self.dialogs.open = if self.style_editor.return_to_manager {
+                    Some(ActiveDialog::StyleManager)
+                } else {
+                    None
+                };
+            }
+        }
+    }
+
+    fn handle_extra_dialog_actions(
+        &mut self,
+        att: AttachmentsAction,
+        fonts: &FontsCheckAction,
+        enc: ChooseEncodingAction,
+        paste_over: PasteOverAction,
+        sort: SortDialogAction,
+    ) {
+        match att {
+            AttachmentsAction::None => {}
+            AttachmentsAction::AttachFile {
+                kind,
+                filename,
+                bytes,
+            } => {
+                let cmd = build_attach_command(self.doc.script(), kind, &filename, &bytes);
+                if let Err(err) = self.doc.commit(
+                    format!("attach {filename}"),
+                    cmd,
+                    document::CommitType::EVERYTHING,
+                ) {
+                    self.status_message = format!("Attach failed: {err}");
+                } else {
+                    self.status_message = format!("Attached '{filename}'");
+                }
+            }
+            AttachmentsAction::Delete { kind, filename } => {
+                if let Some(cmd) =
+                    build_delete_attachment_command(self.doc.script(), kind, &filename)
+                {
+                    if let Err(err) = self.doc.commit(
+                        format!("delete attachment {filename}"),
+                        cmd,
+                        document::CommitType::EVERYTHING,
+                    ) {
+                        self.status_message = format!("Delete attachment failed: {err}");
+                    } else {
+                        self.status_message = format!("Deleted attachment '{filename}'");
+                    }
+                }
+            }
+            AttachmentsAction::Close => self.dialogs.open = None,
+        }
+        match fonts {
+            FontsCheckAction::None => {}
+            &FontsCheckAction::JumpToLine(idx) => {
+                self.doc.set_selection(Some(idx), &[idx]);
+                self.editbox.active_line = None;
+                self.status_message = format!("Jumped to line {}", idx + 1);
+            }
+            FontsCheckAction::Close => self.dialogs.open = None,
+        }
+        match enc {
+            ChooseEncodingAction::None => {}
+            ChooseEncodingAction::Confirm {
+                path, decoded_text, ..
+            } => {
+                self.pending_encoding_open = Some((path, decoded_text));
+                self.dialogs.open = None;
+            }
+            ChooseEncodingAction::Cancel => self.dialogs.open = None,
+        }
+        match paste_over {
+            PasteOverAction::None => {}
+            PasteOverAction::Apply(mask) => {
+                self.pending_paste_over = Some(mask);
+                self.dialogs.open = None;
+            }
+            PasteOverAction::Cancel => self.dialogs.open = None,
+        }
+        match sort {
+            SortDialogAction::None => {}
+            SortDialogAction::Apply {
+                key,
+                reverse,
+                selected_only,
+            } => {
+                let sel: Vec<usize> = self.doc.selection().to_vec();
+                let scope = if selected_only {
+                    Some(sel.as_slice())
+                } else {
+                    None
+                };
+                match edit_ops::stable_sort(self.doc.script(), key, reverse, scope) {
+                    Ok(cmd) => {
+                        if let Err(err) =
+                            self.doc
+                                .commit("sort lines", cmd, document::CommitType::ORDER)
+                        {
+                            self.status_message = format!("Sort failed: {err}");
+                        } else {
+                            self.grid.sync_from_script(self.doc.script());
+                            "Sorted subtitle lines.".clone_into(&mut self.status_message);
+                            self.dialogs.open = None;
+                        }
+                    }
+                    Err(err) => self.status_message = format!("Sort failed: {err}"),
+                }
+            }
+            SortDialogAction::Cancel => self.dialogs.open = None,
         }
     }
 

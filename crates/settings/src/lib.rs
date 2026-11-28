@@ -200,6 +200,10 @@ pub struct VideoPrefs {
     pub fast_jump_step: i64,
     pub check_script_res: u8,
     pub detached_video: bool,
+    pub detached_video_x: i32,
+    pub detached_video_y: i32,
+    pub detached_video_w: u32,
+    pub detached_video_h: u32,
     /// Opt-in idle-time pre-indexing of sibling video files in the same folder (default off).
     pub idle_preindex_siblings: bool,
     /// Persistent `BestSource` index cache size cap in MiB (default 2048 = 2 GiB).
@@ -215,6 +219,10 @@ impl Default for VideoPrefs {
             fast_jump_step: 10,
             check_script_res: 2,
             detached_video: false,
+            detached_video_x: 80,
+            detached_video_y: 80,
+            detached_video_w: 854,
+            detached_video_h: 480,
             idle_preindex_siblings: false,
             index_cache_max_mb: 2048,
         }

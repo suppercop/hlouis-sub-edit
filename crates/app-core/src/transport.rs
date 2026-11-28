@@ -223,6 +223,7 @@ impl EditorApp {
             pb.seek_frame(keep);
         }
         self.refresh_markers(&meta.keyframes, &meta.timecodes);
+        crate::dialogs_extra_bridge::sync_video_details_from_provider(self);
         self.transport.invalidate();
     }
 

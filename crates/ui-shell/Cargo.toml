@@ -9,10 +9,12 @@ workspace = true
 
 [dependencies]
 ass-core = { path = "../ass-core" }
+ass-tools = { path = "../ass-tools" }
 audio-peaks = { path = "../audio-peaks" }
 audio-view = { path = "../audio-view" }
 commands = { path = "../commands" }
 document = { path = "../document" }
+edit-ops = { path = "../edit-ops" }
 egui = { workspace = true, features = ["default_fonts"] }
 hlouis-tools = { path = "../hlouis-tools" }
 i18n-catalog = { path = "../i18n-catalog" }
@@ -22,6 +24,8 @@ mkv-import = { path = "../mkv-import" }
 mkv-subs = { path = "../mkv-subs" }
 perf-metrics = { path = "../perf-metrics" }
 playback = { path = "../playback" }
+rfd = { workspace = true }
+script-props = { path = "../script-props" }
 settings = { path = "../settings" }
 template-doctor = { path = "../template-doctor" }
 theme = { path = "../theme" }
@@ -31,6 +35,8 @@ ui-editbox = { path = "../ui-editbox" }
 ui-grid = { path = "../ui-grid" }
 ui-mkv-import = { path = "../ui-mkv-import" }
 ui-preferences = { path = "../ui-preferences" }
+ui-dialogs-extra = { path = "../ui-dialogs-extra" }
+ui-style-manager = { path = "../ui-style-manager" }
 ui-theme = { path = "../ui-theme" }
 ui-video = { path = "../ui-video" }
 

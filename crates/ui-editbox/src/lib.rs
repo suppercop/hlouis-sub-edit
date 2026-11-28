@@ -110,6 +110,7 @@ pub struct EditBoxState {
     pub last_cursor_byte: usize,
     pub last_sel_start_byte: usize,
     pub last_sel_end_byte: usize,
+    cursor_char_index: Option<usize>,
     pub cps_warn_threshold: u32,
     pub cps_error_threshold: u32,
     /// Set to `true` when the user clicks the `Edit` button beside the Style combo.
@@ -151,6 +152,7 @@ impl Default for EditBoxState {
             last_cursor_byte: 0,
             last_sel_start_byte: 0,
             last_sel_end_byte: 0,
+            cursor_char_index: None,
             cps_warn_threshold: 20,
             cps_error_threshold: 30,
             edit_style_requested: false,
@@ -177,6 +179,18 @@ impl Default for EditBoxState {
 }
 
 impl EditBoxState {
+    /// Returns the current cursor character index in `text_buf` when the edit box has focus,
+    /// or `None` when unfocused.
+    #[must_use]
+    pub const fn cursor_char_index(&self) -> Option<usize> {
+        self.cursor_char_index
+    }
+
+    /// Sets the focused cursor character index (used by tests and keyboard navigation).
+    pub const fn set_cursor_char_index(&mut self, index: Option<usize>) {
+        self.cursor_char_index = index;
+    }
+
     /// Synchronizes buffers when the active line or document revision changes, reusing the cached
     /// [`AssEvent`] snapshot on idle frames and during in-place same-line text amends.
     pub fn sync_active_line(&mut self, doc: &DocumentController, timecodes: Option<&Timecodes>) {
@@ -1349,7 +1363,12 @@ pub fn show_edit_box(
         state.request_focus = false;
     }
 
-    if let Some(range) = output.cursor_range {
+    if output.response.has_focus()
+        && let Some(range) = output.cursor_range
+    {
+        let p_char: usize = range.primary.index.into();
+        let s_char: usize = range.secondary.index.into();
+        state.cursor_char_index = Some(p_char);
         let to_byte = |char_idx: usize| -> usize {
             state
                 .text_buf
@@ -1357,11 +1376,13 @@ pub fn show_edit_box(
                 .nth(char_idx)
                 .map_or(state.text_buf.len(), |(b, _)| b)
         };
-        let p_byte = to_byte(range.primary.index.into());
-        let s_byte = to_byte(range.secondary.index.into());
+        let p_byte = to_byte(p_char);
+        let s_byte = to_byte(s_char);
         state.last_cursor_byte = p_byte;
         state.last_sel_start_byte = p_byte.min(s_byte);
         state.last_sel_end_byte = p_byte.max(s_byte);
+    } else if !output.response.has_focus() {
+        state.cursor_char_index = None;
     }
 
     // Ctrl+Shift+Space inserts `\h` without interfering with IME composition.
