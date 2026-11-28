@@ -1,4 +1,4 @@
-//! Full 7-page Aegisub-style Preferences dialog (`egui 0.37`) bound to [`settings::AppSettings`]
+//! Full 8-page Aegisub-style Preferences dialog (`egui 0.37`) bound to [`settings::AppSettings`]
 //! and [`aegisub_config`], featuring injectable `%APPDATA%\Aegisub\config.json` import and live
 //! theme / Eye Comfort preview.
 
@@ -26,18 +26,20 @@ pub enum PrefsPage {
     InterfaceColours,
     Hotkeys,
     Backup,
+    Spelling,
     Advanced,
 }
 
 impl PrefsPage {
     /// All pages in sidebar display order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::General,
         Self::Audio,
         Self::Video,
         Self::InterfaceColours,
         Self::Hotkeys,
         Self::Backup,
+        Self::Spelling,
         Self::Advanced,
     ];
 
@@ -51,6 +53,7 @@ impl PrefsPage {
             Self::InterfaceColours => "prefs-page-interface",
             Self::Hotkeys => "prefs-page-hotkeys",
             Self::Backup => "prefs-page-backup",
+            Self::Spelling => "prefs-page-spelling",
             Self::Advanced => "prefs-page-advanced",
         }
     }
@@ -121,7 +124,7 @@ pub enum PrefsDialogAction {
     Cancel,
 }
 
-/// Renders the full 7-page Preferences dialog into `ui`, applying live theme previews to `theme_ctl`.
+/// Renders the full 8-page Preferences dialog into `ui`, applying live theme previews to `theme_ctl`.
 #[allow(clippy::too_many_lines)]
 pub fn show_preferences_dialog(
     ui: &mut Ui,
@@ -355,6 +358,7 @@ pub fn show_preferences_dialog(
                         );
                     });
                 }
+                PrefsPage::Spelling => show_spelling_page(ui, settings, catalog),
                 PrefsPage::Advanced => {
                     ui.heading(catalog.get("prefs-page-advanced").unwrap_or("Advanced"));
                     ui.label(
@@ -389,6 +393,77 @@ pub fn show_preferences_dialog(
     action
 }
 
+/// Language choices of the Spelling page: persisted code and label.
+const SPELL_LANGUAGES: [(&str, &str); 4] = [
+    ("auto", "Automatic (Vietnamese / English)"),
+    ("vi", "Vietnamese"),
+    ("en", "English"),
+    ("none", "Off"),
+];
+
+/// Tone-mark style choices of the Spelling page: persisted code and label.
+const TONE_STYLES: [(&str, &str); 3] = [
+    ("traditional", "Traditional (hòa, hóa, khỏe, thủy, tùy)"),
+    ("modern", "Modern (hoà, hoá, khoẻ, thuỷ, tuỳ)"),
+    ("both", "Accept both"),
+];
+
+fn code_combo(ui: &mut Ui, id: &str, value: &mut String, choices: &[(&str, &str)]) {
+    let selected = choices
+        .iter()
+        .find(|(code, _)| code.eq_ignore_ascii_case(value))
+        .map_or(value.as_str(), |(_, label)| *label)
+        .to_owned();
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(selected)
+        .width(300.0)
+        .show_ui(ui, |ui| {
+            for (code, label) in choices {
+                if ui
+                    .selectable_label(code.eq_ignore_ascii_case(value), *label)
+                    .clicked()
+                {
+                    (*code).clone_into(value);
+                }
+            }
+        });
+}
+
+fn show_spelling_page(ui: &mut Ui, settings: &mut AppSettings, catalog: &Catalog) {
+    ui.heading(catalog.get("prefs-page-spelling").unwrap_or("Spelling"));
+    ui.checkbox(
+        &mut settings.spellcheck.enabled,
+        "Check spelling while typing",
+    );
+    ui.horizontal(|ui| {
+        ui.label("Language:");
+        code_combo(
+            ui,
+            "prefs_spell_language",
+            &mut settings.spellcheck.language,
+            &SPELL_LANGUAGES,
+        );
+    });
+    ui.horizontal(|ui| {
+        ui.label("Vietnamese tone mark style:");
+        code_combo(
+            ui,
+            "prefs_spell_tone_style",
+            &mut settings.spellcheck.tone_style,
+            &TONE_STYLES,
+        );
+    });
+    ui.label(
+        "Words written in the other style (oa / oe / uy syllables) get a soft amber underline; \
+         Edit > Normalize tone marks converts them.",
+    );
+    ui.separator();
+    ui.label(
+        "Per script, [Script Info] keys \"Spellcheck Language\" and \"Spellcheck Tone Style\" \
+         (traditional / modern / both) override these defaults.",
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -397,7 +472,7 @@ mod tests {
     use ui_theme::FontConfig;
 
     #[test]
-    fn import_aegisub_config_and_render_all_7_pages() {
+    fn import_aegisub_config_and_render_all_8_pages() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg_path = dir.path().join("config.json");
         fs::write(
@@ -420,10 +495,14 @@ mod tests {
             ..Default::default()
         };
 
+        assert_eq!(PrefsPage::ALL.len(), 8);
         for page in PrefsPage::ALL {
             state.active_page = page;
             let builder = Harness::builder().with_accessibility_check(false);
             let mut harness = builder.build_ui(|ui| {
+                // The test harness only ships Latin fonts; Vietnamese examples render as tofu.
+                ui.ctx()
+                    .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
                 let _ = show_preferences_dialog(
                     ui,
                     &mut state,

@@ -1,0 +1,5 @@
+SET UTF-8
+TRY aăâeêioôơuưyàáảãạằắẳẵặầấẩẫậèéẻẽẹềếểễệìíỉĩịòóỏõọồốổỗộờớởỡợùúủũụừứửữựỳýỷỹỵbcdfghklmnpqrstvwxđ
+ICONV 1
+ICONV ’ '
+WORDCHARS -'’

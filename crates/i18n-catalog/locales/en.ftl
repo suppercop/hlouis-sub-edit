@@ -142,6 +142,7 @@ prefs-page-timing = Timing
 prefs-page-autosave = Autosave & Backup
 prefs-page-paths = Paths
 prefs-page-hotkeys = Hotkeys
+prefs-page-spelling = Spelling
 prefs-page-advanced = Advanced
 prefs-eye-comfort = Eye Comfort Mode
 prefs-eye-comfort-desc = Reduces eye strain during long subtitle and typeset sessions.

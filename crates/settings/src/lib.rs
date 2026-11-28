@@ -308,6 +308,33 @@ impl Default for PathsPrefs {
 }
 
 /// Advanced preference page.
+/// Spell-checker preferences (enabled toggle, default language, user dictionary, custom dict folder).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpellcheckPrefs {
+    pub enabled: bool,
+    /// `"auto"`, `"vi"`, `"en"`, `"none"`, or a custom Hunspell code.
+    pub language: String,
+    /// Vietnamese tone-mark style: `"traditional"` (hòa, thủy), `"modern"` (hoà, thuỷ) or `"both"`.
+    pub tone_style: String,
+    /// Optional user directory containing additional Hunspell `.aff`/`.dic` files.
+    pub dict_dir: Option<String>,
+    /// Persistent per-user dictionary words.
+    pub user_dictionary: Vec<String>,
+}
+
+impl Default for SpellcheckPrefs {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            language: "auto".to_owned(),
+            tone_style: "traditional".to_owned(),
+            dict_dir: None,
+            user_dictionary: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AdvancedPrefs {
@@ -339,6 +366,7 @@ pub struct AppSettings {
     pub timing: TimingPrefs,
     pub autosave: AutosavePrefs,
     pub paths: PathsPrefs,
+    pub spellcheck: SpellcheckPrefs,
     pub advanced: AdvancedPrefs,
     /// Unknown top-level fields from newer/custom versions preserved verbatim on save.
     #[serde(flatten)]
@@ -357,6 +385,7 @@ impl Default for AppSettings {
             timing: TimingPrefs::default(),
             autosave: AutosavePrefs::default(),
             paths: PathsPrefs::default(),
+            spellcheck: SpellcheckPrefs::default(),
             advanced: AdvancedPrefs::default(),
             unknown: Map::new(),
         }
@@ -579,6 +608,19 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::rc::Rc;
+
+    #[test]
+    fn spellcheck_tone_style_defaults_to_traditional_and_roundtrips() {
+        let old: AppSettings =
+            serde_json::from_str(r#"{"spellcheck":{"enabled":true,"language":"vi"}}"#)
+                .expect("parse");
+        assert_eq!(old.spellcheck.tone_style, "traditional");
+        let mut s = AppSettings::default();
+        s.spellcheck.tone_style = "modern".to_owned();
+        let json = serde_json::to_string(&s).expect("ser");
+        let back: AppSettings = serde_json::from_str(&json).expect("de");
+        assert_eq!(back.spellcheck.tone_style, "modern");
+    }
 
     #[test]
     fn load_migrate_clamp_preserve_unknown_and_notify() {

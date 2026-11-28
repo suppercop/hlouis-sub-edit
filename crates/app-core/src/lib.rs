@@ -11,6 +11,7 @@ pub mod bench_scenarios;
 pub mod dialogs_extra_bridge;
 pub mod media;
 pub mod owner_defaults;
+mod spell_sync;
 pub mod style_manager_bridge;
 pub mod transport;
 pub mod visual_tools_bridge;
@@ -108,7 +109,9 @@ pub struct EditorApp {
     pub audio: Option<Box<dyn AudioProvider>>,
     pub renderer: Box<dyn SubtitleRenderer>,
     pub fonts: Box<dyn FontProvider>,
+    pub spellcheck: spellcheck::AsyncSpellChecker,
     last_audio_inactive_line: Option<usize>,
+    spell_sync: spell_sync::SpellSync,
     /// Creates native video/audio providers (None = pure-Rust fallbacks only).
     pub factory: Option<Box<dyn media::MediaFactory>>,
     /// Native file dialogs (None = menu open/save commands report that no dialog is available).
@@ -160,7 +163,9 @@ impl EditorApp {
             audio: Some(Box::new(synth_audio)),
             renderer: Box::new(PlainTextBoxRenderer),
             fonts,
+            spellcheck: spellcheck::AsyncSpellChecker::with_bundled(),
             last_audio_inactive_line: None,
+            spell_sync: spell_sync::SpellSync::default(),
             factory: None,
             file_dialogs: None,
             video_path: None,
@@ -443,11 +448,19 @@ impl EditorApp {
         self.shell.audio.auto_snap_keyframes = aud.auto_snap_keyframes;
         self.shell.audio.snap_to_lines = aud.snap_to_lines;
         self.shell.audio.snap_distance_px = aud.snap_distance_px as f32;
+        let sc = &self.shell.settings.spellcheck;
+        self.shell.editbox.spellcheck_enabled = sc.enabled;
+        self.shell.grid.spell.enabled = sc.enabled;
+        if let Some(ref dir) = sc.dict_dir {
+            self.spellcheck.load_user_dir(Path::new(dir));
+        }
+        self.spellcheck.set_user_words(&sc.user_dictionary);
     }
 
     /// Re-synchronizes grid, edit box, and style manager lists from `shell.doc`.
     pub fn sync_ui_from_doc(&mut self) {
         self.last_audio_inactive_line = None;
+        self.spell_sync.reset_keys();
         self.shell.grid.sync_from_script(self.shell.doc.script());
         self.shell
             .grid
@@ -998,6 +1011,8 @@ impl EditorApp {
     pub fn show(&mut self, ui: &mut Ui, clock: &dyn Clock) {
         self.media_pre_show(clock);
         self.sync_audio_snap_and_spans();
+        let active_idx = self.shell.doc.active_line().unwrap_or(0);
+        self.sync_spellcheck(active_idx);
         visual_tools_bridge::sync_video_overlay_from_doc(self);
         let vid_adapter = VideoSupplierAdapter(self.video.as_ref());
         let aud_adapter = self.audio.as_deref().map(AudioColumnAdapter);
