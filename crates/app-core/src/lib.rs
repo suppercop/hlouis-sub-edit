@@ -11,6 +11,7 @@ pub mod bench_scenarios;
 pub mod dialogs_extra_bridge;
 pub mod media;
 pub mod owner_defaults;
+pub mod reconcile;
 mod spell_sync;
 pub mod style_manager_bridge;
 pub mod transport;
@@ -126,6 +127,12 @@ pub struct EditorApp {
     pub audio_path: Option<PathBuf>,
     /// Pending dismissable error notice (provider failure, open failure, ...).
     pub notice: Option<String>,
+    /// Stage-1 timing provenance tracker (cleared once Stage 2 finishes or video closes).
+    pub stage1_tracker: reconcile::Stage1TimingTracker,
+    /// Snapshot of Stage-1 packet timeline `(FrameTimeMap, Timecodes)` awaiting Stage-2 verification.
+    pub(crate) stage1_timeline: Option<(keyframes::FrameTimeMap, keyframes::Timecodes)>,
+    /// Pending non-blocking banner proposing reconciliation of Stage-1 keyframe-snapped lines.
+    pub pending_reconcile: Option<reconcile::ReconcileProposal>,
     pub transport: transport::TransportState,
     pub(crate) keyframe_ms: Vec<i64>,
     pub visual_drag: visual_tools_bridge::VisualDragSession,
@@ -180,6 +187,9 @@ impl EditorApp {
             video_path: None,
             audio_path: None,
             notice: None,
+            stage1_tracker: reconcile::Stage1TimingTracker::new(),
+            stage1_timeline: None,
+            pending_reconcile: None,
             transport: transport::TransportState::default(),
             keyframe_ms: Vec::new(),
             visual_drag: visual_tools_bridge::VisualDragSession::default(),
@@ -224,6 +234,9 @@ impl EditorApp {
             video_path: None,
             audio_path: None,
             notice: None,
+            stage1_tracker: reconcile::Stage1TimingTracker::new(),
+            stage1_timeline: None,
+            pending_reconcile: None,
             transport: transport::TransportState::default(),
             keyframe_ms: Vec::new(),
             visual_drag: visual_tools_bridge::VisualDragSession::default(),
@@ -1244,7 +1257,106 @@ impl EditorApp {
         self.show_modal_prompts(&ctx);
     }
 
+    /// Applies the pending Stage-2 reconciliation proposal as one undo step and updates
+    /// affected grid rows incrementally (overlap + CPS).
+    pub fn accept_reconciliation(
+        &mut self,
+    ) -> Result<Option<reconcile::ReconcileApplyResult>, AppError> {
+        let Some(proposal) = self.pending_reconcile.take() else {
+            return Ok(None);
+        };
+        let res = reconcile::apply_reconciliation(&mut self.shell.doc, &proposal)
+            .map_err(|e| AppError::Document(e.to_string()))?;
+        if let Some(sec) = self.shell.doc.script().events_section() {
+            for &row in &res.affected_rows {
+                if let Some(ev) = sec.get_event(row) {
+                    self.shell.grid.sync_row(row, ev);
+                }
+            }
+        }
+        self.rebuild_markers();
+        let applied_s = res.applied.to_string();
+        let skipped_s = res.skipped_stale.to_string();
+        let mut msg = String::new();
+        let key = if res.applied == 0 {
+            "reconcile-status-all-skipped"
+        } else if res.skipped_stale > 0 {
+            "reconcile-status-applied-skipped"
+        } else {
+            "reconcile-status-applied"
+        };
+        if self.shell.catalog.format_into(
+            key,
+            &[("applied", &applied_s), ("skipped", &skipped_s)],
+            &mut msg,
+        ) {
+            self.notify_status(msg);
+        }
+        Ok(Some(res))
+    }
+
+    /// Dismisses the pending Stage-2 reconciliation banner without modifying the script.
+    pub fn keep_stage1_timings(&mut self) {
+        self.pending_reconcile = None;
+    }
+
+    fn show_reconcile_banner(&mut self, ctx: &egui::Context) {
+        let Some(proposal) = self.pending_reconcile.as_ref() else {
+            return;
+        };
+        let count_s = proposal.line_count().to_string();
+        let frames_s = proposal.frame_range_label();
+        let mut msg = String::new();
+        if !self.shell.catalog.format_into(
+            "reconcile-banner-message",
+            &[("count", &count_s), ("frames", &frames_s)],
+            &mut msg,
+        ) {
+            msg = format!("{count_s} timings snapped to keyframes moved {frames_s} frames");
+        }
+        let update_label = self
+            .shell
+            .catalog
+            .get("reconcile-action-update")
+            .unwrap_or("Update")
+            .to_owned();
+        let keep_label = self
+            .shell
+            .catalog
+            .get("reconcile-action-keep")
+            .unwrap_or("Keep")
+            .to_owned();
+
+        let mut do_update = false;
+        let mut do_keep = false;
+        egui::Area::new(egui::Id::unique("hlouis_reconcile_banner"))
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 4.0))
+            .order(Order::Foreground)
+            .interactable(true)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(&msg);
+                        if ui.button(&update_label).clicked() {
+                            do_update = true;
+                        }
+                        if ui.button(&keep_label).clicked() {
+                            do_keep = true;
+                        }
+                    });
+                });
+            });
+        if do_update {
+            if let Err(err) = self.accept_reconciliation() {
+                self.notify_error(format!("Reconcile failed: {err}"));
+            }
+        } else if do_keep {
+            self.keep_stage1_timings();
+        }
+    }
+
     fn show_modal_prompts(&mut self, ctx: &egui::Context) {
+        self.show_reconcile_banner(ctx);
         if let Some(msg) = self.notice.clone() {
             let mut dismiss = false;
             egui::Window::new("Notice")

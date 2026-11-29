@@ -414,6 +414,7 @@ fn parse_event_line(
     let col_count = sec.format.len().max(1);
 
     let mut event = AssEvent {
+        stable_id: crate::model::next_event_id(),
         kind,
         layer: 0,
         start: AssTime::ZERO,

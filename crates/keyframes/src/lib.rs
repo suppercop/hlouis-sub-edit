@@ -6,6 +6,10 @@
 
 mod frame_time_map;
 pub use frame_time_map::FrameTimeMap;
+pub mod reconcile;
+pub use reconcile::{
+    TimelineDiffKind, TimelineDiffReport, classify_timeline_diff, remap_playhead_by_pts,
+};
 pub mod keyframe_io;
 pub mod timecodes;
 

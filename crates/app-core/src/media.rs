@@ -85,6 +85,10 @@ pub trait VideoProvider {
     }
     /// Reports foreground interaction to the background verifier.
     fn note_activity(&mut self) {}
+    /// Integer-nanosecond presentation timeline when available (stage-1 packet or stage-2 verified).
+    fn time_map(&self) -> Option<&keyframes::FrameTimeMap> {
+        None
+    }
     /// Native texture of the composited video frame, when the provider renders on the GPU.
     fn frame_texture(&self, _frame: u32) -> Option<egui::TextureId> {
         None

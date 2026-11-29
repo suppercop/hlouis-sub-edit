@@ -3,6 +3,14 @@
 //! and original numeric formatting via private `raw_line` caches invalidated by setters.
 
 use crate::time::AssTime;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_EVENT_ID: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub(crate) fn next_event_id() -> u64 {
+    NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Default V4+ Styles `Format:` column order as written by Aegisub.
 pub const DEFAULT_STYLE_FORMAT: &[&str] = &[
@@ -1201,8 +1209,9 @@ impl EventKind {
 ///
 /// All fields are mutated exclusively through setters (or `EditCommand`), which automatically
 /// invalidate the private `raw_line` cache.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub struct AssEvent {
+    pub(crate) stable_id: u64,
     pub(crate) kind: EventKind,
     pub(crate) layer: i32,
     pub(crate) start: AssTime,
@@ -1217,9 +1226,27 @@ pub struct AssEvent {
     pub(crate) raw_line: Option<String>,
 }
 
+impl PartialEq for AssEvent {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind
+            && self.layer == other.layer
+            && self.start == other.start
+            && self.end == other.end
+            && self.style == other.style
+            && self.name == other.name
+            && self.margin_l == other.margin_l
+            && self.margin_r == other.margin_r
+            && self.margin_v == other.margin_v
+            && self.effect == other.effect
+            && self.text == other.text
+            && self.raw_line == other.raw_line
+    }
+}
+
 impl Default for AssEvent {
     fn default() -> Self {
         Self {
+            stable_id: next_event_id(),
             kind: EventKind::Dialogue,
             layer: 0,
             start: AssTime::ZERO,
@@ -1247,6 +1274,13 @@ impl AssEvent {
             text: text.into(),
             ..Self::default()
         }
+    }
+
+    /// Stable per-line identifier preserved across clones, edits, folding, filtering, and reorders.
+    #[inline]
+    #[must_use]
+    pub const fn stable_id(&self) -> u64 {
+        self.stable_id
     }
 
     #[inline]

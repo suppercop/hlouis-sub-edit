@@ -135,6 +135,9 @@ impl EditorApp {
         self.video_path = Some(path.to_path_buf());
         self.record_video_for_current_subtitle(path);
         self.shell.video_indexing_progress = None;
+        self.stage1_tracker.clear();
+        self.stage1_timeline = None;
+        self.pending_reconcile = None;
         self.shell.detach_video();
         self.transport.invalidate();
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
@@ -303,6 +306,55 @@ impl EditorApp {
         self.notify_status(format!("Audio ready ({} s)", duration_ms / 1_000));
     }
 
+    fn handle_video_refined(
+        &mut self,
+        meta: &VideoMeta,
+        position: Option<(i64, u32)>,
+        verified: bool,
+    ) {
+        let current_map = self.video.time_map().cloned().unwrap_or_else(|| {
+            keyframes::FrameTimeMap::from_timecodes(
+                &meta.timecodes,
+                meta.frame_count,
+                &meta.keyframes,
+            )
+        });
+        let resolved_pos = if verified {
+            self.shell.video_indexing_progress = None;
+            let mapped_pos = position.or_else(|| {
+                self.shell.playback.as_ref().map(|pb| {
+                    let current_ms = pb.current_time_ms();
+                    let playhead_ns = current_ms.saturating_mul(1_000_000);
+                    let frame = keyframes::remap_playhead_by_pts(
+                        playhead_ns,
+                        &current_map,
+                        &meta.timecodes,
+                    );
+                    (current_ms, frame)
+                })
+            });
+            if let Some((stage1_map, stage1_tc)) = self.stage1_timeline.take()
+                && let Some(proposal) = crate::reconcile::plan_reconciliation(
+                    &self.stage1_tracker,
+                    &stage1_map,
+                    &stage1_tc,
+                    &current_map,
+                    &meta.timecodes,
+                    self.shell.doc.script(),
+                )
+            {
+                self.pending_reconcile = Some(proposal);
+            }
+            self.stage1_tracker.clear();
+            mapped_pos
+        } else {
+            self.stage1_timeline = Some((current_map, meta.timecodes.clone()));
+            self.stage1_tracker.begin_stage1();
+            position
+        };
+        self.apply_meta(meta, resolved_pos, true);
+    }
+
     fn handle_media_event(&mut self, ev: MediaEvent) {
         match ev {
             MediaEvent::VideoReady(meta) => {
@@ -320,13 +372,12 @@ impl EditorApp {
                 meta,
                 position,
                 verified,
-            } => {
-                if verified {
-                    self.shell.video_indexing_progress = None;
-                }
-                self.apply_meta(&meta, position, true);
+            } => self.handle_video_refined(&meta, position, verified),
+            MediaEvent::VideoVerified => {
+                self.shell.video_indexing_progress = None;
+                self.stage1_timeline = None;
+                self.stage1_tracker.clear();
             }
-            MediaEvent::VideoVerified => self.shell.video_indexing_progress = None,
             MediaEvent::VideoVerificationFailed(reason) => {
                 self.shell.video_indexing_progress = None;
                 let mut message = String::new();
@@ -732,6 +783,9 @@ impl EditorApp {
                 self.video = Box::new(crate::DummyVideoProvider::new(2, 2, 1, 1));
                 self.shell.detach_video();
                 self.shell.video_indexing_progress = None;
+                self.stage1_tracker.clear();
+                self.stage1_timeline = None;
+                self.pending_reconcile = None;
                 self.video_path = None;
                 self.keyframe_ms.clear();
                 self.rebuild_markers();
