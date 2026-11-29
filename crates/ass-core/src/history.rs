@@ -73,6 +73,10 @@ pub enum EditCommand {
 
 impl EditCommand {
     /// Applies this command forward onto `script`.
+    ///
+    /// # Errors
+    /// Returns [`AssError::EventIndexOutOfRange`], [`AssError::StyleIndexOutOfRange`], or
+    /// [`AssError::InvalidPermutation`] if the command targets an out-of-range index or invalid permutation.
     #[allow(clippy::too_many_lines)]
     pub fn apply(&self, script: &mut ScriptFile) -> Result<(), AssError> {
         match self {
@@ -181,6 +185,10 @@ impl EditCommand {
     }
 
     /// Reverses this command onto `script`.
+    ///
+    /// # Errors
+    /// Returns [`AssError::EventIndexOutOfRange`], [`AssError::StyleIndexOutOfRange`], or
+    /// [`AssError::InvalidPermutation`] if reversing the command encounters an out-of-range index or invalid permutation.
     #[allow(clippy::too_many_lines)]
     pub fn revert(&self, script: &mut ScriptFile) -> Result<(), AssError> {
         match self {
@@ -534,6 +542,9 @@ impl UndoHistory {
 
     /// Applies `cmd` to `script` and pushes it onto the undo stack, clearing the redo stack.
     /// Consecutive `ModifyEventText` commands targeting the same line coalesce in-place.
+    ///
+    /// # Errors
+    /// Returns an [`AssError`] if [`EditCommand::apply`] fails on `script`.
     pub fn execute(&mut self, script: &mut ScriptFile, cmd: EditCommand) -> Result<(), AssError> {
         cmd.apply(script)?;
         self.clear_redo();
@@ -579,6 +590,9 @@ impl UndoHistory {
     }
 
     /// Undoes the most recent command, returning `true` if a step was undone.
+    ///
+    /// # Errors
+    /// Returns an [`AssError`] if reverting the command fails on `script`.
     pub fn undo(&mut self, script: &mut ScriptFile) -> Result<bool, AssError> {
         self.coalescing_open = false;
         let Some(entry) = self.undo_stack.pop_back() else {
@@ -590,6 +604,9 @@ impl UndoHistory {
     }
 
     /// Redoes the most recently undone command, returning `true` if a step was redone.
+    ///
+    /// # Errors
+    /// Returns an [`AssError`] if re-applying the command fails on `script`.
     pub fn redo(&mut self, script: &mut ScriptFile) -> Result<bool, AssError> {
         self.coalescing_open = false;
         let Some(entry) = self.redo_stack.pop() else {

@@ -681,6 +681,62 @@ Dialogue: 0,0:00:06.00,0:00:08.00,Default,,0,0,0,,Plain line with stacked diacri
             }
             saved += 1;
         }
+
+        // Patch 71 spellcheck snapshot at 200% DPI in all 3 themes:
+        // correct Vietnamese lines (0 underlines) + a couple of real vi/en typos underlined in
+        // both the edit box and the subtitle grid (active row included), plus modern-style tone
+        // marks (hoà, khoẻ, toà) with the soft amber underline.
+        {
+            let spell_ass = "[Script Info]
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Noto Sans,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:02.50,Default,,0,0,0,,Ừ, cứ để tớ đi đầux cho khoẻ nhé.
+Dialogue: 0,0:00:02.50,0:00:05.00,Default,,0,0,0,,Mày lấy quyền gì mà cứ ra lệnh?
+Dialogue: 0,0:00:05.00,0:00:07.50,Default,,0,0,0,,Không thể tin nổi chuyện này lại xảy ra!
+Dialogue: 0,0:00:07.50,0:00:10.00,Default,,0,0,0,,This subtitl has a speling error.
+Dialogue: 0,0:00:10.00,0:00:12.50,Default,,0,0,0,,Hoà bình, thủy thủ, quý giá, toà án, quốc gia.
+";
+            let mut app = EditorApp::new(ass_core::parse_ass(spell_ass).value);
+            app.shell.set_theme(spec);
+            app.shell.layout_state.mode = ViewMode::SubsOnly;
+            app.shell.editbox.active_line = Some(0);
+            "Ừ, cứ để tớ đi đầux cho khoẻ nhé.".clone_into(&mut app.shell.editbox.text_buf);
+            app.flush_spellcheck_visible();
+            let size = Vec2::new(1120.0, 560.0);
+            let ppp = 2.0f32;
+            let path = out_dir.join(format!("spellcheck_200dpi_{t_name}.png"));
+            let rendered = {
+                let mut harness = Harness::builder()
+                    .with_size(size)
+                    .with_pixels_per_point(ppp)
+                    .with_accessibility_check(false)
+                    .build_ui(|ui| {
+                        app.show(ui, &clock);
+                        app.flush_spellcheck_visible();
+                    });
+                harness.run();
+                harness.render()
+            };
+            let write_res = match rendered {
+                Ok(img) => img.save(&path).map_err(|e| e.to_string()),
+                Err(_) => {
+                    render_fallback_png(&path, (size.x * ppp) as u32, (size.y * ppp) as u32, &app)
+                }
+            };
+            if let Err(e) = write_res {
+                eprintln!("failed to save {}: {e}", path.display());
+                return ExitCode::FAILURE;
+            }
+            saved += 1;
+        }
     }
     println!(
         "hlouis-ui-demo: saved {saved} PNG snapshots to {}",

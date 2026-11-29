@@ -27,6 +27,7 @@ playback = { path = "../playback" }
 rfd = { workspace = true }
 script-props = { path = "../script-props" }
 settings = { path = "../settings" }
+spellcheck = { path = "../spellcheck" }
 template-doctor = { path = "../template-doctor" }
 theme = { path = "../theme" }
 ui-audio = { path = "../ui-audio" }

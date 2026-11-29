@@ -35,6 +35,7 @@ perf-metrics = { path = "../perf-metrics" }
 playback = { path = "../playback" }
 png = "0.17"
 settings = { path = "../settings" }
+spellcheck = { path = "../spellcheck" }
 template-doctor = { path = "../template-doctor" }
 theme = { path = "../theme" }
 thiserror = { workspace = true }

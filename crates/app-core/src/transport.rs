@@ -139,6 +139,7 @@ impl EditorApp {
                 Some(Ok(audio)) => {
                     self.audio = Some(audio);
                     self.audio_path = Some(path.to_path_buf());
+                    self.vad_cache.clear();
                     self.shell.detach_audio();
                 }
                 Some(Err(e)) => self.notify_error(format!("Audio: {e}")),
@@ -154,6 +155,7 @@ impl EditorApp {
             let audio = factory.open_audio(path, ctx).map_err(AppError::Media)?;
             self.audio = Some(audio);
             self.audio_path = Some(path.to_path_buf());
+            self.vad_cache.clear();
             self.shell.detach_audio();
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                 self.notify_status(format!("Decoding audio {name} ..."));
@@ -278,6 +280,13 @@ impl EditorApp {
         }
         for ev in events {
             self.handle_media_event(ev);
+        }
+        self.vad_cache.poll();
+        if self.audio_path.is_some()
+            && self.shell.settings.audio.smart_timing
+            && self.vad_cache.active_key().is_none()
+        {
+            self.maybe_kickoff_vad_for_audio();
         }
         if self.transport.audio_running
             && let Some(pos) = self.audio.as_ref().and_then(|a| a.position_ms())
@@ -418,7 +427,7 @@ impl EditorApp {
         self.shell.audio.play_cursor_ms = None;
     }
 
-    fn select_line(&mut self, idx: usize) {
+    pub(crate) fn select_line(&mut self, idx: usize) {
         let count = self.shell.grid.model.row_count();
         if idx < count {
             self.shell.doc.set_selection(Some(idx), &[idx]);
@@ -445,10 +454,13 @@ impl EditorApp {
             }
             AudioPanelAction::CommitAndNext => {
                 let cur = self.shell.doc.active_line().unwrap_or(0);
+                let prev_end_ms = self.shell.audio.active_selection.end_ms.max(0);
                 if let Err(e) = self.execute_command("audio/commit") {
                     self.notify_error(format!("Commit failed: {e}"));
                 }
-                self.select_line(cur + 1);
+                let next_idx = cur + 1;
+                self.select_line(next_idx);
+                self.apply_smart_timing_to_untimed_line(next_idx, prev_end_ms);
             }
             AudioPanelAction::PrevLine => {
                 let cur = self.shell.doc.active_line().unwrap_or(0);
@@ -578,6 +590,7 @@ impl EditorApp {
                 self.stop_playback();
                 self.audio = None;
                 self.audio_path = None;
+                self.vad_cache.clear();
                 self.shell.detach_audio();
             }
             "audio/play/selection" => {
@@ -817,5 +830,123 @@ impl EditorApp {
                 ctx.request_repaint_after(std::time::Duration::from_nanos(at - now));
             }
         }
+    }
+
+    /// Starts background voice-activity detection for the currently loaded audio provider if
+    /// decoded samples are ready and not yet cached. Never blocks the UI thread.
+    pub fn maybe_kickoff_vad_for_audio(&mut self) {
+        let Some(path) = self.audio_path.as_ref() else {
+            return;
+        };
+        let key = path.to_string_lossy().into_owned();
+        self.kickoff_vad_for_current_audio(key);
+    }
+
+    /// Starts background VAD for the currently attached [`AudioProvider`] under `key`.
+    pub fn kickoff_vad_for_current_audio(&mut self, key: String) {
+        if !self.shell.settings.audio.smart_timing {
+            return;
+        }
+        if self.vad_cache.active_key() == Some(key.as_str()) {
+            return;
+        }
+        let Some(audio) = self.audio.as_ref() else {
+            return;
+        };
+        let sr = audio.sample_rate();
+        let dur_ms = audio.duration_ms();
+        if sr == 0 || dur_ms <= 0 {
+            return;
+        }
+        // Probe first sample to ensure async decoding has actually populated PCM.
+        let mut probe = Vec::with_capacity(16);
+        audio.read_mono_i16(0, 16, &mut probe);
+        if probe.is_empty() {
+            return;
+        }
+        // Downsample to <= 16 kHz stride and cap length to keep memory bounded on long movies.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let total_samples = ((dur_ms as u64).saturating_mul(u64::from(sr)) / 1000) as usize;
+        let stride = (sr / 16_000).max(1) as usize;
+        let eff_sr = (sr / u32::try_from(stride).unwrap_or(1)).max(1);
+        let max_out = 16_000usize * 60 * 45;
+        let cap = (total_samples / stride).min(max_out);
+        let mut mono = Vec::with_capacity(cap);
+        let mut chunk = Vec::with_capacity(65_536);
+        let mut offset = 0usize;
+        while offset < total_samples && mono.len() < max_out {
+            let take = (total_samples - offset).min(65_536);
+            audio.read_mono_i16(offset, take, &mut chunk);
+            if chunk.is_empty() {
+                break;
+            }
+            if stride == 1 {
+                let rem = max_out - mono.len();
+                let n = chunk.len().min(rem);
+                mono.extend_from_slice(&chunk[..n]);
+            } else {
+                for &s in chunk.iter().step_by(stride) {
+                    if mono.len() >= max_out {
+                        break;
+                    }
+                    mono.push(s);
+                }
+            }
+            offset += chunk.len();
+        }
+        if !mono.is_empty() {
+            self.vad_cache
+                .request_i16(key, mono, eff_sr, timing_controller::VadConfig::default());
+        }
+    }
+
+    /// Computes a smart-timed range after `prev_end_ms` using cached VAD speech segments and
+    /// Preferences > Audio lead-in/lead-out padding. Returns `None` if smart timing is disabled,
+    /// VAD is not yet ready, or no speech segment follows `prev_end_ms`.
+    pub fn smart_time_after(&mut self, prev_end_ms: i64) -> Option<TimeRangeMs> {
+        if !self.shell.settings.audio.smart_timing {
+            return None;
+        }
+        self.vad_cache.poll();
+        let segs = self.vad_cache.segments()?;
+        let dur_ms = self.audio.as_ref().map_or(0, |a| a.duration_ms());
+        timing_controller::snap_next_speech_segment(
+            segs,
+            prev_end_ms,
+            self.shell.settings.audio.lead_in_ms,
+            self.shell.settings.audio.lead_out_ms,
+            dur_ms,
+        )
+    }
+
+    /// If `line_idx` exists and is currently untimed (`start == 0 && end == 0`), snaps it to the
+    /// next speech segment after `prev_end_ms` when smart timing is enabled.
+    pub(crate) fn apply_smart_timing_to_untimed_line(&mut self, line_idx: usize, prev_end_ms: i64) {
+        let is_untimed = self
+            .shell
+            .doc
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(line_idx))
+            .is_some_and(|ev| ev.start().as_cs() == 0 && ev.end().as_cs() == 0);
+        if !is_untimed {
+            return;
+        }
+        let Some(snapped) = self.smart_time_after(prev_end_ms) else {
+            return;
+        };
+        let new_start = ass_core::AssTime::from_ms_rounded(snapped.start_ms.max(0).cast_unsigned());
+        let new_end = ass_core::AssTime::from_ms_rounded(snapped.end_ms.max(0).cast_unsigned());
+        let _ = self
+            .shell
+            .doc
+            .amend_time(line_idx, false, "smart timing start", new_start);
+        let _ = self
+            .shell
+            .doc
+            .amend_time(line_idx, true, "smart timing end", new_end);
+        let _ = self.shell.doc.flush_amend();
+        self.sync_ui_from_doc();
+        self.shell.audio.active_selection = snapped;
     }
 }

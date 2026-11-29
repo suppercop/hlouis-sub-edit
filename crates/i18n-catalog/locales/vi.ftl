@@ -142,6 +142,7 @@ prefs-page-timing = Timing
 prefs-page-autosave = Tự động lưu & sao lưu
 prefs-page-paths = Đường dẫn
 prefs-page-hotkeys = Phím tắt
+prefs-page-spelling = Chính tả
 prefs-page-advanced = Nâng cao
 prefs-eye-comfort = Chế độ Eye Comfort
 prefs-eye-comfort-desc = Giảm mỏi mắt khi làm phụ đề và typeset trong thời gian dài.

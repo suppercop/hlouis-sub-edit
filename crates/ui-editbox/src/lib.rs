@@ -32,6 +32,25 @@ use syntax_highlight::{IncrementalTokenizer, TokenKind, TokenSpan, tokenize_into
 use theme::Palette;
 use ui_theme::rgba;
 
+/// A misspelled word span inside `EditBoxState::text_buf` with precomputed suggestions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpellErrorInfo {
+    pub start: usize,
+    pub end: usize,
+    pub word: String,
+    pub suggestions: Vec<String>,
+    /// `true` for the soft "other Vietnamese tone-mark style" warning (thin amber underline,
+    /// converted word offered first); `false` for a real spelling error (red underline).
+    pub soft: bool,
+}
+
+/// Context-menu dictionary action emitted by the edit box for `app-core` to persist/apply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpellContextAction {
+    AddToDictionary(String),
+    IgnoreInScript(String),
+}
+
 /// Edit-box text galley kept across frames; valid only for the [`ui_theme::GalleyEpoch`]
 /// generation it was laid out in.
 #[derive(Clone)]
@@ -41,7 +60,25 @@ struct CachedEditGalley {
     use_monospace: bool,
     pal_sig: [u32; 9],
     generation: u64,
+    spell_sig: u64,
     galley: Arc<Galley>,
+}
+
+#[inline]
+fn spell_errors_sig(errors: &[SpellErrorInfo]) -> u64 {
+    if errors.is_empty() {
+        return 0;
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for e in errors {
+        h ^= e.start as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        h ^= e.end as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+        h ^= u64::from(e.soft);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 impl std::fmt::Debug for CachedEditGalley {
@@ -119,6 +156,12 @@ pub struct EditBoxState {
     pub request_focus: bool,
     /// 4 active ASS colour swatches (Primary, Secondary, Outline, Shadow) rendered as `"AB"`.
     pub colour_swatches: [Color32; 4],
+    /// Whether spell-check underlines and right-click suggestions are active.
+    pub spellcheck_enabled: bool,
+    /// Cached misspelled word spans for the active line (populated off-UI-thread by `app-core`).
+    pub spell_errors: Vec<SpellErrorInfo>,
+    /// Pending right-click dictionary action (add to user dict / ignore for this script).
+    pub pending_spell_action: Option<SpellContextAction>,
     cached_event: Option<AssEvent>,
     cached_event_key: Option<(u64, usize)>,
     cached_doc_rev: Option<u64>,
@@ -163,6 +206,9 @@ impl Default for EditBoxState {
                 Color32::from_rgb(40, 150, 60),
                 Color32::from_rgb(90, 60, 140),
             ],
+            spellcheck_enabled: true,
+            spell_errors: Vec::new(),
+            pending_spell_action: None,
             cached_event: None,
             cached_event_key: None,
             cached_doc_rev: None,
@@ -341,34 +387,85 @@ pub fn build_highlighted_layout_job(
     font_id: &FontId,
     wrap_width: f32,
 ) -> LayoutJob {
+    build_highlighted_layout_job_with_spell(text, spans, &[], palette, font_id, wrap_width)
+}
+
+/// Builds an [`egui::text::LayoutJob`] from pre-tokenized ASS spans and optional spell-check
+/// error spans (zero-overhead fast path when `spell_errors` is empty).
+#[must_use]
+pub fn build_highlighted_layout_job_with_spell(
+    text: &str,
+    spans: &[TokenSpan],
+    spell_errors: &[SpellErrorInfo],
+    palette: &Palette,
+    font_id: &FontId,
+    wrap_width: f32,
+) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap_width;
+    let plain_col = rgba(palette.syntax_plain);
+    let hard_stroke = egui::Stroke::new(1.5, Color32::from_rgb(224, 52, 52));
+    let soft_stroke = egui::Stroke::new(1.0, rgba(palette.warning));
+
+    let append_seg = |job: &mut LayoutJob, seg_s: usize, seg_e: usize, col: Color32| {
+        if seg_e <= seg_s || !text.is_char_boundary(seg_s) || !text.is_char_boundary(seg_e) {
+            return;
+        }
+        if spell_errors.is_empty() {
+            job.append(
+                &text[seg_s..seg_e],
+                0.0,
+                TextFormat::simple(font_id.clone(), col),
+            );
+            return;
+        }
+        let mut pos = seg_s;
+        for err in spell_errors {
+            if err.end <= pos {
+                continue;
+            }
+            if err.start >= seg_e {
+                break;
+            }
+            let ov_s = err.start.max(pos).min(seg_e);
+            let ov_e = err.end.min(seg_e);
+            if ov_s > pos && text.is_char_boundary(pos) && text.is_char_boundary(ov_s) {
+                job.append(
+                    &text[pos..ov_s],
+                    0.0,
+                    TextFormat::simple(font_id.clone(), col),
+                );
+            }
+            if ov_e > ov_s && text.is_char_boundary(ov_s) && text.is_char_boundary(ov_e) {
+                let mut fmt = TextFormat::simple(font_id.clone(), col);
+                fmt.underline = if err.soft { soft_stroke } else { hard_stroke };
+                job.append(&text[ov_s..ov_e], 0.0, fmt);
+                pos = ov_e;
+            }
+        }
+        if pos < seg_e && text.is_char_boundary(pos) && text.is_char_boundary(seg_e) {
+            job.append(
+                &text[pos..seg_e],
+                0.0,
+                TextFormat::simple(font_id.clone(), col),
+            );
+        }
+    };
+
     let mut cursor = 0usize;
     for span in spans {
         let start = span.start.min(text.len());
         let end = span.end.min(text.len());
         if start > cursor {
-            job.append(
-                &text[cursor..start],
-                0.0,
-                TextFormat::simple(font_id.clone(), rgba(palette.syntax_plain)),
-            );
+            append_seg(&mut job, cursor, start, plain_col);
         }
         if end > start {
-            job.append(
-                &text[start..end],
-                0.0,
-                TextFormat::simple(font_id.clone(), token_color(span.kind, palette)),
-            );
+            append_seg(&mut job, start, end, token_color(span.kind, palette));
             cursor = end;
         }
     }
     if cursor < text.len() {
-        job.append(
-            &text[cursor..],
-            0.0,
-            TextFormat::simple(font_id.clone(), rgba(palette.syntax_plain)),
-        );
+        append_seg(&mut job, cursor, text.len(), plain_col);
     }
     job
 }
@@ -1307,6 +1404,12 @@ pub fn show_edit_box(
     let pal_sig = palette_syntax_sig(palette);
     let mut galley_cache = state.galley_cache.take();
     let mut span_scratch = std::mem::take(&mut state.span_scratch);
+    let active_spell: &[SpellErrorInfo] = if state.spellcheck_enabled {
+        &state.spell_errors
+    } else {
+        &[]
+    };
+    let spell_sig = spell_errors_sig(active_spell);
     let output = {
         let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
             let s = text.as_str();
@@ -1316,13 +1419,20 @@ pub fn show_edit_box(
                 && c.wrap_width_bits == wrap_bits
                 && c.use_monospace == use_monospace
                 && c.pal_sig == pal_sig
+                && c.spell_sig == spell_sig
                 && c.text == s
             {
                 return Arc::clone(&c.galley);
             }
             tokenize_into(s, &mut span_scratch);
-            let job =
-                build_highlighted_layout_job(s, &span_scratch, &pal_clone, &edit_font, wrap_width);
+            let job = build_highlighted_layout_job_with_spell(
+                s,
+                &span_scratch,
+                active_spell,
+                &pal_clone,
+                &edit_font,
+                wrap_width,
+            );
             let g = ui.fonts_mut(|f| f.layout_job(job));
             let cached_text = if let Some(mut old) = galley_cache.take() {
                 old.text.clear();
@@ -1331,6 +1441,7 @@ pub fn show_edit_box(
                 old.use_monospace = use_monospace;
                 old.pal_sig = pal_sig;
                 old.generation = generation;
+                old.spell_sig = spell_sig;
                 old.galley = Arc::clone(&g);
                 old
             } else {
@@ -1340,6 +1451,7 @@ pub fn show_edit_box(
                     use_monospace,
                     pal_sig,
                     generation,
+                    spell_sig,
                     galley: Arc::clone(&g),
                 }
             };
@@ -1404,6 +1516,70 @@ pub fn show_edit_box(
         state.tokenizer.set_text(&state.text_buf);
         let _ = doc.amend_text(line_idx, "typing", &state.text_buf);
         changed = true;
+    }
+
+    // Right-click spell-check context menu: suggestions, add to dictionary, ignore for this script.
+    if state.spellcheck_enabled && !state.spell_errors.is_empty() {
+        let cursor_b = state.last_cursor_byte;
+        let target_err = state
+            .spell_errors
+            .iter()
+            .find(|e| cursor_b >= e.start && cursor_b <= e.end)
+            .or_else(|| state.spell_errors.first())
+            .cloned();
+        if let Some(err) = target_err {
+            let mut chosen_replacement: Option<String> = None;
+            let mut pending_act: Option<SpellContextAction> = None;
+            output.response.context_menu(|ui| {
+                let title = if err.soft {
+                    format!("Tone mark style: {}", err.word)
+                } else {
+                    format!("Spelling: {}", err.word)
+                };
+                ui.label(RichText::new(title).strong());
+                ui.separator();
+                if err.suggestions.is_empty() {
+                    ui.label("No suggestions");
+                } else {
+                    for sug in &err.suggestions {
+                        if ui.button(sug).clicked() {
+                            chosen_replacement = Some(sug.clone());
+                            ui.close();
+                        }
+                    }
+                }
+                ui.separator();
+                if !err.soft
+                    && ui
+                        .button(format!("Add '{}' to dictionary", err.word))
+                        .clicked()
+                {
+                    pending_act = Some(SpellContextAction::AddToDictionary(err.word.clone()));
+                    ui.close();
+                }
+                if ui
+                    .button(format!("Ignore '{}' for this script", err.word))
+                    .clicked()
+                {
+                    pending_act = Some(SpellContextAction::IgnoreInScript(err.word.clone()));
+                    ui.close();
+                }
+            });
+            if let Some(rep) = chosen_replacement
+                && err.start <= err.end
+                && err.end <= state.text_buf.len()
+                && state.text_buf.is_char_boundary(err.start)
+                && state.text_buf.is_char_boundary(err.end)
+            {
+                state.text_buf.replace_range(err.start..err.end, &rep);
+                state.tokenizer.set_text(&state.text_buf);
+                let _ = doc.amend_text(line_idx, "spell replace", &state.text_buf);
+                changed = true;
+            }
+            if let Some(act) = pending_act {
+                state.pending_spell_action = Some(act);
+            }
+        }
     }
 
     changed

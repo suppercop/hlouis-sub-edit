@@ -1,0 +1,6 @@
+Vietnamese Orthographic Syllable Dictionary (vi_VN.dic / vi_VN.aff)
+Copyright (c) 2026, hlouis-sub-edit contributors
+
+Licensed under the BSD 3-Clause License (same as this repository; see LICENSE).
+Generated from standard Vietnamese orthographic syllable rules (onsets, vowel nuclei,
+tone placement under both traditional and modern conventions, and valid codas).

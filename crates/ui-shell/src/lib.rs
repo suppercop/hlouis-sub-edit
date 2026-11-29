@@ -10,6 +10,8 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod layout_presets;
+mod tone_marks;
+pub use tone_marks::SCRIPT_INFO_TONE_STYLE_KEY;
 
 use ass_core::ScriptFile;
 use audio_view::TimelineMarkerIndex;
@@ -775,6 +777,12 @@ impl AppShell {
             "edit/find_replace" | "subtitle/find" => {
                 self.dialogs.open = Some(ActiveDialog::FindReplace);
             }
+            "edit/normalize_tone_marks" => {
+                self.normalize_tone_marks_command(false);
+            }
+            "edit/normalize_tone_marks_selection" => {
+                self.normalize_tone_marks_command(true);
+            }
             "tool/line/select" => self.dialogs.open = Some(ActiveDialog::SelectLines),
             "tool/resample" => self.dialogs.open = Some(ActiveDialog::Resample),
             "tool/styles_manager" => self.dialogs.open = Some(ActiveDialog::StyleManager),
@@ -1266,6 +1274,16 @@ impl AppShell {
                     ui.separator();
                     if ui.button("Find and Replace...").clicked() {
                         self.execute_command("edit/find_replace");
+                        ui.close();
+                    }
+                    ui.separator();
+                    ui.checkbox(&mut self.settings.spellcheck.enabled, "Spell Check");
+                    if ui.button("Normalize tone marks").clicked() {
+                        self.execute_command("edit/normalize_tone_marks");
+                        ui.close();
+                    }
+                    if ui.button("Normalize tone marks (selected lines)").clicked() {
+                        self.execute_command("edit/normalize_tone_marks_selection");
                         ui.close();
                     }
                 });

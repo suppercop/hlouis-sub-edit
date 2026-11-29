@@ -286,6 +286,7 @@ dependencies = [
  "png 0.17.16",
  "script-props",
  "settings",
+ "spellcheck",
  "style-editor",
  "styles-catalog",
  "tempfile",
@@ -4715,6 +4716,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "spellcheck"
+version = "0.1.0"
+
+[[package]]
 name = "spirv"
 version = "0.4.0+sdk-1.4.341.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5269,6 +5274,7 @@ dependencies = [
  "rfd",
  "script-props",
  "settings",
+ "spellcheck",
  "template-doctor",
  "theme",
  "ui-audio",

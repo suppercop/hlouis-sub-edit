@@ -1,0 +1,907 @@
+//! Pure-Rust Hunspell-compatible spell checker with bundled Vietnamese (`vi_VN`) and
+//! English (`en_US`) dictionaries, ASS tag stripping, NFC normalization, per-script language
+//! detection, and non-blocking off-UI-thread background checking with a per-line cache.
+
+pub mod hunspell;
+pub mod nfc;
+pub mod tokenize;
+pub mod tone;
+
+pub use hunspell::HunspellDict;
+pub use nfc::to_nfc;
+pub use tokenize::{WordToken, extract_words};
+pub use tone::{ToneChange, ToneStyle, convert_word, find_tone_changes, normalize_tone_marks};
+
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
+use std::path::Path;
+use std::sync::{Arc, RwLock, mpsc};
+use std::thread;
+
+const BUNDLED_VI_AFF: &str = include_str!("../dicts/vi_VN.aff");
+const BUNDLED_VI_DIC: &str = include_str!("../dicts/vi_VN.dic");
+const BUNDLED_EN_AFF: &str = include_str!("../dicts/en_US.aff");
+const BUNDLED_EN_DIC: &str = include_str!("../dicts/en_US.dic");
+
+/// Language selection for a script or project.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub enum SpellLanguage {
+    /// Auto-detect per line (Vietnamese diacritics => `vi`, else `en`; mixed lines check each
+    /// word against the right dictionary).
+    #[default]
+    Auto,
+    /// Vietnamese (`vi_VN`).
+    Vi,
+    /// English (`en_US`).
+    En,
+    /// Custom Hunspell dictionary code loaded from the user dictionary directory (e.g. `"fr_FR"`).
+    Custom(String),
+    /// Disabled / no checking.
+    None,
+}
+
+impl SpellLanguage {
+    /// Parses a persisted language code (`"auto"`, `"vi"`, `"vi_VN"`, `"en"`, `"en_US"`, `"none"`,
+    /// or any custom code).
+    #[must_use]
+    pub fn from_code(code: &str) -> Self {
+        let c = code.trim();
+        if c.is_empty() || c.eq_ignore_ascii_case("auto") {
+            Self::Auto
+        } else if c.eq_ignore_ascii_case("none") || c.eq_ignore_ascii_case("off") {
+            Self::None
+        } else if c.eq_ignore_ascii_case("vi") || c.eq_ignore_ascii_case("vi_vn") {
+            Self::Vi
+        } else if c.eq_ignore_ascii_case("en") || c.eq_ignore_ascii_case("en_us") {
+            Self::En
+        } else {
+            Self::Custom(c.to_owned())
+        }
+    }
+
+    /// Canonical code suitable for Script Info or settings persistence.
+    #[must_use]
+    pub fn as_code(&self) -> &str {
+        match self {
+            Self::Auto => "auto",
+            Self::Vi => "vi",
+            Self::En => "en",
+            Self::Custom(s) => s.as_str(),
+            Self::None => "none",
+        }
+    }
+}
+
+/// Why a span is flagged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SpanKind {
+    /// A real spelling error (not in the dictionary).
+    #[default]
+    Spelling,
+    /// A valid word written in the other Vietnamese tone-mark style (soft warning); the first
+    /// suggestion is the converted word.
+    ToneStyle,
+}
+
+/// A single flagged word span in the original ASS text, with top suggestions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MisspelledSpan {
+    pub start: usize,
+    pub end: usize,
+    pub word: String,
+    pub suggestions: Vec<String>,
+    pub kind: SpanKind,
+}
+
+/// Returns `true` if `s` contains any Vietnamese-specific letter or diacritic (NFC or NFD).
+#[must_use]
+pub fn has_vietnamese_diacritics(s: &str) -> bool {
+    let norm = to_nfc(s);
+    norm.chars().any(is_vietnamese_specific_char)
+}
+
+const fn is_vietnamese_specific_char(ch: char) -> bool {
+    matches!(
+        ch,
+        'Ă' | 'ă' | 'Đ' | 'đ' | 'Ơ' | 'ơ' | 'Ư' | 'ư' | '\u{1EA0}'
+            ..='\u{1EF9}'
+                | 'Â'
+                | 'â'
+                | 'Ê'
+                | 'ê'
+                | 'Ô'
+                | 'ô'
+                | 'À'
+                | 'à'
+                | 'Á'
+                | 'á'
+                | 'Ã'
+                | 'ã'
+                | 'È'
+                | 'è'
+                | 'É'
+                | 'é'
+                | 'Ì'
+                | 'ì'
+                | 'Í'
+                | 'í'
+                | 'Ĩ'
+                | 'ĩ'
+                | 'Ò'
+                | 'ò'
+                | 'Ó'
+                | 'ó'
+                | 'Õ'
+                | 'õ'
+                | 'Ù'
+                | 'ù'
+                | 'Ú'
+                | 'ú'
+                | 'Ũ'
+                | 'ũ'
+                | 'Ý'
+                | 'ý'
+    )
+}
+
+/// Detects the primary language of a subtitle line (`"vi"` if Vietnamese diacritics are present,
+/// otherwise `"en"`).
+#[must_use]
+pub fn detect_language(ass_text: &str) -> &'static str {
+    let tokens = extract_words(ass_text);
+    if tokens.iter().any(|t| has_vietnamese_diacritics(t.text)) {
+        "vi"
+    } else {
+        "en"
+    }
+}
+
+/// Synchronous spell checker holding loaded Hunspell dictionaries, per-user words, and per-script
+/// ignored words.
+#[derive(Debug, Clone, Default)]
+pub struct SpellChecker {
+    dicts: HashMap<String, HunspellDict>,
+    user_dict: HashSet<String>,
+    script_ignored: HashSet<String>,
+    tone_style: ToneStyle,
+}
+
+impl SpellChecker {
+    /// Sets the Vietnamese tone-mark style that is accepted without a warning.
+    pub fn set_tone_style(&mut self, style: ToneStyle) {
+        self.tone_style = style;
+    }
+
+    /// Current Vietnamese tone-mark style.
+    #[must_use]
+    pub const fn tone_style(&self) -> ToneStyle {
+        self.tone_style
+    }
+
+    /// Creates an empty checker with no dictionaries loaded (produces zero underlines for all text).
+    #[must_use]
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Creates a checker preloaded with the bundled Vietnamese (`vi`) and English (`en`)
+    /// Hunspell dictionaries.
+    #[must_use]
+    pub fn with_bundled() -> Self {
+        let mut checker = Self::empty();
+        checker.dicts.insert(
+            "vi".to_owned(),
+            HunspellDict::from_str(BUNDLED_VI_AFF, BUNDLED_VI_DIC),
+        );
+        checker.dicts.insert(
+            "en".to_owned(),
+            HunspellDict::from_str(BUNDLED_EN_AFF, BUNDLED_EN_DIC),
+        );
+        checker
+    }
+
+    /// Inserts or replaces a dictionary for canonical language code `lang`.
+    pub fn insert_dict(&mut self, lang: impl Into<String>, dict: HunspellDict) {
+        self.dicts.insert(lang.into().to_ascii_lowercase(), dict);
+    }
+
+    /// Returns `true` if a dictionary for `lang` is loaded.
+    #[must_use]
+    pub fn has_dict(&self, lang: &str) -> bool {
+        self.dicts.contains_key(&lang.to_ascii_lowercase())
+    }
+
+    /// Loads any `<name>.aff` + `<name>.dic` pairs found in `dir`, overriding or adding languages.
+    pub fn load_user_dir(&mut self, dir: &Path) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("dic") {
+                continue;
+            }
+            let aff_path = path.with_extension("aff");
+            if !aff_path.is_file() {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if let Ok(dict) = HunspellDict::from_files(&aff_path, &path) {
+                let code = match stem.to_ascii_lowercase().as_str() {
+                    "vi" | "vi_vn" | "vi-vn" => "vi".to_owned(),
+                    "en" | "en_us" | "en-us" | "en_gb" | "en-gb" => "en".to_owned(),
+                    other => other.to_owned(),
+                };
+                self.dicts.insert(code, dict);
+            }
+        }
+    }
+
+    /// Adds a word to the persistent per-user dictionary (normalized to NFC + lowercase).
+    pub fn add_user_word(&mut self, word: &str) {
+        let key = to_nfc(word.trim()).to_lowercase();
+        if !key.is_empty() {
+            self.user_dict.insert(key);
+        }
+    }
+
+    /// Replaces the per-user dictionary from a slice of words (e.g. from `AppSettings`).
+    pub fn set_user_words<I, S>(&mut self, words: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.user_dict.clear();
+        for w in words {
+            self.add_user_word(w.as_ref());
+        }
+    }
+
+    /// Ignores `word` for the current script session.
+    pub fn ignore_in_script(&mut self, word: &str) {
+        let key = to_nfc(word.trim()).to_lowercase();
+        if !key.is_empty() {
+            self.script_ignored.insert(key);
+        }
+    }
+
+    /// Clears per-script ignored words (call when opening a new script).
+    pub fn clear_script_ignored(&mut self) {
+        self.script_ignored.clear();
+    }
+
+    fn is_in_custom_lists(&self, word: &str) -> bool {
+        let key = to_nfc(word).to_lowercase();
+        self.user_dict.contains(&key) || self.script_ignored.contains(&key)
+    }
+
+    fn check_word_with_dict(dict: &HunspellDict, word: &str) -> bool {
+        if dict.check(word) {
+            return true;
+        }
+        if word.contains('-') {
+            let parts: Vec<&str> = word.split('-').filter(|p| !p.is_empty()).collect();
+            if !parts.is_empty() && parts.iter().all(|p| dict.check(p)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Checks a single ASS dialogue line and returns misspelled spans.
+    ///
+    /// Strictly returns an empty `Vec` when no dictionary is loaded for the target language
+    /// (never underlines everything as wrong).
+    #[must_use]
+    pub fn check_line(
+        &self,
+        ass_text: &str,
+        lang: &SpellLanguage,
+        max_suggestions: usize,
+    ) -> Vec<MisspelledSpan> {
+        if *lang == SpellLanguage::None || ass_text.is_empty() {
+            return Vec::new();
+        }
+        let tokens = extract_words(ass_text);
+
+        let line_auto_lang = if *lang == SpellLanguage::Auto {
+            if tokens.iter().any(|t| has_vietnamese_diacritics(t.text)) {
+                "vi"
+            } else {
+                "en"
+            }
+        } else {
+            ""
+        };
+
+        let mut errors = Vec::new();
+        for tok in tokens {
+            if self.is_in_custom_lists(tok.text) {
+                continue;
+            }
+            let (is_ok, suggest_dict_key) = match lang {
+                SpellLanguage::None => (true, None),
+                SpellLanguage::Vi => match self.dicts.get("vi") {
+                    Some(d) => (Self::check_word_with_dict(d, tok.text), Some("vi")),
+                    None => (true, None),
+                },
+                SpellLanguage::En => match self.dicts.get("en") {
+                    Some(d) => (Self::check_word_with_dict(d, tok.text), Some("en")),
+                    None => (true, None),
+                },
+                SpellLanguage::Custom(code) => {
+                    let key = code.to_ascii_lowercase();
+                    match self.dicts.get(&key) {
+                        Some(d) => (Self::check_word_with_dict(d, tok.text), Some(code.as_str())),
+                        None => (true, None),
+                    }
+                }
+                SpellLanguage::Auto => {
+                    if has_vietnamese_diacritics(tok.text) {
+                        match self.dicts.get("vi") {
+                            Some(d) => (Self::check_word_with_dict(d, tok.text), Some("vi")),
+                            None => (true, None),
+                        }
+                    } else if line_auto_lang == "vi" {
+                        let vi_d = self.dicts.get("vi");
+                        let en_d = self.dicts.get("en");
+                        match (vi_d, en_d) {
+                            (None, None) => (true, None),
+                            (Some(v), Some(e)) => {
+                                let ok = Self::check_word_with_dict(v, tok.text)
+                                    || Self::check_word_with_dict(e, tok.text);
+                                (ok, Some("vi"))
+                            }
+                            (Some(v), None) => {
+                                (Self::check_word_with_dict(v, tok.text), Some("vi"))
+                            }
+                            (None, Some(e)) => {
+                                (Self::check_word_with_dict(e, tok.text), Some("en"))
+                            }
+                        }
+                    } else {
+                        match self.dicts.get("en") {
+                            Some(d) => (Self::check_word_with_dict(d, tok.text), Some("en")),
+                            None => (true, None),
+                        }
+                    }
+                }
+            };
+
+            if !is_ok {
+                let suggestions = if max_suggestions > 0 {
+                    suggest_dict_key
+                        .and_then(|k| self.dicts.get(&k.to_ascii_lowercase()))
+                        .map_or_default(|d| d.suggest(tok.text, max_suggestions))
+                } else {
+                    Vec::new()
+                };
+                errors.push(MisspelledSpan {
+                    start: tok.start,
+                    end: tok.end,
+                    word: tok.text.to_owned(),
+                    suggestions,
+                    kind: SpanKind::Spelling,
+                });
+            }
+        }
+        self.add_tone_style_spans(ass_text, lang, &mut errors);
+        errors
+    }
+
+    /// Appends soft "other tone-mark style" spans (never overlapping a real spelling error).
+    fn add_tone_style_spans(
+        &self,
+        ass_text: &str,
+        lang: &SpellLanguage,
+        errors: &mut Vec<MisspelledSpan>,
+    ) {
+        if self.tone_style == ToneStyle::Both
+            || !matches!(lang, SpellLanguage::Vi | SpellLanguage::Auto)
+            || !self.dicts.contains_key("vi")
+        {
+            return;
+        }
+        let before = errors.len();
+        for ch in find_tone_changes(ass_text, self.tone_style) {
+            if self.is_in_custom_lists(&ch.original)
+                || errors.iter().any(|e| ch.start < e.end && e.start < ch.end)
+            {
+                continue;
+            }
+            errors.push(MisspelledSpan {
+                start: ch.start,
+                end: ch.end,
+                word: ch.original,
+                suggestions: vec![ch.converted],
+                kind: SpanKind::ToneStyle,
+            });
+        }
+        if errors.len() != before {
+            errors.sort_by_key(|e| e.start);
+        }
+    }
+
+    /// Returns up to `max_suggestions` spelling suggestions for `word`.
+    #[must_use]
+    pub fn suggest(&self, word: &str, lang: &SpellLanguage, max_suggestions: usize) -> Vec<String> {
+        let key = match lang {
+            SpellLanguage::None => return Vec::new(),
+            SpellLanguage::Vi => "vi".to_owned(),
+            SpellLanguage::En => "en".to_owned(),
+            SpellLanguage::Custom(c) => c.to_ascii_lowercase(),
+            SpellLanguage::Auto => {
+                if has_vietnamese_diacritics(word) {
+                    "vi".to_owned()
+                } else {
+                    "en".to_owned()
+                }
+            }
+        };
+        self.dicts
+            .get(&key)
+            .map_or_default(|d| d.suggest(word, max_suggestions))
+    }
+}
+
+/// Cache key for a checked subtitle line: `(line_idx, text_hash, language, dict_rev, max_suggestions)`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct SpellCacheKey {
+    line_idx: usize,
+    text_hash: u64,
+    lang: SpellLanguage,
+    dict_rev: u64,
+    max_suggestions: usize,
+}
+
+const MAX_CACHE_ENTRIES: usize = 4096;
+
+struct CheckRequest {
+    key: SpellCacheKey,
+    text: String,
+}
+
+struct CheckResponse {
+    key: SpellCacheKey,
+    spans: Vec<MisspelledSpan>,
+}
+
+/// Non-blocking off-UI-thread spell checker with a per-line cache keyed by
+/// `(line index, text hash, language)` so typing latency is unaffected.
+pub struct AsyncSpellChecker {
+    checker: Arc<RwLock<SpellChecker>>,
+    req_tx: mpsc::Sender<CheckRequest>,
+    res_rx: mpsc::Receiver<CheckResponse>,
+    cache: HashMap<SpellCacheKey, Vec<MisspelledSpan>>,
+    in_flight: HashMap<usize, u64>,
+    dict_rev: u64,
+}
+
+impl AsyncSpellChecker {
+    /// Spawns a dedicated background worker thread wrapping `checker`.
+    #[must_use]
+    pub fn new(checker: SpellChecker) -> Self {
+        let shared = Arc::new(RwLock::new(checker));
+        let worker_checker = Arc::clone(&shared);
+        let (req_tx, req_rx) = mpsc::channel::<CheckRequest>();
+        let (res_tx, res_rx) = mpsc::channel::<CheckResponse>();
+
+        let _ = thread::Builder::new()
+            .name("hlouis-spellcheck".to_owned())
+            .spawn(move || {
+                let mut pending: Vec<CheckRequest> = Vec::with_capacity(32);
+                while let Ok(first) = req_rx.recv() {
+                    pending.clear();
+                    pending.push(first);
+                    // Drain queued requests and coalesce duplicates per line_idx so rapid typing
+                    // never wastes CPU on obsolete intermediate keystrokes.
+                    while let Ok(next) = req_rx.try_recv() {
+                        if let Some(slot) = pending
+                            .iter_mut()
+                            .find(|r| r.key.line_idx == next.key.line_idx)
+                        {
+                            *slot = next;
+                        } else {
+                            pending.push(next);
+                        }
+                    }
+                    for req in pending.drain(..) {
+                        let spans = worker_checker.read().map_or_default(|c| {
+                            c.check_line(&req.text, &req.key.lang, req.key.max_suggestions)
+                        });
+                        if res_tx
+                            .send(CheckResponse {
+                                key: req.key,
+                                spans,
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
+            });
+
+        Self {
+            checker: shared,
+            req_tx,
+            res_rx,
+            cache: HashMap::with_capacity(256),
+            in_flight: HashMap::with_capacity(64),
+            dict_rev: 1,
+        }
+    }
+
+    /// Creates an async checker using the bundled `vi_VN` and `en_US` dictionaries.
+    #[must_use]
+    pub fn with_bundled() -> Self {
+        Self::new(SpellChecker::with_bundled())
+    }
+
+    /// Sets the accepted Vietnamese tone-mark style; invalidates cached results when it changes.
+    pub fn set_tone_style(&mut self, style: ToneStyle) {
+        let changed = self.checker.read().is_ok_and(|c| c.tone_style() != style);
+        if changed {
+            if let Ok(mut c) = self.checker.write() {
+                c.set_tone_style(style);
+            }
+            self.invalidate_all();
+        }
+    }
+
+    /// Currently configured tone-mark style.
+    #[must_use]
+    pub fn tone_style(&self) -> ToneStyle {
+        self.checker.read().map_or_default(|c| c.tone_style())
+    }
+
+    /// Current dictionary/settings revision counter.
+    #[must_use]
+    pub const fn dict_rev(&self) -> u64 {
+        self.dict_rev
+    }
+
+    /// Drains all completed background results into the per-line cache without blocking.
+    /// Returns `true` if at least one new result arrived.
+    pub fn poll_results(&mut self) -> bool {
+        let mut scratch = Vec::new();
+        self.poll_results_collect(&mut scratch)
+    }
+
+    /// Like [`Self::poll_results`] but also appends the line index of every delivered result to
+    /// `updated` (callers reuse the buffer so an idle frame allocates nothing).
+    pub fn poll_results_collect(&mut self, updated_lines: &mut Vec<usize>) -> bool {
+        let mut updated = false;
+        while let Ok(res) = self.res_rx.try_recv() {
+            let line_idx = res.key.line_idx;
+            updated_lines.push(line_idx);
+            if self.in_flight.get(&line_idx) == Some(&res.key.text_hash) {
+                self.in_flight.remove(&line_idx);
+            }
+            if res.key.dict_rev == self.dict_rev {
+                if self.cache.len() >= MAX_CACHE_ENTRIES {
+                    self.cache.clear();
+                }
+                self.cache.insert(res.key, res.spans);
+            }
+            updated = true;
+        }
+        updated
+    }
+
+    /// Looks up the cached misspelled spans for `line_idx` in O(1). If stale or missing, queues
+    /// a background check on the worker thread and returns `&[]` immediately without blocking.
+    pub fn get_or_queue(
+        &mut self,
+        line_idx: usize,
+        ass_text: &str,
+        lang: &SpellLanguage,
+        max_suggestions: usize,
+    ) -> &[MisspelledSpan] {
+        self.get_or_queue_ready(line_idx, ass_text, lang, max_suggestions)
+            .unwrap_or(&[])
+    }
+
+    /// Like [`Self::get_or_queue`] but returns `None` while the result is still pending, so
+    /// callers can tell "no errors" from "not checked yet".
+    pub fn get_or_queue_ready(
+        &mut self,
+        line_idx: usize,
+        ass_text: &str,
+        lang: &SpellLanguage,
+        max_suggestions: usize,
+    ) -> Option<&[MisspelledSpan]> {
+        let text_hash = hash_text_fnv1a(ass_text);
+        let key = SpellCacheKey {
+            line_idx,
+            text_hash,
+            lang: lang.clone(),
+            dict_rev: self.dict_rev,
+            max_suggestions,
+        };
+        if self.cache.contains_key(&key) {
+            return self.cache.get(&key).map(Vec::as_slice);
+        }
+        if self.in_flight.get(&line_idx) != Some(&text_hash) {
+            self.in_flight.insert(line_idx, text_hash);
+            let _ = self.req_tx.send(CheckRequest {
+                key,
+                text: ass_text.to_owned(),
+            });
+        }
+        None
+    }
+
+    /// Synchronously checks `line_idx` and populates the cache (for deterministic snapshots/tests).
+    pub fn check_sync_cached(
+        &mut self,
+        line_idx: usize,
+        ass_text: &str,
+        lang: &SpellLanguage,
+        max_suggestions: usize,
+    ) -> &[MisspelledSpan] {
+        let text_hash = hash_text_fnv1a(ass_text);
+        let key = SpellCacheKey {
+            line_idx,
+            text_hash,
+            lang: lang.clone(),
+            dict_rev: self.dict_rev,
+            max_suggestions,
+        };
+        if !self.cache.contains_key(&key) {
+            let spans = self
+                .checker
+                .read()
+                .map_or_default(|c| c.check_line(ass_text, lang, max_suggestions));
+            self.in_flight.remove(&line_idx);
+            if self.cache.len() >= MAX_CACHE_ENTRIES {
+                self.cache.clear();
+            }
+            self.cache.insert(key.clone(), spans);
+        }
+        self.cache.get(&key).map_or(&[], Vec::as_slice)
+    }
+
+    /// Adds a word to the persistent user dictionary and invalidates the cache.
+    pub fn add_user_word(&mut self, word: &str) {
+        if let Ok(mut c) = self.checker.write() {
+            c.add_user_word(word);
+        }
+        self.invalidate_all();
+    }
+
+    /// Replaces the user dictionary words and invalidates the cache.
+    pub fn set_user_words<I, S>(&mut self, words: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        if let Ok(mut c) = self.checker.write() {
+            c.set_user_words(words);
+        }
+        self.invalidate_all();
+    }
+
+    /// Loads external Hunspell dictionaries from `dir` and invalidates the cache.
+    pub fn load_user_dir(&mut self, dir: &Path) {
+        if let Ok(mut c) = self.checker.write() {
+            c.load_user_dir(dir);
+        }
+        self.invalidate_all();
+    }
+
+    /// Ignores `word` for the active script and invalidates the cache.
+    pub fn ignore_in_script(&mut self, word: &str) {
+        if let Ok(mut c) = self.checker.write() {
+            c.ignore_in_script(word);
+        }
+        self.invalidate_all();
+    }
+
+    /// Clears per-script ignored words and invalidates the cache (call on script open/new).
+    pub fn clear_script_ignored(&mut self) {
+        if let Ok(mut c) = self.checker.write() {
+            c.clear_script_ignored();
+        }
+        self.invalidate_all();
+    }
+
+    /// Invalidates all cached line results.
+    pub fn invalidate_all(&mut self) {
+        self.dict_rev = self.dict_rev.wrapping_add(1);
+        self.cache.clear();
+        self.in_flight.clear();
+    }
+}
+
+#[inline]
+fn hash_text_fnv1a(text: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in text.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+#[cfg(test)]
+#[allow(clippy::assert_is_empty)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vietnamese_subtitle_page_gets_zero_underlines() {
+        let mut checker = SpellChecker::with_bundled();
+        // The page deliberately mixes both tone-mark styles (hòa / hoà).
+        checker.set_tone_style(ToneStyle::Both);
+        let lines = [
+            "Ừ, cứ để tớ đi đầu cho.",
+            "Mày lấy quyền gì mà cứ ra lệnh?",
+            "Không thể tin nổi chuyện này lại xảy ra!",
+            "Hòa bình, hoà hợp, thủy thủ, thuỷ tinh, quý giá, quí tộc.",
+            "Giếng nước trong vắt, quốc gia thịnh vượng, khuỷu tay bị đau.",
+            "Đường đi ngoằn ngoèo, âm thanh khuếch đại vang dội khắp nơi.",
+            "{\\an8\\pos(640,120)\\k45}Ừ,\\N{\\i1}cứ để tớ đi đầu cho!{\\i0}",
+            "Xem video 1080p ở https://example.com lúc 12:30 nhé, OK?",
+            "{\\p1}m 0 0 l 100 0 100 100 0 100{\\p0}Đúng rồi đó.",
+        ];
+        for line in lines {
+            let errs = checker.check_line(line, &SpellLanguage::Auto, 5);
+            assert!(
+                errs.is_empty(),
+                "expected 0 errors for '{line}', got {errs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_tone_style_gets_soft_span_with_converted_word_first() {
+        let mut checker = SpellChecker::with_bundled();
+        let line = r"{\an8}Hoà bình, thủy thủ, khoẻ không? {\i1}Hoàng{\i0} quý";
+        let spans = checker.check_line(line, &SpellLanguage::Auto, 5);
+        let words: Vec<&str> = spans.iter().map(|s| s.word.as_str()).collect();
+        assert_eq!(words, vec!["Hoà", "khoẻ"]);
+        assert!(spans.iter().all(|s| s.kind == SpanKind::ToneStyle));
+        assert_eq!(spans[0].suggestions, vec!["Hòa".to_owned()]);
+        assert_eq!(&line[spans[0].start..spans[0].end], "Hoà");
+
+        checker.set_tone_style(ToneStyle::Modern);
+        let spans = checker.check_line(line, &SpellLanguage::Vi, 5);
+        let words: Vec<&str> = spans.iter().map(|s| s.word.as_str()).collect();
+        assert_eq!(words, vec!["thủy"]);
+        assert_eq!(spans[0].suggestions, vec!["thuỷ".to_owned()]);
+
+        checker.set_tone_style(ToneStyle::Both);
+        assert!(checker.check_line(line, &SpellLanguage::Vi, 5).is_empty());
+        checker.set_tone_style(ToneStyle::Traditional);
+        assert!(
+            checker
+                .check_line("hoà", &SpellLanguage::En, 5)
+                .iter()
+                .all(|s| s.kind == SpanKind::Spelling)
+        );
+        checker.ignore_in_script("hoà");
+        assert!(checker.check_line("hoà", &SpellLanguage::Vi, 5).is_empty());
+    }
+
+    #[test]
+    fn tone_style_change_invalidates_async_cache() {
+        let mut a = AsyncSpellChecker::with_bundled();
+        let rev = a.dict_rev();
+        a.set_tone_style(ToneStyle::Traditional);
+        assert_eq!(a.dict_rev(), rev, "unchanged style must not invalidate");
+        a.set_tone_style(ToneStyle::Modern);
+        assert_ne!(a.dict_rev(), rev);
+        assert_eq!(a.tone_style(), ToneStyle::Modern);
+    }
+
+    #[test]
+    fn real_typos_in_vi_and_en_get_underlined_with_suggestions() {
+        let checker = SpellChecker::with_bundled();
+        let vi_errs = checker.check_line("Ừ, cứ để tớ đi đầux cho.", &SpellLanguage::Auto, 5);
+        assert_eq!(vi_errs.len(), 1);
+        assert_eq!(vi_errs[0].word, "đầux");
+        assert!(vi_errs[0].suggestions.iter().any(|s| s == "đầu"));
+
+        let en_errs =
+            checker.check_line("This subtitl has a speling error.", &SpellLanguage::Auto, 5);
+        let words: Vec<&str> = en_errs.iter().map(|e| e.word.as_str()).collect();
+        assert_eq!(words, vec!["subtitl", "speling"]);
+        assert!(!en_errs[0].suggestions.is_empty());
+    }
+
+    #[test]
+    fn nfd_vietnamese_input_does_not_produce_false_errors() {
+        let checker = SpellChecker::with_bundled();
+        let nfd = "U\u{031B}\u{0300}, cu\u{031B}\u{0301} đe\u{0302}\u{0309} to\u{031B}\u{0301} đi đa\u{0302}\u{0300}u cho.";
+        let errs = checker.check_line(nfd, &SpellLanguage::Auto, 5);
+        assert!(
+            errs.is_empty(),
+            "NFD should not cause false errors: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn missing_dictionary_produces_zero_underlines() {
+        let empty = SpellChecker::empty();
+        assert!(
+            empty
+                .check_line("asdfqwer zxcvbnm đầux", &SpellLanguage::Auto, 5)
+                .is_empty()
+        );
+        let bundled = SpellChecker::with_bundled();
+        assert!(
+            bundled
+                .check_line("blarghxyz", &SpellLanguage::Custom("ja_JP".to_owned()), 5)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn mixed_line_user_dict_and_script_ignore() {
+        let mut checker = SpellChecker::with_bundled();
+        let mixed = checker.check_line("Tớ mở file video mới rồi.", &SpellLanguage::Auto, 5);
+        assert!(mixed.is_empty(), "mixed vi+en failed: {mixed:?}");
+
+        let before = checker.check_line("Chào HLouisFansub nhé.", &SpellLanguage::Auto, 5);
+        assert_eq!(before.len(), 1);
+        checker.ignore_in_script("HLouisFansub");
+        assert!(
+            checker
+                .check_line("Chào HLouisFansub nhé.", &SpellLanguage::Auto, 5)
+                .is_empty()
+        );
+        checker.clear_script_ignored();
+        checker.add_user_word("HLouisFansub");
+        assert!(
+            checker
+                .check_line("Chào HLouisFansub nhé.", &SpellLanguage::Auto, 5)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn async_checker_runs_off_ui_thread_and_caches() {
+        let mut async_sc = AsyncSpellChecker::with_bundled();
+        let line = "This subtitl is wrong.";
+        let _ = async_sc.get_or_queue(0, line, &SpellLanguage::En, 5);
+        let mut found = false;
+        for _ in 0..200 {
+            if async_sc.poll_results() {
+                let spans = async_sc.get_or_queue(0, line, &SpellLanguage::En, 5);
+                if !spans.is_empty() {
+                    assert_eq!(spans[0].word, "subtitl");
+                    found = true;
+                    break;
+                }
+            }
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            found,
+            "background spellcheck worker did not deliver cached result"
+        );
+    }
+
+    #[test]
+    fn cache_is_keyed_by_line_index_text_hash_and_language() {
+        let mut async_checker = AsyncSpellChecker::with_bundled();
+        let line = "This subtitl is wrong.";
+        let en = async_checker.check_sync_cached(7, line, &SpellLanguage::En, 0);
+        assert_eq!(en.len(), 1);
+        let none = async_checker.check_sync_cached(7, line, &SpellLanguage::None, 0);
+        assert!(none.is_empty());
+        // Switching back to English hits the cached entry immediately without re-queueing.
+        let hit = async_checker.get_or_queue_ready(7, line, &SpellLanguage::En, 0);
+        assert!(hit.is_some());
+        assert_eq!(hit.map(<[MisspelledSpan]>::len), Some(1));
+        // Different line index misses until checked.
+        assert!(
+            async_checker
+                .get_or_queue_ready(8, line, &SpellLanguage::En, 0)
+                .is_none()
+        );
+    }
+}

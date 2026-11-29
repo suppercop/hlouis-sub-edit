@@ -62,6 +62,7 @@ members = [
     "crates/ui-shell",
     "crates/kara-templater",
     "crates/spectrum",
+  "crates/spellcheck",
     "crates/ui-preferences",
     "crates/log-window",
     "crates/recovery",

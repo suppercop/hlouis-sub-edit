@@ -22,7 +22,9 @@ use grid_model::{ColumnVisibility, GridColumn, GridModel, KeyNav, RowFlags, RowT
 use i18n_catalog::Catalog;
 pub use settings::HiddenTagMarker;
 use settings::InterfacePrefs;
+use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::ops::Range;
 use std::sync::Arc;
 use syntax_highlight::{GridDisplayConfig, TagDisplayMode};
 use theme::Palette;
@@ -80,6 +82,39 @@ impl std::fmt::Debug for CachedGridRowGalleys {
     }
 }
 
+const SPELL_ERROR_COLOUR: Color32 = Color32::from_rgb(224, 52, 52);
+
+/// Populates horizontal extents `(x0, x1, soft)` of every flagged span inside `galley`
+/// (reusing `out` and walking UTF-8 char offsets in a single forward pass).
+fn fill_spell_underlines(
+    txt: &str,
+    spans: &[SpellSpan],
+    galley: &egui::Galley,
+    out: &mut Vec<(f32, f32, bool)>,
+) {
+    out.clear();
+    let mut prev_byte = 0usize;
+    let mut prev_char = 0usize;
+    for sp in spans {
+        let start = sp.range.start.min(txt.len());
+        let end = sp.range.end.min(txt.len());
+        if end <= start || !txt.is_char_boundary(start) || !txt.is_char_boundary(end) {
+            continue;
+        }
+        let c0 = if start >= prev_byte {
+            prev_char + txt[prev_byte..start].chars().count()
+        } else {
+            txt[..start].chars().count()
+        };
+        let c1 = c0 + txt[start..end].chars().count();
+        prev_byte = end;
+        prev_char = c1;
+        let x0 = galley.pos_from_cursor(egui::text::CCursor::new(c0)).min.x;
+        let x1 = galley.pos_from_cursor(egui::text::CCursor::new(c1)).min.x;
+        out.push((x0, x1, sp.soft));
+    }
+}
+
 /// Action emitted by the subtitle grid (mouse/keyboard selection or context menu).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GridAction {
@@ -107,6 +142,87 @@ struct CachedRow {
     marker_offsets: Vec<u16>,
 }
 
+/// One flagged byte range inside a row's display text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpellSpan {
+    pub range: Range<usize>,
+    /// `true` for the soft "other tone-mark style" warning, `false` for a real spelling error.
+    pub soft: bool,
+}
+
+/// Cached flagged spans of one row (only rows with at least one span are stored; the spans are
+/// rebuilt by `app-core` only when the row text, language or dictionary revision changes).
+#[derive(Debug, Clone)]
+struct RowSpell {
+    spans: Vec<SpellSpan>,
+    galley_ptr: usize,
+    underlines: Vec<(f32, f32, bool)>,
+}
+
+/// Spell-check underline state of the grid (filled by `app-core`, painted by the Text column).
+#[derive(Debug, Clone, Default)]
+pub struct GridSpell {
+    /// Whether underlines are rendered in the Text column.
+    pub enabled: bool,
+    /// Most recently rendered visible row range (used by `app-core` to queue only visible rows).
+    pub last_visible_range: Range<usize>,
+    rows: HashMap<usize, RowSpell>,
+    dirty_rows: Vec<usize>,
+    all_dirty: bool,
+}
+
+impl GridSpell {
+    /// Replaces the spans of `row` (empty removes them); keeps the cached galley when unchanged.
+    pub fn set_row(&mut self, row: usize, spans: &[SpellSpan]) {
+        if spans.is_empty() {
+            self.rows.remove(&row);
+        } else if let Some(r) = self.rows.get_mut(&row) {
+            if r.spans != spans {
+                r.spans.clear();
+                r.spans.extend_from_slice(spans);
+                r.galley_ptr = 0;
+                r.underlines.clear();
+            }
+        } else {
+            self.rows.insert(
+                row,
+                RowSpell {
+                    spans: spans.to_vec(),
+                    galley_ptr: 0,
+                    underlines: Vec::new(),
+                },
+            );
+        }
+    }
+
+    /// Removes every row's spans.
+    pub fn clear(&mut self) {
+        self.rows.clear();
+    }
+
+    /// Spans currently held for `row`.
+    #[must_use]
+    pub fn row_spans(&self, row: usize) -> &[SpellSpan] {
+        self.rows.get(&row).map_or(&[], |r| r.spans.as_slice())
+    }
+
+    /// Number of rows with at least one flagged span.
+    #[must_use]
+    pub fn flagged_rows(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Takes the "everything changed" flag (set by [`SubtitleGridState::sync_from_script`]).
+    pub fn take_all_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.all_dirty)
+    }
+
+    /// Moves rows whose text changed since the last call into `out` (buffer is reused).
+    pub fn take_dirty_rows(&mut self, out: &mut Vec<usize>) {
+        out.append(&mut self.dirty_rows);
+    }
+}
+
 /// Persistent UI state + reusable scratch buffers for the virtualised subtitle grid.
 #[derive(Debug, Clone)]
 pub struct SubtitleGridState {
@@ -126,12 +242,15 @@ pub struct SubtitleGridState {
     /// When `true` and the active palette is light, apply classic Aegisub 3.2.2 grid colours
     /// (light-blue header, light-green `#` column, white rows, Aegisub blue selection).
     pub classic_light_colors: bool,
+    /// Spell-check underlines (byte ranges relative to each row's display text).
+    pub spell: GridSpell,
     grid_rev: u64,
     cached_rows: Vec<CachedRow>,
     visible_buf: Vec<RowFlags>,
     time_buf_start: String,
     time_buf_end: String,
     num_buf: String,
+    old_text_buf: String,
     galley_epoch: ui_theme::GalleyEpoch,
     header_galleys: [Option<CachedHeaderGalley>; 12],
     row_galley_cache: Vec<CachedGridRowGalleys>,
@@ -186,12 +305,17 @@ impl Default for SubtitleGridState {
             cps_error_threshold: 30,
             scroll_to_active_requested: false,
             classic_light_colors: true,
+            spell: GridSpell {
+                enabled: true,
+                ..GridSpell::default()
+            },
             grid_rev: 1,
             cached_rows: Vec::new(),
             visible_buf: Vec::with_capacity(128),
             time_buf_start: String::with_capacity(16),
             time_buf_end: String::with_capacity(16),
             num_buf: String::with_capacity(16),
+            old_text_buf: String::with_capacity(128),
             galley_epoch: ui_theme::GalleyEpoch::default(),
             header_galleys: std::array::from_fn(|_| None),
             row_galley_cache: vec![CachedGridRowGalleys::default(); 128],
@@ -245,6 +369,9 @@ impl SubtitleGridState {
             });
         }
         self.model.load_rows(&rows);
+        self.spell.all_dirty = true;
+        self.spell.clear();
+        self.spell.dirty_rows.clear();
     }
 
     /// Updates a single edited row in O(1) without rescanning the script.
@@ -276,6 +403,8 @@ impl SubtitleGridState {
             slot.actor.push_str(ev.name());
             slot.effect.clear();
             slot.effect.push_str(ev.effect());
+            self.old_text_buf.clear();
+            self.old_text_buf.push_str(&slot.display_text);
             format_grid_row_text(
                 ev.text(),
                 &self.display_cfg,
@@ -284,6 +413,14 @@ impl SubtitleGridState {
                 &mut slot.display_text,
                 &mut slot.marker_offsets,
             );
+            // Offsets of the old text are meaningless once the text changed: drop them until
+            // re-checked (an identical re-sync keeps the underlines).
+            if self.old_text_buf != slot.display_text {
+                self.spell.rows.remove(&row_idx);
+                if !self.spell.dirty_rows.contains(&row_idx) {
+                    self.spell.dirty_rows.push(row_idx);
+                }
+            }
         }
     }
 
@@ -304,6 +441,12 @@ impl SubtitleGridState {
             self.hide_karaoke_only_markers = prefs.hide_karaoke_only_markers;
             self.sync_from_script(script);
         }
+    }
+
+    /// Returns the cached display text for `row`, if present (O(1)).
+    #[must_use]
+    pub fn row_display_text(&self, row: usize) -> Option<&str> {
+        self.cached_rows.get(row).map(|r| r.display_text.as_str())
     }
 
     /// Requests scrolling the viewport to the active row on the next frame.
@@ -836,6 +979,11 @@ pub fn show_subtitle_grid(
         video_time_cs,
         &mut state.visible_buf,
     );
+    state.spell.last_visible_range = state
+        .visible_buf
+        .first()
+        .zip(state.visible_buf.last())
+        .map_or(0..0, |(f, l)| f.row_index..(l.row_index + 1));
 
     let out_scroll = scroll_area.show_rows(ui, row_height, total_rows, |ui, row_range| {
         let shift_down = ui.input(|i| i.modifiers.shift);
@@ -889,6 +1037,7 @@ pub fn show_subtitle_grid(
                 row_painter.rect_filled(bar, 0.0, rgba(palette.focus_ring));
             }
 
+            let soft_col = rgba(palette.warning);
             let text_col = if use_classic_light {
                 if is_comment {
                     Color32::from_rgb(56, 70, 110)
@@ -1106,10 +1255,39 @@ pub fn show_subtitle_grid(
                         }
                         clip_p.galley(origin, cell_galley, text_col);
                     }
-                    GridColumn::Style
-                    | GridColumn::Actor
-                    | GridColumn::Effect
-                    | GridColumn::Text => {
+                    GridColumn::Text => {
+                        let clip_p = row_painter.with_clip_rect(cell_rect);
+                        let gx = cx + 4.0;
+                        let gy = cy - gsize.y * 0.5;
+                        if state.spell.enabled
+                            && let Some(rs) = state.spell.rows.get_mut(&row_idx)
+                        {
+                            let gptr = std::sync::Arc::as_ptr(&cell_galley) as usize;
+                            if rs.galley_ptr != gptr {
+                                fill_spell_underlines(
+                                    &row.display_text,
+                                    &rs.spans,
+                                    &cell_galley,
+                                    &mut rs.underlines,
+                                );
+                                rs.galley_ptr = gptr;
+                            }
+                            let uy = snap_px(row_rect.bottom() - 3.0, ppp);
+                            for &(x0, x1, soft) in &rs.underlines {
+                                let stroke = if soft {
+                                    Stroke::new(1.0, soft_col)
+                                } else {
+                                    Stroke::new(1.5, SPELL_ERROR_COLOUR)
+                                };
+                                clip_p.line_segment(
+                                    [Pos2::new(gx + x0, uy), Pos2::new(gx + x1, uy)],
+                                    stroke,
+                                );
+                            }
+                        }
+                        clip_p.galley(Pos2::new(gx, gy), cell_galley, text_col);
+                    }
+                    GridColumn::Style | GridColumn::Actor | GridColumn::Effect => {
                         row_painter.with_clip_rect(cell_rect).galley(
                             Pos2::new(cx + 4.0, cy - gsize.y * 0.5),
                             cell_galley,
