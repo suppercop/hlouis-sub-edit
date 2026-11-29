@@ -379,7 +379,7 @@ pub struct AppSettings {
 impl Serialize for AppSettings {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap as _;
-        let mut map = serializer.serialize_map(Some(10 + self.unknown.len()))?;
+        let mut map = serializer.serialize_map(Some(11 + self.unknown.len()))?;
         map.serialize_entry("schema_version", &self.schema_version)?;
         map.serialize_entry("general", &self.general)?;
         map.serialize_entry("appearance", &self.appearance)?;
@@ -389,6 +389,7 @@ impl Serialize for AppSettings {
         map.serialize_entry("timing", &self.timing)?;
         map.serialize_entry("autosave", &self.autosave)?;
         map.serialize_entry("paths", &self.paths)?;
+        map.serialize_entry("spellcheck", &self.spellcheck)?;
         map.serialize_entry("advanced", &self.advanced)?;
         for (k, v) in &self.unknown {
             map.serialize_entry(k, v)?;
@@ -481,6 +482,16 @@ impl AppSettings {
         #[inline]
         fn push_bool(out: &mut String, v: bool) {
             out.push_str(if v { "true" } else { "false" });
+        }
+
+        #[inline]
+        fn push_opt_str(out: &mut String, v: Option<&str>) -> Result<(), SettingsError> {
+            if let Some(s) = v {
+                push_str_json(out, s)
+            } else {
+                out.push_str("null");
+                Ok(())
+            }
         }
 
         #[inline]
@@ -653,6 +664,8 @@ impl AppSettings {
         push_bool(&mut out, self.audio.snap_to_lines);
         out.push_str(",\n    \"snap_distance_px\": ");
         push_u64(&mut out, u64::from(self.audio.snap_distance_px));
+        out.push_str(",\n    \"smart_timing\": ");
+        push_bool(&mut out, self.audio.smart_timing);
         out.push_str("\n  },\n  \"video\": {\n    \"provider\": ");
         push_str_json(&mut out, &self.video.provider)?;
         out.push_str(",\n    \"subtitle_provider\": ");
@@ -715,6 +728,28 @@ impl AppSettings {
         push_str_json(&mut out, &self.paths.autobackup_dir)?;
         out.push_str(",\n    \"styles_catalog_dir\": ");
         push_str_json(&mut out, &self.paths.styles_catalog_dir)?;
+        out.push_str("\n  },\n  \"spellcheck\": {\n    \"enabled\": ");
+        push_bool(&mut out, self.spellcheck.enabled);
+        out.push_str(",\n    \"language\": ");
+        push_str_json(&mut out, &self.spellcheck.language)?;
+        out.push_str(",\n    \"tone_style\": ");
+        push_str_json(&mut out, &self.spellcheck.tone_style)?;
+        out.push_str(",\n    \"dict_dir\": ");
+        push_opt_str(&mut out, self.spellcheck.dict_dir.as_deref())?;
+        out.push_str(",\n    \"user_dictionary\": ");
+        if self.spellcheck.user_dictionary.is_empty() {
+            out.push_str("[]");
+        } else {
+            out.push_str("[\n");
+            for (idx, word) in self.spellcheck.user_dictionary.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(",\n");
+                }
+                out.push_str("      ");
+                push_str_json(&mut out, word)?;
+            }
+            out.push_str("\n    ]");
+        }
         out.push_str("\n  },\n  \"advanced\": {\n    \"worker_threads\": ");
         push_u64(&mut out, u64::from(self.advanced.worker_threads));
         out.push_str(",\n    \"hardware_decode\": ");
