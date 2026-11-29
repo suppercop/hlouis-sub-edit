@@ -456,6 +456,44 @@ impl GridModel {
             .is_some_and(|&word| (word & (1u64 << (row & 63))) != 0)
     }
 
+    /// Returns all currently selected row indices in ascending grid order.
+    #[must_use]
+    pub fn selected_indices(&self) -> Vec<usize> {
+        let n = self.row_count();
+        let mut out = Vec::with_capacity(self.selected_count);
+        for (wi, &word_init) in self.selected_bits.iter().enumerate() {
+            let mut w = word_init;
+            while w != 0 {
+                let tz = w.trailing_zeros() as usize;
+                let row = (wi << 6) + tz;
+                if row < n {
+                    out.push(row);
+                }
+                w &= w - 1;
+            }
+        }
+        out
+    }
+
+    /// Replaces the current selection with `selected` (clamped to row count) and sets `active`.
+    pub fn set_selection(&mut self, active: Option<usize>, selected: &[usize]) {
+        let n = self.row_count();
+        self.clear_selection();
+        for &r in selected {
+            if r < n {
+                self.set_bit(r, true);
+            }
+        }
+        let clamped_active = active.filter(|&r| r < n).or_else(|| self.first_selected());
+        if let Some(a) = clamped_active {
+            if !self.is_selected(a) {
+                self.set_bit(a, true);
+            }
+        }
+        self.active_row = clamped_active;
+        self.anchor_row = clamped_active;
+    }
+
     /// Plain click: selects only `row` and sets both active & anchor.
     pub fn click(&mut self, row: usize) {
         if row >= self.row_count() {

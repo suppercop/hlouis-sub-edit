@@ -10,6 +10,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use aegisub_config::HotkeySettings;
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 /// Embedded English Fluent resource (`locales/en.ftl`).
@@ -1168,11 +1169,17 @@ impl KeyChord {
     pub const SHIFT: u8 = 1 << 1;
     pub const ALT: u8 = 1 << 2;
 
+    /// Constructs a compact [`KeyChord`] from modifier bitmask and raw key code (const).
+    #[must_use]
+    const fn from_code(mods: u8, code: u16) -> Self {
+        Self(((mods as u32) << 16) | (code as u32))
+    }
+
     /// Constructs a compact [`KeyChord`] from modifier bitmask and canonical key name.
     #[must_use]
     pub fn from_parts(mods: u8, key_name: &str) -> Option<Self> {
         let code = encode_key_name(key_name)?;
-        Some(Self((u32::from(mods) << 16) | u32::from(code)))
+        Some(Self::from_code(mods, code))
     }
 
     /// Parses Aegisub modifier strings (`"Ctrl"`, `"Shift"`, `"Alt"`) + key name.
@@ -1355,8 +1362,8 @@ pub struct HotkeyConflict {
 #[derive(Debug, Clone)]
 pub struct CommandRegistry {
     by_id: HashMap<&'static str, &'static CommandMeta>,
-    /// Flat per-context lookup tables (`9` contexts) indexed by `KeyChord` for sub-50ns dispatch.
-    bindings: [HashMap<KeyChord, String>; 10],
+    /// Flat per-context lookup tables (`10` contexts) indexed by `KeyChord` for sub-50ns dispatch.
+    bindings: [HashMap<KeyChord, Cow<'static, str>>; 10],
     /// Tracks multi-bound chords for conflict reporting.
     conflicts: Vec<HotkeyConflict>,
 }
@@ -1365,13 +1372,33 @@ impl CommandRegistry {
     /// Builds the default Aegisub 3.5.1 command registry and default hotkey table.
     #[must_use]
     pub fn new_default() -> Self {
+        // Pre-size only the contexts that have default bindings; leave empty contexts unallocated.
+        const CAPACITIES: [usize; 10] = [
+            8,  // Always (5)
+            20, // Default (15)
+            0,  // MainFrame (0)
+            16, // SubtitleGrid (12)
+            8,  // SubtitleEditBox (4)
+            20, // Audio (16)
+            8,  // Video (5)
+            0,  // Timing (0)
+            0,  // Karaoke (0)
+            0,  // StylingAssistant (0)
+        ];
         let mut by_id = HashMap::with_capacity(COMMANDS.len());
         for meta in COMMANDS {
             by_id.insert(meta.id, meta);
         }
         let mut reg = Self {
             by_id,
-            bindings: std::array::from_fn(|_| HashMap::with_capacity(16)),
+            bindings: std::array::from_fn(|i| {
+                let cap = CAPACITIES[i];
+                if cap == 0 {
+                    HashMap::new()
+                } else {
+                    HashMap::with_capacity(cap)
+                }
+            }),
             conflicts: Vec::new(),
         };
         reg.load_default_hotkeys();
@@ -1390,15 +1417,15 @@ impl CommandRegistry {
     pub fn bind(&mut self, context: HotkeyContext, chord: KeyChord, command_id: &str) {
         let table = &mut self.bindings[context as usize];
         if let Some(prev) = table.get(&chord) {
-            if prev != command_id {
+            if prev.as_ref() != command_id {
                 self.conflicts.push(HotkeyConflict {
                     context,
                     chord,
-                    commands: vec![prev.clone(), command_id.to_owned()],
+                    commands: vec![prev.as_ref().to_owned(), command_id.to_owned()],
                 });
             }
         }
-        table.insert(chord, command_id.to_owned());
+        table.insert(chord, Cow::Owned(command_id.to_owned()));
     }
 
     /// Applies user hotkey overrides imported by `aegisub-config`.
@@ -1417,22 +1444,29 @@ impl CommandRegistry {
         }
     }
 
+    /// Looks up the command ID bound to `chord` strictly in `context` (no fallback).
+    #[inline]
+    #[must_use]
+    pub fn lookup_in_context(&self, context: HotkeyContext, chord: KeyChord) -> Option<&str> {
+        self.bindings[context as usize].get(&chord).map(Cow::as_ref)
+    }
+
     /// Looks up the command ID bound to `chord` in `context`, falling back to `Default` and
     /// `Always` (matches Aegisub `hotkey::Hotkey::Scan`). Zero heap allocations, < 50 ns.
     #[inline]
     #[must_use]
     pub fn lookup(&self, context: HotkeyContext, chord: KeyChord) -> Option<&str> {
         if let Some(cmd) = self.bindings[context as usize].get(&chord) {
-            return Some(cmd.as_str());
+            return Some(cmd.as_ref());
         }
         if context != HotkeyContext::Default {
             if let Some(cmd) = self.bindings[HotkeyContext::Default as usize].get(&chord) {
-                return Some(cmd.as_str());
+                return Some(cmd.as_ref());
             }
         }
         if context != HotkeyContext::Always {
             if let Some(cmd) = self.bindings[HotkeyContext::Always as usize].get(&chord) {
-                return Some(cmd.as_str());
+                return Some(cmd.as_ref());
             }
         }
         None
@@ -1489,7 +1523,7 @@ impl CommandRegistry {
             let ctx_name = ctx_names[idx];
             let entry = grouped.entry(ctx_name).or_default();
             for (&chord, cmd) in map {
-                entry.push((chord.display_en(), cmd.as_str()));
+                entry.push((chord.display_en(), cmd.as_ref()));
             }
         }
         let mut out = String::from("{\n");
@@ -1511,191 +1545,306 @@ impl CommandRegistry {
 
     #[allow(clippy::too_many_lines)]
     fn load_default_hotkeys(&mut self) {
-        let defaults: &[(HotkeyContext, u8, &str, &str)] = &[
-            (HotkeyContext::Always, KeyChord::CTRL, "N", "subtitle/new"),
-            (HotkeyContext::Always, KeyChord::CTRL, "O", "subtitle/open"),
-            (HotkeyContext::Always, KeyChord::CTRL, "S", "subtitle/save"),
+        const KEY_SPACE: u16 = 256;
+        const KEY_RETURN: u16 = 257;
+        const KEY_DELETE: u16 = 261;
+        const KEY_LEFT: u16 = 267;
+        const KEY_RIGHT: u16 = 268;
+        const KEY_UP: u16 = 269;
+        const KEY_DOWN: u16 = 270;
+        const KEY_F3: u16 = 283;
+        const DEFAULTS: &[(HotkeyContext, KeyChord, &str)] = &[
             (
                 HotkeyContext::Always,
-                KeyChord::CTRL | KeyChord::SHIFT,
-                "S",
+                KeyChord::from_code(KeyChord::CTRL, b'N' as u16),
+                "subtitle/new",
+            ),
+            (
+                HotkeyContext::Always,
+                KeyChord::from_code(KeyChord::CTRL, b'O' as u16),
+                "subtitle/open",
+            ),
+            (
+                HotkeyContext::Always,
+                KeyChord::from_code(KeyChord::CTRL, b'S' as u16),
+                "subtitle/save",
+            ),
+            (
+                HotkeyContext::Always,
+                KeyChord::from_code(KeyChord::CTRL | KeyChord::SHIFT, b'S' as u16),
                 "subtitle/save/as",
             ),
-            (HotkeyContext::Always, KeyChord::CTRL, "Q", "app/exit"),
-            (HotkeyContext::Default, KeyChord::CTRL, "Z", "edit/undo"),
-            (HotkeyContext::Default, KeyChord::CTRL, "Y", "edit/redo"),
+            (
+                HotkeyContext::Always,
+                KeyChord::from_code(KeyChord::CTRL, b'Q' as u16),
+                "app/exit",
+            ),
             (
                 HotkeyContext::Default,
-                KeyChord::CTRL,
-                "H",
+                KeyChord::from_code(KeyChord::CTRL, b'Z' as u16),
+                "edit/undo",
+            ),
+            (
+                HotkeyContext::Default,
+                KeyChord::from_code(KeyChord::CTRL, b'Y' as u16),
+                "edit/redo",
+            ),
+            (
+                HotkeyContext::Default,
+                KeyChord::from_code(KeyChord::CTRL, b'H' as u16),
                 "edit/find_replace",
             ),
-            (HotkeyContext::Default, KeyChord::CTRL, "I", "time/shift"),
+            (
+                HotkeyContext::Default,
+                KeyChord::from_code(KeyChord::CTRL, b'I' as u16),
+                "time/shift",
+            ),
+            (
+                HotkeyContext::Default,
+                KeyChord::from_code(KeyChord::CTRL, KEY_SPACE),
+                "video/focus_seek",
+            ),
             (
                 HotkeyContext::SubtitleGrid,
-                KeyChord::CTRL,
-                "C",
+                KeyChord::from_code(KeyChord::CTRL, b'C' as u16),
                 "edit/line/copy",
             ),
             (
                 HotkeyContext::SubtitleGrid,
-                KeyChord::CTRL,
-                "X",
+                KeyChord::from_code(KeyChord::CTRL, b'X' as u16),
                 "edit/line/cut",
             ),
             (
                 HotkeyContext::SubtitleGrid,
-                KeyChord::CTRL,
-                "V",
+                KeyChord::from_code(KeyChord::CTRL, b'V' as u16),
                 "edit/line/paste",
             ),
             (
                 HotkeyContext::SubtitleGrid,
-                KeyChord::CTRL | KeyChord::SHIFT,
-                "V",
+                KeyChord::from_code(KeyChord::CTRL | KeyChord::SHIFT, b'V' as u16),
                 "edit/line/paste/over",
             ),
             (
                 HotkeyContext::SubtitleGrid,
-                KeyChord::CTRL,
-                "Delete",
+                KeyChord::from_code(KeyChord::CTRL, KEY_DELETE),
                 "edit/line/delete",
             ),
             (
                 HotkeyContext::SubtitleGrid,
-                KeyChord::CTRL,
-                "D",
+                KeyChord::from_code(KeyChord::CTRL, b'D' as u16),
                 "edit/line/duplicate",
             ),
-            (HotkeyContext::Audio, 0, "S", "audio/play/selection"),
-            (HotkeyContext::Audio, 0, "G", "audio/commit"),
-            (HotkeyContext::Audio, 0, "Return", "audio/commit"),
-            (HotkeyContext::Audio, 0, "A", "audio/go_to"),
-            (HotkeyContext::Video, 0, "Space", "video/play"),
-            (HotkeyContext::Video, 0, "Right", "video/frame/next"),
-            (HotkeyContext::Video, 0, "Left", "video/frame/prev"),
+            (
+                HotkeyContext::Audio,
+                KeyChord::from_code(0, b'S' as u16),
+                "audio/play/selection",
+            ),
+            (
+                HotkeyContext::Audio,
+                KeyChord::from_code(0, KEY_SPACE),
+                "audio/play/selection",
+            ),
+            (
+                HotkeyContext::Audio,
+                KeyChord::from_code(0, b'G' as u16),
+                "audio/commit",
+            ),
+            (
+                HotkeyContext::Audio,
+                KeyChord::from_code(0, KEY_RETURN),
+                "audio/commit",
+            ),
+            (
+                HotkeyContext::Audio,
+                KeyChord::from_code(0, b'A' as u16),
+                "audio/go_to",
+            ),
             (
                 HotkeyContext::Video,
-                KeyChord::SHIFT,
-                "Right",
+                KeyChord::from_code(0, KEY_SPACE),
+                "video/play",
+            ),
+            (
+                HotkeyContext::Video,
+                KeyChord::from_code(0, KEY_RIGHT),
+                "video/frame/next",
+            ),
+            (
+                HotkeyContext::Video,
+                KeyChord::from_code(0, KEY_LEFT),
+                "video/frame/prev",
+            ),
+            (
+                HotkeyContext::Video,
+                KeyChord::from_code(KeyChord::SHIFT, KEY_RIGHT),
                 "video/frame/next/keyframe",
             ),
             (
                 HotkeyContext::Video,
-                KeyChord::SHIFT,
-                "Left",
+                KeyChord::from_code(KeyChord::SHIFT, KEY_LEFT),
                 "video/frame/prev/keyframe",
             ),
-            (HotkeyContext::Default, KeyChord::CTRL, "F", "subtitle/find"),
-            (HotkeyContext::Default, 0, "F3", "subtitle/find/next"),
             (
                 HotkeyContext::Default,
-                KeyChord::CTRL,
-                "A",
+                KeyChord::from_code(KeyChord::CTRL, b'F' as u16),
+                "subtitle/find",
+            ),
+            (
+                HotkeyContext::Default,
+                KeyChord::from_code(0, KEY_F3),
+                "subtitle/find/next",
+            ),
+            (
+                HotkeyContext::Default,
+                KeyChord::from_code(KeyChord::CTRL, b'A' as u16),
                 "subtitle/select/all",
             ),
-            (HotkeyContext::Default, KeyChord::CTRL, "G", "video/jump"),
-            (HotkeyContext::Default, KeyChord::CTRL, "P", "video/play"),
             (
                 HotkeyContext::Default,
-                KeyChord::CTRL,
-                "1",
+                KeyChord::from_code(KeyChord::CTRL, b'G' as u16),
+                "video/jump",
+            ),
+            (
+                HotkeyContext::Default,
+                KeyChord::from_code(KeyChord::CTRL, b'P' as u16),
+                "video/play",
+            ),
+            (
+                HotkeyContext::Default,
+                KeyChord::from_code(KeyChord::CTRL, b'1' as u16),
                 "video/jump/start",
             ),
             (
                 HotkeyContext::Default,
-                KeyChord::CTRL,
-                "2",
+                KeyChord::from_code(KeyChord::CTRL, b'2' as u16),
                 "video/jump/end",
             ),
             (
                 HotkeyContext::Default,
-                KeyChord::CTRL,
-                "3",
+                KeyChord::from_code(KeyChord::CTRL, b'3' as u16),
                 "time/snap/start_video",
             ),
             (
                 HotkeyContext::Default,
-                KeyChord::CTRL,
-                "4",
+                KeyChord::from_code(KeyChord::CTRL, b'4' as u16),
                 "time/snap/end_video",
             ),
             (
                 HotkeyContext::Default,
-                KeyChord::CTRL | KeyChord::SHIFT,
-                "S",
+                KeyChord::from_code(KeyChord::CTRL | KeyChord::SHIFT, b'S' as u16),
                 "subtitle/save/as",
             ),
             (
                 HotkeyContext::SubtitleGrid,
-                KeyChord::ALT,
-                "Up",
+                KeyChord::from_code(KeyChord::ALT, KEY_UP),
                 "grid/move/up",
             ),
             (
                 HotkeyContext::SubtitleGrid,
-                KeyChord::ALT,
-                "Down",
+                KeyChord::from_code(KeyChord::ALT, KEY_DOWN),
                 "grid/move/down",
             ),
             (
                 HotkeyContext::SubtitleGrid,
-                KeyChord::CTRL,
-                "K",
+                KeyChord::from_code(KeyChord::CTRL, b'K' as u16),
                 "time/snap/scene",
             ),
-            (HotkeyContext::Audio, 0, "Q", "audio/play/selection/before"),
-            (HotkeyContext::Audio, 0, "W", "audio/play/selection/after"),
-            (HotkeyContext::Audio, 0, "E", "audio/play/selection/begin"),
-            (HotkeyContext::Audio, 0, "D", "audio/play/selection/end"),
-            (HotkeyContext::Audio, 0, "R", "audio/play/line"),
-            (HotkeyContext::Audio, 0, "T", "audio/play/to_end"),
-            (HotkeyContext::Audio, 0, "Z", "time/prev"),
-            (HotkeyContext::Audio, 0, "X", "time/next"),
-            (HotkeyContext::Audio, 0, "C", "audio/lead_in/add"),
-            (HotkeyContext::Audio, 0, "V", "audio/lead_out/add"),
-            (HotkeyContext::Audio, 0, "H", "audio/stop"),
+            (
+                HotkeyContext::Audio,
+                KeyChord::from_code(0, b'Q' as u16),
+                "audio/play/selection/before",
+            ),
+            (
+                HotkeyContext::Audio,
+                KeyChord::from_code(0, b'W' as u16),
+                "audio/play/selection/after",
+            ),
+            (
+                HotkeyContext::Audio,
+                KeyChord::from_code(0, b'E' as u16),
+                "audio/play/selection/begin",
+            ),
+            (
+                HotkeyContext::Audio,
+                KeyChord::from_code(0, b'D' as u16),
+                "audio/play/selection/end",
+            ),
+            (
+                HotkeyContext::Audio,
+                KeyChord::from_code(0, b'R' as u16),
+                "audio/play/line",
+            ),
+            (
+                HotkeyContext::Audio,
+                KeyChord::from_code(0, b'T' as u16),
+                "audio/play/to_end",
+            ),
+            (
+                HotkeyContext::Audio,
+                KeyChord::from_code(0, b'Z' as u16),
+                "time/prev",
+            ),
+            (
+                HotkeyContext::Audio,
+                KeyChord::from_code(0, b'X' as u16),
+                "time/next",
+            ),
+            (
+                HotkeyContext::Audio,
+                KeyChord::from_code(0, b'C' as u16),
+                "audio/lead_in/add",
+            ),
+            (
+                HotkeyContext::Audio,
+                KeyChord::from_code(0, b'V' as u16),
+                "audio/lead_out/add",
+            ),
+            (
+                HotkeyContext::Audio,
+                KeyChord::from_code(0, b'H' as u16),
+                "audio/stop",
+            ),
             (
                 HotkeyContext::SubtitleEditBox,
-                KeyChord::CTRL,
-                "B",
+                KeyChord::from_code(KeyChord::CTRL, b'B' as u16),
                 "edit/style/bold",
             ),
             (
                 HotkeyContext::SubtitleEditBox,
-                KeyChord::CTRL,
-                "I",
+                KeyChord::from_code(KeyChord::CTRL, b'I' as u16),
                 "edit/style/italic",
             ),
             (
                 HotkeyContext::SubtitleEditBox,
-                KeyChord::CTRL,
-                "U",
+                KeyChord::from_code(KeyChord::CTRL, b'U' as u16),
                 "edit/style/underline",
             ),
             (
+                HotkeyContext::SubtitleEditBox,
+                KeyChord::from_code(KeyChord::CTRL | KeyChord::SHIFT, b'K' as u16),
+                "edit/line/split/by_karaoke",
+            ),
+            (
                 HotkeyContext::SubtitleGrid,
-                KeyChord::CTRL | KeyChord::ALT,
-                "S",
+                KeyChord::from_code(KeyChord::CTRL | KeyChord::ALT, b'S' as u16),
                 "hlouis/select_by_style",
             ),
             (
                 HotkeyContext::SubtitleGrid,
-                KeyChord::CTRL | KeyChord::ALT | KeyChord::SHIFT,
-                "S",
+                KeyChord::from_code(
+                    KeyChord::CTRL | KeyChord::ALT | KeyChord::SHIFT,
+                    b'S' as u16,
+                ),
                 "hlouis/select_by_style_dialog",
             ),
             (
                 HotkeyContext::SubtitleGrid,
-                KeyChord::CTRL | KeyChord::ALT,
-                "W",
+                KeyChord::from_code(KeyChord::CTRL | KeyChord::ALT, b'W' as u16),
                 "hlouis/clean_whitespace",
             ),
         ];
-        for &(ctx, mods, key, cmd) in defaults {
-            if let Some(chord) = KeyChord::from_parts(mods, key) {
-                self.bindings[ctx as usize].insert(chord, cmd.to_owned());
-            }
+        for &(ctx, chord, cmd) in DEFAULTS {
+            self.bindings[ctx as usize].insert(chord, Cow::Borrowed(cmd));
         }
     }
 }
@@ -1903,5 +2052,50 @@ mod tests {
         let exported = reg.export_hotkeys_json();
         assert!(exported.contains("\"Audio\""));
         assert!(exported.contains("\"Styling Assistant\""));
+    }
+
+    #[test]
+    fn default_hotkeys_match_owner_fixture_and_space_bindings() {
+        let fixture = include_str!("../../aegisub-config/tests/fixtures/hotkey.json");
+        let parsed = aegisub_config::import_hotkey_json(fixture).expect("parse owner hotkey.json");
+        let reg = CommandRegistry::new_default();
+
+        for (ctx_name, entries) in &parsed.by_context {
+            let ctx = HotkeyContext::from_aegisub_name(ctx_name)
+                .unwrap_or_else(|| panic!("unknown context {ctx_name}"));
+            for entry in entries {
+                if reg.get(&entry.aegisub_name).is_none() {
+                    continue;
+                }
+                for combo in &entry.combos {
+                    let chord = KeyChord::from_aegisub(&combo.modifiers, &combo.key)
+                        .unwrap_or_else(|| panic!("invalid combo {combo:?}"));
+                    assert_eq!(
+                        reg.lookup_in_context(ctx, chord),
+                        Some(entry.aegisub_name.as_str()),
+                        "default binding mismatch for {ctx_name} {combo:?}"
+                    );
+                }
+            }
+        }
+
+        // Audio context: audio/play/selection = S and Space.
+        let s = KeyChord::from_parts(0, "S").expect("S");
+        let space = KeyChord::from_parts(0, "Space").expect("Space");
+        assert_eq!(
+            reg.lookup_in_context(HotkeyContext::Audio, s),
+            Some("audio/play/selection")
+        );
+        assert_eq!(
+            reg.lookup_in_context(HotkeyContext::Audio, space),
+            Some("audio/play/selection")
+        );
+
+        // Default context: video/focus_seek = Ctrl-Space.
+        let ctrl_space = KeyChord::from_parts(KeyChord::CTRL, "Space").expect("Ctrl+Space");
+        assert_eq!(
+            reg.lookup_in_context(HotkeyContext::Default, ctrl_space),
+            Some("video/focus_seek")
+        );
     }
 }

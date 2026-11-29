@@ -27,8 +27,9 @@ use autosave::{
 };
 use document::{CommitType, DocumentController};
 use edit_ops::{
-    PasteOverMask, SortKey, copy_lines, cut_lines, delete_selected, duplicate_selected,
-    insert_after, insert_before, paste_lines, paste_over, stable_sort, toggle_comment_selected,
+    PasteOverMask, SortKey, build_inserted_event, copy_lines, cut_lines, delete_selected,
+    duplicate_selected, insert_after, insert_before, move_selection_down, move_selection_up,
+    paste_lines, paste_over, stable_sort, swap_lines, toggle_comment_selected,
 };
 use egui::{Order, Ui};
 use hlouis_tools::{build_style_counts, clean_whitespace, quick_select_by_style};
@@ -97,6 +98,7 @@ pub struct EditorApp {
     pub settings_path: Option<PathBuf>,
     pub clipboard: String,
     pub close_prompt_open: bool,
+    pub close_confirmed: bool,
     pub first_run_import: owner_defaults::FirstRunImportState,
     pub recovery_candidates: Vec<RecoveryCandidate>,
     pub video: Box<dyn VideoProvider>,
@@ -145,6 +147,7 @@ impl EditorApp {
             settings_path: None,
             clipboard: String::new(),
             close_prompt_open: false,
+            close_confirmed: false,
             first_run_import: owner_defaults::FirstRunImportState::default(),
             recovery_candidates: Vec::new(),
             video: Box::new(dummy_video),
@@ -171,6 +174,7 @@ impl EditorApp {
         );
         self.shell.doc = DocumentController::new(script);
         self.current_path = None;
+        self.close_confirmed = false;
         "Untitled.ass".clone_into(&mut self.shell.script_name);
         self.sync_ui_from_doc();
     }
@@ -209,6 +213,7 @@ impl EditorApp {
             DocumentController::open_file(path).map_err(|e| AppError::Document(e.to_string()))?;
         self.shell.doc = doc;
         self.current_path = Some(path.to_path_buf());
+        self.close_confirmed = false;
         if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
             name.clone_into(&mut self.shell.script_name);
         }
@@ -246,6 +251,28 @@ impl EditorApp {
             name.clone_into(&mut self.shell.script_name);
         }
         Ok(())
+    }
+
+    /// Saves to `current_path`, or opens the Save As file dialog for an untitled script.
+    ///
+    /// Returns `Ok(true)` if the script was saved, `Ok(false)` if the user cancelled Save As,
+    /// or `Err` if saving failed (or no file dialog is available for an untitled script).
+    pub fn save_or_save_as(&mut self) -> Result<bool, AppError> {
+        if self.current_path.is_some() {
+            let _ = self.save()?;
+            return Ok(true);
+        }
+        let name = self.shell.script_name.clone();
+        let Some(dialogs) = self.file_dialogs.as_mut() else {
+            return Err(AppError::Document(
+                "no file path set; use Save As".to_owned(),
+            ));
+        };
+        let Some(dest) = dialogs.pick_save(&name) else {
+            return Ok(false);
+        };
+        self.save_as(&dest)?;
+        Ok(true)
     }
 
     /// Polls the autosave interval and writes an atomic autosave snapshot when due.
@@ -311,11 +338,11 @@ impl EditorApp {
 
     /// Handles a window close request: prompts if unsaved changes exist, otherwise permits close.
     pub fn request_close(&mut self) -> bool {
-        if self.shell.doc.is_dirty() {
+        if self.close_confirmed || !self.shell.doc.is_dirty() {
+            true
+        } else {
             self.close_prompt_open = true;
             false
-        } else {
-            true
         }
     }
 
@@ -435,6 +462,10 @@ impl EditorApp {
     pub fn sync_ui_from_doc(&mut self) {
         self.last_audio_inactive_line = None;
         self.shell.grid.sync_from_script(self.shell.doc.script());
+        self.shell
+            .grid
+            .model
+            .set_selection(self.shell.doc.active_line(), self.shell.doc.selection());
         self.shell.editbox.active_line = None;
         let styles: Vec<String> = self
             .shell
@@ -482,16 +513,59 @@ impl EditorApp {
                 }
             }
             "subtitle/insert/before" => {
-                let ev = AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(500), "");
-                let cmd = insert_before(self.shell.doc.script(), active, ev)
+                let count = self
+                    .shell
+                    .doc
+                    .script()
+                    .events_section()
+                    .map_or(0, ass_core::EventsSection::event_count);
+                let target_idx = if count == 0 { 0 } else { active.min(count - 1) };
+                let ev = build_inserted_event(
+                    self.shell.doc.script(),
+                    target_idx,
+                    false,
+                    self.shell.settings.timing.default_duration_ms,
+                );
+                let cmd = insert_before(self.shell.doc.script(), target_idx, ev)
                     .map_err(|e| AppError::Edit(e.to_string()))?;
                 self.commit_and_sync("insert before", cmd, CommitType::ORDER)?;
+                self.shell
+                    .doc
+                    .set_selection(Some(target_idx), &[target_idx]);
+                self.shell.editbox.request_focus = true;
             }
             "subtitle/insert/after" => {
-                let ev = AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(500), "");
-                let cmd = insert_after(self.shell.doc.script(), active, ev)
-                    .map_err(|e| AppError::Edit(e.to_string()))?;
+                let count = self
+                    .shell
+                    .doc
+                    .script()
+                    .events_section()
+                    .map_or(0, ass_core::EventsSection::event_count);
+                let (new_idx, cmd) = if count == 0 {
+                    let ev = build_inserted_event(
+                        self.shell.doc.script(),
+                        0,
+                        true,
+                        self.shell.settings.timing.default_duration_ms,
+                    );
+                    let cmd = insert_before(self.shell.doc.script(), 0, ev)
+                        .map_err(|e| AppError::Edit(e.to_string()))?;
+                    (0, cmd)
+                } else {
+                    let target_idx = active.min(count - 1);
+                    let ev = build_inserted_event(
+                        self.shell.doc.script(),
+                        target_idx,
+                        true,
+                        self.shell.settings.timing.default_duration_ms,
+                    );
+                    let cmd = insert_after(self.shell.doc.script(), target_idx, ev)
+                        .map_err(|e| AppError::Edit(e.to_string()))?;
+                    (target_idx + 1, cmd)
+                };
                 self.commit_and_sync("insert after", cmd, CommitType::ORDER)?;
+                self.shell.doc.set_selection(Some(new_idx), &[new_idx]);
+                self.shell.editbox.request_focus = true;
             }
             "edit/line/duplicate" => {
                 let cmd = duplicate_selected(self.shell.doc.script(), &sel)
@@ -499,9 +573,24 @@ impl EditorApp {
                 self.commit_and_sync("duplicate lines", cmd, CommitType::ORDER)?;
             }
             "edit/line/delete" => {
+                let first_sel = sel.iter().copied().min().unwrap_or(0);
                 let cmd = delete_selected(self.shell.doc.script(), &sel)
                     .map_err(|e| AppError::Edit(e.to_string()))?;
                 self.commit_and_sync("delete lines", cmd, CommitType::ORDER)?;
+                let rem = self
+                    .shell
+                    .doc
+                    .script()
+                    .events_section()
+                    .map_or(0, ass_core::EventsSection::event_count);
+                if rem > 0 {
+                    let next = first_sel.min(rem - 1);
+                    self.shell.doc.set_selection(Some(next), &[next]);
+                    self.shell.grid.model.set_selection(Some(next), &[next]);
+                } else {
+                    self.shell.doc.set_selection(None, &[]);
+                    self.shell.grid.model.set_selection(None, &[]);
+                }
             }
             "edit/line/copy" => {
                 self.clipboard = copy_lines(self.shell.doc.script(), &sel)
@@ -548,8 +637,55 @@ impl EditorApp {
                     .map_err(|e| AppError::Edit(e.to_string()))?;
                 self.commit_and_sync("sort by style", cmd, CommitType::ORDER)?;
             }
+            "subtitle/select/all" => {
+                self.shell.grid.model.select_all();
+                let all = self.shell.grid.model.selected_indices();
+                let act = self
+                    .shell
+                    .grid
+                    .model
+                    .active_row()
+                    .or_else(|| all.first().copied());
+                self.shell.doc.set_selection(act, &all);
+            }
+            "grid/swap" => {
+                let mut sorted: Vec<usize> = sel.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                if sorted.len() == 2 {
+                    let cmd = swap_lines(self.shell.doc.script(), sorted[0], sorted[1])
+                        .map_err(|e| AppError::Edit(e.to_string()))?;
+                    self.commit_and_sync("swap lines", cmd, CommitType::ORDER)?;
+                }
+            }
+            "grid/move/up" => {
+                let cmd = move_selection_up(self.shell.doc.script(), &sel)
+                    .map_err(|e| AppError::Edit(e.to_string()))?;
+                self.commit_and_sync("move lines up", cmd, CommitType::ORDER)?;
+                let shifted: Vec<usize> = sel.iter().map(|&i| i.saturating_sub(1)).collect();
+                let act = self.shell.doc.active_line().map(|i| i.saturating_sub(1));
+                self.shell.doc.set_selection(act, &shifted);
+                self.shell.grid.model.set_selection(act, &shifted);
+            }
+            "grid/move/down" => {
+                let count = self
+                    .shell
+                    .doc
+                    .script()
+                    .events_section()
+                    .map_or(0, ass_core::EventsSection::event_count);
+                let cmd = move_selection_down(self.shell.doc.script(), &sel)
+                    .map_err(|e| AppError::Edit(e.to_string()))?;
+                self.commit_and_sync("move lines down", cmd, CommitType::ORDER)?;
+                let max_idx = count.saturating_sub(1);
+                let shifted: Vec<usize> = sel.iter().map(|&i| (i + 1).min(max_idx)).collect();
+                let act = self.shell.doc.active_line().map(|i| (i + 1).min(max_idx));
+                self.shell.doc.set_selection(act, &shifted);
+                self.shell.grid.model.set_selection(act, &shifted);
+            }
             "edit/line/join/concatenate" => {
                 let sel_set: BTreeSet<usize> = sel.iter().copied().collect();
+                let first = sel_set.iter().next().copied();
                 let cmd = join_lines(
                     self.shell.doc.script(),
                     &sel_set,
@@ -559,6 +695,83 @@ impl EditorApp {
                 )
                 .map_err(|e| AppError::Edit(e.to_string()))?;
                 self.commit_and_sync("join lines", cmd, CommitType::ORDER)?;
+                if let Some(f) = first {
+                    self.shell.doc.set_selection(Some(f), &[f]);
+                    self.shell.grid.model.set_selection(Some(f), &[f]);
+                }
+            }
+            "edit/line/join/keep_first" => {
+                let sel_set: BTreeSet<usize> = sel.iter().copied().collect();
+                let first = sel_set.iter().next().copied();
+                let cmd = join_lines(self.shell.doc.script(), &sel_set, &JoinMode::KeepFirst)
+                    .map_err(|e| AppError::Edit(e.to_string()))?;
+                self.commit_and_sync("join lines (keep first)", cmd, CommitType::ORDER)?;
+                if let Some(f) = first {
+                    self.shell.doc.set_selection(Some(f), &[f]);
+                    self.shell.grid.model.set_selection(Some(f), &[f]);
+                }
+            }
+            "edit/line/join/as_karaoke" => {
+                let sel_set: BTreeSet<usize> = sel.iter().copied().collect();
+                let first = sel_set.iter().next().copied();
+                let cmd = join_lines(self.shell.doc.script(), &sel_set, &JoinMode::AsKaraoke)
+                    .map_err(|e| AppError::Edit(e.to_string()))?;
+                self.commit_and_sync("join lines (as karaoke)", cmd, CommitType::ORDER)?;
+                if let Some(f) = first {
+                    self.shell.doc.set_selection(Some(f), &[f]);
+                    self.shell.grid.model.set_selection(Some(f), &[f]);
+                }
+            }
+            "time/continuous/start" | "time/continuous/end" => {
+                let change_start = cmd_id == "time/continuous/start";
+                let mut sorted = sel.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                if sorted.len() >= 2
+                    && let Some(sec) = self.shell.doc.script().events_section()
+                {
+                    let mut cmds = Vec::new();
+                    for pair in sorted.windows(2) {
+                        let (a_idx, b_idx) = (pair[0], pair[1]);
+                        if let (Some(a), Some(b)) = (sec.get_event(a_idx), sec.get_event(b_idx)) {
+                            if change_start {
+                                let mut after = b.clone();
+                                after.set_start(a.end());
+                                if after.end() < after.start() {
+                                    after.set_end(after.start());
+                                }
+                                if after != *b {
+                                    cmds.push(EditCommand::ModifyEvent {
+                                        index: b_idx,
+                                        before: Box::new(b.clone()),
+                                        after: Box::new(after),
+                                    });
+                                }
+                            } else {
+                                let mut after = a.clone();
+                                after.set_end(b.start());
+                                if after.start() > after.end() {
+                                    after.set_start(after.end());
+                                }
+                                if after != *a {
+                                    cmds.push(EditCommand::ModifyEvent {
+                                        index: a_idx,
+                                        before: Box::new(a.clone()),
+                                        after: Box::new(after),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    if !cmds.is_empty() {
+                        let batch = if cmds.len() == 1 {
+                            cmds.remove(0)
+                        } else {
+                            EditCommand::Batch(cmds)
+                        };
+                        self.commit_and_sync("make times continuous", batch, CommitType::TIMES)?;
+                    }
+                }
             }
             "edit/line/split/video" => {
                 let cmd = split_line(self.shell.doc.script(), active, SplitMode::ByHardNewline)
@@ -570,6 +783,10 @@ impl EditorApp {
                 if !rep.selection.is_empty() {
                     self.shell
                         .doc
+                        .set_selection(rep.active_line, &rep.selection);
+                    self.shell
+                        .grid
+                        .model
                         .set_selection(rep.active_line, &rep.selection);
                 }
                 self.shell.status_message = rep.message_en;
@@ -627,19 +844,30 @@ impl EditorApp {
                 let s_cs = (r.start_ms.max(0) / 10) as u32;
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let e_cs = (r.end_ms.max(0) / 10) as u32;
-                self.shell
+                let new_start = AssTime::from_cs(s_cs);
+                let new_end = AssTime::from_cs(e_cs);
+                let unchanged = self
+                    .shell
                     .doc
-                    .amend_time(active, false, "audio timing start", AssTime::from_cs(s_cs))
-                    .map_err(|e| AppError::Document(e.to_string()))?;
-                self.shell
-                    .doc
-                    .amend_time(active, true, "audio timing end", AssTime::from_cs(e_cs))
-                    .map_err(|e| AppError::Document(e.to_string()))?;
-                self.shell
-                    .doc
-                    .flush_amend()
-                    .map_err(|e| AppError::Document(e.to_string()))?;
-                self.sync_ui_from_doc();
+                    .script()
+                    .events_section()
+                    .and_then(|s| s.get_event(active))
+                    .is_some_and(|ev| ev.start() == new_start && ev.end() == new_end);
+                if !unchanged {
+                    self.shell
+                        .doc
+                        .amend_time(active, false, "audio timing start", new_start)
+                        .map_err(|e| AppError::Document(e.to_string()))?;
+                    self.shell
+                        .doc
+                        .amend_time(active, true, "audio timing end", new_end)
+                        .map_err(|e| AppError::Document(e.to_string()))?;
+                    self.shell
+                        .doc
+                        .flush_amend()
+                        .map_err(|e| AppError::Document(e.to_string()))?;
+                    self.sync_ui_from_doc();
+                }
             }
             _ => {
                 self.shell.execute_command(cmd_id);
@@ -699,6 +927,7 @@ impl EditorApp {
         let vec_sel: Vec<usize> = matched.into_iter().collect();
         let active = vec_sel.first().copied();
         self.shell.doc.set_selection(active, &vec_sel);
+        self.shell.grid.model.set_selection(active, &vec_sel);
         Ok(vec_sel.len())
     }
 
@@ -827,33 +1056,63 @@ impl EditorApp {
             }
         }
 
-        // Unsaved changes prompt on close.
         if self.close_prompt_open {
-            let mut close_now = false;
-            egui::Window::new("Unsaved Changes")
-                .order(Order::Foreground)
-                .collapsible(false)
-                .show(ui.ctx(), |ui| {
-                    ui.label(format!(
-                        "Save changes to '{}' before closing?",
-                        self.shell.script_name
-                    ));
-                    ui.horizontal(|ui| {
-                        if ui.button("Save").clicked() {
-                            let _ = self.save();
-                            close_now = true;
-                        }
-                        if ui.button("Discard").clicked() {
-                            close_now = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            self.close_prompt_open = false;
-                        }
-                    });
+            self.show_close_prompt(&ctx);
+        }
+    }
+
+    fn show_close_prompt(&mut self, ctx: &egui::Context) {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum CloseChoice {
+            None,
+            Save,
+            Discard,
+            Cancel,
+        }
+        let mut choice = CloseChoice::None;
+        egui::Window::new("Unsaved Changes")
+            .order(Order::Foreground)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Save changes to '{}' before closing?",
+                    self.shell.script_name
+                ));
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        choice = CloseChoice::Save;
+                    }
+                    if ui.button("Discard").clicked() {
+                        choice = CloseChoice::Discard;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        choice = CloseChoice::Cancel;
+                    }
                 });
-            if close_now {
+            });
+        match choice {
+            CloseChoice::Save => {
+                self.close_prompt_open = false;
+                match self.save_or_save_as() {
+                    Ok(true) => {
+                        self.close_confirmed = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        self.notify_error(format!("Save failed: {e}"));
+                    }
+                }
+            }
+            CloseChoice::Discard => {
+                self.close_prompt_open = false;
+                self.close_confirmed = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            CloseChoice::Cancel => {
                 self.close_prompt_open = false;
             }
+            CloseChoice::None => {}
         }
     }
 }
