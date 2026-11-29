@@ -27,6 +27,7 @@ use egui::{
 };
 use i18n_catalog::Catalog;
 pub use karaoke_timing::KaraokeTimingController;
+pub use spectrum::SpectrumFreqScale;
 use spectrum::{ColorLut, RealtimeSpectrumRenderer, SpectrumColorScheme, SpectrumViewportSpec};
 use std::fmt::Write as _;
 use std::ops::Range;
@@ -107,6 +108,7 @@ struct TextureCacheKey {
     width_px: usize,
     height_px: usize,
     spectrum_mode: bool,
+    freq_scale: SpectrumFreqScale,
     v_zoom_bits: u32,
     ms_per_px_bits: u64,
     palette_rev: u64,
@@ -140,6 +142,7 @@ struct RulerLabelKey {
 pub struct AudioPanelState {
     pub viewport: AudioViewport,
     pub spectrum_mode: bool,
+    pub spectrum_freq_scale: SpectrumFreqScale,
     pub karaoke_mode: bool,
     pub auto_commit: bool,
     pub auto_next: bool,
@@ -212,6 +215,7 @@ impl AudioPanelState {
         Self {
             viewport: AudioViewport::new(800.0, 140.0, duration_ms.max(1_000)),
             spectrum_mode: true,
+            spectrum_freq_scale: SpectrumFreqScale::Linear,
             karaoke_mode: false,
             auto_commit: false,
             auto_next: true,
@@ -1216,6 +1220,7 @@ pub fn show_audio_panel(
                 width_px: tex_w,
                 height_px: tex_h,
                 spectrum_mode: state.spectrum_mode,
+                freq_scale: state.spectrum_freq_scale,
                 v_zoom_bits: state.v_zoom.to_bits(),
                 ms_per_px_bits: state.viewport.ms_per_px.to_bits(),
                 palette_rev,
@@ -1246,6 +1251,7 @@ pub fn show_audio_panel(
                         end_ms: vis.end_ms,
                         sample_rate: sr,
                         v_zoom: state.v_zoom,
+                        freq_scale: state.spectrum_freq_scale,
                     };
                     if let Some((_, ref lut)) = state.spectrum_lut {
                         state.spectrum_renderer.render_columns_range_with(
@@ -1298,6 +1304,7 @@ pub fn show_audio_panel(
                         && prev.width_px == key.width_px
                         && prev.height_px == key.height_px
                         && prev.spectrum_mode == key.spectrum_mode
+                        && prev.freq_scale == key.freq_scale
                         && prev.v_zoom_bits == key.v_zoom_bits
                         && prev.ms_per_px_bits == key.ms_per_px_bits
                         && prev.palette_rev == key.palette_rev
@@ -1345,6 +1352,7 @@ pub fn show_audio_panel(
                             end_ms: vis.end_ms,
                             sample_rate: sr,
                             v_zoom: state.v_zoom,
+                            freq_scale: state.spectrum_freq_scale,
                         };
                         if let Some((_, ref lut)) = state.spectrum_lut {
                             state.spectrum_renderer.render_columns_range_with(
@@ -1463,6 +1471,7 @@ pub fn show_audio_panel(
                                 pk.width_px == tex_w
                                     && pk.height_px == tex_h
                                     && pk.spectrum_mode
+                                    && pk.freq_scale == key.freq_scale
                                     && state.pixel_buf.len() == total
                                     && pk.end_ms > key.start_ms
                                     && pk.start_ms < key.end_ms
@@ -1517,6 +1526,7 @@ pub fn show_audio_panel(
                                 end_ms: vis.end_ms,
                                 sample_rate: sr,
                                 v_zoom: state.v_zoom,
+                                freq_scale: state.spectrum_freq_scale,
                             };
                             if let Some((_, ref lut)) = state.spectrum_lut {
                                 state.spectrum_renderer.render_columns_range_with(
@@ -1549,6 +1559,7 @@ pub fn show_audio_panel(
                                 end_ms: vis.end_ms,
                                 sample_rate: sr,
                                 v_zoom: state.v_zoom,
+                                freq_scale: state.spectrum_freq_scale,
                             };
                             if let Some((_, ref lut)) = state.spectrum_lut {
                                 state.spectrum_renderer.render_columns_range_with(
@@ -1672,20 +1683,40 @@ pub fn show_audio_panel(
             build_frame_layout(&input, None, &mut state.frame_layout);
 
             if resp.hovered() {
-                let (wheel_x, wheel_y, ctrl) = ui.input(|i| {
+                let (wheel_x, wheel_y, ctrl, shift) = ui.input(|i| {
+                    let mut mw_ctrl = i.modifiers.ctrl;
+                    let mut mw_shift = i.modifiers.shift;
+                    for ev in &i.events {
+                        if let egui::Event::MouseWheel { modifiers, .. } = ev {
+                            mw_ctrl |= modifiers.ctrl;
+                            mw_shift |= modifiers.shift;
+                        }
+                    }
                     (
                         i.smooth_scroll_delta.x,
                         i.smooth_scroll_delta.y,
-                        i.modifiers.ctrl,
+                        mw_ctrl,
+                        mw_shift,
                     )
                 });
                 let max_scroll = (provider.duration_ms().max(1) as f64
                     - f64::from(state.viewport.width_px) * state.viewport.ms_per_px)
                     .max(0.0);
+                let shift_delta = if wheel_y.abs() > 0.1 {
+                    wheel_y
+                } else {
+                    wheel_x
+                };
                 if ctrl && wheel_y.abs() > 0.1 {
                     let factor = if wheel_y > 0.0 { 1.15 } else { 1.0 / 1.15 };
                     state.h_zoom = (state.h_zoom * factor).clamp(0.25, 8.0);
                     state.viewport.ms_per_px = (12.0 / f64::from(state.h_zoom)).clamp(0.5, 200.0);
+                } else if shift && shift_delta.abs() > 0.1 {
+                    let factor = if shift_delta > 0.0 { 1.15 } else { 1.0 / 1.15 };
+                    state.v_zoom = (state.v_zoom * factor).clamp(0.25, 4.0);
+                    if state.link_zoom_volume {
+                        state.volume = (state.v_zoom / 2.0).clamp(0.0, 2.0);
+                    }
                 } else {
                     let combined = if wheel_x.abs() > 0.1 {
                         -wheel_x
@@ -2470,6 +2501,14 @@ pub fn show_audio_panel(
         ) {
             state.spectrum_mode = !state.spectrum_mode;
         }
+        if state.spectrum_mode
+            && ui
+                .small_button(state.spectrum_freq_scale.short_label())
+                .on_hover_text("Spectrum frequency mapping (Linear / Log / Mel)")
+                .clicked()
+        {
+            state.spectrum_freq_scale = state.spectrum_freq_scale.next();
+        }
         if audio_tool_button(
             ui,
             AudioToolIcon::Karaoke,
@@ -2966,5 +3005,87 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn shift_wheel_zooms_vertical_and_freq_scale_re_renders_spectrum() {
+        let mut state = AudioPanelState::new(30_000);
+        state.spectrum_mode = true;
+        state.spectrum_freq_scale = SpectrumFreqScale::Linear;
+        let provider = SpeechLikePcmProvider::new(30_000, 16_000);
+        let markers = TimelineMarkerIndex::new(vec![], vec![]);
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let start_v = state.v_zoom;
+        let start_h = state.h_zoom;
+        let start_scroll = state.viewport.scroll_ms;
+
+        // Frame 1: renders initial spectrum and establishes hover rect.
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 200.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = show_audio_panel(
+                    ui, &mut state, &provider, &markers, None, None, &pal, 1, &cat,
+                );
+            });
+        });
+        out.textures_delta.clear();
+        let uploads_1 = state.texture_uploads();
+
+        // Hover waveform and send Shift+wheel up -> v_zoom increases, h_zoom/scroll unchanged.
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 200.0))),
+            ..Default::default()
+        };
+        raw.events
+            .push(egui::Event::PointerMoved(Pos2::new(200.0, 80.0)));
+        raw.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0.0, 24.0),
+            modifiers: egui::Modifiers::SHIFT,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+        });
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = show_audio_panel(
+                    ui, &mut state, &provider, &markers, None, None, &pal, 1, &cat,
+                );
+            });
+        });
+        out.textures_delta.clear();
+        assert!(
+            state.v_zoom > start_v,
+            "expected Shift+wheel to raise v_zoom (was {start_v}, now {})",
+            state.v_zoom
+        );
+        assert!((state.h_zoom - start_h).abs() < f32::EPSILON);
+        assert!((state.viewport.scroll_ms - start_scroll).abs() < 1e-6);
+
+        // Switching frequency scale triggers a fresh spectrum render.
+        let uploads_before_scale = state.texture_uploads();
+        state.spectrum_freq_scale = SpectrumFreqScale::Mel;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 200.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = show_audio_panel(
+                    ui, &mut state, &provider, &markers, None, None, &pal, 1, &cat,
+                );
+            });
+        });
+        out.textures_delta.clear();
+        assert!(
+            state.texture_uploads() > uploads_before_scale && uploads_before_scale >= uploads_1
+        );
     }
 }

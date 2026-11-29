@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub use ass_core::FoldRange;
 use ass_core::{AssEvent, EventKind};
 
 /// Font metrics provider for computing grid row height.
@@ -375,6 +376,13 @@ pub struct GridModel {
     selected_bits: Vec<u64>,
     selected_count: usize,
     overlap: OverlapIndex,
+    /// Aegisub-compatible line folds (`_aegi_folddata`), sorted by `(start, Reverse(end))`.
+    folds: Vec<FoldRange>,
+    /// Optional quick-filter pass mask (`1` = passes filter, `0` = hidden). `None` when inactive.
+    filter_mask: Option<Vec<u8>>,
+    /// Sorted logical row indices currently visible when any fold is collapsed or filter is active.
+    /// `None` in the common unfiltered/unfolded case (zero per-frame overhead).
+    visible_map: Option<Vec<usize>>,
 }
 
 impl GridModel {
@@ -400,6 +408,13 @@ impl GridModel {
             self.active_row = None;
             self.anchor_row = None;
         }
+        self.folds.retain(|f| f.start < f.end && f.end < n);
+        if let Some(mask) = &self.filter_mask
+            && mask.len() != n
+        {
+            self.filter_mask = None;
+        }
+        self.rebuild_visible_map();
     }
 
     /// Convenience helper building [`RowTiming`] entries directly from an `ass_core::AssEvent`
@@ -425,11 +440,338 @@ impl GridModel {
         self.overlap.update_row(row, timing);
     }
 
-    /// Total row count.
+    /// Total row count (logical rows in the script, including folded/filtered rows).
     #[inline]
     #[must_use]
     pub fn row_count(&self) -> usize {
         self.overlap.len()
+    }
+
+    /// Returns `true` if `row` overlaps another non-comment row in time.
+    #[inline]
+    #[must_use]
+    pub fn is_overlapping(&self, row: usize) -> bool {
+        self.overlap.is_overlapping(row)
+    }
+
+    /// Number of rows currently visible in the grid (after collapsed folds and quick filter).
+    #[inline]
+    #[must_use]
+    pub fn visible_row_count(&self) -> usize {
+        self.visible_map
+            .as_ref()
+            .map_or_else(|| self.row_count(), Vec::len)
+    }
+
+    /// Maps a visible grid slot `vis_idx` to its logical script row index.
+    #[inline]
+    #[must_use]
+    pub fn logical_row_at_visible(&self, vis_idx: usize) -> Option<usize> {
+        if let Some(map) = &self.visible_map {
+            map.get(vis_idx).copied()
+        } else if vis_idx < self.row_count() {
+            Some(vis_idx)
+        } else {
+            None
+        }
+    }
+
+    /// Maps a logical script row index to its visible grid slot (or `None` if hidden).
+    #[inline]
+    #[must_use]
+    pub fn visible_index_of(&self, logical_row: usize) -> Option<usize> {
+        if let Some(map) = &self.visible_map {
+            map.binary_search(&logical_row).ok()
+        } else if logical_row < self.row_count() {
+            Some(logical_row)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the next visible logical row strictly after `from`, skipping folded/filtered rows.
+    #[must_use]
+    pub fn next_visible_row(&self, from: usize) -> Option<usize> {
+        if let Some(map) = &self.visible_map {
+            let pos = map.partition_point(|&r| r <= from);
+            map.get(pos).copied()
+        } else if from + 1 < self.row_count() {
+            Some(from + 1)
+        } else {
+            None
+        }
+    }
+
+    /// Returns the previous visible logical row strictly before `from`, skipping folded/filtered rows.
+    #[must_use]
+    pub fn prev_visible_row(&self, from: usize) -> Option<usize> {
+        if let Some(map) = &self.visible_map {
+            let pos = map.partition_point(|&r| r < from);
+            pos.checked_sub(1).and_then(|i| map.get(i).copied())
+        } else {
+            from.checked_sub(1)
+        }
+    }
+
+    /// Returns the current list of folds.
+    #[inline]
+    #[must_use]
+    pub fn folds(&self) -> &[FoldRange] {
+        &self.folds
+    }
+
+    /// Replaces the fold list (e.g. loaded from `[Aegisub Extradata]` `_aegi_folddata`).
+    pub fn set_folds(&mut self, mut folds: Vec<FoldRange>) {
+        let n = self.row_count();
+        folds.retain(|f| f.start < f.end && f.end < n);
+        folds.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| b.end.cmp(&a.end)));
+        self.folds = folds;
+        self.rebuild_visible_map();
+    }
+
+    /// If a fold starts at `row`, returns `Some((collapsed, line_count))`.
+    #[inline]
+    #[must_use]
+    pub fn fold_header_at(&self, row: usize) -> Option<(bool, usize)> {
+        if self.folds.is_empty() {
+            return None;
+        }
+        let mut best: Option<(bool, usize)> = None;
+        for f in &self.folds {
+            if f.start == row {
+                let count = f.end.saturating_sub(f.start) + 1;
+                if f.collapsed {
+                    return Some((true, count));
+                }
+                best = Some((false, count));
+            }
+        }
+        best
+    }
+
+    /// Returns the fold nesting depth of `row` (`0` when not inside any fold).
+    #[inline]
+    #[must_use]
+    pub fn fold_depth_at(&self, row: usize) -> usize {
+        if self.folds.is_empty() {
+            return 0;
+        }
+        self.folds
+            .iter()
+            .filter(|f| row >= f.start && row <= f.end)
+            .count()
+    }
+
+    /// Creates a new collapsed fold spanning the selected rows (`min..=max`), allowing nested
+    /// folds while rejecting partial crossings. Returns `true` if a fold was created.
+    pub fn create_fold_from_selection(&mut self) -> bool {
+        let sel = self.selected_indices();
+        if sel.len() < 2 {
+            return false;
+        }
+        let start = sel[0];
+        let end = sel[sel.len() - 1];
+        if start >= end || end >= self.row_count() {
+            return false;
+        }
+        for f in &self.folds {
+            if f.start == start && f.end == end {
+                return false;
+            }
+            let disjoint = end < f.start || start > f.end;
+            let inside = start >= f.start && end <= f.end;
+            let contains = start <= f.start && end >= f.end;
+            if !(disjoint || inside || contains) {
+                return false;
+            }
+        }
+        let next_id = self
+            .folds
+            .iter()
+            .map(|f| f.id)
+            .max()
+            .map_or(0, |m| m.saturating_add(1));
+        self.folds.push(FoldRange {
+            id: next_id,
+            start,
+            end,
+            collapsed: true,
+        });
+        self.folds
+            .sort_by(|a, b| a.start.cmp(&b.start).then_with(|| b.end.cmp(&a.end)));
+        self.rebuild_visible_map();
+        self.click(start);
+        true
+    }
+
+    /// Toggles collapse/expand on the fold starting at `row` (or innermost fold containing `row`).
+    pub fn toggle_fold_at(&mut self, row: usize) -> bool {
+        if self.folds.is_empty() {
+            return false;
+        }
+        let target = self
+            .folds
+            .iter()
+            .enumerate()
+            .find(|(_, f)| f.start == row && f.collapsed)
+            .or_else(|| {
+                self.folds
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, f)| f.start == row)
+            })
+            .or_else(|| {
+                self.folds
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, f)| row >= f.start && row <= f.end)
+            })
+            .map(|(i, _)| i);
+        let Some(idx) = target else {
+            return false;
+        };
+        let start = self.folds[idx].start;
+        self.folds[idx].collapsed = !self.folds[idx].collapsed;
+        self.rebuild_visible_map();
+        if self.folds[idx].collapsed
+            && let Some(active) = self.active_row
+            && self.visible_index_of(active).is_none()
+        {
+            self.click(start);
+        }
+        true
+    }
+
+    /// Removes the fold starting at `row` (or innermost fold containing `row`).
+    pub fn remove_fold_at(&mut self, row: usize) -> bool {
+        if self.folds.is_empty() {
+            return false;
+        }
+        let target = self
+            .folds
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, f)| f.start == row)
+            .or_else(|| {
+                self.folds
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, f)| row >= f.start && row <= f.end)
+            })
+            .map(|(i, _)| i);
+        let Some(idx) = target else {
+            return false;
+        };
+        self.folds.remove(idx);
+        self.rebuild_visible_map();
+        true
+    }
+
+    /// Expands all folds. Returns `true` if any fold changed.
+    pub fn expand_all_folds(&mut self) -> bool {
+        let mut changed = false;
+        for f in &mut self.folds {
+            if f.collapsed {
+                f.collapsed = false;
+                changed = true;
+            }
+        }
+        if changed {
+            self.rebuild_visible_map();
+        }
+        changed
+    }
+
+    /// Collapses all folds. Returns `true` if any fold changed.
+    pub fn collapse_all_folds(&mut self) -> bool {
+        let mut changed = false;
+        for f in &mut self.folds {
+            if !f.collapsed {
+                f.collapsed = true;
+                changed = true;
+            }
+        }
+        if changed {
+            self.rebuild_visible_map();
+            if let Some(active) = self.active_row
+                && self.visible_index_of(active).is_none()
+                && let Some(first) = self.logical_row_at_visible(0)
+            {
+                self.click(first);
+            }
+        }
+        changed
+    }
+
+    /// Sets or clears the quick-filter mask (`1` = visible, `0` = hidden).
+    pub fn set_filter_mask(&mut self, mask: Option<Vec<u8>>) {
+        self.filter_mask = mask.filter(|m| m.len() == self.row_count());
+        self.rebuild_visible_map();
+        if let Some(active) = self.active_row
+            && self.visible_index_of(active).is_none()
+            && let Some(first) = self.logical_row_at_visible(0)
+        {
+            self.click(first);
+        }
+    }
+
+    /// Clears any active quick-filter mask.
+    pub fn clear_filter(&mut self) {
+        if self.filter_mask.is_some() {
+            self.filter_mask = None;
+            self.rebuild_visible_map();
+        }
+    }
+
+    /// Returns `true` when a quick filter is active.
+    #[inline]
+    #[must_use]
+    pub const fn is_filtered(&self) -> bool {
+        self.filter_mask.is_some()
+    }
+
+    /// Rebuilds `visible_map` in O(N + F) using a difference-array sweep for nested folds.
+    fn rebuild_visible_map(&mut self) {
+        let has_collapsed = self.folds.iter().any(|f| f.collapsed);
+        if !has_collapsed && self.filter_mask.is_none() {
+            self.visible_map = None;
+            return;
+        }
+        let n = self.row_count();
+        let mut diff = if has_collapsed {
+            vec![0i32; n + 1]
+        } else {
+            Vec::new()
+        };
+        if has_collapsed {
+            for f in &self.folds {
+                if f.collapsed && f.start < f.end && f.end < n {
+                    diff[f.start + 1] += 1;
+                    diff[f.end + 1] -= 1;
+                }
+            }
+        }
+        let mut vis = Vec::with_capacity(n);
+        let mut depth = 0i32;
+        for row in 0..n {
+            if has_collapsed {
+                depth += diff[row];
+                if depth > 0 {
+                    continue;
+                }
+            }
+            if let Some(mask) = &self.filter_mask
+                && mask[row] == 0
+            {
+                continue;
+            }
+            vis.push(row);
+        }
+        self.visible_map = Some(vis);
     }
 
     /// Currently active (focused) row.
@@ -567,21 +909,40 @@ impl GridModel {
         }
     }
 
-    /// Keyboard navigation with optional Shift range extension.
+    /// Keyboard navigation with optional Shift range extension (skips folded/filtered lines).
     pub fn key_move(&mut self, nav: KeyNav, shift: bool, page_rows: usize) {
-        let n = self.row_count();
-        if n == 0 {
-            return;
-        }
-        let cur = self.active_row.unwrap_or(0);
         let step = page_rows.max(1);
-        let next = match nav {
-            KeyNav::Up => cur.saturating_sub(1),
-            KeyNav::Down => (cur + 1).min(n - 1),
-            KeyNav::PageUp => cur.saturating_sub(step),
-            KeyNav::PageDown => (cur + step).min(n - 1),
-            KeyNav::Home => 0,
-            KeyNav::End => n - 1,
+        let next = if let Some(map) = &self.visible_map {
+            let vn = map.len();
+            if vn == 0 {
+                return;
+            }
+            let cur_vis = self
+                .active_row
+                .map_or(0, |r| map.partition_point(|&x| x < r).min(vn - 1));
+            let next_vis = match nav {
+                KeyNav::Up => cur_vis.saturating_sub(1),
+                KeyNav::Down => (cur_vis + 1).min(vn - 1),
+                KeyNav::PageUp => cur_vis.saturating_sub(step),
+                KeyNav::PageDown => (cur_vis + step).min(vn - 1),
+                KeyNav::Home => 0,
+                KeyNav::End => vn - 1,
+            };
+            map[next_vis]
+        } else {
+            let n = self.row_count();
+            if n == 0 {
+                return;
+            }
+            let cur = self.active_row.unwrap_or(0);
+            match nav {
+                KeyNav::Up => cur.saturating_sub(1),
+                KeyNav::Down => (cur + 1).min(n - 1),
+                KeyNav::PageUp => cur.saturating_sub(step),
+                KeyNav::PageDown => (cur + step).min(n - 1),
+                KeyNav::Home => 0,
+                KeyNav::End => n - 1,
+            }
         };
         if shift {
             self.shift_click(next);
@@ -601,7 +962,7 @@ impl GridModel {
         out: &mut Vec<RowFlags>,
     ) {
         out.clear();
-        let n = self.row_count();
+        let n = self.visible_row_count();
         let rh = font.row_height().max(1.0);
         if n == 0 || viewport_height <= 0.0 {
             return;
@@ -612,7 +973,10 @@ impl GridModel {
         let count = (viewport_height / rh).ceil() as usize + 1;
         let end = first.saturating_add(count).min(n);
 
-        for row in first.min(n)..end {
+        for vis_idx in first.min(n)..end {
+            let Some(row) = self.logical_row_at_visible(vis_idx) else {
+                continue;
+            };
             let rt = self.overlap.row_timing(row);
             let on_frame = video_time_cs
                 .is_some_and(|vt| !rt.is_comment && vt >= rt.start_cs && vt < rt.end_cs);
@@ -856,5 +1220,73 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn nested_folds_and_quick_filter_skip_hidden_rows_and_scale_to_200k() {
+        let mut model = GridModel::default();
+        let timings: Vec<RowTiming> = (0..10)
+            .map(|i| RowTiming {
+                start_cs: i * 100,
+                end_cs: i * 100 + 80,
+                is_comment: false,
+            })
+            .collect();
+        model.load_rows(&timings);
+        // Inner fold [4..=6], outer fold [2..=8]
+        model.set_selection(Some(4), &[4, 5, 6]);
+        assert!(model.create_fold_from_selection());
+        model.set_selection(Some(2), &[2, 3, 4, 5, 6, 7, 8]);
+        assert!(model.create_fold_from_selection());
+        // Outer fold is collapsed: rows 3..=8 hidden -> visible: [0, 1, 2, 9]
+        assert_eq!(model.visible_row_count(), 4);
+        assert_eq!(model.logical_row_at_visible(2), Some(2));
+        assert_eq!(model.logical_row_at_visible(3), Some(9));
+
+        // Navigation skips folded rows: from row 2, Down lands on row 9, Up returns to row 2.
+        model.click(2);
+        model.key_move(KeyNav::Down, false, 10);
+        assert_eq!(model.active_row(), Some(9));
+        model.key_move(KeyNav::Up, false, 10);
+        assert_eq!(model.active_row(), Some(2));
+
+        // Expand outer fold -> inner fold [4..=6] is still collapsed -> visible: [0,1,2,3,4,7,8,9]
+        assert!(model.toggle_fold_at(2));
+        assert_eq!(model.visible_row_count(), 8);
+        assert_eq!(model.next_visible_row(4), Some(7));
+
+        // Quick filter mask keeping only even rows -> intersects with inner collapsed fold.
+        let mask: Vec<u8> = (0..10).map(|i| u8::from(i % 2 == 0)).collect();
+        model.set_filter_mask(Some(mask));
+        // Even rows not in 5..=6: [0, 2, 4, 8]
+        assert_eq!(model.visible_row_count(), 4);
+        model.clear_filter();
+        assert!(model.expand_all_folds());
+        assert_eq!(model.visible_row_count(), 10);
+
+        // 200k-line fold + filter performance sanity check.
+        let big: Vec<RowTiming> = (0..200_000u32)
+            .map(|i| RowTiming {
+                start_cs: i * 10,
+                end_cs: i * 10 + 8,
+                is_comment: false,
+            })
+            .collect();
+        model.load_rows(&big);
+        model.set_folds(vec![
+            FoldRange {
+                id: 0,
+                start: 100,
+                end: 150_000,
+                collapsed: true,
+            },
+            FoldRange {
+                id: 1,
+                start: 1_000,
+                end: 50_000,
+                collapsed: true,
+            },
+        ]);
+        assert_eq!(model.visible_row_count(), 50_100);
     }
 }

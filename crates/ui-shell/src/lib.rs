@@ -538,6 +538,7 @@ impl AppShell {
     pub fn new(script: ScriptFile) -> Self {
         let mut grid = SubtitleGridState::default();
         grid.sync_from_script(&script);
+        grid.model.set_folds(ass_core::extract_folds(&script));
         let mut dialogs = DialogHostState::new();
         let script_style_names: Vec<String> =
             script.styles().map(|st| st.name().to_owned()).collect();
@@ -2043,6 +2044,12 @@ impl AppShell {
                                 }
                             }
                             GridAction::Command(cmd) => self.execute_command(cmd),
+                            GridAction::FoldChanged => {
+                                self.doc.sync_folds_to_script(self.grid.model.folds());
+                                if let Some(act_row) = self.grid.model.active_row() {
+                                    self.doc.set_selection(Some(act_row), &[act_row]);
+                                }
+                            }
                         }
                     }
                 }

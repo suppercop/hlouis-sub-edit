@@ -362,6 +362,37 @@ impl DocumentController {
 
     /// Whether an undo step is available.
     #[inline]
+    /// Updates the undo history byte cap while always preserving at least `min_steps` entries.
+    pub fn set_undo_budget(&mut self, max_bytes: usize, min_steps: usize) {
+        self.undo.set_budget(max_bytes, min_steps);
+        while self.undo_descs.len() > self.undo.undo_len() {
+            self.undo_descs.remove(0);
+        }
+    }
+
+    /// Approximate tracked memory usage of the undo + redo stacks in bytes.
+    #[must_use]
+    pub const fn undo_used_bytes(&self) -> usize {
+        self.undo.used_bytes()
+    }
+
+    /// Configured undo memory cap in bytes.
+    #[must_use]
+    pub const fn undo_max_bytes(&self) -> usize {
+        self.undo.max_bytes()
+    }
+
+    /// Persists Aegisub-compatible `_aegi_folddata` folds into `[Aegisub Extradata]` and event
+    /// `{=<id>}` prefixes on the live script, marking the document modified.
+    pub fn sync_folds_to_script(&mut self, folds: &[ass_core::FoldRange]) {
+        ass_core::write_folds(&mut self.script, folds);
+        self.dirty = true;
+        self.commit_id = self.commit_id.wrapping_add(1);
+        self.non_text_revision = self.non_text_revision.wrapping_add(1);
+    }
+
+    /// Whether an undo step is available.
+    #[inline]
     #[must_use]
     pub fn can_undo(&self) -> bool {
         self.amend_state.is_some() || self.undo.undo_len() > 0

@@ -466,6 +466,60 @@ pub const SPECTRUM_MIN_DBFS: f32 = -90.0;
 /// Upper bound of the auto-adjusted spectrum dynamic range (dBFS).
 pub const SPECTRUM_MAX_DBFS: f32 = -4.0;
 
+/// Vertical frequency-axis mapping for the audio spectrogram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SpectrumFreqScale {
+    /// Linear frequency axis from 0 Hz (bottom) to Nyquist (top), matching Aegisub 3.5.1.
+    #[default]
+    Linear,
+    /// Logarithmic frequency axis from [`SPECTRUM_MIN_HZ`] (bottom) to Nyquist (top).
+    Log,
+    /// Perceptual Mel-like frequency axis (`2595 * log10(1 + f / 700)`) from 0 Hz to Nyquist.
+    Mel,
+}
+
+impl SpectrumFreqScale {
+    /// Converts a persisted settings index (`0` = Linear, `1` = Log, `2` = Mel).
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Log,
+            2 => Self::Mel,
+            _ => Self::Linear,
+        }
+    }
+
+    /// Converts to a persisted settings index (`0` = Linear, `1` = Log, `2` = Mel).
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            Self::Linear => 0,
+            Self::Log => 1,
+            Self::Mel => 2,
+        }
+    }
+
+    /// Cycles `Linear -> Log -> Mel -> Linear`.
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Linear => Self::Log,
+            Self::Log => Self::Mel,
+            Self::Mel => Self::Linear,
+        }
+    }
+
+    /// Short human-readable label for compact toolbar toggles.
+    #[must_use]
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Linear => "Lin",
+            Self::Log => "Log",
+            Self::Mel => "Mel",
+        }
+    }
+}
+
 /// Viewport geometry and audio timing parameters for [`RealtimeSpectrumRenderer`].
 #[derive(Debug, Clone, Copy)]
 pub struct SpectrumViewportSpec {
@@ -475,6 +529,7 @@ pub struct SpectrumViewportSpec {
     pub end_ms: i64,
     pub sample_rate: u32,
     pub v_zoom: f32,
+    pub freq_scale: SpectrumFreqScale,
 }
 
 /// Reusable, zero-steady-state-allocation STFT spectrum column renderer with a logarithmic
@@ -490,7 +545,7 @@ pub struct RealtimeSpectrumRenderer {
     bin_db: Vec<f32>,
     auto_samples_scratch: Vec<f32>,
     row_bins: Vec<(usize, usize, f32)>,
-    cached_row_key: (usize, u32),
+    cached_row_key: (usize, u32, SpectrumFreqScale),
     auto_db_floor: f32,
     auto_db_ceil: f32,
     calibrated: bool,
@@ -534,7 +589,7 @@ impl RealtimeSpectrumRenderer {
             bin_db: vec![SPECTRUM_MIN_DBFS; bins],
             auto_samples_scratch: Vec::with_capacity(4096),
             row_bins: Vec::with_capacity(256),
-            cached_row_key: (0, 0),
+            cached_row_key: (0, 0, SpectrumFreqScale::Linear),
             auto_db_floor: -84.0,
             auto_db_ceil: -16.0,
             calibrated: false,
@@ -556,8 +611,15 @@ impl RealtimeSpectrumRenderer {
         (self.auto_db_floor, self.auto_db_ceil)
     }
 
-    fn ensure_row_lut(&mut self, height_px: usize, sample_rate: u32) {
-        if self.cached_row_key == (height_px, sample_rate) && self.row_bins.len() == height_px {
+    fn ensure_row_lut(
+        &mut self,
+        height_px: usize,
+        sample_rate: u32,
+        freq_scale: SpectrumFreqScale,
+    ) {
+        if self.cached_row_key == (height_px, sample_rate, freq_scale)
+            && self.row_bins.len() == height_px
+        {
             return;
         }
         self.row_bins.clear();
@@ -565,22 +627,31 @@ impl RealtimeSpectrumRenderer {
         let nyquist = (sr * 0.5).max(SPECTRUM_MIN_HZ * 2.0);
         let f_min = SPECTRUM_MIN_HZ.min(nyquist * 0.5);
         let ratio = nyquist / f_min;
+        let mel_max = 2595.0_f32 * (1.0 + nyquist / 700.0).log10();
         let max_bin = self.bins.saturating_sub(1);
+        let max_bin_f = max_bin as f32;
         let denom = height_px.saturating_sub(1).max(1) as f32;
 
-        // Match Aegisub 3.5.1 `AudioRendererSpectrum`: linear frequency axis from 0 Hz (bottom)
-        // to Nyquist (top), keeping bass rumble confined to the bottom edge so speech formants
-        // stand out cleanly against a dark background.
-        let _ = (nyquist, f_min, ratio, sr);
         for y in 0..height_px {
             let frac = (height_px - 1 - y) as f32 / denom;
-            let bin_f = (frac * max_bin as f32).clamp(0.0, max_bin as f32);
+            let bin_f = match freq_scale {
+                SpectrumFreqScale::Linear => (frac * max_bin_f).clamp(0.0, max_bin_f),
+                SpectrumFreqScale::Log => {
+                    let hz = f_min * ratio.powf(frac);
+                    ((hz / nyquist) * max_bin_f).clamp(0.0, max_bin_f)
+                }
+                SpectrumFreqScale::Mel => {
+                    let mel = frac * mel_max;
+                    let hz = 700.0_f32 * (10.0_f32.powf(mel / 2595.0) - 1.0);
+                    ((hz / nyquist) * max_bin_f).clamp(0.0, max_bin_f)
+                }
+            };
             let b0 = (bin_f.floor() as usize).min(max_bin);
             let b1 = (b0 + 1).min(max_bin);
             let alpha = (bin_f - b0 as f32).clamp(0.0, 1.0);
             self.row_bins.push((b0, b1, alpha));
         }
-        self.cached_row_key = (height_px, sample_rate);
+        self.cached_row_key = (height_px, sample_rate, freq_scale);
     }
 
     fn compute_column_db<F>(&mut self, center_sample: usize, read_samples: &mut F)
@@ -680,7 +751,7 @@ impl RealtimeSpectrumRenderer {
             return;
         }
 
-        self.ensure_row_lut(spec.height_px, spec.sample_rate);
+        self.ensure_row_lut(spec.height_px, spec.sample_rate, spec.freq_scale);
         if c0 == 0 && c1 == spec.width_px && !self.calibrated {
             self.calibrate_auto_range(spec, &mut read_samples);
             self.calibrated = true;
@@ -846,6 +917,7 @@ mod tests {
             end_ms: 2_000,
             sample_rate: sr,
             v_zoom: 1.0,
+            freq_scale: SpectrumFreqScale::Linear,
         };
         let mut calls = 0usize;
         renderer.render_columns_range_with(
@@ -922,6 +994,7 @@ mod tests {
             height_px: 64,
             sample_rate: sr,
             v_zoom: 1.0,
+            freq_scale: SpectrumFreqScale::Linear,
         };
         let mut out = vec![Rgba8::rgb(0, 0, 0); spec.width_px * spec.height_px];
         renderer.render_columns_range_with(
@@ -961,6 +1034,63 @@ mod tests {
         assert!(
             peak_luma >= 130,
             "expected bright speech harmonic, got {peak_luma}"
+        );
+    }
+
+    #[test]
+    fn freq_scale_linear_log_and_mel_map_midband_tone_to_distinct_rows() {
+        let sr = 48_000u32;
+        let samples: Vec<i16> = (0..sr as usize)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                let s = 0.6 * (2.0 * PI * 1_000.0 * t).sin();
+                (s * 32_767.0) as i16
+            })
+            .collect();
+        let pal = theme::palette(ThemeSpec::Dark);
+        let lut = ColorLut::build(SpectrumColorScheme::Perceptual, &pal);
+        let peak_row = |scale: SpectrumFreqScale| -> usize {
+            let mut renderer = RealtimeSpectrumRenderer::new(512);
+            let w = 16usize;
+            let h = 128usize;
+            let mut out = vec![Rgba8::rgb(0, 0, 0); w * h];
+            let spec = SpectrumViewportSpec {
+                width_px: w,
+                height_px: h,
+                start_ms: 0,
+                end_ms: 500,
+                sample_rate: sr,
+                v_zoom: 1.0,
+                freq_scale: scale,
+            };
+            renderer.render_columns_range_with(
+                spec,
+                0..w,
+                &lut,
+                |s0, count, buf| {
+                    buf.clear();
+                    let s1 = (s0 + count).min(samples.len());
+                    if s0 < s1 {
+                        buf.extend_from_slice(&samples[s0..s1]);
+                    }
+                },
+                &mut out,
+            );
+            (0..h)
+                .max_by_key(|&y| {
+                    let px = out[y * w + 8];
+                    u16::from(px.r) + u16::from(px.g) + u16::from(px.b)
+                })
+                .unwrap_or(0)
+        };
+        // Row 0 is top (Nyquist), row 127 is bottom (0 Hz).
+        // A 1 kHz tone sits very low in Linear (near 127), higher in Mel, and highest in Log.
+        let y_lin = peak_row(SpectrumFreqScale::Linear);
+        let y_mel = peak_row(SpectrumFreqScale::Mel);
+        let y_log = peak_row(SpectrumFreqScale::Log);
+        assert!(
+            y_log < y_mel && y_mel < y_lin,
+            "expected Log ({y_log}) higher than Mel ({y_mel}) higher than Linear ({y_lin})"
         );
     }
 }

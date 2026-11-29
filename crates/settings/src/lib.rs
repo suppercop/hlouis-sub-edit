@@ -47,6 +47,8 @@ pub struct GeneralPrefs {
     pub check_for_updates: bool,
     pub max_recent_files: u32,
     pub undo_levels: u32,
+    /// Maximum undo/redo history memory in MiB (default 256 MiB; always retains last N steps).
+    pub undo_memory_mb: u32,
 }
 
 impl Default for GeneralPrefs {
@@ -56,6 +58,7 @@ impl Default for GeneralPrefs {
             check_for_updates: true,
             max_recent_files: 16,
             undo_levels: 200,
+            undo_memory_mb: 256,
         }
     }
 }
@@ -158,6 +161,8 @@ pub struct AudioPrefs {
     pub provider: String,
     pub spectrum: bool,
     pub spectrum_quality: u8,
+    /// 0 = Linear, 1 = Log, 2 = Mel-like frequency axis.
+    pub spectrum_freq_scale: u8,
     pub spectrum_cutoff: i64,
     pub medusa_hotkeys: bool,
     pub auto_focus: bool,
@@ -178,6 +183,7 @@ impl Default for AudioPrefs {
             provider: "FFmpegSource".to_owned(),
             spectrum: true,
             spectrum_quality: 1,
+            spectrum_freq_scale: 0,
             spectrum_cutoff: 0,
             medusa_hotkeys: false,
             auto_focus: true,
@@ -649,8 +655,8 @@ impl AppSettings {
         push_bool(&mut out, self.general.check_for_updates);
         let _ = write!(
             out,
-            ",\n    \"max_recent_files\": {},\n    \"undo_levels\": {}\n  }},\n  \"appearance\": {{\n    \"theme_mode\": \"",
-            self.general.max_recent_files, self.general.undo_levels
+            ",\n    \"max_recent_files\": {},\n    \"undo_levels\": {},\n    \"undo_memory_mb\": {}\n  }},\n  \"appearance\": {{\n    \"theme_mode\": \"",
+            self.general.max_recent_files, self.general.undo_levels, self.general.undo_memory_mb
         );
         out.push_str(match self.appearance.theme_mode {
             ThemeMode::System => "System",
@@ -723,8 +729,8 @@ impl AppSettings {
         push_bool(&mut out, self.audio.spectrum);
         let _ = write!(
             out,
-            ",\n    \"spectrum_quality\": {},\n    \"spectrum_cutoff\": {},\n    \"medusa_hotkeys\": ",
-            self.audio.spectrum_quality, self.audio.spectrum_cutoff
+            ",\n    \"spectrum_quality\": {},\n    \"spectrum_freq_scale\": {},\n    \"spectrum_cutoff\": {},\n    \"medusa_hotkeys\": ",
+            self.audio.spectrum_quality, self.audio.spectrum_freq_scale, self.audio.spectrum_cutoff
         );
         push_bool(&mut out, self.audio.medusa_hotkeys);
         out.push_str(",\n    \"auto_focus\": ");
@@ -964,6 +970,7 @@ impl AppSettings {
     pub fn validate_and_clamp(&mut self) {
         self.general.max_recent_files = self.general.max_recent_files.clamp(1, 64);
         self.general.undo_levels = self.general.undo_levels.clamp(10, 10_000);
+        self.general.undo_memory_mb = self.general.undo_memory_mb.clamp(16, 4096);
         self.appearance.eye_comfort_strength = self.appearance.eye_comfort_strength.min(100);
         self.appearance.eye_comfort_from_min %= 1440;
         self.appearance.eye_comfort_to_min %= 1440;
@@ -971,6 +978,7 @@ impl AppSettings {
         self.appearance.edit_box_font_size = self.appearance.edit_box_font_size.clamp(6, 72);
         self.interface.hide_overrides_mode = self.interface.hide_overrides_mode.min(2);
         self.audio.spectrum_quality = self.audio.spectrum_quality.min(3);
+        self.audio.spectrum_freq_scale = self.audio.spectrum_freq_scale.min(2);
         self.audio.lead_in_ms = self.audio.lead_in_ms.clamp(0, 10_000);
         self.audio.lead_out_ms = self.audio.lead_out_ms.clamp(0, 10_000);
         self.audio.cache_ram_mb = self.audio.cache_ram_mb.clamp(32, 4096);

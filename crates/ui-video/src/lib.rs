@@ -44,6 +44,7 @@ pub enum ActiveVisualTool {
     Scale,
     RectClip,
     VectorClip,
+    Perspective,
 }
 
 /// Borrowed RGBA8 video frame returned by [`VideoFrameSupplier`].
@@ -103,6 +104,8 @@ pub struct VideoPanelState {
     pub rotate_z_deg: f64,
     pub rotate_xy_deg: [f64; 2],
     pub scale_pct: [f64; 2],
+    pub perspective_quad: [[f64; 2]; 4],
+    pub perspective_ref_half: [f64; 2],
     pub dragging_vertex: Option<usize>,
     pub show_overscan: bool,
     pub auto_scroll_video: bool,
@@ -160,6 +163,28 @@ impl VideoPanelState {
             rotate_z_deg: 0.0,
             rotate_xy_deg: [0.0, 0.0],
             scale_pct: [100.0, 100.0],
+            perspective_quad: [
+                [
+                    f64::from(video_w.max(1)) * 0.35,
+                    f64::from(video_h.max(1)) * 0.40,
+                ],
+                [
+                    f64::from(video_w.max(1)) * 0.65,
+                    f64::from(video_h.max(1)) * 0.40,
+                ],
+                [
+                    f64::from(video_w.max(1)) * 0.65,
+                    f64::from(video_h.max(1)) * 0.60,
+                ],
+                [
+                    f64::from(video_w.max(1)) * 0.35,
+                    f64::from(video_h.max(1)) * 0.60,
+                ],
+            ],
+            perspective_ref_half: [
+                f64::from(video_w.max(1)) * 0.15,
+                f64::from(video_h.max(1)) * 0.10,
+            ],
             dragging_vertex: None,
             show_overscan: false,
             auto_scroll_video: true,
@@ -626,6 +651,46 @@ pub fn show_video_panel(
                     tip,
                 ) {
                     state.active_tool = tool;
+                }
+            }
+            {
+                let active = state.active_tool == ActiveVisualTool::Perspective;
+                let (pr, presp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                let pp = ui.painter();
+                let bg = if active {
+                    rgba(palette.grid_active_bg)
+                } else if presp.hovered() {
+                    rgba(palette.grid_selected_bg)
+                } else {
+                    rgba(palette.toolbar_bg)
+                };
+                pp.rect_filled(pr, 2.0, bg);
+                pp.rect_stroke(
+                    pr,
+                    2.0,
+                    Stroke::new(1.0, rgba(palette.border)),
+                    egui::StrokeKind::Inside,
+                );
+                let fg = if active {
+                    Color32::WHITE
+                } else {
+                    rgba(palette.text_primary)
+                };
+                let c = pr.center();
+                let q = [
+                    Pos2::new(c.x - 5.0, c.y - 5.0),
+                    Pos2::new(c.x + 5.0, c.y - 3.5),
+                    Pos2::new(c.x + 6.5, c.y + 5.5),
+                    Pos2::new(c.x - 6.5, c.y + 4.5),
+                ];
+                for i in 0..4 {
+                    pp.line_segment([q[i], q[(i + 1) % 4]], Stroke::new(1.3, fg));
+                }
+                if presp
+                    .on_hover_text("Perspective quad (\\frx/\\fry/\\frz/\\fax/\\fscx/\\fscy/\\org)")
+                    .clicked()
+                {
+                    state.active_tool = ActiveVisualTool::Perspective;
                 }
             }
             if visual_atlas_button(

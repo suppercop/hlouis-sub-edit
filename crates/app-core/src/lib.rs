@@ -560,8 +560,16 @@ impl EditorApp {
         self.shell.grid.model.columns.margin_l = iface.show_col_margins;
         self.shell.grid.model.columns.margin_r = iface.show_col_margins;
         self.shell.grid.model.columns.margin_v = iface.show_col_margins;
+        let undo_bytes = usize::try_from(self.shell.settings.general.undo_memory_mb)
+            .unwrap_or(256)
+            .saturating_mul(1024 * 1024);
+        self.shell
+            .doc
+            .set_undo_budget(undo_bytes, ass_core::DEFAULT_MIN_HISTORY_STEPS);
         let aud = &self.shell.settings.audio;
         self.shell.audio.spectrum_mode = aud.spectrum;
+        self.shell.audio.spectrum_freq_scale =
+            ui_audio::SpectrumFreqScale::from_u8(aud.spectrum_freq_scale);
         self.shell.audio.auto_snap_keyframes = aud.auto_snap_keyframes;
         self.shell.audio.snap_to_lines = aud.snap_to_lines;
         self.shell.audio.snap_distance_px = aud.snap_distance_px as f32;
@@ -580,6 +588,11 @@ impl EditorApp {
         self.last_audio_inactive_line = None;
         self.spell_sync.reset_keys();
         self.shell.grid.sync_from_script(self.shell.doc.script());
+        let folds = ass_core::extract_folds(self.shell.doc.script());
+        self.shell.grid.model.set_folds(folds);
+        if self.shell.grid.filter.is_active() {
+            self.shell.grid.apply_quick_filter(self.shell.doc.script());
+        }
         self.shell
             .grid
             .model
@@ -1056,9 +1069,52 @@ impl EditorApp {
             "audio/commit/next" => {
                 let prev_end_ms = self.shell.audio.active_selection.end_ms.max(0);
                 self.execute_command("audio/commit")?;
-                let next_idx = active + 1;
+                let next_idx = self
+                    .shell
+                    .grid
+                    .model
+                    .next_visible_row(active)
+                    .unwrap_or(active + 1);
                 self.select_line(next_idx);
                 self.apply_smart_timing_to_untimed_line(next_idx, prev_end_ms);
+            }
+            "grid/line/next" => {
+                if let Some(next_idx) = self.shell.grid.model.next_visible_row(active) {
+                    self.select_line(next_idx);
+                }
+            }
+            "grid/line/prev" => {
+                if let Some(prev_idx) = self.shell.grid.model.prev_visible_row(active) {
+                    self.select_line(prev_idx);
+                }
+            }
+            "grid/fold/create" => {
+                if self.shell.grid.model.create_fold_from_selection() {
+                    self.persist_folds_to_doc();
+                }
+            }
+            "grid/fold/toggle" => {
+                if self.shell.grid.model.toggle_fold_at(active) {
+                    self.persist_folds_to_doc();
+                }
+            }
+            "grid/fold/remove" => {
+                if self.shell.grid.model.remove_fold_at(active) {
+                    self.persist_folds_to_doc();
+                }
+            }
+            "grid/fold/expand_all" => {
+                if self.shell.grid.model.expand_all_folds() {
+                    self.persist_folds_to_doc();
+                }
+            }
+            "grid/fold/collapse_all" => {
+                if self.shell.grid.model.collapse_all_folds() {
+                    self.persist_folds_to_doc();
+                }
+            }
+            "grid/filter/toggle" => {
+                self.shell.grid.filter.open = !self.shell.grid.filter.open;
             }
             _ => {
                 if !visual_tools_bridge::try_run_visual_command(self, cmd_id) {
@@ -1067,6 +1123,17 @@ impl EditorApp {
             }
         }
         Ok(())
+    }
+
+    /// Persists the grid's current fold list into `[Aegisub Extradata]` (`_aegi_folddata`)
+    /// and updates document selection if folding moved the active row.
+    pub fn persist_folds_to_doc(&mut self) {
+        self.shell
+            .doc
+            .sync_folds_to_script(self.shell.grid.model.folds());
+        if let Some(act) = self.shell.grid.model.active_row() {
+            self.shell.doc.set_selection(Some(act), &[act]);
+        }
     }
 
     /// Runs `ass_tools::shift_times` through `document` undo/redo.

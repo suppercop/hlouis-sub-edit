@@ -6,8 +6,11 @@ use crate::model::{AssEvent, AssStyle, RawSection, ScriptFile, Section};
 use crate::time::AssTime;
 use std::collections::VecDeque;
 
-/// Default memory cap for undo + redo stacks (64 MiB).
-pub const DEFAULT_MAX_HISTORY_BYTES: usize = 64 * 1024 * 1024;
+/// Default memory cap for undo + redo stacks (256 MiB).
+pub const DEFAULT_MAX_HISTORY_BYTES: usize = 256 * 1024 * 1024;
+
+/// Minimum number of most-recent undo steps guaranteed never to be evicted by the byte budget.
+pub const DEFAULT_MIN_HISTORY_STEPS: usize = 10;
 
 /// Compact timestamp change record for bulk timing operations (`Shift Times`, `TPP`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -469,26 +472,54 @@ pub struct UndoHistory {
     redo_stack: Vec<HistoryEntry>,
     used_bytes: usize,
     max_bytes: usize,
+    min_steps: usize,
     coalescing_open: bool,
 }
 
 impl Default for UndoHistory {
     fn default() -> Self {
-        Self::new(DEFAULT_MAX_HISTORY_BYTES)
+        Self::with_budget(DEFAULT_MAX_HISTORY_BYTES, DEFAULT_MIN_HISTORY_STEPS)
     }
 }
 
 impl UndoHistory {
-    /// Creates a new history capped at `max_bytes` approximate memory.
+    /// Creates a new history capped at `max_bytes` approximate memory (retains at least 1 step).
     #[must_use]
     pub fn new(max_bytes: usize) -> Self {
+        Self::with_budget(max_bytes, 1)
+    }
+
+    /// Creates a new history capped at `max_bytes` while always preserving at least `min_steps`.
+    #[must_use]
+    pub fn with_budget(max_bytes: usize, min_steps: usize) -> Self {
         Self {
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             used_bytes: 0,
             max_bytes: max_bytes.max(1024),
+            min_steps: min_steps.max(1),
             coalescing_open: false,
         }
+    }
+
+    /// Updates the memory budget and minimum retained step count, immediately evicting oldest
+    /// entries beyond `min_steps` if over budget.
+    pub fn set_budget(&mut self, max_bytes: usize, min_steps: usize) {
+        self.max_bytes = max_bytes.max(1024);
+        self.min_steps = min_steps.max(1);
+        self.evict_oldest_if_over_budget();
+    }
+
+    /// Configured memory budget in bytes.
+    #[must_use]
+    pub const fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    /// Minimum number of undo steps always retained regardless of byte budget.
+    #[must_use]
+    pub const fn min_steps(&self) -> usize {
+        self.min_steps
     }
 
     /// Prevents the next text edit from merging with the previous undo entry (e.g. on focus loss).
@@ -594,7 +625,8 @@ impl UndoHistory {
     }
 
     fn evict_oldest_if_over_budget(&mut self) {
-        while self.used_bytes > self.max_bytes && self.undo_stack.len() > 1 {
+        let floor = self.min_steps.max(1);
+        while self.used_bytes > self.max_bytes && self.undo_stack.len() > floor {
             if let Some(oldest) = self.undo_stack.pop_front() {
                 self.used_bytes = self.used_bytes.saturating_sub(oldest.bytes);
             }
@@ -930,5 +962,43 @@ Dialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,Three
                 .iter()
                 .any(|s| matches!(s, Section::Fonts(r) if r == &fonts_sec))
         );
+    }
+
+    #[test]
+    fn undo_budget_evicts_oldest_but_never_loses_last_min_steps() {
+        let mut script = ScriptFile::new_default();
+        script.ensure_events_section_mut().insert_event(
+            0,
+            AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(100), "init"),
+        );
+        let mut history = UndoHistory::with_budget(2048, 5);
+        for i in 0..12 {
+            history.break_coalescing();
+            let big = format!("step-{i}-{}", "x".repeat(400));
+            let prev = script
+                .events_section()
+                .unwrap()
+                .get_event(0)
+                .unwrap()
+                .text()
+                .to_owned();
+            history
+                .execute(
+                    &mut script,
+                    EditCommand::ModifyEventText {
+                        index: 0,
+                        before: prev,
+                        after: big,
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            history.undo_len(),
+            5,
+            "must always retain at least min_steps=5"
+        );
+        assert!(history.undo(&mut script).unwrap());
+        assert_eq!(history.undo_len(), 4);
     }
 }

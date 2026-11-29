@@ -127,6 +127,76 @@ fn fill_spell_underlines(
 pub enum GridAction {
     SelectionChanged { active: Option<usize> },
     Command(&'static str),
+    FoldChanged,
+}
+
+/// Compact quick-filter state for the subtitle grid (zero per-frame cost when closed/inactive).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GridFilter {
+    /// Whether the compact quick-filter bar is currently shown above the grid header.
+    pub open: bool,
+    pub style: String,
+    pub actor: String,
+    pub effect: String,
+    pub text: String,
+    pub overlaps_only: bool,
+}
+
+impl GridFilter {
+    /// Returns `true` if any filter criterion is active.
+    #[inline]
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.overlaps_only
+            || !self.style.is_empty()
+            || !self.actor.is_empty()
+            || !self.effect.is_empty()
+            || !self.text.is_empty()
+    }
+
+    /// Clears all filter criteria while leaving `open` unchanged.
+    pub fn clear(&mut self) {
+        self.style.clear();
+        self.actor.clear();
+        self.effect.clear();
+        self.text.clear();
+        self.overlaps_only = false;
+    }
+}
+
+/// Zero-allocation ASCII case-insensitive substring search (falls back to UTF-8 lowercase only
+/// when `needle` contains non-ASCII bytes).
+#[inline]
+fn contains_icase(haystack: &str, needle_lower_ascii: &[u8], needle_utf8_lower: &str) -> bool {
+    if needle_lower_ascii.is_empty() {
+        return true;
+    }
+    if needle_lower_ascii.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nlen = needle_lower_ascii.len();
+        if nlen > hb.len() {
+            return false;
+        }
+        let first = needle_lower_ascii[0];
+        let limit = hb.len() - nlen;
+        for i in 0..=limit {
+            if hb[i].to_ascii_lowercase() == first {
+                let mut ok = true;
+                for j in 1..nlen {
+                    if hb[i + j].to_ascii_lowercase() != needle_lower_ascii[j] {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    return true;
+                }
+            }
+        }
+        false
+    } else {
+        haystack.to_lowercase().contains(needle_utf8_lower)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -275,6 +345,7 @@ pub struct SubtitleGridState {
     pub classic_light_colors: bool,
     /// Spell-check underlines (byte ranges relative to each row's display text).
     pub spell: GridSpell,
+    pub filter: GridFilter,
     /// Bitmask of optional columns that contain at least one non-default value across the script
     /// (bit 0 = Layer, 1 = Effect, 2 = `MarginL`, 3 = `MarginR`, 4 = `MarginV`, 5 = Actor).
     non_default_cols: u8,
@@ -346,6 +417,7 @@ impl Default for SubtitleGridState {
             cps_error_threshold: 30,
             scroll_to_active_requested: false,
             classic_light_colors: true,
+            filter: GridFilter::default(),
             spell: GridSpell {
                 enabled: true,
                 ..GridSpell::default()
@@ -564,6 +636,34 @@ impl SubtitleGridState {
 
     /// Requests scrolling the viewport to the active row on the next frame.
     #[inline]
+    /// Recomputes the quick-filter visibility mask against `script` in O(N) with zero per-row
+    /// allocations on ASCII queries (~1-2 ms for 200k lines).
+    pub fn apply_quick_filter(&mut self, script: &ScriptFile) {
+        if !self.filter.is_active() {
+            self.model.clear_filter();
+            return;
+        }
+        let Some(sec) = script.events_section() else {
+            self.model.clear_filter();
+            return;
+        };
+        let style_l = self.filter.style.trim().to_lowercase();
+        let actor_l = self.filter.actor.trim().to_lowercase();
+        let effect_l = self.filter.effect.trim().to_lowercase();
+        let text_l = self.filter.text.trim().to_lowercase();
+        let overlaps_only = self.filter.overlaps_only;
+        let mut mask = Vec::with_capacity(sec.event_count());
+        for (idx, ev) in sec.events().enumerate() {
+            let pass = (!overlaps_only || self.model.is_overlapping(idx))
+                && contains_icase(ev.style(), style_l.as_bytes(), &style_l)
+                && contains_icase(ev.name(), actor_l.as_bytes(), &actor_l)
+                && contains_icase(ev.effect(), effect_l.as_bytes(), &effect_l)
+                && contains_icase(ev.text(), text_l.as_bytes(), &text_l);
+            mask.push(u8::from(pass));
+        }
+        self.model.set_filter_mask(Some(mask));
+    }
+
     pub fn scroll_to_active(&mut self) {
         self.scroll_to_active_requested = true;
     }
@@ -959,7 +1059,79 @@ pub fn show_subtitle_grid(
     catalog: &Catalog,
 ) -> Option<GridAction> {
     let mut action: Option<GridAction> = None;
-    let total_rows = state.model.row_count();
+    if state.filter.open {
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(egui::RichText::new("Filter:").small().strong());
+            changed |= ui
+                .add(
+                    egui::TextEdit::singleline(&mut state.filter.style)
+                        .desired_width(72.0)
+                        .hint_text("Style"),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::TextEdit::singleline(&mut state.filter.actor)
+                        .desired_width(72.0)
+                        .hint_text("Actor"),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::TextEdit::singleline(&mut state.filter.effect)
+                        .desired_width(72.0)
+                        .hint_text("Effect"),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::TextEdit::singleline(&mut state.filter.text)
+                        .desired_width(130.0)
+                        .hint_text("Text"),
+                )
+                .changed();
+            if ui
+                .selectable_label(state.filter.overlaps_only, "Overlaps")
+                .on_hover_text("Show only overlapping lines")
+                .clicked()
+            {
+                state.filter.overlaps_only = !state.filter.overlaps_only;
+                changed = true;
+            }
+            if ui
+                .add_enabled(state.filter.is_active(), egui::Button::new("Clear").small())
+                .clicked()
+            {
+                state.filter.clear();
+                changed = true;
+            }
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}/{}",
+                    state.model.visible_row_count(),
+                    state.model.row_count()
+                ))
+                .small()
+                .weak(),
+            );
+            if ui
+                .small_button("×")
+                .on_hover_text("Close filter bar")
+                .clicked()
+            {
+                state.filter.open = false;
+            }
+        });
+        if changed {
+            state.apply_quick_filter(script);
+            action = Some(GridAction::SelectionChanged {
+                active: state.model.active_row(),
+            });
+        }
+    }
+    let total_rows = state.model.visible_row_count();
     let ppp = ui.ctx().pixels_per_point();
     let border_stroke = one_px_stroke(palette.border, ppp);
     // Aegisub 3.5.1 uses ~12 pt proportional UI font with 22 px row height.
@@ -1155,10 +1327,11 @@ pub fn show_subtitle_grid(
         state.scroll_to_active_requested = false;
     } else if state.scroll_to_active_requested
         && let Some(active) = state.model.active_row()
+        && let Some(vis_active) = state.model.visible_index_of(active)
     {
         // Aegisub MakeRowVisible: only scroll when active row is outside the current viewport.
         #[allow(clippy::cast_precision_loss)]
-        let active_y = (active as f32) * state.row_height;
+        let active_y = (vis_active as f32) * state.row_height;
         let cur_y = state.model.scroll_y;
         let bottom_y = cur_y + body_h - state.row_height;
         if active_y < cur_y {
@@ -1185,12 +1358,15 @@ pub fn show_subtitle_grid(
         .zip(state.visible_buf.last())
         .map_or(0..0, |(f, l)| f.row_index..(l.row_index + 1));
 
-    let out_scroll = scroll_area.show_rows(ui, row_height, total_rows, |ui, row_range| {
+    let out_scroll = scroll_area.show_rows(ui, row_height, total_rows, |ui, vis_range| {
         let shift_down = ui.input(|i| i.modifiers.shift);
         let ctrl_down = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
 
         let events_sec = script.events_section();
-        for row_idx in row_range {
+        for vis_idx in vis_range {
+            let Some(row_idx) = state.model.logical_row_at_visible(vis_idx) else {
+                continue;
+            };
             if let Some(slot) = state.cached_rows.get_mut(row_idx)
                 && !slot.hydrated
                 && let Some(ev) = events_sec.and_then(|s| s.get_event(row_idx))
@@ -1328,13 +1504,33 @@ pub fn show_subtitle_grid(
                     Vec2::new(col_w, row_height),
                 );
 
-                if col == GridColumn::LineNumber && use_classic_light {
-                    let num_bg = if is_active || is_selected {
-                        Color32::from_rgb(156, 226, 180)
-                    } else {
-                        Color32::from_rgb(196, 236, 201)
-                    };
-                    row_painter.rect_filled(cell_rect, 0.0, num_bg);
+                if col == GridColumn::LineNumber {
+                    if use_classic_light {
+                        let num_bg = if is_active || is_selected {
+                            Color32::from_rgb(156, 226, 180)
+                        } else {
+                            Color32::from_rgb(196, 236, 201)
+                        };
+                        row_painter.rect_filled(cell_rect, 0.0, num_bg);
+                    }
+                    if let Some((collapsed, _cnt)) = state.model.fold_header_at(row_idx) {
+                        let mx = cell_rect.left() + 6.0;
+                        let my = cell_rect.center().y;
+                        let tri = if collapsed {
+                            vec![
+                                Pos2::new(mx - 2.5, my - 3.5),
+                                Pos2::new(mx + 3.0, my),
+                                Pos2::new(mx - 2.5, my + 3.5),
+                            ]
+                        } else {
+                            vec![
+                                Pos2::new(mx - 3.5, my - 2.0),
+                                Pos2::new(mx + 3.5, my - 2.0),
+                                Pos2::new(mx, my + 3.0),
+                            ]
+                        };
+                        row_painter.add(egui::Shape::convex_polygon(tri, text_col, Stroke::NONE));
+                    }
                 } else if col == GridColumn::Cps {
                     let cps = row.cps;
                     if cps >= state.cps_error_threshold {
@@ -1674,18 +1870,28 @@ pub fn show_subtitle_grid(
                 );
             }
 
-            // Click selection (Aegisub semantics).
+            // Click selection (or fold toggle when clicking the left fold marker).
             if resp.clicked() {
-                if shift_down {
-                    state.model.shift_click(row_idx);
-                } else if ctrl_down {
-                    state.model.ctrl_click(row_idx);
+                let clicked_fold = state.model.fold_header_at(row_idx).is_some()
+                    && resp
+                        .interact_pointer_pos()
+                        .is_some_and(|p| p.x <= row_rect.left() + 14.0);
+                if clicked_fold {
+                    if state.model.toggle_fold_at(row_idx) {
+                        action = Some(GridAction::FoldChanged);
+                    }
                 } else {
-                    state.model.click(row_idx);
+                    if shift_down {
+                        state.model.shift_click(row_idx);
+                    } else if ctrl_down {
+                        state.model.ctrl_click(row_idx);
+                    } else {
+                        state.model.click(row_idx);
+                    }
+                    action = Some(GridAction::SelectionChanged {
+                        active: state.model.active_row(),
+                    });
                 }
-                action = Some(GridAction::SelectionChanged {
-                    active: state.model.active_row(),
-                });
             }
             // Right-clicking an unselected row selects it; right-clicking an already-selected
             // row preserves the multi-selection so context-menu actions apply to all selected rows.
@@ -1710,6 +1916,40 @@ pub fn show_subtitle_grid(
                     }
                     if ui.button("Duplicate").clicked() {
                         action = Some(GridAction::Command("edit/line/duplicate"));
+                        ui.close();
+                    }
+                    ui.separator();
+                    ui.menu_button("Folding", |ui| {
+                        if ui
+                            .add_enabled(
+                                sel_count >= 2,
+                                egui::Button::new("Create Fold from Selection"),
+                            )
+                            .clicked()
+                        {
+                            action = Some(GridAction::Command("grid/fold/create"));
+                            ui.close();
+                        }
+                        if ui.button("Toggle Fold").clicked() {
+                            action = Some(GridAction::Command("grid/fold/toggle"));
+                            ui.close();
+                        }
+                        if ui.button("Remove Fold").clicked() {
+                            action = Some(GridAction::Command("grid/fold/remove"));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Expand All Folds").clicked() {
+                            action = Some(GridAction::Command("grid/fold/expand_all"));
+                            ui.close();
+                        }
+                        if ui.button("Collapse All Folds").clicked() {
+                            action = Some(GridAction::Command("grid/fold/collapse_all"));
+                            ui.close();
+                        }
+                    });
+                    if ui.button("Quick Filter...").clicked() {
+                        action = Some(GridAction::Command("grid/filter/toggle"));
                         ui.close();
                     }
                     ui.separator();
@@ -2085,5 +2325,50 @@ mod tests {
                 });
             harness.run();
         }
+    }
+
+    #[test]
+    fn quick_filter_matches_fields_and_overlaps_and_clears() {
+        let src = concat!(
+            "[Script Info]\n",
+            "ScriptType: v4.00+\n\n",
+            "[Events]\n",
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+            "Dialogue: 0,0:00:01.00,0:00:04.00,Default,Alice,0,0,0,fx1,Hello world\n",
+            "Dialogue: 0,0:00:02.00,0:00:05.00,Sign,Bob,0,0,0,,Overlapping sign\n",
+            "Dialogue: 0,0:00:10.00,0:00:12.00,Default,Charlie,0,0,0,kara,Solo line\n",
+        );
+        let script = ass_core::parse_ass(src).value;
+        let mut grid = SubtitleGridState::default();
+        grid.sync_from_script(&script);
+        assert_eq!(grid.model.visible_row_count(), 3);
+
+        // Filter by Style
+        grid.filter.style = "sign".to_string();
+        grid.apply_quick_filter(&script);
+        assert_eq!(grid.model.visible_row_count(), 1);
+        assert_eq!(grid.model.logical_row_at_visible(0), Some(1));
+
+        // Filter by Overlaps only
+        grid.filter.clear();
+        grid.filter.overlaps_only = true;
+        grid.apply_quick_filter(&script);
+        assert_eq!(grid.model.visible_row_count(), 2);
+        assert_eq!(grid.model.logical_row_at_visible(0), Some(0));
+        assert_eq!(grid.model.logical_row_at_visible(1), Some(1));
+
+        // Filter by Actor + Effect + Text
+        grid.filter.clear();
+        grid.filter.actor = "char".to_string();
+        grid.filter.effect = "KARA".to_string();
+        grid.filter.text = "solo".to_string();
+        grid.apply_quick_filter(&script);
+        assert_eq!(grid.model.visible_row_count(), 1);
+        assert_eq!(grid.model.logical_row_at_visible(0), Some(2));
+
+        // Clear restores all rows
+        grid.filter.clear();
+        grid.apply_quick_filter(&script);
+        assert_eq!(grid.model.visible_row_count(), 3);
     }
 }

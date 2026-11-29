@@ -77,6 +77,12 @@ pub enum VisualOverlayEvent {
     VectorClipLive { inverted: bool },
     /// Discrete vector clip edit (line/bezier/convert/insert/remove/freehand/invert).
     VectorClipCommit { inverted: bool },
+    /// Live perspective quad update (`[TL, TR, BR, BL]` in script coords).
+    Perspective {
+        quad: [[f64; 2]; 4],
+        half_w: f64,
+        half_h: f64,
+    },
     /// Drag gesture stopped (flush single amend / finalize undo step).
     DragEnd { tool: ActiveVisualTool },
 }
@@ -116,6 +122,8 @@ pub struct VisualOverlayState {
     drag_start_scale: [f64; 2],
     drag_rect_handle: OverlayRectHandle,
     drag_start_rect: [f64; 4],
+    drag_persp_corner: Option<usize>,
+    drag_start_quad: [[f64; 2]; 4],
     freehand_scratch: Vec<V2>,
 }
 
@@ -162,6 +170,13 @@ impl VisualOverlayState {
             drag_start_scale: [100.0, 100.0],
             drag_rect_handle: OverlayRectHandle::None,
             drag_start_rect: [0.0, 0.0, rx, ry],
+            drag_persp_corner: None,
+            drag_start_quad: [
+                [rx * 0.35, ry * 0.40],
+                [rx * 0.65, ry * 0.40],
+                [rx * 0.65, ry * 0.60],
+                [rx * 0.35, ry * 0.60],
+            ],
             freehand_scratch: Vec::with_capacity(256),
         }
     }
@@ -224,6 +239,9 @@ pub fn handle_visual_tool_hotkeys(ui: &Ui, state: &mut VideoPanelState) -> bool 
             handled = true;
         } else if inp.key_pressed(Key::V) {
             state.active_tool = ActiveVisualTool::VectorClip;
+            handled = true;
+        } else if inp.key_pressed(Key::P) {
+            state.active_tool = ActiveVisualTool::Perspective;
             handled = true;
         } else if state.active_tool == ActiveVisualTool::Drag && inp.key_pressed(Key::M) {
             state
@@ -745,6 +763,9 @@ pub fn handle_video_canvas_interaction(
         ActiveVisualTool::VectorClip => {
             action = handle_vector_clip_interaction(resp, video_rect, press_origin, state);
         }
+        ActiveVisualTool::Perspective => {
+            action = handle_perspective_input(state, video_rect, resp, press_origin);
+        }
     }
 
     action
@@ -947,6 +968,81 @@ fn handle_vector_clip_interaction(
         }
     }
 
+    action
+}
+
+fn handle_perspective_input(
+    state: &mut VideoPanelState,
+    video_rect: Rect,
+    resp: &Response,
+    press_origin: Option<Pos2>,
+) -> Option<VideoPanelAction> {
+    let mut action = None;
+    let pointer_pos = resp.interact_pointer_pos();
+    if resp.drag_started()
+        && let Some(pos) = press_origin.or(pointer_pos)
+    {
+        let mut hit = None;
+        let mut best = 16.0_f32;
+        for (i, q) in state.perspective_quad.iter().enumerate() {
+            let sp = state.overlay.script_to_screen(video_rect, q[0], q[1]);
+            let d = sp.distance(pos);
+            if d < best {
+                best = d;
+                hit = Some(i);
+            }
+        }
+        state.overlay.drag_active = true;
+        state.overlay.drag_persp_corner = hit;
+        state.overlay.drag_start_quad = state.perspective_quad;
+        state.overlay.drag_start_script = state.overlay.screen_to_script(video_rect, pos);
+        state
+            .overlay
+            .pending_events
+            .push(VisualOverlayEvent::DragBegin {
+                tool: ActiveVisualTool::Perspective,
+            });
+    }
+    if resp.dragged()
+        && state.overlay.drag_active
+        && let Some(pos) = pointer_pos
+    {
+        let cur = state.overlay.screen_to_script(video_rect, pos);
+        let dx = cur.x - state.overlay.drag_start_script.x;
+        let dy = cur.y - state.overlay.drag_start_script.y;
+        if let Some(ci) = state.overlay.drag_persp_corner {
+            state.perspective_quad[ci] = [
+                state.overlay.drag_start_quad[ci][0] + dx,
+                state.overlay.drag_start_quad[ci][1] + dy,
+            ];
+        } else {
+            for i in 0..4 {
+                state.perspective_quad[i] = [
+                    state.overlay.drag_start_quad[i][0] + dx,
+                    state.overlay.drag_start_quad[i][1] + dy,
+                ];
+            }
+        }
+        state
+            .overlay
+            .pending_events
+            .push(VisualOverlayEvent::Perspective {
+                quad: state.perspective_quad,
+                half_w: state.perspective_ref_half[0],
+                half_h: state.perspective_ref_half[1],
+            });
+        action = Some(VideoPanelAction::VisualOverlayEdited);
+    }
+    if resp.drag_stopped() && state.overlay.drag_active {
+        state.overlay.drag_active = false;
+        state.overlay.drag_persp_corner = None;
+        state
+            .overlay
+            .pending_events
+            .push(VisualOverlayEvent::DragEnd {
+                tool: ActiveVisualTool::Perspective,
+            });
+    }
     action
 }
 
@@ -1240,6 +1336,40 @@ pub fn paint_visual_overlay_impl(
                     let b = state.overlay.script_to_screen(video_rect, w[1].x, w[1].y);
                     painter.line_segment([a, b], outline_stroke);
                 }
+            }
+        }
+        ActiveVisualTool::Perspective => {
+            let qs: [Pos2; 4] = std::array::from_fn(|i| {
+                let q = state.perspective_quad[i];
+                state.overlay.script_to_screen(video_rect, q[0], q[1])
+            });
+            // Draw 4x4 interior grid inside the quad.
+            let grid_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(120, 210, 255, 110));
+            let lerp2 =
+                |a: Pos2, b: Pos2, t: f32| Pos2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+            for step in 1..4 {
+                let t = step as f32 / 4.0;
+                painter.line_segment(
+                    [lerp2(qs[0], qs[1], t), lerp2(qs[3], qs[2], t)],
+                    grid_stroke,
+                );
+                painter.line_segment(
+                    [lerp2(qs[0], qs[3], t), lerp2(qs[1], qs[2], t)],
+                    grid_stroke,
+                );
+            }
+            // Outer quad edges.
+            for i in 0..4 {
+                painter.line_segment([qs[i], qs[(i + 1) % 4]], outline_stroke);
+            }
+            // 4 draggable corner handles.
+            for (i, p) in qs.iter().enumerate() {
+                let r = if state.overlay.drag_persp_corner == Some(i) {
+                    5.5
+                } else {
+                    4.0
+                };
+                painter.circle_filled(*p, r, handle_col);
             }
         }
     }
