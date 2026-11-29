@@ -233,6 +233,27 @@ impl GridSpell {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CachedTimeGalley {
+    cs: u32,
+    text_col: Color32,
+    font_bits: u32,
+    generation: u64,
+    galley: Option<Arc<Galley>>,
+}
+
+impl Default for CachedTimeGalley {
+    fn default() -> Self {
+        Self {
+            cs: u32::MAX,
+            text_col: Color32::TRANSPARENT,
+            font_bits: 0,
+            generation: 0,
+            galley: None,
+        }
+    }
+}
+
 /// Persistent UI state + reusable scratch buffers for the virtualised subtitle grid.
 #[derive(Debug, Clone)]
 pub struct SubtitleGridState {
@@ -269,6 +290,10 @@ pub struct SubtitleGridState {
     galley_epoch: ui_theme::GalleyEpoch,
     header_galleys: [Option<CachedHeaderGalley>; 12],
     row_galley_cache: Vec<CachedGridRowGalleys>,
+    style_galley_cache: Vec<(String, Color32, u32, u64, Arc<Galley>)>,
+    cps_galley_cache: Vec<Option<Arc<Galley>>>,
+    cps_galley_key: (Color32, u32, u64),
+    time_galley_cache: Vec<CachedTimeGalley>,
 }
 
 impl Default for SubtitleGridState {
@@ -337,7 +362,11 @@ impl Default for SubtitleGridState {
             old_text_buf: String::with_capacity(128),
             galley_epoch: ui_theme::GalleyEpoch::default(),
             header_galleys: std::array::from_fn(|_| None),
-            row_galley_cache: vec![CachedGridRowGalleys::default(); 128],
+            row_galley_cache: vec![CachedGridRowGalleys::default(); 256],
+            style_galley_cache: Vec::with_capacity(16),
+            cps_galley_cache: vec![None; 64],
+            cps_galley_key: (Color32::TRANSPARENT, 0, 0),
+            time_galley_cache: vec![CachedTimeGalley::default(); 64],
         }
     }
 }
@@ -426,22 +455,27 @@ impl SubtitleGridState {
 
     /// Updates a single edited row in O(1) without rescanning the script.
     pub fn sync_row(&mut self, row_idx: usize, ev: &AssEvent) {
+        self.sync_row_with_text(row_idx, ev, ev.text());
+    }
+
+    /// Updates a single edited row in O(1) using `effective_text` without cloning `AssEvent`.
+    pub fn sync_row_with_text(&mut self, row_idx: usize, ev: &AssEvent, effective_text: &str) {
         self.grid_rev = self.grid_rev.wrapping_add(1);
         self.non_default_cols |= Self::event_non_default_bits(ev);
         let rev = self.grid_rev;
         let is_comment = ev.kind() == EventKind::Comment;
+        let new_start = ev.start().as_cs();
+        let new_end = ev.end().as_cs();
         self.model.update_row_timing(
             row_idx,
             RowTiming {
-                start_cs: ev.start().as_cs(),
-                end_cs: ev.end().as_cs(),
+                start_cs: new_start,
+                end_cs: new_end,
                 is_comment,
             },
         );
         if let Some(slot) = self.cached_rows.get_mut(row_idx) {
-            let new_start = ev.start().as_cs();
-            let new_end = ev.end().as_cs();
-            let new_cps = compute_event_cps(ev);
+            let new_cps = compute_text_cps(effective_text, new_start, new_end);
             let meta_changed = !slot.hydrated
                 || slot.is_comment != is_comment
                 || slot.layer != ev.layer()
@@ -479,7 +513,7 @@ impl SubtitleGridState {
             self.old_text_buf.push_str(&slot.display_text);
             let old_markers_len = slot.marker_offsets.len();
             format_grid_row_text(
-                ev.text(),
+                effective_text,
                 &self.display_cfg,
                 self.tag_marker,
                 self.hide_karaoke_only_markers,
@@ -846,14 +880,19 @@ fn marker_text_job(
 #[inline]
 #[must_use]
 pub fn compute_event_cps(ev: &AssEvent) -> u32 {
-    let dur_cs = ev.end().as_cs().saturating_sub(ev.start().as_cs());
+    compute_text_cps(ev.text(), ev.start().as_cs(), ev.end().as_cs())
+}
+
+#[inline]
+fn compute_text_cps(text: &str, start_cs: u32, end_cs: u32) -> u32 {
+    let dur_cs = end_cs.saturating_sub(start_cs);
     if dur_cs == 0 {
         return 0;
     }
     let mut visible_chars = 0u32;
     let mut in_tag = false;
     let mut prev_bs = false;
-    for ch in ev.text().chars() {
+    for ch in text.chars() {
         if in_tag {
             if ch == '}' {
                 in_tag = false;
@@ -1245,7 +1284,7 @@ pub fn show_subtitle_grid(
             let mut cx = row_rect.left();
             let cy = row_rect.center().y;
             let non_default_mask = state.non_default_cols;
-            let cache_slot = &mut state.row_galley_cache[row_idx & 127];
+            let cache_slot = &mut state.row_galley_cache[row_idx & 255];
             if cache_slot.row_idx != row_idx
                 || cache_slot.meta_rev != row.meta_rev
                 || cache_slot.text_col != text_col
@@ -1338,6 +1377,87 @@ pub fn show_subtitle_grid(
 
                 let cell_galley = if let Some(ref existing) = cache_slot.cols[col_idx] {
                     Arc::clone(existing)
+                } else if col == GridColumn::Style {
+                    let built = if let Some(entry) = state.style_galley_cache.iter().find(|e| {
+                        e.0 == row.style && e.1 == text_col && e.2 == font_bits && e.3 == generation
+                    }) {
+                        Arc::clone(&entry.4)
+                    } else {
+                        let g = ctx.fonts_mut(|f| {
+                            f.layout_no_wrap(row.style.clone(), font_body.clone(), text_col)
+                        });
+                        if state.style_galley_cache.len() >= 16 {
+                            state.style_galley_cache.clear();
+                        }
+                        state.style_galley_cache.push((
+                            row.style.clone(),
+                            text_col,
+                            font_bits,
+                            generation,
+                            Arc::clone(&g),
+                        ));
+                        g
+                    };
+                    cache_slot.cols[col_idx] = Some(Arc::clone(&built));
+                    built
+                } else if col == GridColumn::Cps
+                    && (row.cps as usize) < state.cps_galley_cache.len()
+                {
+                    let cps_key = (text_col, font_bits, generation);
+                    if state.cps_galley_key != cps_key {
+                        for s in &mut state.cps_galley_cache {
+                            *s = None;
+                        }
+                        state.cps_galley_key = cps_key;
+                    }
+                    let idx = row.cps as usize;
+                    let built = if let Some(ref g) = state.cps_galley_cache[idx] {
+                        Arc::clone(g)
+                    } else {
+                        state.num_buf.clear();
+                        let _ = write!(state.num_buf, "{}", row.cps);
+                        let g = ctx.fonts_mut(|f| {
+                            f.layout_no_wrap(state.num_buf.clone(), font_body.clone(), text_col)
+                        });
+                        state.cps_galley_cache[idx] = Some(Arc::clone(&g));
+                        g
+                    };
+                    cache_slot.cols[col_idx] = Some(Arc::clone(&built));
+                    built
+                } else if col == GridColumn::Start || col == GridColumn::End {
+                    let cs = if col == GridColumn::Start {
+                        row.start_cs
+                    } else {
+                        row.end_cs
+                    };
+                    let tslot = &mut state.time_galley_cache[(cs as usize) & 63];
+                    let built = if tslot.cs == cs
+                        && tslot.text_col == text_col
+                        && tslot.font_bits == font_bits
+                        && tslot.generation == generation
+                        && let Some(ref g) = tslot.galley
+                    {
+                        Arc::clone(g)
+                    } else {
+                        format_ass_time_into(AssTime::from_cs(cs), &mut state.time_buf_start);
+                        let g = ctx.fonts_mut(|f| {
+                            f.layout_no_wrap(
+                                state.time_buf_start.clone(),
+                                font_body.clone(),
+                                text_col,
+                            )
+                        });
+                        *tslot = CachedTimeGalley {
+                            cs,
+                            text_col,
+                            font_bits,
+                            generation,
+                            galley: Some(Arc::clone(&g)),
+                        };
+                        g
+                    };
+                    cache_slot.cols[col_idx] = Some(Arc::clone(&built));
+                    built
                 } else {
                     let cell_txt: &str = match col {
                         GridColumn::LineNumber => {

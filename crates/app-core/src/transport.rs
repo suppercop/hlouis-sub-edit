@@ -782,11 +782,10 @@ impl EditorApp {
         }
 
         // Active line changed: mirror it into the audio selection and (AUTO) the video position.
-        let active = self.active_event_times();
-        let active_idx = active.map(|a| a.0);
+        let active_idx = self.shell.doc.active_line();
         if active_idx != self.transport.last_active_line {
             self.transport.last_active_line = active_idx;
-            if let Some((_, s, e)) = active {
+            if let Some((_, s, e)) = self.active_event_times() {
                 self.shell.audio.active_selection = TimeRangeMs {
                     start_ms: s,
                     end_ms: e,

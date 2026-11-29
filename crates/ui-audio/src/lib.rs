@@ -176,6 +176,10 @@ pub struct AudioPanelState {
     spectrum_renderer: RealtimeSpectrumRenderer,
     spectrum_lut: Option<(u64, ColorLut)>,
     spectrum_rgba_buf: Vec<Rgba8>,
+    spectrum_resample_scratch: Vec<Color32>,
+    spectrum_col_map: Vec<usize>,
+    /// Next column index to refine incrementally after a zoom or jump (`usize::MAX` = complete).
+    spectrum_refine_cursor: usize,
     frame_layout: AudioFrameLayout,
     ruler_buf: String,
     last_computed_columns: usize,
@@ -183,6 +187,8 @@ pub struct AudioPanelState {
     galley_epoch: ui_theme::GalleyEpoch,
     ruler_key: Option<RulerLabelKey>,
     ruler_ticks: Vec<(f32, Arc<Galley>)>,
+    ruler_sec_galleys: Vec<Option<Arc<Galley>>>,
+    ruler_sec_key: (Color32, u64),
 }
 
 impl Default for AudioPanelState {
@@ -196,6 +202,7 @@ impl AudioPanelState {
     /// (call when more decoded audio became available for the already visible range).
     pub fn invalidate_texture(&mut self) {
         self.cache_key = None;
+        self.spectrum_refine_cursor = usize::MAX;
         self.spectrum_renderer.reset_calibration();
     }
 
@@ -241,6 +248,9 @@ impl AudioPanelState {
             spectrum_renderer: RealtimeSpectrumRenderer::new(512),
             spectrum_lut: None,
             spectrum_rgba_buf: Vec::with_capacity(2048 * 160),
+            spectrum_resample_scratch: Vec::with_capacity(2048 * 160),
+            spectrum_col_map: Vec::with_capacity(2048),
+            spectrum_refine_cursor: usize::MAX,
             frame_layout: AudioFrameLayout::with_capacity(2048),
             ruler_buf: String::with_capacity(16),
             last_computed_columns: 0,
@@ -248,6 +258,8 @@ impl AudioPanelState {
             galley_epoch: ui_theme::GalleyEpoch::default(),
             ruler_key: None,
             ruler_ticks: Vec::with_capacity(32),
+            ruler_sec_galleys: vec![None; 60],
+            ruler_sec_key: (Color32::TRANSPARENT, 0),
         }
     }
 
@@ -718,6 +730,35 @@ enum AudioToolIcon {
     OptionsWrench,
 }
 
+/// Paints a solid horizontal triangle using 4 thin vertical `rect_filled` bars (0 heap
+/// allocations per frame vs `Shape::convex_polygon(vec![...])`).
+#[inline]
+fn paint_triangle_icon(
+    p: &egui::Painter,
+    x_base: f32,
+    x_tip: f32,
+    cy: f32,
+    half_h: f32,
+    color: Color32,
+) {
+    const STEPS: usize = 4;
+    let dx = (x_tip - x_base) / (STEPS as f32);
+    for i in 0..STEPS {
+        let t0 = (i as f32) / (STEPS as f32);
+        let t1 = ((i + 1) as f32) / (STEPS as f32);
+        let h = half_h * (1.0 - f32::midpoint(t0, t1));
+        let xa = x_base + dx * (i as f32);
+        let xb = x_base + dx * ((i + 1) as f32);
+        let min_x = xa.min(xb);
+        let max_x = xa.max(xb).max(min_x + 1.0);
+        p.rect_filled(
+            Rect::from_min_max(Pos2::new(min_x, cy - h), Pos2::new(max_x, cy + h)),
+            0.0,
+            color,
+        );
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn audio_tool_button(
     ui: &mut Ui,
@@ -761,37 +802,13 @@ fn audio_tool_button(
 
     match icon {
         AudioToolIcon::PrevLine => {
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(c.x + 4.0, c.y - 4.5),
-                    Pos2::new(c.x - 4.5, c.y),
-                    Pos2::new(c.x + 4.0, c.y + 4.5),
-                ],
-                blue,
-                Stroke::NONE,
-            ));
+            paint_triangle_icon(p, c.x + 4.0, c.x - 4.5, c.y, 4.5, blue);
         }
         AudioToolIcon::NextLine => {
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(c.x - 4.0, c.y - 4.5),
-                    Pos2::new(c.x + 4.5, c.y),
-                    Pos2::new(c.x - 4.0, c.y + 4.5),
-                ],
-                blue,
-                Stroke::NONE,
-            ));
+            paint_triangle_icon(p, c.x - 4.0, c.x + 4.5, c.y, 4.5, blue);
         }
         AudioToolIcon::PlaySel => {
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(c.x - 4.0, c.y - 5.0),
-                    Pos2::new(c.x + 5.0, c.y),
-                    Pos2::new(c.x - 4.0, c.y + 5.0),
-                ],
-                green,
-                Stroke::NONE,
-            ));
+            paint_triangle_icon(p, c.x - 4.0, c.x + 5.0, c.y, 5.0, green);
         }
         AudioToolIcon::PlayLine => {
             p.rect_stroke(
@@ -800,15 +817,7 @@ fn audio_tool_button(
                 Stroke::new(1.2, blue),
                 egui::StrokeKind::Inside,
             );
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(c.x - 2.5, c.y - 3.5),
-                    Pos2::new(c.x + 3.5, c.y),
-                    Pos2::new(c.x - 2.5, c.y + 3.5),
-                ],
-                green,
-                Stroke::NONE,
-            ));
+            paint_triangle_icon(p, c.x - 2.5, c.x + 3.5, c.y, 3.5, green);
         }
         AudioToolIcon::Stop => {
             p.rect_filled(Rect::from_center_size(c, Vec2::splat(8.0)), 1.0, red);
@@ -821,15 +830,7 @@ fn audio_tool_button(
                 ],
                 Stroke::new(1.8, red),
             );
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(c.x - 4.5, c.y - 4.0),
-                    Pos2::new(c.x + 2.0, c.y),
-                    Pos2::new(c.x - 4.5, c.y + 4.0),
-                ],
-                green,
-                Stroke::NONE,
-            ));
+            paint_triangle_icon(p, c.x - 4.5, c.x + 2.0, c.y, 4.0, green);
         }
         AudioToolIcon::PlayAfterStart | AudioToolIcon::PlayFirst500 => {
             p.line_segment(
@@ -839,15 +840,7 @@ fn audio_tool_button(
                 ],
                 Stroke::new(1.8, red),
             );
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(c.x - 2.0, c.y - 4.0),
-                    Pos2::new(c.x + 4.5, c.y),
-                    Pos2::new(c.x - 2.0, c.y + 4.0),
-                ],
-                green,
-                Stroke::NONE,
-            ));
+            paint_triangle_icon(p, c.x - 2.0, c.x + 4.5, c.y, 4.0, green);
         }
         AudioToolIcon::PlayLast500 | AudioToolIcon::PlayBeforeEnd => {
             p.line_segment(
@@ -857,15 +850,7 @@ fn audio_tool_button(
                 ],
                 Stroke::new(1.8, pink),
             );
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(c.x - 4.5, c.y - 4.0),
-                    Pos2::new(c.x + 2.0, c.y),
-                    Pos2::new(c.x - 4.5, c.y + 4.0),
-                ],
-                green,
-                Stroke::NONE,
-            ));
+            paint_triangle_icon(p, c.x - 4.5, c.x + 2.0, c.y, 4.0, green);
         }
         AudioToolIcon::PlayAfterEnd => {
             p.line_segment(
@@ -875,26 +860,10 @@ fn audio_tool_button(
                 ],
                 Stroke::new(1.8, pink),
             );
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(c.x - 2.0, c.y - 4.0),
-                    Pos2::new(c.x + 4.5, c.y),
-                    Pos2::new(c.x - 2.0, c.y + 4.0),
-                ],
-                green,
-                Stroke::NONE,
-            ));
+            paint_triangle_icon(p, c.x - 2.0, c.x + 4.5, c.y, 4.0, green);
         }
         AudioToolIcon::PlayToEnd => {
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(c.x - 5.0, c.y - 4.0),
-                    Pos2::new(c.x + 1.0, c.y),
-                    Pos2::new(c.x - 5.0, c.y + 4.0),
-                ],
-                green,
-                Stroke::NONE,
-            ));
+            paint_triangle_icon(p, c.x - 5.0, c.x + 1.0, c.y, 4.0, green);
             p.line_segment(
                 [Pos2::new(c.x + 2.5, c.y), Pos2::new(c.x + 5.5, c.y)],
                 Stroke::new(1.6, blue),
@@ -931,15 +900,7 @@ fn audio_tool_button(
                 ],
                 Stroke::new(1.8, green),
             );
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    Pos2::new(c.x + 2.0, c.y - 3.0),
-                    Pos2::new(c.x + 6.0, c.y),
-                    Pos2::new(c.x + 2.0, c.y + 3.0),
-                ],
-                blue,
-                Stroke::NONE,
-            ));
+            paint_triangle_icon(p, c.x + 2.0, c.x + 6.0, c.y, 3.0, blue);
         }
         AudioToolIcon::LeadIn => {
             p.line_segment(
@@ -1191,9 +1152,38 @@ pub fn show_audio_panel(
                     let est_w = if is_full { 44.0 } else { 20.0 };
                     if rel_x >= last_label_right + 6.0 && rel_x + est_w <= ruler_rect.width() + 4.0
                     {
-                        let g = ui.fonts_mut(|f| {
-                            f.layout_no_wrap(state.ruler_buf.clone(), tick_font.clone(), tick_col)
-                        });
+                        let g = if !is_full && (0..60).contains(&s) {
+                            let sk = (tick_col, generation);
+                            if state.ruler_sec_key != sk {
+                                for slot in &mut state.ruler_sec_galleys {
+                                    *slot = None;
+                                }
+                                state.ruler_sec_key = sk;
+                            }
+                            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+                            let sidx = s as usize;
+                            if let Some(ref existing) = state.ruler_sec_galleys[sidx] {
+                                Arc::clone(existing)
+                            } else {
+                                let built = ui.fonts_mut(|f| {
+                                    f.layout_no_wrap(
+                                        state.ruler_buf.clone(),
+                                        tick_font.clone(),
+                                        tick_col,
+                                    )
+                                });
+                                state.ruler_sec_galleys[sidx] = Some(Arc::clone(&built));
+                                built
+                            }
+                        } else {
+                            ui.fonts_mut(|f| {
+                                f.layout_no_wrap(
+                                    state.ruler_buf.clone(),
+                                    tick_font.clone(),
+                                    tick_col,
+                                )
+                            })
+                        };
                         state.ruler_ticks.push((rel_x, g));
                         last_label_right = rel_x + est_w;
                     }
@@ -1231,12 +1221,77 @@ pub fn show_audio_panel(
                 palette_rev,
             };
 
+            let spectrum_cols_per_frame: usize = 32;
+            let sr = provider.sample_rate();
             if state.cache_key == Some(key) {
-                state.last_computed_columns = 0;
+                if state.spectrum_refine_cursor < tex_w
+                    && state.spectrum_mode
+                    && sr > 0
+                    && state.texture.is_some()
+                {
+                    let c0 = state.spectrum_refine_cursor;
+                    let c1 = (c0 + spectrum_cols_per_frame).min(tex_w);
+                    let d = c1 - c0;
+                    state.ensure_spectrum_lut(palette, palette_rev);
+                    let total = tex_w.saturating_mul(tex_h);
+                    if state.spectrum_rgba_buf.len() != total {
+                        state
+                            .spectrum_rgba_buf
+                            .resize(total, Rgba8::rgb(11, 15, 26));
+                    }
+                    let spec = SpectrumViewportSpec {
+                        width_px: tex_w,
+                        height_px: tex_h,
+                        start_ms: vis.start_ms,
+                        end_ms: vis.end_ms,
+                        sample_rate: sr,
+                        v_zoom: state.v_zoom,
+                    };
+                    if let Some((_, ref lut)) = state.spectrum_lut {
+                        state.spectrum_renderer.render_columns_range_with(
+                            spec,
+                            c0..c1,
+                            lut,
+                            |s0, count, buf| provider.read_mono_i16(s0, count, buf),
+                            &mut state.spectrum_rgba_buf,
+                        );
+                    }
+                    let strip_total = d.saturating_mul(tex_h);
+                    state.partial_pixel_buf.resize(strip_total, Color32::BLACK);
+                    for y in 0..tex_h {
+                        let src_row = y * tex_w + c0;
+                        let dst_row = y * d;
+                        for lx in 0..d {
+                            let c = state.spectrum_rgba_buf[src_row + lx];
+                            let col32 = Color32::from_rgb(c.r, c.g, c.b);
+                            state.partial_pixel_buf[dst_row + lx] = col32;
+                            if src_row + lx < state.pixel_buf.len() {
+                                state.pixel_buf[src_row + lx] = col32;
+                            }
+                        }
+                    }
+                    if let Some(ref mut tex) = state.texture {
+                        let img = ColorImage {
+                            size: [d, tex_h],
+                            source_size: Vec2::new(d as f32, tex_h as f32),
+                            pixels: state.partial_pixel_buf[..strip_total].to_vec(),
+                        };
+                        tex.set_partial([c0, 0], img, TextureOptions::NEAREST);
+                    }
+                    state.spectrum_refine_cursor = if c1 >= tex_w { usize::MAX } else { c1 };
+                    state.texture_uploads += 1;
+                    state.last_computed_columns = d;
+                    state.total_computed_columns += d as u64;
+                    if state.spectrum_refine_cursor < tex_w {
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(8));
+                    }
+                } else {
+                    state.last_computed_columns = 0;
+                }
             } else {
                 // Detect pure horizontal scroll by N pixels -> ring-buffer set_partial of ONLY N
                 // columns (zero full-buffer copy_within, zero full-texture clone/upload).
-                let sr = provider.sample_rate();
                 let scroll_shift: Option<isize> = state.cache_key.and_then(|prev| {
                     if state.texture.is_some()
                         && (!key.spectrum_mode || sr > 0)
@@ -1374,12 +1429,16 @@ pub fn show_audio_panel(
                         }
                     }
 
+                    state.spectrum_refine_cursor = usize::MAX;
                     state.cache_key = Some(key);
                     state.texture_uploads += 1;
                     state.last_computed_columns = d;
                     state.total_computed_columns += d as u64;
                 } else {
+                    let prev_key = state.cache_key;
+                    let prev_ring = state.ring_head;
                     state.ring_head = 0;
+                    let mut computed_cols = tex_w;
                     if state.spectrum_mode && sr > 0 {
                         state.ensure_spectrum_lut(palette, palette_rev);
                         let total = tex_w.saturating_mul(tex_h);
@@ -1388,32 +1447,126 @@ pub fn show_audio_panel(
                                 .spectrum_rgba_buf
                                 .resize(total, Rgba8::rgb(11, 15, 26));
                         }
-                        if state.pixel_buf.len() != total {
-                            state.pixel_buf.resize(total, Color32::from_rgb(11, 15, 26));
-                        }
-                        let spec = SpectrumViewportSpec {
-                            width_px: tex_w,
-                            height_px: tex_h,
-                            start_ms: vis.start_ms,
-                            end_ms: vis.end_ms,
-                            sample_rate: sr,
-                            v_zoom: state.v_zoom,
-                        };
-                        if let Some((_, ref lut)) = state.spectrum_lut {
-                            state.spectrum_renderer.render_columns_range_with(
-                                spec,
-                                0..tex_w,
-                                lut,
-                                |s0, count, buf| provider.read_mono_i16(s0, count, buf),
-                                &mut state.spectrum_rgba_buf,
-                            );
-                        }
-                        for y in 0..tex_h {
-                            let row = y * tex_w;
-                            for x in 0..tex_w {
-                                let c = state.spectrum_rgba_buf[row + x];
-                                state.pixel_buf[row + x] = Color32::from_rgb(c.r, c.g, c.b);
+                        let bg32 = state.spectrum_lut.as_ref().map_or(
+                            Color32::from_rgb(11, 15, 26),
+                            |(_, l)| {
+                                let b = l.normal[0];
+                                Color32::from_rgb(b.r, b.g, b.b)
+                            },
+                        );
+                        let incremental =
+                            state.texture.is_some() && tex_w > spectrum_cols_per_frame;
+                        if incremental {
+                            // Instant rescaled preview from cached columns on zoom/overlap, or
+                            // clean dark floor on disjoint line jumps; then refine incrementally.
+                            let can_resample = prev_key.is_some_and(|pk| {
+                                pk.width_px == tex_w
+                                    && pk.height_px == tex_h
+                                    && pk.spectrum_mode
+                                    && state.pixel_buf.len() == total
+                                    && pk.end_ms > key.start_ms
+                                    && pk.start_ms < key.end_ms
+                            });
+                            if can_resample && let Some(pk) = prev_key {
+                                state.spectrum_resample_scratch.resize(total, bg32);
+                                let old_span = (pk.end_ms - pk.start_ms).max(1) as f64;
+                                let new_span = (key.end_ms - key.start_ms).max(1) as f64;
+                                let inv_old_span = (tex_w as f64) / old_span;
+                                let w_f = tex_w as f64;
+                                state.spectrum_col_map.clear();
+                                state.spectrum_col_map.resize(tex_w, usize::MAX);
+                                for (x, dst_col) in state.spectrum_col_map.iter_mut().enumerate() {
+                                    let t_ms =
+                                        key.start_ms as f64 + ((x as f64 + 0.5) / w_f) * new_span;
+                                    let ox = ((t_ms - pk.start_ms as f64) * inv_old_span).floor();
+                                    if ox >= 0.0 {
+                                        #[allow(
+                                            clippy::cast_possible_truncation,
+                                            clippy::cast_sign_loss
+                                        )]
+                                        let oi = ox as usize;
+                                        if oi < tex_w {
+                                            *dst_col = (oi + prev_ring) % tex_w;
+                                        }
+                                    }
+                                }
+                                for y in 0..tex_h {
+                                    let row = y * tex_w;
+                                    for (x, &sx) in state.spectrum_col_map.iter().enumerate() {
+                                        state.spectrum_resample_scratch[row + x] =
+                                            if sx == usize::MAX {
+                                                bg32
+                                            } else {
+                                                state.pixel_buf[row + sx]
+                                            };
+                                    }
+                                }
+                                std::mem::swap(
+                                    &mut state.pixel_buf,
+                                    &mut state.spectrum_resample_scratch,
+                                );
+                            } else {
+                                state.pixel_buf.resize(total, bg32);
+                                state.pixel_buf.fill(bg32);
                             }
+                            let c1 = 16usize.min(tex_w);
+                            let spec = SpectrumViewportSpec {
+                                width_px: tex_w,
+                                height_px: tex_h,
+                                start_ms: vis.start_ms,
+                                end_ms: vis.end_ms,
+                                sample_rate: sr,
+                                v_zoom: state.v_zoom,
+                            };
+                            if let Some((_, ref lut)) = state.spectrum_lut {
+                                state.spectrum_renderer.render_columns_range_with(
+                                    spec,
+                                    0..c1,
+                                    lut,
+                                    |s0, count, buf| provider.read_mono_i16(s0, count, buf),
+                                    &mut state.spectrum_rgba_buf,
+                                );
+                            }
+                            for y in 0..tex_h {
+                                let row = y * tex_w;
+                                for x in 0..c1 {
+                                    let c = state.spectrum_rgba_buf[row + x];
+                                    state.pixel_buf[row + x] = Color32::from_rgb(c.r, c.g, c.b);
+                                }
+                            }
+                            state.spectrum_refine_cursor = c1;
+                            computed_cols = c1;
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(8));
+                        } else {
+                            if state.pixel_buf.len() != total {
+                                state.pixel_buf.resize(total, bg32);
+                            }
+                            let spec = SpectrumViewportSpec {
+                                width_px: tex_w,
+                                height_px: tex_h,
+                                start_ms: vis.start_ms,
+                                end_ms: vis.end_ms,
+                                sample_rate: sr,
+                                v_zoom: state.v_zoom,
+                            };
+                            if let Some((_, ref lut)) = state.spectrum_lut {
+                                state.spectrum_renderer.render_columns_range_with(
+                                    spec,
+                                    0..tex_w,
+                                    lut,
+                                    |s0, count, buf| provider.read_mono_i16(s0, count, buf),
+                                    &mut state.spectrum_rgba_buf,
+                                );
+                            }
+                            for y in 0..tex_h {
+                                let row = y * tex_w;
+                                for x in 0..tex_w {
+                                    let c = state.spectrum_rgba_buf[row + x];
+                                    state.pixel_buf[row + x] = Color32::from_rgb(c.r, c.g, c.b);
+                                }
+                            }
+                            state.spectrum_refine_cursor = usize::MAX;
                         }
                     } else {
                         // No raw PCM: use the provider's own spectrum renderer (e.g. the native
@@ -1455,8 +1608,8 @@ pub fn show_audio_panel(
                     }
                     state.cache_key = Some(key);
                     state.texture_uploads += 1;
-                    state.last_computed_columns = tex_w;
-                    state.total_computed_columns += tex_w as u64;
+                    state.last_computed_columns = computed_cols;
+                    state.total_computed_columns += computed_cols as u64;
                 }
             }
 

@@ -1179,21 +1179,24 @@ impl AppShell {
         //   fire.
         if self.dialogs.open.is_none() && !self.command_palette_open {
             let in_text = ctx.egui_wants_keyboard_input();
-            let pressed: Vec<(egui::Modifiers, Key)> = ctx.input(|i| {
-                i.events
-                    .iter()
-                    .filter_map(|ev| match *ev {
-                        egui::Event::Key {
-                            key,
-                            pressed: true,
-                            modifiers,
-                            ..
-                        } => Some((modifiers, key)),
-                        _ => None,
-                    })
-                    .collect()
+            let mut pressed = [(egui::Modifiers::NONE, Key::Space); 8];
+            let mut n_pressed = 0usize;
+            ctx.input(|i| {
+                for ev in &i.events {
+                    if let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = *ev
+                        && n_pressed < pressed.len()
+                    {
+                        pressed[n_pressed] = (modifiers, key);
+                        n_pressed += 1;
+                    }
+                }
             });
-            for (mods, key) in pressed {
+            for &(mods, key) in &pressed[..n_pressed] {
                 if !in_text && mods.ctrl && mods.shift && key == Key::P {
                     self.command_palette_open = !self.command_palette_open;
                     continue;
@@ -1983,11 +1986,11 @@ impl AppShell {
                             .events_section()
                             .and_then(|s| s.get_event(active))
                     {
-                        let mut synced = ev.clone();
-                        if let Some(txt) = self.doc.effective_event_text(active) {
-                            synced.set_text(txt);
-                        }
-                        self.grid.sync_row(active, &synced);
+                        let txt = self
+                            .doc
+                            .effective_event_text(active)
+                            .unwrap_or_else(|| ev.text());
+                        self.grid.sync_row_with_text(active, ev, txt);
                     }
                     if self.editbox.edit_style_requested {
                         self.editbox.edit_style_requested = false;

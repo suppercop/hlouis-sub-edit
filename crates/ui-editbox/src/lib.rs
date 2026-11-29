@@ -963,7 +963,7 @@ fn layer_spin_box(ui: &mut Ui, value: &mut i32, pal: &Palette) -> bool {
 /// lazily ONLY when the popup is open, avoiding 200k-line script scans per frame).
 fn editable_combo(
     ui: &mut Ui,
-    id_salt: (&str, usize),
+    id_salt: &str,
     buf: &mut String,
     hint: &str,
     width: f32,
@@ -982,7 +982,7 @@ fn editable_combo(
         if resp.changed() {
             changed = true;
         }
-        egui::ComboBox::from_id_salt((id_salt.0, id_salt.1, "dd"))
+        egui::ComboBox::from_id_salt((id_salt, "dd"))
             .width(14.0)
             .selected_text("")
             .show_ui(ui, |ui| {
@@ -1120,7 +1120,7 @@ pub fn show_edit_box(
 
         let style_w = (ui.available_width() * 0.24).clamp(100.0, 160.0);
         let mut style_changed = false;
-        egui::ComboBox::from_id_salt(("edit_style_combo", line_idx))
+        egui::ComboBox::from_id_salt("edit_style_combo")
             .width(style_w)
             .selected_text(&state.style_buf)
             .show_ui(ui, |ui| {
@@ -1173,7 +1173,7 @@ pub fn show_edit_box(
 
         if editable_combo(
             ui,
-            ("edit_actor", line_idx),
+            "edit_actor",
             &mut state.actor_buf,
             catalog.get("grid-col-actor").unwrap_or("Actor"),
             actor_w,
@@ -1189,7 +1189,7 @@ pub fn show_edit_box(
 
         if editable_combo(
             ui,
-            ("edit_effect", line_idx),
+            "edit_effect",
             &mut state.effect_buf,
             catalog.get("grid-col-effect").unwrap_or("Effect"),
             effect_w,

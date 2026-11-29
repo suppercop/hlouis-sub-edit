@@ -156,7 +156,11 @@ pub fn apply_paste_over(app: &mut EditorApp, mask: PasteOverMask) -> Result<(), 
 /// Drains pending dialog confirmations from `app.shell` that require `EditorApp` state
 /// (Paste-Over clipboard apply, Choose Encoding file load).
 pub fn process_pending_extra_actions(app: &mut EditorApp) {
-    app.shell.clipboard_preview_lines = app.clipboard.lines().count();
+    app.shell.clipboard_preview_lines = if app.clipboard.is_empty() {
+        0
+    } else {
+        app.clipboard.lines().count()
+    };
 
     if let Some(mask) = app.shell.pending_paste_over.take() {
         if let Err(err) = apply_paste_over(app, mask) {

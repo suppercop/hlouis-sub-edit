@@ -562,8 +562,8 @@ pub fn run_smoothness_suite() -> String {
         String::new(),
     ));
 
-    // 4h. Idle frames + repaint count (settled, no pending typing debounce).
-    for _ in 0..5 {
+    // 4h. Idle frames + repaint count (settle any incremental spectrum refine first).
+    for _ in 0..32 {
         let mut o = ctx.run_ui(base_raw.clone(), |ui| app.show(ui, &clock));
         o.textures_delta.clear();
     }
@@ -661,7 +661,7 @@ pub fn run_smoothness_suite() -> String {
         }
     }
     let frame0 = per_frame[0];
-    per_frame.sort_by_key(|f| std::cmp::Reverse(f.1));
+    per_frame.sort_by_key(|a| std::cmp::Reverse(a.1));
 
     let _ = writeln!(out_str, "=== hlouis-ui-demo --bench-ui smooth ===");
     let _ = writeln!(
