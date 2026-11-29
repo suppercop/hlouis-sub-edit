@@ -242,6 +242,53 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
+#[repr(C)]
+pub struct bs_stream_audio {
+    _private: [u8; 0],
+}
+
+type PacketCallback = unsafe extern "C" fn(*mut c_void, i64, i64, i64, c_int) -> c_int;
+
+unsafe extern "C" {
+    pub fn bs_scan_packets(
+        path: *const c_char,
+        track: c_int,
+        cb: PacketCallback,
+        user: *mut c_void,
+        time_num: *mut c_int,
+        time_den: *mut c_int,
+        duration_ns: *mut i64,
+        trusted: *mut c_int,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    pub fn bs_partial_index_replace(
+        index: *mut bs_partial_index,
+        pts: *const i64,
+        count: usize,
+        keys: *const i64,
+        key_count: usize,
+    ) -> c_int;
+    pub fn bs_quick_enable_keyframe_preview(q: *mut bs_quick) -> c_int;
+    pub fn bs_quick_last_exact(q: *const bs_quick, frame: i64) -> c_int;
+    pub fn bs_stream_audio_open(
+        path: *const c_char,
+        out: *mut *mut bs_stream_audio,
+        props: *mut bs_audio_props,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    pub fn bs_stream_audio_close(audio: *mut bs_stream_audio);
+    pub fn bs_stream_audio_read(
+        audio: *mut bs_stream_audio,
+        dst: *mut u8,
+        frames: usize,
+        written: *mut usize,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+}
+
 /// Index-free decoder handle (see `bs_quick_*` in `shim/bs_shim.h`).
 #[repr(C)]
 pub struct bs_quick {

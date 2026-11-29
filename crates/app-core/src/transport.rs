@@ -22,7 +22,7 @@ use ui_video::VideoPanelAction;
 /// File extensions opened as video.
 pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "mts", "wmv", "flv", "ogv", "mpg",
-    "mpeg",
+    "mpeg", "vob",
 ];
 /// File extensions opened as audio-only sources.
 pub const AUDIO_EXTENSIONS: &[&str] = &[
@@ -47,6 +47,7 @@ pub struct TransportState {
     was_playing: bool,
     audio_running: bool,
     /// Wall-clock playback started by an audio-only action (no video attached).
+    pending_audio: Option<TimeRangeMs>,
     pub audio_only_end_ms: Option<i64>,
 }
 
@@ -126,9 +127,11 @@ impl EditorApp {
             .open_video(path, ctx, ass_text)
             .map_err(AppError::Media)?;
         // Drop the previous source first (cancels its background indexing).
+        self.stop_playback();
         self.video = video;
         self.video_path = Some(path.to_path_buf());
         self.record_video_for_current_subtitle(path);
+        self.shell.video_indexing_progress = None;
         self.shell.detach_video();
         self.transport.invalidate();
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
@@ -154,6 +157,7 @@ impl EditorApp {
     pub fn open_audio(&mut self, path: &Path, ctx: &egui::Context) -> Result<(), AppError> {
         if let Some(factory) = self.factory.as_mut() {
             let audio = factory.open_audio(path, ctx).map_err(AppError::Media)?;
+            self.stop_audio_only();
             self.audio = Some(audio);
             self.audio_path = Some(path.to_path_buf());
             self.vad_cache.clear();
@@ -208,26 +212,39 @@ impl EditorApp {
         serialize_ass(script)
     }
 
-    fn apply_meta(&mut self, meta: &VideoMeta, refined: bool) {
-        let keep = self
-            .shell
-            .playback
-            .as_ref()
-            .map_or(0, playback::PlaybackController::current_frame);
-        self.shell.attach_video(
-            meta.timecodes.clone(),
-            meta.frame_count,
-            meta.keyframes.clone(),
-            meta.width,
-            meta.height,
-        );
-        self.shell.set_video_sar(meta.sar.0, meta.sar.1);
+    fn apply_meta(&mut self, meta: &VideoMeta, position: Option<(i64, u32)>, refined: bool) {
         if refined && let Some(pb) = self.shell.playback.as_mut() {
-            pb.seek_frame(keep);
+            let (pts_ms, frame) =
+                position.unwrap_or_else(|| (pb.current_time_ms(), pb.current_frame()));
+            if self.shell.timecodes_path.is_none() {
+                self.shell.loaded_timecodes = Some(meta.timecodes.clone());
+            }
+            if self.shell.keyframes_path.is_none() {
+                self.shell.loaded_keyframes.clone_from(&meta.keyframes);
+            }
+            pb.replace_timeline(
+                meta.timecodes.clone(),
+                meta.frame_count,
+                self.shell.loaded_keyframes.clone(),
+                pts_ms,
+                frame,
+            );
+            if !self.video.presented_frame_exact(pb.current_frame()) {
+                self.transport.requested_frame = None;
+            }
+        } else {
+            self.shell.attach_video(
+                meta.timecodes.clone(),
+                meta.frame_count,
+                meta.keyframes.clone(),
+                meta.width,
+                meta.height,
+            );
+            self.transport.invalidate();
         }
+        self.shell.set_video_sar(meta.sar.0, meta.sar.1);
         self.refresh_markers(&meta.keyframes, &meta.timecodes);
         crate::dialogs_extra_bridge::sync_video_details_from_provider(self);
-        self.transport.invalidate();
     }
 
     fn refresh_markers(&mut self, keyframes: &[u32], tc: &Timecodes) {
@@ -256,29 +273,79 @@ impl EditorApp {
         self.shell.audio_markers = TimelineMarkerIndex::new(kf_ms, bounds);
     }
 
+    fn handle_audio_ready(&mut self, duration_ms: i64) {
+        self.shell.audio_indexing_progress = None;
+        let markers = std::mem::take(&mut self.shell.audio_markers);
+        self.shell.attach_audio(duration_ms, markers);
+        self.rebuild_markers();
+        if let Some(range) = self.transport.pending_audio.take() {
+            let start = self
+                .shell
+                .playback
+                .as_ref()
+                .filter(|pb| pb.is_playing())
+                .map_or(
+                    range.start_ms,
+                    playback::PlaybackController::current_time_ms,
+                );
+            let end = if range.end_ms <= range.start_ms {
+                duration_ms
+            } else {
+                range.end_ms
+            };
+            if start < end {
+                self.start_audio(start, end);
+            }
+        }
+        self.notify_status(format!("Audio ready ({} s)", duration_ms / 1_000));
+    }
+
     fn handle_media_event(&mut self, ev: MediaEvent) {
         match ev {
             MediaEvent::VideoReady(meta) => {
                 // Keep video_indexing_progress if exact background indexing is still in progress;
                 // only clear if no percentage was reported yet.
                 self.shell.video_indexing_progress = None;
-                self.apply_meta(&meta, false);
+                self.apply_meta(&meta, None, false);
                 self.notify_status(format!(
                     "Video ready: {}x{}, {} frames",
                     meta.width, meta.height, meta.frame_count
                 ));
             }
-            MediaEvent::VideoRefined(meta) => {
+
+            MediaEvent::VideoRefined {
+                meta,
+                position,
+                verified,
+            } => {
+                if verified {
+                    self.shell.video_indexing_progress = None;
+                }
+                self.apply_meta(&meta, position, true);
+            }
+            MediaEvent::VideoVerified => self.shell.video_indexing_progress = None,
+            MediaEvent::VideoVerificationFailed(reason) => {
                 self.shell.video_indexing_progress = None;
-                self.apply_meta(&meta, true);
+                let mut message = String::new();
+                if self.shell.catalog.format_into(
+                    "status-video-verification-failed",
+                    &[("reason", &reason)],
+                    &mut message,
+                ) {
+                    self.notify_error(message);
+                } else {
+                    self.notify_error(reason);
+                }
             }
-            MediaEvent::AudioReady { duration_ms } => {
-                self.shell.audio_indexing_progress = None;
-                let markers = std::mem::take(&mut self.shell.audio_markers);
-                self.shell.attach_audio(duration_ms, markers);
-                self.rebuild_markers();
-                self.notify_status(format!("Audio ready ({} s)", duration_ms / 1_000));
+            MediaEvent::VideoFrameNumbersChanged => {
+                self.notify_status(
+                    self.shell
+                        .catalog
+                        .get("status-video-frame-numbers-changed")
+                        .unwrap_or("status-video-frame-numbers-changed"),
+                );
             }
+            MediaEvent::AudioReady { duration_ms } => self.handle_audio_ready(duration_ms),
             MediaEvent::AudioDataChanged => self.shell.audio.invalidate_texture(),
             MediaEvent::HardwareFallback(reason) => {
                 let mut message = String::new();
@@ -335,6 +402,17 @@ impl EditorApp {
         for ev in events {
             self.handle_media_event(ev);
         }
+
+        self.shell.video.frame_accuracy = if self
+            .shell
+            .playback
+            .as_ref()
+            .is_some_and(|pb| !self.video.presented_frame_exact(pb.current_frame()))
+        {
+            ui_video::FrameAccuracy::Approximate
+        } else {
+            ui_video::FrameAccuracy::Exact
+        };
         self.vad_cache.poll();
         if self.audio_path.is_some()
             && self.shell.settings.audio.smart_timing
@@ -400,6 +478,10 @@ impl EditorApp {
 
     fn start_audio(&mut self, start_ms: i64, end_ms: i64) {
         if let Some(a) = self.audio.as_mut() {
+            if a.duration_ms() == 0 {
+                self.transport.pending_audio = Some(TimeRangeMs { start_ms, end_ms });
+                return;
+            }
             a.play(start_ms, end_ms);
             self.transport.audio_running = true;
             self.transport.audio_only_end_ms = Some(end_ms);
@@ -414,6 +496,7 @@ impl EditorApp {
             a.stop();
         }
         self.transport.audio_running = false;
+        self.transport.pending_audio = None;
         self.transport.audio_only_end_ms = None;
         if let Some(pb) = self.shell.playback.as_mut() {
             pb.pause();
@@ -474,6 +557,7 @@ impl EditorApp {
     }
 
     fn stop_audio_only(&mut self) {
+        self.transport.pending_audio = None;
         if let Some(a) = self.audio.as_mut() {
             a.stop();
         }
@@ -641,8 +725,13 @@ impl EditorApp {
                 self.transport.invalidate();
             }
             "video/close" => {
+                self.stop_playback();
+                self.video = Box::new(crate::DummyVideoProvider::new(2, 2, 1, 1));
                 self.shell.detach_video();
+                self.shell.video_indexing_progress = None;
                 self.video_path = None;
+                self.keyframe_ms.clear();
+                self.rebuild_markers();
             }
             "audio/close" => {
                 self.stop_playback();
@@ -753,6 +842,15 @@ impl EditorApp {
     /// Per-frame work after the UI was laid out: handle forwarded commands and panel actions,
     /// keep audio cursor / selection / video frame / subtitle script in sync.
     pub fn media_post_show(&mut self, ctx: &egui::Context, clock: &dyn Clock) {
+        if self.shell.video_indexing_progress.is_some()
+            && ctx.input(|i| {
+                i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::MouseWheel { .. }))
+            })
+        {
+            self.video.note_activity();
+        }
         self.handle_pending_commands(ctx, clock);
 
         if let Some(act) = self.shell.last_video_action.take() {
@@ -768,7 +866,10 @@ impl EditorApp {
             .playback
             .as_ref()
             .is_some_and(playback::PlaybackController::is_playing);
-        if self.transport.was_playing && !playing && self.transport.audio_running {
+        if self.transport.was_playing
+            && !playing
+            && (self.transport.audio_running || self.transport.pending_audio.is_some())
+        {
             self.stop_audio_only();
         }
         self.transport.was_playing = playing;
@@ -1026,6 +1127,62 @@ mod debounce_tests {
         fn now_ns(&self) -> u64 {
             self.0.load(Ordering::Relaxed)
         }
+    }
+
+    struct DelayedAudio {
+        duration_ms: Arc<AtomicU64>,
+        played: Arc<Mutex<Vec<TimeRangeMs>>>,
+    }
+
+    impl crate::media::AudioProvider for DelayedAudio {
+        fn sample_rate(&self) -> u32 {
+            48_000
+        }
+        fn channels(&self) -> u16 {
+            1
+        }
+        fn duration_ms(&self) -> i64 {
+            i64::try_from(self.duration_ms.load(Ordering::Relaxed)).expect("test duration")
+        }
+        fn read_mono_i16(&self, _: usize, _: usize, _: &mut Vec<i16>) {}
+        fn query_peaks_into(&self, _: i64, _: i64, _: usize, _: &mut Vec<audio_peaks::PeakBucket>) {
+        }
+        fn play(&mut self, start_ms: i64, end_ms: i64) {
+            self.played
+                .lock()
+                .expect("play calls")
+                .push(TimeRangeMs { start_ms, end_ms });
+        }
+    }
+
+    #[test]
+    fn early_audio_play_waits_for_pcm_and_stop_cancels_it() {
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(1));
+        let clock = ManualClock(AtomicU64::new(0));
+        let played = Arc::new(Mutex::new(Vec::new()));
+        let duration_ms = Arc::new(AtomicU64::new(0));
+        app.audio = Some(Box::new(DelayedAudio {
+            duration_ms: Arc::clone(&duration_ms),
+            played: Arc::clone(&played),
+        }));
+        app.play_range(25, 1000, &clock);
+        assert!(played.lock().expect("play calls").is_empty());
+        app.stop_playback();
+        duration_ms.store(2_000, Ordering::Relaxed);
+        app.handle_media_event(MediaEvent::AudioReady { duration_ms: 2_000 });
+        assert!(played.lock().expect("play calls").is_empty());
+
+        duration_ms.store(0, Ordering::Relaxed);
+        app.play_range(250, 1_000, &clock);
+        duration_ms.store(2_000, Ordering::Relaxed);
+        app.handle_media_event(MediaEvent::AudioReady { duration_ms: 2_000 });
+        assert_eq!(
+            *played.lock().expect("play calls"),
+            [TimeRangeMs {
+                start_ms: 250,
+                end_ms: 1_000
+            }]
+        );
     }
 
     struct SpyVideo {

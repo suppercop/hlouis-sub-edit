@@ -4,6 +4,8 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod frame_time_map;
+pub use frame_time_map::FrameTimeMap;
 pub mod keyframe_io;
 pub mod timecodes;
 

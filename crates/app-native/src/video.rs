@@ -136,7 +136,7 @@ impl NativeVideo {
         ass_text: String,
         gate: Arc<AudioGate>,
     ) -> Result<Self, String> {
-        Self::open_with_gpu(path, ctx, ass_text, gate, None)
+        Self::open_with_gpu(path, ctx, ass_text, gate, None, false)
     }
 
     pub(crate) fn open_with_gpu(
@@ -145,10 +145,17 @@ impl NativeVideo {
         ass_text: String,
         gate: Arc<AudioGate>,
         gpu: Option<egui_wgpu::RenderState>,
+        instant_open: bool,
     ) -> Result<Self, String> {
-        let handle =
-            VideoPlayerHandle::spawn_inner(ass_text, false, 2_048, ctx.clone(), gpu.is_some())
-                .map_err(|e| e.to_string())?;
+        let handle = VideoPlayerHandle::spawn_inner(
+            ass_text,
+            false,
+            2_048,
+            ctx.clone(),
+            gpu.is_some(),
+            instant_open,
+        )
+        .map_err(|e| e.to_string())?;
         handle.open_video(path.to_path_buf())?;
         let timecodes =
             Timecodes::from_cfr(24_000, 1_001).map_err(|e| format!("timecodes: {e}"))?;
@@ -180,6 +187,26 @@ impl NativeVideo {
         self.keyframes.clone_from(&meta.keyframes);
         Some(meta)
     }
+
+    fn refine(
+        &mut self,
+        info: &VideoInfo,
+        position: Option<(i64, u32)>,
+        verified: bool,
+        out: &mut Vec<MediaEvent>,
+    ) {
+        if let Some(meta) = self.adopt(info) {
+            // Keep the existing pixels while the decoder confirms the frame on the new timeline.
+            if let Some(frame) = &mut self.latest {
+                frame.exact = false;
+            }
+            out.push(MediaEvent::VideoRefined {
+                meta,
+                position,
+                verified,
+            });
+        }
+    }
 }
 
 impl VideoProvider for NativeVideo {
@@ -206,6 +233,14 @@ impl VideoProvider for NativeVideo {
     }
     fn presented_frame(&self) -> Option<u32> {
         u32::try_from(self.latest.as_ref()?.frame_index).ok()
+    }
+    fn presented_frame_exact(&self, frame: u32) -> bool {
+        self.latest
+            .as_ref()
+            .is_some_and(|f| f.exact && f.frame_index == frame as usize)
+    }
+    fn note_activity(&mut self) {
+        self.handle.note_activity();
     }
     fn frame_texture(&self, _frame: u32) -> Option<egui::TextureId> {
         self.latest.as_ref()?.yuv.as_ref()?;
@@ -254,9 +289,22 @@ impl VideoProvider for NativeVideo {
                         )));
                     }
                 }
-                PlayerEvent::ExactReady { info } => {
-                    if let Some(meta) = self.adopt(&info) {
-                        out.push(MediaEvent::VideoRefined(meta));
+
+                PlayerEvent::PacketReady { info, position } => {
+                    self.refine(&info, Some(position), false, out);
+                }
+                PlayerEvent::VerifiedFrameNumbersChanged => {
+                    out.push(MediaEvent::VideoFrameNumbersChanged);
+                }
+                PlayerEvent::ExactReady {
+                    info,
+                    position,
+                    timeline_unchanged,
+                } => {
+                    if timeline_unchanged {
+                        out.push(MediaEvent::VideoVerified);
+                    } else {
+                        self.refine(&info, position, true, out);
                     }
                 }
                 PlayerEvent::ExactIndexing {
@@ -284,11 +332,7 @@ impl VideoProvider for NativeVideo {
                     out.push(MediaEvent::Error(format!("Audio index failed: {msg}")));
                 }
                 PlayerEvent::ExactIndexFailed(msg) => {
-                    // Audio is indexed first and independently: a video index failure leaves the
-                    // audio gate alone.
-                    out.push(MediaEvent::Error(format!(
-                        "Frame-exact index failed ({msg}); seeking stays approximate"
-                    )));
+                    out.push(MediaEvent::VideoVerificationFailed(msg));
                 }
                 PlayerEvent::HardwareFallback(reason) => {
                     out.push(MediaEvent::HardwareFallback(reason));

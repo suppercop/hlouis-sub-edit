@@ -695,10 +695,12 @@ impl SpikeApp {
                     eta_secs,
                 };
             }
-            PlayerEvent::ExactReady { info } => {
+            PlayerEvent::ExactReady { info, .. } => {
                 self.clear_exact_phase_ui(IndexPhase::Video);
                 self.video_info = Some(info);
             }
+            PlayerEvent::PacketReady { info, .. } => self.video_info = Some(info),
+            PlayerEvent::VerifiedFrameNumbersChanged => {}
             PlayerEvent::ExactAudioReady => {
                 self.clear_exact_phase_ui(IndexPhase::Audio);
             }
@@ -2612,6 +2614,8 @@ mod tests {
 
     fn make_ready_frame(frame_index: usize, pts_ms: i64) -> ReadyFrame {
         ReadyFrame {
+            exact: true,
+            source_pts: None,
             generation: 1,
             frame_index,
             pts_ms,

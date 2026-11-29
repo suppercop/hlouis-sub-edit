@@ -1,4 +1,4 @@
-//! Persistent `BestSource` index cache: one entry per video keyed by path + size + mtime + a
+//! Persistent `BestSource` index cache: entries keyed by size + mtime + a
 //! partial content hash, in the app cache directory, with a size limit and LRU cleanup.
 
 use crate::bestsource::IndexCache;
@@ -65,19 +65,16 @@ impl IndexStore {
 
     /// Stable key for `video`: changes when the file is replaced, resized, touched or edited.
     pub fn key_for(video: &Path) -> io::Result<String> {
-        let abs = fs::canonicalize(video).unwrap_or_else(|_| video.to_path_buf());
-        let meta = fs::metadata(&abs)?;
+        let mut f = File::open(video)?;
+        let meta = f.metadata()?;
         let size = meta.len();
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos());
+        let mtime = match meta.modified()?.duration_since(UNIX_EPOCH) {
+            Ok(d) => i128::try_from(d.as_nanos()).unwrap_or(i128::MAX),
+            Err(e) => -i128::try_from(e.duration().as_nanos()).unwrap_or(i128::MAX),
+        };
         let mut h = Fnv::new();
-        h.write(abs.to_string_lossy().to_lowercase().as_bytes());
         h.write(&size.to_le_bytes());
         h.write(&mtime.to_le_bytes());
-        let mut f = File::open(&abs)?;
         let mut buf = vec![0u8; usize::try_from(SAMPLE).unwrap_or(65_536)];
         for off in [0, size / 2, size.saturating_sub(SAMPLE)] {
             f.seek(SeekFrom::Start(off))?;
@@ -231,7 +228,7 @@ mod tests {
     }
 
     #[test]
-    fn key_changes_with_path_size_mtime_and_header_bytes() {
+    fn key_tracks_content_size_and_mtime_across_rename() {
         let d = tmp("key");
         let f = d.join("a.mkv");
         fs::write(&f, vec![1u8; 200_000]).unwrap();
@@ -267,17 +264,10 @@ mod tests {
         let k_size = IndexStore::key_for(&f).unwrap();
         assert_ne!(k_hdr, k_size);
 
-        // 4. Path change (identical bytes & mtime at sibling path).
+        // 4. A move keeps the same key.
         let f2 = d.join("b.mkv");
-        fs::write(&f2, &data).unwrap();
-        let m2 = fs::metadata(&f).unwrap().modified().unwrap();
-        File::options()
-            .write(true)
-            .open(&f2)
-            .unwrap()
-            .set_modified(m2)
-            .unwrap();
-        assert_ne!(k_size, IndexStore::key_for(&f2).unwrap());
+        fs::rename(&f, &f2).unwrap();
+        assert_eq!(k_size, IndexStore::key_for(&f2).unwrap());
     }
 
     #[test]

@@ -42,6 +42,8 @@ pub struct ReadyFrame {
     pub generation: u64,
     pub frame_index: usize,
     pub pts_ms: i64,
+    pub source_pts: Option<i64>,
+    pub exact: bool,
     pub width: u32,
     pub height: u32,
     /// RGBA8 for software frames, or packed Y, UV and the overlay for hardware frames.
@@ -76,8 +78,15 @@ pub enum PlayerEvent {
         eta_secs: Option<u64>,
     },
     /// The frame-exact video provider took over; frame count/timestamps/keyframes may be refined.
+    PacketReady {
+        info: VideoInfo,
+        position: (i64, u32),
+    },
+    VerifiedFrameNumbersChanged,
     ExactReady {
         info: VideoInfo,
+        timeline_unchanged: bool,
+        position: Option<(i64, u32)>,
     },
     /// Background audio index finished (or no audio track exists).
     ExactAudioReady,
@@ -103,6 +112,7 @@ pub struct VideoPlayerHandle {
     recycle_tx: mpsc::Sender<Vec<u8>>,
     latest_open_id: Arc<AtomicU64>,
     active_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    activity: Arc<Mutex<Option<Instant>>>,
     queued_frames: Arc<AtomicUsize>,
     worker_dead_reported: AtomicBool,
     join_handle: Option<JoinHandle<()>>,
@@ -122,6 +132,7 @@ impl VideoPlayerHandle {
             index_cache_max_mb,
             ctx,
             false,
+            false,
         )
     }
 
@@ -131,11 +142,14 @@ impl VideoPlayerHandle {
         index_cache_max_mb: u64,
         ctx: egui::Context,
         hardware: bool,
+        instant_open: bool,
     ) -> anyhow::Result<Self> {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (evt_tx, evt_rx) = mpsc::channel();
         let (recycle_tx, recycle_rx) = mpsc::channel();
         let latest_open_id = Arc::new(AtomicU64::new(0));
+        let activity = Arc::new(Mutex::new(None));
+        let worker_activity = Arc::clone(&activity);
         let queued_frames = Arc::new(AtomicUsize::new(0));
 
         let open_id_clone = Arc::clone(&latest_open_id);
@@ -155,6 +169,8 @@ impl VideoPlayerHandle {
                     index_cache_max_mb,
                     &ctx,
                     hardware,
+                    instant_open,
+                    worker_activity,
                 );
             })
             .map_err(|err| anyhow::anyhow!("failed to spawn video worker thread: {err}"))?;
@@ -166,8 +182,13 @@ impl VideoPlayerHandle {
             latest_open_id,
             active_cancel: Mutex::new(None),
             queued_frames,
+            activity,
             worker_dead_reported: AtomicBool::new(false),
-            join_handle: Some(join_handle),
+            join_handle: if instant_open {
+                None
+            } else {
+                Some(join_handle)
+            },
         })
     }
 
@@ -236,6 +257,13 @@ impl VideoPlayerHandle {
         let _ = self.recycle_tx.send(buf);
     }
 
+    pub(crate) fn note_activity(&self) {
+        *self
+            .activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+    }
+
     /// Signals cancellation for the currently active indexing operation (if any).
     pub fn cancel_indexing(&self) {
         let guard = self
@@ -267,6 +295,7 @@ const MAX_CLEAN_PAUSED_FRAMES: usize = 4;
 
 struct CleanPausedFrame {
     frame_index: usize,
+    source_pts: Option<i64>,
     pts_ms: i64,
     width: u32,
     height: u32,
@@ -282,6 +311,11 @@ struct WorkerState {
     audio_reported: bool,
     renderer: Option<AssSubRenderer>,
     ass_script: AssContent,
+    instant_open: bool,
+    activity: Arc<Mutex<Option<Instant>>>,
+    displayed_pts: Option<i64>,
+    displayed_pts_ns: Option<i64>,
+    displayed_exact: bool,
     current_frame: usize,
     playing: bool,
     loop_playback: bool,
@@ -385,6 +419,7 @@ impl WorkerState {
             return Ok(None);
         };
         let t_decode = Instant::now();
+        let source_pts = video.presentation_ns(frame_index);
         let display = match video.decode_d3d11(frame_index) {
             Ok(Some(frame)) => frame,
             Ok(None) => return Ok(None),
@@ -427,6 +462,8 @@ impl WorkerState {
             generation: self.generation,
             frame_index,
             pts_ms,
+            source_pts,
+            exact: true,
             width,
             height,
             rgba,
@@ -443,6 +480,9 @@ impl WorkerState {
         evt_tx: &mpsc::Sender<PlayerEvent>,
     ) -> Result<ReadyFrame, String> {
         self.pause_preindex_for_activity();
+        if let Some(video) = &self.video {
+            video.note_activity();
+        }
         if let Some(frame) = self.render_hardware(frame_index, evt_tx)? {
             return Ok(frame);
         }
@@ -455,10 +495,17 @@ impl WorkerState {
         } else {
             None
         };
-        let (pts_ms, width, height, decode_ms) = if let Some(clean) = cached {
+        let (pts_ms, source_pts, width, height, exact, decode_ms) = if let Some(clean) = cached {
             rgba.clear();
             rgba.extend_from_slice(&clean.rgba);
-            let out = (clean.pts_ms, clean.width, clean.height, 0.0);
+            let out = (
+                clean.pts_ms,
+                clean.source_pts,
+                clean.width,
+                clean.height,
+                true,
+                0.0,
+            );
             self.clean_paused_cache.push_back(clean);
             out
         } else {
@@ -485,7 +532,9 @@ impl WorkerState {
                 }
             };
             let decode_ms = t_decode.elapsed().as_secs_f32() * 1000.0;
-            if cache_clean {
+            let source_pts = video.presentation_ns(frame_index);
+            let exact = video.decoded_frame_exact(frame_index);
+            if cache_clean && exact {
                 let buf = if self.clean_paused_cache.len() >= MAX_CLEAN_PAUSED_FRAMES {
                     if let Some(mut evicted) = self.clean_paused_cache.pop_front() {
                         evicted.rgba.clear();
@@ -499,13 +548,14 @@ impl WorkerState {
                 };
                 self.clean_paused_cache.push_back(CleanPausedFrame {
                     frame_index,
+                    source_pts,
                     pts_ms,
                     width,
                     height,
                     rgba: buf,
                 });
             }
-            (pts_ms, width, height, decode_ms)
+            (pts_ms, source_pts, width, height, exact, decode_ms)
         };
 
         let t_render = Instant::now();
@@ -524,6 +574,8 @@ impl WorkerState {
             generation: self.generation,
             frame_index,
             pts_ms,
+            source_pts,
+            exact,
             width,
             height,
             rgba,
@@ -591,6 +643,8 @@ fn worker_loop(
     index_cache_max_mb: u64,
     ctx: &egui::Context,
     hardware: bool,
+    instant_open: bool,
+    activity: Arc<Mutex<Option<Instant>>>,
 ) {
     let mut state = WorkerState {
         video: None,
@@ -599,6 +653,11 @@ fn worker_loop(
         audio_reported: false,
         renderer: None,
         ass_script: AssContent::Memory(initial_ass.to_owned()),
+        instant_open,
+        activity,
+        displayed_pts: None,
+        displayed_pts_ns: None,
+        displayed_exact: false,
         current_frame: 0,
         playing: false,
         loop_playback: false,
@@ -734,6 +793,9 @@ fn step_playback(
     match state.render_frame(next_frame, false, evt_tx) {
         Ok(frame) => {
             state.current_frame = next_frame;
+            state.displayed_pts = Some(frame.pts_ms);
+            state.displayed_pts_ns = frame.source_pts;
+            state.displayed_exact = frame.exact;
             queued_frames.fetch_add(1, Ordering::Relaxed);
             let _ = evt_tx.send(PlayerEvent::Frame(frame));
             ctx.request_repaint();
@@ -775,6 +837,10 @@ fn handle_open_video(
         return;
     }
     let opts = HybridOptions {
+        activity: state.instant_open.then(|| Arc::clone(&state.activity)),
+        cancel: state.instant_open.then(|| Arc::clone(cancel)),
+        instant_open: state.instant_open,
+        index_audio: !state.instant_open,
         store: configured_store(state.index_cache_max_mb),
         ..HybridOptions::default()
     };
@@ -804,6 +870,9 @@ fn handle_open_video(
             state.hardware_failed = false;
             state.audio_reported = false;
             state.current_video_path = Some(path.to_path_buf());
+            state.displayed_pts = None;
+            state.displayed_pts_ns = None;
+            state.displayed_exact = false;
             state.current_frame = 0;
             state.preindex_attempted = false;
             let _ = evt_tx.send(PlayerEvent::VideoReady { info, file_name });
@@ -877,18 +946,62 @@ fn poll_exact_index(
         return;
     }
 
-    let Some(video) = state.video.as_mut() else {
-        return;
-    };
+    let target_before_packet = video.info().frame_pts_ms.get(state.current_frame).copied();
+    match video.poll_packet_map() {
+        Ok(true) => {
+            let info = video.info().clone();
+            let pts_ms = if state.displayed_exact {
+                state.displayed_pts
+            } else {
+                target_before_packet
+            }
+            .unwrap_or(0);
+            let ns = state.displayed_pts_ns.filter(|_| state.displayed_exact);
+            let position = (
+                pts_ms,
+                remap_position(video, &info, state.current_frame, pts_ms, ns),
+            );
+            state.clear_clean_paused();
+            state.discard_lookahead();
+            let _ = evt_tx.send(PlayerEvent::PacketReady { info, position });
+            ctx.request_repaint();
+            return;
+        }
+        Ok(false) => {}
+        Err(e) => {
+            let _ = evt_tx.send(PlayerEvent::ProviderNotice(e.to_string()));
+            ctx.request_repaint();
+        }
+    }
+    let had_packets = video.kind() == media::ProviderKind::Quick && video.time_map().is_some();
     match video.poll_upgrade() {
         UpgradeStatus::Switched => {
             let info = video.info().clone();
+            let frame_numbers_changed = had_packets && !video.verified_frame_numbers_match();
+
+            let timeline_unchanged = state.displayed_exact && video.verified_timeline_matches();
             let still_indexing = video.is_indexing();
+            let pts_ms = state.displayed_pts.unwrap_or(0);
+            let mapped = remap_position(
+                video,
+                &info,
+                state.current_frame,
+                pts_ms,
+                state.displayed_pts_ns,
+            );
             state.clear_clean_paused();
             state.discard_lookahead();
-            state.current_frame = state.current_frame.min(info.num_frames.saturating_sub(1));
-            let _ = evt_tx.send(PlayerEvent::ExactReady { info });
-            if !state.playing {
+            if state.instant_open && frame_numbers_changed {
+                let _ = evt_tx.send(PlayerEvent::VerifiedFrameNumbersChanged);
+            }
+            state.current_frame = mapped as usize;
+            let position = state.instant_open.then_some((pts_ms, mapped));
+            let _ = evt_tx.send(PlayerEvent::ExactReady {
+                info,
+                position,
+                timeline_unchanged,
+            });
+            if !state.playing && !state.instant_open {
                 state.generation = state.generation.wrapping_add(1);
                 emit_seek_frame(state, state.current_frame, evt_tx, queued_frames, ctx);
             }
@@ -928,6 +1041,30 @@ fn poll_exact_index(
             ctx.request_repaint();
         }
     }
+}
+
+fn remap_position(
+    video: &HybridVideo,
+    info: &VideoInfo,
+    old: usize,
+    ms: i64,
+    ns: Option<i64>,
+) -> u32 {
+    let fallback = app_core::transport::timecodes_for(
+        &info.frame_pts_ms,
+        u64::try_from(info.fps_num).unwrap_or(24_000),
+        u64::try_from(info.fps_den).unwrap_or(1_001),
+    )
+    .map_or(0, |tc| {
+        tc.time_ms_to_frame(ms, keyframes::TimeType::Exact) as usize
+    })
+    .min(info.num_frames.saturating_sub(1));
+    let frame = if let (Some(ns), Some(map)) = (ns, video.time_map()) {
+        map.remap(old, ns, fallback)
+    } else {
+        fallback
+    };
+    u32::try_from(frame).unwrap_or(u32::MAX)
 }
 
 fn manage_preindexer(
@@ -1131,6 +1268,9 @@ fn emit_seek_frame(
     match ready {
         Ok(frame) => {
             state.current_frame = target;
+            state.displayed_pts = Some(frame.pts_ms);
+            state.displayed_pts_ns = frame.source_pts;
+            state.displayed_exact = frame.exact;
             queued_frames.fetch_add(1, Ordering::Relaxed);
             let _ = evt_tx.send(PlayerEvent::Frame(frame));
         }

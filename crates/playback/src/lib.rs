@@ -188,6 +188,32 @@ impl PlaybackController {
         self.keyframes = keyframes;
     }
 
+    /// Replaces provisional timing while keeping the playback state, master
+    /// clock and user-selected range attached to the same media times.
+    pub fn replace_timeline(
+        &mut self,
+        timecodes: Timecodes,
+        total_frames: u32,
+        keyframes: Vec<u32>,
+        pts_ms: i64,
+        frame: u32,
+    ) {
+        let old_end = self
+            .timecodes
+            .frame_to_time_ms(self.total_frames.saturating_sub(1), TimeType::Exact);
+        self.timecodes = timecodes;
+        self.total_frames = total_frames.max(1);
+        self.set_keyframes(keyframes);
+        self.current_frame = frame.min(self.total_frames.saturating_sub(1));
+        self.current_time_ms = pts_ms;
+        self.pending_scrub_frame = None;
+        if self.range_end_ms == old_end {
+            self.range_end_ms = self
+                .timecodes
+                .frame_to_time_ms(self.total_frames - 1, TimeType::Exact);
+        }
+    }
+
     /// Converts a timestamp in milliseconds to the nearest 0-based frame index.
     #[must_use]
     pub fn frame_for_time_ms(&self, ms: i64) -> u32 {

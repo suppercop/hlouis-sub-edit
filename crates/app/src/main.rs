@@ -138,6 +138,9 @@ fn is_media(p: &Path) -> bool {
 }
 
 fn main() -> anyhow::Result<()> {
+    if media::dispatch_verify_helper()? {
+        return Ok(());
+    }
     // Treat an unsupported QoS API as a scheduling hint failure. Startup can continue.
     let _ = media::set_current_process_high_qos();
     let _ = media::set_current_thread_eco_qos(false);

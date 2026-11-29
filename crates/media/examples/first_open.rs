@@ -187,6 +187,7 @@ fn main() {
         index_audio: true,
         store: Some(store),
         priority: ThreadPriority::BelowNormal,
+        ..HybridOptions::default()
     };
     let mut buf = Vec::new();
     let t = Instant::now();

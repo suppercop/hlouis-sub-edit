@@ -40,7 +40,17 @@ pub enum MediaEvent {
     /// The video source is ready: attach it to the playback controller.
     VideoReady(VideoMeta),
     /// A frame-exact index replaced the fast-open source: refresh timing metadata in place.
-    VideoRefined(VideoMeta),
+    VideoRefined {
+        meta: VideoMeta,
+        position: Option<(i64, u32)>,
+        verified: bool,
+    },
+    /// The decoded pass verified the existing timeline.
+    VideoVerified,
+    /// The decoded pass failed, leaving the current preview usable.
+    VideoVerificationFailed(String),
+    /// The decoded timeline changed the packet-derived frame numbering.
+    VideoFrameNumbersChanged,
     /// Decoded audio is available with this total duration.
     AudioReady { duration_ms: i64 },
     /// More decoded audio became available: redraw waveform/spectrum.
@@ -69,6 +79,12 @@ pub trait VideoProvider {
     fn presented_frame(&self) -> Option<u32> {
         None
     }
+    /// Whether the requested frame is currently presented with an exact number.
+    fn presented_frame_exact(&self, _frame: u32) -> bool {
+        true
+    }
+    /// Reports foreground interaction to the background verifier.
+    fn note_activity(&mut self) {}
     /// Native texture of the composited video frame, when the provider renders on the GPU.
     fn frame_texture(&self, _frame: u32) -> Option<egui::TextureId> {
         None

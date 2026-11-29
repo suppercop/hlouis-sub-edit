@@ -2,11 +2,13 @@
 
 use crate::bestsource::{BestSourceAudio, BestSourceOptions, BestSourceProvider, track_types};
 use crate::ffi::bestsource::PartialIndex;
+use crate::ffi::bestsource::{PacketScan, scan_packets};
 use crate::ffi::win::{
     ThreadPriority, has_no_seek_penalty, set_current_thread_eco_qos, set_current_thread_priority,
 };
 use crate::index_store::IndexStore;
 use crate::quick::QuickVideo;
+use crate::verify;
 use crate::{FfmsVideo, MediaError, VideoInfo};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -60,6 +62,36 @@ pub trait VideoProvider: Send {
 
     /// Static metadata, timestamps and keyframe indices.
     fn info(&self) -> &VideoInfo;
+    /// PTS of a just-decoded or indexed frame in nanoseconds.
+    fn presentation_ns(&self, frame: usize) -> Option<i64> {
+        self.time_map()?
+            .pts_ns
+            .get(frame)
+            .copied()
+            .filter(|&pts| pts != i64::MIN)
+    }
+    /// Absolute stream selected by a native decoder.
+    fn selected_track(&self) -> Option<i32> {
+        None
+    }
+    /// Presentation timeline when a complete packet or decoded index exists.
+    fn time_map(&self) -> Option<&keyframes::FrameTimeMap> {
+        None
+    }
+    /// Enables instant-open keyframe seek previews.
+    fn enable_keyframe_preview(&mut self) -> Result<(), MediaError> {
+        Ok(())
+    }
+    /// Installs packet timestamps in the input stream time base.
+    fn apply_packet_map(
+        &mut self,
+        _map: keyframes::FrameTimeMap,
+        _pts: &[i64],
+        _time_base: (i32, i32),
+    ) -> Result<bool, MediaError> {
+        Ok(false)
+    }
+
     /// Indexed D3D11VA display frames, if this provider has a complete software index.
     fn decode_d3d11(
         &mut self,
@@ -78,6 +110,11 @@ pub trait VideoProvider: Send {
     /// indexing, frames already covered by the partial index return `true`).
     fn is_frame_exact_at(&self, _frame_index: usize) -> bool {
         self.is_frame_exact()
+    }
+
+    /// Whether the most recent decode actually reached the exact requested frame.
+    fn decoded_frame_exact(&self, frame: usize) -> bool {
+        self.is_frame_exact_at(frame)
     }
 
     /// Decodes frame `frame_index` to RGBA8 (`width * height * 4`) in `out_rgba`, reusing its
@@ -238,6 +275,12 @@ pub struct HybridOptions {
     pub index_audio: bool,
     /// Persistent cache; when it already holds an index the exact path opens directly.
     pub store: Option<IndexStore>,
+    /// Use a packet pass and streaming audio in the native editor.
+    pub instant_open: bool,
+    /// Shared native open cancellation token, including background passes.
+    /// Foreground input timestamps shared with an isolated verifier.
+    pub activity: Option<Arc<Mutex<Option<Instant>>>>,
+    pub cancel: Option<Arc<AtomicBool>>,
     /// Priority of the indexing thread.
     pub priority: ThreadPriority,
 }
@@ -250,6 +293,9 @@ impl Default for HybridOptions {
             audio_track: -1,
             index_audio: true,
             store: IndexStore::default_location(),
+            instant_open: false,
+            activity: None,
+            cancel: None,
             priority: ThreadPriority::BelowNormal,
         }
     }
@@ -327,6 +373,10 @@ enum AudioResult {
 /// 5. Any `BestSource` / `QuickVideo` error falls back cleanly with a visible message.
 pub struct HybridVideo {
     active: Box<dyn VideoProvider>,
+    verified_timeline_matches: bool,
+    verified_frame_numbers_match: bool,
+    packet_pending: Option<Receiver<Result<PacketScan, MediaError>>>,
+    activity: Arc<Mutex<Option<Instant>>>,
     video_pending: Option<Receiver<Result<BestSourceProvider, MediaError>>>,
     audio_pending: Option<Receiver<AudioResult>>,
     audio: Option<BestSourceAudio>,
@@ -358,28 +408,15 @@ impl HybridVideo {
         cancel: &AtomicBool,
         on_progress: impl FnMut(i64, i64),
     ) -> Result<Self, MediaError> {
-        let mut bs_opts = opts.bestsource.clone();
-        if let Some(store) = &opts.store {
-            bs_opts.cache = store
-                .cache_for(path)
-                .map_err(|e| MediaError::BestSource(format!("index cache: {e}")))?;
-        }
-        let mut audio_opts = bs_opts.clone();
-        audio_opts.track = opts.audio_track;
-        audio_opts.threads = if bs_opts.threads > 0 {
-            bs_opts.threads.min(4)
-        } else {
-            background_decode_threads().min(4)
-        };
-        if bs_opts.threads <= 0 {
-            bs_opts.threads = background_decode_threads();
-        }
-
+        let (bs_opts, audio_opts) = index_options(path, opts)?;
         let progress = Arc::new(Shared {
             audio: PhaseProgress::new(),
             video: PhaseProgress::new(),
         });
-        let bg_cancel = Arc::new(AtomicBool::new(false));
+        let bg_cancel = opts
+            .cancel
+            .clone()
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         let mut cached_audio: Option<BestSourceAudio> = None;
 
         if let Some(store) = &opts.store
@@ -396,12 +433,14 @@ impl HybridVideo {
                     bg_cancel,
                 );
             }
-            cached_audio = salvage_cached_audio(store, path, opts.index_audio, &audio_opts);
+            if !opts.instant_open || opts.index_audio {
+                cached_audio = salvage_cached_audio(store, path, opts.index_audio, &audio_opts);
+            }
         }
 
         let partial = PartialIndex::new()?;
         let quick_threads = bs_opts.threads.min(4);
-        let (active, fallback_notice) = open_fast_provider(
+        let (mut active, fallback_notice) = open_fast_provider(
             path,
             opts.fast,
             bs_opts.track,
@@ -411,19 +450,30 @@ impl HybridVideo {
             on_progress,
         )?;
 
+        if opts.instant_open {
+            active.enable_keyframe_preview()?;
+        }
+        let (packet_tx, packet_rx) = mpsc::channel();
+        let track = active.selected_track().unwrap_or(bs_opts.track);
+        let activity = opts
+            .activity
+            .clone()
+            .unwrap_or_else(|| Arc::new(Mutex::new(None)));
         let (vtx, vrx) = mpsc::channel();
         let (atx, arx) = mpsc::channel();
-        let index_audio = opts.index_audio;
         let worker = spawn_index_worker(WorkerArgs {
             path: path.to_path_buf(),
+            verify_threads: verification_threads(active.info(), bs_opts.threads),
             bs_opts,
             audio_opts,
-            index_audio,
-            skip_video: false,
+            index_audio: opts.index_audio,
+            packet: (opts.instant_open && track >= 0).then_some((track, packet_tx)),
+            activity: Arc::clone(&activity),
+            isolate: opts.instant_open && verify::available(),
             skip_audio: cached_audio.is_some(),
             priority: opts.priority,
             store: opts.store.clone(),
-            partial: Some(partial.clone()),
+            partial: (!opts.instant_open).then(|| partial.clone()),
             bg_cancel: Arc::clone(&bg_cancel),
             progress: Arc::clone(&progress),
             vtx: Some(vtx),
@@ -432,15 +482,15 @@ impl HybridVideo {
 
         Ok(Self {
             active,
+            verified_frame_numbers_match: true,
+            verified_timeline_matches: false,
+            packet_pending: opts.instant_open.then_some(packet_rx),
+            activity,
             video_pending: Some(vrx),
-            audio_pending: if cached_audio.is_some() {
-                None
-            } else {
-                Some(arx)
-            },
+            audio_pending: (cached_audio.is_none() && opts.index_audio).then_some(arx),
             audio_status: if cached_audio.is_some() {
                 AudioState::Ready
-            } else if index_audio {
+            } else if opts.index_audio {
                 AudioState::Pending
             } else {
                 AudioState::NoAudio
@@ -488,7 +538,10 @@ impl HybridVideo {
                             bs_opts: opts.bestsource.clone(),
                             audio_opts: audio_opts.clone(),
                             index_audio: true,
-                            skip_video: true,
+                            packet: None,
+                            activity: Arc::new(Mutex::new(None)),
+                            verify_threads: 0,
+                            isolate: false,
                             skip_audio: false,
                             priority: opts.priority,
                             store: opts.store.clone(),
@@ -510,6 +563,10 @@ impl HybridVideo {
 
         Ok(Self {
             active: Box::new(bs),
+            verified_frame_numbers_match: true,
+            verified_timeline_matches: false,
+            packet_pending: None,
+            activity: Arc::new(Mutex::new(None)),
             video_pending: None,
             audio_pending,
             audio,
@@ -524,6 +581,73 @@ impl HybridVideo {
             fallback_notice: None,
             runtime_fallback_error: None,
         })
+    }
+
+    /// Poll the packet-only pass. Risky streams retain the quick preview until verified.
+    pub fn poll_packet_map(&mut self) -> Result<bool, MediaError> {
+        let Some(rx) = &self.packet_pending else {
+            return Ok(false);
+        };
+        let scan = match rx.try_recv() {
+            Ok(result) => {
+                self.packet_pending = None;
+                result?
+            }
+            Err(TryRecvError::Empty) => return Ok(false),
+            // No quick video stream was available when the FFMS2 fallback opened.
+            Err(TryRecvError::Disconnected) => {
+                self.packet_pending = None;
+                return Ok(false);
+            }
+        };
+        let mut packets = scan.packets;
+        if packets.is_empty() {
+            return Err(MediaError::BestSource(
+                "packet scan returned no video frames".to_owned(),
+            ));
+        }
+        if !scan.trusted || packets.iter().any(|packet| packet.pts == i64::MIN) {
+            return Ok(false);
+        }
+        packets.sort_unstable_by_key(|p| (p.pts, p.dts, p.position));
+        if packets.windows(2).any(|pair| pair[0].pts == pair[1].pts) {
+            return Ok(false);
+        }
+        let pts: Vec<_> = packets.iter().map(|p| p.pts).collect();
+        let (num, den) = scan.time_base;
+        if num <= 0 || den <= 0 {
+            return Err(MediaError::InvalidMetadata);
+        }
+        let map = keyframes::FrameTimeMap {
+            pts_ns: pts
+                .iter()
+                .map(|&t| crate::timestamp_ns(t, num, den))
+                .collect(),
+            keyframes: packets
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| p.key.then_some(i))
+                .collect(),
+            duration_ns: scan.duration_ns,
+        };
+        self.active.apply_packet_map(map, &pts, scan.time_base)
+    }
+
+    /// Whether verification kept the packet-derived frame numbers.
+    #[must_use]
+    pub fn verified_frame_numbers_match(&self) -> bool {
+        self.verified_frame_numbers_match
+    }
+
+    /// Whether verification left the packet-derived timeline unchanged.
+    #[must_use]
+    pub fn verified_timeline_matches(&self) -> bool {
+        self.verified_timeline_matches
+    }
+
+    /// The verifier yields briefly while foreground interaction is recent.
+    pub fn note_activity(&self) {
+        *self.activity.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
     }
 
     /// Whether background indexing (video or audio) is still running.
@@ -607,6 +731,10 @@ impl HybridVideo {
                 ));
             }
             Ok(Ok(bs)) => {
+                if let (Some(packet), Some(verified)) = (self.active.time_map(), bs.time_map()) {
+                    self.verified_timeline_matches = packet.agrees_with(verified);
+                    self.verified_frame_numbers_match = packet.pts_ns == verified.pts_ns;
+                }
                 self.active = Box::new(bs);
                 self.partial = None;
                 if let Some(store) = &self.store {
@@ -848,7 +976,10 @@ struct WorkerArgs {
     bs_opts: BestSourceOptions,
     audio_opts: BestSourceOptions,
     index_audio: bool,
-    skip_video: bool,
+    packet: Option<(i32, mpsc::Sender<Result<PacketScan, MediaError>>)>,
+    activity: Arc<Mutex<Option<Instant>>>,
+    verify_threads: i32,
+    isolate: bool,
     skip_audio: bool,
     priority: ThreadPriority,
     store: Option<IndexStore>,
@@ -898,18 +1029,37 @@ fn run_audio_phase(args: &WorkerArgs) {
     }
 }
 
+fn verification_threads(info: &VideoInfo, configured: i32) -> i32 {
+    // Four threads bound the competing work on HD. The measured 4K pass benefits
+    // from using up to eight, while Windows continues to schedule it as background work.
+    let pixels = u64::from(info.width) * u64::from(info.height);
+    configured.min(if pixels > 1920 * 1080 { 8 } else { 4 })
+}
+
 fn run_video_phase(args: &WorkerArgs) -> Option<Result<BestSourceProvider, MediaError>> {
-    if args.skip_video || args.bg_cancel.load(Ordering::Relaxed) {
+    if args.vtx.is_none() || args.bg_cancel.load(Ordering::Relaxed) {
         return None;
     }
     args.progress.video.start();
-    let res = BestSourceProvider::open_with_partial_and_progress(
-        &args.path,
-        &args.bs_opts,
-        args.partial.as_ref(),
-        &args.bg_cancel,
-        |cur, tot| args.progress.video.update(cur, tot),
-    );
+    let on_progress = |cur, tot| args.progress.video.update(cur, tot);
+    let res = if args.isolate {
+        verify::build(
+            &args.path,
+            &args.bs_opts,
+            &args.bg_cancel,
+            args.verify_threads,
+            &args.activity,
+            on_progress,
+        )
+    } else {
+        BestSourceProvider::open_with_partial_and_progress(
+            &args.path,
+            &args.bs_opts,
+            args.partial.as_ref(),
+            &args.bg_cancel,
+            on_progress,
+        )
+    };
     if res.is_ok()
         && let Some(store) = &args.store
     {
@@ -931,9 +1081,13 @@ fn spawn_index_worker(args: WorkerArgs) -> Result<JoinHandle<()>, MediaError> {
         .name("bestsource-index".to_owned())
         .spawn(move || {
             set_index_priority(args.priority);
+            if let Some((track, tx)) = &args.packet {
+                let result = scan_packets(&args.path, *track, &args.bg_cancel);
+                let _ = tx.send(result);
+            }
             let overlap = args.index_audio
                 && !args.skip_audio
-                && !args.skip_video
+                && args.vtx.is_some()
                 && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 8)
                 && has_no_seek_penalty(&args.path);
             let video = if overlap {
@@ -973,6 +1127,15 @@ impl Drop for HybridVideo {
 }
 
 impl VideoProvider for HybridVideo {
+    fn decoded_frame_exact(&self, frame: usize) -> bool {
+        self.active.decoded_frame_exact(frame)
+    }
+    fn presentation_ns(&self, frame: usize) -> Option<i64> {
+        self.active.presentation_ns(frame)
+    }
+    fn time_map(&self) -> Option<&keyframes::FrameTimeMap> {
+        self.active.time_map()
+    }
     fn decode_d3d11(
         &mut self,
         frame_index: usize,
@@ -1015,4 +1178,26 @@ impl VideoProvider for HybridVideo {
     fn prev_keyframe(&self, current: usize) -> Option<usize> {
         self.active.prev_keyframe(current)
     }
+}
+
+fn index_options(
+    path: &Path,
+    opts: &HybridOptions,
+) -> Result<(BestSourceOptions, BestSourceOptions), MediaError> {
+    let mut bs_opts = opts.bestsource.clone();
+    if let Some(store) = &opts.store {
+        bs_opts.cache = store
+            .cache_for(path)
+            .map_err(|e| MediaError::BestSource(format!("index cache: {e}")))?;
+    }
+    if bs_opts.threads <= 0 {
+        bs_opts.threads = background_decode_threads();
+    }
+    let audio_opts = BestSourceOptions {
+        track: opts.audio_track,
+        threads: bs_opts.threads.min(4),
+        cache: bs_opts.cache.clone(),
+    };
+
+    Ok((bs_opts, audio_opts))
 }

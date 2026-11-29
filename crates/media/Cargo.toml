@@ -7,8 +7,9 @@ license.workspace = true
 [dependencies]
 bestsource-sys = { path = "../bestsource-sys" }
 ffms2-sys = { path = "../ffms2-sys" }
+keyframes = { path = "../keyframes" }
 thiserror.workspace = true
-windows-sys = { workspace = true, features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl"] }
+windows-sys = { workspace = true, features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Memory"] }
 
 [dev-dependencies]
 criterion.workspace = true

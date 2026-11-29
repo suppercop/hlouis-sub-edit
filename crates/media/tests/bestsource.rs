@@ -525,6 +525,7 @@ fn hybrid_opts(fast: FastOpen, store: Option<IndexStore>) -> HybridOptions {
         index_audio: true,
         store,
         priority: ThreadPriority::BelowNormal,
+        ..HybridOptions::default()
     }
 }
 
@@ -796,6 +797,17 @@ fn sibling_preindexer_pauses_resumes_and_respects_cache_cap() {
     std::fs::copy(clip, &ep1).unwrap();
     std::fs::copy(clip, &ep2).unwrap();
     std::fs::copy(clip, &ep3).unwrap();
+    // Copies preserve the source mtime on Windows and would intentionally share the
+    // content cache. Give each episode fixture a distinct modification timestamp.
+    let mtime = std::fs::metadata(&ep1).unwrap().modified().unwrap();
+    for (clip, seconds) in [(&ep2, 1), (&ep3, 2)] {
+        std::fs::File::options()
+            .write(true)
+            .open(clip)
+            .unwrap()
+            .set_modified(mtime - std::time::Duration::from_secs(seconds))
+            .unwrap();
+    }
     std::fs::write(dir.join("readme.txt"), b"ignore me").unwrap();
 
     let store = IndexStore::new(
@@ -929,4 +941,128 @@ fn bestsource_error_paths_fall_back_with_visible_message() {
     std::fs::copy(cfr, &copy).unwrap();
     let miss = BestSourceProvider::open_cached_only(&copy, &no_cache());
     assert!(matches!(miss, Err(MediaError::BestSource(_))));
+}
+
+#[test]
+fn instant_video_uses_packet_timing_and_reuses_verified_index_after_rename() {
+    if ffmpeg().is_none() {
+        return;
+    }
+    let dir = work_dir().join("instant-open");
+    std::fs::create_dir_all(&dir).expect("fixture directory");
+    let clip = dir.join("before.mkv");
+    let renamed = dir.join("after.mkv");
+    run_ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x120:rate=25:duration=4",
+        "-itsoffset",
+        "0.125",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=880:sample_rate=48000:duration=3",
+        "-c:v",
+        "libopenh264",
+        "-g",
+        "25",
+        "-c:a",
+        "flac",
+        clip.to_str().expect("fixture path"),
+    ]);
+    let mut audio = media::StreamingAudio::open(&clip).expect("stream audio directly");
+    let mut pcm = Vec::new();
+    let silence = 6_000 * audio.info().frame_bytes();
+    assert_eq!(
+        audio.read(12_000, &mut pcm).expect("first audio block"),
+        12_000
+    );
+    assert!(pcm[..silence].iter().all(|&sample| sample == 0));
+    assert!(pcm[silence..].iter().any(|&sample| sample != 0));
+
+    let opts = HybridOptions {
+        instant_open: true,
+        index_audio: false,
+        store: Some(IndexStore::new(dir.join("indices"), 1024 * 1024)),
+        ..HybridOptions::default()
+    };
+    let cancel = AtomicBool::new(false);
+    let mut video = HybridVideo::open(&clip, &opts, &cancel, |_, _| {}).expect("quick video");
+    assert_eq!(video.kind(), ProviderKind::Quick);
+    video.decode_frame_into(0, &mut pcm).expect("first frame");
+    assert!(video.is_frame_exact_at(0));
+    video
+        .decode_frame_into(1, &mut pcm)
+        .expect("sequential frame");
+    assert!(video.is_frame_exact_at(1));
+    let start = std::time::Instant::now();
+    while !video.poll_packet_map().expect("packet index") {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(video.kind(), ProviderKind::Quick);
+    assert!(video.is_frame_exact());
+    assert_eq!(video.info().num_frames, 100);
+    assert_eq!(video.info().keyframes, [0, 25, 50, 75]);
+    let packets = video.time_map().expect("packet time map").clone();
+    assert_eq!(packets.pts_ns[90], 3_600_000_000);
+    assert_eq!(
+        video.decode_frame_into(90, &mut pcm).expect("packet seek"),
+        3_600
+    );
+    assert!(video.is_frame_exact_at(90));
+    assert!(matches!(video.wait_upgrade(), UpgradeStatus::Switched));
+    assert!(packets.agrees_with(video.time_map().expect("verified time map")));
+    drop(video);
+    drop(audio);
+    std::fs::rename(clip, &renamed).expect("move source");
+    let reopened = HybridVideo::open(&renamed, &opts, &cancel, |_, _| {}).expect("cache reopen");
+    assert_eq!(reopened.kind(), ProviderKind::BestSource);
+    assert!(!reopened.is_indexing());
+}
+
+#[test]
+fn instant_transport_stream_keeps_distant_preview_approximate() {
+    if ffmpeg().is_none() {
+        return;
+    }
+    let clip = work_dir().join("instant-risky.ts");
+    run_ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x120:rate=25:duration=4",
+        "-c:v",
+        "mpeg2video",
+        "-g",
+        "12",
+        "-f",
+        "mpegts",
+        clip.to_str().expect("fixture path"),
+    ]);
+    let cancel = AtomicBool::new(false);
+    let opts = HybridOptions {
+        instant_open: true,
+        index_audio: false,
+        bestsource: no_cache(),
+        store: None,
+        ..HybridOptions::default()
+    };
+    let mut video = HybridVideo::open(&clip, &opts, &cancel, |_, _| {}).expect("TS open");
+    let mut pixels = Vec::new();
+    video
+        .decode_frame_into(0, &mut pixels)
+        .expect("first frame");
+    assert!(video.decoded_frame_exact(0));
+    video
+        .decode_frame_into(75, &mut pixels)
+        .expect("keyframe preview");
+    assert!(!video.decoded_frame_exact(75));
+    assert!(matches!(video.wait_upgrade(), UpgradeStatus::Switched));
+    assert!(!video.poll_packet_map().expect("TS packet scan"));
+    video
+        .decode_frame_into(75, &mut pixels)
+        .expect("verified seek");
+    assert!(video.decoded_frame_exact(75));
 }

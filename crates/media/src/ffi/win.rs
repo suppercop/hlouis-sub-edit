@@ -69,6 +69,62 @@ pub fn set_current_thread_eco_qos(eco: bool) -> bool {
     }
 }
 
+pub(crate) fn enter_process_background() -> std::io::Result<()> {
+    use windows_sys::Win32::System::Threading::{PROCESS_MODE_BACKGROUND_BEGIN, SetPriorityClass};
+    // SAFETY: this pseudo-handle is valid for the current (helper) process.
+    if unsafe { SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_BEGIN) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    allow_decoder_working_set()?;
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    };
+    // SAFETY: the helper process pseudo-handle and state are valid for this call.
+    unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const state).cast(),
+            u32::try_from(std::mem::size_of_val(&state)).unwrap_or(0),
+        );
+    }
+    Ok(())
+}
+
+fn allow_decoder_working_set() -> std::io::Result<()> {
+    use windows_sys::Win32::System::Memory::{
+        GetProcessWorkingSetSizeEx, QUOTA_LIMITS_HARDWS_MAX_DISABLE,
+        QUOTA_LIMITS_HARDWS_MAX_ENABLE, SetProcessWorkingSetSizeEx,
+    };
+    let (mut min, mut max, mut flags) = (0, 0, 0);
+    // SAFETY: the pseudo-handle is valid and the output pointers are live.
+    if unsafe {
+        GetProcessWorkingSetSizeEx(
+            GetCurrentProcess(),
+            &raw mut min,
+            &raw mut max,
+            &raw mut flags,
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    if flags & QUOTA_LIMITS_HARDWS_MAX_ENABLE != 0 {
+        // Background mode can impose a 32 MiB hard limit. A 4K decoder cannot
+        // keep even its reference frames resident in that space. Keep the
+        // advisory bounds and background CPU/I/O priorities and let Windows
+        // manage the working set normally.
+        let flags = (flags & !QUOTA_LIMITS_HARDWS_MAX_ENABLE) | QUOTA_LIMITS_HARDWS_MAX_DISABLE;
+        // SAFETY: the pseudo-handle is valid and the bounds were returned by Windows.
+        if unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), min, max, flags) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
 /// Requests `HighQoS` for the application's process. Individual worker threads can opt into `EcoQoS`.
 #[must_use]
 pub fn set_current_process_high_qos() -> bool {

@@ -600,6 +600,15 @@ impl EditorApp {
     /// Executes a canonical command ID end-to-end against `document` and logic crates.
     #[allow(clippy::too_many_lines)]
     pub fn execute_command(&mut self, cmd_id: &str) -> Result<(), AppError> {
+        if self.shell.video.is_approximate() && cmd_id.starts_with("time/snap/") {
+            self.notify_status(
+                self.shell
+                    .catalog
+                    .get("status-video-approximate")
+                    .unwrap_or("status-video-approximate"),
+            );
+            return Ok(());
+        }
         let sel: Vec<usize> = self.shell.doc.selection().to_vec();
         let active = self.shell.doc.active_line().unwrap_or(0);
 

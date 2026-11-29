@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 const PERIOD: Duration = Duration::from_micros(16_667);
 
 fn main() -> anyhow::Result<()> {
+    if media::dispatch_verify_helper()? {
+        return Ok(());
+    }
     let mut args = std::env::args_os().skip(1);
     let Some(path) = args.next().map(PathBuf::from) else {
         anyhow::bail!("usage: hw_playback VIDEO software|hardware");
@@ -41,7 +44,8 @@ fn main() -> anyhow::Result<()> {
     let open = Instant::now();
     loop {
         preview.step(&mut app, &clock);
-        if !app.video.keyframes().is_empty()
+        if app.shell.video_indexing_progress.is_none()
+            && !app.video.keyframes().is_empty()
             && app.video.presented_frame().is_some()
             && app
                 .audio

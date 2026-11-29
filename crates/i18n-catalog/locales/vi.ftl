@@ -234,3 +234,7 @@ hlouis-clean-whitespace = Dọn khoảng trắng & xuống dòng thừa
 kara-templater-run = Chạy Karaoke Templater
 template-doctor-title = Kiểm tra Template (Template Doctor)
 status-video-hardware-fallback = Đã chuyển sang giải mã video bằng phần mềm ({ $reason })
+
+status-video-approximate = Khung hình video gần đúng. Các lệnh theo khung hình sẽ khả dụng khi hiển thị đúng khung hình.
+status-video-frame-numbers-changed = Quá trình xác minh video đã cập nhật số khung hình. Thời gian phụ đề vẫn giữ nguyên.
+status-video-verification-failed = Không thể xác minh video ({ $reason }).

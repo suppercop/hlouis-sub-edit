@@ -234,3 +234,7 @@ hlouis-clean-whitespace = Clean Whitespace & Line Breaks
 kara-templater-run = Apply Karaoke Template
 template-doctor-title = Template Doctor
 status-video-hardware-fallback = Switched to software video decoding ({ $reason })
+
+status-video-approximate = Approximate video frame. Frame commands are available once the exact frame is displayed.
+status-video-frame-numbers-changed = Video verification updated frame numbers. Subtitle times are unchanged.
+status-video-verification-failed = Video verification failed ({ $reason }).

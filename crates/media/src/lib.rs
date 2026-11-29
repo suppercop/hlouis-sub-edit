@@ -3,12 +3,25 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub use ffi::bestsource::StreamingAudio;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use thiserror::Error;
 
+fn timestamp_ns(pts: i64, num: i32, den: i32) -> i64 {
+    if pts == i64::MIN || num <= 0 || den <= 0 {
+        return i64::MIN;
+    }
+    let ns = i128::from(pts) * i128::from(num) * 1_000_000_000;
+    let den = i128::from(den);
+    let rounded = (ns.abs() + den / 2) / den * ns.signum();
+    i64::try_from(rounded).unwrap_or(if rounded < 0 { i64::MIN + 1 } else { i64::MAX })
+}
+
 mod bestsource;
 mod index_store;
+mod verify;
+pub use verify::dispatch_verify_helper;
 mod preindex;
 mod provider;
 mod quick;
