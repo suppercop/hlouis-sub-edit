@@ -175,6 +175,28 @@ impl PlaybackController {
         &self.timecodes
     }
 
+    /// Returns the sorted, deduplicated 0-based keyframe indices.
+    #[must_use]
+    pub fn keyframes(&self) -> &[u32] {
+        &self.keyframes
+    }
+
+    /// Replaces the active keyframe list (sorted and deduplicated).
+    pub fn set_keyframes(&mut self, mut keyframes: Vec<u32>) {
+        keyframes.sort_unstable();
+        keyframes.dedup();
+        self.keyframes = keyframes;
+    }
+
+    /// Converts a timestamp in milliseconds to the nearest 0-based frame index.
+    #[must_use]
+    pub fn frame_for_time_ms(&self, ms: i64) -> u32 {
+        let cs = u32::try_from((ms.max(0) + 5) / 10).unwrap_or(0);
+        self.timecodes
+            .time_cs_to_frame(cs, TimeType::Exact)
+            .min(self.total_frames.saturating_sub(1))
+    }
+
     #[inline]
     #[must_use]
     pub const fn current_frame(&self) -> u32 {

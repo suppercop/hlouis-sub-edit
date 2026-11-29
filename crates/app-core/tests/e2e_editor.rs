@@ -127,7 +127,14 @@ fn e2e_open_ass_edit_shift_undo_redo_clean_and_save() {
 
     let mut app = EditorApp::new(ScriptFile::new_default());
     app.open_file(&ass_path).expect("open ass");
-    assert_eq!(app.shell.window_title(), "sample.ass - hlouis-sub-edit");
+    assert_eq!(
+        app.shell.window_title(),
+        format!(
+            "sample.ass - {} v{}",
+            ui_shell::AppShell::APP_NAME,
+            ui_shell::AppShell::APP_VERSION
+        )
+    );
 
     // Shift forward 2.00s, undo, redo, clean whitespace, and save.
     app.apply_shift_times(200, true, true).expect("shift");
@@ -348,21 +355,22 @@ fn e2e_selecting_line_seeks_to_first_visible_frame_23_976() {
     );
 }
 
-/// Selecting a line must leave its start, end and the selection overlay inside the audio view,
-/// also for lines much longer than the initial visible span.
+/// Selecting a line must never change the user's horizontal audio zoom: scroll to centre the
+/// line when it fits in the view, or show its start with a small margin when longer than the view.
 #[test]
 fn e2e_selecting_line_keeps_whole_line_visible_in_audio_view() {
     let mut script = ScriptFile::new_default();
     let sec = script.ensure_events_section_mut();
     sec.insert_event(
         0,
-        AssEvent::dialogue(AssTime::from_cs(500), AssTime::from_cs(900), "short"),
+        AssEvent::dialogue(AssTime::from_cs(500), AssTime::from_cs(800), "short"),
     );
     sec.insert_event(
         1,
         AssEvent::dialogue(AssTime::from_cs(300), AssTime::from_cs(2_700), "long line"),
     );
     let mut app = EditorApp::new(script);
+    let initial_ms_per_px = app.shell.audio.viewport.ms_per_px;
     app.shell.doc.set_selection(Some(1), &[1]);
     app.shell.grid.model.click(1);
     let mut harness = Harness::builder()
@@ -375,17 +383,44 @@ fn e2e_selecting_line_keeps_whole_line_visible_in_audio_view() {
             app,
         );
     harness.run();
+    {
+        let app = harness.state();
+        let vis = app.shell.audio.viewport.visible_range_ms();
+        let sel = app.shell.audio.active_selection;
+        assert_eq!((sel.start_ms, sel.end_ms), (3_000, 27_000));
+        assert!(
+            (app.shell.audio.viewport.ms_per_px - initial_ms_per_px).abs() < 1e-6,
+            "zoom changed on long line: {} -> {}",
+            initial_ms_per_px,
+            app.shell.audio.viewport.ms_per_px
+        );
+        assert!(
+            vis.start_ms <= sel.start_ms && sel.start_ms <= vis.end_ms,
+            "long line start {} not visible in audio view {vis:?}",
+            sel.start_ms
+        );
+    }
+
+    // Now switch to the shorter line (5000..8000 ms, fits in the view): zoom stays unchanged and
+    // the entire line is visible.
+    {
+        let app = harness.state_mut();
+        app.shell.doc.set_selection(Some(0), &[0]);
+        app.shell.grid.model.click(0);
+    }
+    harness.run();
     let app = harness.state();
     let vis = app.shell.audio.viewport.visible_range_ms();
     let sel = app.shell.audio.active_selection;
-    assert_eq!((sel.start_ms, sel.end_ms), (3_000, 27_000));
+    assert_eq!((sel.start_ms, sel.end_ms), (5_000, 8_000));
     assert!(
-        vis.start_ms <= sel.start_ms && vis.end_ms >= sel.end_ms,
-        "line {sel:?} not inside the audio view {vis:?}"
+        (app.shell.audio.viewport.ms_per_px - initial_ms_per_px).abs() < 1e-6,
+        "zoom changed on short line: {} -> {}",
+        initial_ms_per_px,
+        app.shell.audio.viewport.ms_per_px
     );
     assert!(
-        vis.end_ms - vis.start_ms >= 8_000,
-        "initial audio zoom shows only {} ms",
-        vis.end_ms - vis.start_ms
+        vis.start_ms <= sel.start_ms && vis.end_ms >= sel.end_ms,
+        "short line {sel:?} not completely inside audio view {vis:?}"
     );
 }

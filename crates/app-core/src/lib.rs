@@ -1049,6 +1049,22 @@ impl EditorApp {
     }
 
     /// Renders one complete application frame into `ui` and processes drag-and-drop + prompts.
+    /// Canonical display title (`"HLouisSub v0"`) derived from the single app name/version constants.
+    #[must_use]
+    pub fn app_display_title() -> String {
+        format!(
+            "{} v{}",
+            ui_shell::AppShell::APP_NAME,
+            ui_shell::AppShell::APP_VERSION
+        )
+    }
+
+    /// Returns `true` when the active UI theme is dark (for native titlebar dark/light sync).
+    #[must_use]
+    pub fn is_dark_theme(&self) -> bool {
+        self.shell.is_dark_theme()
+    }
+
     pub fn show(&mut self, ui: &mut Ui, clock: &dyn Clock) {
         self.media_pre_show(clock);
         self.sync_audio_snap_and_spans();

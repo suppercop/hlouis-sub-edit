@@ -18,7 +18,8 @@ use ass_core::{AssEvent, AssTime, EventKind, ScriptFile};
 use egui::{
     Align, Color32, FontId, Galley, Key, Layout, Pos2, Rect, ScrollArea, Sense, Stroke, Ui, Vec2,
 };
-use grid_model::{ColumnVisibility, GridColumn, GridModel, KeyNav, RowFlags, RowTiming};
+pub use grid_model::GridColumn;
+use grid_model::{ColumnVisibility, GridModel, KeyNav, RowFlags, RowTiming};
 use i18n_catalog::Catalog;
 pub use settings::HiddenTagMarker;
 use settings::InterfacePrefs;
@@ -244,6 +245,9 @@ pub struct SubtitleGridState {
     pub classic_light_colors: bool,
     /// Spell-check underlines (byte ranges relative to each row's display text).
     pub spell: GridSpell,
+    /// Bitmask of optional columns that contain at least one non-default value across the script
+    /// (bit 0 = Layer, 1 = Effect, 2 = `MarginL`, 3 = `MarginR`, 4 = `MarginV`). Actor is never hidden.
+    non_default_cols: u8,
     grid_rev: u64,
     cached_rows: Vec<CachedRow>,
     visible_buf: Vec<RowFlags>,
@@ -259,20 +263,21 @@ pub struct SubtitleGridState {
 impl Default for SubtitleGridState {
     fn default() -> Self {
         let mut model = GridModel::new();
-        // Owner's Aegisub 3.2.2-style default: #, Start, End, CPS, Style, Text
-        // (Layer, Actor, Effect, Margins hidden by default).
-        model.columns.layer = false;
-        model.columns.actor = false;
-        model.columns.effect = false;
-        model.columns.margin_l = false;
-        model.columns.margin_r = false;
-        model.columns.margin_v = false;
+        // Layer, Actor, Effect, L, R, V, CPS on by default; empty/default columns auto-hide
+        // (except Actor, which is always shown).
+        model.columns.layer = true;
+        model.columns.actor = true;
+        model.columns.effect = true;
+        model.columns.margin_l = true;
+        model.columns.margin_r = true;
+        model.columns.margin_v = true;
+        model.columns.cps = true;
         Self {
             model,
             display_cfg: GridDisplayConfig::default(),
             tag_marker: HiddenTagMarker::AegisubCircle,
             hide_karaoke_only_markers: false,
-            row_height: 14.0,
+            row_height: 22.0,
             column_order: vec![
                 GridColumn::LineNumber,
                 GridColumn::Layer,
@@ -309,6 +314,7 @@ impl Default for SubtitleGridState {
                 enabled: true,
                 ..GridSpell::default()
             },
+            non_default_cols: 0,
             grid_rev: 1,
             cached_rows: Vec::new(),
             visible_buf: Vec::with_capacity(128),
@@ -334,8 +340,10 @@ impl SubtitleGridState {
         let mut rows = Vec::with_capacity(count);
         self.cached_rows.clear();
         self.cached_rows.reserve(count);
+        self.non_default_cols = 0;
         let mut tmp = String::with_capacity(128);
         for ev in script.events() {
+            self.non_default_cols |= Self::event_non_default_bits(ev);
             let is_comment = ev.kind() == EventKind::Comment;
             rows.push(RowTiming {
                 start_cs: ev.start().as_cs(),
@@ -377,6 +385,7 @@ impl SubtitleGridState {
     /// Updates a single edited row in O(1) without rescanning the script.
     pub fn sync_row(&mut self, row_idx: usize, ev: &AssEvent) {
         self.grid_rev = self.grid_rev.wrapping_add(1);
+        self.non_default_cols |= Self::event_non_default_bits(ev);
         let rev = self.grid_rev;
         let is_comment = ev.kind() == EventKind::Comment;
         self.model.update_row_timing(
@@ -486,6 +495,45 @@ impl SubtitleGridState {
     }
 
     #[inline]
+    fn event_non_default_bits(ev: &AssEvent) -> u8 {
+        let mut bits = 0u8;
+        if ev.layer() != 0 {
+            bits |= 1 << 0;
+        }
+        if !ev.effect().is_empty() {
+            bits |= 1 << 1;
+        }
+        if ev.margin_l() != 0 {
+            bits |= 1 << 2;
+        }
+        if ev.margin_r() != 0 {
+            bits |= 1 << 3;
+        }
+        if ev.margin_v() != 0 {
+            bits |= 1 << 4;
+        }
+        bits
+    }
+
+    const fn is_non_default_col_populated(mask: u8, col: GridColumn) -> bool {
+        match col {
+            GridColumn::Layer => mask & (1 << 0) != 0,
+            GridColumn::Effect => mask & (1 << 1) != 0,
+            GridColumn::MarginL => mask & (1 << 2) != 0,
+            GridColumn::MarginR => mask & (1 << 3) != 0,
+            GridColumn::MarginV => mask & (1 << 4) != 0,
+            _ => true,
+        }
+    }
+
+    /// Returns `true` when `col` is enabled in column preferences AND not auto-hidden for being
+    /// empty/default across the entire file (`Actor` is never auto-hidden).
+    #[must_use]
+    pub const fn is_column_shown(&self, col: GridColumn) -> bool {
+        Self::is_column_visible(&self.model.columns, col)
+            && Self::is_non_default_col_populated(self.non_default_cols, col)
+    }
+
     #[must_use]
     pub const fn is_column_visible(vis: &ColumnVisibility, col: GridColumn) -> bool {
         match col {
@@ -801,8 +849,8 @@ pub fn show_subtitle_grid(
     let total_rows = state.model.row_count();
     let ppp = ui.ctx().pixels_per_point();
     let border_stroke = one_px_stroke(palette.border, ppp);
-    // Aegisub uses the proportional UI font for times and text alike.
-    let font_body = FontId::proportional(10.0);
+    // Aegisub 3.5.1 uses ~12 pt proportional UI font with 22 px row height.
+    let font_body = FontId::proportional(12.0);
     let use_classic_light = state.classic_light_colors && is_light_palette(palette);
 
     // 1. Keyboard navigation when grid has focus or no text edit owns focus.
@@ -870,7 +918,7 @@ pub fn show_subtitle_grid(
     let font_bits = font_body.size.to_bits();
     let mut hx = header_rect.left();
     for &col in &state.column_order {
-        if !SubtitleGridState::is_column_visible(&state.model.columns, col) {
+        if !state.is_column_shown(col) {
             continue;
         }
         let col_idx = SubtitleGridState::column_index(col);
@@ -906,8 +954,14 @@ pub fn show_subtitle_grid(
             }
         };
         let gh = hgalley.size().y;
+        let gw = hgalley.size().x;
+        let label_x = if matches!(col, GridColumn::LineNumber | GridColumn::Cps) {
+            hx + (col_w - gw) * 0.5
+        } else {
+            hx + 6.0
+        };
         painter.galley(
-            Pos2::new(hx + 4.0, header_rect.center().y - gh * 0.5),
+            Pos2::new(label_x, header_rect.center().y - gh * 0.5),
             hgalley,
             header_text_col,
         );
@@ -1054,6 +1108,7 @@ pub fn show_subtitle_grid(
 
             let mut cx = row_rect.left();
             let cy = row_rect.center().y;
+            let non_default_mask = state.non_default_cols;
             let cache_slot = &mut state.row_galley_cache[row_idx & 127];
             if cache_slot.row_idx != row_idx
                 || cache_slot.rev != row.rev
@@ -1071,7 +1126,9 @@ pub fn show_subtitle_grid(
                 }
             }
             for &col in &state.column_order {
-                if !SubtitleGridState::is_column_visible(&state.model.columns, col) {
+                if !SubtitleGridState::is_column_visible(&state.model.columns, col)
+                    || !SubtitleGridState::is_non_default_col_populated(non_default_mask, col)
+                {
                     continue;
                 }
                 let col_idx = SubtitleGridState::column_index(col);
@@ -1109,6 +1166,27 @@ pub fn show_subtitle_grid(
                         };
                         row_painter.rect_filled(cell_rect, 0.0, tint);
                     }
+                }
+
+                let is_empty_text_col = match col {
+                    GridColumn::Style => row.style.is_empty(),
+                    GridColumn::Actor => row.actor.is_empty(),
+                    GridColumn::Effect => row.effect.is_empty(),
+                    GridColumn::Text => {
+                        row.display_text.is_empty() && row.marker_offsets.is_empty()
+                    }
+                    _ => false,
+                };
+                if is_empty_text_col {
+                    cx += col_w;
+                    row_painter.line_segment(
+                        [
+                            Pos2::new(cx, row_rect.top()),
+                            Pos2::new(cx, row_rect.bottom()),
+                        ],
+                        border_stroke,
+                    );
+                    continue;
                 }
 
                 let cell_galley = if let Some(ref existing) = cache_slot.cols[col_idx] {
@@ -1183,14 +1261,7 @@ pub fn show_subtitle_grid(
                 };
                 let gsize = cell_galley.size();
                 match col {
-                    GridColumn::LineNumber => {
-                        row_painter.galley(
-                            Pos2::new(cx + col_w - 5.0 - gsize.x, cy - gsize.y * 0.5),
-                            cell_galley,
-                            text_col,
-                        );
-                    }
-                    GridColumn::Cps => {
+                    GridColumn::LineNumber | GridColumn::Cps => {
                         row_painter.galley(
                             Pos2::new(cx + (col_w - gsize.x) * 0.5, cy - gsize.y * 0.5),
                             cell_galley,
@@ -1374,10 +1445,6 @@ pub fn show_subtitle_grid(
                         action = Some(GridAction::Command("edit/line/duplicate"));
                         ui.close();
                     }
-                    if ui.button("Delete").clicked() {
-                        action = Some(GridAction::Command("edit/line/delete"));
-                        ui.close();
-                    }
                     ui.separator();
                     if ui.button("Cut").clicked() {
                         action = Some(GridAction::Command("edit/line/cut"));
@@ -1498,10 +1565,15 @@ mod tests {
         let script = sample_script(1_000);
         let mut state = SubtitleGridState::default();
         state.sync_from_script(&script);
-        assert!(!state.model.columns.layer);
-        assert!(!state.model.columns.actor);
-        assert!(!state.model.columns.effect);
-        assert!(!state.model.columns.margin_l);
+        assert!(state.model.columns.layer);
+        assert!(state.model.columns.actor);
+        assert!(state.model.columns.effect);
+        assert!(state.model.columns.margin_l);
+        assert!(state.model.columns.cps);
+        assert!(state.is_column_shown(GridColumn::Actor));
+        assert!(!state.is_column_shown(GridColumn::Layer));
+        assert!(!state.is_column_shown(GridColumn::Effect));
+        assert!(!state.is_column_shown(GridColumn::MarginL));
 
         let pal = theme::palette(ThemeSpec::Light);
         let cat = Catalog::for_locale(Locale::En);

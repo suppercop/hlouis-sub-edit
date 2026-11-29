@@ -89,7 +89,7 @@ fn detect_format(lines: &[&str]) -> Result<KeyframeFormat, KeyframeError> {
         if t.eq_ignore_ascii_case("# keyframe format v1") {
             return Ok(KeyframeFormat::AegisubV1);
         }
-        if t.starts_with("# `XviD` 2pass stat file") {
+        if t.starts_with("# XviD 2pass stat file") || t.starts_with("# `XviD` 2pass stat file") {
             return Ok(KeyframeFormat::XvidPassLog);
         }
         if t.starts_with("#options:") || (t.contains("in:") && t.contains("type:")) {
@@ -121,10 +121,15 @@ fn parse_aegisub_v1(lines: &[&str]) -> Result<Vec<u32>, KeyframeError> {
     let mut out = Vec::new();
     for (idx, &raw) in lines.iter().enumerate() {
         let t = raw.trim();
-        if t.is_empty() || t.starts_with('#') || t.starts_with(';') || t.starts_with("fps ") {
+        if t.is_empty()
+            || t.starts_with('#')
+            || t.starts_with(';')
+            || t.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("fps"))
+        {
             continue;
         }
-        let frame = t
+        let token = t.split_whitespace().next().unwrap_or("");
+        let frame = token
             .parse::<u32>()
             .map_err(|_| KeyframeError::InvalidKeyframeLine {
                 line: idx + 1,

@@ -134,6 +134,8 @@ pub struct AppShell {
     pub command_palette_query: String,
     pub script_name: String,
     pub status_message: String,
+    /// Optional audio/video indexing progress shown to the right of the app name in the title bar.
+    pub indexing_progress: Option<String>,
     pub dropped_files: Vec<PathBuf>,
     pub last_autosave_ns: u64,
     pub autosave_interval_ns: u64,
@@ -584,6 +586,7 @@ impl AppShell {
             command_palette_query: String::new(),
             script_name: "Untitled.ass".to_owned(),
             status_message: String::new(),
+            indexing_progress: None,
             dropped_files: Vec::new(),
             last_autosave_ns: 0,
             autosave_interval_ns: 60_000_000_000,
@@ -608,13 +611,39 @@ impl AppShell {
         self.active_timing_lookups
     }
 
-    /// Returns the window title (`"<script name> - hlouis-sub-edit"`, prefixed with `"*"` when modified).
+    /// Application display name (single source of truth for window title).
+    pub const APP_NAME: &'static str = "HLouisSub";
+    /// Application version label (single source of truth for window title).
+    pub const APP_VERSION: &'static str = "0";
+
+    /// Returns `true` when the active resolved theme is dark (used to sync native titlebar theme).
+    #[must_use]
+    pub fn is_dark_theme(&self) -> bool {
+        let p = self.theme.palette();
+        u16::from(p.grid_bg.r) + u16::from(p.grid_bg.g) + u16::from(p.grid_bg.b) <= 384
+    }
+
+    /// Returns the window title (`"<script name> - HLouisSub v0"`, prefixed with `"*"` when
+    /// modified, and followed by audio/video indexing progress when active).
     #[must_use]
     pub fn window_title(&self) -> String {
-        if self.doc.is_dirty() {
-            format!("*{} - hlouis-sub-edit", self.script_name)
+        let dirty = if self.doc.is_dirty() { "*" } else { "" };
+        if let Some(ref prog) = self.indexing_progress
+            && !prog.is_empty()
+        {
+            format!(
+                "{dirty}{} - {} v{} [{prog}]",
+                self.script_name,
+                Self::APP_NAME,
+                Self::APP_VERSION
+            )
         } else {
-            format!("{} - hlouis-sub-edit", self.script_name)
+            format!(
+                "{dirty}{} - {} v{}",
+                self.script_name,
+                Self::APP_NAME,
+                Self::APP_VERSION
+            )
         }
     }
 
@@ -655,9 +684,28 @@ impl AppShell {
         self.audio.video_marker_ms = None;
     }
 
-    /// Attaches real audio duration and timeline markers.
+    /// Attaches real audio duration and timeline markers while preserving the user's zoom,
+    /// volume, and spectrum/waveform mode.
     pub fn attach_audio(&mut self, duration_ms: i64, markers: TimelineMarkerIndex) {
+        let prev_ms_per_px = self.audio.viewport.ms_per_px;
+        let prev_horiz_zoom = self.audio.h_zoom;
+        let prev_vert_zoom = self.audio.v_zoom;
+        let prev_volume = self.audio.volume;
+        let prev_spectrum = self.audio.spectrum_mode;
+        let prev_auto_commit = self.audio.auto_commit;
+        let prev_auto_snap = self.audio.auto_snap_keyframes;
+        let prev_snap_lines = self.audio.snap_to_lines;
+        let prev_snap_px = self.audio.snap_distance_px;
         self.audio = AudioPanelState::new(duration_ms.max(0));
+        self.audio.viewport.ms_per_px = prev_ms_per_px;
+        self.audio.h_zoom = prev_horiz_zoom;
+        self.audio.v_zoom = prev_vert_zoom;
+        self.audio.volume = prev_volume;
+        self.audio.spectrum_mode = prev_spectrum;
+        self.audio.auto_commit = prev_auto_commit;
+        self.audio.auto_snap_keyframes = prev_auto_snap;
+        self.audio.snap_to_lines = prev_snap_lines;
+        self.audio.snap_distance_px = prev_snap_px;
         self.audio_markers = markers;
     }
 
@@ -670,6 +718,24 @@ impl AppShell {
         let (kfs, _fmt) =
             keyframes::parse_keyframes(&raw).map_err(|e| format!("parse keyframes failed: {e}"))?;
         let count = kfs.len();
+        if let Some(pb) = self.playback.as_mut() {
+            pb.set_keyframes(kfs.clone());
+        }
+        let fallback_tc = keyframes::Timecodes::from_cfr(24_000, 1_001).ok();
+        let tc = self.loaded_timecodes.as_ref().or(fallback_tc.as_ref());
+        let kf_ms: Vec<i64> = if let Some(tc) = tc {
+            kfs.iter()
+                .map(|&f| tc.frame_to_time_ms(f, keyframes::TimeType::Exact))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut bounds = Vec::new();
+        for ev in self.doc.script().events() {
+            bounds.push(i64::from(ev.start().as_cs()) * 10);
+            bounds.push(i64::from(ev.end().as_cs()) * 10);
+        }
+        self.audio_markers = TimelineMarkerIndex::new(kf_ms, bounds);
         self.loaded_keyframes = kfs;
         self.keyframes_path = Some(path.to_path_buf());
         self.status_message = format!("Loaded {count} keyframe(s) from {}", path.display());
@@ -690,6 +756,15 @@ impl AppShell {
     pub fn close_keyframes(&mut self) {
         self.loaded_keyframes.clear();
         self.keyframes_path = None;
+        if let Some(pb) = self.playback.as_mut() {
+            pb.set_keyframes(Vec::new());
+        }
+        let mut bounds = Vec::new();
+        for ev in self.doc.script().events() {
+            bounds.push(i64::from(ev.start().as_cs()) * 10);
+            bounds.push(i64::from(ev.end().as_cs()) * 10);
+        }
+        self.audio_markers = TimelineMarkerIndex::new(Vec::new(), bounds);
         "Closed keyframes.".clone_into(&mut self.status_message);
     }
 
@@ -1197,6 +1272,9 @@ impl AppShell {
         // 1. Classic 9 top-level Aegisub 3.2.2 menus in exact order:
         //    File, Edit, Subtitle, Timing, Video, Audio, Automation, View, Help.
         Panel::top("hlouis_menubar").show(ui, |ui| {
+            // Match Aegisub 3.5.1 menu bar horizontal spacing between top-level menu titles.
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button(self.catalog.get("menu-file").unwrap_or("File"), |ui| {
                     if ui.button("New Subtitles").clicked() {
@@ -1226,32 +1304,6 @@ impl AppShell {
                     }
                     if ui.button("Export Subtitles...").clicked() {
                         self.execute_command("subtitle/export");
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("Open Video...").clicked() {
-                        self.execute_command("video/open");
-                        ui.close();
-                    }
-                    if ui.button("Close Video").clicked() {
-                        self.execute_command("video/close");
-                        ui.close();
-                    }
-                    if ui.button("Open Audio...").clicked() {
-                        self.execute_command("audio/open");
-                        ui.close();
-                    }
-                    if ui.button("Close Audio").clicked() {
-                        self.execute_command("audio/close");
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("Open Keyframes...").clicked() {
-                        self.execute_command("video/keyframes/open");
-                        ui.close();
-                    }
-                    if ui.button("Close Keyframes").clicked() {
-                        self.execute_command("video/keyframes/close");
                         ui.close();
                     }
                 });
@@ -1978,6 +2030,13 @@ impl AppShell {
                     ) {
                         match act {
                             GridAction::SelectionChanged { active } => {
+                                // Clicking any grid line while video is playing stops playback (Aegisub).
+                                if let Some(ref mut pb) = self.playback
+                                    && pb.is_playing()
+                                {
+                                    pb.toggle_play(clock);
+                                    self.last_video_action = Some(ui_video::VideoPanelAction::Stop);
+                                }
                                 let sel = self.grid.model.selected_indices();
                                 let act_row = active.or_else(|| sel.first().copied());
                                 if !sel.is_empty() {
@@ -3089,7 +3148,7 @@ mod tests {
         assert!(!shell.doc.is_dirty());
         assert_eq!(
             shell.window_title(),
-            "Demons' Crest - 05.ass - hlouis-sub-edit"
+            "Demons' Crest - 05.ass - HLouisSub v0"
         );
 
         shell
@@ -3099,7 +3158,7 @@ mod tests {
         assert!(shell.doc.is_dirty());
         assert_eq!(
             shell.window_title(),
-            "*Demons' Crest - 05.ass - hlouis-sub-edit"
+            "*Demons' Crest - 05.ass - HLouisSub v0"
         );
     }
 

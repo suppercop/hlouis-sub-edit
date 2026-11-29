@@ -240,33 +240,56 @@ impl EditorApp {
 
     /// Rebuilds keyframe + line-boundary markers for the audio view.
     pub fn rebuild_markers(&mut self) {
+        // External keyframes loaded via Video > Open Keyframes take precedence over video-derived
+        // keyframes so `rebuild_markers` never overwrites them.
+        let kf_ms = if self.shell.keyframes_path.is_some() {
+            self.shell.audio_markers.keyframes_ms.clone()
+        } else {
+            self.keyframe_ms.clone()
+        };
         let mut bounds = Vec::new();
         for ev in self.shell.doc.script().events() {
             bounds.push(i64::from(ev.start().as_cs()) * 10);
             bounds.push(i64::from(ev.end().as_cs()) * 10);
         }
-        self.shell.audio_markers = TimelineMarkerIndex::new(self.keyframe_ms.clone(), bounds);
+        self.shell.audio_markers = TimelineMarkerIndex::new(kf_ms, bounds);
     }
 
     fn handle_media_event(&mut self, ev: MediaEvent) {
         match ev {
             MediaEvent::VideoReady(meta) => {
+                self.shell.indexing_progress = None;
                 self.apply_meta(&meta, false);
                 self.notify_status(format!(
                     "Video ready: {}x{}, {} frames",
                     meta.width, meta.height, meta.frame_count
                 ));
             }
-            MediaEvent::VideoRefined(meta) => self.apply_meta(&meta, true),
+            MediaEvent::VideoRefined(meta) => {
+                self.shell.indexing_progress = None;
+                self.apply_meta(&meta, true);
+            }
             MediaEvent::AudioReady { duration_ms } => {
+                self.shell.indexing_progress = None;
                 let markers = std::mem::take(&mut self.shell.audio_markers);
                 self.shell.attach_audio(duration_ms, markers);
                 self.rebuild_markers();
                 self.notify_status(format!("Audio ready ({} s)", duration_ms / 1_000));
             }
             MediaEvent::AudioDataChanged => self.shell.audio.invalidate_texture(),
-            MediaEvent::Status(s) => self.notify_status(s),
-            MediaEvent::Error(e) => self.notify_error(e),
+            MediaEvent::Status(s) => {
+                let lower = s.to_ascii_lowercase();
+                if lower.contains('%') || lower.contains("index") || lower.contains("decod") {
+                    self.shell.indexing_progress = Some(s.clone());
+                } else {
+                    self.shell.indexing_progress = None;
+                }
+                self.notify_status(s);
+            }
+            MediaEvent::Error(e) => {
+                self.shell.indexing_progress = None;
+                self.notify_error(e);
+            }
         }
     }
 
@@ -486,7 +509,11 @@ impl EditorApp {
             AudioPanelAction::OpenTimingOptions => {
                 self.shell.dialogs.open = Some(ui_dialogs::ActiveDialog::Preferences);
             }
-            AudioPanelAction::SelectionChanged(_) => {}
+            AudioPanelAction::SelectionChanged(_) => {
+                if self.shell.audio.auto_commit {
+                    let _ = self.execute_command("audio/commit");
+                }
+            }
             AudioPanelAction::PlayRange(r) => {
                 self.play_range(r.start_ms, r.end_ms, clock);
             }
@@ -745,25 +772,23 @@ impl EditorApp {
                     start_ms: s,
                     end_ms: e,
                 };
-                let vp = &mut self.shell.audio.viewport;
-                // Keep the whole line (start and end marker, selection overlay) in view: zoom
-                // out when the line is longer than most of the visible width.
-                #[allow(clippy::cast_precision_loss)]
-                let line_ms = (e - s).max(1) as f64;
-                if line_ms > f64::from(vp.width_px) * vp.ms_per_px * 0.8 {
-                    vp.ms_per_px = (line_ms / (f64::from(vp.width_px).max(1.0) * 0.6))
-                        .clamp(vp.ms_per_px, 200.0);
-                    #[allow(clippy::cast_possible_truncation)]
-                    {
-                        self.shell.audio.h_zoom = (12.0 / vp.ms_per_px).clamp(0.25, 8.0) as f32;
-                    }
-                }
+                // Preserve the user's horizontal zoom level when moving between lines; scroll
+                // to centre the line when it fits in the view, or show its start with a small
+                // margin when the line is longer than the view.
                 let vp = &mut self.shell.audio.viewport;
                 let width_ms = f64::from(vp.width_px) * vp.ms_per_px;
                 #[allow(clippy::cast_precision_loss)]
-                let centre = (s + e) as f64 / 2.0;
-                vp.scroll_ms = (centre - width_ms / 2.0).max(0.0);
-                vp.target_scroll_ms = vp.scroll_ms;
+                let line_ms = (e - s).max(0) as f64;
+                #[allow(clippy::cast_precision_loss)]
+                let target_scroll = if line_ms <= width_ms {
+                    let centre = (s + e) as f64 / 2.0;
+                    (centre - width_ms / 2.0).max(0.0)
+                } else {
+                    let margin_ms = (width_ms * 0.05).min(500.0);
+                    (s as f64 - margin_ms).max(0.0)
+                };
+                vp.scroll_ms = target_scroll;
+                vp.target_scroll_ms = target_scroll;
                 if self.shell.video.auto_scroll_video
                     && !playing
                     && let Some(pb) = self.shell.playback.as_mut()

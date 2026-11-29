@@ -20,6 +20,7 @@ struct EditorShell {
     clock: InstantClock,
     startup: Vec<PathBuf>,
     startup_done: bool,
+    last_titlebar_dark: Option<bool>,
 }
 
 impl EditorShell {
@@ -48,6 +49,7 @@ impl EditorShell {
             clock: InstantClock::default(),
             startup: files,
             startup_done: false,
+            last_titlebar_dark: None,
         }
     }
 }
@@ -71,6 +73,15 @@ impl eframe::App for EditorShell {
         let now = playback::Clock::now_ns(&self.clock);
         if let Err(e) = self.app.poll_autosave(now) {
             self.app.notify_error(format!("Autosave failed: {e}"));
+        }
+        let is_dark = self.app.is_dark_theme();
+        if self.last_titlebar_dark != Some(is_dark) {
+            self.last_titlebar_dark = Some(is_dark);
+            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if is_dark {
+                egui::SystemTheme::Dark
+            } else {
+                egui::SystemTheme::Light
+            }));
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.app.shell.window_title()));
     }
@@ -129,18 +140,20 @@ fn main() -> anyhow::Result<()> {
         .filter(|p| !p.to_string_lossy().starts_with("--"))
         .collect();
     files.sort_by_key(|p| u8::from(!is_media(p)));
+    let app_title = EditorApp::app_display_title();
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1400.0, 860.0])
             .with_min_inner_size([840.0, 520.0])
             .with_drag_and_drop(true)
-            .with_title("hlouis-sub-edit"),
+            .with_title(app_title.clone()),
+        centered: true,
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: wgpu_options(),
         ..Default::default()
     };
     eframe::run_native(
-        "hlouis-sub-edit",
+        &app_title,
         native_options,
         Box::new(move |_cc| Ok(Box::new(EditorShell::new(files)))),
     )

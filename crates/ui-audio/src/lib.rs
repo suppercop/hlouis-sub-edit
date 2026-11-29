@@ -278,7 +278,7 @@ impl AudioPanelState {
             .as_ref()
             .is_none_or(|(r, _)| *r != palette_rev)
         {
-            let lut = ColorLut::build(SpectrumColorScheme::Perceptual, palette);
+            let lut = ColorLut::build(SpectrumColorScheme::IcyBlue, palette);
             self.spectrum_lut = Some((palette_rev, lut));
         }
     }
@@ -517,7 +517,7 @@ fn role_color(role: ColorRole, pal: &Palette) -> Color32 {
         ColorRole::LineBoundary => rgba(pal.audio_line_boundary),
         // Bright pink/magenta keyframe line, clearly visible over waveform, spectrum, and selection
         // in Light, Dark, and EyeComfort themes.
-        ColorRole::KeyframeLine => Color32::from_rgb(255, 48, 200),
+        ColorRole::KeyframeLine => Color32::from_rgb(196, 68, 228),
         ColorRole::PlayCursor => rgba(pal.audio_play_cursor),
         ColorRole::VideoCursor => rgba(pal.audio_video_marker),
         ColorRole::KaraokeBoundary
@@ -1654,13 +1654,44 @@ pub fn show_audio_panel(
                 }
             }
 
-            // Interaction: drag/click karaoke boundaries (when karaoke mode is active) or
-            // start & end boundaries with magnetic keyframe/line snapping (Shift disables snap).
+            // Interaction (Aegisub semantics):
+            // - Left click: set selection start (with magnetic snap to keyframes & line boundaries).
+            // - Right click / right drag: set selection end (with magnetic snap).
+            // - Left drag: drag karaoke syllable boundary (in karaoke mode), start/end marker, or
+            //   sweep start->end selection. Shift disables snapping.
             let shift_held = ui.input(|i| i.modifiers.shift);
             if let Some(pos) = resp.interact_pointer_pos() {
                 let local_x = pos.x - rect.left();
                 let local_y = pos.y - rect.top();
-                if resp.drag_started() {
+
+                if resp.clicked_by(egui::PointerButton::Primary) {
+                    let raw_ms = state.viewport.x_to_ms(local_x).max(0);
+                    let (ms, hint) = apply_snap(raw_ms, shift_held, state, markers);
+                    state.active_selection.start_ms = ms;
+                    if state.active_selection.end_ms < ms {
+                        state.active_selection.end_ms = ms;
+                    }
+                    state.active_snap_hint = hint;
+                    action = Some(AudioPanelAction::SelectionChanged(state.active_selection));
+                } else if resp.clicked_by(egui::PointerButton::Secondary) {
+                    let raw_ms = state.viewport.x_to_ms(local_x).max(0);
+                    let (ms, hint) = apply_snap(raw_ms, shift_held, state, markers);
+                    state.active_selection.end_ms = ms;
+                    if state.active_selection.start_ms > ms {
+                        state.active_selection.start_ms = ms;
+                    }
+                    state.active_snap_hint = hint;
+                    action = Some(AudioPanelAction::SelectionChanged(state.active_selection));
+                }
+
+                if resp.drag_started_by(egui::PointerButton::Secondary) {
+                    let raw_ms = state.viewport.x_to_ms(local_x).max(0);
+                    let (ms, hint) = apply_snap(raw_ms, shift_held, state, markers);
+                    state.active_selection.end_ms = ms.max(state.active_selection.start_ms);
+                    state.dragging = Some(DragTarget::End);
+                    state.active_snap_hint = hint;
+                    action = Some(AudioPanelAction::SelectionChanged(state.active_selection));
+                } else if resp.drag_started_by(egui::PointerButton::Primary) {
                     let mut hit_kara: Option<usize> = None;
                     if state.karaoke_mode
                         && let Some(k) = karaoke.as_deref()
@@ -1756,6 +1787,7 @@ pub fn show_audio_panel(
                         && let Some(k) = karaoke.as_deref_mut()
                     {
                         k.end_drag_boundary();
+                        action = Some(AudioPanelAction::KaraokeCommit);
                     }
                     state.dragging = None;
                     state.active_snap_hint = None;
@@ -2377,7 +2409,7 @@ mod tests {
                 })
                 .collect();
             // Bright pink keyframe lines (theme-independent so they stay visible over any audio).
-            let key = Color32::from_rgb(255, 48, 200);
+            let key = Color32::from_rgb(196, 68, 228);
             assert!(
                 line_colours.iter().filter(|&&c| c == key).count() >= 2,
                 "keyframe lines not painted (spectrum={spectrum})"

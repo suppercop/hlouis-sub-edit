@@ -173,6 +173,7 @@ pub struct EditBoxState {
     galley_epoch: ui_theme::GalleyEpoch,
     galley_cache: Option<CachedEditGalley>,
     ab_galleys: [Option<CachedAbGalley>; 4],
+    biu_cache: Option<((u64, usize, usize), [bool; 4])>,
 }
 
 impl Default for EditBoxState {
@@ -220,6 +221,7 @@ impl Default for EditBoxState {
             galley_epoch: ui_theme::GalleyEpoch::default(),
             galley_cache: None,
             ab_galleys: [None, None, None, None],
+            biu_cache: None,
         }
     }
 }
@@ -1075,7 +1077,7 @@ pub fn show_edit_box(
         }
 
         let style_w = (ui.available_width() * 0.28).clamp(90.0, 190.0);
-        let prev_style = state.style_buf.clone();
+        let mut style_changed = false;
         egui::ComboBox::from_id_salt(("edit_style_combo", line_idx))
             .width(style_w)
             .selected_text(&state.style_buf)
@@ -1084,16 +1086,26 @@ pub fn show_edit_box(
                 for st in doc.script().styles() {
                     any_style = true;
                     let name = st.name();
-                    if ui.selectable_label(state.style_buf == name, name).clicked() {
+                    if ui.selectable_label(state.style_buf == name, name).clicked()
+                        && state.style_buf != name
+                    {
                         state.style_buf.clear();
                         state.style_buf.push_str(name);
+                        style_changed = true;
                     }
                 }
-                if !any_style {
-                    ui.selectable_value(&mut state.style_buf, "Default".to_owned(), "Default");
+                if !any_style
+                    && ui
+                        .selectable_label(state.style_buf == "Default", "Default")
+                        .clicked()
+                    && state.style_buf != "Default"
+                {
+                    state.style_buf.clear();
+                    state.style_buf.push_str("Default");
+                    style_changed = true;
                 }
             });
-        if state.style_buf != prev_style {
+        if style_changed {
             let new_style = state.style_buf.clone();
             commit_field_for_selection(doc, line_idx, "change style", |ev| {
                 ev.set_style(new_style.clone());
@@ -1169,13 +1181,14 @@ pub fn show_edit_box(
             changed = true;
         }
         let enter_pressed = ui.input(|i| i.key_pressed(Key::Enter));
-        let start_resp = ui
-            .add(
-                TextEdit::singleline(&mut state.start_buf)
-                    .desired_width(72.0)
-                    .id_salt(("edit_start", line_idx)),
-            )
-            .on_hover_text(catalog.get("grid-col-start").unwrap_or("Start"));
+        let start_resp = show_overwrite_time_edit(
+            ui,
+            &mut state.start_buf,
+            72.0,
+            ("edit_start", line_idx),
+            !state.frame_mode,
+        )
+        .on_hover_text(catalog.get("grid-col-start").unwrap_or("Start"));
         if (start_resp.lost_focus() || (start_resp.has_focus() && enter_pressed))
             && commit_time_field(
                 doc,
@@ -1188,13 +1201,14 @@ pub fn show_edit_box(
         {
             changed = true;
         }
-        let end_resp = ui
-            .add(
-                TextEdit::singleline(&mut state.end_buf)
-                    .desired_width(72.0)
-                    .id_salt(("edit_end", line_idx)),
-            )
-            .on_hover_text(catalog.get("grid-col-end").unwrap_or("End"));
+        let end_resp = show_overwrite_time_edit(
+            ui,
+            &mut state.end_buf,
+            72.0,
+            ("edit_end", line_idx),
+            !state.frame_mode,
+        )
+        .on_hover_text(catalog.get("grid-col-end").unwrap_or("End"));
         if (end_resp.lost_focus() || (end_resp.has_focus() && enter_pressed))
             && commit_time_field(
                 doc,
@@ -1207,13 +1221,14 @@ pub fn show_edit_box(
         {
             changed = true;
         }
-        let dur_resp = ui
-            .add(
-                TextEdit::singleline(&mut state.dur_buf)
-                    .desired_width(68.0)
-                    .id_salt(("edit_dur", line_idx)),
-            )
-            .on_hover_text("Duration");
+        let dur_resp = show_overwrite_time_edit(
+            ui,
+            &mut state.dur_buf,
+            68.0,
+            ("edit_dur", line_idx),
+            !state.frame_mode,
+        )
+        .on_hover_text("Duration");
         if (dur_resp.lost_focus() || (dur_resp.has_focus() && enter_pressed))
             && commit_time_field(
                 doc,
@@ -1264,41 +1279,64 @@ pub fn show_edit_box(
             state.tokenizer.set_text(&state.text_buf);
             let _ = doc.amend_text(line_idx, desc, &state.text_buf);
         };
-        if ui
-            .small_button(RichText::new("B").strong())
-            .on_hover_text("Bold (\\b1)")
-            .clicked()
+        let biu_key = (doc.revision(), line_idx, sel.start);
+        let eff_flags = if let Some((k, cached)) = state.biu_cache
+            && k == biu_key
         {
+            cached
+        } else {
+            let computed = effective_biu_flags_at(
+                &state.text_buf,
+                ev_snapshot.style(),
+                doc.script(),
+                sel.start,
+            );
+            state.biu_cache = Some((biu_key, computed));
+            computed
+        };
+        if tag_toggle_button(
+            ui,
+            RichText::new("B").strong(),
+            eff_flags[0],
+            palette,
+            "Bold (\\b1)",
+        ) {
             let styles: Vec<_> = doc.script().styles().cloned().collect();
             let res = toggle_bold(&state.text_buf, sel, ev_snapshot.style(), &styles);
             apply_tag_result(state, doc, "bold", res);
             changed = true;
         }
-        if ui
-            .small_button(RichText::new("I").italics())
-            .on_hover_text("Italic (\\i1)")
-            .clicked()
-        {
+        if tag_toggle_button(
+            ui,
+            RichText::new("I").italics(),
+            eff_flags[1],
+            palette,
+            "Italic (\\i1)",
+        ) {
             let styles: Vec<_> = doc.script().styles().cloned().collect();
             let res = toggle_italic(&state.text_buf, sel, ev_snapshot.style(), &styles);
             apply_tag_result(state, doc, "italic", res);
             changed = true;
         }
-        if ui
-            .small_button(RichText::new("U").underline())
-            .on_hover_text("Underline (\\u1)")
-            .clicked()
-        {
+        if tag_toggle_button(
+            ui,
+            RichText::new("U").underline(),
+            eff_flags[2],
+            palette,
+            "Underline (\\u1)",
+        ) {
             let styles: Vec<_> = doc.script().styles().cloned().collect();
             let res = toggle_underline(&state.text_buf, sel, ev_snapshot.style(), &styles);
             apply_tag_result(state, doc, "underline", res);
             changed = true;
         }
-        if ui
-            .small_button(RichText::new("S").strikethrough())
-            .on_hover_text("Strikeout (\\s1)")
-            .clicked()
-        {
+        if tag_toggle_button(
+            ui,
+            RichText::new("S").strikethrough(),
+            eff_flags[3],
+            palette,
+            "Strikeout (\\s1)",
+        ) {
             let styles: Vec<_> = doc.script().styles().cloned().collect();
             let res = toggle_strikeout(&state.text_buf, sel, ev_snapshot.style(), &styles);
             apply_tag_result(state, doc, "strikeout", res);
@@ -1583,6 +1621,223 @@ pub fn show_edit_box(
     }
 
     changed
+}
+
+/// Applies Aegisub-style overwrite editing to an `H:MM:SS.cc` time buffer when a single digit is
+/// typed or deleted, keeping the 10-char mask intact and returning the next caret char index
+/// (skipping over `':'` and `'.'`).
+#[must_use]
+pub fn apply_time_overwrite_edit(prev: &str, buf: &mut String) -> Option<usize> {
+    let pb = prev.as_bytes();
+    if pb.len() != 10 || pb[1] != b':' || pb[4] != b':' || pb[7] != b'.' {
+        return None;
+    }
+    let cb = buf.as_bytes();
+    if cb.len() == 11 {
+        let mut k = 0usize;
+        while k < 10 && pb[k] == cb[k] {
+            k += 1;
+        }
+        let inserted = cb[k];
+        if cb[k + 1..] != pb[k..] {
+            return None;
+        }
+        if !inserted.is_ascii_digit() {
+            prev.clone_into(buf);
+            return Some(k.min(10));
+        }
+        let mut slot = k;
+        while slot < 10 && (pb[slot] == b':' || pb[slot] == b'.') {
+            slot += 1;
+        }
+        if slot >= 10 {
+            prev.clone_into(buf);
+            return Some(10);
+        }
+        let mut out = [0u8; 10];
+        out.copy_from_slice(pb);
+        out[slot] = inserted;
+        if let Ok(s) = std::str::from_utf8(&out) {
+            s.clone_into(buf);
+        }
+        let mut next = slot + 1;
+        while next < 10 && (out[next] == b':' || out[next] == b'.') {
+            next += 1;
+        }
+        return Some(next);
+    }
+    if cb.len() == 9 {
+        let mut k = 0usize;
+        while k < 9 && pb[k] == cb[k] {
+            k += 1;
+        }
+        if cb[k..] != pb[k + 1..] {
+            return None;
+        }
+        if pb[k] == b':' || pb[k] == b'.' {
+            prev.clone_into(buf);
+            return Some(k.saturating_sub(1));
+        }
+        let mut out = [0u8; 10];
+        out.copy_from_slice(pb);
+        out[k] = b'0';
+        if let Ok(s) = std::str::from_utf8(&out) {
+            s.clone_into(buf);
+        }
+        return Some(k);
+    }
+    None
+}
+
+fn show_overwrite_time_edit(
+    ui: &mut Ui,
+    buf: &mut String,
+    width: f32,
+    id_salt: (&str, usize),
+    overwrite_mode: bool,
+) -> egui::Response {
+    let prev_bytes: Option<[u8; 10]> = if overwrite_mode && buf.len() == 10 {
+        buf.as_bytes().try_into().ok()
+    } else {
+        None
+    };
+    let output = TextEdit::singleline(buf)
+        .desired_width(width)
+        .id_salt(id_salt)
+        .show(ui);
+    if let Some(ref bytes) = prev_bytes
+        && output.response.changed()
+        && let Ok(prev_str) = std::str::from_utf8(bytes)
+        && let Some(next_char) = apply_time_overwrite_edit(prev_str, buf)
+    {
+        let mut state = output.state;
+        let cc = egui::text::CCursor::new(next_char);
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(cc)));
+        state.store(ui.ctx(), output.response.id);
+    }
+    output.response.response
+}
+
+/// Zero-allocation lookup of effective `[bold, italic, underline, strikeout]` at `byte_pos`.
+#[must_use]
+pub fn effective_biu_flags_at(
+    text: &str,
+    style_name: &str,
+    script: &ScriptFile,
+    byte_pos: usize,
+) -> [bool; 4] {
+    let base = script
+        .styles()
+        .find(|s| s.name().eq_ignore_ascii_case(style_name));
+    let mut flags = base.map_or([false; 4], |s| {
+        [
+            s.bold() != 0,
+            s.italic() != 0,
+            s.underline() != 0,
+            s.strike_out() != 0,
+        ]
+    });
+    let limit = byte_pos.min(text.len());
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    while pos < limit {
+        let Some(rel_open) = bytes[pos..limit].iter().position(|&b| b == b'{') else {
+            break;
+        };
+        let block_start = pos + rel_open + 1;
+        let Some(rel_close) = bytes[block_start..].iter().position(|&b| b == b'}') else {
+            break;
+        };
+        let block_end = block_start + rel_close;
+        let scan_end = limit.min(block_end);
+        let blk = &bytes[block_start..scan_end];
+        let mut i = 0usize;
+        while i < blk.len() {
+            if blk[i] != b'\\' {
+                i += 1;
+                continue;
+            }
+            let ts = i + 1;
+            let mut j = ts;
+            let mut parens = 0usize;
+            while j < blk.len() {
+                match blk[j] {
+                    b'(' => parens += 1,
+                    b')' if parens > 0 => parens -= 1,
+                    b'\\' if parens == 0 => break,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if ts < j {
+                let first = blk[ts];
+                let rest = &text[block_start + ts + 1..block_start + j];
+                match first {
+                    b'b' | b'i' | b'u' | b's'
+                        if rest.is_empty()
+                            || rest.as_bytes().first().is_some_and(u8::is_ascii_digit) =>
+                    {
+                        if let Ok(v) = rest.trim().parse::<i32>() {
+                            let idx = match first {
+                                b'b' => 0,
+                                b'i' => 1,
+                                b'u' => 2,
+                                _ => 3,
+                            };
+                            flags[idx] = v != 0;
+                        }
+                    }
+                    b'r' => {
+                        let target = if rest.is_empty() {
+                            base
+                        } else {
+                            script
+                                .styles()
+                                .find(|s| s.name().eq_ignore_ascii_case(rest))
+                                .or(base)
+                        };
+                        flags = target.map_or([false; 4], |s| {
+                            [
+                                s.bold() != 0,
+                                s.italic() != 0,
+                                s.underline() != 0,
+                                s.strike_out() != 0,
+                            ]
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            i = j;
+        }
+        pos = block_end + 1;
+    }
+    flags
+}
+
+fn tag_toggle_button(
+    ui: &mut Ui,
+    label: RichText,
+    active: bool,
+    pal: &Palette,
+    tooltip: &str,
+) -> bool {
+    let is_light =
+        u16::from(pal.grid_bg.r) + u16::from(pal.grid_bg.g) + u16::from(pal.grid_bg.b) > 384;
+    let mut btn = egui::Button::new(label).small();
+    if active {
+        let fill = if is_light {
+            Color32::from_rgb(194, 222, 250)
+        } else {
+            rgba(pal.selection_bg)
+        };
+        btn = btn
+            .fill(fill)
+            .stroke(Stroke::new(1.2, rgba(pal.focus_ring)));
+    }
+    ui.add(btn).on_hover_text(tooltip).clicked()
 }
 
 #[cfg(test)]

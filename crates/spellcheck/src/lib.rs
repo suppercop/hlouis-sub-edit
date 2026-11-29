@@ -156,13 +156,157 @@ pub fn detect_language(ass_text: &str) -> &'static str {
     }
 }
 
-/// Synchronous spell checker holding loaded Hunspell dictionaries, per-user words, and per-script
-/// ignored words.
+const fn is_vn_vowel(ch: char) -> bool {
+    matches!(
+        ch,
+        'a' | 'ă'
+            | 'â'
+            | 'e'
+            | 'ê'
+            | 'i'
+            | 'o'
+            | 'ô'
+            | 'ơ'
+            | 'u'
+            | 'ư'
+            | 'y'
+            | 'à'
+            | 'á'
+            | 'ả'
+            | 'ã'
+            | 'ạ'
+            | 'ằ'
+            | 'ắ'
+            | 'ẳ'
+            | 'ẵ'
+            | 'ặ'
+            | 'ầ'
+            | 'ấ'
+            | 'ẩ'
+            | 'ẫ'
+            | 'ậ'
+            | 'è'
+            | 'é'
+            | 'ẻ'
+            | 'ẽ'
+            | 'ẹ'
+            | 'ề'
+            | 'ế'
+            | 'ể'
+            | 'ễ'
+            | 'ệ'
+            | 'ì'
+            | 'í'
+            | 'ỉ'
+            | 'ĩ'
+            | 'ị'
+            | 'ò'
+            | 'ó'
+            | 'ỏ'
+            | 'õ'
+            | 'ọ'
+            | 'ồ'
+            | 'ố'
+            | 'ổ'
+            | 'ỗ'
+            | 'ộ'
+            | 'ờ'
+            | 'ớ'
+            | 'ở'
+            | 'ỡ'
+            | 'ợ'
+            | 'ù'
+            | 'ú'
+            | 'ủ'
+            | 'ũ'
+            | 'ụ'
+            | 'ừ'
+            | 'ứ'
+            | 'ử'
+            | 'ữ'
+            | 'ự'
+            | 'ỳ'
+            | 'ý'
+            | 'ỷ'
+            | 'ỹ'
+            | 'ỵ'
+    )
+}
+
+/// Returns `true` if `word` has the phonetic structure of a single valid Vietnamese syllable:
+/// optional Vietnamese onset + 1..=3 Vietnamese vowels + optional Vietnamese coda (no non-VN
+/// letters like `f`, `j`, `w`, `z`, and no second vowel group after a coda).
+#[must_use]
+pub fn is_valid_vietnamese_syllable(word: &str) -> bool {
+    const ONSETS: &[&str] = &[
+        "ngh", "ng", "nh", "ch", "gh", "gi", "kh", "ph", "qu", "th", "tr", "b", "c", "d", "đ", "g",
+        "h", "k", "l", "m", "n", "p", "r", "s", "t", "v", "x", "",
+    ];
+    const CODAS: &[&str] = &["ch", "ng", "nh", "c", "m", "n", "p", "t", ""];
+
+    let norm = to_nfc(word.trim()).to_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+
+    // Match the longest valid Vietnamese onset.
+    let mut rest = norm.as_str();
+    let mut matched_onset = "";
+    for &onset in ONSETS {
+        if !onset.is_empty()
+            && let Some(r) = rest.strip_prefix(onset)
+        {
+            matched_onset = onset;
+            rest = r;
+            break;
+        }
+    }
+    // Special case: "gi" followed by a coda/end (e.g. "gì", "giữ" -> "gi" is onset+vowel "i").
+    let mut vowel_count =
+        usize::from(matched_onset == "gi" && rest.chars().next().is_none_or(|c| !is_vn_vowel(c)));
+
+    // Consume contiguous Vietnamese vowel nucleus.
+    let mut idx = 0usize;
+    for (byte_i, ch) in rest.char_indices() {
+        if is_vn_vowel(ch) {
+            vowel_count += 1;
+            idx = byte_i + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if vowel_count == 0 || vowel_count > 3 {
+        return false;
+    }
+    let coda = &rest[idx..];
+    CODAS.contains(&coda)
+}
+
+/// Returns `true` when `word` is a capitalised proper name that cannot be a Vietnamese syllable
+/// (e.g. `"Naozumi"`, `"Nagi"`, `"Touko"`).
+#[must_use]
+fn is_probable_foreign_name(word: &str) -> bool {
+    let mut chars = word.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_uppercase() {
+        return false;
+    }
+    if chars.next().is_none() {
+        return false;
+    }
+    !is_valid_vietnamese_syllable(word)
+}
+
+/// Synchronous spell checker holding loaded Hunspell dictionaries, per-user words, per-script
+/// ignored words, and per-file character/proper names.
 #[derive(Debug, Clone, Default)]
 pub struct SpellChecker {
     dicts: HashMap<String, HunspellDict>,
     user_dict: HashSet<String>,
     script_ignored: HashSet<String>,
+    script_names: HashSet<String>,
     tone_style: ToneStyle,
 }
 
@@ -272,9 +416,36 @@ impl SpellChecker {
         self.script_ignored.clear();
     }
 
+    /// Adds a proper/character name to the per-file names list (case-insensitive, NFC).
+    pub fn add_script_name(&mut self, name: &str) {
+        let key = to_nfc(name.trim()).to_lowercase();
+        if !key.is_empty() {
+            self.script_names.insert(key);
+        }
+    }
+
+    /// Replaces the per-file names list (e.g. loaded from script metadata or Actor column).
+    pub fn set_script_names<I, S>(&mut self, names: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.script_names.clear();
+        for n in names {
+            self.add_script_name(n.as_ref());
+        }
+    }
+
+    /// Clears the per-file names list (call when opening a new script).
+    pub fn clear_script_names(&mut self) {
+        self.script_names.clear();
+    }
+
     fn is_in_custom_lists(&self, word: &str) -> bool {
         let key = to_nfc(word).to_lowercase();
-        self.user_dict.contains(&key) || self.script_ignored.contains(&key)
+        self.user_dict.contains(&key)
+            || self.script_ignored.contains(&key)
+            || self.script_names.contains(&key)
     }
 
     fn check_word_with_dict(dict: &HunspellDict, word: &str) -> bool {
@@ -317,8 +488,13 @@ impl SpellChecker {
         };
 
         let mut errors = Vec::new();
+        let vi_context =
+            *lang == SpellLanguage::Vi || (*lang == SpellLanguage::Auto && line_auto_lang == "vi");
         for tok in tokens {
             if self.is_in_custom_lists(tok.text) {
+                continue;
+            }
+            if vi_context && is_probable_foreign_name(tok.text) {
                 continue;
             }
             let (is_ok, suggest_dict_key) = match lang {
@@ -700,6 +876,20 @@ impl AsyncSpellChecker {
         self.invalidate_all();
     }
 
+    /// Replaces the per-file character/proper names list and invalidates the cache.
+    pub fn set_script_names<I, S>(&mut self, names: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        if let Ok(mut c) = self.checker.write() {
+            c.set_script_names(names);
+        }
+        self.dict_rev = self.dict_rev.wrapping_add(1);
+        self.cache.clear();
+        self.in_flight.clear();
+    }
+
     /// Clears per-script ignored words and invalidates the cache (call on script open/new).
     pub fn clear_script_ignored(&mut self) {
         if let Ok(mut c) = self.checker.write() {
@@ -845,19 +1035,38 @@ mod tests {
         let mixed = checker.check_line("Tớ mở file video mới rồi.", &SpellLanguage::Auto, 5);
         assert!(mixed.is_empty(), "mixed vi+en failed: {mixed:?}");
 
-        let before = checker.check_line("Chào HLouisFansub nhé.", &SpellLanguage::Auto, 5);
+        let before = checker.check_line("Chào hlouisfansub nhé.", &SpellLanguage::Auto, 5);
         assert_eq!(before.len(), 1);
-        checker.ignore_in_script("HLouisFansub");
+        checker.ignore_in_script("hlouisfansub");
         assert!(
             checker
-                .check_line("Chào HLouisFansub nhé.", &SpellLanguage::Auto, 5)
+                .check_line("Chào hlouisfansub nhé.", &SpellLanguage::Auto, 5)
                 .is_empty()
         );
         checker.clear_script_ignored();
-        checker.add_user_word("HLouisFansub");
+        checker.add_user_word("hlouisfansub");
         assert!(
             checker
-                .check_line("Chào HLouisFansub nhé.", &SpellLanguage::Auto, 5)
+                .check_line("Chào hlouisfansub nhé.", &SpellLanguage::Auto, 5)
+                .is_empty()
+        );
+
+        // Capitalised non-Vietnamese character names (Naozumi, Nagi) are not flagged in Vietnamese.
+        assert!(
+            checker
+                .check_line("Trò Nagi... Naozumi...", &SpellLanguage::Vi, 5)
+                .is_empty()
+        );
+        assert!(
+            checker
+                .check_line("Trò Nagi... Naozumi...", &SpellLanguage::Auto, 5)
+                .is_empty()
+        );
+        // Per-file names list suppresses even lowercase/custom character names.
+        checker.add_script_name("kurosaka");
+        assert!(
+            checker
+                .check_line("Chào kurosaka nhé.", &SpellLanguage::Vi, 5)
                 .is_empty()
         );
     }

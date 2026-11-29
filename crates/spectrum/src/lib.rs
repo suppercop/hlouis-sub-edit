@@ -120,23 +120,27 @@ impl ColorLut {
     }
 }
 
+/// Aegisub 3.5.1 "Icy Blue" spectrum ramp: true black silence, deep indigo ambient floor,
+/// rich cobalt-blue formants, bright cyan harmonics, and crisp white peaks.
 fn icy_blue_color(t: f32) -> Rgba8 {
     let t = t.clamp(0.0, 1.0);
-    if t < 0.5 {
-        let k = t * 2.0;
-        Rgba8::rgb(
-            (k * 20.0) as u8,
-            (k * 120.0) as u8,
-            (16.0 + k * 200.0) as u8,
-        )
-    } else {
-        let k = (t - 0.5) * 2.0;
-        Rgba8::rgb(
-            (20.0 + k * 235.0) as u8,
-            (120.0 + k * 135.0) as u8,
-            (216.0 + k * 39.0) as u8,
-        )
+    let stops: [(f32, Rgba8); 6] = [
+        (0.00, Rgba8::rgb(0, 0, 0)),
+        (0.18, Rgba8::rgb(6, 8, 36)),
+        (0.42, Rgba8::rgb(14, 42, 156)),
+        (0.68, Rgba8::rgb(42, 156, 224)),
+        (0.88, Rgba8::rgb(164, 228, 248)),
+        (1.00, Rgba8::rgb(255, 255, 255)),
+    ];
+    for w in stops.windows(2) {
+        let (t0, c0) = w[0];
+        let (t1, c1) = w[1];
+        if t <= t1 {
+            let local = ((t - t0) / (t1 - t0).max(f32::EPSILON)).clamp(0.0, 1.0);
+            return lerp_rgba(c0, c1, local);
+        }
     }
+    stops[stops.len() - 1].1
 }
 
 fn green_color(t: f32) -> Rgba8 {
@@ -521,11 +525,13 @@ impl RealtimeSpectrumRenderer {
         let max_bin = self.bins.saturating_sub(1);
         let denom = height_px.saturating_sub(1).max(1) as f32;
 
+        // Match Aegisub 3.5.1 `AudioRendererSpectrum`: linear frequency axis from 0 Hz (bottom)
+        // to Nyquist (top), keeping bass rumble confined to the bottom edge so speech formants
+        // stand out cleanly against a dark background.
+        let _ = (nyquist, f_min, ratio, sr);
         for y in 0..height_px {
-            // y = 0 is top (Nyquist), y = height_px - 1 is bottom (65 Hz).
             let frac = (height_px - 1 - y) as f32 / denom;
-            let freq = f_min * ratio.powf(frac);
-            let bin_f = (freq * (self.fft_size as f32) / sr).clamp(0.0, max_bin as f32);
+            let bin_f = (frac * max_bin as f32).clamp(0.0, max_bin as f32);
             let b0 = (bin_f.floor() as usize).min(max_bin);
             let b1 = (b0 + 1).min(max_bin);
             let alpha = (bin_f - b0 as f32).clamp(0.0, 1.0);
@@ -595,7 +601,9 @@ impl RealtimeSpectrumRenderer {
         let p55 = self.auto_samples_scratch[(n * 55) / 100];
         let p995 = self.auto_samples_scratch[((n * 995) / 1000).min(n - 1)];
 
-        let floor = p55.clamp(SPECTRUM_MIN_DBFS, -32.0);
+        // Enforce a true Aegisub-style noise floor (>= -56 dBFS) so ambient noise and quiet
+        // background stay dark while real speech formants light up cleanly.
+        let floor = p55.max(-56.0).clamp(SPECTRUM_MIN_DBFS, -28.0);
         let ceil = (p995 + 2.0).clamp(floor + 28.0, SPECTRUM_MAX_DBFS);
         self.auto_db_floor = floor;
         self.auto_db_ceil = ceil;
@@ -650,7 +658,7 @@ impl RealtimeSpectrumRenderer {
                 let (b0, b1, alpha) = self.row_bins[y];
                 let db = self.bin_db[b0] * (1.0 - alpha) + self.bin_db[b1] * alpha;
                 let linear = ((db + boost_db - floor_db) * inv_span).clamp(0.0, 1.0);
-                let norm = linear.powf(2.1);
+                let norm = linear.powf(1.8);
                 let idx = (norm * 255.0) as usize;
                 out_rgba[y * spec.width_px + x] = lut.normal[idx.min(255)];
             }
@@ -817,8 +825,8 @@ mod tests {
         let bg = lut.normal[0];
         let non_bg = out.iter().filter(|&&c| c != bg).count();
         assert!(
-            non_bg > (w * h) / 4,
-            "expected populated spectrum, got {non_bg}"
+            non_bg > 64 && non_bg < (w * h) / 2,
+            "expected dark background with lit harmonic band, got {non_bg}"
         );
 
         // Partial render of 8 columns calls read_samples exactly 8 times (no recalibration).

@@ -410,7 +410,7 @@ fn fresh_start_opening_video_and_audio_does_not_mark_script_dirty() {
     app.factory = Some(Box::new(StubMediaFactory));
     app.new_script();
     assert!(!app.shell.doc.is_dirty());
-    assert_eq!(app.shell.window_title(), "Untitled.ass - hlouis-sub-edit");
+    assert_eq!(app.shell.window_title(), "Untitled.ass - HLouisSub v0");
 
     let ctx = egui::Context::default();
     app.open_video(Path::new("episode01.mkv"), &ctx)
@@ -429,7 +429,7 @@ fn fresh_start_opening_video_and_audio_does_not_mark_script_dirty() {
         !app.shell.doc.is_dirty(),
         "opening video/audio alone must not mark the script dirty"
     );
-    assert_eq!(app.shell.window_title(), "Untitled.ass - hlouis-sub-edit");
+    assert_eq!(app.shell.window_title(), "Untitled.ass - HLouisSub v0");
     assert!(app.request_close());
 }
 
