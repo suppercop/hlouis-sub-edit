@@ -8,7 +8,7 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use ass_core::{AssEvent, EventEntry, EventKind, ScriptFile, serialize_ass};
+use ass_core::{AssEvent, EventKind, ScriptFile, serialize_ass};
 use keyframes::{TimeType, Timecodes};
 use render::AssSubRenderer;
 use std::fmt;
