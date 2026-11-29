@@ -606,7 +606,14 @@ impl AppSettings {
             self.video.default_zoom_idx, self.video.fast_jump_step, self.video.check_script_res
         );
         push_bool(&mut out, self.video.detached_video);
-        out.push_str(",\n    \"idle_preindex_siblings\": ");
+        let _ = write!(
+            out,
+            ",\n    \"detached_video_x\": {},\n    \"detached_video_y\": {},\n    \"detached_video_w\": {},\n    \"detached_video_h\": {},\n    \"idle_preindex_siblings\": ",
+            self.video.detached_video_x,
+            self.video.detached_video_y,
+            self.video.detached_video_w,
+            self.video.detached_video_h
+        );
         push_bool(&mut out, self.video.idle_preindex_siblings);
         let _ = write!(
             out,
