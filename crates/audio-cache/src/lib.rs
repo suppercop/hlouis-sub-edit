@@ -270,7 +270,8 @@ impl<S: PcmSample> AudioCache<S> {
         }
 
         let added_bytes = samples.len() * S::BYTES;
-        if let Some(old) = inner.slots[block_index].data.take() {
+        let old_block = inner.slots[block_index].data.take();
+        if let Some(ref old) = old_block {
             inner.ram_bytes = inner.ram_bytes.saturating_sub(old.len() * S::BYTES);
         }
 
@@ -292,6 +293,8 @@ impl<S: PcmSample> AudioCache<S> {
         inner.slots[block_index].data = Some(samples);
         inner.slots[block_index].last_used = tick;
         inner.ram_bytes += added_bytes;
+        drop(inner);
+        drop(old_block);
 
         let end_frame = ((block_index as u64 + 1) * (self.config.block_frames as u64))
             .min(self.config.total_frames);

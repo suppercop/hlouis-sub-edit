@@ -363,6 +363,21 @@ pub fn set_font_size(text: &str, selection: TextSelection, size: f64) -> TextEdi
     set_tag(text, selection, "fs", &val)
 }
 
+#[inline]
+fn push_ass_bgr_hex(out: &mut String, prefix: &str, r: u8, g: u8, b: u8) {
+    const HEX: [&str; 16] = [
+        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F",
+    ];
+    out.push_str(prefix);
+    out.push_str(HEX[usize::from(b >> 4)]);
+    out.push_str(HEX[usize::from(b & 0x0F)]);
+    out.push_str(HEX[usize::from(g >> 4)]);
+    out.push_str(HEX[usize::from(g & 0x0F)]);
+    out.push_str(HEX[usize::from(r >> 4)]);
+    out.push_str(HEX[usize::from(r & 0x0F)]);
+    out.push('&');
+}
+
 /// Sets colour channel 1..=4 (`\1c`, `\2c`, `\3c`, `\4c`) formatted as `&HBBGGRR&`.
 ///
 /// # Errors
@@ -375,27 +390,59 @@ pub fn set_color(
     g: u8,
     b: u8,
 ) -> Result<TextEditResult, EditBoxError> {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let tag = match channel {
-        1 => "1c",
-        2 => "2c",
-        3 => "3c",
-        4 => "4c",
+    let (tag, prefix) = match channel {
+        1 => ("1c", r"\1c&H"),
+        2 => ("2c", r"\2c&H"),
+        3 => ("3c", r"\3c&H"),
+        4 => ("4c", r"\4c&H"),
         _ => return Err(EditBoxError::InvalidColorChannel(channel)),
     };
-    let buf = [
-        b'&',
-        b'H',
-        HEX[(b >> 4) as usize],
-        HEX[(b & 0x0F) as usize],
-        HEX[(g >> 4) as usize],
-        HEX[(g & 0x0F) as usize],
-        HEX[(r >> 4) as usize],
-        HEX[(r & 0x0F) as usize],
-        b'&',
-    ];
-    let val = std::str::from_utf8(&buf).unwrap_or("&H000000&");
-    Ok(set_tag(text, selection, tag, val))
+    let sel = TextSelection::clamped(selection.start, selection.end, text);
+    let bytes = text.as_bytes();
+    let pos = sel.start;
+    let block_bounds = find_enclosing_or_adjacent_block(bytes, pos);
+
+    let (new_text, delta_at_start) = if let Some((open_idx, close_idx)) = block_bounds {
+        let block_start = open_idx + 1;
+        let block_bytes = &bytes[block_start..close_idx];
+        // Fast reject: if `\<channel>c` does not appear anywhere in the block, append before `}`.
+        let tag_b = tag.as_bytes();
+        let has_candidate = block_bytes
+            .windows(3)
+            .any(|w| w[0] == b'\\' && w[1] == tag_b[0] && w[2] == tag_b[1]);
+        if has_candidate {
+            let mut val = String::with_capacity(9);
+            push_ass_bgr_hex(&mut val, "&H", r, g, b);
+            let mut out = String::with_capacity(text.len() + 12);
+            out.push_str(&text[..=open_idx]);
+            write_block_with_tag(&mut out, &text[block_start..close_idx], tag, Some(&val));
+            out.push_str(&text[close_idx..]);
+            let delta = out.len().cast_signed() - text.len().cast_signed();
+            (out, delta)
+        } else {
+            let mut out = String::with_capacity(text.len() + 12);
+            out.push_str(&text[..close_idx]);
+            push_ass_bgr_hex(&mut out, prefix, r, g, b);
+            out.push_str(&text[close_idx..]);
+            (out, 12isize)
+        }
+    } else {
+        let mut out = String::with_capacity(text.len() + 14);
+        out.push_str(&text[..pos]);
+        out.push('{');
+        push_ass_bgr_hex(&mut out, prefix, r, g, b);
+        out.push('}');
+        out.push_str(&text[pos..]);
+        (out, 14isize)
+    };
+
+    Ok(TextEditResult {
+        text: new_text,
+        selection: TextSelection {
+            start: sel.start.saturating_add_signed(delta_at_start),
+            end: sel.end.saturating_add_signed(delta_at_start),
+        },
+    })
 }
 
 /// Sets alpha (`0` -> `\alpha`, `1..=4` -> `\1a`..`\4a`) formatted as `&HAA&`.
