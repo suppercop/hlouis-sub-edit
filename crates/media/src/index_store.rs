@@ -1,14 +1,22 @@
-//! Persistent `BestSource` index cache: entries keyed by size + mtime + a
-//! partial content hash, in the app cache directory, with a size limit and LRU cleanup.
+//! Persistent `BestSource` index cache: entries keyed by schema + `BestSource` version +
+//! file size + 5 x 64 KiB content samples (`SipHash-2-4`), in the app cache directory, with a
+//! size limit, LRU cleanup, and stale `.tmp` staging-directory sweep.
 
 use crate::bestsource::IndexCache;
+use siphasher::sip::SipHasher24;
 use std::fs::{self, File};
+use std::hash::Hasher as _;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SAMPLE: u64 = 64 * 1024;
 const SUFFIX: &str = ".bsindex";
+const TMP_SUFFIX: &str = ".tmp";
+const KEY_SCHEMA: &str = "v2";
+
+/// Default minimum age before an orphaned `.tmp` staging directory is swept.
+pub const DEFAULT_TMP_STALE_AGE: Duration = Duration::from_hours(1);
 
 /// Directory of `BestSource` index files with an upper size bound.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,30 +71,89 @@ impl IndexStore {
         &self.dir
     }
 
-    /// Stable key for `video`: changes when the file is replaced, resized, touched or edited.
+    /// Stable content key for `video`: incorporates the schema version, `BestSource` version,
+    /// file size, and 5 x 64 KiB samples at 0 / 25 / 50 / 75 / 100 %. Does not depend on path
+    /// or `mtime`, so moving, copying, or touching a file reuses the verified index.
     pub fn key_for(video: &Path) -> io::Result<String> {
-        let mut f = File::open(video)?;
-        let meta = f.metadata()?;
-        let size = meta.len();
-        let mtime = match meta.modified()?.duration_since(UNIX_EPOCH) {
-            Ok(d) => i128::try_from(d.as_nanos()).unwrap_or(i128::MAX),
-            Err(e) => -i128::try_from(e.duration().as_nanos()).unwrap_or(i128::MAX),
-        };
-        let mut h = Fnv::new();
-        h.write(&size.to_le_bytes());
-        h.write(&mtime.to_le_bytes());
-        let mut buf = vec![0u8; usize::try_from(SAMPLE).unwrap_or(65_536)];
-        for off in [0, size / 2, size.saturating_sub(SAMPLE)] {
-            f.seek(SeekFrom::Start(off))?;
-            let n = read_up_to(&mut f, &mut buf)?;
-            h.write(&buf[..n]);
-        }
-        Ok(format!("{:016x}-{size:x}", h.finish()))
+        Self::key_for_with_version(video, crate::BestSourceProvider::version())
     }
 
-    /// The cache location to pass to `BestSource` for `video` (creates the directory).
+    /// Content key for `video` with an explicit `BestSource` version tag (e.g. `2300` for R23).
+    pub fn key_for_with_version(video: &Path, bs_version: i32) -> io::Result<String> {
+        let mut f = File::open(video)?;
+        let size = f.metadata()?.len();
+        let mut h = SipHasher24::new_with_keys(0, 0);
+        h.write(KEY_SCHEMA.as_bytes());
+        h.write(&bs_version.to_le_bytes());
+        h.write(&size.to_le_bytes());
+        let mut buf = vec![0u8; usize::try_from(SAMPLE).unwrap_or(65_536)];
+        let offsets = [
+            0,
+            size / 4,
+            size / 2,
+            (size / 4).saturating_mul(3),
+            size.saturating_sub(SAMPLE),
+        ];
+        for off in offsets {
+            f.seek(SeekFrom::Start(off))?;
+            let n = read_up_to(&mut f, &mut buf)?;
+            h.write(&off.to_le_bytes());
+            h.write(&(n as u64).to_le_bytes());
+            h.write(&buf[..n]);
+        }
+        Ok(format!(
+            "bs{bs_version}-{KEY_SCHEMA}-{:016x}-{size:x}",
+            h.finish()
+        ))
+    }
+
+    /// Removes orphaned `*.tmp` staging directories older than `min_age`.
+    ///
+    /// Directories younger than `min_age` or owned by the current process (`*.<pid>-*.tmp`)
+    /// are left untouched so active verification helpers are never disturbed.
+    pub fn sweep_stale_tmp_dirs(&self, min_age: Duration) -> io::Result<usize> {
+        let rd = match fs::read_dir(&self.dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e),
+        };
+        let now = SystemTime::now();
+        let own_pid_tag = format!(".{}-", std::process::id());
+        let mut removed = 0usize;
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(TMP_SUFFIX) || name.contains(&own_pid_tag) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_dir() {
+                continue;
+            }
+            let age = meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .unwrap_or(Duration::ZERO);
+            if age < min_age {
+                continue;
+            }
+            if fs::remove_dir_all(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// The cache location to pass to `BestSource` for `video` (creates the directory and sweeps
+    /// stale `.tmp` staging directories).
     pub fn cache_for(&self, video: &Path) -> io::Result<IndexCache> {
         fs::create_dir_all(&self.dir)?;
+        let _ = self.sweep_stale_tmp_dirs(DEFAULT_TMP_STALE_AGE);
         Ok(IndexCache::File(self.dir.join(Self::key_for(video)?)))
     }
 
@@ -141,9 +208,10 @@ impl IndexStore {
     /// Deletes least recently used entries until the store fits in `max_bytes`, keeping `keep`'s
     /// entries out of eviction when non-`None`. Returns the number of bytes removed.
     pub fn enforce_limit_preserving(&self, keep: Option<&Path>) -> io::Result<u64> {
+        let _ = self.sweep_stale_tmp_dirs(DEFAULT_TMP_STALE_AGE);
         let keep_key = keep.and_then(|v| Self::key_for(v).ok());
         let mut entries = self.list()?;
-        let mut total: u64 = entries.iter().map(|(_, len, _)| len).sum();
+        let mut total: u64 = entries.iter().map(|(_, len, _)| *len).sum();
         entries.sort_by_key(|(_, _, t)| *t);
         let mut removed = 0;
         for (p, len, _) in entries {
@@ -197,25 +265,6 @@ fn read_up_to(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     Ok(n)
 }
 
-/// FNV-1a 64: stable across runs and builds (unlike `DefaultHasher`).
-struct Fnv(u64);
-
-impl Fnv {
-    fn new() -> Self {
-        Self(0xcbf2_9ce4_8422_2325)
-    }
-
-    fn write(&mut self, data: &[u8]) {
-        for &b in data {
-            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
-        }
-    }
-
-    fn finish(&self) -> u64 {
-        self.0
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,46 +277,75 @@ mod tests {
     }
 
     #[test]
-    fn key_tracks_content_size_and_mtime_across_rename() {
+    fn key_tracks_content_size_and_version_ignoring_mtime_and_rename() {
         let d = tmp("key");
         let f = d.join("a.mkv");
-        fs::write(&f, vec![1u8; 200_000]).unwrap();
-        let k1 = IndexStore::key_for(&f).unwrap();
-        assert_eq!(k1, IndexStore::key_for(&f).unwrap());
-
-        // 1. Header/content byte change (with restored mtime so content hash itself is tested).
-        let orig_mtime = fs::metadata(&f).unwrap().modified().unwrap();
-        let mut data = vec![1u8; 200_000];
-        data[16] = 2;
+        let mut data = vec![1u8; 512 * 1024];
         fs::write(&f, &data).unwrap();
+        let k1 = IndexStore::key_for_with_version(&f, 2300).unwrap();
+        assert!(k1.starts_with("bs2300-v2-"));
+        assert_eq!(k1, IndexStore::key_for_with_version(&f, 2300).unwrap());
+
+        // 1. Version prefix change invalidates key.
+        assert_ne!(k1, IndexStore::key_for_with_version(&f, 2400).unwrap());
+
+        // 2. Mtime change alone keeps the same key.
+        let orig_mtime = fs::metadata(&f).unwrap().modified().unwrap();
         File::options()
             .write(true)
             .open(&f)
             .unwrap()
-            .set_modified(orig_mtime)
+            .set_modified(orig_mtime - Duration::from_secs(60))
             .unwrap();
-        let k_hdr = IndexStore::key_for(&f).unwrap();
-        assert_ne!(k1, k_hdr);
+        assert_eq!(k1, IndexStore::key_for_with_version(&f, 2300).unwrap());
 
-        // 2. Mtime change alone.
-        File::options()
-            .write(true)
-            .open(&f)
-            .unwrap()
-            .set_modified(orig_mtime - std::time::Duration::from_secs(60))
-            .unwrap();
-        assert_ne!(k_hdr, IndexStore::key_for(&f).unwrap());
+        // 3. Content byte change at 25% and 75% offsets changes the key.
+        data[512 * 1024 / 4 + 16] = 9;
+        fs::write(&f, &data).unwrap();
+        let k_q1 = IndexStore::key_for_with_version(&f, 2300).unwrap();
+        assert_ne!(k1, k_q1);
 
-        // 3. Size change.
+        data[(512 * 1024 / 4) * 3 + 16] = 7;
+        fs::write(&f, &data).unwrap();
+        let k_q3 = IndexStore::key_for_with_version(&f, 2300).unwrap();
+        assert_ne!(k_q1, k_q3);
+
+        // 4. Size change.
         data.push(1);
         fs::write(&f, &data).unwrap();
-        let k_size = IndexStore::key_for(&f).unwrap();
-        assert_ne!(k_hdr, k_size);
+        let k_size = IndexStore::key_for_with_version(&f, 2300).unwrap();
+        assert_ne!(k_q3, k_size);
 
-        // 4. A move keeps the same key.
+        // 5. Rename keeps the same key.
         let f2 = d.join("b.mkv");
         fs::rename(&f, &f2).unwrap();
-        assert_eq!(k_size, IndexStore::key_for(&f2).unwrap());
+        assert_eq!(k_size, IndexStore::key_for_with_version(&f2, 2300).unwrap());
+    }
+
+    #[test]
+    fn sweep_stale_tmp_dirs_respects_age_and_own_pid() {
+        let d = tmp("sweep");
+        let store = IndexStore::new(d.clone(), IndexStore::DEFAULT_MAX_BYTES);
+        let stale = d.join("abc.999999-0.tmp");
+        let fresh = d.join("def.999999-1.tmp");
+        let own = d.join(format!("ghi.{}-0.tmp", std::process::id()));
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("video.0.bsindex"), b"partial").unwrap();
+        fs::create_dir_all(&fresh).unwrap();
+        fs::create_dir_all(&own).unwrap();
+
+        // Both dirs are fresh right now: 1-hour guard removes nothing.
+        assert_eq!(
+            store.sweep_stale_tmp_dirs(DEFAULT_TMP_STALE_AGE).unwrap(),
+            0
+        );
+        assert!(stale.exists() && fresh.exists() && own.exists());
+
+        // With a zero age guard, other-PID `.tmp` dirs are swept while own-PID stays.
+        assert_eq!(store.sweep_stale_tmp_dirs(Duration::ZERO).unwrap(), 2);
+        assert!(!stale.exists());
+        assert!(!fresh.exists());
+        assert!(own.exists());
     }
 
     #[test]
@@ -286,7 +364,7 @@ mod tests {
             .write(true)
             .open(&active_idx)
             .unwrap()
-            .set_modified(now - std::time::Duration::from_secs(500))
+            .set_modified(now - Duration::from_secs(500))
             .unwrap();
         File::options()
             .write(true)
@@ -311,7 +389,7 @@ mod tests {
         for (i, name) in ["old", "mid", "new"].iter().enumerate() {
             let p = d.join(format!("{name}.0.bsindex"));
             fs::write(&p, vec![0u8; 100]).unwrap();
-            let age = std::time::Duration::from_secs(1000 * (3 - i as u64));
+            let age = Duration::from_secs(1000 * (3 - i as u64));
             File::options()
                 .write(true)
                 .open(&p)

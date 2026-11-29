@@ -15,7 +15,7 @@ pub mod waveform;
 use thiserror::Error;
 
 pub use spectrum::{ColorScheme, SpectrumBuilder, SpectrumConfig, bin_to_rgba};
-pub use waveform::{PeakBucket, WaveformPyramid};
+pub use waveform::{PYRAMID_BLOCK_FRAMES, PeakBucket, WaveformPyramid};
 
 /// Errors returned by `audio-peaks`.
 #[derive(Debug, Error)]

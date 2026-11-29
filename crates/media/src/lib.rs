@@ -20,8 +20,15 @@ fn timestamp_ns(pts: i64, num: i32, den: i32) -> i64 {
 
 mod bestsource;
 mod index_store;
+pub mod partial_protocol;
 mod verify;
+pub mod verify_scheduler;
+pub use partial_protocol::{PartialBatchAccumulator, decode_frame_batch, encode_frame_batch};
 pub use verify::dispatch_verify_helper;
+pub use verify_scheduler::{
+    PowerSource, VerifyMode, VerifyScheduler, VerifySchedulerConfig, VideoCodecClass,
+    recommended_verify_threads,
+};
 mod preindex;
 mod provider;
 mod quick;
@@ -35,7 +42,7 @@ pub use ffi::win::{
     ThreadPriority, process_cpu_time, process_memory_bytes, set_current_process_high_qos,
     set_current_thread_eco_qos, set_current_thread_priority,
 };
-pub use index_store::IndexStore;
+pub use index_store::{DEFAULT_TMP_STALE_AGE, IndexStore};
 pub use preindex::{PreindexHandle, PreindexProgress, list_sibling_videos};
 pub use provider::{
     AudioInfo, AudioProvider, AudioUpgradeStatus, FastOpen, HybridOptions, HybridVideo, IndexPhase,

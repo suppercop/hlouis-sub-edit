@@ -7,6 +7,7 @@ use media::{
     MediaError, PartialIndex, PlanarFrame, PreindexHandle, ProviderKind, QuickVideo,
     ThreadPriority, UpgradeStatus, VideoProvider,
 };
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
@@ -797,15 +798,17 @@ fn sibling_preindexer_pauses_resumes_and_respects_cache_cap() {
     std::fs::copy(clip, &ep1).unwrap();
     std::fs::copy(clip, &ep2).unwrap();
     std::fs::copy(clip, &ep3).unwrap();
-    // Copies preserve the source mtime on Windows and would intentionally share the
-    // content cache. Give each episode fixture a distinct modification timestamp.
-    let mtime = std::fs::metadata(&ep1).unwrap().modified().unwrap();
-    for (clip, seconds) in [(&ep2, 1), (&ep3, 2)] {
+    // Content-keyed cache intentionally shares identical files across copies/mtime changes.
+    // Append a tiny valid Matroska Void element to ep2/ep3 so each fixture has distinct bytes.
+    for (clip, pad) in [
+        (&ep2, &[0xECu8, 0x81, 0x01][..]),
+        (&ep3, &[0xECu8, 0x82, 0x02, 0x02][..]),
+    ] {
         std::fs::File::options()
-            .write(true)
+            .append(true)
             .open(clip)
             .unwrap()
-            .set_modified(mtime - std::time::Duration::from_secs(seconds))
+            .write_all(pad)
             .unwrap();
     }
     std::fs::write(dir.join("readme.txt"), b"ignore me").unwrap();

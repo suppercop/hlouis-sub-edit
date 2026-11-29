@@ -1,4 +1,6 @@
-use audio_cache::{AudioCache, AudioCacheConfig, DEFAULT_BLOCK_FRAMES};
+use audio_cache::{
+    AudioCache, AudioCacheConfig, DEFAULT_BLOCK_FRAMES, PriorityCoalescer, PriorityRequest,
+};
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use std::hint::black_box;
 
@@ -52,6 +54,30 @@ fn bench_audio_cache(c: &mut Criterion) {
         });
     });
     group.finish();
+
+    let mut hr_pos = 10_000u64;
+    c.bench_function("audio_cache_has_range_100ms", |b| {
+        b.iter(|| {
+            hr_pos = (hr_pos + 97_331) % (total_frames - 4_800);
+            let present = cache
+                .has_range(black_box(hr_pos), black_box(4_800))
+                .expect("has_range");
+            black_box(present);
+        });
+    });
+
+    c.bench_function("audio_cache_priority_coalescer_burst", |b| {
+        let mut coalescer = PriorityCoalescer::new();
+        let mut center = 0usize;
+        b.iter(|| {
+            for _ in 0..8 {
+                center = (center + 7) % 1_024;
+                coalescer.submit(PriorityRequest::new(black_box(center), 1, 3));
+            }
+            let win = coalescer.take_window(1_024, |idx| idx % 5 == 0);
+            black_box(win);
+        });
+    });
 }
 
 criterion_group!(benches, bench_audio_cache);

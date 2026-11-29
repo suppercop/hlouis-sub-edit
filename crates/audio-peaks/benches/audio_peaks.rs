@@ -1,7 +1,9 @@
 //! Criterion benchmark for 24-minute 48 kHz stereo waveform pyramid (< 150 ms, < 8 MB),
 //! 10 s first-screen (< 5 ms), 2000-px column query (< 0.2 ms), and full 24-min STFT (< 1.2 s).
 
-use audio_peaks::{PeakBucket, SpectrumBuilder, SpectrumConfig, WaveformPyramid};
+use audio_peaks::{
+    PYRAMID_BLOCK_FRAMES, PeakBucket, SpectrumBuilder, SpectrumConfig, WaveformPyramid,
+};
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
 
@@ -44,6 +46,18 @@ fn bench_audio_peaks(c: &mut Criterion) {
             pyr.push_interleaved_i16(black_box(first_screen_pcm));
             pyr.finish();
             black_box(pyr.total_frames())
+        });
+    });
+
+    c.bench_function("waveform_write_block_i16_64k_stereo", |b| {
+        let mut sparse = WaveformPyramid::new(SAMPLE_RATE, 2).expect("sparse");
+        sparse.resize_for_frames(EPISODE_FRAMES as u64);
+        let block = &pcm_24m[..PYRAMID_BLOCK_FRAMES * 2];
+        let mut idx = 0usize;
+        b.iter(|| {
+            idx = (idx + 17) % 1_000;
+            sparse.write_block_i16(black_box(idx), black_box(block));
+            black_box(sparse.total_frames())
         });
     });
 

@@ -291,7 +291,7 @@ const EXACT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const PREINDEX_IDLE_COOLDOWN: Duration = Duration::from_millis(500);
 const MAX_POOLED_BUFFERS_PLAYING: usize = 4;
 const MAX_POOLED_BUFFERS_PAUSED: usize = 1;
-const MAX_CLEAN_PAUSED_FRAMES: usize = 4;
+const MAX_CLEAN_PAUSED_BYTES: usize = 64 * 1024 * 1024;
 
 struct CleanPausedFrame {
     frame_index: usize,
@@ -347,6 +347,27 @@ fn configured_store(max_mb: u64) -> Option<IndexStore> {
 }
 
 impl WorkerState {
+    /// Evicts the oldest clean paused frames until `rgba` fits the byte budget, reusing the
+    /// last evicted buffer for the copy when there is one.
+    fn clean_paused_buffer(&mut self, rgba: &[u8]) -> Vec<u8> {
+        let mut cached_bytes: usize = self.clean_paused_cache.iter().map(|c| c.rgba.len()).sum();
+        let mut recycled: Option<Vec<u8>> = None;
+        while cached_bytes.saturating_add(rgba.len()) > MAX_CLEAN_PAUSED_BYTES {
+            let Some(evicted) = self.clean_paused_cache.pop_front() else {
+                break;
+            };
+            cached_bytes = cached_bytes.saturating_sub(evicted.rgba.len());
+            recycled = Some(evicted.rgba);
+        }
+        if let Some(mut old_buf) = recycled {
+            old_buf.clear();
+            old_buf.extend_from_slice(rgba);
+            old_buf
+        } else {
+            rgba.to_vec()
+        }
+    }
+
     fn pool_cap(&self) -> usize {
         if self.playing {
             MAX_POOLED_BUFFERS_PLAYING
@@ -535,17 +556,7 @@ impl WorkerState {
             let source_pts = video.presentation_ns(frame_index);
             let exact = video.decoded_frame_exact(frame_index);
             if cache_clean && exact {
-                let buf = if self.clean_paused_cache.len() >= MAX_CLEAN_PAUSED_FRAMES {
-                    if let Some(mut evicted) = self.clean_paused_cache.pop_front() {
-                        evicted.rgba.clear();
-                        evicted.rgba.extend_from_slice(&rgba);
-                        evicted.rgba
-                    } else {
-                        rgba.clone()
-                    }
-                } else {
-                    rgba.clone()
-                };
+                let buf = self.clean_paused_buffer(&rgba);
                 self.clean_paused_cache.push_back(CleanPausedFrame {
                     frame_index,
                     source_pts,
@@ -667,7 +678,7 @@ fn worker_loop(
         hardware_failed: false,
         lookahead: None,
         overlay: Vec::new(),
-        clean_paused_cache: VecDeque::with_capacity(MAX_CLEAN_PAUSED_FRAMES),
+        clean_paused_cache: VecDeque::new(),
         idle_preindex_siblings,
         index_cache_max_mb,
         preindex: None,

@@ -35,6 +35,8 @@ pub const SUBTITLE_EXTENSIONS: &[&str] = &["ass", "ssa", "srt"];
 const SUBTITLE_PUSH_DEBOUNCE_MIN_LINES: usize = 256;
 /// Debounce delay for those pushes (100 ms of typing silence).
 const SUBTITLE_PUSH_DEBOUNCE_NS: u64 = 100_000_000;
+/// Minimum interval between foreground-activity notifications to the background verifier (100 ms).
+const ACTIVITY_DEBOUNCE_NS: u64 = 100_000_000;
 
 /// Per-session transport bookkeeping (what was last pushed to the providers).
 #[derive(Debug, Default)]
@@ -46,6 +48,7 @@ pub struct TransportState {
     last_active_line: Option<usize>,
     was_playing: bool,
     audio_running: bool,
+    last_activity_ns: Option<u64>,
     /// Wall-clock playback started by an audio-only action (no video attached).
     pending_audio: Option<TimeRangeMs>,
     pub audio_only_end_ms: Option<i64>,
@@ -841,16 +844,51 @@ impl EditorApp {
 
     /// Per-frame work after the UI was laid out: handle forwarded commands and panel actions,
     /// keep audio cursor / selection / video frame / subtitle script in sync.
-    pub fn media_post_show(&mut self, ctx: &egui::Context, clock: &dyn Clock) {
-        if self.shell.video_indexing_progress.is_some()
-            && ctx.input(|i| {
-                i.events
-                    .iter()
-                    .any(|e| matches!(e, egui::Event::MouseWheel { .. }))
-            })
-        {
+    fn maybe_note_activity(&mut self, now_ns: u64) {
+        let should_send = self
+            .transport
+            .last_activity_ns
+            .is_none_or(|prev| now_ns.saturating_sub(prev) >= ACTIVITY_DEBOUNCE_NS);
+        if should_send {
+            self.transport.last_activity_ns = Some(now_ns);
             self.video.note_activity();
         }
+    }
+
+    /// Tells the background verifier the user is active (input, actions or playback).
+    fn note_verify_activity(&mut self, ctx: &egui::Context, clock: &dyn Clock) {
+        let is_playing = self
+            .shell
+            .playback
+            .as_ref()
+            .is_some_and(playback::PlaybackController::is_playing)
+            || self.transport.audio_running;
+        if self.shell.video_indexing_progress.is_some() {
+            let has_ui_input = is_playing
+                || self.shell.last_video_action.is_some()
+                || self.shell.last_audio_action.is_some()
+                || ctx.input(|i| {
+                    i.events.iter().any(|e| {
+                        matches!(
+                            e,
+                            egui::Event::PointerMoved(_)
+                                | egui::Event::PointerButton { .. }
+                                | egui::Event::Key { .. }
+                                | egui::Event::Text(_)
+                                | egui::Event::Ime(_)
+                                | egui::Event::MouseWheel { .. }
+                                | egui::Event::Touch { .. }
+                        )
+                    })
+                });
+            if has_ui_input {
+                self.maybe_note_activity(clock.now_ns());
+            }
+        }
+    }
+
+    pub fn media_post_show(&mut self, ctx: &egui::Context, clock: &dyn Clock) {
+        self.note_verify_activity(ctx, clock);
         self.handle_pending_commands(ctx, clock);
 
         if let Some(act) = self.shell.last_video_action.take() {
@@ -1183,6 +1221,93 @@ mod debounce_tests {
                 end_ms: 1_000
             }]
         );
+    }
+
+    struct ActivitySpyVideo {
+        inner: DummyVideoProvider,
+        calls: Arc<AtomicU64>,
+    }
+
+    impl crate::media::VideoProvider for ActivitySpyVideo {
+        fn width(&self) -> u32 {
+            self.inner.width()
+        }
+        fn height(&self) -> u32 {
+            self.inner.height()
+        }
+        fn frame_count(&self) -> u32 {
+            self.inner.frame_count()
+        }
+        fn keyframes(&self) -> &[u32] {
+            self.inner.keyframes()
+        }
+        fn timecodes(&self) -> &Timecodes {
+            self.inner.timecodes()
+        }
+        fn request_frame(&mut self, frame: u32) {
+            self.inner.request_frame(frame);
+        }
+        fn frame_rgba(&self, frame: u32) -> Option<&[u8]> {
+            self.inner.frame_rgba(frame)
+        }
+        fn note_activity(&mut self) {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn activity_notifications_cover_typing_pointer_and_playback_with_100ms_debounce() {
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(1));
+        let calls = Arc::new(AtomicU64::new(0));
+        app.video = Box::new(ActivitySpyVideo {
+            inner: DummyVideoProvider::new(16, 16, 100, 10),
+            calls: Arc::clone(&calls),
+        });
+        app.shell.video_indexing_progress = Some("50%".to_owned());
+        let clock = ManualClock(AtomicU64::new(1_000_000_000));
+        let ctx = egui::Context::default();
+
+        // Typing event fires immediately.
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Text("a".to_owned()));
+        ctx.run_ui(raw, |_| {}).textures_delta.clear();
+        app.media_post_show(&ctx, &clock);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Pointer move 50 ms later is debounced.
+        clock.0.store(1_050_000_000, Ordering::Relaxed);
+        let mut raw = egui::RawInput::default();
+        raw.events
+            .push(egui::Event::PointerMoved(egui::Pos2::new(10.0, 20.0)));
+        ctx.run_ui(raw, |_| {}).textures_delta.clear();
+        app.media_post_show(&ctx, &clock);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Pointer move 100 ms after first notification fires again.
+        clock.0.store(1_100_000_000, Ordering::Relaxed);
+        let mut raw = egui::RawInput::default();
+        raw.events
+            .push(egui::Event::PointerMoved(egui::Pos2::new(12.0, 20.0)));
+        ctx.run_ui(raw, |_| {}).textures_delta.clear();
+        app.media_post_show(&ctx, &clock);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // Quiet frame with no input and not playing does not fire.
+        clock.0.store(1_300_000_000, Ordering::Relaxed);
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+        app.media_post_show(&ctx, &clock);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // Audio playback keeps activity alive every 100 ms even without UI events.
+        app.transport.audio_running = true;
+        clock.0.store(1_400_000_000, Ordering::Relaxed);
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+        app.media_post_show(&ctx, &clock);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
     }
 
     struct SpyVideo {

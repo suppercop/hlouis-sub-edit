@@ -473,7 +473,7 @@ impl HybridVideo {
             skip_audio: cached_audio.is_some(),
             priority: opts.priority,
             store: opts.store.clone(),
-            partial: (!opts.instant_open).then(|| partial.clone()),
+            partial: Some(partial.clone()),
             bg_cancel: Arc::clone(&bg_cancel),
             progress: Arc::clone(&progress),
             vtx: Some(vtx),
@@ -1030,10 +1030,18 @@ fn run_audio_phase(args: &WorkerArgs) {
 }
 
 fn verification_threads(info: &VideoInfo, configured: i32) -> i32 {
-    // Four threads bound the competing work on HD. The measured 4K pass benefits
-    // from using up to eight, while Windows continues to schedule it as background work.
-    let pixels = u64::from(info.width) * u64::from(info.height);
-    configured.min(if pixels > 1920 * 1080 { 8 } else { 4 })
+    let logical = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    let policy = crate::verify_scheduler::recommended_verify_threads(
+        info.width,
+        info.height,
+        crate::verify_scheduler::VideoCodecClass::Other,
+        logical,
+    );
+    if configured > 0 {
+        configured.min(policy).max(1)
+    } else {
+        policy
+    }
 }
 
 fn run_video_phase(args: &WorkerArgs) -> Option<Result<BestSourceProvider, MediaError>> {
@@ -1046,6 +1054,7 @@ fn run_video_phase(args: &WorkerArgs) -> Option<Result<BestSourceProvider, Media
         verify::build(
             &args.path,
             &args.bs_opts,
+            args.partial.as_ref(),
             &args.bg_cancel,
             args.verify_threads,
             &args.activity,

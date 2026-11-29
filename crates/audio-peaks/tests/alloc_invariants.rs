@@ -95,4 +95,20 @@ fn query_columns_and_prereserved_push_make_zero_allocations() {
         query_allocs, 0,
         "query_columns allocated {query_allocs} times"
     );
+
+    let mut sparse = match WaveformPyramid::new(48_000, 2) {
+        Ok(p) => p,
+        Err(err) => panic!("sparse pyramid init failed: {err}"),
+    };
+    sparse.resize_for_frames(audio_peaks::PYRAMID_BLOCK_FRAMES as u64 * 4);
+    let block = vec![512i16; audio_peaks::PYRAMID_BLOCK_FRAMES * 2];
+    let ((), write_allocs) = ffi::measure(|| {
+        sparse.write_block_i16(3, &block);
+        sparse.write_block_i16(0, &block);
+        sparse.write_block_i16(2, &block);
+    });
+    assert_eq!(
+        write_allocs, 0,
+        "pre-sized write_block_i16 allocated {write_allocs} times"
+    );
 }

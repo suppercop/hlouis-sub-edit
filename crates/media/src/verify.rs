@@ -142,6 +142,7 @@ fn index_path(prefix: &Path, track: i32) -> PathBuf {
 pub(crate) fn build(
     path: &Path,
     opts: &BestSourceOptions,
+    partial: Option<&crate::PartialIndex>,
     cancel: &AtomicBool,
     threads: i32,
     activity: &Mutex<Option<Instant>>,
@@ -177,7 +178,7 @@ pub(crate) fn build(
         .spawn()
         .map_err(helper_error)?;
     let mut child = ChildGuard(child);
-    let track = monitor(&mut child.0, cancel, activity, on_progress)?;
+    let track = monitor(&mut child.0, partial, cancel, activity, on_progress)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(MediaError::Cancelled);
     }
@@ -198,6 +199,7 @@ pub(crate) fn build(
 
 fn monitor(
     child: &mut Child,
+    partial: Option<&crate::PartialIndex>,
     cancel: &AtomicBool,
     activity: &Mutex<Option<Instant>>,
     mut on_progress: impl FnMut(i64, i64),
@@ -225,6 +227,7 @@ fn monitor(
     let mut diagnostic = None;
     let mut status = None;
     let mut last_activity_sent = None;
+    let mut partial_acc = crate::partial_protocol::PartialBatchAccumulator::new();
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(MediaError::Cancelled);
@@ -251,6 +254,14 @@ fn monitor(
                     diagnostic = Some(msg.to_owned());
                 } else if let Some(value) = line.strip_prefix("track ") {
                     track = Some(value.parse().map_err(helper_error)?);
+                } else if let Some((start_idx, batch)) =
+                    crate::partial_protocol::decode_frame_batch(&line)
+                {
+                    if partial_acc.ingest(start_idx, &batch)
+                        && let Some(target) = partial
+                    {
+                        let _ = partial_acc.flush_into(target);
+                    }
                 } else if let Some(pair) = line.strip_prefix("progress ")
                     && let Some((cur, total)) = pair.split_once(' ')
                 {

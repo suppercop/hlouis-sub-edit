@@ -14,7 +14,8 @@ use std::thread::JoinHandle;
 
 /// Video container extensions considered when scanning sibling files in a folder.
 pub const VIDEO_EXTENSIONS: &[&str] = &[
-    "mkv", "mp4", "webm", "avi", "mov", "ts", "m2ts", "m4v", "flv", "wmv",
+    "mkv", "mp4", "webm", "avi", "mov", "ts", "m2ts", "mts", "m4v", "flv", "wmv", "mpg", "mpeg",
+    "vob",
 ];
 
 fn lowercase_filename(path: &Path) -> String {
