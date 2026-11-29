@@ -441,10 +441,90 @@ pub fn set_alignment(
         return Err(EditBoxError::InvalidAlignment(alignment));
     }
     let sel = TextSelection::clamped(selection.start, selection.end, text);
-    let buf = [b'0' + alignment];
-    let val = std::str::from_utf8(&buf).unwrap_or("2");
-    let insert_pos = usize::from(text.starts_with('{'));
-    let (new_text, delta) = insert_or_merge_tag_at(text, insert_pos, "an", val);
+    let digit = b'0' + alignment;
+    let tag_bytes = [b'\\', b'a', b'n', digit];
+    let tag_str = std::str::from_utf8(&tag_bytes).unwrap_or(r"\an2");
+
+    let bytes = text.as_bytes();
+    let leading_close = if bytes.first() == Some(&b'{') {
+        bytes[1..].iter().position(|&b| b == b'}').map(|r| 1 + r)
+    } else {
+        None
+    };
+
+    let (new_text, delta, insert_pos) = if let Some(close_idx) = leading_close {
+        // Single pass over the leading override block to locate any existing `\an` tag(s).
+        let mut first_span: Option<(usize, usize)> = None;
+        let mut has_duplicate = false;
+        let mut i = 1usize;
+        while i < close_idx {
+            if bytes[i] != b'\\' {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            let mut j = i + 1;
+            let mut parens = 0usize;
+            while j < close_idx {
+                let c = bytes[j];
+                if c == b'(' {
+                    parens += 1;
+                } else if c == b')' && parens > 0 {
+                    parens -= 1;
+                } else if parens == 0 && c == b'\\' {
+                    break;
+                }
+                j += 1;
+            }
+            let raw = &bytes[start + 1..j];
+            if raw.starts_with(b"an") && (raw.len() == 2 || !raw[2].is_ascii_alphabetic()) {
+                if first_span.is_none() {
+                    first_span = Some((start, j));
+                } else {
+                    has_duplicate = true;
+                    break;
+                }
+            }
+            i = j;
+        }
+
+        if has_duplicate {
+            let val_buf = [digit];
+            let val = std::str::from_utf8(&val_buf).unwrap_or("2");
+            let mut out = String::with_capacity(text.len() + 4);
+            out.push('{');
+            write_block_with_tag(&mut out, &text[1..close_idx], "an", Some(val));
+            out.push_str(&text[close_idx..]);
+            let d = out.len().cast_signed() - text.len().cast_signed();
+            (out, d, 1usize)
+        } else if let Some((s, e)) = first_span {
+            if &bytes[s..e] == tag_bytes.as_slice() {
+                (text.to_owned(), 0isize, 1usize)
+            } else {
+                let old_len = e - s;
+                let mut out = String::with_capacity(text.len() - old_len + 4);
+                out.push_str(&text[..s]);
+                out.push_str(tag_str);
+                out.push_str(&text[e..]);
+                let d = 4isize - old_len.cast_signed();
+                (out, d, 1usize)
+            }
+        } else {
+            let mut out = String::with_capacity(text.len() + 4);
+            out.push_str(&text[..close_idx]);
+            out.push_str(tag_str);
+            out.push_str(&text[close_idx..]);
+            (out, 4isize, 1usize)
+        }
+    } else {
+        let wrapped = [b'{', b'\\', b'a', b'n', digit, b'}'];
+        let wrapped_str = std::str::from_utf8(&wrapped).unwrap_or(r"{\an2}");
+        let mut out = String::with_capacity(text.len() + 6);
+        out.push_str(wrapped_str);
+        out.push_str(text);
+        (out, 6isize, 0usize)
+    };
+
     let new_start = if sel.start >= insert_pos {
         sel.start.saturating_add_signed(delta)
     } else {
