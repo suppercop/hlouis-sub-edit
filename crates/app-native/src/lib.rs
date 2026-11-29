@@ -37,9 +37,18 @@ impl playback::Clock for InstantClock {
 /// returned so the caller can show it.
 #[must_use]
 pub fn native_editor(script: ScriptFile) -> (EditorApp, Vec<String>) {
+    native_editor_with_gpu(script, None)
+}
+
+/// Creates the native editor with the wgpu preview path when a render state is available.
+#[must_use]
+pub fn native_editor_with_gpu(
+    script: ScriptFile,
+    gpu: Option<egui_wgpu::RenderState>,
+) -> (EditorApp, Vec<String>) {
     let mut app = EditorApp::new_without_demo_media(script);
     let mut problems = Vec::new();
-    app.factory = Some(Box::new(NativeFactory::new()));
+    app.factory = Some(Box::new(NativeFactory::with_gpu(gpu)));
     app.file_dialogs = Some(Box::new(NativeFileDialogs));
     app.renderer = Box::new(LibassRenderer::default());
     match NativeFontProvider::new() {

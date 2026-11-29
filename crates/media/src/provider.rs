@@ -60,6 +60,13 @@ pub trait VideoProvider: Send {
 
     /// Static metadata, timestamps and keyframe indices.
     fn info(&self) -> &VideoInfo;
+    /// Indexed D3D11VA display frames, if this provider has a complete software index.
+    fn decode_d3d11(
+        &mut self,
+        _frame_index: usize,
+    ) -> Result<Option<crate::bestsource::DisplayFrame<'_>>, MediaError> {
+        Ok(None)
+    }
 
     /// `true` when frame numbers, timestamps and keyframes are exact (indexed). An
     /// approximate source has no keyframe list and estimates frame numbers from time.
@@ -966,6 +973,13 @@ impl Drop for HybridVideo {
 }
 
 impl VideoProvider for HybridVideo {
+    fn decode_d3d11(
+        &mut self,
+        frame_index: usize,
+    ) -> Result<Option<crate::bestsource::DisplayFrame<'_>>, MediaError> {
+        self.active.decode_d3d11(frame_index)
+    }
+
     fn kind(&self) -> ProviderKind {
         self.active.kind()
     }

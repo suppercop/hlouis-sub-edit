@@ -99,6 +99,16 @@ void bs_video_get_props(const bs_video *v, bs_video_props *out);
 /* Fills `count` frames starting at 0: pts in time base units, keyframe flag 0/1. */
 int bs_video_frame_table(const bs_video *v, int64_t *pts, uint8_t *keyframe, int64_t count);
 /* Decodes frame n and converts it to tightly or `stride`-packed RGBA8 of width x height. */
+typedef struct bs_display_frame {
+    const uint8_t *planes[2];
+    int strides[2];
+    int width, height, depth, matrix, full_range, primaries, transfer;
+    int coefficients[4];
+} bs_display_frame;
+
+/* Plane pointers are valid until the next video decode call or close. */
+int bs_video_get_frame_d3d11(bs_video *v, int64_t n, bs_display_frame *out, char *err, size_t err_len);
+
 int bs_video_get_frame_rgba(bs_video *v, int64_t n, uint8_t *dst, ptrdiff_t stride, int width,
                             int height, int64_t *pts_out, char *err, size_t err_len);
 /* Decodes frame n as planar data in its native format (1 byte per sample for <= 8 bits, else 2).

@@ -82,6 +82,22 @@ pub struct BestSourceProvider {
     cancel: Arc<AtomicBool>,
 }
 
+/// A verified D3D11VA readback in NV12 (8-bit) or P010 (10-bit, high bits).
+pub struct DisplayFrame<'a> {
+    pub planes: [crate::DisplayPlane<'a>; 2],
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    /// The swscale matrix ID selected by the software preview.
+    pub matrix: i32,
+    pub coefficients: [i32; 4],
+    pub full_range: bool,
+    /// `FFmpeg` color primaries and transfer enums, including BT.2020 and PQ.
+    pub primaries: i32,
+    pub transfer: i32,
+    pub pts_ms: i64,
+}
+
 impl BestSourceProvider {
     /// `BestSource` release number times 100 (R23 -> 2300).
     #[must_use]
@@ -245,6 +261,14 @@ impl BestSourceProvider {
         )
     }
 
+    /// Decodes an indexed frame using D3D11VA. The returned planes borrow this source
+    /// until the next decode. Call the software method after a hardware failure.
+    pub fn decode_d3d11(&mut self, frame_index: usize) -> Result<DisplayFrame<'_>, MediaError> {
+        self.check_range(frame_index)?;
+        let n = i64::try_from(frame_index).map_err(|_| MediaError::InvalidMetadata)?;
+        self.raw.frame_d3d11(n, self.info.frame_pts_ms[frame_index])
+    }
+
     fn check_range(&self, frame_index: usize) -> Result<(), MediaError> {
         if frame_index >= self.info.num_frames {
             return Err(MediaError::FrameOutOfRange {
@@ -278,6 +302,10 @@ fn planar_format(p: &bestsource_sys::bs_video_props, width: u32, height: u32) ->
 }
 
 impl VideoProvider for BestSourceProvider {
+    fn decode_d3d11(&mut self, frame_index: usize) -> Result<Option<DisplayFrame<'_>>, MediaError> {
+        Self::decode_d3d11(self, frame_index).map(Some)
+    }
+
     fn kind(&self) -> ProviderKind {
         ProviderKind::BestSource
     }

@@ -175,6 +175,42 @@ impl Drop for RawBsVideo {
     }
 }
 
+/// A borrowed readback plane. Row padding may be uninitialized, so only the
+/// visible bytes of each row are exposed or copied.
+pub struct DisplayPlane<'a> {
+    data: NonNull<u8>,
+    stride: usize,
+    row_bytes: usize,
+    rows: usize,
+    borrow: std::marker::PhantomData<&'a [u8]>,
+}
+
+impl DisplayPlane<'_> {
+    /// Appends the visible rows in order without stride padding.
+    pub fn copy_packed_to(&self, out: &mut Vec<u8>) {
+        if self.stride == self.row_bytes {
+            // SAFETY: the native frame is alive for this borrow and the checked,
+            // tightly packed range contains only initialized visible pixels.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(self.data.as_ptr(), self.rows * self.row_bytes)
+            };
+            out.extend_from_slice(bytes);
+        } else {
+            for row in 0..self.rows {
+                // SAFETY: each checked row fits the retained frame, and the
+                // slice excludes the native decoder's padding.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        self.data.as_ptr().add(row * self.stride),
+                        self.row_bytes,
+                    )
+                };
+                out.extend_from_slice(bytes);
+            }
+        }
+    }
+}
+
 impl RawBsVideo {
     pub(crate) fn version() -> i32 {
         // SAFETY: no preconditions.
@@ -300,6 +336,62 @@ impl RawBsVideo {
     }
 
     /// Decodes frame `n` into `dst` as RGBA8 (`width * height * 4` bytes, tightly packed).
+    pub(crate) fn frame_d3d11(
+        &mut self,
+        n: i64,
+        pts_ms: i64,
+    ) -> Result<crate::bestsource::DisplayFrame<'_>, MediaError> {
+        let mut raw = sys::bs_display_frame::default();
+        let mut err = [0 as c_char; ERR_LEN];
+        // SAFETY: the handle is live and the stack-allocated outputs are writable.
+        let rc = unsafe {
+            sys::bs_video_get_frame_d3d11(
+                self.handle.as_ptr(),
+                n,
+                &raw mut raw,
+                err.as_mut_ptr(),
+                ERR_LEN,
+            )
+        };
+        map_rc(rc, &err)?;
+        let positive = |value| u32::try_from(value).map_err(|_| MediaError::InvalidMetadata);
+        let width = positive(raw.width)?;
+        let height = positive(raw.height)?;
+        let depth = positive(raw.depth)?;
+        let strides = [positive(raw.strides[0])?, positive(raw.strides[1])?];
+        let row_bytes = width
+            .checked_mul(if depth == 10 { 2 } else { 1 })
+            .ok_or(MediaError::InvalidMetadata)?;
+        let plane = |i: usize, rows: u32| {
+            let data = NonNull::new(raw.planes[i].cast_mut()).ok_or(MediaError::InvalidMetadata)?;
+            let stride = strides[i];
+            if rows == 0 || row_bytes == 0 || stride < row_bytes {
+                return Err(MediaError::InvalidMetadata);
+            }
+            let len = u64::from(rows - 1) * u64::from(stride) + u64::from(row_bytes);
+            isize::try_from(len).map_err(|_| MediaError::InvalidMetadata)?;
+            Ok(DisplayPlane {
+                data,
+                stride: stride as usize,
+                row_bytes: row_bytes as usize,
+                rows: rows as usize,
+                borrow: std::marker::PhantomData,
+            })
+        };
+        Ok(crate::bestsource::DisplayFrame {
+            planes: [plane(0, height)?, plane(1, height / 2)?],
+            width,
+            height,
+            depth,
+            matrix: raw.matrix,
+            coefficients: raw.coefficients,
+            full_range: raw.full_range != 0,
+            primaries: raw.primaries,
+            transfer: raw.transfer,
+            pts_ms,
+        })
+    }
+
     pub(crate) fn frame_rgba(
         &mut self,
         n: i64,

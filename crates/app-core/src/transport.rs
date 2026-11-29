@@ -280,6 +280,18 @@ impl EditorApp {
                 self.notify_status(format!("Audio ready ({} s)", duration_ms / 1_000));
             }
             MediaEvent::AudioDataChanged => self.shell.audio.invalidate_texture(),
+            MediaEvent::HardwareFallback(reason) => {
+                let mut message = String::new();
+                if self.shell.catalog.format_into(
+                    "status-video-hardware-fallback",
+                    &[("reason", &reason)],
+                    &mut message,
+                ) {
+                    self.notify_status(message);
+                } else {
+                    self.notify_status(reason);
+                }
+            }
             MediaEvent::Status(s) => {
                 let lower = s.to_ascii_lowercase();
                 let is_progress = lower.contains('%')
@@ -818,15 +830,19 @@ impl EditorApp {
         }
 
         // Displayed frame changed: ask the provider for it.
-        if let Some(f) = self
+        if let Some((f, playing)) = self
             .shell
             .playback
             .as_ref()
-            .map(playback::PlaybackController::current_frame)
+            .map(|pb| (pb.current_frame(), pb.is_playing()))
             && self.transport.requested_frame != Some(f)
         {
             self.transport.requested_frame = Some(f);
-            self.video.request_frame(f);
+            if playing {
+                self.video.request_playback_frame(f);
+            } else {
+                self.video.request_frame(f);
+            }
         }
 
         self.sync_script_outputs(ctx, clock);

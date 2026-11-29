@@ -14,10 +14,10 @@ mod provider;
 mod quick;
 
 pub use bestsource::{
-    BestSourceAudio, BestSourceOptions, BestSourceProvider, IndexCache, PlanarFormat, PlanarFrame,
-    track_types,
+    BestSourceAudio, BestSourceOptions, BestSourceProvider, DisplayFrame, IndexCache, PlanarFormat,
+    PlanarFrame, track_types,
 };
-pub use ffi::bestsource::PartialIndex;
+pub use ffi::bestsource::{DisplayPlane, PartialIndex};
 pub use ffi::win::{
     ThreadPriority, process_cpu_time, process_memory_bytes, set_current_process_high_qos,
     set_current_thread_eco_qos, set_current_thread_priority,

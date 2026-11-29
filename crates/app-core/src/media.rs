@@ -47,6 +47,8 @@ pub enum MediaEvent {
     AudioDataChanged,
     /// Informational progress (indexing %, ETA, provider fallback notices, ...).
     Status(String),
+    /// The exact provider switched from D3D11VA to software for this file.
+    HardwareFallback(String),
     /// A failure that must be shown to the user; the provider fell back or stopped.
     Error(String),
 }
@@ -63,12 +65,24 @@ pub trait VideoProvider {
     }
     /// Returns tightly packed RGBA8 pixels (`width * height * 4`) for `frame`.
     fn frame_rgba(&self, frame: u32) -> Option<&[u8]>;
+    /// Index of the last frame delivered by an asynchronous provider.
+    fn presented_frame(&self) -> Option<u32> {
+        None
+    }
+    /// Native texture of the composited video frame, when the provider renders on the GPU.
+    fn frame_texture(&self, _frame: u32) -> Option<egui::TextureId> {
+        None
+    }
     /// Content revision of the pixels returned by [`Self::frame_rgba`] (bump on any change).
     fn revision(&self, frame: u32) -> u64 {
         u64::from(frame) + 1
     }
     /// Hints that the UI now shows `frame` (asynchronous providers start decoding it).
     fn request_frame(&mut self, _frame: u32) {}
+    /// Requests a frame selected by the playback clock and allows decoding ahead.
+    fn request_playback_frame(&mut self, frame: u32) {
+        self.request_frame(frame);
+    }
     /// Supplies the current subtitle script (full `.ass` text) for compositing on frames.
     fn set_subtitles(&mut self, _ass_text: String) {}
     /// Drains background events (open progress, ready, errors) into `out`.
@@ -237,6 +251,9 @@ impl VideoFrameSupplier for VideoSupplierAdapter<'_> {
     }
     fn keyframes(&self) -> Option<&[u32]> {
         Some(self.0.keyframes())
+    }
+    fn frame_texture(&self, frame: u32) -> Option<egui::TextureId> {
+        self.0.frame_texture(frame)
     }
     fn frame_rgba(&self, frame: u32) -> Option<RgbaFrameRef<'_>> {
         let rgba = self.0.frame_rgba(frame)?;

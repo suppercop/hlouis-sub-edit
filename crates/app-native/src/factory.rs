@@ -10,6 +10,7 @@ use std::sync::Arc;
 #[derive(Default)]
 pub struct NativeFactory {
     last_gate: Option<(PathBuf, Arc<AudioGate>)>,
+    gpu: Option<egui_wgpu::RenderState>,
 }
 
 impl NativeFactory {
@@ -17,6 +18,20 @@ impl NativeFactory {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn with_gpu(gpu: Option<egui_wgpu::RenderState>) -> Self {
+        let gpu = gpu.filter(|state| {
+            state
+                .adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(egui_wgpu::wgpu::DownlevelFlags::COMPUTE_SHADERS)
+        });
+        Self {
+            gpu,
+            ..Self::default()
+        }
     }
 }
 
@@ -28,7 +43,8 @@ impl MediaFactory for NativeFactory {
         ass_text: String,
     ) -> Result<Box<dyn VideoProvider>, String> {
         let gate = Arc::new(AudioGate::default());
-        let video = NativeVideo::open(path, ctx, ass_text, Arc::clone(&gate))?;
+        let video =
+            NativeVideo::open_with_gpu(path, ctx, ass_text, Arc::clone(&gate), self.gpu.clone())?;
         self.last_gate = Some((path.to_path_buf(), gate));
         Ok(Box::new(video))
     }

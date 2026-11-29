@@ -709,7 +709,7 @@ impl SpikeApp {
             PlayerEvent::ExactIndexFailed(msg) => {
                 self.exact_index = ExactIndexUi::Failed(msg);
             }
-            PlayerEvent::ProviderNotice(msg) => {
+            PlayerEvent::ProviderNotice(msg) | PlayerEvent::HardwareFallback(msg) => {
                 self.provider_notice = Some(msg);
             }
             PlayerEvent::PreindexStatus(status) => {
@@ -2618,6 +2618,7 @@ mod tests {
             width: 2,
             height: 2,
             rgba: vec![0; 16],
+            yuv: None,
             decode_ms: 1.0,
             render_ms: 0.5,
         }

@@ -233,3 +233,4 @@ hlouis-select-by-style = Select by Style
 hlouis-clean-whitespace = Clean Whitespace & Line Breaks
 kara-templater-run = Apply Karaoke Template
 template-doctor-title = Template Doctor
+status-video-hardware-fallback = Switched to software video decoding ({ $reason })

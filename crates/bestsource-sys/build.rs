@@ -167,7 +167,7 @@ fn patch_videosource(src_path: &Path, out_dir: &Path) -> PathBuf {
     patch_once(
         &mut text,
         "#include \"version.h\"",
-        "#include \"version.h\"\n\nextern \"C\" {\n#include <libavutil/cpu.h>\n}\n\nnamespace bs_shim_hooks {\nvoid OnFrameIndexed(int64_t pts, bool keyframe) noexcept;\nbool ShouldAbortOnCacheMiss() noexcept;\nuint64_t HashVideoPlanesAvx2(const AVFrame *frame, const int *sample_sizes, int planes, int chroma_w, int chroma_h);\n}",
+        "#include \"version.h\"\n\nextern \"C\" {\n#include <libavutil/cpu.h>\n}\n\nnamespace bs_shim_hooks {\nvoid OnFrameIndexed(int64_t pts, bool keyframe) noexcept;\nbool ShouldAbortOnCacheMiss() noexcept;\nAVBufferRef *D3D11Device() noexcept;\nbool ConsumeDecoderReset() noexcept;\nuint64_t HashD3D11Readback(const AVFrame *frame);\nuint64_t HashVideoPlanesAvx2(const AVFrame *frame, const int *sample_sizes, int planes, int chroma_w, int chroma_h);\n}",
         "videosource hooks decl",
     );
     patch_once(
@@ -200,11 +200,77 @@ fn patch_videosource(src_path: &Path, out_dir: &Path) -> PathBuf {
         "    for (const auto &FI : Index.Frames)\n        if (!av_pix_fmt_desc_get(static_cast<AVPixelFormat>(FI.Format)) || FI.Width <= 0 || FI.Height <= 0 || FI.RepeatPict < 0)\n            return false;",
         "videosource repeat_pict check",
     );
+    patch_d3d11(&mut text);
     patch_stream_probe(&mut text, "#include \"version.h\"");
 
     let out = out_dir.join("videosource.cpp");
     std::fs::write(&out, text).expect("write patched videosource.cpp");
     out
+}
+
+fn patch_d3d11(text: &mut String) {
+    patch_once(
+        text,
+        "    const AVHWDeviceType Type = GPU ?",
+        "    if (auto *Device = bs_shim_hooks::D3D11Device()) {\n        SharedHWDevice = Device;\n        Threads = 1;\n        HWDeviceName = \"d3d11va\";\n    }\n    const AVHWDeviceType Type = (GPU || SharedHWDevice) ?",
+        "D3D11VA display decoder",
+    );
+    patch_once(
+        text,
+        "const char *const HWDeviceName",
+        "const char *HWDeviceName",
+        "D3D11VA device name",
+    );
+    patch_once(
+        text,
+        "                    if (LastGpuHashValid) {",
+        "                    if (bs_shim_hooks::D3D11Device()) {\n                        if (HWFrame->format != AV_PIX_FMT_D3D11 ||\n                            av_hwframe_transfer_data(DecodeFrame, HWFrame, 0) < 0 ||\n                            av_frame_copy_props(DecodeFrame, HWFrame) < 0 ||\n                            av_frame_apply_cropping(DecodeFrame, AV_FRAME_CROP_UNALIGNED) < 0 ||\n                            (DecodeFrame->format != AV_PIX_FMT_NV12 && DecodeFrame->format != AV_PIX_FMT_P010LE) ||\n                            (DecodeFrame->width & 1) || (DecodeFrame->height & 1))\n                            throw BestSourceHWDecoderException(\"D3D11VA frame readback failed\");\n                    } else if (LastGpuHashValid) {",
+        "D3D11VA semiplanar readback",
+    );
+    patch_once(
+        text,
+        "    return GetHash(Frame);",
+        "    if (bs_shim_hooks::D3D11Device()) {\n        std::array<uint8_t, HashSize> Result;\n        const auto Hash = bs_shim_hooks::HashD3D11Readback(Frame);\n        static_assert(sizeof(Result) == sizeof(Hash));\n        memcpy(Result.data(), &Hash, sizeof(Hash));\n        return Result;\n    }\n    return GetHash(Frame);",
+        "D3D11VA software-index hash",
+    );
+    patch_once(
+        text,
+        "    N = GetOriginalFrameNumber(N);\n\n    std::unique_ptr<BestVideoFrame>",
+        "    if (bs_shim_hooks::ConsumeDecoderReset()) {\n        FrameCache.Clear();\n        for (auto &Decoder : Decoders)\n            Decoder.reset();\n        BadSeekLocations.clear();\n        LinearMode = false;\n    }\n\n    N = GetOriginalFrameNumber(N);\n\n    std::unique_ptr<BestVideoFrame>",
+        "reset decoder state on backend change",
+    );
+    patch_once(
+        text,
+        "        if (RecordBadLocation)\n",
+        "        if (bs_shim_hooks::D3D11Device())\n            throw BestSourceHWDecoderException(\"D3D11VA could not identify the indexed seek position\");\n        if (RecordBadLocation)\n",
+        "D3D11VA seek mismatch",
+    );
+    patch_once(
+        text,
+        "    assert(!LinearMode);",
+        "    if (bs_shim_hooks::D3D11Device())\n        throw BestSourceHWDecoderException(\"D3D11VA seek failed\");\n    assert(!LinearMode);",
+        "D3D11VA seek fallback",
+    );
+    patch_once(
+        text,
+        "                if (Decoder->HasSeeked()) {",
+        "                if (bs_shim_hooks::D3D11Device())\n                    throw BestSourceHWDecoderException(\"D3D11VA decoded frame does not match the software index\");\n                if (Decoder->HasSeeked()) {",
+        "D3D11VA linear mismatch",
+    );
+    // Only the requested frame needs readback after BestSource identifies the seek anchor.
+    // Sequential requests still verify every displayed frame against the same software index.
+    patch_once(
+        text,
+        "        if (FrameNumber >= N - PreRoll) {\n            AVFrame *Frame = Decoder->GetNextFrame();",
+        "        const int64_t FirstOutput = N - (bs_shim_hooks::D3D11Device() ? 0 : PreRoll);\n        if (FrameNumber >= FirstOutput) {\n            AVFrame *Frame = Decoder->GetNextFrame();",
+        "D3D11VA skip intermediate readbacks",
+    );
+    patch_once(
+        text,
+        "            Decoder->SkipFrames(N - PreRoll - FrameNumber);",
+        "            Decoder->SkipFrames(FirstOutput - FrameNumber);",
+        "D3D11VA skip to requested frame",
+    );
 }
 
 fn patch_audiosource(src_path: &Path, out_dir: &Path) -> PathBuf {

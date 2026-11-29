@@ -20,10 +20,13 @@
 #include "tracklist.h"
 #include "version.h"
 #include "videosource.h"
+#include <xxhash.h>
 
 extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/frame.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/pixdesc.h>
 #include <libavutil/log.h>
 #include <libavutil/pixfmt.h>
 #include <libswscale/swscale.h>
@@ -142,6 +145,23 @@ struct PartialIndexData {
     std::vector<int64_t> Keyframes;
 };
 
+thread_local AVBufferRef *g_d3d11_device = nullptr;
+thread_local bool *g_decoder_reset = nullptr;
+
+struct ScopedDisplayDecoder {
+    AVBufferRef *PreviousDevice = g_d3d11_device;
+    bool *PreviousReset = g_decoder_reset;
+
+    ScopedDisplayDecoder(AVBufferRef *Device, bool &Reset) {
+        g_d3d11_device = Device;
+        g_decoder_reset = &Reset;
+    }
+    ~ScopedDisplayDecoder() {
+        g_d3d11_device = PreviousDevice;
+        g_decoder_reset = PreviousReset;
+    }
+};
+
 thread_local PartialIndexData *g_partial_sink = nullptr;
 thread_local bool g_abort_on_cache_miss = false;
 thread_local const AVFormatContext *g_stream_probe = nullptr;
@@ -180,6 +200,53 @@ struct ScopedCacheOnlyGuard {
 } // namespace
 
 namespace bs_shim_hooks {
+AVBufferRef *D3D11Device() noexcept {
+    return g_d3d11_device;
+}
+
+bool ConsumeDecoderReset() noexcept {
+    if (!g_decoder_reset || !*g_decoder_reset)
+        return false;
+    *g_decoder_reset = false;
+    return true;
+}
+
+template <typename Sample, int Shift>
+uint64_t HashSemiplanar(const AVFrame *F) {
+    // Match BestSource's software hash: visible Y rows, then all U rows, then all V rows.
+    // P010 stores the same 10-bit samples in the high bits; software YUV420P10 stores them low.
+    XXH3_state_t State;
+    XXH3_64bits_reset(&State);
+    thread_local std::vector<Sample> Row;
+    if constexpr (Shift != 0)
+        Row.resize(F->width);
+    for (int y = 0; y < F->height; ++y) {
+        const auto *Y = reinterpret_cast<const Sample *>(F->data[0] + y * F->linesize[0]);
+        if constexpr (Shift == 0) {
+            XXH3_64bits_update(&State, Y, F->width);
+        } else {
+            for (int x = 0; x < F->width; ++x)
+                Row[x] = Y[x] >> Shift;
+            XXH3_64bits_update(&State, Row.data(), F->width * sizeof(Sample));
+        }
+    }
+    const int Width = F->width / 2;
+    Row.resize(Width);
+    for (int plane = 0; plane < 2; ++plane) {
+        for (int y = 0; y < F->height / 2; ++y) {
+            const auto *UV = reinterpret_cast<const Sample *>(F->data[1] + y * F->linesize[1]);
+            for (int x = 0; x < Width; ++x)
+                Row[x] = UV[2 * x + plane] >> Shift;
+            XXH3_64bits_update(&State, Row.data(), Width * sizeof(Sample));
+        }
+    }
+    return XXH3_64bits_digest(&State);
+}
+
+uint64_t HashD3D11Readback(const AVFrame *F) {
+    return F->format == AV_PIX_FMT_P010LE ? HashSemiplanar<uint16_t, 6>(F) : HashSemiplanar<uint8_t, 0>(F);
+}
+
 int ProbeStreamInfo(AVFormatContext *Format) {
     static std::once_flag LogInstalled;
     std::call_once(LogInstalled, [] { av_log_set_callback(BestSourceLog); });
@@ -215,8 +282,14 @@ struct bs_partial_index {
 struct bs_video {
     std::unique_ptr<BestVideoSource> Src;
     RgbaConverter Conv;
+    AVBufferRef *D3D11 = nullptr;
+    bool ResetDecoder = false;
+    bool TriedD3D11 = false;
+    std::unique_ptr<BestVideoFrame> DisplayFrame;
     bs_cancel_cb CancelCb = nullptr;
     void *CancelUser = nullptr;
+
+    ~bs_video() { av_buffer_unref(&D3D11); }
 };
 
 struct bs_audio {
@@ -424,6 +497,12 @@ extern "C" int bs_video_get_frame_rgba(bs_video *v, int64_t n, uint8_t *dst, ptr
         return BS_ERR;
     }
     return Guard(err, err_len, [&]() -> int {
+        if (v->D3D11) {
+            v->DisplayFrame.reset();
+            av_buffer_unref(&v->D3D11);
+            v->ResetDecoder = true;
+        }
+        ScopedDisplayDecoder Scope(nullptr, v->ResetDecoder);
         std::unique_ptr<BestVideoFrame> Frame(v->Src->GetFrame(n));
         if (!Frame)
             throw BestSourceException("failed to decode frame " + std::to_string(n));
@@ -439,6 +518,45 @@ extern "C" int bs_video_get_frame_rgba(bs_video *v, int64_t n, uint8_t *dst, ptr
     });
 }
 
+extern "C" int bs_video_get_frame_d3d11(bs_video *v, int64_t n, bs_display_frame *out,
+                                         char *err, size_t err_len) {
+    const int rc = Guard(err, err_len, [&]() -> int {
+        if (!v || !out)
+            throw BestSourceException("null D3D11VA argument");
+        if (!v->D3D11) {
+            if (v->TriedD3D11)
+                throw BestSourceHWDecoderException("D3D11VA is disabled for this file");
+            v->TriedD3D11 = true;
+            if (av_hwdevice_ctx_create(&v->D3D11, AV_HWDEVICE_TYPE_D3D11VA, nullptr, nullptr, 0) < 0)
+                throw BestSourceHWDecoderException("could not create a D3D11VA video device");
+            v->ResetDecoder = true;
+        }
+        ScopedDisplayDecoder Scope(v->D3D11, v->ResetDecoder);
+        v->DisplayFrame.reset();
+        v->DisplayFrame.reset(v->Src->GetFrame(n));
+        if (!v->DisplayFrame)
+            throw BestSourceHWDecoderException("D3D11VA failed to decode the requested indexed frame");
+        const AVFrame *F = v->DisplayFrame->GetAVFrame();
+        const auto &Indexed = v->Src->GetFrameInfo(n);
+        if (F->pts != Indexed.PTS || F->width != Indexed.Width || F->height != Indexed.Height ||
+            (F->format == AV_PIX_FMT_NV12 && Indexed.Format != AV_PIX_FMT_YUV420P &&
+             Indexed.Format != AV_PIX_FMT_YUVJ420P) ||
+            (F->format == AV_PIX_FMT_P010LE && Indexed.Format != AV_PIX_FMT_YUV420P10LE))
+            throw BestSourceHWDecoderException("D3D11VA frame timing or format differs from the software index");
+        *out = {{F->data[0], F->data[1]}, {F->linesize[0], F->linesize[1]},
+                F->width, F->height, F->format == AV_PIX_FMT_P010LE ? 10 : 8, SwsColorspace(F),
+                F->color_range == AVCOL_RANGE_JPEG, F->color_primaries, F->color_trc, {}};
+        std::copy_n(sws_getCoefficients(out->matrix), 4, out->coefficients);
+        return BS_OK;
+    });
+    if (rc != BS_OK && rc != BS_CANCELLED && v && v->D3D11) {
+        v->DisplayFrame.reset();
+        av_buffer_unref(&v->D3D11);
+        v->ResetDecoder = true;
+    }
+    return rc;
+}
+
 extern "C" int bs_video_get_frame_planar(bs_video *v, int64_t n, uint8_t *const dst[3], const ptrdiff_t stride[3],
                                          char *err, size_t err_len) {
     if (!v || !dst || !stride) {
@@ -446,6 +564,12 @@ extern "C" int bs_video_get_frame_planar(bs_video *v, int64_t n, uint8_t *const 
         return BS_ERR;
     }
     return Guard(err, err_len, [&]() -> int {
+        if (v->D3D11) {
+            v->DisplayFrame.reset();
+            av_buffer_unref(&v->D3D11);
+            v->ResetDecoder = true;
+        }
+        ScopedDisplayDecoder Scope(nullptr, v->ResetDecoder);
         std::unique_ptr<BestVideoFrame> Frame(v->Src->GetFrame(n));
         if (!Frame)
             throw BestSourceException("failed to decode frame " + std::to_string(n));

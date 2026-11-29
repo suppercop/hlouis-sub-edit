@@ -233,3 +233,4 @@ hlouis-select-by-style = Chọn theo Style
 hlouis-clean-whitespace = Dọn khoảng trắng & xuống dòng thừa
 kara-templater-run = Chạy Karaoke Templater
 template-doctor-title = Kiểm tra Template (Template Doctor)
+status-video-hardware-fallback = Đã chuyển sang giải mã video bằng phần mềm ({ $reason })

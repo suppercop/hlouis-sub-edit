@@ -280,6 +280,20 @@ impl AssSubRenderer {
         self.load_ass_memory(&text)
     }
 
+    /// Rasterizes libass into a premultiplied overlay. Keep the buffer empty when there
+    /// are no images, so the caller skips the overlay upload.
+    pub fn render_overlay(&mut self, time_ms: i64, rgba: &mut Vec<u8>, width: u32, height: u32) {
+        self.resize(width, height);
+        rgba.clear();
+        let size = width as usize * height as usize * 4;
+        self.ctx.render_images(time_ms, |bitmap| {
+            if rgba.is_empty() {
+                rgba.resize(size, 0);
+            }
+            blend_bitmap(&bitmap, rgba, width, height, true);
+        });
+    }
+
     /// Renders subtitles at `time_ms` and alpha-blends them onto `frame_rgba` (`width * height * 4`).
     pub fn render_and_blend_rgba(
         &mut self,
@@ -333,11 +347,24 @@ pub fn blend_rgba_mask(
     Ok(())
 }
 
+#[cfg(feature = "gpu-video")]
+pub mod yuv;
+
 pub(crate) fn blend_bitmap_into_rgba(
+    bitmap: &AssBitmap<'_>,
+    frame: &mut [u8],
+    width: u32,
+    height: u32,
+) {
+    blend_bitmap(bitmap, frame, width, height, false);
+}
+
+fn blend_bitmap(
     bitmap: &AssBitmap<'_>,
     frame_rgba: &mut [u8],
     frame_width: u32,
     frame_height: u32,
+    transparent: bool,
 ) {
     let fw = i64::from(frame_width);
     let fh = i64::from(frame_height);
@@ -402,6 +429,7 @@ pub(crate) fn blend_bitmap_into_rgba(
                 px[3] = 255;
             } else {
                 let inv = 255 - alpha;
+                let previous_alpha = px[3];
                 #[allow(clippy::cast_possible_truncation)]
                 {
                     px[0] = fast_div_255(src_r * alpha + u32::from(px[0]) * inv) as u8;
@@ -409,6 +437,12 @@ pub(crate) fn blend_bitmap_into_rgba(
                     px[2] = fast_div_255(src_b * alpha + u32::from(px[2]) * inv) as u8;
                 }
                 px[3] = 255;
+                if transparent {
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        px[3] = (alpha + fast_div_255(u32::from(previous_alpha) * inv)) as u8;
+                    }
+                }
             }
         }
     }

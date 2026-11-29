@@ -78,6 +78,21 @@ pub struct bs_audio_props {
     pub channel_layout: u64,
 }
 
+#[repr(C)]
+#[derive(Default)]
+pub struct bs_display_frame {
+    pub planes: [*const u8; 2],
+    pub strides: [c_int; 2],
+    pub width: c_int,
+    pub height: c_int,
+    pub depth: c_int,
+    pub matrix: c_int,
+    pub full_range: c_int,
+    pub primaries: c_int,
+    pub transfer: c_int,
+    pub coefficients: [c_int; 4],
+}
+
 unsafe extern "C" {
     pub fn bs_partial_index_create() -> *mut bs_partial_index;
     pub fn bs_partial_index_free(p: *mut bs_partial_index);
@@ -141,6 +156,14 @@ unsafe extern "C" {
         keyframe: *mut u8,
         count: i64,
     ) -> c_int;
+    pub fn bs_video_get_frame_d3d11(
+        v: *mut bs_video,
+        n: i64,
+        out: *mut bs_display_frame,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+
     pub fn bs_video_get_frame_rgba(
         v: *mut bs_video,
         n: i64,

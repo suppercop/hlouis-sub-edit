@@ -66,6 +66,10 @@ pub trait VideoFrameSupplier {
     }
     /// Revision token for `frame` (bump when subtitle overlay changes to trigger re-upload).
     fn frame_revision(&self, frame: u32) -> u64;
+    /// Native GPU texture for providers that handle conversion and upload.
+    fn frame_texture(&self, _frame: u32) -> Option<egui::TextureId> {
+        None
+    }
     /// Borrows the RGBA8 pixels for `frame`.
     fn frame_rgba(&self, frame: u32) -> Option<RgbaFrameRef<'_>>;
 }
@@ -669,7 +673,13 @@ pub fn show_video_panel(
 
         // Upload RGBA frame texture ONLY when `(frame, revision)` changes.
         let rev = supplier.frame_revision(frame);
-        if state.uploaded_key != Some((frame, rev))
+        let native = supplier.frame_texture(frame);
+        if native.is_some() {
+            state.texture = None;
+            state.uploaded_key = None;
+        }
+        if native.is_none()
+            && state.uploaded_key != Some((frame, rev))
             && let Some(raw) = supplier.frame_rgba(frame)
         {
             let img = ColorImage::from_rgba_unmultiplied(
@@ -691,9 +701,9 @@ pub fn show_video_panel(
 
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, Color32::from_rgb(18, 20, 26));
-        if let Some(ref tex) = state.texture {
+        if let Some(id) = native.or_else(|| state.texture.as_ref().map(egui::TextureHandle::id)) {
             painter.image(
-                tex.id(),
+                id,
                 video_rect,
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
