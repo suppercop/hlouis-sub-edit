@@ -61,16 +61,29 @@ fn hot_path_zero_alloc() {
     );
 }
 
+fn measure_min_ns(mut f: impl FnMut()) -> u128 {
+    f();
+    (0..5)
+        .map(|_| {
+            let t = Instant::now();
+            f();
+            t.elapsed().as_nanos().max(1)
+        })
+        .min()
+        .unwrap_or(1)
+}
+
 fn scaling_n_vs_2n() {
-    let t1 = Instant::now();
-    let s1 = make_script(1_000);
-    let d1 = t1.elapsed().as_nanos().max(1);
+    let mut c1 = 0;
+    let d1 = measure_min_ns(|| {
+        c1 = make_script(1_000).events().count();
+    });
+    let mut c2 = 0;
+    let d2 = measure_min_ns(|| {
+        c2 = make_script(2_000).events().count();
+    });
 
-    let t2 = Instant::now();
-    let s2 = make_script(2_000);
-    let d2 = t2.elapsed().as_nanos().max(1);
-
-    assert_eq!(s1.events().count() * 2, s2.events().count());
+    assert_eq!(c1 * 2, c2);
     assert!(d2 <= d1 * 5, "expected O(n) scaling: n={d1}ns, 2n={d2}ns");
 }
 

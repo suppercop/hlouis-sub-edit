@@ -82,49 +82,65 @@ fn hot_path_amend_while_typing_zero_alloc() {
     );
 }
 
-fn scaling_n_vs_2n_commits() -> bool {
-    let mut d1 = make_doc(500);
-    let mut d2 = make_doc(1000);
+fn measure_min_ns<S>(mut setup: impl FnMut() -> S, mut f: impl FnMut(S)) -> u128 {
+    let warm = setup();
+    f(warm);
+    (0..5)
+        .map(|_| {
+            let state = setup();
+            let t = Instant::now();
+            f(state);
+            t.elapsed().as_nanos().max(1)
+        })
+        .min()
+        .unwrap_or(1)
+}
 
-    let t1 = Instant::now();
-    for i in 0..200 {
-        d1.commit(
-            "edit",
-            EditCommand::ModifyEventText {
-                index: i % 500,
-                before: "Initial text".to_owned(),
-                after: "Updated text".to_owned(),
-            },
-            CommitType::TEXT,
-        )
-        .unwrap();
-    }
-    let e1 = t1.elapsed().as_nanos().max(1);
+fn scaling_n_vs_2n_commits() {
+    let e1 = measure_min_ns(
+        || make_doc(500),
+        |mut d1| {
+            for i in 0..200 {
+                d1.commit(
+                    "edit",
+                    EditCommand::ModifyEventText {
+                        index: i % 500,
+                        before: "Initial text".to_owned(),
+                        after: "Updated text".to_owned(),
+                    },
+                    CommitType::TEXT,
+                )
+                .unwrap();
+            }
+        },
+    );
 
-    let t2 = Instant::now();
-    for i in 0..400 {
-        d2.commit(
-            "edit",
-            EditCommand::ModifyEventText {
-                index: i % 1000,
-                before: "Initial text".to_owned(),
-                after: "Updated text".to_owned(),
-            },
-            CommitType::TEXT,
-        )
-        .unwrap();
-    }
-    let e2 = t2.elapsed().as_nanos().max(1);
+    let e2 = measure_min_ns(
+        || make_doc(1000),
+        |mut d2| {
+            for i in 0..400 {
+                d2.commit(
+                    "edit",
+                    EditCommand::ModifyEventText {
+                        index: i % 1000,
+                        before: "Initial text".to_owned(),
+                        after: "Updated text".to_owned(),
+                    },
+                    CommitType::TEXT,
+                )
+                .unwrap();
+            }
+        },
+    );
 
-    e2 <= e1 * 5
+    assert!(
+        e2 <= e1 * 5,
+        "expected near-linear scaling: n={e1}ns, 2n={e2}ns"
+    );
 }
 
 #[test]
 fn zero_alloc_hot_path_and_scaling() {
     hot_path_amend_while_typing_zero_alloc();
-    // Wall-clock ratios are noisy on a loaded machine: accept the first of a few attempts.
-    assert!(
-        (0..5).any(|_| scaling_n_vs_2n_commits()),
-        "expected near-linear scaling in 5 consecutive attempts"
-    );
+    scaling_n_vs_2n_commits();
 }

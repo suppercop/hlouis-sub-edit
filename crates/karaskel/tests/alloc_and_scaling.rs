@@ -97,37 +97,44 @@ fn hot_path_accessors_and_collect_head_zero_alloc() {
     );
 }
 
-fn scaling_n_vs_2n_is_linear() -> bool {
+fn measure_min_ns(mut f: impl FnMut()) -> u128 {
+    f();
+    (0..5)
+        .map(|_| {
+            let t = Instant::now();
+            f();
+            t.elapsed().as_nanos().max(1)
+        })
+        .min()
+        .unwrap_or(1)
+}
+
+fn scaling_n_vs_2n_is_linear() {
     let s1 = make_karaoke_script(500);
     let s2 = make_karaoke_script(1000);
     let mut out1 = KaraskelOutput::default();
     let mut out2 = KaraskelOutput::default();
-    // Warm up arenas.
-    preprocess_script_into(&s1, &MockExtents, false, &mut out1);
-    preprocess_script_into(&s2, &MockExtents, false, &mut out2);
 
-    let t1 = Instant::now();
-    for _ in 0..5 {
-        preprocess_script_into(&s1, &MockExtents, false, &mut out1);
-    }
-    let d1 = t1.elapsed().as_nanos().max(1);
-
-    let t2 = Instant::now();
-    for _ in 0..5 {
-        preprocess_script_into(&s2, &MockExtents, false, &mut out2);
-    }
-    let d2 = t2.elapsed().as_nanos().max(1);
+    let d1 = measure_min_ns(|| {
+        for _ in 0..5 {
+            preprocess_script_into(&s1, &MockExtents, false, &mut out1);
+        }
+    });
+    let d2 = measure_min_ns(|| {
+        for _ in 0..5 {
+            preprocess_script_into(&s2, &MockExtents, false, &mut out2);
+        }
+    });
 
     // Linear scaling: 2n should take well under 4x of n (allow generous jitter for debug builds).
-    d2 <= d1 * 4
+    assert!(
+        d2 <= d1 * 4,
+        "expected near-linear scaling: n={d1}ns, 2n={d2}ns"
+    );
 }
 
 #[test]
 fn zero_alloc_hot_path_and_scaling() {
     hot_path_accessors_and_collect_head_zero_alloc();
-    // Wall-clock ratios are noisy on a loaded machine: accept the first of a few attempts.
-    assert!(
-        (0..5).any(|_| scaling_n_vs_2n_is_linear()),
-        "expected near-linear scaling in 5 consecutive attempts"
-    );
+    scaling_n_vs_2n_is_linear();
 }

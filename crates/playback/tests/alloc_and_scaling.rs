@@ -64,7 +64,19 @@ fn hot_path_tick_and_scrub_zero_alloc() {
     );
 }
 
-fn scaling_n_vs_2n_scrub_and_keyframe_seek() -> bool {
+fn measure_min_ns(mut f: impl FnMut()) -> u128 {
+    f();
+    (0..5)
+        .map(|_| {
+            let t = Instant::now();
+            f();
+            t.elapsed().as_nanos().max(1)
+        })
+        .min()
+        .unwrap_or(1)
+}
+
+fn scaling_n_vs_2n_scrub_and_keyframe_seek() {
     let tc1 = Timecodes::from_cfr(24_000, 1_001).unwrap();
     let tc2 = Timecodes::from_cfr(24_000, 1_001).unwrap();
     let kfs1: Vec<u32> = (0..5_000).map(|i| i * 24).collect();
@@ -72,29 +84,27 @@ fn scaling_n_vs_2n_scrub_and_keyframe_seek() -> bool {
     let mut pb1 = PlaybackController::new(tc1, 120_000, kfs1, PlaybackConfig::default());
     let mut pb2 = PlaybackController::new(tc2, 240_000, kfs2, PlaybackConfig::default());
 
-    let t1 = Instant::now();
-    for i in 0..1_000u32 {
-        pb1.scrub_to_frame(i * 10);
-        let _ = pb1.seek_keyframe(true);
-    }
-    let d1 = t1.elapsed().as_nanos().max(1);
+    let d1 = measure_min_ns(|| {
+        for i in 0..1_000u32 {
+            pb1.scrub_to_frame(i * 10);
+            let _ = pb1.seek_keyframe(true);
+        }
+    });
+    let d2 = measure_min_ns(|| {
+        for i in 0..2_000u32 {
+            pb2.scrub_to_frame(i * 10);
+            let _ = pb2.seek_keyframe(true);
+        }
+    });
 
-    let t2 = Instant::now();
-    for i in 0..2_000u32 {
-        pb2.scrub_to_frame(i * 10);
-        let _ = pb2.seek_keyframe(true);
-    }
-    let d2 = t2.elapsed().as_nanos().max(1);
-
-    d2 <= d1 * 5
+    assert!(
+        d2 <= d1 * 5,
+        "expected O(n log K) scaling: n={d1}ns, 2n={d2}ns"
+    );
 }
 
 #[test]
 fn zero_alloc_hot_path_and_scaling() {
     hot_path_tick_and_scrub_zero_alloc();
-    // Wall-clock ratios are noisy on a loaded machine: accept the first of a few attempts.
-    assert!(
-        (0..5).any(|_| scaling_n_vs_2n_scrub_and_keyframe_seek()),
-        "expected O(n log K) scaling in 5 consecutive attempts"
-    );
+    scaling_n_vs_2n_scrub_and_keyframe_seek();
 }

@@ -71,19 +71,31 @@ fn hot_path_classify_zero_alloc() {
     );
 }
 
+fn measure_min_ns(mut f: impl FnMut()) -> u128 {
+    f();
+    (0..5)
+        .map(|_| {
+            let t = Instant::now();
+            f();
+            t.elapsed().as_nanos().max(1)
+        })
+        .min()
+        .unwrap_or(1)
+}
+
 fn scaling_n_vs_2n_lint() {
     let s1 = make_templates(500);
     let s2 = make_templates(1_000);
     let mut out = Vec::<Diagnostic>::with_capacity(64);
 
-    let t1 = Instant::now();
-    lint_script_into(&s1, &mut out);
-    let d1 = t1.elapsed().as_nanos().max(1);
+    let d1 = measure_min_ns(|| {
+        lint_script_into(&s1, &mut out);
+    });
     assert_eq!(out.len(), 0);
 
-    let t2 = Instant::now();
-    lint_script_into(&s2, &mut out);
-    let d2 = t2.elapsed().as_nanos().max(1);
+    let d2 = measure_min_ns(|| {
+        lint_script_into(&s2, &mut out);
+    });
     assert_eq!(out.len(), 0);
 
     assert!(d2 <= d1 * 4, "expected O(n) scaling: n={d1}ns, 2n={d2}ns");

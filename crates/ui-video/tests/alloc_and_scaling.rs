@@ -46,31 +46,42 @@ fn hot_path_zero_alloc() {
     );
 }
 
+fn measure_min_ns(mut f: impl FnMut()) -> u128 {
+    f();
+    (0..5)
+        .map(|_| {
+            let t = Instant::now();
+            f();
+            t.elapsed().as_nanos().max(1)
+        })
+        .min()
+        .unwrap_or(1)
+}
+
 fn scaling_n_vs_2n() {
     let vr = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 360.0));
-    let t1 = Instant::now();
-    for i in 0..50_000u32 {
-        let _ = std::hint::black_box(VideoPanelState::video_to_screen(
-            vr,
-            1920.0,
-            1080.0,
-            f64::from(i % 1920),
-            500.0,
-        ));
-    }
-    let d1 = t1.elapsed().as_nanos().max(1);
-
-    let t2 = Instant::now();
-    for i in 0..100_000u32 {
-        let _ = std::hint::black_box(VideoPanelState::video_to_screen(
-            vr,
-            1920.0,
-            1080.0,
-            f64::from(i % 1920),
-            500.0,
-        ));
-    }
-    let d2 = t2.elapsed().as_nanos().max(1);
+    let d1 = measure_min_ns(|| {
+        for i in 0..50_000u32 {
+            let _ = std::hint::black_box(VideoPanelState::video_to_screen(
+                vr,
+                1920.0,
+                1080.0,
+                f64::from(i % 1920),
+                500.0,
+            ));
+        }
+    });
+    let d2 = measure_min_ns(|| {
+        for i in 0..100_000u32 {
+            let _ = std::hint::black_box(VideoPanelState::video_to_screen(
+                vr,
+                1920.0,
+                1080.0,
+                f64::from(i % 1920),
+                500.0,
+            ));
+        }
+    });
 
     assert!(d2 <= d1 * 4, "expected O(n) scaling: n={d1}ns, 2n={d2}ns");
 }

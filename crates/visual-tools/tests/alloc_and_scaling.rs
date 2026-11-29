@@ -64,31 +64,41 @@ fn hot_path_hit_test_drag_and_write_zero_alloc() {
     );
 }
 
-fn scaling_n_vs_2n_hit_test() -> bool {
+fn measure_min_ns(mut f: impl FnMut()) -> u128 {
+    f();
+    (0..5)
+        .map(|_| {
+            let t = Instant::now();
+            f();
+            t.elapsed().as_nanos().max(1)
+        })
+        .min()
+        .unwrap_or(1)
+}
+
+fn scaling_n_vs_2n_hit_test() {
     let p1 = make_path(1_000);
     let p2 = make_path(2_000);
 
-    let t1 = Instant::now();
-    for _ in 0..200 {
-        let _ = std::hint::black_box(p1.hit_test_vertex(Vec2::new(1500.0, 10.0), 5.0));
-    }
-    let d1 = t1.elapsed().as_nanos().max(1);
+    let d1 = measure_min_ns(|| {
+        for _ in 0..200 {
+            let _ = std::hint::black_box(p1.hit_test_vertex(Vec2::new(1500.0, 10.0), 5.0));
+        }
+    });
+    let d2 = measure_min_ns(|| {
+        for _ in 0..200 {
+            let _ = std::hint::black_box(p2.hit_test_vertex(Vec2::new(3000.0, 10.0), 5.0));
+        }
+    });
 
-    let t2 = Instant::now();
-    for _ in 0..200 {
-        let _ = std::hint::black_box(p2.hit_test_vertex(Vec2::new(3000.0, 10.0), 5.0));
-    }
-    let d2 = t2.elapsed().as_nanos().max(1);
-
-    d2 <= d1 * 4
+    assert!(
+        d2 <= d1 * 4,
+        "expected O(n) scaling for hit_test_vertex: n={d1}ns, 2n={d2}ns"
+    );
 }
 
 #[test]
 fn zero_alloc_hot_path_and_scaling() {
     hot_path_hit_test_drag_and_write_zero_alloc();
-    // Wall-clock ratios are noisy on a loaded machine: accept the first of a few attempts.
-    assert!(
-        (0..5).any(|_| scaling_n_vs_2n_hit_test()),
-        "expected O(n) scaling for hit_test_vertex in 5 consecutive attempts"
-    );
+    scaling_n_vs_2n_hit_test();
 }

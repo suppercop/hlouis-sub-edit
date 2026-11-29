@@ -89,7 +89,8 @@ fn build_script(n: usize) -> ScriptFile {
 }
 
 fn min_resample_time(s: &ScriptFile, opts: &ResampleOptions) -> Duration {
-    (0..3)
+    let _ = std::hint::black_box(resample_resolution(s, opts));
+    (0..5)
         .map(|_| {
             let t = Instant::now();
             let _ = std::hint::black_box(resample_resolution(s, opts));

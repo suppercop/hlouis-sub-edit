@@ -71,7 +71,19 @@ fn hot_path_srt_convert_and_picker_toggle_zero_alloc() {
     );
 }
 
-fn scaling_n_vs_2n_srt_conversion() -> bool {
+fn measure_min_ns(mut f: impl FnMut()) -> u128 {
+    f();
+    (0..5)
+        .map(|_| {
+            let t = Instant::now();
+            f();
+            t.elapsed().as_nanos().max(1)
+        })
+        .min()
+        .unwrap_or(1)
+}
+
+fn scaling_n_vs_2n_srt_conversion() {
     let sample = "<i>Hello</i> &amp; <b>world</b>\n<font color=\"#00FF80\">Subtitle line</font>";
     let ev1: Vec<(AssTime, AssTime, &str)> = (0..1_000u32)
         .map(|i| {
@@ -88,25 +100,25 @@ fn scaling_n_vs_2n_srt_conversion() -> bool {
         })
         .collect();
 
-    let t1 = Instant::now();
-    let s1 = convert_srt_events_to_ass(&ev1, "Default");
-    let d1 = t1.elapsed().as_nanos().max(1);
+    let mut c1 = 0;
+    let d1 = measure_min_ns(|| {
+        c1 = convert_srt_events_to_ass(&ev1, "Default").events().count();
+    });
+    let mut c2 = 0;
+    let d2 = measure_min_ns(|| {
+        c2 = convert_srt_events_to_ass(&ev2, "Default").events().count();
+    });
 
-    let t2 = Instant::now();
-    let s2 = convert_srt_events_to_ass(&ev2, "Default");
-    let d2 = t2.elapsed().as_nanos().max(1);
-
-    assert_eq!(s1.events().count(), 1_000);
-    assert_eq!(s2.events().count(), 2_000);
-    d2 <= d1 * 4
+    assert_eq!(c1, 1_000);
+    assert_eq!(c2, 2_000);
+    assert!(
+        d2 <= d1 * 4,
+        "expected near-linear scaling: n={d1}ns, 2n={d2}ns"
+    );
 }
 
 #[test]
 fn zero_alloc_hot_path_and_scaling() {
     hot_path_srt_convert_and_picker_toggle_zero_alloc();
-    // Wall-clock ratios are noisy on a loaded machine: accept the first of a few attempts.
-    assert!(
-        (0..5).any(|_| scaling_n_vs_2n_srt_conversion()),
-        "expected near-linear scaling in 5 consecutive attempts"
-    );
+    scaling_n_vs_2n_srt_conversion();
 }
