@@ -200,6 +200,10 @@ pub struct VideoPrefs {
     pub fast_jump_step: i64,
     pub check_script_res: u8,
     pub detached_video: bool,
+    pub detached_video_x: i32,
+    pub detached_video_y: i32,
+    pub detached_video_w: u32,
+    pub detached_video_h: u32,
     /// Opt-in idle-time pre-indexing of sibling video files in the same folder (default off).
     pub idle_preindex_siblings: bool,
     /// Persistent `BestSource` index cache size cap in MiB (default 2048 = 2 GiB).
@@ -215,6 +219,10 @@ impl Default for VideoPrefs {
             fast_jump_step: 10,
             check_script_res: 2,
             detached_video: false,
+            detached_video_x: 80,
+            detached_video_y: 80,
+            detached_video_w: 854,
+            detached_video_h: 480,
             idle_preindex_siblings: false,
             index_cache_max_mb: 2048,
         }
@@ -444,6 +452,36 @@ impl AppSettings {
         }
 
         #[inline]
+        fn push_u64(out: &mut String, mut v: u64) {
+            let mut buf = [0u8; 20];
+            let mut i = buf.len();
+            loop {
+                i -= 1;
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    buf[i] = b'0' + (v % 10) as u8;
+                }
+                v /= 10;
+                if v == 0 {
+                    break;
+                }
+            }
+            if let Ok(s) = std::str::from_utf8(&buf[i..]) {
+                out.push_str(s);
+            }
+        }
+
+        #[inline]
+        fn push_i64(out: &mut String, v: i64) {
+            if v < 0 {
+                out.push('-');
+                push_u64(out, v.unsigned_abs());
+            } else {
+                push_u64(out, v.unsigned_abs());
+            }
+        }
+
+        #[inline]
         fn push_str_json(out: &mut String, s: &str) -> Result<(), SettingsError> {
             if !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
                 out.push('"');
@@ -474,29 +512,32 @@ impl AppSettings {
         #[inline]
         fn push_opt_rgba(out: &mut String, v: Option<[u8; 4]>) {
             if let Some([r, g, b, a]) = v {
-                let _ = write!(
-                    out,
-                    "[\n      {r},\n      {g},\n      {b},\n      {a}\n    ]"
-                );
+                out.push_str("[\n      ");
+                push_u64(out, u64::from(r));
+                out.push_str(",\n      ");
+                push_u64(out, u64::from(g));
+                out.push_str(",\n      ");
+                push_u64(out, u64::from(b));
+                out.push_str(",\n      ");
+                push_u64(out, u64::from(a));
+                out.push_str("\n    ]");
             } else {
                 out.push_str("null");
             }
         }
 
-        let mut out = String::with_capacity(4096);
-        let _ = write!(
-            out,
-            "{{\n  \"schema_version\": {},\n  \"general\": {{\n    \"language\": ",
-            self.schema_version
-        );
+        let mut out = String::with_capacity(2048);
+        out.push_str("{\n  \"schema_version\": ");
+        push_u64(&mut out, u64::from(self.schema_version));
+        out.push_str(",\n  \"general\": {\n    \"language\": ");
         push_str_json(&mut out, &self.general.language)?;
         out.push_str(",\n    \"check_for_updates\": ");
         push_bool(&mut out, self.general.check_for_updates);
-        let _ = write!(
-            out,
-            ",\n    \"max_recent_files\": {},\n    \"undo_levels\": {}\n  }},\n  \"appearance\": {{\n    \"theme_mode\": \"",
-            self.general.max_recent_files, self.general.undo_levels
-        );
+        out.push_str(",\n    \"max_recent_files\": ");
+        push_u64(&mut out, u64::from(self.general.max_recent_files));
+        out.push_str(",\n    \"undo_levels\": ");
+        push_u64(&mut out, u64::from(self.general.undo_levels));
+        out.push_str("\n  },\n  \"appearance\": {\n    \"theme_mode\": \"");
         out.push_str(match self.appearance.theme_mode {
             ThemeMode::System => "System",
             ThemeMode::Light => "Light",
@@ -504,41 +545,33 @@ impl AppSettings {
             ThemeMode::EyeComfortLight => "EyeComfortLight",
             ThemeMode::EyeComfortDark => "EyeComfortDark",
         });
-        let _ = write!(
-            out,
-            "\",\n    \"eye_comfort_strength\": {},\n    \"eye_comfort_schedule_enabled\": ",
-            self.appearance.eye_comfort_strength
-        );
+        out.push_str("\",\n    \"eye_comfort_strength\": ");
+        push_u64(&mut out, u64::from(self.appearance.eye_comfort_strength));
+        out.push_str(",\n    \"eye_comfort_schedule_enabled\": ");
         push_bool(&mut out, self.appearance.eye_comfort_schedule_enabled);
-        let _ = write!(
-            out,
-            ",\n    \"eye_comfort_from_min\": {},\n    \"eye_comfort_to_min\": {},\n    \"show_performance_overlay\": ",
-            self.appearance.eye_comfort_from_min, self.appearance.eye_comfort_to_min
-        );
+        out.push_str(",\n    \"eye_comfort_from_min\": ");
+        push_u64(&mut out, u64::from(self.appearance.eye_comfort_from_min));
+        out.push_str(",\n    \"eye_comfort_to_min\": ");
+        push_u64(&mut out, u64::from(self.appearance.eye_comfort_to_min));
+        out.push_str(",\n    \"show_performance_overlay\": ");
         push_bool(&mut out, self.appearance.show_performance_overlay);
         out.push_str(",\n    \"grid_font_face\": ");
         push_str_json(&mut out, &self.appearance.grid_font_face)?;
-        let _ = write!(
-            out,
-            ",\n    \"grid_font_size\": {},\n    \"edit_box_font_face\": ",
-            self.appearance.grid_font_size
-        );
+        out.push_str(",\n    \"grid_font_size\": ");
+        push_u64(&mut out, u64::from(self.appearance.grid_font_size));
+        out.push_str(",\n    \"edit_box_font_face\": ");
         push_str_json(&mut out, &self.appearance.edit_box_font_face)?;
-        let _ = write!(
-            out,
-            ",\n    \"edit_box_font_size\": {}\n  }},\n  \"interface\": {{\n    \"show_toolbar\": ",
-            self.appearance.edit_box_font_size
-        );
+        out.push_str(",\n    \"edit_box_font_size\": ");
+        push_u64(&mut out, u64::from(self.appearance.edit_box_font_size));
+        out.push_str("\n  },\n  \"interface\": {\n    \"show_toolbar\": ");
         push_bool(&mut out, self.interface.show_toolbar);
         out.push_str(",\n    \"show_video\": ");
         push_bool(&mut out, self.interface.show_video);
         out.push_str(",\n    \"show_audio\": ");
         push_bool(&mut out, self.interface.show_audio);
-        let _ = write!(
-            out,
-            ",\n    \"hide_overrides_mode\": {},\n    \"hidden_tag_marker\": \"",
-            self.interface.hide_overrides_mode
-        );
+        out.push_str(",\n    \"hide_overrides_mode\": ");
+        push_u64(&mut out, u64::from(self.interface.hide_overrides_mode));
+        out.push_str(",\n    \"hidden_tag_marker\": \"");
         out.push_str(match self.interface.hidden_tag_marker {
             HiddenTagMarker::AegisubCircle => "AegisubCircle",
             HiddenTagMarker::SmallDot => "SmallDot",
@@ -566,45 +599,55 @@ impl AppSettings {
         push_str_json(&mut out, &self.audio.provider)?;
         out.push_str(",\n    \"spectrum\": ");
         push_bool(&mut out, self.audio.spectrum);
-        let _ = write!(
-            out,
-            ",\n    \"spectrum_quality\": {},\n    \"spectrum_cutoff\": {},\n    \"medusa_hotkeys\": ",
-            self.audio.spectrum_quality, self.audio.spectrum_cutoff
-        );
+        out.push_str(",\n    \"spectrum_quality\": ");
+        push_u64(&mut out, u64::from(self.audio.spectrum_quality));
+        out.push_str(",\n    \"spectrum_cutoff\": ");
+        push_i64(&mut out, self.audio.spectrum_cutoff);
+        out.push_str(",\n    \"medusa_hotkeys\": ");
         push_bool(&mut out, self.audio.medusa_hotkeys);
         out.push_str(",\n    \"auto_focus\": ");
         push_bool(&mut out, self.audio.auto_focus);
         out.push_str(",\n    \"auto_commit\": ");
         push_bool(&mut out, self.audio.auto_commit);
-        let _ = write!(
-            out,
-            ",\n    \"lead_in_ms\": {},\n    \"lead_out_ms\": {},\n    \"cache_ram_mb\": {},\n    \"auto_snap_keyframes\": ",
-            self.audio.lead_in_ms, self.audio.lead_out_ms, self.audio.cache_ram_mb
-        );
+        out.push_str(",\n    \"lead_in_ms\": ");
+        push_i64(&mut out, self.audio.lead_in_ms);
+        out.push_str(",\n    \"lead_out_ms\": ");
+        push_i64(&mut out, self.audio.lead_out_ms);
+        out.push_str(",\n    \"cache_ram_mb\": ");
+        push_u64(&mut out, u64::from(self.audio.cache_ram_mb));
+        out.push_str(",\n    \"auto_snap_keyframes\": ");
         push_bool(&mut out, self.audio.auto_snap_keyframes);
         out.push_str(",\n    \"snap_to_lines\": ");
         push_bool(&mut out, self.audio.snap_to_lines);
-        let _ = write!(
-            out,
-            ",\n    \"snap_distance_px\": {}\n  }},\n  \"video\": {{\n    \"provider\": ",
-            self.audio.snap_distance_px
-        );
+        out.push_str(",\n    \"snap_distance_px\": ");
+        push_u64(&mut out, u64::from(self.audio.snap_distance_px));
+        out.push_str("\n  },\n  \"video\": {\n    \"provider\": ");
         push_str_json(&mut out, &self.video.provider)?;
         out.push_str(",\n    \"subtitle_provider\": ");
         push_str_json(&mut out, &self.video.subtitle_provider)?;
-        let _ = write!(
-            out,
-            ",\n    \"default_zoom_idx\": {},\n    \"fast_jump_step\": {},\n    \"check_script_res\": {},\n    \"detached_video\": ",
-            self.video.default_zoom_idx, self.video.fast_jump_step, self.video.check_script_res
-        );
+        out.push_str(",\n    \"default_zoom_idx\": ");
+        push_u64(&mut out, u64::from(self.video.default_zoom_idx));
+        out.push_str(",\n    \"fast_jump_step\": ");
+        push_i64(&mut out, self.video.fast_jump_step);
+        out.push_str(",\n    \"check_script_res\": ");
+        push_u64(&mut out, u64::from(self.video.check_script_res));
+        out.push_str(",\n    \"detached_video\": ");
         push_bool(&mut out, self.video.detached_video);
+        out.push_str(",\n    \"detached_video_x\": ");
+        push_i64(&mut out, i64::from(self.video.detached_video_x));
+        out.push_str(",\n    \"detached_video_y\": ");
+        push_i64(&mut out, i64::from(self.video.detached_video_y));
+        out.push_str(",\n    \"detached_video_w\": ");
+        push_u64(&mut out, u64::from(self.video.detached_video_w));
+        out.push_str(",\n    \"detached_video_h\": ");
+        push_u64(&mut out, u64::from(self.video.detached_video_h));
         out.push_str(",\n    \"idle_preindex_siblings\": ");
         push_bool(&mut out, self.video.idle_preindex_siblings);
-        let _ = write!(
-            out,
-            ",\n    \"index_cache_max_mb\": {}\n  }},\n  \"timing\": {{\n    \"default_duration_ms\": {},\n    \"enable_lead_in\": ",
-            self.video.index_cache_max_mb, self.timing.default_duration_ms
-        );
+        out.push_str(",\n    \"index_cache_max_mb\": ");
+        push_u64(&mut out, self.video.index_cache_max_mb);
+        out.push_str("\n  },\n  \"timing\": {\n    \"default_duration_ms\": ");
+        push_i64(&mut out, self.timing.default_duration_ms);
+        out.push_str(",\n    \"enable_lead_in\": ");
         push_bool(&mut out, self.timing.enable_lead_in);
         out.push_str(",\n    \"enable_lead_out\": ");
         push_bool(&mut out, self.timing.enable_lead_out);
@@ -612,50 +655,41 @@ impl AppSettings {
         push_bool(&mut out, self.timing.enable_adjacent);
         out.push_str(",\n    \"enable_keyframe\": ");
         push_bool(&mut out, self.timing.enable_keyframe);
-        let _ = write!(
-            out,
-            ",\n    \"adjacent_threshold_ms\": {},\n    \"adjacent_bias\": ",
-            self.timing.adjacent_threshold_ms
-        );
+        out.push_str(",\n    \"adjacent_threshold_ms\": ");
+        push_i64(&mut out, self.timing.adjacent_threshold_ms);
+        out.push_str(",\n    \"adjacent_bias\": ");
         push_f64(&mut out, self.timing.adjacent_bias);
-        let _ = write!(
-            out,
-            ",\n    \"key_start_before\": {},\n    \"key_start_after\": {},\n    \"key_end_before\": {},\n    \"key_end_after\": {}\n  }},\n  \"autosave\": {{\n    \"enabled\": ",
-            self.timing.key_start_before,
-            self.timing.key_start_after,
-            self.timing.key_end_before,
-            self.timing.key_end_after
-        );
+        out.push_str(",\n    \"key_start_before\": ");
+        push_i64(&mut out, self.timing.key_start_before);
+        out.push_str(",\n    \"key_start_after\": ");
+        push_i64(&mut out, self.timing.key_start_after);
+        out.push_str(",\n    \"key_end_before\": ");
+        push_i64(&mut out, self.timing.key_end_before);
+        out.push_str(",\n    \"key_end_after\": ");
+        push_i64(&mut out, self.timing.key_end_after);
+        out.push_str("\n  },\n  \"autosave\": {\n    \"enabled\": ");
         push_bool(&mut out, self.autosave.enabled);
-        let _ = write!(
-            out,
-            ",\n    \"interval_seconds\": {},\n    \"on_every_change\": ",
-            self.autosave.interval_seconds
-        );
+        out.push_str(",\n    \"interval_seconds\": ");
+        push_u64(&mut out, self.autosave.interval_seconds);
+        out.push_str(",\n    \"on_every_change\": ");
         push_bool(&mut out, self.autosave.on_every_change);
         out.push_str(",\n    \"backup_enabled\": ");
         push_bool(&mut out, self.autosave.backup_enabled);
-        let _ = write!(
-            out,
-            ",\n    \"keep_count\": {}\n  }},\n  \"paths\": {{\n    \"autosave_dir\": ",
-            self.autosave.keep_count
-        );
+        out.push_str(",\n    \"keep_count\": ");
+        push_u64(&mut out, self.autosave.keep_count as u64);
+        out.push_str("\n  },\n  \"paths\": {\n    \"autosave_dir\": ");
         push_str_json(&mut out, &self.paths.autosave_dir)?;
         out.push_str(",\n    \"autobackup_dir\": ");
         push_str_json(&mut out, &self.paths.autobackup_dir)?;
         out.push_str(",\n    \"styles_catalog_dir\": ");
         push_str_json(&mut out, &self.paths.styles_catalog_dir)?;
-        let _ = write!(
-            out,
-            "\n  }},\n  \"advanced\": {{\n    \"worker_threads\": {},\n    \"hardware_decode\": ",
-            self.advanced.worker_threads
-        );
+        out.push_str("\n  },\n  \"advanced\": {\n    \"worker_threads\": ");
+        push_u64(&mut out, u64::from(self.advanced.worker_threads));
+        out.push_str(",\n    \"hardware_decode\": ");
         push_bool(&mut out, self.advanced.hardware_decode);
-        let _ = write!(
-            out,
-            ",\n    \"log_max_entries\": {}\n  }}",
-            self.advanced.log_max_entries
-        );
+        out.push_str(",\n    \"log_max_entries\": ");
+        push_u64(&mut out, self.advanced.log_max_entries as u64);
+        out.push_str("\n  }");
 
         for (k, v) in &self.unknown {
             out.push_str(",\n  ");

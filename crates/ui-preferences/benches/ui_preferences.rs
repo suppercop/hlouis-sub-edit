@@ -11,7 +11,7 @@ fn bench_ui_preferences(c: &mut Criterion) {
     let mut state = PreferencesDialogState::default();
     let mut settings = AppSettings::default();
     let mut theme_ctl = ThemeController::new(ThemeSpec::Dark, FontConfig::default());
-    let commands = CommandRegistry::new_default();
+    let mut commands = CommandRegistry::new_default();
     let cat = Catalog::for_locale(Locale::En);
     let ctx = egui::Context::default();
     let raw = RawInput {
@@ -27,7 +27,7 @@ fn bench_ui_preferences(c: &mut Criterion) {
                     &mut state,
                     &mut settings,
                     &mut theme_ctl,
-                    &commands,
+                    &mut commands,
                     &cat,
                 );
             });

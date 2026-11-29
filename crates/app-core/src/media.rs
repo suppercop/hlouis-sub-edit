@@ -576,17 +576,30 @@ impl SubtitleRenderer for PlainTextBoxRenderer {
                     h: bh,
                     line_index: idx,
                 });
-                // Blend translucent dark bar into RGBA buffer.
+                let fg_rgb = resolve_style_primary_rgb(script, ev.style());
+                // Blend translucent dark bar with border into RGBA buffer.
                 for y in by..(by + bh).min(height) {
                     for x in bx..(bx + bw).min(width) {
                         let off = ((y as usize) * (width as usize) + (x as usize)) * 4;
                         if off + 3 < frame_rgba.len() {
-                            frame_rgba[off] /= 2;
-                            frame_rgba[off + 1] /= 2;
-                            frame_rgba[off + 2] /= 2;
+                            let is_edge = y == by
+                                || y + 1 == (by + bh).min(height)
+                                || x == bx
+                                || x + 1 == (bx + bw).min(width);
+                            if is_edge {
+                                frame_rgba[off] = 18;
+                                frame_rgba[off + 1] = 20;
+                                frame_rgba[off + 2] = 28;
+                            } else {
+                                frame_rgba[off] /= 3;
+                                frame_rgba[off + 1] /= 3;
+                                frame_rgba[off + 2] /= 3;
+                            }
+                            frame_rgba[off + 3] = 255;
                         }
                     }
                 }
+                draw_preview_text_5x7(frame_rgba, width, height, bx, by, bw, bh, ev.text(), fg_rgb);
                 stack += 1;
                 if stack >= 4 {
                     break;
@@ -668,6 +681,129 @@ fn render_dummy_frame(width: u32, height: u32, frame: u32) -> Vec<u8> {
         }
     }
     buf
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn resolve_style_primary_rgb(script: &ScriptFile, style_name: &str) -> [u8; 3] {
+    let raw = script
+        .styles()
+        .find(|s| s.name() == style_name)
+        .or_else(|| script.styles().next())
+        .map(ass_core::AssStyle::primary_colour);
+    if let Some(hex_str) = raw
+        && let Some(stripped) = hex_str
+            .trim()
+            .strip_prefix("&H")
+            .or_else(|| hex_str.trim().strip_prefix("&h"))
+        && let Ok(val) = u32::from_str_radix(stripped.trim_end_matches('&'), 16)
+    {
+        return [
+            (val & 0xFF) as u8,
+            ((val >> 8) & 0xFF) as u8,
+            ((val >> 16) & 0xFF) as u8,
+        ];
+    }
+    [245, 245, 250]
+}
+
+#[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+fn draw_preview_text_5x7(
+    buf: &mut [u8],
+    fw: u32,
+    fh: u32,
+    bx: u32,
+    by: u32,
+    bw: u32,
+    bh: u32,
+    raw_text: &str,
+    rgb: [u8; 3],
+) {
+    let clean = strip_override_tags_ascii(raw_text);
+    if clean.is_empty() {
+        return;
+    }
+    let scale = (bh / 10).clamp(1, 3) as usize;
+    let char_w = 6 * scale;
+    let max_chars = ((bw as usize).saturating_sub(8) / char_w).max(1);
+    let shown: Vec<char> = clean.chars().take(max_chars).collect();
+    let total_w = shown.len() * char_w;
+    let start_x = (bx as usize) + (bw as usize).saturating_sub(total_w) / 2;
+    let start_y = (by as usize) + (bh as usize).saturating_sub(7 * scale) / 2;
+    let w = fw as usize;
+    let h = fh as usize;
+    for (ci, ch) in shown.into_iter().enumerate() {
+        let glyph = bitmap_5x7_ascii(ch);
+        for (row, bits) in glyph.iter().enumerate() {
+            for col in 0..5usize {
+                if (bits >> (4 - col)) & 1 == 1 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            let px = start_x + ci * char_w + col * scale + sx;
+                            let py = start_y + row * scale + sy;
+                            if px < w && py < h {
+                                let idx = (py * w + px) * 4;
+                                if idx + 3 < buf.len() {
+                                    buf[idx] = rgb[0];
+                                    buf[idx + 1] = rgb[1];
+                                    buf[idx + 2] = rgb[2];
+                                    buf[idx + 3] = 255;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn strip_override_tags_ascii(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_brace = false;
+    for ch in s.chars() {
+        match ch {
+            '{' => in_brace = true,
+            '}' => in_brace = false,
+            _ if !in_brace => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn bitmap_5x7_ascii(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        '0'..='9' | 'F' => bitmap_5x7(ch.to_ascii_uppercase()),
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0E],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x11, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        ' ' => [0; 7],
+        _ => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x0E],
+    }
 }
 
 const fn bitmap_5x7(ch: char) -> [u8; 7] {

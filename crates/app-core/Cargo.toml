@@ -46,11 +46,16 @@ ui-grid = { path = "../ui-grid" }
 ui-mkv-import = { path = "../ui-mkv-import" }
 ui-preferences = { path = "../ui-preferences" }
 ui-shell = { path = "../ui-shell" }
+ui-dialogs-extra = { path = "../ui-dialogs-extra" }
+ui-style-manager = { path = "../ui-style-manager" }
 ui-theme = { path = "../ui-theme" }
 ui-video = { path = "../ui-video" }
 
 [dev-dependencies]
 golden-tools = { path = "../golden-tools" }
+script-props = { path = "../script-props" }
+style-editor = { path = "../style-editor" }
+styles-catalog = { path = "../styles-catalog" }
 tempfile = "3"
 
 [[bin]]

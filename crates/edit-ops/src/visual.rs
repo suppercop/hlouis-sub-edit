@@ -1,0 +1,1290 @@
+//! Visual typesetting ASS tag parsing, frame-accurate `\move` / `\t` evaluation,
+//! `PlayRes` + anamorphic coordinate mapping, and atomic [`ass_core::EditCommand`] builders.
+//!
+//! Designed for zero-allocation hot-path updates during interactive video overlay drags:
+//! tag formatting writes into caller-supplied reusable `String` buffers, and multi-line
+//! drags build a single [`EditCommand::Batch`] from drag-start baselines so each drag
+//! commits as one undo/redo step.
+
+use ass_core::{AssEvent, EditCommand, ScriptFile};
+use std::fmt::Write as _;
+
+/// 2D point or vector in script or screen coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Point2 {
+    pub x: f64,
+    pub y: f64,
+}
+
+impl Point2 {
+    #[inline]
+    #[must_use]
+    pub const fn new(x: f64, y: f64) -> Self {
+        Self { x, y }
+    }
+}
+
+/// Script-to-display coordinate transform handling `PlayRes` vs video resolution mismatch
+/// and anamorphic display aspect ratio (DAR != SAR).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScriptCoords {
+    pub play_res_x: f64,
+    pub play_res_y: f64,
+    pub video_w: f64,
+    pub video_h: f64,
+    /// Effective display aspect ratio (DAR), e.g. `16.0 / 9.0` for anamorphic 720x480.
+    pub display_aspect: f64,
+}
+
+impl Default for ScriptCoords {
+    fn default() -> Self {
+        Self {
+            play_res_x: 1920.0,
+            play_res_y: 1080.0,
+            video_w: 1920.0,
+            video_h: 1080.0,
+            display_aspect: 16.0 / 9.0,
+        }
+    }
+}
+
+impl ScriptCoords {
+    /// Extracts `PlayResX` / `PlayResY` from `script`'s `[Script Info]` section (falling back
+    /// to video dimensions or Aegisub's `384x288` default when omitted).
+    #[must_use]
+    pub fn from_script(
+        script: &ScriptFile,
+        video_w: f64,
+        video_h: f64,
+        display_aspect: f64,
+    ) -> Self {
+        let mut rx = 0.0_f64;
+        let mut ry = 0.0_f64;
+        if let Some(info) = script.script_info() {
+            if let Some(v) = info
+                .get("PlayResX")
+                .and_then(|s| s.trim().parse::<f64>().ok())
+            {
+                if v > 0.0 {
+                    rx = v;
+                }
+            }
+            if let Some(v) = info
+                .get("PlayResY")
+                .and_then(|s| s.trim().parse::<f64>().ok())
+            {
+                if v > 0.0 {
+                    ry = v;
+                }
+            }
+        }
+        let vw = video_w.max(1.0);
+        let vh = video_h.max(1.0);
+        let dar = if display_aspect.is_finite() && display_aspect > 0.01 {
+            display_aspect
+        } else {
+            vw / vh
+        };
+        let play_res_x = if rx > 0.0 { rx } else { vw };
+        let play_res_y = if ry > 0.0 { ry } else { vh };
+        Self {
+            play_res_x,
+            play_res_y,
+            video_w: vw,
+            video_h: vh,
+            display_aspect: dar,
+        }
+    }
+
+    /// Fits the video frame at `self.display_aspect` inside a viewport rectangle
+    /// `(vp_left, vp_top, vp_w, vp_h)`, returning `(left, top, width, height)`.
+    #[inline]
+    #[must_use]
+    pub fn fit_display_rect(
+        &self,
+        vp_left: f64,
+        vp_top: f64,
+        vp_w: f64,
+        vp_h: f64,
+    ) -> (f64, f64, f64, f64) {
+        let w = vp_w.max(1.0);
+        let h = vp_h.max(1.0);
+        let dar = self.display_aspect.max(0.01);
+        let box_ar = w / h;
+        let (fit_w, fit_h) = if box_ar > dar {
+            (h * dar, h)
+        } else {
+            (w, w / dar)
+        };
+        let left = vp_left + (w - fit_w) * 0.5;
+        let top = vp_top + (h - fit_h) * 0.5;
+        (left, top, fit_w, fit_h)
+    }
+
+    /// Maps script `(sx, sy)` into screen coordinates inside a DAR-fitted `display_rect`.
+    #[inline]
+    #[must_use]
+    pub fn script_to_screen(&self, rect: (f64, f64, f64, f64), p: Point2) -> Point2 {
+        let (left, top, w, h) = rect;
+        Point2::new(
+            left + (p.x / self.play_res_x.max(1.0)) * w,
+            top + (p.y / self.play_res_y.max(1.0)) * h,
+        )
+    }
+
+    /// Maps screen coordinates inside a DAR-fitted `display_rect` back to script `(sx, sy)`.
+    #[inline]
+    #[must_use]
+    pub fn screen_to_script(&self, rect: (f64, f64, f64, f64), p: Point2) -> Point2 {
+        let (left, top, w, h) = rect;
+        Point2::new(
+            ((p.x - left) / w.max(1.0)) * self.play_res_x,
+            ((p.y - top) / h.max(1.0)) * self.play_res_y,
+        )
+    }
+
+    /// Maps script `(sx, sy)` into raw storage video pixel coordinates.
+    #[inline]
+    #[must_use]
+    pub fn script_to_video_px(&self, p: Point2) -> Point2 {
+        Point2::new(
+            p.x * (self.video_w / self.play_res_x.max(1.0)),
+            p.y * (self.video_h / self.play_res_y.max(1.0)),
+        )
+    }
+
+    /// Pixel aspect ratio (`DAR / SAR`). `1.0` for square-pixel video; `!= 1.0` for anamorphic.
+    #[inline]
+    #[must_use]
+    pub fn pixel_aspect_ratio(&self) -> f64 {
+        let sar = self.video_w / self.video_h.max(1.0);
+        self.display_aspect / sar.max(0.01)
+    }
+}
+
+/// Parsed `\move(x1,y1,x2,y2[,t1,t2])` parameters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MoveSpec {
+    pub p1: Point2,
+    pub p2: Point2,
+    pub t1: Option<i64>,
+    pub t2: Option<i64>,
+}
+
+impl MoveSpec {
+    /// Evaluates the frame-accurate interpolated position at `video_time_ms` for a line
+    /// spanning `[line_start_ms, line_end_ms]`.
+    #[inline]
+    #[must_use]
+    pub fn position_at(&self, video_time_ms: i64, line_start_ms: i64, line_end_ms: i64) -> Point2 {
+        let rel = video_time_ms - line_start_ms;
+        let dur = (line_end_ms - line_start_ms).max(1);
+        let t1 = self.t1.unwrap_or(0);
+        let t2 = self.t2.unwrap_or(dur);
+        let frac = if rel <= t1 {
+            0.0
+        } else if rel >= t2 || t2 <= t1 {
+            1.0
+        } else {
+            #[allow(clippy::cast_precision_loss)]
+            {
+                (rel - t1) as f64 / (t2 - t1) as f64
+            }
+        };
+        Point2::new(
+            self.p1.x + (self.p2.x - self.p1.x) * frac,
+            self.p1.y + (self.p2.y - self.p1.y) * frac,
+        )
+    }
+}
+
+/// Parsed rectangular `\clip(x1,y1,x2,y2)` or `\iclip(x1,y1,x2,y2)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RectClipSpec {
+    pub x1: f64,
+    pub y1: f64,
+    pub x2: f64,
+    pub y2: f64,
+    pub inverted: bool,
+}
+
+/// Parsed vector `\clip([scale,]<commands>)` or `\iclip(...)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VectorClipSpec {
+    pub payload: String,
+    pub inverted: bool,
+}
+
+/// Parsed `\t([t1,t2,][accel,]<tags>)` block inside the first override block.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransformBlock {
+    /// Byte span of the entire `\t(...)` inside the first `{...}` body.
+    pub span: (usize, usize),
+    /// Byte span of the inner `<tags>` substring inside the first `{...}` body.
+    pub tags_span: (usize, usize),
+    pub t1: Option<i64>,
+    pub t2: Option<i64>,
+    pub accel: f64,
+}
+
+impl TransformBlock {
+    /// Evaluates the interpolation factor `[0.0, 1.0]` at `rel_ms` for line duration `dur_ms`.
+    #[inline]
+    #[must_use]
+    pub fn factor_at(&self, rel_ms: i64, dur_ms: i64) -> f64 {
+        let t1 = self.t1.unwrap_or(0);
+        let t2 = self.t2.unwrap_or(dur_ms.max(1));
+        let u = if rel_ms <= t1 {
+            0.0
+        } else if rel_ms >= t2 || t2 <= t1 {
+            1.0
+        } else {
+            #[allow(clippy::cast_precision_loss)]
+            {
+                (rel_ms - t1) as f64 / (t2 - t1) as f64
+            }
+        };
+        if (self.accel - 1.0).abs() < 1e-9 {
+            u
+        } else {
+            u.powf(self.accel.max(1e-6))
+        }
+    }
+}
+
+/// All visual-tool-relevant tags extracted from an ASS event's leading override block.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ParsedVisualTags {
+    pub pos: Option<Point2>,
+    pub move_tag: Option<MoveSpec>,
+    pub org: Option<Point2>,
+    pub frz: Option<f64>,
+    pub frx: Option<f64>,
+    pub fry: Option<f64>,
+    pub fscx: Option<f64>,
+    pub fscy: Option<f64>,
+    pub an: Option<u8>,
+    pub rect_clip: Option<RectClipSpec>,
+    pub vector_clip: Option<VectorClipSpec>,
+    pub transforms: Vec<TransformBlock>,
+}
+
+/// Effective evaluated visual state of a line at a specific `video_time_ms`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EffectiveVisualState {
+    pub pos: Point2,
+    pub move_tag: Option<MoveSpec>,
+    pub org: Point2,
+    pub frz: f64,
+    pub frx: f64,
+    pub fry: f64,
+    pub fscx: f64,
+    pub fscy: f64,
+    pub rect_clip: RectClipSpec,
+    pub vector_clip: Option<VectorClipSpec>,
+}
+
+/// Parses visual tags from the leading `{...}` block of `text`.
+#[must_use]
+pub fn parse_visual_tags(text: &str) -> ParsedVisualTags {
+    let mut out = ParsedVisualTags::default();
+    let Some(body) = leading_block_body(text) else {
+        return out;
+    };
+    parse_tags_in_body(body, &mut out, true);
+    out
+}
+
+/// Computes the default alignment anchor position in script coordinates when neither `\pos`
+/// nor `\move` is present.
+#[must_use]
+pub fn default_anchor(
+    an: u8,
+    play_res_x: f64,
+    play_res_y: f64,
+    margin_l: f64,
+    margin_r: f64,
+    margin_v: f64,
+) -> Point2 {
+    let x = match an {
+        1 | 4 | 7 => margin_l,
+        3 | 6 | 9 => play_res_x - margin_r,
+        _ => (play_res_x + margin_l - margin_r) * 0.5,
+    };
+    let y = match an {
+        7..=9 => margin_v,
+        4..=6 => play_res_y * 0.5,
+        _ => play_res_y - margin_v,
+    };
+    Point2::new(x, y)
+}
+
+/// Evaluates the frame-accurate visual state of `event` in `script` at `video_time_ms`,
+/// resolving style defaults, `\move` interpolation, and all `\t(...)` transforms.
+/// Evaluates the frame-accurate visual state of `event` in `script` at `video_time_ms`,
+/// resolving style defaults, `\move` interpolation, and all `\t(...)` transforms.
+#[must_use]
+pub fn evaluate_visual_state(
+    script: &ScriptFile,
+    event: &AssEvent,
+    coords: &ScriptCoords,
+    video_time_ms: i64,
+) -> EffectiveVisualState {
+    evaluate_visual_state_with_text(script, event, event.text(), coords, video_time_ms)
+}
+
+/// Evaluates the frame-accurate visual state using an explicit `text` slice (avoiding cloning
+/// `event` when evaluating live un-flushed amend text).
+#[allow(clippy::similar_names)]
+#[must_use]
+pub fn evaluate_visual_state_with_text(
+    script: &ScriptFile,
+    event: &AssEvent,
+    text: &str,
+    coords: &ScriptCoords,
+    video_time_ms: i64,
+) -> EffectiveVisualState {
+    let tags = parse_visual_tags(text);
+    let style = script
+        .styles_section()
+        .and_then(|s| s.styles().find(|st| st.name() == event.style()));
+    let an = tags
+        .an
+        .unwrap_or_else(|| style.map_or(2, |s| u8::try_from(s.alignment()).unwrap_or(2)));
+    let ml = if event.margin_l() > 0 {
+        f64::from(event.margin_l())
+    } else {
+        f64::from(style.map_or(10, ass_core::AssStyle::margin_l))
+    };
+    let mr = if event.margin_r() > 0 {
+        f64::from(event.margin_r())
+    } else {
+        f64::from(style.map_or(10, ass_core::AssStyle::margin_r))
+    };
+    let mv_margin = if event.margin_v() > 0 {
+        f64::from(event.margin_v())
+    } else {
+        f64::from(style.map_or(10, ass_core::AssStyle::margin_v))
+    };
+
+    let line_start_ms = i64::from(event.start().as_cs()) * 10;
+    let line_end_ms = i64::from(event.end().as_cs()) * 10;
+    let rel_ms = video_time_ms - line_start_ms;
+    let dur_ms = (line_end_ms - line_start_ms).max(1);
+
+    let pos = if let Some(mv) = tags.move_tag {
+        mv.position_at(video_time_ms, line_start_ms, line_end_ms)
+    } else if let Some(p) = tags.pos {
+        p
+    } else {
+        default_anchor(an, coords.play_res_x, coords.play_res_y, ml, mr, mv_margin)
+    };
+    let org = tags.org.unwrap_or(pos);
+
+    let mut frz = tags
+        .frz
+        .unwrap_or_else(|| style.map_or(0.0, ass_core::AssStyle::angle));
+    let mut frx = tags.frx.unwrap_or(0.0);
+    let mut fry = tags.fry.unwrap_or(0.0);
+    let mut fscx = tags
+        .fscx
+        .unwrap_or_else(|| style.map_or(100.0, ass_core::AssStyle::scale_x));
+    let mut fscy = tags
+        .fscy
+        .unwrap_or_else(|| style.map_or(100.0, ass_core::AssStyle::scale_y));
+    let mut rect_clip = tags.rect_clip.unwrap_or(RectClipSpec {
+        x1: 0.0,
+        y1: 0.0,
+        x2: coords.play_res_x,
+        y2: coords.play_res_y,
+        inverted: false,
+    });
+
+    // Apply all `\t(...)` transforms in order for frame-accurate evaluation at `video_time_ms`.
+    if let Some(body) = leading_block_body(text) {
+        for tb in &tags.transforms {
+            let f = tb.factor_at(rel_ms, dur_ms);
+            if f <= 0.0 {
+                continue;
+            }
+            let inner = &body[tb.tags_span.0..tb.tags_span.1];
+            let mut sub = ParsedVisualTags::default();
+            parse_tags_in_body(inner, &mut sub, false);
+            if let Some(target) = sub.frz {
+                frz += (target - frz) * f;
+            }
+            if let Some(target) = sub.frx {
+                frx += (target - frx) * f;
+            }
+            if let Some(target) = sub.fry {
+                fry += (target - fry) * f;
+            }
+            if let Some(target) = sub.fscx {
+                fscx += (target - fscx) * f;
+            }
+            if let Some(target) = sub.fscy {
+                fscy += (target - fscy) * f;
+            }
+            if let Some(target) = sub.rect_clip {
+                rect_clip.x1 += (target.x1 - rect_clip.x1) * f;
+                rect_clip.y1 += (target.y1 - rect_clip.y1) * f;
+                rect_clip.x2 += (target.x2 - rect_clip.x2) * f;
+                rect_clip.y2 += (target.y2 - rect_clip.y2) * f;
+                rect_clip.inverted = target.inverted;
+            }
+        }
+    }
+
+    EffectiveVisualState {
+        pos,
+        move_tag: tags.move_tag,
+        org,
+        frz,
+        frx,
+        fry,
+        fscx,
+        fscy,
+        rect_clip,
+        vector_clip: tags.vector_clip,
+    }
+}
+
+/// Which endpoint(s) of a `\move` tag are being dragged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveDragTarget {
+    Start,
+    End,
+    Both,
+}
+
+/// Visual edit operation produced by the video overlay tools.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VisualEditOp {
+    /// Cross tool double-click: set `\pos(x,y)` (removing `\move` if present).
+    SetPos(Point2),
+    /// Drag tool delta: shifts `\pos` (or `\move` endpoint(s)) on all selected lines.
+    DragDelta {
+        dx: f64,
+        dy: f64,
+        move_target: MoveDragTarget,
+    },
+    /// Converts `\pos` <-> `\move` on the active line(s).
+    ToggleMove {
+        p1: Point2,
+        p2: Point2,
+        t1: Option<i64>,
+        t2: Option<i64>,
+    },
+    /// Sets `\org(x,y)` origin.
+    SetOrigin(Point2),
+    /// Rotate Z: sets `abs_deg` on active line and applies `delta_deg` to other selected lines.
+    RotateZ { abs_deg: f64, delta_deg: f64 },
+    /// Rotate X/Y: sets `(abs_x, abs_y)` on active line and applies `(delta_x, delta_y)` to others.
+    RotateXY {
+        abs_x: f64,
+        abs_y: f64,
+        delta_x: f64,
+        delta_y: f64,
+    },
+    /// Scale: sets `(scale_x, scale_y)` on active line and multiplies others by `(ratio_x, ratio_y)`.
+    Scale {
+        scale_x: f64,
+        scale_y: f64,
+        ratio_x: f64,
+        ratio_y: f64,
+    },
+    /// Rectangular `\clip` or `\iclip`.
+    SetRectClip(RectClipSpec),
+    /// Vector `\clip` or `\iclip` formatted tag (e.g. `\clip(m 0 0 l 100 0 100 100)`).
+    SetVectorClip { tag: String, inverted: bool },
+}
+
+/// Applies `op` to a single baseline event text into `out` (reusing `out` and `tag_scratch`
+/// for zero-allocation single-line drags).
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn apply_visual_op_into(
+    script: &ScriptFile,
+    event: &AssEvent,
+    baseline_text: &str,
+    is_active: bool,
+    coords: &ScriptCoords,
+    video_time_ms: i64,
+    op: &VisualEditOp,
+    tag_scratch: &mut String,
+    out: &mut String,
+) {
+    let line_start_ms = i64::from(event.start().as_cs()) * 10;
+    let line_end_ms = i64::from(event.end().as_cs()) * 10;
+    let rel_window = Some((
+        video_time_ms - line_start_ms,
+        (line_end_ms - line_start_ms).max(1),
+    ));
+
+    let eff = evaluate_visual_state_with_text(script, event, baseline_text, coords, video_time_ms);
+
+    match op {
+        VisualEditOp::SetPos(p) => {
+            tag_scratch.clear();
+            let _ = write!(tag_scratch, "\\pos({},{})", round2(p.x), round2(p.y));
+            upsert_tag_replacing_into(baseline_text, "pos", Some("move"), tag_scratch, None, out);
+        }
+        VisualEditOp::DragDelta {
+            dx,
+            dy,
+            move_target,
+        } => {
+            if let Some(mut mv) = eff.move_tag {
+                match move_target {
+                    MoveDragTarget::Start => {
+                        mv.p1.x += dx;
+                        mv.p1.y += dy;
+                    }
+                    MoveDragTarget::End => {
+                        mv.p2.x += dx;
+                        mv.p2.y += dy;
+                    }
+                    MoveDragTarget::Both => {
+                        mv.p1.x += dx;
+                        mv.p1.y += dy;
+                        mv.p2.x += dx;
+                        mv.p2.y += dy;
+                    }
+                }
+                tag_scratch.clear();
+                if let (Some(t1), Some(t2)) = (mv.t1, mv.t2) {
+                    let _ = write!(
+                        tag_scratch,
+                        "\\move({},{},{},{},{t1},{t2})",
+                        round2(mv.p1.x),
+                        round2(mv.p1.y),
+                        round2(mv.p2.x),
+                        round2(mv.p2.y),
+                    );
+                } else {
+                    let _ = write!(
+                        tag_scratch,
+                        "\\move({},{},{},{})",
+                        round2(mv.p1.x),
+                        round2(mv.p1.y),
+                        round2(mv.p2.x),
+                        round2(mv.p2.y),
+                    );
+                }
+                upsert_tag_replacing_into(
+                    baseline_text,
+                    "move",
+                    Some("pos"),
+                    tag_scratch,
+                    None,
+                    out,
+                );
+            } else {
+                let nx = round2(eff.pos.x + dx);
+                let ny = round2(eff.pos.y + dy);
+                tag_scratch.clear();
+                let _ = write!(tag_scratch, "\\pos({nx},{ny})");
+                upsert_tag_replacing_into(baseline_text, "pos", None, tag_scratch, None, out);
+            }
+        }
+        VisualEditOp::ToggleMove { p1, p2, t1, t2 } => {
+            if eff.move_tag.is_some() {
+                tag_scratch.clear();
+                let _ = write!(
+                    tag_scratch,
+                    "\\pos({},{})",
+                    round2(eff.pos.x),
+                    round2(eff.pos.y)
+                );
+                upsert_tag_replacing_into(
+                    baseline_text,
+                    "pos",
+                    Some("move"),
+                    tag_scratch,
+                    None,
+                    out,
+                );
+            } else {
+                tag_scratch.clear();
+                if let (Some(a), Some(b)) = (t1, t2) {
+                    let _ = write!(
+                        tag_scratch,
+                        "\\move({},{},{},{},{a},{b})",
+                        round2(p1.x),
+                        round2(p1.y),
+                        round2(p2.x),
+                        round2(p2.y),
+                    );
+                } else {
+                    let _ = write!(
+                        tag_scratch,
+                        "\\move({},{},{},{})",
+                        round2(p1.x),
+                        round2(p1.y),
+                        round2(p2.x),
+                        round2(p2.y),
+                    );
+                }
+                upsert_tag_replacing_into(
+                    baseline_text,
+                    "move",
+                    Some("pos"),
+                    tag_scratch,
+                    None,
+                    out,
+                );
+            }
+        }
+        VisualEditOp::SetOrigin(p) => {
+            tag_scratch.clear();
+            let _ = write!(tag_scratch, "\\org({},{})", round2(p.x), round2(p.y));
+            upsert_tag_replacing_into(baseline_text, "org", None, tag_scratch, None, out);
+        }
+        VisualEditOp::RotateZ { abs_deg, delta_deg } => {
+            let deg = if is_active {
+                round2(*abs_deg)
+            } else {
+                round2(eff.frz + delta_deg)
+            };
+            tag_scratch.clear();
+            let _ = write!(tag_scratch, "\\frz{deg}");
+            upsert_tag_replacing_into(baseline_text, "frz", None, tag_scratch, rel_window, out);
+        }
+        VisualEditOp::RotateXY {
+            abs_x,
+            abs_y,
+            delta_x,
+            delta_y,
+        } => {
+            let rx = if is_active {
+                round2(*abs_x)
+            } else {
+                round2(eff.frx + delta_x)
+            };
+            let ry = if is_active {
+                round2(*abs_y)
+            } else {
+                round2(eff.fry + delta_y)
+            };
+            let mut mid = String::with_capacity(baseline_text.len() + 32);
+            tag_scratch.clear();
+            let _ = write!(tag_scratch, "\\frx{rx}");
+            upsert_tag_replacing_into(
+                baseline_text,
+                "frx",
+                None,
+                tag_scratch,
+                rel_window,
+                &mut mid,
+            );
+            tag_scratch.clear();
+            let _ = write!(tag_scratch, "\\fry{ry}");
+            upsert_tag_replacing_into(&mid, "fry", None, tag_scratch, rel_window, out);
+        }
+        VisualEditOp::Scale {
+            scale_x,
+            scale_y,
+            ratio_x,
+            ratio_y,
+        } => {
+            let sx = if is_active {
+                round2(scale_x.max(1.0))
+            } else {
+                round2((eff.fscx * ratio_x).max(1.0))
+            };
+            let sy = if is_active {
+                round2(scale_y.max(1.0))
+            } else {
+                round2((eff.fscy * ratio_y).max(1.0))
+            };
+            let mut mid = String::with_capacity(baseline_text.len() + 32);
+            tag_scratch.clear();
+            let _ = write!(tag_scratch, "\\fscx{sx}");
+            upsert_tag_replacing_into(
+                baseline_text,
+                "fscx",
+                None,
+                tag_scratch,
+                rel_window,
+                &mut mid,
+            );
+            tag_scratch.clear();
+            let _ = write!(tag_scratch, "\\fscy{sy}");
+            upsert_tag_replacing_into(&mid, "fscy", None, tag_scratch, rel_window, out);
+        }
+        VisualEditOp::SetRectClip(rc) => {
+            let (ax, bx) = if rc.x1 <= rc.x2 {
+                (rc.x1, rc.x2)
+            } else {
+                (rc.x2, rc.x1)
+            };
+            let (ay, by) = if rc.y1 <= rc.y2 {
+                (rc.y1, rc.y2)
+            } else {
+                (rc.y2, rc.y1)
+            };
+            let (tag_name, alt_name, prefix) = if rc.inverted {
+                ("iclip", "clip", r"\iclip")
+            } else {
+                ("clip", "iclip", r"\clip")
+            };
+            tag_scratch.clear();
+            #[allow(clippy::cast_possible_truncation)]
+            let _ = write!(
+                tag_scratch,
+                "{prefix}({},{},{},{})",
+                ax.round() as i32,
+                ay.round() as i32,
+                bx.round() as i32,
+                by.round() as i32,
+            );
+            upsert_tag_replacing_into(
+                baseline_text,
+                tag_name,
+                Some(alt_name),
+                tag_scratch,
+                rel_window,
+                out,
+            );
+        }
+        VisualEditOp::SetVectorClip { tag, inverted } => {
+            let (tag_name, alt_name) = if *inverted {
+                ("iclip", "clip")
+            } else {
+                ("clip", "iclip")
+            };
+            upsert_tag_replacing_into(
+                baseline_text,
+                tag_name,
+                Some(alt_name),
+                tag,
+                rel_window,
+                out,
+            );
+        }
+    }
+}
+
+/// Fast zero-allocation vector clip update for a single line (reuses `out` buffer).
+pub fn apply_vector_clip_tag_into(
+    baseline_text: &str,
+    tag_str: &str,
+    inverted: bool,
+    rel_window: Option<(i64, i64)>,
+    out: &mut String,
+) {
+    let (tag_name, alt_name) = if inverted {
+        ("iclip", "clip")
+    } else {
+        ("clip", "iclip")
+    };
+    upsert_tag_replacing_into(
+        baseline_text,
+        tag_name,
+        Some(alt_name),
+        tag_str,
+        rel_window,
+        out,
+    );
+}
+
+/// Builds a single atomic [`EditCommand`] across all `(line_index, baseline_text)` entries.
+#[must_use]
+pub fn build_visual_edit_command(
+    script: &ScriptFile,
+    baselines: &[(usize, String)],
+    active_index: usize,
+    coords: &ScriptCoords,
+    video_time_ms: i64,
+    op: &VisualEditOp,
+) -> Option<EditCommand> {
+    let sec = script.events_section()?;
+    let mut cmds = Vec::with_capacity(baselines.len());
+    let mut tag_scratch = String::with_capacity(64);
+    let mut out = String::with_capacity(256);
+
+    for (idx, base_text) in baselines {
+        let Some(ev) = sec.get_event(*idx) else {
+            continue;
+        };
+        apply_visual_op_into(
+            script,
+            ev,
+            base_text,
+            *idx == active_index,
+            coords,
+            video_time_ms,
+            op,
+            &mut tag_scratch,
+            &mut out,
+        );
+        if out != *base_text {
+            cmds.push(EditCommand::ModifyEventText {
+                index: *idx,
+                before: base_text.clone(),
+                after: out.clone(),
+            });
+        }
+    }
+
+    match cmds.len() {
+        0 => None,
+        1 => cmds.pop(),
+        _ => Some(EditCommand::Batch(cmds)),
+    }
+}
+
+/// Upserts `tag_with_value` (replacing `tag_name` or `also_remove` if present) inside the
+/// leading `{...}` block, or inside an active `\t(...)` block when `rel_window` matches an
+/// animated block containing `tag_name`. Writes directly into `out`.
+pub fn upsert_tag_replacing_into(
+    src: &str,
+    tag_name: &str,
+    also_remove: Option<&str>,
+    tag_with_value: &str,
+    rel_window: Option<(i64, i64)>,
+    out: &mut String,
+) {
+    out.clear();
+    if let Some(rest) = src.strip_prefix('{') {
+        if let Some(close) = rest.find('}') {
+            let body = &rest[..close];
+
+            // Frame-accurate `\t(...)` handling: if `rel_window` is provided and an active `\t`
+            // block contains `tag_name` (or `also_remove`) and `rel_ms > t1`, update inside `\t`.
+            if let Some((rel_ms, dur_ms)) = rel_window {
+                if let Some((abs_s, abs_e)) =
+                    find_active_transform_tag_span(body, tag_name, also_remove, rel_ms, dur_ms)
+                {
+                    out.push('{');
+                    out.push_str(&body[..abs_s]);
+                    out.push_str(tag_with_value);
+                    out.push_str(&body[abs_e..]);
+                    out.push_str(&rest[close..]);
+                    return;
+                }
+            }
+
+            // Top-level tag replacement (ignoring tags inside `\t(...)`).
+            let mut primary = find_top_level_tag_span(body, tag_name);
+            let alt = also_remove.and_then(|a| find_top_level_tag_span(body, a));
+            if primary.is_none() {
+                primary = alt;
+            }
+
+            out.push('{');
+            if let Some((s, e)) = primary {
+                if let Some((as_, ae)) = alt.filter(|pair| *pair != (s, e)) {
+                    // Replace `primary` and strip `alt`.
+                    if as_ < s {
+                        out.push_str(&body[..as_]);
+                        out.push_str(&body[ae..s]);
+                        out.push_str(tag_with_value);
+                        out.push_str(&body[e..]);
+                    } else {
+                        out.push_str(&body[..s]);
+                        out.push_str(tag_with_value);
+                        out.push_str(&body[e..as_]);
+                        out.push_str(&body[ae..]);
+                    }
+                } else {
+                    out.push_str(&body[..s]);
+                    out.push_str(tag_with_value);
+                    out.push_str(&body[e..]);
+                }
+            } else {
+                out.push_str(body);
+                out.push_str(tag_with_value);
+            }
+            out.push_str(&rest[close..]);
+            return;
+        }
+    }
+
+    out.push('{');
+    out.push_str(tag_with_value);
+    out.push('}');
+    out.push_str(src);
+}
+
+#[inline]
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn leading_block_body(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix('{')?;
+    let close = rest.find('}')?;
+    Some(&rest[..close])
+}
+
+fn find_active_transform_tag_span(
+    body: &str,
+    tag_name: &str,
+    also_remove: Option<&str>,
+    rel_ms: i64,
+    dur_ms: i64,
+) -> Option<(usize, usize)> {
+    let mut parsed = ParsedVisualTags::default();
+    parse_tags_in_body(body, &mut parsed, true);
+    let mut best: Option<(usize, usize)> = None;
+    for tb in &parsed.transforms {
+        let t1 = tb.t1.unwrap_or(0);
+        let t2 = tb.t2.unwrap_or(dur_ms.max(1));
+        if rel_ms <= t1 && rel_ms < t2 {
+            continue;
+        }
+        let inner = &body[tb.tags_span.0..tb.tags_span.1];
+        if let Some((s, e)) = find_top_level_tag_span(inner, tag_name)
+            .or_else(|| also_remove.and_then(|a| find_top_level_tag_span(inner, a)))
+        {
+            best = Some((tb.tags_span.0 + s, tb.tags_span.0 + e));
+        }
+    }
+    best
+}
+
+fn find_top_level_tag_span(body: &str, name: &str) -> Option<(usize, usize)> {
+    let bytes = body.as_bytes();
+    let target = name.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut j = i + 1;
+        let mut parens = 0usize;
+        while j < len {
+            let c = bytes[j];
+            if c == b'(' {
+                parens += 1;
+            } else if c == b')' && parens > 0 {
+                parens -= 1;
+            } else if parens == 0 && c == b'\\' {
+                break;
+            }
+            j += 1;
+        }
+        let raw = &bytes[start + 1..j];
+        if raw.starts_with(target) {
+            let rest = &raw[target.len()..];
+            if rest.is_empty() || !rest[0].is_ascii_alphabetic() {
+                return Some((start, j));
+            }
+        }
+        i = j;
+    }
+    None
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_tags_in_body(body: &str, out: &mut ParsedVisualTags, collect_transforms: bool) {
+    let bytes = body.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] != b'\\' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut j = i + 1;
+        let mut parens = 0usize;
+        while j < len {
+            let c = bytes[j];
+            if c == b'(' {
+                parens += 1;
+            } else if c == b')' && parens > 0 {
+                parens -= 1;
+            } else if parens == 0 && c == b'\\' {
+                break;
+            }
+            j += 1;
+        }
+        let raw = &body[start + 1..j];
+        if let Some(inner) = raw.strip_prefix("pos(").and_then(|r| r.strip_suffix(')')) {
+            if let Some((a, b)) = inner.split_once(',') {
+                if let (Ok(x), Ok(y)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
+                    out.pos = Some(Point2::new(x, y));
+                }
+            }
+        } else if let Some(inner) = raw.strip_prefix("move(").and_then(|r| r.strip_suffix(')')) {
+            let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+            if parts.len() == 4 || parts.len() == 6 {
+                if let (Ok(x1), Ok(y1), Ok(x2), Ok(y2)) = (
+                    parts[0].parse::<f64>(),
+                    parts[1].parse::<f64>(),
+                    parts[2].parse::<f64>(),
+                    parts[3].parse::<f64>(),
+                ) {
+                    let (t1, t2) = if parts.len() == 6 {
+                        (parts[4].parse::<i64>().ok(), parts[5].parse::<i64>().ok())
+                    } else {
+                        (None, None)
+                    };
+                    out.move_tag = Some(MoveSpec {
+                        p1: Point2::new(x1, y1),
+                        p2: Point2::new(x2, y2),
+                        t1,
+                        t2,
+                    });
+                }
+            }
+        } else if let Some(inner) = raw.strip_prefix("org(").and_then(|r| r.strip_suffix(')')) {
+            if let Some((a, b)) = inner.split_once(',') {
+                if let (Ok(x), Ok(y)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
+                    out.org = Some(Point2::new(x, y));
+                }
+            }
+        } else if let Some(val) = raw.strip_prefix("frz") {
+            if let Ok(v) = val.trim().parse::<f64>() {
+                out.frz = Some(v);
+            }
+        } else if let Some(val) = raw.strip_prefix("frx") {
+            if let Ok(v) = val.trim().parse::<f64>() {
+                out.frx = Some(v);
+            }
+        } else if let Some(val) = raw.strip_prefix("fry") {
+            if let Ok(v) = val.trim().parse::<f64>() {
+                out.fry = Some(v);
+            }
+        } else if let Some(val) = raw
+            .strip_prefix("fr")
+            .filter(|v| !v.starts_with(|c: char| c.is_ascii_alphabetic()))
+        {
+            if let Ok(v) = val.trim().parse::<f64>() {
+                out.frz = Some(v);
+            }
+        } else if let Some(val) = raw.strip_prefix("fscx") {
+            if let Ok(v) = val.trim().parse::<f64>() {
+                out.fscx = Some(v);
+            }
+        } else if let Some(val) = raw.strip_prefix("fscy") {
+            if let Ok(v) = val.trim().parse::<f64>() {
+                out.fscy = Some(v);
+            }
+        } else if let Some(val) = raw
+            .strip_prefix("an")
+            .filter(|v| !v.starts_with(|c: char| c.is_ascii_alphabetic()))
+        {
+            if let Ok(v) = val.trim().parse::<u8>() {
+                if (1..=9).contains(&v) {
+                    out.an = Some(v);
+                }
+            }
+        } else if let Some(inner) = raw.strip_prefix("clip(").and_then(|r| r.strip_suffix(')')) {
+            parse_clip_payload(inner, false, out);
+        } else if let Some(inner) = raw.strip_prefix("iclip(").and_then(|r| r.strip_suffix(')')) {
+            parse_clip_payload(inner, true, out);
+        } else if collect_transforms && raw.starts_with("t(") && raw.ends_with(')') {
+            if let Some(tb) = parse_transform_block(body, start, j) {
+                out.transforms.push(tb);
+            }
+        }
+        i = j;
+    }
+}
+
+fn parse_clip_payload(inner: &str, inverted: bool, out: &mut ParsedVisualTags) {
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    if parts.len() == 4 {
+        if let (Ok(x1), Ok(y1), Ok(x2), Ok(y2)) = (
+            parts[0].parse::<f64>(),
+            parts[1].parse::<f64>(),
+            parts[2].parse::<f64>(),
+            parts[3].parse::<f64>(),
+        ) {
+            out.rect_clip = Some(RectClipSpec {
+                x1,
+                y1,
+                x2,
+                y2,
+                inverted,
+            });
+            out.vector_clip = None;
+            return;
+        }
+    }
+    if !inner.trim().is_empty() {
+        out.vector_clip = Some(VectorClipSpec {
+            payload: inner.trim().to_owned(),
+            inverted,
+        });
+        out.rect_clip = None;
+    }
+}
+
+fn parse_transform_block(body: &str, start: usize, end: usize) -> Option<TransformBlock> {
+    // `body[start..end]` is `\t(...)`
+    let inner_start = start + 3; // after `\t(`
+    let inner_end = end.checked_sub(1)?; // before `)`
+    if inner_start > inner_end {
+        return None;
+    }
+    let inner = &body[inner_start..inner_end];
+    // Split top-level commas (outside nested parens like `\clip(...)`).
+    let mut commas = Vec::new();
+    let mut parens = 0usize;
+    for (idx, b) in inner.bytes().enumerate() {
+        if b == b'(' {
+            parens += 1;
+        } else if b == b')' && parens > 0 {
+            parens -= 1;
+        } else if parens == 0 && b == b',' {
+            commas.push(idx);
+        }
+    }
+
+    let (t1, t2, accel, tags_rel_start) = match commas.len() {
+        0 => (None, None, 1.0, 0),
+        1 => {
+            let a = inner[..commas[0]].trim().parse::<f64>().unwrap_or(1.0);
+            (None, None, a, commas[0] + 1)
+        }
+        2 => {
+            let t1 = inner[..commas[0]].trim().parse::<i64>().ok();
+            let t2 = inner[commas[0] + 1..commas[1]].trim().parse::<i64>().ok();
+            (t1, t2, 1.0, commas[1] + 1)
+        }
+        _ => {
+            let t1 = inner[..commas[0]].trim().parse::<i64>().ok();
+            let t2 = inner[commas[0] + 1..commas[1]].trim().parse::<i64>().ok();
+            let a = inner[commas[1] + 1..commas[2]]
+                .trim()
+                .parse::<f64>()
+                .unwrap_or(1.0);
+            (t1, t2, a, commas[2] + 1)
+        }
+    };
+
+    Some(TransformBlock {
+        span: (start, end),
+        tags_span: (inner_start + tags_rel_start, inner_end),
+        t1,
+        t2,
+        accel,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ass_core::{parse_ass, AssTime};
+
+    fn sample_script(line: &str) -> ScriptFile {
+        let src = format!(
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n\
+             [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n\
+             [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{line}\n"
+        );
+        parse_ass(&src).value
+    }
+
+    #[test]
+    fn move_and_transform_are_frame_accurate() {
+        let script = sample_script(r"{\move(100,200,500,600,0,1000)\frz0\t(0,1000,\frz90)}Hi");
+        let ev = script.events_section().unwrap().get_event(0).unwrap();
+        let coords = ScriptCoords::from_script(&script, 1920.0, 1080.0, 16.0 / 9.0);
+
+        // At line start (1000 ms) -> rel = 0
+        let s0 = evaluate_visual_state(&script, ev, &coords, 1000);
+        assert!((s0.pos.x - 100.0).abs() < 1e-6);
+        assert!((s0.frz - 0.0).abs() < 1e-6);
+
+        // At midpoint (1500 ms) -> rel = 500 -> halfway
+        let s1 = evaluate_visual_state(&script, ev, &coords, 1500);
+        assert!((s1.pos.x - 300.0).abs() < 1e-6);
+        assert!((s1.pos.y - 400.0).abs() < 1e-6);
+        assert!((s1.frz - 45.0).abs() < 1e-6);
+
+        // Editing `\frz` at rel=800 updates the `\t(..., \frz...)` target, not the base tag.
+        let mut tag = String::new();
+        let mut out = String::new();
+        apply_visual_op_into(
+            &script,
+            ev,
+            ev.text(),
+            true,
+            &coords,
+            1800,
+            &VisualEditOp::RotateZ {
+                abs_deg: 120.0,
+                delta_deg: 0.0,
+            },
+            &mut tag,
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            r"{\move(100,200,500,600,0,1000)\frz0\t(0,1000,\frz120)}Hi"
+        );
+
+        // Editing `\frz` at rel=0 updates the base `\frz` tag.
+        apply_visual_op_into(
+            &script,
+            ev,
+            ev.text(),
+            true,
+            &coords,
+            1000,
+            &VisualEditOp::RotateZ {
+                abs_deg: 15.0,
+                delta_deg: 0.0,
+            },
+            &mut tag,
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            r"{\move(100,200,500,600,0,1000)\frz15\t(0,1000,\frz90)}Hi"
+        );
+    }
+
+    #[test]
+    fn playres_mismatch_and_anamorphic_roundtrip() {
+        // 720x480 DVD stretched to 16:9 anamorphic with PlayRes 1920x1080
+        let coords = ScriptCoords {
+            play_res_x: 1920.0,
+            play_res_y: 1080.0,
+            video_w: 720.0,
+            video_h: 480.0,
+            display_aspect: 16.0 / 9.0,
+        };
+        assert!((coords.pixel_aspect_ratio() - (16.0 / 9.0) / 1.5).abs() < 1e-6);
+        let rect = coords.fit_display_rect(0.0, 0.0, 640.0, 480.0);
+        assert!((rect.2 / rect.3 - 16.0 / 9.0).abs() < 1e-6);
+
+        let pt = Point2::new(960.0, 540.0);
+        let scr = coords.script_to_screen(rect, pt);
+        let back = coords.screen_to_script(rect, scr);
+        assert!((back.x - pt.x).abs() < 1e-6 && (back.y - pt.y).abs() < 1e-6);
+
+        // Video px mapping scales by video_w/play_res_x
+        let vpx = coords.script_to_video_px(pt);
+        assert!((vpx.x - 360.0).abs() < 1e-6 && (vpx.y - 240.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn clip_and_iclip_replace_each_other_cleanly() {
+        let mut out = String::new();
+        upsert_tag_replacing_into(
+            r"{\clip(10,20,30,40)}Hi",
+            "iclip",
+            Some("clip"),
+            r"\iclip(10,20,30,40)",
+            None,
+            &mut out,
+        );
+        assert_eq!(out, r"{\iclip(10,20,30,40)}Hi");
+
+        let ev = AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(200), r"{\pos(10,20)}A");
+        assert_eq!(
+            parse_visual_tags(ev.text()).pos,
+            Some(Point2::new(10.0, 20.0))
+        );
+    }
+}

@@ -1,0 +1,22 @@
+[package]
+name = "ui-style-manager"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[lints]
+workspace = true
+
+[dependencies]
+ass-core = { path = "../ass-core" }
+egui = { workspace = true, features = ["default_fonts"] }
+i18n-catalog = { path = "../i18n-catalog" }
+rfd = { workspace = true }
+style-editor = { path = "../style-editor" }
+styles-catalog = { path = "../styles-catalog" }
+theme = { path = "../theme" }
+ui-theme = { path = "../ui-theme" }
+
+[dev-dependencies]
+egui_kittest = "0.37.0"
+tempfile = "3"

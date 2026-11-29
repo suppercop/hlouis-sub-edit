@@ -1472,6 +1472,31 @@ impl CommandRegistry {
         None
     }
 
+    /// Removes the binding for `chord` in `context` (if any).
+    pub fn unbind(&mut self, context: HotkeyContext, chord: KeyChord) -> bool {
+        self.conflicts
+            .retain(|c| !(c.context == context && c.chord == chord));
+        self.bindings[context as usize].remove(&chord).is_some()
+    }
+
+    /// Clears all custom bindings and restores the default Aegisub hotkey table.
+    pub fn reset_to_defaults(&mut self) {
+        for table in &mut self.bindings {
+            table.clear();
+        }
+        self.conflicts.clear();
+        self.load_default_hotkeys();
+    }
+
+    /// Returns all `(KeyChord, command_id)` bindings registered in `context`.
+    #[must_use]
+    pub fn bindings_for_context(&self, context: HotkeyContext) -> Vec<(KeyChord, String)> {
+        self.bindings[context as usize]
+            .iter()
+            .map(|(k, v)| (*k, v.as_ref().to_owned()))
+            .collect()
+    }
+
     /// Returns all detected hotkey conflicts.
     #[must_use]
     pub fn conflicts(&self) -> &[HotkeyConflict] {

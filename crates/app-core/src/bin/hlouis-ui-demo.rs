@@ -102,6 +102,42 @@ fn build_demo_editor(line_count: usize) -> EditorApp {
         "episode_01_autosave_2026-11-27_14-20.ass".to_owned(),
         "op_karaoke_template_autosave.ass".to_owned(),
     ];
+    // Seed 68b Attachments snapshot with 1 font + 1 graphic and row 0 selected.
+    let font_cmd = ui_dialogs_extra::build_attach_command(
+        app.shell.doc.script(),
+        ui_dialogs_extra::AttachmentKind::Font,
+        "NotoSans-Demo.ttf",
+        &vec![0x4Fu8; 24_576],
+    );
+    let _ = app
+        .shell
+        .doc
+        .commit("seed font", font_cmd, document::CommitType::EVERYTHING);
+    let gfx_cmd = ui_dialogs_extra::build_attach_command(
+        app.shell.doc.script(),
+        ui_dialogs_extra::AttachmentKind::Graphic,
+        "logo_badge.png",
+        &vec![0x89u8; 4_096],
+    );
+    let _ = app
+        .shell
+        .doc
+        .commit("seed graphic", gfx_cmd, document::CommitType::EVERYTHING);
+    app.shell.attachments_dialog.selected = Some(0);
+    // Seed 68b Choose Encoding snapshot with a realistic low-confidence Windows-1258/1252 sample.
+    let ambig_sample: Vec<u8> = b"[Script Info]\n\
+ScriptType: v4.00+\n\
+[Events]\n\
+Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Xin ch\xe0o m\xf5i ng\xfd\xf5i!\n\
+Dialogue: 0,0:00:03.50,0:00:06.00,Default,,0,0,0,,Ph\xf9 \xf0\xea\xcc ti\xea\xecng Vi\xea\xf2t\n\
+Dialogue: 0,0:00:06.50,0:00:09.00,Default,,0,0,0,,Caf\xe9 S\xe0i G\xf2n bu\xf4\xd2i s\xe1ng\n\
+Dialogue: 0,0:00:09.50,0:00:12.00,Default,,0,0,0,,Ch\xfac m\xf5i ng\xfd\xf5i m\xf4\xf2t ng\xe0y t\xf4\xect l\xe0nh\n\
+Dialogue: 0,0:00:12.50,0:00:15.00,Default,,0,0,0,,Ki\xea\xd2m tra b\xe3ng m\xe3 Windows-1258\n".to_vec();
+    app.shell.choose_encoding = ui_dialogs_extra::ChooseEncodingState::from_bytes(
+        std::path::PathBuf::from("episode_05_legacy.ass"),
+        ambig_sample,
+        "windows-1258",
+    );
     app
 }
 
@@ -267,11 +303,25 @@ fn run_snapshots(out_dir: &Path) -> ExitCode {
             1.0,
         ),
         (
+            "dialog_style_manager_200dpi",
+            ViewMode::Full,
+            Some(ActiveDialog::StyleManager),
+            Vec2::new(1440.0, 900.0),
+            2.0,
+        ),
+        (
             "dialog_style_editor",
             ViewMode::Full,
             Some(ActiveDialog::StyleEditor),
             Vec2::new(1280.0, 800.0),
             1.0,
+        ),
+        (
+            "dialog_style_editor_200dpi",
+            ViewMode::Full,
+            Some(ActiveDialog::StyleEditor),
+            Vec2::new(1440.0, 900.0),
+            2.0,
         ),
         (
             "dialog_kara_templater",
@@ -309,6 +359,146 @@ fn run_snapshots(out_dir: &Path) -> ExitCode {
             1.0,
         ),
         (
+            "dialog_attachments",
+            ViewMode::Full,
+            Some(ActiveDialog::Attachments),
+            Vec2::new(1280.0, 800.0),
+            1.0,
+        ),
+        (
+            "dialog_attachments_200dpi",
+            ViewMode::Full,
+            Some(ActiveDialog::Attachments),
+            Vec2::new(1440.0, 900.0),
+            2.0,
+        ),
+        (
+            "dialog_fonts_check",
+            ViewMode::Full,
+            Some(ActiveDialog::FontsCheck),
+            Vec2::new(1280.0, 800.0),
+            1.0,
+        ),
+        (
+            "dialog_fonts_check_200dpi",
+            ViewMode::Full,
+            Some(ActiveDialog::FontsCheck),
+            Vec2::new(1440.0, 900.0),
+            2.0,
+        ),
+        (
+            "dialog_choose_encoding",
+            ViewMode::Full,
+            Some(ActiveDialog::ChooseEncoding),
+            Vec2::new(1280.0, 800.0),
+            1.0,
+        ),
+        (
+            "dialog_choose_encoding_200dpi",
+            ViewMode::Full,
+            Some(ActiveDialog::ChooseEncoding),
+            Vec2::new(1440.0, 900.0),
+            2.0,
+        ),
+        (
+            "dialog_paste_over",
+            ViewMode::Full,
+            Some(ActiveDialog::PasteOver),
+            Vec2::new(1280.0, 800.0),
+            1.0,
+        ),
+        (
+            "dialog_paste_over_200dpi",
+            ViewMode::Full,
+            Some(ActiveDialog::PasteOver),
+            Vec2::new(1440.0, 900.0),
+            2.0,
+        ),
+        (
+            "dialog_sort_lines",
+            ViewMode::Full,
+            Some(ActiveDialog::SortLines),
+            Vec2::new(1280.0, 800.0),
+            1.0,
+        ),
+        (
+            "dialog_sort_lines_200dpi",
+            ViewMode::Full,
+            Some(ActiveDialog::SortLines),
+            Vec2::new(1440.0, 900.0),
+            2.0,
+        ),
+        (
+            "dialog_video_details",
+            ViewMode::Full,
+            Some(ActiveDialog::VideoDetails),
+            Vec2::new(1280.0, 800.0),
+            1.0,
+        ),
+        (
+            "dialog_video_details_200dpi",
+            ViewMode::Full,
+            Some(ActiveDialog::VideoDetails),
+            Vec2::new(1440.0, 900.0),
+            2.0,
+        ),
+        (
+            "dialog_ycbcr_mismatch",
+            ViewMode::Full,
+            Some(ActiveDialog::MismatchPrompt),
+            Vec2::new(1280.0, 800.0),
+            1.0,
+        ),
+        (
+            "dialog_ycbcr_mismatch_200dpi",
+            ViewMode::Full,
+            Some(ActiveDialog::MismatchPrompt),
+            Vec2::new(1440.0, 900.0),
+            2.0,
+        ),
+        (
+            "dialog_export",
+            ViewMode::Full,
+            Some(ActiveDialog::Export),
+            Vec2::new(1280.0, 800.0),
+            1.0,
+        ),
+        (
+            "dialog_export_200dpi",
+            ViewMode::Full,
+            Some(ActiveDialog::Export),
+            Vec2::new(1440.0, 900.0),
+            2.0,
+        ),
+        (
+            "dialog_prefs_hotkeys",
+            ViewMode::Full,
+            Some(ActiveDialog::Hotkeys),
+            Vec2::new(1280.0, 800.0),
+            1.0,
+        ),
+        (
+            "dialog_prefs_hotkeys_200dpi",
+            ViewMode::Full,
+            Some(ActiveDialog::Hotkeys),
+            Vec2::new(1440.0, 900.0),
+            2.0,
+        ),
+        (
+            "view_detached_video",
+            ViewMode::Full,
+            None,
+            Vec2::new(1280.0, 800.0),
+            1.0,
+        ),
+        (
+            "view_detached_video_200dpi",
+            ViewMode::Full,
+            None,
+            Vec2::new(1440.0, 900.0),
+            2.0,
+        ),
+        (
             "dialog_about",
             ViewMode::Full,
             Some(ActiveDialog::About),
@@ -324,7 +514,15 @@ fn run_snapshots(out_dir: &Path) -> ExitCode {
             let mut app = build_demo_editor(200);
             app.shell.set_theme(spec);
             app.shell.layout_state.mode = mode;
-            app.shell.dialogs.open = dlg;
+            if v_name.starts_with("view_detached_video") {
+                app.shell.layout_state.detached_video.detached = true;
+            }
+            if dlg == Some(ActiveDialog::Hotkeys) {
+                app.shell.prefs_dialog.active_page = ui_preferences::PrefsPage::Hotkeys;
+                app.shell.dialogs.open = Some(ActiveDialog::Preferences);
+            } else {
+                app.shell.dialogs.open = dlg;
+            }
             let path = out_dir.join(format!("{v_name}_{t_name}.png"));
             let rendered = {
                 let mut harness = Harness::builder()

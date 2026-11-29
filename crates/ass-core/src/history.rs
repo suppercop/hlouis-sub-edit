@@ -1,7 +1,7 @@
 //! Command-based undo/redo history over [`ScriptFile`] with text-edit coalescing
 //! and a bounded memory budget.
 
-use crate::model::{AssEvent, AssStyle, ScriptFile};
+use crate::model::{AssEvent, AssStyle, RawSection, ScriptFile, Section};
 use crate::time::AssTime;
 use crate::AssError;
 use std::collections::VecDeque;
@@ -60,12 +60,20 @@ pub enum EditCommand {
         before: Option<String>,
         after: Option<String>,
     },
+    /// Atomically replace the `[Fonts]` and `[Graphics]` attachment sections.
+    ReplaceAttachments {
+        before_fonts: Option<RawSection>,
+        after_fonts: Option<RawSection>,
+        before_graphics: Option<RawSection>,
+        after_graphics: Option<RawSection>,
+    },
     /// Group multiple commands into a single undo/redo step.
     Batch(Vec<EditCommand>),
 }
 
 impl EditCommand {
     /// Applies this command forward onto `script`.
+    #[allow(clippy::too_many_lines)]
     pub fn apply(&self, script: &mut ScriptFile) -> Result<(), AssError> {
         match self {
             Self::InsertEvent { index, event } => {
@@ -155,6 +163,14 @@ impl EditCommand {
                 apply_script_info_value(script, key, after.as_deref());
                 Ok(())
             }
+            Self::ReplaceAttachments {
+                after_fonts,
+                after_graphics,
+                ..
+            } => {
+                apply_attachment_sections(script, after_fonts.as_ref(), after_graphics.as_ref());
+                Ok(())
+            }
             Self::Batch(cmds) => {
                 for cmd in cmds {
                     cmd.apply(script)?;
@@ -165,6 +181,7 @@ impl EditCommand {
     }
 
     /// Reverses this command onto `script`.
+    #[allow(clippy::too_many_lines)]
     pub fn revert(&self, script: &mut ScriptFile) -> Result<(), AssError> {
         match self {
             Self::InsertEvent { index, .. } => {
@@ -253,6 +270,14 @@ impl EditCommand {
                 apply_script_info_value(script, key, before.as_deref());
                 Ok(())
             }
+            Self::ReplaceAttachments {
+                before_fonts,
+                before_graphics,
+                ..
+            } => {
+                apply_attachment_sections(script, before_fonts.as_ref(), before_graphics.as_ref());
+                Ok(())
+            }
             Self::Batch(cmds) => {
                 for cmd in cmds.iter().rev() {
                     cmd.revert(script)?;
@@ -296,10 +321,72 @@ impl EditCommand {
                     + before.as_ref().map_or(0, String::capacity)
                     + after.as_ref().map_or(0, String::capacity)
             }
+            Self::ReplaceAttachments {
+                before_fonts,
+                after_fonts,
+                before_graphics,
+                after_graphics,
+            } => {
+                raw_section_heap_bytes(before_fonts.as_ref())
+                    + raw_section_heap_bytes(after_fonts.as_ref())
+                    + raw_section_heap_bytes(before_graphics.as_ref())
+                    + raw_section_heap_bytes(after_graphics.as_ref())
+            }
             Self::Batch(cmds) => cmds.iter().map(Self::approx_bytes).sum(),
         };
         base.saturating_add(extra)
     }
+}
+
+fn apply_attachment_sections(
+    script: &mut ScriptFile,
+    fonts: Option<&RawSection>,
+    graphics: Option<&RawSection>,
+) {
+    replace_or_remove_raw_section(script, true, fonts);
+    replace_or_remove_raw_section(script, false, graphics);
+}
+
+fn replace_or_remove_raw_section(
+    script: &mut ScriptFile,
+    is_fonts: bool,
+    next: Option<&RawSection>,
+) {
+    let pos = script.sections.iter().position(|s| {
+        if is_fonts {
+            matches!(s, Section::Fonts(_))
+        } else {
+            matches!(s, Section::Graphics(_))
+        }
+    });
+    match (pos, next) {
+        (Some(i), Some(raw)) => {
+            script.sections[i] = if is_fonts {
+                Section::Fonts(raw.clone())
+            } else {
+                Section::Graphics(raw.clone())
+            };
+        }
+        (Some(i), None) => {
+            script.sections.remove(i);
+        }
+        (None, Some(raw)) => {
+            script.sections.push(if is_fonts {
+                Section::Fonts(raw.clone())
+            } else {
+                Section::Graphics(raw.clone())
+            });
+        }
+        (None, None) => {}
+    }
+}
+
+fn raw_section_heap_bytes(sec: Option<&RawSection>) -> usize {
+    sec.map_or(0, |s| {
+        s.header.capacity()
+            + s.lines.capacity() * std::mem::size_of::<String>()
+            + s.lines.iter().map(String::capacity).sum::<usize>()
+    })
 }
 
 fn apply_time_changes(
@@ -815,5 +902,40 @@ Dialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,Three
             EditCommand::PermuteEvents(vec![0, 0, 1, 2]).apply(&mut script),
             Err(AssError::InvalidPermutation(4))
         ));
+    }
+
+    #[test]
+    fn replace_attachments_apply_and_undo_roundtrip() {
+        let mut script = ScriptFile::new_default();
+        let mut history = UndoHistory::default();
+        let fonts_sec = RawSection {
+            header: "[Fonts]".to_owned(),
+            lines: vec!["fontname: Sample.ttf".to_owned(), "!!!!".to_owned()],
+        };
+        let cmd = EditCommand::ReplaceAttachments {
+            before_fonts: None,
+            after_fonts: Some(fonts_sec.clone()),
+            before_graphics: None,
+            after_graphics: None,
+        };
+        history
+            .execute(&mut script, cmd)
+            .expect("apply attachments");
+        assert!(script
+            .sections
+            .iter()
+            .any(|s| matches!(s, Section::Fonts(r) if r == &fonts_sec)));
+
+        history.undo(&mut script).expect("undo attachments");
+        assert!(!script
+            .sections
+            .iter()
+            .any(|s| matches!(s, Section::Fonts(_))));
+
+        history.redo(&mut script).expect("redo attachments");
+        assert!(script
+            .sections
+            .iter()
+            .any(|s| matches!(s, Section::Fonts(r) if r == &fonts_sec)));
     }
 }

@@ -531,6 +531,9 @@ fn ensure_ruler_texture(
     palette: &Palette,
     palette_rev: u64,
 ) {
+    let max_side = ctx.input(|i| i.max_texture_side).max(1);
+    let phys_w = phys_w.min(max_side);
+    let phys_h = phys_h.min(max_side);
     let key = RulerCacheKey {
         start_ms,
         end_ms,

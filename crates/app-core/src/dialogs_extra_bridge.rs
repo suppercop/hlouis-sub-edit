@@ -1,0 +1,145 @@
+//! Bridge connecting `app-core` (`FontProvider`, clipboard, file open) to `ui-dialogs-extra`
+//! for Patch 68b (Attachments Manager, Missing Fonts Check, Charset Detection + Choose Encoding,
+//! Paste-Over dialog, Sort dialog).
+
+use crate::{AppError, EditorApp, parse_srt_to_script};
+use ass_core::parse_ass;
+use document::{CommitType, DocumentController};
+use edit_ops::{PasteOverMask, paste_over};
+use std::fs;
+use std::path::Path;
+use ui_dialogs::ActiveDialog;
+use ui_dialogs_extra::{ChooseEncodingState, FontAvailability, VideoDetailsInfo, inspect_charset};
+
+/// Populates `app.shell.video_details` from the currently attached `VideoProvider`.
+pub fn sync_video_details_from_provider(app: &mut EditorApp) {
+    let w = app.video.width();
+    let h = app.video.height();
+    let frames = app.video.frame_count();
+    let tc = app.video.timecodes();
+    let duration_ms =
+        i64::from(tc.frame_to_time_cs(frames.saturating_sub(1), keyframes::TimeType::End)) * 10;
+    let fps = if duration_ms > 0 && frames > 1 {
+        (f64::from(frames) * 1000.0) / (duration_ms as f64)
+    } else {
+        24_000.0 / 1_001.0
+    };
+    let matrix = VideoDetailsInfo::infer_matrix_from_dimensions(w, h);
+    app.shell.video_details = VideoDetailsInfo {
+        source_name: "Loaded Video".to_owned(),
+        width: w,
+        height: h,
+        frame_count: frames,
+        duration_ms,
+        fps_label: format!("{fps:.3} fps"),
+        keyframe_count: app.video.keyframes().len(),
+        color_space: format!("ITU-R ({})", matrix.as_str()),
+        ycbcr_matrix: matrix,
+    };
+}
+
+/// Adapter exposing `app_core::media::FontProvider` as [`FontAvailability`].
+pub struct FontProviderBridge<'a>(pub &'a dyn crate::media::FontProvider);
+
+impl FontAvailability for FontProviderBridge<'_> {
+    fn has_font(&self, family: &str) -> bool {
+        self.0.has_font(family)
+    }
+}
+
+/// Opens an `.ass`, `.ssa`, or `.srt` file with charset detection:
+/// - If detection is confident (BOM, UTF-8, clear Windows-1258, or clean multi-byte Shift-JIS/GBK),
+///   opens directly and shows the chosen encoding in the status bar.
+/// - Otherwise opens the "Choose Encoding" dialog with a live preview.
+pub fn open_subtitle_with_charset_check(app: &mut EditorApp, path: &Path) -> Result<(), AppError> {
+    let bytes = fs::read(path)?;
+    let inspection = inspect_charset(&bytes);
+    if !inspection.is_certain {
+        app.shell.choose_encoding =
+            ChooseEncodingState::from_bytes(path.to_path_buf(), bytes, inspection.detected.name);
+        app.shell.dialogs.open = Some(ActiveDialog::ChooseEncoding);
+        app.shell.status_message = format!(
+            "Uncertain encoding ({}); please confirm encoding.",
+            inspection.detected.name
+        );
+        return Ok(());
+    }
+    load_decoded_subtitle(app, path, &inspection.decoded_text)?;
+    app.shell.status_message = format!(
+        "Opened '{}' ({})",
+        app.shell.script_name, inspection.detected.name
+    );
+    Ok(())
+}
+
+/// Parses already-decoded subtitle text (`.ass`/`.ssa`/`.srt`) into `app`.
+pub fn load_decoded_subtitle(
+    app: &mut EditorApp,
+    path: &Path,
+    decoded_text: &str,
+) -> Result<(), AppError> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if ext == "srt" {
+        let script = parse_srt_to_script(decoded_text)?;
+        app.shell.doc = DocumentController::new(script);
+        app.current_path = None;
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("imported");
+        app.shell.script_name = format!("{stem}.ass");
+        app.sync_ui_from_doc();
+        return Ok(());
+    }
+
+    let script = parse_ass(decoded_text).value;
+    app.shell.doc = DocumentController::new(script);
+    app.current_path = Some(path.to_path_buf());
+    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+        name.clone_into(&mut app.shell.script_name);
+    }
+    app.sync_ui_from_doc();
+    Ok(())
+}
+
+/// Applies a [`PasteOverMask`] from `app.clipboard` over the active selection.
+pub fn apply_paste_over(app: &mut EditorApp, mask: PasteOverMask) -> Result<(), AppError> {
+    let sel: Vec<usize> = app.shell.doc.selection().to_vec();
+    let cmd = paste_over(app.shell.doc.script(), &sel, &app.clipboard, mask)
+        .map_err(|e| AppError::Edit(e.to_string()))?;
+    app.shell
+        .doc
+        .commit("paste over", cmd, CommitType::TEXT)
+        .map_err(|e| AppError::Document(e.to_string()))?;
+    app.sync_ui_from_doc();
+    Ok(())
+}
+
+/// Drains pending dialog confirmations from `app.shell` that require `EditorApp` state
+/// (Paste-Over clipboard apply, Choose Encoding file load).
+pub fn process_pending_extra_actions(app: &mut EditorApp) {
+    app.shell.clipboard_preview_lines = app.clipboard.lines().count();
+
+    if let Some(mask) = app.shell.pending_paste_over.take() {
+        if let Err(err) = apply_paste_over(app, mask) {
+            app.shell.status_message = format!("Paste Over failed: {err}");
+        } else {
+            "Pasted selected fields over lines.".clone_into(&mut app.shell.status_message);
+        }
+    }
+
+    if let Some((path, decoded_text)) = app.shell.pending_encoding_open.take() {
+        if let Err(err) = load_decoded_subtitle(app, &path, &decoded_text) {
+            app.shell.status_message = format!("Open failed: {err}");
+        } else {
+            app.shell.status_message = format!(
+                "Opened '{}' ({})",
+                app.shell.script_name, app.shell.choose_encoding.selected_encoding
+            );
+        }
+    }
+}

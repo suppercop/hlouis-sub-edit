@@ -24,8 +24,14 @@ use std::fmt::Write as _;
 use theme::Palette;
 use ui_theme::icon_atlas::{IconAtlasBuilder, slot_uv};
 use ui_theme::{rgba, snap_px};
+pub use video_geometry::AspectRatioMode;
 use video_geometry::VideoDisplayState;
-use visual_tools::vector_clip::{VectorClipMode, VectorClipPath, VectorVertexKind};
+pub mod overlay;
+
+pub use overlay::{
+    OverlayMoveTarget, VisualOverlayEvent, VisualOverlayState, drag_vector_clip_vertex_step,
+};
+pub use visual_tools::vector_clip::{VectorClipMode, VectorClipPath};
 
 /// Active visual typesetting tool (matches Aegisub's left video toolbar).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -108,6 +114,7 @@ pub struct VideoPanelState {
     pub zoom_tenths: u16,
     pub active_line_start_ms: i64,
     pub active_line_end_ms: i64,
+    pub overlay: VisualOverlayState,
     /// Display aspect ratio (width / height) the frame is shown at: `video_w / video_h` times
     /// the stream's sample aspect ratio (anamorphic video is stretched, never cropped).
     pub display_aspect: f32,
@@ -161,6 +168,7 @@ impl VideoPanelState {
             zoom_tenths: 375,
             active_line_start_ms: 0,
             active_line_end_ms: 2_000,
+            overlay: VisualOverlayState::new(f64::from(video_w.max(1)), f64::from(video_h.max(1))),
             display_aspect: video_w.max(1) as f32 / video_h.max(1) as f32,
             last_canvas_rect: Rect::NOTHING,
             last_video_rect: Rect::NOTHING,
@@ -517,102 +525,13 @@ fn playback_atlas_button(
 pub fn paint_visual_overlay(
     painter: &egui::Painter,
     video_rect: Rect,
-    video_w: f32,
-    video_h: f32,
+    _video_w: f32,
+    _video_h: f32,
     state: &mut VideoPanelState,
     palette: &Palette,
     pixels_per_point: f32,
 ) {
-    let outline_stroke = Stroke::new(
-        1.5 / pixels_per_point.max(0.5),
-        rgba(palette.overlay_clip_outline),
-    );
-    let handle_col = rgba(palette.overlay_handle);
-    let cross_stroke = Stroke::new(1.0 / pixels_per_point.max(0.5), rgba(palette.overlay_cross));
-
-    match state.active_tool {
-        ActiveVisualTool::Cross => {
-            let cx = snap_px(video_rect.center().x, pixels_per_point);
-            let cy = snap_px(video_rect.center().y, pixels_per_point);
-            painter.line_segment(
-                [
-                    Pos2::new(video_rect.left(), cy),
-                    Pos2::new(video_rect.right(), cy),
-                ],
-                cross_stroke,
-            );
-            painter.line_segment(
-                [
-                    Pos2::new(cx, video_rect.top()),
-                    Pos2::new(cx, video_rect.bottom()),
-                ],
-                cross_stroke,
-            );
-        }
-        ActiveVisualTool::Drag
-        | ActiveVisualTool::RotateZ
-        | ActiveVisualTool::RotateXY
-        | ActiveVisualTool::Scale => {
-            let p = VideoPanelState::video_to_screen(
-                video_rect,
-                video_w,
-                video_h,
-                state.drag_pos[0],
-                state.drag_pos[1],
-            );
-            painter.circle_stroke(p, 6.0, outline_stroke);
-            painter.circle_filled(p, 3.0, handle_col);
-        }
-        ActiveVisualTool::RectClip => {
-            let tl = VideoPanelState::video_to_screen(
-                video_rect,
-                video_w,
-                video_h,
-                state.rect_clip[0],
-                state.rect_clip[1],
-            );
-            let br = VideoPanelState::video_to_screen(
-                video_rect,
-                video_w,
-                video_h,
-                state.rect_clip[2],
-                state.rect_clip[3],
-            );
-            let r = Rect::from_two_pos(tl, br);
-            painter.rect_stroke(r, 0.0, outline_stroke, egui::StrokeKind::Inside);
-            for corner in [
-                r.left_top(),
-                r.right_top(),
-                r.left_bottom(),
-                r.right_bottom(),
-            ] {
-                painter.circle_filled(corner, 3.5, handle_col);
-            }
-        }
-        ActiveVisualTool::VectorClip => {
-            state.poly_scratch.clear();
-            let mut prev_pos: Option<Pos2> = None;
-            for v in &state.vclip_path.vertices {
-                if v.kind == VectorVertexKind::SplineClose {
-                    continue;
-                }
-                let sp = VideoPanelState::video_to_screen(
-                    video_rect, video_w, video_h, v.pos.x, v.pos.y,
-                );
-                if v.kind != VectorVertexKind::Move
-                    && let Some(prev) = prev_pos
-                {
-                    painter.line_segment([prev, sp], outline_stroke);
-                }
-                painter.rect_filled(
-                    Rect::from_center_size(sp, Vec2::splat(5.0)),
-                    0.0,
-                    handle_col,
-                );
-                prev_pos = Some(sp);
-            }
-        }
-    }
+    overlay::paint_visual_overlay_impl(painter, video_rect, state, palette, pixels_per_point);
 }
 
 fn zoom_label_static(tenths: u16) -> Option<&'static str> {
@@ -660,7 +579,11 @@ pub fn show_video_panel(
     let frame = pb.current_frame();
     let total = supplier.total_frames().max(1);
 
-    let extra_vclip_h = if state.active_tool == ActiveVisualTool::VectorClip {
+    let _ = overlay::handle_visual_tool_hotkeys(ui, state);
+    let extra_vclip_h = if matches!(
+        state.active_tool,
+        ActiveVisualTool::Drag | ActiveVisualTool::RectClip | ActiveVisualTool::VectorClip
+    ) {
         22.0
     } else {
         0.0
@@ -777,140 +700,16 @@ pub fn show_video_panel(
             );
         }
 
-        if let Some(pos) = resp.interact_pointer_pos() {
-            let vpos = VideoPanelState::screen_to_video(video_rect, vw, vh, pos);
-            if state.active_tool == ActiveVisualTool::VectorClip {
-                if resp.drag_started() {
-                    match state.vclip_mode {
-                        VectorClipMode::Drag => {
-                            state.dragging_vertex = state.vclip_path.hit_test_vertex(vpos, 18.0);
-                        }
-                        VectorClipMode::Line => {
-                            state.vclip_path.append_line(vpos);
-                            action = Some(VideoPanelAction::VisualOverlayEdited);
-                        }
-                        VectorClipMode::Bicubic => {
-                            state.vclip_path.append_bicubic(vpos);
-                            action = Some(VideoPanelAction::VisualOverlayEdited);
-                        }
-                        VectorClipMode::Convert => {
-                            if let Some(idx) = state.vclip_path.hit_test_vertex(vpos, 18.0) {
-                                let _ = state.vclip_path.convert_segment_at(idx);
-                                action = Some(VideoPanelAction::VisualOverlayEdited);
-                            }
-                        }
-                        VectorClipMode::Insert => {
-                            let _ = state.vclip_path.insert_on_nearest_segment(vpos);
-                            action = Some(VideoPanelAction::VisualOverlayEdited);
-                        }
-                        VectorClipMode::Remove => {
-                            if let Some(idx) = state.vclip_path.hit_test_vertex(vpos, 18.0) {
-                                let _ = state.vclip_path.remove_vertex(idx);
-                                action = Some(VideoPanelAction::VisualOverlayEdited);
-                            }
-                        }
-                        VectorClipMode::Freehand | VectorClipMode::FreehandSmooth => {}
-                    }
-                }
-                if resp.dragged()
-                    && let Some(idx) = state.dragging_vertex
-                {
-                    state.vclip_path.drag_vertex(idx, vpos);
-                    action = Some(VideoPanelAction::VisualOverlayEdited);
-                }
-                if resp.drag_stopped() {
-                    state.dragging_vertex = None;
-                }
-            } else if state.active_tool == ActiveVisualTool::Drag && resp.dragged() {
-                state.drag_pos = [vpos.x, vpos.y];
-                action = Some(VideoPanelAction::VisualOverlayEdited);
-            } else if state.active_tool == ActiveVisualTool::RotateZ && resp.dragged() {
-                let dx = vpos.x - state.drag_pos[0];
-                let dy = vpos.y - state.drag_pos[1];
-                state.rotate_z_deg = -dy.atan2(dx).to_degrees();
-                action = Some(VideoPanelAction::VisualOverlayEdited);
-            } else if state.active_tool == ActiveVisualTool::RotateXY && resp.dragged() {
-                let dx = vpos.x - state.drag_pos[0];
-                let dy = vpos.y - state.drag_pos[1];
-                state.rotate_xy_deg = [
-                    (dy * 0.25).clamp(-89.0, 89.0),
-                    (dx * 0.25).clamp(-89.0, 89.0),
-                ];
-                action = Some(VideoPanelAction::VisualOverlayEdited);
-            } else if state.active_tool == ActiveVisualTool::Scale && resp.dragged() {
-                let sx = ((vpos.x - state.drag_pos[0]).abs() / 100.0 * 100.0).clamp(10.0, 500.0);
-                let sy = ((vpos.y - state.drag_pos[1]).abs() / 100.0 * 100.0).clamp(10.0, 500.0);
-                state.scale_pct = [sx, sy];
-                action = Some(VideoPanelAction::VisualOverlayEdited);
-            } else if state.active_tool == ActiveVisualTool::RectClip {
-                if resp.drag_started() {
-                    let corners = [
-                        (state.rect_clip[0], state.rect_clip[1]),
-                        (state.rect_clip[2], state.rect_clip[1]),
-                        (state.rect_clip[0], state.rect_clip[3]),
-                        (state.rect_clip[2], state.rect_clip[3]),
-                    ];
-                    let best = corners
-                        .iter()
-                        .enumerate()
-                        .min_by(|(_, a), (_, b)| {
-                            let da = (a.0 - vpos.x).hypot(a.1 - vpos.y);
-                            let db = (b.0 - vpos.x).hypot(b.1 - vpos.y);
-                            da.total_cmp(&db)
-                        })
-                        .map(|(idx, _)| idx);
-                    state.dragging_vertex = best;
-                }
-                if resp.dragged() {
-                    match state.dragging_vertex {
-                        Some(0) => {
-                            state.rect_clip[0] = vpos.x;
-                            state.rect_clip[1] = vpos.y;
-                        }
-                        Some(1) => {
-                            state.rect_clip[2] = vpos.x;
-                            state.rect_clip[1] = vpos.y;
-                        }
-                        Some(2) => {
-                            state.rect_clip[0] = vpos.x;
-                            state.rect_clip[3] = vpos.y;
-                        }
-                        Some(3) => {
-                            state.rect_clip[2] = vpos.x;
-                            state.rect_clip[3] = vpos.y;
-                        }
-                        _ => {}
-                    }
-                    action = Some(VideoPanelAction::VisualOverlayEdited);
-                }
-                if resp.drag_stopped() {
-                    state.dragging_vertex = None;
-                }
-            }
+        if let Some(ov_act) = overlay::handle_video_canvas_interaction(ui, &resp, video_rect, state)
+        {
+            action = Some(ov_act);
         }
 
         paint_visual_overlay(&painter, video_rect, vw, vh, state, palette, ppp);
     });
 
-    // Vector-clip sub-toolbar when VectorClip tool is active.
-    if state.active_tool == ActiveVisualTool::VectorClip {
-        ui.horizontal(|ui| {
-            for (mode, lbl) in [
-                (VectorClipMode::Drag, "Drag"),
-                (VectorClipMode::Line, "Line"),
-                (VectorClipMode::Bicubic, "Curve"),
-                (VectorClipMode::Convert, "Conv"),
-                (VectorClipMode::Insert, "Ins"),
-                (VectorClipMode::Remove, "Del"),
-                (VectorClipMode::Freehand, "Free"),
-                (VectorClipMode::FreehandSmooth, "Smooth"),
-            ] {
-                if ui.selectable_label(state.vclip_mode == mode, lbl).clicked() {
-                    state.vclip_mode = mode;
-                }
-            }
-        });
-    }
+    // Sub-toolbar for Drag / RectClip / VectorClip modes.
+    overlay::show_tool_sub_toolbar(ui, state);
 
     // Row 1 below video: light track + dense black keyframe ticks + dark grey vertical handle.
     let seek_w = (ui.available_width() - 4.0).max(80.0);

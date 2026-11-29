@@ -284,7 +284,10 @@ dependencies = [
  "perf-metrics",
  "playback",
  "png 0.17.16",
+ "script-props",
  "settings",
+ "style-editor",
+ "styles-catalog",
  "tempfile",
  "template-doctor",
  "theme",
@@ -292,11 +295,13 @@ dependencies = [
  "timing-controller",
  "ui-audio",
  "ui-dialogs",
+ "ui-dialogs-extra",
  "ui-editbox",
  "ui-grid",
  "ui-mkv-import",
  "ui-preferences",
  "ui-shell",
+ "ui-style-manager",
  "ui-theme",
  "ui-video",
 ]
@@ -5157,6 +5162,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ui-dialogs-extra"
+version = "0.1.0"
+dependencies = [
+ "ass-core",
+ "edit-ops",
+ "egui",
+ "egui_kittest",
+ "encoding_rs",
+ "fonts",
+ "i18n-catalog",
+ "keyframes",
+ "rfd",
+ "script-props",
+ "styles-catalog",
+ "tempfile",
+ "theme",
+ "ui-theme",
+]
+
+[[package]]
 name = "ui-editbox"
 version = "0.1.0"
 dependencies = [
@@ -5224,11 +5249,13 @@ name = "ui-shell"
 version = "0.1.0"
 dependencies = [
  "ass-core",
+ "ass-tools",
  "audio-peaks",
  "audio-view",
  "commands",
  "criterion",
  "document",
+ "edit-ops",
  "egui",
  "egui_kittest",
  "hlouis-tools",
@@ -5239,17 +5266,37 @@ dependencies = [
  "mkv-subs",
  "perf-metrics",
  "playback",
+ "rfd",
+ "script-props",
  "settings",
  "template-doctor",
  "theme",
  "ui-audio",
  "ui-dialogs",
+ "ui-dialogs-extra",
  "ui-editbox",
  "ui-grid",
  "ui-mkv-import",
  "ui-preferences",
+ "ui-style-manager",
  "ui-theme",
  "ui-video",
+]
+
+[[package]]
+name = "ui-style-manager"
+version = "0.1.0"
+dependencies = [
+ "ass-core",
+ "egui",
+ "egui_kittest",
+ "i18n-catalog",
+ "rfd",
+ "style-editor",
+ "styles-catalog",
+ "tempfile",
+ "theme",
+ "ui-theme",
 ]
 
 [[package]]

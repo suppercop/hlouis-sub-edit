@@ -8,6 +8,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod cps;
+pub mod visual;
 
 use ass_core::{AssEvent, AssTime, EditCommand, EventKind, ScriptFile};
 use std::fmt::Write as _;
