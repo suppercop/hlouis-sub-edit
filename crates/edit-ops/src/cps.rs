@@ -50,6 +50,7 @@ pub struct LineMetrics {
 /// Computes visible character count, max visual line length, line count, and CPS for an
 /// [`AssEvent`]. Zero heap allocations.
 #[must_use]
+#[inline]
 pub fn event_metrics(event: &AssEvent, options: CpsOptions) -> LineMetrics {
     let (char_count, max_line_len, line_count) = count_text_metrics(event.text(), options);
     let dur_cs = (i64::from(event.end().as_cs()) - i64::from(event.start().as_cs()))
@@ -68,12 +69,38 @@ pub fn event_metrics(event: &AssEvent, options: CpsOptions) -> LineMetrics {
     }
 }
 
+const fn build_ascii_table(ignore_ws: bool, ignore_punct: bool) -> [u8; 128] {
+    let mut t = [0u8; 128];
+    let mut i = 0usize;
+    while i < 128 {
+        #[allow(clippy::cast_possible_truncation)]
+        let b = i as u8;
+        let skip =
+            (ignore_ws && b.is_ascii_whitespace()) || (ignore_punct && b.is_ascii_punctuation());
+        t[i] = if skip { 0 } else { 1 };
+        i += 1;
+    }
+    t
+}
+
+const ASCII_COUNT_TABLES: [[u8; 128]; 4] = [
+    build_ascii_table(false, false),
+    build_ascii_table(true, false),
+    build_ascii_table(false, true),
+    build_ascii_table(true, true),
+];
+
 /// Computes `(char_count, max_line_len, line_count)` for raw ASS event text in a single pass
 /// with zero heap allocations.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn count_text_metrics(text: &str, options: CpsOptions) -> (usize, usize, usize) {
     let bytes = text.as_bytes();
     let len = bytes.len();
+    let table_idx =
+        usize::from(options.ignore_whitespace) | (usize::from(options.ignore_punctuation) << 1);
+    let ascii_table = &ASCII_COUNT_TABLES[table_idx];
+
     let mut pos = 0usize;
     let mut in_drawing = false;
 
@@ -85,75 +112,129 @@ pub fn count_text_metrics(text: &str, options: CpsOptions) -> (usize, usize, usi
     while pos < len {
         let b = bytes[pos];
 
+        // Fast ASCII plain-text run (no `{`, no `\`, no UTF-8 decoding).
+        if b < 0x80 && b != b'{' && b != b'\\' {
+            if in_drawing {
+                pos += 1;
+                while pos < len {
+                    let nb = bytes[pos];
+                    if nb == b'{' || nb == b'\\' {
+                        break;
+                    }
+                    pos += 1;
+                }
+            } else {
+                cur_line_len += usize::from(ascii_table[usize::from(b)]);
+                pos += 1;
+                while pos < len {
+                    let nb = bytes[pos];
+                    if nb >= 0x80 || nb == b'{' || nb == b'\\' {
+                        break;
+                    }
+                    cur_line_len += usize::from(ascii_table[usize::from(nb)]);
+                    pos += 1;
+                }
+            }
+            continue;
+        }
+
         // Override tag block `{...}`
         if b == b'{' {
-            if let Some(rel_end) = bytes[pos + 1..].iter().position(|&c| c == b'}') {
-                let tag_block = &bytes[pos + 1..pos + 1 + rel_end];
+            let mut end = pos + 1;
+            while end < len && bytes[end] != b'}' {
+                end += 1;
+            }
+            if end < len {
+                let tag_block = &bytes[pos + 1..end];
                 update_drawing_mode(tag_block, &mut in_drawing);
-                pos += rel_end + 2;
+                pos = end + 1;
                 continue;
             }
             // Unclosed `{` is treated as plain text by libass/Aegisub.
+            if !in_drawing {
+                cur_line_len += usize::from(ascii_table[usize::from(b'{')]);
+            }
+            pos += 1;
+            continue;
         }
 
         // Escape sequences `\N`, `\n`, `\h`
-        if b == b'\\' && pos + 1 < len {
-            let next = bytes[pos + 1];
-            if next == b'N' {
-                if !in_drawing {
-                    if cur_line_len > max_line_len {
-                        max_line_len = cur_line_len;
-                    }
-                    cur_line_len = 0;
-                    line_count += 1;
-                }
-                pos += 2;
-                continue;
-            }
-            if next == b'n' {
-                if !in_drawing {
-                    if options.treat_soft_break_as_newline {
+        if b == b'\\' {
+            if pos + 1 < len {
+                let next = bytes[pos + 1];
+                if next == b'N' {
+                    if !in_drawing {
+                        total_chars += cur_line_len;
                         if cur_line_len > max_line_len {
                             max_line_len = cur_line_len;
                         }
                         cur_line_len = 0;
                         line_count += 1;
-                    } else if !options.ignore_whitespace {
-                        total_chars += 1;
+                    }
+                    pos += 2;
+                    continue;
+                }
+                if next == b'n' {
+                    if !in_drawing {
+                        if options.treat_soft_break_as_newline {
+                            total_chars += cur_line_len;
+                            if cur_line_len > max_line_len {
+                                max_line_len = cur_line_len;
+                            }
+                            cur_line_len = 0;
+                            line_count += 1;
+                        } else if !options.ignore_whitespace {
+                            cur_line_len += 1;
+                        }
+                    }
+                    pos += 2;
+                    continue;
+                }
+                if next == b'h' {
+                    if !in_drawing && !options.ignore_whitespace {
                         cur_line_len += 1;
                     }
+                    pos += 2;
+                    continue;
                 }
-                pos += 2;
-                continue;
             }
-            if next == b'h' {
-                if !in_drawing && !options.ignore_whitespace {
-                    total_chars += 1;
-                    cur_line_len += 1;
-                }
-                pos += 2;
-                continue;
-            }
-        }
-
-        // Fast ASCII path (avoids UTF-8 decoding overhead for >90% of characters).
-        if b < 0x80 {
-            if !in_drawing && should_count_ascii(b, options) {
-                total_chars += 1;
-                cur_line_len += 1;
+            if !in_drawing {
+                cur_line_len += usize::from(ascii_table[usize::from(b'\\')]);
             }
             pos += 1;
-        } else {
-            // Decode one UTF-8 scalar from `text[pos..]`.
-            let ch = text[pos..].chars().next().unwrap_or('\0');
-            if !in_drawing && should_count_unicode(ch, options) {
-                total_chars += 1;
+            continue;
+        }
+
+        // Non-ASCII UTF-8 fast paths (avoids `str` boundary checks and Unicode table lookups for
+        // Latin-Extended / Vietnamese / Cyrillic / Greek / etc. letters).
+        if (0xC2..=0xDF).contains(&b) && pos + 1 < len {
+            // Only whitespace in U+0080..=U+07FF is U+00A0 (0xC2 0xA0); no chars in
+            // `is_unicode_punctuation` live in this range.
+            if !(in_drawing || options.ignore_whitespace && b == 0xC2 && bytes[pos + 1] == 0xA0) {
                 cur_line_len += 1;
             }
-            pos += ch.len_utf8();
+            pos += 2;
+            continue;
         }
+        if b == 0xE1 && pos + 2 < len && bytes[pos + 1] != 0x9A {
+            // U+1000..=U+1FFF (except 0xE1 0x9A 0x80 = U+1680 OGHAM SPACE MARK): includes all
+            // Vietnamese precomposed vowels (U+1E00..=U+1EFF), no whitespace or punctuation.
+            if !in_drawing {
+                cur_line_len += 1;
+            }
+            pos += 3;
+            continue;
+        }
+
+        // General UTF-8 fallback (U+2000+, U+3000+, U+FF00+, U+1680, 4-byte scalars).
+        let ch = text[pos..].chars().next().unwrap_or('\0');
+        if !in_drawing && should_count_unicode(ch, options) {
+            cur_line_len += 1;
+        }
+        pos += ch.len_utf8();
     }
 
+    total_chars += cur_line_len;
     if cur_line_len > max_line_len {
         max_line_len = cur_line_len;
     }
@@ -166,37 +247,22 @@ pub fn count_text_metrics(text: &str, options: CpsOptions) -> (usize, usize, usi
 fn update_drawing_mode(tag_block: &[u8], in_drawing: &mut bool) {
     let mut i = 0usize;
     let len = tag_block.len();
-    while i + 1 < len {
-        if tag_block[i] == b'\\' && tag_block[i + 1] == b'p' {
-            // Ensure it's `\p<digit>` and NOT `\pos`, `\pbo`, etc.
-            let next_idx = i + 2;
-            if next_idx < len && tag_block[next_idx].is_ascii_digit() {
-                let mut val = 0u32;
-                let mut j = next_idx;
-                while j < len && tag_block[j].is_ascii_digit() {
-                    val = val
-                        .saturating_mul(10)
-                        .saturating_add(u32::from(tag_block[j] - b'0'));
-                    j += 1;
-                }
-                *in_drawing = val > 0;
-                i = j;
-                continue;
+    while i + 2 < len {
+        if tag_block[i] == b'\\' && tag_block[i + 1] == b'p' && tag_block[i + 2].is_ascii_digit() {
+            let mut val = 0u32;
+            let mut j = i + 2;
+            while j < len && tag_block[j].is_ascii_digit() {
+                val = val
+                    .saturating_mul(10)
+                    .saturating_add(u32::from(tag_block[j] - b'0'));
+                j += 1;
             }
+            *in_drawing = val > 0;
+            i = j;
+            continue;
         }
         i += 1;
     }
-}
-
-#[inline]
-const fn should_count_ascii(b: u8, options: CpsOptions) -> bool {
-    if options.ignore_whitespace && b.is_ascii_whitespace() {
-        return false;
-    }
-    if options.ignore_punctuation && b.is_ascii_punctuation() {
-        return false;
-    }
-    true
 }
 
 #[inline]
