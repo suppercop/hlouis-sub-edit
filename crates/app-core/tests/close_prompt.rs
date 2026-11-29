@@ -316,6 +316,8 @@ fn close_dirty_save_untitled_opens_save_as_and_closes() {
     let calls = Arc::new(Mutex::new(0usize));
 
     let mut app = dirty_app();
+    app.shell.settings.general.save_on_close = false;
+    app.shell.editbox.auto_save = false;
     app.file_dialogs = Some(Box::new(StubDialogs {
         save_path: Some(dest.clone()),
         save_calls: Arc::clone(&calls),
@@ -367,6 +369,8 @@ fn close_dirty_save_failure_keeps_app_open_and_shows_error() {
     let bad_dest = dir.path().to_path_buf();
 
     let mut app = dirty_app();
+    app.shell.settings.general.save_on_close = false;
+    app.shell.editbox.auto_save = false;
     app.current_path = Some(bad_dest);
 
     assert!(!app.request_close());

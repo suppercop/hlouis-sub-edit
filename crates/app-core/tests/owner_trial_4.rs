@@ -119,7 +119,7 @@ fn p9_8_9_grid_row_height_and_auto_hide_all_optional_cols_including_actor() {
         AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(200), "Hello"),
     );
     let mut app = EditorApp::new(script);
-    assert!((app.shell.grid.row_height - 21.5).abs() < 0.05);
+    assert!((app.shell.grid.row_height - 20.85).abs() < 0.05);
     assert!(!app.shell.grid.is_column_shown(GridColumn::Actor));
     assert!(!app.shell.grid.is_column_shown(GridColumn::Layer));
     assert!(!app.shell.grid.is_column_shown(GridColumn::Effect));

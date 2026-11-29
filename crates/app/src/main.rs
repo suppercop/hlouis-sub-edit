@@ -97,6 +97,7 @@ impl eframe::App for EditorShell {
     }
 
     fn on_exit(&mut self) {
+        self.app.snapshot_ui_state_into_settings();
         if let Some(path) = self.app.settings_path.clone() {
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);

@@ -462,6 +462,48 @@ impl TiledSpectrumLru {
         }
     }
 
+    /// Looks up `key`, or falls back to any cached tile from another zoom bucket covering the
+    /// same time range, returning `(tile, sub_u0, sub_u_span)` so callers can scale immediately
+    /// without ever showing an empty or half-drawn audio view.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn get_with_fallback(
+        &mut self,
+        key: GpuTileKey,
+    ) -> Option<(Arc<GpuSpectrumTile>, f32, f32)> {
+        if let Some(exact) = self.get(key) {
+            return Some((exact, 0.0, 1.0));
+        }
+        // Prefer nearest coarser bucket (one coarse tile covers `1 << shift` fine tiles).
+        for b in (key.zoom_bucket.saturating_add(1))..=12 {
+            let shift = u32::from(b - key.zoom_bucket);
+            if shift >= 16 {
+                break;
+            }
+            let coarse_key = GpuTileKey {
+                zoom_bucket: b,
+                tile_idx: key.tile_idx >> shift,
+            };
+            if let Some(tile) = self.get(coarse_key) {
+                let divs = 1u32 << shift;
+                let part = key.tile_idx & (divs - 1);
+                let sub_span = 1.0 / (divs as f32);
+                let sub_u0 = (part as f32) * sub_span;
+                return Some((tile, sub_u0, sub_span));
+            }
+        }
+        // Fall back to one level finer if available.
+        if key.zoom_bucket > 0 {
+            let fine_key = GpuTileKey {
+                zoom_bucket: key.zoom_bucket - 1,
+                tile_idx: key.tile_idx.saturating_mul(2),
+            };
+            if let Some(tile) = self.get(fine_key) {
+                return Some((tile, 0.0, 1.0));
+            }
+        }
+        None
+    }
+
     /// Inserts a freshly computed tile, evicting the least-recently-used entry if full.
     pub fn insert(&mut self, mut tile: GpuSpectrumTile) -> Arc<GpuSpectrumTile> {
         self.tick = self.tick.wrapping_add(1);
@@ -495,10 +537,12 @@ struct TileJob {
     reader: TilePcmReader,
 }
 
-/// Off-thread spectrogram tile worker with epoch-based cancellation of stale requests.
+/// Off-thread spectrogram tile worker with high-priority (visible/neighbor) and low-priority
+/// (whole-file background precompute) queues plus epoch-based cancellation.
 pub struct AsyncSpectrumTileWorker {
     epoch: Arc<AtomicU64>,
     tx: Option<Sender<TileJob>>,
+    bg_tx: Option<Sender<TileJob>>,
     rx: Option<Receiver<(u64, GpuSpectrumTile)>>,
     in_flight: HashSet<GpuTileKey>,
     handle: Option<JoinHandle<()>>,
@@ -511,12 +555,13 @@ impl Default for AsyncSpectrumTileWorker {
 }
 
 impl AsyncSpectrumTileWorker {
-    /// Creates a lazy background FFT tile worker (spawns its thread on first [`Self::request_tile`]).
+    /// Creates a lazy background FFT tile worker (spawns its thread on first request).
     #[must_use]
     pub fn new() -> Self {
         Self {
             epoch: Arc::new(AtomicU64::new(1)),
             tx: None,
+            bg_tx: None,
             rx: None,
             in_flight: HashSet::new(),
             handle: None,
@@ -528,13 +573,31 @@ impl AsyncSpectrumTileWorker {
             return;
         }
         let worker_epoch = Arc::clone(&self.epoch);
-        let (tx, job_rx) = mpsc::channel::<TileJob>();
+        let (tx, hi_rx) = mpsc::channel::<TileJob>();
+        let (bg_tx, bg_rx) = mpsc::channel::<TileJob>();
         let (res_tx, rx) = mpsc::channel::<(u64, GpuSpectrumTile)>();
         self.handle = thread::Builder::new()
             .name("hlouis-spectrum-tile-worker".to_owned())
             .spawn(move || {
                 let mut renderer = RealtimeSpectrumRenderer::new(GPU_TILE_BINS * 2);
-                while let Ok(job) = job_rx.recv() {
+                loop {
+                    let job = match hi_rx.try_recv() {
+                        Ok(j) => j,
+                        Err(mpsc::TryRecvError::Disconnected) => break,
+                        Err(mpsc::TryRecvError::Empty) => match bg_rx.try_recv() {
+                            Ok(j) => j,
+                            Err(mpsc::TryRecvError::Disconnected) => break,
+                            Err(mpsc::TryRecvError::Empty) => {
+                                // Block briefly on high-priority channel so new visible/neighbor
+                                // requests wake immediately while still picking up background jobs.
+                                match hi_rx.recv_timeout(std::time::Duration::from_millis(8)) {
+                                    Ok(j) => j,
+                                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                                }
+                            }
+                        },
+                    };
                     if job.epoch != worker_epoch.load(Ordering::Relaxed) {
                         continue;
                     }
@@ -555,6 +618,7 @@ impl AsyncSpectrumTileWorker {
             })
             .ok();
         self.tx = Some(tx);
+        self.bg_tx = Some(bg_tx);
         self.rx = Some(rx);
     }
 
@@ -564,7 +628,13 @@ impl AsyncSpectrumTileWorker {
         self.epoch.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
     }
 
-    /// Queues a tile for background computation if not already in flight.
+    /// Number of tiles currently queued or being computed.
+    #[must_use]
+    pub fn pending_count(&self) -> usize {
+        self.in_flight.len()
+    }
+
+    /// Queues a high-priority tile (visible viewport or neighboring line) if not already in flight.
     pub fn request_tile(&mut self, key: GpuTileKey, sample_rate: u32, reader: TilePcmReader) {
         self.ensure_started();
         if !self.in_flight.insert(key) {
@@ -572,6 +642,28 @@ impl AsyncSpectrumTileWorker {
         }
         let ep = self.epoch.load(Ordering::Relaxed);
         if let Some(ref tx) = self.tx {
+            let _ = tx.send(TileJob {
+                epoch: ep,
+                key,
+                sample_rate,
+                reader,
+            });
+        }
+    }
+
+    /// Queues a low-priority background precompute tile for the whole file if not already in flight.
+    pub fn request_background_tile(
+        &mut self,
+        key: GpuTileKey,
+        sample_rate: u32,
+        reader: TilePcmReader,
+    ) {
+        self.ensure_started();
+        if !self.in_flight.insert(key) {
+            return;
+        }
+        let ep = self.epoch.load(Ordering::Relaxed);
+        if let Some(ref tx) = self.bg_tx {
             let _ = tx.send(TileJob {
                 epoch: ep,
                 key,
@@ -626,6 +718,30 @@ mod tests {
             out.push((s * 32_767.0) as i16);
         }
         Arc::new(out)
+    }
+
+    #[test]
+    fn lru_get_with_fallback_scales_coarser_bucket_tile() {
+        let mut lru = TiledSpectrumLru::new(16);
+        let coarse_key = GpuTileKey {
+            zoom_bucket: 3,
+            tile_idx: 0,
+        };
+        let mut renderer = RealtimeSpectrumRenderer::new(GPU_TILE_BINS * 2);
+        let tile = compute_gpu_tile_with(&mut renderer, coarse_key, 1, 48_000, |_, n, b| {
+            b.resize(n, 1000);
+        });
+        lru.insert(tile);
+        let fine_key = GpuTileKey {
+            zoom_bucket: 2,
+            tile_idx: 1,
+        };
+        let (fb_tile, sub_u0, sub_span) = lru
+            .get_with_fallback(fine_key)
+            .expect("coarser bucket tile should serve as fallback");
+        assert_eq!(fb_tile.key, coarse_key);
+        assert!((sub_u0 - 0.5).abs() < 1e-6);
+        assert!((sub_span - 0.5).abs() < 1e-6);
     }
 
     #[test]

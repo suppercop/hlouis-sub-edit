@@ -150,6 +150,7 @@ impl EditorApp {
         h = hash_f32(h, aud.v_zoom);
         h = hash_f32(h, aud.volume);
         h = hash_u64(h, u64::from(aud.spectrum_mode));
+        h = hash_u64(h, u64::from(self.shell.editbox.auto_save));
 
         let lay = &self.shell.layout_state;
         h = hash_f32(h, lay.top_height_ratio);
@@ -214,10 +215,16 @@ impl EditorApp {
     /// Restores all persisted UI state from `self.shell.settings.ui_state` onto the live shell.
     pub fn restore_ui_state_from_settings(&mut self) {
         let u = &self.shell.settings.ui_state;
-        self.shell.audio.viewport.ms_per_px = u.audio_h_zoom_ms_per_px.clamp(0.25, 200.0);
+        let ms_per_px = u.audio_h_zoom_ms_per_px.clamp(0.25, 200.0);
+        self.shell.audio.viewport.ms_per_px = ms_per_px;
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            self.shell.audio.h_zoom = (12.0 / ms_per_px).clamp(0.06, 24.0) as f32;
+        }
         self.shell.audio.v_zoom = u.audio_v_zoom.clamp(0.1, 8.0);
         self.shell.audio.volume = u.audio_volume.clamp(0.0, 2.0);
         self.shell.audio.spectrum_mode = u.audio_spectrum_mode;
+        self.shell.editbox.auto_save = self.shell.settings.general.save_on_close;
 
         self.shell.layout_state.top_height_ratio = u.top_height_ratio.clamp(0.15, 0.88);
         self.shell.layout_state.video_width_ratio = u.video_width_ratio.clamp(0.15, 0.88);
@@ -278,6 +285,7 @@ impl EditorApp {
         u.audio_volume = self.shell.audio.volume;
         u.audio_spectrum_mode = self.shell.audio.spectrum_mode;
         self.shell.settings.audio.spectrum = self.shell.audio.spectrum_mode;
+        self.shell.settings.general.save_on_close = self.shell.editbox.auto_save;
 
         u.top_height_ratio = self.shell.layout_state.top_height_ratio;
         u.video_width_ratio = self.shell.layout_state.video_width_ratio;

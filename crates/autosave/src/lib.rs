@@ -108,14 +108,20 @@ pub fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), AutosaveError> {
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).map_err(|e| classify_io_err(parent.to_path_buf(), e))?;
 
-    // Fail fast if an existing target is marked read-only.
-    if let Ok(meta) = fs::metadata(dest)
-        && meta.permissions().readonly()
-    {
-        return Err(AutosaveError::ReadOnlyTarget {
-            path: dest.to_path_buf(),
-            source: std::io::Error::new(ErrorKind::PermissionDenied, "target is read-only"),
-        });
+    // Fail fast if an existing target is a directory or marked read-only.
+    if let Ok(meta) = fs::metadata(dest) {
+        if meta.is_dir() {
+            return Err(AutosaveError::Io {
+                path: dest.to_path_buf(),
+                source: std::io::Error::new(ErrorKind::IsADirectory, "target path is a directory"),
+            });
+        }
+        if meta.permissions().readonly() {
+            return Err(AutosaveError::ReadOnlyTarget {
+                path: dest.to_path_buf(),
+                source: std::io::Error::new(ErrorKind::PermissionDenied, "target is read-only"),
+            });
+        }
     }
 
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);

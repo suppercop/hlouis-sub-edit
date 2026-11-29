@@ -69,8 +69,24 @@ pub trait VideoProvider {
     }
     /// Hints that the UI now shows `frame` (asynchronous providers start decoding it).
     fn request_frame(&mut self, _frame: u32) {}
+    /// Hints that `frame` (e.g. a neighboring line's start frame) should be decoded ahead into
+    /// the provider's frame cache so switching to it is instant.
+    fn prefetch_frame(&mut self, _frame: u32) {}
+    /// Seeks and presents `frame` immediately before playback starts (frame-exact on keyframes).
+    fn seek_and_present_frame(&mut self, frame: u32) {
+        self.request_frame(frame);
+    }
     /// Supplies the current subtitle script (full `.ass` text) for compositing on frames.
     fn set_subtitles(&mut self, _ass_text: String) {}
+    /// Supplies a current-frame `.ass` subtitle snippet with a monotonic `epoch` so stale async
+    /// renders can be cancelled immediately.
+    fn set_subtitles_with_epoch(&mut self, ass_text: String, _epoch: u64) {
+        self.set_subtitles(ass_text);
+    }
+    /// Returns the latest subtitle epoch applied by this provider (0 if untracked).
+    fn last_subtitle_epoch(&self) -> u64 {
+        0
+    }
     /// Drains background events (open progress, ready, errors) into `out`.
     fn poll(&mut self, _out: &mut Vec<MediaEvent>) {}
 }
@@ -112,6 +128,10 @@ pub trait AudioProvider {
         _out: &mut Vec<egui::Color32>,
     ) -> bool {
         false
+    }
+    /// Optional thread-safe PCM reader for background GPU spectrum tile precomputation.
+    fn tile_pcm_reader(&self) -> Option<ui_audio::TilePcmReader> {
+        None
     }
 }
 
@@ -165,7 +185,8 @@ pub trait FontProvider {
     fn available_fonts(&self) -> Vec<String>;
 }
 
-/// Built-in procedural dummy video provider (solid slate-blue backdrop + crisp 5×7 frame counter).
+/// Built-in procedural dummy video provider (solid slate-blue backdrop + crisp 5×7 frame counter)
+/// with a small neighboring-frame prefetch cache and subtitle epoch tracking.
 pub struct DummyVideoProvider {
     width: u32,
     height: u32,
@@ -173,6 +194,10 @@ pub struct DummyVideoProvider {
     timecodes: Timecodes,
     keyframes: Vec<u32>,
     ring: Vec<Vec<u8>>,
+    prefetch_cache: std::collections::VecDeque<(u32, Vec<u8>)>,
+    presented_frame: Option<u32>,
+    subtitle_epoch: u64,
+    last_subtitles: String,
 }
 
 impl DummyVideoProvider {
@@ -196,7 +221,29 @@ impl DummyVideoProvider {
             timecodes: tc,
             keyframes,
             ring,
+            prefetch_cache: std::collections::VecDeque::with_capacity(8),
+            presented_frame: None,
+            subtitle_epoch: 0,
+            last_subtitles: String::new(),
         }
+    }
+
+    /// Returns the last frame explicitly presented via [`VideoProvider::seek_and_present_frame`].
+    #[must_use]
+    pub const fn presented_frame(&self) -> Option<u32> {
+        self.presented_frame
+    }
+
+    /// Returns whether `frame` is currently warm in the neighboring-frame prefetch cache.
+    #[must_use]
+    pub fn is_prefetched(&self, frame: u32) -> bool {
+        self.prefetch_cache.iter().any(|(f, _)| *f == frame)
+    }
+
+    /// Returns the latest `.ass` subtitle text pushed to this provider.
+    #[must_use]
+    pub fn last_subtitles(&self) -> &str {
+        &self.last_subtitles
     }
 }
 
@@ -217,8 +264,44 @@ impl VideoProvider for DummyVideoProvider {
         &self.keyframes
     }
     fn frame_rgba(&self, frame: u32) -> Option<&[u8]> {
+        if let Some((_, buf)) = self.prefetch_cache.iter().find(|(f, _)| *f == frame) {
+            return Some(buf.as_slice());
+        }
         let idx = (frame as usize) % self.ring.len();
         Some(&self.ring[idx])
+    }
+    fn revision(&self, frame: u32) -> u64 {
+        (u64::from(frame) + 1) ^ self.subtitle_epoch.rotate_left(17)
+    }
+    fn prefetch_frame(&mut self, frame: u32) {
+        let clamped = frame.min(self.frame_count.saturating_sub(1));
+        if self.prefetch_cache.iter().any(|(f, _)| *f == clamped) {
+            return;
+        }
+        if self.prefetch_cache.len() >= 8 {
+            self.prefetch_cache.pop_front();
+        }
+        let idx = (clamped as usize) % self.ring.len();
+        self.prefetch_cache
+            .push_back((clamped, self.ring[idx].clone()));
+    }
+    fn seek_and_present_frame(&mut self, frame: u32) {
+        let clamped = frame.min(self.frame_count.saturating_sub(1));
+        self.prefetch_frame(clamped);
+        self.presented_frame = Some(clamped);
+    }
+    fn set_subtitles(&mut self, ass_text: String) {
+        self.last_subtitles = ass_text;
+        self.subtitle_epoch = self.subtitle_epoch.wrapping_add(1);
+    }
+    fn set_subtitles_with_epoch(&mut self, ass_text: String, epoch: u64) {
+        if epoch >= self.subtitle_epoch {
+            self.last_subtitles = ass_text;
+            self.subtitle_epoch = epoch;
+        }
+    }
+    fn last_subtitle_epoch(&self) -> u64 {
+        self.subtitle_epoch
     }
 }
 
@@ -252,7 +335,7 @@ impl VideoFrameSupplier for VideoSupplierAdapter<'_> {
 pub struct WavAudioProvider {
     sample_rate: u32,
     channels: u16,
-    mono_samples: Vec<i16>,
+    mono_samples: std::sync::Arc<Vec<i16>>,
 }
 
 impl WavAudioProvider {
@@ -309,7 +392,7 @@ impl WavAudioProvider {
         Ok(Self {
             sample_rate: spec.sample_rate.max(1),
             channels: spec.channels.max(1),
-            mono_samples: mono,
+            mono_samples: std::sync::Arc::new(mono),
         })
     }
 
@@ -418,12 +501,23 @@ impl WavAudioProvider {
         Self {
             sample_rate: sr,
             channels: 1,
-            mono_samples: mono,
+            mono_samples: std::sync::Arc::new(mono),
         }
     }
 }
 
 impl AudioProvider for WavAudioProvider {
+    fn tile_pcm_reader(&self) -> Option<ui_audio::TilePcmReader> {
+        let pcm = std::sync::Arc::clone(&self.mono_samples);
+        Some(std::sync::Arc::new(move |start, count, out| {
+            out.clear();
+            if start >= pcm.len() || count == 0 {
+                return;
+            }
+            let end = start.saturating_add(count).min(pcm.len());
+            out.extend_from_slice(&pcm[start..end]);
+        }))
+    }
     fn sample_rate(&self) -> u32 {
         self.sample_rate
     }

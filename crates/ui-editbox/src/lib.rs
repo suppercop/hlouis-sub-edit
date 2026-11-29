@@ -155,6 +155,8 @@ pub struct EditBoxState {
     pub text_buf: String,
     pub original_snapshot: String,
     pub show_original: bool,
+    /// Single Auto Save toggle (right of Show Original; persisted in settings).
+    pub auto_save: bool,
     pub frame_mode: bool,
     pub use_monospace: bool,
     pub shift_enter_mode: ShiftEnterMode,
@@ -209,6 +211,7 @@ impl Default for EditBoxState {
             text_buf: String::with_capacity(512),
             original_snapshot: String::with_capacity(512),
             show_original: false,
+            auto_save: true,
             frame_mode: false,
             use_monospace: false,
             shift_enter_mode: ShiftEnterMode::InsertHardNewline,
@@ -784,7 +787,7 @@ fn paint_ab_colour_button(
     pal: &Palette,
     tooltip: &str,
 ) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(22.0, 18.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::click());
     let is_light =
         u16::from(pal.grid_bg.r) + u16::from(pal.grid_bg.g) + u16::from(pal.grid_bg.b) > 384;
     let bg = if resp.hovered() {
@@ -843,7 +846,7 @@ fn paint_ab_colour_button(
 
 /// Paints a vector green checkmark commit button (avoids Unicode `"✓"` glyph lookup).
 fn paint_commit_check_button(ui: &mut Ui, pal: &Palette) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(20.0, 18.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::click());
     let p = ui.painter();
     let bg = if resp.hovered() {
         rgba(pal.hover)
@@ -892,8 +895,8 @@ fn layer_spin_box(ui: &mut Ui, value: &mut i32, pal: &Palette) -> bool {
             .changed();
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            let (up_r, up_resp) = ui.allocate_exact_size(Vec2::new(11.0, 8.0), Sense::click());
-            let (dn_r, dn_resp) = ui.allocate_exact_size(Vec2::new(11.0, 8.0), Sense::click());
+            let (up_r, up_resp) = ui.allocate_exact_size(Vec2::new(11.0, 11.0), Sense::click());
+            let (dn_r, dn_resp) = ui.allocate_exact_size(Vec2::new(11.0, 11.0), Sense::click());
             let p = ui.painter();
             let fg = rgba(pal.text_primary);
             let bd = Stroke::new(0.8, rgba(pal.border));
@@ -1215,7 +1218,7 @@ pub fn show_edit_box(
                 state.last_max_len = Some(max_line_len);
             }
             let (box_rect, box_resp) =
-                ui.allocate_exact_size(Vec2::new(len_box_w, 20.0), egui::Sense::hover());
+                ui.allocate_exact_size(Vec2::new(len_box_w, 22.0), egui::Sense::hover());
             let bp = ui.painter();
             bp.rect_filled(box_rect, 2.0, rgba(palette.panel_bg));
             bp.rect_stroke(
@@ -1257,249 +1260,265 @@ pub fn show_edit_box(
     );
 
     // ── Row 2 (Aegisub 3.5.1): Layer spin box | Start | End | Duration | Margin L R V
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        if layer_spin_box(ui, &mut layer, palette) {
-            commit_field_for_selection(doc, line_idx, "change layer", |ev| {
-                ev.set_layer(layer);
-            });
-            changed = true;
-        }
-        let enter_pressed = ui.input(|i| i.key_pressed(Key::Enter));
-        let start_resp = show_overwrite_time_edit(
-            ui,
-            &mut state.start_buf,
-            82.0,
-            ("edit_start", line_idx),
-            !state.frame_mode,
-        )
-        .on_hover_text(catalog.get("grid-col-start").unwrap_or("Start"));
-        if (start_resp.lost_focus() || (start_resp.has_focus() && enter_pressed))
-            && let Some(ev_snap) = state.cached_event.clone()
-            && commit_time_field(
-                doc,
-                state,
-                line_idx,
-                &ev_snap,
-                TimeFieldKind::Start,
-                timecodes,
-            )
-        {
-            changed = true;
-        }
-        let end_resp = show_overwrite_time_edit(
-            ui,
-            &mut state.end_buf,
-            82.0,
-            ("edit_end", line_idx),
-            !state.frame_mode,
-        )
-        .on_hover_text(catalog.get("grid-col-end").unwrap_or("End"));
-        if (end_resp.lost_focus() || (end_resp.has_focus() && enter_pressed))
-            && let Some(ev_snap) = state.cached_event.clone()
-            && commit_time_field(
-                doc,
-                state,
-                line_idx,
-                &ev_snap,
-                TimeFieldKind::End,
-                timecodes,
-            )
-        {
-            changed = true;
-        }
-        let dur_resp = show_overwrite_time_edit(
-            ui,
-            &mut state.dur_buf,
-            82.0,
-            ("edit_dur", line_idx),
-            !state.frame_mode,
-        )
-        .on_hover_text("Duration");
-        if (dur_resp.lost_focus() || (dur_resp.has_focus() && enter_pressed))
-            && let Some(ev_snap) = state.cached_event.clone()
-            && commit_time_field(
-                doc,
-                state,
-                line_idx,
-                &ev_snap,
-                TimeFieldKind::Duration,
-                timecodes,
-            )
-        {
-            changed = true;
-        }
-
-        // Plain margin number boxes (no "L:", "R:", "V:" prefixes).
-        let mut margins_changed = false;
-        margins_changed |= ui
-            .add(egui::DragValue::new(&mut ml).range(0..=9999))
-            .on_hover_text("Left margin")
-            .changed();
-        margins_changed |= ui
-            .add(egui::DragValue::new(&mut mr).range(0..=9999))
-            .on_hover_text("Right margin")
-            .changed();
-        margins_changed |= ui
-            .add(egui::DragValue::new(&mut mv).range(0..=9999))
-            .on_hover_text("Vertical margin")
-            .changed();
-        if margins_changed {
-            commit_field_for_selection(doc, line_idx, "change margins", |ev| {
-                ev.set_margin_l(ml);
-                ev.set_margin_r(mr);
-                ev.set_margin_v(mv);
-            });
-            changed = true;
-        }
-    });
-
-    // ── Row 3 (Aegisub 3.5.1): B I U S fn | 4 coloured "AB" buttons | green commit ✓ | Time/Frame | Show Original
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 3.0;
-        let apply_tag_result = |state: &mut EditBoxState,
-                                doc: &mut DocumentController,
-                                desc: &str,
-                                res: edit_box_ops::TextEditResult| {
-            state.text_buf = res.text;
-            state.last_cursor_byte = res.selection.start;
-            state.last_sel_start_byte = res.selection.start;
-            state.last_sel_end_byte = res.selection.end;
-            state.tokenizer.set_text(&state.text_buf);
-            let _ = doc.amend_text(line_idx, desc, &state.text_buf);
-        };
-        let biu_key = (doc.revision(), line_idx, sel.start);
-        let eff_flags = if let Some((k, cached)) = state.biu_cache
-            && k == biu_key
-        {
-            cached
-        } else {
-            let computed =
-                effective_biu_flags_at(&state.text_buf, &state.style_buf, doc.script(), sel.start);
-            state.biu_cache = Some((biu_key, computed));
-            computed
-        };
-        if tag_toggle_button(
-            ui,
-            RichText::new("B").strong(),
-            eff_flags[0],
-            palette,
-            "Bold (\\b1)",
-        ) {
-            let styles: Vec<_> = doc.script().styles().cloned().collect();
-            let res = toggle_bold(&state.text_buf, sel, &state.style_buf, &styles);
-            apply_tag_result(state, doc, "bold", res);
-            changed = true;
-        }
-        if tag_toggle_button(
-            ui,
-            RichText::new("I").italics(),
-            eff_flags[1],
-            palette,
-            "Italic (\\i1)",
-        ) {
-            let styles: Vec<_> = doc.script().styles().cloned().collect();
-            let res = toggle_italic(&state.text_buf, sel, &state.style_buf, &styles);
-            apply_tag_result(state, doc, "italic", res);
-            changed = true;
-        }
-        if tag_toggle_button(
-            ui,
-            RichText::new("U").underline(),
-            eff_flags[2],
-            palette,
-            "Underline (\\u1)",
-        ) {
-            let styles: Vec<_> = doc.script().styles().cloned().collect();
-            let res = toggle_underline(&state.text_buf, sel, &state.style_buf, &styles);
-            apply_tag_result(state, doc, "underline", res);
-            changed = true;
-        }
-        if tag_toggle_button(
-            ui,
-            RichText::new("S").strikethrough(),
-            eff_flags[3],
-            palette,
-            "Strikeout (\\s1)",
-        ) {
-            let styles: Vec<_> = doc.script().styles().cloned().collect();
-            let res = toggle_strikeout(&state.text_buf, sel, &state.style_buf, &styles);
-            apply_tag_result(state, doc, "strikeout", res);
-            changed = true;
-        }
-        if ui
-            .add_sized(
-                Vec2::new(24.0, 22.0),
-                egui::Button::new(RichText::new("fn").italics()),
-            )
-            .on_hover_text("Insert font override (\\fn)")
-            .clicked()
-        {
-            let res = set_font_name(&state.text_buf, sel, "Arial");
-            apply_tag_result(state, doc, "font", res);
-            changed = true;
-        }
-
-        ui.add_space(4.0);
-        let ab_channels: [(usize, u8, &str); 4] = [
-            (0, 1, "Primary colour (\\1c)"),
-            (1, 2, "Secondary colour (\\2c)"),
-            (2, 3, "Outline colour (\\3c)"),
-            (3, 4, "Shadow colour (\\4c)"),
-        ];
-        for (idx, chan, tip) in ab_channels {
-            if paint_ab_colour_button(
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), 22.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.spacing_mut().interact_size.y = 22.0;
+            if layer_spin_box(ui, &mut layer, palette) {
+                commit_field_for_selection(doc, line_idx, "change layer", |ev| {
+                    ev.set_layer(layer);
+                });
+                changed = true;
+            }
+            let enter_pressed = ui.input(|i| i.key_pressed(Key::Enter));
+            let start_resp = show_overwrite_time_edit(
                 ui,
-                state.colour_swatches[idx],
-                &mut state.ab_galleys[idx],
-                generation,
+                &mut state.start_buf,
+                82.0,
+                ("edit_start", line_idx),
+                !state.frame_mode,
+            )
+            .on_hover_text(catalog.get("grid-col-start").unwrap_or("Start"));
+            if (start_resp.lost_focus() || (start_resp.has_focus() && enter_pressed))
+                && let Some(ev_snap) = state.cached_event.clone()
+                && commit_time_field(
+                    doc,
+                    state,
+                    line_idx,
+                    &ev_snap,
+                    TimeFieldKind::Start,
+                    timecodes,
+                )
+            {
+                changed = true;
+            }
+            let end_resp = show_overwrite_time_edit(
+                ui,
+                &mut state.end_buf,
+                82.0,
+                ("edit_end", line_idx),
+                !state.frame_mode,
+            )
+            .on_hover_text(catalog.get("grid-col-end").unwrap_or("End"));
+            if (end_resp.lost_focus() || (end_resp.has_focus() && enter_pressed))
+                && let Some(ev_snap) = state.cached_event.clone()
+                && commit_time_field(
+                    doc,
+                    state,
+                    line_idx,
+                    &ev_snap,
+                    TimeFieldKind::End,
+                    timecodes,
+                )
+            {
+                changed = true;
+            }
+            let dur_resp = show_overwrite_time_edit(
+                ui,
+                &mut state.dur_buf,
+                82.0,
+                ("edit_dur", line_idx),
+                !state.frame_mode,
+            )
+            .on_hover_text("Duration");
+            if (dur_resp.lost_focus() || (dur_resp.has_focus() && enter_pressed))
+                && let Some(ev_snap) = state.cached_event.clone()
+                && commit_time_field(
+                    doc,
+                    state,
+                    line_idx,
+                    &ev_snap,
+                    TimeFieldKind::Duration,
+                    timecodes,
+                )
+            {
+                changed = true;
+            }
+
+            // Plain margin number boxes (no "L:", "R:", "V:" prefixes).
+            let mut margins_changed = false;
+            margins_changed |= ui
+                .add(egui::DragValue::new(&mut ml).range(0..=9999))
+                .on_hover_text("Left margin")
+                .changed();
+            margins_changed |= ui
+                .add(egui::DragValue::new(&mut mr).range(0..=9999))
+                .on_hover_text("Right margin")
+                .changed();
+            margins_changed |= ui
+                .add(egui::DragValue::new(&mut mv).range(0..=9999))
+                .on_hover_text("Vertical margin")
+                .changed();
+            if margins_changed {
+                commit_field_for_selection(doc, line_idx, "change margins", |ev| {
+                    ev.set_margin_l(ml);
+                    ev.set_margin_r(mr);
+                    ev.set_margin_v(mv);
+                });
+                changed = true;
+            }
+        },
+    );
+
+    // ── Row 3: B I U S fn | 4 coloured "AB" buttons | green commit ✓ | Time/Frame | Show Original | Auto Save
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), 22.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            ui.spacing_mut().interact_size.y = 22.0;
+            let apply_tag_result =
+                |state: &mut EditBoxState,
+                 doc: &mut DocumentController,
+                 desc: &str,
+                 res: edit_box_ops::TextEditResult| {
+                    state.text_buf = res.text;
+                    state.last_cursor_byte = res.selection.start;
+                    state.last_sel_start_byte = res.selection.start;
+                    state.last_sel_end_byte = res.selection.end;
+                    state.tokenizer.set_text(&state.text_buf);
+                    let _ = doc.amend_text(line_idx, desc, &state.text_buf);
+                };
+            let biu_key = (doc.revision(), line_idx, sel.start);
+            let eff_flags = if let Some((k, cached)) = state.biu_cache
+                && k == biu_key
+            {
+                cached
+            } else {
+                let computed = effective_biu_flags_at(
+                    &state.text_buf,
+                    &state.style_buf,
+                    doc.script(),
+                    sel.start,
+                );
+                state.biu_cache = Some((biu_key, computed));
+                computed
+            };
+            if tag_toggle_button(
+                ui,
+                RichText::new("B").strong(),
+                eff_flags[0],
                 palette,
-                tip,
+                "Bold (\\b1)",
             ) {
-                let sw = state.colour_swatches[idx];
-                if let Ok(res) = set_color(&state.text_buf, sel, chan, sw.r(), sw.g(), sw.b()) {
-                    apply_tag_result(state, doc, "colour", res);
-                    changed = true;
+                let styles: Vec<_> = doc.script().styles().cloned().collect();
+                let res = toggle_bold(&state.text_buf, sel, &state.style_buf, &styles);
+                apply_tag_result(state, doc, "bold", res);
+                changed = true;
+            }
+            if tag_toggle_button(
+                ui,
+                RichText::new("I").italics(),
+                eff_flags[1],
+                palette,
+                "Italic (\\i1)",
+            ) {
+                let styles: Vec<_> = doc.script().styles().cloned().collect();
+                let res = toggle_italic(&state.text_buf, sel, &state.style_buf, &styles);
+                apply_tag_result(state, doc, "italic", res);
+                changed = true;
+            }
+            if tag_toggle_button(
+                ui,
+                RichText::new("U").underline(),
+                eff_flags[2],
+                palette,
+                "Underline (\\u1)",
+            ) {
+                let styles: Vec<_> = doc.script().styles().cloned().collect();
+                let res = toggle_underline(&state.text_buf, sel, &state.style_buf, &styles);
+                apply_tag_result(state, doc, "underline", res);
+                changed = true;
+            }
+            if tag_toggle_button(
+                ui,
+                RichText::new("S").strikethrough(),
+                eff_flags[3],
+                palette,
+                "Strikeout (\\s1)",
+            ) {
+                let styles: Vec<_> = doc.script().styles().cloned().collect();
+                let res = toggle_strikeout(&state.text_buf, sel, &state.style_buf, &styles);
+                apply_tag_result(state, doc, "strikeout", res);
+                changed = true;
+            }
+            if ui
+                .add_sized(
+                    Vec2::new(24.0, 22.0),
+                    egui::Button::new(RichText::new("fn").italics()),
+                )
+                .on_hover_text("Insert font override (\\fn)")
+                .clicked()
+            {
+                let res = set_font_name(&state.text_buf, sel, "Arial");
+                apply_tag_result(state, doc, "font", res);
+                changed = true;
+            }
+
+            ui.add_space(4.0);
+            let ab_channels: [(usize, u8, &str); 4] = [
+                (0, 1, "Primary colour (\\1c)"),
+                (1, 2, "Secondary colour (\\2c)"),
+                (2, 3, "Outline colour (\\3c)"),
+                (3, 4, "Shadow colour (\\4c)"),
+            ];
+            for (idx, chan, tip) in ab_channels {
+                if paint_ab_colour_button(
+                    ui,
+                    state.colour_swatches[idx],
+                    &mut state.ab_galleys[idx],
+                    generation,
+                    palette,
+                    tip,
+                ) {
+                    let sw = state.colour_swatches[idx];
+                    if let Ok(res) = set_color(&state.text_buf, sel, chan, sw.r(), sw.g(), sw.b()) {
+                        apply_tag_result(state, doc, "colour", res);
+                        changed = true;
+                    }
                 }
             }
-        }
 
-        ui.add_space(4.0);
-        if paint_commit_check_button(ui, palette) {
-            let _ = doc.amend_text(line_idx, "commit", &state.text_buf);
-            changed = true;
-        }
+            ui.add_space(4.0);
+            if paint_commit_check_button(ui, palette) {
+                let _ = doc.amend_text(line_idx, "commit", &state.text_buf);
+                changed = true;
+            }
 
-        ui.add_space(6.0);
-        let prev_frame_mode = state.frame_mode;
-        ui.radio_value(&mut state.frame_mode, false, "Time");
-        ui.radio_value(&mut state.frame_mode, true, "Frame");
-        if state.frame_mode != prev_frame_mode {
-            format_time_field_typed(
-                ev_start,
-                state.frame_mode,
-                TimeType::Start,
-                timecodes,
-                &mut state.start_buf,
-            );
-            format_time_field_typed(
-                ev_end,
-                state.frame_mode,
-                TimeType::End,
-                timecodes,
-                &mut state.end_buf,
-            );
-            format_duration_field(
-                ev_start,
-                ev_end,
-                state.frame_mode,
-                timecodes,
-                &mut state.dur_buf,
-            );
-        }
+            ui.add_space(6.0);
+            let prev_frame_mode = state.frame_mode;
+            ui.radio_value(&mut state.frame_mode, false, "Time");
+            ui.radio_value(&mut state.frame_mode, true, "Frame");
+            if state.frame_mode != prev_frame_mode {
+                format_time_field_typed(
+                    ev_start,
+                    state.frame_mode,
+                    TimeType::Start,
+                    timecodes,
+                    &mut state.start_buf,
+                );
+                format_time_field_typed(
+                    ev_end,
+                    state.frame_mode,
+                    TimeType::End,
+                    timecodes,
+                    &mut state.end_buf,
+                );
+                format_duration_field(
+                    ev_start,
+                    ev_end,
+                    state.frame_mode,
+                    timecodes,
+                    &mut state.dur_buf,
+                );
+            }
 
-        ui.checkbox(&mut state.show_original, "Show Original");
-    });
+            ui.checkbox(&mut state.show_original, "Show Original");
+            ui.checkbox(&mut state.auto_save, "Auto Save");
+        },
+    );
 
     // Optional "Show Original" read-only preview.
     if state.show_original {

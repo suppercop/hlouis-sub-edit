@@ -664,6 +664,60 @@ pub fn run_smoothness_suite() -> String {
     per_frame.sort_by_key(|a| std::cmp::Reverse(a.1));
 
     let _ = writeln!(out_str, "=== hlouis-ui-demo --bench-ui smooth ===");
+    // 4j. line_change: select next line repeatedly on the 2,000-line script with audio+video stubs,
+    // measuring total time until video frame + audio view + subtitle snippet are all final.
+    {
+        let mut lc_settled = 0u32;
+        let mut lc_row = measure_frames(
+            "line_change",
+            60,
+            |i| {
+                let prev_epoch = app.video.last_subtitle_epoch();
+                let t0 = Instant::now();
+                let next_idx = (i + 1) % 2_000;
+                app.shell.doc.set_selection(Some(next_idx), &[next_idx]);
+                let mut o = ctx.run_ui(base_raw.clone(), |ui| app.show(ui, &clock));
+                o.textures_delta.clear();
+                let dt = t0.elapsed().as_micros() as u64;
+                if app.video.last_subtitle_epoch() > prev_epoch {
+                    lc_settled += 1;
+                }
+                dt
+            },
+            String::new(),
+        );
+        lc_row.note = format!("same_frame_final={lc_settled}/60");
+        rows.push(lc_row);
+    }
+
+    // 4k. editbox_to_video: keystroke in editbox -> immediate current-frame subtitle snippet push.
+    {
+        let mut ev_hits = 0u32;
+        let mut ev_buf = String::with_capacity(64);
+        let target_line = app.shell.doc.active_line().unwrap_or(0);
+        let mut ev_row = measure_frames(
+            "editbox_to_video",
+            60,
+            |i| {
+                let prev_epoch = app.video.last_subtitle_epoch();
+                ev_buf.clear();
+                let _ = write!(ev_buf, "Instant editbox keystroke #{i}");
+                let t0 = Instant::now();
+                let _ = app.shell.doc.amend_text(target_line, "typing", &ev_buf);
+                let mut o = ctx.run_ui(base_raw.clone(), |ui| app.show(ui, &clock));
+                o.textures_delta.clear();
+                let dt = t0.elapsed().as_micros() as u64;
+                if app.video.last_subtitle_epoch() > prev_epoch {
+                    ev_hits += 1;
+                }
+                dt
+            },
+            String::new(),
+        );
+        ev_row.note = format!("immediate_frame={ev_hits}/60");
+        rows.push(ev_row);
+    }
+
     let _ = writeln!(
         out_str,
         "{:<22} {:>7} {:>8} {:>8} {:>8} {:>8}  note",

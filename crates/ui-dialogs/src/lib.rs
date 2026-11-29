@@ -108,16 +108,16 @@ impl ActiveDialog {
     #[must_use]
     pub const fn default_size(self) -> Vec2 {
         match self {
-            Self::StyleManager | Self::Preferences | Self::MkvImport => Vec2::new(660.0, 440.0),
-            Self::StyleEditor => Vec2::new(560.0, 460.0),
+            Self::StyleManager | Self::Preferences | Self::MkvImport => Vec2::new(768.0, 432.0),
+            Self::StyleEditor => Vec2::new(720.0, 405.0),
             Self::TemplateDoctor
             | Self::Hotkeys
             | Self::LogWindow
             | Self::KaraokeTemplater
             | Self::Attachments
             | Self::ChooseEncoding
-            | Self::Export => Vec2::new(520.0, 360.0),
-            _ => Vec2::new(430.0, 290.0),
+            | Self::Export => Vec2::new(640.0, 360.0),
+            _ => Vec2::new(480.0, 270.0),
         }
     }
 }
@@ -132,7 +132,6 @@ pub enum PrefsPage {
     Audio,
     Video,
     Timing,
-    Autosave,
     Paths,
     Advanced,
 }
@@ -902,7 +901,6 @@ pub fn show_active_dialog(
                     (PrefsPage::Audio, "Audio"),
                     (PrefsPage::Video, "Video"),
                     (PrefsPage::Timing, "Timing"),
-                    (PrefsPage::Autosave, "Autosave"),
                     (PrefsPage::Paths, "Paths"),
                     (PrefsPage::Advanced, "Advanced"),
                 ] {

@@ -31,17 +31,21 @@ pub const AUDIO_EXTENSIONS: &[&str] = &[
 /// File extensions opened as subtitles.
 pub const SUBTITLE_EXTENSIONS: &[&str] = &["ass", "ssa", "srt"];
 
-/// Scripts above this many lines debounce text-only subtitle pushes to the renderer.
-const SUBTITLE_PUSH_DEBOUNCE_MIN_LINES: usize = 256;
-/// Debounce delay for those pushes (100 ms of typing silence).
-const SUBTITLE_PUSH_DEBOUNCE_NS: u64 = 100_000_000;
-
 /// Per-session transport bookkeeping (what was last pushed to the providers).
 #[derive(Debug, Default)]
 pub struct TransportState {
     last_commit: Option<u64>,
     last_marker_rev: Option<u64>,
-    subtitle_push_at: Option<u64>,
+    subtitle_epoch: u64,
+    last_snippet_frame_cs: Option<u32>,
+    /// Cached `(start_cs, end_cs, event_idx)` sorted by `start_cs`, plus prefix-max `end_cs`,
+    /// for exact O(log N + k) lookup of events overlapping any frame timestamp.
+    snippet_time_index: Vec<(u32, u32, usize)>,
+    snippet_prefix_max_end: Vec<u32>,
+    /// Cached non-event sections (`[Script Info]`, `[V4+ Styles]`, `[Fonts]`, `[Graphics]`,
+    /// plus `[Events]` header & `Format:` line) rebuilt only on `non_text_revision` changes.
+    snippet_header_prefix: String,
+    snippet_cache_rev: Option<u64>,
     requested_frame: Option<u32>,
     last_active_line: Option<usize>,
     was_playing: bool,
@@ -55,7 +59,8 @@ impl TransportState {
     pub fn invalidate(&mut self) {
         self.last_commit = None;
         self.last_marker_rev = None;
-        self.subtitle_push_at = None;
+        self.last_snippet_frame_cs = None;
+        self.snippet_cache_rev = None;
         self.requested_frame = None;
     }
 }
@@ -206,6 +211,119 @@ impl EditorApp {
             return serialize_ass(&patched);
         }
         serialize_ass(script)
+    }
+
+    /// Serialises a minimal per-frame `.ass` snippet for `frame_cs` that preserves EVERYTHING
+    /// affecting rendering — the full `[Script Info]` (`PlayResX/Y`, `LayoutResX/Y`, `WrapStyle`,
+    /// `ScaledBorderAndShadow`, `YCbCr Matrix`), ALL `[V4+ Styles]`, and ALL `[Fonts]` /
+    /// `[Graphics]` sections — while filtering `[Events]` to only non-comment events overlapping
+    /// `frame_cs` (including any un-flushed edit-box text on the active line).
+    #[must_use]
+    pub fn render_ass_snippet_for_time_cs(&self, frame_cs: u32) -> String {
+        let doc = &self.shell.doc;
+        let script = doc.script();
+        let total_events = script
+            .events_section()
+            .map_or(0, ass_core::EventsSection::event_count);
+        if total_events <= 64 {
+            return self.render_ass_text();
+        }
+        let active = doc.active_line();
+        let active_eff = active.and_then(|idx| doc.effective_event_text(idx));
+        let mut sections = Vec::with_capacity(script.sections.len());
+        for sec in &script.sections {
+            match sec {
+                ass_core::Section::Events(ev_sec) => {
+                    let mut filtered = ass_core::EventsSection::new(ev_sec.header.clone());
+                    filtered.format.clone_from(&ev_sec.format);
+                    for (idx, ev) in ev_sec.events().enumerate() {
+                        if ev.kind() == ass_core::EventKind::Comment {
+                            continue;
+                        }
+                        if ev.start().as_cs() <= frame_cs && frame_cs <= ev.end().as_cs() {
+                            if active == Some(idx)
+                                && let Some(eff) = active_eff
+                                && ev.text() != eff
+                            {
+                                let mut patched = ev.clone();
+                                patched.set_text(eff.to_owned());
+                                filtered.push_event(patched);
+                            } else {
+                                filtered.push_event(ev.clone());
+                            }
+                        }
+                    }
+                    sections.push(ass_core::Section::Events(filtered));
+                }
+                other => sections.push(other.clone()),
+            }
+        }
+        let snippet = ass_core::ScriptFile {
+            line_ending: script.line_ending,
+            line_endings: None,
+            has_bom: script.has_bom,
+            trailing_newline: script.trailing_newline,
+            sections,
+        };
+        serialize_ass(&snippet)
+    }
+
+    /// Prefetches video frames and GPU spectrum tiles for the lines adjacent to `active_idx`.
+    fn prefetch_neighbors(&mut self, active_idx: usize) {
+        let mut neighbor_starts_ms: [Option<(i64, i64)>; 3] = [None; 3];
+        let mut n_count = 0usize;
+        if let Some(ev_sec) = self.shell.doc.script().events_section() {
+            let total = ev_sec.event_count();
+            for cand in [
+                active_idx.checked_sub(1),
+                active_idx.checked_add(1),
+                active_idx.checked_add(2),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if cand < total
+                    && let Some(ev) = ev_sec.get_event(cand)
+                    && n_count < neighbor_starts_ms.len()
+                {
+                    neighbor_starts_ms[n_count] = Some((
+                        i64::from(ev.start().as_cs()) * 10,
+                        i64::from(ev.end().as_cs()) * 10,
+                    ));
+                    n_count += 1;
+                }
+            }
+        }
+        // Video: prefetch neighboring lines' start frames into the provider cache.
+        if let Some(pb) = self.shell.playback.as_ref() {
+            let tc = pb.timecodes();
+            let max_f = self.video.frame_count().saturating_sub(1);
+            for (s_ms, _) in neighbor_starts_ms.into_iter().flatten() {
+                let f = tc.time_ms_to_frame(s_ms.max(0), TimeType::Start).min(max_f);
+                self.video.prefetch_frame(f);
+            }
+        }
+        // Audio: kick off whole-file background precompute + high-priority neighbor tile prefetch
+        // when GPU tiled spectrum is active.
+        if self.shell.audio.use_gpu_spectrum
+            && self.shell.audio.spectrum_mode
+            && let Some(audio) = self.audio.as_ref()
+            && let Some(reader) = audio.tile_pcm_reader()
+        {
+            let sr = audio.sample_rate();
+            let dur = audio.duration_ms();
+            self.shell
+                .audio
+                .ensure_background_tile_precompute(dur, sr, &reader);
+            for (s_ms, e_ms) in neighbor_starts_ms.into_iter().flatten() {
+                self.shell.audio.prefetch_tiles_for_range(
+                    s_ms.saturating_sub(500),
+                    e_ms + 500,
+                    sr,
+                    &reader,
+                );
+            }
+        }
     }
 
     fn apply_meta(&mut self, meta: &VideoMeta, refined: bool) {
@@ -391,6 +509,16 @@ impl EditorApp {
         self.shell.audio.user_scrolled_during_playback = false;
         let start_ms = start_ms.max(0);
         let end_ms = end_ms.max(start_ms + 1);
+        // Aegisub 3.5.1 (Item 12): seek and present the exact start frame BEFORE starting
+        // audio/video playback so lines starting on a keyframe/scene-change never flash the old scene.
+        if let Some(pb) = self.shell.playback.as_ref() {
+            let start_frame = pb
+                .timecodes()
+                .time_ms_to_frame(start_ms, TimeType::Start)
+                .min(self.video.frame_count().saturating_sub(1));
+            self.video.seek_and_present_frame(start_frame);
+            self.transport.requested_frame = Some(start_frame);
+        }
         if let Some(pb) = self.shell.playback.as_mut() {
             pb.play_range(start_ms, end_ms, false, clock);
         }
@@ -790,17 +918,7 @@ impl EditorApp {
             let still = self.audio.as_ref().and_then(|a| a.position_ms());
             if let Some(pos) = still {
                 self.shell.audio.play_cursor_ms = Some(pos);
-                let vp = &mut self.shell.audio.viewport;
-                let right = vp.scroll_ms + f64::from(vp.width_px) * vp.ms_per_px;
-                #[allow(clippy::cast_precision_loss)]
-                let p = pos as f64;
-                if self.shell.audio.auto_scroll
-                    && !self.shell.audio.user_scrolled_during_playback
-                    && (p < vp.scroll_ms || p > right)
-                {
-                    vp.scroll_ms = (p - 200.0 * vp.ms_per_px).max(0.0);
-                    vp.target_scroll_ms = vp.scroll_ms;
-                }
+                // Aegisub 3.5.1: never jump or page-scroll the audio view during playback.
                 ctx.request_repaint();
             } else {
                 self.transport.audio_running = false;
@@ -840,6 +958,12 @@ impl EditorApp {
                     && let Some(pb) = self.shell.playback.as_mut()
                 {
                     pb.seek_line_start(s);
+                    let f = pb.current_frame();
+                    self.video.seek_and_present_frame(f);
+                    self.transport.requested_frame = Some(f);
+                }
+                if let Some(idx) = active_idx {
+                    self.prefetch_neighbors(idx);
                 }
             }
         }
@@ -859,6 +983,128 @@ impl EditorApp {
         self.sync_script_outputs(ctx, clock);
     }
 
+    fn ensure_snippet_cache(&mut self) {
+        let rev = self.shell.doc.non_text_revision();
+        if self.transport.snippet_cache_rev == Some(rev) {
+            return;
+        }
+        self.transport.snippet_cache_rev = Some(rev);
+        self.transport.snippet_time_index.clear();
+        self.transport.snippet_prefix_max_end.clear();
+
+        let script = self.shell.doc.script();
+        // Build cached header prefix containing all non-Events sections ([Script Info],
+        // [V4+ Styles], [Fonts], [Graphics]).
+        let mut sections = Vec::with_capacity(script.sections.len());
+        for sec in &script.sections {
+            match sec {
+                ass_core::Section::Events(ev_sec) => {
+                    self.transport
+                        .snippet_time_index
+                        .reserve(ev_sec.event_count());
+                    for (idx, ev) in ev_sec.events().enumerate() {
+                        if ev.kind() != ass_core::EventKind::Comment {
+                            self.transport.snippet_time_index.push((
+                                ev.start().as_cs(),
+                                ev.end().as_cs(),
+                                idx,
+                            ));
+                        }
+                    }
+                }
+                other => sections.push(other.clone()),
+            }
+        }
+        let hdr_script = ass_core::ScriptFile {
+            line_ending: script.line_ending,
+            line_endings: None,
+            has_bom: script.has_bom,
+            trailing_newline: true,
+            sections,
+        };
+        self.transport.snippet_header_prefix = serialize_ass(&hdr_script);
+
+        self.transport
+            .snippet_time_index
+            .sort_unstable_by_key(|&(s, _, idx)| (s, idx));
+        self.transport
+            .snippet_prefix_max_end
+            .reserve(self.transport.snippet_time_index.len());
+        let mut max_end = 0u32;
+        for &(_, e, _) in &self.transport.snippet_time_index {
+            if e > max_end {
+                max_end = e;
+            }
+            self.transport.snippet_prefix_max_end.push(max_end);
+        }
+    }
+
+    /// O(log N + k) per-frame snippet builder using the cached header and sorted time index.
+    fn build_fast_snippet_for_time_cs(&mut self, frame_cs: u32) -> String {
+        let total_events = self
+            .shell
+            .doc
+            .script()
+            .events_section()
+            .map_or(0, ass_core::EventsSection::event_count);
+        if total_events <= 64 {
+            return self.render_ass_text();
+        }
+        self.ensure_snippet_cache();
+
+        let idx_slice = &self.transport.snippet_time_index;
+        let max_ends = &self.transport.snippet_prefix_max_end;
+        let hi = idx_slice.partition_point(|&(s, _, _)| s <= frame_cs);
+        let mut hits: Vec<usize> = Vec::with_capacity(8);
+        let mut i = hi;
+        while i > 0 {
+            i -= 1;
+            if max_ends[i] < frame_cs {
+                break;
+            }
+            let (_, e, ev_idx) = idx_slice[i];
+            if frame_cs <= e {
+                hits.push(ev_idx);
+            }
+        }
+        hits.sort_unstable();
+
+        let doc = &self.shell.doc;
+        let script = doc.script();
+        let active = doc.active_line();
+        let active_eff = active.and_then(|idx| doc.effective_event_text(idx));
+        let mut out =
+            String::with_capacity(self.transport.snippet_header_prefix.len() + hits.len() * 128);
+        out.push_str(&self.transport.snippet_header_prefix);
+        if let Some(ev_sec) = script.events_section() {
+            let mut filtered = ass_core::EventsSection::new(ev_sec.header.clone());
+            filtered.format.clone_from(&ev_sec.format);
+            for ev_idx in hits {
+                if let Some(ev) = ev_sec.get_event(ev_idx) {
+                    if active == Some(ev_idx)
+                        && let Some(eff) = active_eff
+                        && ev.text() != eff
+                    {
+                        let mut patched = ev.clone();
+                        patched.set_text(eff.to_owned());
+                        filtered.push_event(patched);
+                    } else {
+                        filtered.push_event(ev.clone());
+                    }
+                }
+            }
+            let ev_only = ass_core::ScriptFile {
+                line_ending: script.line_ending,
+                line_endings: None,
+                has_bom: false,
+                trailing_newline: script.trailing_newline,
+                sections: vec![ass_core::Section::Events(filtered)],
+            };
+            out.push_str(&serialize_ass(&ev_only));
+        }
+        out
+    }
+
     /// Pushes script changes to the audio markers and the video renderer.
     fn sync_script_outputs(&mut self, ctx: &egui::Context, clock: &dyn Clock) {
         // Line-boundary markers only depend on timings/structure: text-only typing (which bumps
@@ -872,33 +1118,24 @@ impl EditorApp {
             }
         }
 
-        // Script changed (including un-flushed typing): re-render subtitles on the frame. For big
-        // scripts, text-only typing is debounced: serialising every event per keystroke is O(lines).
+        // Item 2: Re-render the current frame immediately on every keystroke or frame change
+        // using a minimal per-frame snippet (full [Script Info], all styles, all [Fonts]/[Graphics],
+        // only events overlapping the current frame timestamp), cancelling stale renders via epoch.
+        let _ = (ctx, clock);
         let commit = self.shell.doc.commit_id();
-        let now = clock.now_ns();
-        if self.transport.last_commit != Some(commit) {
+        let frame_cs = self.shell.playback.as_ref().map_or(0, |pb| {
+            u32::try_from(pb.current_time_ms().max(0) / 10).unwrap_or(0)
+        });
+        let commit_changed = self.transport.last_commit != Some(commit);
+        let frame_changed = self.transport.last_snippet_frame_cs != Some(frame_cs);
+        if commit_changed || frame_changed {
             self.transport.last_commit = Some(commit);
-            let big = self
-                .shell
-                .doc
-                .script()
-                .events_section()
-                .is_some_and(|s| s.event_count() > SUBTITLE_PUSH_DEBOUNCE_MIN_LINES);
-            if big && !structure_changed {
-                self.transport.subtitle_push_at = Some(now + SUBTITLE_PUSH_DEBOUNCE_NS);
-            } else {
-                self.transport.subtitle_push_at = Some(now);
-            }
-        }
-        if let Some(at) = self.transport.subtitle_push_at {
-            if now >= at {
-                self.transport.subtitle_push_at = None;
-                if self.shell.playback.is_some() || self.video_path.is_some() {
-                    let text = self.render_ass_text();
-                    self.video.set_subtitles(text);
-                }
-            } else {
-                ctx.request_repaint_after(std::time::Duration::from_nanos(at - now));
+            self.transport.last_snippet_frame_cs = Some(frame_cs);
+            if self.shell.playback.is_some() || self.video_path.is_some() {
+                self.transport.subtitle_epoch = self.transport.subtitle_epoch.wrapping_add(1);
+                let epoch = self.transport.subtitle_epoch;
+                let snippet = self.build_fast_snippet_for_time_cs(frame_cs);
+                self.video.set_subtitles_with_epoch(snippet, epoch);
             }
         }
     }
@@ -1100,23 +1337,9 @@ mod debounce_tests {
         let initial_pushes = pushed.lock().map_or(0, |g| g.len());
         assert_eq!(initial_pushes, 1);
 
-        // Keystroke at t = 10 ms on a 300-line script (> 256) is debounced.
+        // Keystroke at t = 10 ms on a 300-line script pushes immediately via current-frame snippet.
         clock.0.store(10_000_000, Ordering::Relaxed);
         let _ = app.shell.doc.amend_text(0, "typing", "Preview check 100ms");
-        ctx.run_ui(raw.clone(), |ui| app.show(ui, &clock))
-            .textures_delta
-            .clear();
-        assert_eq!(pushed.lock().map_or(0, |g| g.len()), 1);
-
-        // At t = 60 ms (50 ms after last keystroke), still debounced.
-        clock.0.store(60_000_000, Ordering::Relaxed);
-        ctx.run_ui(raw.clone(), |ui| app.show(ui, &clock))
-            .textures_delta
-            .clear();
-        assert_eq!(pushed.lock().map_or(0, |g| g.len()), 1);
-
-        // At t = 110 ms (100 ms after last keystroke), video preview MUST be updated.
-        clock.0.store(110_000_000, Ordering::Relaxed);
         ctx.run_ui(raw, |ui| app.show(ui, &clock))
             .textures_delta
             .clear();
@@ -1124,7 +1347,7 @@ mod debounce_tests {
         assert_eq!(guard.len(), 2);
         assert!(
             guard[1].contains("Preview check 100ms"),
-            "video subtitle preview did not receive typed text within 100 ms"
+            "video subtitle preview did not receive typed text immediately"
         );
     }
 }

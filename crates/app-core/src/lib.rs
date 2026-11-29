@@ -442,23 +442,41 @@ impl EditorApp {
         Ok(())
     }
 
-    /// Handles a window close request: when `save_on_close` is enabled and the script already
-    /// has a file path, saves automatically without prompting; untitled scripts still prompt.
+    /// Handles a window close request:
+    /// - With Auto Save on and a file path: saves directly without asking.
+    /// - With Auto Save on and an untitled file: opens Save As (cancel aborts close).
+    /// - With Auto Save off: opens the Save / Discard / Cancel prompt.
     pub fn request_close(&mut self) -> bool {
         if self.close_confirmed || !self.shell.doc.is_dirty() {
+            self.flush_ui_state_save();
             return true;
         }
-        if self.shell.settings.general.save_on_close
-            && let Some(path) = self.current_path.clone()
-        {
-            match self.save_as(&path) {
-                Ok(()) => {
-                    self.flush_ui_state_save();
-                    self.close_confirmed = true;
-                    return true;
+        if self.shell.settings.general.save_on_close {
+            if let Some(path) = self.current_path.clone() {
+                match self.save_as(&path) {
+                    Ok(()) => {
+                        self.flush_ui_state_save();
+                        self.close_confirmed = true;
+                        return true;
+                    }
+                    Err(e) => {
+                        self.notify_error(format!("Auto-save on close failed: {e}"));
+                        return false;
+                    }
                 }
-                Err(e) => {
-                    self.notify_error(format!("Auto-save on close failed: {e}"));
+            }
+            if self.file_dialogs.is_some() {
+                match self.save_or_save_as() {
+                    Ok(true) => {
+                        self.flush_ui_state_save();
+                        self.close_confirmed = true;
+                        return true;
+                    }
+                    Ok(false) => return false,
+                    Err(e) => {
+                        self.notify_error(format!("Save As failed: {e}"));
+                        return false;
+                    }
                 }
             }
         }
@@ -1317,6 +1335,7 @@ impl EditorApp {
         );
         visual_tools_bridge::process_pending_visual_events(self);
         dialogs_extra_bridge::process_pending_extra_actions(self);
+        self.shell.settings.general.save_on_close = self.shell.editbox.auto_save;
         self.poll_persist_ui_state(frame_now_ns);
 
         // Process any dropped files from the OS (video / audio / subtitles by extension).
@@ -1336,6 +1355,7 @@ impl EditorApp {
             let mut dismiss = false;
             egui::Window::new("Notice")
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .default_size(egui::Vec2::new(416.0, 234.0))
                 .order(Order::Foreground)
                 .collapsible(false)
                 .show(ctx, |ui| {
@@ -1360,6 +1380,7 @@ impl EditorApp {
             let mut do_decline = false;
             egui::Window::new("Import Aegisub Settings")
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .default_size(egui::Vec2::new(480.0, 270.0))
                 .order(Order::Foreground)
                 .collapsible(false)
                 .show(ctx, |ui| {
@@ -1404,10 +1425,10 @@ impl EditorApp {
         let accent = ui_theme::rgba(self.shell.theme.palette().focus_ring);
         egui::Window::new("Open Video?")
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .default_size(egui::Vec2::new(416.0, 234.0))
             .order(Order::Foreground)
             .collapsible(false)
             .resizable(false)
-            .min_width(360.0)
             .show(ctx, |ui| {
                 ui.add_space(6.0);
                 ui.vertical_centered(|ui| {
@@ -1474,6 +1495,7 @@ impl EditorApp {
         let mut choice = CloseChoice::None;
         egui::Window::new("Unsaved Changes")
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .default_size(egui::Vec2::new(416.0, 234.0))
             .order(Order::Foreground)
             .collapsible(false)
             .resizable(false)

@@ -206,6 +206,7 @@ struct CachedRow {
     cps_rev: u64,
     text_rev: u64,
     is_comment: bool,
+    cps_exempt: bool,
     layer: i32,
     start_cs: u32,
     end_cs: u32,
@@ -387,7 +388,7 @@ impl Default for SubtitleGridState {
             display_cfg: GridDisplayConfig::default(),
             tag_marker: HiddenTagMarker::AegisubCircle,
             hide_karaoke_only_markers: false,
-            row_height: 21.5,
+            row_height: 20.85,
             column_order: vec![
                 GridColumn::LineNumber,
                 GridColumn::Layer,
@@ -416,8 +417,8 @@ impl Default for SubtitleGridState {
                 38.0,  // MarginV (hidden by default)
                 480.0, // Text (fills remaining)
             ],
-            cps_warn_threshold: 20,
-            cps_error_threshold: 30,
+            cps_warn_threshold: 17,
+            cps_error_threshold: 18,
             scroll_to_active_requested: false,
             classic_light_colors: true,
             filter: GridFilter::default(),
@@ -487,6 +488,7 @@ impl SubtitleGridState {
                     cps_rev: rev,
                     text_rev: rev,
                     is_comment,
+                    cps_exempt: is_cps_exempt_line(is_comment, ev.effect(), ev.text()),
                     layer: ev.layer(),
                     start_cs,
                     end_cs,
@@ -509,6 +511,7 @@ impl SubtitleGridState {
                     cps_rev: rev,
                     text_rev: rev,
                     is_comment,
+                    cps_exempt: is_comment,
                     layer: 0,
                     start_cs,
                     end_cs,
@@ -580,8 +583,10 @@ impl SubtitleGridState {
                 slot.effect.clear();
                 slot.effect.push_str(ev.effect());
             }
-            if !slot.hydrated || slot.cps != new_cps {
+            let new_cps_exempt = is_cps_exempt_line(is_comment, ev.effect(), effective_text);
+            if !slot.hydrated || slot.cps != new_cps || slot.cps_exempt != new_cps_exempt {
                 slot.cps = new_cps;
+                slot.cps_exempt = new_cps_exempt;
                 slot.cps_rev = rev;
             }
             let was_hydrated = slot.hydrated;
@@ -998,6 +1003,50 @@ pub fn compute_event_cps(ev: &AssEvent) -> u32 {
     compute_text_cps(ev.text(), ev.start().as_cs(), ev.end().as_cs())
 }
 
+/// Returns `true` when a line is non-dialogue and should never receive CPS warning colours
+/// (comments, lines with a non-empty Effect such as `fx`/`karaoke`/`template`/`code`,
+/// vector drawings `\p1..\p9`, or lines containing only override tags/whitespace).
+#[must_use]
+pub fn is_cps_exempt_line(is_comment: bool, effect: &str, raw_text: &str) -> bool {
+    if is_comment || !effect.trim().is_empty() {
+        return true;
+    }
+    let bytes = raw_text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_tag = false;
+    let mut has_non_ws_text = false;
+    while i < len {
+        let b = bytes[i];
+        if in_tag {
+            if b == b'}' {
+                in_tag = false;
+            } else if b == b'\\' && i + 2 < len && bytes[i + 1] == b'p' {
+                let d = bytes[i + 2];
+                if (b'1'..=b'9').contains(&d) {
+                    return true;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'{' {
+            in_tag = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < len && matches!(bytes[i + 1], b'N' | b'n' | b'h') {
+            i += 2;
+            continue;
+        }
+        if !b.is_ascii_whitespace() {
+            has_non_ws_text = true;
+        }
+        i += 1;
+    }
+    !has_non_ws_text
+}
+
 #[inline]
 fn compute_text_cps(text: &str, start_cs: u32, end_cs: u32) -> u32 {
     let dur_cs = end_cs.saturating_sub(start_cs);
@@ -1177,8 +1226,8 @@ pub fn show_subtitle_grid(
             }
         });
         if let Some(dir) = nav {
-            let row_stride = state.row_height + ui.spacing().item_spacing.y;
-            let body_h = (ui.available_height() - (state.row_height + 2.0)).max(row_stride);
+            let row_stride = state.row_height;
+            let body_h = (ui.available_height() - state.row_height).max(row_stride);
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let visible_rows = ((body_h / row_stride).floor().max(1.0)) as usize;
             let page = visible_rows.saturating_sub(1).max(1);
@@ -1191,7 +1240,7 @@ pub fn show_subtitle_grid(
     }
 
     // 2. Column header row (light blue in classic Light mode, matching Aegisub).
-    let header_h = state.row_height + 2.0;
+    let header_h = state.row_height;
     let (header_rect, header_resp) = ui.allocate_exact_size(
         Vec2::new(ui.available_width().max(100.0), header_h),
         Sense::click(),
@@ -1320,13 +1369,15 @@ pub fn show_subtitle_grid(
         );
     });
 
-    // 3. Virtualised scrollable row area.
+    // 3. Virtualised scrollable row area (zero vertical row gap so selection highlight sits tight).
+    ui.spacing_mut().item_spacing.y = 0.0;
     let row_height = state.row_height;
-    let row_stride = row_height + ui.spacing().item_spacing.y;
+    let row_stride = row_height;
     let body_h = ui.available_height().max(row_stride);
     state.last_viewport_h = body_h;
     let mut scroll_area = ScrollArea::vertical()
         .id_salt("hlouis_subtitle_grid_scroll")
+        .animated(false)
         .auto_shrink([false, false]);
     if let Some(off) = state.pending_scroll_offset.take() {
         scroll_area = scroll_area.vertical_scroll_offset(off);
@@ -1377,13 +1428,8 @@ pub fn show_subtitle_grid(
     }
 
     let out_scroll = scroll_area.show_rows(ui, row_height, total_rows, |ui, vis_range| {
-        let (shift_down, ctrl_down, right_btn_pressed) = ui.input(|i| {
-            (
-                i.modifiers.shift,
-                i.modifiers.command || i.modifiers.ctrl,
-                i.pointer.button_pressed(egui::PointerButton::Secondary),
-            )
-        });
+        let (shift_down, ctrl_down) =
+            ui.input(|i| (i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl));
 
         let events_sec = script.events_section();
         for vis_idx in vis_range {
@@ -1396,6 +1442,7 @@ pub fn show_subtitle_grid(
             {
                 slot.hydrated = true;
                 slot.is_comment = ev.kind() == EventKind::Comment;
+                slot.cps_exempt = is_cps_exempt_line(slot.is_comment, ev.effect(), ev.text());
                 slot.layer = ev.layer();
                 slot.start_cs = ev.start().as_cs();
                 slot.end_cs = ev.end().as_cs();
@@ -1552,20 +1599,20 @@ pub fn show_subtitle_grid(
                         };
                         row_painter.add(egui::Shape::convex_polygon(tri, text_col, Stroke::NONE));
                     }
-                } else if col == GridColumn::Cps {
+                } else if col == GridColumn::Cps && !row.cps_exempt {
                     let cps = row.cps;
                     if cps >= state.cps_error_threshold {
                         let tint = if use_classic_light {
-                            Color32::from_rgb(255, 206, 206)
+                            Color32::from_rgb(248, 166, 166)
                         } else {
-                            Color32::from_rgba_unmultiplied(210, 60, 60, 75)
+                            Color32::from_rgba_unmultiplied(215, 55, 55, 110)
                         };
                         row_painter.rect_filled(cell_rect, 0.0, tint);
                     } else if cps >= state.cps_warn_threshold {
                         let tint = if use_classic_light {
-                            Color32::from_rgb(255, 240, 198)
+                            Color32::from_rgb(255, 214, 214)
                         } else {
-                            Color32::from_rgba_unmultiplied(210, 165, 50, 65)
+                            Color32::from_rgba_unmultiplied(215, 85, 85, 62)
                         };
                         row_painter.rect_filled(cell_rect, 0.0, tint);
                     }
@@ -2008,27 +2055,24 @@ pub fn show_subtitle_grid(
                     } else {
                         state.model.click(row_idx);
                     }
+                    // Aegisub MakeRowVisible: if the clicked row is partly clipped at the top or
+                    // bottom of the viewport, scroll by the minimum amount to show it fully.
+                    let clip = ui.clip_rect();
+                    if row_rect.top() < clip.top() - 0.5 || row_rect.bottom() > clip.bottom() + 0.5
+                    {
+                        state.scroll_to_active_requested = true;
+                        ui.ctx().request_repaint();
+                    }
                     action = Some(GridAction::SelectionChanged {
                         active: state.model.active_row(),
                     });
                 }
             }
-            // Right-clicking an unselected row selects it FIRST (before opening the context menu);
-            // right-clicking an already-selected row preserves the multi-selection.
-            let right_pressed = right_btn_pressed && resp.hovered();
-            if (resp.secondary_clicked() || right_pressed) && !state.model.is_selected(row_idx) {
-                state.model.click(row_idx);
-                action = Some(GridAction::SelectionChanged {
-                    active: state.model.active_row(),
-                });
-            }
 
             // Context menu with all Aegisub grid actions + HLouis submenu.
+            // Aegisub 3.5.1: right-clicking any row preserves the current selection untouched.
             let sel_count = state.model.selected_count();
             resp.context_menu(|ui| {
-                if !state.model.is_selected(row_idx) {
-                    state.model.click(row_idx);
-                }
                 ui.with_layout(Layout::top_down_justified(Align::LEFT), |ui| {
                     if ui.button("Insert (before)").clicked() {
                         action = Some(GridAction::Command("subtitle/insert/before"));
