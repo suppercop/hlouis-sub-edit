@@ -1493,7 +1493,7 @@ impl CommandRegistry {
     pub fn bindings_for_context(&self, context: HotkeyContext) -> Vec<(KeyChord, String)> {
         self.bindings[context as usize]
             .iter()
-            .map(|(k, v)| (*k, v.clone()))
+            .map(|(k, v)| (*k, v.as_ref().to_owned()))
             .collect()
     }
 
