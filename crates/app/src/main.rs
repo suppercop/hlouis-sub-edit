@@ -21,6 +21,7 @@ struct EditorShell {
     startup: Vec<PathBuf>,
     startup_done: bool,
     last_titlebar_dark: Option<bool>,
+    last_title: String,
 }
 
 impl EditorShell {
@@ -50,6 +51,7 @@ impl EditorShell {
             startup: files,
             startup_done: false,
             last_titlebar_dark: None,
+            last_title: String::new(),
         }
     }
 }
@@ -83,7 +85,11 @@ impl eframe::App for EditorShell {
                 egui::SystemTheme::Light
             }));
         }
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.app.shell.window_title()));
+        let title = self.app.shell.window_title();
+        if title != self.last_title {
+            self.last_title.clone_from(&title);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
     }
 
     fn on_exit(&mut self) {

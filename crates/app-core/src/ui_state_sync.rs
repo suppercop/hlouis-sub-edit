@@ -16,12 +16,38 @@ use ui_dialogs_extra::{ExportFormat, FramerateTransformMode};
 use ui_video::ZoomMode;
 
 const SETTINGS_SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
+const SETTINGS_SAVE_DEBOUNCE_NS: u64 = 500_000_000;
+const SETTINGS_POLL_INTERVAL_NS: u64 = 200_000_000;
+
+#[derive(Debug, Clone, Copy)]
+enum DebounceStamp {
+    ClockNs(u64),
+    Wall(Instant),
+}
+
+impl DebounceStamp {
+    fn now(clock_ns: u64) -> Self {
+        if clock_ns > 0 {
+            Self::ClockNs(clock_ns)
+        } else {
+            Self::Wall(Instant::now())
+        }
+    }
+
+    fn expired(self, clock_ns: u64) -> bool {
+        match self {
+            Self::ClockNs(start) => clock_ns.saturating_sub(start) >= SETTINGS_SAVE_DEBOUNCE_NS,
+            Self::Wall(start) => start.elapsed() >= SETTINGS_SAVE_DEBOUNCE,
+        }
+    }
+}
 
 /// Per-app bookkeeping for debounced, off-UI-thread settings persistence.
 #[derive(Debug, Default)]
 pub(crate) struct UiStatePersistence {
     last_fingerprint: Option<u64>,
-    dirty_since: Option<Instant>,
+    last_poll_ns: u64,
+    dirty_since: Option<DebounceStamp>,
     writer_tx: Option<mpsc::Sender<(PathBuf, String)>>,
 }
 
@@ -315,9 +341,22 @@ impl EditorApp {
         u.window_maximized = maximized;
     }
 
-    /// Per-frame zero-allocation check: when any persisted UI state changes, schedules a debounced
-    /// off-UI-thread save to `self.settings_path`.
-    pub(crate) fn poll_persist_ui_state(&mut self) {
+    /// Per-frame zero-allocation check: does nothing when no settings file is configured,
+    /// throttles fingerprint checks to ~5 Hz on real clocks, and defers JSON snapshotting until
+    /// the 500 ms debounce expires before writing on a background thread.
+    pub(crate) fn poll_persist_ui_state(&mut self, now_ns: u64) {
+        if self.settings_path.is_none() {
+            return;
+        }
+        if now_ns > 0
+            && self.ui_state_persist.dirty_since.is_none()
+            && self.ui_state_persist.last_fingerprint.is_some()
+            && now_ns.saturating_sub(self.ui_state_persist.last_poll_ns) < SETTINGS_POLL_INTERVAL_NS
+        {
+            return;
+        }
+        self.ui_state_persist.last_poll_ns = now_ns;
+
         let fp = self.compute_ui_state_fingerprint();
         match self.ui_state_persist.last_fingerprint {
             None => {
@@ -325,16 +364,16 @@ impl EditorApp {
             }
             Some(prev) if prev != fp => {
                 self.ui_state_persist.last_fingerprint = Some(fp);
-                self.snapshot_ui_state_into_settings();
-                self.ui_state_persist.dirty_since = Some(Instant::now());
+                self.ui_state_persist.dirty_since = Some(DebounceStamp::now(now_ns));
             }
             Some(_) => {}
         }
 
         if let Some(since) = self.ui_state_persist.dirty_since
-            && since.elapsed() >= SETTINGS_SAVE_DEBOUNCE
+            && since.expired(now_ns)
         {
             self.ui_state_persist.dirty_since = None;
+            self.snapshot_ui_state_into_settings();
             if let Some(path) = self.settings_path.clone()
                 && let Ok(json) = self.shell.settings.save_json()
             {

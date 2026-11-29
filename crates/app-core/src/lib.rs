@@ -1066,10 +1066,11 @@ impl EditorApp {
     }
 
     pub fn show(&mut self, ui: &mut Ui, clock: &dyn Clock) {
+        let frame_now_ns = clock.now_ns();
         self.media_pre_show(clock);
         self.sync_audio_snap_and_spans();
         let active_idx = self.shell.doc.active_line().unwrap_or(0);
-        self.sync_spellcheck(active_idx);
+        self.sync_spellcheck(active_idx, frame_now_ns);
         visual_tools_bridge::sync_video_overlay_from_doc(self);
         let vid_adapter = VideoSupplierAdapter(self.video.as_ref());
         let aud_adapter = self.audio.as_deref().map(AudioColumnAdapter);
@@ -1089,7 +1090,7 @@ impl EditorApp {
         );
         visual_tools_bridge::process_pending_visual_events(self);
         dialogs_extra_bridge::process_pending_extra_actions(self);
-        self.poll_persist_ui_state();
+        self.poll_persist_ui_state(frame_now_ns);
 
         // Process any dropped files from the OS (video / audio / subtitles by extension).
         let dropped = std::mem::take(&mut self.shell.dropped_files);

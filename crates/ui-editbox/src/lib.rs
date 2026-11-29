@@ -1034,21 +1034,19 @@ pub fn show_edit_box(
     let Some(line_idx) = state.active_line else {
         return false;
     };
-    let Some(ev_snapshot) = state.cached_event.clone() else {
+    let Some(ev_ref) = state.cached_event.as_ref() else {
         return false;
     };
+    let mut is_comment = ev_ref.kind() == EventKind::Comment;
+    let mut layer = ev_ref.layer();
+    let mut ml = ev_ref.margin_l();
+    let mut mr = ev_ref.margin_r();
+    let mut mv = ev_ref.margin_v();
+    let ev_start = ev_ref.start();
+    let ev_end = ev_ref.end();
+    let dur_cs = ev_end.as_cs().saturating_sub(ev_start.as_cs());
 
     let mut changed = false;
-    let mut is_comment = ev_snapshot.kind() == EventKind::Comment;
-    let mut layer = ev_snapshot.layer();
-    let mut ml = ev_snapshot.margin_l();
-    let mut mr = ev_snapshot.margin_r();
-    let mut mv = ev_snapshot.margin_v();
-
-    let dur_cs = ev_snapshot
-        .end()
-        .as_cs()
-        .saturating_sub(ev_snapshot.start().as_cs());
     let (max_line_len, _cps) = count_visible_chars_and_cps(&state.text_buf, dur_cs);
     let sel = TextSelection::clamped(
         state.last_sel_start_byte,
@@ -1190,11 +1188,12 @@ pub fn show_edit_box(
         )
         .on_hover_text(catalog.get("grid-col-start").unwrap_or("Start"));
         if (start_resp.lost_focus() || (start_resp.has_focus() && enter_pressed))
+            && let Some(ev_snap) = state.cached_event.clone()
             && commit_time_field(
                 doc,
                 state,
                 line_idx,
-                &ev_snapshot,
+                &ev_snap,
                 TimeFieldKind::Start,
                 timecodes,
             )
@@ -1210,11 +1209,12 @@ pub fn show_edit_box(
         )
         .on_hover_text(catalog.get("grid-col-end").unwrap_or("End"));
         if (end_resp.lost_focus() || (end_resp.has_focus() && enter_pressed))
+            && let Some(ev_snap) = state.cached_event.clone()
             && commit_time_field(
                 doc,
                 state,
                 line_idx,
-                &ev_snapshot,
+                &ev_snap,
                 TimeFieldKind::End,
                 timecodes,
             )
@@ -1230,11 +1230,12 @@ pub fn show_edit_box(
         )
         .on_hover_text("Duration");
         if (dur_resp.lost_focus() || (dur_resp.has_focus() && enter_pressed))
+            && let Some(ev_snap) = state.cached_event.clone()
             && commit_time_field(
                 doc,
                 state,
                 line_idx,
-                &ev_snapshot,
+                &ev_snap,
                 TimeFieldKind::Duration,
                 timecodes,
             )
@@ -1285,12 +1286,8 @@ pub fn show_edit_box(
         {
             cached
         } else {
-            let computed = effective_biu_flags_at(
-                &state.text_buf,
-                ev_snapshot.style(),
-                doc.script(),
-                sel.start,
-            );
+            let computed =
+                effective_biu_flags_at(&state.text_buf, &state.style_buf, doc.script(), sel.start);
             state.biu_cache = Some((biu_key, computed));
             computed
         };
@@ -1302,7 +1299,7 @@ pub fn show_edit_box(
             "Bold (\\b1)",
         ) {
             let styles: Vec<_> = doc.script().styles().cloned().collect();
-            let res = toggle_bold(&state.text_buf, sel, ev_snapshot.style(), &styles);
+            let res = toggle_bold(&state.text_buf, sel, &state.style_buf, &styles);
             apply_tag_result(state, doc, "bold", res);
             changed = true;
         }
@@ -1314,7 +1311,7 @@ pub fn show_edit_box(
             "Italic (\\i1)",
         ) {
             let styles: Vec<_> = doc.script().styles().cloned().collect();
-            let res = toggle_italic(&state.text_buf, sel, ev_snapshot.style(), &styles);
+            let res = toggle_italic(&state.text_buf, sel, &state.style_buf, &styles);
             apply_tag_result(state, doc, "italic", res);
             changed = true;
         }
@@ -1326,7 +1323,7 @@ pub fn show_edit_box(
             "Underline (\\u1)",
         ) {
             let styles: Vec<_> = doc.script().styles().cloned().collect();
-            let res = toggle_underline(&state.text_buf, sel, ev_snapshot.style(), &styles);
+            let res = toggle_underline(&state.text_buf, sel, &state.style_buf, &styles);
             apply_tag_result(state, doc, "underline", res);
             changed = true;
         }
@@ -1338,7 +1335,7 @@ pub fn show_edit_box(
             "Strikeout (\\s1)",
         ) {
             let styles: Vec<_> = doc.script().styles().cloned().collect();
-            let res = toggle_strikeout(&state.text_buf, sel, ev_snapshot.style(), &styles);
+            let res = toggle_strikeout(&state.text_buf, sel, &state.style_buf, &styles);
             apply_tag_result(state, doc, "strikeout", res);
             changed = true;
         }
@@ -1386,22 +1383,22 @@ pub fn show_edit_box(
         ui.radio_value(&mut state.frame_mode, true, "Frame");
         if state.frame_mode != prev_frame_mode {
             format_time_field_typed(
-                ev_snapshot.start(),
+                ev_start,
                 state.frame_mode,
                 TimeType::Start,
                 timecodes,
                 &mut state.start_buf,
             );
             format_time_field_typed(
-                ev_snapshot.end(),
+                ev_end,
                 state.frame_mode,
                 TimeType::End,
                 timecodes,
                 &mut state.end_buf,
             );
             format_duration_field(
-                ev_snapshot.start(),
-                ev_snapshot.end(),
+                ev_start,
+                ev_end,
                 state.frame_mode,
                 timecodes,
                 &mut state.dur_buf,
