@@ -442,14 +442,28 @@ impl EditorApp {
         Ok(())
     }
 
-    /// Handles a window close request: prompts if unsaved changes exist, otherwise permits close.
+    /// Handles a window close request: when `save_on_close` is enabled and the script already
+    /// has a file path, saves automatically without prompting; untitled scripts still prompt.
     pub fn request_close(&mut self) -> bool {
         if self.close_confirmed || !self.shell.doc.is_dirty() {
-            true
-        } else {
-            self.close_prompt_open = true;
-            false
+            return true;
         }
+        if self.shell.settings.general.save_on_close
+            && let Some(path) = self.current_path.clone()
+        {
+            match self.save_as(&path) {
+                Ok(()) => {
+                    self.flush_ui_state_save();
+                    self.close_confirmed = true;
+                    return true;
+                }
+                Err(e) => {
+                    self.notify_error(format!("Auto-save on close failed: {e}"));
+                }
+            }
+        }
+        self.close_prompt_open = true;
+        false
     }
 
     /// Scans a real `.mkv` file's subtitle tracks (`mkv-subs` + `mkv-import`), populates
@@ -773,17 +787,29 @@ impl EditorApp {
             "edit/line/copy" => {
                 self.clipboard = copy_lines(self.shell.doc.script(), &sel)
                     .map_err(|e| AppError::Edit(e.to_string()))?;
+                self.shell.pending_copy_text = Some(self.clipboard.clone());
             }
             "edit/line/cut" => {
                 let (clip, cmd) = cut_lines(self.shell.doc.script(), &sel)
                     .map_err(|e| AppError::Edit(e.to_string()))?;
                 self.clipboard = clip;
+                self.shell.pending_copy_text = Some(self.clipboard.clone());
                 self.commit_and_sync("cut lines", cmd, CommitType::ORDER)?;
             }
             "edit/line/paste" => {
-                let cmd = paste_lines(self.shell.doc.script(), active, &self.clipboard)
-                    .map_err(|e| AppError::Edit(e.to_string()))?;
-                self.commit_and_sync("paste lines", cmd, CommitType::ORDER)?;
+                if let Some(ext) = self.shell.pending_paste_text.take()
+                    && !ext.trim().is_empty()
+                    && (self.clipboard.is_empty()
+                        || ext.contains("Dialogue:")
+                        || ext.contains("Comment:"))
+                {
+                    self.clipboard = ext;
+                }
+                if !self.clipboard.is_empty() {
+                    let cmd = paste_lines(self.shell.doc.script(), active, &self.clipboard)
+                        .map_err(|e| AppError::Edit(e.to_string()))?;
+                    self.commit_and_sync("paste lines", cmd, CommitType::ORDER)?;
+                }
             }
             "edit/line/paste/over" => {
                 self.shell.clipboard_preview_lines = self.clipboard.lines().count();
@@ -1353,43 +1379,84 @@ impl EditorApp {
             }
         }
 
-        if let Some(vid_path) = self.pending_remembered_video.clone() {
-            let mut open_it = false;
-            let mut dismiss = false;
-            let vid_name = vid_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("video");
-            egui::Window::new("Open Video?")
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .order(Order::Foreground)
-                .collapsible(false)
-                .resizable(false)
-                .show(ctx, |ui| {
-                    ui.label(format!(
-                        "Open the video associated with this subtitle?\n{vid_name}"
-                    ));
-                    ui.horizontal(|ui| {
-                        if ui.button("Yes").clicked() {
-                            open_it = true;
-                        }
-                        if ui.button("No").clicked() {
-                            dismiss = true;
-                        }
-                    });
-                });
-            if open_it {
-                self.pending_remembered_video = None;
-                if let Err(err) = self.open_video(&vid_path, ctx) {
-                    self.notify_error(format!("Open video failed: {err}"));
-                }
-            } else if dismiss {
-                self.pending_remembered_video = None;
-            }
+        if self.pending_remembered_video.is_some() {
+            self.show_remembered_video_dialog(ctx);
         }
 
         if self.close_prompt_open {
             self.show_close_prompt(ctx);
+        }
+    }
+
+    fn show_remembered_video_dialog(&mut self, ctx: &egui::Context) {
+        let Some(vid_path) = self.pending_remembered_video.clone() else {
+            return;
+        };
+        let mut open_it = false;
+        let mut dismiss = false;
+        let vid_name = vid_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("video");
+        let accent = ui_theme::rgba(self.shell.theme.palette().focus_ring);
+        egui::Window::new("Open Video?")
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .order(Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .min_width(360.0)
+            .show(ctx, |ui| {
+                ui.add_space(6.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        egui::RichText::new("Open the video associated with this subtitle?")
+                            .size(14.0),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(vid_name)
+                            .size(14.5)
+                            .strong()
+                            .color(accent),
+                    );
+                    ui.add_space(12.0);
+                    ui.columns(2, |cols| {
+                        cols[0].with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui
+                                    .add_sized(
+                                        egui::Vec2::new(88.0, 28.0),
+                                        egui::Button::new("Yes"),
+                                    )
+                                    .clicked()
+                                {
+                                    open_it = true;
+                                }
+                            },
+                        );
+                        cols[1].with_layout(
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                if ui
+                                    .add_sized(egui::Vec2::new(88.0, 28.0), egui::Button::new("No"))
+                                    .clicked()
+                                {
+                                    dismiss = true;
+                                }
+                            },
+                        );
+                    });
+                });
+                ui.add_space(6.0);
+            });
+        if open_it {
+            self.pending_remembered_video = None;
+            if let Err(err) = self.open_video(&vid_path, ctx) {
+                self.notify_error(format!("Open video failed: {err}"));
+            }
+        } else if dismiss {
+            self.pending_remembered_video = None;
         }
     }
 

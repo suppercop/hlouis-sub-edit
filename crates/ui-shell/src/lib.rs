@@ -148,6 +148,10 @@ pub struct AppShell {
     /// Command IDs the shell does not handle itself (open video/audio, save, ...), drained by the
     /// application layer every frame.
     pub pending_commands: Vec<String>,
+    /// System clipboard text supplied by `egui::Event::Paste` when pasting lines in the grid.
+    pub pending_paste_text: Option<String>,
+    /// Text queued by `edit/line/copy` or `edit/line/cut` to write to the system clipboard.
+    pub pending_copy_text: Option<String>,
     /// Last action emitted by the video panel this frame (cleared by the host after handling).
     pub last_video_action: Option<ui_video::VideoPanelAction>,
     /// Last action emitted by the audio panel this frame (cleared by the host after handling).
@@ -599,6 +603,8 @@ impl AppShell {
             system_is_dark: true,
             last_pane_rects: LastPaneRects::default(),
             pending_commands: Vec::new(),
+            pending_paste_text: None,
+            pending_copy_text: None,
             last_video_action: None,
             last_audio_action: None,
             fonts_installed: false,
@@ -1179,24 +1185,46 @@ impl AppShell {
         //   Space types a space; only modifier chords in SubtitleEditBox / Always / Ctrl+Space
         //   fire.
         if self.dialogs.open.is_none() && !self.command_palette_open {
+            if let Some(copy_txt) = self.pending_copy_text.take() {
+                ctx.copy_text(copy_txt);
+            }
             let in_text = ctx.egui_wants_keyboard_input();
             let mut pressed = [(egui::Modifiers::NONE, Key::Space); 8];
             let mut n_pressed = 0usize;
+            let mut saw_copy = false;
+            let mut saw_cut = false;
+            let mut pasted_text: Option<String> = None;
             ctx.input(|i| {
                 for ev in &i.events {
-                    if let egui::Event::Key {
-                        key,
-                        pressed: true,
-                        modifiers,
-                        ..
-                    } = *ev
-                        && n_pressed < pressed.len()
-                    {
-                        pressed[n_pressed] = (modifiers, key);
-                        n_pressed += 1;
+                    match ev {
+                        egui::Event::Key {
+                            key,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } if n_pressed < pressed.len() => {
+                            pressed[n_pressed] = (*modifiers, *key);
+                            n_pressed += 1;
+                        }
+                        egui::Event::Copy if !in_text => saw_copy = true,
+                        egui::Event::Cut if !in_text => saw_cut = true,
+                        egui::Event::Paste(text) if !in_text => {
+                            pasted_text = Some(text.clone());
+                        }
+                        _ => {}
                     }
                 }
             });
+            if saw_copy {
+                self.execute_command("edit/line/copy");
+            }
+            if saw_cut {
+                self.execute_command("edit/line/cut");
+            }
+            if let Some(txt) = pasted_text {
+                self.pending_paste_text = Some(txt);
+                self.execute_command("edit/line/paste");
+            }
             for &(mods, key) in &pressed[..n_pressed] {
                 if !in_text && mods.ctrl && mods.shift && key == Key::P {
                     self.command_palette_open = !self.command_palette_open;
@@ -1206,7 +1234,13 @@ impl AppShell {
                     continue;
                 };
                 let cmd = if in_text {
-                    if mods.ctrl || mods.alt {
+                    // Preserve native TextEdit Ctrl+A/C/X/V for text editing; forward all other
+                    // Ctrl/Alt chords (Ctrl+S/O/N/Z/Y/F/H/G/I/Shift+V/Space) to editor commands.
+                    let is_text_clip_or_sel = mods.ctrl
+                        && !mods.shift
+                        && !mods.alt
+                        && matches!(key, Key::A | Key::C | Key::X | Key::V);
+                    if (mods.ctrl || mods.alt) && !is_text_clip_or_sel {
                         self.commands
                             .lookup_in_context(HotkeyContext::SubtitleEditBox, chord)
                             .or_else(|| {
@@ -1214,12 +1248,8 @@ impl AppShell {
                                     .lookup_in_context(HotkeyContext::Always, chord)
                             })
                             .or_else(|| {
-                                (key == Key::Space)
-                                    .then(|| {
-                                        self.commands
-                                            .lookup_in_context(HotkeyContext::Default, chord)
-                                    })
-                                    .flatten()
+                                self.commands
+                                    .lookup_in_context(HotkeyContext::Default, chord)
                             })
                     } else {
                         None

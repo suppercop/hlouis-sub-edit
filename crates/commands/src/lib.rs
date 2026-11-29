@@ -1746,6 +1746,31 @@ impl CommandRegistry {
             ),
             (
                 HotkeyContext::SubtitleGrid,
+                KeyChord::from_code(0, KEY_DELETE),
+                "edit/line/delete",
+            ),
+            (
+                HotkeyContext::SubtitleGrid,
+                KeyChord::from_code(KeyChord::CTRL, b'A' as u16),
+                "subtitle/select/all",
+            ),
+            (
+                HotkeyContext::Always,
+                KeyChord::from_code(KeyChord::CTRL, b'F' as u16),
+                "edit/find_replace",
+            ),
+            (
+                HotkeyContext::Default,
+                KeyChord::from_code(KeyChord::CTRL | KeyChord::SHIFT, b'Z' as u16),
+                "edit/redo",
+            ),
+            (
+                HotkeyContext::Default,
+                KeyChord::from_code(KeyChord::CTRL, b'G' as u16),
+                "video/jump",
+            ),
+            (
+                HotkeyContext::SubtitleGrid,
                 KeyChord::from_code(KeyChord::CTRL, b'D' as u16),
                 "edit/line/duplicate",
             ),

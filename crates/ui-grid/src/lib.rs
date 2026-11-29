@@ -401,7 +401,7 @@ impl Default for SubtitleGridState {
             ],
             column_widths: [
                 40.0,  // LineNumber
-                34.0,  // Layer (hidden by default)
+                42.0,  // Layer (hidden by default)
                 74.0,  // Start
                 74.0,  // End
                 34.0,  // Cps
@@ -629,6 +629,16 @@ impl SubtitleGridState {
     }
 
     /// Returns the cached display text for `row`, if present (O(1)).
+    /// Returns cached `(is_comment, effect)` for `row` in O(1) when hydrated (avoids script lookups).
+    #[inline]
+    #[must_use]
+    pub fn row_meta_for_spell(&self, row: usize) -> Option<(bool, &str)> {
+        self.cached_rows
+            .get(row)
+            .filter(|r| r.hydrated)
+            .map(|r| (r.is_comment, r.effect.as_str()))
+    }
+
     #[must_use]
     pub fn row_display_text(&self, row: usize) -> Option<&str> {
         self.cached_rows.get(row).map(|r| r.display_text.as_str())
@@ -1142,6 +1152,9 @@ pub fn show_subtitle_grid(
     if !ui.ctx().egui_wants_keyboard_input() && total_rows > 0 {
         let shift = ui.input(|i| i.modifiers.shift);
         let nav = ui.input(|i| {
+            if i.modifiers.ctrl || i.modifiers.alt || i.modifiers.command {
+                return None;
+            }
             if i.key_pressed(Key::ArrowUp) {
                 Some(KeyNav::Up)
             } else if i.key_pressed(Key::ArrowDown) {
@@ -1159,30 +1172,13 @@ pub fn show_subtitle_grid(
             }
         });
         if let Some(dir) = nav {
-            let body_h = (ui.available_height() - (state.row_height + 2.0)).max(state.row_height);
+            let row_stride = state.row_height + ui.spacing().item_spacing.y;
+            let body_h = (ui.available_height() - (state.row_height + 2.0)).max(row_stride);
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let visible_rows = ((body_h / state.row_height).floor().max(1.0)) as usize;
+            let visible_rows = ((body_h / row_stride).floor().max(1.0)) as usize;
             let page = visible_rows.saturating_sub(1).max(1);
             state.model.key_move(dir, shift, page);
-            #[allow(clippy::cast_precision_loss)]
-            let max_scroll = ((total_rows as f32) * state.row_height - body_h).max(0.0);
-            match dir {
-                KeyNav::PageUp => {
-                    #[allow(clippy::cast_precision_loss)]
-                    let next_y = (state.model.scroll_y - (page as f32) * state.row_height)
-                        .clamp(0.0, max_scroll);
-                    state.pending_scroll_offset = Some(next_y);
-                }
-                KeyNav::PageDown => {
-                    #[allow(clippy::cast_precision_loss)]
-                    let next_y = (state.model.scroll_y + (page as f32) * state.row_height)
-                        .clamp(0.0, max_scroll);
-                    state.pending_scroll_offset = Some(next_y);
-                }
-                _ => {
-                    state.scroll_to_active_requested = true;
-                }
-            }
+            state.scroll_to_active_requested = true;
             action = Some(GridAction::SelectionChanged {
                 active: state.model.active_row(),
             });
@@ -1260,7 +1256,10 @@ pub fn show_subtitle_grid(
         };
         let gh = hgalley.size().y;
         let gw = hgalley.size().x;
-        let label_x = if matches!(col, GridColumn::LineNumber | GridColumn::Cps) {
+        let label_x = if matches!(
+            col,
+            GridColumn::LineNumber | GridColumn::Layer | GridColumn::Cps
+        ) {
             hx + (col_w - gw) * 0.5
         } else {
             hx + 6.0
@@ -1317,7 +1316,9 @@ pub fn show_subtitle_grid(
     });
 
     // 3. Virtualised scrollable row area.
-    let body_h = ui.available_height().max(state.row_height);
+    let row_height = state.row_height;
+    let row_stride = row_height + ui.spacing().item_spacing.y;
+    let body_h = ui.available_height().max(row_stride);
     state.last_viewport_h = body_h;
     let mut scroll_area = ScrollArea::vertical()
         .id_salt("hlouis_subtitle_grid_scroll")
@@ -1329,26 +1330,26 @@ pub fn show_subtitle_grid(
         && let Some(active) = state.model.active_row()
         && let Some(vis_active) = state.model.visible_index_of(active)
     {
-        // Aegisub MakeRowVisible: only scroll when active row is outside the current viewport.
+        // Aegisub MakeRowVisible: only scroll when active row would leave the viewport, and
+        // then by the exact minimum amount using egui's true `row_stride`.
         #[allow(clippy::cast_precision_loss)]
-        let active_y = (vis_active as f32) * state.row_height;
+        let active_y = (vis_active as f32) * row_stride;
         let cur_y = state.model.scroll_y;
-        let bottom_y = cur_y + body_h - state.row_height;
+        let bottom_y = cur_y + body_h - row_stride;
         if active_y < cur_y {
             scroll_area = scroll_area.vertical_scroll_offset(active_y.max(0.0));
         } else if active_y > bottom_y {
-            let target_y = (active_y + state.row_height - body_h).max(0.0);
+            let target_y = (active_y + row_stride - body_h).max(0.0);
             scroll_area = scroll_area.vertical_scroll_offset(target_y);
         }
         state.scroll_to_active_requested = false;
     }
 
-    let row_height = state.row_height;
     let avail_w = ui.available_width().max(100.0);
 
     state.model.visible_rows_into(
-        ui.available_height().max(row_height),
-        &RowH(row_height),
+        ui.available_height().max(row_stride),
+        &RowH(row_stride),
         video_time_cs,
         &mut state.visible_buf,
     );
@@ -1359,8 +1360,13 @@ pub fn show_subtitle_grid(
         .map_or(0..0, |(f, l)| f.row_index..(l.row_index + 1));
 
     let out_scroll = scroll_area.show_rows(ui, row_height, total_rows, |ui, vis_range| {
-        let shift_down = ui.input(|i| i.modifiers.shift);
-        let ctrl_down = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+        let (shift_down, ctrl_down, right_btn_pressed) = ui.input(|i| {
+            (
+                i.modifiers.shift,
+                i.modifiers.command || i.modifiers.ctrl,
+                i.pointer.button_pressed(egui::PointerButton::Secondary),
+            )
+        });
 
         let events_sec = script.events_section();
         for vis_idx in vis_range {
@@ -1724,7 +1730,7 @@ pub fn show_subtitle_grid(
                 };
                 let gsize = cell_galley.size();
                 match col {
-                    GridColumn::LineNumber | GridColumn::Cps => {
+                    GridColumn::LineNumber | GridColumn::Layer | GridColumn::Cps => {
                         row_painter.galley(
                             Pos2::new(cx + (col_w - gsize.x) * 0.5, cy - gsize.y * 0.5),
                             cell_galley,
@@ -1828,8 +1834,7 @@ pub fn show_subtitle_grid(
                             text_col,
                         );
                     }
-                    GridColumn::Layer
-                    | GridColumn::Start
+                    GridColumn::Start
                     | GridColumn::End
                     | GridColumn::MarginL
                     | GridColumn::MarginR
@@ -1893,9 +1898,10 @@ pub fn show_subtitle_grid(
                     });
                 }
             }
-            // Right-clicking an unselected row selects it; right-clicking an already-selected
-            // row preserves the multi-selection so context-menu actions apply to all selected rows.
-            if resp.secondary_clicked() && !state.model.is_selected(row_idx) {
+            // Right-clicking an unselected row selects it FIRST (before opening the context menu);
+            // right-clicking an already-selected row preserves the multi-selection.
+            let right_pressed = right_btn_pressed && resp.hovered();
+            if (resp.secondary_clicked() || right_pressed) && !state.model.is_selected(row_idx) {
                 state.model.click(row_idx);
                 action = Some(GridAction::SelectionChanged {
                     active: state.model.active_row(),
@@ -1905,6 +1911,9 @@ pub fn show_subtitle_grid(
             // Context menu with all Aegisub grid actions + HLouis submenu.
             let sel_count = state.model.selected_count();
             resp.context_menu(|ui| {
+                if !state.model.is_selected(row_idx) {
+                    state.model.click(row_idx);
+                }
                 ui.with_layout(Layout::top_down_justified(Align::LEFT), |ui| {
                     if ui.button("Insert (before)").clicked() {
                         action = Some(GridAction::Command("subtitle/insert/before"));

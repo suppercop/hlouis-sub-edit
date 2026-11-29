@@ -97,6 +97,59 @@ pub(crate) fn to_info(s: &MisspelledSpan) -> SpellErrorInfo {
     }
 }
 
+/// Returns `true` for lines that must never be spell-checked:
+/// - Karaoke lines (effect is `karaoke`, or override blocks contain `\k`, `\K`, `\kf`, `\ko`, `\kt`).
+/// - Template / code / mixin / fx lines (Comment lines whose Effect starts with `template`,
+///   `code`, `mixin`, or `fx`).
+#[must_use]
+#[inline]
+fn starts_with_icase(s: &str, prefix: &[u8]) -> bool {
+    let b = s.as_bytes();
+    b.len() >= prefix.len() && b[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+#[inline]
+#[must_use]
+pub(crate) fn should_skip_spellcheck_meta(is_comment: bool, effect: &str) -> bool {
+    let eff = effect.trim();
+    if eff.is_empty() {
+        return false;
+    }
+    if eff.eq_ignore_ascii_case("karaoke") {
+        return true;
+    }
+    is_comment
+        && (starts_with_icase(eff, b"template")
+            || starts_with_icase(eff, b"code")
+            || starts_with_icase(eff, b"mixin")
+            || starts_with_icase(eff, b"fx"))
+}
+
+fn has_karaoke_override_tag(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut in_brace = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => in_brace = true,
+            b'}' => in_brace = false,
+            b'\\' if in_brace => {
+                if let Some(&next) = bytes.get(i + 1)
+                    && matches!(next, b'k' | b'K')
+                {
+                    let after = bytes.get(i + 2).copied();
+                    if matches!(after, Some(b'0'..=b'9' | b'-' | b'f' | b'o' | b't')) {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 impl EditorApp {
     /// Resolves the active spell-check language (Script Info `Spellcheck Language` overrides
     /// `settings.spellcheck.language`).
@@ -209,6 +262,27 @@ impl EditorApp {
         let Some(raw) = self.shell.doc.effective_event_text(row) else {
             return;
         };
+        let skip = if has_karaoke_override_tag(raw) {
+            true
+        } else if let Some((is_comment, effect)) = self.shell.grid.row_meta_for_spell(row) {
+            should_skip_spellcheck_meta(is_comment, effect)
+        } else {
+            self.shell
+                .doc
+                .script()
+                .events_section()
+                .and_then(|s| s.get_event(row))
+                .is_some_and(|ev| {
+                    should_skip_spellcheck_meta(
+                        ev.kind() == ass_core::EventKind::Comment,
+                        ev.effect(),
+                    )
+                })
+        };
+        if skip {
+            self.shell.grid.spell.set_row(row, &[]);
+            return;
+        }
         let Some(spans) = self
             .spellcheck
             .get_or_queue_ready(GRID_KEY_BASE + row, raw, lang, 0)
@@ -271,7 +345,33 @@ impl EditorApp {
             self.spell_sync.active_last_idx = Some(active_idx);
             return;
         };
+        let skip_active = if has_karaoke_override_tag(raw_text) {
+            true
+        } else if let Some((is_comment, effect)) = self.shell.grid.row_meta_for_spell(active_idx) {
+            should_skip_spellcheck_meta(is_comment, effect)
+        } else {
+            self.shell
+                .doc
+                .script()
+                .events_section()
+                .and_then(|s| s.get_event(active_idx))
+                .is_some_and(|ev| {
+                    should_skip_spellcheck_meta(
+                        ev.kind() == ass_core::EventKind::Comment,
+                        ev.effect(),
+                    )
+                })
+        };
         let text_hash = ui_editbox::spell_text_hash(raw_text);
+        if skip_active {
+            self.shell.editbox.spell_errors.clear();
+            self.shell.editbox.spell_errors_key = Some((active_idx, text_hash));
+            self.shell.grid.spell.set_row(active_idx, &[]);
+            self.spell_sync.cfg = Some(cfg);
+            self.spell_sync.active_key = Some(key);
+            self.spell_sync.active_last_idx = Some(active_idx);
+            return;
+        }
         let spans = self
             .spellcheck
             .get_or_queue(active_idx, raw_text, &cfg.lang, 5);

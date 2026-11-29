@@ -21,6 +21,7 @@ struct EditorShell {
     startup: Vec<PathBuf>,
     startup_done: bool,
     last_titlebar_dark: Option<bool>,
+    titlebar_sync_frames: u8,
     last_title: String,
 }
 
@@ -51,6 +52,7 @@ impl EditorShell {
             startup: files,
             startup_done: false,
             last_titlebar_dark: None,
+            titlebar_sync_frames: 0,
             last_title: String::new(),
         }
     }
@@ -77,8 +79,9 @@ impl eframe::App for EditorShell {
             self.app.notify_error(format!("Autosave failed: {e}"));
         }
         let is_dark = self.app.is_dark_theme();
-        if self.last_titlebar_dark != Some(is_dark) {
+        if self.last_titlebar_dark != Some(is_dark) || self.titlebar_sync_frames < 2 {
             self.last_titlebar_dark = Some(is_dark);
+            self.titlebar_sync_frames = self.titlebar_sync_frames.saturating_add(1);
             ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if is_dark {
                 egui::SystemTheme::Dark
             } else {
@@ -147,6 +150,11 @@ fn main() -> anyhow::Result<()> {
         .collect();
     files.sort_by_key(|p| u8::from(!is_media(p)));
     let app_title = EditorApp::app_display_title();
+    let initial_dark = settings_file_path()
+        .filter(|p| p.is_file())
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| settings::AppSettings::load_json_with_report(&s).ok())
+        .is_some_and(|(s, _)| matches!(s.appearance.theme_mode, settings::ThemeMode::Dark));
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1400.0, 860.0])
@@ -162,7 +170,16 @@ fn main() -> anyhow::Result<()> {
     eframe::run_native(
         &app_title,
         native_options,
-        Box::new(move |_cc| Ok(Box::new(EditorShell::new(files)))),
+        Box::new(move |cc| {
+            // Title bar theme on the very first frame (light theme started with a black title bar).
+            cc.egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::SetTheme(if initial_dark {
+                    egui::SystemTheme::Dark
+                } else {
+                    egui::SystemTheme::Light
+                }));
+            Ok(Box::new(EditorShell::new(files)))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("eframe failed: {e}"))
 }

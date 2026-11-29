@@ -350,6 +350,16 @@ impl EditorApp {
     }
 
     fn range_for(&self, kind: PlayRangeKind) -> Option<TimeRangeMs> {
+        if kind == PlayRangeKind::Selection
+            && self.shell.audio.karaoke_mode
+            && let Some(ref k) = self.shell.karaoke
+            && let Some((s, e)) = k.play_syllable_range(k.active_syllable())
+        {
+            return Some(TimeRangeMs {
+                start_ms: s,
+                end_ms: e,
+            });
+        }
         let idx = self.shell.doc.active_line()?;
         let ev = self.shell.doc.script().events_section()?.get_event(idx)?;
         let sel = self.shell.audio.active_selection;
@@ -378,6 +388,7 @@ impl EditorApp {
     /// Starts audible playback of `[start_ms, end_ms]` and (when a video is attached) moves the
     /// playback controller to the same range so picture and sound run together.
     pub fn play_range(&mut self, start_ms: i64, end_ms: i64, clock: &dyn Clock) {
+        self.shell.audio.user_scrolled_during_playback = false;
         let start_ms = start_ms.max(0);
         let end_ms = end_ms.max(start_ms + 1);
         if let Some(pb) = self.shell.playback.as_mut() {
@@ -535,6 +546,19 @@ impl EditorApp {
             }
             AudioPanelAction::PlayRange(r) => {
                 self.play_range(r.start_ms, r.end_ms, clock);
+            }
+            AudioPanelAction::KaraokeCancel => {
+                if let Some(idx) = self.shell.doc.active_line()
+                    && let Some(ev) = self
+                        .shell
+                        .doc
+                        .script()
+                        .events_section()
+                        .and_then(|s| s.get_event(idx))
+                {
+                    self.shell.karaoke =
+                        Some(ui_audio::KaraokeTimingController::from_event(idx, ev));
+                }
             }
             AudioPanelAction::KaraokeCommit => {
                 if let Some(active) = self.shell.doc.active_line()
@@ -770,7 +794,10 @@ impl EditorApp {
                 let right = vp.scroll_ms + f64::from(vp.width_px) * vp.ms_per_px;
                 #[allow(clippy::cast_precision_loss)]
                 let p = pos as f64;
-                if self.shell.audio.auto_scroll && (p < vp.scroll_ms || p > right) {
+                if self.shell.audio.auto_scroll
+                    && !self.shell.audio.user_scrolled_during_playback
+                    && (p < vp.scroll_ms || p > right)
+                {
                     vp.scroll_ms = (p - 200.0 * vp.ms_per_px).max(0.0);
                     vp.target_scroll_ms = vp.scroll_ms;
                 }
@@ -778,6 +805,7 @@ impl EditorApp {
             } else {
                 self.transport.audio_running = false;
                 self.shell.audio.play_cursor_ms = None;
+                self.shell.audio.user_scrolled_during_playback = false;
             }
         }
 

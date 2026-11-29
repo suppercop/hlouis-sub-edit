@@ -1098,125 +1098,141 @@ pub fn show_edit_box(
     );
 
     // ── Row 1 (Aegisub 3.5.1): Comment | Style combo | Edit | Actor combo | Effect combo | char count
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        if ui
-            .checkbox(
-                &mut is_comment,
-                catalog.get("panel-edit-comment").unwrap_or("Comment"),
-            )
-            .changed()
-        {
-            let kind = if is_comment {
-                EventKind::Comment
-            } else {
-                EventKind::Dialogue
-            };
-            commit_field_for_selection(doc, line_idx, "toggle comment", |ev| {
-                ev.set_kind(kind);
-            });
-            changed = true;
-        }
+    ui.allocate_ui_with_layout(
+        Vec2::new(ui.available_width(), 22.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if ui
+                .checkbox(
+                    &mut is_comment,
+                    catalog.get("panel-edit-comment").unwrap_or("Comment"),
+                )
+                .changed()
+            {
+                let kind = if is_comment {
+                    EventKind::Comment
+                } else {
+                    EventKind::Dialogue
+                };
+                commit_field_for_selection(doc, line_idx, "toggle comment", |ev| {
+                    ev.set_kind(kind);
+                });
+                changed = true;
+            }
 
-        let style_w = (ui.available_width() * 0.24).clamp(100.0, 160.0);
-        let mut style_changed = false;
-        egui::ComboBox::from_id_salt("edit_style_combo")
-            .width(style_w)
-            .selected_text(&state.style_buf)
-            .show_ui(ui, |ui| {
-                let mut any_style = false;
-                for st in doc.script().styles() {
-                    any_style = true;
-                    let name = st.name();
-                    if ui.selectable_label(state.style_buf == name, name).clicked()
-                        && state.style_buf != name
+            let style_w = (ui.available_width() * 0.24).clamp(100.0, 160.0);
+            let mut style_changed = false;
+            egui::ComboBox::from_id_salt("edit_style_combo")
+                .width(style_w)
+                .selected_text(&state.style_buf)
+                .show_ui(ui, |ui| {
+                    let mut any_style = false;
+                    for st in doc.script().styles() {
+                        any_style = true;
+                        let name = st.name();
+                        if ui.selectable_label(state.style_buf == name, name).clicked()
+                            && state.style_buf != name
+                        {
+                            state.style_buf.clear();
+                            state.style_buf.push_str(name);
+                            style_changed = true;
+                        }
+                    }
+                    if !any_style
+                        && ui
+                            .selectable_label(state.style_buf == "Default", "Default")
+                            .clicked()
+                        && state.style_buf != "Default"
                     {
                         state.style_buf.clear();
-                        state.style_buf.push_str(name);
+                        state.style_buf.push_str("Default");
                         style_changed = true;
                     }
-                }
-                if !any_style
-                    && ui
-                        .selectable_label(state.style_buf == "Default", "Default")
-                        .clicked()
-                    && state.style_buf != "Default"
-                {
-                    state.style_buf.clear();
-                    state.style_buf.push_str("Default");
-                    style_changed = true;
-                }
-            });
-        if style_changed {
-            let new_style = state.style_buf.clone();
-            commit_field_for_selection(doc, line_idx, "change style", |ev| {
-                ev.set_style(new_style.clone());
-            });
-            changed = true;
-        }
-        if ui
-            .add_sized(
-                Vec2::new(40.0, 22.0),
-                egui::Button::new(catalog.get("btn-edit").unwrap_or("Edit")),
-            )
-            .on_hover_text("Edit active style")
-            .clicked()
-        {
-            state.edit_style_requested = true;
-        }
+                });
+            if style_changed {
+                let new_style = state.style_buf.clone();
+                commit_field_for_selection(doc, line_idx, "change style", |ev| {
+                    ev.set_style(new_style.clone());
+                });
+                changed = true;
+            }
+            if ui
+                .add_sized(
+                    Vec2::new(40.0, 22.0),
+                    egui::Button::new(catalog.get("btn-edit").unwrap_or("Edit")),
+                )
+                .on_hover_text("Edit active style")
+                .clicked()
+            {
+                state.edit_style_requested = true;
+            }
 
-        // Match Aegisub 3.5.1: balanced Actor & Effect combos with right-aligned char-count box.
-        let len_box_w = 32.0;
-        let rem_for_combos = (ui.available_width() - len_box_w - 44.0).max(80.0);
-        let actor_w = (rem_for_combos * 0.46).clamp(50.0, 190.0);
-        let effect_w = (rem_for_combos - actor_w).max(50.0);
+            // Match Aegisub 3.5.1: balanced Actor & Effect combos with right-aligned char-count box.
+            let len_box_w = 34.0;
+            let rem_for_combos = (ui.available_width() - len_box_w - 54.0).max(80.0);
+            let actor_w = (rem_for_combos * 0.46).clamp(50.0, 190.0);
+            let effect_w = (rem_for_combos - actor_w).max(50.0);
 
-        if editable_combo(
-            ui,
-            "edit_actor",
-            &mut state.actor_buf,
-            catalog.get("grid-col-actor").unwrap_or("Actor"),
-            actor_w,
-            doc.script(),
-            autocomplete_actors,
-        ) {
-            let new_actor = state.actor_buf.clone();
-            commit_field_for_selection(doc, line_idx, "change actor", |ev| {
-                ev.set_name(new_actor.clone());
-            });
-            changed = true;
-        }
+            if editable_combo(
+                ui,
+                "edit_actor",
+                &mut state.actor_buf,
+                catalog.get("grid-col-actor").unwrap_or("Actor"),
+                actor_w,
+                doc.script(),
+                autocomplete_actors,
+            ) {
+                let new_actor = state.actor_buf.clone();
+                commit_field_for_selection(doc, line_idx, "change actor", |ev| {
+                    ev.set_name(new_actor.clone());
+                });
+                changed = true;
+            }
 
-        if editable_combo(
-            ui,
-            "edit_effect",
-            &mut state.effect_buf,
-            catalog.get("grid-col-effect").unwrap_or("Effect"),
-            effect_w,
-            doc.script(),
-            autocomplete_effects,
-        ) {
-            let new_effect = state.effect_buf.clone();
-            commit_field_for_selection(doc, line_idx, "change effect", |ev| {
-                ev.set_effect(new_effect.clone());
-            });
-            changed = true;
-        }
+            if editable_combo(
+                ui,
+                "edit_effect",
+                &mut state.effect_buf,
+                catalog.get("grid-col-effect").unwrap_or("Effect"),
+                effect_w,
+                doc.script(),
+                autocomplete_effects,
+            ) {
+                let new_effect = state.effect_buf.clone();
+                commit_field_for_selection(doc, line_idx, "change effect", |ev| {
+                    ev.set_effect(new_effect.clone());
+                });
+                changed = true;
+            }
 
-        // Max line length number only (matches Aegisub's "23" readout).
-        if state.last_max_len != Some(max_line_len) {
-            state.max_len_buf.clear();
-            let _ = write!(state.max_len_buf, "{max_line_len}");
-            state.last_max_len = Some(max_line_len);
-        }
-        ui.add_enabled(
-            false,
-            TextEdit::singleline(&mut state.max_len_buf)
-                .desired_width(len_box_w)
-                .align(egui::Align2::CENTER_CENTER),
-        )
-        .on_hover_text("Maximum line length (characters)");
-    });
+            // Max line length readout with full 4-side border and small right margin.
+            if state.last_max_len != Some(max_line_len) {
+                state.max_len_buf.clear();
+                let _ = write!(state.max_len_buf, "{max_line_len}");
+                state.last_max_len = Some(max_line_len);
+            }
+            let (box_rect, box_resp) =
+                ui.allocate_exact_size(Vec2::new(len_box_w, 20.0), egui::Sense::hover());
+            let bp = ui.painter();
+            bp.rect_filled(box_rect, 2.0, rgba(palette.panel_bg));
+            bp.rect_stroke(
+                box_rect,
+                2.0,
+                Stroke::new(1.0, rgba(palette.border)),
+                egui::StrokeKind::Inside,
+            );
+            bp.text(
+                box_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                &state.max_len_buf,
+                FontId::proportional(11.5),
+                rgba(palette.text_secondary),
+            );
+            let _ = box_resp.on_hover_text("Maximum line length (characters)");
+            ui.add_space(4.0);
+        },
+    );
 
     // ── Row 2 (Aegisub 3.5.1): Layer spin box | Start | End | Duration | Margin L R V
     ui.horizontal(|ui| {

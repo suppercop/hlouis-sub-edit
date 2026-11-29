@@ -49,6 +49,8 @@ pub struct GeneralPrefs {
     pub undo_levels: u32,
     /// Maximum undo/redo history memory in MiB (default 256 MiB; always retains last N steps).
     pub undo_memory_mb: u32,
+    /// Save automatically on close when the script already has a file path (untitled still asks).
+    pub save_on_close: bool,
 }
 
 impl Default for GeneralPrefs {
@@ -59,6 +61,7 @@ impl Default for GeneralPrefs {
             max_recent_files: 16,
             undo_levels: 200,
             undo_memory_mb: 256,
+            save_on_close: true,
         }
     }
 }
@@ -655,8 +658,11 @@ impl AppSettings {
         push_bool(&mut out, self.general.check_for_updates);
         let _ = write!(
             out,
-            ",\n    \"max_recent_files\": {},\n    \"undo_levels\": {},\n    \"undo_memory_mb\": {}\n  }},\n  \"appearance\": {{\n    \"theme_mode\": \"",
-            self.general.max_recent_files, self.general.undo_levels, self.general.undo_memory_mb
+            ",\n    \"max_recent_files\": {},\n    \"undo_levels\": {},\n    \"undo_memory_mb\": {},\n    \"save_on_close\": {}\n  }},\n  \"appearance\": {{\n    \"theme_mode\": \"",
+            self.general.max_recent_files,
+            self.general.undo_levels,
+            self.general.undo_memory_mb,
+            self.general.save_on_close
         );
         out.push_str(match self.appearance.theme_mode {
             ThemeMode::System => "System",

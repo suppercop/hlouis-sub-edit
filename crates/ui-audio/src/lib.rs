@@ -92,6 +92,7 @@ pub enum AudioPanelAction {
     SelectionChanged(TimeRangeMs),
     PlayRange(TimeRangeMs),
     KaraokeCommit,
+    KaraokeCancel,
 }
 
 /// Active magnetic snap target shown while dragging a timing boundary.
@@ -155,6 +156,7 @@ pub struct AudioPanelState {
     pub volume: f32,
     pub link_zoom_volume: bool,
     pub play_cursor_ms: Option<i64>,
+    pub user_scrolled_during_playback: bool,
     pub video_marker_ms: Option<i64>,
     pub active_selection: TimeRangeMs,
     pub inactive_spans: Vec<TimeRangeMs>,
@@ -229,6 +231,7 @@ impl AudioPanelState {
             volume: 1.2,
             link_zoom_volume: true,
             play_cursor_ms: None,
+            user_scrolled_during_playback: false,
             video_marker_ms: None,
             active_selection: TimeRangeMs {
                 start_ms: 0,
@@ -1729,6 +1732,9 @@ pub fn show_audio_panel(
                             (state.viewport.scroll_ms + delta_ms).clamp(0.0, max_scroll);
                         state.viewport.scroll_ms = next_scroll;
                         state.viewport.target_scroll_ms = next_scroll;
+                        if state.play_cursor_ms.is_some() {
+                            state.user_scrolled_during_playback = true;
+                        }
                     }
                 }
             }
@@ -1810,9 +1816,33 @@ pub fn show_audio_panel(
                     continue;
                 }
                 let sx = snap_px(rect.left() + m.x, ppp);
-                let col = role_color(m.role, palette);
+                let is_on_kf = |ms: i64| -> bool {
+                    let kfs = &markers.keyframes_ms;
+                    if kfs.is_empty() {
+                        return false;
+                    }
+                    let pos = kfs.partition_point(|&k| k < ms);
+                    let d_right = kfs.get(pos).map_or(i64::MAX, |&k| (k - ms).abs());
+                    let d_left = pos
+                        .checked_sub(1)
+                        .and_then(|i| kfs.get(i))
+                        .map_or(i64::MAX, |&k| (k - ms).abs());
+                    d_right.min(d_left) <= 15
+                };
+                let snapped_to_kf = match m.role {
+                    ColorRole::SelectionStartMarker => is_on_kf(state.active_selection.start_ms),
+                    ColorRole::SelectionEndMarker => is_on_kf(state.active_selection.end_ms),
+                    _ => false,
+                };
+                let col = if snapped_to_kf {
+                    Color32::from_rgb(230, 64, 245)
+                } else {
+                    role_color(m.role, palette)
+                };
                 let w = if m.role == ColorRole::PlayCursor {
                     thin_w
+                } else if snapped_to_kf {
+                    (2.5 / ppp.max(0.5)).max(2.0)
                 } else {
                     edge_w
                 };
@@ -2080,19 +2110,80 @@ pub fn show_audio_panel(
                 state.active_snap_hint = None;
             }
 
-            // 2b. Karaoke syllable bar (visible when Karaoke mode is active): shows each
-            //     syllable aligned to its [start_ms, end_ms] span; clicking selects & plays it.
+            // 2b. Karaoke syllable bar (Aegisub-style `[✕][✓] | ta | da | bou | tto |` under audio):
+            //     Cancel/Accept on the left, clickable syllables with blue dividers; clicking between
+            //     letters in the active syllable splits it at that exact letter boundary.
             if kara_bar_h > 0.0
                 && let Some(k) = karaoke.as_deref_mut()
             {
+                let is_light_pal = u16::from(palette.grid_bg.r)
+                    + u16::from(palette.grid_bg.g)
+                    + u16::from(palette.grid_bg.b)
+                    > 384;
                 let (kbar_rect, kbar_resp) =
                     ui.allocate_exact_size(Vec2::new(canvas_w, kara_bar_h), Sense::click());
                 let kp = ui.painter_at(kbar_rect);
-                kp.rect_filled(kbar_rect, 0.0, Color32::from_rgb(24, 28, 38));
-                kp.line_segment(
-                    [kbar_rect.left_top(), kbar_rect.right_top()],
-                    Stroke::new(1.0, Color32::from_rgb(72, 82, 102)),
+                let bar_bg = if is_light_pal {
+                    Color32::from_rgb(252, 253, 255)
+                } else {
+                    Color32::from_rgb(24, 28, 38)
+                };
+                let bar_border = if is_light_pal {
+                    Color32::from_rgb(180, 192, 208)
+                } else {
+                    Color32::from_rgb(72, 82, 102)
+                };
+                kp.rect_filled(kbar_rect, 0.0, bar_bg);
+                kp.rect_stroke(
+                    kbar_rect,
+                    0.0,
+                    Stroke::new(1.0, bar_border),
+                    egui::StrokeKind::Inside,
                 );
+                // Left-side [✕] Cancel and [✓] Accept buttons inside the syllable bar (matching Aegisub).
+                let cancel_r = Rect::from_min_size(
+                    Pos2::new(kbar_rect.left() + 2.0, kbar_rect.top() + 2.0),
+                    Vec2::new(18.0, (kara_bar_h - 4.0).max(12.0)),
+                );
+                let accept_r = Rect::from_min_size(
+                    Pos2::new(cancel_r.right() + 2.0, kbar_rect.top() + 2.0),
+                    Vec2::new(18.0, (kara_bar_h - 4.0).max(12.0)),
+                );
+                kp.rect_stroke(
+                    cancel_r,
+                    2.0,
+                    Stroke::new(1.0, bar_border),
+                    egui::StrokeKind::Inside,
+                );
+                kp.text(
+                    cancel_r.center(),
+                    Align2::CENTER_CENTER,
+                    "✕",
+                    FontId::proportional(11.0),
+                    Color32::from_rgb(212, 68, 68),
+                );
+                kp.rect_stroke(
+                    accept_r,
+                    2.0,
+                    Stroke::new(1.0, bar_border),
+                    egui::StrokeKind::Inside,
+                );
+                kp.text(
+                    accept_r.center(),
+                    Align2::CENTER_CENTER,
+                    "✓",
+                    FontId::proportional(11.0),
+                    Color32::from_rgb(46, 168, 72),
+                );
+                if kbar_resp.clicked()
+                    && let Some(cp) = kbar_resp.interact_pointer_pos()
+                {
+                    if cancel_r.contains(cp) {
+                        action = Some(AudioPanelAction::KaraokeCancel);
+                    } else if accept_r.contains(cp) {
+                        action = Some(AudioPanelAction::KaraokeCommit);
+                    }
+                }
                 let active_syl = k.active_syllable();
                 let syl_count = k.syllable_count();
                 let mut clicked_syl: Option<(usize, i64, i64)> = None;
@@ -2156,11 +2247,69 @@ pub fn show_audio_panel(
                     }
                 }
                 if let Some((idx, s_ms, e_ms)) = clicked_syl {
-                    k.set_active_syllable(idx);
-                    action = Some(AudioPanelAction::PlayRange(TimeRangeMs {
-                        start_ms: s_ms,
-                        end_ms: e_ms,
-                    }));
+                    if idx == active_syl
+                        && let Some(cp) = click_pos
+                        && let Some(syl) = k.syllable(idx)
+                    {
+                        let chars = syl.text.chars().count();
+                        let x0 = (kbar_rect.left() + state.viewport.ms_to_x(syl.start_ms))
+                            .clamp(kbar_rect.left(), kbar_rect.right());
+                        let x1 = (kbar_rect.left() + state.viewport.ms_to_x(syl.end_ms))
+                            .clamp(kbar_rect.left(), kbar_rect.right());
+                        let w = (x1 - x0).max(1.0);
+                        let frac = ((cp.x - x0) / w).clamp(0.0, 1.0);
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let split_char = (frac * chars as f32).round() as usize;
+                        if chars >= 2 && split_char >= 1 && split_char < chars {
+                            let _ = k.split_at(idx, split_char);
+                            if let Some((ns, ne)) = k.play_syllable_range(idx) {
+                                action = Some(AudioPanelAction::PlayRange(TimeRangeMs {
+                                    start_ms: ns,
+                                    end_ms: ne,
+                                }));
+                            }
+                        } else {
+                            action = Some(AudioPanelAction::PlayRange(TimeRangeMs {
+                                start_ms: s_ms,
+                                end_ms: e_ms,
+                            }));
+                        }
+                    } else {
+                        k.set_active_syllable(idx);
+                        action = Some(AudioPanelAction::PlayRange(TimeRangeMs {
+                            start_ms: s_ms,
+                            end_ms: e_ms,
+                        }));
+                    }
+                }
+                // Next / Previous syllable keys (Left / Right) when not typing in a text field.
+                if !ui.ctx().egui_wants_keyboard_input() && syl_count > 0 {
+                    let (prev_k, next_k) = ui.input(|i| {
+                        let no_mod = !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.shift;
+                        (
+                            no_mod && i.key_pressed(egui::Key::ArrowLeft),
+                            no_mod && i.key_pressed(egui::Key::ArrowRight),
+                        )
+                    });
+                    if prev_k && active_syl > 0 {
+                        let nidx = active_syl - 1;
+                        k.set_active_syllable(nidx);
+                        if let Some((s, e)) = k.play_syllable_range(nidx) {
+                            action = Some(AudioPanelAction::PlayRange(TimeRangeMs {
+                                start_ms: s,
+                                end_ms: e,
+                            }));
+                        }
+                    } else if next_k && active_syl + 1 < syl_count {
+                        let nidx = active_syl + 1;
+                        k.set_active_syllable(nidx);
+                        if let Some((s, e)) = k.play_syllable_range(nidx) {
+                            action = Some(AudioPanelAction::PlayRange(TimeRangeMs {
+                                start_ms: s,
+                                end_ms: e,
+                            }));
+                        }
+                    }
                 }
             }
 
@@ -2225,6 +2374,10 @@ pub fn show_audio_panel(
                 #[allow(clippy::cast_possible_truncation)]
                 let new_start = (frac * total_dur) as i64;
                 state.viewport.scroll_ms = new_start.max(0) as f64;
+                state.viewport.target_scroll_ms = state.viewport.scroll_ms;
+                if state.play_cursor_ms.is_some() {
+                    state.user_scrolled_during_playback = true;
+                }
             }
         });
 
@@ -2543,11 +2696,18 @@ pub fn show_audio_panel(
                 let _ = k.join_range(active_syl, active_syl + 1);
             }
             if ui
-                .small_button("Commit \\k")
-                .on_hover_text("Write karaoke \\k timings to line")
+                .small_button("✓ Accept")
+                .on_hover_text("Accept and write karaoke \\k timings to line")
                 .clicked()
             {
                 action = Some(AudioPanelAction::KaraokeCommit);
+            }
+            if ui
+                .small_button("✕ Cancel")
+                .on_hover_text("Discard unaccepted karaoke timing changes")
+                .clicked()
+            {
+                action = Some(AudioPanelAction::KaraokeCancel);
             }
         }
         if audio_tool_button(

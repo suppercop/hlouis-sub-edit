@@ -290,6 +290,7 @@ fn close_dirty_save_existing_path_saves_and_closes() {
     let dest = dir.path().join("existing.ass");
 
     let mut app = dirty_app();
+    app.shell.settings.general.save_on_close = false;
     app.current_path = Some(dest.clone());
     "existing.ass".clone_into(&mut app.shell.script_name);
 
