@@ -1,12 +1,27 @@
 //! Small Win32 helpers: thread priority for background indexing, process CPU time for benches.
 
-use windows_sys::Win32::Foundation::FILETIME;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetVolumePathNameW,
+    OPEN_EXISTING,
+};
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Ioctl::{
+    DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+    STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
+};
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, GetProcessTimes, SetThreadPriority,
-    THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_IDLE,
+    GetCurrentProcess, GetCurrentThread, GetProcessTimes, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+    ProcessPowerThrottling, SetProcessInformation, SetThreadInformation, SetThreadPriority,
+    THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+    THREAD_POWER_THROTTLING_STATE, THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_IDLE,
+    ThreadPowerThrottling,
 };
 
 /// Scheduling class for a background worker thread.
@@ -29,6 +44,111 @@ pub fn set_current_thread_priority(p: ThreadPriority) -> bool {
     // SAFETY: `GetCurrentThread` returns a pseudo-handle that is always valid for the caller and
     // needs no closing; `SetThreadPriority` only reads it.
     unsafe { SetThreadPriority(GetCurrentThread(), level) != 0 }
+}
+
+/// Requests `EcoQoS` for the calling background thread, or `HighQoS` for the calling UI thread.
+#[must_use]
+pub fn set_current_thread_eco_qos(eco: bool) -> bool {
+    let state = THREAD_POWER_THROTTLING_STATE {
+        Version: THREAD_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: THREAD_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: if eco {
+            THREAD_POWER_THROTTLING_EXECUTION_SPEED
+        } else {
+            0
+        },
+    };
+    // SAFETY: the current thread pseudo-handle is valid and the state lives through the call.
+    unsafe {
+        SetThreadInformation(
+            GetCurrentThread(),
+            ThreadPowerThrottling,
+            (&raw const state).cast(),
+            u32::try_from(std::mem::size_of_val(&state)).unwrap_or(0),
+        ) != 0
+    }
+}
+
+/// Requests `HighQoS` for the application's process. Individual worker threads can opt into `EcoQoS`.
+#[must_use]
+pub fn set_current_process_high_qos() -> bool {
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: the current process pseudo-handle is valid and the state lives through the call.
+    unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            (&raw const state).cast(),
+            u32::try_from(std::mem::size_of_val(&state)).unwrap_or(0),
+        ) != 0
+    }
+}
+
+/// Allow concurrent sequential reads only if Windows reports no seek penalty on the volume.
+pub(crate) fn has_no_seek_penalty(path: &Path) -> bool {
+    const SLASH: u16 = b'\\' as u16;
+    const COLON: u16 = b':' as u16;
+    const QUESTION: u16 = b'?' as u16;
+    // An unsupported volume, a network path or an unreadable property uses serial indexing.
+    let Ok(path) = path.canonicalize() else {
+        return false;
+    };
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut root = [0_u16; 260];
+    // SAFETY: both buffers are live, and the input is NUL-terminated.
+    if unsafe { GetVolumePathNameW(path.as_ptr(), root.as_mut_ptr(), 260) } == 0 {
+        return false;
+    }
+    let root = &root[..root.iter().position(|&c| c == 0).unwrap_or(root.len())];
+    let drive = match root {
+        [letter, COLON, SLASH] | [SLASH, SLASH, QUESTION, SLASH, letter, COLON, SLASH] => *letter,
+        _ => return false,
+    };
+    let volume = [SLASH, SLASH, u16::from(b'.'), SLASH, drive, COLON, 0]; // \\.\X:
+    // SAFETY: volume is NUL-terminated. Zero access suffices for a storage property query.
+    let handle = unsafe {
+        CreateFileW(
+            volume.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let query = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        AdditionalParameters: [0],
+    };
+    let mut result = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+    let mut written = 0;
+    let size = u32::try_from(std::mem::size_of_val(&result)).unwrap_or(0);
+    // SAFETY: handle and all buffers are valid for this synchronous IOCTL. Close our handle
+    // exactly once after the call returns.
+    let ok = unsafe {
+        let ok = DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            u32::try_from(std::mem::size_of_val(&query)).unwrap_or(0),
+            (&raw mut result).cast(),
+            size,
+            &raw mut written,
+            std::ptr::null_mut(),
+        );
+        CloseHandle(handle);
+        ok
+    };
+    ok != 0 && written >= size && !result.IncursSeekPenalty
 }
 
 fn filetime_100ns(ft: FILETIME) -> u64 {

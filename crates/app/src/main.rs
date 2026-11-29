@@ -138,6 +138,9 @@ fn is_media(p: &Path) -> bool {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Treat an unsupported QoS API as a scheduling hint failure. Startup can continue.
+    let _ = media::set_current_process_high_qos();
+    let _ = media::set_current_thread_eco_qos(false);
     // Command line: any mix of video / audio / subtitle paths; media first, subtitles last so the
     // video is already opening when the script loads.
     let mut files: Vec<PathBuf> = std::env::args_os()

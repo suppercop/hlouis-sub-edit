@@ -17,8 +17,7 @@ pub enum GateState {
     Failed(String),
 }
 
-/// Hand-off between the index worker (which builds the audio index before the video index) and
-/// the audio decoder of the same file.
+/// Hand-off between the audio index worker and the audio decoder of the same file.
 #[derive(Debug, Default)]
 pub struct AudioGate(Mutex<Option<GateState>>);
 

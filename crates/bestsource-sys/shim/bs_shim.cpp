@@ -4,6 +4,7 @@
 #include "bs_shim.h"
 
 #include <cstdio>
+#include <cstdarg>
 #include <cstring>
 #include <algorithm>
 #include <exception>
@@ -143,6 +144,26 @@ struct PartialIndexData {
 
 thread_local PartialIndexData *g_partial_sink = nullptr;
 thread_local bool g_abort_on_cache_miss = false;
+thread_local const AVFormatContext *g_stream_probe = nullptr;
+
+void BestSourceLog(void *Object, int Level, const char *Format, va_list Args) {
+    // FFmpeg emits this warning on the format context, not an AVStream. Scope the
+    // filter to our probe and use the reported stream index to identify attachments.
+    constexpr char MissingParameters[] = "Could not find codec parameters for stream %d (";
+    if (Level == AV_LOG_WARNING && g_stream_probe && Object == g_stream_probe &&
+        std::strncmp(Format, MissingParameters, sizeof(MissingParameters) - 1) == 0) {
+        va_list Copy;
+        va_copy(Copy, Args);
+        const unsigned Stream = va_arg(Copy, unsigned);
+        va_end(Copy);
+        if (Stream < g_stream_probe->nb_streams) {
+            const AVCodecParameters *Codec = g_stream_probe->streams[Stream]->codecpar;
+            if (Codec->codec_type == AVMEDIA_TYPE_ATTACHMENT && Codec->codec_id == AV_CODEC_ID_NONE)
+                return;
+        }
+    }
+    av_log_default_callback(Object, Level, Format, Args);
+}
 
 struct ScopedPartialHook {
     PartialIndexData *Prev;
@@ -159,6 +180,16 @@ struct ScopedCacheOnlyGuard {
 } // namespace
 
 namespace bs_shim_hooks {
+int ProbeStreamInfo(AVFormatContext *Format) {
+    static std::once_flag LogInstalled;
+    std::call_once(LogInstalled, [] { av_log_set_callback(BestSourceLog); });
+    const AVFormatContext *Previous = g_stream_probe;
+    g_stream_probe = Format;
+    const int Result = avformat_find_stream_info(Format, nullptr);
+    g_stream_probe = Previous;
+    return Result;
+}
+
 void OnFrameIndexed(int64_t pts, bool keyframe) noexcept {
     if (PartialIndexData *Sink = g_partial_sink) {
         try {

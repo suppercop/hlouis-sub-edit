@@ -2,12 +2,14 @@
 
 use crate::bestsource::{BestSourceAudio, BestSourceOptions, BestSourceProvider, track_types};
 use crate::ffi::bestsource::PartialIndex;
-use crate::ffi::win::{ThreadPriority, set_current_thread_priority};
+use crate::ffi::win::{
+    ThreadPriority, has_no_seek_penalty, set_current_thread_eco_qos, set_current_thread_priority,
+};
 use crate::index_store::IndexStore;
 use crate::quick::QuickVideo;
 use crate::{FfmsVideo, MediaError, VideoInfo};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -225,7 +227,7 @@ pub struct HybridOptions {
     pub bestsource: BestSourceOptions,
     /// Audio stream index (`< 0` = n-th audio track, `-1` = first).
     pub audio_track: i32,
-    /// Whether to index the audio track after video indexing finishes (`true` by default).
+    /// Whether to index the audio track as part of opening the video (`true` by default).
     pub index_audio: bool,
     /// Persistent cache; when it already holds an index the exact path opens directly.
     pub store: Option<IndexStore>,
@@ -264,14 +266,39 @@ pub struct IndexProgress {
     pub eta: Option<Duration>,
 }
 
-const PHASE_VIDEO: u8 = 0;
-const PHASE_AUDIO: u8 = 1;
-
-struct Shared {
-    phase: AtomicU8,
+struct PhaseProgress {
     cur: AtomicI64,
     total: AtomicI64,
     phase_started: Mutex<Instant>,
+}
+
+impl PhaseProgress {
+    fn new() -> Self {
+        Self {
+            cur: AtomicI64::new(0),
+            total: AtomicI64::new(0),
+            phase_started: Mutex::new(Instant::now()),
+        }
+    }
+
+    fn start(&self) {
+        *self
+            .phase_started
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    }
+
+    fn update(&self, cur: i64, total: i64) {
+        if cur != i64::MAX {
+            self.cur.store(cur, Ordering::Relaxed);
+            self.total.store(total, Ordering::Relaxed);
+        }
+    }
+}
+
+struct Shared {
+    audio: PhaseProgress,
+    video: PhaseProgress,
 }
 
 enum AudioResult {
@@ -282,14 +309,13 @@ enum AudioResult {
 
 /// Instant open + progressive exact seeking + frame-exact switch:
 ///
-/// 1. Frames come immediately from [`QuickVideo`] (or `FFMS2`) while `BestSource` indexes audio and
-///    then the video track on a below-normal-priority worker thread.
+/// 1. Frames come immediately from [`QuickVideo`] (or `FFMS2`) while `BestSource` indexes on
+///    below-normal-priority workers.
 /// 2. Frames already covered by the partial index are decoded frame-accurately right away via the
 ///    shared [`PartialIndex`]; unindexed frames seek approximately.
-/// 3. The background worker indexes the AUDIO track first, so playback audio can start while the
-///    video index is still building; it lands in the persistent [`IndexStore`] and is picked up
-///    by [`Self::poll_audio`].
-/// 4. When video indexing finishes afterwards, [`Self::poll_upgrade`] swaps seamlessly to
+/// 3. Audio and video can overlap on a fast local volume. On other volumes audio is indexed first.
+///    It lands in the persistent [`IndexStore`] and is picked up by [`Self::poll_audio`].
+/// 4. Once both passes finish, [`Self::poll_upgrade`] swaps seamlessly to
 ///    [`BestSourceProvider`].
 /// 5. Any `BestSource` / `QuickVideo` error falls back cleanly with a visible message.
 pub struct HybridVideo {
@@ -343,10 +369,8 @@ impl HybridVideo {
         }
 
         let progress = Arc::new(Shared {
-            phase: AtomicU8::new(PHASE_VIDEO),
-            cur: AtomicI64::new(0),
-            total: AtomicI64::new(0),
-            phase_started: Mutex::new(Instant::now()),
+            audio: PhaseProgress::new(),
+            video: PhaseProgress::new(),
         });
         let bg_cancel = Arc::new(AtomicBool::new(false));
         let mut cached_audio: Option<BestSourceAudio> = None;
@@ -383,9 +407,6 @@ impl HybridVideo {
         let (vtx, vrx) = mpsc::channel();
         let (atx, arx) = mpsc::channel();
         let index_audio = opts.index_audio;
-        if index_audio && cached_audio.is_none() {
-            progress.phase.store(PHASE_AUDIO, Ordering::Relaxed);
-        }
         let worker = spawn_index_worker(WorkerArgs {
             path: path.to_path_buf(),
             bs_opts,
@@ -454,7 +475,6 @@ impl HybridVideo {
                         audio_status = AudioState::NoAudio;
                     }
                     Ok(_) => {
-                        progress.phase.store(PHASE_AUDIO, Ordering::Relaxed);
                         let (atx, arx) = mpsc::channel();
                         worker = Some(spawn_index_worker(WorkerArgs {
                             path: path.to_path_buf(),
@@ -532,19 +552,20 @@ impl HybridVideo {
         if !self.is_indexing() {
             return None;
         }
-        let phase = match self.progress.phase.load(Ordering::Relaxed) {
-            PHASE_AUDIO => IndexPhase::Audio,
-            _ => IndexPhase::Video,
-        };
-        let cur = self.progress.cur.load(Ordering::Relaxed);
-        let tot = self.progress.total.load(Ordering::Relaxed);
+        let (phase, progress) =
+            if self.audio_pending.is_some() && matches!(self.audio_status, AudioState::Pending) {
+                (IndexPhase::Audio, &self.progress.audio)
+            } else {
+                (IndexPhase::Video, &self.progress.video)
+            };
+        let cur = progress.cur.load(Ordering::Relaxed);
+        let tot = progress.total.load(Ordering::Relaxed);
         let fraction = if tot > 0 {
             (cur as f64 / tot as f64).clamp(0.0, 1.0)
         } else {
             0.0
         };
-        let elapsed = self
-            .progress
+        let elapsed = progress
             .phase_started
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -561,8 +582,7 @@ impl HybridVideo {
         })
     }
 
-    /// Non-blocking: switches to `BestSource` as soon as video indexing finishes (before audio
-    /// indexing finishes).
+    /// Non-blocking: switches to `BestSource` when the worker publishes the exact video index.
     pub fn poll_upgrade(&mut self) -> UpgradeStatus {
         if let Some(err) = self.runtime_fallback_error.take() {
             return UpgradeStatus::Failed(err);
@@ -588,7 +608,7 @@ impl HybridVideo {
                 UpgradeStatus::Switched
             }
             Ok(Err(e)) => {
-                // Audio was indexed first and is independent: keep whatever it produced.
+                // The audio index is independent and can still be used.
                 self.video_pending = None;
                 self.join_worker_if_idle();
                 return UpgradeStatus::Failed(e);
@@ -832,17 +852,6 @@ struct WorkerArgs {
     atx: mpsc::Sender<AudioResult>,
 }
 
-fn begin_phase(progress: &Shared, phase: u8) {
-    progress.phase.store(phase, Ordering::Relaxed);
-    progress.cur.store(0, Ordering::Relaxed);
-    progress.total.store(0, Ordering::Relaxed);
-    *progress
-        .phase_started
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = Instant::now();
-}
-
-/// Audio phase (runs FIRST so playback audio can start while the video index is still building).
 fn run_audio_phase(args: &WorkerArgs) {
     if args.skip_audio {
         return;
@@ -856,17 +865,12 @@ fn run_audio_phase(args: &WorkerArgs) {
             let _ = args.atx.send(AudioResult::NoAudio);
         }
         Ok(_) => {
-            begin_phase(&args.progress, PHASE_AUDIO);
+            args.progress.audio.start();
             let audio_res = BestSourceAudio::open_with_progress(
                 &args.path,
                 &args.audio_opts,
                 &args.bg_cancel,
-                |cur, tot| {
-                    if cur != i64::MAX {
-                        args.progress.cur.store(cur, Ordering::Relaxed);
-                        args.progress.total.store(tot, Ordering::Relaxed);
-                    }
-                },
+                |cur, tot| args.progress.audio.update(cur, tot),
             );
             match audio_res {
                 Ok(aud) => {
@@ -887,37 +891,66 @@ fn run_audio_phase(args: &WorkerArgs) {
     }
 }
 
+fn run_video_phase(args: &WorkerArgs) -> Option<Result<BestSourceProvider, MediaError>> {
+    if args.skip_video || args.bg_cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    args.progress.video.start();
+    let res = BestSourceProvider::open_with_partial_and_progress(
+        &args.path,
+        &args.bs_opts,
+        args.partial.as_ref(),
+        &args.bg_cancel,
+        |cur, tot| args.progress.video.update(cur, tot),
+    );
+    if res.is_ok()
+        && let Some(store) = &args.store
+    {
+        let _ = store.touch(&args.path);
+        let _ = store.enforce_limit_preserving(Some(&args.path));
+    }
+    Some(res)
+}
+
+fn set_index_priority(priority: ThreadPriority) {
+    let _ = set_current_thread_priority(priority);
+    // Older Windows versions can decline the QoS request. Use normal scheduling with
+    // the requested thread priority in that case.
+    let _ = set_current_thread_eco_qos(true);
+}
+
 fn spawn_index_worker(args: WorkerArgs) -> Result<JoinHandle<()>, MediaError> {
     std::thread::Builder::new()
         .name("bestsource-index".to_owned())
         .spawn(move || {
-            let _ = set_current_thread_priority(args.priority);
-            // Audio first: a failed audio index never blocks the video index.
-            run_audio_phase(&args);
-            if args.skip_video || args.bg_cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            begin_phase(&args.progress, PHASE_VIDEO);
-            let res = BestSourceProvider::open_with_partial_and_progress(
-                &args.path,
-                &args.bs_opts,
-                args.partial.as_ref(),
-                &args.bg_cancel,
-                |cur, tot| {
-                    if cur != i64::MAX {
-                        args.progress.cur.store(cur, Ordering::Relaxed);
-                        args.progress.total.store(tot, Ordering::Relaxed);
+            set_index_priority(args.priority);
+            let overlap = args.index_audio
+                && !args.skip_audio
+                && !args.skip_video
+                && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 8)
+                && has_no_seek_penalty(&args.path);
+            let video = if overlap {
+                std::thread::scope(|scope| {
+                    let audio = std::thread::Builder::new()
+                        .name("bestsource-audio-index".to_owned())
+                        .spawn_scoped(scope, || {
+                            set_index_priority(args.priority);
+                            run_audio_phase(&args);
+                        });
+                    // If Windows can't start a second worker, the existing worker does both.
+                    if audio.is_err() {
+                        run_audio_phase(&args);
                     }
-                },
-            );
-            if res.is_ok()
-                && let Some(store) = &args.store
-            {
-                let _ = store.touch(&args.path);
-                let _ = store.enforce_limit_preserving(Some(&args.path));
-            }
-            if let Some(vtx) = &args.vtx {
-                let _ = vtx.send(res);
+                    run_video_phase(&args)
+                })
+            } else {
+                run_audio_phase(&args);
+                run_video_phase(&args)
+            };
+            if let (Some(tx), Some(result)) = (&args.vtx, video) {
+                // Audio readiness reaches playback before the exact-video upgrade on either
+                // schedule. Progressive seeks can use the partial video index throughout.
+                let _ = tx.send(result);
             }
         })
         .map_err(|e| MediaError::BestSource(e.to_string()))

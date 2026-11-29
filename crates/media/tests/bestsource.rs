@@ -189,6 +189,143 @@ fn checksum(data: &[u8]) -> u64 {
 }
 
 #[test]
+fn bundled_codecs_seek_to_the_same_frames_as_linear_decode() {
+    if ffmpeg().is_none() {
+        return;
+    }
+    let dir = work_dir();
+    for (name, ext, encoder, format, extra) in [
+        ("avc", "mkv", "libopenh264", "yuv420p", &[][..]),
+        (
+            "hevc",
+            "mkv",
+            "libkvazaar",
+            "yuv420p",
+            // The pinned Windows encoder's SIMD path crashes on this tiny fixture.
+            &["-kvazaar-params", "cpuid=0,threads=1,owf=0,wpp=0"][..],
+        ),
+        (
+            "vp9",
+            "webm",
+            "libvpx-vp9",
+            "yuv420p",
+            &["-deadline", "realtime"][..],
+        ),
+        ("mpeg2", "ts", "mpeg2video", "yuv420p", &["-bf", "2"][..]),
+        (
+            "av1",
+            "mkv",
+            "libaom-av1",
+            "yuv420p10le",
+            &[
+                "-cpu-used",
+                "8",
+                "-c:a",
+                "libopus",
+                "-mapping_family",
+                "1",
+                "-color_primaries",
+                "bt2020",
+                "-color_trc",
+                "smpte2084",
+                "-colorspace",
+                "bt2020nc",
+            ][..],
+        ),
+    ] {
+        let path = dir.join(format!("codec-{name}.{ext}"));
+        let mut args = vec!["-f", "lavfi", "-i", "testsrc2=size=128x96:rate=25"];
+        if name == "av1" {
+            args.extend([
+                "-f",
+                "lavfi",
+                "-i",
+                "aevalsrc=0.1*sin(1000*t)|0.1*sin(900*t)|0.1*sin(800*t)|0.1*sin(60*t)|0.1*sin(600*t)|0.1*sin(500*t):s=48000:d=2:c=5.1",
+            ]);
+        }
+        args.extend([
+            "-frames:v",
+            "48",
+            "-c:v",
+            encoder,
+            "-pix_fmt",
+            format,
+            "-threads",
+            "2",
+            "-g",
+            "8",
+        ]);
+        args.extend(extra);
+        args.push(path.to_str().expect("utf8 path"));
+        run_ffmpeg(&args);
+
+        assert_codec_seek(&path, name, if name == "av1" { 10 } else { 8 });
+        if name == "av1" {
+            assert_opus_surround(&path);
+        }
+    }
+}
+
+fn assert_codec_seek(path: &Path, name: &str, bits: i32) {
+    let mut quick = QuickVideo::open(path, -1, 2).expect("first-frame decoder");
+    let mut seq = open_bs(path);
+    let mut seek = open_bs(path);
+    let mut pixels = Vec::new();
+    assert_eq!(seq.info().num_frames, 48, "{name}");
+    assert_eq!(seq.planar_format().bits, bits, "{name}");
+    let expected: Vec<_> = (0..48)
+        .map(|frame| {
+            let pts = seq
+                .decode_frame_into(frame, &mut pixels)
+                .expect("linear frame");
+            (pts, checksum(&pixels))
+        })
+        .collect();
+    quick
+        .decode_frame_into(0, &mut pixels)
+        .expect("quick first frame");
+    assert_eq!(checksum(&pixels), expected[0].1, "{name}");
+    for frame in [47, 8, 25, 1, 31, 0] {
+        let pts = seek
+            .decode_frame_into(frame, &mut pixels)
+            .expect("random frame");
+        assert_eq!(
+            (pts, checksum(&pixels)),
+            expected[frame],
+            "{name} frame {frame}"
+        );
+    }
+}
+
+fn assert_opus_surround(path: &Path) {
+    let mut audio =
+        BestSourceAudio::open_with_progress(path, &no_cache(), &AtomicBool::new(false), |_, _| {})
+            .expect("index Opus from AV1 clip");
+    let info = audio.audio_info();
+    assert_eq!(
+        (info.channels, info.bytes_per_sample, info.is_float),
+        (6, 4, true)
+    );
+    let frame_bytes = info.frame_bytes();
+    let mut pcm = Vec::new();
+    audio
+        .samples_into(24_000, 1024, &mut pcm)
+        .expect("seek Opus");
+    assert_eq!(pcm.len(), 1024 * frame_bytes);
+    for channel in 0..6 {
+        assert!(
+            pcm.chunks_exact(frame_bytes).any(|frame| {
+                let sample = frame[channel * 4..channel * 4 + 4]
+                    .try_into()
+                    .expect("sample bytes");
+                f32::from_le_bytes(sample).abs() > 0.0001
+            }),
+            "Opus channel {channel} is silent"
+        );
+    }
+}
+
+#[test]
 fn opens_generated_clip_with_expected_metadata() {
     let Some(clip) = cfr_clip() else { return };
     let v = open_bs(clip);
@@ -518,7 +655,7 @@ fn progressive_exact_seeking_matches_bestsource_and_switches_seamlessly() {
 }
 
 #[test]
-fn hybrid_video_indexes_audio_first_then_video_and_handles_no_audio() {
+fn hybrid_video_reports_audio_before_the_exact_upgrade_and_handles_no_audio() {
     let Some(cfr) = cfr_clip() else { return };
     let Some(vfr) = vfr_clip() else { return };
     let store_dir = work_dir().join("audio-first-store");
@@ -537,7 +674,7 @@ fn hybrid_video_indexes_audio_first_then_video_and_handles_no_audio() {
     assert_eq!(
         h.index_progress().map(|p| p.phase),
         Some(IndexPhase::Audio),
-        "audio must be indexed first"
+        "audio progress must be shown first"
     );
 
     let mut audio_ready = false;
@@ -558,7 +695,7 @@ fn hybrid_video_indexes_audio_first_then_video_and_handles_no_audio() {
                     video_switched = true;
                     assert_eq!(h.kind(), ProviderKind::BestSource);
                     assert!(h.is_frame_exact());
-                    // Audio is indexed before video, so it can never still be pending here.
+                    // Audio must be usable by the time video publishes its exact index.
                     assert!(
                         !matches!(h.poll_audio(), AudioUpgradeStatus::Pending),
                         "audio must be ready before the video upgrade"

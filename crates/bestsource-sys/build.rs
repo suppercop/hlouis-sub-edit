@@ -32,6 +32,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=HLOUIS_NATIVE_DIR");
     println!("cargo:rerun-if-changed=shim/bs_shim.cpp");
     println!("cargo:rerun-if-changed=shim/bs_shim.h");
+    println!("cargo:rerun-if-changed=shim/video_hash_avx2.cpp");
 
     let native = native_dir();
     let src = native.join("src");
@@ -84,9 +85,10 @@ fn main() {
         .include(&xxh)
         .include(&include)
         .include("shim");
-    for f in ["bsshared.cpp", "gpuhash.cpp", "tracklist.cpp"] {
+    for f in ["bsshared.cpp", "gpuhash.cpp"] {
         build.file(bs.join(f));
     }
+    build.file(patch_tracklist(&bs.join("tracklist.cpp"), &out_dir));
     build.file(&patched_audio);
     build.file(&patched_video);
     for f in [
@@ -100,6 +102,19 @@ fn main() {
     }
     build.file("shim/bs_shim.cpp");
     build.compile("bestsource_shim");
+
+    // Only this translation unit may emit AVX2. The patched caller checks FFmpeg's
+    // runtime CPU flags before entering it, including OS support for saving YMM state.
+    cc::Build::new()
+        .cpp(true)
+        .std("c++17")
+        .flag("/arch:AVX2")
+        .define("XXH_INLINE_ALL", None)
+        .define("XXH_VECTOR", "XXH_AVX2")
+        .include(&xxh)
+        .include(&include)
+        .file("shim/video_hash_avx2.cpp")
+        .compile("bestsource_video_hash_avx2");
 
     println!("cargo:rustc-link-search=native={}", lib.display());
     for l in ["avformat", "avcodec", "avutil", "swscale"] {
@@ -118,6 +133,32 @@ fn patch_once(src: &mut String, anchor: &str, replacement: &str, label: &str) {
     *src = src.replacen(anchor, replacement, 1);
 }
 
+fn patch_stream_probe(text: &mut String, include: &str) {
+    patch_once(
+        text,
+        include,
+        &format!(
+            "{include}\n\nnamespace bs_shim_hooks {{\nint ProbeStreamInfo(AVFormatContext *format);\n}}"
+        ),
+        "stream probe hook declaration",
+    );
+    patch_once(
+        text,
+        "avformat_find_stream_info(FormatContext, nullptr)",
+        "bs_shim_hooks::ProbeStreamInfo(FormatContext)",
+        "stream probe hook",
+    );
+}
+
+fn patch_tracklist(src_path: &Path, out_dir: &Path) -> PathBuf {
+    println!("cargo:rerun-if-changed={}", src_path.display());
+    let mut text = std::fs::read_to_string(src_path).expect("read tracklist.cpp");
+    patch_stream_probe(&mut text, "#include \"tracklist.h\"");
+    let out = out_dir.join("tracklist.cpp");
+    std::fs::write(&out, text).expect("write patched tracklist.cpp");
+    out
+}
+
 fn patch_videosource(src_path: &Path, out_dir: &Path) -> PathBuf {
     let mut text = std::fs::read_to_string(src_path)
         .expect("read videosource.cpp")
@@ -126,8 +167,14 @@ fn patch_videosource(src_path: &Path, out_dir: &Path) -> PathBuf {
     patch_once(
         &mut text,
         "#include \"version.h\"",
-        "#include \"version.h\"\n\nnamespace bs_shim_hooks {\nvoid OnFrameIndexed(int64_t pts, bool keyframe) noexcept;\nbool ShouldAbortOnCacheMiss() noexcept;\n}",
+        "#include \"version.h\"\n\nextern \"C\" {\n#include <libavutil/cpu.h>\n}\n\nnamespace bs_shim_hooks {\nvoid OnFrameIndexed(int64_t pts, bool keyframe) noexcept;\nbool ShouldAbortOnCacheMiss() noexcept;\nuint64_t HashVideoPlanesAvx2(const AVFrame *frame, const int *sample_sizes, int planes, int chroma_w, int chroma_h);\n}",
         "videosource hooks decl",
+    );
+    patch_once(
+        &mut text,
+        "    XXH3_state_t *hctx = XXH3_createState();",
+        "    if (av_get_cpu_flags() & AV_CPU_FLAG_AVX2) {\n        const uint64_t Hash = bs_shim_hooks::HashVideoPlanesAvx2(Frame, SampleSize, NumPlanes, desc->log2_chroma_w, desc->log2_chroma_h);\n        static_assert(sizeof(Result) == sizeof(Hash));\n        memcpy(Result.data(), &Hash, sizeof(Hash));\n        return Result;\n    }\n\n    XXH3_state_t *hctx = XXH3_createState();",
+        "videosource runtime AVX2 frame hashing",
     );
     patch_once(
         &mut text,
@@ -153,6 +200,7 @@ fn patch_videosource(src_path: &Path, out_dir: &Path) -> PathBuf {
         "    for (const auto &FI : Index.Frames)\n        if (!av_pix_fmt_desc_get(static_cast<AVPixelFormat>(FI.Format)) || FI.Width <= 0 || FI.Height <= 0 || FI.RepeatPict < 0)\n            return false;",
         "videosource repeat_pict check",
     );
+    patch_stream_probe(&mut text, "#include \"version.h\"");
 
     let out = out_dir.join("videosource.cpp");
     std::fs::write(&out, text).expect("write patched videosource.cpp");
@@ -182,6 +230,7 @@ fn patch_audiosource(src_path: &Path, out_dir: &Path) -> PathBuf {
         "        int DictSize = ReadInt(F);\n        if (DictSize < 0 || DictSize > 0xFF)\n            return false;",
         "audiosource dict size check",
     );
+    patch_stream_probe(&mut text, "#include \"version.h\"");
 
     let out = out_dir.join("audiosource.cpp");
     std::fs::write(&out, text).expect("write patched audiosource.cpp");

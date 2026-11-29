@@ -22,16 +22,7 @@ fn make_clip(dir: &Path, name: &str, with_audio: bool) -> Option<PathBuf> {
             "sine=frequency=440:sample_rate=48000:duration=4",
         ]);
     }
-    cmd.args([
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-g",
-        "25",
-        "-pix_fmt",
-        "yuv420p",
-    ]);
+    cmd.args(["-c:v", "libopenh264", "-g", "25", "-pix_fmt", "yuv420p"]);
     if with_audio {
         cmd.args(["-c:a", "aac", "-shortest"]);
     }

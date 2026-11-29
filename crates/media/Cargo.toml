@@ -8,7 +8,7 @@ license.workspace = true
 bestsource-sys = { path = "../bestsource-sys" }
 ffms2-sys = { path = "../ffms2-sys" }
 thiserror.workspace = true
-windows-sys.workspace = true
+windows-sys = { workspace = true, features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl"] }
 
 [dev-dependencies]
 criterion.workspace = true

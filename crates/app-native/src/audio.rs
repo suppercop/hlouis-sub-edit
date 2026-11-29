@@ -131,7 +131,7 @@ fn decode_thread(
     }
 
     let mut audio = if let Some(gate) = gate {
-        // The index worker builds the exact AUDIO index first (then video); wait for it.
+        // Wait for the exact audio index shared with the video worker.
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(());
