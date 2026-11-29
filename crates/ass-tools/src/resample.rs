@@ -303,7 +303,9 @@ pub fn resample_resolution(
     let mut state = compute_state(src_x, src_y, opts);
     state.color_conv = resolve_color_converter(script, opts);
 
-    let ev_cap = script.events_section().map_or(0, |s| s.entries.len());
+    let ev_cap = script
+        .events_section()
+        .map_or(0, ass_core::EventsSection::event_count);
     let st_cap = script.styles_section().map_or(0, |s| s.entries.len());
     let mut cmds = Vec::with_capacity(ev_cap + st_cap + 6);
     let width_str = opts.dest_x.to_string();

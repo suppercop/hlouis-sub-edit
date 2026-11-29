@@ -744,10 +744,12 @@ fn build_ass_script(
 
     indexed_events.sort_by_key(|&(ro, seq, _)| (ro, seq));
     let events_sec = script.ensure_events_section_mut();
-    events_sec.entries = indexed_events
-        .into_iter()
-        .map(|(_, _, ev)| EventEntry::Event(ev))
-        .collect();
+    events_sec.set_entries(
+        indexed_events
+            .into_iter()
+            .map(|(_, _, ev)| EventEntry::Event(ev))
+            .collect(),
+    );
     script
 }
 
@@ -803,7 +805,7 @@ fn build_text_script(packets: &[RawSubPacket], warnings: &mut Vec<String>) -> Sc
         ));
     }
 
-    script.ensure_events_section_mut().entries = entries;
+    script.ensure_events_section_mut().set_entries(entries);
     script
 }
 

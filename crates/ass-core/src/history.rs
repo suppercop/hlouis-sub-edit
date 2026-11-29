@@ -402,43 +402,17 @@ fn apply_time_changes(
     changes: &[EventTimeChange],
     forward: bool,
 ) -> Result<(), AssError> {
-    if sec.refresh_all_events_cache() {
-        for ch in changes {
-            let Some(crate::model::EventEntry::Event(ev)) = sec.entries.get_mut(ch.index) else {
-                return Err(AssError::EventIndexOutOfRange(ch.index));
-            };
-            let (s, e) = if forward {
-                (ch.after_start, ch.after_end)
-            } else {
-                (ch.before_start, ch.before_end)
-            };
-            ev.set_start(s);
-            ev.set_end(e);
-        }
-        return Ok(());
-    }
-
-    // Fallback when non-event entries (comments/blanks) exist: single O(N + M) pass if sorted,
-    // or indexed lookup otherwise.
-    let mut entry_positions: Vec<usize> = Vec::with_capacity(sec.entries.len());
-    for (pos, entry) in sec.entries.iter().enumerate() {
-        if matches!(entry, crate::model::EventEntry::Event(_)) {
-            entry_positions.push(pos);
-        }
-    }
     for ch in changes {
-        let Some(&pos) = entry_positions.get(ch.index) else {
+        let Some(ev) = sec.get_event_mut(ch.index) else {
             return Err(AssError::EventIndexOutOfRange(ch.index));
         };
-        if let crate::model::EventEntry::Event(ref mut ev) = sec.entries[pos] {
-            let (s, e) = if forward {
-                (ch.after_start, ch.after_end)
-            } else {
-                (ch.before_start, ch.before_end)
-            };
-            ev.set_start(s);
-            ev.set_end(e);
-        }
+        let (s, e) = if forward {
+            (ch.after_start, ch.after_end)
+        } else {
+            (ch.before_start, ch.before_end)
+        };
+        ev.set_start(s);
+        ev.set_end(e);
     }
     Ok(())
 }
@@ -772,7 +746,7 @@ mod tests {
                 })
             })
             .collect();
-        script.ensure_events_section_mut().entries = entries;
+        script.ensure_events_section_mut().set_entries(entries);
 
         let mut history = UndoHistory::default();
         history
@@ -881,11 +855,11 @@ Dialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,Three
         assert_eq!(texts, vec!["Two", "Three", "Zero", "One"]);
         // Non-event entries stay in place.
         assert!(matches!(
-            script.events_section().unwrap().entries[0],
+            script.events_section().unwrap().entries()[0],
             EventEntry::Comment(_)
         ));
         assert!(matches!(
-            script.events_section().unwrap().entries[3],
+            script.events_section().unwrap().entries()[3],
             EventEntry::Comment(_)
         ));
 

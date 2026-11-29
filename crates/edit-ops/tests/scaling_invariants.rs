@@ -65,14 +65,16 @@ use std::time::{Duration, Instant};
 
 fn build_script(n: usize) -> ScriptFile {
     let mut script = ScriptFile::new_default();
-    script.ensure_events_section_mut().entries = (0..n)
-        .map(|i| {
-            let t0 = ((i.wrapping_mul(7919)) % n.max(1)) * 10;
-            let start = AssTime::from_cs(u32::try_from(t0).unwrap_or(u32::MAX));
-            let end = start.saturating_add_cs(150);
-            EventEntry::Event(AssEvent::dialogue(start, end, format!("Line #{i}")))
-        })
-        .collect();
+    script.ensure_events_section_mut().set_entries(
+        (0..n)
+            .map(|i| {
+                let t0 = ((i.wrapping_mul(7919)) % n.max(1)) * 10;
+                let start = AssTime::from_cs(u32::try_from(t0).unwrap_or(u32::MAX));
+                let end = start.saturating_add_cs(150);
+                EventEntry::Event(AssEvent::dialogue(start, end, format!("Line #{i}")))
+            })
+            .collect(),
+    );
     script
 }
 

@@ -807,35 +807,19 @@ impl AssStyle {
 }
 
 /// `[Events]` section preserving custom `Format:` order and raw non-event lines.
-#[derive(Debug)]
+///
+/// Maintains a private `event_positions` index mapping each logical event index to its position in
+/// `entries`, guaranteeing O(1) `get_event`, `get_event_mut`, `event_count`, and
+/// `entry_index_of_event` even when comments, blank lines, or raw lines are interleaved.
+#[derive(Debug, Clone)]
 pub struct EventsSection {
     pub header: String,
     pub format: Vec<String>,
     /// Original `Format: ...` line if present, for byte-identical serialization.
     pub raw_format_line: Option<String>,
-    pub entries: Vec<EventEntry>,
-    /// Cached `(entries.len(), entries.as_ptr() as usize, all_events_only)` for O(1) index lookup.
-    pub(crate) layout_cache: Option<(usize, usize, bool)>,
-}
-
-impl Clone for EventsSection {
-    fn clone(&self) -> Self {
-        let entries = self.entries.clone();
-        let layout_cache = self.layout_cache.and_then(|(len, ptr, all_ev)| {
-            (len == self.entries.len() && ptr == self.entries.as_ptr() as usize).then_some((
-                entries.len(),
-                entries.as_ptr() as usize,
-                all_ev,
-            ))
-        });
-        Self {
-            header: self.header.clone(),
-            format: self.format.clone(),
-            raw_format_line: self.raw_format_line.clone(),
-            entries,
-            layout_cache,
-        }
-    }
+    entries: Vec<EventEntry>,
+    /// Strictly-ascending entry indices of every `EventEntry::Event(_)` in `entries`.
+    event_positions: Vec<usize>,
 }
 
 impl PartialEq for EventsSection {
@@ -853,8 +837,6 @@ impl EventsSection {
     /// Creates an empty `[Events]` section with default V4+ columns.
     #[must_use]
     pub fn new(header: impl Into<String>) -> Self {
-        let entries = Vec::new();
-        let ptr = entries.as_ptr() as usize;
         Self {
             header: header.into(),
             format: DEFAULT_EVENT_FORMAT
@@ -862,47 +844,75 @@ impl EventsSection {
                 .map(|s| (*s).to_owned())
                 .collect(),
             raw_format_line: None,
-            entries,
-            layout_cache: Some((0, ptr, true)),
+            entries: Vec::new(),
+            event_positions: Vec::new(),
         }
     }
 
-    /// Replaces `self.entries` and updates the fast-lookup layout cache.
+    fn rebuild_event_positions(&mut self) {
+        self.event_positions.clear();
+        for (i, entry) in self.entries.iter().enumerate() {
+            if matches!(entry, EventEntry::Event(_)) {
+                self.event_positions.push(i);
+            }
+        }
+    }
+
+    /// Borrows all raw and parsed entries in serialization order.
+    #[inline]
+    #[must_use]
+    pub fn entries(&self) -> &[EventEntry] {
+        &self.entries
+    }
+
+    /// Returns the total number of entries (events + comments + blank + raw lines).
+    #[inline]
+    #[must_use]
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Reserves capacity for at least `additional` more entries.
+    pub fn reserve_entries(&mut self, additional: usize) {
+        self.entries.reserve(additional);
+        self.event_positions.reserve(additional);
+    }
+
+    /// Appends a single entry (event, comment, blank, or raw line), keeping the O(1) index valid.
+    #[inline]
+    pub fn push_entry(&mut self, entry: EventEntry) {
+        if matches!(entry, EventEntry::Event(_)) {
+            self.event_positions.push(self.entries.len());
+        }
+        self.entries.push(entry);
+    }
+
+    /// Appends a parsed `AssEvent` to the end of `[Events]`, keeping the O(1) index valid.
+    #[inline]
+    pub fn push_event(&mut self, event: AssEvent) {
+        self.event_positions.push(self.entries.len());
+        self.entries.push(EventEntry::Event(event));
+    }
+
+    /// Removes all entries and clears the event index.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.event_positions.clear();
+    }
+
+    /// Replaces all entries and rebuilds the O(1) event index.
     pub fn set_entries(&mut self, entries: Vec<EventEntry>) {
         self.entries = entries;
-        let _ = self.refresh_all_events_cache();
+        self.rebuild_event_positions();
     }
 
-    /// Checks whether `entries` contains only `EventEntry::Event` items and caches the result.
-    #[inline]
-    pub(crate) fn refresh_all_events_cache(&mut self) -> bool {
-        let key_len = self.entries.len();
-        let key_ptr = self.entries.as_ptr() as usize;
-        if let Some((len, ptr, all_ev)) = self.layout_cache
-            && len == key_len
-            && ptr == key_ptr
-        {
-            return all_ev;
-        }
-        let all_ev = self
-            .entries
-            .iter()
-            .all(|e| matches!(e, EventEntry::Event(_)));
-        self.layout_cache = Some((key_len, key_ptr, all_ev));
-        all_ev
-    }
-
-    /// Marks the cache directly when the caller already knows whether all entries are events.
-    #[inline]
-    pub(crate) fn set_all_events_cache(&mut self, all_ev: bool) {
-        self.layout_cache = Some((self.entries.len(), self.entries.as_ptr() as usize, all_ev));
-    }
-
-    /// Fast O(1) check using the cached `(len, ptr)` signature (returns `None` if cache is stale).
-    #[inline]
-    fn cached_all_events(&self) -> Option<bool> {
-        let (len, ptr, all_ev) = self.layout_cache?;
-        (len == self.entries.len() && ptr == self.entries.as_ptr() as usize).then_some(all_ev)
+    /// Retains only entries matching `f`, preserving order and rebuilding the O(1) event index.
+    pub fn retain_entries<F>(&mut self, f: F)
+    where
+        F: FnMut(&EventEntry) -> bool,
+    {
+        self.entries.retain(f);
+        self.rebuild_event_positions();
     }
 
     /// Iterates over parsed `AssEvent` items.
@@ -913,128 +923,93 @@ impl EventsSection {
         })
     }
 
-    /// Returns the number of `AssEvent` items.
+    /// Iterates mutably over parsed `AssEvent` items (never alters entry kinds or index validity).
+    pub fn events_mut(&mut self) -> impl Iterator<Item = &mut AssEvent> {
+        self.entries.iter_mut().filter_map(|e| match e {
+            EventEntry::Event(ev) => Some(ev),
+            _ => None,
+        })
+    }
+
+    /// Returns the number of `AssEvent` items in O(1).
+    #[inline]
     #[must_use]
     pub fn event_count(&self) -> usize {
-        if self.cached_all_events() == Some(true) {
-            return self.entries.len();
-        }
-        self.entries
-            .iter()
-            .filter(|e| matches!(e, EventEntry::Event(_)))
-            .count()
+        self.event_positions.len()
     }
 
-    /// Maps logical event index `idx` to its position in `self.entries`.
+    /// Maps logical event index `idx` to its position in `entries()` in O(1).
+    #[inline]
     #[must_use]
     pub fn entry_index_of_event(&self, idx: usize) -> Option<usize> {
-        if self.cached_all_events() == Some(true) {
-            return (idx < self.entries.len()).then_some(idx);
-        }
-        if let Some(EventEntry::Event(_)) = self.entries.get(idx)
-            && self
-                .entries
-                .iter()
-                .take(idx)
-                .all(|e| matches!(e, EventEntry::Event(_)))
-        {
-            return Some(idx);
-        }
-        self.entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| matches!(e, EventEntry::Event(_)))
-            .nth(idx)
-            .map(|(i, _)| i)
+        self.event_positions.get(idx).copied()
     }
 
-    /// Gets an event by logical event index.
+    /// Gets an event by logical event index in O(1).
+    #[inline]
     #[must_use]
     pub fn get_event(&self, idx: usize) -> Option<&AssEvent> {
-        self.entry_index_of_event(idx)
-            .and_then(|i| match &self.entries[i] {
-                EventEntry::Event(ev) => Some(ev),
-                _ => None,
-            })
+        let entry_idx = *self.event_positions.get(idx)?;
+        match &self.entries[entry_idx] {
+            EventEntry::Event(ev) => Some(ev),
+            _ => None,
+        }
     }
 
-    /// Gets a mutable event by logical event index in O(1) when all entries are events.
+    /// Gets a mutable event by logical event index in O(1).
+    #[inline]
     pub fn get_event_mut(&mut self, idx: usize) -> Option<&mut AssEvent> {
-        let entry_idx = if self.refresh_all_events_cache() {
-            (idx < self.entries.len()).then_some(idx)?
-        } else {
-            self.entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| matches!(e, EventEntry::Event(_)))
-                .nth(idx)
-                .map(|(i, _)| i)?
-        };
+        let entry_idx = *self.event_positions.get(idx)?;
         match &mut self.entries[entry_idx] {
             EventEntry::Event(ev) => Some(ev),
             _ => None,
         }
     }
 
-    /// Inserts an event at logical index `idx` (clamped to `event_count()`).
+    /// Inserts an event at logical index `idx` (clamped to `event_count()`), preserving raw/comment
+    /// line order and keeping the O(1) index valid.
     pub fn insert_event(&mut self, idx: usize, event: AssEvent) {
-        let all_ev = self.refresh_all_events_cache();
-        let entry_pos = if all_ev {
-            idx.min(self.entries.len())
+        let clamped_idx = idx.min(self.event_positions.len());
+        let entry_pos = if let Some(&pos) = self.event_positions.get(clamped_idx) {
+            pos
         } else {
-            self.entry_index_of_event(idx).unwrap_or_else(|| {
-                self.entries
-                    .iter()
-                    .rposition(|e| !matches!(e, EventEntry::Blank))
-                    .map_or(0, |i| i + 1)
-            })
+            self.entries
+                .iter()
+                .rposition(|e| !matches!(e, EventEntry::Blank))
+                .map_or(0, |i| i + 1)
         };
         self.entries.insert(entry_pos, EventEntry::Event(event));
-        self.set_all_events_cache(all_ev);
+        self.event_positions.insert(clamped_idx, entry_pos);
+        for pos in &mut self.event_positions[clamped_idx + 1..] {
+            *pos += 1;
+        }
     }
 
-    /// Removes and returns the event at logical index `idx`.
+    /// Removes and returns the event at logical index `idx`, preserving raw/comment lines and
+    /// keeping the O(1) index valid.
     pub fn remove_event(&mut self, idx: usize) -> Option<AssEvent> {
-        let all_ev = self.refresh_all_events_cache();
-        let entry_pos = if all_ev {
-            (idx < self.entries.len()).then_some(idx)?
-        } else {
-            self.entry_index_of_event(idx)?
-        };
+        let entry_pos = *self.event_positions.get(idx)?;
         let removed = match self.entries.remove(entry_pos) {
             EventEntry::Event(ev) => Some(ev),
             _ => None,
         };
-        self.set_all_events_cache(all_ev);
+        self.event_positions.remove(idx);
+        for pos in &mut self.event_positions[idx..] {
+            *pos -= 1;
+        }
         removed
     }
 
     /// Reorders parsed `AssEvent` entries in-place according to `order`, where `after[dst] = before[order[dst]]`.
+    /// Raw, comment, and blank lines remain in their exact positions.
     ///
     /// # Errors
     /// Returns [`crate::AssError::InvalidPermutation`] if `order` does not match the event count or is not a valid permutation.
     pub fn permute_events(&mut self, order: &[usize]) -> Result<(), crate::AssError> {
         let n = order.len();
-        let all_events = self.entries.len() == n
-            && self
-                .entries
-                .iter()
-                .all(|e| matches!(e, EventEntry::Event(_)));
-
-        let positions: Vec<usize> = if all_events {
-            Vec::new()
-        } else {
-            let pos: Vec<usize> = self
-                .entries
-                .iter()
-                .enumerate()
-                .filter_map(|(i, e)| matches!(e, EventEntry::Event(_)).then_some(i))
-                .collect();
-            if pos.len() != n {
-                return Err(crate::AssError::InvalidPermutation(n));
-            }
-            pos
-        };
+        if self.event_positions.len() != n {
+            return Err(crate::AssError::InvalidPermutation(n));
+        }
 
         let mut unvisited = vec![false; n];
         for &src in order {
@@ -1053,24 +1028,23 @@ impl EventsSection {
             if order[start] == start {
                 continue;
             }
-            let start_entry_idx = if all_events { start } else { positions[start] };
+            let start_entry_idx = self.event_positions[start];
             let saved = std::mem::replace(&mut self.entries[start_entry_idx], EventEntry::Blank);
             let mut cur = start;
             loop {
                 let src = order[cur];
-                let cur_entry_idx = if all_events { cur } else { positions[cur] };
+                let cur_entry_idx = self.event_positions[cur];
                 if src == start {
                     self.entries[cur_entry_idx] = saved;
                     break;
                 }
-                let src_entry_idx = if all_events { src } else { positions[src] };
+                let src_entry_idx = self.event_positions[src];
                 let moved = std::mem::replace(&mut self.entries[src_entry_idx], EventEntry::Blank);
                 self.entries[cur_entry_idx] = moved;
                 unvisited[src] = false;
                 cur = src;
             }
         }
-        self.set_all_events_cache(all_events);
         Ok(())
     }
 
@@ -1095,15 +1069,7 @@ impl EventsSection {
             prev = Some(idx);
         }
 
-        let fast_all_events = self
-            .entries
-            .iter()
-            .all(|e| matches!(e, EventEntry::Event(_)));
-        let ev_count = if fast_all_events {
-            self.entries.len()
-        } else {
-            self.event_count()
-        };
+        let ev_count = self.event_positions.len();
         if let Some(&last) = sorted_indices.last()
             && last >= ev_count
         {
@@ -1113,8 +1079,9 @@ impl EventsSection {
         let mut k = 0usize;
         let mut w = 0usize;
         let mut ev_idx = 0usize;
+        self.event_positions.clear();
         for r in 0..self.entries.len() {
-            let is_event = fast_all_events || matches!(self.entries[r], EventEntry::Event(_));
+            let is_event = matches!(self.entries[r], EventEntry::Event(_));
             if is_event {
                 let drop_this = k < sorted_indices.len() && sorted_indices[k] == ev_idx;
                 ev_idx += 1;
@@ -1122,6 +1089,7 @@ impl EventsSection {
                     k += 1;
                     continue;
                 }
+                self.event_positions.push(w);
             }
             if w != r {
                 self.entries.swap(w, r);
@@ -1129,7 +1097,6 @@ impl EventsSection {
             w += 1;
         }
         self.entries.truncate(w);
-        self.set_all_events_cache(fast_all_events);
         Ok(())
     }
 
@@ -1144,15 +1111,7 @@ impl EventsSection {
         if items.is_empty() {
             return Ok(());
         }
-        let fast_all_events = self
-            .entries
-            .iter()
-            .all(|e| matches!(e, EventEntry::Event(_)));
-        let total_after = if fast_all_events {
-            self.entries.len() + items.len()
-        } else {
-            self.event_count() + items.len()
-        };
+        let total_after = self.event_positions.len() + items.len();
         let mut prev = None;
         for (idx, _) in items {
             if *idx >= total_after {
@@ -1172,35 +1131,40 @@ impl EventsSection {
             .rposition(|e| !matches!(e, EventEntry::Blank))
             .map_or(0, |i| i + 1);
         let mut merged = Vec::with_capacity(old.len() + items.len());
+        self.event_positions.clear();
+        self.event_positions.reserve(total_after);
         let mut k = 0usize;
         let mut out_ev_idx = 0usize;
 
         for (pos, entry) in old.into_iter().enumerate() {
             if pos >= trailing_blanks_start {
                 while k < items.len() {
+                    self.event_positions.push(merged.len());
                     merged.push(EventEntry::Event(items[k].1.clone()));
                     k += 1;
                 }
                 merged.push(entry);
                 continue;
             }
-            let is_event = fast_all_events || matches!(entry, EventEntry::Event(_));
+            let is_event = matches!(entry, EventEntry::Event(_));
             if is_event {
                 while k < items.len() && items[k].0 == out_ev_idx {
+                    self.event_positions.push(merged.len());
                     merged.push(EventEntry::Event(items[k].1.clone()));
                     out_ev_idx += 1;
                     k += 1;
                 }
+                self.event_positions.push(merged.len());
                 out_ev_idx += 1;
             }
             merged.push(entry);
         }
         while k < items.len() {
+            self.event_positions.push(merged.len());
             merged.push(EventEntry::Event(items[k].1.clone()));
             k += 1;
         }
         self.entries = merged;
-        self.set_all_events_cache(fast_all_events);
         Ok(())
     }
 }
@@ -1411,5 +1375,126 @@ impl AssEvent {
     #[must_use]
     pub const fn has_cached_raw_line(&self) -> bool {
         self.raw_line.is_some()
+    }
+}
+
+#[cfg(test)]
+mod event_index_tests {
+    use super::*;
+    use crate::{parse_ass, serialize_ass};
+
+    fn assert_index_invariant(sec: &EventsSection) {
+        let expected: Vec<usize> = sec
+            .entries()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| matches!(e, EventEntry::Event(_)).then_some(i))
+            .collect();
+        assert_eq!(sec.event_count(), expected.len());
+        for (logical, &entry_idx) in expected.iter().enumerate() {
+            assert_eq!(sec.entry_index_of_event(logical), Some(entry_idx));
+            let EventEntry::Event(expected_ev) = &sec.entries()[entry_idx] else {
+                unreachable!()
+            };
+            assert_eq!(sec.get_event(logical), Some(expected_ev));
+        }
+        assert_eq!(sec.get_event(expected.len()), None);
+    }
+
+    #[test]
+    fn interleaved_comments_and_raw_lines_keep_order_and_o1_index_under_every_mutation() {
+        let raw = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n; header comment\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line 0\nRawUnknown: keep-me-1\n\nDialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,Line 1\n; mid comment\nDialogue: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,Line 2\nRawUnknown: keep-me-2\n";
+        let mut script = parse_ass(raw).value;
+        // Identical round-trip serialization before mutations.
+        assert_eq!(serialize_ass(&script), raw);
+
+        let sec = script.events_section_mut().expect("events");
+        assert_index_invariant(sec);
+        assert_eq!(sec.event_count(), 3);
+        assert_eq!(sec.get_event(0).expect("e0").text(), "Line 0");
+        assert_eq!(sec.get_event(1).expect("e1").text(), "Line 1");
+        assert_eq!(sec.get_event(2).expect("e2").text(), "Line 2");
+
+        // get_event_mut
+        sec.get_event_mut(1).expect("m1").set_text("Line 1 edited");
+        assert_index_invariant(sec);
+        assert_eq!(sec.get_event(1).expect("e1").text(), "Line 1 edited");
+
+        // insert_event in middle and at end
+        sec.insert_event(
+            1,
+            AssEvent::dialogue(AssTime::from_cs(200), AssTime::from_cs(250), "Inserted 1"),
+        );
+        assert_index_invariant(sec);
+        assert_eq!(sec.get_event(1).expect("ins1").text(), "Inserted 1");
+        assert_eq!(sec.get_event(2).expect("old1").text(), "Line 1 edited");
+
+        // remove_event
+        let removed = sec.remove_event(1).expect("rm1");
+        assert_eq!(removed.text(), "Inserted 1");
+        assert_index_invariant(sec);
+
+        // permute_events (reverse 3 events while raw/comment lines stay in place)
+        sec.permute_events(&[2, 1, 0]).expect("permute");
+        assert_index_invariant(sec);
+        assert_eq!(sec.get_event(0).expect("p0").text(), "Line 2");
+        assert_eq!(sec.get_event(2).expect("p2").text(), "Line 0");
+        // Verify raw/comment lines stayed at their exact slots.
+        assert_eq!(
+            sec.entries()[0],
+            EventEntry::Comment("; header comment".to_owned())
+        );
+        assert_eq!(
+            sec.entries()[2],
+            EventEntry::Raw("RawUnknown: keep-me-1".to_owned())
+        );
+        assert_eq!(
+            sec.entries()[5],
+            EventEntry::Comment("; mid comment".to_owned())
+        );
+        assert_eq!(
+            sec.entries()[7],
+            EventEntry::Raw("RawUnknown: keep-me-2".to_owned())
+        );
+
+        // insert_events_sorted & remove_events_by_sorted_indices
+        sec.insert_events_sorted(&[
+            (
+                0,
+                AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(50), "Head"),
+            ),
+            (
+                4,
+                AssEvent::dialogue(AssTime::from_cs(700), AssTime::from_cs(800), "Tail"),
+            ),
+        ])
+        .expect("insert_sorted");
+        assert_index_invariant(sec);
+        assert_eq!(sec.event_count(), 5);
+        assert_eq!(sec.get_event(0).expect("h").text(), "Head");
+        assert_eq!(sec.get_event(4).expect("t").text(), "Tail");
+
+        sec.remove_events_by_sorted_indices(&[0, 4])
+            .expect("remove_sorted");
+        assert_index_invariant(sec);
+        assert_eq!(sec.event_count(), 3);
+
+        // retain_entries keeping comments/raw and dropping Line 2
+        sec.retain_entries(|e| !matches!(e, EventEntry::Event(ev) if ev.text() == "Line 2"));
+        assert_index_invariant(sec);
+        assert_eq!(sec.event_count(), 2);
+
+        // clear + push_entry + push_event
+        sec.clear();
+        assert_index_invariant(sec);
+        sec.push_entry(EventEntry::Comment("; fresh".to_owned()));
+        sec.push_event(AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(100),
+            "Only",
+        ));
+        assert_index_invariant(sec);
+        assert_eq!(sec.event_count(), 1);
+        assert_eq!(sec.entry_index_of_event(0), Some(1));
     }
 }

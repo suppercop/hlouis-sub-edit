@@ -42,7 +42,6 @@ pub fn parse_ass(input: &str) -> ParseOutcome<ScriptFile> {
     let mut current: Option<Section> = None;
     let mut mixed_endings: Option<Vec<LineEnding>> = None;
     let mut ev_default_fmt = true;
-    let mut ev_all_only = true;
 
     for (zero_idx, (raw_line, term)) in split_lines_with_endings(body).enumerate() {
         if let Some(le) = term {
@@ -62,19 +61,15 @@ pub fn parse_ass(input: &str) -> ParseOutcome<ScriptFile> {
         if maybe_header {
             let trimmed = raw_line.trim();
             if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
-                if let Some(mut sec) = current.take() {
-                    if let Section::Events(ref mut ev) = sec {
-                        ev.set_all_events_cache(ev_all_only);
-                    }
+                if let Some(sec) = current.take() {
                     sections.push(sec);
                 }
                 let mut next_sec = start_section(raw_line, trimmed);
                 if let Section::Events(ref mut ev) = next_sec {
                     // Estimate event count from input size (typically ~100-130 bytes/line) to avoid Vec regrowth.
                     let est = (body.len() / 100).saturating_add(8);
-                    ev.entries.reserve(est);
+                    ev.reserve_entries(est);
                     ev_default_fmt = true;
-                    ev_all_only = true;
                 }
                 current = Some(next_sec);
                 continue;
@@ -87,24 +82,14 @@ pub fn parse_ass(input: &str) -> ParseOutcome<ScriptFile> {
 
         match current.as_mut() {
             Some(Section::Events(sec)) => {
-                parse_event_line(
-                    sec,
-                    raw_line,
-                    line_no,
-                    &mut warnings,
-                    &mut ev_default_fmt,
-                    &mut ev_all_only,
-                );
+                parse_event_line(sec, raw_line, line_no, &mut warnings, &mut ev_default_fmt);
             }
             Some(sec) => push_section_line(sec, raw_line, line_no, &mut warnings),
             None => {}
         }
     }
 
-    if let Some(mut sec) = current {
-        if let Section::Events(ref mut ev) = sec {
-            ev.set_all_events_cache(ev_all_only);
-        }
+    if let Some(sec) = current {
         sections.push(sec);
     }
 
@@ -230,15 +215,7 @@ fn push_section_line(
         Section::Styles(sec) => parse_style_line(sec, raw_line, line_no, warnings),
         Section::Events(sec) => {
             let mut default_fmt = is_default_event_format(&sec.format);
-            let mut all_ev = true;
-            parse_event_line(
-                sec,
-                raw_line,
-                line_no,
-                warnings,
-                &mut default_fmt,
-                &mut all_ev,
-            );
+            parse_event_line(sec, raw_line, line_no, warnings, &mut default_fmt);
         }
         Section::Fonts(raw) | Section::Graphics(raw) | Section::Unknown(raw) => {
             raw.lines.push(raw_line.to_owned());
@@ -397,16 +374,13 @@ fn parse_event_line(
     line_no: usize,
     warnings: &mut Vec<ParseWarning>,
     default_fmt: &mut bool,
-    all_ev: &mut bool,
 ) {
     if raw_line.is_empty() {
-        *all_ev = false;
-        sec.entries.push(EventEntry::Blank);
+        sec.push_entry(EventEntry::Blank);
         return;
     }
     if raw_line.starts_with(';') {
-        *all_ev = false;
-        sec.entries.push(EventEntry::Comment(raw_line.to_owned()));
+        sec.push_entry(EventEntry::Comment(raw_line.to_owned()));
         return;
     }
     if sec.raw_format_line.is_none()
@@ -423,8 +397,7 @@ fn parse_event_line(
     } else if let Some(r) = raw_line.strip_prefix("Comment:") {
         (EventKind::Comment, r)
     } else {
-        *all_ev = false;
-        sec.entries.push(EventEntry::Raw(raw_line.to_owned()));
+        sec.push_entry(EventEntry::Raw(raw_line.to_owned()));
         return;
     };
 
@@ -493,7 +466,7 @@ fn parse_event_line(
         event.raw_line = Some(raw_line.to_owned());
     }
 
-    sec.entries.push(EventEntry::Event(event));
+    sec.push_event(event);
 }
 
 #[inline]

@@ -1,6 +1,9 @@
 //! Criterion benchmark for parsing, serializing, and undo/redo on a 20,000-line ASS script.
 
-use ass_core::{AssTime, EditCommand, UndoHistory, parse_ass, serialize_ass};
+use ass_core::{
+    AssEvent, AssTime, EditCommand, EventEntry, EventsSection, UndoHistory, parse_ass,
+    serialize_ass,
+};
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::fmt::Write as _;
 use std::hint::black_box;
@@ -65,6 +68,26 @@ fn bench_ass_core(c: &mut Criterion) {
         b.iter(|| {
             let _ = history.undo(black_box(&mut script));
             let _ = history.redo(black_box(&mut script));
+        });
+    });
+
+    // 200,000 events with interleaved comments and raw lines: `get_event(100_000)` must be O(1).
+    let mut sec_200k = EventsSection::new("[Events]");
+    sec_200k.reserve_entries(220_000);
+    for i in 0..200_000u32 {
+        if i % 10 == 0 {
+            sec_200k.push_entry(EventEntry::Comment("; interleaved comment".to_owned()));
+        }
+        sec_200k.push_event(AssEvent::dialogue(
+            AssTime::from_cs(i * 10),
+            AssTime::from_cs(i * 10 + 9),
+            "Line",
+        ));
+    }
+    c.bench_function("get_event_100k_on_200k_interleaved", |b| {
+        b.iter(|| {
+            let ev = sec_200k.get_event(black_box(100_000));
+            black_box(ev.map(AssEvent::start))
         });
     });
 }

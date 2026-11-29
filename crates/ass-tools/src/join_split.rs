@@ -356,7 +356,7 @@ mod tests {
     #[test]
     fn join_concatenate_keep_first_and_karaoke_round_trip_with_undo() {
         let mut script = ScriptFile::new_default();
-        script.ensure_events_section_mut().entries = vec![
+        script.ensure_events_section_mut().set_entries(vec![
             EventEntry::Event(AssEvent::dialogue(
                 AssTime::from_cs(100),
                 AssTime::from_cs(200),
@@ -367,7 +367,7 @@ mod tests {
                 AssTime::from_cs(400),
                 "World",
             )),
-        ];
+        ]);
         let sel = BTreeSet::from([0, 1]);
         let mut history = UndoHistory::default();
 
@@ -400,7 +400,7 @@ mod tests {
     #[test]
     fn split_by_cursor_hard_newline_and_karaoke() {
         let mut script = ScriptFile::new_default();
-        script.ensure_events_section_mut().entries = vec![
+        script.ensure_events_section_mut().set_entries(vec![
             EventEntry::Event(AssEvent::dialogue(
                 AssTime::from_cs(0),
                 AssTime::from_cs(400),
@@ -411,7 +411,7 @@ mod tests {
                 AssTime::from_cs(620),
                 r"{\k30}Ka{\kf40}ra{\ko50}oke",
             )),
-        ];
+        ]);
 
         // Split line 1 by karaoke -> 3 syllables (30, 40, 50 cs).
         let cmd_k = split_line(&script, 1, SplitMode::ByKaraoke).expect("split k");
@@ -440,9 +440,13 @@ mod tests {
 
         // Split zero-length line at cursor works without panicking.
         let mut zero_script = ScriptFile::new_default();
-        zero_script.ensure_events_section_mut().entries = vec![EventEntry::Event(
-            AssEvent::dialogue(AssTime::from_cs(100), AssTime::from_cs(100), "abcd"),
-        )];
+        zero_script
+            .ensure_events_section_mut()
+            .set_entries(vec![EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(100),
+                "abcd",
+            ))]);
         let cmd_c = split_line(&zero_script, 0, SplitMode::AtCursor(2)).expect("split cursor");
         cmd_c.apply(&mut zero_script).expect("apply cursor");
         assert_eq!(zero_script.events().count(), 2);

@@ -154,7 +154,7 @@ pub fn build_exported_script_with_timecodes(
             && let Some(ev_sec) = out.events_section_mut()
         {
             let before = ev_sec.event_count();
-            ev_sec.entries.retain(|entry| match entry {
+            ev_sec.retain_entries(|entry| match entry {
                 ass_core::EventEntry::Event(ev) => ev.kind() != EventKind::Comment,
                 _ => true,
             });
@@ -180,8 +180,8 @@ pub fn build_exported_script_with_timecodes(
         match opts.framerate.mode {
             FramerateTransformMode::VfrToCfr => {
                 if let (Some(tc), Some(ev_sec)) = (timecodes, out.events_section_mut()) {
-                    for entry in &mut ev_sec.entries {
-                        if let ass_core::EventEntry::Event(ev) = entry {
+                    for ev in ev_sec.events_mut() {
+                        {
                             let start_f = tc.time_cs_to_frame(ev.start().as_cs(), TimeType::Start);
                             let end_f = tc.time_cs_to_frame(ev.end().as_cs(), TimeType::End);
                             #[allow(clippy::cast_sign_loss)]
@@ -212,8 +212,8 @@ pub fn build_exported_script_with_timecodes(
                     } else {
                         opts.framerate.input_fps / opts.framerate.output_fps
                     };
-                    for entry in &mut ev_sec.entries {
-                        if let ass_core::EventEntry::Event(ev) = entry {
+                    for ev in ev_sec.events_mut() {
+                        {
                             #[allow(clippy::cast_sign_loss)]
                             let new_start = (f64::from(ev.start().as_cs()) * ratio)
                                 .round()

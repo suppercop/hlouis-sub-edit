@@ -8,17 +8,19 @@ use std::hint::black_box;
 
 fn generate_20k_bytes() -> Vec<u8> {
     let mut script = ScriptFile::new_default();
-    script.ensure_events_section_mut().entries = (0..20_000u32)
-        .map(|i| {
-            let s = AssTime::from_cs(i * 150);
-            let e = s.saturating_add_cs(140);
-            EventEntry::Event(AssEvent::dialogue(
-                s,
-                e,
-                format!(r"{{\an8\k30}}Dialogue line #{i} — Tiếng Việt & 日本語"),
-            ))
-        })
-        .collect();
+    script.ensure_events_section_mut().set_entries(
+        (0..20_000u32)
+            .map(|i| {
+                let s = AssTime::from_cs(i * 150);
+                let e = s.saturating_add_cs(140);
+                EventEntry::Event(AssEvent::dialogue(
+                    s,
+                    e,
+                    format!(r"{{\an8\k30}}Dialogue line #{i} — Tiếng Việt & 日本語"),
+                ))
+            })
+            .collect(),
+    );
     serialize_ass_bytes(&script)
 }
 

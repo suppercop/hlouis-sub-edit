@@ -125,7 +125,7 @@ pub fn parse_srt(input: &str) -> ParseOutcome<ScriptFile> {
     }
 
     let events_sec = script.ensure_events_section_mut();
-    events_sec.entries = events;
+    events_sec.set_entries(events);
 
     ParseOutcome {
         value: script,

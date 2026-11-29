@@ -230,8 +230,8 @@ pub fn check_script(
         result.last_frame = Some(last);
 
         if let Some(sec) = base.events_section_mut() {
-            sec.entries.clear();
-            sec.entries.push(EventEntry::Event(ev.clone()));
+            sec.clear();
+            sec.push_event(ev.clone());
         }
         renderer.load_ass_memory(&serialize_ass(&base))?;
         let mut present = |frame: u32| -> Result<bool, FrameCheckError> {

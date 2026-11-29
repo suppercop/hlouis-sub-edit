@@ -331,7 +331,7 @@ mod tests {
     #[test]
     fn skip_tags_preserves_override_blocks_and_is_undoable_in_one_step() {
         let mut script = ScriptFile::new_default();
-        script.ensure_events_section_mut().entries = vec![
+        script.ensure_events_section_mut().set_entries(vec![
             EventEntry::Event(AssEvent::dialogue(
                 AssTime::ZERO,
                 AssTime::from_cs(200),
@@ -342,7 +342,7 @@ mod tests {
                 AssTime::from_cs(400),
                 r"{\p1}m 0 0 l 10 10{\p0}Arial",
             )),
-        ];
+        ]);
 
         let (cmd, count) = find_and_replace(
             &script,
@@ -376,7 +376,7 @@ mod tests {
     #[test]
     fn regex_capture_replacement_works_on_selection() {
         let mut script = ScriptFile::new_default();
-        script.ensure_events_section_mut().entries = vec![
+        script.ensure_events_section_mut().set_entries(vec![
             EventEntry::Event(AssEvent::dialogue(
                 AssTime::ZERO,
                 AssTime::from_cs(100),
@@ -387,7 +387,7 @@ mod tests {
                 AssTime::from_cs(200),
                 "Ep 02",
             )),
-        ];
+        ]);
         let sel = BTreeSet::from([1usize]);
         let (cmd, count) = find_and_replace(
             &script,

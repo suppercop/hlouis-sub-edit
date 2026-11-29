@@ -7,12 +7,14 @@ use std::hint::black_box;
 
 fn bench_project(c: &mut Criterion) {
     let mut script = ScriptFile::new_default();
-    script.ensure_events_section_mut().entries = (0..20_000u32)
-        .map(|i| {
-            let s = AssTime::from_cs(i * 100);
-            EventEntry::Event(AssEvent::dialogue(s, s.saturating_add_cs(90), "Hello"))
-        })
-        .collect();
+    script.ensure_events_section_mut().set_entries(
+        (0..20_000u32)
+            .map(|i| {
+                let s = AssTime::from_cs(i * 100);
+                EventEntry::Event(AssEvent::dialogue(s, s.saturating_add_cs(90), "Hello"))
+            })
+            .collect(),
+    );
     let initial = ProjectLinks {
         audio_file: Some("?video".to_owned()),
         video_file: Some("../raws/ep01.mkv".to_owned()),

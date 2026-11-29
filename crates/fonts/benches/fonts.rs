@@ -7,18 +7,20 @@ use std::hint::black_box;
 
 fn bench_fonts(c: &mut Criterion) {
     let mut script = ScriptFile::new_default();
-    script.ensure_events_section_mut().entries = (0..20_000u32)
-        .map(|i| {
-            let start = AssTime::from_cs(i * 100);
-            let end = start.saturating_add_cs(90);
-            let text = if i % 4 == 0 {
-                format!(r"{{\fnSegoe UI\b1}}Tiếng Việt #{i}{{\r}} plain")
-            } else {
-                format!("Normal dialogue line #{i}")
-            };
-            EventEntry::Event(AssEvent::dialogue(start, end, text))
-        })
-        .collect();
+    script.ensure_events_section_mut().set_entries(
+        (0..20_000u32)
+            .map(|i| {
+                let start = AssTime::from_cs(i * 100);
+                let end = start.saturating_add_cs(90);
+                let text = if i % 4 == 0 {
+                    format!(r"{{\fnSegoe UI\b1}}Tiếng Việt #{i}{{\r}} plain")
+                } else {
+                    format!("Normal dialogue line #{i}")
+                };
+                EventEntry::Event(AssEvent::dialogue(start, end, text))
+            })
+            .collect(),
+    );
 
     let mut provider = MockFontProvider::default();
     provider.add_full_font(FontSpec::new("Arial", WEIGHT_NORMAL, false));

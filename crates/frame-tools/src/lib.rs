@@ -10,7 +10,7 @@
 
 pub mod tag_time;
 
-use ass_core::{AssEvent, AssTime, EditCommand, EventEntry, ScriptFile};
+use ass_core::{AssEvent, AssTime, EditCommand, ScriptFile};
 use keyframes::{TimeType, Timecodes};
 pub use tag_time::{convert_time_ms, transform_text_time_tags};
 use thiserror::Error;
@@ -50,10 +50,7 @@ pub fn transform_framerate_in_place(
         .ok_or(FrameToolsError::MissingEventsSection)?;
     let mut changed = 0usize;
 
-    for entry in &mut sec.entries {
-        let EventEntry::Event(ev) = entry else {
-            continue;
-        };
+    for ev in sec.events_mut() {
         let old_start = ev.start();
         let old_end = ev.end();
         let f_start = input.time_cs_to_frame(old_start.as_cs(), TimeType::Start);
@@ -159,24 +156,16 @@ pub fn snap_to_video_frames_in_place(
         sorted.sort_unstable();
         sorted.dedup();
         let mut sel_cursor = 0usize;
-        let mut logical_idx = 0usize;
-        for entry in &mut sec.entries {
-            let EventEntry::Event(ev) = entry else {
-                continue;
-            };
+        for (logical_idx, ev) in sec.events_mut().enumerate() {
             if sel_cursor < sorted.len() && sorted[sel_cursor] == logical_idx {
                 if snap_one_event(ev, timecodes) {
                     changed += 1;
                 }
                 sel_cursor += 1;
             }
-            logical_idx += 1;
         }
     } else {
-        for entry in &mut sec.entries {
-            let EventEntry::Event(ev) = entry else {
-                continue;
-            };
+        for ev in sec.events_mut() {
             if snap_one_event(ev, timecodes) {
                 changed += 1;
             }

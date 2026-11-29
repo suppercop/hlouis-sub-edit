@@ -62,7 +62,7 @@ fn estimate_capacity(script: &ScriptFile) -> usize {
     let mut cap = 512usize;
     for sec in &script.sections {
         match sec {
-            Section::Events(ev) => cap = cap.saturating_add(ev.entries.len().saturating_mul(128)),
+            Section::Events(ev) => cap = cap.saturating_add(ev.entry_count().saturating_mul(128)),
             Section::Styles(st) => cap = cap.saturating_add(st.entries.len().saturating_mul(128)),
             Section::Fonts(r) | Section::Graphics(r) | Section::Unknown(r) => {
                 cap = cap.saturating_add(r.lines.len().saturating_mul(84));
@@ -255,7 +255,7 @@ fn write_events_section(out: &mut String, sec: &EventsSection, nl: &mut NewlineW
 
     let is_standard_order = is_default_event_format(&sec.format);
 
-    for entry in &sec.entries {
+    for entry in sec.entries() {
         nl.start_line(out);
         match entry {
             EventEntry::Event(ev) => {

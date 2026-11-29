@@ -210,7 +210,7 @@ mod tests {
         let mut script = ScriptFile::new_default();
         let mut comment = AssEvent::dialogue(AssTime::from_cs(100), AssTime::from_cs(200), "Cmt");
         comment.set_kind(EventKind::Comment);
-        script.ensure_events_section_mut().entries = vec![
+        script.ensure_events_section_mut().set_entries(vec![
             EventEntry::Event(comment),
             // Line 1: 100..280 cs; Line 2: 300..490 cs (20 cs = 200 ms gap).
             EventEntry::Event(AssEvent::dialogue(
@@ -223,7 +223,7 @@ mod tests {
                 AssTime::from_cs(490),
                 "Second",
             )),
-        ];
+        ]);
 
         // Keyframes at 95 cs and 500 cs.
         let kfs = [95u32, 500u32];
@@ -264,7 +264,7 @@ mod tests {
     #[test]
     fn adjacent_overlap_resolution_and_line_crossing_keyframe() {
         let mut script = ScriptFile::new_default();
-        script.ensure_events_section_mut().entries = vec![
+        script.ensure_events_section_mut().set_entries(vec![
             EventEntry::Event(AssEvent::dialogue(
                 AssTime::from_cs(100),
                 AssTime::from_cs(220),
@@ -275,7 +275,7 @@ mod tests {
                 AssTime::from_cs(350),
                 "B",
             )),
-        ];
+        ]);
 
         // Keyframe at 250 cs is inside Line B (200..350), far from both endpoints -> no snap.
         let kfs = [250u32];

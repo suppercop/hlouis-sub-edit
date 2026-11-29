@@ -70,9 +70,9 @@ pub fn shift_times(script: &ScriptFile, opts: ShiftOptions<'_>) -> Result<EditCo
     };
 
     let mut changes = Vec::with_capacity(match opts.affect {
-        ShiftAffect::All => events_sec.entries.len(),
+        ShiftAffect::All => events_sec.event_count(),
         ShiftAffect::Selected(sel) => sel.len(),
-        ShiftAffect::SelectionOnward(first) => events_sec.entries.len().saturating_sub(first),
+        ShiftAffect::SelectionOnward(first) => events_sec.event_count().saturating_sub(first),
     });
     for (idx, ev) in events_sec.events().enumerate() {
         let affected = match opts.affect {
@@ -166,17 +166,19 @@ mod tests {
 
     fn make_script(ranges: &[(u32, u32)]) -> ScriptFile {
         let mut script = ScriptFile::new_default();
-        script.ensure_events_section_mut().entries = ranges
-            .iter()
-            .enumerate()
-            .map(|(i, &(s, e))| {
-                EventEntry::Event(AssEvent::dialogue(
-                    AssTime::from_cs(s),
-                    AssTime::from_cs(e),
-                    format!("Line {i}"),
-                ))
-            })
-            .collect();
+        script.ensure_events_section_mut().set_entries(
+            ranges
+                .iter()
+                .enumerate()
+                .map(|(i, &(s, e))| {
+                    EventEntry::Event(AssEvent::dialogue(
+                        AssTime::from_cs(s),
+                        AssTime::from_cs(e),
+                        format!("Line {i}"),
+                    ))
+                })
+                .collect(),
+        );
         script
     }
 

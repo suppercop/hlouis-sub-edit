@@ -176,11 +176,11 @@ mod tests {
         let mut sign = AssEvent::dialogue(AssTime::from_cs(100), AssTime::from_cs(200), "Sign");
         sign.set_style("Typeset");
         let dial = AssEvent::dialogue(AssTime::from_cs(200), AssTime::from_cs(300), "Hello");
-        script.ensure_events_section_mut().entries = vec![
+        script.ensure_events_section_mut().set_entries(vec![
             EventEntry::Event(comment),
             EventEntry::Event(sign),
             EventEntry::Event(dial),
-        ];
+        ]);
 
         // Match only comments containing "note" (case-insensitive).
         let sel = select_lines(
