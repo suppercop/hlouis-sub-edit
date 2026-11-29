@@ -27,6 +27,7 @@ const GRID_SCROLL_DEBOUNCE_NS: u64 = 80_000_000;
 
 #[derive(Debug, Clone, Copy)]
 enum SpellStamp {
+    NextFrame,
     ClockNs(u64),
     Wall(Instant),
 }
@@ -42,6 +43,7 @@ impl SpellStamp {
 
     fn elapsed_at_least(self, clock_ns: u64, ns: u64, dur: Duration) -> bool {
         match self {
+            Self::NextFrame => true,
             Self::ClockNs(start) => clock_ns.saturating_sub(start) >= ns,
             Self::Wall(start) => start.elapsed() >= dur,
         }
@@ -311,13 +313,21 @@ impl EditorApp {
         }
 
         // During rapid typing on the same active line, debounce background queueing so the
-        // worker thread does not churn on intermediate keystrokes or contend with UI frames.
-        if !active_arrived && key_changed && !switched_line {
+        // Defer spellcheck work on rapid typing AND on immediate line-switch frame 0 so
+        // selection clicks/arrows pay 0 us for spellcheck (stale underlines are cleared at once
+        // and the background check runs on the next frame).
+        if !active_arrived && key_changed {
             self.spell_sync.active_key = Some(key);
-            self.spell_sync.active_dirty_since = Some(SpellStamp::now(now_ns));
+            self.spell_sync.active_last_idx = Some(active_idx);
             self.spell_sync.active_grid_pending = true;
             if !self.shell.editbox.spell_errors.is_empty() {
                 self.shell.editbox.spell_errors.clear();
+            }
+            self.shell.editbox.spell_errors_key = None;
+            if switched_line {
+                self.spell_sync.active_dirty_since = Some(SpellStamp::NextFrame);
+            } else {
+                self.spell_sync.active_dirty_since = Some(SpellStamp::now(now_ns));
             }
             return;
         }

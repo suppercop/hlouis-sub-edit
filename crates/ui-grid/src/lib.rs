@@ -365,6 +365,9 @@ pub struct SubtitleGridState {
     cps_galley_cache: Vec<Option<Arc<Galley>>>,
     cps_galley_key: (Color32, u32, u64),
     time_galley_cache: Vec<CachedTimeGalley>,
+    /// Pre-shaped single-char galleys for `'0'..='9'`, `':'`, `'.'` (0 layout calls on jumps!).
+    digit_galleys: [Option<(Arc<Galley>, f32)>; 12],
+    digit_galleys_key: (u32, u64),
 }
 
 impl Default for SubtitleGridState {
@@ -438,7 +441,9 @@ impl Default for SubtitleGridState {
             style_galley_cache: Vec::with_capacity(16),
             cps_galley_cache: vec![None; 64],
             cps_galley_key: (Color32::TRANSPARENT, 0, 0),
-            time_galley_cache: vec![CachedTimeGalley::default(); 64],
+            time_galley_cache: vec![CachedTimeGalley::default(); 256],
+            digit_galleys: std::array::from_fn(|_| None),
+            digit_galleys_key: (0, 0),
         }
     }
 }
@@ -1359,6 +1364,18 @@ pub fn show_subtitle_grid(
         .zip(state.visible_buf.last())
         .map_or(0..0, |(f, l)| f.row_index..(l.row_index + 1));
 
+    if state.digit_galleys_key != (font_bits, generation) {
+        const CHARS: [&str; 12] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ":", "."];
+        ctx.fonts_mut(|f| {
+            for (i, ch) in CHARS.iter().enumerate() {
+                let g = f.layout_no_wrap((*ch).to_owned(), font_body.clone(), Color32::PLACEHOLDER);
+                let adv = g.size().x;
+                state.digit_galleys[i] = Some((g, adv));
+            }
+        });
+        state.digit_galleys_key = (font_bits, generation);
+    }
+
     let out_scroll = scroll_area.show_rows(ui, row_height, total_rows, |ui, vis_range| {
         let (shift_down, ctrl_down, right_btn_pressed) = ui.input(|i| {
             (
@@ -1407,10 +1424,7 @@ pub fn show_subtitle_grid(
             let is_comment = row.is_comment;
             let is_selected = state.model.is_selected(row_idx);
             let is_active = state.model.active_row() == Some(row_idx);
-            let is_overlap = state
-                .visible_buf
-                .binary_search_by_key(&row_idx, |f| f.row_index)
-                .is_ok_and(|idx| state.visible_buf[idx].is_overlapping);
+            let is_overlap = state.model.is_overlapping(row_idx);
             let is_vis_frame =
                 video_time_cs.is_some_and(|t| !is_comment && row.start_cs <= t && t < row.end_cs);
 
@@ -1467,9 +1481,10 @@ pub fn show_subtitle_grid(
             let cy = row_rect.center().y;
             let non_default_mask = state.non_default_cols;
             let cache_slot = &mut state.row_galley_cache[row_idx & 255];
+            let layout_col = Color32::PLACEHOLDER;
             if cache_slot.row_idx != row_idx
                 || cache_slot.meta_rev != row.meta_rev
-                || cache_slot.text_col != text_col
+                || cache_slot.text_col != layout_col
                 || cache_slot.font_bits != font_bits
                 || cache_slot.generation != generation
             {
@@ -1477,7 +1492,7 @@ pub fn show_subtitle_grid(
                 cache_slot.meta_rev = row.meta_rev;
                 cache_slot.cps_rev = row.cps_rev;
                 cache_slot.text_rev = row.text_rev;
-                cache_slot.text_col = text_col;
+                cache_slot.text_col = layout_col;
                 cache_slot.font_bits = font_bits;
                 cache_slot.generation = generation;
                 for c in &mut cache_slot.cols {
@@ -1577,23 +1592,123 @@ pub fn show_subtitle_grid(
                     continue;
                 }
 
+                if cache_slot.cols[col_idx].is_none()
+                    && matches!(
+                        col,
+                        GridColumn::LineNumber
+                            | GridColumn::Layer
+                            | GridColumn::Cps
+                            | GridColumn::Start
+                            | GridColumn::End
+                    )
+                {
+                    let s: &str = match col {
+                        GridColumn::LineNumber => {
+                            state.num_buf.clear();
+                            let _ = write!(state.num_buf, "{}", row_idx + 1);
+                            &state.num_buf
+                        }
+                        GridColumn::Layer => {
+                            state.num_buf.clear();
+                            let _ = write!(state.num_buf, "{}", row.layer);
+                            &state.num_buf
+                        }
+                        GridColumn::Cps => {
+                            state.num_buf.clear();
+                            let _ = write!(state.num_buf, "{}", row.cps);
+                            &state.num_buf
+                        }
+                        GridColumn::Start => {
+                            format_ass_time_into(
+                                AssTime::from_cs(row.start_cs),
+                                &mut state.time_buf_start,
+                            );
+                            &state.time_buf_start
+                        }
+                        GridColumn::End => {
+                            format_ass_time_into(
+                                AssTime::from_cs(row.end_cs),
+                                &mut state.time_buf_end,
+                            );
+                            &state.time_buf_end
+                        }
+                        _ => "",
+                    };
+                    let mut total_w = 0.0_f32;
+                    let mut gh = 12.0_f32;
+                    let mut all_ok = true;
+                    for &b in s.as_bytes() {
+                        let di = match b {
+                            b'0'..=b'9' => (b - b'0') as usize,
+                            b':' => 10,
+                            b'.' => 11,
+                            _ => {
+                                all_ok = false;
+                                break;
+                            }
+                        };
+                        if let Some((ref g, adv)) = state.digit_galleys[di] {
+                            total_w += adv;
+                            gh = g.size().y;
+                        } else {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if all_ok {
+                        let mut dx = if matches!(
+                            col,
+                            GridColumn::LineNumber | GridColumn::Layer | GridColumn::Cps
+                        ) {
+                            cx + (col_w - total_w) * 0.5
+                        } else {
+                            cx + 4.0
+                        };
+                        let dy = cy - gh * 0.5;
+                        for &b in s.as_bytes() {
+                            let di = match b {
+                                b'0'..=b'9' => (b - b'0') as usize,
+                                b':' => 10,
+                                _ => 11,
+                            };
+                            if let Some((ref g, adv)) = state.digit_galleys[di] {
+                                row_painter.galley(Pos2::new(dx, dy), Arc::clone(g), text_col);
+                                dx += adv;
+                            }
+                        }
+                        cx += col_w;
+                        let sx = snap_px(cx, ppp);
+                        row_painter.line_segment(
+                            [
+                                Pos2::new(sx, row_rect.top()),
+                                Pos2::new(sx, row_rect.bottom()),
+                            ],
+                            Stroke::new(1.0 / ppp.max(0.5), rgba(palette.border)),
+                        );
+                        continue;
+                    }
+                }
+
                 let cell_galley = if let Some(ref existing) = cache_slot.cols[col_idx] {
                     Arc::clone(existing)
                 } else if col == GridColumn::Style {
                     let built = if let Some(entry) = state.style_galley_cache.iter().find(|e| {
-                        e.0 == row.style && e.1 == text_col && e.2 == font_bits && e.3 == generation
+                        e.0 == row.style
+                            && e.1 == layout_col
+                            && e.2 == font_bits
+                            && e.3 == generation
                     }) {
                         Arc::clone(&entry.4)
                     } else {
                         let g = ctx.fonts_mut(|f| {
-                            f.layout_no_wrap(row.style.clone(), font_body.clone(), text_col)
+                            f.layout_no_wrap(row.style.clone(), font_body.clone(), layout_col)
                         });
                         if state.style_galley_cache.len() >= 16 {
                             state.style_galley_cache.clear();
                         }
                         state.style_galley_cache.push((
                             row.style.clone(),
-                            text_col,
+                            layout_col,
                             font_bits,
                             generation,
                             Arc::clone(&g),
@@ -1605,7 +1720,7 @@ pub fn show_subtitle_grid(
                 } else if col == GridColumn::Cps
                     && (row.cps as usize) < state.cps_galley_cache.len()
                 {
-                    let cps_key = (text_col, font_bits, generation);
+                    let cps_key = (layout_col, font_bits, generation);
                     if state.cps_galley_key != cps_key {
                         for s in &mut state.cps_galley_cache {
                             *s = None;
@@ -1619,7 +1734,7 @@ pub fn show_subtitle_grid(
                         state.num_buf.clear();
                         let _ = write!(state.num_buf, "{}", row.cps);
                         let g = ctx.fonts_mut(|f| {
-                            f.layout_no_wrap(state.num_buf.clone(), font_body.clone(), text_col)
+                            f.layout_no_wrap(state.num_buf.clone(), font_body.clone(), layout_col)
                         });
                         state.cps_galley_cache[idx] = Some(Arc::clone(&g));
                         g
@@ -1632,9 +1747,9 @@ pub fn show_subtitle_grid(
                     } else {
                         row.end_cs
                     };
-                    let tslot = &mut state.time_galley_cache[(cs as usize) & 63];
+                    let tslot = &mut state.time_galley_cache[(cs as usize) & 255];
                     let built = if tslot.cs == cs
-                        && tslot.text_col == text_col
+                        && tslot.text_col == layout_col
                         && tslot.font_bits == font_bits
                         && tslot.generation == generation
                         && let Some(ref g) = tslot.galley
@@ -1646,12 +1761,12 @@ pub fn show_subtitle_grid(
                             f.layout_no_wrap(
                                 state.time_buf_start.clone(),
                                 font_body.clone(),
-                                text_col,
+                                layout_col,
                             )
                         });
                         *tslot = CachedTimeGalley {
                             cs,
-                            text_col,
+                            text_col: layout_col,
                             font_bits,
                             generation,
                             galley: Some(Arc::clone(&g)),
@@ -1722,7 +1837,7 @@ pub fn show_subtitle_grid(
                         ctx.fonts_mut(|f| f.layout_job(job))
                     } else {
                         ctx.fonts_mut(|f| {
-                            f.layout_no_wrap(cell_txt.to_owned(), font_body.clone(), text_col)
+                            f.layout_no_wrap(cell_txt.to_owned(), font_body.clone(), layout_col)
                         })
                     };
                     cache_slot.cols[col_idx] = Some(Arc::clone(&built));

@@ -29,6 +29,7 @@ impl EditorShell {
     fn new(files: Vec<PathBuf>) -> Self {
         let (mut app, problems) = native_editor(ScriptFile::new_default());
         app.new_script();
+        app.shell.audio.use_gpu_spectrum = true;
         let mut first_run = true;
         if let Some(path) = settings_file_path() {
             if path.is_file() {

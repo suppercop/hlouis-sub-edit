@@ -27,6 +27,8 @@ use egui::{
 };
 use i18n_catalog::Catalog;
 pub use karaoke_timing::KaraokeTimingController;
+pub mod gpu_spectrum;
+pub use gpu_spectrum::{GpuTileDraw, SpectrumGpuCallback};
 pub use spectrum::SpectrumFreqScale;
 use spectrum::{ColorLut, RealtimeSpectrumRenderer, SpectrumColorScheme, SpectrumViewportSpec};
 use std::fmt::Write as _;
@@ -179,6 +181,9 @@ pub struct AudioPanelState {
     pixel_buf: Vec<Color32>,
     partial_pixel_buf: Vec<Color32>,
     spectrum_renderer: RealtimeSpectrumRenderer,
+    pub gpu_tile_lru: spectrum::TiledSpectrumLru,
+    pub gpu_tile_worker: spectrum::AsyncSpectrumTileWorker,
+    pub use_gpu_spectrum: bool,
     spectrum_lut: Option<(u64, ColorLut)>,
     spectrum_rgba_buf: Vec<Rgba8>,
     spectrum_resample_scratch: Vec<Color32>,
@@ -253,6 +258,9 @@ impl AudioPanelState {
             pixel_buf: Vec::with_capacity(2048 * 160),
             partial_pixel_buf: Vec::with_capacity(256 * 160),
             spectrum_renderer: RealtimeSpectrumRenderer::new(512),
+            gpu_tile_lru: spectrum::TiledSpectrumLru::default(),
+            gpu_tile_worker: spectrum::AsyncSpectrumTileWorker::new(),
+            use_gpu_spectrum: false,
             spectrum_lut: None,
             spectrum_rgba_buf: Vec::with_capacity(2048 * 160),
             spectrum_resample_scratch: Vec::with_capacity(2048 * 160),
@@ -1450,6 +1458,7 @@ pub fn show_audio_panel(
                     let prev_ring = state.ring_head;
                     state.ring_head = 0;
                     let mut computed_cols = tex_w;
+                    let mut skip_full_upload = false;
                     if state.spectrum_mode && sr > 0 {
                         state.ensure_spectrum_lut(palette, palette_rev);
                         let total = tex_w.saturating_mul(tex_h);
@@ -1517,38 +1526,26 @@ pub fn show_audio_panel(
                                     &mut state.pixel_buf,
                                     &mut state.spectrum_resample_scratch,
                                 );
+                            } else if prev_key.is_some_and(|pk| {
+                                pk.width_px == tex_w
+                                    && pk.height_px == tex_h
+                                    && pk.spectrum_mode
+                                    && pk.freq_scale == key.freq_scale
+                                    && pk.v_zoom_bits == key.v_zoom_bits
+                                    && pk.palette_rev == key.palette_rev
+                                    && (pk.end_ms <= key.start_ms || pk.start_ms >= key.end_ms)
+                            }) {
+                                // Disjoint line jump (e.g. selection click): skip 400 KB pixel_buf
+                                // fill/clone/upload on frame 0; incremental refinement starts on next frame.
+                                skip_full_upload = true;
                             } else {
                                 state.pixel_buf.resize(total, bg32);
                                 state.pixel_buf.fill(bg32);
                             }
-                            let c1 = 16usize.min(tex_w);
-                            let spec = SpectrumViewportSpec {
-                                width_px: tex_w,
-                                height_px: tex_h,
-                                start_ms: vis.start_ms,
-                                end_ms: vis.end_ms,
-                                sample_rate: sr,
-                                v_zoom: state.v_zoom,
-                                freq_scale: state.spectrum_freq_scale,
-                            };
-                            if let Some((_, ref lut)) = state.spectrum_lut {
-                                state.spectrum_renderer.render_columns_range_with(
-                                    spec,
-                                    0..c1,
-                                    lut,
-                                    |s0, count, buf| provider.read_mono_i16(s0, count, buf),
-                                    &mut state.spectrum_rgba_buf,
-                                );
-                            }
-                            for y in 0..tex_h {
-                                let row = y * tex_w;
-                                for x in 0..c1 {
-                                    let c = state.spectrum_rgba_buf[row + x];
-                                    state.pixel_buf[row + x] = Color32::from_rgb(c.r, c.g, c.b);
-                                }
-                            }
-                            state.spectrum_refine_cursor = c1;
-                            computed_cols = c1;
+                            // Defer FFT refinement to the next frame so selection_click jumps
+                            // never stall the UI thread with synchronous FFTs.
+                            state.spectrum_refine_cursor = 0;
+                            computed_cols = 0;
                             ui.ctx()
                                 .request_repaint_after(std::time::Duration::from_millis(8));
                         } else {
@@ -1606,29 +1603,100 @@ pub fn show_audio_panel(
                         }
                     }
 
-                    let img = ColorImage {
-                        size: [tex_w, tex_h],
-                        source_size: Vec2::new(tex_w as f32, tex_h as f32),
-                        pixels: state.pixel_buf.clone(),
-                    };
-                    if let Some(ref mut tex) = state.texture {
-                        tex.set(img, TextureOptions::NEAREST);
-                    } else {
-                        state.texture = Some(ui.ctx().load_texture(
-                            "hlouis_audio_waveform",
-                            img,
-                            TextureOptions::NEAREST,
-                        ));
+                    if !skip_full_upload {
+                        let img = ColorImage {
+                            size: [tex_w, tex_h],
+                            source_size: Vec2::new(tex_w as f32, tex_h as f32),
+                            pixels: state.pixel_buf.clone(),
+                        };
+                        if let Some(ref mut tex) = state.texture {
+                            tex.set(img, TextureOptions::NEAREST);
+                        } else {
+                            state.texture = Some(ui.ctx().load_texture(
+                                "hlouis_audio_waveform",
+                                img,
+                                TextureOptions::NEAREST,
+                            ));
+                        }
+                        state.texture_uploads += 1;
                     }
                     state.cache_key = Some(key);
-                    state.texture_uploads += 1;
                     state.last_computed_columns = computed_cols;
                     state.total_computed_columns += computed_cols as u64;
                 }
             }
 
             let painter = ui.painter_at(rect);
-            if let Some(ref tex) = state.texture {
+            let mut painted_gpu = false;
+            if state.use_gpu_spectrum && state.spectrum_mode && sr > 0 {
+                state.gpu_tile_worker.poll_ready(&mut state.gpu_tile_lru);
+                let bucket = spectrum::zoom_bucket_for(state.viewport.ms_per_px, sr);
+                let hop = spectrum::hop_samples_for_bucket(bucket) as f64;
+                let tile_ms =
+                    (spectrum::GPU_TILE_COLS as f64 * hop * 1_000.0) / f64::from(sr.max(1));
+                let span_ms = (vis.end_ms - vis.start_ms).max(1) as f64;
+                if tile_ms > 0.0 {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let t0 = ((vis.start_ms.max(0) as f64) / tile_ms).floor() as u32;
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    let t1 = ((vis.end_ms.max(0) as f64) / tile_ms).floor() as u32;
+                    let mut draws = Vec::new();
+                    let (fl, cl) = state.spectrum_renderer.auto_db_range();
+                    for tidx in t0..=t1.min(t0.saturating_add(8)) {
+                        let tk = spectrum::GpuTileKey {
+                            zoom_bucket: bucket,
+                            tile_idx: tidx,
+                        };
+                        if let Some(tile) = state.gpu_tile_lru.get(tk) {
+                            let ts0 = f64::from(tidx) * tile_ms;
+                            let ts1 = ts0 + tile_ms;
+                            let vis0 = ts0.max(vis.start_ms as f64);
+                            let vis1 = ts1.min(vis.end_ms as f64);
+                            if vis1 > vis0 {
+                                #[allow(clippy::cast_possible_truncation)]
+                                let u0 = ((vis0 - ts0) / tile_ms).clamp(0.0, 1.0) as f32;
+                                #[allow(clippy::cast_possible_truncation)]
+                                let u_span = ((vis1 - vis0) / tile_ms).clamp(0.001, 1.0) as f32;
+                                #[allow(clippy::cast_possible_truncation)]
+                                let x0_frac =
+                                    ((vis0 - vis.start_ms as f64) / span_ms).clamp(0.0, 1.0) as f32;
+                                #[allow(clippy::cast_possible_truncation)]
+                                let x1_frac =
+                                    ((vis1 - vis.start_ms as f64) / span_ms).clamp(0.0, 1.0) as f32;
+                                draws.push(GpuTileDraw {
+                                    tile,
+                                    uniforms: spectrum::SpectrumShaderUniforms::from_params(
+                                        u0,
+                                        u_span,
+                                        state.v_zoom,
+                                        fl,
+                                        cl,
+                                        state.spectrum_freq_scale,
+                                        sr,
+                                    ),
+                                    x0_frac,
+                                    x1_frac,
+                                });
+                            }
+                        }
+                    }
+                    if !draws.is_empty() {
+                        state.ensure_spectrum_lut(palette, palette_rev);
+                        if let Some((_, ref lut)) = state.spectrum_lut {
+                            let cb = SpectrumGpuCallback {
+                                palette_rev,
+                                lut_rgba: SpectrumGpuCallback::pack_lut_rgba(lut),
+                                draws,
+                            };
+                            painter.add(cb.into_paint_callback(rect));
+                            painted_gpu = true;
+                        }
+                    }
+                }
+            }
+            if painted_gpu {
+                // Rendered directly on GPU via WGSL tile shader + 1D LUT.
+            } else if let Some(ref tex) = state.texture {
                 if state.ring_head == 0 || state.ring_head >= tex_w {
                     painter.image(
                         tex.id(),

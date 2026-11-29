@@ -1248,25 +1248,28 @@ impl EditorApp {
         let active_idx = self.shell.doc.active_line().unwrap_or(0);
         if self.last_audio_inactive_line != Some(active_idx) {
             self.shell.audio.inactive_spans.clear();
-            if let Some(sec) = self.shell.doc.script().events_section() {
-                if let Some(prev_ev) = active_idx.checked_sub(1).and_then(|i| sec.get_event(i)) {
-                    self.shell
-                        .audio
-                        .inactive_spans
-                        .push(timing_controller::TimeRangeMs {
-                            start_ms: prev_ev.start().as_ms().cast_signed(),
-                            end_ms: prev_ev.end().as_ms().cast_signed(),
-                        });
-                }
-                if let Some(next_ev) = sec.get_event(active_idx + 1) {
-                    self.shell
-                        .audio
-                        .inactive_spans
-                        .push(timing_controller::TimeRangeMs {
-                            start_ms: next_ev.start().as_ms().cast_signed(),
-                            end_ms: next_ev.end().as_ms().cast_signed(),
-                        });
-                }
+            let row_count = self.shell.grid.model.row_count();
+            if let Some(prev_i) = active_idx.checked_sub(1)
+                && prev_i < row_count
+            {
+                let rt = self.shell.grid.model.row_timing(prev_i);
+                self.shell
+                    .audio
+                    .inactive_spans
+                    .push(timing_controller::TimeRangeMs {
+                        start_ms: i64::from(rt.start_cs) * 10,
+                        end_ms: i64::from(rt.end_cs) * 10,
+                    });
+            }
+            if active_idx + 1 < row_count {
+                let rt = self.shell.grid.model.row_timing(active_idx + 1);
+                self.shell
+                    .audio
+                    .inactive_spans
+                    .push(timing_controller::TimeRangeMs {
+                        start_ms: i64::from(rt.start_cs) * 10,
+                        end_ms: i64::from(rt.end_cs) * 10,
+                    });
             }
             self.last_audio_inactive_line = Some(active_idx);
         }

@@ -5105,6 +5105,7 @@ dependencies = [
  "audio-view",
  "criterion",
  "egui",
+ "egui-wgpu",
  "egui_kittest",
  "i18n-catalog",
  "karaoke-timing",

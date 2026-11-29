@@ -193,6 +193,7 @@ pub struct EditBoxState {
     event_lookups: u64,
     max_len_buf: String,
     last_max_len: Option<usize>,
+    max_len_galley: Option<(usize, u64, Color32, Arc<Galley>)>,
     span_scratch: Vec<TokenSpan>,
     galley_epoch: ui_theme::GalleyEpoch,
     galley_cache: Option<CachedEditGalley>,
@@ -243,6 +244,7 @@ impl Default for EditBoxState {
             event_lookups: 0,
             max_len_buf: String::with_capacity(12),
             last_max_len: None,
+            max_len_galley: None,
             span_scratch: Vec::with_capacity(128),
             galley_epoch: ui_theme::GalleyEpoch::default(),
             galley_cache: None,
@@ -1222,12 +1224,32 @@ pub fn show_edit_box(
                 Stroke::new(1.0, rgba(palette.border)),
                 egui::StrokeKind::Inside,
             );
-            bp.text(
-                box_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                &state.max_len_buf,
-                FontId::proportional(11.5),
-                rgba(palette.text_secondary),
+            let cnt_col = rgba(palette.text_secondary);
+            let cnt_galley = match &state.max_len_galley {
+                Some((n, g, c, gal)) if *n == max_line_len && *g == generation && *c == cnt_col => {
+                    Arc::clone(gal)
+                }
+                _ => {
+                    let gal = ui.ctx().fonts_mut(|f| {
+                        f.layout_no_wrap(
+                            state.max_len_buf.clone(),
+                            FontId::proportional(11.5),
+                            cnt_col,
+                        )
+                    });
+                    state.max_len_galley =
+                        Some((max_line_len, generation, cnt_col, Arc::clone(&gal)));
+                    gal
+                }
+            };
+            let gsz = cnt_galley.size();
+            bp.galley(
+                Pos2::new(
+                    box_rect.center().x - gsz.x * 0.5,
+                    box_rect.center().y - gsz.y * 0.5,
+                ),
+                cnt_galley,
+                cnt_col,
             );
             let _ = box_resp.on_hover_text("Maximum line length (characters)");
             ui.add_space(4.0);

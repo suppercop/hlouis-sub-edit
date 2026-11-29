@@ -11,6 +11,7 @@ workspace = true
 audio-peaks = { path = "../audio-peaks" }
 audio-view = { path = "../audio-view" }
 egui = { workspace = true, features = ["default_fonts"] }
+egui-wgpu = { workspace = true }
 i18n-catalog = { path = "../i18n-catalog" }
 karaoke-timing = { path = "../karaoke-timing" }
 spectrum = { path = "../spectrum" }

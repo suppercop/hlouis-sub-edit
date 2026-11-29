@@ -454,6 +454,13 @@ impl GridModel {
         self.overlap.is_overlapping(row)
     }
 
+    /// Returns cached timing summary for `row` in O(1) without scanning `EventsSection`.
+    #[inline]
+    #[must_use]
+    pub fn row_timing(&self, row: usize) -> RowTiming {
+        self.overlap.row_timing(row)
+    }
+
     /// Number of rows currently visible in the grid (after collapsed folds and quick filter).
     #[inline]
     #[must_use]

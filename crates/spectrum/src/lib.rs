@@ -23,6 +23,13 @@ use std::f32::consts::PI;
 use std::sync::Arc;
 use theme::{Palette, Rgba8};
 
+pub mod tiled_gpu;
+pub use tiled_gpu::{
+    AsyncSpectrumTileWorker, GPU_BASE_HOP_SAMPLES, GPU_TILE_BINS, GPU_TILE_COLS, GpuSpectrumTile,
+    GpuTileKey, SPECTRUM_WGSL, SpectrumShaderUniforms, TilePcmReader, TiledSpectrumLru,
+    compute_gpu_tile_with, eval_spectrum_pixel_cpu, hop_samples_for_bucket, zoom_bucket_for,
+};
+
 /// Width of each cached spectrum tile in horizontal columns (pixels).
 pub const TILE_WIDTH: usize = 256;
 
@@ -537,16 +544,16 @@ pub struct SpectrumViewportSpec {
 /// Reusable, zero-steady-state-allocation STFT spectrum column renderer with a logarithmic
 /// frequency axis (`65 Hz..Nyquist`) and auto-adjusted `-90..-10 dBFS` dynamic range.
 pub struct RealtimeSpectrumRenderer {
-    fft_size: usize,
-    bins: usize,
+    pub(crate) fft_size: usize,
+    pub(crate) bins: usize,
     fft: Arc<dyn rustfft::Fft<f32>>,
     window: Vec<f32>,
     fft_buf: Vec<Complex<f32>>,
     fft_scratch: Vec<Complex<f32>>,
     sample_scratch: Vec<i16>,
-    bin_db: Vec<f32>,
-    prev_bin_db: Vec<f32>,
-    speech_sort_scratch: Vec<f32>,
+    pub(crate) bin_db: Vec<f32>,
+    pub(crate) prev_bin_db: Vec<f32>,
+    pub(crate) speech_sort_scratch: Vec<f32>,
     auto_samples_scratch: Vec<f32>,
     row_bins: Vec<(usize, usize, f32)>,
     cached_row_key: (usize, u32, SpectrumFreqScale),
@@ -660,7 +667,7 @@ impl RealtimeSpectrumRenderer {
         self.cached_row_key = (height_px, sample_rate, freq_scale);
     }
 
-    fn compute_column_db<F>(&mut self, center_sample: usize, read_samples: &mut F)
+    pub(crate) fn compute_column_db<F>(&mut self, center_sample: usize, read_samples: &mut F)
     where
         F: FnMut(usize, usize, &mut Vec<i16>),
     {
