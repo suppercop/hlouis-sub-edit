@@ -53,6 +53,40 @@ impl FontAvailability for FontProviderBridge<'_> {
 /// - Otherwise opens the "Choose Encoding" dialog with a live preview.
 pub fn open_subtitle_with_charset_check(app: &mut EditorApp, path: &Path) -> Result<(), AppError> {
     let bytes = fs::read(path)?;
+    // Fast zero-copy path for valid UTF-8 (with or without UTF-8 BOM): avoids re-copying multi-MB
+    // scripts and avoids scanning every byte twice for non-ASCII counts.
+    if !bytes.starts_with(&[0xFF, 0xFE]) && !bytes.starts_with(&[0xFE, 0xFF]) {
+        match String::from_utf8(bytes) {
+            Ok(text) => {
+                load_decoded_subtitle(app, path, &text)?;
+                app.shell.status_message = format!("Opened '{}' (UTF-8)", app.shell.script_name);
+                return Ok(());
+            }
+            Err(err) => {
+                let bytes = err.into_bytes();
+                let inspection = inspect_charset(&bytes);
+                if !inspection.is_certain {
+                    app.shell.choose_encoding = ChooseEncodingState::from_bytes(
+                        path.to_path_buf(),
+                        bytes,
+                        inspection.detected.name,
+                    );
+                    app.shell.dialogs.open = Some(ActiveDialog::ChooseEncoding);
+                    app.shell.status_message = format!(
+                        "Uncertain encoding ({}); please confirm encoding.",
+                        inspection.detected.name
+                    );
+                    return Ok(());
+                }
+                load_decoded_subtitle(app, path, &inspection.decoded_text)?;
+                app.shell.status_message = format!(
+                    "Opened '{}' ({})",
+                    app.shell.script_name, inspection.detected.name
+                );
+                return Ok(());
+            }
+        }
+    }
     let inspection = inspect_charset(&bytes);
     if !inspection.is_certain {
         app.shell.choose_encoding =

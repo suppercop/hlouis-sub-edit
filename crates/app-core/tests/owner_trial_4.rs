@@ -33,28 +33,25 @@ fn p9_2_spellcheck_no_stale_underlines_and_ignores_tags_and_names() {
 
     // 2a: Standalone foreign character names ("Naozumi...", "KUROSAKA NAOZUMI") must not be flagged
     // in Auto or Vi mode even when the line has no Vietnamese diacritics.
-    assert!(
-        checker
-            .check_line("Naozumi...", &SpellLanguage::Auto, 5)
-            .is_empty()
+    assert_eq!(
+        checker.check_line("Naozumi...", &SpellLanguage::Auto, 5),
+        [] as [spellcheck::MisspelledSpan; 0]
     );
-    assert!(
-        checker
-            .check_line(
-                r"{\fs50\pos(557,506)}KUROSAKA NAOZUMI",
-                &SpellLanguage::Auto,
-                5
-            )
-            .is_empty()
+    assert_eq!(
+        checker.check_line(
+            r"{\fs50\pos(557,506)}KUROSAKA NAOZUMI",
+            &SpellLanguage::Auto,
+            5
+        ),
+        [] as [spellcheck::MisspelledSpan; 0]
     );
-    assert!(
-        checker
-            .check_line(
-                r"{\p1}m 0 0 l 100 100{\p0}hello\Nworld",
-                &SpellLanguage::Auto,
-                5
-            )
-            .is_empty()
+    assert_eq!(
+        checker.check_line(
+            r"{\p1}m 0 0 l 100 100{\p0}hello\Nworld",
+            &SpellLanguage::Auto,
+            5
+        ),
+        [] as [spellcheck::MisspelledSpan; 0]
     );
 
     // 2b: Switching from a line with an error to a clean line with override tags must NEVER

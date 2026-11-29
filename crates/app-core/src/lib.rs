@@ -189,6 +189,49 @@ impl EditorApp {
         app
     }
 
+    /// Creates a new editor session initialized with `script` and NO synthetic demo video/audio
+    /// providers (used by the native Windows desktop app so startup skips generating 30 s of
+    /// synthetic PCM audio that is immediately detached).
+    #[must_use]
+    pub fn new_without_demo_media(script: ScriptFile) -> Self {
+        let mut shell = AppShell::new(script);
+        let fonts: Box<dyn FontProvider> = Box::new(BasicFontProvider::default());
+        shell.available_fonts = fonts.available_fonts();
+        let base_dir = std::env::temp_dir().join("hlouis-sub-edit");
+        let mut app = Self {
+            shell,
+            current_path: None,
+            mkv_source_path: None,
+            autosave_cfg: AutosaveConfig::from_base_dir(&base_dir),
+            settings_path: None,
+            clipboard: String::new(),
+            close_prompt_open: false,
+            close_confirmed: false,
+            pending_remembered_video: None,
+            first_run_import: owner_defaults::FirstRunImportState::default(),
+            recovery_candidates: Vec::new(),
+            video: Box::new(DummyVideoProvider::new(2, 2, 1, 1)),
+            audio: None,
+            renderer: Box::new(PlainTextBoxRenderer),
+            fonts,
+            spellcheck: spellcheck::AsyncSpellChecker::with_bundled(),
+            vad_cache: timing_controller::AsyncVadCache::new(),
+            last_audio_inactive_line: None,
+            spell_sync: spell_sync::SpellSync::default(),
+            ui_state_persist: ui_state_sync::UiStatePersistence::default(),
+            factory: None,
+            file_dialogs: None,
+            video_path: None,
+            audio_path: None,
+            notice: None,
+            transport: transport::TransportState::default(),
+            keyframe_ms: Vec::new(),
+            visual_drag: visual_tools_bridge::VisualDragSession::default(),
+        };
+        app.init_ui_state_fingerprint();
+        app
+    }
+
     /// Resets the editor to a fresh blank ASS script.
     pub fn new_script(&mut self) {
         let mut script = ScriptFile::new_default();
@@ -1189,14 +1232,17 @@ impl EditorApp {
             }
         }
         self.media_post_show(&ctx, clock);
+        self.show_modal_prompts(&ctx);
+    }
 
+    fn show_modal_prompts(&mut self, ctx: &egui::Context) {
         if let Some(msg) = self.notice.clone() {
             let mut dismiss = false;
             egui::Window::new("Notice")
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .order(Order::Foreground)
                 .collapsible(false)
-                .show(&ctx, |ui| {
+                .show(ctx, |ui| {
                     ui.label(&msg);
                     if ui.button("OK").clicked() {
                         dismiss = true;
@@ -1220,7 +1266,7 @@ impl EditorApp {
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .order(Order::Foreground)
                 .collapsible(false)
-                .show(ui.ctx(), |ui| {
+                .show(ctx, |ui| {
                     ui.label(format!(
                         "Found an existing Aegisub configuration at:\n{dir_disp}\n\nImport grid columns, colours, fonts, audio/timing options, and hotkeys?"
                     ));
@@ -1252,7 +1298,7 @@ impl EditorApp {
                 .order(Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
-                .show(&ctx, |ui| {
+                .show(ctx, |ui| {
                     ui.label(format!(
                         "Open the video associated with this subtitle?\n{vid_name}"
                     ));
@@ -1267,7 +1313,7 @@ impl EditorApp {
                 });
             if open_it {
                 self.pending_remembered_video = None;
-                if let Err(err) = self.open_video(&vid_path, &ctx) {
+                if let Err(err) = self.open_video(&vid_path, ctx) {
                     self.notify_error(format!("Open video failed: {err}"));
                 }
             } else if dismiss {
@@ -1276,7 +1322,7 @@ impl EditorApp {
         }
 
         if self.close_prompt_open {
-            self.show_close_prompt(&ctx);
+            self.show_close_prompt(ctx);
         }
     }
 

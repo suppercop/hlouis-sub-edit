@@ -54,7 +54,9 @@ impl std::fmt::Debug for CachedHeaderGalley {
 #[derive(Clone)]
 struct CachedGridRowGalleys {
     row_idx: usize,
-    rev: u64,
+    meta_rev: u64,
+    cps_rev: u64,
+    text_rev: u64,
     text_col: Color32,
     font_bits: u32,
     generation: u64,
@@ -65,7 +67,9 @@ impl Default for CachedGridRowGalleys {
     fn default() -> Self {
         Self {
             row_idx: usize::MAX,
-            rev: 0,
+            meta_rev: 0,
+            cps_rev: 0,
+            text_rev: 0,
             text_col: Color32::TRANSPARENT,
             font_bits: 0,
             generation: 0,
@@ -78,7 +82,9 @@ impl std::fmt::Debug for CachedGridRowGalleys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CachedGridRowGalleys")
             .field("row_idx", &self.row_idx)
-            .field("rev", &self.rev)
+            .field("meta_rev", &self.meta_rev)
+            .field("cps_rev", &self.cps_rev)
+            .field("text_rev", &self.text_rev)
             .finish_non_exhaustive()
     }
 }
@@ -125,7 +131,10 @@ pub enum GridAction {
 
 #[derive(Debug, Clone)]
 struct CachedRow {
-    rev: u64,
+    hydrated: bool,
+    meta_rev: u64,
+    cps_rev: u64,
+    text_rev: u64,
     is_comment: bool,
     layer: i32,
     start_cs: u32,
@@ -346,39 +355,68 @@ impl SubtitleGridState {
         self.cached_rows.reserve(count);
         self.non_default_cols = 0;
         let mut tmp = String::with_capacity(128);
-        for ev in script.events() {
+        for (idx, ev) in script.events().enumerate() {
             self.non_default_cols |= Self::event_non_default_bits(ev);
             let is_comment = ev.kind() == EventKind::Comment;
+            let start_cs = ev.start().as_cs();
+            let end_cs = ev.end().as_cs();
             rows.push(RowTiming {
-                start_cs: ev.start().as_cs(),
-                end_cs: ev.end().as_cs(),
+                start_cs,
+                end_cs,
                 is_comment,
             });
-            let mut markers = Vec::new();
-            format_grid_row_text(
-                ev.text(),
-                &self.display_cfg,
-                self.tag_marker,
-                self.hide_karaoke_only_markers,
-                &mut tmp,
-                &mut markers,
-            );
-            self.cached_rows.push(CachedRow {
-                rev,
-                is_comment,
-                layer: ev.layer(),
-                start_cs: ev.start().as_cs(),
-                end_cs: ev.end().as_cs(),
-                cps: compute_event_cps(ev),
-                margin_l: ev.margin_l(),
-                margin_r: ev.margin_r(),
-                margin_v: ev.margin_v(),
-                style: ev.style().to_owned(),
-                actor: ev.name().to_owned(),
-                effect: ev.effect().to_owned(),
-                display_text: tmp.clone(),
-                marker_offsets: markers,
-            });
+            if idx < 64 {
+                let mut markers = Vec::new();
+                format_grid_row_text(
+                    ev.text(),
+                    &self.display_cfg,
+                    self.tag_marker,
+                    self.hide_karaoke_only_markers,
+                    &mut tmp,
+                    &mut markers,
+                );
+                self.cached_rows.push(CachedRow {
+                    hydrated: true,
+                    meta_rev: rev,
+                    cps_rev: rev,
+                    text_rev: rev,
+                    is_comment,
+                    layer: ev.layer(),
+                    start_cs,
+                    end_cs,
+                    cps: compute_event_cps(ev),
+                    margin_l: ev.margin_l(),
+                    margin_r: ev.margin_r(),
+                    margin_v: ev.margin_v(),
+                    style: ev.style().to_owned(),
+                    actor: ev.name().to_owned(),
+                    effect: ev.effect().to_owned(),
+                    display_text: tmp.clone(),
+                    marker_offsets: markers,
+                });
+            } else {
+                // Lazy hydration: defer per-row String/tag formatting until the row scrolls into
+                // view so opening a 200k-line script does zero per-row heap allocations.
+                self.cached_rows.push(CachedRow {
+                    hydrated: false,
+                    meta_rev: rev,
+                    cps_rev: rev,
+                    text_rev: rev,
+                    is_comment,
+                    layer: 0,
+                    start_cs,
+                    end_cs,
+                    cps: 0,
+                    margin_l: 0,
+                    margin_r: 0,
+                    margin_v: 0,
+                    style: String::new(),
+                    actor: String::new(),
+                    effect: String::new(),
+                    display_text: String::new(),
+                    marker_offsets: Vec::new(),
+                });
+            }
         }
         self.model.load_rows(&rows);
         self.spell.all_dirty = true;
@@ -401,23 +439,45 @@ impl SubtitleGridState {
             },
         );
         if let Some(slot) = self.cached_rows.get_mut(row_idx) {
-            slot.rev = rev;
-            slot.is_comment = is_comment;
-            slot.layer = ev.layer();
-            slot.start_cs = ev.start().as_cs();
-            slot.end_cs = ev.end().as_cs();
-            slot.cps = compute_event_cps(ev);
-            slot.margin_l = ev.margin_l();
-            slot.margin_r = ev.margin_r();
-            slot.margin_v = ev.margin_v();
-            slot.style.clear();
-            slot.style.push_str(ev.style());
-            slot.actor.clear();
-            slot.actor.push_str(ev.name());
-            slot.effect.clear();
-            slot.effect.push_str(ev.effect());
+            let new_start = ev.start().as_cs();
+            let new_end = ev.end().as_cs();
+            let new_cps = compute_event_cps(ev);
+            let meta_changed = !slot.hydrated
+                || slot.is_comment != is_comment
+                || slot.layer != ev.layer()
+                || slot.start_cs != new_start
+                || slot.end_cs != new_end
+                || slot.margin_l != ev.margin_l()
+                || slot.margin_r != ev.margin_r()
+                || slot.margin_v != ev.margin_v()
+                || slot.style != ev.style()
+                || slot.actor != ev.name()
+                || slot.effect != ev.effect();
+            if meta_changed {
+                slot.meta_rev = rev;
+                slot.is_comment = is_comment;
+                slot.layer = ev.layer();
+                slot.start_cs = new_start;
+                slot.end_cs = new_end;
+                slot.margin_l = ev.margin_l();
+                slot.margin_r = ev.margin_r();
+                slot.margin_v = ev.margin_v();
+                slot.style.clear();
+                slot.style.push_str(ev.style());
+                slot.actor.clear();
+                slot.actor.push_str(ev.name());
+                slot.effect.clear();
+                slot.effect.push_str(ev.effect());
+            }
+            if !slot.hydrated || slot.cps != new_cps {
+                slot.cps = new_cps;
+                slot.cps_rev = rev;
+            }
+            let was_hydrated = slot.hydrated;
+            slot.hydrated = true;
             self.old_text_buf.clear();
             self.old_text_buf.push_str(&slot.display_text);
+            let old_markers_len = slot.marker_offsets.len();
             format_grid_row_text(
                 ev.text(),
                 &self.display_cfg,
@@ -426,6 +486,12 @@ impl SubtitleGridState {
                 &mut slot.display_text,
                 &mut slot.marker_offsets,
             );
+            let text_changed = !was_hydrated
+                || self.old_text_buf != slot.display_text
+                || old_markers_len != slot.marker_offsets.len();
+            if text_changed {
+                slot.text_rev = rev;
+            }
             // Offsets of the old text are meaningless once the text changed: drop them until
             // re-checked (an identical re-sync keeps the underlines).
             if self.old_text_buf != slot.display_text {
@@ -847,7 +913,7 @@ impl grid_model::FontMetrics for RowH {
 #[allow(clippy::too_many_lines)]
 pub fn show_subtitle_grid(
     ui: &mut Ui,
-    _script: &ScriptFile,
+    script: &ScriptFile,
     state: &mut SubtitleGridState,
     video_time_cs: Option<u32>,
     palette: &Palette,
@@ -1084,7 +1150,36 @@ pub fn show_subtitle_grid(
         let shift_down = ui.input(|i| i.modifiers.shift);
         let ctrl_down = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
 
+        let events_sec = script.events_section();
         for row_idx in row_range {
+            if let Some(slot) = state.cached_rows.get_mut(row_idx)
+                && !slot.hydrated
+                && let Some(ev) = events_sec.and_then(|s| s.get_event(row_idx))
+            {
+                slot.hydrated = true;
+                slot.is_comment = ev.kind() == EventKind::Comment;
+                slot.layer = ev.layer();
+                slot.start_cs = ev.start().as_cs();
+                slot.end_cs = ev.end().as_cs();
+                slot.cps = compute_event_cps(ev);
+                slot.margin_l = ev.margin_l();
+                slot.margin_r = ev.margin_r();
+                slot.margin_v = ev.margin_v();
+                slot.style.clear();
+                slot.style.push_str(ev.style());
+                slot.actor.clear();
+                slot.actor.push_str(ev.name());
+                slot.effect.clear();
+                slot.effect.push_str(ev.effect());
+                format_grid_row_text(
+                    ev.text(),
+                    &state.display_cfg,
+                    state.tag_marker,
+                    state.hide_karaoke_only_markers,
+                    &mut slot.display_text,
+                    &mut slot.marker_offsets,
+                );
+            }
             let Some(row) = state.cached_rows.get(row_idx) else {
                 continue;
             };
@@ -1152,18 +1247,29 @@ pub fn show_subtitle_grid(
             let non_default_mask = state.non_default_cols;
             let cache_slot = &mut state.row_galley_cache[row_idx & 127];
             if cache_slot.row_idx != row_idx
-                || cache_slot.rev != row.rev
+                || cache_slot.meta_rev != row.meta_rev
                 || cache_slot.text_col != text_col
                 || cache_slot.font_bits != font_bits
                 || cache_slot.generation != generation
             {
                 cache_slot.row_idx = row_idx;
-                cache_slot.rev = row.rev;
+                cache_slot.meta_rev = row.meta_rev;
+                cache_slot.cps_rev = row.cps_rev;
+                cache_slot.text_rev = row.text_rev;
                 cache_slot.text_col = text_col;
                 cache_slot.font_bits = font_bits;
                 cache_slot.generation = generation;
                 for c in &mut cache_slot.cols {
                     *c = None;
+                }
+            } else {
+                if cache_slot.cps_rev != row.cps_rev {
+                    cache_slot.cps_rev = row.cps_rev;
+                    cache_slot.cols[SubtitleGridState::column_index(GridColumn::Cps)] = None;
+                }
+                if cache_slot.text_rev != row.text_rev {
+                    cache_slot.text_rev = row.text_rev;
+                    cache_slot.cols[SubtitleGridState::column_index(GridColumn::Text)] = None;
                 }
             }
             for &col in &state.column_order {

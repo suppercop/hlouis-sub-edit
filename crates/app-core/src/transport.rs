@@ -32,9 +32,9 @@ pub const AUDIO_EXTENSIONS: &[&str] = &[
 pub const SUBTITLE_EXTENSIONS: &[&str] = &["ass", "ssa", "srt"];
 
 /// Scripts above this many lines debounce text-only subtitle pushes to the renderer.
-const SUBTITLE_PUSH_DEBOUNCE_MIN_LINES: usize = 20_000;
-/// Debounce delay for those pushes (150 ms of typing silence).
-const SUBTITLE_PUSH_DEBOUNCE_NS: u64 = 150_000_000;
+const SUBTITLE_PUSH_DEBOUNCE_MIN_LINES: usize = 256;
+/// Debounce delay for those pushes (100 ms of typing silence).
+const SUBTITLE_PUSH_DEBOUNCE_NS: u64 = 100_000_000;
 
 /// Per-session transport bookkeeping (what was last pushed to the providers).
 #[derive(Debug, Default)]
@@ -992,5 +992,112 @@ impl EditorApp {
         let _ = self.shell.doc.flush_amend();
         self.sync_ui_from_doc();
         self.shell.audio.active_selection = snapped;
+    }
+}
+
+#[cfg(test)]
+mod debounce_tests {
+    use super::*;
+    use crate::build_demo_script;
+    use crate::media::{DummyVideoProvider, VideoProvider};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    struct ManualClock(AtomicU64);
+    impl Clock for ManualClock {
+        fn now_ns(&self) -> u64 {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    struct SpyVideo {
+        inner: DummyVideoProvider,
+        pushed: Arc<Mutex<Vec<String>>>,
+    }
+    impl VideoProvider for SpyVideo {
+        fn width(&self) -> u32 {
+            self.inner.width()
+        }
+        fn height(&self) -> u32 {
+            self.inner.height()
+        }
+        fn frame_count(&self) -> u32 {
+            self.inner.frame_count()
+        }
+        fn timecodes(&self) -> &Timecodes {
+            self.inner.timecodes()
+        }
+        fn keyframes(&self) -> &[u32] {
+            self.inner.keyframes()
+        }
+        fn request_frame(&mut self, frame: u32) {
+            self.inner.request_frame(frame);
+        }
+        fn set_subtitles(&mut self, ass_text: String) {
+            if let Ok(mut g) = self.pushed.lock() {
+                g.push(ass_text);
+            }
+        }
+        fn poll(&mut self, out: &mut Vec<MediaEvent>) {
+            self.inner.poll(out);
+        }
+        fn frame_rgba(&self, frame: u32) -> Option<&[u8]> {
+            self.inner.frame_rgba(frame)
+        }
+    }
+
+    #[test]
+    fn debounced_typing_updates_video_preview_within_100ms() {
+        let mut app = EditorApp::new(build_demo_script(300));
+        let pushed = Arc::new(Mutex::new(Vec::new()));
+        app.video = Box::new(SpyVideo {
+            inner: DummyVideoProvider::new(320, 180, 24_000, 120),
+            pushed: Arc::clone(&pushed),
+        });
+        let clock = ManualClock(AtomicU64::new(0));
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        // Initial frame pushes the initial script immediately.
+        ctx.run_ui(raw.clone(), |ui| app.show(ui, &clock))
+            .textures_delta
+            .clear();
+        let initial_pushes = pushed.lock().map_or(0, |g| g.len());
+        assert_eq!(initial_pushes, 1);
+
+        // Keystroke at t = 10 ms on a 300-line script (> 256) is debounced.
+        clock.0.store(10_000_000, Ordering::Relaxed);
+        let _ = app.shell.doc.amend_text(0, "typing", "Preview check 100ms");
+        ctx.run_ui(raw.clone(), |ui| app.show(ui, &clock))
+            .textures_delta
+            .clear();
+        assert_eq!(pushed.lock().map_or(0, |g| g.len()), 1);
+
+        // At t = 60 ms (50 ms after last keystroke), still debounced.
+        clock.0.store(60_000_000, Ordering::Relaxed);
+        ctx.run_ui(raw.clone(), |ui| app.show(ui, &clock))
+            .textures_delta
+            .clear();
+        assert_eq!(pushed.lock().map_or(0, |g| g.len()), 1);
+
+        // At t = 110 ms (100 ms after last keystroke), video preview MUST be updated.
+        clock.0.store(110_000_000, Ordering::Relaxed);
+        ctx.run_ui(raw, |ui| app.show(ui, &clock))
+            .textures_delta
+            .clear();
+        let guard = pushed.lock().expect("lock");
+        assert_eq!(guard.len(), 2);
+        assert!(
+            guard[1].contains("Preview check 100ms"),
+            "video subtitle preview did not receive typed text within 100 ms"
+        );
     }
 }

@@ -138,6 +138,15 @@ const fn palette_syntax_sig(p: &Palette) -> [u32; 9] {
     ]
 }
 
+#[derive(Debug, Clone, Copy)]
+struct VisCpsCache {
+    line_idx: usize,
+    doc_rev: u64,
+    dur_cs: u32,
+    max_len: usize,
+    cps: u32,
+}
+
 /// Persistent UI state for the subtitle edit box.
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)]
@@ -189,6 +198,7 @@ pub struct EditBoxState {
     galley_cache: Option<CachedEditGalley>,
     ab_galleys: [Option<CachedAbGalley>; 4],
     biu_cache: Option<((u64, usize, usize), [bool; 4])>,
+    vis_cps_cache: Option<VisCpsCache>,
 }
 
 impl Default for EditBoxState {
@@ -238,6 +248,7 @@ impl Default for EditBoxState {
             galley_cache: None,
             ab_galleys: [None, None, None, None],
             biu_cache: None,
+            vis_cps_cache: None,
         }
     }
 }
@@ -1063,7 +1074,23 @@ pub fn show_edit_box(
     let dur_cs = ev_end.as_cs().saturating_sub(ev_start.as_cs());
 
     let mut changed = false;
-    let (max_line_len, _cps) = count_visible_chars_and_cps(&state.text_buf, dur_cs);
+    let doc_rev = doc.revision();
+    let (max_line_len, _cps) = match state.vis_cps_cache {
+        Some(c) if c.line_idx == line_idx && c.doc_rev == doc_rev && c.dur_cs == dur_cs => {
+            (c.max_len, c.cps)
+        }
+        _ => {
+            let (max_len, cps) = count_visible_chars_and_cps(&state.text_buf, dur_cs);
+            state.vis_cps_cache = Some(VisCpsCache {
+                line_idx,
+                doc_rev,
+                dur_cs,
+                max_len,
+                cps,
+            });
+            (max_len, cps)
+        }
+    };
     let sel = TextSelection::clamped(
         state.last_sel_start_byte,
         state.last_sel_end_byte,
@@ -1447,7 +1474,6 @@ pub fn show_edit_box(
     }
 
     // ── Row 4: White (in Light mode) proportional UI font syntax-highlighted multiline TextEdit.
-    let pal_clone = palette.clone();
     let use_monospace = state.use_monospace;
     let edit_font = if use_monospace {
         FontId::monospace(12.5)
@@ -1467,13 +1493,14 @@ pub fn show_edit_box(
     let pal_sig = palette_syntax_sig(palette);
     let mut galley_cache = state.galley_cache.take();
     let mut span_scratch = std::mem::take(&mut state.span_scratch);
-    let cur_text_hash = spell_text_hash(&state.text_buf);
-    let active_spell: &[SpellErrorInfo] =
-        if state.spellcheck_enabled && state.spell_errors_key == Some((line_idx, cur_text_hash)) {
-            &state.spell_errors
-        } else {
-            &[]
-        };
+    let active_spell: &[SpellErrorInfo] = if state.spellcheck_enabled
+        && !state.spell_errors.is_empty()
+        && state.spell_errors_key == Some((line_idx, spell_text_hash(&state.text_buf)))
+    {
+        &state.spell_errors
+    } else {
+        &[]
+    };
     let spell_sig = spell_errors_sig(active_spell);
     let output = {
         let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
@@ -1494,7 +1521,7 @@ pub fn show_edit_box(
                 s,
                 &span_scratch,
                 active_spell,
-                &pal_clone,
+                palette,
                 &edit_font,
                 wrap_width,
             );

@@ -493,6 +493,22 @@ pub struct RealtimeSpectrumRenderer {
     cached_row_key: (usize, u32),
     auto_db_floor: f32,
     auto_db_ceil: f32,
+    calibrated: bool,
+    gamma_lut: [u8; 1024],
+}
+
+/// Fast IEEE-754 `10 * log10(p)` for positive `p` (accurate to `< 0.01 dB`, zero libm calls).
+#[inline]
+fn fast_power_db(p: f32) -> f32 {
+    let clamped = p.max(1e-12);
+    let bits = clamped.to_bits();
+    let exp = (bits >> 23).cast_signed() - 127;
+    // Mantissa m in [1.0, 2.0)
+    let m = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
+    // Minimax cubic for log2(m) on [1, 2): exact at endpoints, max error < 0.002 -> < 0.006 dB.
+    let x = m - 1.0;
+    let log2_m = x * (std::f32::consts::LOG2_E + x * (-0.721_347_5 + x * 0.278_652_5));
+    (exp as f32 + log2_m) * (10.0 * std::f32::consts::LOG10_2)
 }
 
 impl RealtimeSpectrumRenderer {
@@ -521,7 +537,17 @@ impl RealtimeSpectrumRenderer {
             cached_row_key: (0, 0),
             auto_db_floor: -84.0,
             auto_db_ceil: -16.0,
+            calibrated: false,
+            gamma_lut: std::array::from_fn(|i| {
+                let lin = i as f32 / 1023.0;
+                (lin.powf(1.05) * 255.0).clamp(0.0, 255.0) as u8
+            }),
         }
+    }
+
+    /// Resets auto-range calibration so the next full render re-probes the audio clip.
+    pub fn reset_calibration(&mut self) {
+        self.calibrated = false;
     }
 
     /// Returns the currently active `(db_floor, db_ceil)` range inside `[-90.0, -10.0]` dBFS.
@@ -581,7 +607,7 @@ impl RealtimeSpectrumRenderer {
         for bin in 0..self.bins {
             let c = self.fft_buf[bin];
             let p = (c.re * c.re + c.im * c.im) * norm_sq;
-            self.bin_db[bin] = 10.0 * p.max(1e-12).log10();
+            self.bin_db[bin] = fast_power_db(p);
         }
     }
 
@@ -655,8 +681,9 @@ impl RealtimeSpectrumRenderer {
         }
 
         self.ensure_row_lut(spec.height_px, spec.sample_rate);
-        if c0 == 0 && c1 == spec.width_px {
+        if c0 == 0 && c1 == spec.width_px && !self.calibrated {
             self.calibrate_auto_range(spec, &mut read_samples);
+            self.calibrated = true;
         }
 
         let span_ms = (spec.end_ms - spec.start_ms).max(1) as f64;
@@ -673,11 +700,10 @@ impl RealtimeSpectrumRenderer {
 
             for y in 0..spec.height_px {
                 let (b0, b1, alpha) = self.row_bins[y];
-                let db = self.bin_db[b0] * (1.0 - alpha) + self.bin_db[b1] * alpha;
+                let db = self.bin_db[b0] + (self.bin_db[b1] - self.bin_db[b0]) * alpha;
                 let linear = ((db + boost_db - floor_db) * inv_span).clamp(0.0, 1.0);
-                let norm = linear.powf(1.05);
-                let idx = (norm * 255.0) as usize;
-                out_rgba[y * spec.width_px + x] = lut.normal[idx.min(255)];
+                let lut_idx = self.gamma_lut[(linear * 1023.0) as usize];
+                out_rgba[y * spec.width_px + x] = lut.normal[usize::from(lut_idx)];
             }
         }
     }

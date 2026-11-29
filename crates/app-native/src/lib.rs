@@ -37,7 +37,7 @@ impl playback::Clock for InstantClock {
 /// returned so the caller can show it.
 #[must_use]
 pub fn native_editor(script: ScriptFile) -> (EditorApp, Vec<String>) {
-    let mut app = EditorApp::new(script);
+    let mut app = EditorApp::new_without_demo_media(script);
     let mut problems = Vec::new();
     app.factory = Some(Box::new(NativeFactory::new()));
     app.file_dialogs = Some(Box::new(NativeFileDialogs));
@@ -46,10 +46,5 @@ pub fn native_editor(script: ScriptFile) -> (EditorApp, Vec<String>) {
         Ok(f) => app.fonts = Box::new(f),
         Err(e) => problems.push(e),
     }
-    // No synthetic media: the demo video/audio of `EditorApp::new` must not look like real media.
-    app.shell.detach_video();
-    app.shell.detach_audio();
-    app.video = Box::new(app_core::media::DummyVideoProvider::new(2, 2, 1, 1));
-    app.audio = None;
     (app, problems)
 }

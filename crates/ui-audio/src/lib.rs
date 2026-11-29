@@ -196,6 +196,7 @@ impl AudioPanelState {
     /// (call when more decoded audio became available for the already visible range).
     pub fn invalidate_texture(&mut self) {
         self.cache_key = None;
+        self.spectrum_renderer.reset_calibration();
     }
 
     /// Creates an audio panel state initialized for `duration_ms`.

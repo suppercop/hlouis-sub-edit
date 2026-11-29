@@ -15,7 +15,8 @@ pub use tone::{ToneChange, ToneStyle, convert_word, find_tone_changes, normalize
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::path::Path;
-use std::sync::{Arc, RwLock, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, RwLock, mpsc};
 use std::thread;
 
 const BUNDLED_VI_AFF: &str = include_str!("../dicts/vi_VN.aff");
@@ -301,9 +302,20 @@ fn is_probable_foreign_name(word: &str) -> bool {
 
 /// Synchronous spell checker holding loaded Hunspell dictionaries, per-user words, per-script
 /// ignored words, and per-file character/proper names.
+static BUNDLED_DICTS: OnceLock<(Arc<HunspellDict>, Arc<HunspellDict>)> = OnceLock::new();
+
+fn bundled_dicts() -> &'static (Arc<HunspellDict>, Arc<HunspellDict>) {
+    BUNDLED_DICTS.get_or_init(|| {
+        (
+            Arc::new(HunspellDict::from_str(BUNDLED_VI_AFF, BUNDLED_VI_DIC)),
+            Arc::new(HunspellDict::from_str(BUNDLED_EN_AFF, BUNDLED_EN_DIC)),
+        )
+    })
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SpellChecker {
-    dicts: HashMap<String, HunspellDict>,
+    dicts: HashMap<String, Arc<HunspellDict>>,
     user_dict: HashSet<String>,
     script_ignored: HashSet<String>,
     script_names: HashSet<String>,
@@ -333,20 +345,26 @@ impl SpellChecker {
     #[must_use]
     pub fn with_bundled() -> Self {
         let mut checker = Self::empty();
-        checker.dicts.insert(
-            "vi".to_owned(),
-            HunspellDict::from_str(BUNDLED_VI_AFF, BUNDLED_VI_DIC),
-        );
-        checker.dicts.insert(
-            "en".to_owned(),
-            HunspellDict::from_str(BUNDLED_EN_AFF, BUNDLED_EN_DIC),
-        );
+        checker.insert_bundled_dicts();
         checker
+    }
+
+    /// Installs the shared bundled Vietnamese (`vi`) and English (`en`) dictionaries without
+    /// overwriting any user-supplied dictionaries already registered for those codes.
+    pub fn insert_bundled_dicts(&mut self) {
+        let (vi, en) = bundled_dicts();
+        self.dicts
+            .entry("vi".to_owned())
+            .or_insert_with(|| Arc::clone(vi));
+        self.dicts
+            .entry("en".to_owned())
+            .or_insert_with(|| Arc::clone(en));
     }
 
     /// Inserts or replaces a dictionary for canonical language code `lang`.
     pub fn insert_dict(&mut self, lang: impl Into<String>, dict: HunspellDict) {
-        self.dicts.insert(lang.into().to_ascii_lowercase(), dict);
+        self.dicts
+            .insert(lang.into().to_ascii_lowercase(), Arc::new(dict));
     }
 
     /// Returns `true` if a dictionary for `lang` is loaded.
@@ -378,7 +396,7 @@ impl SpellChecker {
                     "en" | "en_us" | "en-us" | "en_gb" | "en-gb" => "en".to_owned(),
                     other => other.to_owned(),
                 };
-                self.dicts.insert(code, dict);
+                self.dicts.insert(code, Arc::new(dict));
             }
         }
     }
@@ -647,6 +665,7 @@ struct CheckResponse {
 /// `(line index, text hash, language)` so typing latency is unaffected.
 pub struct AsyncSpellChecker {
     checker: Arc<RwLock<SpellChecker>>,
+    bundled_loaded: Arc<AtomicBool>,
     req_tx: mpsc::Sender<CheckRequest>,
     res_rx: mpsc::Receiver<CheckResponse>,
     cache: HashMap<SpellCacheKey, Vec<MisspelledSpan>>,
@@ -658,14 +677,27 @@ impl AsyncSpellChecker {
     /// Spawns a dedicated background worker thread wrapping `checker`.
     #[must_use]
     pub fn new(checker: SpellChecker) -> Self {
+        Self::spawn_worker(checker, false)
+    }
+
+    fn spawn_worker(checker: SpellChecker, load_bundled_in_bg: bool) -> Self {
         let shared = Arc::new(RwLock::new(checker));
+        let bundled_loaded = Arc::new(AtomicBool::new(!load_bundled_in_bg));
         let worker_checker = Arc::clone(&shared);
+        let worker_loaded = Arc::clone(&bundled_loaded);
         let (req_tx, req_rx) = mpsc::channel::<CheckRequest>();
         let (res_tx, res_rx) = mpsc::channel::<CheckResponse>();
 
         let _ = thread::Builder::new()
             .name("hlouis-spellcheck".to_owned())
             .spawn(move || {
+                if load_bundled_in_bg && !worker_loaded.load(Ordering::Acquire) {
+                    let _ = bundled_dicts();
+                    if let Ok(mut c) = worker_checker.write() {
+                        c.insert_bundled_dicts();
+                    }
+                    worker_loaded.store(true, Ordering::Release);
+                }
                 let mut pending: Vec<CheckRequest> = Vec::with_capacity(32);
                 while let Ok(first) = req_rx.recv() {
                     pending.clear();
@@ -701,6 +733,7 @@ impl AsyncSpellChecker {
 
         Self {
             checker: shared,
+            bundled_loaded,
             req_tx,
             res_rx,
             cache: HashMap::with_capacity(256),
@@ -710,9 +743,26 @@ impl AsyncSpellChecker {
     }
 
     /// Creates an async checker using the bundled `vi_VN` and `en_US` dictionaries.
+    ///
+    /// Dictionary parsing runs off the UI thread on the background worker so startup is
+    /// non-blocking; synchronous checks (`check_sync_cached`) ensure dicts are loaded first.
     #[must_use]
     pub fn with_bundled() -> Self {
-        Self::new(SpellChecker::with_bundled())
+        if BUNDLED_DICTS.get().is_some() {
+            Self::spawn_worker(SpellChecker::with_bundled(), false)
+        } else {
+            Self::spawn_worker(SpellChecker::empty(), true)
+        }
+    }
+
+    fn ensure_bundled_loaded(&self) {
+        if !self.bundled_loaded.load(Ordering::Acquire) {
+            let _ = bundled_dicts();
+            if let Ok(mut c) = self.checker.write() {
+                c.insert_bundled_dicts();
+            }
+            self.bundled_loaded.store(true, Ordering::Release);
+        }
     }
 
     /// Sets the accepted Vietnamese tone-mark style; invalidates cached results when it changes.
@@ -817,6 +867,7 @@ impl AsyncSpellChecker {
         lang: &SpellLanguage,
         max_suggestions: usize,
     ) -> &[MisspelledSpan] {
+        self.ensure_bundled_loaded();
         let text_hash = hash_text_fnv1a(ass_text);
         let key = SpellCacheKey {
             line_idx,

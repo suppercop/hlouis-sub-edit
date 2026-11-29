@@ -821,6 +821,10 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--bench-ui") {
         if let Some(scenario) = args.get(pos + 1) {
+            if scenario == "smooth" {
+                println!("{}", app_core::bench_scenarios::run_smoothness_suite());
+                return ExitCode::SUCCESS;
+            }
             let file_path = args.get(pos + 2).map(Path::new);
             return run_bench_scenario_cli(scenario, file_path);
         }
