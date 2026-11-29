@@ -173,6 +173,8 @@ pub struct EditBoxState {
     pub cps_error_threshold: u32,
     /// Set to `true` when the user clicks the `Edit` button beside the Style combo.
     pub edit_style_requested: bool,
+    /// Last manual time edit committed by `commit_time_field`: `(line_idx, changed_start, changed_end)`.
+    pub last_committed_time_edit: Option<(usize, bool, bool)>,
     /// Set to `true` to focus the subtitle text field on the next frame (e.g. after insert).
     pub request_focus: bool,
     /// 4 active ASS colour swatches (Primary, Secondary, Outline, Shadow) rendered as `"AB"`.
@@ -225,6 +227,7 @@ impl Default for EditBoxState {
             cps_warn_threshold: 20,
             cps_error_threshold: 30,
             edit_style_requested: false,
+            last_committed_time_edit: None,
             request_focus: false,
             colour_swatches: [
                 Color32::from_rgb(20, 90, 210),
@@ -673,6 +676,8 @@ pub fn commit_time_field(
     };
 
     let (new_start, new_end) = (after.start(), after.end());
+    let changed_start = new_start != ev_snapshot.start();
+    let changed_end = new_end != ev_snapshot.end();
     if doc
         .commit(
             desc,
@@ -685,6 +690,7 @@ pub fn commit_time_field(
         )
         .is_ok()
     {
+        state.last_committed_time_edit = Some((line_idx, changed_start, changed_end));
         sync_time_buffers(state, new_start, new_end, timecodes);
         true
     } else {

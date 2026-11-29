@@ -355,7 +355,8 @@ impl EditorApp {
         self.apply_meta(meta, resolved_pos, true);
     }
 
-    fn handle_media_event(&mut self, ev: MediaEvent) {
+    /// Processes a media event delivered by a background video/audio provider.
+    pub fn handle_media_event(&mut self, ev: MediaEvent) {
         match ev {
             MediaEvent::VideoReady(meta) => {
                 // Keep video_indexing_progress if exact background indexing is still in progress;
@@ -671,8 +672,10 @@ impl EditorApp {
                 let sel = &mut self.shell.audio.active_selection;
                 if lead < 0 {
                     sel.start_ms = (sel.start_ms + lead).max(0);
+                    self.shell.audio.start_snapped_keyframe_ms = None;
                 } else {
                     sel.end_ms += lead;
+                    self.shell.audio.end_snapped_keyframe_ms = None;
                 }
             }
             AudioPanelAction::OpenTimingOptions => {
@@ -896,6 +899,37 @@ impl EditorApp {
         Ok(())
     }
 
+    fn record_editbox_time_edit(&mut self) {
+        if let Some((line_idx, changed_start, changed_end)) =
+            self.shell.editbox.last_committed_time_edit.take()
+            && let Some(ev) = self
+                .shell
+                .doc
+                .script()
+                .events_section()
+                .and_then(|s| s.get_event(line_idx))
+        {
+            let mut edits = Vec::new();
+            if changed_start {
+                edits.push((
+                    ev.stable_id(),
+                    crate::reconcile::BoundaryKind::Start,
+                    crate::reconcile::TimingProvenance::AudioOrTyped,
+                    ev.start(),
+                ));
+            }
+            if changed_end {
+                edits.push((
+                    ev.stable_id(),
+                    crate::reconcile::BoundaryKind::End,
+                    crate::reconcile::TimingProvenance::AudioOrTyped,
+                    ev.end(),
+                ));
+            }
+            self.stage1_tracker.record_commit(&edits);
+        }
+    }
+
     /// Per-frame work after the UI was laid out: handle forwarded commands and panel actions,
     /// keep audio cursor / selection / video frame / subtitle script in sync.
     fn maybe_note_activity(&mut self, now_ns: u64) {
@@ -943,6 +977,7 @@ impl EditorApp {
 
     pub fn media_post_show(&mut self, ctx: &egui::Context, clock: &dyn Clock) {
         self.note_verify_activity(ctx, clock);
+        self.record_editbox_time_edit();
         self.handle_pending_commands(ctx, clock);
 
         if let Some(act) = self.shell.last_video_action.take() {
@@ -992,6 +1027,8 @@ impl EditorApp {
         if active_idx != self.transport.last_active_line {
             self.transport.last_active_line = active_idx;
             if let Some((_, s, e)) = active {
+                self.shell.audio.start_snapped_keyframe_ms = None;
+                self.shell.audio.end_snapped_keyframe_ms = None;
                 self.shell.audio.active_selection = TimeRangeMs {
                     start_ms: s,
                     end_ms: e,

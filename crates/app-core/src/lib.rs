@@ -637,6 +637,7 @@ impl EditorApp {
                     .undo()
                     .map_err(|e| AppError::Document(e.to_string()))?
                 {
+                    self.stage1_tracker.on_undo();
                     self.sync_ui_from_doc();
                     self.shell.status_message = format!("Undo: {desc}");
                 }
@@ -648,6 +649,7 @@ impl EditorApp {
                     .redo()
                     .map_err(|e| AppError::Document(e.to_string()))?
                 {
+                    self.stage1_tracker.on_redo();
                     self.sync_ui_from_doc();
                     self.shell.status_message = format!("Redo: {desc}");
                 }
@@ -903,6 +905,16 @@ impl EditorApp {
                     self.shell.grid.model.set_selection(Some(f), &[f]);
                 }
             }
+            "time/snap/start_video" | "time/snap/end_video" => {
+                self.snap_selection_to_current_video_frame(
+                    &sel,
+                    active,
+                    cmd_id == "time/snap/start_video",
+                )?;
+            }
+            "time/snap/scene" => {
+                self.snap_selection_to_video_frames(&sel, active)?;
+            }
             "time/continuous/start" | "time/continuous/end" => {
                 let change_start = cmd_id == "time/continuous/start";
                 let mut sorted = sel.clone();
@@ -950,7 +962,15 @@ impl EditorApp {
                         } else {
                             EditCommand::Batch(cmds)
                         };
-                        self.commit_and_sync("make times continuous", batch, CommitType::TIMES)?;
+                        let tracked = self.collect_time_edits_for_cmd(&batch, |_, _, _| {
+                            reconcile::TimingProvenance::AudioOrTyped
+                        });
+                        self.commit_and_sync_tracked(
+                            "make times continuous",
+                            batch,
+                            CommitType::TIMES,
+                            &tracked,
+                        )?;
                     }
                 }
             }
@@ -1045,35 +1065,7 @@ impl EditorApp {
                 self.shell.status_message = format!("Removed {removed} fx line(s)");
             }
             "audio/commit" => {
-                let r = self.shell.audio.active_selection;
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let s_cs = (r.start_ms.max(0) / 10) as u32;
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let e_cs = (r.end_ms.max(0) / 10) as u32;
-                let new_start = AssTime::from_cs(s_cs);
-                let new_end = AssTime::from_cs(e_cs);
-                let unchanged = self
-                    .shell
-                    .doc
-                    .script()
-                    .events_section()
-                    .and_then(|s| s.get_event(active))
-                    .is_some_and(|ev| ev.start() == new_start && ev.end() == new_end);
-                if !unchanged {
-                    self.shell
-                        .doc
-                        .amend_time(active, false, "audio timing start", new_start)
-                        .map_err(|e| AppError::Document(e.to_string()))?;
-                    self.shell
-                        .doc
-                        .amend_time(active, true, "audio timing end", new_end)
-                        .map_err(|e| AppError::Document(e.to_string()))?;
-                    self.shell
-                        .doc
-                        .flush_amend()
-                        .map_err(|e| AppError::Document(e.to_string()))?;
-                    self.sync_ui_from_doc();
-                }
+                self.commit_audio_selection(active)?;
             }
             "audio/commit/next" => {
                 let prev_end_ms = self.shell.audio.active_selection.end_ms.max(0);
@@ -1091,7 +1083,7 @@ impl EditorApp {
         Ok(())
     }
 
-    /// Runs `ass_tools::shift_times` through `document` undo/redo.
+    /// Runs `ass_tools::shift_times` (time-based) through `document` undo/redo.
     pub fn apply_shift_times(
         &mut self,
         amount_cs: u32,
@@ -1115,13 +1107,80 @@ impl EditorApp {
         };
         let cmd = shift_times(self.shell.doc.script(), opts)
             .map_err(|e| AppError::Edit(e.to_string()))?;
-        self.commit_and_sync("shift times", cmd, CommitType::TIMES)
+        let tracked = self
+            .collect_time_edits_for_cmd(&cmd, |_, _, _| reconcile::TimingProvenance::AudioOrTyped);
+        self.commit_and_sync_tracked("shift times", cmd, CommitType::TIMES, &tracked)
     }
 
-    /// Runs `ass_tools::timing_post_process` through `document` undo/redo.
+    /// Runs `ass_tools::shift_times` (frame-based) through `document` undo/redo, recording
+    /// `FrameLocked` provenance during Stage 1.
+    pub fn apply_shift_times_frames(
+        &mut self,
+        frames: u32,
+        forward: bool,
+        all_rows: bool,
+    ) -> Result<(), AppError> {
+        let tc = self.active_video_timecodes();
+        let frame_count = self
+            .stage1_timeline
+            .as_ref()
+            .map_or_else(
+                || self.video.frame_count(),
+                |(m, _)| u32::try_from(m.pts_ns.len()).unwrap_or(u32::MAX),
+            )
+            .max(1);
+        let frame_times_cs: Vec<u32> = (0..frame_count)
+            .map(|f| tc.frame_to_time_cs(f, keyframes::TimeType::Exact))
+            .collect();
+        let sel_set: BTreeSet<usize> = self.shell.doc.selection().iter().copied().collect();
+        let opts = ShiftOptions {
+            amount: ShiftAmount::Frames {
+                frames,
+                frame_times_cs: &frame_times_cs,
+            },
+            direction: if forward {
+                ShiftDirection::Forward
+            } else {
+                ShiftDirection::Backward
+            },
+            target: ShiftTarget::Both,
+            affect: if all_rows {
+                ShiftAffect::All
+            } else {
+                ShiftAffect::Selected(&sel_set)
+            },
+        };
+        let cmd = shift_times(self.shell.doc.script(), opts)
+            .map_err(|e| AppError::Edit(e.to_string()))?;
+        let tracked = self.collect_time_edits_for_cmd(&cmd, |boundary, new_t, _| {
+            let tt = match boundary {
+                reconcile::BoundaryKind::Start => keyframes::TimeType::Start,
+                reconcile::BoundaryKind::End => keyframes::TimeType::End,
+            };
+            reconcile::TimingProvenance::FrameLocked {
+                frame: tc.time_cs_to_frame(new_t.as_cs(), tt),
+            }
+        });
+        self.commit_and_sync_tracked("shift times (frames)", cmd, CommitType::TIMES, &tracked)
+    }
+
+    /// Runs `ass_tools::timing_post_process` through `document` undo/redo, recording
+    /// `KeyframeSnapped` for boundaries that snapped onto a keyframe during Stage 1.
     pub fn apply_tpp(&mut self, opts: TppOptions<'_>) -> Result<(), AppError> {
         let cmd = timing_post_process(self.shell.doc.script(), opts);
-        self.commit_and_sync("timing post-processor", cmd, CommitType::TIMES)
+        let kf_cs_list = opts.keyframes.map(|k| k.keyframes_cs);
+        let tc = self.active_video_timecodes();
+        let kfs = self.active_video_keyframes();
+        let tracked = self.collect_time_edits_for_cmd(&cmd, |boundary, new_t, _| {
+            if let Some(kf_cs) = kf_cs_list
+                && kf_cs.binary_search(&new_t.as_cs()).is_ok()
+                && let Some(frame) = resolve_keyframe_for_cs(new_t.as_cs(), boundary, &tc, &kfs)
+            {
+                return reconcile::TimingProvenance::KeyframeSnapped { frame };
+            }
+            reconcile::TimingProvenance::AudioOrTyped
+        });
+        self.commit_and_sync_tracked("timing post-processor", cmd, CommitType::TIMES, &tracked)
     }
 
     /// Runs `ass_tools::find_and_replace` through `document` undo/redo.
@@ -1159,12 +1218,240 @@ impl EditorApp {
         cmd: EditCommand,
         commit_type: CommitType,
     ) -> Result<(), AppError> {
+        self.commit_and_sync_tracked(desc, cmd, commit_type, &[])
+    }
+
+    fn commit_and_sync_tracked(
+        &mut self,
+        desc: &str,
+        cmd: EditCommand,
+        commit_type: CommitType,
+        tracked: &[(
+            u64,
+            reconcile::BoundaryKind,
+            reconcile::TimingProvenance,
+            AssTime,
+        )],
+    ) -> Result<(), AppError> {
         self.shell
             .doc
             .commit(desc, cmd, commit_type)
             .map_err(|e| AppError::Document(e.to_string()))?;
+        self.stage1_tracker.record_commit(tracked);
         self.sync_ui_from_doc();
         Ok(())
+    }
+
+    fn active_video_timecodes(&self) -> keyframes::Timecodes {
+        self.shell
+            .loaded_timecodes
+            .clone()
+            .unwrap_or_else(|| self.video.timecodes().clone())
+    }
+
+    fn active_video_keyframes(&self) -> Vec<u32> {
+        if self.shell.loaded_keyframes.is_empty() {
+            self.video.keyframes().to_vec()
+        } else {
+            self.shell.loaded_keyframes.clone()
+        }
+    }
+
+    fn snap_selection_to_current_video_frame(
+        &mut self,
+        sel: &[usize],
+        active: usize,
+        is_start: bool,
+    ) -> Result<(), AppError> {
+        let Some(frame) = self
+            .shell
+            .playback
+            .as_ref()
+            .map(playback::PlaybackController::current_frame)
+        else {
+            return Ok(());
+        };
+        let tc = self.active_video_timecodes();
+        let kfs = self.active_video_keyframes();
+        let is_kf = kfs.binary_search(&frame).is_ok();
+        let tt = if is_start {
+            keyframes::TimeType::Start
+        } else {
+            keyframes::TimeType::End
+        };
+        let target_time = AssTime::from_cs(tc.frame_to_time_cs(frame, tt));
+        let targets: Vec<usize> = if sel.is_empty() {
+            vec![active]
+        } else {
+            sel.to_vec()
+        };
+        let mut changes = Vec::new();
+        let mut tracked = Vec::new();
+        if let Some(sec) = self.shell.doc.script().events_section() {
+            for idx in targets {
+                let Some(ev) = sec.get_event(idx) else {
+                    continue;
+                };
+                let (before_start, before_end) = (ev.start(), ev.end());
+                let (after_start, after_end) = if is_start {
+                    (target_time, before_end.max(target_time))
+                } else {
+                    (before_start.min(target_time), target_time)
+                };
+                if after_start == before_start && after_end == before_end {
+                    continue;
+                }
+                changes.push(ass_core::EventTimeChange {
+                    index: idx,
+                    before_start,
+                    before_end,
+                    after_start,
+                    after_end,
+                });
+                let prov = if is_kf {
+                    reconcile::TimingProvenance::KeyframeSnapped { frame }
+                } else {
+                    reconcile::TimingProvenance::FrameLocked { frame }
+                };
+                let boundary = if is_start {
+                    reconcile::BoundaryKind::Start
+                } else {
+                    reconcile::BoundaryKind::End
+                };
+                tracked.push((ev.stable_id(), boundary, prov, target_time));
+            }
+        }
+        if !changes.is_empty() {
+            let desc = if is_start {
+                "snap start to video frame"
+            } else {
+                "snap end to video frame"
+            };
+            self.commit_and_sync_tracked(
+                desc,
+                EditCommand::ModifyEventTimes(changes),
+                CommitType::TIMES,
+                &tracked,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn snap_selection_to_video_frames(
+        &mut self,
+        sel: &[usize],
+        active: usize,
+    ) -> Result<(), AppError> {
+        let tc = self.active_video_timecodes();
+        let kfs = self.active_video_keyframes();
+        let targets: Vec<usize> = if sel.is_empty() {
+            vec![active]
+        } else {
+            sel.to_vec()
+        };
+        let cmd = frame_tools::snap_to_video_frames(self.shell.doc.script(), Some(&targets), &tc)
+            .map_err(|e| AppError::Edit(e.to_string()))?;
+        let tracked = self.collect_time_edits_for_cmd(&cmd, |boundary, new_t, _| {
+            let tt = match boundary {
+                reconcile::BoundaryKind::Start => keyframes::TimeType::Start,
+                reconcile::BoundaryKind::End => keyframes::TimeType::End,
+            };
+            let frame = tc.time_cs_to_frame(new_t.as_cs(), tt);
+            if kfs.binary_search(&frame).is_ok() {
+                reconcile::TimingProvenance::KeyframeSnapped { frame }
+            } else {
+                reconcile::TimingProvenance::FrameLocked { frame }
+            }
+        });
+        if !matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
+            self.commit_and_sync_tracked("snap to video frames", cmd, CommitType::TIMES, &tracked)?;
+        }
+        Ok(())
+    }
+
+    fn commit_audio_selection(&mut self, active: usize) -> Result<(), AppError> {
+        let r = self.shell.audio.active_selection;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let s_cs = (r.start_ms.max(0) / 10) as u32;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let e_cs = (r.end_ms.max(0) / 10) as u32;
+        let new_start = AssTime::from_cs(s_cs);
+        let new_end = AssTime::from_cs(e_cs).max(new_start);
+        let Some((stable_id, before_start, before_end)) = self
+            .shell
+            .doc
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(active))
+            .map(|ev| (ev.stable_id(), ev.start(), ev.end()))
+        else {
+            return Ok(());
+        };
+        if before_start == new_start && before_end == new_end {
+            return Ok(());
+        }
+        let tc = self.active_video_timecodes();
+        let kfs = self.active_video_keyframes();
+        let mut tracked = Vec::new();
+        if before_start != new_start {
+            let prov = self
+                .shell
+                .audio
+                .start_snapped_keyframe_ms
+                .filter(|&ms| (ms - r.start_ms).abs() <= 10)
+                .and_then(|ms| {
+                    let cs = u32::try_from(ms.max(0) / 10).ok()?;
+                    resolve_keyframe_for_cs(cs, reconcile::BoundaryKind::Start, &tc, &kfs)
+                })
+                .map_or(reconcile::TimingProvenance::AudioOrTyped, |frame| {
+                    reconcile::TimingProvenance::KeyframeSnapped { frame }
+                });
+            tracked.push((stable_id, reconcile::BoundaryKind::Start, prov, new_start));
+        }
+        if before_end != new_end {
+            let prov = self
+                .shell
+                .audio
+                .end_snapped_keyframe_ms
+                .filter(|&ms| (ms - r.end_ms).abs() <= 10)
+                .and_then(|ms| {
+                    let cs = u32::try_from(ms.max(0) / 10).ok()?;
+                    resolve_keyframe_for_cs(cs, reconcile::BoundaryKind::End, &tc, &kfs)
+                })
+                .map_or(reconcile::TimingProvenance::AudioOrTyped, |frame| {
+                    reconcile::TimingProvenance::KeyframeSnapped { frame }
+                });
+            tracked.push((stable_id, reconcile::BoundaryKind::End, prov, new_end));
+        }
+        let cmd = EditCommand::ModifyEventTimes(vec![ass_core::EventTimeChange {
+            index: active,
+            before_start,
+            before_end,
+            after_start: new_start,
+            after_end: new_end,
+        }]);
+        self.commit_and_sync_tracked("audio timing", cmd, CommitType::TIMES, &tracked)
+    }
+
+    fn collect_time_edits_for_cmd(
+        &self,
+        cmd: &EditCommand,
+        mut classify: impl FnMut(reconcile::BoundaryKind, AssTime, usize) -> reconcile::TimingProvenance,
+    ) -> Vec<(
+        u64,
+        reconcile::BoundaryKind,
+        reconcile::TimingProvenance,
+        AssTime,
+    )> {
+        let mut out = Vec::new();
+        if !self.stage1_tracker.is_active() {
+            return out;
+        }
+        let Some(sec) = self.shell.doc.script().events_section() else {
+            return out;
+        };
+        collect_cmd_time_edits(sec, cmd, &mut classify, &mut out);
+        out
     }
 
     fn sync_audio_snap_and_spans(&mut self) {
@@ -1636,4 +1923,102 @@ pub fn build_demo_script(line_count: usize) -> ScriptFile {
 pub fn refresh_demo_diagnostics(app: &mut EditorApp) {
     app.shell.dialogs.hlouis_styles = build_style_counts(app.shell.doc.script());
     app.shell.dialogs.template_diags = lint_script(app.shell.doc.script());
+}
+
+fn collect_cmd_time_edits(
+    sec: &ass_core::EventsSection,
+    cmd: &EditCommand,
+    classify: &mut impl FnMut(reconcile::BoundaryKind, AssTime, usize) -> reconcile::TimingProvenance,
+    out: &mut Vec<(
+        u64,
+        reconcile::BoundaryKind,
+        reconcile::TimingProvenance,
+        AssTime,
+    )>,
+) {
+    match cmd {
+        EditCommand::ModifyEventTimes(changes) => {
+            for ch in changes {
+                let Some(ev) = sec.get_event(ch.index) else {
+                    continue;
+                };
+                if ch.after_start != ch.before_start {
+                    let prov = classify(reconcile::BoundaryKind::Start, ch.after_start, ch.index);
+                    out.push((
+                        ev.stable_id(),
+                        reconcile::BoundaryKind::Start,
+                        prov,
+                        ch.after_start,
+                    ));
+                }
+                if ch.after_end != ch.before_end {
+                    let prov = classify(reconcile::BoundaryKind::End, ch.after_end, ch.index);
+                    out.push((
+                        ev.stable_id(),
+                        reconcile::BoundaryKind::End,
+                        prov,
+                        ch.after_end,
+                    ));
+                }
+            }
+        }
+        EditCommand::ModifyEvent {
+            index,
+            before,
+            after,
+        } => {
+            if let Some(ev) = sec.get_event(*index) {
+                if after.start() != before.start() {
+                    let prov = classify(reconcile::BoundaryKind::Start, after.start(), *index);
+                    out.push((
+                        ev.stable_id(),
+                        reconcile::BoundaryKind::Start,
+                        prov,
+                        after.start(),
+                    ));
+                }
+                if after.end() != before.end() {
+                    let prov = classify(reconcile::BoundaryKind::End, after.end(), *index);
+                    out.push((
+                        ev.stable_id(),
+                        reconcile::BoundaryKind::End,
+                        prov,
+                        after.end(),
+                    ));
+                }
+            }
+        }
+        EditCommand::Batch(cmds) => {
+            for sub in cmds {
+                collect_cmd_time_edits(sec, sub, classify, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn resolve_keyframe_for_cs(
+    cs: u32,
+    boundary: reconcile::BoundaryKind,
+    tc: &keyframes::Timecodes,
+    keyframes: &[u32],
+) -> Option<u32> {
+    if keyframes.is_empty() {
+        return None;
+    }
+    let tt = match boundary {
+        reconcile::BoundaryKind::Start => keyframes::TimeType::Start,
+        reconcile::BoundaryKind::End => keyframes::TimeType::End,
+    };
+    let mut best_kf = None;
+    let mut best_diff = u32::MAX;
+    for &kf in keyframes {
+        let kf_cs = tc.frame_to_time_cs(kf, tt);
+        let diff = kf_cs.abs_diff(cs);
+        if diff < best_diff {
+            best_diff = diff;
+            best_kf = Some(kf);
+        }
+    }
+    if best_diff <= 2 { best_kf } else { None }
 }

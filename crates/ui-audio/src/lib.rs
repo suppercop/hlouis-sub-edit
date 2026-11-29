@@ -158,6 +158,10 @@ pub struct AudioPanelState {
     pub dragging: Option<DragTarget>,
     pub karaoke_dragging_boundary: Option<usize>,
     pub active_snap_hint: Option<SnapHint>,
+    /// Keyframe timestamp (ms) that `active_selection.start_ms` snapped to during click/drag, if any.
+    pub start_snapped_keyframe_ms: Option<i64>,
+    /// Keyframe timestamp (ms) that `active_selection.end_ms` snapped to during click/drag, if any.
+    pub end_snapped_keyframe_ms: Option<i64>,
     // Cached GPU texture + dirty key + ring-buffer head (0 re-uploads when unchanged,
     // partial-strip set_partial on horizontal scroll instead of full-buffer clone).
     texture: Option<TextureHandle>,
@@ -227,6 +231,8 @@ impl AudioPanelState {
             dragging: None,
             karaoke_dragging_boundary: None,
             active_snap_hint: None,
+            start_snapped_keyframe_ms: None,
+            end_snapped_keyframe_ms: None,
             texture: None,
             cache_key: None,
             ring_head: 0,
@@ -1729,6 +1735,8 @@ pub fn show_audio_panel(
                         if state.active_selection.end_ms < ms {
                             state.active_selection.end_ms = ms;
                         }
+                        state.start_snapped_keyframe_ms =
+                            hint.filter(|h| h.is_keyframe).map(|h| h.time_ms);
                         state.active_snap_hint = hint;
                         action = Some(AudioPanelAction::SelectionChanged(state.active_selection));
                     }
@@ -1765,6 +1773,8 @@ pub fn show_audio_panel(
                         if state.active_selection.start_ms > ms {
                             state.active_selection.start_ms = ms;
                         }
+                        state.end_snapped_keyframe_ms =
+                            hint.filter(|h| h.is_keyframe).map(|h| h.time_ms);
                         state.active_snap_hint = hint;
                         action = Some(AudioPanelAction::SelectionChanged(state.active_selection));
                     }
@@ -1774,6 +1784,8 @@ pub fn show_audio_panel(
                     let (ms, hint) = apply_snap(raw_ms, shift_held, state, markers);
                     state.active_selection.end_ms = ms.max(state.active_selection.start_ms);
                     state.dragging = Some(DragTarget::End);
+                    state.end_snapped_keyframe_ms =
+                        hint.filter(|h| h.is_keyframe).map(|h| h.time_ms);
                     state.active_snap_hint = hint;
                     action = Some(AudioPanelAction::SelectionChanged(state.active_selection));
                 } else if resp.drag_started_by(egui::PointerButton::Primary) {
@@ -1857,12 +1869,16 @@ pub fn show_audio_panel(
                             DragTarget::Start => {
                                 let (ms, hint) = apply_snap(raw_ms, shift_held, state, markers);
                                 state.active_snap_hint = hint;
+                                state.start_snapped_keyframe_ms =
+                                    hint.filter(|h| h.is_keyframe).map(|h| h.time_ms);
                                 state.active_selection.start_ms =
                                     ms.min(state.active_selection.end_ms);
                             }
                             DragTarget::End => {
                                 let (ms, hint) = apply_snap(raw_ms, shift_held, state, markers);
                                 state.active_snap_hint = hint;
+                                state.end_snapped_keyframe_ms =
+                                    hint.filter(|h| h.is_keyframe).map(|h| h.time_ms);
                                 state.active_selection.end_ms =
                                     ms.max(state.active_selection.start_ms);
                             }
@@ -1874,6 +1890,9 @@ pub fn show_audio_panel(
                                 let (snapped_start, hint) =
                                     apply_snap(wanted_start, shift_held, state, markers);
                                 state.active_snap_hint = hint;
+                                state.start_snapped_keyframe_ms =
+                                    hint.filter(|h| h.is_keyframe).map(|h| h.time_ms);
+                                state.end_snapped_keyframe_ms = None;
                                 state.active_selection.start_ms = snapped_start.max(0);
                                 state.active_selection.end_ms =
                                     state.active_selection.start_ms + dur;

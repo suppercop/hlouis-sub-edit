@@ -63,10 +63,14 @@ struct TrackedLine {
 ///
 /// Keyed by [`ass_core::AssEvent::stable_id`] so folding, filtering, insertions, deletions,
 /// and reordering never misaddress lines.
+type TrackerDelta = Vec<(u64, Option<TrackedLine>, Option<TrackedLine>)>;
+
 #[derive(Debug, Default, Clone)]
 pub struct Stage1TimingTracker {
     active: bool,
     lines: BTreeMap<u64, TrackedLine>,
+    undo_stack: Vec<TrackerDelta>,
+    redo_stack: Vec<TrackerDelta>,
 }
 
 impl Stage1TimingTracker {
@@ -76,6 +80,8 @@ impl Stage1TimingTracker {
         Self {
             active: false,
             lines: BTreeMap::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
         }
     }
 
@@ -83,12 +89,82 @@ impl Stage1TimingTracker {
     pub fn begin_stage1(&mut self) {
         self.active = true;
         self.lines.clear();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
     }
 
     /// Stops tracking and clears recorded entries.
     pub fn clear(&mut self) {
         self.active = false;
         self.lines.clear();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+    }
+
+    /// Records a batch of boundary provenance updates as a single undoable step aligned
+    /// with a [`DocumentController`] commit (clearing any pending redo entries).
+    pub fn record_commit(&mut self, edits: &[(u64, BoundaryKind, TimingProvenance, AssTime)]) {
+        if !self.active {
+            return;
+        }
+        let mut before_map: BTreeMap<u64, Option<TrackedLine>> = BTreeMap::new();
+        for &(stable_id, boundary, provenance, time) in edits {
+            before_map
+                .entry(stable_id)
+                .or_insert_with(|| self.lines.get(&stable_id).copied());
+            self.record(stable_id, boundary, provenance, time);
+        }
+        let mut delta = Vec::with_capacity(before_map.len());
+        for (stable_id, before) in before_map {
+            let after = self.lines.get(&stable_id).copied();
+            if before != after {
+                delta.push((stable_id, before, after));
+            }
+        }
+        self.undo_stack.push(delta);
+        self.redo_stack.clear();
+    }
+
+    /// Reverts the most recent tracked commit (mirrors `DocumentController::undo`).
+    pub fn on_undo(&mut self) {
+        if !self.active {
+            return;
+        }
+        let Some(delta) = self.undo_stack.pop() else {
+            return;
+        };
+        for &(stable_id, before, _) in delta.iter().rev() {
+            match before {
+                Some(line) => {
+                    self.lines.insert(stable_id, line);
+                }
+                None => {
+                    self.lines.remove(&stable_id);
+                }
+            }
+        }
+        self.redo_stack.push(delta);
+    }
+
+    /// Re-applies the most recently undone tracked commit (mirrors `DocumentController::redo`).
+    pub fn on_redo(&mut self) {
+        if !self.active {
+            return;
+        }
+        let Some(delta) = self.redo_stack.pop() else {
+            return;
+        };
+        for &(stable_id, _, after) in &delta {
+            match after {
+                Some(line) => {
+                    self.lines.insert(stable_id, line);
+                }
+                None => {
+                    self.lines.remove(&stable_id);
+                }
+            }
+        }
+        self.undo_stack.push(delta);
     }
 
     /// Whether Stage-1 tracking is currently active.
