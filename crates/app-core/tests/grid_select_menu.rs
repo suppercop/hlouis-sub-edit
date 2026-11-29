@@ -194,7 +194,7 @@ fn grid_ctrl_click_ui_interaction_syncs_full_selection_to_doc() {
     run(&ctx, base(), &mut app);
     let grid_rect = app.shell.last_pane_rects.grid.expect("grid rect");
     let row_h = app.shell.grid.row_height;
-    let header_h = 20.0_f32;
+    let header_h = row_h + 4.0;
     let click_row = |ctx: &egui::Context, app: &mut EditorApp, row: usize, ctrl: bool| {
         #[allow(clippy::cast_precision_loss)]
         let pos = Pos2::new(

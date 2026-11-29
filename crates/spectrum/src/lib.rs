@@ -114,7 +114,12 @@ impl ColorLut {
                 SpectrumColorScheme::Perceptual => perceptual_color(t, palette),
             };
             normal[i] = c;
-            selected[i] = lerp_rgba(c, palette.audio_selection, 0.35);
+            let sel_mix = if scheme == SpectrumColorScheme::Perceptual {
+                0.22
+            } else {
+                0.35
+            };
+            selected[i] = lerp_rgba(c, palette.audio_selection, sel_mix);
         }
         Self { normal, selected }
     }
@@ -158,21 +163,33 @@ fn green_color(t: f32) -> Rgba8 {
     }
 }
 
-/// Eye-comfort high-contrast colour ramp: true deep dark noise floor so background silence stays
-/// black/near-black, rising steeply into crisp indigo/cobalt, bright cyan-mint harmonics, and
-/// soft luminous ice-cream peaks without harsh glare.
+/// Modern, theme-harmonious high-contrast spectrum ramp for speech timing:
+/// deep slate silence rising quickly through cerulean-teal into bright amber-gold formants and
+/// crisp ivory peaks so syllable onsets/ends stand out cleanly in both Light and Dark themes.
 fn perceptual_color(t: f32, palette: &Palette) -> Rgba8 {
     let t = t.clamp(0.0, 1.0);
-    // Keep the noise floor truly dark even on tinted themes so speech harmonics pop cleanly.
-    let floor = lerp_rgba(Rgba8::rgb(4, 6, 12), palette.audio_bg, 0.12);
-    let stops: [(f32, Rgba8); 6] = [
-        (0.00, floor),
-        (0.18, Rgba8::rgb(10, 18, 42)),
-        (0.42, Rgba8::rgb(20, 68, 122)),
-        (0.68, Rgba8::rgb(56, 182, 188)),
-        (0.86, Rgba8::rgb(164, 232, 208)),
-        (1.00, Rgba8::rgb(242, 244, 210)),
-    ];
+    let is_light =
+        u16::from(palette.grid_bg.r) + u16::from(palette.grid_bg.g) + u16::from(palette.grid_bg.b)
+            > 384;
+    let stops: [(f32, Rgba8); 6] = if is_light {
+        [
+            (0.00, Rgba8::rgb(20, 27, 38)),
+            (0.16, Rgba8::rgb(30, 66, 114)),
+            (0.38, Rgba8::rgb(34, 158, 178)),
+            (0.64, Rgba8::rgb(236, 158, 56)),
+            (0.86, Rgba8::rgb(252, 224, 148)),
+            (1.00, Rgba8::rgb(255, 253, 244)),
+        ]
+    } else {
+        [
+            (0.00, Rgba8::rgb(13, 17, 23)),
+            (0.16, Rgba8::rgb(23, 42, 74)),
+            (0.38, Rgba8::rgb(27, 132, 164)),
+            (0.64, Rgba8::rgb(240, 168, 60)),
+            (0.86, Rgba8::rgb(252, 226, 156)),
+            (1.00, Rgba8::rgb(255, 248, 224)),
+        ]
+    };
     for w in stops.windows(2) {
         let (t0, c0) = w[0];
         let (t1, c1) = w[1];
@@ -598,13 +615,13 @@ impl RealtimeSpectrumRenderer {
         let n = self.auto_samples_scratch.len();
         // Pin the per-clip 55th-percentile ambient noise floor to dark 0.0 so background noise
         // stays truly dark while speech formants and harmonics span the bright upper range.
-        let p55 = self.auto_samples_scratch[(n * 55) / 100];
+        let p50 = self.auto_samples_scratch[(n * 50) / 100];
         let p995 = self.auto_samples_scratch[((n * 995) / 1000).min(n - 1)];
 
-        // Enforce a true Aegisub-style noise floor (>= -56 dBFS) so ambient noise and quiet
-        // background stay dark while real speech formants light up cleanly.
-        let floor = p55.max(-56.0).clamp(SPECTRUM_MIN_DBFS, -28.0);
-        let ceil = (p995 + 2.0).clamp(floor + 28.0, SPECTRUM_MAX_DBFS);
+        // Pin silence/ambient floor cleanly dark while giving speech formants & syllable onsets
+        // strong contrast across the full luminous ramp.
+        let floor = p50.max(-58.0).clamp(SPECTRUM_MIN_DBFS, -30.0);
+        let ceil = (p995 + 1.0).clamp(floor + 32.0, SPECTRUM_MAX_DBFS);
         self.auto_db_floor = floor;
         self.auto_db_ceil = ceil;
     }
@@ -658,7 +675,7 @@ impl RealtimeSpectrumRenderer {
                 let (b0, b1, alpha) = self.row_bins[y];
                 let db = self.bin_db[b0] * (1.0 - alpha) + self.bin_db[b1] * alpha;
                 let linear = ((db + boost_db - floor_db) * inv_span).clamp(0.0, 1.0);
-                let norm = linear.powf(1.8);
+                let norm = linear.powf(1.05);
                 let idx = (norm * 255.0) as usize;
                 out_rgba[y * spec.width_px + x] = lut.normal[idx.min(255)];
             }

@@ -179,23 +179,47 @@ impl EditorApp {
         self.spell_sync.reset_keys();
     }
 
+    /// Maps raw-ASS misspelled word spans onto the grid's stripped `display_text` so edit box
+    /// and grid always share the exact same single source of truth (never checking override tags,
+    /// drawings, or escape sequences).
+    fn map_spans_to_display(display: &str, spans: &[MisspelledSpan], out: &mut Vec<SpellSpan>) {
+        out.clear();
+        if spans.is_empty() || display.is_empty() {
+            return;
+        }
+        let mut cursor = 0usize;
+        for s in spans {
+            if s.word.is_empty() {
+                continue;
+            }
+            if let Some(rel) = display[cursor..].find(&s.word) {
+                let start = cursor + rel;
+                let end = start + s.word.len();
+                out.push(SpellSpan {
+                    range: start..end,
+                    soft: s.kind == SpanKind::ToneStyle,
+                });
+                cursor = end;
+            }
+        }
+    }
+
     /// Requests / applies the spans of one grid row (keeps the previous spans while pending).
     fn refresh_grid_row(&mut self, row: usize, lang: &SpellLanguage) {
-        let Some(disp) = self.shell.grid.row_display_text(row) else {
+        let Some(raw) = self.shell.doc.effective_event_text(row) else {
             return;
         };
         let Some(spans) = self
             .spellcheck
-            .get_or_queue_ready(GRID_KEY_BASE + row, disp, lang, 0)
+            .get_or_queue_ready(GRID_KEY_BASE + row, raw, lang, 0)
         else {
             return;
         };
+        let Some(disp) = self.shell.grid.row_display_text(row) else {
+            return;
+        };
         let buf = &mut self.spell_sync.span_buf;
-        buf.clear();
-        buf.extend(spans.iter().map(|s| SpellSpan {
-            range: s.start..s.end,
-            soft: s.kind == SpanKind::ToneStyle,
-        }));
+        Self::map_spans_to_display(disp, spans, buf);
         self.shell.grid.spell.set_row(row, buf);
     }
 
@@ -239,12 +263,28 @@ impl EditorApp {
         let Some(cfg) = self.spell_sync.cfg.take() else {
             return;
         };
-        let spans =
-            self.spellcheck
-                .get_or_queue(active_idx, &self.shell.editbox.text_buf, &cfg.lang, 5);
+        let Some(raw_text) = self.shell.doc.effective_event_text(active_idx) else {
+            self.shell.editbox.spell_errors.clear();
+            self.shell.editbox.spell_errors_key = None;
+            self.spell_sync.cfg = Some(cfg);
+            self.spell_sync.active_key = Some(key);
+            self.spell_sync.active_last_idx = Some(active_idx);
+            return;
+        };
+        let text_hash = ui_editbox::spell_text_hash(raw_text);
+        let spans = self
+            .spellcheck
+            .get_or_queue(active_idx, raw_text, &cfg.lang, 5);
         let out = &mut self.shell.editbox.spell_errors;
         out.clear();
         out.extend(spans.iter().map(to_info));
+        self.shell.editbox.spell_errors_key = Some((active_idx, text_hash));
+        // Mirror the exact same checked spans into the active grid row so edit box & grid never disagree.
+        if let Some(disp) = self.shell.grid.row_display_text(active_idx) {
+            let buf = &mut self.spell_sync.span_buf;
+            Self::map_spans_to_display(disp, spans, buf);
+            self.shell.grid.spell.set_row(active_idx, buf);
+        }
         self.spell_sync.cfg = Some(cfg);
         self.spell_sync.active_key = Some(key);
         self.spell_sync.active_last_idx = Some(active_idx);
@@ -364,11 +404,22 @@ impl EditorApp {
             return;
         };
         let active_idx = self.shell.doc.active_line().unwrap_or(0);
-        let active_text = self.shell.editbox.text_buf.clone();
-        let spans = self
-            .spellcheck
-            .check_sync_cached(active_idx, &active_text, &lang, 5);
-        self.shell.editbox.spell_errors = spans.iter().map(to_info).collect();
+        if let Some(raw_text) = self
+            .shell
+            .doc
+            .effective_event_text(active_idx)
+            .map(str::to_owned)
+        {
+            let text_hash = ui_editbox::spell_text_hash(&raw_text);
+            let spans = self
+                .spellcheck
+                .check_sync_cached(active_idx, &raw_text, &lang, 5);
+            self.shell.editbox.spell_errors = spans.iter().map(to_info).collect();
+            self.shell.editbox.spell_errors_key = Some((active_idx, text_hash));
+        } else {
+            self.shell.editbox.spell_errors.clear();
+            self.shell.editbox.spell_errors_key = None;
+        }
 
         let vis = self.shell.grid.spell.last_visible_range.clone();
         let end = if vis.is_empty() {
@@ -377,18 +428,17 @@ impl EditorApp {
             vis.end
         };
         for row in vis.start..end {
+            let Some(raw) = self.shell.doc.effective_event_text(row).map(str::to_owned) else {
+                continue;
+            };
             let Some(disp) = self.shell.grid.row_display_text(row).map(str::to_owned) else {
                 continue;
             };
             let row_spans = self
                 .spellcheck
-                .check_sync_cached(GRID_KEY_BASE + row, &disp, &lang, 0);
+                .check_sync_cached(GRID_KEY_BASE + row, &raw, &lang, 0);
             let buf = &mut self.spell_sync.span_buf;
-            buf.clear();
-            buf.extend(row_spans.iter().map(|s| SpellSpan {
-                range: s.start..s.end,
-                soft: s.kind == SpanKind::ToneStyle,
-            }));
+            Self::map_spans_to_display(&disp, row_spans, buf);
             self.shell.grid.spell.set_row(row, buf);
         }
         self.spell_sync.active_key = Some((

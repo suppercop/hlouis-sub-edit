@@ -64,6 +64,18 @@ struct CachedEditGalley {
     galley: Arc<Galley>,
 }
 
+/// Fast FNV-1a hash of text used to key `spell_errors` against the exact line buffer.
+#[must_use]
+#[inline]
+pub fn spell_text_hash(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in s.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
 #[inline]
 fn spell_errors_sig(errors: &[SpellErrorInfo]) -> u64 {
     if errors.is_empty() {
@@ -160,6 +172,9 @@ pub struct EditBoxState {
     pub spellcheck_enabled: bool,
     /// Cached misspelled word spans for the active line (populated off-UI-thread by `app-core`).
     pub spell_errors: Vec<SpellErrorInfo>,
+    /// Key `(line_idx, text_hash)` that `spell_errors` were computed for; prevents painting stale
+    /// byte offsets after switching lines or editing text.
+    pub spell_errors_key: Option<(usize, u64)>,
     /// Pending right-click dictionary action (add to user dict / ignore for this script).
     pub pending_spell_action: Option<SpellContextAction>,
     cached_event: Option<AssEvent>,
@@ -209,6 +224,7 @@ impl Default for EditBoxState {
             ],
             spellcheck_enabled: true,
             spell_errors: Vec::new(),
+            spell_errors_key: None,
             pending_spell_action: None,
             cached_event: None,
             cached_event_key: None,
@@ -1054,8 +1070,9 @@ pub fn show_edit_box(
         &state.text_buf,
     );
 
-    // ── Row 1 (Aegisub): Comment | Style combo | Edit | Actor editable combo | Effect editable combo | max line length only
+    // ── Row 1 (Aegisub 3.5.1): Comment | Style combo | Edit | Actor combo | Effect combo | char count
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
         if ui
             .checkbox(
                 &mut is_comment,
@@ -1074,7 +1091,7 @@ pub fn show_edit_box(
             changed = true;
         }
 
-        let style_w = (ui.available_width() * 0.28).clamp(90.0, 190.0);
+        let style_w = (ui.available_width() * 0.24).clamp(100.0, 160.0);
         let mut style_changed = false;
         egui::ComboBox::from_id_salt(("edit_style_combo", line_idx))
             .width(style_w)
@@ -1111,19 +1128,21 @@ pub fn show_edit_box(
             changed = true;
         }
         if ui
-            .small_button(catalog.get("btn-edit").unwrap_or("Edit"))
+            .add_sized(
+                Vec2::new(40.0, 22.0),
+                egui::Button::new(catalog.get("btn-edit").unwrap_or("Edit")),
+            )
             .on_hover_text("Edit active style")
             .clicked()
         {
             state.edit_style_requested = true;
         }
 
-        // Stretch Actor (~190 px cap) and Effect (remaining width) so max line length sits flush
-        // at the far right edge with no empty trailing gap.
-        let len_box_w = 28.0;
-        let rem_for_combos = (ui.available_width() - len_box_w - 50.0).max(80.0);
-        let actor_w = (rem_for_combos * 0.48).clamp(40.0, 190.0);
-        let effect_w = (rem_for_combos - actor_w).max(40.0);
+        // Match Aegisub 3.5.1: balanced Actor & Effect combos with right-aligned char-count box.
+        let len_box_w = 32.0;
+        let rem_for_combos = (ui.available_width() - len_box_w - 44.0).max(80.0);
+        let actor_w = (rem_for_combos * 0.46).clamp(50.0, 190.0);
+        let effect_w = (rem_for_combos - actor_w).max(50.0);
 
         if editable_combo(
             ui,
@@ -1165,13 +1184,16 @@ pub fn show_edit_box(
         }
         ui.add_enabled(
             false,
-            TextEdit::singleline(&mut state.max_len_buf).desired_width(28.0),
+            TextEdit::singleline(&mut state.max_len_buf)
+                .desired_width(len_box_w)
+                .align(egui::Align2::CENTER_CENTER),
         )
         .on_hover_text("Maximum line length (characters)");
     });
 
-    // ── Row 2 (Aegisub): Layer spin box (no "L:") | Start | End | Duration | plain Margin L R V
+    // ── Row 2 (Aegisub 3.5.1): Layer spin box | Start | End | Duration | Margin L R V
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
         if layer_spin_box(ui, &mut layer, palette) {
             commit_field_for_selection(doc, line_idx, "change layer", |ev| {
                 ev.set_layer(layer);
@@ -1182,7 +1204,7 @@ pub fn show_edit_box(
         let start_resp = show_overwrite_time_edit(
             ui,
             &mut state.start_buf,
-            72.0,
+            82.0,
             ("edit_start", line_idx),
             !state.frame_mode,
         )
@@ -1203,7 +1225,7 @@ pub fn show_edit_box(
         let end_resp = show_overwrite_time_edit(
             ui,
             &mut state.end_buf,
-            72.0,
+            82.0,
             ("edit_end", line_idx),
             !state.frame_mode,
         )
@@ -1224,7 +1246,7 @@ pub fn show_edit_box(
         let dur_resp = show_overwrite_time_edit(
             ui,
             &mut state.dur_buf,
-            68.0,
+            82.0,
             ("edit_dur", line_idx),
             !state.frame_mode,
         )
@@ -1267,8 +1289,9 @@ pub fn show_edit_box(
         }
     });
 
-    // ── Row 3 (Aegisub): B I U S fn | 4 coloured "AB" buttons | green commit ✓ | Time/Frame | Show Original
+    // ── Row 3 (Aegisub 3.5.1): B I U S fn | 4 coloured "AB" buttons | green commit ✓ | Time/Frame | Show Original
     ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 3.0;
         let apply_tag_result = |state: &mut EditBoxState,
                                 doc: &mut DocumentController,
                                 desc: &str,
@@ -1340,7 +1363,10 @@ pub fn show_edit_box(
             changed = true;
         }
         if ui
-            .small_button("fn")
+            .add_sized(
+                Vec2::new(24.0, 22.0),
+                egui::Button::new(RichText::new("fn").italics()),
+            )
             .on_hover_text("Insert font override (\\fn)")
             .clicked()
         {
@@ -1349,6 +1375,7 @@ pub fn show_edit_box(
             changed = true;
         }
 
+        ui.add_space(4.0);
         let ab_channels: [(usize, u8, &str); 4] = [
             (0, 1, "Primary colour (\\1c)"),
             (1, 2, "Secondary colour (\\2c)"),
@@ -1372,12 +1399,13 @@ pub fn show_edit_box(
             }
         }
 
+        ui.add_space(4.0);
         if paint_commit_check_button(ui, palette) {
             let _ = doc.amend_text(line_idx, "commit", &state.text_buf);
             changed = true;
         }
 
-        ui.separator();
+        ui.add_space(6.0);
         let prev_frame_mode = state.frame_mode;
         ui.radio_value(&mut state.frame_mode, false, "Time");
         ui.radio_value(&mut state.frame_mode, true, "Frame");
@@ -1439,11 +1467,13 @@ pub fn show_edit_box(
     let pal_sig = palette_syntax_sig(palette);
     let mut galley_cache = state.galley_cache.take();
     let mut span_scratch = std::mem::take(&mut state.span_scratch);
-    let active_spell: &[SpellErrorInfo] = if state.spellcheck_enabled {
-        &state.spell_errors
-    } else {
-        &[]
-    };
+    let cur_text_hash = spell_text_hash(&state.text_buf);
+    let active_spell: &[SpellErrorInfo] =
+        if state.spellcheck_enabled && state.spell_errors_key == Some((line_idx, cur_text_hash)) {
+            &state.spell_errors
+        } else {
+            &[]
+        };
     let spell_sig = spell_errors_sig(active_spell);
     let output = {
         let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
@@ -1823,7 +1853,7 @@ fn tag_toggle_button(
 ) -> bool {
     let is_light =
         u16::from(pal.grid_bg.r) + u16::from(pal.grid_bg.g) + u16::from(pal.grid_bg.b) > 384;
-    let mut btn = egui::Button::new(label).small();
+    let mut btn = egui::Button::new(label);
     if active {
         let fill = if is_light {
             Color32::from_rgb(194, 222, 250)
@@ -1834,7 +1864,9 @@ fn tag_toggle_button(
             .fill(fill)
             .stroke(Stroke::new(1.2, rgba(pal.focus_ring)));
     }
-    ui.add(btn).on_hover_text(tooltip).clicked()
+    ui.add_sized(Vec2::new(24.0, 22.0), btn)
+        .on_hover_text(tooltip)
+        .clicked()
 }
 
 #[cfg(test)]

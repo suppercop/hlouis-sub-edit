@@ -192,8 +192,8 @@ fn p8_13_title_brand_version_and_indexing_progress() {
 #[test]
 fn p8_14_grid_row_height_auto_hide_empty_cols_and_actor_always_shown() {
     let mut app = EditorApp::new(sample_script());
-    assert!((app.shell.grid.row_height - 22.0).abs() < 1e-3);
-    assert!(app.shell.grid.is_column_shown(GridColumn::Actor));
+    assert!((app.shell.grid.row_height - 21.5).abs() < 1e-3);
+    assert!(!app.shell.grid.is_column_shown(GridColumn::Actor));
     assert!(!app.shell.grid.is_column_shown(GridColumn::Layer));
     assert!(!app.shell.grid.is_column_shown(GridColumn::Effect));
     assert!(!app.shell.grid.is_column_shown(GridColumn::MarginL));

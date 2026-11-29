@@ -128,6 +128,7 @@ impl EditorApp {
         // Drop the previous source first (cancels its background indexing).
         self.video = video;
         self.video_path = Some(path.to_path_buf());
+        self.record_video_for_current_subtitle(path);
         self.shell.detach_video();
         self.transport.invalidate();
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
@@ -232,7 +233,7 @@ impl EditorApp {
     fn refresh_markers(&mut self, keyframes: &[u32], tc: &Timecodes) {
         let kf_ms: Vec<i64> = keyframes
             .iter()
-            .map(|&f| tc.frame_to_time_ms(f, TimeType::Exact))
+            .map(|&f| tc.frame_to_time_ms(f, TimeType::Start))
             .collect();
         self.keyframe_ms = kf_ms;
         self.rebuild_markers();
@@ -258,7 +259,9 @@ impl EditorApp {
     fn handle_media_event(&mut self, ev: MediaEvent) {
         match ev {
             MediaEvent::VideoReady(meta) => {
-                self.shell.indexing_progress = None;
+                // Keep video_indexing_progress if exact background indexing is still in progress;
+                // only clear if no percentage was reported yet.
+                self.shell.video_indexing_progress = None;
                 self.apply_meta(&meta, false);
                 self.notify_status(format!(
                     "Video ready: {}x{}, {} frames",
@@ -266,11 +269,11 @@ impl EditorApp {
                 ));
             }
             MediaEvent::VideoRefined(meta) => {
-                self.shell.indexing_progress = None;
+                self.shell.video_indexing_progress = None;
                 self.apply_meta(&meta, true);
             }
             MediaEvent::AudioReady { duration_ms } => {
-                self.shell.indexing_progress = None;
+                self.shell.audio_indexing_progress = None;
                 let markers = std::mem::take(&mut self.shell.audio_markers);
                 self.shell.attach_audio(duration_ms, markers);
                 self.rebuild_markers();
@@ -279,14 +282,30 @@ impl EditorApp {
             MediaEvent::AudioDataChanged => self.shell.audio.invalidate_texture(),
             MediaEvent::Status(s) => {
                 let lower = s.to_ascii_lowercase();
-                if lower.contains('%') || lower.contains("index") || lower.contains("decod") {
-                    self.shell.indexing_progress = Some(s.clone());
-                } else {
-                    self.shell.indexing_progress = None;
+                let is_progress = lower.contains('%')
+                    || lower.contains("indexing")
+                    || lower.contains("pre-indexing")
+                    || lower.contains("decoding");
+                if is_progress {
+                    if lower.contains("audio") || lower.contains("decod") {
+                        self.shell.audio_indexing_progress = Some(s.clone());
+                    } else {
+                        self.shell.video_indexing_progress = Some(s.clone());
+                    }
+                } else if lower.contains("audio") {
+                    self.shell.audio_indexing_progress = None;
+                } else if lower.contains("video")
+                    || lower.contains("opened")
+                    || lower.contains("ready")
+                    || lower.contains("cancelled")
+                {
+                    self.shell.video_indexing_progress = None;
                 }
                 self.notify_status(s);
             }
             MediaEvent::Error(e) => {
+                self.shell.video_indexing_progress = None;
+                self.shell.audio_indexing_progress = None;
                 self.shell.indexing_progress = None;
                 self.notify_error(e);
             }

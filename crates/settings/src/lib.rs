@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use thiserror::Error;
 
 /// Current JSON schema version for `settings.json`.
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 /// Errors returned by `settings`.
 #[derive(Debug, Error)]
@@ -391,6 +391,8 @@ pub struct UiStatePrefs {
     pub export_strip_extra_info: bool,
     pub export_strip_unused_styles: bool,
     pub export_strip_comments: bool,
+    /// Map of subtitle file path -> last opened video file path (capped at 64 entries).
+    pub recent_video_for_sub: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for UiStatePrefs {
@@ -425,6 +427,7 @@ impl Default for UiStatePrefs {
             export_strip_extra_info: true,
             export_strip_unused_styles: false,
             export_strip_comments: false,
+            recent_video_for_sub: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -901,7 +904,21 @@ impl AppSettings {
         push_bool(&mut out, self.ui_state.export_strip_unused_styles);
         out.push_str(",\n    \"export_strip_comments\": ");
         push_bool(&mut out, self.ui_state.export_strip_comments);
-        out.push_str("\n  }");
+        out.push_str(",\n    \"recent_video_for_sub\": {");
+        for (idx, (k, v)) in self.ui_state.recent_video_for_sub.iter().enumerate() {
+            if idx == 0 {
+                out.push_str("\n      ");
+            } else {
+                out.push_str(",\n      ");
+            }
+            push_str_json(&mut out, k)?;
+            out.push_str(": ");
+            push_str_json(&mut out, v)?;
+        }
+        if !self.ui_state.recent_video_for_sub.is_empty() {
+            out.push_str("\n    ");
+        }
+        out.push_str("}\n  }");
 
         for (k, v) in &self.unknown {
             out.push_str(",\n  ");
@@ -930,6 +947,15 @@ impl AppSettings {
             {
                 self.appearance.eye_comfort_strength = 60;
             }
+            self.schema_version = 2;
+        }
+        if self.schema_version < 3 {
+            // v2 -> v3: enable optional grid columns by default because they now auto-hide when empty.
+            self.interface.show_col_layer = true;
+            self.interface.show_col_actor = true;
+            self.interface.show_col_effect = true;
+            self.interface.show_col_margins = true;
+            self.interface.show_col_cps = true;
             self.schema_version = CURRENT_SCHEMA_VERSION;
         }
     }

@@ -136,6 +136,10 @@ pub struct AppShell {
     pub status_message: String,
     /// Optional audio/video indexing progress shown to the right of the app name in the title bar.
     pub indexing_progress: Option<String>,
+    /// Independent video indexing progress (e.g. `"Video 45%"`), cleared when video indexing finishes.
+    pub video_indexing_progress: Option<String>,
+    /// Independent audio indexing progress (e.g. `"Audio 30%"`), cleared when audio indexing finishes.
+    pub audio_indexing_progress: Option<String>,
     pub dropped_files: Vec<PathBuf>,
     pub last_autosave_ns: u64,
     pub autosave_interval_ns: u64,
@@ -152,7 +156,6 @@ pub struct AppShell {
     last_theme_rev: u64,
     cached_active_timing: Option<(u64, usize, i64, i64)>,
     active_timing_lookups: u64,
-    status_line_cache: (Option<usize>, usize, String),
     toolbar_atlas: Option<egui::TextureHandle>,
     toolbar_atlas_key: Option<(u32, bool)>,
 }
@@ -587,6 +590,8 @@ impl AppShell {
             script_name: "Untitled.ass".to_owned(),
             status_message: String::new(),
             indexing_progress: None,
+            video_indexing_progress: None,
+            audio_indexing_progress: None,
             dropped_files: Vec::new(),
             last_autosave_ns: 0,
             autosave_interval_ns: 60_000_000_000,
@@ -599,7 +604,6 @@ impl AppShell {
             last_theme_rev: 0,
             cached_active_timing: None,
             active_timing_lookups: 0,
-            status_line_cache: (None, usize::MAX, String::with_capacity(32)),
             toolbar_atlas: None,
             toolbar_atlas_key: None,
         }
@@ -628,18 +632,34 @@ impl AppShell {
     #[must_use]
     pub fn window_title(&self) -> String {
         let dirty = if self.doc.is_dirty() { "*" } else { "" };
-        if let Some(ref prog) = self.indexing_progress
+        let mut parts: Vec<&str> = Vec::with_capacity(3);
+        if let Some(ref v) = self.video_indexing_progress
+            && !v.is_empty()
+        {
+            parts.push(v.as_str());
+        }
+        if let Some(ref a) = self.audio_indexing_progress
+            && !a.is_empty()
+        {
+            parts.push(a.as_str());
+        }
+        if parts.is_empty()
+            && let Some(ref prog) = self.indexing_progress
             && !prog.is_empty()
         {
+            parts.push(prog.as_str());
+        }
+        if parts.is_empty() {
             format!(
-                "{dirty}{} - {} v{} [{prog}]",
+                "{dirty}{} - {} v{}",
                 self.script_name,
                 Self::APP_NAME,
                 Self::APP_VERSION
             )
         } else {
+            let joined = parts.join(" | ");
             format!(
-                "{dirty}{} - {} v{}",
+                "{dirty}{} - {} v{} [{joined}]",
                 self.script_name,
                 Self::APP_NAME,
                 Self::APP_VERSION
@@ -725,7 +745,7 @@ impl AppShell {
         let tc = self.loaded_timecodes.as_ref().or(fallback_tc.as_ref());
         let kf_ms: Vec<i64> = if let Some(tc) = tc {
             kfs.iter()
-                .map(|&f| tc.frame_to_time_ms(f, keyframes::TimeType::Exact))
+                .map(|&f| tc.frame_to_time_ms(f, keyframes::TimeType::Start))
                 .collect()
         } else {
             Vec::new()
@@ -1459,7 +1479,13 @@ impl AppShell {
                         self.execute_command("video/keyframes/save");
                         ui.close();
                     }
-                    if ui.button("Close Keyframes").clicked() {
+                    if ui
+                        .add_enabled(
+                            self.keyframes_path.is_some(),
+                            egui::Button::new("Close Keyframes"),
+                        )
+                        .clicked()
+                    {
                         self.execute_command("video/keyframes/close");
                         ui.close();
                     }
@@ -1787,44 +1813,12 @@ impl AppShell {
             });
         });
 
-        // 2. Compact Aegisub-style status bar (empty left area + right info; no "Ready" label).
+        // 2. Compact empty bottom status bar (clean, non-distracting).
         Panel::bottom("hlouis_statusbar")
             .exact_size(19.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if !self.status_message.is_empty() {
-                        ui.small(&self.status_message);
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let total = self.grid.model.row_count();
-                        let active_opt = self.doc.active_line();
-                        if self.status_line_cache.0 != active_opt
-                            || self.status_line_cache.1 != total
-                        {
-                            self.status_line_cache.0 = active_opt;
-                            self.status_line_cache.1 = total;
-                            self.status_line_cache.2.clear();
-                            let active = active_opt.map_or(0, |i| i + 1);
-                            let _ = std::fmt::Write::write_fmt(
-                                &mut self.status_line_cache.2,
-                                format_args!("Line {active} / {total}"),
-                            );
-                        }
-                        ui.small(self.status_line_cache.2.as_str());
-                        if self.doc.is_dirty() {
-                            ui.separator();
-                            ui.small(self.catalog.get("status-unsaved").unwrap_or("Modified"));
-                        }
-                        if self.settings.appearance.show_performance_overlay {
-                            ui.separator();
-                            ui.monospace(format!(
-                                "p50={}us p95={}us worst={}us",
-                                self.metrics.frame_time.p50(),
-                                self.metrics.frame_time.p95(),
-                                self.metrics.frame_time.worst()
-                            ));
-                        }
-                    });
+                    ui.small("");
                 });
             });
 
@@ -2448,6 +2442,7 @@ impl AppShell {
         if self.command_palette_open {
             let mut chosen: Option<&'static str> = None;
             egui::Window::new("Command Palette")
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .order(Order::Foreground)
                 .collapsible(false)
                 .show(ctx, |ui| {

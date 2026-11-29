@@ -278,7 +278,7 @@ impl AudioPanelState {
             .as_ref()
             .is_none_or(|(r, _)| *r != palette_rev)
         {
-            let lut = ColorLut::build(SpectrumColorScheme::IcyBlue, palette);
+            let lut = ColorLut::build(SpectrumColorScheme::Perceptual, palette);
             self.spectrum_lut = Some((palette_rev, lut));
         }
     }
@@ -1518,20 +1518,32 @@ pub fn show_audio_panel(
             build_frame_layout(&input, None, &mut state.frame_layout);
 
             if resp.hovered() {
-                let (wheel_y, ctrl) = ui.input(|i| (i.smooth_scroll_delta.y, i.modifiers.ctrl));
-                if wheel_y.abs() > 0.1 {
-                    if ctrl {
-                        let factor = if wheel_y > 0.0 { 1.15 } else { 1.0 / 1.15 };
-                        state.h_zoom = (state.h_zoom * factor).clamp(0.25, 8.0);
-                        state.viewport.ms_per_px =
-                            (12.0 / f64::from(state.h_zoom)).clamp(0.5, 200.0);
+                let (wheel_x, wheel_y, ctrl) = ui.input(|i| {
+                    (
+                        i.smooth_scroll_delta.x,
+                        i.smooth_scroll_delta.y,
+                        i.modifiers.ctrl,
+                    )
+                });
+                let max_scroll = (provider.duration_ms().max(1) as f64
+                    - f64::from(state.viewport.width_px) * state.viewport.ms_per_px)
+                    .max(0.0);
+                if ctrl && wheel_y.abs() > 0.1 {
+                    let factor = if wheel_y > 0.0 { 1.15 } else { 1.0 / 1.15 };
+                    state.h_zoom = (state.h_zoom * factor).clamp(0.25, 8.0);
+                    state.viewport.ms_per_px = (12.0 / f64::from(state.h_zoom)).clamp(0.5, 200.0);
+                } else {
+                    let combined = if wheel_x.abs() > 0.1 {
+                        -wheel_x
                     } else {
-                        let delta_ms = f64::from(-wheel_y) * state.viewport.ms_per_px * 1.5;
-                        let max_scroll = (provider.duration_ms().max(1) as f64
-                            - f64::from(state.viewport.width_px) * state.viewport.ms_per_px)
-                            .max(0.0);
-                        state.viewport.scroll_ms =
+                        -wheel_y
+                    };
+                    if combined.abs() > 0.1 {
+                        let delta_ms = f64::from(combined) * state.viewport.ms_per_px * 2.5;
+                        let next_scroll =
                             (state.viewport.scroll_ms + delta_ms).clamp(0.0, max_scroll);
+                        state.viewport.scroll_ms = next_scroll;
+                        state.viewport.target_scroll_ms = next_scroll;
                     }
                 }
             }
@@ -1654,38 +1666,110 @@ pub fn show_audio_panel(
                 }
             }
 
-            // Interaction (Aegisub semantics):
-            // - Left click: set selection start (with magnetic snap to keyframes & line boundaries).
-            // - Right click / right drag: set selection end (with magnetic snap).
-            // - Left drag: drag karaoke syllable boundary (in karaoke mode), start/end marker, or
-            //   sweep start->end selection. Shift disables snapping.
-            let shift_held = ui.input(|i| i.modifiers.shift);
+            // Interaction (Aegisub 3.5.1 semantics: audio_timing_dialogue.cpp & audio_timing_karaoke.cpp):
+            // - Left click: in dialogue mode sets selection start (snapped unless Shift held);
+            //   in karaoke mode selects & plays the clicked syllable (Ctrl+Left splits it).
+            // - Right click / right drag: in dialogue mode sets selection end (snapped); in karaoke
+            //   mode plays the clicked syllable (Ctrl+Right joins with next syllable).
+            // - Middle click: plays active selection (or from clicked position to end).
+            // - Left drag: drags karaoke syllable boundary, start/end marker, Ctrl+drag slides both
+            //   start & end preserving duration, or sweeps selection. Shift disables snapping.
+            let (shift_held, ctrl_held) = ui.input(|i| (i.modifiers.shift, i.modifiers.ctrl));
             if let Some(pos) = resp.interact_pointer_pos() {
                 let local_x = pos.x - rect.left();
                 let local_y = pos.y - rect.top();
+                let raw_ms = state.viewport.x_to_ms(local_x).max(0);
 
-                if resp.clicked_by(egui::PointerButton::Primary) {
-                    let raw_ms = state.viewport.x_to_ms(local_x).max(0);
-                    let (ms, hint) = apply_snap(raw_ms, shift_held, state, markers);
-                    state.active_selection.start_ms = ms;
-                    if state.active_selection.end_ms < ms {
-                        state.active_selection.end_ms = ms;
+                if resp.clicked_by(egui::PointerButton::Middle) {
+                    let sel = state.active_selection;
+                    let range = if raw_ms >= sel.start_ms
+                        && raw_ms <= sel.end_ms
+                        && sel.end_ms > sel.start_ms
+                    {
+                        sel
+                    } else {
+                        TimeRangeMs {
+                            start_ms: raw_ms,
+                            end_ms: (raw_ms + 5_000).min(provider.duration_ms().max(raw_ms)),
+                        }
+                    };
+                    action = Some(AudioPanelAction::PlayRange(range));
+                } else if resp.clicked_by(egui::PointerButton::Primary) {
+                    let mut handled_kara = false;
+                    if state.karaoke_mode
+                        && let Some(k) = karaoke.as_deref_mut()
+                    {
+                        let count = k.syllable_count();
+                        for idx in 0..count {
+                            if let Some(syl) = k.syllable(idx)
+                                && raw_ms >= syl.start_ms
+                                && raw_ms <= syl.end_ms
+                            {
+                                let chars = syl.text.chars().count();
+                                k.set_active_syllable(idx);
+                                if ctrl_held {
+                                    if chars >= 2 && k.split_at(idx, chars / 2).is_ok() {
+                                        action = Some(AudioPanelAction::KaraokeCommit);
+                                    }
+                                } else if let Some((s, e)) = k.play_syllable_range(idx) {
+                                    action = Some(AudioPanelAction::PlayRange(TimeRangeMs {
+                                        start_ms: s,
+                                        end_ms: e,
+                                    }));
+                                }
+                                handled_kara = true;
+                                break;
+                            }
+                        }
                     }
-                    state.active_snap_hint = hint;
-                    action = Some(AudioPanelAction::SelectionChanged(state.active_selection));
-                } else if resp.clicked_by(egui::PointerButton::Secondary) {
-                    let raw_ms = state.viewport.x_to_ms(local_x).max(0);
-                    let (ms, hint) = apply_snap(raw_ms, shift_held, state, markers);
-                    state.active_selection.end_ms = ms;
-                    if state.active_selection.start_ms > ms {
+                    if !handled_kara {
+                        let (ms, hint) = apply_snap(raw_ms, shift_held, state, markers);
                         state.active_selection.start_ms = ms;
+                        if state.active_selection.end_ms < ms {
+                            state.active_selection.end_ms = ms;
+                        }
+                        state.active_snap_hint = hint;
+                        action = Some(AudioPanelAction::SelectionChanged(state.active_selection));
                     }
-                    state.active_snap_hint = hint;
-                    action = Some(AudioPanelAction::SelectionChanged(state.active_selection));
+                } else if resp.clicked_by(egui::PointerButton::Secondary) {
+                    let mut handled_kara = false;
+                    if state.karaoke_mode
+                        && let Some(k) = karaoke.as_deref_mut()
+                    {
+                        let count = k.syllable_count();
+                        for idx in 0..count {
+                            if let Some(syl) = k.syllable(idx)
+                                && raw_ms >= syl.start_ms
+                                && raw_ms <= syl.end_ms
+                            {
+                                k.set_active_syllable(idx);
+                                if ctrl_held && idx + 1 < count {
+                                    if k.join_range(idx, idx + 1).is_ok() {
+                                        action = Some(AudioPanelAction::KaraokeCommit);
+                                    }
+                                } else if let Some((s, e)) = k.play_syllable_range(idx) {
+                                    action = Some(AudioPanelAction::PlayRange(TimeRangeMs {
+                                        start_ms: s,
+                                        end_ms: e,
+                                    }));
+                                }
+                                handled_kara = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !handled_kara {
+                        let (ms, hint) = apply_snap(raw_ms, shift_held, state, markers);
+                        state.active_selection.end_ms = ms;
+                        if state.active_selection.start_ms > ms {
+                            state.active_selection.start_ms = ms;
+                        }
+                        state.active_snap_hint = hint;
+                        action = Some(AudioPanelAction::SelectionChanged(state.active_selection));
+                    }
                 }
 
-                if resp.drag_started_by(egui::PointerButton::Secondary) {
-                    let raw_ms = state.viewport.x_to_ms(local_x).max(0);
+                if resp.drag_started_by(egui::PointerButton::Secondary) && !state.karaoke_mode {
                     let (ms, hint) = apply_snap(raw_ms, shift_held, state, markers);
                     state.active_selection.end_ms = ms.max(state.active_selection.start_ms);
                     state.dragging = Some(DragTarget::End);
@@ -1717,6 +1801,10 @@ pub fn show_audio_panel(
                         && k.begin_drag_boundary(b_idx).is_ok()
                     {
                         state.karaoke_dragging_boundary = Some(b_idx);
+                    } else if ctrl_held {
+                        state.dragging = Some(DragTarget::Both {
+                            anchor_offset_ms: raw_ms - state.active_selection.start_ms,
+                        });
                     } else {
                         let k_bounds = karaoke
                             .as_deref()
@@ -1732,11 +1820,10 @@ pub fn show_audio_panel(
                             HitTarget::StartMarker => state.dragging = Some(DragTarget::Start),
                             HitTarget::EndMarker => state.dragging = Some(DragTarget::End),
                             _ => {
-                                let raw_ms = state.viewport.x_to_ms(local_x).max(0);
                                 let (ms, hint) = apply_snap(raw_ms, shift_held, state, markers);
                                 state.active_selection.start_ms = ms;
                                 if state.active_selection.end_ms < ms {
-                                    state.active_selection.end_ms = ms + 500;
+                                    state.active_selection.end_ms = ms;
                                 }
                                 state.dragging = Some(DragTarget::End);
                                 state.active_snap_hint = hint;
@@ -1748,7 +1835,6 @@ pub fn show_audio_panel(
                     }
                 }
                 if resp.dragged() {
-                    let raw_ms = state.viewport.x_to_ms(local_x).max(0);
                     if state.karaoke_dragging_boundary.is_some()
                         && let Some(k) = karaoke.as_deref_mut()
                     {
@@ -1766,18 +1852,31 @@ pub fn show_audio_panel(
                             shift_held,
                         );
                     } else if let Some(target) = state.dragging {
-                        let (ms, hint) = apply_snap(raw_ms, shift_held, state, markers);
-                        state.active_snap_hint = hint;
                         match target {
                             DragTarget::Start => {
+                                let (ms, hint) = apply_snap(raw_ms, shift_held, state, markers);
+                                state.active_snap_hint = hint;
                                 state.active_selection.start_ms =
                                     ms.min(state.active_selection.end_ms);
                             }
                             DragTarget::End => {
+                                let (ms, hint) = apply_snap(raw_ms, shift_held, state, markers);
+                                state.active_snap_hint = hint;
                                 state.active_selection.end_ms =
                                     ms.max(state.active_selection.start_ms);
                             }
-                            DragTarget::Both { .. } => {}
+                            DragTarget::Both { anchor_offset_ms } => {
+                                let dur = (state.active_selection.end_ms
+                                    - state.active_selection.start_ms)
+                                    .max(0);
+                                let wanted_start = (raw_ms - anchor_offset_ms).max(0);
+                                let (snapped_start, hint) =
+                                    apply_snap(wanted_start, shift_held, state, markers);
+                                state.active_snap_hint = hint;
+                                state.active_selection.start_ms = snapped_start.max(0);
+                                state.active_selection.end_ms =
+                                    state.active_selection.start_ms + dur;
+                            }
                         }
                         action = Some(AudioPanelAction::SelectionChanged(state.active_selection));
                     }

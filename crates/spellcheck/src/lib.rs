@@ -488,13 +488,12 @@ impl SpellChecker {
         };
 
         let mut errors = Vec::new();
-        let vi_context =
-            *lang == SpellLanguage::Vi || (*lang == SpellLanguage::Auto && line_auto_lang == "vi");
+        let check_foreign_names = matches!(lang, SpellLanguage::Vi | SpellLanguage::Auto);
         for tok in tokens {
             if self.is_in_custom_lists(tok.text) {
                 continue;
             }
-            if vi_context && is_probable_foreign_name(tok.text) {
+            if check_foreign_names && is_probable_foreign_name(tok.text) {
                 continue;
             }
             let (is_ok, suggest_dict_key) = match lang {

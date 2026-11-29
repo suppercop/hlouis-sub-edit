@@ -152,6 +152,7 @@ fn main() -> anyhow::Result<()> {
             .with_inner_size([1400.0, 860.0])
             .with_min_inner_size([840.0, 520.0])
             .with_drag_and_drop(true)
+            .with_maximized(true)
             .with_title(app_title.clone()),
         centered: true,
         renderer: eframe::Renderer::Wgpu,

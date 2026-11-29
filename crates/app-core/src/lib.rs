@@ -104,6 +104,8 @@ pub struct EditorApp {
     pub clipboard: String,
     pub close_prompt_open: bool,
     pub close_confirmed: bool,
+    /// Optional remembered/referenced video path awaiting user confirmation in a centred modal.
+    pub pending_remembered_video: Option<PathBuf>,
     pub first_run_import: owner_defaults::FirstRunImportState,
     pub recovery_candidates: Vec<RecoveryCandidate>,
     pub video: Box<dyn VideoProvider>,
@@ -161,6 +163,7 @@ impl EditorApp {
             clipboard: String::new(),
             close_prompt_open: false,
             close_confirmed: false,
+            pending_remembered_video: None,
             first_run_import: owner_defaults::FirstRunImportState::default(),
             recovery_candidates: Vec::new(),
             video: Box::new(dummy_video),
@@ -217,7 +220,68 @@ impl EditorApp {
             return Ok(());
         }
         self.close_confirmed = false;
-        dialogs_extra_bridge::open_subtitle_with_charset_check(self, path)
+        dialogs_extra_bridge::open_subtitle_with_charset_check(self, path)?;
+        self.check_remembered_video_for_subtitle(path);
+        Ok(())
+    }
+
+    /// Checks `[Aegisub Project Garbage] Video File` and `settings.ui_state.recent_video_for_sub`
+    /// for a remembered video associated with `sub_path` and queues the centred confirmation prompt
+    /// if the video file exists and is not already open.
+    pub fn check_remembered_video_for_subtitle(&mut self, sub_path: &Path) {
+        let mut candidate: Option<PathBuf> = None;
+        if let Some(vf) = self
+            .shell
+            .doc
+            .script()
+            .aegisub_garbage()
+            .and_then(|g| g.get("Video File"))
+            && !vf.is_empty()
+            && !vf.starts_with('?')
+        {
+            let p = PathBuf::from(vf);
+            let resolved = if p.is_absolute() {
+                p
+            } else {
+                sub_path
+                    .parent()
+                    .map_or_else(|| p.clone(), |dir| dir.join(&p))
+            };
+            if resolved.exists() {
+                candidate = Some(resolved);
+            }
+        }
+        if candidate.is_none() {
+            let key = sub_path.to_string_lossy().to_string();
+            if let Some(vp) = self.shell.settings.ui_state.recent_video_for_sub.get(&key) {
+                let p = PathBuf::from(vp);
+                if p.exists() {
+                    candidate = Some(p);
+                }
+            }
+        }
+        if let Some(cand) = candidate
+            && self.video_path.as_ref() != Some(&cand)
+        {
+            self.pending_remembered_video = Some(cand);
+        }
+    }
+
+    /// Records `video_path` as the last-used video for the currently open subtitle file.
+    pub fn record_video_for_current_subtitle(&mut self, video_path: &Path) {
+        let Some(ref sub_path) = self.current_path else {
+            return;
+        };
+        let key = sub_path.to_string_lossy().to_string();
+        let val = video_path.to_string_lossy().to_string();
+        let map = &mut self.shell.settings.ui_state.recent_video_for_sub;
+        if map.len() >= 64
+            && !map.contains_key(&key)
+            && let Some(first_k) = map.keys().next().cloned()
+        {
+            map.remove(&first_k);
+        }
+        map.insert(key, val);
     }
 
     /// Saves the active script to `current_path` atomically (creating an autobackup if enabled).
@@ -543,6 +607,11 @@ impl EditorApp {
                 self.shell
                     .doc
                     .set_selection(Some(target_idx), &[target_idx]);
+                self.shell
+                    .grid
+                    .model
+                    .set_selection(Some(target_idx), &[target_idx]);
+                self.shell.grid.scroll_to_active();
                 self.shell.editbox.request_focus = true;
             }
             "subtitle/insert/after" => {
@@ -599,12 +668,31 @@ impl EditorApp {
                 };
                 self.commit_and_sync("insert after", cmd, CommitType::ORDER)?;
                 self.shell.doc.set_selection(Some(new_idx), &[new_idx]);
+                self.shell
+                    .grid
+                    .model
+                    .set_selection(Some(new_idx), &[new_idx]);
+                self.shell.grid.scroll_to_active();
                 self.shell.editbox.request_focus = true;
             }
             "edit/line/duplicate" => {
-                let cmd = duplicate_selected(self.shell.doc.script(), &sel)
+                let mut sorted_sel = sel.clone();
+                sorted_sel.sort_unstable();
+                sorted_sel.dedup();
+                let cmd = duplicate_selected(self.shell.doc.script(), &sorted_sel)
                     .map_err(|e| AppError::Edit(e.to_string()))?;
                 self.commit_and_sync("duplicate lines", cmd, CommitType::ORDER)?;
+                if !sorted_sel.is_empty() {
+                    let new_sel: Vec<usize> = sorted_sel
+                        .iter()
+                        .enumerate()
+                        .map(|(k, &orig)| orig + k + 1)
+                        .collect();
+                    let new_active = new_sel.first().copied();
+                    self.shell.doc.set_selection(new_active, &new_sel);
+                    self.shell.grid.model.set_selection(new_active, &new_sel);
+                    self.shell.grid.scroll_to_active();
+                }
             }
             "edit/line/delete" => {
                 let first_sel = sel.iter().copied().min().unwrap_or(0);
@@ -1105,6 +1193,7 @@ impl EditorApp {
         if let Some(msg) = self.notice.clone() {
             let mut dismiss = false;
             egui::Window::new("Notice")
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .order(Order::Foreground)
                 .collapsible(false)
                 .show(&ctx, |ui| {
@@ -1128,6 +1217,7 @@ impl EditorApp {
             let mut do_accept = false;
             let mut do_decline = false;
             egui::Window::new("Import Aegisub Settings")
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .order(Order::Foreground)
                 .collapsible(false)
                 .show(ui.ctx(), |ui| {
@@ -1150,6 +1240,41 @@ impl EditorApp {
             }
         }
 
+        if let Some(vid_path) = self.pending_remembered_video.clone() {
+            let mut open_it = false;
+            let mut dismiss = false;
+            let vid_name = vid_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("video");
+            egui::Window::new("Open Video?")
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .order(Order::Foreground)
+                .collapsible(false)
+                .resizable(false)
+                .show(&ctx, |ui| {
+                    ui.label(format!(
+                        "Open the video associated with this subtitle?\n{vid_name}"
+                    ));
+                    ui.horizontal(|ui| {
+                        if ui.button("Yes").clicked() {
+                            open_it = true;
+                        }
+                        if ui.button("No").clicked() {
+                            dismiss = true;
+                        }
+                    });
+                });
+            if open_it {
+                self.pending_remembered_video = None;
+                if let Err(err) = self.open_video(&vid_path, &ctx) {
+                    self.notify_error(format!("Open video failed: {err}"));
+                }
+            } else if dismiss {
+                self.pending_remembered_video = None;
+            }
+        }
+
         if self.close_prompt_open {
             self.show_close_prompt(&ctx);
         }
@@ -1165,8 +1290,10 @@ impl EditorApp {
         }
         let mut choice = CloseChoice::None;
         egui::Window::new("Unsaved Changes")
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .order(Order::Foreground)
             .collapsible(false)
+            .resizable(false)
             .show(ctx, |ui| {
                 ui.label(format!(
                     "Save changes to '{}' before closing?",

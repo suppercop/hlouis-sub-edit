@@ -246,8 +246,10 @@ pub struct SubtitleGridState {
     /// Spell-check underlines (byte ranges relative to each row's display text).
     pub spell: GridSpell,
     /// Bitmask of optional columns that contain at least one non-default value across the script
-    /// (bit 0 = Layer, 1 = Effect, 2 = `MarginL`, 3 = `MarginR`, 4 = `MarginV`). Actor is never hidden.
+    /// (bit 0 = Layer, 1 = Effect, 2 = `MarginL`, 3 = `MarginR`, 4 = `MarginV`, 5 = Actor).
     non_default_cols: u8,
+    pending_scroll_offset: Option<f32>,
+    last_viewport_h: f32,
     grid_rev: u64,
     cached_rows: Vec<CachedRow>,
     visible_buf: Vec<RowFlags>,
@@ -277,7 +279,7 @@ impl Default for SubtitleGridState {
             display_cfg: GridDisplayConfig::default(),
             tag_marker: HiddenTagMarker::AegisubCircle,
             hide_karaoke_only_markers: false,
-            row_height: 22.0,
+            row_height: 21.5,
             column_order: vec![
                 GridColumn::LineNumber,
                 GridColumn::Layer,
@@ -315,6 +317,8 @@ impl Default for SubtitleGridState {
                 ..GridSpell::default()
             },
             non_default_cols: 0,
+            pending_scroll_offset: None,
+            last_viewport_h: 240.0,
             grid_rev: 1,
             cached_rows: Vec::new(),
             visible_buf: Vec::with_capacity(128),
@@ -512,6 +516,9 @@ impl SubtitleGridState {
         if ev.margin_v() != 0 {
             bits |= 1 << 4;
         }
+        if !ev.name().is_empty() {
+            bits |= 1 << 5;
+        }
         bits
     }
 
@@ -522,6 +529,7 @@ impl SubtitleGridState {
             GridColumn::MarginL => mask & (1 << 2) != 0,
             GridColumn::MarginR => mask & (1 << 3) != 0,
             GridColumn::MarginV => mask & (1 << 4) != 0,
+            GridColumn::Actor => mask & (1 << 5) != 0,
             _ => true,
         }
     }
@@ -874,10 +882,30 @@ pub fn show_subtitle_grid(
             }
         });
         if let Some(dir) = nav {
+            let body_h = (ui.available_height() - (state.row_height + 2.0)).max(state.row_height);
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let page = ((ui.available_height() / state.row_height).max(1.0)) as usize;
+            let visible_rows = ((body_h / state.row_height).floor().max(1.0)) as usize;
+            let page = visible_rows.saturating_sub(1).max(1);
             state.model.key_move(dir, shift, page);
-            state.scroll_to_active_requested = true;
+            #[allow(clippy::cast_precision_loss)]
+            let max_scroll = ((total_rows as f32) * state.row_height - body_h).max(0.0);
+            match dir {
+                KeyNav::PageUp => {
+                    #[allow(clippy::cast_precision_loss)]
+                    let next_y = (state.model.scroll_y - (page as f32) * state.row_height)
+                        .clamp(0.0, max_scroll);
+                    state.pending_scroll_offset = Some(next_y);
+                }
+                KeyNav::PageDown => {
+                    #[allow(clippy::cast_precision_loss)]
+                    let next_y = (state.model.scroll_y + (page as f32) * state.row_height)
+                        .clamp(0.0, max_scroll);
+                    state.pending_scroll_offset = Some(next_y);
+                }
+                _ => {
+                    state.scroll_to_active_requested = true;
+                }
+            }
             action = Some(GridAction::SelectionChanged {
                 active: state.model.active_row(),
             });
@@ -1012,15 +1040,28 @@ pub fn show_subtitle_grid(
     });
 
     // 3. Virtualised scrollable row area.
+    let body_h = ui.available_height().max(state.row_height);
+    state.last_viewport_h = body_h;
     let mut scroll_area = ScrollArea::vertical()
         .id_salt("hlouis_subtitle_grid_scroll")
         .auto_shrink([false, false]);
-    if state.scroll_to_active_requested
+    if let Some(off) = state.pending_scroll_offset.take() {
+        scroll_area = scroll_area.vertical_scroll_offset(off);
+        state.scroll_to_active_requested = false;
+    } else if state.scroll_to_active_requested
         && let Some(active) = state.model.active_row()
     {
+        // Aegisub MakeRowVisible: only scroll when active row is outside the current viewport.
         #[allow(clippy::cast_precision_loss)]
-        let off = (active as f32) * state.row_height;
-        scroll_area = scroll_area.vertical_scroll_offset(off);
+        let active_y = (active as f32) * state.row_height;
+        let cur_y = state.model.scroll_y;
+        let bottom_y = cur_y + body_h - state.row_height;
+        if active_y < cur_y {
+            scroll_area = scroll_area.vertical_scroll_offset(active_y.max(0.0));
+        } else if active_y > bottom_y {
+            let target_y = (active_y + state.row_height - body_h).max(0.0);
+            scroll_area = scroll_area.vertical_scroll_offset(target_y);
+        }
         state.scroll_to_active_requested = false;
     }
 
@@ -1570,7 +1611,7 @@ mod tests {
         assert!(state.model.columns.effect);
         assert!(state.model.columns.margin_l);
         assert!(state.model.columns.cps);
-        assert!(state.is_column_shown(GridColumn::Actor));
+        assert!(!state.is_column_shown(GridColumn::Actor));
         assert!(!state.is_column_shown(GridColumn::Layer));
         assert!(!state.is_column_shown(GridColumn::Effect));
         assert!(!state.is_column_shown(GridColumn::MarginL));
