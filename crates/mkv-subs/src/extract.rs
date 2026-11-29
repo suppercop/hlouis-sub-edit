@@ -816,21 +816,41 @@ fn build_text_script(packets: &[RawSubPacket], warnings: &mut Vec<String>) -> Sc
         let end =
             AssTime::from_ms_rounded(pkt.start_ms.saturating_add(pkt.duration_ms.unwrap_or(0)));
 
-        // Reuse ass-core's SRT HTML->ASS converter via a single synthetic cue.
-        let synthetic_srt = format!(
-            "1\n{} --> {}\n{}\n",
-            start.to_srt_string(),
-            end.to_srt_string(),
-            strip_webvtt_class_tags(cleaned)
-        );
-        let parsed = parse_srt(&synthetic_srt).value;
-        let first_ev = parsed.events().next().cloned();
-        if let Some(mut fixed) = first_ev {
-            fixed.set_start(start);
-            fixed.set_end(end);
-            entries.push(EventEntry::Event(fixed));
+        if cleaned.contains('<') {
+            // Reuse ass-core's SRT HTML->ASS converter via a single synthetic cue.
+            let synthetic_srt = format!(
+                "1\n{} --> {}\n{}\n",
+                start.to_srt_string(),
+                end.to_srt_string(),
+                strip_webvtt_class_tags(cleaned)
+            );
+            let parsed = parse_srt(&synthetic_srt).value;
+            let first_ev = parsed.events().next().cloned();
+            if let Some(mut fixed) = first_ev {
+                fixed.set_start(start);
+                fixed.set_end(end);
+                entries.push(EventEntry::Event(fixed));
+            } else {
+                unparsed += 1;
+            }
         } else {
-            unparsed += 1;
+            // Fast path: plain SRT/WebVTT block with no HTML/WebVTT tags; convert line breaks
+            // directly to `\N` without building a synthetic SRT file and full ScriptFile per block.
+            let ass_text = if cleaned.contains(['\r', '\n']) {
+                let mut buf = String::with_capacity(cleaned.len() + 4);
+                let mut first = true;
+                for line in cleaned.lines() {
+                    if !first {
+                        buf.push_str(r"\N");
+                    }
+                    buf.push_str(line.trim_end_matches('\r'));
+                    first = false;
+                }
+                buf
+            } else {
+                cleaned.to_owned()
+            };
+            entries.push(EventEntry::Event(AssEvent::dialogue(start, end, ass_text)));
         }
     }
     if empty > 0 {

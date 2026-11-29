@@ -139,6 +139,45 @@ pub fn find_and_replace(
     Ok((EditCommand::Batch(cmds), total_replacements))
 }
 
+#[inline]
+fn skip_override_block_tracking_drawing(
+    text: &str,
+    bytes: &[u8],
+    open_idx: usize,
+    drawing_level: &mut u32,
+) -> usize {
+    let len = bytes.len();
+    let mut close = open_idx + 1;
+    let mut has_p_tag = false;
+    while close < len {
+        let b = bytes[close];
+        if b == b'}' {
+            break;
+        }
+        if b == b'\\' && close + 1 < len && bytes[close + 1] == b'p' {
+            has_p_tag = true;
+        }
+        close += 1;
+    }
+    if has_p_tag {
+        let (next, _) = scan_override_block(text, open_idx + 1, |item| {
+            if let RawOverrideItem::Tag {
+                name: "p",
+                raw_args,
+            } = item
+                && let Ok(lvl) = raw_args.trim().parse::<u32>()
+            {
+                *drawing_level = lvl;
+            }
+        });
+        next
+    } else if close < len {
+        close + 1
+    } else {
+        len
+    }
+}
+
 fn replace_skipping_tags(
     text: &str,
     query: &str,
@@ -162,17 +201,7 @@ fn replace_skipping_tags(
 
     while i < len {
         if bytes[i] == b'{' {
-            let (next, _) = scan_override_block(text, i + 1, |item| {
-                if let RawOverrideItem::Tag {
-                    name: "p",
-                    raw_args,
-                } = item
-                    && let Ok(lvl) = raw_args.trim().parse::<u32>()
-                {
-                    drawing_level = lvl;
-                }
-            });
-            i = next;
+            i = skip_override_block_tracking_drawing(text, bytes, i, &mut drawing_level);
         } else {
             let next_brace = bytes[i..]
                 .iter()
@@ -180,40 +209,54 @@ fn replace_skipping_tags(
                 .map_or(len, |rel| i + rel);
             if drawing_level == 0 {
                 // Split plain text around `\N`, `\n`, `\h` escapes so they are skipped like tags.
-                let mut seg_start = i;
-                let mut j = i;
-                while j < next_brace {
-                    if bytes[j] == b'\\'
-                        && j + 1 < next_brace
-                        && matches!(bytes[j + 1], b'N' | b'n' | b'h')
-                    {
-                        if j > seg_start {
-                            let plain = &text[seg_start..j];
-                            apply_plain_replace(
-                                text,
-                                seg_start,
-                                plain,
-                                query,
-                                replacement,
-                                regex,
-                                use_regex,
-                                &mut out,
-                                &mut copied_until,
-                                &mut total,
-                            );
+                let span_bytes = &bytes[i..next_brace];
+                if span_bytes.contains(&b'\\') {
+                    let mut seg_start = i;
+                    let mut j = i;
+                    while j < next_brace {
+                        if bytes[j] == b'\\'
+                            && j + 1 < next_brace
+                            && matches!(bytes[j + 1], b'N' | b'n' | b'h')
+                        {
+                            if j > seg_start {
+                                apply_plain_replace(
+                                    text,
+                                    seg_start,
+                                    &text[seg_start..j],
+                                    query,
+                                    replacement,
+                                    regex,
+                                    use_regex,
+                                    &mut out,
+                                    &mut copied_until,
+                                    &mut total,
+                                );
+                            }
+                            j += 2;
+                            seg_start = j;
+                        } else {
+                            j += 1;
                         }
-                        j += 2;
-                        seg_start = j;
-                    } else {
-                        j += 1;
                     }
-                }
-                if next_brace > seg_start {
-                    let plain = &text[seg_start..next_brace];
+                    if next_brace > seg_start {
+                        apply_plain_replace(
+                            text,
+                            seg_start,
+                            &text[seg_start..next_brace],
+                            query,
+                            replacement,
+                            regex,
+                            use_regex,
+                            &mut out,
+                            &mut copied_until,
+                            &mut total,
+                        );
+                    }
+                } else {
                     apply_plain_replace(
                         text,
-                        seg_start,
-                        plain,
+                        i,
+                        &text[i..next_brace],
                         query,
                         replacement,
                         regex,
