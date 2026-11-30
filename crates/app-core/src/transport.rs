@@ -619,7 +619,7 @@ impl EditorApp {
         ))
     }
 
-    fn range_for(&self, kind: PlayRangeKind) -> Option<TimeRangeMs> {
+    pub(crate) fn range_for(&self, kind: PlayRangeKind) -> Option<TimeRangeMs> {
         if kind == PlayRangeKind::Selection
             && self.shell.audio.karaoke_mode
             && let Some(ref k) = self.shell.karaoke
@@ -638,11 +638,11 @@ impl EditorApp {
             self.audio.as_ref().map_or(0, |a| a.duration_ms()),
         );
         let mut shown = ev.clone();
-        shown.set_start(AssTime::from_cs(
-            u32::try_from(sel.start_ms.max(0) / 10).unwrap_or(0),
+        shown.set_start(AssTime::from_ms_rounded(
+            u64::try_from(sel.start_ms.max(0)).unwrap_or(0),
         ));
-        shown.set_end(AssTime::from_cs(
-            u32::try_from(sel.end_ms.max(0) / 10).unwrap_or(0),
+        shown.set_end(AssTime::from_ms_rounded(
+            u64::try_from(sel.end_ms.max(0)).unwrap_or(0),
         ));
         ctl.select_line(idx, &shown);
         let mut r = ctl.play_range(kind);
@@ -1381,7 +1381,8 @@ impl EditorApp {
         let _ = (ctx, clock);
         let commit = self.shell.doc.commit_id();
         let frame_cs = self.shell.playback.as_ref().map_or(0, |pb| {
-            u32::try_from(pb.current_time_ms().max(0) / 10).unwrap_or(0)
+            AssTime::from_ms_rounded(u64::try_from(pb.current_time_ms().max(0)).unwrap_or(0))
+                .as_cs()
         });
         let commit_changed = self.transport.last_commit != Some(commit);
         let frame_changed = self.transport.last_snippet_frame_cs != Some(frame_cs);

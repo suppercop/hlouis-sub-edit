@@ -2056,10 +2056,11 @@ impl AppShell {
                     rects.grid = Some(gr);
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(gr));
                     child.set_clip_rect(gr);
-                    let vid_cs = self
-                        .playback
-                        .as_ref()
-                        .and_then(|pb| u32::try_from(pb.current_time_ms().max(0) / 10).ok());
+                    let vid_cs = self.playback.as_ref().and_then(|pb| {
+                        u64::try_from(pb.current_time_ms().max(0))
+                            .ok()
+                            .map(|ms| ass_core::AssTime::from_ms_rounded(ms).as_cs())
+                    });
                     if let Some(act) = show_subtitle_grid(
                         &mut child,
                         self.doc.script(),

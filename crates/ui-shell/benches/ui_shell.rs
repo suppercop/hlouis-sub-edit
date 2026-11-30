@@ -74,7 +74,7 @@ fn make_script(n: usize) -> ScriptFile {
             AssEvent::dialogue(
                 AssTime::from_cs(s),
                 AssTime::from_cs(s + 120),
-                r"{\i1}Sample subtitle dialogue line{\i0}",
+                format!(r"{{\i1}}Sample subtitle dialogue line #{i}{{\i0}}"),
             ),
         );
     }
@@ -112,6 +112,26 @@ fn bench_ui_shell(c: &mut Criterion) {
 
     c.bench_function("ui_shell_full_frame_200k_lines", |b| {
         b.iter(|| {
+            let out = ctx.run_ui(raw.clone(), |ui| {
+                shell.show(ui, Some(&vid), Some(&aud), &ZeroClock);
+            });
+            black_box(out.shapes.len());
+        });
+    });
+
+    // Uncached path: advance active row, grid scroll, and audio viewport each frame so grid,
+    // editbox, and audio panes all execute their non-cached paths.
+    let mut step = 0usize;
+    c.bench_function("ui_shell_full_frame_200k_uncached", |b| {
+        b.iter(|| {
+            step = (step + 37) % 199_000;
+            shell.grid.model.click(step);
+            shell.grid.scroll_to_active();
+            shell.doc.set_selection(Some(step), &[step]);
+            #[allow(clippy::cast_precision_loss)]
+            let scroll_ms = ((step % 2_000) as f64) * 250.0;
+            shell.audio.viewport.scroll_ms = scroll_ms;
+            shell.audio.viewport.target_scroll_ms = scroll_ms;
             let out = ctx.run_ui(raw.clone(), |ui| {
                 shell.show(ui, Some(&vid), Some(&aud), &ZeroClock);
             });

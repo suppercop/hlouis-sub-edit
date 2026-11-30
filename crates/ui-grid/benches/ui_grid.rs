@@ -14,7 +14,7 @@ fn make_200k_script() -> ScriptFile {
             AssEvent::dialogue(
                 AssTime::from_cs(i * 5),
                 AssTime::from_cs(i * 5 + 120),
-                r"{\an5\blur1}Sample subtitle dialogue line",
+                format!(r"{{\an5\blur1}}Sample subtitle dialogue line #{i}"),
             ),
         );
     }
@@ -55,6 +55,25 @@ fn bench_ui_grid(c: &mut Criterion) {
                 egui::CentralPanel::default().show(ui, |ui| {
                     let act =
                         show_subtitle_grid(ui, &script, &mut state, Some(500_000), &pal, &cat);
+                    let _ = black_box(act);
+                });
+            });
+            black_box(out.shapes.len());
+        });
+    });
+
+    // Uncached path: advance into a fresh window of 200k rows every frame so row text/galley
+    // caches cannot serve 100% hits.
+    let mut scroll_row = 0usize;
+    c.bench_function("ui_grid_frame_200k_scroll_uncached", |b| {
+        b.iter(|| {
+            scroll_row = (scroll_row + 43) % 199_000;
+            state.model.click(scroll_row);
+            state.scroll_to_active();
+            let vid_cs = u32::try_from(scroll_row * 5).ok();
+            let out = ctx.run_ui(raw_input.clone(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let act = show_subtitle_grid(ui, &script, &mut state, vid_cs, &pal, &cat);
                     let _ = black_box(act);
                 });
             });

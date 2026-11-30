@@ -307,7 +307,10 @@ pub fn write_folds(script: &mut ScriptFile, folds: &[FoldRange]) {
         }
     }
 
-    // Rebuild or remove [Aegisub Extradata] section.
+    update_extradata_section(script, &kept_entries);
+}
+
+fn update_extradata_section(script: &mut ScriptFile, kept_entries: &[ExtradataEntry]) {
     let existing_sec_idx = script.sections.iter().position(|sec| {
         matches!(
             sec,
@@ -318,12 +321,13 @@ pub fn write_folds(script: &mut ScriptFile, folds: &[FoldRange]) {
     if kept_entries.is_empty() {
         if let Some(idx) = existing_sec_idx {
             script.sections.remove(idx);
+            script.line_endings = None;
         }
         return;
     }
 
     let mut lines = Vec::with_capacity(kept_entries.len());
-    for e in &kept_entries {
+    for e in kept_entries {
         let enc_key = encode_inline_string(&e.key);
         let enc_val = if e.kind == 'e' {
             encode_inline_string(&e.value)
@@ -336,12 +340,16 @@ pub fn write_folds(script: &mut ScriptFile, folds: &[FoldRange]) {
     if let Some(idx) = existing_sec_idx
         && let Section::Unknown(ref mut raw) = script.sections[idx]
     {
+        if raw.lines.len() != lines.len() {
+            script.line_endings = None;
+        }
         raw.lines = lines;
     } else {
         script.sections.push(Section::Unknown(RawSection {
             header: EXTRADATA_HEADER.to_owned(),
             lines,
         }));
+        script.line_endings = None;
     }
 }
 
@@ -418,6 +426,33 @@ Data: 10,custom_plugin,ehello#2Cworld
             extras
                 .iter()
                 .any(|e| e.id == 10 && e.key == "custom_plugin" && e.value == "hello,world")
+        );
+    }
+
+    #[test]
+    fn write_folds_invalidates_stale_mixed_line_endings_and_preserves_primary_ending() {
+        let mixed_crlf = "[Script Info]\r\nScriptType: v4.00+\n\r\n[Events]\r\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line 1\r\nDialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Line 2\r\n";
+        let mut script = parse_ass(mixed_crlf).value;
+        assert!(script.line_endings.is_some());
+        assert_eq!(script.line_ending, crate::model::LineEnding::CrLf);
+
+        write_folds(
+            &mut script,
+            &[FoldRange {
+                id: 1,
+                start: 0,
+                end: 1,
+                collapsed: true,
+            }],
+        );
+        assert!(script.line_endings.is_none());
+
+        let out = serialize_ass(&script);
+        assert!(out.contains("[Aegisub Extradata]\r\n"));
+        // Every newline must now use the script's primary CRLF ending (no stray bare LF).
+        assert!(
+            !out.replace("\r\n", "").contains('\n'),
+            "serialized output should not contain bare LF after fold write"
         );
     }
 }

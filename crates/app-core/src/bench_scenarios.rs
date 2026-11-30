@@ -466,16 +466,24 @@ pub fn run_smoothness_suite() -> String {
     }
 
     // 4c. Selection change via click (jump across lines).
+    // Use an isolated, freshly warmed EditorApp so scroll/drag inertia and cached layout state
+    // from scenarios 4a/4b cannot contaminate selection_click timings.
+    let mut sel_app = EditorApp::new(build_demo_script(20_000));
+    let sel_ctx = egui::Context::default();
+    for _ in 0..10 {
+        let mut o = sel_ctx.run_ui(base_raw.clone(), |ui| sel_app.show(ui, &clock));
+        o.textures_delta.clear();
+    }
     rows.push(measure_frames(
         "selection_click",
         120,
         |i| {
             let target = (i * 17) % 19_000;
             let t0 = Instant::now();
-            app.shell.grid.model.click(target);
-            app.shell.grid.scroll_to_active();
-            app.shell.doc.set_selection(Some(target), &[target]);
-            let mut o = ctx.run_ui(base_raw.clone(), |ui| app.show(ui, &clock));
+            sel_app.shell.grid.model.click(target);
+            sel_app.shell.grid.scroll_to_active();
+            sel_app.shell.doc.set_selection(Some(target), &[target]);
+            let mut o = sel_ctx.run_ui(base_raw.clone(), |ui| sel_app.show(ui, &clock));
             o.textures_delta.clear();
             t0.elapsed().as_micros() as u64
         },
@@ -589,17 +597,18 @@ pub fn run_smoothness_suite() -> String {
     rows.push(idle_row);
 
     // 4i. Typing in edit box (Vietnamese Telex).
+    // Focus the actual editbox widget and drive typing through egui Text/Ime events rather than
+    // bypassing the widget with a direct `doc.amend_text` call.
     let telex = ["T", "i", "ế", "n", "g", " ", "V", "i", "ệ", "t", "!"];
-    let mut tbuf = String::with_capacity(256);
-    let active_row = app.shell.doc.active_line().unwrap_or(0);
+    app.shell.editbox.request_focus = true;
+    {
+        let mut o = ctx.run_ui(base_raw.clone(), |ui| app.show(ui, &clock));
+        o.textures_delta.clear();
+    }
     rows.push(measure_frames(
         "editbox_typing",
         200,
         |k| {
-            if tbuf.len() > 160 {
-                tbuf.clear();
-            }
-            tbuf.push_str(telex[k % telex.len()]);
             let mut raw = base_raw.clone();
             if k % 5 == 0 {
                 raw.events.push(Event::Ime(ImeEvent::Preedit {
@@ -611,7 +620,6 @@ pub fn run_smoothness_suite() -> String {
                     .push(Event::Text(telex[k % telex.len()].to_owned()));
             }
             let t0 = Instant::now();
-            let _ = app.shell.doc.amend_text(active_row, "typing", &tbuf);
             let mut o = ctx.run_ui(raw, |ui| app.show(ui, &clock));
             o.textures_delta.clear();
             t0.elapsed().as_micros() as u64

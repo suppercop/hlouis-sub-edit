@@ -73,6 +73,39 @@ fn bench_grid_and_syntax(c: &mut Criterion) {
         });
     });
 
+    // Uncached scroll path: continuously scroll into new rows instead of oscillating ±44px
+    // across the same two cached offsets.
+    let mut uncached_step = 0usize;
+    group.bench_function("grid_200k_scroll_frame_uncached", |b| {
+        b.iter(|| {
+            uncached_step = uncached_step.wrapping_add(1);
+            let dy = if (uncached_step / 500).is_multiple_of(2) {
+                -160.0
+            } else {
+                160.0
+            };
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_max(Pos2::ZERO, Pos2::new(1200.0, 420.0))),
+                events: vec![
+                    egui::Event::PointerMoved(Pos2::new(400.0, 200.0)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: Vec2::new(0.0, dy),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                hlouis_sub_edit::render_grid_table(ui, &mut grid_scroll, &palette, headers);
+            });
+            out.textures_delta.clear();
+            black_box(out.shapes.len());
+        });
+    });
+
     let sample_line = r"{\an5\fs48\frz-12\t(0,400,\fscx115\c&H00FFFF&)}Xin chào Tiếng Việt\N{\k30}Ka{\kf45}raoke — 日本語テスト{\p1\pos(100,100)}m 0 0 l 120 0 120 40{\p0}";
     let font = FontId::monospace(15.0);
     group.sample_size(60);

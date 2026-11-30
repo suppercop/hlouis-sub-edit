@@ -1113,10 +1113,9 @@ impl EditorApp {
                 let report = engine
                     .apply(&mut clone, &metrics)
                     .map_err(|e| AppError::Edit(e.to_string()))?;
-                self.shell.doc = DocumentController::new(clone);
-                self.stage1_tracker.reset_lines();
-                self.pending_reconcile = None;
-                self.sync_ui_from_doc();
+                if let Some(cmd) = diff_events_command(self.shell.doc.script(), &clone) {
+                    self.commit_and_sync("Karaoke Templater", cmd, CommitType::ORDER)?;
+                }
                 self.shell.status_message = format!(
                     "Karaoke Templater: {} lines generated",
                     report.generated_fx_lines
@@ -1125,10 +1124,11 @@ impl EditorApp {
             "automation/kara_templater/strip_fx" => {
                 let mut clone = self.shell.doc.script().clone();
                 let removed = strip_fx_lines(&mut clone);
-                self.shell.doc = DocumentController::new(clone);
-                self.stage1_tracker.reset_lines();
-                self.pending_reconcile = None;
-                self.sync_ui_from_doc();
+                if removed > 0
+                    && let Some(cmd) = diff_events_command(self.shell.doc.script(), &clone)
+                {
+                    self.commit_and_sync("strip karaoke fx", cmd, CommitType::ORDER)?;
+                }
                 self.shell.status_message = format!("Removed {removed} fx line(s)");
             }
             "audio/commit" => {
@@ -1508,12 +1508,9 @@ impl EditorApp {
 
     fn commit_audio_selection(&mut self, active: usize) -> Result<(), AppError> {
         let r = self.shell.audio.active_selection;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let s_cs = (r.start_ms.max(0) / 10) as u32;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let e_cs = (r.end_ms.max(0) / 10) as u32;
-        let new_start = AssTime::from_cs(s_cs);
-        let new_end = AssTime::from_cs(e_cs).max(new_start);
+        let new_start = AssTime::from_ms_rounded(u64::try_from(r.start_ms.max(0)).unwrap_or(0));
+        let new_end =
+            AssTime::from_ms_rounded(u64::try_from(r.end_ms.max(0)).unwrap_or(0)).max(new_start);
         let Some((stable_id, before_start, before_end)) = self
             .shell
             .doc
@@ -1537,7 +1534,7 @@ impl EditorApp {
                 .start_snapped_keyframe_ms
                 .filter(|&ms| (ms - r.start_ms).abs() <= 10)
                 .and_then(|ms| {
-                    let cs = u32::try_from(ms.max(0) / 10).ok()?;
+                    let cs = AssTime::from_ms_rounded(u64::try_from(ms.max(0)).ok()?).as_cs();
                     resolve_keyframe_for_cs(cs, reconcile::BoundaryKind::Start, &tc, &kfs)
                 })
                 .map_or(reconcile::TimingProvenance::AudioOrTyped, |frame| {
@@ -1552,7 +1549,7 @@ impl EditorApp {
                 .end_snapped_keyframe_ms
                 .filter(|&ms| (ms - r.end_ms).abs() <= 10)
                 .and_then(|ms| {
-                    let cs = u32::try_from(ms.max(0) / 10).ok()?;
+                    let cs = AssTime::from_ms_rounded(u64::try_from(ms.max(0)).ok()?).as_cs();
                     resolve_keyframe_for_cs(cs, reconcile::BoundaryKind::End, &tc, &kfs)
                 })
                 .map_or(reconcile::TimingProvenance::AudioOrTyped, |frame| {
@@ -2206,4 +2203,156 @@ fn resolve_keyframe_for_cs(
         }
     }
     if best_diff <= 2 { best_kf } else { None }
+}
+
+/// Builds a single reversible [`EditCommand::Batch`] transforming `before`'s `[Events]`
+/// into `after`'s `[Events]` without wiping the document's undo history.
+fn diff_events_command(before: &ScriptFile, after: &ScriptFile) -> Option<EditCommand> {
+    let before_evs: Vec<&AssEvent> = before
+        .events_section()
+        .map_or_else(Vec::new, |s| s.events().collect());
+    let after_evs: Vec<&AssEvent> = after
+        .events_section()
+        .map_or_else(Vec::new, |s| s.events().collect());
+    let common = before_evs.len().min(after_evs.len());
+    let mut cmds = Vec::new();
+    for i in 0..common {
+        if before_evs[i] != after_evs[i] {
+            cmds.push(EditCommand::ModifyEvent {
+                index: i,
+                before: Box::new(before_evs[i].clone()),
+                after: Box::new(after_evs[i].clone()),
+            });
+        }
+    }
+    if before_evs.len() > after_evs.len() {
+        let removed: Vec<(usize, AssEvent)> = (common..before_evs.len())
+            .map(|i| (i, before_evs[i].clone()))
+            .collect();
+        cmds.push(EditCommand::DeleteEvents(removed));
+    } else if after_evs.len() > before_evs.len() {
+        for (i, ev) in after_evs.iter().enumerate().skip(common) {
+            cmds.push(EditCommand::InsertEvent {
+                index: i,
+                event: (*ev).clone(),
+            });
+        }
+    }
+    if cmds.is_empty() {
+        None
+    } else {
+        Some(EditCommand::Batch(cmds))
+    }
+}
+
+#[cfg(test)]
+mod fidelity_tests {
+    use super::*;
+    use ass_core::parse_ass;
+
+    #[test]
+    fn audio_commit_rounds_ms_to_cs_like_aegisub_and_undoes_in_one_step_with_tracker_sync() {
+        let raw = "\
+[Script Info]
+ScriptType: v4.00+
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Test line
+";
+        let mut app = EditorApp::new(parse_ass(raw).value);
+        let tc = keyframes::Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        app.shell.attach_video(tc, 240, vec![0, 24, 48], 640, 360);
+        app.stage1_tracker.begin_stage1();
+        app.select_line(0);
+
+        // 1006 ms -> 101 cs (Aegisub rounds half-up), 2509 ms -> 251 cs (not 100 / 250).
+        app.shell.audio.active_selection = timing_controller::TimeRangeMs {
+            start_ms: 1006,
+            end_ms: 2509,
+        };
+        app.shell.audio.start_snapped_keyframe_ms = Some(1001);
+        app.shell.audio.end_snapped_keyframe_ms = None;
+
+        // Verify range_for(Selection) also rounds instead of truncating.
+        let sel_range = app
+            .range_for(timing_controller::PlayRangeKind::Selection)
+            .expect("selection range");
+        assert_eq!(sel_range.start_ms, 1010);
+        assert_eq!(sel_range.end_ms, 2510);
+
+        app.execute_command("audio/commit").expect("audio commit");
+        let ev = app.shell.doc.script().events().next().expect("ev");
+        assert_eq!(ev.start(), AssTime::from_cs(101));
+        assert_eq!(ev.end(), AssTime::from_cs(251));
+        assert_eq!(app.stage1_tracker.tracked_line_count(), 1);
+
+        // Single Ctrl+Z restores BOTH start and end and reverts BOTH stage1_tracker entries.
+        app.execute_command("edit/undo").expect("undo");
+        let ev = app.shell.doc.script().events().next().expect("ev");
+        assert_eq!(ev.start(), AssTime::from_cs(0));
+        assert_eq!(ev.end(), AssTime::from_cs(100));
+        assert_eq!(app.stage1_tracker.tracked_line_count(), 0);
+    }
+
+    #[test]
+    fn karaoke_templater_apply_and_strip_preserve_undo_history_as_single_steps() {
+        let raw = "\
+[Script Info]
+ScriptType: v4.00+
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,{\\pos($center,$middle)}
+Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
+";
+        let mut app = EditorApp::new(parse_ass(raw).value);
+        // Make a prior edit so we can verify its undo entry survives Karaoke Templater.
+        let prior_cmd = EditCommand::ModifyEventText {
+            index: 1,
+            before: r"{\k50}Ka{\k50}ra".to_owned(),
+            after: r"{\k60}Ka{\k40}ra".to_owned(),
+        };
+        app.commit_and_sync("prior edit", prior_cmd, CommitType::TEXT)
+            .expect("prior edit");
+        assert_eq!(app.shell.doc.script().events().count(), 2);
+
+        // Apply Karaoke Templater -> generates fx lines without wiping undo history.
+        app.execute_command("automation/kara_templater/apply")
+            .expect("kara apply");
+        assert!(app.shell.doc.script().events().count() > 2);
+        assert!(app.shell.doc.can_undo());
+
+        // Strip fx -> also one undoable step.
+        app.execute_command("automation/kara_templater/strip_fx")
+            .expect("strip fx");
+        assert_eq!(app.shell.doc.script().events().count(), 2);
+
+        // Undo strip_fx -> fx lines return.
+        app.execute_command("edit/undo").expect("undo strip_fx");
+        assert!(app.shell.doc.script().events().count() > 2);
+
+        // Undo kara_templater/apply -> back to 2 lines with prior edit intact.
+        app.execute_command("edit/undo").expect("undo apply");
+        assert_eq!(app.shell.doc.script().events().count(), 2);
+        assert_eq!(
+            app.shell.doc.script().events().nth(1).unwrap().text(),
+            r"{\k60}Ka{\k40}ra"
+        );
+
+        // Undo prior edit -> prior history survived intact!
+        app.execute_command("edit/undo").expect("undo prior");
+        assert_eq!(
+            app.shell.doc.script().events().nth(1).unwrap().text(),
+            r"{\k50}Ka{\k50}ra"
+        );
+    }
 }

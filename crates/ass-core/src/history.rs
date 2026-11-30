@@ -87,6 +87,7 @@ impl EditCommand {
                 script
                     .ensure_events_section_mut()
                     .insert_event(*index, event.clone());
+                script.line_endings = None;
                 Ok(())
             }
             Self::DeleteEvent { index, .. } => {
@@ -96,6 +97,7 @@ impl EditCommand {
                 if removed.is_none() {
                     return Err(AssError::EventIndexOutOfRange(*index));
                 }
+                script.line_endings = None;
                 Ok(())
             }
             Self::DeleteEvents(items) => {
@@ -106,7 +108,9 @@ impl EditCommand {
                 let sec = script
                     .events_section_mut()
                     .ok_or(AssError::EventIndexOutOfRange(indices[0]))?;
-                sec.remove_events_by_sorted_indices(&indices)
+                sec.remove_events_by_sorted_indices(&indices)?;
+                script.line_endings = None;
+                Ok(())
             }
             Self::PermuteEvents(order) => {
                 if order.is_empty() {
@@ -115,7 +119,9 @@ impl EditCommand {
                 let sec = script
                     .events_section_mut()
                     .ok_or(AssError::InvalidPermutation(order.len()))?;
-                sec.permute_events(order)
+                sec.permute_events(order)?;
+                script.line_endings = None;
+                Ok(())
             }
             Self::ModifyEventTimes(changes) => {
                 if changes.is_empty() {
@@ -147,6 +153,7 @@ impl EditCommand {
                 script
                     .ensure_styles_section_mut()
                     .insert_style(*index, (**style).clone());
+                script.line_endings = None;
                 Ok(())
             }
             Self::DeleteStyle { index, .. } => {
@@ -156,6 +163,7 @@ impl EditCommand {
                 if removed.is_none() {
                     return Err(AssError::StyleIndexOutOfRange(*index));
                 }
+                script.line_endings = None;
                 Ok(())
             }
             Self::ModifyStyle { index, after, .. } => {
@@ -168,6 +176,7 @@ impl EditCommand {
             }
             Self::SetScriptInfo { key, after, .. } => {
                 apply_script_info_value(script, key, after.as_deref());
+                script.line_endings = None;
                 Ok(())
             }
             Self::ReplaceAttachments {
@@ -176,6 +185,7 @@ impl EditCommand {
                 ..
             } => {
                 apply_attachment_sections(script, after_fonts.as_ref(), after_graphics.as_ref());
+                script.line_endings = None;
                 Ok(())
             }
             Self::Batch(cmds) => {
@@ -202,12 +212,14 @@ impl EditCommand {
                 if removed.is_none() {
                     return Err(AssError::EventIndexOutOfRange(*index));
                 }
+                script.line_endings = None;
                 Ok(())
             }
             Self::DeleteEvent { index, event } => {
                 script
                     .ensure_events_section_mut()
                     .insert_event(*index, event.clone());
+                script.line_endings = None;
                 Ok(())
             }
             Self::DeleteEvents(items) => {
@@ -216,7 +228,9 @@ impl EditCommand {
                 }
                 script
                     .ensure_events_section_mut()
-                    .insert_events_sorted(items)
+                    .insert_events_sorted(items)?;
+                script.line_endings = None;
+                Ok(())
             }
             Self::PermuteEvents(order) => {
                 if order.is_empty() {
@@ -226,7 +240,9 @@ impl EditCommand {
                 let sec = script
                     .events_section_mut()
                     .ok_or(AssError::InvalidPermutation(order.len()))?;
-                sec.permute_events(&inv)
+                sec.permute_events(&inv)?;
+                script.line_endings = None;
+                Ok(())
             }
             Self::ModifyEventTimes(changes) => {
                 if changes.is_empty() {
@@ -261,12 +277,14 @@ impl EditCommand {
                 if removed.is_none() {
                     return Err(AssError::StyleIndexOutOfRange(*index));
                 }
+                script.line_endings = None;
                 Ok(())
             }
             Self::DeleteStyle { index, style } => {
                 script
                     .ensure_styles_section_mut()
                     .insert_style(*index, (**style).clone());
+                script.line_endings = None;
                 Ok(())
             }
             Self::ModifyStyle { index, before, .. } => {
@@ -279,6 +297,7 @@ impl EditCommand {
             }
             Self::SetScriptInfo { key, before, .. } => {
                 apply_script_info_value(script, key, before.as_deref());
+                script.line_endings = None;
                 Ok(())
             }
             Self::ReplaceAttachments {
@@ -287,6 +306,7 @@ impl EditCommand {
                 ..
             } => {
                 apply_attachment_sections(script, before_fonts.as_ref(), before_graphics.as_ref());
+                script.line_endings = None;
                 Ok(())
             }
             Self::Batch(cmds) => {
@@ -1002,5 +1022,32 @@ Dialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,Three
         );
         assert!(history.undo(&mut script).unwrap());
         assert_eq!(history.undo_len(), 4);
+    }
+
+    #[test]
+    fn structural_edit_invalidates_mixed_line_endings_and_preserves_primary_lf_or_crlf() {
+        let mixed_lf = "[Script Info]\nScriptType: v4.00+\r\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,One\n";
+        let mut script = crate::parse_ass(mixed_lf).value;
+        assert!(script.line_endings.is_some());
+        assert_eq!(script.line_ending, crate::model::LineEnding::Lf);
+
+        let mut history = UndoHistory::default();
+        history
+            .execute(
+                &mut script,
+                EditCommand::InsertEvent {
+                    index: 0,
+                    event: AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(50), "Inserted"),
+                },
+            )
+            .expect("insert");
+        assert!(script.line_endings.is_none());
+
+        let out = crate::serialize_ass(&script);
+        assert!(
+            !out.contains("\r\n"),
+            "LF-primary script should serialize with uniform LF after structural edit"
+        );
+        assert!(out.contains("Dialogue: 0,0:00:00.00,0:00:00.50,Default,,0,0,0,,Inserted\n"));
     }
 }

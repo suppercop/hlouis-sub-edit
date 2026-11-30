@@ -22,9 +22,24 @@ fn bench_ui_editbox(c: &mut Criterion) {
     let mut tok = IncrementalTokenizer::new();
     tok.set_text(&heavy_line);
 
+    // Perform a real 1-byte insert/delete keystroke edit inside a plain text span near byte 1000
+    // so IncrementalTokenizer::re_tokenize_edit exercises incremental re-tokenization rather than
+    // a 0-byte no-op.
+    let edit_pos = heavy_line[1_000..]
+        .find("Typeset")
+        .map_or(1_000, |rel| 1_000 + rel);
+    let mut inserted = false;
+
     c.bench_function("ui_editbox_keystroke_relayout_2000_char_typeset", |b| {
         b.iter(|| {
-            tok.re_tokenize_edit(black_box(&heavy_line), 1_000, 1_000, 0);
+            if inserted {
+                heavy_line.remove(edit_pos);
+                tok.re_tokenize_edit(black_box(&heavy_line), edit_pos, edit_pos + 1, 0);
+            } else {
+                heavy_line.insert(edit_pos, 'x');
+                tok.re_tokenize_edit(black_box(&heavy_line), edit_pos, edit_pos, 1);
+            }
+            inserted = !inserted;
             let job = build_highlighted_layout_job(&heavy_line, tok.tokens(), &pal, &font, 640.0);
             let galley = ctx.fonts_mut(|f| f.layout_job(job));
             black_box(galley.rows.len());
