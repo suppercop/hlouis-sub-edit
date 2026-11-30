@@ -378,3 +378,7 @@ cmd-grid-fold-collapse-all = Collapse All Folds
 cmd-grid-fold-collapse-all-help = Collapse all folds in the subtitle grid
 cmd-grid-filter-toggle = Toggle Quick Filter Bar
 cmd-grid-filter-toggle-help = Show or hide the grid quick filter bar
+cmd-video-scene-detection-toggle = Background Scene Detection
+cmd-video-scene-detection-toggle-help = Toggle background scene-cut detection for progressive keyframe markers
+cmd-video-align = Align Subtitle to Video
+cmd-video-align-help = Detect a uniform region on the current video frame and align the active subtitle to it

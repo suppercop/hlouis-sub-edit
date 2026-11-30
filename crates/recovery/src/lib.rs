@@ -5,15 +5,15 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-pub use autosave::AutosaveConfig;
 use autosave::{
     LockOwner, LockStatus, inspect_lock_file, remove_lock_file_if_owned, write_lock_file,
 };
-use egui::{ScrollArea, Ui};
+use egui::{Color32, RichText, ScrollArea, Ui};
 use i18n_catalog::Catalog;
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 use thiserror::Error;
 
@@ -34,8 +34,26 @@ pub enum FaultMode {
     CrashBeforeRename,
 }
 
+static RECOVERY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Caps temp-file base name length so valid filenames near the 255-byte filesystem limit
+/// never fail with `ENAMETOOLONG` when `.tmp-<pid>-<seq>` is appended.
+fn short_tmp_base(base: &str) -> &str {
+    if base.len() > 160 {
+        let mut cut = 64.min(base.len());
+        while cut > 0 && !base.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        &base[..cut]
+    } else {
+        base
+    }
+}
+
 /// Atomic file write (`tmp` -> `flush` -> `sync_all` -> `rename`) that never corrupts `target`
 /// if the process crashes mid-save.
+///
+/// Fails fast if `target` is empty, an existing directory, or marked read-only.
 ///
 /// # Errors
 /// Returns [`RecoveryError::Io`] or [`RecoveryError::InjectedCrash`].
@@ -44,25 +62,55 @@ pub fn atomic_save_with_fsync(
     bytes: &[u8],
     fault: FaultMode,
 ) -> Result<(), RecoveryError> {
-    static RECOVERY_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if target.as_os_str().is_empty() {
+        return Err(RecoveryError::Io(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "target path must not be empty",
+        )));
+    }
+    if let Ok(meta) = fs::metadata(target) {
+        if meta.is_dir() {
+            return Err(RecoveryError::Io(std::io::Error::new(
+                ErrorKind::IsADirectory,
+                "target path is a directory",
+            )));
+        }
+        if meta.permissions().readonly() {
+            return Err(RecoveryError::Io(std::io::Error::new(
+                ErrorKind::PermissionDenied,
+                "target file is read-only",
+            )));
+        }
+    }
+
     let parent = match target.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    if parent != Path::new(".") {
-        fs::create_dir_all(parent)?;
-    }
-    let seq = RECOVERY_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let seq = RECOVERY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let base = target
         .file_name()
         .map_or_else(|| "file".to_owned(), |n| n.to_string_lossy().into_owned());
-    let tmp_path = parent.join(format!(".{base}.tmp-{pid}-{seq}"));
+    let short_base = short_tmp_base(&base);
+    let tmp_path = parent.join(format!(".{short_base}.tmp-{pid}-{seq}"));
+
     let write_res = (|| -> Result<(), RecoveryError> {
-        let mut f = fs::OpenOptions::new()
+        let mut f = match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&tmp_path)?;
+            .open(&tmp_path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound && parent != Path::new(".") => {
+                fs::create_dir_all(parent)?;
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&tmp_path)?
+            }
+            Err(e) => return Err(RecoveryError::Io(e)),
+        };
         if fault == FaultMode::CrashMidWrite {
             let half = bytes.len() / 2;
             f.write_all(&bytes[..half])?;
@@ -91,6 +139,33 @@ pub fn atomic_save_with_fsync(
         let _ = dir.sync_all();
     }
     Ok(())
+}
+
+/// Converts an [`autosave::AutosaveError`] into a [`RecoveryError`].
+fn map_autosave_err(err: autosave::AutosaveError) -> RecoveryError {
+    match err {
+        autosave::AutosaveError::Io { source, .. }
+        | autosave::AutosaveError::ReadOnlyTarget { source, .. }
+        | autosave::AutosaveError::DiskFull { source, .. }
+        | autosave::AutosaveError::PruneFailed { source, .. }
+        | autosave::AutosaveError::WorkerSpawn(source) => RecoveryError::Io(source),
+        other => RecoveryError::Io(std::io::Error::other(other.to_string())),
+    }
+}
+
+/// Builds the unified PID + start-time + timestamp lock file payload matching [`autosave`].
+fn format_current_lock_payload() -> String {
+    use std::fmt::Write as _;
+    let pid = std::process::id();
+    let ts = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let mut payload = format!("pid={pid}\n");
+    if let Some(st) = autosave::current_process_start_time() {
+        let _ = writeln!(payload, "start_time={st}");
+    }
+    let _ = writeln!(payload, "ts={ts}");
+    payload
 }
 
 /// Tracks unclean shutdown via the unified PID + start-time session lock scheme from [`autosave`].
@@ -125,6 +200,17 @@ impl SessionSentinel {
         }
     }
 
+    /// Returns `true` if the session lock is currently held by this process.
+    #[must_use]
+    pub fn is_owned_by_current_process(&self) -> bool {
+        match inspect_lock_file(&self.marker_path) {
+            LockStatus::Live { pid, start_time } => {
+                pid == std::process::id() && start_time == autosave::current_process_start_time()
+            }
+            _ => false,
+        }
+    }
+
     /// Returns the current [`LockStatus`] of this session sentinel.
     #[must_use]
     pub fn status(&self) -> LockStatus {
@@ -132,25 +218,84 @@ impl SessionSentinel {
     }
 
     /// Marks the start of a new session using the unified PID + start-time lock format.
-    /// Does not overwrite a live lock owned by another running process.
+    /// Does not overwrite a live lock owned by another running process, and uses atomic
+    /// link/exclusive creation when acquiring an absent lock to avoid TOCTOU races between
+    /// concurrently starting instances.
     ///
     /// # Errors
     /// Returns I/O error if the sentinel cannot be written.
     pub fn mark_session_started(&self) -> Result<(), RecoveryError> {
-        if let LockStatus::Live { pid, .. } = inspect_lock_file(&self.marker_path)
-            && pid != std::process::id()
-        {
-            return Ok(());
+        match inspect_lock_file(&self.marker_path) {
+            LockStatus::Live { pid, .. } if pid != std::process::id() => return Ok(()),
+            LockStatus::Absent => {
+                if let Some(parent) = self.marker_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                if self.try_claim_absent_lock()? {
+                    return Ok(());
+                }
+                // Another process created the lock concurrently; re-check before replacing.
+                if let LockStatus::Live { pid, .. } = inspect_lock_file(&self.marker_path)
+                    && pid != std::process::id()
+                {
+                    return Ok(());
+                }
+            }
+            LockStatus::Stale | LockStatus::Live { .. } => {}
         }
-        write_lock_file(&self.marker_path).map_err(|e| match e {
-            autosave::AutosaveError::Io { source, .. }
-            | autosave::AutosaveError::ReadOnlyTarget { source, .. }
-            | autosave::AutosaveError::DiskFull { source, .. }
-            | autosave::AutosaveError::PruneFailed { source, .. }
-            | autosave::AutosaveError::WorkerSpawn(source) => RecoveryError::Io(source),
-            other => RecoveryError::Io(std::io::Error::other(other.to_string())),
-        })?;
+        write_lock_file(&self.marker_path).map_err(map_autosave_err)?;
         Ok(())
+    }
+
+    /// Attempts to atomically claim an absent lock file without overwriting an existing one.
+    /// Returns `Ok(true)` if claimed, `Ok(false)` if another file already exists at `marker_path`.
+    fn try_claim_absent_lock(&self) -> Result<bool, RecoveryError> {
+        let parent = self.marker_path.parent().unwrap_or_else(|| Path::new("."));
+        let seq = RECOVERY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let tmp_path = parent.join(format!(".hlouis_session.lock.tmp-{pid}-{seq}"));
+        let payload = format_current_lock_payload();
+
+        let write_res = (|| -> Result<(), std::io::Error> {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            f.write_all(payload.as_bytes())?;
+            f.flush()?;
+            f.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(RecoveryError::Io(err));
+        }
+
+        let link_res = fs::hard_link(&tmp_path, &self.marker_path);
+        let _ = fs::remove_file(&tmp_path);
+        match link_res {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
+            Err(_) => {
+                // Fallback for filesystems without hard-link support (e.g. FAT32/exFAT).
+                match fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&self.marker_path)
+                {
+                    Ok(mut f) => {
+                        f.write_all(payload.as_bytes())?;
+                        f.flush()?;
+                        f.sync_all()?;
+                        Ok(true)
+                    }
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(false),
+                    Err(e) => Err(RecoveryError::Io(e)),
+                }
+            }
+        }
     }
 
     /// Removes the sentinel on clean shutdown (only if still owned by this process).
@@ -178,67 +323,273 @@ pub struct RecoverableEntry {
     pub display_name: String,
 }
 
+/// Result of scanning an autosave directory, including non-fatal warnings for skipped or
+/// unreadable entries so errors are never silently swallowed.
+#[derive(Debug, Clone, Default)]
+pub struct RecoverableScanReport {
+    /// Valid recoverable `.ass` autosaves sorted newest-first.
+    pub entries: Vec<RecoverableEntry>,
+    /// Human-readable warnings for unreadable, empty, or corrupt files encountered during scan.
+    pub warnings: Vec<String>,
+}
+
+fn is_known_section_header(trimmed: &[u8]) -> bool {
+    trimmed.eq_ignore_ascii_case(b"[Script Info]")
+        || trimmed.eq_ignore_ascii_case(b"[Aegisub Project Garbage]")
+        || trimmed.eq_ignore_ascii_case(b"[V4+ Styles]")
+        || trimmed.eq_ignore_ascii_case(b"[V4 Styles]")
+        || trimmed.eq_ignore_ascii_case(b"[Events]")
+        || trimmed.eq_ignore_ascii_case(b"[Fonts]")
+        || trimmed.eq_ignore_ascii_case(b"[Graphics]")
+        || trimmed.eq_ignore_ascii_case(b"[Aegisub Extradata]")
+}
+
+/// Counts `Dialogue:` / `Comment:` lines inside `[Events]` sections without allocating an AST,
+/// matching `ass_core::parse_ass` section and prefix rules.
+fn count_ass_events_str(text: &str) -> usize {
+    let body = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let mut in_events = false;
+    let mut in_uuencoded = false;
+    let mut count = 0usize;
+
+    for raw in body.as_bytes().split(|&b| b == b'\n') {
+        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+        let Some(&first) = line.first() else {
+            continue;
+        };
+        if first == b'[' || first.is_ascii_whitespace() {
+            let trimmed = line.trim_ascii();
+            if trimmed.len() >= 2 && trimmed[0] == b'[' && trimmed[trimmed.len() - 1] == b']' {
+                let valid_header = !in_uuencoded
+                    || is_known_section_header(trimmed)
+                    || trimmed.iter().any(|b| b.is_ascii_lowercase() || *b == b' ');
+                if valid_header {
+                    in_events = trimmed.eq_ignore_ascii_case(b"[Events]");
+                    in_uuencoded = trimmed.eq_ignore_ascii_case(b"[Fonts]")
+                        || trimmed.eq_ignore_ascii_case(b"[Graphics]");
+                    continue;
+                }
+            }
+        }
+        if in_events && is_event_line(line) {
+            count += 1;
+        }
+    }
+    count
+}
+
+#[inline]
+fn is_event_line(line: &[u8]) -> bool {
+    if line.starts_with(b"Dialogue:") || line.starts_with(b"Comment:") {
+        return true;
+    }
+    (line.len() >= 9 && line[..9].eq_ignore_ascii_case(b"Dialogue:"))
+        || (line.len() >= 8 && line[..8].eq_ignore_ascii_case(b"Comment:"))
+}
+
+/// Validates encoding and counts ASS event lines without full AST construction.
+/// Uses zero-allocation SIMD UTF-8 validation on the common UTF-8 path and falls back to
+/// [`ass_core::decode_bytes`] for UTF-16 / legacy encodings and corruption detection.
+fn validate_and_count_ass_events(bytes: &[u8]) -> Result<usize, &'static str> {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Ok(count_ass_events_str(text));
+    }
+    let (decoded, enc) = ass_core::decode_bytes(bytes);
+    if enc.had_errors {
+        return Err("encoding contained invalid byte sequences");
+    }
+    Ok(count_ass_events_str(&decoded))
+}
+
+/// Returns `true` if `path` / `file_name` looks like a temporary crash remnant or hidden dotfile.
+fn is_temp_or_hidden_name(path: &Path, file_name: &str) -> bool {
+    if file_name.starts_with('.') {
+        return true;
+    }
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("tmp"))
+    {
+        return true;
+    }
+    if path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| {
+            Path::new(stem)
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("tmp"))
+        })
+    {
+        return true;
+    }
+    file_name.to_ascii_lowercase().contains(".tmp-")
+}
+
+/// Inspects a single directory entry, appending non-fatal warnings if an `.ass` file is unreadable,
+/// empty, or corrupt.
+fn inspect_recoverable_entry(
+    dir_entry: &fs::DirEntry,
+    warnings: &mut Vec<String>,
+) -> Option<RecoverableEntry> {
+    let path = dir_entry.path();
+    let file_name = path.file_name().map_or_else(
+        || "untitled.ass".to_owned(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    if is_temp_or_hidden_name(&path, &file_name) {
+        return None;
+    }
+    if !path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("ass"))
+    {
+        return None;
+    }
+    let meta = match dir_entry.metadata() {
+        Ok(m) => m,
+        Err(e) => {
+            warnings.push(format!(
+                "could not inspect metadata for {}: {e}",
+                path.display()
+            ));
+            return None;
+        }
+    };
+    if !meta.is_file() {
+        return None;
+    }
+    if meta.len() == 0 {
+        warnings.push(format!("skipped empty autosave {}", path.display()));
+        return None;
+    }
+    let modified_unix_secs = match meta.modified() {
+        Ok(t) => match t.duration_since(UNIX_EPOCH) {
+            Ok(d) => d.as_secs(),
+            Err(e) => {
+                warnings.push(format!(
+                    "autosave {} has pre-epoch modification time ({e})",
+                    path.display()
+                ));
+                0
+            }
+        },
+        Err(e) => {
+            warnings.push(format!(
+                "could not read modification time for {}: {e}",
+                path.display()
+            ));
+            0
+        }
+    };
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => {
+            warnings.push(format!("could not read autosave {}: {e}", path.display()));
+            return None;
+        }
+    };
+    let event_line_count = match validate_and_count_ass_events(&bytes) {
+        Ok(c) => c,
+        Err(reason) => {
+            warnings.push(format!(
+                "skipped corrupt autosave {} ({reason})",
+                path.display()
+            ));
+            return None;
+        }
+    };
+    Some(RecoverableEntry {
+        autosave_path: path,
+        original_path: None,
+        modified_unix_secs,
+        event_line_count,
+        display_name: file_name,
+    })
+}
+
+/// Scans `autosave_dir` for `.ass` autosave files (ignoring dotfiles and `.tmp` crash remnants),
+/// returning entries sorted newest-first along with non-fatal warnings for any unreadable, empty,
+/// or corrupt `.ass` files encountered.
+///
+/// # Errors
+/// Returns I/O error if the directory itself cannot be read (a missing directory returns an empty
+/// report).
+pub fn scan_recoverable_scripts(
+    autosave_dir: &Path,
+) -> Result<RecoverableScanReport, RecoveryError> {
+    let read_dir = match fs::read_dir(autosave_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(RecoverableScanReport::default()),
+        Err(e) => return Err(RecoveryError::Io(e)),
+    };
+
+    let mut report = RecoverableScanReport::default();
+    for dir_entry in read_dir {
+        let dir_entry = match dir_entry {
+            Ok(e) => e,
+            Err(e) => {
+                report.warnings.push(format!(
+                    "could not read directory entry in {}: {e}",
+                    autosave_dir.display()
+                ));
+                continue;
+            }
+        };
+        if let Some(entry) = inspect_recoverable_entry(&dir_entry, &mut report.warnings) {
+            report.entries.push(entry);
+        }
+    }
+    report.entries.sort_by(|a, b| {
+        b.modified_unix_secs
+            .cmp(&a.modified_unix_secs)
+            .then_with(|| b.display_name.cmp(&a.display_name))
+    });
+    Ok(report)
+}
+
 /// Scans `autosave_dir` for `.ass` autosave files (ignoring `.tmp` crash remnants), returning
 /// entries sorted newest-first with event counts and timestamps.
+///
+/// For non-fatal warnings about skipped unreadable, empty, or corrupt files, call
+/// [`scan_recoverable_scripts`].
 ///
 /// # Errors
 /// Returns I/O error if the directory cannot be read.
 pub fn list_recoverable_scripts(
     autosave_dir: &Path,
 ) -> Result<Vec<RecoverableEntry>, RecoveryError> {
-    if !autosave_dir.exists() {
-        return Ok(Vec::new());
-    }
-    let mut entries = Vec::new();
-    for dir_entry in fs::read_dir(autosave_dir)? {
-        let Ok(dir_entry) = dir_entry else {
-            continue;
-        };
+    Ok(scan_recoverable_scripts(autosave_dir)?.entries)
+}
+
+/// Removes orphaned temporary crash-remnant files (`.*.tmp-*`) in `autosave_dir`, returning how
+/// many were removed.
+///
+/// # Errors
+/// Returns [`RecoveryError::Io`] if the directory cannot be read or a temp file cannot be removed.
+pub fn cleanup_stale_temp_files(autosave_dir: &Path) -> Result<usize, RecoveryError> {
+    let read_dir = match fs::read_dir(autosave_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(RecoveryError::Io(e)),
+    };
+    let mut removed = 0usize;
+    for dir_entry in read_dir {
+        let dir_entry = dir_entry?;
         let path = dir_entry.path();
-        if !path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("ass"))
-        {
-            continue;
-        }
-        let Ok(meta) = dir_entry.metadata() else {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if !meta.is_file() || meta.len() == 0 {
-            continue;
+        if name.starts_with('.') && name.contains(".tmp-") {
+            match fs::remove_file(&path) {
+                Ok(()) => removed += 1,
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(RecoveryError::Io(e)),
+            }
         }
-        let modified_unix_secs = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_secs());
-        let Ok(bytes) = fs::read(&path) else {
-            continue;
-        };
-        let (parsed, enc) = ass_core::parse_ass_bytes(&bytes);
-        if enc.had_errors {
-            continue;
-        }
-        let event_line_count = parsed.value.events().count();
-        let display_name = path.file_name().map_or_else(
-            || "untitled.ass".to_owned(),
-            |n| n.to_string_lossy().into_owned(),
-        );
-        entries.push(RecoverableEntry {
-            autosave_path: path,
-            original_path: None,
-            modified_unix_secs,
-            event_line_count,
-            display_name,
-        });
     }
-    entries.sort_by(|a, b| {
-        b.modified_unix_secs
-            .cmp(&a.modified_unix_secs)
-            .then_with(|| b.display_name.cmp(&a.display_name))
-    });
-    Ok(entries)
+    Ok(removed)
 }
 
 /// One line in a unified diff preview between the on-disk file and the recovered autosave.
@@ -249,24 +600,168 @@ pub enum DiffLine {
     Added(String),
 }
 
+/// Zero-allocation byte-level line iterator matching `str::lines()` semantics (`\n` and `\r\n`).
+struct ByteLines<'a>(&'a [u8]);
+
+impl<'a> Iterator for ByteLines<'a> {
+    type Item = &'a [u8];
+
+    #[inline]
+    fn next(&mut self) -> Option<&'a [u8]> {
+        if self.0.is_empty() {
+            return None;
+        }
+        let (line, rest) = match self.0.iter().position(|&b| b == b'\n') {
+            Some(pos) => {
+                let line = &self.0[..pos];
+                let line = line.strip_suffix(b"\r").unwrap_or(line);
+                (line, &self.0[pos + 1..])
+            }
+            None => (self.0, &b""[..]),
+        };
+        self.0 = rest;
+        Some(line)
+    }
+}
+
+/// Counts lines in `bytes` matching `str::lines().count()` without allocating.
+#[inline]
+fn count_byte_lines(bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let mut newlines = 0usize;
+    for &b in bytes {
+        newlines += usize::from(b == b'\n');
+    }
+    newlines + usize::from(bytes.last() != Some(&b'\n'))
+}
+
+/// Finds the byte offset of the last `\n` within the common prefix of `a` and `b` (+1),
+/// allowing both slices to skip all identical leading lines in O(prefix) word comparisons.
+#[inline]
+fn common_line_prefix_offset(a: &[u8], b: &[u8]) -> usize {
+    let min_len = a.len().min(b.len());
+    let mut i = 0usize;
+    let (chunks_a, _) = a[..min_len].as_chunks::<8>();
+    let (chunks_b, _) = b[..min_len].as_chunks::<8>();
+    for (ca, cb) in chunks_a.iter().zip(chunks_b.iter()) {
+        if ca != cb {
+            break;
+        }
+        i += 8;
+    }
+    while i < min_len && a[i] == b[i] {
+        i += 1;
+    }
+    // Rewind to immediately after the last newline inside the identical prefix so we never
+    // split a line or mishandle CRLF/LF differences at the boundary.
+    match a[..i].iter().rposition(|&byte| byte == b'\n') {
+        Some(nl) => nl + 1,
+        None => 0,
+    }
+}
+
 /// Computes a concise line-by-line diff preview between `disk_text` and `autosave_text`.
+///
+/// Streams common leading lines in a single pass with no intermediate allocations, trims common
+/// trailing lines, and uses bounded lookahead resynchronization so single-line insertions or
+/// deletions do not cascade into false diffs across the rest of the script.
 #[must_use]
 pub fn compute_line_diff(disk_text: &str, autosave_text: &str) -> Vec<DiffLine> {
-    let a: Vec<&str> = disk_text.lines().collect();
-    let b: Vec<&str> = autosave_text.lines().collect();
-    let max_len = a.len().max(b.len());
-    let mut out = Vec::with_capacity(max_len);
-    for i in 0..max_len {
-        match (a.get(i), b.get(i)) {
-            (Some(la), Some(lb)) if la == lb => out.push(DiffLine::Same((*la).to_owned())),
-            (Some(la), Some(lb)) => {
-                out.push(DiffLine::Removed((*la).to_owned()));
-                out.push(DiffLine::Added((*lb).to_owned()));
+    const LOOKAHEAD: usize = 32;
+
+    let mut a_iter = disk_text.lines();
+    let mut b_iter = autosave_text.lines();
+    let est_lines = disk_text.len().max(autosave_text.len()) / 48;
+    let mut out = Vec::with_capacity(est_lines.max(16));
+
+    // Single-pass common prefix streaming (zero intermediate Vec allocations).
+    let (first_a, first_b) = loop {
+        match (a_iter.next(), b_iter.next()) {
+            (Some(la), Some(lb)) if la == lb => out.push(DiffLine::Same(la.to_owned())),
+            (Some(la), None) => {
+                out.push(DiffLine::Removed(la.to_owned()));
+                out.extend(a_iter.map(|l| DiffLine::Removed(l.to_owned())));
+                return out;
             }
-            (Some(la), None) => out.push(DiffLine::Removed((*la).to_owned())),
-            (None, Some(lb)) => out.push(DiffLine::Added((*lb).to_owned())),
-            (None, None) => {}
+            (None, Some(lb)) => {
+                out.push(DiffLine::Added(lb.to_owned()));
+                out.extend(b_iter.map(|l| DiffLine::Added(l.to_owned())));
+                return out;
+            }
+            (None, None) => return out,
+            (Some(la), Some(lb)) => break (la, lb),
         }
+    };
+
+    // Only collect the diverging middle + tail when a mid-file difference occurs.
+    let mut a_rem: Vec<&str> = std::iter::once(first_a).chain(a_iter).collect();
+    let mut b_rem: Vec<&str> = std::iter::once(first_b).chain(b_iter).collect();
+
+    // Trim common suffix so identical trailing lines stay aligned.
+    let mut suffix_len = 0usize;
+    while suffix_len < a_rem.len()
+        && suffix_len < b_rem.len()
+        && a_rem[a_rem.len() - 1 - suffix_len] == b_rem[b_rem.len() - 1 - suffix_len]
+    {
+        suffix_len += 1;
+    }
+    let a_mid_end = a_rem.len() - suffix_len;
+    let b_mid_end = b_rem.len() - suffix_len;
+    let suffix = a_rem.split_off(a_mid_end);
+    b_rem.truncate(b_mid_end);
+
+    // Bounded lookahead resynchronization across the differing middle region.
+    let mut ai = 0usize;
+    let mut bi = 0usize;
+    while ai < a_rem.len() && bi < b_rem.len() {
+        if a_rem[ai] == b_rem[bi] {
+            out.push(DiffLine::Same(a_rem[ai].to_owned()));
+            ai += 1;
+            bi += 1;
+            continue;
+        }
+        let max_a = (ai + LOOKAHEAD).min(a_rem.len());
+        let max_b = (bi + LOOKAHEAD).min(b_rem.len());
+        let found_in_b = b_rem[bi + 1..max_b].iter().position(|&l| l == a_rem[ai]);
+        let found_in_a = a_rem[ai + 1..max_a].iter().position(|&l| l == b_rem[bi]);
+
+        match (found_in_a, found_in_b) {
+            (Some(da), Some(db)) if da <= db => {
+                for &line in &a_rem[ai..=ai + da] {
+                    out.push(DiffLine::Removed(line.to_owned()));
+                }
+                ai += da + 1;
+            }
+            (_, Some(db)) => {
+                for &line in &b_rem[bi..=bi + db] {
+                    out.push(DiffLine::Added(line.to_owned()));
+                }
+                bi += db + 1;
+            }
+            (Some(da), None) => {
+                for &line in &a_rem[ai..=ai + da] {
+                    out.push(DiffLine::Removed(line.to_owned()));
+                }
+                ai += da + 1;
+            }
+            (None, None) => {
+                out.push(DiffLine::Removed(a_rem[ai].to_owned()));
+                out.push(DiffLine::Added(b_rem[bi].to_owned()));
+                ai += 1;
+                bi += 1;
+            }
+        }
+    }
+    for &line in &a_rem[ai..] {
+        out.push(DiffLine::Removed(line.to_owned()));
+    }
+    for &line in &b_rem[bi..] {
+        out.push(DiffLine::Added(line.to_owned()));
+    }
+    for line in suffix {
+        out.push(DiffLine::Same(line.to_owned()));
     }
     out
 }
@@ -274,8 +769,14 @@ pub fn compute_line_diff(disk_text: &str, autosave_text: &str) -> Vec<DiffLine> 
 /// Counts changed lines without allocating (hot-path summary helper).
 #[must_use]
 pub fn count_diff_lines(disk_text: &str, autosave_text: &str) -> usize {
-    let mut a = disk_text.lines();
-    let mut b = autosave_text.lines();
+    if disk_text == autosave_text {
+        return 0;
+    }
+    let a_bytes = disk_text.as_bytes();
+    let b_bytes = autosave_text.as_bytes();
+    let start = common_line_prefix_offset(a_bytes, b_bytes);
+    let mut a = ByteLines(&a_bytes[start..]);
+    let mut b = ByteLines(&b_bytes[start..]);
     let mut changed = 0usize;
     loop {
         match (a.next(), b.next()) {
@@ -284,7 +785,14 @@ pub fn count_diff_lines(disk_text: &str, autosave_text: &str) -> usize {
                     changed += 1;
                 }
             }
-            (Some(_), None) | (None, Some(_)) => changed += 1,
+            (Some(_), None) => {
+                changed += 1 + count_byte_lines(a.0);
+                break;
+            }
+            (None, Some(_)) => {
+                changed += 1 + count_byte_lines(b.0);
+                break;
+            }
             (None, None) => break,
         }
     }
@@ -308,9 +816,50 @@ pub fn restore_entry(entry: &RecoverableEntry, destination: &Path) -> Result<(),
 pub fn discard_entry(entry: &RecoverableEntry) -> Result<(), RecoveryError> {
     match fs::remove_file(&entry.autosave_path) {
         Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         Err(e) => Err(RecoveryError::Io(e)),
     }
+}
+
+/// Discards every entry in `entries`, returning any per-file failures instead of stopping early
+/// or silently ignoring errors.
+#[must_use]
+pub fn discard_all_entries(entries: &[RecoverableEntry]) -> Vec<(PathBuf, RecoveryError)> {
+    let mut errors = Vec::new();
+    for entry in entries {
+        if let Err(err) = discard_entry(entry) {
+            errors.push((entry.autosave_path.clone(), err));
+        }
+    }
+    errors
+}
+
+/// Formats a Unix timestamp (seconds since 1970-01-01 UTC) as `YYYY-MM-DD HH:MM:SS UTC`.
+/// Returns `"unknown time"` when `unix_secs == 0`.
+#[must_use]
+pub fn format_unix_timestamp(unix_secs: u64) -> String {
+    if unix_secs == 0 {
+        return "unknown time".to_owned();
+    }
+    let days = (unix_secs / 86_400).cast_signed();
+    let secs_of_day = unix_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (exact proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097).cast_unsigned();
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe.cast_signed() + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
 }
 
 /// Action returned by [`show_recovery_dialog`].
@@ -330,56 +879,124 @@ pub struct RecoveryDialogState {
     pub diff_preview: Vec<DiffLine>,
 }
 
+/// Renders the right-hand diff preview pane with summary counts and color-coded lines.
+fn render_diff_preview_pane(ui: &mut Ui, diff_preview: &[DiffLine], catalog: &Catalog) {
+    ui.vertical(|ui| {
+        ui.set_min_width(320.0);
+        let added = diff_preview
+            .iter()
+            .filter(|d| matches!(d, DiffLine::Added(_)))
+            .count();
+        let removed = diff_preview
+            .iter()
+            .filter(|d| matches!(d, DiffLine::Removed(_)))
+            .count();
+        let diff_heading = catalog
+            .get("recovery-diff-preview")
+            .unwrap_or("Diff vs. Disk");
+        if added > 0 || removed > 0 {
+            ui.label(format!("{diff_heading} (+{added} / -{removed})"));
+        } else {
+            ui.label(diff_heading);
+        }
+        ScrollArea::vertical()
+            .id_salt("recovery_diff_preview")
+            .max_height(200.0)
+            .show(ui, |ui| {
+                if diff_preview.is_empty() {
+                    ui.label(RichText::new("(No differences from disk)").weak());
+                } else {
+                    for line in diff_preview {
+                        match line {
+                            DiffLine::Same(s) => {
+                                ui.monospace(format!("  {s}"));
+                            }
+                            DiffLine::Removed(s) => {
+                                ui.label(
+                                    RichText::new(format!("- {s}"))
+                                        .monospace()
+                                        .color(Color32::from_rgb(210, 80, 80)),
+                                );
+                            }
+                            DiffLine::Added(s) => {
+                                ui.label(
+                                    RichText::new(format!("+ {s}"))
+                                        .monospace()
+                                        .color(Color32::from_rgb(70, 180, 90)),
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+    });
+}
+
 /// Renders the egui Crash Recovery dialog with list, diff preview, Restore, and Discard controls.
 pub fn show_recovery_dialog(
     ui: &mut Ui,
     state: &mut RecoveryDialogState,
     catalog: &Catalog,
 ) -> RecoveryDialogAction {
+    show_recovery_dialog_with_warnings(ui, state, &[], catalog)
+}
+
+/// Renders the egui Crash Recovery dialog, optionally displaying non-fatal scan warnings from
+/// [`scan_recoverable_scripts`].
+pub fn show_recovery_dialog_with_warnings(
+    ui: &mut Ui,
+    state: &mut RecoveryDialogState,
+    warnings: &[String],
+    catalog: &Catalog,
+) -> RecoveryDialogAction {
     let mut action = RecoveryDialogAction::None;
-    if !state.entries.is_empty() {
+    if state.entries.is_empty() {
+        state.selected = 0;
+    } else {
         state.selected = state.selected.min(state.entries.len() - 1);
     }
+
     ui.heading(catalog.get("recovery-title").unwrap_or("Crash Recovery"));
     ui.separator();
 
-    ui.horizontal(|ui| {
+    if !warnings.is_empty() {
         ui.vertical(|ui| {
-            ui.set_min_width(220.0);
-            for (idx, entry) in state.entries.iter().enumerate() {
-                let label = format!(
-                    "{} ({} lines, ts={})",
-                    entry.display_name, entry.event_line_count, entry.modified_unix_secs
+            for warning in warnings {
+                ui.label(
+                    RichText::new(format!("Warning: {warning}"))
+                        .small()
+                        .color(Color32::from_rgb(200, 140, 40)),
                 );
-                if ui.selectable_label(state.selected == idx, label).clicked() {
-                    state.selected = idx;
-                }
             }
         });
         ui.separator();
+    }
+
+    ui.horizontal(|ui| {
         ui.vertical(|ui| {
-            ui.set_min_width(320.0);
-            ui.label(
-                catalog
-                    .get("recovery-diff-preview")
-                    .unwrap_or("Diff vs. Disk"),
-            );
-            ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
-                for line in &state.diff_preview {
-                    match line {
-                        DiffLine::Same(s) => {
-                            ui.monospace(format!("  {s}"));
+            ui.set_min_width(260.0);
+            if state.entries.is_empty() {
+                ui.label("No recoverable autosaves found.");
+            } else {
+                ScrollArea::vertical()
+                    .id_salt("recovery_entries_list")
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        for (idx, entry) in state.entries.iter().enumerate() {
+                            let timestamp = format_unix_timestamp(entry.modified_unix_secs);
+                            let label = format!(
+                                "{} ({} lines, {})",
+                                entry.display_name, entry.event_line_count, timestamp
+                            );
+                            if ui.selectable_label(state.selected == idx, label).clicked() {
+                                state.selected = idx;
+                            }
                         }
-                        DiffLine::Removed(s) => {
-                            ui.monospace(format!("- {s}"));
-                        }
-                        DiffLine::Added(s) => {
-                            ui.monospace(format!("+ {s}"));
-                        }
-                    }
-                }
-            });
+                    });
+            }
         });
+        ui.separator();
+        render_diff_preview_pane(ui, &state.diff_preview, catalog);
     });
 
     ui.separator();
@@ -436,6 +1053,8 @@ mod tests {
         sentinel.mark_session_started().expect("start");
         // Live current-process sentinel is active, not a stale crash.
         assert!(!sentinel.was_unclean_shutdown());
+        assert!(sentinel.is_owned_by_current_process());
+        assert_eq!(sentinel.live_other_pid(), None);
         assert!(matches!(sentinel.status(), LockStatus::Live { .. }));
 
         // Original good file on disk

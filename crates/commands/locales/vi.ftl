@@ -378,3 +378,7 @@ cmd-grid-fold-collapse-all = Gập tất cả nhóm
 cmd-grid-fold-collapse-all-help = Thu gọn mọi nhóm gập trong bảng phụ đề
 cmd-grid-filter-toggle = Bật/Tắt thanh lọc nhanh
 cmd-grid-filter-toggle-help = Hiện hoặc ẩn thanh lọc nhanh trên bảng phụ đề
+cmd-video-scene-detection-toggle = Phát hiện chuyển cảnh nền
+cmd-video-scene-detection-toggle-help = Bật/tắt phát hiện chuyển cảnh chạy nền để tạo mốc keyframe tăng dần
+cmd-video-align = Căn phụ đề theo video
+cmd-video-align-help = Phát hiện vùng màu đồng nhất trên khung hình hiện tại và căn vị trí phụ đề theo vùng đó

@@ -223,6 +223,10 @@ pub struct VideoPrefs {
     pub idle_preindex_siblings: bool,
     /// Persistent `BestSource` index cache size cap in MiB (default 2048 = 2 GiB).
     pub index_cache_max_mb: u64,
+    /// Opt-in background scene-cut detection for progressive keyframe markers (default off).
+    pub scene_detection: bool,
+    /// In-memory decoded video frame cache budget in MiB (default 256).
+    pub frame_cache_max_mb: u64,
 }
 
 impl Default for VideoPrefs {
@@ -240,6 +244,8 @@ impl Default for VideoPrefs {
             detached_video_h: 480,
             idle_preindex_siblings: false,
             index_cache_max_mb: 2048,
+            scene_detection: false,
+            frame_cache_max_mb: 256,
         }
     }
 }
@@ -1349,6 +1355,14 @@ mod fast_load {
                     mark_seen(&mut seen, 11)?;
                     dst.index_cache_max_mb = s.u64_val()?;
                 }
+                "scene_detection" => {
+                    mark_seen(&mut seen, 12)?;
+                    dst.scene_detection = s.bool_val()?;
+                }
+                "frame_cache_max_mb" => {
+                    mark_seen(&mut seen, 13)?;
+                    dst.frame_cache_max_mb = s.u64_val()?;
+                }
                 _ => return None,
             }
             Some(())
@@ -1746,6 +1760,8 @@ mod fast_load {
                 detached_video_h: 480,
                 idle_preindex_siblings: false,
                 index_cache_max_mb: 2048,
+                scene_detection: false,
+                frame_cache_max_mb: 256,
             },
             timing: TimingPrefs::default(),
             autosave: AutosavePrefs::default(),
@@ -2105,6 +2121,14 @@ mod fast_load {
             return None;
         }
         out.video.index_cache_max_mb = s.u64_val()?;
+        if !s.comma_key_colon(br#""scene_detection""#) {
+            return None;
+        }
+        out.video.scene_detection = s.bool_val()?;
+        if !s.comma_key_colon(br#""frame_cache_max_mb""#) {
+            return None;
+        }
+        out.video.frame_cache_max_mb = s.u64_val()?;
         if !s.eat(b'}') {
             return None;
         }
@@ -2811,6 +2835,10 @@ impl AppSettings {
         push_bool(&mut out, self.video.idle_preindex_siblings);
         out.push_str(",\n    \"index_cache_max_mb\": ");
         push_u64(&mut out, self.video.index_cache_max_mb);
+        out.push_str(",\n    \"scene_detection\": ");
+        push_bool(&mut out, self.video.scene_detection);
+        out.push_str(",\n    \"frame_cache_max_mb\": ");
+        push_u64(&mut out, self.video.frame_cache_max_mb);
         out.push_str("\n  },\n  \"timing\": {\n    \"default_duration_ms\": ");
         push_i64(&mut out, self.timing.default_duration_ms);
         out.push_str(",\n    \"enable_lead_in\": ");
@@ -3017,6 +3045,7 @@ impl AppSettings {
         self.video.fast_jump_step = self.video.fast_jump_step.clamp(1, 1000);
         self.video.check_script_res = self.video.check_script_res.min(3);
         self.video.index_cache_max_mb = self.video.index_cache_max_mb.clamp(128, 65_536);
+        self.video.frame_cache_max_mb = self.video.frame_cache_max_mb.clamp(32, 4096);
         self.timing.default_duration_ms = self.timing.default_duration_ms.clamp(100, 60_000);
         self.timing.adjacent_bias = if self.timing.adjacent_bias.is_finite() {
             self.timing.adjacent_bias.clamp(0.0, 1.0)

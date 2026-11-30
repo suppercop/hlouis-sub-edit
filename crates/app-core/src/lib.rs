@@ -12,6 +12,7 @@ pub mod dialogs_extra_bridge;
 pub mod media;
 pub mod owner_defaults;
 pub mod reconcile;
+pub mod scene_detection;
 mod spell_sync;
 pub mod style_manager_bridge;
 pub mod transport;
@@ -143,6 +144,16 @@ pub struct EditorApp {
     pub transport: transport::TransportState,
     pub(crate) keyframe_ms: Vec<i64>,
     pub visual_drag: visual_tools_bridge::VisualDragSession,
+    /// Opt-in background scene-cut detection controller (default off = zero cost).
+    pub scene_detect: scene_detection::SceneDetectController,
+    /// Shared decoded video frame cache (budget driven by `settings.video.frame_cache_max_mb`).
+    pub frame_cache: frame_cache::SharedFrameCache,
+    /// Sorted keyframe/line-boundary snap index built with Aegisub Start/End midpoint timecodes.
+    pub snap_index: timing_controller::SnapIndex,
+    /// Audio dialogue timing controller supporting drag preview and Escape/revert cancel.
+    pub timing_ctl: timing_controller::DialogueTimingController,
+    /// Reusable scratch buffer for zero-allocation "Align subtitle to video" flood fills.
+    align_scratch: align_to_video::AlignScratch,
 }
 
 impl EditorApp {
@@ -168,6 +179,10 @@ impl EditorApp {
         let fonts: Box<dyn FontProvider> = Box::new(BasicFontProvider::default());
         shell.available_fonts = fonts.available_fonts();
         let base_dir = std::env::temp_dir().join("hlouis-sub-edit");
+        let frame_cache_bytes = usize::try_from(shell.settings.video.frame_cache_max_mb)
+            .unwrap_or(256)
+            .saturating_mul(1024 * 1024);
+        let synth_dur = synth_audio.duration_ms();
         let mut app = Self {
             shell,
             current_path: None,
@@ -207,8 +222,17 @@ impl EditorApp {
             transport: transport::TransportState::default(),
             keyframe_ms: Vec::new(),
             visual_drag: visual_tools_bridge::VisualDragSession::default(),
+            scene_detect: scene_detection::SceneDetectController::default(),
+            frame_cache: frame_cache::SharedFrameCache::new(frame_cache_bytes, 64 * 1024),
+            snap_index: timing_controller::SnapIndex::default(),
+            timing_ctl: timing_controller::DialogueTimingController::new(
+                timing_controller::TimingControllerConfig::default(),
+                synth_dur,
+            ),
+            align_scratch: align_to_video::AlignScratch::new(),
         };
         dialogs_extra_bridge::sync_video_details_from_provider(&mut app);
+        app.rebuild_markers();
         app.init_ui_state_fingerprint();
         app
     }
@@ -222,6 +246,9 @@ impl EditorApp {
         let fonts: Box<dyn FontProvider> = Box::new(BasicFontProvider::default());
         shell.available_fonts = fonts.available_fonts();
         let base_dir = std::env::temp_dir().join("hlouis-sub-edit");
+        let frame_cache_bytes = usize::try_from(shell.settings.video.frame_cache_max_mb)
+            .unwrap_or(256)
+            .saturating_mul(1024 * 1024);
         let mut app = Self {
             shell,
             current_path: None,
@@ -261,6 +288,14 @@ impl EditorApp {
             transport: transport::TransportState::default(),
             keyframe_ms: Vec::new(),
             visual_drag: visual_tools_bridge::VisualDragSession::default(),
+            scene_detect: scene_detection::SceneDetectController::default(),
+            frame_cache: frame_cache::SharedFrameCache::new(frame_cache_bytes, 64 * 1024),
+            snap_index: timing_controller::SnapIndex::default(),
+            timing_ctl: timing_controller::DialogueTimingController::new(
+                timing_controller::TimingControllerConfig::default(),
+                0,
+            ),
+            align_scratch: align_to_video::AlignScratch::new(),
         };
         app.init_ui_state_fingerprint();
         app
@@ -311,22 +346,24 @@ impl EditorApp {
     /// if the video file exists and is not already open.
     pub fn check_remembered_video_for_subtitle(&mut self, sub_path: &Path) {
         let mut candidate: Option<PathBuf> = None;
-        if let Some(vf) = self
-            .shell
-            .doc
-            .script()
-            .aegisub_garbage()
-            .and_then(|g| g.get("Video File"))
+        let (links, warnings) = project::read_project_links_with_warnings(self.shell.doc.script());
+        for w in warnings {
+            self.notify_status(format!("Project metadata: {w}"));
+        }
+        if let Some(ref vf) = links.video_file
             && !vf.is_empty()
-            && !vf.starts_with('?')
+            && !project::is_aegisub_marker(vf)
         {
-            let p = PathBuf::from(vf);
-            let resolved = if p.is_absolute() {
-                p
+            let script_dir = sub_path
+                .parent()
+                .map_or_else(String::new, |dir| dir.to_string_lossy().into_owned());
+            let resolved = PathBuf::from(project::resolve_project_path(&script_dir, vf));
+            let resolved = if resolved.is_absolute() {
+                resolved
+            } else if let Some(dir) = sub_path.parent() {
+                dir.join(resolved)
             } else {
-                sub_path
-                    .parent()
-                    .map_or_else(|| p.clone(), |dir| dir.join(&p))
+                resolved
             };
             if resolved.exists() {
                 candidate = Some(resolved);
@@ -837,6 +874,12 @@ impl EditorApp {
         }
         self.spellcheck.set_user_words(&sc.user_dictionary);
         self.restore_ui_state_from_settings();
+        self.sync_frame_cache_budget();
+        if self.shell.settings.video.scene_detection {
+            self.maybe_start_scene_detection();
+        } else if self.scene_detect.is_active() {
+            self.set_scene_detection_enabled(false);
+        }
     }
 
     /// Re-synchronizes grid, edit box, and style manager lists from `shell.doc`.
@@ -1186,62 +1229,23 @@ impl EditorApp {
                 self.snap_selection_to_video_frames(&sel, active)?;
             }
             "time/continuous/start" | "time/continuous/end" => {
-                let change_start = cmd_id == "time/continuous/start";
-                let mut sorted = sel.clone();
-                sorted.sort_unstable();
-                sorted.dedup();
-                if sorted.len() >= 2
-                    && let Some(sec) = self.shell.doc.script().events_section()
-                {
-                    let mut cmds = Vec::new();
-                    for pair in sorted.windows(2) {
-                        let (a_idx, b_idx) = (pair[0], pair[1]);
-                        if let (Some(a), Some(b)) = (sec.get_event(a_idx), sec.get_event(b_idx)) {
-                            if change_start {
-                                let mut after = b.clone();
-                                after.set_start(a.end());
-                                if after.end() < after.start() {
-                                    after.set_end(after.start());
-                                }
-                                if after != *b {
-                                    cmds.push(EditCommand::ModifyEvent {
-                                        index: b_idx,
-                                        before: Box::new(b.clone()),
-                                        after: Box::new(after),
-                                    });
-                                }
-                            } else {
-                                let mut after = a.clone();
-                                after.set_end(b.start());
-                                if after.start() > after.end() {
-                                    after.set_start(after.end());
-                                }
-                                if after != *a {
-                                    cmds.push(EditCommand::ModifyEvent {
-                                        index: a_idx,
-                                        before: Box::new(a.clone()),
-                                        after: Box::new(after),
-                                    });
-                                }
-                            }
-                        }
-                    }
-                    if !cmds.is_empty() {
-                        let batch = if cmds.len() == 1 {
-                            cmds.remove(0)
-                        } else {
-                            EditCommand::Batch(cmds)
-                        };
-                        let tracked = self.collect_time_edits_for_cmd(&batch, |_, _, _| {
-                            reconcile::TimingProvenance::AudioOrTyped
-                        });
-                        self.commit_and_sync_tracked(
-                            "make times continuous",
-                            batch,
-                            CommitType::TIMES,
-                            &tracked,
-                        )?;
-                    }
+                let mode = if cmd_id == "time/continuous/start" {
+                    frame_tools::ContinuousMode::ChangeStart
+                } else {
+                    frame_tools::ContinuousMode::ChangeEnd
+                };
+                let cmd = frame_tools::make_times_continuous(self.shell.doc.script(), &sel, mode)
+                    .map_err(|e| AppError::Edit(e.to_string()))?;
+                if !matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
+                    let tracked = self.collect_time_edits_for_cmd(&cmd, |_, _, _| {
+                        reconcile::TimingProvenance::AudioOrTyped
+                    });
+                    self.commit_and_sync_tracked(
+                        "make times continuous",
+                        cmd,
+                        CommitType::TIMES,
+                        &tracked,
+                    )?;
                 }
             }
             "edit/line/split/video" | "edit/line/split/by_newline" => {
@@ -1390,6 +1394,73 @@ impl EditorApp {
             }
             "grid/filter/toggle" => {
                 self.shell.grid.filter.open = !self.shell.grid.filter.open;
+            }
+            "video/jump/start" => {
+                if let Some(ev) = self
+                    .shell
+                    .doc
+                    .script()
+                    .events_section()
+                    .and_then(|s| s.get_event(active))
+                {
+                    let start_ms = i64::from(ev.start().as_cs()) * 10;
+                    if let Some(pb) = self.shell.playback.as_mut() {
+                        pb.seek_line_start(start_ms);
+                    }
+                }
+            }
+            "video/jump/end" => {
+                if let Some(ev) = self
+                    .shell
+                    .doc
+                    .script()
+                    .events_section()
+                    .and_then(|s| s.get_event(active))
+                {
+                    let end_ms = i64::from(ev.end().as_cs()) * 10;
+                    if let Some(pb) = self.shell.playback.as_mut() {
+                        pb.seek_line_end(end_ms);
+                    }
+                }
+            }
+            "video/scene_detection/toggle" => {
+                let next = !self.shell.settings.video.scene_detection;
+                self.set_scene_detection_enabled(next);
+            }
+            "video/align" => {
+                let w = self.video.width() as usize;
+                let h = self.video.height() as usize;
+                if w > 0 && h > 0 {
+                    let opts = self.default_align_options_for_active(active);
+                    self.apply_align_to_video(w / 2, h / 2, opts, None)?;
+                }
+            }
+            "video/ycbcr_check" => {
+                match dialogs_extra_bridge::check_ycbcr_mismatch_for_current_video(self) {
+                    script_props::YCbCrMismatchDecision::NoAction => {
+                        "YCbCr Matrix matches video.".clone_into(&mut self.shell.status_message);
+                    }
+                    script_props::YCbCrMismatchDecision::SetHeader(video_matrix) => {
+                        dialogs_extra_bridge::apply_ycbcr_matrix(self, video_matrix)?;
+                    }
+                    script_props::YCbCrMismatchDecision::PromptUser {
+                        script_matrix,
+                        video_matrix,
+                    } => {
+                        let props =
+                            script_props::ScriptProperties::from_script(self.shell.doc.script());
+                        self.shell.ycbcr_mismatch = ui_dialogs_extra::YCbCrMismatchInfo {
+                            script_matrix,
+                            video_matrix,
+                            script_res: format!("{}x{}", props.play_res_x, props.play_res_y),
+                            video_res: format!("{}x{}", self.video.width(), self.video.height()),
+                        };
+                        self.shell.dialogs.open = Some(ActiveDialog::MismatchPrompt);
+                    }
+                }
+            }
+            "audio/timing/revert" => {
+                self.revert_audio_timing_drag();
             }
             _ => {
                 if !visual_tools_bridge::try_run_visual_command(self, cmd_id) {
@@ -2449,6 +2520,284 @@ fn diff_events_command(before: &ScriptFile, after: &ScriptFile) -> Option<EditCo
         None
     } else {
         Some(EditCommand::Batch(cmds))
+    }
+}
+
+impl EditorApp {
+    /// Updates [`Self::frame_cache`] byte budget from `settings.video.frame_cache_max_mb`.
+    pub fn sync_frame_cache_budget(&mut self) {
+        let mb = self.shell.settings.video.frame_cache_max_mb.clamp(32, 4096);
+        let bytes = usize::try_from(mb)
+            .unwrap_or(256)
+            .saturating_mul(1024 * 1024);
+        self.frame_cache.set_budget(bytes);
+    }
+
+    /// Replaces the active video provider, clearing [`Self::frame_cache`] and resetting/restarting
+    /// background scene detection cleanly.
+    pub fn attach_video_provider(
+        &mut self,
+        video: Box<dyn VideoProvider>,
+        video_path: Option<PathBuf>,
+    ) {
+        self.stop_playback();
+        self.frame_cache.clear();
+        self.scene_detect.cancel();
+        self.video = video;
+        self.video_path = video_path;
+        let tc = self.video.timecodes().clone();
+        let frame_count = self.video.frame_count();
+        let kfs = if self.shell.keyframes_path.is_some() {
+            self.shell.loaded_keyframes.clone()
+        } else {
+            self.video.keyframes().to_vec()
+        };
+        let w = self.video.width();
+        let h = self.video.height();
+        self.shell
+            .attach_video(tc.clone(), frame_count, kfs.clone(), w, h);
+        self.transport.invalidate();
+        if self.shell.keyframes_path.is_none() {
+            self.keyframe_ms = kfs
+                .iter()
+                .map(|&f| tc.frame_to_time_ms(f, keyframes::TimeType::Start))
+                .collect();
+        }
+        self.rebuild_markers();
+        dialogs_extra_bridge::sync_video_details_from_provider(self);
+        if self.shell.settings.video.scene_detection {
+            self.maybe_start_scene_detection();
+        }
+    }
+
+    /// Enables or disables background scene detection. When off, cancels immediately with zero cost.
+    pub fn set_scene_detection_enabled(&mut self, enabled: bool) {
+        self.shell.settings.video.scene_detection = enabled;
+        if enabled {
+            self.maybe_start_scene_detection();
+        } else {
+            self.scene_detect.cancel();
+            if self.shell.keyframes_path.is_none() {
+                let kfs = self.video.keyframes().to_vec();
+                self.apply_detected_keyframes(&kfs);
+            }
+        }
+    }
+
+    /// Starts background scene detection for the active video if `settings.video.scene_detection`
+    /// is enabled. Zero-cost no-op when disabled.
+    pub fn maybe_start_scene_detection(&mut self) {
+        if !self.shell.settings.video.scene_detection {
+            return;
+        }
+        let cache_key = self.video.scene_cache_key().or_else(|| {
+            self.video_path
+                .as_deref()
+                .and_then(|p| scene_detection::scene_cache_key_for_file(p).ok())
+        });
+        if let Some(ref key) = cache_key
+            && self.scene_detect.active_key() == Some(key.as_str())
+            && self.scene_detect.is_active()
+        {
+            return;
+        }
+        // 1. Check on-disk cache first (instant hit, zero decode).
+        if let Some(ref key) = cache_key
+            && self.scene_detect.try_load_cache(key)
+        {
+            let kfs = self.scene_detect.keyframes().to_vec();
+            self.apply_detected_keyframes(&kfs);
+            return;
+        }
+        // 2. Preferred source: piggy-back on the provider's index-verifier sequential decode.
+        let fps = {
+            let tc = self.active_video_timecodes();
+            let f0 = tc.frame_to_time_ms(0, keyframes::TimeType::Exact);
+            let f1 = tc.frame_to_time_ms(1, keyframes::TimeType::Exact);
+            let dt = f1 - f0;
+            (dt > 0).then(|| 1_000.0 / (dt as f64))
+        };
+        let consumer = self
+            .scene_detect
+            .prepare_verifier_consumer(cache_key.clone(), fps);
+        if self.video.attach_scene_consumer(consumer) {
+            return;
+        }
+        // 3. Fallback: low-priority background pass through the scene-detect worker.
+        self.scene_detect.cancel();
+        if let Some(source) = self.video.scene_detect_source() {
+            let hit = self.scene_detect.start_with_source(source, cache_key, fps);
+            if hit {
+                let kfs = self.scene_detect.keyframes().to_vec();
+                self.apply_detected_keyframes(&kfs);
+            }
+        }
+    }
+
+    /// Polls background scene detection for progressive keyframe batches (zero cost when idle).
+    pub fn poll_scene_detection(&mut self) {
+        if !self.scene_detect.is_running() {
+            return;
+        }
+        let (updated, err) = self.scene_detect.poll();
+        if let Some(msg) = err {
+            self.notify_error(format!("Scene detection: {msg}"));
+        }
+        if updated {
+            let kfs = self.scene_detect.keyframes().to_vec();
+            self.apply_detected_keyframes(&kfs);
+        }
+    }
+
+    fn apply_detected_keyframes(&mut self, kfs: &[u32]) {
+        // External keyframe file loaded by the user ALWAYS wins.
+        if self.shell.keyframes_path.is_some() {
+            return;
+        }
+        let tc = self.active_video_timecodes();
+        self.shell.loaded_keyframes = kfs.to_vec();
+        if let Some(pb) = self.shell.playback.as_mut() {
+            pb.set_keyframes(kfs.to_vec());
+        }
+        self.keyframe_ms = kfs
+            .iter()
+            .map(|&f| tc.frame_to_time_ms(f, keyframes::TimeType::Start))
+            .collect();
+        self.shell.video_details.keyframe_count = kfs.len();
+        self.rebuild_markers();
+    }
+
+    /// Snaps a boundary timestamp using [`Self::snap_index`] (built with `SnapIndex::build_with_timecodes`
+    /// for Aegisub Start/End keyframe midpoint semantics).
+    #[must_use]
+    pub fn snap_boundary_ms(&self, raw_ms: i64, threshold_ms: i64) -> Option<i64> {
+        let cfg = timing_controller::TimingControllerConfig {
+            snap_to_keyframes: self.shell.settings.audio.auto_snap_keyframes,
+            snap_to_lines: self.shell.settings.audio.snap_to_lines,
+            ..timing_controller::TimingControllerConfig::default()
+        };
+        let res = self.snap_index.snap_excluding(
+            raw_ms,
+            threshold_ms,
+            None,
+            &cfg,
+            false,
+            self.shell.doc.active_line(),
+        );
+        res.source.map(|_| res.snapped_ms)
+    }
+
+    /// Begins an audio timing marker drag on [`Self::timing_ctl`] synced to the active line.
+    pub fn begin_audio_timing_drag(&mut self, target: timing_controller::DragTarget) {
+        if let Some(idx) = self.shell.doc.active_line()
+            && let Some(ev) = self
+                .shell
+                .doc
+                .script()
+                .events_section()
+                .and_then(|s| s.get_event(idx))
+        {
+            self.timing_ctl.select_line(idx, ev);
+        }
+        self.timing_ctl.begin_drag(target);
+    }
+
+    /// Updates an active audio timing drag using [`Self::snap_index`] and syncs the preview selection.
+    pub fn update_audio_timing_drag(
+        &mut self,
+        pointer_ms: i64,
+        snap_threshold_ms: i64,
+        disable_snap: bool,
+    ) -> timing_controller::SnapResult {
+        let res = self.timing_ctl.update_drag(
+            pointer_ms,
+            snap_threshold_ms,
+            disable_snap,
+            &self.snap_index,
+        );
+        self.shell.audio.active_selection = self.timing_ctl.selection_ms();
+        res
+    }
+
+    /// Cancels an in-progress audio timing drag via [`timing_controller::DialogueTimingController::revert`],
+    /// restoring the last committed selection boundaries without modifying undo history.
+    pub fn revert_audio_timing_drag(&mut self) {
+        self.timing_ctl.revert();
+        self.shell.audio.active_selection = self.timing_ctl.selection_ms();
+        self.shell.audio.start_snapped_keyframe_ms = None;
+        self.shell.audio.end_snapped_keyframe_ms = None;
+    }
+
+    fn default_align_options_for_active(&self, active: usize) -> align_to_video::AlignOptions {
+        let script = self.shell.doc.script();
+        let props = script_props::ScriptProperties::from_script(script);
+        let alignment = script
+            .events_section()
+            .and_then(|s| s.get_event(active))
+            .and_then(|ev| {
+                let style_name = ev.style();
+                script.styles().find(|st| st.name() == style_name)
+            })
+            .map_or(5, |st| {
+                u8::try_from(st.alignment()).unwrap_or(5).clamp(1, 9)
+            });
+        align_to_video::AlignOptions {
+            alignment,
+            play_res_x: f64::from(props.play_res_x.max(1)),
+            play_res_y: f64::from(props.play_res_y.max(1)),
+            ..align_to_video::AlignOptions::default()
+        }
+    }
+
+    /// Runs Aegisub "Align subtitle to video" on the active line using the current video frame
+    /// and commits `\pos(x,y)` (and optional `\an`) as one undoable step.
+    pub fn apply_align_to_video(
+        &mut self,
+        seed_x: usize,
+        seed_y: usize,
+        options: align_to_video::AlignOptions,
+        set_an_tag: Option<u8>,
+    ) -> Result<align_to_video::AlignResult, AppError> {
+        let active = self
+            .shell
+            .doc
+            .active_line()
+            .ok_or_else(|| AppError::Edit("no active subtitle line".to_owned()))?;
+        let frame = self
+            .shell
+            .playback
+            .as_ref()
+            .map_or(0, playback::PlaybackController::current_frame);
+        let w = self.video.width() as usize;
+        let h = self.video.height() as usize;
+        let rgba = self
+            .video
+            .frame_rgba(frame)
+            .ok_or_else(|| AppError::Media("current video frame is not available".to_owned()))?;
+        let result = align_to_video::align_to_video(
+            rgba,
+            w,
+            h,
+            w.saturating_mul(4),
+            seed_x,
+            seed_y,
+            options,
+            &mut self.align_scratch,
+        )
+        .map_err(|e| AppError::Edit(e.to_string()))?;
+        let ev = self
+            .shell
+            .doc
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(active))
+            .cloned()
+            .ok_or_else(|| AppError::Edit("active subtitle line out of range".to_owned()))?;
+        if let Some(cmd) = align_to_video::build_align_edit_command(active, &ev, result, set_an_tag)
+        {
+            self.commit_and_sync("align subtitle to video", cmd, CommitType::TEXT)?;
+        }
+        Ok(result)
     }
 }
 

@@ -149,6 +149,8 @@ impl EditorApp {
             .map_err(AppError::Media)?;
         // Drop the previous source first (cancels its background indexing).
         self.stop_playback();
+        self.frame_cache.clear();
+        self.scene_detect.cancel();
         self.video = video;
         self.video_path = Some(path.to_path_buf());
         self.record_video_for_current_subtitle(path);
@@ -410,6 +412,9 @@ impl EditorApp {
         self.shell.set_video_sar(meta.sar.0, meta.sar.1);
         self.refresh_markers(&meta.keyframes, &meta.timecodes);
         crate::dialogs_extra_bridge::sync_video_details_from_provider(self);
+        if self.shell.settings.video.scene_detection {
+            self.maybe_start_scene_detection();
+        }
     }
 
     fn refresh_markers(&mut self, keyframes: &[u32], tc: &Timecodes) {
@@ -436,6 +441,13 @@ impl EditorApp {
             bounds.push(i64::from(ev.end().as_cs()) * 10);
         }
         self.shell.audio_markers = TimelineMarkerIndex::new(kf_ms, bounds);
+        let tc = self.active_video_timecodes();
+        let active_kfs = self.active_video_keyframes();
+        self.snap_index = timing_controller::SnapIndex::build_with_timecodes(
+            self.shell.doc.script(),
+            &active_kfs,
+            &tc,
+        );
     }
 
     fn handle_audio_ready(&mut self, duration_ms: i64) {
@@ -625,6 +637,7 @@ impl EditorApp {
             self.handle_media_event(ev);
         }
 
+        self.poll_scene_detection();
         self.shell.video.frame_accuracy = if self
             .shell
             .playback
@@ -985,6 +998,8 @@ impl EditorApp {
             "video/close" => {
                 self.stop_playback();
                 self.video = Box::new(crate::DummyVideoProvider::new(2, 2, 1, 1));
+                self.frame_cache.clear();
+                self.scene_detect.cancel();
                 self.shell.detach_video();
                 self.shell.video_indexing_progress = None;
                 self.stage1_tracker.clear();
@@ -1142,6 +1157,7 @@ impl EditorApp {
         if should_send {
             self.transport.last_activity_ns = Some(now_ns);
             self.video.note_activity();
+            self.scene_detect.note_activity();
         }
     }
 

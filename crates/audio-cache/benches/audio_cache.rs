@@ -104,5 +104,75 @@ fn bench_audio_cache(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_audio_cache);
+fn bench_audio_cache_extra(c: &mut Criterion) {
+    // Fresh 60s stereo cache for cross-block boundary read and range_revision benchmarks.
+    let total_frames = 60 * 48_000u64;
+    let cfg = AudioCacheConfig::new(48_000, 2, total_frames, 64 * 1024 * 1024);
+    let cache = AudioCache::<i16>::new(cfg).expect("cache");
+    let num_blocks =
+        usize::try_from(total_frames.div_ceil(DEFAULT_BLOCK_FRAMES as u64)).expect("nb");
+    for b in 0..num_blocks {
+        cache
+            .put_block(b, vec![42i16; DEFAULT_BLOCK_FRAMES * 2].into_boxed_slice())
+            .expect("put");
+    }
+
+    // 100 ms read guaranteed to span a block boundary.
+    let mut span_buf = vec![0i16; 4_800 * 2];
+    let boundary_start = (DEFAULT_BLOCK_FRAMES - 2_400) as u64;
+    c.bench_function("audio_cache_cross_block_100ms_read", |b| {
+        b.iter(|| {
+            let n = cache
+                .read_frames(black_box(boundary_start), black_box(&mut span_buf))
+                .expect("read");
+            black_box(n);
+        });
+    });
+
+    // range_revision over 100 ms windows (used by spectrum tile cache invalidation).
+    let mut rev_pos = 10_000u64;
+    c.bench_function("audio_cache_range_revision_100ms", |b| {
+        b.iter(|| {
+            rev_pos = (rev_pos + 97_331) % (total_frames - 4_800);
+            let rev = cache
+                .range_revision(black_box(rev_pos), black_box(rev_pos + 4_800))
+                .expect("rev");
+            black_box(rev);
+        });
+    });
+
+    // Disk-spill eviction + reload roundtrip (1-block RAM budget, 4,096-frame stereo blocks = 16 KiB).
+    let spill_dir = tempfile::tempdir().expect("spill tempdir");
+    let spill_block_frames = 4_096usize;
+    let spill_block_bytes = spill_block_frames * 2 * 2;
+    let mut spill_cfg = AudioCacheConfig::new(
+        48_000,
+        2,
+        (spill_block_frames * 2) as u64,
+        spill_block_bytes,
+    );
+    spill_cfg.block_frames = spill_block_frames;
+    spill_cfg.spill_dir = Some(spill_dir.path().to_path_buf());
+    let spill_cache = AudioCache::<i16>::new(spill_cfg).expect("spill cache");
+    spill_cache
+        .put_block(0, vec![11i16; spill_block_frames * 2].into_boxed_slice())
+        .expect("b0");
+    spill_cache
+        .put_block(1, vec![22i16; spill_block_frames * 2].into_boxed_slice())
+        .expect("b1");
+    let mut spill_out = vec![0i16; 64 * 2];
+    let mut toggle = 0u64;
+    c.bench_function("audio_cache_disk_spill_reload_16kb", |b| {
+        b.iter(|| {
+            let start = toggle * spill_block_frames as u64;
+            toggle ^= 1;
+            let n = spill_cache
+                .read_frames(black_box(start), black_box(&mut spill_out))
+                .expect("spill reload");
+            black_box(n);
+        });
+    });
+}
+
+criterion_group!(benches, bench_audio_cache, bench_audio_cache_extra);
 criterion_main!(benches);
