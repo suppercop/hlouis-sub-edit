@@ -59,11 +59,11 @@ pub fn decode_inline_string(raw: &str) -> String {
 #[must_use]
 pub fn encode_inline_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    for &b in s.as_bytes() {
-        if b < 0x20 || b == b'#' || b == b',' || b == b':' || b == 0x7F {
-            let _ = write!(out, "#{b:02X}");
+    for ch in s.chars() {
+        if ch.is_ascii() && ((ch as u8) < 0x20 || matches!(ch, '#' | ',' | ':' | '\x7F')) {
+            let _ = write!(out, "#{:02X}", ch as u8);
         } else {
-            out.push(char::from(b));
+            out.push(ch);
         }
     }
     out

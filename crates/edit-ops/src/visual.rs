@@ -645,7 +645,14 @@ pub fn apply_visual_op_into(
             };
             tag_scratch.clear();
             let _ = write!(tag_scratch, "\\frz{deg}");
-            upsert_tag_replacing_into(baseline_text, "frz", None, tag_scratch, rel_window, out);
+            upsert_tag_replacing_into(
+                baseline_text,
+                "frz",
+                Some("fr"),
+                tag_scratch,
+                rel_window,
+                out,
+            );
         }
         VisualEditOp::RotateXY {
             abs_x,
@@ -843,10 +850,15 @@ pub fn upsert_tag_replacing_into(
     out: &mut String,
 ) {
     out.clear();
-    if let Some(rest) = src.strip_prefix('{')
+    // Preserve any leading Aegisub `{=<id>}` extradata/fold prefix untouched before editing tags.
+    let (_, after_extradata) = ass_core::extradata::parse_event_extradata_prefix(src);
+    let prefix_len = src.len() - after_extradata.len();
+    let extradata_prefix = &src[..prefix_len];
+    if let Some(rest) = after_extradata.strip_prefix('{')
         && let Some(close) = rest.find('}')
     {
         let body = &rest[..close];
+        out.push_str(extradata_prefix);
 
         // Frame-accurate `\t(...)` handling: if `rel_window` is provided and an active `\t`
         // block contains `tag_name` (or `also_remove`) and `rel_ms > t1`, update inside `\t`.
@@ -897,10 +909,11 @@ pub fn upsert_tag_replacing_into(
         return;
     }
 
+    out.push_str(extradata_prefix);
     out.push('{');
     out.push_str(tag_with_value);
     out.push('}');
-    out.push_str(src);
+    out.push_str(after_extradata);
 }
 
 #[inline]
@@ -909,7 +922,8 @@ fn round2(v: f64) -> f64 {
 }
 
 fn leading_block_body(text: &str) -> Option<&str> {
-    let rest = text.strip_prefix('{')?;
+    let (_, after_extradata) = ass_core::extradata::parse_event_extradata_prefix(text);
+    let rest = after_extradata.strip_prefix('{')?;
     let close = rest.find('}')?;
     Some(&rest[..close])
 }

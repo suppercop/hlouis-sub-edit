@@ -68,7 +68,9 @@ pub mod id {
 pub const fn is_segment_top_level_id(element_id: u32) -> bool {
     matches!(
         element_id,
-        id::SEEK_HEAD
+        id::EBML
+            | id::SEGMENT
+            | id::SEEK_HEAD
             | id::INFO
             | id::TRACKS
             | id::CLUSTER
@@ -356,6 +358,13 @@ impl<R: Read + Seek> EbmlReader<R> {
     /// # Errors
     /// Returns [`MkvError`] if the element exceeds safety limits or on I/O failure.
     pub fn read_bytes(&mut self, size: u64) -> Result<Vec<u8>, MkvError> {
+        const MAX_ELEMENT_BYTES: u64 = 64 * 1024 * 1024;
+        let remaining = self.len.saturating_sub(self.pos);
+        if size > remaining || size > MAX_ELEMENT_BYTES {
+            return Err(MkvError::MalformedEbml(format!(
+                "payload size {size} exceeds remaining/safety limit ({remaining} bytes left)"
+            )));
+        }
         let n = usize::try_from(size)
             .map_err(|_| MkvError::MalformedEbml(format!("payload size {size} too large")))?;
         let mut buf = vec![0u8; n];

@@ -84,9 +84,11 @@ impl EditCommand {
     pub fn apply(&self, script: &mut ScriptFile) -> Result<(), AssError> {
         match self {
             Self::InsertEvent { index, event } => {
-                script
-                    .ensure_events_section_mut()
-                    .insert_event(*index, event.clone());
+                let sec = script.ensure_events_section_mut();
+                if *index > sec.event_count() {
+                    return Err(AssError::EventIndexOutOfRange(*index));
+                }
+                sec.insert_event(*index, event.clone());
                 script.line_endings = None;
                 Ok(())
             }
@@ -150,9 +152,11 @@ impl EditCommand {
                 Ok(())
             }
             Self::InsertStyle { index, style } => {
-                script
-                    .ensure_styles_section_mut()
-                    .insert_style(*index, (**style).clone());
+                let sec = script.ensure_styles_section_mut();
+                if *index > sec.style_count() {
+                    return Err(AssError::StyleIndexOutOfRange(*index));
+                }
+                sec.insert_style(*index, (**style).clone());
                 script.line_endings = None;
                 Ok(())
             }
@@ -189,8 +193,13 @@ impl EditCommand {
                 Ok(())
             }
             Self::Batch(cmds) => {
-                for cmd in cmds {
-                    cmd.apply(script)?;
+                for (applied, cmd) in cmds.iter().enumerate() {
+                    if let Err(err) = cmd.apply(script) {
+                        for prev in cmds[..applied].iter().rev() {
+                            let _ = prev.revert(script);
+                        }
+                        return Err(err);
+                    }
                 }
                 Ok(())
             }
@@ -310,8 +319,14 @@ impl EditCommand {
                 Ok(())
             }
             Self::Batch(cmds) => {
-                for cmd in cmds.iter().rev() {
-                    cmd.revert(script)?;
+                for (reverted, cmd) in cmds.iter().rev().enumerate() {
+                    if let Err(err) = cmd.revert(script) {
+                        let start = cmds.len() - reverted;
+                        for prev in &cmds[start..] {
+                            let _ = prev.apply(script);
+                        }
+                        return Err(err);
+                    }
                 }
                 Ok(())
             }
@@ -425,6 +440,12 @@ fn apply_time_changes(
     changes: &[EventTimeChange],
     forward: bool,
 ) -> Result<(), AssError> {
+    let count = sec.event_count();
+    for ch in changes {
+        if ch.index >= count {
+            return Err(AssError::EventIndexOutOfRange(ch.index));
+        }
+    }
     for ch in changes {
         let Some(ev) = sec.get_event_mut(ch.index) else {
             return Err(AssError::EventIndexOutOfRange(ch.index));
@@ -619,7 +640,10 @@ impl UndoHistory {
         let Some(entry) = self.undo_stack.pop_back() else {
             return Ok(false);
         };
-        entry.cmd.revert(script)?;
+        if let Err(err) = entry.cmd.revert(script) {
+            self.undo_stack.push_back(entry);
+            return Err(err);
+        }
         self.redo_stack.push(entry);
         Ok(true)
     }
@@ -633,7 +657,10 @@ impl UndoHistory {
         let Some(entry) = self.redo_stack.pop() else {
             return Ok(false);
         };
-        entry.cmd.apply(script)?;
+        if let Err(err) = entry.cmd.apply(script) {
+            self.redo_stack.push(entry);
+            return Err(err);
+        }
         self.undo_stack.push_back(entry);
         Ok(true)
     }

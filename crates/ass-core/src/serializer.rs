@@ -226,6 +226,10 @@ fn write_style_line(out: &mut String, style: &AssStyle, format: &[String]) {
 }
 
 fn write_ass_number(out: &mut String, val: f64) {
+    if !val.is_finite() {
+        out.push('0');
+        return;
+    }
     if val.fract() == 0.0 && val.abs() < 1e15 {
         #[allow(clippy::cast_possible_truncation)]
         let int_val = val as i64;
@@ -313,6 +317,38 @@ fn write_i32_ascii(out: &mut String, val: i32) {
     }
 }
 
+fn write_sanitized_csv_field(out: &mut String, s: &str) {
+    if !s.bytes().any(|b| matches!(b, b',' | b'\r' | b'\n')) {
+        out.push_str(s);
+        return;
+    }
+    for ch in s.chars() {
+        if !matches!(ch, ',' | '\r' | '\n') {
+            out.push(ch);
+        }
+    }
+}
+
+fn write_sanitized_event_text(out: &mut String, s: &str) {
+    if !s.bytes().any(|b| matches!(b, b'\r' | b'\n')) {
+        out.push_str(s);
+        return;
+    }
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+            }
+            out.push_str("\\N");
+        } else if ch == '\n' {
+            out.push_str("\\N");
+        } else {
+            out.push(ch);
+        }
+    }
+}
+
 fn write_standard_event(out: &mut String, ev: &AssEvent) {
     out.push_str(ev.kind.as_str());
     out.push_str(": ");
@@ -322,9 +358,9 @@ fn write_standard_event(out: &mut String, ev: &AssEvent) {
     out.push(',');
     ev.end.write_ass(out);
     out.push(',');
-    out.push_str(&ev.style);
+    write_sanitized_csv_field(out, &ev.style);
     out.push(',');
-    out.push_str(&ev.name);
+    write_sanitized_csv_field(out, &ev.name);
     out.push(',');
     write_i32_ascii(out, ev.margin_l);
     out.push(',');
@@ -332,9 +368,9 @@ fn write_standard_event(out: &mut String, ev: &AssEvent) {
     out.push(',');
     write_i32_ascii(out, ev.margin_v);
     out.push(',');
-    out.push_str(&ev.effect);
+    write_sanitized_csv_field(out, &ev.effect);
     out.push(',');
-    out.push_str(&ev.text);
+    write_sanitized_event_text(out, &ev.text);
 }
 
 fn write_custom_event(out: &mut String, ev: &AssEvent, format: &[String]) {
@@ -350,8 +386,8 @@ fn write_custom_event(out: &mut String, ev: &AssEvent, format: &[String]) {
             }
             "start" => ev.start.write_ass(out),
             "end" => ev.end.write_ass(out),
-            "style" => out.push_str(&ev.style),
-            "name" | "actor" => out.push_str(&ev.name),
+            "style" => write_sanitized_csv_field(out, &ev.style),
+            "name" | "actor" => write_sanitized_csv_field(out, &ev.name),
             "marginl" => {
                 let _ = write!(out, "{}", ev.margin_l);
             }
@@ -361,8 +397,8 @@ fn write_custom_event(out: &mut String, ev: &AssEvent, format: &[String]) {
             "marginv" => {
                 let _ = write!(out, "{}", ev.margin_v);
             }
-            "effect" => out.push_str(&ev.effect),
-            "text" => out.push_str(&ev.text),
+            "effect" => write_sanitized_csv_field(out, &ev.effect),
+            "text" => write_sanitized_event_text(out, &ev.text),
             _ => {}
         }
     }

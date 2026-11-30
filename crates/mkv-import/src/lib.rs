@@ -12,7 +12,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use ass_core::{AssEvent, AssStyle, AssTime, ScriptFile};
+use ass_core::{AssEvent, AssTime, ScriptFile};
 use mkv_subs::{ExtractedTrack, MkvError, SubtitleCodec, TrackInfo, TrackType};
 use std::fmt::Write as _;
 use std::io::{Read, Seek};
@@ -282,7 +282,12 @@ pub fn import_tracks<R: Read + Seek>(
         })?;
 
     let mut ordered: Vec<ExtractedTrack> = Vec::with_capacity(track_numbers.len());
+    let mut seen_tracks = Vec::with_capacity(track_numbers.len());
     for &num in track_numbers {
+        if seen_tracks.contains(&num) {
+            continue;
+        }
+        seen_tracks.push(num);
         let Some(mut ext) = map.remove(&num) else {
             return Err(ImportError::ZeroEventsTrack {
                 track: num,
@@ -300,7 +305,10 @@ pub fn import_tracks<R: Read + Seek>(
             ext.track.subtitle_codec,
             SubtitleCodec::Srt | SubtitleCodec::WebVtt
         ) {
-            normalize_script_srt_tags(&mut ext.script);
+            normalize_script_srt_tags(
+                &mut ext.script,
+                ext.track.subtitle_codec == SubtitleCodec::WebVtt,
+            );
         }
         ordered.push(ext);
     }
@@ -320,6 +328,21 @@ fn merge_extracted(mut tracks: Vec<ExtractedTrack>) -> ScriptFile {
         return first.script;
     }
     let mut merged = ScriptFile::new_default();
+    // Preserve `[Script Info]`, `[Fonts]`, and `[Graphics]` from the first track instead of
+    // wiping resolution/color-matrix metadata on multi-track merge.
+    if let Some(first) = tracks.first() {
+        if let Some(info) = first.script.script_info() {
+            *merged.ensure_script_info_mut() = info.clone();
+        }
+        for sec in &first.script.sections {
+            if matches!(
+                sec,
+                ass_core::Section::Fonts(_) | ass_core::Section::Graphics(_)
+            ) {
+                merged.sections.push(sec.clone());
+            }
+        }
+    }
     let base_style_idx = merged
         .styles_section()
         .map_or(0, ass_core::StylesSection::style_count);
@@ -329,7 +352,7 @@ fn merge_extracted(mut tracks: Vec<ExtractedTrack>) -> ScriptFile {
         let style_idx = base_style_idx + offset;
         let lang = ext.track.display_language().unwrap_or("und");
         let style_name = format!("Track{}_{}", ext.track.number, lang);
-        let mut st = AssStyle::default();
+        let mut st = ext.script.styles().next().cloned().unwrap_or_default();
         st.set_name(style_name.clone());
         merged
             .ensure_styles_section_mut()
@@ -346,13 +369,13 @@ fn merge_extracted(mut tracks: Vec<ExtractedTrack>) -> ScriptFile {
     merged
 }
 
-fn normalize_script_srt_tags(script: &mut ScriptFile) {
+fn normalize_script_srt_tags(script: &mut ScriptFile, strip_webvtt: bool) {
     let mut buf = String::with_capacity(256);
     if let Some(sec) = script.events_section_mut() {
         let count = sec.event_count();
         for i in 0..count {
             if let Some(ev) = sec.get_event_mut(i) {
-                srt_text_to_ass_into(ev.text(), &mut buf);
+                srt_text_to_ass_into_mode(ev.text(), strip_webvtt, &mut buf);
                 if buf != ev.text() {
                     ev.set_text(buf.clone());
                 }
@@ -393,6 +416,11 @@ pub fn convert_srt_events_to_ass(
 /// - `\r\n` / `\n` → `\N`
 #[allow(clippy::too_many_lines)]
 pub fn srt_text_to_ass_into(input: &str, out: &mut String) {
+    srt_text_to_ass_into_mode(input, true, out);
+}
+
+#[allow(clippy::too_many_lines)]
+fn srt_text_to_ass_into_mode(input: &str, strip_webvtt: bool, out: &mut String) {
     out.clear();
     let bytes = input.as_bytes();
     let len = bytes.len();
@@ -421,7 +449,7 @@ pub fn srt_text_to_ass_into(input: &str, out: &mut String) {
                         continue;
                     }
                     // Strip known `WebVTT` cue tags (`<c...>`, `</c>`, `<v ...>`, `</v>`, `<00:..>`).
-                    if is_webvtt_tag(trimmed) {
+                    if strip_webvtt && is_webvtt_tag(trimmed) {
                         i += rel_end + 2;
                         continue;
                     }
@@ -491,7 +519,12 @@ fn emit_html_tag_as_ass(tag: &str, out: &mut String) -> bool {
         out.push_str(r"\N");
         return true;
     }
-    if tag.len() >= 4 && tag[..4].eq_ignore_ascii_case("font") {
+    if tag
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"font"))
+        && tag.as_bytes().get(4).is_none_or(u8::is_ascii_whitespace)
+    {
         let rest = tag[4..].trim();
         if rest.is_empty() {
             return true;
@@ -555,7 +588,9 @@ fn parse_font_attrs(mut s: &str, out: &mut String) {
 
 fn parse_html_color(val: &str) -> Option<(u8, u8, u8)> {
     let v = val.trim();
-    if let Some(hex) = v.strip_prefix('#') {
+    if let Some(hex) = v.strip_prefix('#')
+        && hex.is_ascii()
+    {
         if hex.len() == 6 {
             let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
             let g = u8::from_str_radix(&hex[2..4], 16).ok()?;

@@ -495,12 +495,17 @@ fn unlace_frames(data: &[u8], lacing: u8) -> Result<Vec<&[u8]>, MkvError> {
         }
         // 3: EBML lacing
         3 => {
+            if frame_count == 1 {
+                return Ok(vec![&data[pos..]]);
+            }
             let mut sizes = Vec::with_capacity(frame_count);
             let (first_sz, used) = read_slice_vint_uint(&data[pos..])?;
             pos += used;
             let mut prev = i64::try_from(first_sz)
                 .map_err(|_| MkvError::MalformedEbml("EBML lace size overflow".to_owned()))?;
-            sizes.push(usize::try_from(first_sz).unwrap_or(0));
+            let first_usize = usize::try_from(first_sz)
+                .map_err(|_| MkvError::MalformedEbml("EBML lace size overflow".to_owned()))?;
+            sizes.push(first_usize);
 
             for _ in 1..(frame_count - 1) {
                 let (delta, used_d) = read_slice_vint_sint(&data[pos..])?;
@@ -576,13 +581,23 @@ fn apply_content_encodings(
     frame: &[u8],
     encodings: &[ContentEncodingInfo],
 ) -> Result<Vec<u8>, MkvError> {
+    apply_content_encodings_with_scope(track, frame, encodings, 1)
+}
+
+fn apply_content_encodings_with_scope(
+    track: u64,
+    frame: &[u8],
+    encodings: &[ContentEncodingInfo],
+    scope_bit: u64,
+) -> Result<Vec<u8>, MkvError> {
+    const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
     if encodings.is_empty() {
         return Ok(frame.to_vec());
     }
     let mut cur = frame.to_vec();
     // Reverse ContentEncodingOrder when decoding.
     for enc in encodings.iter().rev() {
-        if enc.scope & 1 == 0 {
+        if enc.scope & scope_bit == 0 {
             continue;
         }
         match &enc.algo {
@@ -590,8 +605,15 @@ fn apply_content_encodings(
                 let mut decoder = ZlibDecoder::new(cur.as_slice());
                 let mut decompressed = Vec::new();
                 decoder
+                    .by_ref()
+                    .take(MAX_DECOMPRESSED_BYTES + 1)
                     .read_to_end(&mut decompressed)
                     .map_err(|source| MkvError::Decompress { track, source })?;
+                if (decompressed.len() as u64) > MAX_DECOMPRESSED_BYTES {
+                    return Err(MkvError::InvalidFormat(format!(
+                        "track {track} zlib payload exceeds safety limit"
+                    )));
+                }
                 cur = decompressed;
             }
             CompressionAlgo::HeaderStripping(prefix) => {
@@ -685,19 +707,34 @@ fn build_extracted_scripts(
     Ok(out)
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_ass_script(
     info: &TrackInfo,
     packets: &[RawSubPacket],
     warnings: &mut Vec<String>,
 ) -> ScriptFile {
     let mut script = if let Some(ref priv_bytes) = info.codec_private {
-        let (outcome, _) = parse_ass_bytes(priv_bytes);
-        if !outcome.warnings.is_empty() {
+        let decoded_priv =
+            apply_content_encodings_with_scope(info.number, priv_bytes, &info.encodings, 2);
+        let priv_slice = match decoded_priv {
+            Ok(ref v) => v.as_slice(),
+            Err(ref e) => {
+                warnings.push(format!("could not decode track CodecPrivate: {e}"));
+                priv_bytes.as_slice()
+            }
+        };
+        let (outcome, _) = parse_ass_bytes(priv_slice);
+        let real_warnings: Vec<_> = outcome
+            .warnings
+            .iter()
+            .filter(|w| w.message != "missing [Events] section")
+            .collect();
+        if !real_warnings.is_empty() {
             warnings.push(format!(
                 "the track header (CodecPrivate) had {} problem(s); first: line {}: {}",
-                outcome.warnings.len(),
-                outcome.warnings[0].line,
-                outcome.warnings[0].message
+                real_warnings.len(),
+                real_warnings[0].line,
+                real_warnings[0].message
             ));
         }
         outcome.value
@@ -721,7 +758,9 @@ fn build_ass_script(
         if matches!(line, std::borrow::Cow::Owned(_)) {
             bad_utf8 += 1;
         }
-        let trimmed = line.trim_end_matches(['\r', '\n']);
+        let trimmed = line
+            .trim_start_matches('\u{FEFF}')
+            .trim_end_matches(['\r', '\n', '\0']);
         let fields: Vec<&str> = trimmed.splitn(9, ',').collect();
 
         let start = AssTime::from_ms_rounded(pkt.start_ms);
@@ -748,7 +787,10 @@ fn build_ass_script(
                 bad_numbers += 1;
                 first_bad.get_or_insert(seq);
             }
-            let mut ev = AssEvent::dialogue(start, end, fields[8]);
+            let text = fields[8]
+                .replace("\r\n", r"\N")
+                .replace(['\r', '\n'], r"\N");
+            let mut ev = AssEvent::dialogue(start, end, text);
             ev.set_kind(EventKind::Dialogue);
             ev.set_layer(layer);
             ev.set_style(fields[2]);
@@ -818,13 +860,14 @@ fn build_text_script(packets: &[RawSubPacket], warnings: &mut Vec<String>) -> Sc
         let end =
             AssTime::from_ms_rounded(pkt.start_ms.saturating_add(pkt.duration_ms.unwrap_or(0)));
 
+        let single_line = cleaned.replace("\r\n", r"\N").replace(['\r', '\n'], r"\N");
         if cleaned.contains('<') {
             // Reuse ass-core's SRT HTML->ASS converter via a single synthetic cue.
             let synthetic_srt = format!(
                 "1\n{} --> {}\n{}\n",
                 start.to_srt_string(),
                 end.to_srt_string(),
-                strip_webvtt_class_tags(cleaned)
+                strip_webvtt_class_tags(&single_line)
             );
             let parsed = parse_srt(&synthetic_srt).value;
             let first_ev = parsed.events().next().cloned();
@@ -838,21 +881,11 @@ fn build_text_script(packets: &[RawSubPacket], warnings: &mut Vec<String>) -> Sc
         } else {
             // Fast path: plain SRT/WebVTT block with no HTML/WebVTT tags; convert line breaks
             // directly to `\N` without building a synthetic SRT file and full ScriptFile per block.
-            let ass_text = if cleaned.contains(['\r', '\n']) {
-                let mut buf = String::with_capacity(cleaned.len() + 4);
-                let mut first = true;
-                for line in cleaned.lines() {
-                    if !first {
-                        buf.push_str(r"\N");
-                    }
-                    buf.push_str(line.trim_end_matches('\r'));
-                    first = false;
-                }
-                buf
-            } else {
-                cleaned.to_owned()
-            };
-            entries.push(EventEntry::Event(AssEvent::dialogue(start, end, ass_text)));
+            entries.push(EventEntry::Event(AssEvent::dialogue(
+                start,
+                end,
+                single_line,
+            )));
         }
     }
     if empty > 0 {

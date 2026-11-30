@@ -79,7 +79,7 @@ impl YCbCrMatrix {
     /// Parses an ASS `YCbCr Matrix` value string.
     #[must_use]
     pub fn from_ass(s: &str) -> Self {
-        match s.trim() {
+        match s.trim().to_ascii_uppercase().as_str() {
             "TV.601" => Self::Tv601,
             "PC.601" => Self::Pc601,
             "TV.709" => Self::Tv709,
@@ -254,12 +254,16 @@ impl ScriptProperties {
         let mut changes = Vec::new();
 
         let mut push_if_changed = |key: &'static str, new_val: String| {
+            let sanitized: String = new_val
+                .chars()
+                .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
+                .collect();
             let old = info.get(key).map(ToOwned::to_owned);
-            if old.as_deref() != Some(new_val.as_str()) {
+            if old.as_deref() != Some(sanitized.as_str()) {
                 changes.push(ScriptInfoChange {
                     key,
                     before: old,
-                    after: new_val,
+                    after: sanitized,
                 });
             }
         };
@@ -438,8 +442,11 @@ pub fn check_resolution_mismatch(
     if props.play_res_x == video_w && props.play_res_y == video_h {
         return ResMismatchDecision::NoAction;
     }
+    if policy == ResCheckPolicy::Never {
+        return ResMismatchDecision::NoAction;
+    }
     // Unset PlayRes (0x0) or empty new script: silently adopt video resolution as Aegisub does.
-    if (props.play_res_x == 0 && props.play_res_y == 0) || !script_has_events {
+    if props.play_res_x == 0 || props.play_res_y == 0 || !script_has_events {
         return ResMismatchDecision::SetToVideo { video_w, video_h };
     }
     match policy {

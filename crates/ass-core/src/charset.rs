@@ -25,6 +25,7 @@ pub struct DetectedEncoding {
 /// 3. Heuristic detection via `chardetng` (covering CP1252, Shift-JIS, GB18030, Windows-1258, etc.),
 ///    with a Vietnamese Windows-1258 disambiguation check for short 1-3 word lines.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn decode_bytes(bytes: &[u8]) -> (String, DetectedEncoding) {
     // 1. Check explicit BOMs first.
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
@@ -33,6 +34,29 @@ pub fn decode_bytes(bytes: &[u8]) -> (String, DetectedEncoding) {
             cow.into_owned(),
             DetectedEncoding {
                 name: UTF_8.name(),
+                has_bom: true,
+                had_errors,
+            },
+        );
+    }
+    // Check UTF-32LE BOM before UTF-16LE BOM so `[0xFF, 0xFE, 0x00, 0x00]` is not misdecoded as
+    // NUL-interleaved UTF-16LE.
+    if bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) && bytes.len().is_multiple_of(4) {
+        let mut out = String::with_capacity(bytes.len() / 4);
+        let mut had_errors = false;
+        for &chunk in bytes[4..].as_chunks::<4>().0 {
+            let cp = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            if let Some(ch) = char::from_u32(cp) {
+                out.push(ch);
+            } else {
+                out.push('\u{FFFD}');
+                had_errors = true;
+            }
+        }
+        return (
+            out,
+            DetectedEncoding {
+                name: "UTF-32LE",
                 has_bom: true,
                 had_errors,
             },
@@ -59,6 +83,44 @@ pub fn decode_bytes(bytes: &[u8]) -> (String, DetectedEncoding) {
                 had_errors,
             },
         );
+    }
+
+    // Detect BOM-less UTF-16LE / UTF-16BE before `str::from_utf8` because ASCII UTF-16 with NUL
+    // padding bytes is technically valid UTF-8.
+    if bytes.len() >= 4 && bytes.len().is_multiple_of(2) && bytes.contains(&0) {
+        let sample = &bytes[..bytes.len().min(512)];
+        let pairs = sample.len() / 2;
+        let mut even_nul = 0usize;
+        let mut odd_nul = 0usize;
+        for &pair in sample.as_chunks::<2>().0 {
+            if pair[0] == 0 && pair[1] != 0 {
+                even_nul += 1;
+            } else if pair[1] == 0 && pair[0] != 0 {
+                odd_nul += 1;
+            }
+        }
+        if odd_nul * 3 >= pairs && even_nul * 10 <= pairs {
+            let (cow, had_errors) = UTF_16LE.decode_without_bom_handling(bytes);
+            return (
+                cow.into_owned(),
+                DetectedEncoding {
+                    name: UTF_16LE.name(),
+                    has_bom: false,
+                    had_errors,
+                },
+            );
+        }
+        if even_nul * 3 >= pairs && odd_nul * 10 <= pairs {
+            let (cow, had_errors) = UTF_16BE.decode_without_bom_handling(bytes);
+            return (
+                cow.into_owned(),
+                DetectedEncoding {
+                    name: UTF_16BE.name(),
+                    has_bom: false,
+                    had_errors,
+                },
+            );
+        }
     }
 
     // 2. Valid UTF-8 without BOM.

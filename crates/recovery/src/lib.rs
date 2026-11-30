@@ -5,7 +5,6 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use ass_core::parse_ass;
 pub use autosave::AutosaveConfig;
 use egui::{ScrollArea, Ui};
 use i18n_catalog::Catalog;
@@ -42,12 +41,25 @@ pub fn atomic_save_with_fsync(
     bytes: &[u8],
     fault: FaultMode,
 ) -> Result<(), RecoveryError> {
-    if let Some(parent) = target.parent() {
+    static RECOVERY_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if parent != Path::new(".") {
         fs::create_dir_all(parent)?;
     }
-    let tmp_path = target.with_extension("ass.tmp");
-    {
-        let mut f = File::create(&tmp_path)?;
+    let seq = RECOVERY_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let base = target
+        .file_name()
+        .map_or_else(|| "file".to_owned(), |n| n.to_string_lossy().into_owned());
+    let tmp_path = parent.join(format!(".{base}.tmp-{pid}-{seq}"));
+    let write_res = (|| -> Result<(), RecoveryError> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
         if fault == FaultMode::CrashMidWrite {
             let half = bytes.len() / 2;
             f.write_all(&bytes[..half])?;
@@ -56,11 +68,25 @@ pub fn atomic_save_with_fsync(
         f.write_all(bytes)?;
         f.flush()?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        if !matches!(err, RecoveryError::InjectedCrash(_)) {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        return Err(err);
     }
     if fault == FaultMode::CrashBeforeRename {
         return Err(RecoveryError::InjectedCrash("before-rename"));
     }
-    fs::rename(&tmp_path, target)?;
+    if let Err(err) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(RecoveryError::Io(err));
+    }
+    #[cfg(unix)]
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
     Ok(())
 }
 
@@ -134,20 +160,36 @@ pub fn list_recoverable_scripts(
     }
     let mut entries = Vec::new();
     for dir_entry in fs::read_dir(autosave_dir)? {
-        let dir_entry = dir_entry?;
+        let Ok(dir_entry) = dir_entry else {
+            continue;
+        };
         let path = dir_entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("ass") {
+        if !path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ass"))
+        {
             continue;
         }
-        let meta = dir_entry.metadata()?;
+        let Ok(meta) = dir_entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
         let modified_unix_secs = meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_secs());
-        let raw = fs::read_to_string(&path).unwrap_or_default();
-        let parsed = parse_ass(&raw).value;
-        let event_line_count = parsed.events().count();
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let (parsed, enc) = ass_core::parse_ass_bytes(&bytes);
+        if enc.had_errors {
+            continue;
+        }
+        let event_line_count = parsed.value.events().count();
         let display_name = path.file_name().map_or_else(
             || "untitled.ass".to_owned(),
             |n| n.to_string_lossy().into_owned(),
@@ -160,7 +202,11 @@ pub fn list_recoverable_scripts(
             display_name,
         });
     }
-    entries.sort_by_key(|a| std::cmp::Reverse(a.modified_unix_secs));
+    entries.sort_by(|a, b| {
+        b.modified_unix_secs
+            .cmp(&a.modified_unix_secs)
+            .then_with(|| b.display_name.cmp(&a.display_name))
+    });
     Ok(entries)
 }
 
@@ -260,6 +306,9 @@ pub fn show_recovery_dialog(
     catalog: &Catalog,
 ) -> RecoveryDialogAction {
     let mut action = RecoveryDialogAction::None;
+    if !state.entries.is_empty() {
+        state.selected = state.selected.min(state.entries.len() - 1);
+    }
     ui.heading(catalog.get("recovery-title").unwrap_or("Crash Recovery"));
     ui.separator();
 

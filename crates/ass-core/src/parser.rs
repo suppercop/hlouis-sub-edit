@@ -12,7 +12,7 @@ use crate::{ParseOutcome, ParseWarning};
 #[must_use]
 pub fn parse_ass_bytes(bytes: &[u8]) -> (ParseOutcome<ScriptFile>, DetectedEncoding) {
     let (text, encoding) = decode_bytes(bytes);
-    let mut outcome = parse_ass(&text);
+    let mut outcome = parse_ass_inner(&text, !encoding.has_bom);
     outcome.value.has_bom = encoding.has_bom;
     if encoding.had_errors {
         outcome.warnings.push(ParseWarning {
@@ -29,9 +29,17 @@ pub fn parse_ass_bytes(bytes: &[u8]) -> (ParseOutcome<ScriptFile>, DetectedEncod
 /// Parses an ASS script string losslessly while tolerating malformed lines and collecting warnings.
 #[must_use]
 pub fn parse_ass(input: &str) -> ParseOutcome<ScriptFile> {
-    let (has_bom, body) = match input.strip_prefix('\u{FEFF}') {
-        Some(rest) => (true, rest),
-        None => (false, input),
+    parse_ass_inner(input, true)
+}
+
+fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
+    let (has_bom, body) = if strip_bom {
+        match input.strip_prefix('\u{FEFF}') {
+            Some(rest) => (true, rest),
+            None => (false, input),
+        }
+    } else {
+        (false, input)
     };
 
     let line_ending = detect_line_ending(body);
@@ -60,7 +68,14 @@ pub fn parse_ass(input: &str) -> ParseOutcome<ScriptFile> {
             .is_some_and(|&b| b == b'[' || b.is_ascii_whitespace());
         if maybe_header {
             let trimmed = raw_line.trim();
-            if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+            // Inside `[Fonts]` / `[Graphics]`, ASS uuencoded payload uses ASCII 33..=96
+            // (`!`..`` ` ``) which includes `[` and `]` but never lowercase ASCII or spaces.
+            let in_uuencoded = matches!(current, Some(Section::Fonts(_) | Section::Graphics(_)));
+            let valid_header = trimmed.starts_with('[')
+                && trimmed.ends_with(']')
+                && trimmed.len() >= 2
+                && (!in_uuencoded || trimmed.bytes().any(|b| b.is_ascii_lowercase() || b == b' '));
+            if valid_header {
                 if let Some(sec) = current.take() {
                     sections.push(sec);
                 }
@@ -299,7 +314,7 @@ fn parse_style_line(
 
     let payload = rest.strip_prefix(' ').unwrap_or(rest);
     let col_count = sec.format.len().max(1);
-    let fields: Vec<&str> = payload.splitn(col_count, ',').collect();
+    let fields: Vec<&str> = payload.split(',').take(col_count).collect();
     if fields.len() < sec.format.len() {
         warnings.push(ParseWarning {
             line: line_no,
@@ -664,8 +679,8 @@ fn apply_event_field(
     warnings: &mut Vec<ParseWarning>,
     is_canonical: &mut bool,
 ) {
-    match col_name {
-        "Layer" | "layer" => {
+    match col_name.to_ascii_lowercase().as_str() {
+        "layer" => {
             if let Ok(v) = raw_val.parse::<i32>() {
                 event.layer = v;
                 if !is_canonical_int(raw_val, v) {
@@ -682,7 +697,7 @@ fn apply_event_field(
                 });
             }
         }
-        "Start" | "start" => {
+        "start" => {
             parse_event_time(
                 raw_val,
                 &mut event.start,
@@ -692,7 +707,7 @@ fn apply_event_field(
                 is_canonical,
             );
         }
-        "End" | "end" => {
+        "end" => {
             parse_event_time(
                 raw_val,
                 &mut event.end,
@@ -702,9 +717,9 @@ fn apply_event_field(
                 is_canonical,
             );
         }
-        "Style" | "style" => raw_val.clone_into(&mut event.style),
-        "Name" | "name" | "Actor" | "actor" => raw_val.clone_into(&mut event.name),
-        "MarginL" | "marginl" => {
+        "style" => raw_val.clone_into(&mut event.style),
+        "name" | "actor" => raw_val.clone_into(&mut event.name),
+        "marginl" => {
             parse_event_int(
                 raw_val,
                 &mut event.margin_l,
@@ -714,7 +729,7 @@ fn apply_event_field(
                 is_canonical,
             );
         }
-        "MarginR" | "marginr" => {
+        "marginr" => {
             parse_event_int(
                 raw_val,
                 &mut event.margin_r,
@@ -724,7 +739,7 @@ fn apply_event_field(
                 is_canonical,
             );
         }
-        "MarginV" | "marginv" => {
+        "marginv" => {
             parse_event_int(
                 raw_val,
                 &mut event.margin_v,
@@ -734,8 +749,8 @@ fn apply_event_field(
                 is_canonical,
             );
         }
-        "Effect" | "effect" => raw_val.clone_into(&mut event.effect),
-        "Text" | "text" => raw_val.clone_into(&mut event.text),
+        "effect" => raw_val.clone_into(&mut event.effect),
+        "text" => raw_val.clone_into(&mut event.text),
         _ => {
             *is_canonical = false;
         }

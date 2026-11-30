@@ -105,7 +105,10 @@ impl AutosaveConfig {
 /// # Errors
 /// Returns an [`AutosaveError`] on I/O, permission, disk-full, or worker failures.
 pub fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), AutosaveError> {
-    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let parent = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     fs::create_dir_all(parent).map_err(|e| classify_io_err(parent.to_path_buf(), e))?;
 
     // Fail fast if an existing target is a directory or marked read-only.
@@ -129,7 +132,17 @@ pub fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), AutosaveError> {
     let file_name = dest
         .file_name()
         .map_or_else(|| "file".to_owned(), |n| n.to_string_lossy().into_owned());
-    let temp_path = parent.join(format!(".{file_name}.tmp-{pid}-{seq}"));
+    // Cap temp-file prefix length so valid filenames near the 255-byte FS limit never fail with ENAMETOOLONG.
+    let short_name = if file_name.len() > 160 {
+        let mut cut = 64.min(file_name.len());
+        while cut > 0 && !file_name.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        &file_name[..cut]
+    } else {
+        file_name.as_str()
+    };
+    let temp_path = parent.join(format!(".{short_name}.tmp-{pid}-{seq}"));
 
     let write_res = (|| -> Result<(), std::io::Error> {
         let mut f = OpenOptions::new()
@@ -150,6 +163,12 @@ pub fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), AutosaveError> {
     if let Err(err) = fs::rename(&temp_path, dest) {
         let _ = fs::remove_file(&temp_path);
         return Err(classify_io_err(dest.to_path_buf(), err));
+    }
+
+    // Sync parent directory entry so the atomic rename survives power loss on POSIX filesystems.
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
     }
 
     Ok(())
@@ -177,7 +196,7 @@ pub fn write_autosave_now(
     let target = autosave_dir.join(file_name);
 
     write_atomic(&target, bytes)?;
-    prune_old_autosaves(autosave_dir, &safe_stem, max_keep.max(1))?;
+    prune_old_autosaves(autosave_dir, &safe_stem, max_keep.max(1), Some(&target))?;
     Ok(target)
 }
 
@@ -306,7 +325,13 @@ pub fn discover_recoveries(
         fs::read_dir(autosave_dir).map_err(|e| classify_io_err(autosave_dir.to_path_buf(), e))?;
 
     for entry in entries {
-        let entry = entry.map_err(|e| classify_io_err(autosave_dir.to_path_buf(), e))?;
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                warnings.push(format!("could not read autosave directory entry ({e})"));
+                continue;
+            }
+        };
         let path = entry.path();
         if !path.is_file() {
             continue;
@@ -322,7 +347,21 @@ pub fn discover_recoveries(
         {
             continue;
         }
-        let mtime = match entry.metadata().and_then(|m| m.modified()) {
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                warnings.push(format!(
+                    "could not inspect autosave {} ({e})",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        if meta.len() == 0 {
+            warnings.push(format!("ignored empty autosave {}", path.display()));
+            continue;
+        }
+        let mtime = match meta.modified() {
             Ok(t) => t,
             Err(e) => {
                 warnings.push(format!(
@@ -496,7 +535,8 @@ impl AutosaveWorker {
 
 impl Drop for AutosaveWorker {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        // Send Shutdown without cancelling already-queued snapshots so the latest autosave flushes
+        // cleanly before the worker thread exits.
         let _ = self.tx.send(WorkerMsg::Shutdown);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
@@ -508,9 +548,10 @@ fn prune_old_autosaves(
     autosave_dir: &Path,
     safe_stem: &str,
     max_keep: usize,
+    keep_target: Option<&Path>,
 ) -> Result<(), AutosaveError> {
     let prefix = format!("{safe_stem}.AUTOSAVE.");
-    let mut files: Vec<PathBuf> = Vec::new();
+    let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
 
     for entry in
         fs::read_dir(autosave_dir).map_err(|e| classify_io_err(autosave_dir.to_path_buf(), e))?
@@ -524,16 +565,28 @@ fn prune_old_autosaves(
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("ass"))
         {
-            files.push(path);
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            files.push((mtime, path));
         }
     }
 
-    // Filenames contain monotonically increasing epoch-ms + seq, so lexicographical sort = oldest first.
+    // Sort oldest first by mtime then path, and never delete the just-written `keep_target` even
+    // if the wall clock stepped backward.
     files.sort();
     if files.len() > max_keep {
         let to_remove = files.len() - max_keep;
         let mut first_failure: Option<AutosaveError> = None;
-        for old in &files[..to_remove] {
+        let mut removed = 0usize;
+        for (_, old) in &files {
+            if removed >= to_remove {
+                break;
+            }
+            if keep_target.is_some_and(|kt| kt == old.as_path()) {
+                continue;
+            }
             if let Err(e) = fs::remove_file(old)
                 && first_failure.is_none()
             {
@@ -542,6 +595,7 @@ fn prune_old_autosaves(
                     source: e,
                 });
             }
+            removed += 1;
         }
         if let Some(err) = first_failure {
             return Err(err);
@@ -551,7 +605,7 @@ fn prune_old_autosaves(
 }
 
 fn sanitize_stem(stem: &str) -> String {
-    let cleaned: String = stem
+    let mut cleaned: String = stem
         .chars()
         .map(|c| {
             if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
@@ -561,6 +615,11 @@ fn sanitize_stem(stem: &str) -> String {
             }
         })
         .collect();
+    // Avoid leading `.` so autosaves are never hidden dotfiles skipped by discovery/pruning.
+    while cleaned.starts_with('.') {
+        cleaned.remove(0);
+    }
+    let cleaned = cleaned.trim().to_owned();
     if cleaned.is_empty() {
         "untitled".to_owned()
     } else {
