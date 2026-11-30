@@ -89,6 +89,43 @@ fn strip_star(s: &str) -> &str {
     }
 }
 
+#[inline]
+fn strip_star_bytes(mut b: &[u8]) -> &[u8] {
+    while let Some((&b'*', rest)) = b.split_first() {
+        b = rest;
+    }
+    b
+}
+
+/// Zero-validation byte-slice key for case-insensitive, `*`-stripped style-name sets.
+#[derive(Clone, Copy)]
+struct StyleBytesKey<'a>(&'a [u8]);
+
+impl<'a> StyleBytesKey<'a> {
+    #[inline]
+    fn new(bytes: &'a [u8]) -> Self {
+        Self(strip_star_bytes(bytes))
+    }
+}
+
+impl PartialEq for StyleBytesKey<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len() && self.0.eq_ignore_ascii_case(other.0)
+    }
+}
+
+impl Eq for StyleBytesKey<'_> {}
+
+impl std::hash::Hash for StyleBytesKey<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        for &b in self.0 {
+            state.write_u8(b.to_ascii_lowercase());
+        }
+    }
+}
+
 /// Case-insensitive, `*`-stripped borrowed/owned key for style name lookup.
 #[derive(Clone)]
 struct StyleKey<'a>(Cow<'a, str>);
@@ -562,17 +599,17 @@ pub fn event_text_uses_r_style(text: &str, target_name: &str) -> bool {
 /// event's `Style` field or `\rStyleName` override tag.
 #[must_use]
 pub fn find_unused_styles(script: &ScriptFile) -> Vec<String> {
-    let mut used: HashSet<StyleKey<'_>, FnvBuildHasher> = HashSet::with_hasher(FnvBuildHasher);
+    let mut used: HashSet<StyleBytesKey<'_>, FnvBuildHasher> = HashSet::with_hasher(FnvBuildHasher);
     for ev in script.events() {
-        used.insert(StyleKey::borrowed(ev.style()));
+        used.insert(StyleBytesKey::new(ev.style_bytes()));
         visit_r_tag_spans(ev.text(), |start, end| {
-            used.insert(StyleKey::borrowed(&ev.text()[start..end]));
+            used.insert(StyleBytesKey::new(&ev.text().as_bytes()[start..end]));
             true
         });
     }
     script
         .styles()
-        .filter(|st| !used.contains(&StyleKey::borrowed(st.name())))
+        .filter(|st| !used.contains(&StyleBytesKey::new(st.name().as_bytes())))
         .map(|st| st.name().to_owned())
         .collect()
 }
@@ -582,28 +619,29 @@ pub fn find_unused_styles(script: &ScriptFile) -> Vec<String> {
 /// the same event are deduplicated.
 #[must_use]
 pub fn find_missing_style_events(script: &ScriptFile) -> Vec<(usize, String)> {
-    let mut defined: HashSet<StyleKey<'_>, FnvBuildHasher> = HashSet::with_hasher(FnvBuildHasher);
+    let mut defined: HashSet<StyleBytesKey<'_>, FnvBuildHasher> =
+        HashSet::with_hasher(FnvBuildHasher);
     for s in script.styles() {
-        defined.insert(StyleKey::borrowed(s.name()));
+        defined.insert(StyleBytesKey::new(s.name().as_bytes()));
     }
     let mut missing = Vec::new();
-    let mut seen_in_event: Vec<&str> = Vec::new();
+    let mut seen_in_event: Vec<&[u8]> = Vec::new();
 
     for (idx, ev) in script.events().enumerate() {
         seen_in_event.clear();
-        let ev_style = ev.style();
-        if !defined.contains(&StyleKey::borrowed(ev_style)) {
-            missing.push((idx, ev_style.to_owned()));
-            seen_in_event.push(strip_star(ev_style));
+        let ev_style_bytes = ev.style_bytes();
+        if !defined.contains(&StyleBytesKey::new(ev_style_bytes)) {
+            missing.push((idx, ev.style().to_owned()));
+            seen_in_event.push(strip_star_bytes(ev_style_bytes));
         }
         visit_r_tag_spans(ev.text(), |start, end| {
             let name = &ev.text()[start..end];
-            let trimmed = strip_star(name);
+            let trimmed = strip_star_bytes(name.as_bytes());
             if !trimmed.is_empty()
-                && !defined.contains(&StyleKey::borrowed(name))
+                && !defined.contains(&StyleBytesKey::new(trimmed))
                 && !seen_in_event
                     .iter()
-                    .any(|prev| prev.eq_ignore_ascii_case(trimmed))
+                    .any(|prev| prev.len() == trimmed.len() && prev.eq_ignore_ascii_case(trimmed))
             {
                 missing.push((idx, name.to_owned()));
                 seen_in_event.push(trimmed);

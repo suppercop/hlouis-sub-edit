@@ -1,7 +1,7 @@
 //! Native Rust implementations of the two `HLouis` Aegisub Lua macros:
-//! 1. **Select by Style** (`"Chọn dòng theo Style"`): quick single-key select + style-count
+//! 1. **Select by Style** (`"Chá»n dÃ²ng theo Style"`): quick single-key select + style-count
 //!    summaries with missing-style detection.
-//! 2. **Clean Whitespace & Redundant Line Breaks** (`"HLouis · Dọn khoảng trắng"`): single-pass,
+//! 2. **Clean Whitespace & Redundant Line Breaks** (`"HLouis Â· Dá»n khoáº£ng tráº¯ng"`): single-pass,
 //!    zero-regex cleaner with `\p1+` drawing-segment awareness, Unicode space handling, dry-run
 //!    diff preview, and zero allocation for unchanged lines (< 40 ms on 200,000 lines).
 
@@ -12,7 +12,7 @@ use ass_core::{AssEvent, EditCommand, EventEntry, EventKind, ScriptFile};
 use std::collections::{BTreeSet, HashMap};
 
 // ===========================================================================
-// 1. Select by Style ("Chọn dòng theo Style")
+// 1. Select by Style ("Chá»n dÃ²ng theo Style")
 // ===========================================================================
 
 /// Style summary entry shown in the Select by Style dialog.
@@ -99,7 +99,7 @@ fn collect_matching_style_indices(
                     let EventEntry::Event(ev) = entry else {
                         continue;
                     };
-                    if $matches_style(ev.style().as_bytes()) {
+                    if $matches_style(ev.style_bytes()) {
                         out.push(idx);
                     }
                     idx += 1;
@@ -109,7 +109,7 @@ fn collect_matching_style_indices(
                     let EventEntry::Event(ev) = entry else {
                         continue;
                     };
-                    if ev.kind() == EventKind::Dialogue && $matches_style(ev.style().as_bytes()) {
+                    if ev.kind() == EventKind::Dialogue && $matches_style(ev.style_bytes()) {
                         out.push(idx);
                     }
                     idx += 1;
@@ -157,7 +157,7 @@ pub fn quick_select_by_style(
             active_line: None,
             active_was_not_dialogue: true,
             message_en: "Script has no events.".to_owned(),
-            message_vi: "Kịch bản không có dòng phụ đề nào.".to_owned(),
+            message_vi: "Ká»‹ch báº£n khÃ´ng cÃ³ dÃ²ng phá»¥ Ä‘á» nÃ o.".to_owned(),
         };
     };
     let Some(active_ev) = events_sec.get_event(active_line) else {
@@ -167,7 +167,7 @@ pub fn quick_select_by_style(
             active_line: None,
             active_was_not_dialogue: true,
             message_en: format!("Active line {active_line} is out of range."),
-            message_vi: format!("Dòng hiện tại {active_line} nằm ngoài phạm vi."),
+            message_vi: format!("DÃ²ng hiá»‡n táº¡i {active_line} náº±m ngoÃ i pháº¡m vi."),
         };
     };
     if !include_comments && active_ev.kind() != EventKind::Dialogue {
@@ -177,7 +177,8 @@ pub fn quick_select_by_style(
             active_line: Some(active_line),
             active_was_not_dialogue: true,
             message_en: "Active line is a comment, not a dialogue line.".to_owned(),
-            message_vi: "Dòng hiện tại là ghi chú (Comment), không phải lời thoại.".to_owned(),
+            message_vi: "DÃ²ng hiá»‡n táº¡i lÃ  ghi chÃº (Comment), khÃ´ng pháº£i lá»i thoáº¡i."
+                .to_owned(),
         };
     }
 
@@ -192,7 +193,7 @@ pub fn quick_select_by_style(
         active_line: Some(active_line),
         active_was_not_dialogue: false,
         message_en: format!("Selected {count} lines with style '{style_owned}'."),
-        message_vi: format!("Đã chọn {count} dòng có style '{style_owned}'."),
+        message_vi: format!("ÄÃ£ chá»n {count} dÃ²ng cÃ³ style '{style_owned}'."),
     }
 }
 
@@ -277,8 +278,7 @@ pub fn build_style_counts(script: &ScriptFile) -> Vec<StyleCountEntry> {
             let EventEntry::Event(ev) = entry else {
                 continue;
             };
-            let st_name = ev.style();
-            let sb = st_name.as_bytes();
+            let sb = ev.style_bytes();
             let slen = sb.len();
             let is_dlg = ev.kind() == EventKind::Dialogue;
             if slen == c0_len && eq_same_len_bytes(sb, c0_bytes) {
@@ -302,7 +302,7 @@ pub fn build_style_counts(script: &ScriptFile) -> Vec<StyleCountEntry> {
                 c1_idx = c0_idx;
                 c1_dlg = c0_dlg;
 
-                let resolved = resolve_style_miss(st_name, &mut entries, &mut index_by_name);
+                let resolved = resolve_style_miss(ev.style(), &mut entries, &mut index_by_name);
                 c0_bytes = sb;
                 c0_len = slen;
                 c0_idx = resolved;
@@ -326,7 +326,7 @@ pub fn build_style_counts(script: &ScriptFile) -> Vec<StyleCountEntry> {
 }
 
 // ===========================================================================
-// 2. Clean Whitespace & Redundant Line Breaks ("HLouis · Dọn khoảng trắng")
+// 2. Clean Whitespace & Redundant Line Breaks ("HLouis Â· Dá»n khoáº£ng tráº¯ng")
 // ===========================================================================
 
 /// Options for the whitespace & redundant line-break cleaner.
@@ -904,7 +904,7 @@ pub fn clean_whitespace(
         command: EditCommand::Batch(cmds),
         changed_count,
         message_en: format!("Cleaned {changed_count} lines."),
-        message_vi: format!("Đã dọn {changed_count} dòng."),
+        message_vi: format!("ÄÃ£ dá»n {changed_count} dÃ²ng."),
     }
 }
 
@@ -925,8 +925,8 @@ mod tests {
 
         // 1. Tags at start and end with spaces right after/before them
         assert_eq!(
-            clean_one(r"{\i1}   Xin chào   {\i0}", def),
-            r"{\i1}Xin chào{\i0}"
+            clean_one(r"{\i1}   Xin chÃ o   {\i0}", def),
+            r"{\i1}Xin chÃ o{\i0}"
         );
         assert_eq!(
             clean_one(r"  {\pos(100,200)}  Hello  {\r}  ", def),
@@ -965,14 +965,14 @@ mod tests {
         // 6. NBSP & Unicode spaces (U+1680, U+2000..U+200B, U+202F, U+205F, U+2060, U+3000, U+FEFF)
         assert_eq!(
             clean_one(
-                "\u{00A0}\u{1680}\u{3000}Tiếng Việt\u{200B}\u{202F}\u{205F}\u{2060}\u{FEFF}",
+                "\u{00A0}\u{1680}\u{3000}Tiáº¿ng Viá»‡t\u{200B}\u{202F}\u{205F}\u{2060}\u{FEFF}",
                 def
             ),
-            "Tiếng Việt"
+            "Tiáº¿ng Viá»‡t"
         );
         assert_eq!(
-            clean_one("\u{3000}日本語テスト\u{3000}", def),
-            "日本語テスト"
+            clean_one("\u{3000}æ—¥æœ¬èªžãƒ†ã‚¹ãƒˆ\u{3000}", def),
+            "æ—¥æœ¬èªžãƒ†ã‚¹ãƒˆ"
         );
 
         // 7. Never touch inside {...} override blocks, never touch \h
@@ -1111,14 +1111,14 @@ mod tests {
         let cases = [
             "",
             "Clean subtitle line without extra spaces",
-            "Clean Vietnamese Tiếng Việt without extra spaces",
+            "Clean Vietnamese Tiáº¿ng Viá»‡t without extra spaces",
             "Clean line with  two  internal spaces",
             "A\tB",
             r"Hard\hspace stays intact",
             r"Literal \ backslash only",
             "  leading and trailing  ",
             "\tleading tab\t",
-            r"{\i1}  Xin chào  \N  thế giới  {\i0}",
+            r"{\i1}  Xin chÃ o  \N  tháº¿ giá»›i  {\i0}",
             r"Line 1  \N  Line 2",
             r"Line 1 \n\n Line 2",
             "\u{00A0}NBSP lead\u{3000}",

@@ -1,6 +1,6 @@
 //! Select Lines tool matching Aegisub 3.5.1 `Subtitle -> Select Lines` dialog semantics.
 //!
-//! Reference behaviour (Aegisub 3.5.1 manual — Select Lines):
+//! Reference behaviour (Aegisub 3.5.1 manual â€” Select Lines):
 //! - Match mode: `Contains`, `Exact`, or `Regex` (case-sensitive or insensitive).
 //! - Field: `Text`, `Style`, `Actor` (`Name`), or `Effect`.
 //! - Line kind filter: `match_dialogue` and/or `match_comments`.
@@ -216,13 +216,13 @@ pub fn select_lines(
                     } if opts.match_dialogue && opts.match_comments && !opts.invert => {
                         for (idx, entry) in entries.iter().enumerate() {
                             if let EventEntry::Event(ev) = entry {
-                                let value = match opts.field {
-                                    SelectField::Text => ev.text(),
-                                    SelectField::Style => ev.style(),
-                                    SelectField::Actor => ev.name(),
-                                    SelectField::Effect => ev.effect(),
+                                let value: &[u8] = match opts.field {
+                                    SelectField::Text => ev.text().as_bytes(),
+                                    SelectField::Style => ev.style_bytes(),
+                                    SelectField::Actor => ev.name_bytes(),
+                                    SelectField::Effect => ev.effect_bytes(),
                                 };
-                                if contains_ascii_ignore_case(value.as_bytes(), lower) {
+                                if contains_ascii_ignore_case(value, lower) {
                                     selected.insert(idx);
                                 }
                             }
@@ -452,7 +452,7 @@ mod tests {
             EventEntry::Event(AssEvent::dialogue(
                 AssTime::from_cs(100),
                 AssTime::from_cs(200),
-                "Tiếng Việt",
+                "Tiáº¿ng Viá»‡t",
             )),
         ]);
 
@@ -477,7 +477,7 @@ mod tests {
             &script,
             &BTreeSet::new(),
             SelectLinesOptions {
-                pattern: "tiếng việt",
+                pattern: "tiáº¿ng viá»‡t",
                 mode: MatchMode::Exact,
                 field: SelectField::Text,
                 case_sensitive: false,

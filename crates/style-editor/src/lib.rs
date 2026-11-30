@@ -448,7 +448,7 @@ pub fn prepare_delete_style(
     let in_use = script
         .events()
         .filter(|e| {
-            strip_star(e.style()).eq_ignore_ascii_case(target_trimmed)
+            e.style_matches_ignore_ascii_case(target_trimmed)
                 || styles_catalog::event_text_uses_r_style(e.text(), target_trimmed)
         })
         .count();
