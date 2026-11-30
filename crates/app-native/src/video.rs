@@ -1,7 +1,7 @@
 //! [`NativeVideo`]: asynchronous `VideoProvider` over the background video worker
 //! (`BestSource` with instant fast-open, FFMS2 fallback, libass compositing).
 
-use crate::video_player::{PlayerCmd, PlayerEvent, ReadyFrame, VideoPlayerHandle};
+use crate::video_player::{PlaybackDrive, PlayerCmd, PlayerEvent, ReadyFrame, VideoPlayerHandle};
 use app_core::media::{MediaEvent, VideoMeta, VideoProvider};
 use app_core::transport::timecodes_for;
 use keyframes::Timecodes;
@@ -48,6 +48,7 @@ pub struct NativeVideo {
     latest: Option<ReadyFrame>,
     gpu: Option<GpuPreview>,
     revision: u64,
+    playing: bool,
     last_pct: i64,
     last_ass_error: Option<String>,
 }
@@ -136,7 +137,7 @@ impl NativeVideo {
         ass_text: String,
         gate: Arc<AudioGate>,
     ) -> Result<Self, String> {
-        Self::open_with_gpu(path, ctx, ass_text, gate, None, false)
+        Self::open_with_gpu(path, ctx, ass_text, gate, None, false, (false, 2_048))
     }
 
     pub(crate) fn open_with_gpu(
@@ -146,14 +147,16 @@ impl NativeVideo {
         gate: Arc<AudioGate>,
         gpu: Option<egui_wgpu::RenderState>,
         instant_open: bool,
+        index_preferences: (bool, u64),
     ) -> Result<Self, String> {
         let handle = VideoPlayerHandle::spawn_inner(
             ass_text,
-            false,
-            2_048,
+            index_preferences.0,
+            index_preferences.1,
             ctx.clone(),
             gpu.is_some(),
             instant_open,
+            PlaybackDrive::Transport,
         )
         .map_err(|e| e.to_string())?;
         handle.open_video(path.to_path_buf())?;
@@ -173,6 +176,7 @@ impl NativeVideo {
                 texture: None,
             }),
             revision: 0,
+            playing: false,
             last_pct: -100,
             last_ass_error: None,
         })
@@ -241,6 +245,11 @@ impl VideoProvider for NativeVideo {
     }
     fn note_activity(&mut self) {
         self.handle.note_activity();
+    }
+    fn set_playing(&mut self, playing: bool) {
+        if self.playing != playing && self.handle.send(PlayerCmd::SetPlaying(playing)).is_ok() {
+            self.playing = playing;
+        }
     }
     fn frame_texture(&self, _frame: u32) -> Option<egui::TextureId> {
         self.latest.as_ref()?.yuv.as_ref()?;
@@ -338,7 +347,12 @@ impl VideoProvider for NativeVideo {
                     out.push(MediaEvent::HardwareFallback(reason));
                 }
                 PlayerEvent::ProviderNotice(msg) => out.push(MediaEvent::Status(msg)),
-                PlayerEvent::PreindexStatus(_) | PlayerEvent::PlaybackEnded => {}
+                PlayerEvent::PreindexStatus(progress) => {
+                    if let Some(error) = progress.and_then(|progress| progress.last_error) {
+                        out.push(MediaEvent::Status(error));
+                    }
+                }
+                PlayerEvent::PlaybackEnded => {}
                 PlayerEvent::Frame(frame) => {
                     self.handle.release_frame_slots(1);
                     if let Some(old) = self.latest.replace(frame) {

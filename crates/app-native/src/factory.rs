@@ -9,7 +9,7 @@ use std::sync::Arc;
 /// Creates [`NativeVideo`] / [`NativeAudio`] providers.
 #[derive(Default)]
 pub struct NativeFactory {
-    last_video: Option<PathBuf>,
+    index_preferences: Option<(bool, u64)>,
     gpu: Option<egui_wgpu::RenderState>,
 }
 
@@ -36,6 +36,10 @@ impl NativeFactory {
 }
 
 impl MediaFactory for NativeFactory {
+    fn set_video_index_preferences(&mut self, preindex: bool, max_mb: u64) {
+        self.index_preferences = Some((preindex, max_mb));
+    }
+
     fn open_video(
         &mut self,
         path: &Path,
@@ -50,8 +54,8 @@ impl MediaFactory for NativeFactory {
             Arc::clone(&gate),
             self.gpu.clone(),
             true,
+            self.index_preferences.unwrap_or((false, 2_048)),
         )?;
-        self.last_video = Some(path.to_path_buf());
         Ok(Box::new(video))
     }
 
@@ -60,12 +64,7 @@ impl MediaFactory for NativeFactory {
         path: &Path,
         ctx: &egui::Context,
     ) -> Result<Box<dyn AudioProvider>, String> {
-        let audio = if self.last_video.as_deref() == Some(path) {
-            NativeAudio::stream(path, ctx)?
-        } else {
-            NativeAudio::open(path, ctx, None)?
-        };
-        Ok(Box::new(audio))
+        Ok(Box::new(NativeAudio::stream(path, ctx)?))
     }
 }
 

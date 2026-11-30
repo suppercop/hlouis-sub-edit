@@ -163,6 +163,12 @@ typedef int (*bs_packet_cb)(void *user, int64_t pts, int64_t dts, int64_t pos, i
 int bs_scan_packets(const char *path, int track, bs_packet_cb cb, void *user,
                     int *time_num, int *time_den, int64_t *duration_ns, int *trusted,
                     char *err, size_t err_len);
+int bs_verify_video_meta(const char *path, int track, int *width, int *height,
+                         const char **codec, char *err, size_t err_len);
+size_t bs_partial_index_read(const bs_partial_index *index, size_t start,
+                             int64_t *pts, uint8_t *keys, size_t capacity);
+int bs_partial_index_append(bs_partial_index *index, size_t start, const int64_t *pts,
+                            size_t count, const int64_t *keys, size_t key_count);
 int bs_partial_index_replace(bs_partial_index *index, const int64_t *pts, size_t count,
                              const int64_t *keys, size_t key_count);
 int bs_quick_last_exact(const bs_quick *q, int64_t frame);
@@ -171,6 +177,7 @@ int bs_quick_enable_keyframe_preview(bs_quick *q);
 typedef struct bs_stream_audio bs_stream_audio;
 int bs_stream_audio_open(const char *path, bs_stream_audio **out, bs_audio_props *props, char *err, size_t err_len);
 void bs_stream_audio_close(bs_stream_audio *audio);
+int bs_stream_audio_seek(bs_stream_audio *audio, int64_t target, char *err, size_t err_len);
 int bs_stream_audio_read(bs_stream_audio *audio, uint8_t *dst, size_t frames, size_t *written, char *err, size_t err_len);
 
 #ifdef __cplusplus

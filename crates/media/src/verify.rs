@@ -1,13 +1,17 @@
+use crate::verify_scheduler::{
+    VerifyActivity, VerifyMode, VerifyScheduler, recommended_verify_threads,
+};
 use crate::{BestSourceOptions, BestSourceProvider, IndexCache, MediaError, VideoProvider};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const ARG: &str = "--internal-verify-video";
+const POLL: Duration = Duration::from_millis(25);
 const ACTIVE_FOR: Duration = Duration::from_millis(250);
 static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static EXECUTABLE: OnceLock<PathBuf> = OnceLock::new();
@@ -37,7 +41,8 @@ pub fn dispatch_verify_helper() -> Result<bool, MediaError> {
         .next()
         .and_then(|s| s.to_str().and_then(|s| s.parse().ok()))
         .ok_or_else(|| helper_error("invalid decoder thread count"))?;
-    let result = verify(&path, &cache, track, threads);
+    let send_prefix = args.next().as_deref() == Some(std::ffi::OsStr::new("prefix"));
+    let result = verify(&path, &cache, track, threads, send_prefix);
     if let Err(err) = &result {
         // The editor is a Windows-subsystem executable. Send its diagnostic over the pipe.
         writeln!(std::io::stdout().lock(), "error {err}").map_err(helper_error)?;
@@ -45,24 +50,26 @@ pub fn dispatch_verify_helper() -> Result<bool, MediaError> {
     result.map(|()| true)
 }
 
-fn verify(path: &Path, cache: &Path, track: i32, threads: i32) -> Result<(), MediaError> {
+fn verify(
+    path: &Path,
+    cache: &Path,
+    track: i32,
+    configured_threads: i32,
+    send_prefix: bool,
+) -> Result<(), MediaError> {
     crate::ffi::win::enter_process_background().map_err(helper_error)?;
-    let active = Arc::new(Mutex::new(None::<Instant>));
+    let control = Arc::new(Mutex::new(HelperMode::default()));
     let cancel = Arc::new(AtomicBool::new(false));
-    let thread_active = Arc::clone(&active);
-    let thread_cancel = Arc::clone(&cancel);
-    thread::Builder::new()
-        .name("verify-activity".into())
-        .spawn(move || {
-            let mut input = std::io::stdin().lock();
-            let mut bytes = [0; 64];
-            while input.read(&mut bytes).is_ok_and(|count| count != 0) {
-                *thread_active.lock().unwrap_or_else(PoisonError::into_inner) =
-                    Some(Instant::now());
-            }
-            thread_cancel.store(true, Ordering::Relaxed);
-        })
-        .map_err(helper_error)?;
+    spawn_mode_listener(&control, &cancel)?;
+    let (width, height, codec) = crate::ffi::bestsource::verify_video_meta(path, track)?;
+    let logical = thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    let policy_threads = recommended_verify_threads(width, height, codec, logical);
+    let threads = if configured_threads > 0 {
+        configured_threads.min(policy_threads)
+    } else {
+        policy_threads
+    };
+    let partial = send_prefix.then(crate::PartialIndex::new).transpose()?;
     let opts = BestSourceOptions {
         track,
         threads,
@@ -71,23 +78,50 @@ fn verify(path: &Path, cache: &Path, track: i32, threads: i32) -> Result<(), Med
     let mut last_report = Instant::now();
     let mut output = std::io::stdout().lock();
     let mut io_error = None;
-    let verified = BestSourceProvider::open_with_progress(path, &opts, &cancel, |cur, total| {
-        let recently_active = active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_some_and(|last| last.elapsed() < ACTIVE_FOR);
-        if recently_active {
-            thread::sleep(Duration::from_millis(4));
-        }
-        if last_report.elapsed() >= Duration::from_millis(200) && cur != i64::MAX {
-            last_report = Instant::now();
-            if let Err(e) = writeln!(output, "progress {cur} {total}").and_then(|()| output.flush())
-            {
-                io_error = Some(e);
-                cancel.store(true, Ordering::Relaxed);
+    let mut sent = 0;
+    let mut batch = Vec::with_capacity(512);
+    let mut line = String::new();
+    let mut publish = |output: &mut std::io::StdoutLock<'_>| -> std::io::Result<()> {
+        if let Some(partial) = &partial {
+            loop {
+                partial.read_batch(sent, &mut batch);
+                if batch.is_empty() {
+                    break;
+                }
+                crate::partial_protocol::encode_frame_batch(sent, &batch, &mut line);
+                writeln!(output, "{line}")?;
+                sent += batch.len();
             }
         }
-    });
+        Ok(())
+    };
+    let verified = BestSourceProvider::open_with_partial_and_progress(
+        path,
+        &opts,
+        partial.as_ref(),
+        &cancel,
+        |cur, total| {
+            pace_decoder(&control, &cancel);
+            if last_report.elapsed() >= Duration::from_millis(200) && cur != i64::MAX {
+                last_report = Instant::now();
+                if let Err(e) = publish(&mut output)
+                    .and_then(|()| writeln!(output, "progress {cur} {total}"))
+                    .and_then(|()| output.flush())
+                {
+                    io_error = Some(e);
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            }
+        },
+    );
+    if let Some(err) = control
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .error
+        .take()
+    {
+        return Err(err);
+    }
     if let Some(err) = io_error {
         return Err(helper_error(err));
     }
@@ -95,9 +129,94 @@ fn verify(path: &Path, cache: &Path, track: i32, threads: i32) -> Result<(), Med
     if verified.info().num_frames == 0 {
         return Err(MediaError::InvalidMetadata);
     }
+    publish(&mut output).map_err(helper_error)?;
     writeln!(output, "track {}", verified.track())
         .and_then(|()| output.flush())
         .map_err(helper_error)
+}
+
+#[derive(Default)]
+struct HelperMode {
+    mode: VerifyMode,
+    activity: Option<Instant>,
+    error: Option<MediaError>,
+}
+
+fn pace_decoder(control: &Mutex<HelperMode>, cancel: &AtomicBool) {
+    while !cancel.load(Ordering::Relaxed) {
+        let (mode, activity) = {
+            let control = control
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (control.mode, control.activity)
+        };
+        if mode == VerifyMode::Paused {
+            thread::sleep(POLL);
+            continue;
+        }
+        if mode == VerifyMode::Active && activity.is_some_and(|time| time.elapsed() < ACTIVE_FOR) {
+            thread::sleep(Duration::from_millis(4));
+        }
+        break;
+    }
+}
+
+fn spawn_mode_listener(
+    control: &Arc<Mutex<HelperMode>>,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), MediaError> {
+    let pipe_control = Arc::clone(control);
+    let pipe_cancel = Arc::clone(cancel);
+    thread::Builder::new()
+        .name("verify-activity".into())
+        .spawn(move || {
+            let mut input = std::io::stdin().lock();
+            let mut bytes = [0; 64];
+            loop {
+                let result = match input.read(&mut bytes) {
+                    Ok(0) => break,
+                    Ok(n) => apply_mode_bytes(
+                        &mut pipe_control
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                        &bytes[..n],
+                    ),
+                    Err(err) => Err(helper_error(err)),
+                };
+                if let Err(err) = result {
+                    pipe_control
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .error = Some(err);
+                    break;
+                }
+            }
+            pipe_cancel.store(true, Ordering::Relaxed);
+        })
+        .map(|_| ())
+        .map_err(helper_error)
+}
+
+fn apply_mode_bytes(control: &mut HelperMode, bytes: &[u8]) -> Result<(), MediaError> {
+    let next = bytes
+        .last()
+        .and_then(|&byte| VerifyMode::from_wire_byte(byte))
+        .ok_or_else(|| helper_error("invalid scheduler mode"))?;
+    match (control.mode, next) {
+        (VerifyMode::Idle, VerifyMode::Idle) => {}
+        (VerifyMode::Idle, _) => {
+            crate::ffi::win::enter_process_background().map_err(helper_error)?;
+        }
+        (_, VerifyMode::Idle) => {
+            crate::ffi::win::leave_process_background().map_err(helper_error)?;
+        }
+        _ => {}
+    }
+    control.mode = next;
+    if next == VerifyMode::Active {
+        control.activity = Some(Instant::now());
+    }
+    Ok(())
 }
 
 fn helper_error(err: impl std::fmt::Display) -> MediaError {
@@ -144,8 +263,8 @@ pub(crate) fn build(
     opts: &BestSourceOptions,
     partial: Option<&crate::PartialIndex>,
     cancel: &AtomicBool,
-    threads: i32,
-    activity: &Mutex<Option<Instant>>,
+    activity: &VerifyActivity,
+    is_paused: impl Fn() -> bool,
     on_progress: impl FnMut(i64, i64),
 ) -> Result<BestSourceProvider, MediaError> {
     use std::os::windows::process::CommandExt as _;
@@ -170,7 +289,12 @@ pub(crate) fn build(
             temp_prefix.as_os_str(),
         ])
         .arg(opts.track.to_string())
-        .arg(threads.to_string())
+        .arg(opts.threads.to_string())
+        .arg(if partial.is_some() {
+            "prefix"
+        } else {
+            "no-prefix"
+        })
         .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -178,30 +302,61 @@ pub(crate) fn build(
         .spawn()
         .map_err(helper_error)?;
     let mut child = ChildGuard(child);
-    let track = monitor(&mut child.0, partial, cancel, activity, on_progress)?;
+    let track = monitor(
+        &mut child.0,
+        partial,
+        cancel,
+        activity,
+        is_paused,
+        on_progress,
+    )?;
     if cancel.load(Ordering::Relaxed) {
         return Err(MediaError::Cancelled);
     }
     if crate::IndexStore::key_for(path).map_err(helper_error)? != fingerprint_before {
         return Err(helper_error("media changed during verification"));
     }
-    let verified = BestSourceProvider::open_cached_only(
+    drop(BestSourceProvider::open_cached_only(
         path,
         &BestSourceOptions {
             cache: IndexCache::File(temp_prefix.clone()),
             ..opts.clone()
         },
-    )?;
-    std::fs::rename(index_path(&temp_prefix, track), index_path(prefix, track))
-        .map_err(helper_error)?;
-    Ok(verified)
+    )?);
+    if let Err(rename) = std::fs::rename(index_path(&temp_prefix, track), index_path(prefix, track))
+    {
+        // Another verifier may already have published the same content-keyed index.
+        return BestSourceProvider::open_cached_only(path, opts).map_err(|read| {
+            helper_error(format!(
+                "cannot install verified index: {rename}; cannot load existing index: {read}"
+            ))
+        });
+    }
+    BestSourceProvider::open_cached_only(path, opts)
+}
+
+fn spawn_progress_reader(
+    output: std::process::ChildStdout,
+    tx: std::sync::mpsc::Sender<std::io::Result<String>>,
+) -> Result<thread::JoinHandle<()>, MediaError> {
+    thread::Builder::new()
+        .name("verify-progress".into())
+        .spawn(move || {
+            for line in BufReader::new(output).lines() {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(helper_error)
 }
 
 fn monitor(
     child: &mut Child,
     partial: Option<&crate::PartialIndex>,
     cancel: &AtomicBool,
-    activity: &Mutex<Option<Instant>>,
+    activity: &VerifyActivity,
+    is_paused: impl Fn() -> bool,
     mut on_progress: impl FnMut(i64, i64),
 ) -> Result<i32, MediaError> {
     let mut input = child
@@ -213,20 +368,14 @@ fn monitor(
         .take()
         .ok_or_else(|| helper_error("stdout pipe is missing"))?;
     let (tx, rx) = std::sync::mpsc::channel();
-    let reader = thread::Builder::new()
-        .name("verify-progress".into())
-        .spawn(move || {
-            for line in BufReader::new(output).lines() {
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
-        })
-        .map_err(helper_error)?;
+    let reader = spawn_progress_reader(output, tx)?;
     let mut track = None;
     let mut diagnostic = None;
     let mut status = None;
-    let mut last_activity_sent = None;
+    let start = Instant::now();
+    let mut scheduler = VerifyScheduler::default();
+    let mut last_activity = None;
+    let mut next_power_poll = start;
     let mut partial_acc = crate::partial_protocol::PartialBatchAccumulator::new();
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -235,32 +384,50 @@ fn monitor(
         if status.is_none() {
             status = child.try_wait().map_err(helper_error)?;
         }
-        let latest_activity = *activity.lock().unwrap_or_else(PoisonError::into_inner);
-        if status.is_none()
-            && latest_activity != last_activity_sent
-            && latest_activity.is_some_and(|last| last.elapsed() < ACTIVE_FOR)
-        {
-            // The helper may have closed the pipe on successful completion.
-            if let Err(e) = input.write_all(&[1])
-                && e.kind() != std::io::ErrorKind::BrokenPipe
-            {
-                return Err(helper_error(e));
-            }
-            last_activity_sent = latest_activity;
+        let now = Instant::now();
+        let elapsed_ns = |time: Instant| {
+            u64::try_from(time.saturating_duration_since(start).as_nanos()).unwrap_or(u64::MAX)
+        };
+        if now >= next_power_poll {
+            scheduler.set_power_source(crate::ffi::win::power_source());
+            next_power_poll = now + Duration::from_millis(500);
         }
-        match rx.recv_timeout(Duration::from_millis(25)) {
+        let (latest, playing) = activity.snapshot();
+        let activity_changed = latest != last_activity;
+        if activity_changed && let Some(time) = latest {
+            scheduler.note_activity(elapsed_ns(time));
+            last_activity = latest;
+        }
+        scheduler.set_playing(playing, elapsed_ns(now));
+        scheduler.set_paused(is_paused());
+        let mode = scheduler.evaluate(elapsed_ns(now)).or_else(|| {
+            (activity_changed && scheduler.mode() == VerifyMode::Active)
+                .then_some(VerifyMode::Active)
+        });
+        if let Some(mode) = mode
+            && status.is_none()
+            && let Err(e) = input.write_all(&[mode.to_wire_byte()])
+            && e.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(helper_error(e));
+        }
+        match rx.recv_timeout(POLL) {
             Ok(Ok(line)) => {
                 if let Some(msg) = line.strip_prefix("error ") {
                     diagnostic = Some(msg.to_owned());
                 } else if let Some(value) = line.strip_prefix("track ") {
                     track = Some(value.parse().map_err(helper_error)?);
-                } else if let Some((start_idx, batch)) =
-                    crate::partial_protocol::decode_frame_batch(&line)
-                {
+                } else if line.starts_with(crate::partial_protocol::FRAMES_LINE_PREFIX) {
+                    let (start_idx, batch) = crate::partial_protocol::decode_frame_batch(&line)
+                        .ok_or_else(|| helper_error("malformed frame prefix batch"))?;
+                    let start = partial_acc.len();
+                    if start_idx > start {
+                        return Err(helper_error("gap in decoded frame prefix"));
+                    }
                     if partial_acc.ingest(start_idx, &batch)
                         && let Some(target) = partial
                     {
-                        let _ = partial_acc.flush_into(target);
+                        partial_acc.append_into(target, start)?;
                     }
                 } else if let Some(pair) = line.strip_prefix("progress ")
                     && let Some((cur, total)) = pair.split_once(' ')

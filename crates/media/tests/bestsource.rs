@@ -847,14 +847,15 @@ fn sibling_preindexer_pauses_resumes_and_respects_cache_cap() {
     assert!(store.has_index(&ep2));
     assert!(store.has_index(&ep3));
 
-    // Opening ep2 now loads directly from the pre-indexed cache.
-    let h2 = HybridVideo::open(
-        &ep2,
-        &hybrid_opts(FastOpen::Quick, Some(store.clone())),
-        &cancel,
-        |_, _| {},
-    )
-    .expect("open preindexed ep2");
+    // Sibling preindex publishes video only. Instant open streams audio separately.
+    assert_eq!(store.entries_for(&ep2).expect("ep2 cache").len(), 1);
+    assert_eq!(store.entries_for(&ep3).expect("ep3 cache").len(), 1);
+    let warm_opts = HybridOptions {
+        instant_open: true,
+        index_audio: false,
+        ..hybrid_opts(FastOpen::Quick, Some(store.clone()))
+    };
+    let h2 = HybridVideo::open(&ep2, &warm_opts, &cancel, |_, _| {}).expect("open preindexed ep2");
     assert_eq!(h2.kind(), ProviderKind::BestSource);
     assert!(!h2.is_indexing());
     drop(h2);

@@ -1,10 +1,10 @@
 //! Headless egui frame timing with the real native video and audio workers.
 //! Set LOCALAPPDATA to a fresh directory for a cold persistent-index run.
 //! Pass --warm for a cached reopen, --preview to measure startup and cancel the index,
-//! or --play to exercise audio during indexing.
+//! --activity-preview to time playback with typing, or --scrub-preview for distant PCM reads.
 
 use app_core::{EditorApp, build_demo_script};
-use app_native::{InstantClock, native_editor};
+use app_native::{InstantClock, native_editor_with_gpu};
 use egui_kittest::Harness;
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -23,13 +23,24 @@ fn main() -> anyhow::Result<()> {
     let mut args = std::env::args_os().skip(1);
     let path = PathBuf::from(args.next().ok_or_else(|| {
         anyhow::anyhow!(
-            "usage: index_ui VIDEO [--warm] [--preview] [--packet-preview] [--play] [--baseline]"
+            "usage: index_ui VIDEO [--warm] [--preview] [--packet-preview] [--play] [--activity-preview] [--scrub-preview] [--scrub-point=PERCENT] [--baseline] [--gpu]"
         )
     })?);
     let flags: Vec<_> = args.collect();
     let _ = media::set_current_process_high_qos();
     let _ = media::set_current_thread_eco_qos(false);
-    let (mut app, problems) = native_editor(build_demo_script(20_000));
+    let gpu = flags.iter().any(|flag| flag == "--gpu").then(|| {
+        let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+        setup.instance_descriptor.backends = egui_wgpu::wgpu::Backends::DX12;
+        setup.power_preference = egui_wgpu::wgpu::PowerPreference::LowPower;
+        let gpu = egui_kittest::wgpu::create_render_state(
+            egui_wgpu::WgpuSetup::CreateNew(setup),
+            egui_wgpu::RendererOptions::default(),
+        );
+        println!("wgpu adapter: {:?}", gpu.adapter.get_info());
+        gpu
+    });
+    let (mut app, problems) = native_editor_with_gpu(build_demo_script(20_000), gpu);
     if flags.iter().any(|f| f == "--baseline") {
         app.factory = Some(Box::new(LegacyFactory::default()));
     }
@@ -64,19 +75,45 @@ fn run_probe(
     let warm = flags.iter().any(|f| f == "--warm");
     let preview = flags.iter().any(|f| f == "--preview");
     let packet_preview = flags.iter().any(|f| f == "--packet-preview");
-    let play = flags.iter().any(|f| f == "--play");
+    let activity = flags.iter().any(|f| f == "--activity-preview");
+    let scrub = flags.iter().any(|f| f == "--scrub-preview");
+    let play = activity || flags.iter().any(|f| f == "--play");
+    let mut active_samples = Vec::new();
+    let mut typed = 0;
     let mut startup = Startup::default();
     let mut samples = Vec::new();
     let mut saw_indexing = false;
     let period = Duration::from_micros(16_667);
     let mut next_frame = Instant::now();
     loop {
+        let active = activity
+            && startup.playback_started
+            && editor
+                .borrow()
+                .shell
+                .playback
+                .as_ref()
+                .is_some_and(playback::PlaybackController::is_playing);
+        if active && typed < 90 {
+            harness
+                .input_mut()
+                .events
+                .push(egui::Event::Text("a".to_owned()));
+            typed += 1;
+        }
         let frame = Instant::now();
         harness.step();
         let frame_time = frame.elapsed();
 
         let mut app = editor.borrow_mut();
+        let started = startup.playback_started;
         startup.poll(&mut app, clock, start, play);
+        if activity && !started && startup.playback_started {
+            app.shell.editbox.request_focus = true;
+        }
+        if active && app.shell.video_indexing_progress.is_some() {
+            active_samples.push(frame_time);
+        }
         if let Some(progress) = &app.shell.video_indexing_progress {
             if !saw_indexing {
                 println!("initial index state {progress}");
@@ -88,6 +125,25 @@ fn run_probe(
         let startup_ready = startup.first_frame.is_some()
             && startup.first_audio.is_some()
             && (!play || startup.audio_position.is_some());
+        if scrub && startup_ready {
+            return scrub_probe(&mut app, flags);
+        }
+        if activity && startup.playback_started && !active && started {
+            anyhow::ensure!(
+                !active_samples.is_empty()
+                    && typed > 0
+                    && app.shell.editbox.text_buf.contains("aaa"),
+                "expected subtitle typing during playback and verification"
+            );
+            active_samples.sort_unstable();
+            println!(
+                "playing + typing during verification: {} UI samples, p50 {:.3}ms, p99 {:.3}ms",
+                active_samples.len(),
+                percentile(&active_samples, 50),
+                percentile(&active_samples, 99)
+            );
+            return Ok(());
+        }
         if warm && startup_ready {
             anyhow::ensure!(
                 !saw_indexing && startup.first_packet_map.is_some(),
@@ -98,7 +154,8 @@ fn run_probe(
         if startup_ready && (preview || (packet_preview && startup.first_packet_map.is_some())) {
             return Ok(());
         }
-        if saw_indexing && app.shell.video_indexing_progress.is_none() && startup_ready {
+        if !activity && saw_indexing && app.shell.video_indexing_progress.is_none() && startup_ready
+        {
             break;
         }
         anyhow::ensure!(
@@ -113,8 +170,18 @@ fn run_probe(
             next_frame = Instant::now();
         }
     }
+    print_index_result(&editor.borrow(), start, cpu, startup.first_frame, samples)
+}
+
+fn print_index_result(
+    editor: &EditorApp,
+    start: Instant,
+    cpu: Duration,
+    first_frame: Option<Duration>,
+    mut samples: Vec<Duration>,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
-        !editor.borrow().video.keyframes().is_empty(),
+        !editor.video.keyframes().is_empty(),
         "index progress ended without an exact video"
     );
     samples.sort_unstable();
@@ -127,9 +194,60 @@ fn run_probe(
         samples.len(),
         percentile(&samples, 50),
         percentile(&samples, 99),
-        first_frame = startup.first_frame,
     );
-    println!("editor notice: {:?}", editor.borrow().notice);
+    println!("editor notice: {:?}", editor.notice);
+    Ok(())
+}
+
+fn scrub_probe(app: &mut EditorApp, flags: &[std::ffi::OsString]) -> anyhow::Result<()> {
+    let point = flags
+        .iter()
+        .find_map(|flag| flag.to_str()?.strip_prefix("--scrub-point="))
+        .map(str::parse::<u64>)
+        .transpose()?;
+    anyhow::ensure!(
+        point.is_none_or(|percent| (1..100).contains(&percent)),
+        "scrub point must be in 1..100"
+    );
+    let points = point.as_slice();
+    let points = if points.is_empty() {
+        &[87, 77, 64]
+    } else {
+        points
+    };
+    let audio = app
+        .audio
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("audio is missing"))?;
+    let total = audio.duration_ms().cast_unsigned() * u64::from(audio.sample_rate()) / 1_000;
+    let mut pcm = Vec::new();
+    let mut events = Vec::new();
+    for &percent in points {
+        let sample = usize::try_from(total * percent / 100)?;
+        let start = Instant::now();
+        audio.read_mono_i16(sample, 4_096, &mut pcm);
+        let already_nonzero = pcm.iter().any(|&value| value != 0);
+        while !pcm.iter().any(|&value| value != 0) && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+            events.clear();
+            audio.poll(&mut events);
+            if let Some(app_core::media::MediaEvent::Error(error)) = events
+                .iter()
+                .find(|event| matches!(event, app_core::media::MediaEvent::Error(_)))
+            {
+                anyhow::bail!("{error}");
+            }
+            audio.read_mono_i16(sample, 4_096, &mut pcm);
+        }
+        anyhow::ensure!(
+            pcm.iter().any(|&value| value != 0),
+            "no nonzero PCM at {percent}%"
+        );
+        println!(
+            "scrub {percent}%: {:.2} ms (nonzero on first read: {already_nonzero})",
+            start.elapsed().as_secs_f64() * 1_000.0
+        );
+    }
     Ok(())
 }
 

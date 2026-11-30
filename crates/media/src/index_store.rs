@@ -134,12 +134,10 @@ impl IndexStore {
             if !meta.is_dir() {
                 continue;
             }
-            let age = meta
-                .modified()
-                .ok()
-                .and_then(|m| now.duration_since(m).ok())
-                .unwrap_or(Duration::ZERO);
-            if age < min_age {
+            if now
+                .duration_since(newest_staging_write(&path, &meta)?)
+                .map_or(true, |age| age < min_age)
+            {
                 continue;
             }
             if fs::remove_dir_all(&path).is_ok() {
@@ -254,6 +252,14 @@ impl IndexStore {
     }
 }
 
+fn newest_staging_write(path: &Path, meta: &fs::Metadata) -> io::Result<SystemTime> {
+    let mut newest = meta.modified()?;
+    for entry in fs::read_dir(path)? {
+        newest = newest.max(entry?.metadata()?.modified()?);
+    }
+    Ok(newest)
+}
+
 fn read_up_to(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     let mut n = 0;
     while n < buf.len() {
@@ -324,6 +330,11 @@ mod tests {
 
     #[test]
     fn sweep_stale_tmp_dirs_respects_age_and_own_pid() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+        };
+
         let d = tmp("sweep");
         let store = IndexStore::new(d.clone(), IndexStore::DEFAULT_MAX_BYTES);
         let stale = d.join("abc.999999-0.tmp");
@@ -341,11 +352,34 @@ mod tests {
         );
         assert!(stale.exists() && fresh.exists() && own.exists());
 
-        // With a zero age guard, other-PID `.tmp` dirs are swept while own-PID stays.
-        assert_eq!(store.sweep_stale_tmp_dirs(Duration::ZERO).unwrap(), 2);
+        let old = SystemTime::now() - Duration::from_hours(2);
+        let backdate_dir = |path: &Path| {
+            File::options()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        };
+        backdate_dir(&stale);
+        backdate_dir(&own);
+        assert_eq!(
+            store.sweep_stale_tmp_dirs(DEFAULT_TMP_STALE_AGE).unwrap(),
+            0
+        );
+        File::options()
+            .write(true)
+            .open(stale.join("video.0.bsindex"))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert_eq!(
+            store.sweep_stale_tmp_dirs(DEFAULT_TMP_STALE_AGE).unwrap(),
+            1
+        );
         assert!(!stale.exists());
-        assert!(!fresh.exists());
-        assert!(own.exists());
+        assert!(fresh.exists() && own.exists());
     }
 
     #[test]

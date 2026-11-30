@@ -166,6 +166,13 @@ struct ScopedDisplayDecoder {
 thread_local PartialIndexData *g_partial_sink = nullptr;
 thread_local bool g_abort_on_cache_miss = false;
 thread_local const AVFormatContext *g_stream_probe = nullptr;
+thread_local bool g_stream_audio = false;
+
+struct ScopedAudioProbe {
+    bool Previous = g_stream_audio;
+    ScopedAudioProbe() { g_stream_audio = true; }
+    ~ScopedAudioProbe() { g_stream_audio = Previous; }
+};
 
 void BestSourceLog(void *Object, int Level, const char *Format, va_list Args) {
     // FFmpeg emits this warning on the format context, not an AVStream. Scope the
@@ -256,6 +263,24 @@ int ProbeStreamInfo(AVFormatContext *Format) {
     const int Result = avformat_find_stream_info(Format, nullptr);
     g_stream_probe = Previous;
     return Result;
+}
+
+int ProbeAudioStreamInfo(AVFormatContext *Format, int Track) {
+    // Matroska provides the PCM layout and codec initialization in its headers.
+    // Skip probing unrelated streams when opening the independent PCM decoder.
+    if (g_stream_audio && Format->duration > 0 && !strcmp(Format->iformat->name, "matroska,webm")) {
+        for (unsigned i = 0; i < Format->nb_streams; ++i) {
+            const auto *p = Format->streams[i]->codecpar;
+            if (p->codec_type != AVMEDIA_TYPE_AUDIO)
+                continue;
+            if (Track < 0 ? ++Track != 0 : i != static_cast<unsigned>(Track))
+                continue;
+            if (p->codec_id != AV_CODEC_ID_NONE && p->sample_rate > 0 && p->ch_layout.nb_channels > 0)
+                return 0;
+            break;
+        }
+    }
+    return ProbeStreamInfo(Format);
 }
 
 void OnFrameIndexed(int64_t pts, bool keyframe) noexcept {
@@ -724,6 +749,61 @@ extern "C" int bs_scan_packets(const char *path, int track, bs_packet_cb cb, voi
     });
 }
 
+extern "C" int bs_verify_video_meta(const char *path, int track, int *width, int *height,
+                                    const char **codec, char *err, size_t err_len) {
+    return Guard(err, err_len, [&]() -> int {
+        AVFormatContext *input = nullptr;
+        if (avformat_open_input(&input, path, nullptr, nullptr) < 0)
+            throw BestSourceException("cannot open the container for video verification");
+        const auto close = [](AVFormatContext *ctx) { avformat_close_input(&ctx); };
+        const std::unique_ptr<AVFormatContext, decltype(close)> context(input, close);
+        if (bs_shim_hooks::ProbeStreamInfo(input) < 0)
+            throw BestSourceException("cannot inspect streams for video verification");
+        for (unsigned i = 0; i < input->nb_streams; ++i) {
+            const AVCodecParameters *p = input->streams[i]->codecpar;
+            if (p->codec_type != AVMEDIA_TYPE_VIDEO)
+                continue;
+            if (track < 0 ? ++track != 0 : i != static_cast<unsigned>(track))
+                continue;
+            *width = p->width;
+            *height = p->height;
+            *codec = avcodec_get_name(p->codec_id);
+            return BS_OK;
+        }
+        throw BestSourceException("video track for verification was not found");
+    });
+}
+
+extern "C" size_t bs_partial_index_read(const bs_partial_index *index, size_t start,
+                                        int64_t *pts, uint8_t *keys, size_t capacity) {
+    const auto &data = index->Data;
+    std::lock_guard<std::mutex> lock(data->Mu);
+    if (start >= data->Pts.size())
+        return 0;
+    const size_t count = std::min(capacity, data->Pts.size() - start);
+    auto key = std::lower_bound(data->Keyframes.begin(), data->Keyframes.end(), static_cast<int64_t>(start));
+    for (size_t i = 0; i < count; ++i) {
+        pts[i] = data->Pts[start + i];
+        keys[i] = key != data->Keyframes.end() && *key == static_cast<int64_t>(start + i);
+        if (keys[i])
+            ++key;
+    }
+    return count;
+}
+
+extern "C" int bs_partial_index_append(bs_partial_index *index, size_t start, const int64_t *pts,
+                                       size_t count, const int64_t *keys, size_t key_count) {
+    return Guard(nullptr, 0, [&]() -> int {
+        const auto &data = index->Data;
+        std::lock_guard<std::mutex> lock(data->Mu);
+        if (data->Pts.size() != start)
+            return BS_ERR;
+        data->Pts.insert(data->Pts.end(), pts, pts + count);
+        data->Keyframes.insert(data->Keyframes.end(), keys, keys + key_count);
+        return BS_OK;
+    });
+}
+
 extern "C" int bs_partial_index_replace(bs_partial_index *index, const int64_t *pts, size_t count,
                                         const int64_t *keys, size_t key_count) {
     return Guard(nullptr, 0, [&]() -> int {
@@ -739,17 +819,33 @@ extern "C" int bs_partial_index_replace(bs_partial_index *index, const int64_t *
 struct bs_stream_audio {
     std::unique_ptr<LWAudioDecoder> decoder;
     AVFrame *frame = nullptr;
+    AVFrame *next_frame = nullptr;
     AVSampleFormat format = AV_SAMPLE_FMT_NONE;
     int channels = 0;
     int sample_rate = 0;
     int offset = 0;
     int64_t preroll = 0;
-    ~bs_stream_audio() { av_frame_free(&frame); }
+    AVRational time_base = {};
+    int64_t first_sample = 0;
+    int64_t packet_anchor = 0;
+    int packet_samples = 0;
+    int64_t packet_pts_offset = 0;
+
+    int64_t FrameSample(const AVFrame *f) const {
+        const auto pts = f->pts == AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts;
+        return pts == AV_NOPTS_VALUE ? pts : av_rescale_q(pts, time_base, AVRational{1, sample_rate});
+    }
+
+    ~bs_stream_audio() {
+        av_frame_free(&frame);
+        av_frame_free(&next_frame);
+    }
 };
 
 extern "C" int bs_stream_audio_open(const char *path, bs_stream_audio **out, bs_audio_props *props,
                                     char *err, size_t err_len) {
     return Guard(err, err_len, [&]() -> int {
+        ScopedAudioProbe probe;
         auto audio = std::make_unique<bs_stream_audio>();
         const std::map<std::string, std::string> options;
         audio->decoder = std::make_unique<LWAudioDecoder>(CreateProbablyUTF8Path(path), -1, 2, options, 0.0);
@@ -766,11 +862,23 @@ extern "C" int bs_stream_audio_open(const char *path, bs_stream_audio **out, bs_
         if (packed != AV_SAMPLE_FMT_U8 && packed != AV_SAMPLE_FMT_S16 &&
             packed != AV_SAMPLE_FMT_S32 && packed != AV_SAMPLE_FMT_FLT && packed != AV_SAMPLE_FMT_DBL)
             throw BestSourceException("unsupported streaming audio sample format");
-        const auto pts = f->pts == AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts;
-        if (pts == AV_NOPTS_VALUE)
+        audio->time_base = AVRational{stream.TimeBase.Num, stream.TimeBase.Den};
+        audio->first_sample = audio->FrameSample(f);
+        if (audio->first_sample == AV_NOPTS_VALUE)
             throw BestSourceException("first audio presentation timestamp is unavailable");
-        audio->preroll = av_rescale_q(pts, AVRational{stream.TimeBase.Num, stream.TimeBase.Den},
-                                     AVRational{1, f->sample_rate});
+        audio->preroll = audio->first_sample;
+        audio->packet_anchor = audio->first_sample + f->nb_samples;
+        audio->next_frame = audio->decoder->GetNextFrame();
+        if (audio->next_frame) {
+            const auto second = audio->FrameSample(audio->next_frame);
+            if (second != AV_NOPTS_VALUE) {
+                // Codec priming may shorten the first decoded frame while its
+                // PTS still describes the full packet. Keep sample zero on the
+                // sequential decoder's origin when seeking to later packets.
+                audio->packet_pts_offset = second - audio->packet_anchor;
+                audio->packet_samples = audio->next_frame->nb_samples;
+            }
+        }
         if (stream.NumSamples <= 0)
             throw BestSourceException("audio stream duration is unavailable");
         *props = {};
@@ -787,6 +895,44 @@ extern "C" int bs_stream_audio_open(const char *path, bs_stream_audio **out, bs_
 }
 
 extern "C" void bs_stream_audio_close(bs_stream_audio *audio) { delete audio; }
+
+extern "C" int bs_stream_audio_seek(bs_stream_audio *audio, int64_t target, char *err, size_t err_len) {
+    return Guard(err, err_len, [&]() -> int {
+        const AVRational samples = {1, audio->sample_rate};
+        const int preroll = std::max(audio->decoder->GetSeekPreroll(), audio->sample_rate / 5);
+        const int64_t seek = std::max(audio->first_sample, target - preroll);
+        if (!audio->decoder->Seek(av_rescale_q(seek, samples, audio->time_base), true))
+            throw BestSourceException("cannot seek the audio stream");
+        av_frame_free(&audio->frame);
+        av_frame_free(&audio->next_frame);
+        audio->offset = 0;
+        audio->preroll = 0;
+        audio->decoder->SetFrameNumber(0, 0);
+        audio->frame = audio->decoder->GetNextFrame();
+        if (!audio->frame)
+            return BS_OK;
+
+        int64_t start = audio->FrameSample(audio->frame);
+        if (start == AV_NOPTS_VALUE)
+            throw BestSourceException("seeked audio presentation timestamp is unavailable");
+        if (start > audio->first_sample) {
+            start -= audio->packet_pts_offset;
+            // Matroska can round both anchor and seeked PTS to milliseconds.
+            // Recover the sample position when the packet size is consistent.
+            const auto tick = av_rescale_q(1, audio->time_base, samples);
+            const int packet_samples = audio->packet_samples;
+            if (tick > 1 && packet_samples > 0 && audio->frame->nb_samples == packet_samples) {
+                const int64_t from_anchor = std::max<int64_t>(0, start - audio->packet_anchor);
+                const int64_t snapped = ((from_anchor + packet_samples / 2) /
+                                        packet_samples) * packet_samples + audio->packet_anchor;
+                if (std::abs(snapped - start) <= tick)
+                    start = snapped;
+            }
+        }
+        audio->preroll = start - target;
+        return BS_OK;
+    });
+}
 
 extern "C" int bs_stream_audio_read(bs_stream_audio *audio, uint8_t *dst, size_t frames,
                                     size_t *written, char *err, size_t err_len) {
@@ -828,7 +974,12 @@ extern "C" int bs_stream_audio_read(bs_stream_audio *audio, uint8_t *dst, size_t
             audio->offset += static_cast<int>(count);
             if (audio->offset == f->nb_samples && *written < frames) {
                 av_frame_free(&audio->frame);
-                audio->frame = audio->decoder->GetNextFrame();
+                if (audio->next_frame) {
+                    audio->frame = audio->next_frame;
+                    audio->next_frame = nullptr;
+                } else {
+                    audio->frame = audio->decoder->GetNextFrame();
+                }
                 audio->offset = 0;
             }
         }

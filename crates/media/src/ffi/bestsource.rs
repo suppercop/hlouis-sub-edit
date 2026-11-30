@@ -210,6 +210,17 @@ impl StreamingAudio {
         &self.info
     }
 
+    /// Seeks to a sample on the container timeline and primes the decoder before that sample.
+    pub fn seek(&mut self, frame: u64) -> Result<(), MediaError> {
+        let frame = i64::try_from(frame).map_err(|_| MediaError::InvalidMetadata)?;
+        let mut err = [0; ERR_LEN];
+        // SAFETY: the decoder is exclusively owned and the error buffer is writable.
+        let rc = unsafe {
+            sys::bs_stream_audio_seek(self.handle.as_ptr(), frame, err.as_mut_ptr(), err.len())
+        };
+        map_rc(rc, &err)
+    }
+
     pub fn read(&mut self, frames: usize, out: &mut Vec<u8>) -> Result<usize, MediaError> {
         let stride = self.info.frame_bytes();
         out.resize(
@@ -244,6 +255,35 @@ impl Drop for StreamingAudio {
     }
 }
 
+pub(crate) fn verify_video_meta(
+    path: &Path,
+    track: i32,
+) -> Result<(u32, u32, crate::verify_scheduler::VideoCodecClass), MediaError> {
+    let path = c_path(path)?;
+    let (mut width, mut height, mut codec) = (0, 0, std::ptr::null());
+    let mut err = [0; ERR_LEN];
+    // SAFETY: all pointer arguments refer to live inputs and output buffers.
+    let rc = unsafe {
+        sys::bs_verify_video_meta(
+            path.as_ptr(),
+            track,
+            &raw mut width,
+            &raw mut height,
+            &raw mut codec,
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    map_rc(rc, &err)?;
+    // SAFETY: a successful probe returns a static NUL-terminated FFmpeg codec name.
+    let codec = unsafe { std::ffi::CStr::from_ptr(codec) }.to_string_lossy();
+    Ok((
+        width.max(0).cast_unsigned(),
+        height.max(0).cast_unsigned(),
+        crate::verify_scheduler::VideoCodecClass::from_codec_name(&codec),
+    ))
+}
+
 struct RawPartialIndex(NonNull<sys::bs_partial_index>);
 
 // SAFETY: the C++ `bs_partial_index` guards all mutable state (`Pts` and `Keyframes`) with an
@@ -272,6 +312,44 @@ impl PartialIndex {
         let nn = NonNull::new(ptr)
             .ok_or_else(|| MediaError::BestSource("failed to allocate partial index".to_owned()))?;
         Ok(Self(Arc::new(RawPartialIndex(nn))))
+    }
+
+    pub(crate) fn read_batch(&self, start: usize, batch: &mut Vec<(i64, bool)>) {
+        let mut pts = [0; 512];
+        let mut keys = [0; 512];
+        // SAFETY: both output arrays are writable for the supplied capacity.
+        let count = unsafe {
+            sys::bs_partial_index_read(
+                self.as_ptr(),
+                start,
+                pts.as_mut_ptr(),
+                keys.as_mut_ptr(),
+                pts.len(),
+            )
+        };
+        batch.clear();
+        batch.extend((0..count).map(|i| (pts[i], keys[i] != 0)));
+    }
+
+    pub(crate) fn append(&self, start: usize, pts: &[i64], keys: &[i64]) -> Result<(), MediaError> {
+        // SAFETY: both slices are live through the call, and the shim holds its index mutex.
+        let rc = unsafe {
+            sys::bs_partial_index_append(
+                self.as_ptr(),
+                start,
+                pts.as_ptr(),
+                pts.len(),
+                keys.as_ptr(),
+                keys.len(),
+            )
+        };
+        if rc == sys::BS_OK {
+            Ok(())
+        } else {
+            Err(MediaError::BestSource(
+                "cannot extend the verified frame prefix".to_owned(),
+            ))
+        }
     }
 
     pub(crate) fn replace(&self, pts: &[i64], keys: &[i64]) -> Result<(), MediaError> {

@@ -138,6 +138,10 @@ impl EditorApp {
                 "no native video backend is available in this build".to_owned(),
             ));
         };
+        factory.set_video_index_preferences(
+            self.shell.settings.video.idle_preindex_siblings,
+            self.shell.settings.video.index_cache_max_mb,
+        );
         let video = factory
             .open_video(path, ctx, ass_text)
             .map_err(AppError::Media)?;
@@ -1145,27 +1149,25 @@ impl EditorApp {
             .as_ref()
             .is_some_and(playback::PlaybackController::is_playing)
             || self.transport.audio_running;
-        if self.shell.video_indexing_progress.is_some() {
-            let has_ui_input = is_playing
-                || self.shell.last_video_action.is_some()
-                || self.shell.last_audio_action.is_some()
-                || ctx.input(|i| {
-                    i.events.iter().any(|e| {
-                        matches!(
-                            e,
-                            egui::Event::PointerMoved(_)
-                                | egui::Event::PointerButton { .. }
-                                | egui::Event::Key { .. }
-                                | egui::Event::Text(_)
-                                | egui::Event::Ime(_)
-                                | egui::Event::MouseWheel { .. }
-                                | egui::Event::Touch { .. }
-                        )
-                    })
-                });
-            if has_ui_input {
-                self.maybe_note_activity(clock.now_ns());
-            }
+        let has_ui_input = is_playing
+            || self.shell.last_video_action.is_some()
+            || self.shell.last_audio_action.is_some()
+            || ctx.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::PointerMoved(_)
+                            | egui::Event::PointerButton { .. }
+                            | egui::Event::Key { .. }
+                            | egui::Event::Text(_)
+                            | egui::Event::Ime(_)
+                            | egui::Event::MouseWheel { .. }
+                            | egui::Event::Touch { .. }
+                    )
+                })
+            });
+        if has_ui_input {
+            self.maybe_note_activity(clock.now_ns());
         }
     }
 
@@ -1196,6 +1198,7 @@ impl EditorApp {
         {
             self.stop_audio_only();
         }
+        self.video.set_playing(playing);
         self.transport.was_playing = playing;
 
         // Audio-only playback ended by itself.
@@ -1205,7 +1208,7 @@ impl EditorApp {
                 self.shell.audio.play_cursor_ms = Some(pos);
                 // Aegisub 3.5.1: never jump or page-scroll the audio view during playback.
                 ctx.request_repaint();
-            } else {
+            } else if !self.audio.as_ref().is_some_and(|a| a.play_pending()) {
                 self.transport.audio_running = false;
                 self.shell.audio.play_cursor_ms = None;
                 self.shell.audio.user_scrolled_during_playback = false;

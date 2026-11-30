@@ -85,6 +85,8 @@ pub trait VideoProvider {
     }
     /// Reports foreground interaction to the background verifier.
     fn note_activity(&mut self) {}
+    /// Reports whether the transport is playing video.
+    fn set_playing(&mut self, _playing: bool) {}
     /// Integer-nanosecond presentation timeline when available (stage-1 packet or stage-2 verified).
     fn time_map(&self) -> Option<&keyframes::FrameTimeMap> {
         None
@@ -144,6 +146,10 @@ pub trait AudioProvider {
     fn play(&mut self, _start_ms: i64, _end_ms: i64) {}
     /// Stops audible playback.
     fn stop(&mut self) {}
+    /// Whether playback is waiting for the first decoded audio block.
+    fn play_pending(&self) -> bool {
+        false
+    }
     /// Current playback position in ms while audible playback is running, else `None`.
     fn position_ms(&self) -> Option<i64> {
         None
@@ -171,6 +177,8 @@ pub trait AudioProvider {
 
 /// Creates native (or any other) media providers on demand; implemented by the platform layer.
 pub trait MediaFactory {
+    /// Applies the video cache preferences before opening a source.
+    fn set_video_index_preferences(&mut self, _preindex: bool, _max_mb: u64) {}
     /// Starts opening `path` as a video (returns immediately; readiness arrives as events).
     fn open_video(
         &mut self,

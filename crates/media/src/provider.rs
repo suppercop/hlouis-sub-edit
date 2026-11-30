@@ -279,7 +279,7 @@ pub struct HybridOptions {
     pub instant_open: bool,
     /// Shared native open cancellation token, including background passes.
     /// Foreground input timestamps shared with an isolated verifier.
-    pub activity: Option<Arc<Mutex<Option<Instant>>>>,
+    pub activity: Option<Arc<crate::verify_scheduler::VerifyActivity>>,
     pub cancel: Option<Arc<AtomicBool>>,
     /// Priority of the indexing thread.
     pub priority: ThreadPriority,
@@ -376,7 +376,7 @@ pub struct HybridVideo {
     verified_timeline_matches: bool,
     verified_frame_numbers_match: bool,
     packet_pending: Option<Receiver<Result<PacketScan, MediaError>>>,
-    activity: Arc<Mutex<Option<Instant>>>,
+    activity: Arc<crate::verify_scheduler::VerifyActivity>,
     video_pending: Option<Receiver<Result<BestSourceProvider, MediaError>>>,
     audio_pending: Option<Receiver<AudioResult>>,
     audio: Option<BestSourceAudio>,
@@ -458,12 +458,12 @@ impl HybridVideo {
         let activity = opts
             .activity
             .clone()
-            .unwrap_or_else(|| Arc::new(Mutex::new(None)));
+            .unwrap_or_else(|| Arc::new(crate::verify_scheduler::VerifyActivity::default()));
         let (vtx, vrx) = mpsc::channel();
         let (atx, arx) = mpsc::channel();
         let worker = spawn_index_worker(WorkerArgs {
             path: path.to_path_buf(),
-            verify_threads: verification_threads(active.info(), bs_opts.threads),
+
             bs_opts,
             audio_opts,
             index_audio: opts.index_audio,
@@ -539,8 +539,7 @@ impl HybridVideo {
                             audio_opts: audio_opts.clone(),
                             index_audio: true,
                             packet: None,
-                            activity: Arc::new(Mutex::new(None)),
-                            verify_threads: 0,
+                            activity: Arc::new(crate::verify_scheduler::VerifyActivity::default()),
                             isolate: false,
                             skip_audio: false,
                             priority: opts.priority,
@@ -566,7 +565,7 @@ impl HybridVideo {
             verified_frame_numbers_match: true,
             verified_timeline_matches: false,
             packet_pending: None,
-            activity: Arc::new(Mutex::new(None)),
+            activity: Arc::new(crate::verify_scheduler::VerifyActivity::default()),
             video_pending: None,
             audio_pending,
             audio,
@@ -645,9 +644,9 @@ impl HybridVideo {
         self.verified_timeline_matches
     }
 
-    /// The verifier yields briefly while foreground interaction is recent.
+    /// Reports foreground interaction to the verification scheduler.
     pub fn note_activity(&self) {
-        *self.activity.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+        self.activity.note();
     }
 
     /// Whether background indexing (video or audio) is still running.
@@ -977,8 +976,8 @@ struct WorkerArgs {
     audio_opts: BestSourceOptions,
     index_audio: bool,
     packet: Option<(i32, mpsc::Sender<Result<PacketScan, MediaError>>)>,
-    activity: Arc<Mutex<Option<Instant>>>,
-    verify_threads: i32,
+    activity: Arc<crate::verify_scheduler::VerifyActivity>,
+
     isolate: bool,
     skip_audio: bool,
     priority: ThreadPriority,
@@ -1029,21 +1028,6 @@ fn run_audio_phase(args: &WorkerArgs) {
     }
 }
 
-fn verification_threads(info: &VideoInfo, configured: i32) -> i32 {
-    let logical = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
-    let policy = crate::verify_scheduler::recommended_verify_threads(
-        info.width,
-        info.height,
-        crate::verify_scheduler::VideoCodecClass::Other,
-        logical,
-    );
-    if configured > 0 {
-        configured.min(policy).max(1)
-    } else {
-        policy
-    }
-}
-
 fn run_video_phase(args: &WorkerArgs) -> Option<Result<BestSourceProvider, MediaError>> {
     if args.vtx.is_none() || args.bg_cancel.load(Ordering::Relaxed) {
         return None;
@@ -1056,8 +1040,8 @@ fn run_video_phase(args: &WorkerArgs) -> Option<Result<BestSourceProvider, Media
             &args.bs_opts,
             args.partial.as_ref(),
             &args.bg_cancel,
-            args.verify_threads,
             &args.activity,
+            || false,
             on_progress,
         )
     } else {

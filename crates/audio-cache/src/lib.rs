@@ -140,6 +140,7 @@ struct BlockSlot<S: PcmSample> {
     on_disk: bool,
     spilled_bytes: usize,
     last_used: u64,
+    revision: u64,
 }
 
 struct CacheInner<S: PcmSample> {
@@ -226,6 +227,7 @@ impl<S: PcmSample> AudioCache<S> {
                 on_disk: false,
                 spilled_bytes: 0,
                 last_used: 0,
+                revision: 0,
             });
         }
 
@@ -303,27 +305,56 @@ impl<S: PcmSample> AudioCache<S> {
     /// # Errors
     /// Returns [`AudioCacheError::LockPoisoned`] if the lock is poisoned.
     pub fn has_range(&self, start_frame: u64, frame_count: usize) -> Result<bool, AudioCacheError> {
-        if frame_count == 0 {
-            return Ok(true);
-        }
-        let total = self.total_frames.load(Ordering::Relaxed);
-        if start_frame >= total {
-            return Ok(false);
-        }
-        let end_frame = start_frame.saturating_add(frame_count as u64).min(total);
-        let bf = self.config.block_frames as u64;
-        let first_block = usize::try_from(start_frame / bf).unwrap_or(usize::MAX);
-        let last_block = usize::try_from((end_frame - 1) / bf).unwrap_or(usize::MAX);
         let inner = self
             .inner
             .read()
             .map_err(|_| AudioCacheError::LockPoisoned)?;
-        Ok((first_block..=last_block).all(|b| {
-            inner
-                .slots
-                .get(b)
-                .is_some_and(|s| s.state != BlockState::Empty)
-        }))
+        Ok(self.range_is_cached(&inner, start_frame, frame_count))
+    }
+
+    /// Checks for cached PCM without waiting for an in-progress cache write or spill.
+    #[must_use]
+    pub fn try_has_range(&self, start_frame: u64, frame_count: usize) -> bool {
+        self.inner
+            .try_read()
+            .is_ok_and(|inner| self.range_is_cached(&inner, start_frame, frame_count))
+    }
+
+    fn range_is_cached(&self, inner: &CacheInner<S>, start_frame: u64, frame_count: usize) -> bool {
+        if frame_count == 0 {
+            return true;
+        }
+        if start_frame >= inner.total_frames {
+            return false;
+        }
+        let end_frame = start_frame
+            .saturating_add(frame_count as u64)
+            .min(inner.total_frames);
+        let bf = self.config.block_frames as u64;
+        let first_block = usize::try_from(start_frame / bf).unwrap_or(usize::MAX);
+        let last_block = usize::try_from((end_frame - 1) / bf).unwrap_or(usize::MAX);
+        inner
+            .slots
+            .get(first_block..=last_block)
+            .is_some_and(|slots| slots.iter().all(|slot| slot.state != BlockState::Empty))
+    }
+
+    /// Latest PCM write intersecting a range. Spill reads do not change it.
+    pub fn range_revision(&self, start: u64, end: u64) -> Result<u64, AudioCacheError> {
+        let inner = self
+            .inner
+            .read()
+            .map_err(|_| AudioCacheError::LockPoisoned)?;
+        let bf = self.config.block_frames as u64;
+        let first = usize::try_from(start / bf).unwrap_or(usize::MAX);
+        let past_last = usize::try_from(end.div_ceil(bf))
+            .unwrap_or(usize::MAX)
+            .min(inner.slots.len());
+        Ok(inner
+            .slots
+            .get(first..past_last)
+            .and_then(|slots| slots.iter().map(|slot| slot.revision).max())
+            .unwrap_or(0))
     }
 
     /// Current RAM bytes occupied by cached PCM blocks.
@@ -381,11 +412,11 @@ impl<S: PcmSample> AudioCache<S> {
         if state == BlockState::Empty {
             return Ok(false);
         }
-        let tick = self.touch_clock.fetch_add(1, Ordering::Relaxed);
         let mut inner = self
             .inner
             .write()
             .map_err(|_| AudioCacheError::LockPoisoned)?;
+        let tick = self.touch_clock.fetch_add(1, Ordering::Relaxed);
 
         if block_index >= inner.slots.len() {
             inner.slots.resize_with(block_index + 1, || BlockSlot {
@@ -394,6 +425,7 @@ impl<S: PcmSample> AudioCache<S> {
                 on_disk: false,
                 spilled_bytes: 0,
                 last_used: 0,
+                revision: 0,
             });
         }
         if state == BlockState::Provisional && inner.slots[block_index].state == BlockState::Exact {
@@ -438,6 +470,7 @@ impl<S: PcmSample> AudioCache<S> {
         inner.slots[block_index].data = Some(samples);
         inner.slots[block_index].state = state;
         inner.slots[block_index].last_used = tick;
+        inner.slots[block_index].revision = tick;
         inner.ram_bytes += added_bytes;
 
         if state == BlockState::Exact {
@@ -695,6 +728,19 @@ mod tests {
             AudioCache::<i16>::new(AudioCacheConfig::new(48_000, 2, ep_frames, ep_bytes))
                 .expect("ep");
         assert!(ep_cache.metadata_overhead_bytes() * 100 < ep_bytes);
+    }
+
+    #[test]
+    fn play_start_cache_probe_skips_an_in_progress_write() {
+        let cfg = AudioCacheConfig::new(48_000, 1, 65_536, 1024 * 1024);
+        let cache = AudioCache::<i16>::new(cfg).expect("cache");
+        cache
+            .put_block(0, vec![1; 65_536].into_boxed_slice())
+            .expect("PCM");
+        let guard = cache.inner.write().expect("simulated spill");
+        assert!(!cache.try_has_range(0, 1));
+        drop(guard);
+        assert!(cache.try_has_range(0, 1));
     }
 
     #[test]

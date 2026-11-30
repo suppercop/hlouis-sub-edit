@@ -64,6 +64,7 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is set"));
     let patched_video = patch_videosource(&bs.join("videosource.cpp"), &out_dir);
+    patch_audio_header(&bs.join("audiosource.h"), &out_dir);
     let patched_audio = patch_audiosource(&bs.join("audiosource.cpp"), &out_dir);
 
     let mut build = cc::Build::new();
@@ -80,6 +81,7 @@ fn main() {
         .define("P2P_SIMD", None)
         .define("XXH_INLINE_ALL", None)
         .define("__STDC_CONSTANT_MACROS", None)
+        .include(&out_dir)
         .include(&bs)
         .include(&p2p)
         .include(&xxh)
@@ -273,6 +275,24 @@ fn patch_d3d11(text: &mut String) {
     );
 }
 
+fn patch_audio_header(audio_header: &Path, out_dir: &Path) {
+    println!("cargo:rerun-if-changed={}", audio_header.display());
+    let mut header = std::fs::read_to_string(audio_header).expect("read audiosource.h");
+    patch_once(
+        &mut header,
+        "    bool SkipFrames(int64_t Count);",
+        "    int GetSeekPreroll() const;\n    bool SkipFrames(int64_t Count);",
+        "audiosource seek preroll",
+    );
+    patch_once(
+        &mut header,
+        "bool Seek(int64_t PTS);",
+        "bool Seek(int64_t PTS, bool UseVideoAnchors = false);",
+        "audiosource streaming seek",
+    );
+    std::fs::write(out_dir.join("audiosource.h"), header).expect("write patched audiosource.h");
+}
+
 fn patch_audiosource(src_path: &Path, out_dir: &Path) -> PathBuf {
     let mut text = std::fs::read_to_string(src_path)
         .expect("read audiosource.cpp")
@@ -297,7 +317,45 @@ fn patch_audiosource(src_path: &Path, out_dir: &Path) -> PathBuf {
         "audiosource dict size check",
     );
     patch_stream_probe(&mut text, "#include \"version.h\"");
+    patch_once(
+        &mut text,
+        "int ProbeStreamInfo(AVFormatContext *format);",
+        "int ProbeAudioStreamInfo(AVFormatContext *format, int track);",
+        "audiosource fast probe declaration",
+    );
+    patch_once(
+        &mut text,
+        "bs_shim_hooks::ProbeStreamInfo(FormatContext)",
+        "bs_shim_hooks::ProbeAudioStreamInfo(FormatContext, TrackNumber)",
+        "audiosource fast probe call",
+    );
+    patch_once(
+        &mut text,
+        "bool LWAudioDecoder::Seek(int64_t PTS)",
+        "bool LWAudioDecoder::Seek(int64_t PTS, bool UseVideoAnchors)",
+        "audiosource streaming seek implementation",
+    );
+    patch_once(
+        &mut text,
+        "    DecodeSuccess = (av_seek_frame(FormatContext, TrackNumber, PTS, AVSEEK_FLAG_BACKWARD) >= 0);",
+        r#"    if (UseVideoAnchors && !strcmp(FormatContext->iformat->name, "matroska,webm")) {
+        for (unsigned i = 0; i < FormatContext->nb_streams; ++i) {
+            const AVStream *Video = FormatContext->streams[i];
+            if (Video->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && !(Video->disposition & AV_DISPOSITION_ATTACHED_PIC)) {
+                const int64_t VideoPTS = av_rescale_q(PTS, FormatContext->streams[TrackNumber]->time_base, Video->time_base);
+                if (av_seek_frame(FormatContext, i, VideoPTS, AVSEEK_FLAG_BACKWARD) >= 0) {
+                    DecodeSuccess = true;
+                    return true;
+                }
+                break;
+            }
+        }
+    }
+    DecodeSuccess = (av_seek_frame(FormatContext, TrackNumber, PTS, AVSEEK_FLAG_BACKWARD) >= 0);"#,
+        "audiosource consult Matroska video cues",
+    );
 
+    text.push_str("\nint LWAudioDecoder::GetSeekPreroll() const {\n    return FormatContext->streams[TrackNumber]->codecpar->seek_preroll;\n}\n");
     let out = out_dir.join("audiosource.cpp");
     std::fs::write(&out, text).expect("write patched audiosource.cpp");
     out

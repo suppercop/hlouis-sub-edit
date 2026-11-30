@@ -120,6 +120,16 @@ impl PartialBatchAccumulator {
         appended
     }
 
+    pub(crate) fn append_into(
+        &self,
+        partial: &crate::PartialIndex,
+        start: usize,
+    ) -> Result<(), crate::MediaError> {
+        let start_key = i64::try_from(start).map_err(|_| crate::MediaError::InvalidMetadata)?;
+        let key_start = self.keys.partition_point(|&key| key < start_key);
+        partial.append(start, &self.pts[start..], &self.keys[key_start..])
+    }
+
     /// Publishes the accumulated prefix into a native [`crate::PartialIndex`].
     pub fn flush_into(&self, partial: &crate::PartialIndex) -> Result<(), crate::MediaError> {
         partial.replace(&self.pts, &self.keys)

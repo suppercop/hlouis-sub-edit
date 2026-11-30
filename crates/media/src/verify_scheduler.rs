@@ -6,7 +6,26 @@
 
 #![forbid(unsafe_code)]
 
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+/// Foreground signals shared with the verification monitor.
+#[derive(Debug, Default)]
+pub struct VerifyActivity(Mutex<(Option<Instant>, bool)>);
+
+impl VerifyActivity {
+    pub fn note(&self) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).0 = Some(Instant::now());
+    }
+
+    pub fn set_playing(&self, playing: bool) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).1 = playing;
+    }
+
+    pub(crate) fn snapshot(&self) -> (Option<Instant>, bool) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
 
 /// System power source reported by the host platform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -110,7 +129,7 @@ pub fn recommended_verify_threads(
 pub struct VerifySchedulerConfig {
     /// Quiet period (no input and not playing) required before entering [`VerifyMode::Idle`].
     pub idle_after: Duration,
-    /// Extra quiet hysteresis after an `Idle -> Active` interruption before re-entering `Idle`.
+    /// Extra quiet hysteresis after leaving `Idle` before re-entering `Idle`.
     pub reboost_hysteresis: Duration,
 }
 
@@ -192,6 +211,7 @@ impl VerifyScheduler {
     /// Returns `Some(new_mode)` only when the mode changed (caller should write
     /// `new_mode.to_wire_byte()` to the helper's `stdin` pipe).
     pub fn evaluate(&mut self, now_ns: u64) -> Option<VerifyMode> {
+        let last_activity = *self.last_activity_ns.get_or_insert(now_ns);
         let target = if self.paused {
             VerifyMode::Paused
         } else if self.playing || self.power == PowerSource::Battery {
@@ -199,9 +219,7 @@ impl VerifyScheduler {
         } else {
             let idle_ns = duration_to_ns(self.config.idle_after);
             let hyst_ns = duration_to_ns(self.config.reboost_hysteresis);
-            let quiet_since_activity = self
-                .last_activity_ns
-                .is_none_or(|t| now_ns.saturating_sub(t) >= idle_ns);
+            let quiet_since_activity = now_ns.saturating_sub(last_activity) >= idle_ns;
             let past_hysteresis = self
                 .last_demotion_ns
                 .is_none_or(|t| now_ns.saturating_sub(t) >= idle_ns.saturating_add(hyst_ns));
@@ -215,7 +233,7 @@ impl VerifyScheduler {
         if target == self.mode {
             return None;
         }
-        if self.mode == VerifyMode::Idle && target == VerifyMode::Active {
+        if self.mode == VerifyMode::Idle {
             self.last_demotion_ns = Some(now_ns);
         }
         self.mode = target;
@@ -278,6 +296,14 @@ mod tests {
     }
 
     #[test]
+    fn fresh_scheduler_waits_for_idle_window() {
+        let mut s = VerifyScheduler::default();
+        assert_eq!(s.evaluate(30_000 * MS), None);
+        assert_eq!(s.evaluate(32_499 * MS), None);
+        assert_eq!(s.evaluate(32_500 * MS), Some(VerifyMode::Idle));
+    }
+
+    #[test]
     fn battery_never_boosts_even_when_idle() {
         let mut s = VerifyScheduler::default();
         s.set_power_source(PowerSource::Battery);
@@ -310,7 +336,9 @@ mod tests {
         s.set_paused(true);
         assert_eq!(s.evaluate(12_600 * MS), Some(VerifyMode::Paused));
         s.set_paused(false);
-        assert_eq!(s.evaluate(12_700 * MS), Some(VerifyMode::Idle));
+        assert_eq!(s.evaluate(12_700 * MS), Some(VerifyMode::Active));
+        assert_eq!(s.evaluate(16_599 * MS), None);
+        assert_eq!(s.evaluate(16_600 * MS), Some(VerifyMode::Idle));
     }
 
     #[test]

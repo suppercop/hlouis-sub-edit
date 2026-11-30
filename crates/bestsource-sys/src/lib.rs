@@ -262,6 +262,30 @@ unsafe extern "C" {
         err: *mut c_char,
         err_len: usize,
     ) -> c_int;
+    pub fn bs_verify_video_meta(
+        path: *const c_char,
+        track: c_int,
+        width: *mut c_int,
+        height: *mut c_int,
+        codec: *mut *const c_char,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    pub fn bs_partial_index_read(
+        index: *const bs_partial_index,
+        start: usize,
+        pts: *mut i64,
+        keys: *mut u8,
+        capacity: usize,
+    ) -> usize;
+    pub fn bs_partial_index_append(
+        index: *mut bs_partial_index,
+        start: usize,
+        pts: *const i64,
+        count: usize,
+        keys: *const i64,
+        key_count: usize,
+    ) -> c_int;
     pub fn bs_partial_index_replace(
         index: *mut bs_partial_index,
         pts: *const i64,
@@ -279,6 +303,12 @@ unsafe extern "C" {
         err_len: usize,
     ) -> c_int;
     pub fn bs_stream_audio_close(audio: *mut bs_stream_audio);
+    pub fn bs_stream_audio_seek(
+        audio: *mut bs_stream_audio,
+        target: i64,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
     pub fn bs_stream_audio_read(
         audio: *mut bs_stream_audio,
         dst: *mut u8,

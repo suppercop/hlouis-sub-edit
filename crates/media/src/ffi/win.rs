@@ -76,21 +76,34 @@ pub(crate) fn enter_process_background() -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     allow_decoder_working_set()?;
-    let state = PROCESS_POWER_THROTTLING_STATE {
-        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
-        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        StateMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    set_process_eco_qos(true)
+}
+
+pub(crate) fn leave_process_background() -> std::io::Result<()> {
+    use windows_sys::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, PROCESS_MODE_BACKGROUND_END, SetPriorityClass,
     };
-    // SAFETY: the helper process pseudo-handle and state are valid for this call.
-    unsafe {
-        SetProcessInformation(
-            GetCurrentProcess(),
-            ProcessPowerThrottling,
-            (&raw const state).cast(),
-            u32::try_from(std::mem::size_of_val(&state)).unwrap_or(0),
-        );
+    // SAFETY: the pseudo-handle is valid for the current helper process.
+    let changed = unsafe {
+        SetPriorityClass(GetCurrentProcess(), PROCESS_MODE_BACKGROUND_END) != 0
+            && SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) != 0
+    };
+    if !changed {
+        return Err(std::io::Error::last_os_error());
     }
-    Ok(())
+    set_process_eco_qos(false)
+}
+
+pub(crate) fn power_source() -> crate::verify_scheduler::PowerSource {
+    use crate::verify_scheduler::PowerSource;
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    let mut status = SYSTEM_POWER_STATUS::default();
+    // SAFETY: status is writable for the duration of the call.
+    if unsafe { GetSystemPowerStatus(&raw mut status) } != 0 && status.ACLineStatus == 1 {
+        PowerSource::Ac
+    } else {
+        PowerSource::Battery
+    }
 }
 
 fn allow_decoder_working_set() -> std::io::Result<()> {
@@ -128,19 +141,32 @@ fn allow_decoder_working_set() -> std::io::Result<()> {
 /// Requests `HighQoS` for the application's process. Individual worker threads can opt into `EcoQoS`.
 #[must_use]
 pub fn set_current_process_high_qos() -> bool {
+    set_process_eco_qos(false).is_ok()
+}
+
+fn set_process_eco_qos(eco: bool) -> std::io::Result<()> {
     let state = PROCESS_POWER_THROTTLING_STATE {
         Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
         ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-        StateMask: 0,
+        StateMask: if eco {
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+        } else {
+            0
+        },
     };
-    // SAFETY: the current process pseudo-handle is valid and the state lives through the call.
-    unsafe {
+    // SAFETY: the process pseudo-handle and state are live through the call.
+    let ok = unsafe {
         SetProcessInformation(
             GetCurrentProcess(),
             ProcessPowerThrottling,
             (&raw const state).cast(),
             u32::try_from(std::mem::size_of_val(&state)).unwrap_or(0),
         ) != 0
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
     }
 }
 
