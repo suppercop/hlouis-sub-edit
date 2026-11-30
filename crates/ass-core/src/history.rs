@@ -2,7 +2,7 @@
 //! and a bounded memory budget.
 
 use crate::AssError;
-use crate::model::{AssEvent, AssStyle, RawSection, ScriptFile, Section};
+use crate::model::{AssEvent, AssStyle, CLEAN_TEXT_NO_CRLF, RawSection, ScriptFile, Section};
 use crate::time::AssTime;
 use std::collections::VecDeque;
 
@@ -148,7 +148,10 @@ impl EditCommand {
                     .and_then(|sec| sec.get_event_mut(*index))
                     .ok_or(AssError::EventIndexOutOfRange(*index))?;
                 after.clone_into(&mut ev.text);
-                ev.raw_line = None;
+                ev.clean_flags &= !CLEAN_TEXT_NO_CRLF;
+                if ev.raw_line.is_some() {
+                    ev.raw_line = None;
+                }
                 Ok(())
             }
             Self::InsertStyle { index, style } => {
@@ -193,11 +196,13 @@ impl EditCommand {
                 Ok(())
             }
             Self::Batch(cmds) => {
+                let saved_endings = script.line_endings.clone();
                 for (applied, cmd) in cmds.iter().enumerate() {
                     if let Err(err) = cmd.apply(script) {
                         for prev in cmds[..applied].iter().rev() {
                             let _ = prev.revert(script);
                         }
+                        script.line_endings = saved_endings;
                         return Err(err);
                     }
                 }
@@ -225,9 +230,11 @@ impl EditCommand {
                 Ok(())
             }
             Self::DeleteEvent { index, event } => {
-                script
-                    .ensure_events_section_mut()
-                    .insert_event(*index, event.clone());
+                let sec = script.ensure_events_section_mut();
+                if *index > sec.event_count() {
+                    return Err(AssError::EventIndexOutOfRange(*index));
+                }
+                sec.insert_event(*index, event.clone());
                 script.line_endings = None;
                 Ok(())
             }
@@ -276,7 +283,10 @@ impl EditCommand {
                     .and_then(|sec| sec.get_event_mut(*index))
                     .ok_or(AssError::EventIndexOutOfRange(*index))?;
                 before.clone_into(&mut ev.text);
-                ev.raw_line = None;
+                ev.clean_flags &= !CLEAN_TEXT_NO_CRLF;
+                if ev.raw_line.is_some() {
+                    ev.raw_line = None;
+                }
                 Ok(())
             }
             Self::InsertStyle { index, .. } => {
@@ -290,9 +300,11 @@ impl EditCommand {
                 Ok(())
             }
             Self::DeleteStyle { index, style } => {
-                script
-                    .ensure_styles_section_mut()
-                    .insert_style(*index, (**style).clone());
+                let sec = script.ensure_styles_section_mut();
+                if *index > sec.style_count() {
+                    return Err(AssError::StyleIndexOutOfRange(*index));
+                }
+                sec.insert_style(*index, (**style).clone());
                 script.line_endings = None;
                 Ok(())
             }
@@ -319,12 +331,14 @@ impl EditCommand {
                 Ok(())
             }
             Self::Batch(cmds) => {
+                let saved_endings = script.line_endings.clone();
                 for (reverted, cmd) in cmds.iter().rev().enumerate() {
                     if let Err(err) = cmd.revert(script) {
                         let start = cmds.len() - reverted;
                         for prev in &cmds[start..] {
                             let _ = prev.apply(script);
                         }
+                        script.line_endings = saved_endings;
                         return Err(err);
                     }
                 }
@@ -353,14 +367,18 @@ impl EditCommand {
                 changes.capacity() * std::mem::size_of::<EventTimeChange>()
             }
             Self::ModifyEvent { before, after, .. } => {
-                event_heap_bytes(before) + event_heap_bytes(after)
+                2 * std::mem::size_of::<AssEvent>()
+                    + event_heap_bytes(before)
+                    + event_heap_bytes(after)
             }
             Self::ModifyEventText { before, after, .. } => before.capacity() + after.capacity(),
             Self::InsertStyle { style, .. } | Self::DeleteStyle { style, .. } => {
-                style_heap_bytes(style)
+                std::mem::size_of::<AssStyle>() + style_heap_bytes(style)
             }
             Self::ModifyStyle { before, after, .. } => {
-                style_heap_bytes(before) + style_heap_bytes(after)
+                2 * std::mem::size_of::<AssStyle>()
+                    + style_heap_bytes(before)
+                    + style_heap_bytes(after)
             }
             Self::SetScriptInfo { key, before, after } => {
                 key.capacity()
@@ -485,9 +503,9 @@ fn invert_permutation(order: &[usize]) -> Result<Vec<usize>, AssError> {
 }
 
 fn event_heap_bytes(ev: &AssEvent) -> usize {
-    ev.style.capacity()
-        + ev.name.capacity()
-        + ev.effect.capacity()
+    ev.style.heap_bytes()
+        + ev.name.heap_bytes()
+        + ev.effect.heap_bytes()
         + ev.text.capacity()
         + ev.raw_line.as_ref().map_or(0, |s| s.len())
 }
@@ -508,9 +526,12 @@ struct HistoryEntry {
 }
 
 /// Memory-bounded command undo/redo stack with consecutive same-line text coalescing.
+///
+/// Uses a single `VecDeque` with a `cursor` index so `undo()` and `redo()` operate strictly
+/// in-place without moving `HistoryEntry` structs between stacks.
 pub struct UndoHistory {
-    undo_stack: VecDeque<HistoryEntry>,
-    redo_stack: Vec<HistoryEntry>,
+    entries: VecDeque<HistoryEntry>,
+    cursor: usize,
     used_bytes: usize,
     max_bytes: usize,
     min_steps: usize,
@@ -534,8 +555,8 @@ impl UndoHistory {
     #[must_use]
     pub fn with_budget(max_bytes: usize, min_steps: usize) -> Self {
         Self {
-            undo_stack: VecDeque::new(),
-            redo_stack: Vec::new(),
+            entries: VecDeque::new(),
+            cursor: 0,
             used_bytes: 0,
             max_bytes: max_bytes.max(1024),
             min_steps: min_steps.max(1),
@@ -572,15 +593,15 @@ impl UndoHistory {
     /// Number of steps currently on the undo stack.
     #[inline]
     #[must_use]
-    pub fn undo_len(&self) -> usize {
-        self.undo_stack.len()
+    pub const fn undo_len(&self) -> usize {
+        self.cursor
     }
 
     /// Number of steps currently on the redo stack.
     #[inline]
     #[must_use]
     pub fn redo_len(&self) -> usize {
-        self.redo_stack.len()
+        self.entries.len().saturating_sub(self.cursor)
     }
 
     /// Approximate tracked memory usage in bytes.
@@ -598,37 +619,45 @@ impl UndoHistory {
         cmd.apply(script)?;
         self.clear_redo();
 
-        if self.coalescing_open
-            && let (
-                Some(last),
-                EditCommand::ModifyEventText {
-                    index,
-                    after: new_after,
-                    ..
-                },
-            ) = (self.undo_stack.back_mut(), &cmd)
-            && let EditCommand::ModifyEventText {
-                index: prev_index,
-                after: prev_after,
-                ..
-            } = &mut last.cmd
-            && *prev_index == *index
-        {
-            let old_bytes = last.bytes;
-            prev_after.clone_from(new_after);
-            let new_bytes = last.cmd.approx_bytes();
-            last.bytes = new_bytes;
-            self.used_bytes = self
-                .used_bytes
-                .saturating_sub(old_bytes)
-                .saturating_add(new_bytes);
-            self.evict_oldest_if_over_budget();
+        let can_coalesce = self.coalescing_open
+            && self.cursor > 0
+            && matches!(
+                (self.entries.get(self.cursor - 1), &cmd),
+                (
+                    Some(HistoryEntry {
+                        cmd: EditCommand::ModifyEventText { index: prev_i, .. },
+                        ..
+                    }),
+                    EditCommand::ModifyEventText { index: new_i, .. }
+                ) if *prev_i == *new_i
+            );
+
+        if can_coalesce {
+            if let EditCommand::ModifyEventText {
+                after: new_after, ..
+            } = cmd
+                && let Some(last) = self.entries.get_mut(self.cursor - 1)
+                && let EditCommand::ModifyEventText {
+                    after: prev_after, ..
+                } = &mut last.cmd
+            {
+                let old_bytes = last.bytes;
+                *prev_after = new_after;
+                let new_bytes = last.cmd.approx_bytes();
+                last.bytes = new_bytes;
+                self.used_bytes = self
+                    .used_bytes
+                    .saturating_sub(old_bytes)
+                    .saturating_add(new_bytes);
+                self.evict_oldest_if_over_budget();
+            }
             return Ok(());
         }
 
         self.coalescing_open = matches!(cmd, EditCommand::ModifyEventText { .. });
         let bytes = cmd.approx_bytes();
-        self.undo_stack.push_back(HistoryEntry { cmd, bytes });
+        self.entries.push_back(HistoryEntry { cmd, bytes });
+        self.cursor = self.entries.len();
         self.used_bytes = self.used_bytes.saturating_add(bytes);
         self.evict_oldest_if_over_budget();
         Ok(())
@@ -638,16 +667,14 @@ impl UndoHistory {
     ///
     /// # Errors
     /// Returns an [`AssError`] if reverting the command fails on `script`.
+    #[inline]
     pub fn undo(&mut self, script: &mut ScriptFile) -> Result<bool, AssError> {
         self.coalescing_open = false;
-        let Some(entry) = self.undo_stack.pop_back() else {
+        if self.cursor == 0 {
             return Ok(false);
-        };
-        if let Err(err) = entry.cmd.revert(script) {
-            self.undo_stack.push_back(entry);
-            return Err(err);
         }
-        self.redo_stack.push(entry);
+        self.entries[self.cursor - 1].cmd.revert(script)?;
+        self.cursor -= 1;
         Ok(true)
     }
 
@@ -655,29 +682,31 @@ impl UndoHistory {
     ///
     /// # Errors
     /// Returns an [`AssError`] if re-applying the command fails on `script`.
+    #[inline]
     pub fn redo(&mut self, script: &mut ScriptFile) -> Result<bool, AssError> {
         self.coalescing_open = false;
-        let Some(entry) = self.redo_stack.pop() else {
+        if self.cursor >= self.entries.len() {
             return Ok(false);
-        };
-        if let Err(err) = entry.cmd.apply(script) {
-            self.redo_stack.push(entry);
-            return Err(err);
         }
-        self.undo_stack.push_back(entry);
+        self.entries[self.cursor].cmd.apply(script)?;
+        self.cursor += 1;
         Ok(true)
     }
 
+    #[inline]
     fn clear_redo(&mut self) {
-        for entry in self.redo_stack.drain(..) {
-            self.used_bytes = self.used_bytes.saturating_sub(entry.bytes);
+        while self.entries.len() > self.cursor {
+            if let Some(entry) = self.entries.pop_back() {
+                self.used_bytes = self.used_bytes.saturating_sub(entry.bytes);
+            }
         }
     }
 
     fn evict_oldest_if_over_budget(&mut self) {
         let floor = self.min_steps.max(1);
-        while self.used_bytes > self.max_bytes && self.undo_stack.len() > floor {
-            if let Some(oldest) = self.undo_stack.pop_front() {
+        while self.used_bytes > self.max_bytes && self.cursor > floor {
+            if let Some(oldest) = self.entries.pop_front() {
+                self.cursor -= 1;
                 self.used_bytes = self.used_bytes.saturating_sub(oldest.bytes);
             }
         }

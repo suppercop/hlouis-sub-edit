@@ -1,7 +1,7 @@
 use ass_core::ScriptFile;
 use criterion::{Criterion, criterion_group, criterion_main};
 use edit_ops::{
-    CpsOptions, SortKey, delete_selected, event_metrics, paste_lines, stable_sort,
+    CpsOptions, SortKey, copy_lines, delete_selected, event_metrics, paste_lines, stable_sort,
     stable_sort_in_place,
 };
 use std::fmt::Write as _;
@@ -45,6 +45,7 @@ fn bench_edit_ops(c: &mut Criterion) {
     let script = build_20k_script();
     let clip_5k = build_5k_clipboard();
     let del_10k: Vec<usize> = (0..20_000).step_by(2).collect();
+    let copy_5k: Vec<usize> = (0..5_000).collect();
 
     c.bench_function("edit_ops_sort_20k_by_start_in_place", |b| {
         b.iter_batched_ref(
@@ -86,6 +87,13 @@ fn bench_edit_ops(c: &mut Criterion) {
                 sum += event_metrics(ev, opts).cps;
             }
             black_box(sum);
+        });
+    });
+
+    c.bench_function("edit_ops_copy_5000_lines", |b| {
+        b.iter(|| {
+            let s = copy_lines(black_box(&script), black_box(&copy_5k)).expect("copy");
+            black_box(s.len())
         });
     });
 }

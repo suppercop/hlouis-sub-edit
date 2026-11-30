@@ -19,6 +19,14 @@ fn bench_script_props(c: &mut Criterion) {
             black_box(dec);
         });
     });
+
+    c.bench_function("script_props_untouched_noop", |b| {
+        let props = ScriptProperties::from_script(&script);
+        b.iter(|| {
+            let edit = props.build_edit(black_box(&script)).expect("edit");
+            black_box(edit);
+        });
+    });
 }
 
 criterion_group!(benches, bench_script_props);

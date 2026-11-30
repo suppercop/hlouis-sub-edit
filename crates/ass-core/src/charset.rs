@@ -17,10 +17,45 @@ pub struct DetectedEncoding {
     pub had_errors: bool,
 }
 
+fn decode_utf32_bom(
+    rest: &[u8],
+    little_endian: bool,
+    name: &'static str,
+) -> (String, DetectedEncoding) {
+    let mut out = String::with_capacity(rest.len() / 4 + 1);
+    let mut had_errors = false;
+    let (chunks, rem) = rest.as_chunks::<4>();
+    for &chunk in chunks {
+        let cp = if little_endian {
+            u32::from_le_bytes(chunk)
+        } else {
+            u32::from_be_bytes(chunk)
+        };
+        if let Some(ch) = char::from_u32(cp) {
+            out.push(ch);
+        } else {
+            out.push('\u{FFFD}');
+            had_errors = true;
+        }
+    }
+    if !rem.is_empty() {
+        out.push('\u{FFFD}');
+        had_errors = true;
+    }
+    (
+        out,
+        DetectedEncoding {
+            name,
+            has_bom: true,
+            had_errors,
+        },
+    )
+}
+
 /// Decodes raw subtitle bytes into UTF-8 text and reports the detected encoding.
 ///
 /// Detection order:
-/// 1. Explicit BOM (`UTF-8`, `UTF-16LE`, `UTF-16BE`).
+/// 1. Explicit BOM (`UTF-8`, `UTF-32LE`, `UTF-32BE`, `UTF-16LE`, `UTF-16BE`).
 /// 2. Valid UTF-8 without BOM.
 /// 3. Heuristic detection via `chardetng` (covering CP1252, Shift-JIS, GB18030, Windows-1258, etc.),
 ///    with a Vietnamese Windows-1258 disambiguation check for short 1-3 word lines.
@@ -39,28 +74,13 @@ pub fn decode_bytes(bytes: &[u8]) -> (String, DetectedEncoding) {
             },
         );
     }
-    // Check UTF-32LE BOM before UTF-16LE BOM so `[0xFF, 0xFE, 0x00, 0x00]` is not misdecoded as
-    // NUL-interleaved UTF-16LE.
-    if bytes.starts_with(&[0xFF, 0xFE, 0x00, 0x00]) && bytes.len().is_multiple_of(4) {
-        let mut out = String::with_capacity(bytes.len() / 4);
-        let mut had_errors = false;
-        for &chunk in bytes[4..].as_chunks::<4>().0 {
-            let cp = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            if let Some(ch) = char::from_u32(cp) {
-                out.push(ch);
-            } else {
-                out.push('\u{FFFD}');
-                had_errors = true;
-            }
-        }
-        return (
-            out,
-            DetectedEncoding {
-                name: "UTF-32LE",
-                has_bom: true,
-                had_errors,
-            },
-        );
+    // Check UTF-32LE / UTF-32BE BOMs before UTF-16 BOMs so `[0xFF, 0xFE, 0x00, 0x00]` and
+    // `[0x00, 0x00, 0xFE, 0xFF]` are not misdecoded as UTF-16.
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE, 0x00, 0x00]) {
+        return decode_utf32_bom(rest, true, "UTF-32LE");
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0x00, 0x00, 0xFE, 0xFF]) {
+        return decode_utf32_bom(rest, false, "UTF-32BE");
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         let (cow, had_errors) = UTF_16LE.decode_without_bom_handling(rest);
@@ -256,7 +276,9 @@ fn looks_like_windows_1258(bytes: &[u8]) -> bool {
     if valid_viet_tokens >= 1 && invalid_viet_tokens == 0 && cp1252_western_marker == 0 {
         return true;
     }
-    if valid_viet_tokens >= 2 && valid_viet_tokens > invalid_viet_tokens * 2 {
+    if valid_viet_tokens >= 2
+        && valid_viet_tokens > (invalid_viet_tokens + cp1252_western_marker) * 2
+    {
         return true;
     }
     has_dong_currency && cp1252_western_marker == 0 && invalid_viet_tokens == 0
@@ -514,6 +536,26 @@ mod tests {
         assert_eq!(big_text, sample);
         assert_eq!(big_enc.name, "UTF-16BE");
         assert!(big_enc.has_bom);
+    }
+
+    #[test]
+    fn detects_utf32_be_and_truncated_utf32_with_bom() {
+        let sample = "[Script Info]\nTitle: Hello 日本語";
+        let mut be = vec![0x00, 0x00, 0xFE, 0xFF];
+        for ch in sample.chars() {
+            be.extend_from_slice(&(ch as u32).to_be_bytes());
+        }
+        let (decoded, enc) = decode_bytes(&be);
+        assert_eq!(decoded, sample);
+        assert_eq!(enc.name, "UTF-32BE");
+        assert!(enc.has_bom);
+        assert!(!enc.had_errors);
+
+        be.push(0x00);
+        let (trunc_text, trunc_enc) = decode_bytes(&be);
+        assert_eq!(trunc_enc.name, "UTF-32BE");
+        assert!(trunc_enc.had_errors);
+        assert!(trunc_text.ends_with('\u{FFFD}'));
     }
 
     #[test]

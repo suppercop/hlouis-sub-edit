@@ -55,12 +55,12 @@ pub fn decode_inline_string(raw: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-/// Encodes a string with Aegisub's inline-string escaping (`#`, `,`, `:`, control chars).
+/// Encodes a string with Aegisub's inline-string escaping (`#`, `,`, `:`, `|`, control chars).
 #[must_use]
 pub fn encode_inline_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
-        if ch.is_ascii() && ((ch as u8) < 0x20 || matches!(ch, '#' | ',' | ':' | '\x7F')) {
+        if ch.is_ascii() && ((ch as u8) < 0x20 || matches!(ch, '#' | ',' | ':' | '|' | '\x7F')) {
             let _ = write!(out, "#{:02X}", ch as u8);
         } else {
             out.push(ch);
@@ -97,8 +97,15 @@ pub fn parse_extradata(script: &ScriptFile) -> Vec<ExtradataEntry> {
     out
 }
 
+fn is_data_line(line: &str) -> bool {
+    line.len() >= 5 && line.as_bytes()[..5].eq_ignore_ascii_case(b"Data:")
+}
+
 fn parse_data_line(line: &str) -> Option<ExtradataEntry> {
-    let rest = line.strip_prefix("Data:")?.trim_start();
+    if !is_data_line(line) {
+        return None;
+    }
+    let rest = line[5..].trim_start();
     let (id_str, rest) = rest.split_once(',')?;
     let id = id_str.trim().parse::<u32>().ok()?;
     let (key_raw, val_raw) = rest.split_once(',')?;
@@ -117,6 +124,31 @@ fn parse_data_line(line: &str) -> Option<ExtradataEntry> {
         kind,
         value,
     })
+}
+
+/// Returns the byte length of a valid leading `{=<id1>=<id2>...}` extradata prefix without
+/// heap allocations (or `0` if `text` does not begin with a valid extradata prefix).
+#[inline]
+#[must_use]
+pub fn event_extradata_prefix_len(text: &str) -> usize {
+    let Some(after_open) = text.strip_prefix("{=") else {
+        return 0;
+    };
+    let Some(close_idx) = after_open.find('}') else {
+        return 0;
+    };
+    let inner = &after_open[..close_idx];
+    let mut any_id = false;
+    for part in inner.split('=') {
+        if part.is_empty() {
+            continue;
+        }
+        if part.parse::<u32>().is_err() {
+            return 0;
+        }
+        any_id = true;
+    }
+    if any_id { 2 + close_idx + 1 } else { 0 }
 }
 
 /// Extracts leading `{=<id1>=<id2>...}` extradata IDs from an ASS event text and returns
@@ -248,16 +280,21 @@ pub fn write_folds(script: &mut ScriptFile, folds: &[FoldRange]) {
 
     let mut row_add_ids: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
     let mut next_extra_id = max_extra_id;
+    let mut next_fold_id = folds.iter().map(|f| f.id).max().unwrap_or(0);
     let event_count = script
         .events_section()
         .map_or(0, crate::model::EventsSection::event_count);
 
-    for (idx, f) in folds.iter().enumerate() {
+    for f in folds {
         if f.start >= event_count || f.end >= event_count || f.end <= f.start {
             continue;
         }
-        #[allow(clippy::cast_possible_truncation)]
-        let fold_id = if f.id == 0 { (idx as u32) + 1 } else { f.id };
+        let fold_id = if f.id == 0 {
+            next_fold_id = next_fold_id.saturating_add(1);
+            next_fold_id
+        } else {
+            f.id
+        };
         let col_flag = u8::from(f.collapsed);
 
         next_extra_id = next_extra_id.saturating_add(1);
@@ -320,8 +357,17 @@ fn update_extradata_section(script: &mut ScriptFile, kept_entries: &[ExtradataEn
 
     if kept_entries.is_empty() {
         if let Some(idx) = existing_sec_idx {
-            script.sections.remove(idx);
-            script.line_endings = None;
+            let has_non_data = matches!(
+                &script.sections[idx],
+                Section::Unknown(raw) if raw.lines.iter().any(|l| !l.trim().is_empty() && !is_data_line(l))
+            );
+            if !has_non_data {
+                script.sections.remove(idx);
+                script.line_endings = None;
+            } else if let Section::Unknown(ref mut raw) = script.sections[idx] {
+                raw.lines.retain(|l| !is_data_line(l));
+                script.line_endings = None;
+            }
         }
         return;
     }
@@ -340,10 +386,22 @@ fn update_extradata_section(script: &mut ScriptFile, kept_entries: &[ExtradataEn
     if let Some(idx) = existing_sec_idx
         && let Section::Unknown(ref mut raw) = script.sections[idx]
     {
-        if raw.lines.len() != lines.len() {
+        let mut preserved_non_data: Vec<String> = raw
+            .lines
+            .iter()
+            .filter(|l| !is_data_line(l))
+            .cloned()
+            .collect();
+        let new_lines = if preserved_non_data.is_empty() {
+            lines
+        } else {
+            preserved_non_data.extend(lines);
+            preserved_non_data
+        };
+        if raw.lines.len() != new_lines.len() {
             script.line_endings = None;
         }
-        raw.lines = lines;
+        raw.lines = new_lines;
     } else {
         script.sections.push(Section::Unknown(RawSection {
             header: EXTRADATA_HEADER.to_owned(),
@@ -454,5 +512,43 @@ Data: 10,custom_plugin,ehello#2Cworld
             !out.replace("\r\n", "").contains('\n'),
             "serialized output should not contain bare LF after fold write"
         );
+    }
+
+    #[test]
+    fn fold_id_zero_avoids_collision_and_pipe_is_escaped() {
+        assert_eq!(encode_inline_string("a|b"), "a#7Cb");
+        assert_eq!(decode_inline_string("a#7Cb"), "a|b");
+        assert_eq!(event_extradata_prefix_len("{=1=23}Hello"), 7);
+        assert_eq!(event_extradata_prefix_len("{\\pos(1,2)}Hi"), 0);
+
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        for i in 0..4 {
+            sec.push_event(crate::AssEvent::dialogue(
+                crate::AssTime::from_cs(i * 100),
+                crate::AssTime::from_cs(i * 100 + 50),
+                format!("L{i}"),
+            ));
+        }
+        write_folds(
+            &mut script,
+            &[
+                FoldRange {
+                    id: 0,
+                    start: 0,
+                    end: 3,
+                    collapsed: false,
+                },
+                FoldRange {
+                    id: 1,
+                    start: 1,
+                    end: 2,
+                    collapsed: true,
+                },
+            ],
+        );
+        let extracted = extract_folds(&script);
+        assert_eq!(extracted.len(), 2);
+        assert_ne!(extracted[0].id, extracted[1].id);
     }
 }
