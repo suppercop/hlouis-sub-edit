@@ -102,7 +102,14 @@ fn run_probe(
             typed += 1;
         }
         let frame = Instant::now();
-        harness.step();
+        {
+            let _trace = perf_metrics::frame_trace::span(if active {
+                "frame.active"
+            } else {
+                "frame.other"
+            });
+            harness.step();
+        }
         let frame_time = frame.elapsed();
 
         let mut app = editor.borrow_mut();
@@ -129,20 +136,7 @@ fn run_probe(
             return scrub_probe(&mut app, flags);
         }
         if activity && startup.playback_started && !active && started {
-            anyhow::ensure!(
-                !active_samples.is_empty()
-                    && typed > 0
-                    && app.shell.editbox.text_buf.contains("aaa"),
-                "expected subtitle typing during playback and verification"
-            );
-            active_samples.sort_unstable();
-            println!(
-                "playing + typing during verification: {} UI samples, p50 {:.3}ms, p99 {:.3}ms",
-                active_samples.len(),
-                percentile(&active_samples, 50),
-                percentile(&active_samples, 99)
-            );
-            return Ok(());
+            return print_activity_result(&app, typed, active_samples);
         }
         if warm && startup_ready {
             anyhow::ensure!(
@@ -171,6 +165,31 @@ fn run_probe(
         }
     }
     print_index_result(&editor.borrow(), start, cpu, startup.first_frame, samples)
+}
+
+fn print_activity_result(
+    app: &EditorApp,
+    typed: usize,
+    mut active_samples: Vec<Duration>,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !active_samples.is_empty() && typed > 0 && app.shell.editbox.text_buf.contains("aaa"),
+        "expected subtitle typing during playback and verification"
+    );
+    active_samples.sort_unstable();
+    println!(
+        "playing + typing during verification: {} UI samples, p50 {:.3}ms, p99 {:.3}ms, max {:.3}ms, >16ms {}, >33ms {}",
+        active_samples.len(),
+        percentile(&active_samples, 50),
+        percentile(&active_samples, 99),
+        percentile(&active_samples, 100),
+        active_samples.len() - active_samples.partition_point(|t| *t <= Duration::from_millis(16)),
+        active_samples.len() - active_samples.partition_point(|t| *t <= Duration::from_millis(33)),
+    );
+    if let Some(path) = std::env::var_os("HLOUIS_FRAME_TRACE") {
+        perf_metrics::frame_trace::write(std::io::BufWriter::new(std::fs::File::create(path)?))?;
+    }
+    Ok(())
 }
 
 fn print_index_result(

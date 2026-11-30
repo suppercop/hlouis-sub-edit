@@ -342,13 +342,22 @@ fn spawn_progress_reader(
     thread::Builder::new()
         .name("verify-progress".into())
         .spawn(move || {
-            for line in BufReader::new(output).lines() {
+            let mut lines = BufReader::new(output).lines();
+            while let Some(line) = {
+                let _trace = perf_metrics::frame_trace::span("worker.helper_pipe_read");
+                lines.next()
+            } {
                 if tx.send(line).is_err() {
                     break;
                 }
             }
         })
         .map_err(helper_error)
+}
+
+fn write_mode(input: &mut std::process::ChildStdin, mode: VerifyMode) -> std::io::Result<()> {
+    let _trace = perf_metrics::frame_trace::span("worker.scheduler_pipe_write");
+    input.write_all(&[mode.to_wire_byte()])
 }
 
 fn monitor(
@@ -406,7 +415,7 @@ fn monitor(
         });
         if let Some(mode) = mode
             && status.is_none()
-            && let Err(e) = input.write_all(&[mode.to_wire_byte()])
+            && let Err(e) = write_mode(&mut input, mode)
             && e.kind() != std::io::ErrorKind::BrokenPipe
         {
             return Err(helper_error(e));
@@ -418,6 +427,7 @@ fn monitor(
                 } else if let Some(value) = line.strip_prefix("track ") {
                     track = Some(value.parse().map_err(helper_error)?);
                 } else if line.starts_with(crate::partial_protocol::FRAMES_LINE_PREFIX) {
+                    let _trace = perf_metrics::frame_trace::span("worker.partial_index_merge");
                     let (start_idx, batch) = crate::partial_protocol::decode_frame_batch(&line)
                         .ok_or_else(|| helper_error("malformed frame prefix batch"))?;
                     let start = partial_acc.len();

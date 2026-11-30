@@ -61,6 +61,7 @@ struct GpuPreview {
 impl GpuPreview {
     fn upload(&mut self, frame: &ReadyFrame) {
         let Some(yuv) = &frame.yuv else { return };
+        let _trace = perf_metrics::frame_trace::span("ui.yuv_upload");
         let state = &self.state;
         if !self
             .texture
@@ -83,16 +84,15 @@ impl GpuPreview {
             );
             self.texture = Some((texture, id));
         }
-        if let Some((texture, _)) = &self.texture {
+        if let Some((texture, _)) = &mut self.texture {
             let len_y = yuv.stride as usize * frame.height as usize;
-            let (luma, rest) = frame.rgba.split_at(len_y);
-            let (chroma, overlay) = rest.split_at(len_y / 2);
+            let (luma, chroma) = frame.rgba.split_at(len_y);
             texture.upload(
                 &state.device,
                 &state.queue,
                 [luma, chroma],
                 [yuv.stride; 2],
-                overlay,
+                yuv.overlay.as_ref(),
                 yuv.color,
             );
         }
@@ -182,6 +182,14 @@ impl NativeVideo {
         })
     }
 
+    fn adopt_frame(&mut self, frame: ReadyFrame) {
+        self.handle.release_frame_slots(1);
+        if let Some(buffer) = self.latest.replace(frame).and_then(ReadyFrame::into_buffer) {
+            self.handle.recycle_buffer(buffer);
+        }
+        self.revision += 1;
+    }
+
     fn adopt(&mut self, info: &VideoInfo) -> Option<VideoMeta> {
         let meta = meta_from(info)?;
         self.width = meta.width;
@@ -233,7 +241,10 @@ impl VideoProvider for NativeVideo {
         self.latest
             .as_ref()
             .filter(|frame| frame.yuv.is_none())
-            .map(|f| f.rgba.as_slice())
+            .map(ReadyFrame::software_rgba)
+    }
+    fn frame_image(&self, _frame: u32) -> Option<&Arc<egui::ColorImage>> {
+        self.latest.as_ref()?.preview_image.as_ref()
     }
     fn presented_frame(&self) -> Option<u32> {
         u32::try_from(self.latest.as_ref()?.frame_index).ok()
@@ -271,6 +282,20 @@ impl VideoProvider for NativeVideo {
     }
     fn set_subtitles(&mut self, ass_text: String) {
         let _ = self.handle.send(PlayerCmd::LoadAssMemory(ass_text));
+    }
+    fn set_playback_subtitles(
+        &mut self,
+        script: &ass_core::ScriptFile,
+        edit: Option<(usize, &str)>,
+        reuse_snapshot: bool,
+    ) -> bool {
+        let edit = edit.map(|(index, text)| (index, text.to_owned()));
+        let cmd = if reuse_snapshot {
+            PlayerCmd::EditAssText(edit)
+        } else {
+            PlayerCmd::LoadAssScript(Box::new(script.clone()), edit)
+        };
+        self.handle.send(cmd).is_ok()
     }
     fn poll(&mut self, out: &mut Vec<MediaEvent>) {
         let previous_revision = self.revision;
@@ -353,13 +378,7 @@ impl VideoProvider for NativeVideo {
                     }
                 }
                 PlayerEvent::PlaybackEnded => {}
-                PlayerEvent::Frame(frame) => {
-                    self.handle.release_frame_slots(1);
-                    if let Some(old) = self.latest.replace(frame) {
-                        self.handle.recycle_buffer(old.rgba);
-                    }
-                    self.revision += 1;
-                }
+                PlayerEvent::Frame(frame) => self.adopt_frame(frame),
                 PlayerEvent::AssError(e) => {
                     if self.last_ass_error.as_deref() != Some(e.as_str()) {
                         out.push(MediaEvent::Error(format!("Subtitle rendering: {e}")));

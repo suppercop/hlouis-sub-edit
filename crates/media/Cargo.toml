@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+perf-metrics = { path = "../perf-metrics" }
 bestsource-sys = { path = "../bestsource-sys" }
 ffms2-sys = { path = "../ffms2-sys" }
 keyframes = { path = "../keyframes" }

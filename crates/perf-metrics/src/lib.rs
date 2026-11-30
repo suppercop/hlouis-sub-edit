@@ -9,6 +9,8 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod frame_trace;
+
 use std::fmt::Write as _;
 
 const SUB_BUCKET_BITS: u32 = 4; // 16 linear sub-buckets per power-of-2 octave

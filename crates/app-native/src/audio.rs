@@ -39,7 +39,7 @@ enum Msg {
         priority: Option<Arc<PriorityDecode>>,
     },
     Progress(String),
-    DataChanged,
+    DataChanged(std::ops::Range<u64>),
     Done(u64),
     NoAudio,
     Error(String),
@@ -47,6 +47,7 @@ enum Msg {
 
 struct Loaded {
     cache: Arc<AudioCache<i16>>,
+    spectrum_pcm: spectrum::TilePcmReader,
     pyramid: Pyramid,
     sample_rate: u32,
     total_frames: u64,
@@ -128,6 +129,7 @@ struct AudioBlocks {
 
 impl AudioBlocks {
     fn write(&self, block: usize, pcm: &[i16], state: BlockState) -> Result<bool, String> {
+        let _trace = perf_metrics::frame_trace::span("worker.audio_cache_write");
         let samples = pcm.into();
         let _writer = self
             .write_lock
@@ -342,7 +344,9 @@ fn fill_priority(
     priority: &PriorityDecode,
     decode: &DecodeProgress<'_>,
 ) {
-    let mut audio = None;
+    // Open alongside sequential decoding so the first scrub only has to seek and decode.
+    // This speculative open may fail transiently. Retry on demand and report that failure.
+    let mut audio = StreamingAudio::open(path).ok();
     let mut bytes = Vec::new();
     let mut pcm = Vec::new();
     loop {
@@ -410,7 +414,9 @@ fn fill_priority(
                 blocks.write(block, &pcm, BlockState::Provisional)
             })();
             match result {
-                Ok(true) => decode.send(Msg::DataChanged),
+                Ok(true) => decode.send(Msg::DataChanged(
+                    block as u64 * BLOCK_FRAMES as u64..(block as u64 + 1) * BLOCK_FRAMES as u64,
+                )),
                 Ok(false) => {}
                 Err(e) => {
                     decode.send(Msg::Error(format!(
@@ -438,6 +444,7 @@ fn fill(
     let mut frame = 0u64;
     let mut ready = false;
     let mut block = 0usize;
+    let mut changed_from = 0;
     loop {
         if decode.cancel.load(Ordering::Relaxed) {
             return Ok(());
@@ -481,7 +488,8 @@ fn fill(
             ready = true;
         }
         if block == 1 || block.is_multiple_of(8) {
-            decode.send(Msg::DataChanged);
+            decode.send(Msg::DataChanged(changed_from..frame));
+            changed_from = frame;
         }
         if got < count {
             break;
@@ -489,6 +497,9 @@ fn fill(
     }
     if !ready {
         return Err("audio decoder returned no PCM samples".to_owned());
+    }
+    if changed_from < frame {
+        decode.send(Msg::DataChanged(changed_from..frame));
     }
     decode.send(Msg::Done(frame));
     Ok(())
@@ -576,6 +587,7 @@ impl NativeAudio {
     }
 
     fn poll_pending_play(&mut self) {
+        let _trace = perf_metrics::frame_trace::span("ui.audio_pending");
         let (Some(pending), Some(loaded), Some(output)) =
             (&self.pending_play, &self.loaded, &self.out)
         else {
@@ -605,6 +617,26 @@ impl Drop for NativeAudio {
     }
 }
 
+fn read_mono_samples(
+    cache: &AudioCache<i16>,
+    channels: usize,
+    start: usize,
+    count: usize,
+    scratch: &mut Vec<i16>,
+    out: &mut Vec<i16>,
+) {
+    out.clear();
+    scratch.clear();
+    scratch.resize(count * channels, 0);
+    // Preserve the audio preview contract: unavailable cache reads produce silence.
+    let n = cache.read_frames(start as u64, scratch).unwrap_or(0);
+    for f in scratch.chunks_exact(channels).take(n) {
+        let sum: i32 = f.iter().map(|&s| i32::from(s)).sum();
+        #[allow(clippy::cast_possible_truncation)]
+        out.push((sum / i32::try_from(channels).unwrap_or(1)) as i16);
+    }
+}
+
 impl AudioProvider for NativeAudio {
     fn sample_rate(&self) -> u32 {
         self.loaded.as_ref().map_or(48_000, |l| l.sample_rate)
@@ -618,22 +650,24 @@ impl AudioProvider for NativeAudio {
         })
     }
     fn read_mono_i16(&self, start_sample: usize, count: usize, out: &mut Vec<i16>) {
+        let _trace = perf_metrics::frame_trace::span("ui.audio_cache_read");
         out.clear();
         let Some(l) = &self.loaded else { return };
         self.request_preview(start_sample as u64);
-        let ch = usize::from(self.channels.max(1));
-        let mut sc = self.scratch.borrow_mut();
-        sc.pcm.clear();
-        sc.pcm.resize(count * ch, 0);
-        let n = l
-            .cache
-            .read_frames(start_sample as u64, &mut sc.pcm)
-            .unwrap_or(0);
-        for f in sc.pcm.chunks_exact(ch).take(n) {
-            let sum: i32 = f.iter().map(|&s| i32::from(s)).sum();
-            #[allow(clippy::cast_possible_truncation)]
-            out.push((sum / i32::try_from(ch).unwrap_or(1)) as i16);
-        }
+        read_mono_samples(
+            &l.cache,
+            usize::from(self.channels.max(1)),
+            start_sample,
+            count,
+            &mut self.scratch.borrow_mut().pcm,
+            out,
+        );
+    }
+    fn background_spectrum(&self) -> Option<&spectrum::TilePcmReader> {
+        self.loaded.as_ref().map(|loaded| &loaded.spectrum_pcm)
+    }
+    fn request_spectrum_audio(&self, center_ms: i64) {
+        self.request_preview(self.frames_for_ms(center_ms));
     }
     fn query_peaks_into(
         &self,
@@ -647,6 +681,7 @@ impl AudioProvider for NativeAudio {
             out.resize(width_px, PeakBucket::default());
             return;
         };
+        let _trace = perf_metrics::frame_trace::span("ui.waveform_refresh");
         let span_ms = (end_ms - start_ms).max(1);
         // Columns before time zero stay empty.
         let pad = if start_ms < 0 {
@@ -695,8 +730,26 @@ impl AudioProvider for NativeAudio {
                             "Audio output unavailable ({e}); waveform works but nothing will play"
                         ))),
                     }
+                    let spectrum_pcm = {
+                        let cache = Arc::clone(&cache);
+                        let scratch = Mutex::new(Vec::new());
+                        Arc::new(move |start, count, out: &mut Vec<i16>| {
+                            let _trace =
+                                perf_metrics::frame_trace::span("worker.spectrum_pcm_read");
+                            let mut pcm = scratch.lock().unwrap_or_else(PoisonError::into_inner);
+                            read_mono_samples(
+                                &cache,
+                                usize::from(channels),
+                                start,
+                                count,
+                                &mut pcm,
+                                out,
+                            );
+                        })
+                    };
                     self.loaded = Some(Loaded {
                         cache,
+                        spectrum_pcm,
                         pyramid,
                         sample_rate,
                         total_frames,
@@ -707,20 +760,26 @@ impl AudioProvider for NativeAudio {
                     });
                 }
                 Msg::Progress(s) => out.push(MediaEvent::Status(s)),
-                Msg::DataChanged => {
-                    if let Some(loaded) = &mut self.loaded
-                        && loaded.priority.is_some()
-                    {
-                        loaded.total_frames = loaded.cache.total_frames();
+                Msg::DataChanged(frames) => {
+                    if let Some(loaded) = &mut self.loaded {
+                        if loaded.priority.is_some() {
+                            loaded.total_frames = loaded.cache.total_frames();
+                        }
+                        let sr = u64::from(loaded.sample_rate.max(1));
+                        // Include PCM around each column's center used by the viewport's FFT.
+                        let start = frames.start.saturating_sub(512) * 1_000 / sr;
+                        let end = (frames.end.saturating_add(512) * 1_000).div_ceil(sr);
+                        out.push(MediaEvent::AudioDataChanged {
+                            start_ms: i64::try_from(start).unwrap_or(i64::MAX),
+                            end_ms: i64::try_from(end).unwrap_or(i64::MAX),
+                        });
                     }
-                    out.push(MediaEvent::AudioDataChanged);
                 }
                 Msg::Done(frames) => {
                     if let Some(loaded) = &mut self.loaded {
                         loaded.total_frames = frames;
                         loaded.priority = None;
                     }
-                    out.push(MediaEvent::AudioDataChanged);
                     out.push(MediaEvent::Status("Audio decoded".to_owned()));
                 }
                 Msg::NoAudio => out.push(MediaEvent::Status(
@@ -732,6 +791,7 @@ impl AudioProvider for NativeAudio {
         self.poll_pending_play();
     }
     fn play(&mut self, start_ms: i64, end_ms: i64) {
+        let _trace = perf_metrics::frame_trace::span("ui.audio_play");
         let s = self.frames_for_ms(start_ms);
         let (Some(loaded), Some(output)) = (&self.loaded, &self.out) else {
             return;
@@ -1083,6 +1143,7 @@ mod tests {
             thread: None,
             loaded: Some(Loaded {
                 cache: Arc::clone(&cache),
+                spectrum_pcm: Arc::new(|_, _, out| out.clear()),
                 pyramid,
                 sample_rate: 48_000,
                 total_frames: TOTAL as u64,

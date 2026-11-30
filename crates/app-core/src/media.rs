@@ -54,7 +54,7 @@ pub enum MediaEvent {
     /// Decoded audio is available with this total duration.
     AudioReady { duration_ms: i64 },
     /// More decoded audio became available: redraw waveform/spectrum.
-    AudioDataChanged,
+    AudioDataChanged { start_ms: i64, end_ms: i64 },
     /// Informational progress (indexing %, ETA, provider fallback notices, ...).
     Status(String),
     /// The exact provider switched from D3D11VA to software for this file.
@@ -95,6 +95,10 @@ pub trait VideoProvider {
     fn frame_texture(&self, _frame: u32) -> Option<egui::TextureId> {
         None
     }
+    /// Prepared egui image for software video preview, when available.
+    fn frame_image(&self, _frame: u32) -> Option<&std::sync::Arc<egui::ColorImage>> {
+        None
+    }
     /// Content revision of the pixels returned by [`Self::frame_rgba`] (bump on any change).
     fn revision(&self, frame: u32) -> u64 {
         u64::from(frame) + 1
@@ -118,6 +122,16 @@ pub trait VideoProvider {
     /// renders can be cancelled immediately.
     fn set_subtitles_with_epoch(&mut self, ass_text: String, _epoch: u64) {
         self.set_subtitles(ass_text);
+    }
+    /// Hands off playback subtitles to a worker. The previous full snapshot can be reused
+    /// for an edit-box text amend when `reuse_snapshot` is true.
+    fn set_playback_subtitles(
+        &mut self,
+        _script: &ass_core::ScriptFile,
+        _edit: Option<(usize, &str)>,
+        _reuse_snapshot: bool,
+    ) -> bool {
+        false
     }
     /// Returns the latest subtitle epoch applied by this provider (0 if untracked).
     fn last_subtitle_epoch(&self) -> u64 {
@@ -169,6 +183,12 @@ pub trait AudioProvider {
     ) -> bool {
         false
     }
+    /// Optional PCM source for background viewport spectrum rendering.
+    fn background_spectrum(&self) -> Option<&ui_audio::TilePcmReader> {
+        None
+    }
+    /// Requests sparse PCM near the center of the visible spectrum.
+    fn request_spectrum_audio(&self, _center_ms: i64) {}
     /// Optional thread-safe PCM reader for background GPU spectrum tile precomputation.
     fn tile_pcm_reader(&self) -> Option<ui_audio::TilePcmReader> {
         None
@@ -364,6 +384,9 @@ impl VideoFrameSupplier for VideoSupplierAdapter<'_> {
     }
     fn frame_texture(&self, frame: u32) -> Option<egui::TextureId> {
         self.0.frame_texture(frame)
+    }
+    fn frame_image(&self, frame: u32) -> Option<&std::sync::Arc<egui::ColorImage>> {
+        self.0.frame_image(frame)
     }
     fn frame_rgba(&self, frame: u32) -> Option<RgbaFrameRef<'_>> {
         let rgba = self.0.frame_rgba(frame)?;
@@ -661,6 +684,12 @@ impl AudioColumnProvider for AudioColumnAdapter<'_> {
     }
     fn sample_rate(&self) -> u32 {
         self.0.sample_rate()
+    }
+    fn background_spectrum(&self) -> Option<&ui_audio::TilePcmReader> {
+        self.0.background_spectrum()
+    }
+    fn request_spectrum_audio(&self, center_ms: i64) {
+        self.0.request_spectrum_audio(center_ms);
     }
     fn read_mono_i16(&self, start_sample: usize, count: usize, out: &mut Vec<i16>) {
         self.0.read_mono_i16(start_sample, count, out);

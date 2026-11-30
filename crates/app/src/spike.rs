@@ -2622,6 +2622,7 @@ mod tests {
             width: 2,
             height: 2,
             rgba: vec![0; 16],
+            preview_image: None,
             yuv: None,
             decode_ms: 1.0,
             render_ms: 0.5,

@@ -46,6 +46,7 @@ pub struct TransportState {
     last_snippet_frame_cs: Option<u32>,
     /// Whether the renderer currently holds the complete script (rather than a per-frame snippet).
     renderer_has_full_script: bool,
+    playback_script_revision: Option<u64>,
     /// Cached `(start_cs, end_cs, event_idx)` sorted by `start_cs`, plus prefix-max `end_cs`,
     /// for exact O(log N + k) lookup of events overlapping any frame timestamp.
     snippet_time_index: Vec<(u32, u32, usize)>,
@@ -71,6 +72,7 @@ impl TransportState {
         self.last_marker_rev = None;
         self.last_snippet_frame_cs = None;
         self.renderer_has_full_script = false;
+        self.playback_script_revision = None;
         self.snippet_cache_rev = None;
         self.requested_frame = None;
     }
@@ -564,7 +566,10 @@ impl EditorApp {
                 );
             }
             MediaEvent::AudioReady { duration_ms } => self.handle_audio_ready(duration_ms),
-            MediaEvent::AudioDataChanged => self.shell.audio.invalidate_texture(),
+            MediaEvent::AudioDataChanged { start_ms, end_ms } => {
+                let _trace = perf_metrics::frame_trace::span("ui.audio_invalidate");
+                self.shell.audio.invalidate_decoded_range(start_ms, end_ms);
+            }
             MediaEvent::HardwareFallback(reason) => {
                 let mut message = String::new();
                 if self.shell.catalog.format_into(
@@ -1423,6 +1428,7 @@ impl EditorApp {
 
     /// Pushes script changes to the audio markers and the video renderer.
     fn sync_script_outputs(&mut self, ctx: &egui::Context, clock: &dyn Clock) {
+        let _trace = perf_metrics::frame_trace::span("ui.subtitle_push");
         // Line-boundary markers only depend on timings/structure: text-only typing (which bumps
         // `commit_id` every keystroke) must not rescan every event.
         let marker_rev = self.shell.doc.non_text_revision();
@@ -1456,6 +1462,9 @@ impl EditorApp {
         let frame_changed = self.transport.last_snippet_frame_cs != Some(frame_cs);
         let has_video = self.shell.playback.is_some() || self.video_path.is_some();
 
+        if !playing {
+            self.transport.playback_script_revision = None;
+        }
         if playing {
             if commit_changed || !self.transport.renderer_has_full_script {
                 self.transport.last_commit = Some(commit);
@@ -1463,8 +1472,17 @@ impl EditorApp {
                 if has_video {
                     self.transport.subtitle_epoch = self.transport.subtitle_epoch.wrapping_add(1);
                     let epoch = self.transport.subtitle_epoch;
-                    let full = self.render_ass_text();
-                    self.video.set_subtitles_with_epoch(full, epoch);
+                    let doc = &self.shell.doc;
+                    let edit = doc.active_line().and_then(|index| {
+                        doc.effective_event_text(index).map(|text| (index, text))
+                    });
+                    let reuse = self.transport.playback_script_revision == Some(marker_rev);
+                    if self.video.set_playback_subtitles(doc.script(), edit, reuse) {
+                        self.transport.playback_script_revision = Some(marker_rev);
+                    } else {
+                        let full = self.render_ass_text();
+                        self.video.set_subtitles_with_epoch(full, epoch);
+                    }
                     self.transport.renderer_has_full_script = true;
                 }
             }

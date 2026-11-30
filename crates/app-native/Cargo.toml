@@ -5,11 +5,13 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+perf-metrics = { path = "../perf-metrics" }
 anyhow.workspace = true
 app-core = { path = "../app-core" }
 audio-cache = { path = "../audio-cache" }
 audio-out = { path = "../audio-out" }
 audio-peaks = { path = "../audio-peaks" }
+bytemuck = { version = "1.25.2", features = ["extern_crate_alloc"] }
 egui.workspace = true
 egui-wgpu.workspace = true
 fonts = { path = "../fonts" }

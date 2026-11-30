@@ -28,6 +28,8 @@ pub enum PlayerCmd {
         cancel: Arc<AtomicBool>,
     },
     LoadAssMemory(String),
+    LoadAssScript(Box<ass_core::ScriptFile>, Option<(usize, String)>),
+    EditAssText(Option<(usize, String)>),
     LoadAssFile(PathBuf),
     SeekFrame(usize),
     PlaybackFrame(usize),
@@ -52,18 +54,51 @@ pub struct ReadyFrame {
     pub exact: bool,
     pub width: u32,
     pub height: u32,
-    /// RGBA8 for software frames, or packed Y, UV and the overlay for hardware frames.
+    /// RGBA8 for software frames, or packed Y and UV for hardware frames.
     pub rgba: Vec<u8>,
+    pub preview_image: Option<Arc<egui::ColorImage>>,
     pub yuv: Option<ReadyYuv>,
     pub decode_ms: f32,
     pub render_ms: f32,
 }
 
-/// Layout of the packed Y and UV planes followed by an optional premultiplied overlay.
+impl ReadyFrame {
+    pub(crate) fn software_rgba(&self) -> &[u8] {
+        if self.rgba.is_empty()
+            && let Some(image) = &self.preview_image
+        {
+            return bytemuck::cast_slice(&image.pixels);
+        }
+        &self.rgba
+    }
+
+    pub(crate) fn into_buffer(self) -> Option<Vec<u8>> {
+        if self.rgba.is_empty() {
+            let image = Arc::into_inner(self.preview_image?)?;
+            Some(bytemuck::allocation::cast_vec(image.pixels))
+        } else {
+            Some(self.rgba)
+        }
+    }
+}
+
+fn prepare_preview_image(rgba: &mut Vec<u8>, width: u32, height: u32) -> Arc<egui::ColorImage> {
+    let size = [width as usize, height as usize];
+    if rgba.as_chunks::<4>().0.iter().all(|p| p[3] == u8::MAX) {
+        match bytemuck::allocation::try_cast_vec(std::mem::take(rgba)) {
+            Ok(pixels) => return Arc::new(egui::ColorImage::new(size, pixels)),
+            Err((_, buffer)) => *rgba = buffer,
+        }
+    }
+    Arc::new(egui::ColorImage::from_rgba_unmultiplied(size, rgba))
+}
+
+/// Layout of the packed Y and UV planes and the separately cached subtitle overlay.
 pub struct ReadyYuv {
     pub depth: u32,
     pub stride: u32,
     pub color: render::yuv::Color,
+    pub overlay: Option<Arc<render::SubtitleOverlay>>,
 }
 
 /// Events emitted by the background worker to the UI thread.
@@ -331,7 +366,6 @@ struct WorkerState {
     hardware: bool,
     hardware_failed: bool,
     lookahead: Option<ReadyFrame>,
-    overlay: Vec<u8>,
     clean_paused_cache: VecDeque<CleanPausedFrame>,
     idle_preindex_siblings: bool,
     index_cache_max_mb: u64,
@@ -342,6 +376,7 @@ struct WorkerState {
 }
 
 enum AssContent {
+    Script(Box<ass_core::ScriptFile>, Option<(usize, String)>),
     Memory(String),
     File(PathBuf),
 }
@@ -384,7 +419,6 @@ impl WorkerState {
             hardware,
             hardware_failed: false,
             lookahead: None,
-            overlay: Vec::new(),
             clean_paused_cache: VecDeque::new(),
             idle_preindex_siblings,
             index_cache_max_mb,
@@ -440,8 +474,8 @@ impl WorkerState {
     }
 
     fn discard_lookahead(&mut self) {
-        if let Some(frame) = self.lookahead.take() {
-            self.buffer_pool.push(frame.rgba);
+        if let Some(buffer) = self.lookahead.take().and_then(ReadyFrame::into_buffer) {
+            self.buffer_pool.push(buffer);
         }
     }
 
@@ -449,6 +483,38 @@ impl WorkerState {
         self.last_decode_at = Some(Instant::now());
         if let Some(pre) = &self.preindex {
             pre.set_paused(true);
+        }
+    }
+
+    fn update_index_settings(
+        &mut self,
+        idle_preindex_siblings: bool,
+        index_cache_max_mb: u64,
+        evt_tx: &mpsc::Sender<PlayerEvent>,
+        ctx: &egui::Context,
+    ) {
+        let cap_changed = self.index_cache_max_mb != index_cache_max_mb;
+        self.idle_preindex_siblings = idle_preindex_siblings;
+        self.index_cache_max_mb = index_cache_max_mb;
+        if !idle_preindex_siblings {
+            self.stop_preindex(evt_tx);
+            ctx.request_repaint();
+        } else if cap_changed {
+            self.preindex_attempted = false;
+        }
+        if cap_changed && let Some(store) = configured_store(index_cache_max_mb) {
+            let _ = store.enforce_limit_preserving(self.current_video_path.as_deref());
+        }
+    }
+
+    fn set_playing(&mut self, playing: bool) {
+        self.playing = playing && self.video.is_some();
+        self.activity.set_playing(self.playing);
+        if self.playing {
+            self.clear_clean_paused();
+            self.pause_preindex_for_activity();
+        } else {
+            self.trim_pool();
         }
     }
 
@@ -462,7 +528,7 @@ impl WorkerState {
     fn ensure_renderer(&mut self, width: u32, height: u32) -> Result<&mut AssSubRenderer, String> {
         if self.renderer.is_none() {
             let mut r = AssSubRenderer::new(width, height).map_err(|e| e.to_string())?;
-            apply_ass_content(&mut r, &self.ass_script)?;
+            apply_ass_content(&mut r, &mut self.ass_script)?;
             self.renderer = Some(r);
         } else if let Some(r) = self.renderer.as_mut() {
             r.resize(width, height);
@@ -474,7 +540,7 @@ impl WorkerState {
 
     fn reload_ass(&mut self) -> Result<(), String> {
         if let Some(r) = self.renderer.as_mut() {
-            apply_ass_content(r, &self.ass_script)?;
+            apply_ass_content(r, &mut self.ass_script)?;
         }
         Ok(())
     }
@@ -509,27 +575,29 @@ impl WorkerState {
         rgba.clear();
         let stride = display.width * if display.depth == 10 { 2 } else { 1 };
         let (width, height, pts_ms) = (display.width, display.height, display.pts_ms);
-        let yuv = ReadyYuv {
-            depth: display.depth,
-            stride,
-            color: render::yuv::Color {
-                coefficients: display.coefficients,
-                full_range: display.full_range,
-                primaries: display.primaries,
-                transfer: display.transfer,
-            },
+        let color = render::yuv::Color {
+            coefficients: display.coefficients,
+            full_range: display.full_range,
+            primaries: display.primaries,
+            transfer: display.transfer,
         };
+        let depth = display.depth;
         rgba.reserve(stride as usize * (height as usize + height as usize / 2));
         for plane in &display.planes {
             plane.copy_packed_to(&mut rgba);
         }
         let decode_ms = t_decode.elapsed().as_secs_f32() * 1000.0;
         let t_render = Instant::now();
-        let mut overlay = std::mem::take(&mut self.overlay);
-        self.ensure_renderer(width, height)?
-            .render_overlay(pts_ms, &mut overlay, width, height);
-        rgba.extend_from_slice(&overlay);
-        self.overlay = overlay;
+        let _trace = perf_metrics::frame_trace::span("worker.yuv_overlay");
+        let overlay = self
+            .ensure_renderer(width, height)?
+            .subtitle_overlay(pts_ms, width, height);
+        let yuv = ReadyYuv {
+            depth,
+            stride,
+            color,
+            overlay,
+        };
         Ok(Some(ReadyFrame {
             generation: self.generation,
             frame_index,
@@ -539,6 +607,7 @@ impl WorkerState {
             width,
             height,
             rgba,
+            preview_image: None,
             yuv: Some(yuv),
             decode_ms,
             render_ms: t_render.elapsed().as_secs_f32() * 1000.0,
@@ -625,6 +694,7 @@ impl WorkerState {
         let t_render = Instant::now();
         let render_res = {
             let renderer = self.ensure_renderer(width, height)?;
+            let _trace = perf_metrics::frame_trace::span("worker.rgba_overlay");
             renderer.render_and_blend_rgba(pts_ms, &mut rgba, width, height)
         };
         let render_ms = t_render.elapsed().as_secs_f32() * 1000.0;
@@ -634,6 +704,8 @@ impl WorkerState {
             return Err(err.to_string());
         }
 
+        let preview_image = (self.playback_drive == PlaybackDrive::Transport)
+            .then(|| prepare_preview_image(&mut rgba, width, height));
         Ok(ReadyFrame {
             generation: self.generation,
             frame_index,
@@ -643,6 +715,7 @@ impl WorkerState {
             width,
             height,
             rgba,
+            preview_image,
             yuv: None,
             decode_ms,
             render_ms,
@@ -650,11 +723,47 @@ impl WorkerState {
     }
 }
 
-fn apply_ass_content(renderer: &mut AssSubRenderer, content: &AssContent) -> Result<(), String> {
+fn apply_ass_content(
+    renderer: &mut AssSubRenderer,
+    content: &mut AssContent,
+) -> Result<(), String> {
+    let _trace = perf_metrics::frame_trace::span("worker.subtitle_load");
     match content {
+        AssContent::Script(script, edit) => {
+            let text = serialize_preview_script(
+                script,
+                edit.as_ref().map(|(i, text)| (*i, text.as_str())),
+            );
+            renderer.load_ass_memory(&text).map_err(|e| e.to_string())
+        }
         AssContent::Memory(text) => renderer.load_ass_memory(text).map_err(|e| e.to_string()),
         AssContent::File(path) => renderer.load_ass_file(path).map_err(|e| e.to_string()),
     }
+}
+
+/// Keeps the document snapshot, including the original raw event line, reusable between amends.
+fn serialize_preview_script(
+    script: &mut ass_core::ScriptFile,
+    edit: Option<(usize, &str)>,
+) -> String {
+    let original = edit.and_then(|(index, text)| {
+        let event = script.events_section_mut()?.get_event_mut(index)?;
+        if event.text() == text {
+            return None;
+        }
+        let original = event.clone();
+        event.set_text(text);
+        Some((index, original))
+    });
+    let text = ass_core::serialize_ass(script);
+    if let Some((index, event)) = original
+        && let Some(target) = script
+            .events_section_mut()
+            .and_then(|events| events.get_event_mut(index))
+    {
+        *target = event;
+    }
+    text
 }
 
 fn coalesce_commands(cmds: Vec<PlayerCmd>) -> Vec<PlayerCmd> {
@@ -688,6 +797,16 @@ fn coalesce_commands(cmds: Vec<PlayerCmd>) -> Vec<PlayerCmd> {
                     out.pop();
                 }
                 out.push(PlayerCmd::LoadAssMemory(text));
+            }
+            PlayerCmd::EditAssText(edit) => {
+                if let Some(
+                    PlayerCmd::LoadAssScript(_, previous) | PlayerCmd::EditAssText(previous),
+                ) = out.last_mut()
+                {
+                    *previous = edit;
+                } else {
+                    out.push(PlayerCmd::EditAssText(edit));
+                }
             }
             other => out.push(other),
         }
@@ -1199,33 +1318,11 @@ fn handle_command(
         PlayerCmd::SetLoop(enabled) => {
             state.loop_playback = enabled;
         }
-        PlayerCmd::SetPlaying(play) => {
-            state.playing = play && state.video.is_some();
-            state.activity.set_playing(state.playing);
-            if state.playing {
-                state.clear_clean_paused();
-                state.pause_preindex_for_activity();
-            } else {
-                state.trim_pool();
-            }
-        }
+        PlayerCmd::SetPlaying(play) => state.set_playing(play),
         PlayerCmd::UpdateIndexSettings {
             idle_preindex_siblings,
             index_cache_max_mb,
-        } => {
-            let cap_changed = state.index_cache_max_mb != index_cache_max_mb;
-            state.idle_preindex_siblings = idle_preindex_siblings;
-            state.index_cache_max_mb = index_cache_max_mb;
-            if !idle_preindex_siblings {
-                state.stop_preindex(evt_tx);
-                ctx.request_repaint();
-            } else if cap_changed {
-                state.preindex_attempted = false;
-            }
-            if cap_changed && let Some(store) = configured_store(index_cache_max_mb) {
-                let _ = store.enforce_limit_preserving(state.current_video_path.as_deref());
-            }
-        }
+        } => state.update_index_settings(idle_preindex_siblings, index_cache_max_mb, evt_tx, ctx),
         PlayerCmd::OpenVideo {
             path,
             open_id,
@@ -1244,6 +1341,21 @@ fn handle_command(
         }
         PlayerCmd::LoadAssMemory(text) => {
             reload_ass_and_emit(state, AssContent::Memory(text), evt_tx, queued_frames, ctx);
+        }
+        PlayerCmd::LoadAssScript(script, edit) => {
+            reload_ass_and_emit(
+                state,
+                AssContent::Script(script, edit),
+                evt_tx,
+                queued_frames,
+                ctx,
+            );
+        }
+        PlayerCmd::EditAssText(edit) => {
+            if let AssContent::Script(_, current) = &mut state.ass_script {
+                *current = edit;
+                render_updated_subtitles(state, evt_tx, queued_frames, ctx);
+            }
         }
         PlayerCmd::LoadAssFile(path) => {
             reload_ass_and_emit(state, AssContent::File(path), evt_tx, queued_frames, ctx);
@@ -1301,6 +1413,15 @@ fn reload_ass_and_emit(
     ctx: &egui::Context,
 ) {
     state.ass_script = content;
+    render_updated_subtitles(state, evt_tx, queued_frames, ctx);
+}
+
+fn render_updated_subtitles(
+    state: &mut WorkerState,
+    evt_tx: &mpsc::Sender<PlayerEvent>,
+    queued_frames: &AtomicUsize,
+    ctx: &egui::Context,
+) {
     if let Err(err) = state.reload_ass() {
         let _ = evt_tx.send(PlayerEvent::AssError(err));
     } else if state.video.is_some() && !state.playing {
@@ -1334,8 +1455,8 @@ fn emit_frame(
             Ok(frame)
         }
         discarded => {
-            if let Some(frame) = discarded {
-                state.buffer_pool.push(frame.rgba);
+            if let Some(buffer) = discarded.and_then(ReadyFrame::into_buffer) {
+                state.buffer_pool.push(buffer);
             }
             state.render_frame(target, cache_clean, evt_tx)
         }
@@ -1387,6 +1508,30 @@ fn emit_playback_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_text_amend_keeps_the_original_snapshot_and_event_order() {
+        let source = "[Script Info]\r\nScriptType: v4.00+\r\n\r\n[Events]\r\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0000,0000,0000,,First\r\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0000,0000,0000,,Second\r\n";
+        let parsed = ass_core::parse_ass(source);
+        assert_eq!(parsed.warnings, []);
+        let mut script = parsed.value;
+        let unedited = ass_core::serialize_ass(&script);
+        let mut edited = script.clone();
+        edited
+            .events_section_mut()
+            .unwrap()
+            .get_event_mut(0)
+            .unwrap()
+            .set_text("Renamed, with comma");
+        assert_eq!(
+            serialize_preview_script(&mut script, Some((0, "Renamed, with comma"))),
+            ass_core::serialize_ass(&edited)
+        );
+        assert_eq!(
+            serialize_preview_script(&mut script, Some((0, "First"))),
+            unedited
+        );
+    }
 
     fn fixture_state() -> Option<(tempfile::TempDir, WorkerState)> {
         let exe = std::env::var_os("HLOUIS_FFMPEG").map_or_else(

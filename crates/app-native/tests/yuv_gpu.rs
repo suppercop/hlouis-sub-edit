@@ -144,8 +144,7 @@ fn readback(device: &wgpu::Device, queue: &wgpu::Queue, texture: &VideoTexture) 
     slice.get_mapped_range().unwrap().to_vec()
 }
 
-#[test]
-fn gpu_matches_swscale_planes() {
+fn device() -> (wgpu::Device, wgpu::Queue) {
     let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
     descriptor.backends = wgpu::Backends::DX12;
     let instance = wgpu::Instance::new(descriptor);
@@ -153,8 +152,12 @@ fn gpu_matches_swscale_planes() {
         pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
             .expect("a wgpu adapter is required for the conversion test");
     eprintln!("shader test adapter: {:?}", adapter.get_info());
-    let (device, queue) =
-        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap()
+}
+
+#[test]
+fn gpu_matches_swscale_planes() {
+    let (device, queue) = device();
     let dir = tempfile::tempdir().unwrap();
     let options = BestSourceOptions {
         cache: IndexCache::Disabled,
@@ -162,7 +165,7 @@ fn gpu_matches_swscale_planes() {
         ..BestSourceOptions::default()
     };
     for depth in [8, 10] {
-        let texture = VideoTexture::new(&device, WIDTH, HEIGHT, depth);
+        let mut texture = VideoTexture::new(&device, WIDTH, HEIGHT, depth);
         let stride = if depth == 8 { WIDTH } else { 2 * WIDTH };
         for (matrix, coefficients) in [
             ("smpte170m", [104_597, 132_201, 25_675, 53_279]),
@@ -199,7 +202,7 @@ fn gpu_matches_swscale_planes() {
                         &queue,
                         [&y, &uv],
                         [stride; 2],
-                        &[],
+                        None,
                         Color {
                             coefficients,
                             full_range,
@@ -220,6 +223,116 @@ fn gpu_matches_swscale_planes() {
                     );
                 }
             }
+        }
+    }
+}
+
+fn overlay_script(text: &str, primary: &str) -> String {
+    format!(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 64\nPlayResY: 32\n\n\
+         [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+         Style: Default,Arial,10,{primary},&H0000FFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,1,1,7,0,0,0,1\n\
+         [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+         Dialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,{text}\n"
+    )
+}
+
+fn legacy_composite(clean: &[u8], overlay: &[u8]) -> Vec<u8> {
+    if overlay.is_empty() {
+        return clean.to_vec();
+    }
+    let mut expected = clean.to_vec();
+    for (dst, sub) in expected
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(overlay.as_chunks::<4>().0)
+    {
+        for i in 0..3 {
+            let video = (u32::from(dst[i]) * (255 - u32::from(sub[3])) + 127) / 255;
+            dst[i] = u8::try_from((u32::from(sub[i]) + video).min(255)).unwrap();
+        }
+    }
+    expected
+}
+
+#[test]
+fn cropped_overlay_matches_legacy_composite_after_reuse_seek_and_reload() {
+    let (device, queue) = device();
+    let mut texture = VideoTexture::new(&device, WIDTH, HEIGHT, 8);
+    let y: Vec<u8> = (0..WIDTH * HEIGHT)
+        .map(|i| u8::try_from((i * 13) % 220 + 16).unwrap())
+        .collect();
+    let uv = vec![128; (WIDTH * HEIGHT / 2) as usize];
+    let color = Color {
+        coefficients: [117_489, 138_438, 13_975, 34_925],
+        full_range: false,
+        primaries: 1,
+        transfer: 1,
+    };
+    texture.upload(&device, &queue, [&y, &uv], [WIDTH; 2], None, color);
+    let clean = readback(&device, &queue, &texture);
+    let mut legacy = render::AssSubRenderer::new(WIDTH, HEIGHT).unwrap();
+    let mut cached = render::AssSubRenderer::new(WIDTH, HEIGHT).unwrap();
+    let mut full = Vec::new();
+    let mut previous = None;
+    for (phase, (text, primary, times)) in [
+        (
+            r"{\pos(4,2)}Hi",
+            "&H00FFFFFF",
+            &[0, 250, 500, 2_001, 125][..],
+        ),
+        (
+            r"{\move(2,3,46,20)}Move",
+            "&H00FFFFFF",
+            &[0, 1_700, 1_150, 0][..],
+        ),
+        (
+            r"{\pos(4,2)\kf50}Ka{\kf50}ra",
+            "&H00FFFFFF",
+            &[0, 470, 675, 1_500, 0][..],
+        ),
+        (
+            r"{\pos(4,2)\kf50}Ka{\kf50}ra",
+            "&H0000FF00",
+            &[0, 480, 2_001, 0][..],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let script = overlay_script(text, primary);
+        legacy.load_ass_memory(&script).unwrap();
+        cached.load_ass_memory(&script).unwrap();
+        for &time in times {
+            legacy.render_overlay(time, &mut full, WIDTH, HEIGHT);
+            let frame = cached.subtitle_overlay(time, WIDTH, HEIGHT);
+            if time < 2_000 {
+                assert!(full.as_chunks::<4>().0.iter().any(|p| p[3] != 0));
+            } else {
+                assert!(frame.is_none());
+            }
+            if phase == 0 && matches!(time, 250 | 500) {
+                let (Some(current), Some(prior)) = (&frame, &previous) else {
+                    panic!("static overlay must be present");
+                };
+                assert!(std::sync::Arc::ptr_eq(current, prior));
+            }
+            texture.upload(
+                &device,
+                &queue,
+                [&y, &uv],
+                [WIDTH; 2],
+                frame.as_ref(),
+                color,
+            );
+            let actual = readback(&device, &queue, &texture);
+            assert_eq!(
+                actual,
+                legacy_composite(&clean, &full),
+                "phase {phase}, {time} ms"
+            );
+            previous = frame;
         }
     }
 }

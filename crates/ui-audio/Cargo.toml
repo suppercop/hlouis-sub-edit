@@ -8,6 +8,7 @@ license = "MIT OR Apache-2.0"
 workspace = true
 
 [dependencies]
+perf-metrics = { path = "../perf-metrics" }
 audio-peaks = { path = "../audio-peaks" }
 audio-view = { path = "../audio-view" }
 egui = { workspace = true, features = ["default_fonts"] }

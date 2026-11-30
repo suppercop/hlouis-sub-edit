@@ -3,6 +3,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use std::path::Path;
+use std::sync::{Arc, Weak};
 use thiserror::Error;
 
 /// Errors returned by the subtitle renderer.
@@ -46,7 +47,7 @@ pub struct AssBitmap<'a> {
 mod ffi {
     use super::{AssBitmap, RenderError, RenderStats};
     use libass_sys::{
-        ASS_FONTPROVIDER_AUTODETECT, ASS_HINTING_NONE, ASS_Library, ASS_Renderer,
+        ASS_FONTPROVIDER_AUTODETECT, ASS_HINTING_NONE, ASS_Image, ASS_Library, ASS_Renderer,
         ASS_SHAPING_COMPLEX, ASS_Track, ass_free_track, ass_library_done, ass_library_init,
         ass_library_version, ass_read_memory, ass_render_frame, ass_renderer_done,
         ass_renderer_init, ass_set_cache_limits, ass_set_extract_fonts, ass_set_fonts,
@@ -54,6 +55,7 @@ mod ffi {
         ass_set_storage_size,
     };
     use std::ffi::CString;
+    use std::marker::PhantomData;
     use std::os::raw::{c_char, c_int, c_longlong, c_void};
     use std::ptr::{self, NonNull};
 
@@ -165,24 +167,46 @@ mod ffi {
         pub(crate) fn render_images(
             &mut self,
             time_ms: i64,
-            mut on_bitmap: impl FnMut(AssBitmap<'_>),
+            on_bitmap: impl FnMut(AssBitmap<'_>),
         ) -> RenderStats {
-            let Some(track) = self.track else {
-                return RenderStats::default();
-            };
+            let images = self.images(time_ms);
+            RenderStats {
+                bitmap_count: images.for_each(on_bitmap),
+                changed: images.changed,
+            }
+        }
 
+        pub(crate) fn images(&mut self, time_ms: i64) -> Images<'_> {
             let mut detect_change: c_int = 0;
             let now = c_longlong::from(time_ms.max(0));
-            // SAFETY: `self.renderer` and `track` are valid and initialized with frame size and fonts.
-            let mut img = unsafe {
-                ass_render_frame(
-                    self.renderer.as_ptr(),
-                    track.as_ptr(),
-                    now,
-                    &raw mut detect_change,
-                )
-            };
+            let first = self.track.map_or(ptr::null_mut(), |track| {
+                // SAFETY: The renderer and track are live and initialized.
+                unsafe {
+                    ass_render_frame(
+                        self.renderer.as_ptr(),
+                        track.as_ptr(),
+                        now,
+                        &raw mut detect_change,
+                    )
+                }
+            });
+            Images {
+                first,
+                changed: detect_change != 0,
+                context: PhantomData,
+            }
+        }
+    }
 
+    pub(crate) struct Images<'a> {
+        first: *mut ASS_Image,
+        pub(crate) changed: bool,
+        context: PhantomData<&'a RawAssContext>,
+    }
+
+    impl Images<'_> {
+        pub(crate) fn for_each(&self, mut on_bitmap: impl FnMut(AssBitmap<'_>)) -> usize {
+            let mut img = self.first;
             let mut bitmap_count = 0usize;
             while !img.is_null() {
                 // SAFETY: `img` is a valid non-null node in the linked list returned by `ass_render_frame`,
@@ -209,10 +233,7 @@ mod ffi {
                 img = node.next;
             }
 
-            RenderStats {
-                bitmap_count,
-                changed: detect_change != 0,
-            }
+            bitmap_count
         }
     }
 
@@ -230,11 +251,126 @@ mod ffi {
     }
 }
 
+/// Bounds of a tightly packed premultiplied subtitle overlay, in video pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OverlayRect {
+    pub x: u32,
+    pub y: u32,
+    pub right: u32,
+    pub bottom: u32,
+}
+
+impl OverlayRect {
+    fn bitmap(bitmap: &AssBitmap<'_>, width: u32, height: u32) -> Option<Self> {
+        let clip =
+            |value: i64, limit: u32| u32::try_from(value.clamp(0, i64::from(limit))).unwrap_or(0);
+        let x = i64::from(bitmap.dst_x);
+        let y = i64::from(bitmap.dst_y);
+        let rect = Self {
+            x: clip(x, width),
+            y: clip(y, height),
+            right: clip(x + i64::from(bitmap.width), width),
+            bottom: clip(y + i64::from(bitmap.height), height),
+        };
+        (rect.x < rect.right && rect.y < rect.bottom && bitmap.color & 0xff != 0xff).then_some(rect)
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            x: self.x.min(other.x),
+            y: self.y.min(other.y),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+        }
+    }
+
+    #[must_use]
+    pub fn width(self) -> u32 {
+        self.right - self.x
+    }
+
+    #[must_use]
+    pub fn height(self) -> u32 {
+        self.bottom - self.y
+    }
+}
+
+/// One immutable overlay snapshot, shared by all video frames with the same subtitles.
+#[derive(Default)]
+pub struct SubtitleOverlay {
+    rect: OverlayRect,
+    rgba: Vec<u8>,
+    previous: Weak<Self>,
+    dirty: Option<OverlayRect>,
+}
+
+impl SubtitleOverlay {
+    #[must_use]
+    pub fn rect(&self) -> OverlayRect {
+        self.rect
+    }
+
+    #[must_use]
+    pub fn rgba(&self) -> &[u8] {
+        &self.rgba
+    }
+}
+
+#[cfg(feature = "gpu-video")]
+impl SubtitleOverlay {
+    fn dirty_since(&self, previous: Option<&Arc<Self>>) -> Option<OverlayRect> {
+        if previous
+            .is_some_and(|previous| std::ptr::eq(Arc::as_ptr(previous), self.previous.as_ptr()))
+        {
+            self.dirty
+        } else {
+            Some(self.rect)
+        }
+    }
+}
+
+fn changed_pixels(previous: &SubtitleOverlay, current: &SubtitleOverlay) -> Option<OverlayRect> {
+    let rect = current.rect();
+    let stride = rect.width() as usize * 4;
+    let mut dirty = None;
+    for (row, (before, after)) in previous
+        .rgba()
+        .chunks_exact(stride)
+        .zip(current.rgba().chunks_exact(stride))
+        .enumerate()
+    {
+        if before == after {
+            continue;
+        }
+        let different = || {
+            before
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(after.as_chunks::<4>().0)
+                .map(|(a, b)| a != b)
+        };
+        let left = u32::try_from(different().position(|diff| diff)?).ok()?;
+        let right = u32::try_from(different().rposition(|diff| diff)?).ok()?;
+        let y = rect.y + u32::try_from(row).ok()?;
+        let row = OverlayRect {
+            x: rect.x + left,
+            right: rect.x + right + 1,
+            y,
+            bottom: y + 1,
+        };
+        dirty = Some(dirty.map_or(row, |bounds: OverlayRect| bounds.union(row)));
+    }
+    dirty
+}
+
 /// High-level safe ASS subtitle renderer backed by `libass`.
 pub struct AssSubRenderer {
     ctx: ffi::RawAssContext,
     width: u32,
     height: u32,
+    overlay: Option<Arc<SubtitleOverlay>>,
+    overlay_valid: bool,
 }
 
 impl AssSubRenderer {
@@ -253,6 +389,8 @@ impl AssSubRenderer {
             ctx,
             width: w,
             height: h,
+            overlay: None,
+            overlay_valid: false,
         })
     }
 
@@ -264,13 +402,16 @@ impl AssSubRenderer {
             self.width = w;
             self.height = h;
             self.ctx.resize(w, h);
+            self.overlay_valid = false;
         }
     }
 
     /// Loads an ASS script from UTF-8 text in memory.
     pub fn load_ass_memory(&mut self, script: &str) -> Result<(), RenderError> {
         let normalized = script.strip_prefix('\u{FEFF}').unwrap_or(script);
-        self.ctx.load_ass_memory(normalized)
+        self.ctx.load_ass_memory(normalized)?;
+        self.overlay_valid = false;
+        Ok(())
     }
 
     /// Loads an ASS script file from disk (UTF-8 or UTF-8 with BOM).
@@ -284,6 +425,7 @@ impl AssSubRenderer {
     /// are no images, so the caller skips the overlay upload.
     pub fn render_overlay(&mut self, time_ms: i64, rgba: &mut Vec<u8>, width: u32, height: u32) {
         self.resize(width, height);
+        self.overlay_valid = false;
         rgba.clear();
         let size = width as usize * height as usize * 4;
         self.ctx.render_images(time_ms, |bitmap| {
@@ -292,6 +434,62 @@ impl AssSubRenderer {
             }
             blend_bitmap(&bitmap, rgba, width, height, true);
         });
+    }
+
+    /// Returns a cropped premultiplied overlay. Reuses the existing snapshot when
+    /// libass reports no change since the previous render.
+    pub fn subtitle_overlay(
+        &mut self,
+        time_ms: i64,
+        width: u32,
+        height: u32,
+    ) -> Option<Arc<SubtitleOverlay>> {
+        self.resize(width, height);
+        let images = self.ctx.images(time_ms);
+        if self.overlay_valid && !images.changed {
+            return self.overlay.clone();
+        }
+        self.overlay_valid = true;
+
+        let mut bounds: Option<OverlayRect> = None;
+        images.for_each(|bitmap| {
+            if let Some(rect) = OverlayRect::bitmap(&bitmap, width, height) {
+                bounds = Some(bounds.map_or(rect, |prior| prior.union(rect)));
+            }
+        });
+        let previous = self.overlay.take();
+        let rect = bounds?;
+        let (mut overlay, previous) = match previous.map(Arc::try_unwrap) {
+            Some(Ok(buffer)) => (buffer, None),
+            Some(Err(shared)) => (SubtitleOverlay::default(), Some(shared)),
+            None => (SubtitleOverlay::default(), None),
+        };
+        overlay.rect = rect;
+        overlay.rgba.clear();
+        overlay
+            .rgba
+            .resize(rect.width() as usize * rect.height() as usize * 4, 0);
+        let x = i32::try_from(rect.x).unwrap_or(i32::MAX);
+        let y = i32::try_from(rect.y).unwrap_or(i32::MAX);
+        images.for_each(|mut bitmap| {
+            bitmap.dst_x = bitmap.dst_x.saturating_sub(x);
+            bitmap.dst_y = bitmap.dst_y.saturating_sub(y);
+            blend_bitmap(
+                &bitmap,
+                &mut overlay.rgba,
+                rect.width(),
+                rect.height(),
+                true,
+            );
+        });
+        overlay.previous = previous.as_ref().map_or_else(Weak::new, Arc::downgrade);
+        overlay.dirty = previous
+            .as_ref()
+            .filter(|old| old.rect == rect)
+            .map_or(Some(rect), |old| changed_pixels(old, &overlay));
+        let overlay = Arc::new(overlay);
+        self.overlay = Some(Arc::clone(&overlay));
+        Some(overlay)
     }
 
     /// Renders subtitles at `time_ms` and alpha-blends them onto `frame_rgba` (`width * height * 4`).
@@ -312,6 +510,7 @@ impl AssSubRenderer {
             });
         }
         self.resize(width, height);
+        self.overlay_valid = false;
         let stats = self.ctx.render_images(time_ms, |bitmap| {
             blend_bitmap_into_rgba(&bitmap, frame_rgba, width, height);
         });

@@ -1,5 +1,7 @@
 //! GPU conversion of D3D11VA readbacks. RGB remains transfer-encoded for egui and libass.
 
+use crate::{OverlayRect, SubtitleOverlay};
+use std::sync::Arc;
 use wgpu::{
     BindGroup, ComputePipeline, Device, Extent3d, Queue, Texture, TextureFormat, TextureUsages,
 };
@@ -14,8 +16,8 @@ pub struct Color {
 }
 
 impl Color {
-    fn uniform(self, depth: u32, overlay: bool) -> [u8; 48] {
-        let mut bytes = [0; 48];
+    fn uniform(self, depth: u32, overlay: OverlayRect) -> [u8; 64] {
+        let mut bytes = [0; 64];
         let [rv, bu, gu, gv] = self.coefficients;
         let coeff = [rv, bu, -gu, -gv].map(|value| {
             if self.full_range {
@@ -55,7 +57,13 @@ impl Color {
                     depth,
                     u32::from_ne_bytes(self.primaries.to_ne_bytes()),
                     u32::from_ne_bytes(self.transfer.to_ne_bytes()),
-                    u32::from(overlay),
+                    0,
+                    0,
+                    0,
+                    overlay.x,
+                    overlay.y,
+                    overlay.right,
+                    overlay.bottom,
                 ]
                 .map(u32::to_le_bytes),
             );
@@ -72,6 +80,7 @@ pub struct VideoTexture {
     depth: u32,
     planes: [Texture; 2],
     subtitles: Texture,
+    overlay: Option<Arc<SubtitleOverlay>>,
     output: Texture,
     uniforms: wgpu::Buffer,
     bindings: BindGroup,
@@ -111,7 +120,7 @@ impl VideoTexture {
         );
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("video color metadata"),
-            size: 48,
+            size: 64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -148,6 +157,7 @@ impl VideoTexture {
             depth,
             planes,
             subtitles,
+            overlay: None,
             output,
             uniforms,
             bindings,
@@ -167,24 +177,30 @@ impl VideoTexture {
 
     /// Writes new planes into the existing textures and submits a conversion for display.
     pub fn upload(
-        &self,
+        &mut self,
         device: &Device,
         queue: &Queue,
         planes: [&[u8]; 2],
         strides: [u32; 2],
-        overlay: &[u8],
+        overlay: Option<&Arc<SubtitleOverlay>>,
         color: Color,
     ) {
         upload(queue, &self.planes[0], planes[0], strides[0]);
         upload(queue, &self.planes[1], planes[1], strides[1]);
-        if !overlay.is_empty() {
-            upload(queue, &self.subtitles, overlay, self.size.width * 4);
+        if let Some(overlay) = overlay {
+            if !self
+                .overlay
+                .as_ref()
+                .is_some_and(|last| Arc::ptr_eq(last, overlay))
+            {
+                self.upload_overlay(queue, overlay);
+                self.overlay = Some(Arc::clone(overlay));
+            }
+        } else {
+            self.overlay = None;
         }
-        queue.write_buffer(
-            &self.uniforms,
-            0,
-            &color.uniform(self.depth, !overlay.is_empty()),
-        );
+        let rect = overlay.map_or_else(OverlayRect::default, |overlay| overlay.rect());
+        queue.write_buffer(&self.uniforms, 0, &color.uniform(self.depth, rect));
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
@@ -193,6 +209,35 @@ impl VideoTexture {
             pass.dispatch_workgroups(self.size.width.div_ceil(8), self.size.height.div_ceil(8), 1);
         }
         queue.submit([encoder.finish()]);
+    }
+
+    fn upload_overlay(&self, queue: &Queue, overlay: &SubtitleOverlay) {
+        let rect = overlay.rect();
+        // The shader masks pixels outside the new bounds. Old glyphs there need no clear/upload.
+        let dirty = overlay.dirty_since(self.overlay.as_ref());
+        let Some(dirty) = dirty else { return };
+        let stride = rect.width() * 4;
+        let offset =
+            u64::from(dirty.y - rect.y) * u64::from(stride) + u64::from(dirty.x - rect.x) * 4;
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.subtitles,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: dirty.x,
+                    y: dirty.y,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            overlay.rgba(),
+            wgpu::TexelCopyBufferLayout {
+                offset,
+                bytes_per_row: Some(stride),
+                rows_per_image: None,
+            },
+            extent(dirty.width(), dirty.height()),
+        );
     }
 }
 

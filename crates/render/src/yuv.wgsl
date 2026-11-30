@@ -6,7 +6,7 @@ struct Color {
     bits: u32,
     primaries: u32,
     transfer: u32,
-    overlay: u32,
+    overlay_rect: vec4<u32>,
 }
 
 @group(0) @binding(0) var luma: texture_2d<u32>;
@@ -74,7 +74,7 @@ fn convert(@builtin(global_invocation_id) position: vec3<u32>) {
     // Keep encoded RGB here. Color.primaries and Color.transfer are the
     // inputs for a future display transform, before subtitle compositing.
     var rgb = vec3<f32>(clamp(code, vec3(0), vec3(255))) / 255.0;
-    if color.overlay != 0u {
+    if all(position.xy >= color.overlay_rect.xy) && all(position.xy < color.overlay_rect.zw) {
         let sub = textureLoad(subtitles, pixel, 0);
         rgb = sub.rgb + rgb * (1.0 - sub.a);
     }

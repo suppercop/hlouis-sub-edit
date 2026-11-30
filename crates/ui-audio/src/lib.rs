@@ -29,6 +29,7 @@ use i18n_catalog::Catalog;
 pub use karaoke_timing::KaraokeTimingController;
 pub use spectrum::TilePcmReader;
 pub mod gpu_spectrum;
+mod spectrum_worker;
 pub use gpu_spectrum::{GpuTileDraw, SpectrumGpuCallback};
 pub use spectrum::SpectrumFreqScale;
 use spectrum::{ColorLut, RealtimeSpectrumRenderer, SpectrumColorScheme, SpectrumViewportSpec};
@@ -74,6 +75,12 @@ pub trait AudioColumnProvider {
     fn sample_rate(&self) -> u32 {
         0
     }
+    /// Optional PCM source for off-thread spectrum refresh.
+    fn background_spectrum(&self) -> Option<&TilePcmReader> {
+        None
+    }
+    /// Gives the decoder the center of a newly requested spectrum viewport.
+    fn request_spectrum_audio(&self, _center_ms: i64) {}
     /// Reads up to `count` mono `i16` PCM samples starting at `start_sample` into `out`.
     fn read_mono_i16(&self, _start_sample: usize, _count: usize, out: &mut Vec<i16>) {
         out.clear();
@@ -204,6 +211,7 @@ pub struct AudioPanelState {
     spectrum_col_map: Vec<usize>,
     /// Next column index to refine incrementally after a zoom or jump (`usize::MAX` = complete).
     spectrum_refine_cursor: usize,
+    spectrum_worker: spectrum_worker::SpectrumWorker,
     frame_layout: AudioFrameLayout,
     ruler_buf: String,
     last_computed_columns: usize,
@@ -306,9 +314,70 @@ impl AudioPanelState {
     pub fn invalidate_texture(&mut self) {
         self.cache_key = None;
         self.spectrum_refine_cursor = usize::MAX;
+        self.spectrum_worker.invalidate();
         self.peak_tile_cache.clear();
         self.prev_columns_buf.clear();
         self.spectrum_renderer.reset_calibration();
+    }
+
+    /// Invalidates the waveform tiles and any visible spectrum that intersects new PCM.
+    pub fn invalidate_decoded_range(&mut self, start_ms: i64, end_ms: i64) {
+        let visible = self.viewport.visible_range_ms();
+        if self.spectrum_mode && (end_ms <= visible.start_ms || start_ms >= visible.end_ms) {
+            self.peak_tile_cache.clear();
+        } else {
+            self.invalidate_texture();
+        }
+    }
+
+    fn show_background_spectrum(
+        &mut self,
+        ui: &Ui,
+        key: TextureCacheKey,
+        provider: &dyn AudioColumnProvider,
+        reader: &TilePcmReader,
+        palette: &Palette,
+    ) {
+        self.last_computed_columns = 0;
+        if let Some(result) = self.spectrum_worker.poll(key) {
+            self.ring_head = 0;
+            self.last_computed_columns = key.width_px;
+            self.total_computed_columns += key.width_px as u64;
+            self.texture_uploads += 1;
+            if let Some(texture) = &mut self.texture {
+                texture.set(result.image, TextureOptions::NEAREST);
+            } else {
+                self.texture = Some(ui.ctx().load_texture(
+                    "hlouis_audio_waveform",
+                    result.image,
+                    TextureOptions::NEAREST,
+                ));
+            }
+            if result.current {
+                self.cache_key = Some(key);
+            }
+        }
+        if self.cache_key == Some(key) || self.spectrum_worker.busy() {
+            return;
+        }
+        provider.request_spectrum_audio(key.start_ms + (key.end_ms - key.start_ms) / 2);
+        let spec = SpectrumViewportSpec {
+            width_px: key.width_px,
+            height_px: key.height_px,
+            start_ms: key.start_ms,
+            end_ms: key.end_ms,
+            sample_rate: provider.sample_rate(),
+            v_zoom: f32::from_bits(key.v_zoom_bits),
+            freq_scale: key.freq_scale,
+        };
+        let job = spectrum_worker::Job {
+            key,
+            spec,
+            reader: Arc::clone(reader),
+            lut: ColorLut::build(SpectrumColorScheme::ThemePalette, palette),
+            calibrate: self.texture.is_none(),
+        };
+        self.spectrum_worker.request(job, ui.ctx());
     }
 
     /// Creates an audio panel state initialized for `duration_ms`.
@@ -368,6 +437,7 @@ impl AudioPanelState {
             spectrum_resample_scratch: Vec::with_capacity(2048 * 160),
             spectrum_col_map: Vec::with_capacity(2048),
             spectrum_refine_cursor: usize::MAX,
+            spectrum_worker: spectrum_worker::SpectrumWorker::default(),
             frame_layout: AudioFrameLayout::with_capacity(2048),
             ruler_buf: String::with_capacity(16),
             last_computed_columns: 0,
@@ -1449,7 +1519,15 @@ pub fn show_audio_panel(
 
             let spectrum_cols_per_frame: usize = 32;
             let sr = provider.sample_rate();
-            if state.cache_key == Some(key) {
+            let background_pcm = provider
+                .background_spectrum()
+                .filter(|_| state.spectrum_mode && state.spectrum_worker.available());
+            if background_pcm.is_none() {
+                state.spectrum_worker.forget_displayed();
+            }
+            if let Some(reader) = background_pcm {
+                state.show_background_spectrum(ui, key, provider, reader, palette);
+            } else if state.cache_key == Some(key) {
                 if state.spectrum_refine_cursor < tex_w
                     && state.spectrum_mode
                     && sr > 0
@@ -1475,6 +1553,7 @@ pub fn show_audio_panel(
                         freq_scale: state.spectrum_freq_scale,
                     };
                     if let Some((_, ref lut)) = state.spectrum_lut {
+                        let _trace = perf_metrics::frame_trace::span("ui.spectrum_fft");
                         state.spectrum_renderer.render_columns_range_with(
                             spec,
                             c0..c1,
@@ -1581,6 +1660,7 @@ pub fn show_audio_panel(
                             freq_scale: state.spectrum_freq_scale,
                         };
                         if let Some((_, ref lut)) = state.spectrum_lut {
+                            let _trace = perf_metrics::frame_trace::span("ui.spectrum_fft");
                             state.spectrum_renderer.render_columns_range_with(
                                 spec,
                                 dirty_range.clone(),
@@ -1772,6 +1852,7 @@ pub fn show_audio_panel(
                                 freq_scale: state.spectrum_freq_scale,
                             };
                             if let Some((_, ref lut)) = state.spectrum_lut {
+                                let _trace = perf_metrics::frame_trace::span("ui.spectrum_fft");
                                 state.spectrum_renderer.render_columns_range_with(
                                     spec,
                                     0..tex_w,
@@ -1927,7 +2008,9 @@ pub fn show_audio_panel(
             }
             if painted_gpu {
                 // Rendered directly on GPU via WGSL tile shader + 1D LUT.
-            } else if let Some(ref tex) = state.texture {
+            } else if let Some(ref tex) = state.texture
+                && (background_pcm.is_none() || state.spectrum_worker.displays(key))
+            {
                 if state.ring_head == 0 || state.ring_head >= tex_w {
                     painter.image(
                         tex.id(),

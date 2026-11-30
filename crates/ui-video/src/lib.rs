@@ -55,6 +55,21 @@ pub struct RgbaFrameRef<'a> {
     pub rgba: &'a [u8],
 }
 
+fn prepare_frame_image(
+    supplier: &dyn VideoFrameSupplier,
+    frame: u32,
+) -> Option<std::sync::Arc<ColorImage>> {
+    let _trace = perf_metrics::frame_trace::span("ui.rgba_prepare");
+    if let Some(image) = supplier.frame_image(frame) {
+        return Some(std::sync::Arc::clone(image));
+    }
+    let raw = supplier.frame_rgba(frame)?;
+    Some(std::sync::Arc::new(ColorImage::from_rgba_unmultiplied(
+        [raw.width as usize, raw.height as usize],
+        raw.rgba,
+    )))
+}
+
 /// Trait supplying decoded RGBA8 video frames (plus optional composited subtitles) to the UI.
 pub trait VideoFrameSupplier {
     /// Total frame count of the video.
@@ -69,6 +84,10 @@ pub trait VideoFrameSupplier {
     fn frame_revision(&self, frame: u32) -> u64;
     /// Native GPU texture for providers that handle conversion and upload.
     fn frame_texture(&self, _frame: u32) -> Option<egui::TextureId> {
+        None
+    }
+    /// Already prepared egui image for a software frame.
+    fn frame_image(&self, _frame: u32) -> Option<&std::sync::Arc<ColorImage>> {
         None
     }
     /// Borrows the RGBA8 pixels for `frame`.
@@ -759,12 +778,9 @@ pub fn show_video_panel(
         }
         if native.is_none()
             && state.uploaded_key != Some((frame, rev))
-            && let Some(raw) = supplier.frame_rgba(frame)
+            && let Some(img) = prepare_frame_image(supplier, frame)
         {
-            let img = ColorImage::from_rgba_unmultiplied(
-                [raw.width as usize, raw.height as usize],
-                raw.rgba,
-            );
+            let _trace = perf_metrics::frame_trace::span("ui.rgba_upload");
             if let Some(ref mut tex) = state.texture {
                 tex.set(img, TextureOptions::LINEAR);
             } else {
