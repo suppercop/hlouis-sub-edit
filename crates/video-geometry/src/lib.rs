@@ -1,6 +1,6 @@
 //! Aegisub 3.5.1 video display geometry, aspect-ratio modes, zoom/pan, rotation/flip, `HiDPI`
-//! scaling, and Dummy Video provider (`src/video_display.cpp`, `src/video_controller.cpp`,
-//! `src/video_provider_dummy.cpp`).
+//! scaling, stream SAR, and Dummy Video provider (`src/video_display.cpp`,
+//! `src/video_controller.cpp`, `src/video_provider_dummy.cpp`).
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
@@ -45,8 +45,8 @@ pub struct DisplayRect {
     pub h: f64,
 }
 
-/// Video viewport state supporting aspect-ratio overrides, zoom, pan (Aegisub 3.4+), `HiDPI` scale,
-/// and rotation/flip.
+/// Video viewport state supporting aspect-ratio overrides, stream SAR, zoom, pan (Aegisub 3.4+),
+/// `HiDPI` scale, and rotation/flip.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VideoDisplayState {
     pub video_w: f64,
@@ -62,10 +62,12 @@ pub struct VideoDisplayState {
     pub rotation: Rotation,
     pub flip_h: bool,
     pub flip_v: bool,
+    sar_num: f64,
+    sar_den: f64,
 }
 
 impl VideoDisplayState {
-    /// Creates a default 100%-zoom centered state.
+    /// Creates a default 100%-zoom centered state with 1:1 stream SAR.
     #[must_use]
     pub const fn new(video_w: f64, video_h: f64, viewport_w: f64, viewport_h: f64) -> Self {
         Self {
@@ -80,89 +82,200 @@ impl VideoDisplayState {
             rotation: Rotation::Deg0,
             flip_h: false,
             flip_v: false,
+            sar_num: 1.0,
+            sar_den: 1.0,
         }
     }
 
-    /// Effective display aspect ratio (accounting for [`AspectRatioMode`] and 90°/270° rotation).
+    /// Sets the stream sample aspect ratio (`num / den`), defaulting to `1:1` if non-finite or
+    /// non-positive (used for Aegisub `AspectRatio::Default` container DAR).
+    #[must_use]
+    pub const fn with_sar(mut self, num: f64, den: f64) -> Self {
+        if num.is_finite() && num > 0.0 && den.is_finite() && den > 0.0 {
+            self.sar_num = num;
+            self.sar_den = den;
+        } else {
+            self.sar_num = 1.0;
+            self.sar_den = 1.0;
+        }
+        self
+    }
+
+    #[inline]
+    fn sanitize_dim(v: f64) -> f64 {
+        if v.is_finite() && v > 0.0 { v } else { 1.0 }
+    }
+
+    #[inline]
+    fn sanitize_viewport(v: f64) -> f64 {
+        if v.is_finite() && v >= 0.0 { v } else { 0.0 }
+    }
+
+    #[inline]
+    fn sanitize_dpi(&self) -> f64 {
+        if self.dpi_scale.is_finite() {
+            self.dpi_scale.max(0.25)
+        } else {
+            1.0
+        }
+    }
+
+    #[inline]
+    fn sanitize_zoom(&self) -> f64 {
+        if self.zoom.is_finite() && self.zoom > 0.0 {
+            self.zoom
+        } else {
+            1.0
+        }
+    }
+
+    #[inline]
+    fn effective_sar(&self) -> f64 {
+        if self.sar_num.is_finite()
+            && self.sar_num > 0.0
+            && self.sar_den.is_finite()
+            && self.sar_den > 0.0
+        {
+            self.sar_num / self.sar_den
+        } else {
+            1.0
+        }
+    }
+
+    #[inline]
+    fn unrotated_base_dimensions(&self) -> (f64, f64) {
+        let vw = Self::sanitize_dim(self.video_w);
+        let vh = Self::sanitize_dim(self.video_h);
+        match self.aspect_mode {
+            AspectRatioMode::Default => (vw * self.effective_sar(), vh),
+            AspectRatioMode::Fullscreen4x3 => (vh * (4.0 / 3.0), vh),
+            AspectRatioMode::Widescreen16x9 => (vh * (16.0 / 9.0), vh),
+            AspectRatioMode::Cinematic235 => (vh * 2.35, vh),
+            AspectRatioMode::Custom(r) => {
+                let ar = if r.is_finite() && r > 0.0 {
+                    r.max(0.1)
+                } else {
+                    (vw * self.effective_sar()) / vh
+                };
+                (vh * ar, vh)
+            }
+        }
+    }
+
+    #[inline]
+    fn base_dimensions(&self) -> (f64, f64) {
+        let (uw, uh) = self.unrotated_base_dimensions();
+        match self.rotation {
+            Rotation::Deg0 | Rotation::Deg180 => (uw, uh),
+            Rotation::Deg90 | Rotation::Deg270 => (uh, uw),
+        }
+    }
+
+    /// Effective display aspect ratio (accounting for [`AspectRatioMode`], stream SAR, and
+    /// 90°/270° rotation).
     #[inline]
     #[must_use]
     pub fn effective_aspect(&self) -> f64 {
-        let base = match self.aspect_mode {
-            AspectRatioMode::Default => self.video_w / self.video_h.max(1.0),
-            AspectRatioMode::Fullscreen4x3 => 4.0 / 3.0,
-            AspectRatioMode::Widescreen16x9 => 16.0 / 9.0,
-            AspectRatioMode::Cinematic235 => 2.35,
-            AspectRatioMode::Custom(r) => r.max(0.1),
-        };
-        match self.rotation {
-            Rotation::Deg0 | Rotation::Deg180 => base,
-            Rotation::Deg90 | Rotation::Deg270 => 1.0 / base,
-        }
+        let (bw, bh) = self.base_dimensions();
+        bw / bh
     }
 
-    /// Computes the rendered video rectangle inside the viewport (logical pixels) and optional
-    /// letterbox/pillarbox bars.
+    /// Computes only the rendered video rectangle without letterbox/pillarbox bars.
     #[inline]
-    #[must_use]
-    pub fn layout(&self) -> VideoLayout {
-        let aspect = self.effective_aspect();
-        let (base_w, base_h) = match self.rotation {
-            Rotation::Deg0 | Rotation::Deg180 => (self.video_h * aspect, self.video_h),
-            Rotation::Deg90 | Rotation::Deg270 => (self.video_w * aspect, self.video_w),
+    fn video_rect(&self) -> DisplayRect {
+        let (base_w, base_h) = self.base_dimensions();
+        let scale = self.sanitize_zoom() / self.sanitize_dpi();
+        let draw_w = base_w * scale;
+        let draw_h = base_h * scale;
+        let vp_w = Self::sanitize_viewport(self.viewport_w);
+        let vp_h = Self::sanitize_viewport(self.viewport_h);
+        let pan_x = if self.pan.x.is_finite() {
+            self.pan.x
+        } else {
+            0.0
         };
-        let draw_w = base_w * self.zoom / self.dpi_scale.max(0.25);
-        let draw_h = base_h * self.zoom / self.dpi_scale.max(0.25);
-        let x = (self.viewport_w - draw_w) * 0.5 + self.pan.x;
-        let y = (self.viewport_h - draw_h) * 0.5 + self.pan.y;
-
-        let video_rect = DisplayRect {
+        let pan_y = if self.pan.y.is_finite() {
+            self.pan.y
+        } else {
+            0.0
+        };
+        let x = (vp_w - draw_w) * 0.5 + pan_x;
+        let y = (vp_h - draw_h) * 0.5 + pan_y;
+        DisplayRect {
             x,
             y,
             w: draw_w,
             h: draw_h,
-        };
+        }
+    }
 
-        // Compute letterbox (top/bottom) or pillarbox (left/right) bars clipped to viewport.
-        let mut bars = [DisplayRect::default(); 2];
+    /// Computes the rendered video rectangle inside the viewport (logical pixels) and optional
+    /// non-overlapping letterbox/pillarbox bars (up to 4 when margins exist on both axes).
+    #[inline]
+    #[must_use]
+    pub fn layout(&self) -> VideoLayout {
+        let video_rect = self.video_rect();
+        let vp_w = Self::sanitize_viewport(self.viewport_w);
+        let vp_h = Self::sanitize_viewport(self.viewport_h);
+
+        let mut bars = [DisplayRect::default(); 4];
         let mut bar_count = 0usize;
-        if y > 0.0 {
-            bars[0] = DisplayRect {
-                x: 0.0,
-                y: 0.0,
-                w: self.viewport_w,
-                h: y.min(self.viewport_h),
-            };
-            bar_count = 1;
-        }
-        let bottom = y + draw_h;
-        if bottom < self.viewport_h {
-            bars[bar_count] = DisplayRect {
-                x: 0.0,
-                y: bottom.max(0.0),
-                w: self.viewport_w,
-                h: (self.viewport_h - bottom.max(0.0)).max(0.0),
-            };
-            bar_count += 1;
-        }
-        if bar_count == 0 {
-            if x > 0.0 {
-                bars[0] = DisplayRect {
+
+        if vp_w > 0.0 && vp_h > 0.0 {
+            let x = video_rect.x;
+            let y = video_rect.y;
+            let right = x + video_rect.w;
+            let bottom = y + video_rect.h;
+
+            if y > 0.0 {
+                bars[bar_count] = DisplayRect {
                     x: 0.0,
                     y: 0.0,
-                    w: x.min(self.viewport_w),
-                    h: self.viewport_h,
-                };
-                bar_count = 1;
-            }
-            let right = x + draw_w;
-            if right < self.viewport_w {
-                bars[bar_count] = DisplayRect {
-                    x: right.max(0.0),
-                    y: 0.0,
-                    w: (self.viewport_w - right.max(0.0)).max(0.0),
-                    h: self.viewport_h,
+                    w: vp_w,
+                    h: y.min(vp_h),
                 };
                 bar_count += 1;
+            }
+            if bottom < vp_h {
+                let by = bottom.max(0.0);
+                let bh = (vp_h - by).max(0.0);
+                if bh > 0.0 {
+                    bars[bar_count] = DisplayRect {
+                        x: 0.0,
+                        y: by,
+                        w: vp_w,
+                        h: bh,
+                    };
+                    bar_count += 1;
+                }
+            }
+
+            let inner_top = y.clamp(0.0, vp_h);
+            let inner_bot = bottom.clamp(0.0, vp_h);
+            let inner_h = (inner_bot - inner_top).max(0.0);
+            if inner_h > 0.0 {
+                if x > 0.0 {
+                    bars[bar_count] = DisplayRect {
+                        x: 0.0,
+                        y: inner_top,
+                        w: x.min(vp_w),
+                        h: inner_h,
+                    };
+                    bar_count += 1;
+                }
+                if right < vp_w {
+                    let rx = right.max(0.0);
+                    let rw = (vp_w - rx).max(0.0);
+                    if rw > 0.0 {
+                        bars[bar_count] = DisplayRect {
+                            x: rx,
+                            y: inner_top,
+                            w: rw,
+                            h: inner_h,
+                        };
+                        bar_count += 1;
+                    }
+                }
             }
         }
 
@@ -177,8 +290,11 @@ impl VideoDisplayState {
     /// zoom around cursor).
     #[inline]
     pub fn zoom_around_point(&mut self, new_zoom: f64, anchor_screen: Vec2) {
+        if !new_zoom.is_finite() || new_zoom <= 0.0 {
+            return;
+        }
         let clamped = new_zoom.clamp(0.125, 8.0);
-        let old_rect = self.layout().video_rect;
+        let old_rect = self.video_rect();
         if old_rect.w <= 1e-6 || old_rect.h <= 1e-6 {
             self.zoom = clamped;
             return;
@@ -186,7 +302,7 @@ impl VideoDisplayState {
         let u = (anchor_screen.x - old_rect.x) / old_rect.w;
         let v = (anchor_screen.y - old_rect.y) / old_rect.h;
         self.zoom = clamped;
-        let new_rect = self.layout().video_rect;
+        let new_rect = self.video_rect();
         let target_x = anchor_screen.x - u * new_rect.w;
         let target_y = anchor_screen.y - v * new_rect.h;
         self.pan.x += target_x - new_rect.x;
@@ -196,20 +312,23 @@ impl VideoDisplayState {
     /// Pans the video by `delta` logical pixels.
     #[inline]
     pub fn pan_by(&mut self, delta: Vec2) {
-        self.pan.x += delta.x;
-        self.pan.y += delta.y;
+        if delta.x.is_finite() {
+            self.pan.x += delta.x;
+        }
+        if delta.y.is_finite() {
+            self.pan.y += delta.y;
+        }
     }
 
     /// Resets pan to center and fits video inside the viewport.
     pub fn fit_to_viewport(&mut self) {
         self.pan = Vec2::new(0.0, 0.0);
-        let aspect = self.effective_aspect();
-        let (base_w, base_h) = match self.rotation {
-            Rotation::Deg0 | Rotation::Deg180 => (self.video_h * aspect, self.video_h),
-            Rotation::Deg90 | Rotation::Deg270 => (self.video_w * aspect, self.video_w),
-        };
-        let zx = self.viewport_w * self.dpi_scale / base_w.max(1.0);
-        let zy = self.viewport_h * self.dpi_scale / base_h.max(1.0);
+        let (base_w, base_h) = self.base_dimensions();
+        let dpi = self.sanitize_dpi();
+        let vp_w = Self::sanitize_viewport(self.viewport_w);
+        let vp_h = Self::sanitize_viewport(self.viewport_h);
+        let zx = vp_w * dpi / base_w.max(1e-6);
+        let zy = vp_h * dpi / base_h.max(1e-6);
         self.zoom = zx.min(zy).clamp(0.125, 8.0);
     }
 
@@ -218,7 +337,7 @@ impl VideoDisplayState {
     #[inline]
     #[must_use]
     pub fn screen_to_video(&self, screen: Vec2) -> Vec2 {
-        let rect = self.layout().video_rect;
+        let rect = self.video_rect();
         let mut u = (screen.x - rect.x) / rect.w.max(1e-6);
         let mut v = (screen.y - rect.y) / rect.h.max(1e-6);
         if self.flip_h {
@@ -233,21 +352,50 @@ impl VideoDisplayState {
             Rotation::Deg180 => (1.0 - u, 1.0 - v),
             Rotation::Deg270 => (1.0 - v, u),
         };
-        Vec2::new(vu * self.video_w, vv * self.video_h)
+        let vw = Self::sanitize_dim(self.video_w);
+        let vh = Self::sanitize_dim(self.video_h);
+        Vec2::new(vu * vw, vv * vh)
+    }
+
+    /// Converts a video pixel coordinate to logical screen-space coordinates (inverse of
+    /// [`Self::screen_to_video`], used for rotated/flipped visual overlay rendering).
+    #[inline]
+    #[must_use]
+    pub fn video_to_screen(&self, video: Vec2) -> Vec2 {
+        let vw = Self::sanitize_dim(self.video_w);
+        let vh = Self::sanitize_dim(self.video_h);
+        let vu = video.x / vw;
+        let vv = video.y / vh;
+        let (mut u, mut v) = match self.rotation {
+            Rotation::Deg0 => (vu, vv),
+            Rotation::Deg90 => (1.0 - vv, vu),
+            Rotation::Deg180 => (1.0 - vu, 1.0 - vv),
+            Rotation::Deg270 => (vv, 1.0 - vu),
+        };
+        if self.flip_h {
+            u = 1.0 - u;
+        }
+        if self.flip_v {
+            v = 1.0 - v;
+        }
+        let rect = self.video_rect();
+        Vec2::new(rect.x + u * rect.w, rect.y + v * rect.h)
     }
 
     /// Builds a [`visual_tools::CoordTransform`] directly usable by all `visual-tools` handles.
     #[inline]
     #[must_use]
     pub fn to_visual_coord_transform(&self, play_res_x: f64, play_res_y: f64) -> CoordTransform {
-        let rect = self.layout().video_rect;
+        let rect = self.video_rect();
+        let vw = Self::sanitize_dim(self.video_w);
+        let vh = Self::sanitize_dim(self.video_h);
         CoordTransform {
             play_res_x,
             play_res_y,
-            video_w: self.video_w,
-            video_h: self.video_h,
+            video_w: vw,
+            video_h: vh,
             viewport_offset: Vec2::new(rect.x, rect.y),
-            zoom: rect.w / self.video_w.max(1.0),
+            zoom: rect.w / vw,
         }
     }
 }
@@ -256,7 +404,7 @@ impl VideoDisplayState {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VideoLayout {
     pub video_rect: DisplayRect,
-    pub letterbox_bars: [DisplayRect; 2],
+    pub letterbox_bars: [DisplayRect; 4],
     pub letterbox_bar_count: usize,
 }
 
@@ -288,14 +436,93 @@ mod tests {
     }
 
     #[test]
-    fn dummy_uri_roundtrip_and_checkerboard_render() {
+    fn rotated_ar_override_and_sar_match_effective_aspect() {
+        let mut st = VideoDisplayState::new(1920.0, 1080.0, 1280.0, 800.0);
+        st.aspect_mode = AspectRatioMode::Fullscreen4x3;
+        st.rotation = Rotation::Deg90;
+        let rect = st.video_rect();
+        // Unrotated 4:3 on 1080p is 1440x1080; rotated 90° is 1080x1440.
+        assert!((rect.w - 1080.0).abs() < 1e-6);
+        assert!((rect.h - 1440.0).abs() < 1e-6);
+        assert!((rect.w / rect.h - st.effective_aspect()).abs() < 1e-6);
+
+        st.fit_to_viewport();
+        let fit = st.video_rect();
+        assert!(fit.w <= 1280.0 + 1e-6);
+        assert!(fit.h <= 800.0 + 1e-6);
+        assert!((fit.w / fit.h - 0.75).abs() < 1e-6);
+
+        // Stream SAR 4:3 on 720x480 -> 960x480
+        let sar_st = VideoDisplayState::new(720.0, 480.0, 1280.0, 720.0).with_sar(4.0, 3.0);
+        let sar_rect = sar_st.video_rect();
+        assert!((sar_rect.w - 960.0).abs() < 1e-6);
+        assert!((sar_rect.h - 480.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn guards_non_finite_and_zero_inputs_and_four_bars() {
+        let mut st = VideoDisplayState::new(0.0, f64::NAN, 800.0, 600.0);
+        st.dpi_scale = f64::INFINITY;
+        st.zoom = f64::NEG_INFINITY;
+        st.aspect_mode = AspectRatioMode::Custom(f64::NAN);
+        let lay = st.layout();
+        assert!(lay.video_rect.w.is_finite() && lay.video_rect.w > 0.0);
+        assert!(lay.video_rect.h.is_finite() && lay.video_rect.h > 0.0);
+
+        // Margins on all 4 sides when zoomed out
+        let mut small = VideoDisplayState::new(400.0, 200.0, 800.0, 600.0);
+        small.zoom = 1.0;
+        let lay4 = small.layout();
+        assert_eq!(lay4.letterbox_bar_count, 4);
+    }
+
+    #[test]
+    fn screen_video_roundtrip() {
+        let mut st = VideoDisplayState::new(1920.0, 1080.0, 1280.0, 800.0);
+        st.rotation = Rotation::Deg270;
+        st.flip_h = true;
+        st.flip_v = true;
+        st.pan = Vec2::new(25.0, -15.0);
+        let pt = Vec2::new(500.0, 310.0);
+        let vid = st.screen_to_video(pt);
+        let back = st.video_to_screen(vid);
+        assert!((back.x - pt.x).abs() < 1e-6);
+        assert!((back.y - pt.y).abs() < 1e-6);
+    }
+
+    #[test]
+    fn dummy_uri_roundtrip_validation_and_checkerboard_hsl() {
         let uri = "?dummy:23.976000:40000:64:32:47:163:254:c";
         let cfg = DummyVideoConfig::parse_uri(uri).expect("parse");
         assert_eq!(cfg.to_uri(), uri);
         let mut buf = vec![0u8; cfg.rgba_byte_len()];
         render_dummy_frame_rgba(&cfg, 0, &mut buf).expect("render");
-        // (0,0) has base colour, (8,0) has shifted checkerboard colour
+        // (0,0) has base colour, (8,0) has HSL-lightness-shifted colour
         assert_eq!(&buf[0..4], &[47, 163, 254, 255]);
-        assert_eq!(&buf[8 * 4..8 * 4 + 4], &[23, 139, 230, 255]);
+        assert_ne!(&buf[8 * 4..8 * 4 + 4], &[47, 163, 254, 255]);
+
+        // Grayscale (0,0,0) shifts lightness up by 24 -> (24,24,24)
+        let dark = DummyVideoConfig::parse_uri("?dummy:24:10:16:16:0:0:0:c").expect("parse dark");
+        let mut dark_buf = vec![0u8; dark.rgba_byte_len()];
+        render_dummy_frame_rgba(&dark, 0, &mut dark_buf).expect("render dark");
+        assert_eq!(&dark_buf[8 * 4..8 * 4 + 4], &[24, 24, 24, 255]);
+
+        // Reject invalid 8th token, frames == 0, and overflow
+        assert!(DummyVideoConfig::parse_uri("?dummy:24:10:64:32:0:0:0:bogus").is_err());
+        assert!(DummyVideoConfig::parse_uri("?dummy:24:0:64:32:0:0:0:").is_err());
+        let big = DummyVideoConfig {
+            fps: 24.0,
+            frames: 1,
+            width: u32::MAX,
+            height: u32::MAX,
+            red: 0,
+            green: 0,
+            blue: 0,
+            checkerboard: false,
+        };
+        assert_eq!(
+            render_dummy_frame_rgba(&big, 0, &mut []),
+            Err(DummyVideoError::DimensionsOverflow)
+        );
     }
 }

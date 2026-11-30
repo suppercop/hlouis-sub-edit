@@ -81,8 +81,7 @@ pub struct TickDecision {
     pub reached_end: bool,
 }
 
-/// Pure, device-free video/audio playback state machine with VFR [`Timecodes`], keyframe seeks,
-/// scrub coalescing, A/V master-clock drift correction, and ahead-of-time decode scheduling.
+/// Coalesced scrub state kept cache-line aligned for rapid slider drags.
 #[derive(Debug, Clone, Copy)]
 #[repr(C, align(32))]
 struct ScrubState {
@@ -94,7 +93,8 @@ struct ScrubState {
 /// Sentinel `anchor_wall_ns` value indicating the next `tick()` must reanchor to `now_ns`.
 const UNANCHORED_WALL_NS: u64 = u64::MAX;
 
-#[allow(clippy::struct_excessive_bools)]
+/// Pure, device-free video/audio playback state machine with VFR [`Timecodes`], keyframe seeks,
+/// scrub coalescing, A/V master-clock drift correction, and ahead-of-time decode scheduling.
 #[derive(Debug, Clone)]
 pub struct PlaybackController {
     timecodes: Timecodes,
@@ -107,8 +107,15 @@ pub struct PlaybackController {
     current_frame: u32,
     current_time_ms: i64,
 
+    // Cached [cur_frame_start_ms, next_frame_start_ms) window for O(1) same-frame tick fast path.
+    cached_frame: u32,
+    cur_frame_start_ms: i64,
+    next_frame_start_ms: i64,
+
     range_start_ms: i64,
     range_end_ms: i64,
+    loop_start_frame: u32,
+    loop_end_frame: u32,
 
     // Clock anchors
     anchor_wall_ns: u64,
@@ -118,7 +125,6 @@ pub struct PlaybackController {
     audio_master_active: bool,
     audio_clock_ms: i64,
     audio_clock_wall_ns: u64,
-    cumulative_drift_ms: i64,
 
     // Coalesced scrubbing state
     scrub: ScrubState,
@@ -141,8 +147,11 @@ impl PlaybackController {
         keyframes.sort_unstable();
         keyframes.dedup();
         let total = total_frames.max(1);
-        let max_ms = timecodes.frame_to_time_ms(total.saturating_sub(1), TimeType::Exact);
-        Self {
+        let init_ms = timecodes.frame_to_time_ms(0, TimeType::Exact).max(0);
+        let max_ms = timecodes
+            .frame_to_time_ms(total.saturating_sub(1), TimeType::End)
+            .max(0);
+        let mut ctrl = Self {
             timecodes,
             keyframes,
             total_frames: total,
@@ -150,15 +159,19 @@ impl PlaybackController {
             state: PlayState::Paused,
             looping: false,
             current_frame: 0,
-            current_time_ms: 0,
+            current_time_ms: init_ms,
+            cached_frame: u32::MAX,
+            cur_frame_start_ms: init_ms,
+            next_frame_start_ms: i64::MAX,
             range_start_ms: 0,
-            range_end_ms: max_ms.max(0),
+            range_end_ms: max_ms,
+            loop_start_frame: 0,
+            loop_end_frame: total - 1,
             anchor_wall_ns: 0,
-            anchor_media_ms: 0,
+            anchor_media_ms: init_ms,
             audio_master_active: false,
             audio_clock_ms: 0,
             audio_clock_wall_ns: 0,
-            cumulative_drift_ms: 0,
             scrub: ScrubState {
                 pending_frame: None,
                 coalesced: 0,
@@ -167,7 +180,9 @@ impl PlaybackController {
             total_dropped_frames: 0,
             last_notified_frame: u32::MAX,
             last_notified_playing: false,
-        }
+        };
+        ctrl.update_frame_cache(0);
+        ctrl
     }
 
     #[inline]
@@ -214,38 +229,40 @@ impl PlaybackController {
     ) {
         let old_end = self
             .timecodes
-            .frame_to_time_ms(self.total_frames.saturating_sub(1), TimeType::Exact)
+            .frame_to_time_ms(self.total_frames.saturating_sub(1), TimeType::End)
             .max(0);
         let old_time_ms = self.current_time_ms;
+        let old_frame = self.current_frame;
         self.timecodes = timecodes;
         self.total_frames = total_frames.max(1);
         self.set_keyframes(keyframes);
         self.current_frame = frame.min(self.total_frames.saturating_sub(1));
-        self.current_time_ms = pts_ms;
-        self.anchor_media_ms = pts_ms;
+        let pts = pts_ms.max(0);
+        self.current_time_ms = pts;
+        self.anchor_media_ms = pts;
         if self.is_playing() {
             self.anchor_wall_ns = UNANCHORED_WALL_NS;
         }
-        self.audio_master_active = false;
-        if pts_ms != old_time_ms {
+        if pts != old_time_ms || self.current_frame != old_frame {
             self.last_notified_frame = u32::MAX;
         }
         self.scrub.pending_frame = None;
         self.scrub.max_frame = self.total_frames - 1;
+        self.update_frame_cache(self.current_frame);
         if self.range_end_ms == old_end {
             self.range_end_ms = self
                 .timecodes
-                .frame_to_time_ms(self.total_frames - 1, TimeType::Exact)
+                .frame_to_time_ms(self.total_frames - 1, TimeType::End)
                 .max(0);
         }
+        self.update_loop_bounds();
     }
 
-    /// Converts a timestamp in milliseconds to the nearest 0-based frame index.
+    /// Converts a timestamp in milliseconds to the exact 0-based frame index.
     #[must_use]
     pub fn frame_for_time_ms(&self, ms: i64) -> u32 {
-        let cs = u32::try_from(ms.max(0).saturating_add(5) / 10).unwrap_or(u32::MAX);
         self.timecodes
-            .time_cs_to_frame(cs, TimeType::Exact)
+            .time_ms_to_frame(ms.max(0), TimeType::Exact)
             .min(self.total_frames.saturating_sub(1))
     }
 
@@ -278,13 +295,24 @@ impl PlaybackController {
         self.looping = looping;
     }
 
-    /// Starts full-video playback from the current position.
+    /// Starts full-video playback from the current position (or restarts from frame 0 if at EOF).
     pub fn play(&mut self, clock: &dyn Clock) {
         let end_ms = self
             .timecodes
-            .frame_to_time_ms(self.total_frames.saturating_sub(1), TimeType::Exact);
+            .frame_to_time_ms(self.total_frames.saturating_sub(1), TimeType::End)
+            .max(0);
         self.range_start_ms = 0;
-        self.range_end_ms = end_ms.max(0);
+        self.range_end_ms = end_ms;
+        self.loop_start_frame = 0;
+        self.loop_end_frame = self.total_frames.saturating_sub(1);
+        if self.current_time_ms >= end_ms {
+            self.current_frame = 0;
+            self.current_time_ms = self.timecodes.frame_to_time_ms(0, TimeType::Exact).max(0);
+            self.scrub.pending_frame = None;
+            self.update_frame_cache(0);
+        } else if self.cached_frame != self.current_frame {
+            self.update_frame_cache(self.current_frame);
+        }
         self.state = PlayState::Playing;
         self.reanchor(clock.now_ns(), self.current_time_ms);
     }
@@ -333,6 +361,8 @@ impl PlaybackController {
         self.current_time_ms = s;
         self.scrub.pending_frame = None;
         self.audio_master_active = false;
+        self.update_frame_cache(frame);
+        self.update_loop_bounds();
         self.reanchor(clock.now_ns(), s);
     }
 
@@ -350,10 +380,11 @@ impl PlaybackController {
     pub fn seek_frame(&mut self, frame: u32) {
         let f = self.clamp_frame(frame);
         self.current_frame = f;
-        self.current_time_ms = self.timecodes.frame_to_time_ms(f, TimeType::Exact);
+        self.current_time_ms = self.timecodes.frame_to_time_ms(f, TimeType::Exact).max(0);
         self.scrub.pending_frame = None;
         self.anchor_media_ms = self.current_time_ms;
         self.audio_master_active = false;
+        self.update_frame_cache(f);
         if self.is_playing() {
             self.anchor_wall_ns = UNANCHORED_WALL_NS;
         }
@@ -402,10 +433,22 @@ impl PlaybackController {
         self.seek_frame(f);
     }
 
+    /// Seeks to the last visible frame of a subtitle line ending at `end_ms`
+    /// (Aegisub `video/jump/end`).
+    #[inline]
+    pub fn seek_line_end(&mut self, end_ms: i64) {
+        let f = self.clamp_frame(
+            self.timecodes
+                .time_ms_to_frame(end_ms.max(0), TimeType::End),
+        );
+        self.seek_frame(f);
+    }
+
     /// Queues a scrub-bar seek to `frame`, coalescing multiple rapid scrub events into the latest
     /// target with **0 heap allocations** (applied on the next [`Self::tick`] or
     /// [`Self::commit_scrub`]).
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub fn scrub_to_frame(&mut self, frame: u32) {
         let f = self.clamp_frame(frame);
         if let Some(slot) = &mut self.scrub.pending_frame {
@@ -432,7 +475,12 @@ impl PlaybackController {
     pub fn commit_scrub(&mut self, clock: &dyn Clock) -> Option<u32> {
         let target = self.scrub.pending_frame.take()?;
         self.current_frame = target;
-        self.current_time_ms = self.timecodes.frame_to_time_ms(target, TimeType::Exact);
+        self.current_time_ms = self
+            .timecodes
+            .frame_to_time_ms(target, TimeType::Exact)
+            .max(0);
+        self.audio_master_active = false;
+        self.update_frame_cache(target);
         if self.is_playing() {
             self.reanchor(clock.now_ns(), self.current_time_ms);
         }
@@ -447,58 +495,84 @@ impl PlaybackController {
         self.audio_clock_wall_ns = now_ns;
     }
 
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    fn elapsed_ms_from_ns(delta_ns: u64, speed: f64) -> i64 {
+        if speed.to_bits() == 1.0f64.to_bits() {
+            return i64::try_from(delta_ns / 1_000_000).unwrap_or(i64::MAX);
+        }
+        if !speed.is_finite() || speed <= 0.0 {
+            return 0;
+        }
+        let raw = (delta_ns as f64) * 1e-6 * speed;
+        if !raw.is_finite() || raw >= 9_223_372_036_854_775_808.0 {
+            i64::MAX
+        } else if raw <= 0.0 {
+            0
+        } else {
+            raw as i64
+        }
+    }
+
     /// Advances playback by one UI/render tick, returning the frame to present, drop count,
     /// ahead-of-time decode requests (written into `decode_queue_out`), and audio-view position
     /// notification. **Zero heap allocations**, `< 200 ns`.
     #[allow(clippy::too_many_lines)]
     pub fn tick(&mut self, clock: &dyn Clock, decode_queue_out: &mut [u32]) -> TickDecision {
-        let now_ns = clock.now_ns();
         let mut present_frame = false;
         let mut dropped_in_tick = 0u32;
         let mut reached_end = false;
+        let playing = self.is_playing();
+        let now_ns = if playing { clock.now_ns() } else { 0 };
 
         // 1. Apply any coalesced scrub target first.
         if let Some(target) = self.scrub.pending_frame.take() {
             if target != self.current_frame {
                 self.current_frame = target;
-                self.current_time_ms = self.timecodes.frame_to_time_ms(target, TimeType::Exact);
+                self.current_time_ms = self
+                    .timecodes
+                    .frame_to_time_ms(target, TimeType::Exact)
+                    .max(0);
+                self.update_frame_cache(target);
                 present_frame = true;
             }
-            if self.is_playing() {
+            if playing {
                 self.audio_master_active = false;
                 self.reanchor(now_ns, self.current_time_ms);
             }
         }
 
         // 2. Advance media clock if playing.
-        if self.is_playing() {
+        if playing {
             if self.anchor_wall_ns == UNANCHORED_WALL_NS {
                 self.reanchor(now_ns, self.anchor_media_ms);
             }
+            let speed = self.config.speed;
             let wall_delta_ns = now_ns.saturating_sub(self.anchor_wall_ns);
-            #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-            let elapsed_ms = ((wall_delta_ns as f64) * 1e-6 * self.config.speed) as i64;
-            let mut target_ms = self.anchor_media_ms + elapsed_ms;
+            let elapsed_ms = Self::elapsed_ms_from_ns(wall_delta_ns, speed);
+            let mut target_ms = self.anchor_media_ms.saturating_add(elapsed_ms);
 
             // A/V sync drift correction against audio master clock when active.
+            // Negative drift slows/holds video rather than pulling it backwards.
             if self.audio_master_active {
                 let audio_wall_delta = now_ns.saturating_sub(self.audio_clock_wall_ns);
-                #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-                let audio_age_ms = ((audio_wall_delta as f64) * 1e-6 * self.config.speed) as i64;
-                let expected_audio_ms = self.audio_clock_ms + audio_age_ms;
-                let drift = expected_audio_ms - target_ms;
-                if drift.abs() > self.config.drift_deadband_ms {
-                    let step = drift.clamp(
-                        -self.config.max_drift_step_ms,
-                        self.config.max_drift_step_ms,
-                    );
-                    target_ms += step;
-                    self.anchor_media_ms += step;
-                    self.cumulative_drift_ms += step;
+                let audio_age_ms = Self::elapsed_ms_from_ns(audio_wall_delta, speed);
+                let expected_audio_ms = self.audio_clock_ms.saturating_add(audio_age_ms);
+                let drift = expected_audio_ms.saturating_sub(target_ms);
+                let max_step = self.config.max_drift_step_ms.max(0);
+                let deadband = self.config.drift_deadband_ms.max(0);
+                if max_step > 0 && drift.saturating_abs() > deadband {
+                    let step = drift.clamp(-max_step, max_step);
+                    let adjusted = target_ms.saturating_add(step).max(self.current_time_ms);
+                    let applied = adjusted.saturating_sub(target_ms);
+                    target_ms = adjusted;
+                    self.anchor_media_ms = self.anchor_media_ms.saturating_add(applied);
                 }
             }
 
             // Handle range end / looping (re-anchoring wall clock cleanly on wrap).
+            let mut did_wrap = false;
             if target_ms >= self.range_end_ms {
                 if self.looping && self.range_end_ms > self.range_start_ms {
                     let span = self.range_end_ms - self.range_start_ms;
@@ -506,6 +580,7 @@ impl PlaybackController {
                     target_ms = wrapped;
                     self.audio_master_active = false;
                     self.reanchor(now_ns, wrapped);
+                    did_wrap = true;
                 } else {
                     target_ms = self.range_end_ms;
                     self.state = PlayState::Paused;
@@ -514,46 +589,79 @@ impl PlaybackController {
                 }
             }
 
-            let target_frame = self.clamp_frame(
-                self.timecodes
-                    .time_ms_to_frame(target_ms.max(0), TimeType::Exact),
-            );
+            let mut target_frame = if !did_wrap
+                && self.cached_frame == self.current_frame
+                && target_ms >= self.cur_frame_start_ms
+                && target_ms < self.next_frame_start_ms
+            {
+                self.current_frame
+            } else {
+                self.clamp_frame(
+                    self.timecodes
+                        .time_ms_to_frame(target_ms.max(0), TimeType::Exact),
+                )
+            };
+
+            if did_wrap {
+                target_frame = target_frame.max(self.loop_start_frame);
+            } else {
+                // Prevent tick-1 backwards jump when start_range aligned current_frame with
+                // TimeType::Start while anchor_media_ms started slightly before exact frame PTS.
+                target_frame = target_frame.max(self.current_frame);
+            }
 
             if target_frame == self.current_frame {
                 self.current_time_ms = target_ms;
             } else {
                 let delta = target_frame.saturating_sub(self.current_frame);
                 if delta > 1 {
-                    let cur_frame_ms = self
-                        .timecodes
-                        .frame_to_time_ms(self.current_frame, TimeType::Exact);
-                    if target_ms - cur_frame_ms >= self.config.drop_threshold_ms {
+                    let cur_frame_ms = if self.cached_frame == self.current_frame {
+                        self.cur_frame_start_ms
+                    } else {
+                        self.timecodes
+                            .frame_to_time_ms(self.current_frame, TimeType::Exact)
+                    };
+                    if target_ms.saturating_sub(cur_frame_ms) >= self.config.drop_threshold_ms {
                         dropped_in_tick = delta - 1;
                         self.total_dropped_frames += u64::from(dropped_in_tick);
                     }
                 }
                 self.current_frame = target_frame;
                 self.current_time_ms = target_ms;
+                self.update_frame_cache(target_frame);
                 present_frame = true;
             }
         }
 
         // 3. Schedule ahead-of-time decode requests into caller's slice (0 allocations).
-        let mut req_count = 0usize;
         let depth = self.config.prefetch_depth.min(decode_queue_out.len());
-        if depth > 0 {
+        let req_count = if depth > 0 {
             let max_frame = self.total_frames.saturating_sub(1);
             let start_f = self.current_frame;
-            for offset in 0..depth {
-                #[allow(clippy::cast_possible_truncation)]
-                let f = start_f.saturating_add(offset as u32);
-                if f > max_frame {
-                    break;
+            if self.looping && self.is_playing() {
+                let loop_start = self.loop_start_frame;
+                let loop_end = self.loop_end_frame;
+                let span = loop_end - loop_start + 1;
+                let base = start_f.saturating_sub(loop_start);
+                for (offset, slot) in decode_queue_out[..depth].iter_mut().enumerate() {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let idx = (base + offset as u32) % span;
+                    *slot = loop_start + idx;
                 }
-                decode_queue_out[req_count] = f;
-                req_count += 1;
+                depth
+            } else {
+                let avail = ((max_frame - start_f) as usize + 1).min(depth);
+                for (offset, slot) in decode_queue_out[..avail].iter_mut().enumerate() {
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        *slot = start_f + offset as u32;
+                    }
+                }
+                avail
             }
-        }
+        } else {
+            0
+        };
 
         // 4. Emit audio-view position update when frame or play state changed.
         let playing_now = self.is_playing();
@@ -582,15 +690,49 @@ impl PlaybackController {
         }
     }
 
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     fn reanchor(&mut self, wall_ns: u64, media_ms: i64) {
         self.anchor_wall_ns = wall_ns;
         self.anchor_media_ms = media_ms;
     }
 
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn update_frame_cache(&mut self, frame: u32) {
+        self.cached_frame = frame;
+        self.cur_frame_start_ms = self.timecodes.frame_to_time_ms(frame, TimeType::Exact);
+        self.next_frame_start_ms = if frame + 1 < self.total_frames {
+            self.timecodes.frame_to_time_ms(frame + 1, TimeType::Exact)
+        } else {
+            i64::MAX
+        };
+    }
+
     #[inline]
-    fn clamp_frame(&self, frame: u32) -> u32 {
-        frame.min(self.scrub.max_frame)
+    fn update_loop_bounds(&mut self) {
+        let loop_start = self.clamp_frame(
+            self.timecodes
+                .time_ms_to_frame(self.range_start_ms, TimeType::Start),
+        );
+        let loop_end = self
+            .clamp_frame(self.timecodes.time_ms_to_frame(
+                self.range_end_ms.saturating_sub(1).max(self.range_start_ms),
+                TimeType::Exact,
+            ))
+            .max(loop_start);
+        self.loop_start_frame = loop_start;
+        self.loop_end_frame = loop_end;
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    const fn clamp_frame(&self, frame: u32) -> u32 {
+        if frame < self.scrub.max_frame {
+            frame
+        } else {
+            self.scrub.max_frame
+        }
     }
 }
 
@@ -628,8 +770,8 @@ mod tests {
         assert_eq!(d0.decode_request_count, 4);
         assert!(d0.audio_position.is_some());
 
-        // Advance 200 ms -> forward progress, no drops when stepping smoothly
-        clk.advance_ms(42);
+        // Advance 43 ms -> forward progress from frame 24 to 25, no drops
+        clk.advance_ms(43);
         let d1 = pb.tick(&clk, &mut queue);
         assert!(d1.present_frame);
         assert_eq!(d1.dropped_in_tick, 0);
@@ -673,7 +815,7 @@ mod tests {
     }
 
     #[test]
-    fn seek_line_start_lands_on_first_frame_at_or_after_start_23_976() {
+    fn seek_line_start_and_end_land_on_correct_frames_23_976() {
         let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
         let mut pb = PlaybackController::new(tc.clone(), 5_000, vec![0], PlaybackConfig::default());
         // 57.90 s is inside frame 1388 (57.891 s); the line first shows on frame 1389.
@@ -689,6 +831,10 @@ mod tests {
         assert_eq!(pb.current_frame(), 1_389);
         pb.seek_line_start(0);
         assert_eq!(pb.current_frame(), 0);
+
+        // seek_line_end lands on last frame strictly before end_ms.
+        pb.seek_line_end(boundary);
+        assert_eq!(pb.current_frame(), 1_388);
     }
 
     #[test]
@@ -749,5 +895,135 @@ mod tests {
         clk.advance_ms(16);
         let d_next = pb.tick(&clk, &mut queue);
         assert_eq!(d_next.current_time_ms, 1_026);
+    }
+
+    #[test]
+    fn play_range_on_keyframe_does_not_jump_backwards_on_tick1() {
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let kf_ms = tc.frame_to_time_ms(24, TimeType::Start);
+        let mut pb = PlaybackController::new(tc, 240, vec![0, 24], PlaybackConfig::default());
+        let clk = FakeClock::new(0);
+        let mut queue = [0u32; 4];
+
+        pb.play_range(kf_ms, kf_ms + 2_000, false, &clk);
+        assert_eq!(pb.current_frame(), 24);
+        let d0 = pb.tick(&clk, &mut queue);
+        assert_eq!(d0.current_frame, 24);
+        clk.advance_ms(16);
+        let d1 = pb.tick(&clk, &mut queue);
+        assert_eq!(d1.current_frame, 24);
+    }
+
+    #[test]
+    fn negative_drift_invalid_speed_and_eof_play_are_safe() {
+        let vfr = Timecodes::from_vfr_ms(vec![100, 142, 183, 225]).expect("vfr");
+        let mut pb = PlaybackController::new(
+            vfr,
+            4,
+            vec![0],
+            PlaybackConfig {
+                max_drift_step_ms: -5,
+                speed: f64::NAN,
+                ..PlaybackConfig::default()
+            },
+        );
+        // Initialized from frame 0 PTS.
+        assert_eq!(pb.current_time_ms(), 100);
+
+        let clk = FakeClock::new(0);
+        let mut queue = [0u32; 4];
+        pb.play(&clk);
+        // Negative drift does not panic or pull video backwards.
+        pb.update_audio_clock(50, clk.now_ns());
+        clk.advance_ms(16);
+        let d = pb.tick(&clk, &mut queue);
+        assert!(d.current_time_ms >= 100);
+
+        // Play to EOF with valid speed, then calling play() restarts from frame 0.
+        let tc_ok = Timecodes::from_vfr_ms(vec![100, 142, 183, 225]).expect("vfr");
+        let mut pb2 = PlaybackController::new(tc_ok, 4, vec![0], PlaybackConfig::default());
+        pb2.play(&clk);
+        clk.advance_ms(500);
+        let d_eof = pb2.tick(&clk, &mut queue);
+        assert!(d_eof.reached_end);
+        assert!(!pb2.is_playing());
+        pb2.play(&clk);
+        assert_eq!(pb2.current_frame(), 0);
+        assert!(pb2.is_playing());
+    }
+
+    #[test]
+    fn loop_wrap_prefetch_wraps_around_and_frame_for_time_ms_is_exact() {
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut pb = PlaybackController::new(tc.clone(), 240, vec![0], PlaybackConfig::default());
+        // 41 ms is inside frame 0 (frame 1 starts at 42 ms); centisecond rounding would give 40 ms.
+        assert_eq!(pb.frame_for_time_ms(41), 0);
+        let f1_ms = tc.frame_to_time_ms(1, TimeType::Exact);
+        assert_eq!(pb.frame_for_time_ms(f1_ms), 1);
+
+        let clk = FakeClock::new(0);
+        let mut queue = [0u32; 4];
+        // Loop over frames 0..=2 (~0..125 ms)
+        pb.play_range(0, 125, true, &clk);
+        clk.advance_ms(90); // frame 2
+        let d = pb.tick(&clk, &mut queue);
+        assert_eq!(d.current_frame, 2);
+        assert_eq!(d.decode_request_count, 4);
+        assert_eq!(queue, [2, 0, 1, 2]);
+    }
+
+    #[test]
+    fn aegisub_351_playback_frame_and_range_end_table() {
+        // Table of (num, den, total_frames, probe_ms, expected_exact_frame, expected_end_ms)
+        // matching Aegisub 3.5.1 libaegisub/vfr.cpp.
+        let cfr_cases: &[(u64, u64, u32, i64, u32, i64)] = &[
+            // 23.976 fps: frame 0=0ms, frame 1=42ms, frame 2=83ms, frame 99=4129ms, frame 100=4171ms -> End(99)=4150ms
+            (24_000, 1_001, 100, 41, 0, 4_150),
+            (24_000, 1_001, 100, 42, 1, 4_150),
+            (24_000, 1_001, 100, 83, 2, 4_150),
+            // 24 fps: frame 1=42ms, frame 2=83ms, frame 99=4125ms, frame 100=4167ms -> End(99)=4146ms
+            (24, 1, 100, 41, 0, 4_146),
+            (24, 1, 100, 42, 1, 4_146),
+            // 25 fps: frame 1=40ms, frame 2=80ms, frame 99=3960ms, frame 100=4000ms -> End(99)=3980ms
+            (25, 1, 100, 39, 0, 3_980),
+            (25, 1, 100, 40, 1, 3_980),
+            // 29.97 fps: frame 1=33ms, frame 2=67ms, frame 99=3303ms, frame 100=3337ms -> End(99)=3320ms
+            (30_000, 1_001, 100, 32, 0, 3_320),
+            (30_000, 1_001, 100, 33, 1, 3_320),
+            (30_000, 1_001, 100, 67, 2, 3_320),
+        ];
+        for &(num, den, total, probe_ms, exp_frame, exp_end_ms) in cfr_cases {
+            let tc = Timecodes::from_cfr(num, den).expect("cfr");
+            let mut pb = PlaybackController::new(tc, total, vec![0], PlaybackConfig::default());
+            assert_eq!(
+                pb.frame_for_time_ms(probe_ms),
+                exp_frame,
+                "{num}/{den} @{probe_ms}ms"
+            );
+            let clk = FakeClock::new(0);
+            let mut q = [0u32; 2];
+            pb.play(&clk);
+            // Advancing to exp_end_ms - 1 stays playing on the last frame; exp_end_ms hits EOF.
+            clk.advance_ms(u64::try_from(exp_end_ms - 1).expect("pos"));
+            let d_before = pb.tick(&clk, &mut q);
+            assert!(!d_before.reached_end, "{num}/{den} before end");
+            assert_eq!(d_before.current_frame, total - 1);
+            clk.advance_ms(1);
+            let d_end = pb.tick(&clk, &mut q);
+            assert!(d_end.reached_end, "{num}/{den} at end");
+        }
+
+        // VFR v2 table: mixed 23.976 -> 29.97 segment.
+        let vfr = Timecodes::from_vfr_ms(vec![0, 42, 83, 125, 158, 192, 225]).expect("vfr");
+        let mut pb = PlaybackController::new(vfr, 7, vec![0, 3], PlaybackConfig::default());
+        assert_eq!(pb.frame_for_time_ms(0), 0);
+        assert_eq!(pb.frame_for_time_ms(41), 0);
+        assert_eq!(pb.frame_for_time_ms(42), 1);
+        assert_eq!(pb.frame_for_time_ms(157), 3);
+        assert_eq!(pb.frame_for_time_ms(158), 4);
+        pb.seek_line_start(158);
+        assert_eq!(pb.current_frame(), 4);
+        pb.seek_line_end(158);
+        assert_eq!(pb.current_frame(), 3);
     }
 }

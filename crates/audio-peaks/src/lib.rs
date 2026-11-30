@@ -28,4 +28,6 @@ pub enum AudioPeaksError {
     InvalidFftSize(usize),
     #[error("invalid hop size {0} (must be in 1..=fft_size)")]
     InvalidHopSize(usize),
+    #[error("invalid dB range [{0}, {1}] (must be finite with min_db < max_db)")]
+    InvalidDbRange(f32, f32),
 }

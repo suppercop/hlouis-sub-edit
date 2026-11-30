@@ -19,7 +19,7 @@ const RFF_MIN_EXPANSION_DEN: usize = 100;
 /// Coarse classification of how Stage 2 (`verified`) differs from Stage 1 (`packet`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimelineDiffKind {
-    /// Identical frame count, presentation timestamps, and keyframes.
+    /// Identical frame count, presentation timestamps, keyframes, and duration.
     ExactMatch,
     /// Uniform shift across the timeline (e.g., edit list, `.ts` start PTS, open-GOP offset).
     GlobalOffset { offset_ns: i64, mad_ns: i64 },
@@ -76,8 +76,10 @@ impl FrameTimeMap {
 }
 
 /// Classifies the difference between `stage1` (packet map) and `verified` (`BestSource` map)
-/// using up to 256 evenly-spaced sampled anchors with integer median + MAD.
+/// using up to 256 evenly-spaced sampled anchors with integer median + MAD on the stack (zero
+/// heap allocations).
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn classify_timeline_diff(
     stage1: &FrameTimeMap,
     verified: &FrameTimeMap,
@@ -86,28 +88,7 @@ pub fn classify_timeline_diff(
     let v_len = verified.pts_ns.len();
     let min_len = s1_len.min(v_len);
 
-    if min_len == 0 {
-        let kind = if s1_len == v_len && stage1.keyframes == verified.keyframes {
-            TimelineDiffKind::ExactMatch
-        } else {
-            TimelineDiffKind::LocalVfrDrift {
-                median_ns: 0,
-                mad_ns: 0,
-                max_abs_delta_ns: 0,
-            }
-        };
-        return TimelineDiffReport {
-            kind,
-            sampled_anchors: 0,
-            median_delta_ns: 0,
-            mad_ns: 0,
-            max_abs_delta_ns: 0,
-            stage1_frames: s1_len,
-            verified_frames: v_len,
-        };
-    }
-
-    if stage1.pts_ns == verified.pts_ns && stage1.keyframes == verified.keyframes {
+    if stage1.agrees_with(verified) {
         return TimelineDiffReport {
             kind: TimelineDiffKind::ExactMatch,
             sampled_anchors: min_len.min(MAX_ANCHOR_SAMPLES),
@@ -119,8 +100,26 @@ pub fn classify_timeline_diff(
         };
     }
 
-    let mut deltas = sample_anchor_deltas(stage1, verified, min_len);
-    if deltas.is_empty() {
+    if min_len == 0 || (s1_len == v_len && stage1.pts_ns == verified.pts_ns) {
+        return TimelineDiffReport {
+            kind: TimelineDiffKind::LocalVfrDrift {
+                median_ns: 0,
+                mad_ns: 0,
+                max_abs_delta_ns: 0,
+            },
+            sampled_anchors: min_len.min(MAX_ANCHOR_SAMPLES),
+            median_delta_ns: 0,
+            mad_ns: 0,
+            max_abs_delta_ns: 0,
+            stage1_frames: s1_len,
+            verified_frames: v_len,
+        };
+    }
+
+    let mut deltas_buf = [0i64; MAX_ANCHOR_SAMPLES];
+    let (n_deltas, all_equal, max_abs_delta_ns) =
+        sample_anchor_deltas(stage1, verified, min_len, &mut deltas_buf);
+    if n_deltas == 0 {
         return TimelineDiffReport {
             kind: TimelineDiffKind::LocalVfrDrift {
                 median_ns: 0,
@@ -136,19 +135,39 @@ pub fn classify_timeline_diff(
         };
     }
 
-    let max_abs_delta_ns = deltas
-        .iter()
-        .map(|&d| d.saturating_abs())
-        .max()
-        .unwrap_or(0);
-    let median_delta_ns = median_i64(&mut deltas);
-    let mut abs_devs: Vec<i64> = deltas
-        .iter()
-        .map(|&d| d.saturating_sub(median_delta_ns).saturating_abs())
-        .collect();
-    let mad_ns = median_i64(&mut abs_devs);
-    let p90_idx = (abs_devs.len().saturating_sub(1) * 9) / 10;
-    let p90_dev_ns = abs_devs[p90_idx];
+    let (median_delta_ns, mad_ns, p90_dev_ns) = if all_equal {
+        (deltas_buf[0], 0, 0)
+    } else {
+        let deltas = &mut deltas_buf[..n_deltas];
+        let median_delta_ns = median_i64(deltas);
+
+        let mut abs_devs_buf = [0i64; MAX_ANCHOR_SAMPLES];
+        let mut max_abs_dev = 0i64;
+        for (dst, &d) in abs_devs_buf[..n_deltas].iter_mut().zip(deltas.iter()) {
+            let dev = d.saturating_sub(median_delta_ns).saturating_abs();
+            *dst = dev;
+            if dev > max_abs_dev {
+                max_abs_dev = dev;
+            }
+        }
+        if max_abs_dev == 0 {
+            (median_delta_ns, 0, 0)
+        } else {
+            let abs_devs = &mut abs_devs_buf[..n_deltas];
+            let mad_ns = median_i64(abs_devs);
+            let p90_dev_ns = if max_abs_dev <= GLOBAL_OFFSET_P90_NS {
+                max_abs_dev
+            } else {
+                let p90_idx = (n_deltas.saturating_sub(1) * 9) / 10;
+                let mid = n_deltas / 2;
+                if p90_idx > mid {
+                    abs_devs[mid..].select_nth_unstable(p90_idx - mid);
+                }
+                abs_devs[p90_idx]
+            };
+            (median_delta_ns, mad_ns, p90_dev_ns)
+        }
+    };
 
     let kind = if let Some(rff) = detect_rff_expansion(stage1, verified) {
         rff
@@ -170,12 +189,21 @@ pub fn classify_timeline_diff(
 
     TimelineDiffReport {
         kind,
-        sampled_anchors: deltas.len(),
+        sampled_anchors: n_deltas,
         median_delta_ns,
         mad_ns,
         max_abs_delta_ns,
         stage1_frames: s1_len,
         verified_frames: v_len,
+    }
+}
+
+#[inline]
+const fn ns_to_rounded_ms(ns: i64) -> i64 {
+    if ns >= 0 {
+        ns.saturating_add(500_000) / 1_000_000
+    } else {
+        ns.saturating_sub(500_000) / 1_000_000
     }
 }
 
@@ -200,7 +228,7 @@ pub fn remap_playhead_by_pts(
         let prev = verified.pts_ns[pos - 1];
         let next = verified.pts_ns[pos];
         if prev == i64::MIN || next == i64::MIN {
-            let ms = current_pts_ns / 1_000_000;
+            let ms = ns_to_rounded_ms(current_pts_ns);
             let fallback = verified_tc.time_ms_to_frame(ms, TimeType::Exact) as usize;
             return u32::try_from(fallback.min(last)).unwrap_or(u32::MAX);
         }
@@ -213,7 +241,7 @@ pub fn remap_playhead_by_pts(
     if verified.pts_ns[idx] != i64::MIN {
         return u32::try_from(idx).unwrap_or(u32::MAX);
     }
-    let ms = current_pts_ns / 1_000_000;
+    let ms = ns_to_rounded_ms(current_pts_ns);
     let fallback = verified_tc.time_ms_to_frame(ms, TimeType::Exact) as usize;
     u32::try_from(fallback.min(last)).unwrap_or(u32::MAX)
 }
@@ -222,22 +250,58 @@ fn sample_anchor_deltas(
     stage1: &FrameTimeMap,
     verified: &FrameTimeMap,
     min_len: usize,
-) -> Vec<i64> {
-    let sample_count = min_len.min(MAX_ANCHOR_SAMPLES);
-    let mut deltas = Vec::with_capacity(sample_count);
-    for s in 0..sample_count {
-        let idx = if sample_count == 1 {
-            0
-        } else {
-            (s * (min_len - 1)) / (sample_count - 1)
-        };
-        let p1 = stage1.pts_ns[idx];
-        let p2 = verified.pts_ns[idx];
-        if p1 != i64::MIN && p2 != i64::MIN {
-            deltas.push(p2.saturating_sub(p1));
+    out: &mut [i64; MAX_ANCHOR_SAMPLES],
+) -> (usize, bool, i64) {
+    let s1 = &stage1.pts_ns[..min_len];
+    let s2 = &verified.pts_ns[..min_len];
+    let mut written = 0usize;
+    let mut all_equal = true;
+    let mut first_delta = 0i64;
+    let mut max_abs = 0i64;
+
+    if min_len >= MAX_ANCHOR_SAMPLES {
+        let last = min_len - 1;
+        for s in 0..MAX_ANCHOR_SAMPLES {
+            // Compile-time constant divisor (255) compiles to multiply-shift instead of `div`.
+            let idx = (s * last) / (MAX_ANCHOR_SAMPLES - 1);
+            let p1 = s1[idx];
+            let p2 = s2[idx];
+            if p1 != i64::MIN && p2 != i64::MIN {
+                let d = p2.saturating_sub(p1);
+                if written == 0 {
+                    first_delta = d;
+                } else if d != first_delta {
+                    all_equal = false;
+                }
+                let ad = d.saturating_abs();
+                if ad > max_abs {
+                    max_abs = ad;
+                }
+                out[written] = d;
+                written += 1;
+            }
+        }
+    } else {
+        for idx in 0..min_len {
+            let p1 = s1[idx];
+            let p2 = s2[idx];
+            if p1 != i64::MIN && p2 != i64::MIN {
+                let d = p2.saturating_sub(p1);
+                if written == 0 {
+                    first_delta = d;
+                } else if d != first_delta {
+                    all_equal = false;
+                }
+                let ad = d.saturating_abs();
+                if ad > max_abs {
+                    max_abs = ad;
+                }
+                out[written] = d;
+                written += 1;
+            }
         }
     }
-    deltas
+    (written, all_equal, max_abs)
 }
 
 fn detect_rff_expansion(
@@ -250,8 +314,9 @@ fn detect_rff_expansion(
         return None;
     }
     let extra = v_len - s1_len;
-    let meets_ratio =
-        extra >= 2 && extra.saturating_mul(RFF_MIN_EXPANSION_DEN) >= s1_len * RFF_MIN_EXPANSION_NUM;
+    let meets_ratio = extra >= 2
+        && extra.saturating_mul(RFF_MIN_EXPANSION_DEN)
+            >= s1_len.saturating_mul(RFF_MIN_EXPANSION_NUM);
     if !meets_ratio || !durations_comparable(stage1, verified) {
         return None;
     }
@@ -339,6 +404,27 @@ mod tests {
     }
 
     #[test]
+    fn classifies_keyframe_or_duration_diff_as_non_exact() {
+        let s1 = make_cfr_map(100, FRAME_23976_NS, 0, 24);
+        let mut s2_kf = s1.clone();
+        s2_kf.keyframes.push(13);
+        s2_kf.keyframes.sort_unstable();
+        let rep_kf = classify_timeline_diff(&s1, &s2_kf);
+        assert!(matches!(
+            rep_kf.kind,
+            TimelineDiffKind::LocalVfrDrift { .. }
+        ));
+
+        let mut s2_dur = s1.clone();
+        s2_dur.duration_ns += 50_000_000;
+        let rep_dur = classify_timeline_diff(&s1, &s2_dur);
+        assert!(matches!(
+            rep_dur.kind,
+            TimelineDiffKind::LocalVfrDrift { .. }
+        ));
+    }
+
+    #[test]
     fn classifies_global_offset_edit_list_or_open_gop() {
         let s1 = make_cfr_map(1_000, FRAME_23976_NS, 0, 24);
         let mut s2 = make_cfr_map(1_000, FRAME_23976_NS, 83_416_666, 24);
@@ -353,6 +439,23 @@ mod tests {
             TimelineDiffKind::GlobalOffset { offset_ns, mad_ns }
                 if (offset_ns - 83_416_666).abs() <= 1_000_000 && mad_ns <= 1_000_000
         ));
+    }
+
+    #[test]
+    fn classifies_p90_outlier_drift_as_local_vfr_drift() {
+        // 80% of frames shifted by uniform +50 ms (MAD == 0), but last 20% shifted by +70 ms
+        // (p90 deviation = 20 ms > 5 ms ceiling) -> must be LocalVfrDrift, not GlobalOffset.
+        let s1 = make_cfr_map(256, FRAME_23976_NS, 0, 24);
+        let mut s2 = make_cfr_map(256, FRAME_23976_NS, 50_000_000, 24);
+        for p in s2.pts_ns.iter_mut().skip(205) {
+            *p += 20_000_000;
+        }
+        let rep = classify_timeline_diff(&s1, &s2);
+        assert!(
+            matches!(rep.kind, TimelineDiffKind::LocalVfrDrift { .. }),
+            "expected LocalVfrDrift, got {:?}",
+            rep.kind
+        );
     }
 
     #[test]
