@@ -68,10 +68,10 @@ pub fn timing_post_process(script: &ScriptFile, opts: TppOptions<'_>) -> EditCom
         if opts.skip_comments && ev.kind() == EventKind::Comment {
             continue;
         }
-        if let Some(styles) = opts.styles_filter {
-            if !styles.iter().any(|s| s == ev.style()) {
-                continue;
-            }
+        if let Some(styles) = opts.styles_filter
+            && !styles.iter().any(|s| s == ev.style())
+        {
+            continue;
         }
         items.push((idx, ev.start().as_cs(), ev.end().as_cs()));
     }
@@ -130,21 +130,21 @@ pub fn timing_post_process(script: &ScriptFile, opts: TppOptions<'_>) -> EditCom
     }
 
     // Pass 3: Keyframe snapping with Aegisub's 4 independent thresholds.
-    if let Some(kf) = opts.keyframes {
-        if !kf.keyframes_cs.is_empty() {
-            let start_before = ms_to_cs(kf.start_before_ms);
-            let start_after = ms_to_cs(kf.start_after_ms);
-            let end_before = ms_to_cs(kf.end_before_ms);
-            let end_after = ms_to_cs(kf.end_after_ms);
+    if let Some(kf) = opts.keyframes
+        && !kf.keyframes_cs.is_empty()
+    {
+        let start_before = ms_to_cs(kf.start_before_ms);
+        let start_after = ms_to_cs(kf.start_after_ms);
+        let end_before = ms_to_cs(kf.end_before_ms);
+        let end_after = ms_to_cs(kf.end_after_ms);
 
-            for item in &mut items {
-                let snapped_start =
-                    snap_to_keyframe(item.1, kf.keyframes_cs, start_before, start_after);
-                let snapped_end = snap_to_keyframe(item.2, kf.keyframes_cs, end_before, end_after);
-                if snapped_start <= snapped_end {
-                    item.1 = snapped_start;
-                    item.2 = snapped_end;
-                }
+        for item in &mut items {
+            let snapped_start =
+                snap_to_keyframe(item.1, kf.keyframes_cs, start_before, start_after);
+            let snapped_end = snap_to_keyframe(item.2, kf.keyframes_cs, end_before, end_after);
+            if snapped_start <= snapped_end {
+                item.1 = snapped_start;
+                item.2 = snapped_end;
             }
         }
     }

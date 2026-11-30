@@ -7,14 +7,14 @@
 //! ```
 
 use media::{
-    background_decode_threads, process_cpu_time, process_memory_bytes, set_current_thread_priority,
     AudioUpgradeStatus, BestSourceAudio, BestSourceOptions, BestSourceProvider, FastOpen,
     FfmsVideo, HybridOptions, HybridVideo, IndexCache, IndexStore, QuickVideo, ThreadPriority,
-    VideoProvider,
+    VideoProvider, background_decode_threads, process_cpu_time, process_memory_bytes,
+    set_current_thread_priority,
 };
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 fn ms(d: Duration) -> f64 {

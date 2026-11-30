@@ -46,11 +46,12 @@ pub struct AssBitmap<'a> {
 mod ffi {
     use super::{AssBitmap, RenderError, RenderStats};
     use libass_sys::{
-        ass_free_track, ass_library_done, ass_library_init, ass_library_version, ass_read_memory,
-        ass_render_frame, ass_renderer_done, ass_renderer_init, ass_set_cache_limits,
-        ass_set_extract_fonts, ass_set_fonts, ass_set_frame_size, ass_set_hinting,
-        ass_set_message_cb, ass_set_shaper, ass_set_storage_size, ASS_Library, ASS_Renderer,
-        ASS_Track, ASS_FONTPROVIDER_AUTODETECT, ASS_HINTING_NONE, ASS_SHAPING_COMPLEX,
+        ASS_FONTPROVIDER_AUTODETECT, ASS_HINTING_NONE, ASS_Library, ASS_Renderer,
+        ASS_SHAPING_COMPLEX, ASS_Track, ass_free_track, ass_library_done, ass_library_init,
+        ass_library_version, ass_read_memory, ass_render_frame, ass_renderer_done,
+        ass_renderer_init, ass_set_cache_limits, ass_set_extract_fonts, ass_set_fonts,
+        ass_set_frame_size, ass_set_hinting, ass_set_message_cb, ass_set_shaper,
+        ass_set_storage_size,
     };
     use std::ffi::CString;
     use std::os::raw::{c_char, c_int, c_longlong, c_void};
@@ -479,11 +480,13 @@ Dialogue: 0,0:00:00.50,0:00:02.00,Default,,0,0,0,,Hello Tiếng Việt
             stats_active.bitmap_count > 0,
             "expected subtitle bitmaps at t=1000ms"
         );
-        assert!(frame
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .any(|px| px[0] > 0 || px[1] > 0 || px[2] > 0));
+        assert!(
+            frame
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[0] > 0 || px[1] > 0 || px[2] > 0)
+        );
 
         let mut empty_frame = vec![0u8; 640 * 360 * 4];
         let stats_inactive = renderer

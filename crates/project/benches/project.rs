@@ -1,8 +1,9 @@
 //! Criterion benchmark: read + write project links on a 20,000-line script (< 0.5 ms).
 
 use ass_core::{AssEvent, AssTime, EventEntry, ScriptFile};
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use project::{read_project_links, write_project_links, ProjectLinks};
+use criterion::{Criterion, criterion_group, criterion_main};
+use project::{ProjectLinks, read_project_links, write_project_links};
+use std::hint::black_box;
 
 fn bench_project(c: &mut Criterion) {
     let mut script = ScriptFile::new_default();

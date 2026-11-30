@@ -1,8 +1,9 @@
-use ass_core::{parse_ass, AssStyle};
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use ass_core::{AssStyle, parse_ass};
+use criterion::{Criterion, criterion_group, criterion_main};
 use kara_templater::{EngineConfig, KaraTemplater};
 use karaskel::{TextExtents, TextMetric};
 use std::fmt::Write as _;
+use std::hint::black_box;
 
 struct MonoExtents;
 impl TextExtents for MonoExtents {

@@ -2,11 +2,11 @@
 
 use crate::ffi;
 use crate::grid::GridState;
-use crate::metrics::{print_bench_table, BenchReportRow, LatencyHistogram, LatencyStats};
+use crate::metrics::{BenchReportRow, LatencyHistogram, LatencyStats, print_bench_table};
 use crate::sample_ass;
 use crate::syntax;
 use crate::theme::ThemePalette;
-use ass_core::{parse_ass_bytes, serialize_ass, serialize_ass_bytes, AssTime, ScriptFile};
+use ass_core::{AssTime, ScriptFile, parse_ass_bytes, serialize_ass, serialize_ass_bytes};
 use eframe::egui;
 use egui::{Event, FontId, Modifiers, Pos2, Rect, Vec2};
 use media::FfmsVideo;
@@ -535,11 +535,7 @@ pub fn row_ms(
 /// Returns `"PASS"` when `ok` is true and `"MISS"` otherwise.
 #[must_use]
 pub const fn pass_fail(ok: bool) -> &'static str {
-    if ok {
-        "PASS"
-    } else {
-        "MISS"
-    }
+    if ok { "PASS" } else { "MISS" }
 }
 
 /// Complete telemetry bundle collected by the real `eframe`/`wgpu` windowed `--bench-ui` driver.

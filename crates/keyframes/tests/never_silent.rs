@@ -1,6 +1,6 @@
 //! Never-silent-error rule: inputs that would "succeed with 0 items" must return a typed error.
 
-use keyframes::{parse_keyframes, KeyframeError};
+use keyframes::{KeyframeError, parse_keyframes};
 
 #[test]
 fn header_only_aegisub_file_is_an_error() {

@@ -1,5 +1,6 @@
 use app_services::{LogLevel, LogRingBuffer};
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
+use std::hint::black_box;
 
 fn bench_app_services(c: &mut Criterion) {
     // Warm up a 4096-entry ring buffer to measure steady-state overwrite append (< 100 ns).

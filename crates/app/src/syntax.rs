@@ -137,11 +137,12 @@ fn push_span(spans: &mut Vec<HighlightSpan>, start: usize, end: usize, kind: Tok
     if start >= end {
         return;
     }
-    if let Some(last) = spans.last_mut() {
-        if last.end == start && last.kind == kind {
-            last.end = end;
-            return;
-        }
+    if let Some(last) = spans.last_mut()
+        && last.end == start
+        && last.kind == kind
+    {
+        last.end = end;
+        return;
     }
     spans.push(HighlightSpan { start, end, kind });
 }

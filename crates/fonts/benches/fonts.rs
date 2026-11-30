@@ -1,8 +1,9 @@
 //! Criterion benchmark for `collect_used_fonts` + `check_fonts` over 20,000 lines (target < 50 ms).
 
 use ass_core::{AssEvent, AssTime, EventEntry, ScriptFile};
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use fonts::{check_fonts, FontSpec, MockFontProvider, WEIGHT_BOLD, WEIGHT_NORMAL};
+use criterion::{Criterion, criterion_group, criterion_main};
+use fonts::{FontSpec, MockFontProvider, WEIGHT_BOLD, WEIGHT_NORMAL, check_fonts};
+use std::hint::black_box;
 
 fn bench_fonts(c: &mut Criterion) {
     let mut script = ScriptFile::new_default();

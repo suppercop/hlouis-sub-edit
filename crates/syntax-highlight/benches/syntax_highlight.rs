@@ -1,6 +1,7 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
+use std::hint::black_box;
 use syntax_highlight::{
-    format_grid_text_into, tokenize_into, GridDisplayConfig, IncrementalTokenizer, TagDisplayMode,
+    GridDisplayConfig, IncrementalTokenizer, TagDisplayMode, format_grid_text_into, tokenize_into,
 };
 
 fn build_2000_char_typeset_line() -> String {
@@ -12,10 +13,10 @@ fn build_2000_char_typeset_line() -> String {
     }
     s.truncate(2000);
     // Ensure valid UTF-8 boundary and close any partial brace
-    if let Some(last_open) = s.rfind('{') {
-        if s[last_open..].find('}').is_none() {
-            s.truncate(last_open);
-        }
+    if let Some(last_open) = s.rfind('{')
+        && s[last_open..].find('}').is_none()
+    {
+        s.truncate(last_open);
     }
     while s.len() < 2000 {
         s.push('a');

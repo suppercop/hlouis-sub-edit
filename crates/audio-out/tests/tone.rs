@@ -2,7 +2,7 @@
 //! Skips (with a message on stderr) when the machine has no output device, e.g. CI runners.
 
 use audio_cache::{AudioCache, AudioCacheConfig};
-use audio_out::{cycles_per_second, process_cpu_cycles, AudioOutError, AudioOutput, PcmSource};
+use audio_out::{AudioOutError, AudioOutput, PcmSource, cycles_per_second, process_cpu_cycles};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 

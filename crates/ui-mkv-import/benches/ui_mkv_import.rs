@@ -1,9 +1,10 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
 use egui::{Pos2, RawInput, Rect, Vec2};
 use i18n_catalog::{Catalog, Locale};
 use mkv_import::TrackPickerModel;
 use mkv_subs::{SubtitleCodec, TrackInfo, TrackType};
-use ui_mkv_import::{show_mkv_import_dialog, MkvImportDialogState};
+use std::hint::black_box;
+use ui_mkv_import::{MkvImportDialogState, show_mkv_import_dialog};
 
 fn bench_ui_mkv_import(c: &mut Criterion) {
     let tracks: Vec<TrackInfo> = (1u64..=68u64)

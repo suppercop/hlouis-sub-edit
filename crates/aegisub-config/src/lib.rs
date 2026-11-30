@@ -92,13 +92,13 @@ impl RgbaColor {
             let b = it.next()?.parse::<u8>().ok()?;
             return Some(Self::rgb(r, g, b));
         }
-        if let Some(hex) = trimmed.strip_prefix('#') {
-            if hex.len() == 6 {
-                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                return Some(Self::rgb(r, g, b));
-            }
+        if let Some(hex) = trimmed.strip_prefix('#')
+            && hex.len() == 6
+        {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            return Some(Self::rgb(r, g, b));
         }
         None
     }
@@ -932,9 +932,11 @@ mod tests {
             .by_context
             .get("Subtitle Grid")
             .expect("grid context");
-        assert!(grid_hks
-            .iter()
-            .any(|h| h.command == CommandId::EditLineDuplicate && h.combos[0].key == "D"));
+        assert!(
+            grid_hks
+                .iter()
+                .any(|h| h.command == CommandId::EditLineDuplicate && h.combos[0].key == "D")
+        );
 
         // Unmapped custom automation macro preserved in unmapped list
         assert_eq!(imported.hotkeys.unmapped.len(), 1);

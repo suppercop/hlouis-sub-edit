@@ -334,25 +334,25 @@ pub fn hit_test_features(
 /// the first `{...}` block of `text`.
 #[must_use]
 pub fn upsert_leading_tag(text: &str, tag_name: &str, tag_with_value: &str) -> String {
-    if let Some(rest) = text.strip_prefix('{') {
-        if let Some(close) = rest.find('}') {
-            let body = &rest[..close];
-            if let Some((s, e)) = find_tag_span(body, tag_name) {
-                let mut out = String::with_capacity(text.len() + tag_with_value.len());
-                out.push('{');
-                out.push_str(&body[..s]);
-                out.push_str(tag_with_value);
-                out.push_str(&body[e..]);
-                out.push_str(&rest[close..]);
-                return out;
-            }
+    if let Some(rest) = text.strip_prefix('{')
+        && let Some(close) = rest.find('}')
+    {
+        let body = &rest[..close];
+        if let Some((s, e)) = find_tag_span(body, tag_name) {
             let mut out = String::with_capacity(text.len() + tag_with_value.len());
             out.push('{');
-            out.push_str(body);
+            out.push_str(&body[..s]);
             out.push_str(tag_with_value);
+            out.push_str(&body[e..]);
             out.push_str(&rest[close..]);
             return out;
         }
+        let mut out = String::with_capacity(text.len() + tag_with_value.len());
+        out.push('{');
+        out.push_str(body);
+        out.push_str(tag_with_value);
+        out.push_str(&rest[close..]);
+        return out;
     }
     let mut out = String::with_capacity(text.len() + tag_with_value.len() + 2);
     out.push('{');

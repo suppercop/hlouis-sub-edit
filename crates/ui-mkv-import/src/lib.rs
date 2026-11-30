@@ -11,8 +11,8 @@
 use egui::{ProgressBar, ScrollArea, Ui};
 use i18n_catalog::Catalog;
 use mkv_import::{ImportError, ImportOutput, MultiTrackMode, TrackPickerModel, TrackPickerRow};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Action emitted by [`show_mkv_import_dialog`].
 #[derive(Debug, Clone, PartialEq, Eq)]

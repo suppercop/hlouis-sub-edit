@@ -1,5 +1,6 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use edit_box_ops::{insert_hard_newline, set_alignment, set_color, toggle_bold, TextSelection};
+use criterion::{Criterion, criterion_group, criterion_main};
+use edit_box_ops::{TextSelection, insert_hard_newline, set_alignment, set_color, toggle_bold};
+use std::hint::black_box;
 
 fn build_2000_char_line() -> String {
     let chunk = r"{\an8\pos(640,360)\fs48\bord2\c&H00FFFFFF&}Sample typeset text\N";
@@ -8,10 +9,10 @@ fn build_2000_char_line() -> String {
         s.push_str(chunk);
     }
     s.truncate(2000);
-    if let Some(open) = s.rfind('{') {
-        if s[open..].find('}').is_none() {
-            s.truncate(open);
-        }
+    if let Some(open) = s.rfind('{')
+        && s[open..].find('}').is_none()
+    {
+        s.truncate(open);
     }
     while s.len() < 2000 {
         s.push('x');

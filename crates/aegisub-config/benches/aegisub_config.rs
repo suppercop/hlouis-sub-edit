@@ -1,5 +1,6 @@
 use aegisub_config::import_aegisub_json;
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
+use std::hint::black_box;
 
 const CONFIG_FIXTURE: &str = include_str!("../tests/fixtures/config.json");
 const HOTKEY_FIXTURE: &str = include_str!("../tests/fixtures/hotkey.json");

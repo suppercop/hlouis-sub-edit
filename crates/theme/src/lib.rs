@@ -11,9 +11,9 @@
 pub mod color;
 
 pub use color::{
-    cap_chroma, contrast, delta_e_lab, lab_to_rgba, nudge_contrast, oklab_to_rgba,
-    relative_luminance, rgba_to_lab, rgba_to_oklab, simulate_cvd, srgb_u8_to_linear, warm, CvdKind,
-    Lab, OkLab, Rgba8,
+    CvdKind, Lab, OkLab, Rgba8, cap_chroma, contrast, delta_e_lab, lab_to_rgba, nudge_contrast,
+    oklab_to_rgba, relative_luminance, rgba_to_lab, rgba_to_oklab, simulate_cvd, srgb_u8_to_linear,
+    warm,
 };
 
 /// Base theme polarity.
@@ -689,7 +689,13 @@ mod tests {
                 assert_palette_rules(spec, true);
                 let ep = palette(spec);
                 let red = (1.0 - ep.mean_linear_blue() / base_blue) * 100.0;
-                println!("THEME_STATS|EyeComfort({base:?},{strength})|body={:.2}|sec={:.2}|dis={:.2}|sel={:.2}|blue=-{red:.1}%", contrast(ep.text_primary, ep.window_bg), contrast(ep.text_secondary, ep.window_bg), contrast(ep.text_disabled, ep.window_bg), contrast(ep.selection_text, ep.selection_bg));
+                println!(
+                    "THEME_STATS|EyeComfort({base:?},{strength})|body={:.2}|sec={:.2}|dis={:.2}|sel={:.2}|blue=-{red:.1}%",
+                    contrast(ep.text_primary, ep.window_bg),
+                    contrast(ep.text_secondary, ep.window_bg),
+                    contrast(ep.text_disabled, ep.window_bg),
+                    contrast(ep.selection_text, ep.selection_bg)
+                );
                 if strength == 100 {
                     let warm_blue = palette(spec).mean_linear_blue();
                     assert!(

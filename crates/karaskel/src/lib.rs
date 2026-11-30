@@ -264,18 +264,16 @@ pub fn collect_head(script: &ScriptFile, video_aspect_override: Option<f64>) -> 
         if let Some(x) = info
             .get("PlayResX")
             .and_then(|s| s.trim().parse::<f64>().ok())
+            && x > 0.0
         {
-            if x > 0.0 {
-                res_x = x;
-            }
+            res_x = x;
         }
         if let Some(y) = info
             .get("PlayResY")
             .and_then(|s| s.trim().parse::<f64>().ok())
+            && y > 0.0
         {
-            if y > 0.0 {
-                res_y = y;
-            }
+            res_y = y;
         }
     }
     let script_aspect = res_x / res_y.max(1.0);
@@ -613,17 +611,17 @@ fn cached_extents(
     extents: &dyn TextExtents,
     cache: &mut [HashMap<String, TextMetric>],
 ) -> TextMetric {
-    if text.len() <= 24 {
-        if let Some(style_cache) = cache.get_mut(style_idx) {
-            if let Some(&m) = style_cache.get(text) {
-                return m;
-            }
-            let m = extents.extents(style, text);
-            if style_cache.len() < 2048 {
-                style_cache.insert(text.to_owned(), m);
-            }
+    if text.len() <= 24
+        && let Some(style_cache) = cache.get_mut(style_idx)
+    {
+        if let Some(&m) = style_cache.get(text) {
             return m;
         }
+        let m = extents.extents(style, text);
+        if style_cache.len() < 2048 {
+            style_cache.insert(text.to_owned(), m);
+        }
+        return m;
     }
     extents.extents(style, text)
 }
@@ -661,33 +659,33 @@ fn parse_syllables_into(
         let furi_start = out.furigana.len();
         let mut final_text_range = *cur_text_start..raw_end;
 
-        if generate_furigana {
-            if let Some(pipe_rel) = out.text_arena[*cur_text_start..raw_end].find('|') {
-                let pipe_abs = *cur_text_start + pipe_rel;
-                final_text_range = *cur_text_start..pipe_abs;
-                let after_pipe = pipe_abs + 1;
-                if after_pipe < raw_end {
-                    let (align, furi_text_start) = match out.text_arena.as_bytes()[after_pipe] {
-                        b'!' => (FuriganaAlign::ForceCenter, after_pipe + 1),
-                        b'<' => (FuriganaAlign::Left, after_pipe + 1),
-                        b'>' => (FuriganaAlign::Right, after_pipe + 1),
-                        _ => (FuriganaAlign::Default, after_pipe),
-                    };
-                    if furi_text_start < raw_end {
-                        out.furigana.push(FuriganaEntry {
-                            text_range: furi_text_start..raw_end,
-                            align,
-                            used_furigana_style: has_furi_style,
-                            start_time,
-                            end_time,
-                            duration: *cur_dur_ms,
-                            width: 0.0,
-                            height: 0.0,
-                            left: 0.0,
-                            center: 0.0,
-                            right: 0.0,
-                        });
-                    }
+        if generate_furigana
+            && let Some(pipe_rel) = out.text_arena[*cur_text_start..raw_end].find('|')
+        {
+            let pipe_abs = *cur_text_start + pipe_rel;
+            final_text_range = *cur_text_start..pipe_abs;
+            let after_pipe = pipe_abs + 1;
+            if after_pipe < raw_end {
+                let (align, furi_text_start) = match out.text_arena.as_bytes()[after_pipe] {
+                    b'!' => (FuriganaAlign::ForceCenter, after_pipe + 1),
+                    b'<' => (FuriganaAlign::Left, after_pipe + 1),
+                    b'>' => (FuriganaAlign::Right, after_pipe + 1),
+                    _ => (FuriganaAlign::Default, after_pipe),
+                };
+                if furi_text_start < raw_end {
+                    out.furigana.push(FuriganaEntry {
+                        text_range: furi_text_start..raw_end,
+                        align,
+                        used_furigana_style: has_furi_style,
+                        start_time,
+                        end_time,
+                        duration: *cur_dur_ms,
+                        width: 0.0,
+                        height: 0.0,
+                        left: 0.0,
+                        center: 0.0,
+                        right: 0.0,
+                    });
                 }
             }
         }
@@ -727,59 +725,59 @@ fn parse_syllables_into(
     };
 
     while pos < len {
-        if bytes[pos] == b'{' {
-            if let Some(rel_close) = bytes[pos + 1..].iter().position(|&c| c == b'}') {
-                let block = &text[pos + 1..pos + 1 + rel_close];
-                for part in block.split('\\').skip(1) {
-                    if let Some(fx_name) = part.strip_prefix('-') {
-                        if !have_started || out.text_arena.len() == cur_text_start {
-                            cur_fx_range = out.push_str(fx_name);
-                            cur_text_start = out.text_arena.len();
-                        } else {
-                            // Flush current syllable before changing fx
-                            flush_syl(
-                                out,
-                                &mut syl_counter,
-                                &mut cur_ms,
-                                &mut cur_dur_ms,
-                                cur_tag,
-                                &cur_fx_range,
-                                &mut cur_hl_start,
-                                &mut cur_text_start,
-                            );
-                            cur_fx_range = out.push_str(fx_name);
-                            cur_text_start = out.text_arena.len();
-                        }
-                        continue;
+        if bytes[pos] == b'{'
+            && let Some(rel_close) = bytes[pos + 1..].iter().position(|&c| c == b'}')
+        {
+            let block = &text[pos + 1..pos + 1 + rel_close];
+            for part in block.split('\\').skip(1) {
+                if let Some(fx_name) = part.strip_prefix('-') {
+                    if !have_started || out.text_arena.len() == cur_text_start {
+                        cur_fx_range = out.push_str(fx_name);
+                        cur_text_start = out.text_arena.len();
+                    } else {
+                        // Flush current syllable before changing fx
+                        flush_syl(
+                            out,
+                            &mut syl_counter,
+                            &mut cur_ms,
+                            &mut cur_dur_ms,
+                            cur_tag,
+                            &cur_fx_range,
+                            &mut cur_hl_start,
+                            &mut cur_text_start,
+                        );
+                        cur_fx_range = out.push_str(fx_name);
+                        cur_text_start = out.text_arena.len();
                     }
-                    if let Some((tag, cs)) = parse_k_tag(part) {
-                        if have_started && out.text_arena.len() > cur_text_start {
-                            flush_syl(
-                                out,
-                                &mut syl_counter,
-                                &mut cur_ms,
-                                &mut cur_dur_ms,
-                                cur_tag,
-                                &cur_fx_range,
-                                &mut cur_hl_start,
-                                &mut cur_text_start,
-                            );
-                        }
-                        let dur = i64::from(cs) * 10;
-                        let hl_start = cur_ms + cur_dur_ms;
-                        out.highlights.push(Highlight {
-                            start_time: hl_start,
-                            end_time: hl_start + dur,
-                            duration: dur,
-                        });
-                        cur_dur_ms += dur;
-                        cur_tag = tag;
-                        have_started = true;
-                    }
+                    continue;
                 }
-                pos += rel_close + 2;
-                continue;
+                if let Some((tag, cs)) = parse_k_tag(part) {
+                    if have_started && out.text_arena.len() > cur_text_start {
+                        flush_syl(
+                            out,
+                            &mut syl_counter,
+                            &mut cur_ms,
+                            &mut cur_dur_ms,
+                            cur_tag,
+                            &cur_fx_range,
+                            &mut cur_hl_start,
+                            &mut cur_text_start,
+                        );
+                    }
+                    let dur = i64::from(cs) * 10;
+                    let hl_start = cur_ms + cur_dur_ms;
+                    out.highlights.push(Highlight {
+                        start_time: hl_start,
+                        end_time: hl_start + dur,
+                        duration: dur,
+                    });
+                    cur_dur_ms += dur;
+                    cur_tag = tag;
+                    have_started = true;
+                }
             }
+            pos += rel_close + 2;
+            continue;
         }
         let next_open = bytes[pos..]
             .iter()

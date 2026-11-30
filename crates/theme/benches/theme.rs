@@ -1,5 +1,6 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use theme::{palette, BaseTheme, ThemeSpec};
+use criterion::{Criterion, criterion_group, criterion_main};
+use std::hint::black_box;
+use theme::{BaseTheme, ThemeSpec, palette};
 
 fn bench_theme(c: &mut Criterion) {
     c.bench_function("theme_eye_comfort_full_palette_light_100", |b| {

@@ -1,7 +1,8 @@
 use ass_core::ScriptFile;
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
 use std::fmt::Write as _;
-use style_editor::{apply_style_edit, StyleDraft};
+use std::hint::black_box;
+use style_editor::{StyleDraft, apply_style_edit};
 
 fn build_20k_script() -> ScriptFile {
     let mut raw = String::with_capacity(20_000 * 80);

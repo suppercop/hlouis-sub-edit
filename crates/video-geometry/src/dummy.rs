@@ -180,9 +180,5 @@ pub fn render_dummy_frame_rgba(
 
 #[inline]
 const fn shift_checker(v: u8) -> u8 {
-    if v >= 24 {
-        v - 24
-    } else {
-        v + 24
-    }
+    if v >= 24 { v - 24 } else { v + 24 }
 }

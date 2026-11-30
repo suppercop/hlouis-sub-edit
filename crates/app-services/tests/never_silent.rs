@@ -1,4 +1,4 @@
-use app_services::{parse_github_releases_json, parse_github_releases_with_skipped, VersionError};
+use app_services::{VersionError, parse_github_releases_json, parse_github_releases_with_skipped};
 
 #[test]
 fn skipped_releases_and_bad_shape_are_reported() {

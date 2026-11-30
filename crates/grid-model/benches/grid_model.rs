@@ -1,5 +1,6 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
 use grid_model::{FontMetrics, GridModel, OverlapIndex, RowFlags, RowTiming};
+use std::hint::black_box;
 
 struct FixedFont;
 impl FontMetrics for FixedFont {

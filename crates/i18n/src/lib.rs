@@ -58,6 +58,9 @@ pub struct I18n {
 
 impl I18n {
     /// Builds the localization catalog with embedded English and Vietnamese resources.
+    ///
+    /// # Errors
+    /// Returns [`I18nError`] if parsing the bundled Fluent resource fails.
     pub fn new(locale: Locale) -> Result<Self, I18nError> {
         let en_bundle = build_bundle("en", EN_FTL)?;
         let vi_bundle = build_bundle("vi", VI_FTL)?;
@@ -103,10 +106,10 @@ impl I18n {
         if let Some(text) = format_from_bundle(primary, key, args) {
             return text;
         }
-        if self.locale != Locale::En {
-            if let Some(text) = format_from_bundle(&self.en_bundle, key, args) {
-                return text;
-            }
+        if self.locale != Locale::En
+            && let Some(text) = format_from_bundle(&self.en_bundle, key, args)
+        {
+            return text;
         }
         key.to_owned()
     }

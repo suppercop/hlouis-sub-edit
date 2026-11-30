@@ -2,10 +2,10 @@
 //! `ThreadPriority::Idle`, pausing whenever the user is actively playing or decoding and
 //! respecting the [`IndexStore`] byte cap.
 
-use crate::bestsource::{track_types, BestSourceAudio, BestSourceOptions, BestSourceProvider};
-use crate::ffi::win::{set_current_thread_priority, ThreadPriority};
-use crate::index_store::IndexStore;
 use crate::MediaError;
+use crate::bestsource::{BestSourceAudio, BestSourceOptions, BestSourceProvider, track_types};
+use crate::ffi::win::{ThreadPriority, set_current_thread_priority};
+use crate::index_store::IndexStore;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -31,6 +31,9 @@ impl KeyframeFormat {
 }
 
 /// Auto-detects the format of `input` and parses sorted, deduplicated 0-based keyframe indices.
+///
+/// # Errors
+/// Returns [`KeyframeError`] if the keyframe file format is unrecognized or contains invalid frame numbers.
 pub fn parse_keyframes(input: &str) -> Result<(Vec<u32>, KeyframeFormat), KeyframeError> {
     let body = input.strip_prefix('\u{FEFF}').unwrap_or(input);
     let lines: Vec<&str> = body.lines().collect();

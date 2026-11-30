@@ -14,8 +14,8 @@ pub mod vad;
 use ass_core::{AssEvent, AssTime, EditCommand, ScriptFile};
 use keyframes::{TimeType, Timecodes};
 pub use vad::{
-    detect_speech_segments, detect_speech_segments_i16, snap_next_speech_segment, AsyncVadCache,
-    SpeechSegment, VadConfig,
+    AsyncVadCache, SpeechSegment, VadConfig, detect_speech_segments, detect_speech_segments_i16,
+    snap_next_speech_segment,
 };
 
 /// Which inactive lines' markers are displayed on the audio timeline (mirrors Aegisub
@@ -218,36 +218,32 @@ impl SnapIndex {
         let mut best_val = target_ms;
         let mut best_src: Option<SnapSource> = None;
 
-        if cfg.snap_to_keyframes {
-            if let Some((d, v)) =
+        if cfg.snap_to_keyframes
+            && let Some((d, v)) =
                 Self::nearest_in_sorted(&self.keyframe_ms, target_ms, threshold_ms)
-            {
-                if d < best_dist {
-                    best_dist = d;
-                    best_val = v;
-                    best_src = Some(SnapSource::Keyframe);
-                }
+            && d < best_dist
+        {
+            best_dist = d;
+            best_val = v;
+            best_src = Some(SnapSource::Keyframe);
+        }
+        if cfg.snap_to_video
+            && let Some(vp) = video_pos_ms
+        {
+            let d = (vp - target_ms).abs();
+            if d <= threshold_ms && d < best_dist {
+                best_dist = d;
+                best_val = vp;
+                best_src = Some(SnapSource::VideoPosition);
             }
         }
-        if cfg.snap_to_video {
-            if let Some(vp) = video_pos_ms {
-                let d = (vp - target_ms).abs();
-                if d <= threshold_ms && d < best_dist {
-                    best_dist = d;
-                    best_val = vp;
-                    best_src = Some(SnapSource::VideoPosition);
-                }
-            }
-        }
-        if cfg.snap_to_lines {
-            if let Some((d, v)) =
+        if cfg.snap_to_lines
+            && let Some((d, v)) =
                 Self::nearest_in_sorted(&self.line_boundary_ms, target_ms, threshold_ms)
-            {
-                if d < best_dist {
-                    best_val = v;
-                    best_src = Some(SnapSource::LineBoundary);
-                }
-            }
+            && d < best_dist
+        {
+            best_val = v;
+            best_src = Some(SnapSource::LineBoundary);
         }
 
         SnapResult {
@@ -540,25 +536,25 @@ impl DialogueTimingController {
         match self.config.inactive_mode {
             InactiveLinesMode::None => {}
             InactiveLinesMode::Previous => {
-                if active > 0 {
-                    if let Some(ev) = sec.get_event(active - 1) {
-                        out.push(InactiveLineSpan {
-                            line_index: active - 1,
-                            start_ms: ev.start().as_ms().cast_signed(),
-                            end_ms: ev.end().as_ms().cast_signed(),
-                        });
-                    }
+                if active > 0
+                    && let Some(ev) = sec.get_event(active - 1)
+                {
+                    out.push(InactiveLineSpan {
+                        line_index: active - 1,
+                        start_ms: ev.start().as_ms().cast_signed(),
+                        end_ms: ev.end().as_ms().cast_signed(),
+                    });
                 }
             }
             InactiveLinesMode::PreviousAndNext => {
-                if active > 0 {
-                    if let Some(ev) = sec.get_event(active - 1) {
-                        out.push(InactiveLineSpan {
-                            line_index: active - 1,
-                            start_ms: ev.start().as_ms().cast_signed(),
-                            end_ms: ev.end().as_ms().cast_signed(),
-                        });
-                    }
+                if active > 0
+                    && let Some(ev) = sec.get_event(active - 1)
+                {
+                    out.push(InactiveLineSpan {
+                        line_index: active - 1,
+                        start_ms: ev.start().as_ms().cast_signed(),
+                        end_ms: ev.end().as_ms().cast_signed(),
+                    });
                 }
                 if let Some(ev) = sec.get_event(active + 1) {
                     out.push(InactiveLineSpan {

@@ -1,10 +1,11 @@
 use ass_core::{AssEvent, AssTime, ScriptFile};
 use audio_peaks::PeakBucket;
 use audio_view::TimelineMarkerIndex;
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use egui::{Pos2, RawInput, Rect, Vec2};
 use keyframes::Timecodes;
 use playback::Clock;
+use std::hint::black_box;
 use ui_audio::AudioColumnProvider;
 use ui_shell::AppShell;
 use ui_video::{RgbaFrameRef, VideoFrameSupplier};

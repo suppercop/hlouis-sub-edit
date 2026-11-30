@@ -101,7 +101,7 @@ Only create crates when a phase needs them.
 
 ## Hard rules
 
-1. Rust stable, edition 2021. Pin the toolchain in `rust-toolchain.toml`.
+1. Rust stable, edition 2024. Pin the toolchain in `rust-toolchain.toml`. New dependencies always start at their newest stable release; every phase ends with an upgrade check (`rustup check`, `cargo outdated`).
 2. `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` must pass on `windows-latest` CI before you open a PR.
 3. `unsafe` only inside `*-sys` crates or a single clearly named `ffi` module per crate. Every `unsafe` block gets a `// SAFETY:` comment.
 4. No `unwrap()`/`expect()` in library crates except in tests. Use `thiserror` for library errors, `anyhow` only in `app`.

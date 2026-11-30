@@ -134,13 +134,13 @@ impl<S: PcmSample> Drop for CacheInner<S> {
         self.spill_file = None;
         if let Some(ref p) = self.spill_path {
             // Drop cannot return an error; a leaked spill file is reported rather than ignored.
-            if let Err(e) = std::fs::remove_file(p) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!(
-                        "audio-cache: could not remove spill file {}: {e}",
-                        p.display()
-                    );
-                }
+            if let Err(e) = std::fs::remove_file(p)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                eprintln!(
+                    "audio-cache: could not remove spill file {}: {e}",
+                    p.display()
+                );
             }
         }
     }
@@ -151,6 +151,8 @@ pub struct AudioCache<S: PcmSample> {
     config: AudioCacheConfig,
     block_samples: usize,
     block_bytes: usize,
+    block_shift: Option<u32>,
+    block_mask: u64,
     touch_clock: AtomicU64,
     filled_frames: AtomicU64,
     inner: RwLock<CacheInner<S>>,
@@ -201,10 +203,17 @@ impl<S: PcmSample> AudioCache<S> {
             });
         }
 
+        let block_shift = config
+            .block_frames
+            .is_power_of_two()
+            .then(|| config.block_frames.trailing_zeros());
+        let block_mask = (config.block_frames as u64).saturating_sub(1);
         Ok(Self {
             config,
             block_samples,
             block_bytes,
+            block_shift,
+            block_mask,
             touch_clock: AtomicU64::new(1),
             filled_frames: AtomicU64::new(0),
             inner: RwLock::new(CacheInner {
@@ -317,8 +326,18 @@ impl<S: PcmSample> AudioCache<S> {
             .unwrap_or(req_frames)
             .min(req_frames);
         let bf = self.config.block_frames as u64;
-        let first_block = usize::try_from(start_frame / bf).unwrap_or(0);
-        let last_block = usize::try_from((start_frame + avail as u64 - 1) / bf).unwrap_or(0);
+        let last_frame = start_frame + avail as u64 - 1;
+        let (first_block, last_block) = if let Some(shift) = self.block_shift {
+            (
+                usize::try_from(start_frame >> shift).unwrap_or(0),
+                usize::try_from(last_frame >> shift).unwrap_or(0),
+            )
+        } else {
+            (
+                usize::try_from(start_frame / bf).unwrap_or(0),
+                usize::try_from(last_frame / bf).unwrap_or(0),
+            )
+        };
 
         // Fast path: shared read lock when all requested blocks are hot in RAM.
         {
@@ -326,11 +345,44 @@ impl<S: PcmSample> AudioCache<S> {
                 .inner
                 .read()
                 .map_err(|_| AudioCacheError::LockPoisoned)?;
-            let all_hot = (first_block..=last_block)
-                .all(|b| inner.slots.get(b).is_some_and(|s| s.data.is_some()));
-            if all_hot {
-                copy_range_from_slots(&inner.slots, start_frame, avail, bf, ch, out);
-                return Ok(avail);
+            if first_block == last_block {
+                if let Some(Some(data)) = inner.slots.get(first_block).map(|s| &s.data) {
+                    let in_block = if self.block_shift.is_some() {
+                        usize::try_from(start_frame & self.block_mask).unwrap_or(0)
+                    } else {
+                        usize::try_from(start_frame % bf).unwrap_or(0)
+                    };
+                    let src_start = in_block * ch;
+                    let total_samples = avail * ch;
+                    let dst = &mut out[..total_samples];
+                    let src_end = (src_start + total_samples).min(data.len());
+                    if src_start < src_end {
+                        let copy_len = src_end - src_start;
+                        dst[..copy_len].copy_from_slice(&data[src_start..src_end]);
+                        if copy_len < total_samples {
+                            dst[copy_len..].fill(S::default());
+                        }
+                    } else {
+                        dst.fill(S::default());
+                    }
+                    return Ok(avail);
+                }
+            } else {
+                let all_hot = (first_block..=last_block)
+                    .all(|b| inner.slots.get(b).is_some_and(|s| s.data.is_some()));
+                if all_hot {
+                    copy_range_from_slots(
+                        &inner.slots,
+                        start_frame,
+                        avail,
+                        bf,
+                        self.block_shift,
+                        self.block_mask,
+                        ch,
+                        out,
+                    );
+                    return Ok(avail);
+                }
             }
         }
 
@@ -345,7 +397,16 @@ impl<S: PcmSample> AudioCache<S> {
                 self.reload_slot(&mut inner, b, tick)?;
             }
         }
-        copy_range_from_slots(&inner.slots, start_frame, avail, bf, ch, out);
+        copy_range_from_slots(
+            &inner.slots,
+            start_frame,
+            avail,
+            bf,
+            self.block_shift,
+            self.block_mask,
+            ch,
+            out,
+        );
         Ok(avail)
     }
 
@@ -354,14 +415,14 @@ impl<S: PcmSample> AudioCache<S> {
             return Ok(());
         };
         inner.ram_bytes = inner.ram_bytes.saturating_sub(data.len() * S::BYTES);
-        if let Some(ref mut file) = inner.spill_file {
-            if !inner.slots[idx].on_disk {
-                let offset = (idx as u64) * (self.block_bytes as u64);
-                file.seek(SeekFrom::Start(offset))?;
-                S::write_le_bytes(&data, &mut inner.io_scratch);
-                file.write_all(&inner.io_scratch)?;
-                inner.slots[idx].on_disk = true;
-            }
+        if let Some(ref mut file) = inner.spill_file
+            && !inner.slots[idx].on_disk
+        {
+            let offset = (idx as u64) * (self.block_bytes as u64);
+            file.seek(SeekFrom::Start(offset))?;
+            S::write_le_bytes(&data, &mut inner.io_scratch);
+            file.write_all(&inner.io_scratch)?;
+            inner.slots[idx].on_disk = true;
         }
         Ok(())
     }
@@ -389,24 +450,36 @@ impl<S: PcmSample> AudioCache<S> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_range_from_slots<S: PcmSample>(
     slots: &[BlockSlot<S>],
     start_frame: u64,
     total_frames: usize,
     block_frames: u64,
+    block_shift: Option<u32>,
+    block_mask: u64,
     ch: usize,
     out: &mut [S],
 ) {
     let mut written = 0usize;
     while written < total_frames {
         let cur_frame = start_frame + written as u64;
-        let b_idx = usize::try_from(cur_frame / block_frames).unwrap_or(0);
-        let in_block = usize::try_from(cur_frame % block_frames).unwrap_or(0);
+        let (b_idx, in_block) = if let Some(shift) = block_shift {
+            (
+                usize::try_from(cur_frame >> shift).unwrap_or(0),
+                usize::try_from(cur_frame & block_mask).unwrap_or(0),
+            )
+        } else {
+            (
+                usize::try_from(cur_frame / block_frames).unwrap_or(0),
+                usize::try_from(cur_frame % block_frames).unwrap_or(0),
+            )
+        };
         let take =
             (usize::try_from(block_frames).unwrap_or(1) - in_block).min(total_frames - written);
 
         let dst = &mut out[written * ch..(written + take) * ch];
-        if let Some(Some(ref data)) = slots.get(b_idx).map(|s| &s.data) {
+        if let Some(Some(data)) = slots.get(b_idx).map(|s| &s.data) {
             let src_start = in_block * ch;
             let src_end = (src_start + take * ch).min(data.len());
             if src_start < src_end {

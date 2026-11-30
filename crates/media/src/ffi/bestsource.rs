@@ -7,8 +7,8 @@ use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::path::Path;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const ERR_LEN: usize = 1024;
 
@@ -111,7 +111,7 @@ impl PartialIndex {
     #[must_use]
     pub fn len(&self) -> usize {
         // SAFETY: `self.0` is valid for the lifetime of `Arc`.
-        let n = unsafe { sys::bs_partial_index_len(self.0 .0.as_ptr()) };
+        let n = unsafe { sys::bs_partial_index_len(self.0.0.as_ptr()) };
         usize::try_from(n.max(0)).unwrap_or(0)
     }
 
@@ -128,7 +128,7 @@ impl PartialIndex {
             return false;
         };
         // SAFETY: `self.0` is valid.
-        unsafe { sys::bs_partial_index_is_exact_at(self.0 .0.as_ptr(), n) != 0 }
+        unsafe { sys::bs_partial_index_is_exact_at(self.0.0.as_ptr(), n) != 0 }
     }
 
     /// Next indexed keyframe strictly after `current`, if discovered so far.
@@ -136,7 +136,7 @@ impl PartialIndex {
     pub fn next_keyframe(&self, current: usize) -> Option<usize> {
         let cur = i64::try_from(current).ok()?;
         // SAFETY: `self.0` is valid.
-        let kf = unsafe { sys::bs_partial_index_next_keyframe(self.0 .0.as_ptr(), cur) };
+        let kf = unsafe { sys::bs_partial_index_next_keyframe(self.0.0.as_ptr(), cur) };
         usize::try_from(kf).ok()
     }
 
@@ -145,12 +145,12 @@ impl PartialIndex {
     pub fn prev_keyframe(&self, current: usize) -> Option<usize> {
         let cur = i64::try_from(current).ok()?;
         // SAFETY: `self.0` is valid.
-        let kf = unsafe { sys::bs_partial_index_prev_keyframe(self.0 .0.as_ptr(), cur) };
+        let kf = unsafe { sys::bs_partial_index_prev_keyframe(self.0.0.as_ptr(), cur) };
         usize::try_from(kf).ok()
     }
 
     pub(crate) fn as_ptr(&self) -> *mut sys::bs_partial_index {
-        self.0 .0.as_ptr()
+        self.0.0.as_ptr()
     }
 }
 

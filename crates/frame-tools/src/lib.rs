@@ -362,25 +362,25 @@ pub fn recombine_lines(
                 continue;
             }
             // Check A\NB + B -> keep A on a_idx, extend B? Or A + A\NB -> extend A to B.end, trim B to second line.
-            if let Some(rest) = b.text().strip_prefix(a.text()) {
-                if let Some(b_only) = rest.strip_prefix(r"\N") {
-                    let mut new_a = a.clone();
-                    new_a.set_end(b.end());
-                    let mut new_b = b.clone();
-                    new_b.set_text(b_only);
-                    mods.push(EditCommand::ModifyEvent {
-                        index: a_idx,
-                        before: Box::new(a.clone()),
-                        after: Box::new(new_a),
-                    });
-                    mods.push(EditCommand::ModifyEvent {
-                        index: b_idx,
-                        before: Box::new(b.clone()),
-                        after: Box::new(new_b),
-                    });
-                    i += 2;
-                    continue;
-                }
+            if let Some(rest) = b.text().strip_prefix(a.text())
+                && let Some(b_only) = rest.strip_prefix(r"\N")
+            {
+                let mut new_a = a.clone();
+                new_a.set_end(b.end());
+                let mut new_b = b.clone();
+                new_b.set_text(b_only);
+                mods.push(EditCommand::ModifyEvent {
+                    index: a_idx,
+                    before: Box::new(a.clone()),
+                    after: Box::new(new_a),
+                });
+                mods.push(EditCommand::ModifyEvent {
+                    index: b_idx,
+                    before: Box::new(b.clone()),
+                    after: Box::new(new_b),
+                });
+                i += 2;
+                continue;
             }
         }
         i += 1;

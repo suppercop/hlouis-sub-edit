@@ -3,7 +3,7 @@
 //! `cargo run --release -p audio-out --example play_tone -- 3`
 
 use audio_cache::{AudioCache, AudioCacheConfig};
-use audio_out::{cycles_per_second, process_cpu_cycles, process_cpu_time, AudioOutput, PcmSource};
+use audio_out::{AudioOutput, PcmSource, cycles_per_second, process_cpu_cycles, process_cpu_time};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 

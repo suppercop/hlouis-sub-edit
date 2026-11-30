@@ -513,9 +513,9 @@ fn diff_json(
 /// back to `serde_json::from_str` with 100% identical semantics and error reporting.
 mod fast_load {
     use super::{
-        AdvancedPrefs, AppSettings, AppearancePrefs, AudioPrefs, AutosavePrefs, GeneralPrefs,
-        HiddenTagMarker, InterfacePrefs, PathsPrefs, SpellcheckPrefs, ThemeMode, TimingPrefs,
-        VideoPrefs, CURRENT_SCHEMA_VERSION,
+        AdvancedPrefs, AppSettings, AppearancePrefs, AudioPrefs, AutosavePrefs,
+        CURRENT_SCHEMA_VERSION, GeneralPrefs, HiddenTagMarker, InterfacePrefs, PathsPrefs,
+        SpellcheckPrefs, ThemeMode, TimingPrefs, VideoPrefs,
     };
     use serde_json::Map;
 

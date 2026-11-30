@@ -1,5 +1,6 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use media::{copy_rgba_plane, BestSourceOptions, BestSourceProvider, FfmsVideo, VideoProvider};
+use criterion::{Criterion, criterion_group, criterion_main};
+use media::{BestSourceOptions, BestSourceProvider, FfmsVideo, VideoProvider, copy_rgba_plane};
+use std::hint::black_box;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;

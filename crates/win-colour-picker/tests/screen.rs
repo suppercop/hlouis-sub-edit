@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 use win_colour_picker::{
-    cursor_position, magnifier_at, pick_under_cursor, pixel_at, virtual_screen, PickError, Point,
+    PickError, Point, cursor_position, magnifier_at, pick_under_cursor, pixel_at, virtual_screen,
 };
 
 fn skip(e: &PickError) {

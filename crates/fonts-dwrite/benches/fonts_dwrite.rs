@@ -1,6 +1,6 @@
 //! Warm glyph-coverage check: 50 font specs x 2,000 glyphs (budget < 20 ms).
 
-use criterion::{criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
 use fonts::{FontProvider, FontSpec};
 use fonts_dwrite::DWriteFontProvider;
 use std::collections::BTreeSet;

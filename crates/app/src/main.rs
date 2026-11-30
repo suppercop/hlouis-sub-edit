@@ -3,7 +3,7 @@
 //! subtitles on the video, audio playback in sync, waveform/spectrum, grid and edit box.
 
 use app_core::EditorApp;
-use app_native::{native_editor, InstantClock};
+use app_native::{InstantClock, native_editor};
 use ass_core::ScriptFile;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

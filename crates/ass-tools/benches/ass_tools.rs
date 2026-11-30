@@ -2,14 +2,15 @@
 
 use ass_core::{AssEvent, AssTime, EventEntry, ScriptFile};
 use ass_tools::{
-    find_and_replace, join_lines, parse_karaoke_syllables, rebuild_karaoke_line,
-    resample_resolution, select_lines, shift_times, split_line, timing_post_process,
     AdjacentLinkConfig, FindReplaceOptions, JoinMode, KeyframeSnapConfig, MatchMode,
     ResampleOptions, SearchField, SearchScope, SelectField, SelectLinesOptions, SelectionAction,
     ShiftAffect, ShiftAmount, ShiftDirection, ShiftOptions, ShiftTarget, SplitMode, TppOptions,
+    find_and_replace, join_lines, parse_karaoke_syllables, rebuild_karaoke_line,
+    resample_resolution, select_lines, shift_times, split_line, timing_post_process,
 };
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
 use std::collections::BTreeSet;
+use std::hint::black_box;
 
 fn generate_20k_script() -> ScriptFile {
     let mut script = ScriptFile::new_default();

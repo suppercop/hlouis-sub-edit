@@ -61,7 +61,7 @@ mod ffi {
 #[global_allocator]
 static GLOBAL: ffi::CountingAlloc = ffi::CountingAlloc;
 
-use ass_core::{parse_ass, serialize_ass, AssTime, EditCommand, UndoHistory};
+use ass_core::{AssTime, EditCommand, UndoHistory, parse_ass, serialize_ass};
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 

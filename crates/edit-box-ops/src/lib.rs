@@ -10,7 +10,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use ass_core::{AssEvent, AssStyle, AssTime, ScriptFile};
-use edit_ops::{event_metrics, CpsOptions, LineMetrics};
+use edit_ops::{CpsOptions, LineMetrics, event_metrics};
 use keyframes::{TimeType, Timecodes};
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -194,10 +194,10 @@ fn apply_override_block_to_state(
         }
         let tag = &block[tag_start..j];
         if let Some(rest) = tag.strip_prefix("an") {
-            if let Ok(v) = rest.trim().parse::<u8>() {
-                if (1..=9).contains(&v) {
-                    state.alignment = v;
-                }
+            if let Ok(v) = rest.trim().parse::<u8>()
+                && (1..=9).contains(&v)
+            {
+                state.alignment = v;
             }
         } else if let Some(rest) = tag.strip_prefix("fn") {
             if rest.is_empty() {
@@ -208,10 +208,11 @@ fn apply_override_block_to_state(
                 rest.clone_into(&mut state.font_name);
             }
         } else if let Some(rest) = tag.strip_prefix("fs") {
-            if !rest.starts_with('c') && !rest.starts_with('p') {
-                if let Ok(v) = rest.trim().parse::<f64>() {
-                    state.font_size = v;
-                }
+            if !rest.starts_with('c')
+                && !rest.starts_with('p')
+                && let Ok(v) = rest.trim().parse::<f64>()
+            {
+                state.font_size = v;
             }
         } else if let Some(rest) = tag.strip_prefix("1c") {
             rest.clone_into(&mut state.primary_color);
@@ -226,28 +227,28 @@ fn apply_override_block_to_state(
                 rest.clone_into(&mut state.primary_color);
             }
         } else if let Some(rest) = tag.strip_prefix('b') {
-            if rest.is_empty() || rest.as_bytes()[0].is_ascii_digit() {
-                if let Ok(v) = rest.trim().parse::<i32>() {
-                    state.bold = v != 0;
-                }
+            if (rest.is_empty() || rest.as_bytes()[0].is_ascii_digit())
+                && let Ok(v) = rest.trim().parse::<i32>()
+            {
+                state.bold = v != 0;
             }
         } else if let Some(rest) = tag.strip_prefix('i') {
-            if rest.is_empty() || rest.as_bytes()[0].is_ascii_digit() {
-                if let Ok(v) = rest.trim().parse::<i32>() {
-                    state.italic = v != 0;
-                }
+            if (rest.is_empty() || rest.as_bytes()[0].is_ascii_digit())
+                && let Ok(v) = rest.trim().parse::<i32>()
+            {
+                state.italic = v != 0;
             }
         } else if let Some(rest) = tag.strip_prefix('u') {
-            if rest.is_empty() || rest.as_bytes()[0].is_ascii_digit() {
-                if let Ok(v) = rest.trim().parse::<i32>() {
-                    state.underline = v != 0;
-                }
+            if (rest.is_empty() || rest.as_bytes()[0].is_ascii_digit())
+                && let Ok(v) = rest.trim().parse::<i32>()
+            {
+                state.underline = v != 0;
             }
         } else if let Some(rest) = tag.strip_prefix('s') {
-            if rest.is_empty() || rest.as_bytes()[0].is_ascii_digit() {
-                if let Ok(v) = rest.trim().parse::<i32>() {
-                    state.strikeout = v != 0;
-                }
+            if (rest.is_empty() || rest.as_bytes()[0].is_ascii_digit())
+                && let Ok(v) = rest.trim().parse::<i32>()
+            {
+                state.strikeout = v != 0;
             }
         } else if let Some(rest) = tag.strip_prefix('r') {
             if rest.is_empty() {
@@ -362,6 +363,21 @@ pub fn set_font_size(text: &str, selection: TextSelection, size: f64) -> TextEdi
     set_tag(text, selection, "fs", &val)
 }
 
+#[inline]
+fn push_ass_bgr_hex(out: &mut String, prefix: &str, r: u8, g: u8, b: u8) {
+    const HEX: [&str; 16] = [
+        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F",
+    ];
+    out.push_str(prefix);
+    out.push_str(HEX[usize::from(b >> 4)]);
+    out.push_str(HEX[usize::from(b & 0x0F)]);
+    out.push_str(HEX[usize::from(g >> 4)]);
+    out.push_str(HEX[usize::from(g & 0x0F)]);
+    out.push_str(HEX[usize::from(r >> 4)]);
+    out.push_str(HEX[usize::from(r & 0x0F)]);
+    out.push('&');
+}
+
 /// Sets colour channel 1..=4 (`\1c`, `\2c`, `\3c`, `\4c`) formatted as `&HBBGGRR&`.
 ///
 /// # Errors
@@ -374,27 +390,59 @@ pub fn set_color(
     g: u8,
     b: u8,
 ) -> Result<TextEditResult, EditBoxError> {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let tag = match channel {
-        1 => "1c",
-        2 => "2c",
-        3 => "3c",
-        4 => "4c",
+    let (tag, prefix) = match channel {
+        1 => ("1c", r"\1c&H"),
+        2 => ("2c", r"\2c&H"),
+        3 => ("3c", r"\3c&H"),
+        4 => ("4c", r"\4c&H"),
         _ => return Err(EditBoxError::InvalidColorChannel(channel)),
     };
-    let buf = [
-        b'&',
-        b'H',
-        HEX[(b >> 4) as usize],
-        HEX[(b & 0x0F) as usize],
-        HEX[(g >> 4) as usize],
-        HEX[(g & 0x0F) as usize],
-        HEX[(r >> 4) as usize],
-        HEX[(r & 0x0F) as usize],
-        b'&',
-    ];
-    let val = std::str::from_utf8(&buf).unwrap_or("&H000000&");
-    Ok(set_tag(text, selection, tag, val))
+    let sel = TextSelection::clamped(selection.start, selection.end, text);
+    let bytes = text.as_bytes();
+    let pos = sel.start;
+    let block_bounds = find_enclosing_or_adjacent_block(bytes, pos);
+
+    let (new_text, delta_at_start) = if let Some((open_idx, close_idx)) = block_bounds {
+        let block_start = open_idx + 1;
+        let block_bytes = &bytes[block_start..close_idx];
+        // Fast reject: if `\<channel>c` does not appear anywhere in the block, append before `}`.
+        let tag_b = tag.as_bytes();
+        let has_candidate = block_bytes
+            .windows(3)
+            .any(|w| w[0] == b'\\' && w[1] == tag_b[0] && w[2] == tag_b[1]);
+        if has_candidate {
+            let mut val = String::with_capacity(9);
+            push_ass_bgr_hex(&mut val, "&H", r, g, b);
+            let mut out = String::with_capacity(text.len() + 12);
+            out.push_str(&text[..=open_idx]);
+            write_block_with_tag(&mut out, &text[block_start..close_idx], tag, Some(&val));
+            out.push_str(&text[close_idx..]);
+            let delta = out.len().cast_signed() - text.len().cast_signed();
+            (out, delta)
+        } else {
+            let mut out = String::with_capacity(text.len() + 12);
+            out.push_str(&text[..close_idx]);
+            push_ass_bgr_hex(&mut out, prefix, r, g, b);
+            out.push_str(&text[close_idx..]);
+            (out, 12isize)
+        }
+    } else {
+        let mut out = String::with_capacity(text.len() + 14);
+        out.push_str(&text[..pos]);
+        out.push('{');
+        push_ass_bgr_hex(&mut out, prefix, r, g, b);
+        out.push('}');
+        out.push_str(&text[pos..]);
+        (out, 14isize)
+    };
+
+    Ok(TextEditResult {
+        text: new_text,
+        selection: TextSelection {
+            start: sel.start.saturating_add_signed(delta_at_start),
+            end: sel.end.saturating_add_signed(delta_at_start),
+        },
+    })
 }
 
 /// Sets alpha (`0` -> `\alpha`, `1..=4` -> `\1a`..`\4a`) formatted as `&HAA&`.
@@ -810,10 +858,10 @@ fn apply_block_binary_flag(
         }
         if !ignore_target_tag && first == tag_byte {
             let rest = &bytes[tag_start + 1..j];
-            if rest.is_empty() || rest[0].is_ascii_digit() {
-                if let Some(nz) = parse_ascii_i32_nonzero(rest) {
-                    *flag = nz;
-                }
+            if (rest.is_empty() || rest[0].is_ascii_digit())
+                && let Some(nz) = parse_ascii_i32_nonzero(rest)
+            {
+                *flag = nz;
             }
         } else if first == b'r' {
             let rest = &block[tag_start + 1..j];
@@ -870,10 +918,10 @@ fn apply_block_binary_dual(
         }
         if first == tag_byte {
             let rest = &bytes[tag_start + 1..j];
-            if rest.is_empty() || rest[0].is_ascii_digit() {
-                if let Some(nz) = parse_ascii_i32_nonzero(rest) {
-                    *flag_with = nz;
-                }
+            if (rest.is_empty() || rest[0].is_ascii_digit())
+                && let Some(nz) = parse_ascii_i32_nonzero(rest)
+            {
+                *flag_with = nz;
             }
         } else if first == b'r' {
             let rest = &block[tag_start + 1..j];
@@ -999,17 +1047,20 @@ fn toggle_binary_tag(
 
     // Non-empty selection: resolve end block and continue the SAME pass from `eff_pos`.
     let mut end_block = find_enclosing_or_adjacent_block(bytes, sel.end);
-    if end_block.is_none() && sel.end < bytes.len() && bytes[sel.end] == b'{' {
-        if let Some(rel_close) = bytes[sel.end + 1..].iter().position(|&b| b == b'}') {
-            end_block = Some((sel.end, sel.end + 1 + rel_close));
-        }
+    if end_block.is_none()
+        && sel.end < bytes.len()
+        && bytes[sel.end] == b'{'
+        && let Some(rel_close) = bytes[sel.end + 1..].iter().position(|&b| b == b'}')
+    {
+        end_block = Some((sel.end, sel.end + 1 + rel_close));
     }
 
     let mut after_sel_pos = sel.end;
-    if after_sel_pos < bytes.len() && bytes[after_sel_pos] == b'{' {
-        if let Some(rel_close) = bytes[after_sel_pos + 1..].iter().position(|&b| b == b'}') {
-            after_sel_pos += rel_close + 2;
-        }
+    if after_sel_pos < bytes.len()
+        && bytes[after_sel_pos] == b'{'
+        && let Some(rel_close) = bytes[after_sel_pos + 1..].iter().position(|&b| b == b'}')
+    {
+        after_sel_pos += rel_close + 2;
     }
 
     let end_span_start = end_block.map_or(sel.end, |(e_open, _)| e_open);
@@ -1224,13 +1275,11 @@ fn write_block_with_tag(out: &mut String, block: &str, clean_name: &str, value: 
             if copy_from < start {
                 out.push_str(&block[copy_from..start]);
             }
-            if !written {
-                if let Some(val) = value {
-                    out.push('\\');
-                    out.push_str(clean_name);
-                    out.push_str(val);
-                    written = true;
-                }
+            if !written && let Some(val) = value {
+                out.push('\\');
+                out.push_str(clean_name);
+                out.push_str(val);
+                written = true;
             }
             copy_from = j;
         }
@@ -1240,12 +1289,10 @@ fn write_block_with_tag(out: &mut String, block: &str, clean_name: &str, value: 
     if copy_from < len {
         out.push_str(&block[copy_from..len]);
     }
-    if !written {
-        if let Some(val) = value {
-            out.push('\\');
-            out.push_str(clean_name);
-            out.push_str(val);
-        }
+    if !written && let Some(val) = value {
+        out.push('\\');
+        out.push_str(clean_name);
+        out.push_str(val);
     }
 }
 

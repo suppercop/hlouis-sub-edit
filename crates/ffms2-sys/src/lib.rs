@@ -176,7 +176,7 @@ pub struct FFMS_VideoProperties {
 pub type TIndexCallback =
     Option<unsafe extern "C" fn(current: i64, total: i64, ic_private: *mut c_void) -> c_int>;
 
-extern "C" {
+unsafe extern "C" {
     pub fn FFMS_Init(unused: c_int, use_utf8_paths: c_int);
     pub fn FFMS_GetVersion() -> c_int;
     pub fn FFMS_SetLogLevel(level: c_int);

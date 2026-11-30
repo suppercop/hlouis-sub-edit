@@ -1,7 +1,8 @@
 use ass_core::AssTime;
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use mkv_import::{TrackPickerModel, convert_srt_events_to_ass};
 use mkv_subs::{SubtitleCodec, TrackInfo, TrackType};
+use std::hint::black_box;
 
 fn bench_mkv_import(c: &mut Criterion) {
     let tracks: Vec<TrackInfo> = (0..64u64)

@@ -1,7 +1,7 @@
 //! Zero-allocation hot-path & linear scaling (`n` vs `2n`) tests for `karaskel`.
 
-use ass_core::{parse_ass, AssStyle};
-use karaskel::{collect_head, preprocess_script_into, KaraskelOutput, TextExtents, TextMetric};
+use ass_core::{AssStyle, parse_ass};
+use karaskel::{KaraskelOutput, TextExtents, TextMetric, collect_head, preprocess_script_into};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};

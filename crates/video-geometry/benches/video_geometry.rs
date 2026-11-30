@@ -1,5 +1,6 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use video_geometry::{render_dummy_frame_rgba, DummyVideoConfig, VideoDisplayState};
+use criterion::{Criterion, criterion_group, criterion_main};
+use std::hint::black_box;
+use video_geometry::{DummyVideoConfig, VideoDisplayState, render_dummy_frame_rgba};
 use visual_tools::Vec2;
 
 fn bench_video_geometry(c: &mut Criterion) {

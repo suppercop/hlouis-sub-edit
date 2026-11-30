@@ -1,5 +1,6 @@
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use egui::{Pos2, Rect, Vec2};
+use std::hint::black_box;
 use theme::ThemeSpec;
 use ui_video::{
     ActiveVisualTool, VideoPanelState, drag_vector_clip_vertex_step, paint_visual_overlay,

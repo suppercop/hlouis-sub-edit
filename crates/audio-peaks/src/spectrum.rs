@@ -4,7 +4,7 @@
 use crate::AudioPeaksError;
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
-use rustfft::{num_complex::Complex, Fft, FftPlanner};
+use rustfft::{Fft, FftPlanner, num_complex::Complex};
 use std::f32::consts::TAU;
 use std::sync::Arc;
 

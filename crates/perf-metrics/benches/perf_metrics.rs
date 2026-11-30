@@ -1,5 +1,6 @@
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use perf_metrics::HdrHistogram;
+use std::hint::black_box;
 
 fn bench_perf_metrics(c: &mut Criterion) {
     c.bench_function("perf_metrics_hdr_record", |b| {

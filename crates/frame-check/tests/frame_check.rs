@@ -10,7 +10,7 @@
 )]
 
 use ass_core::parse_ass;
-use frame_check::{check_files, check_script, timecodes_from_pts, FrameCheckError, Verdict};
+use frame_check::{FrameCheckError, Verdict, check_files, check_script, timecodes_from_pts};
 use keyframes::{TimeType, Timecodes};
 use std::fmt::Write as _;
 

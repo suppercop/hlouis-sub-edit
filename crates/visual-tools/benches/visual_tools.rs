@@ -1,5 +1,6 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
 use std::fmt::Write as _;
+use std::hint::black_box;
 use visual_tools::{Vec2, VectorClipPath};
 
 fn build_500_point_vector_clip() -> VectorClipPath {

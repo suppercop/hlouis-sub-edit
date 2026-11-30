@@ -11,7 +11,7 @@
 
 use ass_core::{AssEvent, EditCommand, KaraokeKind};
 use ass_tools::{
-    merge_syllables, parse_karaoke_syllables, rebuild_karaoke_line, split_syllable, KaraokeSyllable,
+    KaraokeSyllable, merge_syllables, parse_karaoke_syllables, rebuild_karaoke_line, split_syllable,
 };
 use thiserror::Error;
 

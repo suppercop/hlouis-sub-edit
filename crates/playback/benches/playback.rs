@@ -1,7 +1,8 @@
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use keyframes::Timecodes;
 use playback::{Clock, PlaybackConfig, PlaybackController};
 use std::cell::Cell;
+use std::hint::black_box;
 
 struct BenchClock(Cell<u64>);
 impl Clock for BenchClock {

@@ -9,8 +9,7 @@ ass-core = { path = "../ass-core" }
 keyframes = { path = "../keyframes" }
 
 [dev-dependencies]
-criterion = "0.5"
-
+criterion.workspace = true
 [[bench]]
 name = "timing_controller"
 harness = false

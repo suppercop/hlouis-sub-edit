@@ -1,5 +1,6 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, criterion_group, criterion_main};
 use settings::AppSettings;
+use std::hint::black_box;
 
 fn bench_settings(c: &mut Criterion) {
     let default_settings = AppSettings::default();

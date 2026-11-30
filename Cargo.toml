@@ -77,13 +77,13 @@ members = [
 ]
 
 [workspace.package]
-edition = "2021"
+edition = "2024"
 license = "BSD-3-Clause"
 version = "0.1.0"
 
 [workspace.dependencies]
 anyhow = "1"
-criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 dark-light = "3"
 eframe = "0.37.0"
 egui = "0.37.0"

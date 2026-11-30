@@ -9,7 +9,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use ass_core::{
-    parse_text_blocks, AssStyle, EscapeKind, EventKind, OverrideItem, ScriptFile, TextBlock,
+    AssStyle, EscapeKind, EventKind, OverrideItem, ScriptFile, TextBlock, parse_text_blocks,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -174,7 +174,7 @@ pub fn collect_used_fonts_with_warnings(
         return (Vec::new(), warnings);
     };
 
-    let mut usage_map: BTreeMap<FontSpec, (BTreeSet<usize>, BTreeSet<char>)> = BTreeMap::new();
+    let mut usage_map: BTreeMap<FontSpec, FontUsageAccum> = BTreeMap::new();
 
     for (line_idx, ev) in events_sec.events().enumerate() {
         if ev.kind() != EventKind::Dialogue {
@@ -242,11 +242,7 @@ pub fn collect_used_fonts_with_warnings(
     }
     let usages = usage_map
         .into_iter()
-        .map(|(spec, (lines, glyphs))| FontUsage {
-            spec,
-            lines,
-            glyphs,
-        })
+        .map(|(spec, acc)| acc.into_usage(spec))
         .collect();
     (usages, warnings)
 }
@@ -281,15 +277,73 @@ pub fn check_fonts(script: &ScriptFile, provider: &dyn FontProvider) -> FontChec
     }
 }
 
+#[derive(Default)]
+struct FontUsageAccum {
+    lines: Vec<usize>,
+    ascii_mask: u128,
+    non_ascii: BTreeSet<char>,
+}
+
+impl FontUsageAccum {
+    #[inline]
+    fn record_line(&mut self, line_idx: usize) {
+        if self.lines.last() != Some(&line_idx) {
+            self.lines.push(line_idx);
+        }
+    }
+
+    #[inline]
+    fn record_char(&mut self, ch: char) {
+        let code = ch as u32;
+        if code < 128 {
+            self.ascii_mask |= 1u128 << code;
+        } else {
+            self.non_ascii.insert(ch);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.lines.is_empty() && self.ascii_mask == 0 && self.non_ascii.is_empty()
+    }
+
+    fn into_usage(mut self, spec: FontSpec) -> FontUsage {
+        let mut mask = self.ascii_mask;
+        while mask != 0 {
+            let bit = mask.trailing_zeros();
+            mask &= mask - 1;
+            if let Some(ch) = char::from_u32(bit) {
+                self.non_ascii.insert(ch);
+            }
+        }
+        let lines = self.lines.into_iter().collect();
+        FontUsage {
+            spec,
+            lines,
+            glyphs: self.non_ascii,
+        }
+    }
+}
+
+fn get_or_insert_usage<'a>(
+    usage_map: &'a mut BTreeMap<FontSpec, FontUsageAccum>,
+    spec: &FontSpec,
+) -> &'a mut FontUsageAccum {
+    if usage_map.contains_key(spec) {
+        usage_map.get_mut(spec).unwrap_or_else(|| unreachable!())
+    } else {
+        usage_map.entry(spec.clone()).or_default()
+    }
+}
+
 fn record_plain_text(
     text: &str,
     spec: &FontSpec,
     line_idx: usize,
-    usage_map: &mut BTreeMap<FontSpec, (BTreeSet<usize>, BTreeSet<char>)>,
+    usage_map: &mut BTreeMap<FontSpec, FontUsageAccum>,
 ) {
     let mut chars = text.chars().peekable();
     let mut any_visible = false;
-    let entry = usage_map.entry(spec.clone()).or_default();
+    let entry = get_or_insert_usage(usage_map, spec);
 
     while let Some(ch) = chars.next() {
         if ch == '\\' {
@@ -300,7 +354,7 @@ fn record_plain_text(
                 }
                 Some('h') => {
                     let _ = chars.next();
-                    entry.1.insert('\u{00A0}');
+                    entry.record_char('\u{00A0}');
                     any_visible = true;
                     continue;
                 }
@@ -308,36 +362,33 @@ fn record_plain_text(
             }
         }
         if !ch.is_control() {
-            entry.1.insert(ch);
+            entry.record_char(ch);
             any_visible = true;
         }
     }
 
     if any_visible {
-        entry.0.insert(line_idx);
-    } else if entry.0.is_empty() && entry.1.is_empty() {
+        entry.record_line(line_idx);
+    } else if entry.is_empty() {
         usage_map.remove(spec);
     }
 }
 
 fn record_chars(
-    chars: impl Iterator<Item = char>,
+    mut chars: impl Iterator<Item = char>,
     spec: &FontSpec,
     line_idx: usize,
-    usage_map: &mut BTreeMap<FontSpec, (BTreeSet<usize>, BTreeSet<char>)>,
+    usage_map: &mut BTreeMap<FontSpec, FontUsageAccum>,
 ) {
-    let mut any = false;
+    let Some(first) = chars.find(|ch| !ch.is_control()) else {
+        return;
+    };
+    let acc = get_or_insert_usage(usage_map, spec);
+    acc.record_line(line_idx);
+    acc.record_char(first);
     for ch in chars {
-        if ch.is_control() {
-            continue;
-        }
-        if !any {
-            any = true;
-            let entry = usage_map.entry(spec.clone()).or_default();
-            entry.0.insert(line_idx);
-            entry.1.insert(ch);
-        } else if let Some(entry) = usage_map.get_mut(spec) {
-            entry.1.insert(ch);
+        if !ch.is_control() {
+            acc.record_char(ch);
         }
     }
 }
@@ -530,9 +581,11 @@ Comment: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,note
         let report = check_fonts(&script, &MockFontProvider::default());
         assert!(!report.is_conclusive());
         assert!(report.warnings.contains(&FontCheckWarning::NoRenderedText));
-        assert!(report.warnings[0]
-            .to_string()
-            .contains("no fonts were checked"));
+        assert!(
+            report.warnings[0]
+                .to_string()
+                .contains("no fonts were checked")
+        );
     }
 
     #[test]

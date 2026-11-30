@@ -1,7 +1,7 @@
 [package]
 name = "ui-grid"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 license = "MIT OR Apache-2.0"
 
 [lints]
@@ -18,7 +18,7 @@ theme = { path = "../theme" }
 ui-theme = { path = "../ui-theme" }
 
 [dev-dependencies]
-criterion = "0.5"
+criterion.workspace = true
 egui_kittest = "0.37.0"
 
 [[bench]]

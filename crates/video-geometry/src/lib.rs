@@ -7,7 +7,7 @@
 
 pub mod dummy;
 
-pub use dummy::{render_dummy_frame_rgba, DummyVideoConfig, DummyVideoError};
+pub use dummy::{DummyVideoConfig, DummyVideoError, render_dummy_frame_rgba};
 use visual_tools::{CoordTransform, Vec2};
 
 /// Aegisub's standard zoom percentage presets (`src/video_display.cpp`).

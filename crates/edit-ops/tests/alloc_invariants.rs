@@ -61,7 +61,7 @@ mod ffi {
 static GLOBAL: ffi::CountingAlloc = ffi::CountingAlloc;
 
 use ass_core::{AssEvent, AssTime};
-use edit_ops::{event_metrics, CpsOptions};
+use edit_ops::{CpsOptions, event_metrics};
 
 #[test]
 fn event_metrics_zero_allocations() {

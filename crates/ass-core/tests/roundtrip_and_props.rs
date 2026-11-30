@@ -1,8 +1,8 @@
 //! Integration tests, fixture tests, proptest round-trip tests, and `HLOUIS_GOLDEN_DIR` test.
 
 use ass_core::{
-    parse_ass, parse_ass_bytes, parse_srt_bytes, parse_text_blocks, serialize_ass,
-    serialize_ass_bytes, serialize_text_blocks, write_srt, AssEvent, AssTime,
+    AssEvent, AssTime, parse_ass, parse_ass_bytes, parse_srt_bytes, parse_text_blocks,
+    serialize_ass, serialize_ass_bytes, serialize_text_blocks, write_srt,
 };
 use proptest::prelude::*;
 use std::fmt::Write as _;

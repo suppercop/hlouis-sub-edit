@@ -260,21 +260,18 @@ impl TimelineMarkerIndex {
             return None;
         }
         let mut best: Option<(i64, i64, bool)> = None;
-        if snap_keyframes {
-            if let Some((dist, val)) =
+        if snap_keyframes
+            && let Some((dist, val)) =
                 nearest_sorted_ms(&self.keyframes_ms, target_ms, threshold_ms)
-            {
-                best = Some((dist, val, true));
-            }
+        {
+            best = Some((dist, val, true));
         }
-        if snap_lines {
-            if let Some((dist, val)) =
+        if snap_lines
+            && let Some((dist, val)) =
                 nearest_sorted_ms(&self.line_boundaries_ms, target_ms, threshold_ms)
-            {
-                if best.is_none_or(|(bd, _, _)| dist < bd) {
-                    best = Some((dist, val, false));
-                }
-            }
+            && best.is_none_or(|(bd, _, _)| dist < bd)
+        {
+            best = Some((dist, val, false));
         }
         best.map(|(_, val, is_kf)| (val, is_kf))
     }
@@ -700,14 +697,18 @@ mod tests {
         let mut layout = AudioFrameLayout::with_capacity(1000);
         build_frame_layout(&input, None, &mut layout);
         assert_eq!(layout.karaoke_labels.len(), 2);
-        assert!(layout
-            .markers
-            .iter()
-            .any(|m| m.role == ColorRole::KeyframeLine));
-        assert!(layout
-            .spans
-            .iter()
-            .any(|s| s.role == ColorRole::VideoFrameArea));
+        assert!(
+            layout
+                .markers
+                .iter()
+                .any(|m| m.role == ColorRole::KeyframeLine)
+        );
+        assert!(
+            layout
+                .spans
+                .iter()
+                .any(|s| s.role == ColorRole::VideoFrameArea)
+        );
 
         let sx = vp.ms_to_x(2200);
         assert_eq!(

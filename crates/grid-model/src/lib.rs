@@ -485,10 +485,10 @@ impl GridModel {
             }
         }
         let clamped_active = active.filter(|&r| r < n).or_else(|| self.first_selected());
-        if let Some(a) = clamped_active {
-            if !self.is_selected(a) {
-                self.set_bit(a, true);
-            }
+        if let Some(a) = clamped_active
+            && !self.is_selected(a)
+        {
+            self.set_bit(a, true);
         }
         self.active_row = clamped_active;
         self.anchor_row = clamped_active;

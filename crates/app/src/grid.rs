@@ -476,11 +476,11 @@ impl GridState {
             if self.selected.contains(&row) {
                 if self.selected.len() > 1 {
                     self.selected.remove(&row);
-                    if self.active_row == row {
-                        if let Some(fallback) = self.selected.first() {
-                            self.active_row = fallback;
-                            self.anchor_row = fallback;
-                        }
+                    if self.active_row == row
+                        && let Some(fallback) = self.selected.first()
+                    {
+                        self.active_row = fallback;
+                        self.anchor_row = fallback;
                     }
                 }
             } else {

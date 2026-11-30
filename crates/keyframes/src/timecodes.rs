@@ -1,6 +1,7 @@
 //! mkvmerge timecodes v1/v2 reader/writer and CFR/VFR frame↔time conversion matching
 //! Aegisub 3.5.1's `libaegisub/vfr.cpp` rounding and Start/End midpoint semantics.
 
+#![allow(clippy::cast_precision_loss)]
 use crate::KeyframeError;
 use std::fmt::Write as _;
 
@@ -32,6 +33,9 @@ pub enum Timecodes {
 
 impl Timecodes {
     /// Creates a CFR timecode table (`num / den`, e.g. `24000, 1001`).
+    ///
+    /// # Errors
+    /// Returns [`KeyframeError`] if `num` or `den` is zero.
     pub fn from_cfr(num: u64, den: u64) -> Result<Self, KeyframeError> {
         if num == 0 || den == 0 {
             return Err(KeyframeError::InvalidFramerate(num, den));
@@ -40,6 +44,9 @@ impl Timecodes {
     }
 
     /// Creates a VFR timecode table from sorted frame timestamps in milliseconds.
+    ///
+    /// # Errors
+    /// Returns [`KeyframeError`] if `timestamps_ms` is empty or not monotonically increasing.
     pub fn from_vfr_ms(timestamps_ms: Vec<i64>) -> Result<Self, KeyframeError> {
         if timestamps_ms.is_empty() {
             return Err(KeyframeError::InvalidTimecodes(
@@ -209,6 +216,9 @@ impl Timecodes {
 }
 
 /// Parses an mkvmerge timecode v1 or v2 file (auto-detected from header).
+///
+/// # Errors
+/// Returns [`KeyframeError`] if the timecodes file header or entries are malformed.
 pub fn parse_timecodes(input: &str) -> Result<Timecodes, KeyframeError> {
     let body = input.strip_prefix('\u{FEFF}').unwrap_or(input);
     let mut lines = body.lines().map(str::trim).filter(|l| !l.is_empty());

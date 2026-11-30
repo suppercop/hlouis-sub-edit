@@ -1,7 +1,7 @@
 [package]
 name = "ui-video"
 version = "0.1.0"
-edition = "2024"
+edition.workspace = true
 license = "MIT OR Apache-2.0"
 
 [lints]
@@ -17,7 +17,7 @@ video-geometry = { path = "../video-geometry" }
 visual-tools = { path = "../visual-tools" }
 
 [dev-dependencies]
-criterion = "0.5"
+criterion.workspace = true
 egui_kittest = "0.37.0"
 keyframes = { path = "../keyframes" }
 
