@@ -356,7 +356,7 @@ impl VideoProvider for DummyVideoProvider {
         self.subtitle_epoch = self.subtitle_epoch.wrapping_add(1);
     }
     fn set_subtitles_with_epoch(&mut self, ass_text: String, epoch: u64) {
-        if epoch >= self.subtitle_epoch {
+        if epoch > self.subtitle_epoch {
             self.last_subtitles = ass_text;
             self.subtitle_epoch = epoch;
         }

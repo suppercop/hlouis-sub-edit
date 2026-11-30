@@ -251,6 +251,19 @@ impl DocumentController {
         self.active_line
     }
 
+    /// Returns `(event_index, effective_text)` if an un-flushed [`Self::amend_text`] is active.
+    #[inline]
+    #[must_use]
+    pub fn amended_text_line(&self) -> Option<(usize, &str)> {
+        match self.amend_state {
+            Some(ActiveAmend {
+                field: AmendField::Text(index),
+                ..
+            }) => Some((index, self.amend_cur_text.as_str())),
+            _ => None,
+        }
+    }
+
     /// Returns the sorted selection slice.
     #[inline]
     #[must_use]

@@ -217,17 +217,16 @@ impl EditorApp {
     pub fn render_ass_text(&self) -> String {
         let doc = &self.shell.doc;
         let script = doc.script();
-        if let Some(active) = doc.active_line()
-            && let Some(effective) = doc.effective_event_text(active)
+        if let Some((amended_idx, effective)) = doc.amended_text_line()
             && script
                 .events_section()
-                .and_then(|s| s.get_event(active))
+                .and_then(|s| s.get_event(amended_idx))
                 .is_some_and(|ev| ev.text() != effective)
         {
             let mut patched = script.clone();
             if let Some(ev) = patched
                 .events_section_mut()
-                .and_then(|s| s.get_event_mut(active))
+                .and_then(|s| s.get_event_mut(amended_idx))
             {
                 ev.set_text(effective.to_owned());
             }
@@ -704,18 +703,20 @@ impl EditorApp {
         self.shell.audio.user_scrolled_during_playback = false;
         let start_ms = start_ms.max(0);
         let end_ms = end_ms.max(start_ms + 1);
+        if let Some(pb) = self.shell.playback.as_mut() {
+            pb.play_range(start_ms, end_ms, false, clock);
+        }
+        // Push the full script BEFORE seeking/presenting `start_frame` so the renderer never
+        // paints the first playback frame with an outdated paused snippet.
+        self.push_playback_subtitles_if_needed();
         // Aegisub 3.5.1 (Item 12): seek and present the exact start frame BEFORE starting
         // audio/video playback so lines starting on a keyframe/scene-change never flash the old scene.
         if let Some(pb) = self.shell.playback.as_ref() {
             let start_frame = pb
-                .timecodes()
-                .time_ms_to_frame(start_ms, TimeType::Start)
+                .current_frame()
                 .min(self.video.frame_count().saturating_sub(1));
             self.video.seek_and_present_frame(start_frame);
             self.transport.requested_frame = Some(start_frame);
-        }
-        if let Some(pb) = self.shell.playback.as_mut() {
-            pb.play_range(start_ms, end_ms, false, clock);
         }
         self.start_audio(start_ms, end_ms);
     }
@@ -896,10 +897,8 @@ impl EditorApp {
                     && let Some(orig_text) = self
                         .shell
                         .doc
-                        .script()
-                        .events_section()
-                        .and_then(|s| s.get_event(active))
-                        .map(|ev| ev.text().to_owned())
+                        .effective_event_text(active)
+                        .map(str::to_owned)
                     && let Some(ref mut k) = self.shell.karaoke
                     && let Some(cmd) = k.commit(&orig_text)
                     && let Err(e) =
@@ -1203,9 +1202,6 @@ impl EditorApp {
         {
             self.stop_audio_only();
         }
-        self.video.set_playing(playing);
-        self.transport.was_playing = playing;
-
         // Audio-only playback ended by itself.
         if self.transport.audio_running {
             let still = self.audio.as_ref().and_then(|a| a.position_ms());
@@ -1222,6 +1218,7 @@ impl EditorApp {
 
         // Active line changed: mirror it into the audio selection and (AUTO) the video position.
         let active_idx = self.shell.doc.active_line();
+        let mut pending_seek_present: Option<u32> = None;
         if active_idx != self.transport.last_active_line {
             self.transport.last_active_line = active_idx;
             if let Some((_, s, e)) = self.active_event_times() {
@@ -1253,14 +1250,23 @@ impl EditorApp {
                     && let Some(pb) = self.shell.playback.as_mut()
                 {
                     pb.seek_line_start(s);
-                    let f = pb.current_frame();
-                    self.video.seek_and_present_frame(f);
-                    self.transport.requested_frame = Some(f);
+                    pending_seek_present = Some(pb.current_frame());
                 }
                 if let Some(idx) = active_idx {
                     self.prefetch_neighbors(idx);
                 }
             }
+        }
+
+        // Push subtitle updates BEFORE `set_playing`, `seek_and_present_frame`, or frame requests
+        // so the renderer always composites the latest script onto the requested frame.
+        self.sync_script_outputs(ctx, clock);
+
+        self.video.set_playing(playing);
+        self.transport.was_playing = playing;
+        if let Some(f) = pending_seek_present {
+            self.video.seek_and_present_frame(f);
+            self.transport.requested_frame = Some(f);
         }
 
         // Displayed frame changed: ask the provider for it.
@@ -1278,8 +1284,6 @@ impl EditorApp {
                 self.video.request_frame(f);
             }
         }
-
-        self.sync_script_outputs(ctx, clock);
     }
 
     fn ensure_snippet_cache(&mut self) {
@@ -1426,6 +1430,39 @@ impl EditorApp {
         (out, false)
     }
 
+    fn push_playback_subtitles_if_needed(&mut self) {
+        let marker_rev = self.shell.doc.non_text_revision();
+        let commit = self.shell.doc.commit_id();
+        let frame_cs = self.shell.playback.as_ref().map_or(0, |pb| {
+            AssTime::from_ms_rounded(u64::try_from(pb.current_time_ms().max(0)).unwrap_or(0))
+                .as_cs()
+        });
+        let commit_changed = self.transport.last_commit != Some(commit);
+        let has_video = self.shell.playback.is_some() || self.video_path.is_some();
+        if commit_changed || !self.transport.renderer_has_full_script {
+            self.transport.last_commit = Some(commit);
+            self.transport.last_snippet_frame_cs = Some(frame_cs);
+            if has_video {
+                self.transport.subtitle_epoch = self.transport.subtitle_epoch.wrapping_add(1);
+                let epoch = self.transport.subtitle_epoch;
+                let doc = &self.shell.doc;
+                let edit = doc.amended_text_line().or_else(|| {
+                    doc.active_line()
+                        .and_then(|index| doc.effective_event_text(index).map(|text| (index, text)))
+                });
+                let reuse = self.transport.playback_script_revision == Some(marker_rev);
+                if self.video.set_playback_subtitles(doc.script(), edit, reuse) {
+                    self.transport.playback_script_revision = Some(marker_rev);
+                } else {
+                    self.transport.playback_script_revision = None;
+                    let full = self.render_ass_text();
+                    self.video.set_subtitles_with_epoch(full, epoch);
+                }
+                self.transport.renderer_has_full_script = true;
+            }
+        }
+    }
+
     /// Pushes script changes to the audio markers and the video renderer.
     fn sync_script_outputs(&mut self, ctx: &egui::Context, clock: &dyn Clock) {
         let _trace = perf_metrics::frame_trace::span("ui.subtitle_push");
@@ -1466,26 +1503,7 @@ impl EditorApp {
             self.transport.playback_script_revision = None;
         }
         if playing {
-            if commit_changed || !self.transport.renderer_has_full_script {
-                self.transport.last_commit = Some(commit);
-                self.transport.last_snippet_frame_cs = Some(frame_cs);
-                if has_video {
-                    self.transport.subtitle_epoch = self.transport.subtitle_epoch.wrapping_add(1);
-                    let epoch = self.transport.subtitle_epoch;
-                    let doc = &self.shell.doc;
-                    let edit = doc.active_line().and_then(|index| {
-                        doc.effective_event_text(index).map(|text| (index, text))
-                    });
-                    let reuse = self.transport.playback_script_revision == Some(marker_rev);
-                    if self.video.set_playback_subtitles(doc.script(), edit, reuse) {
-                        self.transport.playback_script_revision = Some(marker_rev);
-                    } else {
-                        let full = self.render_ass_text();
-                        self.video.set_subtitles_with_epoch(full, epoch);
-                    }
-                    self.transport.renderer_has_full_script = true;
-                }
-            }
+            self.push_playback_subtitles_if_needed();
         } else if initial_push {
             self.transport.last_commit = Some(commit);
             self.transport.last_snippet_frame_cs = Some(frame_cs);
@@ -1870,5 +1888,199 @@ mod debounce_tests {
             guard[1].contains("Preview check 100ms"),
             "video subtitle preview did not receive typed text immediately"
         );
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum VideoCall {
+        SeekAndPresent(u32),
+        SetPlaying(bool),
+        SetPlaybackSubtitles {
+            reuse: bool,
+            edit: Option<(usize, String)>,
+        },
+        SetSubtitlesWithEpoch(u64),
+    }
+
+    struct OrderedSpyVideo {
+        inner: DummyVideoProvider,
+        calls: Arc<Mutex<Vec<VideoCall>>>,
+        playback_responses: Arc<Mutex<std::collections::VecDeque<bool>>>,
+    }
+
+    impl VideoProvider for OrderedSpyVideo {
+        fn width(&self) -> u32 {
+            self.inner.width()
+        }
+        fn height(&self) -> u32 {
+            self.inner.height()
+        }
+        fn frame_count(&self) -> u32 {
+            self.inner.frame_count()
+        }
+        fn timecodes(&self) -> &keyframes::Timecodes {
+            self.inner.timecodes()
+        }
+        fn keyframes(&self) -> &[u32] {
+            self.inner.keyframes()
+        }
+        fn is_keyframe(&self, frame: u32) -> bool {
+            self.inner.is_keyframe(frame)
+        }
+        fn revision(&self, frame: u32) -> u64 {
+            self.inner.revision(frame)
+        }
+        fn frame_rgba(&self, frame: u32) -> Option<&[u8]> {
+            self.inner.frame_rgba(frame)
+        }
+        fn seek_and_present_frame(&mut self, frame: u32) {
+            self.calls
+                .lock()
+                .expect("lock")
+                .push(VideoCall::SeekAndPresent(frame));
+            self.inner.seek_and_present_frame(frame);
+        }
+        fn set_playing(&mut self, playing: bool) {
+            self.calls
+                .lock()
+                .expect("lock")
+                .push(VideoCall::SetPlaying(playing));
+            self.inner.set_playing(playing);
+        }
+        fn set_playback_subtitles(
+            &mut self,
+            _script: &ass_core::ScriptFile,
+            edit: Option<(usize, &str)>,
+            reuse: bool,
+        ) -> bool {
+            self.calls
+                .lock()
+                .expect("lock")
+                .push(VideoCall::SetPlaybackSubtitles {
+                    reuse,
+                    edit: edit.map(|(i, s)| (i, s.to_owned())),
+                });
+            self.playback_responses
+                .lock()
+                .expect("lock")
+                .pop_front()
+                .unwrap_or(false)
+        }
+        fn set_subtitles_with_epoch(&mut self, ass_text: String, epoch: u64) {
+            self.calls
+                .lock()
+                .expect("lock")
+                .push(VideoCall::SetSubtitlesWithEpoch(epoch));
+            self.inner.set_subtitles_with_epoch(ass_text, epoch);
+        }
+    }
+
+    #[test]
+    fn playback_start_pushes_subtitles_before_seek_and_new_script_invalidates_transport() {
+        let mut app = EditorApp::new(build_demo_script(100));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let playback_responses = Arc::new(Mutex::new(std::collections::VecDeque::from([
+            true, false, true,
+        ])));
+        app.video = Box::new(OrderedSpyVideo {
+            inner: DummyVideoProvider::new(320, 180, 24_000, 120),
+            calls: Arc::clone(&calls),
+            playback_responses: Arc::clone(&playback_responses),
+        });
+        let clock = ManualClock(AtomicU64::new(0));
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+
+        // Initial paused frame pushes full script.
+        ctx.run_ui(raw.clone(), |ui| app.show(ui, &clock))
+            .textures_delta
+            .clear();
+        // Edit while paused (>64 lines -> pushes snippet, renderer_has_full_script = false).
+        let _ = app.shell.doc.amend_text(0, "typing", "edited");
+        ctx.run_ui(raw.clone(), |ui| app.show(ui, &clock))
+            .textures_delta
+            .clear();
+        calls.lock().expect("lock").clear();
+
+        // Start playback: full subtitles must be pushed BEFORE SeekAndPresent and SetPlaying(true).
+        app.play_range(0, 1_000, &clock);
+        ctx.run_ui(raw.clone(), |ui| app.show(ui, &clock))
+            .textures_delta
+            .clear();
+        {
+            let guard = calls.lock().expect("lock");
+            let pos_sub = guard
+                .iter()
+                .position(|c| matches!(c, VideoCall::SetPlaybackSubtitles { .. }))
+                .expect("SetPlaybackSubtitles called");
+            let pos_seek = guard
+                .iter()
+                .position(|c| matches!(c, VideoCall::SeekAndPresent(_)))
+                .expect("SeekAndPresent called");
+            let pos_play = guard
+                .iter()
+                .position(|c| matches!(c, VideoCall::SetPlaying(true)))
+                .expect("SetPlaying(true) called");
+            assert!(pos_sub < pos_seek && pos_sub < pos_play);
+        }
+
+        // Next edit falls back to set_subtitles_with_epoch (returns false), clearing reuse.
+        let _ = app.shell.doc.amend_text(0, "typing", "edited2");
+        ctx.run_ui(raw.clone(), |ui| app.show(ui, &clock))
+            .textures_delta
+            .clear();
+        // Subsequent edit returns true again and must pass reuse == false.
+        let _ = app.shell.doc.amend_text(0, "typing", "edited3");
+        ctx.run_ui(raw.clone(), |ui| app.show(ui, &clock))
+            .textures_delta
+            .clear();
+        {
+            let guard = calls.lock().expect("lock");
+            let last_pb = guard
+                .iter()
+                .rev()
+                .find_map(|c| match c {
+                    VideoCall::SetPlaybackSubtitles { reuse, .. } => Some(*reuse),
+                    _ => None,
+                })
+                .expect("last playback sub call");
+            assert!(
+                !last_pb,
+                "reuse must be false after fallback to set_subtitles_with_epoch"
+            );
+        }
+
+        // Un-flushed amend on non-active line is included in render_ass_text.
+        let _ = app.shell.doc.amend_text(1, "typing", "non_active_edit");
+        assert!(app.render_ass_text().contains("non_active_edit"));
+
+        // Replacing script via new_script() invalidates transport so the new script is pushed.
+        calls.lock().expect("lock").clear();
+        app.new_script();
+        ctx.run_ui(raw, |ui| app.show(ui, &clock))
+            .textures_delta
+            .clear();
+        assert!(
+            calls.lock().expect("lock").iter().any(|c| matches!(
+                c,
+                VideoCall::SetPlaybackSubtitles { reuse: false, .. }
+                    | VideoCall::SetSubtitlesWithEpoch(_)
+            )),
+            "new_script() did not push fresh subtitles to video provider"
+        );
+    }
+
+    #[test]
+    fn dummy_video_provider_rejects_duplicate_subtitle_epoch() {
+        let mut vp = DummyVideoProvider::new(64, 64, 24_000, 24);
+        vp.set_subtitles("fresh".to_owned());
+        assert_eq!(vp.last_subtitle_epoch(), 1);
+        vp.set_subtitles_with_epoch("stale".to_owned(), 1);
+        assert_eq!(vp.last_subtitles(), "fresh");
     }
 }

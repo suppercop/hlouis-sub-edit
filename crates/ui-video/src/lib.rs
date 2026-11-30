@@ -1098,7 +1098,12 @@ pub fn parse_video_seek_input(
         return Some(f.min(max_f));
     }
     if let Some((left, right)) = trimmed.split_once(" - ") {
-        let parsed_frame = right.trim().parse::<u32>().ok();
+        let parsed_frame = right
+            .trim()
+            .trim_start_matches('~')
+            .trim()
+            .parse::<u32>()
+            .ok();
         let parsed_time = parse_hms_ms(left.trim());
         if let Some(f) = parsed_frame
             && f != current_frame
@@ -1124,13 +1129,20 @@ fn parse_hms_ms(s: &str) -> Option<i64> {
     }
     let (sec_str, frac_str) = sec_part.split_once('.').unwrap_or((sec_part, "0"));
     let sec: i64 = sec_str.parse().ok()?;
+    if !frac_str.is_ascii() {
+        return None;
+    }
     let frac_ms: i64 = match frac_str.len() {
         0 => 0,
         1 => frac_str.parse::<i64>().ok()? * 100,
         2 => frac_str.parse::<i64>().ok()? * 10,
         _ => frac_str[..3].parse::<i64>().ok()?,
     };
-    Some(((h * 3600 + m * 60 + sec) * 1_000) + frac_ms)
+    let total_secs = h
+        .checked_mul(3600)?
+        .checked_add(m.checked_mul(60)?)?
+        .checked_add(sec)?;
+    total_secs.checked_mul(1_000)?.checked_add(frac_ms)
 }
 
 #[cfg(test)]
@@ -1203,5 +1215,21 @@ mod tests {
             });
         harness.run();
         harness.step();
+    }
+
+    #[test]
+    fn parse_video_seek_input_handles_tilde_non_ascii_and_overflow() {
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let pb = PlaybackController::new(tc, 240, vec![0], PlaybackConfig::default());
+        assert_eq!(
+            parse_video_seek_input("0:00:00.000 - ~100", 0, &pb, 240),
+            Some(100)
+        );
+        assert_eq!(parse_video_seek_input("0:00:01.éé", 0, &pb, 240), None);
+        assert_eq!(parse_video_seek_input("0:00:01.aé", 0, &pb, 240), None);
+        assert_eq!(
+            parse_video_seek_input("9999999999999999:00:00.000", 0, &pb, 240),
+            None
+        );
     }
 }

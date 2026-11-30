@@ -120,6 +120,7 @@ pub fn load_decoded_subtitle(
     if ext == "srt" {
         let script = parse_srt_to_script(decoded_text)?;
         app.shell.doc = DocumentController::new(script);
+        app.transport.invalidate();
         app.stage1_tracker.reset_lines();
         app.pending_reconcile = None;
         app.current_path = None;
@@ -134,6 +135,7 @@ pub fn load_decoded_subtitle(
 
     let script = parse_ass(decoded_text).value;
     app.shell.doc = DocumentController::new(script);
+    app.transport.invalidate();
     app.stage1_tracker.reset_lines();
     app.pending_reconcile = None;
     app.current_path = Some(path.to_path_buf());

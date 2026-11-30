@@ -119,6 +119,7 @@ struct TextureCacheKey {
     end_ms: i64,
     width_px: usize,
     height_px: usize,
+    sample_rate: u32,
     spectrum_mode: bool,
     freq_scale: SpectrumFreqScale,
     v_zoom_bits: u32,
@@ -211,6 +212,7 @@ pub struct AudioPanelState {
     spectrum_col_map: Vec<usize>,
     /// Next column index to refine incrementally after a zoom or jump (`usize::MAX` = complete).
     spectrum_refine_cursor: usize,
+    needs_spectrum_calibration: bool,
     spectrum_worker: spectrum_worker::SpectrumWorker,
     frame_layout: AudioFrameLayout,
     ruler_buf: String,
@@ -318,6 +320,7 @@ impl AudioPanelState {
         self.peak_tile_cache.clear();
         self.prev_columns_buf.clear();
         self.spectrum_renderer.reset_calibration();
+        self.needs_spectrum_calibration = true;
     }
 
     /// Invalidates the waveform tiles and any visible spectrum that intersects new PCM.
@@ -355,9 +358,12 @@ impl AudioPanelState {
             }
             if result.current {
                 self.cache_key = Some(key);
+                self.needs_spectrum_calibration = false;
             }
         }
-        if self.cache_key == Some(key) || self.spectrum_worker.busy() {
+        if (self.cache_key == Some(key) && self.spectrum_worker.displays(key))
+            || self.spectrum_worker.busy()
+        {
             return;
         }
         provider.request_spectrum_audio(key.start_ms + (key.end_ms - key.start_ms) / 2);
@@ -375,7 +381,7 @@ impl AudioPanelState {
             spec,
             reader: Arc::clone(reader),
             lut: ColorLut::build(SpectrumColorScheme::ThemePalette, palette),
-            calibrate: self.texture.is_none(),
+            calibrate: self.needs_spectrum_calibration || self.texture.is_none(),
         };
         self.spectrum_worker.request(job, ui.ctx());
     }
@@ -437,6 +443,7 @@ impl AudioPanelState {
             spectrum_resample_scratch: Vec::with_capacity(2048 * 160),
             spectrum_col_map: Vec::with_capacity(2048),
             spectrum_refine_cursor: usize::MAX,
+            needs_spectrum_calibration: true,
             spectrum_worker: spectrum_worker::SpectrumWorker::default(),
             frame_layout: AudioFrameLayout::with_capacity(2048),
             ruler_buf: String::with_capacity(16),
@@ -1505,11 +1512,13 @@ pub fn show_audio_panel(
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let tex_h = (rect.height().round() as usize).clamp(1, 512);
 
+            let sr = provider.sample_rate();
             let key = TextureCacheKey {
                 start_ms: vis.start_ms,
                 end_ms: vis.end_ms,
                 width_px: tex_w,
                 height_px: tex_h,
+                sample_rate: sr,
                 spectrum_mode: state.spectrum_mode,
                 freq_scale: state.spectrum_freq_scale,
                 v_zoom_bits: state.v_zoom.to_bits(),
@@ -1518,10 +1527,9 @@ pub fn show_audio_panel(
             };
 
             let spectrum_cols_per_frame: usize = 32;
-            let sr = provider.sample_rate();
             let background_pcm = provider
                 .background_spectrum()
-                .filter(|_| state.spectrum_mode && state.spectrum_worker.available());
+                .filter(|_| state.spectrum_mode && sr > 0 && state.spectrum_worker.available());
             if background_pcm.is_none() {
                 state.spectrum_worker.forget_displayed();
             }
@@ -3720,6 +3728,131 @@ mod tests {
         assert_eq!(
             provider.calls.load(Ordering::Relaxed),
             calls_after_two_jumps
+        );
+    }
+
+    struct DynamicSpectrumProvider {
+        sample_rate: std::sync::atomic::AtomicU32,
+        has_background: std::sync::atomic::AtomicBool,
+        reader: TilePcmReader,
+    }
+
+    impl AudioColumnProvider for DynamicSpectrumProvider {
+        fn duration_ms(&self) -> i64 {
+            10_000
+        }
+        fn sample_rate(&self) -> u32 {
+            self.sample_rate.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        fn query_columns_into(
+            &self,
+            _start_ms: i64,
+            _end_ms: i64,
+            width_px: usize,
+            out: &mut Vec<PeakBucket>,
+        ) {
+            out.clear();
+            out.resize(
+                width_px,
+                PeakBucket {
+                    min: 0,
+                    max: 0,
+                    rms: 0,
+                },
+            );
+        }
+        fn read_mono_i16(&self, _start_sample: usize, count: usize, out: &mut Vec<i16>) {
+            out.clear();
+            out.resize(count, 0);
+        }
+        fn background_spectrum(&self) -> Option<&TilePcmReader> {
+            self.has_background
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .then_some(&self.reader)
+        }
+    }
+
+    #[test]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    fn background_spectrum_transitions_none_to_some_and_tracks_sample_rate() {
+        let reader: TilePcmReader = Arc::new(|start, count, out| {
+            out.clear();
+            out.extend((0..count).map(|i| {
+                let t = (start + i) as f32 * 0.12;
+                (t.sin() * 18_000.0) as i16
+            }));
+        });
+        let provider = DynamicSpectrumProvider {
+            sample_rate: std::sync::atomic::AtomicU32::new(48_000),
+            has_background: std::sync::atomic::AtomicBool::new(false),
+            reader,
+        };
+        let mut state = AudioPanelState::new(10_000);
+        state.spectrum_mode = true;
+        let markers = TimelineMarkerIndex::new(vec![], vec![]);
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 200.0))),
+            ..Default::default()
+        };
+
+        let step = |st: &mut AudioPanelState| {
+            let mut out = ctx.run_ui(raw.clone(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ =
+                        show_audio_panel(ui, st, &provider, &markers, None, None, &pal, 1, &cat);
+                });
+            });
+            out.textures_delta.clear();
+        };
+
+        // Frame 1: background_spectrum() is None -> synchronous path caches key.
+        step(&mut state);
+        let uploads_sync = state.texture_uploads();
+        assert!(uploads_sync >= 1);
+
+        // Flip background_spectrum() to Some for the exact same viewport key.
+        provider
+            .has_background
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while state.texture_uploads() == uploads_sync && std::time::Instant::now() < deadline {
+            step(&mut state);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let uploads_bg = state.texture_uploads();
+        assert!(
+            uploads_bg > uploads_sync,
+            "background spectrum never uploaded after None -> Some transition"
+        );
+        assert!(!state.needs_spectrum_calibration);
+
+        // Invalidate texture -> re-enables calibration.
+        state.invalidate_texture();
+        assert!(state.needs_spectrum_calibration);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while state.texture_uploads() == uploads_bg && std::time::Instant::now() < deadline {
+            step(&mut state);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let uploads_recal = state.texture_uploads();
+        assert!(uploads_recal > uploads_bg);
+        assert!(!state.needs_spectrum_calibration);
+
+        // Changing sample_rate at the same viewport must miss TextureCacheKey and re-upload.
+        provider
+            .sample_rate
+            .store(44_100, std::sync::atomic::Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while state.texture_uploads() == uploads_recal && std::time::Instant::now() < deadline {
+            step(&mut state);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            state.texture_uploads() > uploads_recal,
+            "sample_rate change did not trigger a new spectrum upload"
         );
     }
 }

@@ -91,6 +91,7 @@ struct ScrubState {
     max_frame: u32,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone)]
 pub struct PlaybackController {
     timecodes: Timecodes,
@@ -109,6 +110,7 @@ pub struct PlaybackController {
     // Clock anchors
     anchor_wall_ns: u64,
     anchor_media_ms: i64,
+    needs_reanchor: bool,
 
     // Audio master clock state
     audio_master_active: bool,
@@ -151,6 +153,7 @@ impl PlaybackController {
             range_end_ms: max_ms.max(0),
             anchor_wall_ns: 0,
             anchor_media_ms: 0,
+            needs_reanchor: false,
             audio_master_active: false,
             audio_clock_ms: 0,
             audio_clock_wall_ns: 0,
@@ -210,25 +213,36 @@ impl PlaybackController {
     ) {
         let old_end = self
             .timecodes
-            .frame_to_time_ms(self.total_frames.saturating_sub(1), TimeType::Exact);
+            .frame_to_time_ms(self.total_frames.saturating_sub(1), TimeType::Exact)
+            .max(0);
+        let old_time_ms = self.current_time_ms;
         self.timecodes = timecodes;
         self.total_frames = total_frames.max(1);
         self.set_keyframes(keyframes);
         self.current_frame = frame.min(self.total_frames.saturating_sub(1));
         self.current_time_ms = pts_ms;
+        self.anchor_media_ms = pts_ms;
+        if self.is_playing() {
+            self.needs_reanchor = true;
+        }
+        self.audio_master_active = false;
+        if pts_ms != old_time_ms {
+            self.last_notified_frame = u32::MAX;
+        }
         self.scrub.pending_frame = None;
         self.scrub.max_frame = self.total_frames - 1;
         if self.range_end_ms == old_end {
             self.range_end_ms = self
                 .timecodes
-                .frame_to_time_ms(self.total_frames - 1, TimeType::Exact);
+                .frame_to_time_ms(self.total_frames - 1, TimeType::Exact)
+                .max(0);
         }
     }
 
     /// Converts a timestamp in milliseconds to the nearest 0-based frame index.
     #[must_use]
     pub fn frame_for_time_ms(&self, ms: i64) -> u32 {
-        let cs = u32::try_from((ms.max(0) + 5) / 10).unwrap_or(0);
+        let cs = u32::try_from(ms.max(0).saturating_add(5) / 10).unwrap_or(u32::MAX);
         self.timecodes
             .time_cs_to_frame(cs, TimeType::Exact)
             .min(self.total_frames.saturating_sub(1))
@@ -317,6 +331,7 @@ impl PlaybackController {
         self.current_frame = frame;
         self.current_time_ms = s;
         self.scrub.pending_frame = None;
+        self.audio_master_active = false;
         self.reanchor(clock.now_ns(), s);
     }
 
@@ -337,6 +352,10 @@ impl PlaybackController {
         self.current_time_ms = self.timecodes.frame_to_time_ms(f, TimeType::Exact);
         self.scrub.pending_frame = None;
         self.anchor_media_ms = self.current_time_ms;
+        self.audio_master_active = false;
+        if self.is_playing() {
+            self.needs_reanchor = true;
+        }
     }
 
     /// Seeks immediately to `time_ms` using VFR [`Timecodes`].
@@ -369,7 +388,7 @@ impl PlaybackController {
             if pos > 0 { self.keyframes[pos - 1] } else { 0 }
         };
         self.seek_frame(target);
-        target
+        self.current_frame
     }
 
     /// Seeks to the start frame of a subtitle line at `start_ms`.
@@ -445,12 +464,16 @@ impl PlaybackController {
                 present_frame = true;
             }
             if self.is_playing() {
+                self.audio_master_active = false;
                 self.reanchor(now_ns, self.current_time_ms);
             }
         }
 
         // 2. Advance media clock if playing.
         if self.is_playing() {
+            if self.needs_reanchor {
+                self.reanchor(now_ns, self.anchor_media_ms);
+            }
             let wall_delta_ns = now_ns.saturating_sub(self.anchor_wall_ns);
             #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
             let elapsed_ms = ((wall_delta_ns as f64) * 1e-6 * self.config.speed) as i64;
@@ -480,6 +503,7 @@ impl PlaybackController {
                     let span = self.range_end_ms - self.range_start_ms;
                     let wrapped = self.range_start_ms + ((target_ms - self.range_start_ms) % span);
                     target_ms = wrapped;
+                    self.audio_master_active = false;
                     self.reanchor(now_ns, wrapped);
                 } else {
                     target_ms = self.range_end_ms;
@@ -561,6 +585,7 @@ impl PlaybackController {
     fn reanchor(&mut self, wall_ns: u64, media_ms: i64) {
         self.anchor_wall_ns = wall_ns;
         self.anchor_media_ms = media_ms;
+        self.needs_reanchor = false;
     }
 
     #[inline]
@@ -664,5 +689,65 @@ mod tests {
         assert_eq!(pb.current_frame(), 1_389);
         pb.seek_line_start(0);
         assert_eq!(pb.current_frame(), 0);
+    }
+
+    #[test]
+    fn seek_frame_and_replace_timeline_while_playing_reanchor_clock() {
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut pb = PlaybackController::new(tc, 240, vec![0, 50, 300], PlaybackConfig::default());
+        let clk = FakeClock::new(0);
+        let mut queue = [0u32; 4];
+
+        pb.play(&clk);
+        clk.advance_ms(5_000);
+        pb.seek_frame(0);
+        let d1 = pb.tick(&clk, &mut queue);
+        assert_eq!(d1.current_time_ms, 0);
+        clk.advance_ms(16);
+        let d2 = pb.tick(&clk, &mut queue);
+        assert_eq!(d2.current_time_ms, 16);
+
+        // replace_timeline while playing reanchors to new pts_ms and notifies audio position.
+        let tc2 = Timecodes::from_cfr(30_000, 1_001).expect("cfr30");
+        let cur = pb.current_frame();
+        pb.replace_timeline(tc2, 240, vec![0], 500, cur);
+        let d3 = pb.tick(&clk, &mut queue);
+        assert_eq!(d3.current_time_ms, 500);
+        assert!(d3.audio_position.is_some());
+        clk.advance_ms(16);
+        let d4 = pb.tick(&clk, &mut queue);
+        assert_eq!(d4.current_time_ms, 516);
+    }
+
+    #[test]
+    fn seek_keyframe_clamps_and_frame_for_time_ms_saturates() {
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut pb = PlaybackController::new(tc, 100, vec![0, 50, 150], PlaybackConfig::default());
+        pb.seek_frame(50);
+        assert_eq!(pb.seek_keyframe(true), pb.current_frame());
+        assert_eq!(pb.current_frame(), 99);
+        assert_eq!(pb.frame_for_time_ms(i64::MAX), 99);
+        assert_eq!(pb.frame_for_time_ms(i64::from(u32::MAX) * 10 + 100), 99);
+    }
+
+    #[test]
+    fn loop_wrap_clears_stale_audio_master_clock() {
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut pb = PlaybackController::new(tc, 240, vec![0], PlaybackConfig::default());
+        let clk = FakeClock::new(0);
+        let mut queue = [0u32; 4];
+
+        pb.play_line(1_000, 1_500, true, &clk);
+        clk.advance_ms(490);
+        pb.update_audio_clock(1_490, clk.now_ns());
+        let _ = pb.tick(&clk, &mut queue);
+        // Advance 20 ms -> wraps from 1510 to 1010 and clears stale audio master clock.
+        clk.advance_ms(20);
+        let d_wrap = pb.tick(&clk, &mut queue);
+        assert_eq!(d_wrap.current_time_ms, 1_010);
+        // Next tick must advance cleanly by 16 ms without being pulled toward 1526 ms.
+        clk.advance_ms(16);
+        let d_next = pb.tick(&clk, &mut queue);
+        assert_eq!(d_next.current_time_ms, 1_026);
     }
 }

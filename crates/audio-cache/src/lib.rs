@@ -253,8 +253,18 @@ impl<S: PcmSample> AudioCache<S> {
                 "sample_rate, channels, and block_frames must be non-zero",
             ));
         }
-        let block_samples = config.block_frames * usize::from(config.channels);
-        let block_bytes = block_samples * S::BYTES;
+        let block_samples = config
+            .block_frames
+            .checked_mul(usize::from(config.channels))
+            .ok_or(AudioCacheError::InvalidConfig(
+                "block_samples overflows usize",
+            ))?;
+        let block_bytes =
+            block_samples
+                .checked_mul(S::BYTES)
+                .ok_or(AudioCacheError::InvalidConfig(
+                    "block_bytes overflows usize",
+                ))?;
         let num_blocks = usize::try_from(
             config
                 .total_frames
@@ -414,6 +424,9 @@ impl<S: PcmSample> AudioCache<S> {
 
     /// Latest PCM write intersecting a range. Spill reads do not change it.
     pub fn range_revision(&self, start: u64, end: u64) -> Result<u64, AudioCacheError> {
+        if start >= end {
+            return Ok(0);
+        }
         let inner = self
             .inner
             .read()
@@ -446,8 +459,7 @@ impl<S: PcmSample> AudioCache<S> {
     #[must_use]
     pub fn metadata_overhead_bytes(&self) -> usize {
         let num_blocks = usize::try_from(
-            self.config
-                .total_frames
+            self.total_frames()
                 .div_ceil(self.config.block_frames as u64)
                 .max(1),
         )
@@ -485,6 +497,11 @@ impl<S: PcmSample> AudioCache<S> {
         if state == BlockState::Empty {
             return Ok(false);
         }
+        if samples.len() > self.block_samples {
+            return Err(AudioCacheError::InvalidConfig(
+                "block sample count exceeds block_frames * channels",
+            ));
+        }
         let mut inner = self
             .inner
             .write()
@@ -508,6 +525,27 @@ impl<S: PcmSample> AudioCache<S> {
             return Ok(false);
         }
 
+        let added_bytes = samples.len() * S::BYTES;
+        let existing_bytes = inner.slots[block_index]
+            .data
+            .as_ref()
+            .map_or(0, |old| old.len() * S::BYTES);
+        // Evict LRU blocks before mutating `total_frames` or the target slot so a spill I/O error
+        // leaves cache state consistent.
+        while inner
+            .ram_bytes
+            .saturating_sub(existing_bytes)
+            .saturating_add(added_bytes)
+            > self.config.max_ram_bytes
+            && inner.ram_bytes > existing_bytes
+        {
+            let victim = inner.lru_find_victim(|idx| idx == block_index);
+            let Some(v_idx) = victim else {
+                break;
+            };
+            self.evict_slot(&mut inner, v_idx)?;
+        }
+
         let ch = usize::from(self.config.channels);
         let block_frame_len = (samples.len() / ch) as u64;
         let bf = self.config.block_frames as u64;
@@ -519,7 +557,6 @@ impl<S: PcmSample> AudioCache<S> {
             self.total_frames.store(block_end, Ordering::Relaxed);
         }
 
-        let added_bytes = samples.len() * S::BYTES;
         if let Some(old) = inner.slots[block_index].data.take() {
             inner.ram_bytes = inner.ram_bytes.saturating_sub(old.len() * S::BYTES);
             inner.lru_unlink(block_index);
@@ -528,15 +565,6 @@ impl<S: PcmSample> AudioCache<S> {
         // overwritten by a stale Provisional spill on reload.
         inner.slots[block_index].on_disk = false;
         inner.slots[block_index].spilled_bytes = 0;
-
-        // Evict LRU blocks while over budget (keep at least 1 block if budget is tiny).
-        while inner.ram_bytes + added_bytes > self.config.max_ram_bytes && inner.ram_bytes > 0 {
-            let victim = inner.lru_find_victim(|idx| idx == block_index);
-            let Some(v_idx) = victim else {
-                break;
-            };
-            self.evict_slot(&mut inner, v_idx)?;
-        }
 
         inner.slots[block_index].data = Some(samples);
         inner.slots[block_index].state = state;
@@ -582,13 +610,13 @@ impl<S: PcmSample> AudioCache<S> {
         let last_frame = start_frame + avail as u64 - 1;
         let (first_block, last_block) = if let Some(shift) = self.block_shift {
             (
-                usize::try_from(start_frame >> shift).unwrap_or(0),
-                usize::try_from(last_frame >> shift).unwrap_or(0),
+                usize::try_from(start_frame >> shift).unwrap_or(usize::MAX),
+                usize::try_from(last_frame >> shift).unwrap_or(usize::MAX),
             )
         } else {
             (
-                usize::try_from(start_frame / bf).unwrap_or(0),
-                usize::try_from(last_frame / bf).unwrap_or(0),
+                usize::try_from(start_frame / bf).unwrap_or(usize::MAX),
+                usize::try_from(last_frame / bf).unwrap_or(usize::MAX),
             )
         };
 
@@ -673,7 +701,9 @@ impl<S: PcmSample> AudioCache<S> {
         inner.ram_bytes = inner.ram_bytes.saturating_sub(bytes_len);
         if let Some(ref mut file) = inner.spill_file {
             if !inner.slots[idx].on_disk {
-                let offset = (idx as u64) * (self.block_bytes as u64);
+                let offset = (idx as u64)
+                    .checked_mul(self.block_bytes as u64)
+                    .ok_or(AudioCacheError::InvalidConfig("spill offset overflows u64"))?;
                 file.seek(SeekFrom::Start(offset))?;
                 S::write_le_bytes(&data, &mut inner.io_scratch);
                 file.write_all(&inner.io_scratch)?;
@@ -707,7 +737,9 @@ impl<S: PcmSample> AudioCache<S> {
         }
         let to_read = inner.slots[idx].spilled_bytes.min(self.block_bytes);
         // Enforce RAM budget before bringing this block back into memory, never evicting pinned blocks.
-        while inner.ram_bytes + to_read > self.config.max_ram_bytes && inner.ram_bytes > 0 {
+        while inner.ram_bytes.saturating_add(to_read) > self.config.max_ram_bytes
+            && inner.ram_bytes > 0
+        {
             let victim = inner.lru_find_victim(|i| pinned.contains(&i));
             let Some(v_idx) = victim else {
                 break;
@@ -717,7 +749,9 @@ impl<S: PcmSample> AudioCache<S> {
         let Some(ref mut file) = inner.spill_file else {
             return Ok(());
         };
-        let offset = (idx as u64) * (self.block_bytes as u64);
+        let offset = (idx as u64)
+            .checked_mul(self.block_bytes as u64)
+            .ok_or(AudioCacheError::InvalidConfig("spill offset overflows u64"))?;
         file.seek(SeekFrom::Start(offset))?;
         inner.io_scratch.resize(to_read, 0);
         let mut total_read = 0usize;
@@ -754,12 +788,12 @@ fn copy_range_from_slots<S: PcmSample>(
         let cur_frame = start_frame + written as u64;
         let (b_idx, in_block) = if let Some(shift) = block_shift {
             (
-                usize::try_from(cur_frame >> shift).unwrap_or(0),
+                usize::try_from(cur_frame >> shift).unwrap_or(usize::MAX),
                 usize::try_from(cur_frame & block_mask).unwrap_or(0),
             )
         } else {
             (
-                usize::try_from(cur_frame / block_frames).unwrap_or(0),
+                usize::try_from(cur_frame / block_frames).unwrap_or(usize::MAX),
                 usize::try_from(cur_frame % block_frames).unwrap_or(0),
             )
         };
@@ -800,9 +834,13 @@ where
     P: FnMut(u64, u64) + Send + 'static,
 {
     thread::spawn(move || {
-        let total = cache.config().total_frames;
-        let num_blocks =
-            usize::try_from(total.div_ceil(cache.config().block_frames as u64).max(1)).unwrap_or(1);
+        let num_blocks = usize::try_from(
+            cache
+                .total_frames()
+                .div_ceil(cache.config().block_frames as u64)
+                .max(1),
+        )
+        .unwrap_or(1);
         for b_idx in 0..num_blocks {
             if cancel.load(Ordering::Relaxed) {
                 break;
@@ -810,7 +848,7 @@ where
             match producer(b_idx) {
                 Ok(Some(block)) => {
                     cache.put_block(b_idx, block)?;
-                    on_progress(cache.filled_frames(), total);
+                    on_progress(cache.filled_frames(), cache.total_frames());
                 }
                 Ok(None) => break,
                 Err(msg) => return Err(AudioCacheError::Producer(msg)),
@@ -1090,5 +1128,82 @@ mod tests {
             4
         );
         assert_eq!(out, [10; 4]);
+    }
+
+    #[test]
+    fn new_rejects_overflowing_block_frames() {
+        let cfg = AudioCacheConfig {
+            sample_rate: 48_000,
+            channels: 2,
+            total_frames: 100,
+            block_frames: usize::MAX / 2,
+            max_ram_bytes: 1024,
+            spill_dir: None,
+        };
+        assert!(matches!(
+            AudioCache::<i16>::new(cfg),
+            Err(AudioCacheError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn put_block_rejects_oversized_samples_without_corrupting_spill() {
+        let dir = tempdir().expect("tmp");
+        let mut cfg = AudioCacheConfig::new(48_000, 1, 256, 256);
+        cfg.block_frames = 128;
+        cfg.spill_dir = Some(dir.path().to_path_buf());
+        let cache = AudioCache::<i16>::new(cfg).expect("cache");
+        cache
+            .put_block(1, vec![20i16; 128].into_boxed_slice())
+            .expect("b1");
+        assert!(matches!(
+            cache.put_block(0, vec![10i16; 200].into_boxed_slice()),
+            Err(AudioCacheError::InvalidConfig(_))
+        ));
+        let mut out = [0i16; 16];
+        assert_eq!(cache.read_frames(128, &mut out).expect("read"), 16);
+        assert!(out.iter().all(|&s| s == 20));
+    }
+
+    #[test]
+    fn range_revision_empty_mid_block_and_metadata_growth() {
+        let mut cfg = AudioCacheConfig::new(48_000, 1, 100, 65_536);
+        cfg.block_frames = 100;
+        let cache = AudioCache::<i16>::new(cfg).expect("cache");
+        cache
+            .put_block(0, vec![1i16; 100].into_boxed_slice())
+            .expect("b0");
+        assert_eq!(cache.range_revision(10, 10).expect("empty"), 0);
+        assert_eq!(cache.range_revision(50, 10).expect("inverted"), 0);
+        let initial_meta = cache.metadata_overhead_bytes();
+        cache
+            .put_block(10, vec![2i16; 100].into_boxed_slice())
+            .expect("b10");
+        assert!(cache.metadata_overhead_bytes() > initial_meta);
+    }
+
+    #[test]
+    fn background_fill_progress_tracks_current_total_frames() {
+        let mut cfg = AudioCacheConfig::new(48_000, 1, 0, 65_536);
+        cfg.block_frames = 100;
+        let cache = Arc::new(AudioCache::<i16>::new(cfg).expect("cache"));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let saw_progress = Arc::new(AtomicBool::new(false));
+        let saw_progress_cb = Arc::clone(&saw_progress);
+        let handle = spawn_background_fill(
+            Arc::clone(&cache),
+            |b_idx| {
+                let sample = i16::try_from(b_idx + 1).expect("sample");
+                Ok(Some(vec![sample; 100].into_boxed_slice()))
+            },
+            cancel,
+            move |filled, total| {
+                assert!(filled <= total);
+                saw_progress_cb.store(true, Ordering::Relaxed);
+            },
+        );
+        handle.join().expect("join").expect("fill");
+        assert!(saw_progress.load(Ordering::Relaxed));
+        assert_eq!(cache.total_frames(), 100);
     }
 }

@@ -265,6 +265,7 @@ impl EditorApp {
             AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(500), ""),
         );
         self.shell.doc = DocumentController::new(script);
+        self.transport.invalidate();
         self.stage1_tracker.reset_lines();
         self.pending_reconcile = None;
         self.current_path = None;
@@ -625,6 +626,7 @@ impl EditorApp {
         };
         let imported_lines = script.events().count();
         self.shell.doc = DocumentController::new(script);
+        self.transport.invalidate();
         self.stage1_tracker.reset_lines();
         self.pending_reconcile = None;
         self.current_path = None;

@@ -1,5 +1,6 @@
 //! Opt-in CPU-side playback trace shared by the editor and its media workers.
 
+use std::ffi::OsStr;
 use std::io::{self, Write};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Instant;
@@ -17,20 +18,26 @@ struct Event {
 
 static TRACE: OnceLock<Option<Trace>> = OnceLock::new();
 
-/// Starts a span when `HLOUIS_FRAME_TRACE` is set.
+fn env_enables_trace(value: Option<&OsStr>) -> bool {
+    value.is_some_and(|v| !v.is_empty())
+}
+
+fn trace() -> Option<&'static Trace> {
+    TRACE
+        .get_or_init(|| {
+            let val = std::env::var_os("HLOUIS_FRAME_TRACE");
+            env_enables_trace(val.as_deref()).then(|| Trace {
+                origin: Instant::now(),
+                events: Mutex::new(Vec::with_capacity(131_072)),
+            })
+        })
+        .as_ref()
+}
+
+/// Starts a span when `HLOUIS_FRAME_TRACE` is set to a non-empty value.
 #[must_use]
 pub fn span(name: &'static str) -> Span {
-    Span(
-        TRACE
-            .get_or_init(|| {
-                std::env::var_os("HLOUIS_FRAME_TRACE").map(|_| Trace {
-                    origin: Instant::now(),
-                    events: Mutex::new(Vec::with_capacity(131_072)),
-                })
-            })
-            .as_ref()
-            .map(|trace| (trace, name, Instant::now())),
-    )
+    Span(trace().map(|trace| (trace, name, Instant::now())))
 }
 
 /// One timed operation, recorded on drop.
@@ -50,7 +57,7 @@ impl Drop for Span {
 
 /// Writes recorded spans with start and end times in microseconds from a common origin.
 pub fn write(mut output: impl Write) -> io::Result<()> {
-    if let Some(Some(trace)) = TRACE.get() {
+    if let Some(trace) = trace() {
         let events = trace.events.lock().unwrap_or_else(PoisonError::into_inner);
         writeln!(output, "span,start_us,end_us")?;
         for event in &*events {
@@ -64,4 +71,17 @@ pub fn write(mut output: impl Write) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_env_var_does_not_enable_trace() {
+        assert!(!env_enables_trace(None));
+        assert!(!env_enables_trace(Some(OsStr::new(""))));
+        assert!(env_enables_trace(Some(OsStr::new("1"))));
+        assert!(env_enables_trace(Some(OsStr::new("/tmp/trace.csv"))));
+    }
 }
