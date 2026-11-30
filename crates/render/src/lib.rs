@@ -432,7 +432,7 @@ impl AssSubRenderer {
             if rgba.is_empty() {
                 rgba.resize(size, 0);
             }
-            blend_bitmap(&bitmap, rgba, width, height, true);
+            blend_bitmap::<true>(&bitmap, rgba, width, height);
         });
     }
 
@@ -474,13 +474,7 @@ impl AssSubRenderer {
         images.for_each(|mut bitmap| {
             bitmap.dst_x = bitmap.dst_x.saturating_sub(x);
             bitmap.dst_y = bitmap.dst_y.saturating_sub(y);
-            blend_bitmap(
-                &bitmap,
-                &mut overlay.rgba,
-                rect.width(),
-                rect.height(),
-                true,
-            );
+            blend_bitmap::<true>(&bitmap, &mut overlay.rgba, rect.width(), rect.height());
         });
         overlay.previous = previous.as_ref().map_or_else(Weak::new, Arc::downgrade);
         overlay.dirty = previous
@@ -555,15 +549,14 @@ pub(crate) fn blend_bitmap_into_rgba(
     width: u32,
     height: u32,
 ) {
-    blend_bitmap(bitmap, frame, width, height, false);
+    blend_bitmap::<false>(bitmap, frame, width, height);
 }
 
-fn blend_bitmap(
+fn blend_bitmap<const TRANSPARENT: bool>(
     bitmap: &AssBitmap<'_>,
     frame_rgba: &mut [u8],
     frame_width: u32,
     frame_height: u32,
-    transparent: bool,
 ) {
     let fw = i64::from(frame_width);
     let fh = i64::from(frame_height);
@@ -588,17 +581,82 @@ fn blend_bitmap(
     if src_a == 0 {
         return;
     }
-    #[allow(clippy::cast_possible_truncation)]
-    let red = src_r as u8;
-    #[allow(clippy::cast_possible_truncation)]
-    let green = src_g as u8;
-    #[allow(clippy::cast_possible_truncation)]
-    let blue = src_b as u8;
 
     let frame_stride = (frame_width as usize) * 4;
     let start_src_x = usize::try_from(left_clip - x_start).unwrap_or(0);
     let cols = usize::try_from(right_clip - left_clip).unwrap_or(0);
     let dst_x_start = usize::try_from(left_clip).unwrap_or(0) * 4;
+
+    if src_a == 255 {
+        blend_rows::<TRANSPARENT, true>(
+            bitmap,
+            frame_rgba,
+            top_clip,
+            bottom_clip,
+            y_start,
+            start_src_x,
+            cols,
+            frame_stride,
+            dst_x_start,
+            src_r,
+            src_g,
+            src_b,
+            255,
+        );
+    } else {
+        blend_rows::<TRANSPARENT, false>(
+            bitmap,
+            frame_rgba,
+            top_clip,
+            bottom_clip,
+            y_start,
+            start_src_x,
+            cols,
+            frame_stride,
+            dst_x_start,
+            src_r,
+            src_g,
+            src_b,
+            src_a,
+        );
+    }
+}
+
+/// Blends 3 RGB channels in parallel in one `u64` (16-bit lanes: `[R, G, B]`), producing results
+/// bit-for-bit identical to three `fast_div_255(src_c * alpha + dst_c * inv)` calls.
+#[inline]
+const fn blend_rgb_swar(src_rgb: u64, dst_r: u8, dst_g: u8, dst_b: u8, alpha: u32) -> (u8, u8, u8) {
+    const BIAS_128: u64 = 0x0080_0080_0080;
+    const MASK_LO8: u64 = 0x00FF_00FF_00FF;
+    let a = alpha as u64;
+    let inv = (255 - alpha) as u64;
+    let dst_rgb = (dst_r as u64) | ((dst_g as u64) << 16) | ((dst_b as u64) << 32);
+    let t = src_rgb * a + dst_rgb * inv + BIAS_128;
+    let res = (t + ((t >> 8) & MASK_LO8)) >> 8;
+    #[allow(clippy::cast_possible_truncation)]
+    (res as u8, (res >> 16) as u8, (res >> 32) as u8)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn blend_rows<const TRANSPARENT: bool, const OPAQUE_SRC: bool>(
+    bitmap: &AssBitmap<'_>,
+    frame_rgba: &mut [u8],
+    top_clip: i64,
+    bottom_clip: i64,
+    y_start: i64,
+    start_src_x: usize,
+    cols: usize,
+    frame_stride: usize,
+    dst_x_start: usize,
+    src_r: u32,
+    src_g: u32,
+    src_b: u32,
+    src_a: u32,
+) {
+    #[allow(clippy::cast_possible_truncation)]
+    let opaque_px = [src_r as u8, src_g as u8, src_b as u8, 255];
+    let src_rgb = u64::from(src_r) | (u64::from(src_g) << 16) | (u64::from(src_b) << 32);
 
     for dst_y in top_clip..bottom_clip {
         let src_y = usize::try_from(dst_y - y_start).unwrap_or(0);
@@ -607,40 +665,34 @@ fn blend_bitmap(
 
         let dst_row_start = usize::try_from(dst_y).unwrap_or(0) * frame_stride + dst_x_start;
         let dst_row = &mut frame_rgba[dst_row_start..dst_row_start + cols * 4];
+        let (dst_pixels, _) = dst_row.as_chunks_mut::<4>();
 
-        for (i, &cov) in src_row.iter().enumerate() {
+        for (&cov, px) in src_row.iter().zip(dst_pixels.iter_mut()) {
             if cov == 0 {
                 continue;
             }
-            let alpha = if src_a == 255 {
+            let alpha = if OPAQUE_SRC {
                 u32::from(cov)
             } else {
                 fast_div_255(src_a * u32::from(cov))
             };
-            if alpha == 0 {
+            if !OPAQUE_SRC && alpha == 0 {
                 continue;
             }
-            let px = &mut dst_row[i * 4..i * 4 + 4];
-            if alpha == 255 {
-                px[0] = red;
-                px[1] = green;
-                px[2] = blue;
-                px[3] = 255;
+            if OPAQUE_SRC && alpha == 255 {
+                *px = opaque_px;
             } else {
-                let inv = 255 - alpha;
-                let previous_alpha = px[3];
+                let (r, g, b) = blend_rgb_swar(src_rgb, px[0], px[1], px[2], alpha);
+                px[0] = r;
+                px[1] = g;
+                px[2] = b;
                 #[allow(clippy::cast_possible_truncation)]
                 {
-                    px[0] = fast_div_255(src_r * alpha + u32::from(px[0]) * inv) as u8;
-                    px[1] = fast_div_255(src_g * alpha + u32::from(px[1]) * inv) as u8;
-                    px[2] = fast_div_255(src_b * alpha + u32::from(px[2]) * inv) as u8;
-                }
-                px[3] = 255;
-                if transparent {
-                    #[allow(clippy::cast_possible_truncation)]
-                    {
-                        px[3] = (alpha + fast_div_255(u32::from(previous_alpha) * inv)) as u8;
-                    }
+                    px[3] = if TRANSPARENT {
+                        (alpha + fast_div_255(u32::from(px[3]) * (255 - alpha))) as u8
+                    } else {
+                        255
+                    };
                 }
             }
         }
@@ -657,6 +709,81 @@ const fn fast_div_255(x: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn blend_reference(
+        bitmap: &AssBitmap<'_>,
+        frame_rgba: &mut [u8],
+        frame_width: u32,
+        frame_height: u32,
+        transparent: bool,
+    ) {
+        let fw = i64::from(frame_width);
+        let fh = i64::from(frame_height);
+        let x_start = i64::from(bitmap.dst_x);
+        let y_start = i64::from(bitmap.dst_y);
+        let left_clip = x_start.max(0);
+        let top_clip = y_start.max(0);
+        let right_clip = (x_start + i64::from(bitmap.width)).min(fw);
+        let bottom_clip = (y_start + i64::from(bitmap.height)).min(fh);
+        if left_clip >= right_clip || top_clip >= bottom_clip {
+            return;
+        }
+        let src_r = (bitmap.color >> 24) & 0xFF;
+        let src_g = (bitmap.color >> 16) & 0xFF;
+        let src_b = (bitmap.color >> 8) & 0xFF;
+        let src_a = 255 - (bitmap.color & 0xFF);
+        if src_a == 0 {
+            return;
+        }
+        let frame_stride = (frame_width as usize) * 4;
+        let start_src_x = usize::try_from(left_clip - x_start).unwrap_or(0);
+        let cols = usize::try_from(right_clip - left_clip).unwrap_or(0);
+        let dst_x_start = usize::try_from(left_clip).unwrap_or(0) * 4;
+        for dst_y in top_clip..bottom_clip {
+            let src_y = usize::try_from(dst_y - y_start).unwrap_or(0);
+            let src_row = &bitmap.data
+                [src_y * bitmap.stride + start_src_x..src_y * bitmap.stride + start_src_x + cols];
+            let dst_row_start = usize::try_from(dst_y).unwrap_or(0) * frame_stride + dst_x_start;
+            let dst_row = &mut frame_rgba[dst_row_start..dst_row_start + cols * 4];
+            for (i, &cov) in src_row.iter().enumerate() {
+                if cov == 0 {
+                    continue;
+                }
+                let alpha = if src_a == 255 {
+                    u32::from(cov)
+                } else {
+                    fast_div_255(src_a * u32::from(cov))
+                };
+                if alpha == 0 {
+                    continue;
+                }
+                let px = &mut dst_row[i * 4..i * 4 + 4];
+                if alpha == 255 {
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        px[0] = src_r as u8;
+                        px[1] = src_g as u8;
+                        px[2] = src_b as u8;
+                    }
+                    px[3] = 255;
+                } else {
+                    let inv = 255 - alpha;
+                    let prev_a = px[3];
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        px[0] = fast_div_255(src_r * alpha + u32::from(px[0]) * inv) as u8;
+                        px[1] = fast_div_255(src_g * alpha + u32::from(px[1]) * inv) as u8;
+                        px[2] = fast_div_255(src_b * alpha + u32::from(px[2]) * inv) as u8;
+                        px[3] = if transparent {
+                            (alpha + fast_div_255(u32::from(prev_a) * inv)) as u8
+                        } else {
+                            255
+                        };
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn alpha_blend_handles_opaque_semi_and_clipping() {
@@ -683,6 +810,98 @@ mod tests {
         // Pixel (0, 2) corresponds to src (1, 1) with cov=255 -> full red
         let p02 = &frame[8 * 4..8 * 4 + 4];
         assert_eq!(p02, &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn blend_bitmap_matches_scalar_reference_for_opaque_transparent_and_dirty_rect() {
+        let mut seed = 0xDEAD_BEEF_CAFE_BABEu64;
+        let mut next_u32 = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 32) as u32
+        };
+        for case in 0..200 {
+            let fw = 1 + (next_u32() % 32);
+            let fh = 1 + (next_u32() % 24);
+            let bw = next_u32() % 28;
+            let bh = next_u32() % 20;
+            let stride = bw as usize + (next_u32() % 5) as usize;
+            let dst_x = (next_u32() % 48).cast_signed() - 12;
+            let dst_y = (next_u32() % 36).cast_signed() - 8;
+            let aa = match case % 5 {
+                0 => 0x00,
+                1 => 0xFF,
+                2 => 0xFE,
+                3 => 0x20,
+                _ => (next_u32() & 0xFF) as u8,
+            };
+            let color = ((next_u32() & 0xFF) << 24)
+                | ((next_u32() & 0xFF) << 16)
+                | ((next_u32() & 0xFF) << 8)
+                | u32::from(aa);
+            let mut mask = vec![0u8; stride * bh as usize];
+            for b in &mut mask {
+                *b = match next_u32() % 6 {
+                    0 => 0,
+                    1 => 255,
+                    2 => 1,
+                    _ => (next_u32() & 0xFF) as u8,
+                };
+            }
+            let bmp = AssBitmap {
+                dst_x,
+                dst_y,
+                width: bw,
+                height: bh,
+                stride,
+                color,
+                data: &mask,
+            };
+            let init: Vec<u8> = (0..(fw as usize * fh as usize * 4))
+                .map(|_| (next_u32() & 0xFF) as u8)
+                .collect();
+
+            let mut ref_opaque = init.clone();
+            let mut fast_opaque = init.clone();
+            blend_reference(&bmp, &mut ref_opaque, fw, fh, false);
+            blend_bitmap::<false>(&bmp, &mut fast_opaque, fw, fh);
+            assert_eq!(fast_opaque, ref_opaque, "opaque mismatch at case {case}");
+
+            let mut ref_trans = init.clone();
+            let mut fast_trans = init.clone();
+            blend_reference(&bmp, &mut ref_trans, fw, fh, true);
+            blend_bitmap::<true>(&bmp, &mut fast_trans, fw, fh);
+            assert_eq!(fast_trans, ref_trans, "transparent mismatch at case {case}");
+
+            let rect = OverlayRect {
+                x: 0,
+                y: 0,
+                right: fw,
+                bottom: fh,
+            };
+            let prev = SubtitleOverlay {
+                rect,
+                rgba: init,
+                previous: Weak::new(),
+                dirty: None,
+            };
+            let cur_ref = SubtitleOverlay {
+                rect,
+                rgba: ref_trans,
+                previous: Weak::new(),
+                dirty: None,
+            };
+            let cur_fast = SubtitleOverlay {
+                rect,
+                rgba: fast_trans,
+                previous: Weak::new(),
+                dirty: None,
+            };
+            assert_eq!(
+                changed_pixels(&prev, &cur_fast),
+                changed_pixels(&prev, &cur_ref),
+                "dirty rect mismatch at case {case}"
+            );
+        }
     }
 
     #[test]
