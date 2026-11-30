@@ -2,10 +2,14 @@
 //!
 //! Parses and formats `?dummy:<fps>:<frames>:<width>:<height>:<r>:<g>:<b>:<c|>` URIs and fills
 //! caller-supplied RGBA8 buffers at `memcpy` speed (< 1 ms for 1080p) using zero-allocation
-//! 16-row checkerboard strip templates directly in the output buffer.
+//! L1-cached scanline templates.
 
 use std::fmt::Write as _;
 use thiserror::Error;
+
+/// Maximum single-row byte length kept on the stack for L1D-resident checkerboard templates
+/// (2 × 8 KiB = 16 KiB, fitting comfortably in 32 KiB L1D for up to 2048 px wide frames).
+const MAX_STACK_ROW_BYTES: usize = 8192;
 
 /// Errors returned by dummy video parsing/rendering.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -119,6 +123,22 @@ impl DummyVideoConfig {
     }
 }
 
+/// Fills one scanline with alternating 8-pixel tiles using a 16-pixel (64-byte) branch-free pattern.
+#[inline]
+fn fill_checker_scanline(row: &mut [u8], first: [u8; 4], second: [u8; 4]) {
+    let mut pair = [[0u8; 4]; 16];
+    pair[..8].fill(first);
+    pair[8..].fill(second);
+    let (pixels, _) = row.as_chunks_mut::<4>();
+    let (full_pairs, rem) = pixels.as_chunks_mut::<16>();
+    for chunk in full_pairs {
+        *chunk = pair;
+    }
+    if !rem.is_empty() {
+        rem.copy_from_slice(&pair[..rem.len()]);
+    }
+}
+
 /// Renders dummy video frame `frame_index` into caller-provided `out_rgba` (`width * height * 4`
 /// bytes) with zero heap allocations.
 ///
@@ -156,24 +176,40 @@ pub fn render_dummy_frame_rgba(
     }
 
     // Aegisub checkerboard: 8x8 tiles alternating base colour with an HSL-lightness-shifted tone.
+    // Precompute both tile colours once per frame and keep two L1D-resident single-row templates
+    // on the stack (~15 KB total at 1080p, well under 32 KB L1D, zero heap allocs, no 4K aliasing
+    // with `out_rgba`).
     let c2 = shift_checker_hsl(cfg.red, cfg.green, cfg.blue);
-    let tile1 = [c1; 8];
-    let tile2 = [c2; 8];
-
-    let fill_checker_row = |row: &mut [u8], invert: bool| {
-        let (chunks, _) = row.as_chunks_mut::<4>();
-        for (idx, strip) in chunks.chunks_mut(8).enumerate() {
-            let src = if ((idx & 1) == 0) ^ invert {
-                &tile1[..strip.len()]
-            } else {
-                &tile2[..strip.len()]
-            };
-            strip.copy_from_slice(src);
-        }
-    };
-
     let dst = &mut out_rgba[..required];
-    fill_checker_row(&mut dst[..row_bytes], false);
+
+    if row_bytes <= MAX_STACK_ROW_BYTES {
+        let mut even_row_buf = [0u8; MAX_STACK_ROW_BYTES];
+        let mut odd_row_buf = [0u8; MAX_STACK_ROW_BYTES];
+        let even_row = &mut even_row_buf[..row_bytes];
+        let odd_row = &mut odd_row_buf[..row_bytes];
+        fill_checker_scanline(even_row, c1, c2);
+        fill_checker_scanline(odd_row, c2, c1);
+
+        let even_src: &[u8] = even_row;
+        let odd_src: &[u8] = odd_row;
+        let band_half_bytes = 8 * row_bytes;
+        let strip_bytes = 16 * row_bytes;
+
+        for band in dst.chunks_mut(strip_bytes) {
+            let split = band.len().min(band_half_bytes);
+            let (top, bot) = band.split_at_mut(split);
+            for row in top.chunks_exact_mut(row_bytes) {
+                row.copy_from_slice(even_src);
+            }
+            for row in bot.chunks_exact_mut(row_bytes) {
+                row.copy_from_slice(odd_src);
+            }
+        }
+        return Ok(());
+    }
+
+    // Fallback for ultra-wide (> 2048 px) frames: build in-place with zero heap allocations.
+    fill_checker_scanline(&mut dst[..row_bytes], c1, c2);
     if h > 1 {
         let rows_a = h.min(8);
         let (first_row, rest) = dst[..rows_a * row_bytes].split_at_mut(row_bytes);
@@ -181,10 +217,9 @@ pub fn render_dummy_frame_rgba(
             row.copy_from_slice(first_row);
         }
     }
-
     if h > 8 {
         let row8_start = 8 * row_bytes;
-        fill_checker_row(&mut dst[row8_start..row8_start + row_bytes], true);
+        fill_checker_scanline(&mut dst[row8_start..row8_start + row_bytes], c2, c1);
         let rows_b = h.min(16);
         if rows_b > 9 {
             let (head, rest) = dst[row8_start..rows_b * row_bytes].split_at_mut(row_bytes);
@@ -193,7 +228,6 @@ pub fn render_dummy_frame_rgba(
             }
         }
     }
-
     if h > 16 {
         let strip_bytes = 16 * row_bytes;
         let (strip0, rest) = dst.split_at_mut(strip_bytes);
