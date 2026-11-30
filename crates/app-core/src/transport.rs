@@ -1451,7 +1451,10 @@ impl EditorApp {
                         .and_then(|index| doc.effective_event_text(index).map(|text| (index, text)))
                 });
                 let reuse = self.transport.playback_script_revision == Some(marker_rev);
-                if self.video.set_playback_subtitles(doc.script(), edit, reuse) {
+                if self
+                    .video
+                    .set_playback_subtitles_with_epoch(doc.script(), edit, reuse, epoch)
+                {
                     self.transport.playback_script_revision = Some(marker_rev);
                 } else {
                     self.transport.playback_script_revision = None;
