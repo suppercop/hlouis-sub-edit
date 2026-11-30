@@ -47,36 +47,35 @@ fn bench_edit_ops(c: &mut Criterion) {
     let del_10k: Vec<usize> = (0..20_000).step_by(2).collect();
 
     c.bench_function("edit_ops_sort_20k_by_start_in_place", |b| {
-        b.iter_batched(
+        b.iter_batched_ref(
             || script.clone(),
-            |mut s| {
-                let perm = stable_sort_in_place(black_box(&mut s), SortKey::Start, false, None)
-                    .expect("sort");
-                black_box(perm);
-            },
+            |s| stable_sort_in_place(black_box(s), SortKey::Start, false, None).expect("sort"),
             criterion::BatchSize::LargeInput,
         );
     });
 
     c.bench_function("edit_ops_sort_20k_by_start_cmd", |b| {
-        b.iter(|| {
-            let cmd = stable_sort(black_box(&script), SortKey::Start, false, None).expect("sort");
-            black_box(cmd);
-        });
+        b.iter_batched(
+            || (),
+            |()| stable_sort(black_box(&script), SortKey::Start, false, None).expect("sort"),
+            criterion::BatchSize::LargeInput,
+        );
     });
 
     c.bench_function("edit_ops_paste_5000_lines", |b| {
-        b.iter(|| {
-            let cmd = paste_lines(black_box(&script), 100, black_box(&clip_5k)).expect("paste");
-            black_box(cmd);
-        });
+        b.iter_batched(
+            || (),
+            |()| paste_lines(black_box(&script), 100, black_box(&clip_5k)).expect("paste"),
+            criterion::BatchSize::LargeInput,
+        );
     });
 
     c.bench_function("edit_ops_delete_10000_selected", |b| {
-        b.iter(|| {
-            let cmd = delete_selected(black_box(&script), black_box(&del_10k)).expect("delete");
-            black_box(cmd);
-        });
+        b.iter_batched(
+            || (),
+            |()| delete_selected(black_box(&script), black_box(&del_10k)).expect("delete"),
+            criterion::BatchSize::LargeInput,
+        );
     });
 
     c.bench_function("edit_ops_cps_all_20k_lines", |b| {
