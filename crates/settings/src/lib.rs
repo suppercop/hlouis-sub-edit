@@ -14,6 +14,9 @@ use serde_json::{Map, Value};
 use std::collections::HashMap;
 use thiserror::Error;
 
+mod persistence;
+pub use persistence::merge_settings_file;
+
 /// Current JSON schema version for `settings.json`.
 pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 

@@ -22,6 +22,7 @@ use ass_core::{
 };
 use autosave::{AutosaveError, write_atomic};
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use thiserror::Error;
@@ -107,11 +108,18 @@ pub struct DiskStamp {
 
 impl DiskStamp {
     fn from_path(path: &Path) -> Result<Self, std::io::Error> {
-        let meta = fs::metadata(path)?;
-        Ok(Self {
+        Ok(Self::from_metadata(&fs::metadata(path)?))
+    }
+
+    /// Takes the stamp from the same open file handle used to read the script.
+    /// An atomic replacement may already have changed what the path points to.
+    #[must_use]
+    pub fn from_metadata(meta: &fs::Metadata) -> Self {
+        Self {
             len: meta.len(),
+            // Some filesystems supply no modification time. Size remains available.
             modified: meta.modified().ok(),
-        })
+        }
     }
 }
 
@@ -208,13 +216,16 @@ impl DocumentController {
     /// # Errors
     /// Returns [`DocumentError::Io`] if reading the file fails.
     pub fn open_file(path: &Path) -> Result<Self, DocumentError> {
-        let bytes = fs::read(path)?;
+        let mut file = fs::File::open(path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let stamp = file.metadata().ok().map(|m| DiskStamp::from_metadata(&m));
         let (outcome, enc) = ass_core::parse_ass_bytes(&bytes);
         let mut ctrl = Self::new(outcome.value);
         ctrl.path = Some(path.to_path_buf());
         enc.name.clone_into(&mut ctrl.encoding);
         ctrl.has_bom = enc.has_bom;
-        ctrl.last_disk_stamp = DiskStamp::from_path(path).ok();
+        ctrl.last_disk_stamp = stamp;
         Ok(ctrl)
     }
 
@@ -748,8 +759,16 @@ impl DocumentController {
         self.saved_undo_depth = Some(self.undo.undo_len());
         self.dirty = false;
         self.autosave_dirty = false;
-        self.last_disk_stamp = DiskStamp::from_path(dest).ok();
+        if let Ok(stamp) = DiskStamp::from_path(dest) {
+            self.last_disk_stamp = Some(stamp);
+        }
         Ok(())
+    }
+
+    /// Associates an already-decoded script with its backing file.
+    pub fn associate_open_file(&mut self, path: &Path, stamp: DiskStamp) {
+        self.last_disk_stamp = Some(stamp);
+        self.path = Some(path.to_path_buf());
     }
 
     /// Returns `true` if the backing file on disk has changed size or mtime since it was last
@@ -773,7 +792,10 @@ impl DocumentController {
         let Some(path) = self.path.clone() else {
             return Err(DocumentError::NoPath);
         };
-        let bytes = fs::read(&path)?;
+        let mut file = fs::File::open(&path)?;
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let stamp = file.metadata().ok().map(|m| DiskStamp::from_metadata(&m));
         let (outcome, enc) = ass_core::parse_ass_bytes(&bytes);
         enc.name.clone_into(&mut self.encoding);
         self.has_bom = enc.has_bom;
@@ -796,7 +818,9 @@ impl DocumentController {
         self.saved_undo_depth = Some(0);
         self.dirty = false;
         self.autosave_dirty = false;
-        self.last_disk_stamp = DiskStamp::from_path(&path).ok();
+        if let Some(stamp) = stamp {
+            self.last_disk_stamp = Some(stamp);
+        }
         self.notify(CommitType::EVERYTHING, false);
         Ok(())
     }

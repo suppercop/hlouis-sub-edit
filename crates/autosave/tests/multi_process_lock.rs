@@ -74,6 +74,12 @@ fn real_second_process_live_lock_isolation_and_killed_process_stale_takeover() {
         .parse()
         .expect("child pid");
     assert_eq!(child_pid, child.id());
+    #[cfg(windows)]
+    {
+        let started = autosave::process_start_time(child_pid).expect("Windows creation time");
+        assert!(autosave::is_process_alive(child_pid, Some(started)));
+        assert!(!autosave::is_process_alive(child_pid, Some(started + 1)));
+    }
 
     // 1. While the child OS process is LIVE, acquiring on the same file must detect the live PID,
     //    NOT treat it as a stale crash lock, and isolate our autosaves so neither overwrites the other.
@@ -110,10 +116,24 @@ fn real_second_process_live_lock_isolation_and_killed_process_stale_takeover() {
     let lock_path = secondary_lock.path().to_path_buf();
     drop(secondary_lock);
     assert!(lock_path.exists());
+    #[cfg(windows)]
+    let still_open = SessionLock::acquire_for_path(&autosave_dir, Some(&doc_path), "ep01")
+        .expect("another live editor")
+        .0;
 
     // 2. Kill the child OS process abruptly (no Drop runs, leaving its lock file on disk).
     child.kill().expect("kill child");
     let _ = child.wait().expect("wait child");
+    #[cfg(windows)]
+    {
+        let (third, stale) = SessionLock::acquire_for_path(&autosave_dir, Some(&doc_path), "ep01")
+            .expect("open while the original secondary is still live");
+        assert!(!stale);
+        assert_eq!(third.other_live_pid(), Some(std::process::id()));
+        assert_ne!(third.autosave_stem(), still_open.autosave_stem());
+        drop(third);
+        drop(still_open);
+    }
 
     // 3. Now the leftover lock MUST be detected as stale, and this process takes primary ownership.
     let crashed_report =

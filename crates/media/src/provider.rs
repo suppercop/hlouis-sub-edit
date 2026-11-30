@@ -443,7 +443,13 @@ impl HybridVideo {
                 );
             }
             if !opts.instant_open || opts.index_audio {
-                cached_audio = salvage_cached_audio(store, path, opts.index_audio, &audio_opts);
+                cached_audio = if opts.instant_open && verify::available() {
+                    // An isolated verifier can replace a bad video index under its writer
+                    // lock. Deleting the cache here could remove a concurrent publication.
+                    BestSourceAudio::open_cached_only(path, &audio_opts).ok()
+                } else {
+                    salvage_cached_audio(store, path, opts.index_audio, &audio_opts)
+                };
             }
         }
 
@@ -1012,12 +1018,23 @@ fn run_audio_phase(args: &WorkerArgs) {
         }
         Ok(_) => {
             args.progress.audio.start();
-            let audio_res = BestSourceAudio::open_with_progress(
-                &args.path,
-                &args.audio_opts,
-                &args.bg_cancel,
-                |cur, tot| args.progress.audio.update(cur, tot),
-            );
+            let audio_res = (|| {
+                let _writer = if let crate::IndexCache::File(prefix) = &args.audio_opts.cache {
+                    Some(verify::wait_for_cache_writer(
+                        prefix,
+                        "audio",
+                        &args.bg_cancel,
+                    )?)
+                } else {
+                    None
+                };
+                BestSourceAudio::open_with_progress(
+                    &args.path,
+                    &args.audio_opts,
+                    &args.bg_cancel,
+                    |cur, tot| args.progress.audio.update(cur, tot),
+                )
+            })();
             match audio_res {
                 Ok(aud) => {
                     if let Some(store) = &args.store {
@@ -1047,7 +1064,9 @@ fn run_video_phase(args: &WorkerArgs) -> Option<Result<BestSourceProvider, Media
         verify::build(
             &args.path,
             &args.bs_opts,
-            args.partial.as_ref(),
+            args.partial
+                .as_ref()
+                .map(|partial| (partial, &args.audio_opts)),
             &args.bg_cancel,
             &args.activity,
             || false,

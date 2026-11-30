@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdarg>
 #include <cstring>
+#include <cwchar>
 #include <algorithm>
 #include <exception>
 #include <filesystem>
@@ -174,23 +175,159 @@ struct ScopedDisplayDecoder {
     }
 };
 
-uint64_t LookaheadBudget(const AVBufferRef *Device) {
-    using Microsoft::WRL::ComPtr;
-    const auto *Context = reinterpret_cast<const AVHWDeviceContext *>(Device->data);
-    const auto *D3D11 = static_cast<const AVD3D11VADeviceContext *>(Context->hwctx);
-    ComPtr<IDXGIDevice> DxgiDevice;
-    ComPtr<IDXGIAdapter> Adapter;
+// Track D3D decoders on the same adapter with kernel objects. Their handles
+// disappear even if an editor is terminated, and adapters have separate slots.
+class DisplayMemoryBudget {
+    template <class T> using ComPtr = Microsoft::WRL::ComPtr<T>;
     ComPtr<IDXGIAdapter3> Adapter3;
-    DXGI_QUERY_VIDEO_MEMORY_INFO Memory{};
-    if (FAILED(D3D11->device->QueryInterface(IID_PPV_ARGS(&DxgiDevice))) ||
-        FAILED(DxgiDevice->GetAdapter(&Adapter)) ||
-        FAILED(Adapter.As(&Adapter3)) ||
-        FAILED(Adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &Memory)))
-        return 0;
-    // Readbacks use host memory. Charge them an equivalent slice of the decoder
-    // adapter's headroom so memory-constrained devices keep a smaller queue.
-    return Memory.Budget > Memory.CurrentUsage ? (Memory.Budget - Memory.CurrentUsage) / 8 : 0;
-}
+    LUID AdapterId{};
+    HANDLE Slot = nullptr;
+    HANDLE PeerHint = nullptr;
+    unsigned SlotIndex = 0;
+    bool HasAdapterId = false;
+    uint64_t NextPoll = 0;
+    uint64_t Headroom = 0;
+    unsigned Peers = 1;
+    static constexpr unsigned SlotCount = 8;
+
+    void Name(unsigned Index, wchar_t (&Buffer)[80]) const {
+        std::swprintf(Buffer, 80, L"Local\\hlouis-d3d11-%08lx-%08lx-%u",
+                      static_cast<unsigned long>(AdapterId.HighPart), AdapterId.LowPart, Index);
+    }
+
+    static constexpr unsigned PeerHintIndex = SlotCount;
+
+    bool HasSlot(unsigned Index) const {
+        wchar_t Buffer[80];
+        Name(Index, Buffer);
+        if (HANDLE Other = OpenMutexW(SYNCHRONIZE, FALSE, Buffer)) {
+            CloseHandle(Other);
+            return true;
+        }
+        return GetLastError() != ERROR_FILE_NOT_FOUND;
+    }
+
+    void PromoteIfAlone() {
+        if (!Slot || SlotIndex == 0 || HasSlot(0))
+            return;
+        wchar_t Buffer[80];
+        Name(0, Buffer);
+        if (HANDLE Primary = CreateMutexW(nullptr, FALSE, Buffer)) {
+            if (GetLastError() == ERROR_ALREADY_EXISTS) {
+                CloseHandle(Primary);
+            } else {
+                CloseHandle(Slot);
+                Slot = Primary;
+                SlotIndex = 0;
+                if (PeerHint)
+                    CloseHandle(PeerHint);
+                PeerHint = nullptr;
+            }
+        }
+    }
+
+    void Register() {
+        for (unsigned i = 0; i < SlotCount; ++i) {
+            wchar_t Buffer[80];
+            Name(i, Buffer);
+            HANDLE Candidate = CreateMutexW(nullptr, FALSE, Buffer);
+            if (!Candidate)
+                continue;
+            if (GetLastError() != ERROR_ALREADY_EXISTS) {
+                Slot = Candidate;
+                SlotIndex = i;
+                break;
+            }
+            CloseHandle(Candidate);
+        }
+        if ((!Slot || SlotIndex != 0) && !PeerHint) {
+            wchar_t Buffer[80];
+            Name(PeerHintIndex, Buffer);
+            PeerHint = CreateMutexW(nullptr, FALSE, Buffer);
+        } else if (Slot && SlotIndex == 0 && PeerHint) {
+            CloseHandle(PeerHint);
+            PeerHint = nullptr;
+        }
+    }
+
+public:
+    DisplayMemoryBudget() = default;
+    DisplayMemoryBudget(const DisplayMemoryBudget &) = delete;
+    DisplayMemoryBudget &operator=(const DisplayMemoryBudget &) = delete;
+    DisplayMemoryBudget(DisplayMemoryBudget &&) = delete;
+    DisplayMemoryBudget &operator=(DisplayMemoryBudget &&) = delete;
+    ~DisplayMemoryBudget() { Reset(); }
+
+    void Reset() {
+        if (Slot)
+            CloseHandle(Slot);
+        Slot = nullptr;
+        if (PeerHint)
+            CloseHandle(PeerHint);
+        PeerHint = nullptr;
+        Adapter3.Reset();
+        HasAdapterId = false;
+        NextPoll = 0;
+        Headroom = 0;
+        Peers = 1;
+    }
+
+    void Open(const AVBufferRef *Device) {
+        Reset();
+        const auto *Context = reinterpret_cast<const AVHWDeviceContext *>(Device->data);
+        const auto *D3D11 = static_cast<const AVD3D11VADeviceContext *>(Context->hwctx);
+        ComPtr<IDXGIDevice> DxgiDevice;
+        ComPtr<IDXGIAdapter> Adapter;
+        if (FAILED(D3D11->device->QueryInterface(IID_PPV_ARGS(&DxgiDevice))) ||
+            FAILED(DxgiDevice->GetAdapter(&Adapter)))
+            return;
+        Adapter.As(&Adapter3);
+        DXGI_ADAPTER_DESC Desc{};
+        if (SUCCEEDED(Adapter->GetDesc(&Desc))) {
+            AdapterId = Desc.AdapterLuid;
+            HasAdapterId = true;
+            Register();
+        }
+    }
+
+    uint64_t Query(const AVFrame *Frame) {
+        const uint64_t Now = GetTickCount64();
+        if (Now >= NextPoll) {
+            NextPoll = Now + 500;
+            DXGI_QUERY_VIDEO_MEMORY_INFO Memory{};
+            if (Adapter3 &&
+                SUCCEEDED(Adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &Memory)))
+                Headroom = Memory.Budget > Memory.CurrentUsage ? (Memory.Budget - Memory.CurrentUsage) / 8 : 0;
+            if (HasAdapterId) {
+                if (!Slot)
+                    Register();
+                PromoteIfAlone();
+                Peers = Slot ? 1 : SlotCount;
+                if (Slot && (SlotIndex != 0 || HasSlot(PeerHintIndex))) {
+                    for (unsigned i = 0; i < SlotCount; ++i) {
+                        if (i != SlotIndex && HasSlot(i))
+                            ++Peers;
+                    }
+                }
+            }
+        }
+        if (Frame->width <= 0 || Frame->height <= 0 ||
+            Frame->width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+            Frame->height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)
+            return 0;
+        if (Peers == 1)
+            return Headroom;
+        const auto Width = static_cast<uint64_t>(Frame->width);
+        const auto Height = static_cast<uint64_t>(Frame->height);
+        const uint64_t Bytes = (Width * Height + ((Width + 1) / 2) * 2 * ((Height + 1) / 2)) *
+                               (Frame->format == AV_PIX_FMT_P010LE ? 2 : 1);
+        constexpr auto FrameBudget = [](uint64_t FrameBytes, unsigned Count) {
+            return FrameBytes * 4 / Count;
+        };
+        static_assert(FrameBudget(100, 5) == 80 && FrameBudget(100, 8) == 50);
+        return std::min(Headroom / Peers, FrameBudget(Bytes, Peers));
+    }
+};
 
 thread_local PartialIndexData *g_partial_sink = nullptr;
 thread_local bool g_abort_on_cache_miss = false;
@@ -356,12 +493,19 @@ struct bs_video {
     bool ResetDecoder = false;
     bool TriedD3D11 = false;
     int64_t LastDisplayFrame = -1;
-    uint64_t DisplayLookaheadBudget = 0;
+    DisplayMemoryBudget DisplayBudget;
     std::unique_ptr<BestVideoFrame> DisplayFrame;
     bs_cancel_cb CancelCb = nullptr;
     void *CancelUser = nullptr;
 
-    ~bs_video() { av_buffer_unref(&D3D11); }
+    void CloseDisplay() {
+        DisplayFrame.reset();
+        av_buffer_unref(&D3D11);
+        DisplayBudget.Reset();
+        ResetDecoder = true;
+    }
+
+    ~bs_video() { CloseDisplay(); }
 };
 
 struct bs_audio {
@@ -569,11 +713,8 @@ extern "C" int bs_video_get_frame_rgba(bs_video *v, int64_t n, uint8_t *dst, ptr
         return BS_ERR;
     }
     return Guard(err, err_len, [&]() -> int {
-        if (v->D3D11) {
-            v->DisplayFrame.reset();
-            av_buffer_unref(&v->D3D11);
-            v->ResetDecoder = true;
-        }
+        if (v->D3D11)
+            v->CloseDisplay();
         ScopedDisplayDecoder Scope(nullptr, v->ResetDecoder);
         std::unique_ptr<BestVideoFrame> Frame(v->Src->GetFrame(n));
         if (!Frame)
@@ -608,11 +749,11 @@ extern "C" int bs_video_get_frame_d3d11(bs_video *v, int64_t n, int playback, bs
             v->TriedD3D11 = true;
             if (av_hwdevice_ctx_create(&v->D3D11, AV_HWDEVICE_TYPE_D3D11VA, nullptr, nullptr, 0) < 0)
                 throw BestSourceHWDecoderException("could not create a D3D11VA video device");
+            v->DisplayBudget.Open(v->D3D11);
             v->LastDisplayFrame = -1;
             v->ResetDecoder = true;
         }
         const auto Previous = playback ? v->LastDisplayFrame : -1;
-        const bool FirstFrame = v->LastDisplayFrame < 0;
         v->LastDisplayFrame = -1;
         ScopedDisplayDecoder Scope(v->D3D11, v->ResetDecoder, Previous);
         v->DisplayFrame.reset();
@@ -626,16 +767,12 @@ extern "C" int bs_video_get_frame_d3d11(bs_video *v, int64_t n, int playback, bs
              Indexed.Format != AV_PIX_FMT_YUVJ420P) ||
             (F->format == AV_PIX_FMT_P010LE && Indexed.Format != AV_PIX_FMT_YUV420P10LE))
             throw BestSourceHWDecoderException("D3D11VA frame timing or format differs from the software index");
-        if (FirstFrame)
-            v->DisplayLookaheadBudget = LookaheadBudget(v->D3D11);
-        WriteDisplayFrame(F, v->DisplayLookaheadBudget, out);
+        WriteDisplayFrame(F, v->DisplayBudget.Query(F), out);
         v->LastDisplayFrame = n;
         return BS_OK;
     });
     if (rc != BS_OK && rc != BS_CANCELLED && v && v->D3D11) {
-        v->DisplayFrame.reset();
-        av_buffer_unref(&v->D3D11);
-        v->ResetDecoder = true;
+        v->CloseDisplay();
         v->TriedD3D11 = false;
     }
     return rc;
@@ -648,11 +785,8 @@ extern "C" int bs_video_get_frame_planar(bs_video *v, int64_t n, uint8_t *const 
         return BS_ERR;
     }
     return Guard(err, err_len, [&]() -> int {
-        if (v->D3D11) {
-            v->DisplayFrame.reset();
-            av_buffer_unref(&v->D3D11);
-            v->ResetDecoder = true;
-        }
+        if (v->D3D11)
+            v->CloseDisplay();
         ScopedDisplayDecoder Scope(nullptr, v->ResetDecoder);
         std::unique_ptr<BestVideoFrame> Frame(v->Src->GetFrame(n));
         if (!Frame)
@@ -1067,7 +1201,7 @@ struct bs_quick {
     RgbaConverter Conv;
     AVBufferRef *D3D11 = nullptr;
     std::unique_ptr<bs_quick> Display;
-    uint64_t DisplayLookaheadBudget = 0;
+    DisplayMemoryBudget DisplayBudget;
     ~bs_quick() {
         Display.reset();
         av_buffer_unref(&D3D11);
@@ -1462,7 +1596,7 @@ extern "C" int bs_quick_get_frame_rgba(bs_quick *q, int64_t n, uint8_t *dst, ptr
 
 extern "C" int bs_quick_get_frame_d3d11(bs_quick *q, int64_t n, bs_display_frame *out,
                                        char *err, size_t err_len) {
-    return Guard(err, err_len, [&]() -> int {
+    const int rc = Guard(err, err_len, [&]() -> int {
         if (!q || !out)
             throw BestSourceException("null D3D11VA argument");
         *out = {};
@@ -1484,7 +1618,7 @@ extern "C" int bs_quick_get_frame_d3d11(bs_quick *q, int64_t n, bs_display_frame
             if (!First)
                 throw BestSourceHWDecoderException("could not decode the first D3D11VA preview frame");
             Display->Keep(First, 0, bs_quick::PtsOf(First) == q->FirstPTS);
-            q->DisplayLookaheadBudget = LookaheadBudget(q->D3D11);
+            q->DisplayBudget.Open(q->D3D11);
             q->Display = std::move(Display);
         }
         auto &Display = *q->Display;
@@ -1500,7 +1634,13 @@ extern "C" int bs_quick_get_frame_d3d11(bs_quick *q, int64_t n, bs_display_frame
         if ((Frame->format != AV_PIX_FMT_NV12 && Frame->format != AV_PIX_FMT_P010LE) ||
             Frame->width != q->Width || Frame->height != q->Height)
             throw BestSourceHWDecoderException("unexpected D3D11VA preview frame format");
-        WriteDisplayFrame(Frame, q->DisplayLookaheadBudget, out);
+        WriteDisplayFrame(Frame, q->DisplayBudget.Query(Frame), out);
         return BS_OK;
     });
+    if (rc != BS_OK && q) {
+        q->Display.reset();
+        av_buffer_unref(&q->D3D11);
+        q->DisplayBudget.Reset();
+    }
+    return rc;
 }

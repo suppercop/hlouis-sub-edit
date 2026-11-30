@@ -28,8 +28,7 @@ use ass_tools::{
 };
 use audio_view::TimelineMarkerIndex;
 use autosave::{
-    AutosaveConfig, AutosaveWorker, RecoveryCandidate, create_autobackup, discover_recoveries,
-    write_atomic,
+    AutosaveConfig, AutosaveWorker, RecoveryCandidate, discover_recoveries, write_atomic,
 };
 use document::{CommitType, DocumentController};
 use edit_ops::{
@@ -109,6 +108,7 @@ pub struct EditorApp {
     /// Non-blocking notice shown when the currently open file is also open in another window.
     pub open_in_other_window_notice: Option<String>,
     pub settings_path: Option<PathBuf>,
+    pending_encoding_stamp: Option<(PathBuf, document::DiskStamp)>,
     pub clipboard: String,
     pub close_prompt_open: bool,
     pub close_confirmed: bool,
@@ -180,6 +180,7 @@ impl EditorApp {
             session_lock: None,
             open_in_other_window_notice: None,
             settings_path: None,
+            pending_encoding_stamp: None,
             clipboard: String::new(),
             close_prompt_open: false,
             close_confirmed: false,
@@ -233,6 +234,7 @@ impl EditorApp {
             session_lock: None,
             open_in_other_window_notice: None,
             settings_path: None,
+            pending_encoding_stamp: None,
             clipboard: String::new(),
             close_prompt_open: false,
             close_confirmed: false,
@@ -375,26 +377,67 @@ impl EditorApp {
 
     /// Saves the active script to `dest` atomically via `autosave::write_atomic`.
     pub fn save_as(&mut self, dest: &Path) -> Result<(), AppError> {
-        self.shell
-            .doc
-            .flush_amend()
-            .map_err(|e| AppError::Document(e.to_string()))?;
-        let text = serialize_ass(self.shell.doc.script());
-        write_atomic(dest, text.as_bytes()).map_err(|e| AppError::Autosave(e.to_string()))?;
-        if self.autosave_cfg.backup_dir.exists() {
-            let _ = create_autobackup(dest, &self.autosave_cfg.backup_dir);
+        let dest_key = autosave::canonical_path_hash(dest);
+        fs::create_dir_all(&self.autosave_cfg.autosave_dir)?;
+        let lock = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(
+                self.autosave_cfg
+                    .autosave_dir
+                    .join(format!("{dest_key:016x}.save.lock")),
+            )?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                let key = "save-document-busy";
+                return Err(AppError::Document(
+                    self.shell.catalog.get(key).unwrap_or(key).to_owned(),
+                ));
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        if self
+            .current_path
+            .as_deref()
+            .is_some_and(|path| path == dest || autosave::canonical_path_hash(path) == dest_key)
+            && self.shell.doc.needs_reload_from_disk()
+        {
+            let key = "save-document-changed";
+            return Err(AppError::Document(
+                self.shell.catalog.get(key).unwrap_or(key).to_owned(),
+            ));
+        }
+        if self.autosave_cfg.backup_dir.exists() && dest.try_exists()? {
+            let stem = autosave::namespaced_doc_stem(Some(dest), "untitled");
+            let backup = self
+                .autosave_cfg
+                .backup_dir
+                .join(format!("{stem}.ORIGINAL.ass"));
+            if !backup.exists()
+                && let Err(err) = fs::read(dest)
+                    .map_err(|e| e.to_string())
+                    .and_then(|bytes| write_atomic(&backup, &bytes).map_err(|e| e.to_string()))
+            {
+                self.notify_error(format!("Autobackup failed: {err}"));
+            }
         }
         self.shell
             .doc
             .save_as(dest)
             .map_err(|e| AppError::Document(e.to_string()))?;
-        let path_changed = self.current_path.as_deref() != Some(dest);
+        let path_changed = self
+            .current_path
+            .as_deref()
+            .is_none_or(|p| autosave::canonical_path_hash(p) != dest_key);
         self.current_path = Some(dest.to_path_buf());
         if let Some(name) = dest.file_name().and_then(|s| s.to_str()) {
             name.clone_into(&mut self.shell.script_name);
         }
         if path_changed || self.session_lock.is_none() {
-            self.acquire_session_lock_for_current_doc();
+            self.acquire_session_lock_inner(false);
         }
         Ok(())
     }
@@ -461,6 +504,10 @@ impl EditorApp {
     }
 
     pub(crate) fn acquire_session_lock_for_current_doc(&mut self) {
+        self.acquire_session_lock_inner(true);
+    }
+
+    fn acquire_session_lock_inner(&mut self, check_recovery: bool) {
         self.release_session_lock();
         let Some(ref path) = self.current_path else {
             return;
@@ -469,20 +516,34 @@ impl EditorApp {
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or(&self.shell.script_name);
-        if let Ok((lock, _had_stale)) = autosave::SessionLock::acquire_for_path(
+        let (lock, had_stale) = match autosave::SessionLock::acquire_for_path(
             &self.autosave_cfg.autosave_dir,
             Some(path),
             fallback,
         ) {
-            if let Some(other_pid) = lock.other_live_pid() {
-                let msg = format!(
-                    "'{}' is already open in another window (PID {other_pid}). Edits are allowed and autosaves are isolated.",
-                    self.shell.script_name
-                );
+            Ok(acquired) => acquired,
+            Err(err) => {
+                self.notify_error(err.to_string());
+                return;
+            }
+        };
+        if let Some(other_pid) = lock.other_live_pid() {
+            let mut msg = String::new();
+            if self.shell.catalog.format_into(
+                "document-open-elsewhere",
+                &[
+                    ("file", &self.shell.script_name),
+                    ("pid", &other_pid.to_string()),
+                ],
+                &mut msg,
+            ) {
                 self.open_in_other_window_notice = Some(msg.clone());
                 self.notice = Some(msg);
             }
-            self.session_lock = Some(lock);
+        }
+        self.session_lock = Some(lock);
+        if check_recovery && had_stale {
+            self.check_crash_recovery();
         }
     }
 
@@ -494,7 +555,12 @@ impl EditorApp {
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or(&self.shell.script_name);
-        autosave::namespaced_doc_stem(self.current_path.as_deref(), fallback)
+        let stem = autosave::namespaced_doc_stem(self.current_path.as_deref(), fallback);
+        if self.current_path.is_some() {
+            format!("{stem}.p{}-0", std::process::id())
+        } else {
+            stem
+        }
     }
 
     /// Polls the autosave interval, drains completed off-thread snapshots, and enqueues a new
@@ -707,6 +773,7 @@ impl EditorApp {
     pub fn load_settings(&mut self, path: &Path) -> Result<(), AppError> {
         let raw = fs::read_to_string(path)?;
         let loaded = AppSettings::load_json(&raw).map_err(|e| AppError::Settings(e.to_string()))?;
+        self.ui_state_persist.reset_baseline(&loaded);
         self.shell.settings = loaded;
         self.settings_path = Some(path.to_path_buf());
         self.apply_settings_to_shell();
@@ -714,13 +781,19 @@ impl EditorApp {
     }
 
     /// Saves [`AppSettings`] to `path` atomically.
-    pub fn save_settings(&self, path: &Path) -> Result<(), AppError> {
-        let json = self
-            .shell
-            .settings
-            .save_json()
-            .map_err(|e| AppError::Settings(e.to_string()))?;
-        write_atomic(path, json.as_bytes()).map_err(|e| AppError::Settings(e.to_string()))
+    pub fn save_settings(&mut self, path: &Path) -> Result<(), AppError> {
+        if self.settings_path.as_deref() == Some(path) {
+            self.ui_state_persist
+                .save(path, &self.shell.settings, true)
+                .map_err(|e| AppError::Settings(e.to_string()))
+        } else {
+            let mut sanitized = self.shell.settings.clone();
+            sanitized.validate_and_clamp();
+            let json = sanitized
+                .save_json()
+                .map_err(|e| AppError::Settings(e.to_string()))?;
+            write_atomic(path, json.as_bytes()).map_err(|e| AppError::Settings(e.to_string()))
+        }
     }
 
     /// Applies current `shell.settings` to live theme, language, and grid columns.

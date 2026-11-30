@@ -5,11 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+tempfile = "3"
 thiserror.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
-tempfile = "3"
 
 [[bench]]
 name = "audio_cache"

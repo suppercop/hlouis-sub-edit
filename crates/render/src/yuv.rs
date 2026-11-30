@@ -81,10 +81,15 @@ pub struct VideoTexture {
     planes: [Texture; 2],
     subtitles: Texture,
     overlay: Option<Arc<SubtitleOverlay>>,
-    output: Texture,
     uniforms: wgpu::Buffer,
-    bindings: BindGroup,
     pipeline: ComputePipeline,
+    output: VideoOutput,
+    alternate: Option<VideoOutput>,
+}
+
+struct VideoOutput {
+    texture: Texture,
+    bindings: BindGroup,
 }
 
 impl VideoTexture {
@@ -109,15 +114,6 @@ impl VideoTexture {
             TextureFormat::Rgba8Unorm,
             input,
         );
-        let output = texture(
-            device,
-            "converted video",
-            size,
-            TextureFormat::Rgba8Unorm,
-            TextureUsages::STORAGE_BINDING
-                | TextureUsages::TEXTURE_BINDING
-                | TextureUsages::COPY_SRC,
-        );
         let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("video color metadata"),
             size: 64,
@@ -136,7 +132,38 @@ impl VideoTexture {
             compilation_options: wgpu::PipelineCompilationOptions::default(),
             cache: None,
         });
-        let views = [&planes[0], &planes[1], &subtitles, &output]
+        let output = Self::create_output(device, size, &planes, &subtitles, &uniforms, &pipeline);
+        Self {
+            size,
+            depth,
+            planes,
+            subtitles,
+            overlay: None,
+            output,
+            uniforms,
+            pipeline,
+            alternate: None,
+        }
+    }
+
+    fn create_output(
+        device: &Device,
+        size: Extent3d,
+        planes: &[Texture; 2],
+        subtitles: &Texture,
+        uniforms: &wgpu::Buffer,
+        pipeline: &ComputePipeline,
+    ) -> VideoOutput {
+        let texture = texture(
+            device,
+            "converted video",
+            size,
+            TextureFormat::Rgba8Unorm,
+            TextureUsages::STORAGE_BINDING
+                | TextureUsages::TEXTURE_BINDING
+                | TextureUsages::COPY_SRC,
+        );
+        let views = [&planes[0], &planes[1], subtitles, &texture]
             .map(|texture| texture.create_view(&wgpu::TextureViewDescriptor::default()));
         let bindings = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("video conversion textures"),
@@ -152,17 +179,28 @@ impl VideoTexture {
                 },
             ],
         });
-        Self {
-            size,
-            depth,
-            planes,
-            subtitles,
-            overlay: None,
-            output,
-            uniforms,
-            bindings,
-            pipeline,
-        }
+        VideoOutput { texture, bindings }
+    }
+
+    /// Switches to the other RGBA output so a worker can upload while the previous
+    /// frame is visible. Both outputs share the input textures and compute pipeline.
+    pub fn swap_output(&mut self, device: &Device) {
+        let other = self.alternate.get_or_insert_with(|| {
+            Self::create_output(
+                device,
+                self.size,
+                &self.planes,
+                &self.subtitles,
+                &self.uniforms,
+                &self.pipeline,
+            )
+        });
+        std::mem::swap(&mut self.output, other);
+    }
+
+    /// Releases the second output after the shared preview stops using it.
+    pub fn discard_alternate(&mut self) {
+        self.alternate = None;
     }
 
     #[must_use]
@@ -172,7 +210,7 @@ impl VideoTexture {
 
     #[must_use]
     pub fn output(&self) -> &Texture {
-        &self.output
+        &self.output.texture
     }
 
     /// Writes new planes into the existing textures and submits a conversion for display.
@@ -205,7 +243,7 @@ impl VideoTexture {
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &self.bindings, &[]);
+            pass.set_bind_group(0, &self.output.bindings, &[]);
             pass.dispatch_workgroups(self.size.width.div_ceil(8), self.size.height.div_ceil(8), 1);
         }
         queue.submit([encoder.finish()]);

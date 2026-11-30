@@ -1,8 +1,11 @@
 use crate::verify_scheduler::{
     VerifyActivity, VerifyMode, VerifyScheduler, recommended_verify_threads,
 };
-use crate::{BestSourceOptions, BestSourceProvider, IndexCache, MediaError, VideoProvider};
-use std::io::{BufRead, BufReader, Read, Write};
+use crate::{
+    AudioProvider, BestSourceAudio, BestSourceOptions, BestSourceProvider, IndexCache, MediaError,
+    VideoProvider,
+};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,6 +16,7 @@ use std::time::{Duration, Instant};
 const ARG: &str = "--internal-verify-video";
 const POLL: Duration = Duration::from_millis(25);
 const ACTIVE_FOR: Duration = Duration::from_millis(250);
+const START: u8 = b'S';
 static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static EXECUTABLE: OnceLock<PathBuf> = OnceLock::new();
 
@@ -57,10 +61,15 @@ fn verify(
     configured_threads: i32,
     send_prefix: bool,
 ) -> Result<(), MediaError> {
+    // Wait for the parent to establish lifetime tracking and start reading diagnostics.
+    let mut first = [0];
+    std::io::stdin()
+        .read_exact(&mut first)
+        .map_err(helper_error)?;
     crate::ffi::win::enter_process_background().map_err(helper_error)?;
     let control = Arc::new(Mutex::new(HelperMode::default()));
     let cancel = Arc::new(AtomicBool::new(false));
-    spawn_mode_listener(&control, &cancel)?;
+    spawn_mode_listener(&control, &cancel, first[0])?;
     let (width, height, codec) = crate::ffi::bestsource::verify_video_meta(path, track)?;
     let logical = thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
     let policy_threads = recommended_verify_threads(width, height, codec, logical);
@@ -89,7 +98,7 @@ fn verify(
         cache: IndexCache::File(cache.to_path_buf()),
     };
     let mut last_report = Instant::now();
-    let mut output = std::io::stdout().lock();
+    let output = std::io::stdout();
     let mut io_error = None;
     let mut sent = 0;
     let mut batch = Vec::with_capacity(512);
@@ -117,6 +126,7 @@ fn verify(
             pace_decoder(&control, &cancel);
             if last_report.elapsed() >= Duration::from_millis(200) && cur != i64::MAX {
                 last_report = Instant::now();
+                let mut output = output.lock();
                 if let Err(e) = publish(&mut output)
                     .and_then(|()| writeln!(output, "progress {cur} {total}"))
                     .and_then(|()| output.flush())
@@ -142,6 +152,7 @@ fn verify(
     if verified.info().num_frames == 0 {
         return Err(MediaError::InvalidMetadata);
     }
+    let mut output = output.lock();
     publish(&mut output).map_err(helper_error)?;
     writeln!(output, "track {}", verified.track())
         .and_then(|()| output.flush())
@@ -210,6 +221,7 @@ fn pace_decoder(control: &Mutex<HelperMode>, cancel: &AtomicBool) {
 fn spawn_mode_listener(
     control: &Arc<Mutex<HelperMode>>,
     cancel: &Arc<AtomicBool>,
+    first: u8,
 ) -> Result<(), MediaError> {
     let pipe_control = Arc::clone(control);
     let pipe_cancel = Arc::clone(cancel);
@@ -218,17 +230,36 @@ fn spawn_mode_listener(
         .spawn(move || {
             let mut input = std::io::stdin().lock();
             let mut bytes = [0; 64];
+            let mut boost = None;
+            let mut first_mode = (first != START).then_some(first);
             loop {
-                let result = match input.read(&mut bytes) {
+                let read = if let Some(mode) = first_mode.take() {
+                    bytes[0] = mode;
+                    Ok(1)
+                } else {
+                    input.read(&mut bytes)
+                };
+                let was_boosted = boost.is_some();
+                let result = match read {
                     Ok(0) => break,
                     Ok(n) => apply_mode_bytes(
                         &mut pipe_control
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner),
-                        &bytes[..n],
+                        bytes[n - 1],
+                        &mut boost,
                     ),
                     Err(err) => Err(helper_error(err)),
-                };
+                }
+                .and_then(|()| {
+                    if boost.is_some() != was_boosted {
+                        let mut output = std::io::stdout().lock();
+                        writeln!(output, "boost {}", u8::from(boost.is_some()))
+                            .and_then(|()| output.flush())
+                            .map_err(helper_error)?;
+                    }
+                    Ok(())
+                });
                 if let Err(err) = result {
                     pipe_control
                         .lock()
@@ -237,31 +268,53 @@ fn spawn_mode_listener(
                     break;
                 }
             }
+            if boost.is_some()
+                && let Err(err) = crate::ffi::win::enter_process_background()
+            {
+                pipe_control
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .error = Some(helper_error(err));
+            }
             pipe_cancel.store(true, Ordering::Relaxed);
         })
         .map(|_| ())
         .map_err(helper_error)
 }
 
-fn apply_mode_bytes(control: &mut HelperMode, bytes: &[u8]) -> Result<(), MediaError> {
-    let next = bytes
-        .last()
-        .and_then(|&byte| VerifyMode::from_wire_byte(byte))
-        .ok_or_else(|| helper_error("invalid scheduler mode"))?;
-    match (control.mode, next) {
-        (VerifyMode::Idle, VerifyMode::Idle) => {}
-        (VerifyMode::Idle, _) => {
+fn apply_mode_bytes(
+    control: &mut HelperMode,
+    byte: u8,
+    boost: &mut Option<crate::ffi::win::BoostLease>,
+) -> Result<(), MediaError> {
+    let requested =
+        VerifyMode::from_wire_byte(byte).ok_or_else(|| helper_error("invalid scheduler mode"))?;
+    let next = match (control.mode, requested) {
+        (VerifyMode::Idle, VerifyMode::Idle) => VerifyMode::Idle,
+        (_, VerifyMode::Idle) => {
+            if let Some(lease) = crate::ffi::win::BoostLease::try_acquire().map_err(helper_error)? {
+                control.apply_affinity(VerifyMode::Idle)?;
+                if let Err(error) = crate::ffi::win::leave_process_background() {
+                    control.apply_affinity(control.mode)?;
+                    return Err(helper_error(error));
+                }
+                *boost = Some(lease);
+                VerifyMode::Idle
+            } else {
+                // Resume paused work at eco priority while waiting for the lease.
+                VerifyMode::Active
+            }
+        }
+        (VerifyMode::Idle, next) => {
             crate::ffi::win::enter_process_background().map_err(helper_error)?;
             control.apply_affinity(next)?;
+            *boost = None;
+            next
         }
-        (_, VerifyMode::Idle) => {
-            control.apply_affinity(next)?;
-            crate::ffi::win::leave_process_background().map_err(helper_error)?;
-        }
-        _ => {}
-    }
+        (_, next) => next,
+    };
     control.mode = next;
-    if next == VerifyMode::Active {
+    if requested == VerifyMode::Active {
         control.activity = Some(Instant::now());
     }
     Ok(())
@@ -288,6 +341,26 @@ impl Drop for ChildGuard {
 }
 
 struct StagingDir(PathBuf);
+
+impl StagingDir {
+    fn create(prefix: &Path) -> std::io::Result<Self> {
+        let pid = std::process::id();
+        let start = crate::ffi::win::process_start_time(pid)?
+            .ok_or_else(|| io::Error::other("cannot identify staging owner"))?;
+        loop {
+            let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let mut name = prefix.as_os_str().to_os_string();
+            name.push(format!(".{pid}-{start}-{id}.tmp"));
+            let path = PathBuf::from(name);
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
 impl Drop for StagingDir {
     fn drop(&mut self) {
         // The only possible entries are the helper's temporary index files.
@@ -306,56 +379,124 @@ fn index_path(prefix: &Path, track: i32) -> PathBuf {
     PathBuf::from(name)
 }
 
+fn cache_object(prefix: &Path, purpose: &str) -> io::Result<Vec<u16>> {
+    use std::hash::Hasher as _;
+    use std::os::windows::ffi::OsStrExt as _;
+    let (dir, key) = prefix
+        .parent()
+        .zip(prefix.file_name())
+        .ok_or_else(|| io::Error::other("invalid index cache path"))?;
+    let mut hash = siphasher::sip::SipHasher24::new();
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    for unit in dir.canonicalize()?.join(key).as_os_str().encode_wide() {
+        hash.write_u16(unit);
+    }
+    Ok(format!(
+        "Local\\hlouis-sub-edit-index-{purpose}-{:016x}",
+        hash.finish()
+    )
+    .encode_utf16()
+    .chain([0])
+    .collect())
+}
+
+fn has_video_candidate(prefix: &Path, track: i32) -> std::io::Result<bool> {
+    if track >= 0 {
+        return index_path(prefix, track).try_exists();
+    }
+    let Some((directory, name)) = prefix.parent().zip(prefix.file_name()) else {
+        return Ok(false);
+    };
+    let prefix = format!("{}.", name.to_string_lossy());
+    for entry in std::fs::read_dir(directory)? {
+        if entry?
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".bsindex"))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn wait_for_cache_writer(
+    prefix: &Path,
+    purpose: &str,
+    cancel: &AtomicBool,
+) -> Result<crate::ffi::win::BoostLease, MediaError> {
+    let name = cache_object(prefix, purpose).map_err(helper_error)?;
+    let writer = crate::ffi::win::named_marker(&name).map_err(helper_error)?;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(MediaError::Cancelled);
+        }
+        if let Some(held) = crate::ffi::win::BoostLease::wait(&writer, 25).map_err(helper_error)? {
+            return if cancel.load(Ordering::Relaxed) {
+                Err(MediaError::Cancelled)
+            } else {
+                Ok(held)
+            };
+        }
+    }
+}
+
 pub(crate) fn build(
     path: &Path,
     opts: &BestSourceOptions,
-    partial: Option<&crate::PartialIndex>,
+    open: Option<(&crate::PartialIndex, &BestSourceOptions)>,
     cancel: &AtomicBool,
     activity: &VerifyActivity,
     is_paused: impl Fn() -> bool,
     on_progress: impl FnMut(i64, i64),
 ) -> Result<BestSourceProvider, MediaError> {
-    use std::os::windows::process::CommandExt as _;
-    let executable = EXECUTABLE
-        .get()
-        .ok_or_else(|| helper_error("helper was not registered"))?;
     let IndexCache::File(prefix) = &opts.cache else {
         return Err(helper_error("a persistent index directory is required"));
     };
-    let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-    let mut temp_name = prefix.as_os_str().to_os_string();
-    temp_name.push(format!(".{}-{id}.tmp", std::process::id()));
-    let temp_path = PathBuf::from(temp_name);
-    std::fs::create_dir(&temp_path).map_err(helper_error)?;
-    let stage = StagingDir(temp_path);
+    // A foreground opener announces demand before waiting for the writer. A
+    // paused sibling preindexer can then continue in eco mode to unblock it.
+    let demand = cache_object(prefix, "demand").map_err(helper_error)?;
+    let partial = open.map(|(partial, _)| partial);
+    let foreground = if partial.is_some() {
+        Some(crate::ffi::win::named_marker(&demand).map_err(helper_error)?)
+    } else {
+        None
+    };
+    let _writer = wait_for_cache_writer(prefix, "writer", cancel)?;
+    // The holder's own foreground demand must never defeat its pause policy.
+    drop(foreground);
+    if has_video_candidate(prefix, opts.track).map_err(helper_error)?
+        && let Ok(provider) = BestSourceProvider::open_cached_only(path, opts)
+    {
+        if let Some((_, audio_opts)) = open {
+            prune_after_repair(path, prefix, provider.track(), audio_opts, cancel)?;
+        }
+        return Ok(provider);
+    }
+
+    let stage = StagingDir::create(prefix).map_err(helper_error)?;
     let temp_prefix = stage.0.join("video");
     let fingerprint_before = crate::IndexStore::key_for(path).map_err(helper_error)?;
-    let child = Command::new(executable)
-        .args([
-            std::ffi::OsStr::new(ARG),
-            path.as_os_str(),
-            temp_prefix.as_os_str(),
-        ])
-        .arg(opts.track.to_string())
-        .arg(opts.threads.to_string())
-        .arg(if partial.is_some() {
-            "prefix"
-        } else {
-            "no-prefix"
-        })
-        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(helper_error)?;
-    let mut child = ChildGuard(child);
+    let (_job, mut child) = spawn_verifier(path, opts, &stage.0, &temp_prefix, partial.is_some())?;
     let track = monitor(
         &mut child.0,
         partial,
         cancel,
         activity,
-        is_paused,
+        || {
+            is_paused()
+                && match crate::ffi::win::marker_exists(&demand) {
+                    Ok(demanded) => !demanded,
+                    Err(error) => {
+                        eprintln!("cannot check preindex demand: {error}");
+                        false
+                    }
+                }
+        },
         on_progress,
     )?;
     if cancel.load(Ordering::Relaxed) {
@@ -380,7 +521,112 @@ pub(crate) fn build(
             ))
         });
     }
-    BestSourceProvider::open_cached_only(path, opts)
+    let provider = BestSourceProvider::open_cached_only(path, opts)?;
+    if let Some((_, audio_opts)) = open {
+        prune_after_repair(path, prefix, track, audio_opts, cancel)?;
+    }
+    Ok(provider)
+}
+
+fn spawn_verifier(
+    path: &Path,
+    opts: &BestSourceOptions,
+    stage: &Path,
+    temp_prefix: &Path,
+    send_prefix: bool,
+) -> Result<(Option<std::os::windows::io::OwnedHandle>, ChildGuard), MediaError> {
+    use std::os::windows::process::CommandExt as _;
+    let executable = EXECUTABLE
+        .get()
+        .ok_or_else(|| helper_error("helper was not registered"))?;
+    let job = crate::ffi::win::verifier_job();
+    let child = Command::new(executable)
+        .args([
+            std::ffi::OsStr::new(ARG),
+            path.as_os_str(),
+            temp_prefix.as_os_str(),
+        ])
+        .arg(opts.track.to_string())
+        .arg(opts.threads.to_string())
+        .arg(if send_prefix { "prefix" } else { "no-prefix" })
+        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(helper_error)?;
+    let child = ChildGuard(child);
+    let job = match job.and_then(|job| {
+        crate::ffi::win::attach_verifier(&job, &child.0)?;
+        Ok(job)
+    }) {
+        Ok(job) => Some(job),
+        Err(error) => {
+            // Some hosting jobs prohibit nested assignment. The helper also
+            // cancels when its inherited control pipe reaches EOF.
+            eprintln!("using pipe lifetime for video verification: {error}");
+            None
+        }
+    };
+    let pid = child.0.id();
+    let start = crate::ffi::win::process_start_time(pid)
+        .map_err(helper_error)?
+        .ok_or_else(|| helper_error("cannot identify verifier process"))?;
+    let marker = stage.join(crate::index_store::STAGING_HELPER_PID);
+    let pending_marker = marker.with_extension("pid.part");
+    std::fs::write(&pending_marker, format!("{pid} {start}")).map_err(helper_error)?;
+    std::fs::rename(pending_marker, marker).map_err(helper_error)?;
+    Ok((job, child))
+}
+
+fn prune_after_repair(
+    path: &Path,
+    prefix: &Path,
+    video_track: i32,
+    audio_opts: &BestSourceOptions,
+    cancel: &AtomicBool,
+) -> Result<(), MediaError> {
+    let Some((directory, name)) = prefix.parent().zip(prefix.file_name()) else {
+        return Err(helper_error("invalid index cache path"));
+    };
+    let name = format!("{}.", name.to_string_lossy());
+    let video = index_path(prefix, video_track);
+    let list_others = || -> io::Result<Vec<PathBuf>> {
+        let mut others = Vec::new();
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|entry| entry.starts_with(&name) && entry.ends_with(".bsindex"))
+                && entry.path() != video
+            {
+                others.push(entry.path());
+            }
+        }
+        Ok(others)
+    };
+    if list_others().map_err(helper_error)?.is_empty() {
+        return Ok(());
+    }
+    let _audio_writer = wait_for_cache_writer(prefix, "audio", cancel)?;
+    // Recheck both the directory and the selected audio index after acquiring
+    // the audio lock. Another editor may have repaired it during verification.
+    let preserved = BestSourceAudio::open_cached_only(path, audio_opts)
+        .ok()
+        .map(|audio| index_path(prefix, audio.audio_info().track));
+    for entry in list_others().map_err(helper_error)? {
+        if Some(&entry) != preserved.as_ref()
+            && let Err(error) = std::fs::remove_file(&entry)
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(helper_error(format!(
+                "cannot remove stale index {}: {error}",
+                entry.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn spawn_progress_reader(
@@ -408,6 +654,97 @@ fn write_mode(input: &mut std::process::ChildStdin, mode: VerifyMode) -> std::io
     input.write_all(&[mode.to_wire_byte()])
 }
 
+fn ingest_partial_batch(
+    line: &str,
+    acc: &mut crate::partial_protocol::PartialBatchAccumulator,
+    partial: Option<&crate::PartialIndex>,
+) -> Result<(), MediaError> {
+    let _trace = perf_metrics::frame_trace::span("worker.partial_index_merge");
+    let (start_idx, batch) = crate::partial_protocol::decode_frame_batch(line)
+        .ok_or_else(|| helper_error("malformed frame prefix batch"))?;
+    let start = acc.len();
+    if start_idx > start {
+        return Err(helper_error("gap in decoded frame prefix"));
+    }
+    if acc.ingest(start_idx, &batch)
+        && let Some(target) = partial
+    {
+        acc.append_into(target, start)?;
+    }
+    Ok(())
+}
+
+struct MonitorSchedule {
+    scheduler: VerifyScheduler,
+    start: Instant,
+    last_activity: Option<Instant>,
+    next_power_poll: Instant,
+    next_session_poll: Instant,
+    next_idle_retry: Instant,
+    session_playing: bool,
+    boosted: bool,
+}
+
+impl MonitorSchedule {
+    fn new() -> Self {
+        let start = Instant::now();
+        Self {
+            scheduler: VerifyScheduler::default(),
+            start,
+            last_activity: None,
+            next_power_poll: start,
+            next_session_poll: start,
+            next_idle_retry: start,
+            session_playing: false,
+            boosted: false,
+        }
+    }
+
+    fn next(&mut self, activity: &VerifyActivity, paused: bool) -> Option<VerifyMode> {
+        let now = Instant::now();
+        let elapsed_ns = |time: Instant| {
+            u64::try_from(time.saturating_duration_since(self.start).as_nanos()).unwrap_or(u64::MAX)
+        };
+        if now >= self.next_power_poll {
+            self.scheduler
+                .set_power_source(crate::ffi::win::power_source());
+            self.next_power_poll = now + Duration::from_millis(500);
+        }
+        let (latest, playing) = activity.snapshot();
+        if playing {
+            // Never cache our own marker as another editor's playback.
+            self.next_session_poll = now;
+            self.session_playing = false;
+        } else if now >= self.next_session_poll {
+            self.session_playing = activity.other_editors_playing();
+            self.next_session_poll = now + Duration::from_millis(500);
+        }
+        let activity_changed = latest != self.last_activity;
+        if activity_changed && let Some(time) = latest {
+            self.scheduler.note_activity(elapsed_ns(time));
+            self.last_activity = latest;
+        }
+        self.scheduler
+            .set_playing(playing || self.session_playing, elapsed_ns(now));
+        self.scheduler.set_paused(paused);
+        let mode = self.scheduler.evaluate(elapsed_ns(now)).or_else(|| {
+            if self.scheduler.mode() == VerifyMode::Idle
+                && !self.boosted
+                && now >= self.next_idle_retry
+            {
+                Some(VerifyMode::Idle)
+            } else {
+                (activity_changed && self.scheduler.mode() == VerifyMode::Active)
+                    .then_some(VerifyMode::Active)
+            }
+        });
+        if mode == Some(VerifyMode::Idle) {
+            self.next_idle_retry = now + ACTIVE_FOR;
+        }
+        mode
+    }
+}
+
 fn monitor(
     child: &mut Child,
     partial: Option<&crate::PartialIndex>,
@@ -426,92 +763,171 @@ fn monitor(
         .ok_or_else(|| helper_error("stdout pipe is missing"))?;
     let (tx, rx) = std::sync::mpsc::channel();
     let reader = spawn_progress_reader(output, tx)?;
-    let mut track = None;
-    let mut diagnostic = None;
-    let mut status = None;
-    let start = Instant::now();
-    let mut scheduler = VerifyScheduler::default();
-    let mut last_activity = None;
-    let mut next_power_poll = start;
-    let mut partial_acc = crate::partial_protocol::PartialBatchAccumulator::new();
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(MediaError::Cancelled);
-        }
-        if status.is_none() {
-            status = child.try_wait().map_err(helper_error)?;
-        }
-        let now = Instant::now();
-        let elapsed_ns = |time: Instant| {
-            u64::try_from(time.saturating_duration_since(start).as_nanos()).unwrap_or(u64::MAX)
-        };
-        if now >= next_power_poll {
-            scheduler.set_power_source(crate::ffi::win::power_source());
-            next_power_poll = now + Duration::from_millis(500);
-        }
-        let (latest, playing) = activity.snapshot();
-        let activity_changed = latest != last_activity;
-        if activity_changed && let Some(time) = latest {
-            scheduler.note_activity(elapsed_ns(time));
-            last_activity = latest;
-        }
-        scheduler.set_playing(playing, elapsed_ns(now));
-        scheduler.set_paused(is_paused());
-        let mode = scheduler.evaluate(elapsed_ns(now)).or_else(|| {
-            (activity_changed && scheduler.mode() == VerifyMode::Active)
-                .then_some(VerifyMode::Active)
-        });
-        if let Some(mode) = mode
-            && status.is_none()
-            && let Err(e) = write_mode(&mut input, mode)
-            && e.kind() != std::io::ErrorKind::BrokenPipe
+    let result = (|| {
+        // BrokenPipe can accompany a useful startup diagnostic already on stdout.
+        if let Err(error) = input.write_all(&[START])
+            && error.kind() != io::ErrorKind::BrokenPipe
         {
-            return Err(helper_error(e));
+            return Err(helper_error(error));
         }
-        match rx.recv_timeout(POLL) {
-            Ok(Ok(line)) => {
-                if let Some(msg) = line.strip_prefix("error ") {
-                    diagnostic = Some(msg.to_owned());
-                } else if let Some(value) = line.strip_prefix("track ") {
-                    track = Some(value.parse().map_err(helper_error)?);
-                } else if line.starts_with(crate::partial_protocol::FRAMES_LINE_PREFIX) {
-                    let _trace = perf_metrics::frame_trace::span("worker.partial_index_merge");
-                    let (start_idx, batch) = crate::partial_protocol::decode_frame_batch(&line)
-                        .ok_or_else(|| helper_error("malformed frame prefix batch"))?;
-                    let start = partial_acc.len();
-                    if start_idx > start {
-                        return Err(helper_error("gap in decoded frame prefix"));
-                    }
-                    if partial_acc.ingest(start_idx, &batch)
-                        && let Some(target) = partial
-                    {
-                        partial_acc.append_into(target, start)?;
-                    }
-                } else if let Some(pair) = line.strip_prefix("progress ")
-                    && let Some((cur, total)) = pair.split_once(' ')
-                {
-                    on_progress(
-                        cur.parse().map_err(helper_error)?,
-                        total.parse().map_err(helper_error)?,
-                    );
-                }
+        let mut track = None;
+        let mut diagnostic = None;
+        let mut status = None;
+        let mut schedule = MonitorSchedule::new();
+        let mut partial_acc = crate::partial_protocol::PartialBatchAccumulator::new();
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(MediaError::Cancelled);
             }
-            Ok(Err(e)) => return Err(helper_error(e)),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            if status.is_none() {
+                status = child.try_wait().map_err(helper_error)?;
+            }
+            if let Some(mode) = schedule.next(activity, is_paused())
+                && status.is_none()
+                && let Err(e) = write_mode(&mut input, mode)
+                && e.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(helper_error(e));
+            }
+            match rx.recv_timeout(POLL) {
+                Ok(Ok(line)) => {
+                    if line == "boost 1" {
+                        schedule.boosted = true;
+                    } else if line == "boost 0" {
+                        schedule.boosted = false;
+                    } else if let Some(msg) = line.strip_prefix("error ") {
+                        diagnostic = Some(msg.to_owned());
+                    } else if let Some(value) = line.strip_prefix("track ") {
+                        track = Some(value.parse().map_err(helper_error)?);
+                    } else if line.starts_with(crate::partial_protocol::FRAMES_LINE_PREFIX) {
+                        ingest_partial_batch(&line, &mut partial_acc, partial)?;
+                    } else if let Some(pair) = line.strip_prefix("progress ")
+                        && let Some((cur, total)) = pair.split_once(' ')
+                    {
+                        on_progress(
+                            cur.parse().map_err(helper_error)?,
+                            total.parse().map_err(helper_error)?,
+                        );
+                    }
+                }
+                Ok(Err(e)) => return Err(helper_error(e)),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+        let status = match status {
+            Some(s) => s,
+            None => child.wait().map_err(helper_error)?,
+        };
+        if !status.success() {
+            return Err(helper_error(
+                diagnostic.unwrap_or_else(|| status.to_string()),
+            ));
+        }
+        track.ok_or_else(|| helper_error("helper did not return a video track"))
+    })();
+    drop(input);
+    if result.is_err() && !matches!(child.try_wait(), Ok(Some(_))) {
+        // Reap before joining the reader so cancellation can never leave it blocked.
+        if let Err(e) = child.kill() {
+            eprintln!("cannot terminate cancelled verifier: {e}");
+        }
+        if let Err(e) = child.wait() {
+            eprintln!("cannot reap cancelled verifier: {e}");
         }
     }
-    reader
+    let reader_result = reader
         .join()
-        .map_err(|_| helper_error("progress reader stopped unexpectedly"))?;
-    let status = match status {
-        Some(s) => s,
-        None => child.wait().map_err(helper_error)?,
+        .map_err(|_| helper_error("progress reader stopped unexpectedly"));
+    let track = result?;
+    reader_result?;
+    Ok(track)
+}
+
+#[cfg(test)]
+#[test]
+fn demand_tracks_waiters_without_an_exclusive_file_lock() {
+    let dir = std::env::temp_dir().join(format!("hlouis-demand-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let prefix = dir.join("index");
+    let name = cache_object(&prefix, "demand").unwrap();
+    let writer = wait_for_cache_writer(&prefix, "writer", &AtomicBool::new(false)).unwrap();
+    let demand = crate::ffi::win::named_marker(&name).unwrap();
+    let other_demand = crate::ffi::win::named_marker(&name).unwrap();
+    drop(demand);
+    assert!(crate::ffi::win::marker_exists(&name).unwrap());
+
+    let cancel = AtomicBool::new(false);
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            matches!(
+                wait_for_cache_writer(&prefix, "writer", &cancel),
+                Err(MediaError::Cancelled)
+            )
+        });
+        thread::sleep(POLL);
+        cancel.store(true, Ordering::Relaxed);
+        assert!(worker.join().unwrap());
+    });
+    drop((writer, other_demand));
+    assert!(!crate::ffi::win::marker_exists(&name).unwrap());
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn job_terminates_a_helper_when_its_editor_is_killed() {
+    use crate::ffi::win::{attach_verifier, process_start_time, verifier_job};
+    use std::ffi::OsString;
+    use std::fs;
+
+    let pid_file = std::env::temp_dir().join(format!("hlouis-job-{}.pid", std::process::id()));
+    let spawn = |mode, path: OsString| {
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "verify::job_terminates_a_helper_when_its_editor_is_killed",
+            ])
+            .env("HLOUIS_VERIFY_JOB_TEST", mode)
+            .env("HLOUIS_VERIFY_JOB_PID", path)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap()
     };
-    if !status.success() {
-        return Err(helper_error(
-            diagnostic.unwrap_or_else(|| status.to_string()),
-        ));
+    match std::env::var("HLOUIS_VERIFY_JOB_TEST").as_deref() {
+        Ok("helper") => thread::sleep(Duration::from_secs(30)),
+        Ok("editor") => {
+            let job = verifier_job().unwrap();
+            let child = ChildGuard(spawn("helper", OsString::new()));
+            attach_verifier(&job, &child.0).unwrap();
+            fs::write(
+                std::env::var_os("HLOUIS_VERIFY_JOB_PID").unwrap(),
+                child.0.id().to_le_bytes(),
+            )
+            .unwrap();
+            thread::sleep(Duration::from_secs(30));
+        }
+        _ => {
+            let mut editor = ChildGuard(spawn("editor", pid_file.clone().into_os_string()));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let helper_pid = loop {
+                if let Ok(bytes) = fs::read(&pid_file)
+                    && let Ok(bytes) = <[u8; 4]>::try_from(bytes)
+                {
+                    break u32::from_le_bytes(bytes);
+                }
+                assert!(Instant::now() < deadline, "editor did not attach helper");
+                thread::sleep(POLL);
+            };
+            let helper_start = process_start_time(helper_pid).unwrap().unwrap();
+            editor.0.kill().unwrap();
+            editor.0.wait().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while process_start_time(helper_pid).unwrap() == Some(helper_start) {
+                assert!(Instant::now() < deadline, "helper survived editor kill");
+                thread::sleep(POLL);
+            }
+            fs::remove_file(pid_file).unwrap();
+        }
     }
-    track.ok_or_else(|| helper_error("helper did not return a video track"))
 }

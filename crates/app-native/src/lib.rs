@@ -5,6 +5,7 @@
 mod audio;
 mod factory;
 mod fonts;
+mod gpu_preview;
 mod video;
 pub mod video_player;
 

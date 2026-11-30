@@ -210,6 +210,75 @@ Sustained Active verification took 3.47× as long on this trim. Idle throughput 
 
 Formatting, workspace Clippy with warnings denied, and the full workspace suite passed on Windows. The regressions cover pending subtitle redraw on pause and end, memory and file text amends, a missing subtitle file, same-position audio retry, speculative decode errors, odd 4:2:0 uploads, epoch ordering, command coalescing and the Active affinity limit.
 
+## Sol-6 concurrent Windows editors
+
+### Shared-state audit
+
+| Shared state | Windows behavior and findings |
+|---|---|
+| `%LOCALAPPDATA%\hlouis-sub-edit\bsindex` | **High, [UPGRADE]** Two cold editors could both verify and race to replace a published index. A per-content writer lock now covers the lookup, staging, validation and publication. A waiter can cancel or open the published index. The cache still uses content keys and its existing LRU limit. |
+| Index staging and stale sweep | **High, [UPGRADE]** The sweep only protected the current PID. It now checks the staging owner and the verifier PID before removing an old directory. The helper starts decoding after it joins the editor's job and records its PID in staging. |
+| Next-episode preindex | **Medium, [UPGRADE]** Preindex uses the same writer lock. A foreground opener signals demand so an already-running preindexer can finish even if its original window paused preindexing. |
+| Audio cache | **Medium, [UPGRADE]** Decoded PCM and waveform data are local to the instance. The shared temp directory formerly held PID-named spill files that could survive a kill. New spills use Windows delete-on-close handles. |
+| Settings and recent files | **High, [UPGRADE]** The editor's roaming `editor-settings.json` and the spike's `settings.json` were whole-file writes. Writes now merge changed fields against the instance's baseline under a short lock, then atomically replace the file. This includes independent entries in `recent_video_for_sub` and the recent-files preference. There is no separate recent-file list on disk. |
+| Autosave, backups and recovery | **High, [UPGRADE]** Windows previously tried to detect live editors with `tasklist` and did not record creation times. Process handles now check liveness and creation time. The Windows lock serializes competing opens and keeps secondary editors discoverable after the first exits. Each instance has its own autosave stem. A save detects an external replacement and lets the stale editor save its edits to another path. Last-good copies preserve the previous bytes under the canonical document's name. |
+| Verify helpers, scheduler and IPC | **High, [UPGRADE]** Helpers use per-child stdin/stdout pipes. A kill-on-close job now ties each verifier to its editor. The Windows session has one idle-boost mutex, and active playback suppresses boosts across editors. No listener port or named pipe is used. |
+| Logs | Process-local log ring and stderr. The profiling harness writes traces to an explicit path, so each measured process received a distinct filename. |
+| GPU and UI | **High, [UPGRADE]** Four-process traces showed the DX12 YUV upload spending up to 508 ms inside the foreground 1080p UI frame. A bounded upload worker now keeps the displayed output stable while preparing the next one. D3D11 lookahead refreshes DXGI headroom and scales with the number of decoders on that adapter. The second RGBA output shares the video inputs and pipeline. |
+
+### Measurement method
+
+The release `index_ui` processes used the same Look Back 4K, local TANK.CHAIR E08 and Fool Night E01 fixtures. Each group shared one isolated cache directory. The first process typed during its five seconds of playback, and the other processes played without typing. The 20,000-row edit script and DX12 on the Iris Xe adapter match the earlier probes. UI time measures the actual editor update in the harness. CPU is the editor's share of total logical capacity over playback. Private commit is the process peak through the playback window. GPU memory is sampled from Windows GPU Process Memory counters. Cold verification continues after playback and measures elapsed time from open. Look Back uses an existing verified index in the mixed runs to exercise hardware playback while the other episodes verify.
+
+The reproduced four-process stall before moving the upload off-thread was 82.838 ms p99 for TANK.CHAIR and 67.332 ms for Fool Night. Their longest UI frames spent 508 ms and 623 ms inside YUV upload. Those trials opened every file cold and typed in all four processes. The mixed trials below used warm Look Back and input in one process.
+
+| Editors | Instance | UI p50 / p99 (ms) | Playback CPU | Peak private (MiB) | Peak GPU dedicated / shared (MiB) | Verification |
+|---:|---|---:|---:|---:|---:|---:|
+| 1 | Look Back 4K, typing | 0.748 / 1.875 | 11.74% | 2,262 | 7.8 / 790.5 | Cached |
+| 1 | TANK.CHAIR 1080p, typing | 0.788 / 1.965 | 13.23% | 1,004 | 7.8 / 361.8 | 92.783 s |
+| 2 | Look Back 4K, typing | 0.979 / 4.230 | 11.17% | 2,316 | 7.8 / 839.3 | Cached |
+| 2 | TANK.CHAIR 1080p, playback | 0.876 / 1.812 | 6.76% | 1,022 | 7.8 / 327.6 | 97.562 s |
+| 4 | TANK.CHAIR 1080p, typing | 1.474 / 3.618 | 15.84% | 1,099 | 7.8 / 401.5 | 134.497 s |
+| 4 | Look Back 4K, playback A | 1.410 / 4.130 | 16.87% | 1,700 | 7.8 / 745.0 | Cached |
+| 4 | Fool Night 1080p, playback | 1.370 / 4.348 | 15.16% | 790 | 7.8 / 238.0 | 88.848 s |
+| 4 | Look Back 4K, playback B | 1.423 / 4.307 | 16.89% | 1,702 | 7.8 / 723.9 | Cached |
+| 4 cold | Look Back 4K, typing and writer | 1.239 / 7.171 | 21.36% | 1,500 | 7.8 / 72.9 | 782.174 s |
+| 4 cold | TANK.CHAIR 1080p, playback | 1.280 / 4.324 | 14.48% | 712 | 7.8 / 311.2 | 178.414 s |
+| 4 cold | Fool Night 1080p, playback | 1.330 / 5.875 | 13.81% | 861 | 7.8 / 262.0 | 109.603 s |
+| 4 cold | Look Back 4K, playback and waiter | 1.253 / 8.244 | 27.28% | 1,179 | 7.8 / 72.9 | Reused at 782.239 s |
+
+The typing samples meet the Sol-4b p99 budgets of 40 ms at 4K and 12 ms at 1080p. For reference, the Sol-4b single-instance medians were 0.899 / 4.227 ms on Look Back and 0.895 / 1.763 ms on the local E08. They used cold indexing. In three matched single-editor E08 runs with DX12 and a fresh index cache each time, the before/after medians moved from 0.895 / 8.641 ms to 0.787 / 2.036 ms. The largest UI frame across those runs fell from 351.820 ms to 4.311 ms.
+
+During the four-editor idle verification phase, one helper had Below Normal priority from the boost and the other stayed in background mode. The second helper took the boost after the first finished. The cold Look Back pair produced one 741,898-byte index and cleaned up its staging directory. The two elapsed-from-open times differed by 65 ms. A subsequent warm probe reopened that index and reached the first frame in 0.766 s. Packet timing in the cold cohort arrived around 34 s, after the five-second playback sample, so that cold playback mostly exercised software preview.
+
+### Windows correctness checks
+
+- Two actual editor executables opened the same ASS and the Look Back video from a cold shared cache. The test passed with the 30.28-second trim and the full file. Each editor wrote a distinct PID and creation-time marker. One editor owned the active verification stage. After its process was killed, its helper exited and the surviving editor acquired the writer lock. The survivor's helper also exited after its editor was killed.
+- The two-editor controller test saw the secondary notice, saved independent autosaves and verified that saving from a stale window preserves the first window's file. Saving under a separate name retained the second window's edits. The canonical last-good backup contained the original bytes.
+- Two settings writer processes published independent fields while a reader parsed the file repeatedly and held the original file open. Both fields and an unknown setting survived. The reader holding the old handle read the original complete JSON.
+- The media integration harness starts real verifier processes on a shared cache and validates the completed index in both editors. It runs the stale sweep during verification with a zero age threshold. The Windows job test kills the owning editor process and waits for its helper to exit.
+- `cargo fmt --all --check`, `cargo clippy --offline --workspace --all-targets -j 2 -- -D warnings`, and `cargo test --offline --workspace -j 2 --no-fail-fast` passed on Windows. The workspace tests include frame-check, the audio spill kill test and the GPU output pixel check.
+
+With the native bundle on `PATH`, run `tools/windows-multi-instance-smoke.ps1 -Video $lookBack` against the current debug editor to repeat the real-process kill and takeover check.
+
+### Open issues
+
+- [UPGRADE] The new UI frame timings cover editor updates. A four-editor YUV upload still spent up to 755 ms off the UI thread on this adapter. Playback delivery, compositor present latency and the effect on dropped frames need measurement in foreground windows.
+- [UPGRADE] Warm Look Back's first video improved from 0.836 s to 0.685 s in a separate three-pair single-editor run. The mixed run took 0.735 s alone, 1.003 s with two editors, and 1.563–1.715 s with four. Private commit exceeds the project's 1080p playing-memory budget in these harness runs. The second output costs one RGBA surface per active decoder, up to about 32 MiB at 4K. The new lookahead cap reduces future-frame storage under shared decode.
+- [UPGRADE] Three-run quiet owner-PC acceptance and matching multi-instance Aegisub 3.5.1 measurements remain open. The contention cohorts provide one release observation per row.
+
+To repeat the mixed runs, seed a fresh shared `LOCALAPPDATA` with the verified Look Back index only. Launch `index_ui` once per file with `--gpu` and separate stdout, stderr and trace destinations. Pass `--activity-preview` to the typing process and `--observe-playback` to the others. Add `--warm` for Look Back and `--continue-verification` for the cold episodes. For the four-editor cold run, use an empty cache and `--continue-verification` in every process. While playback runs, sample the per-PID `\GPU Process Memory(*)\Dedicated Usage` and `\GPU Process Memory(*)\Shared Usage` counters. Sum across adapters for each PID before calculating peaks.
+
+## Sol-6b Windows review fixes
+
+Single-instance play+type probe (`index_ui --gpu --warm --activity-preview`, 35 s clip, Iris Xe), before (3 runs) vs after (1 run): UI p50 0.75–0.91 ms vs 0.65 ms; p99 1.78–2.33 ms vs 2.40 ms (one 19.8 ms outlier frame); first frame 237 ms vs 232 ms; private commit peak 1888–1932 MiB vs 1396 MiB. The 4K memory check and the two-instance run were not re-measured.
+
+- [UPGRADE] A lone GPU preview uploads and converts in the UI update that consumes the decoded frame. It uses one RGBA8 output. Concurrent previews keep the background upload path. Pending and in-flight uploads hold slots in the three-frame transport budget, and transport requests coalesce while the budget is full. Seek and playback request IDs prevent an older decode or upload from replacing the requested frame. Closing the preview joins the upload worker and releases its textures.
+- [UPGRADE] Every video stop path clears the Windows playback marker. A verifier queries for other editors only while its own editor is stopped, and stops retrying the idle command after the helper acknowledges the boost. The thread owning the boost mutex releases it. The parent starts draining diagnostics before it starts the helper. When job assignment fails, control-pipe EOF cancels the helper at its next cancellation check.
+- [UPGRADE] Named Windows objects replace the index writer and demand lock files. Waiting for the writer remains cancellable. The sweep skips entries Windows is still sharing or deleting and retires idle legacy lock files. Staging ownership and autosave recovery check both PID and Windows process creation time. The helper publishes its identity by rename. Repairing a cache keeps valid selected audio and removes stale sibling indexes under the writer locks. [Windows process query APIs](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes)
+- [UPGRADE] Software fallback and D3D11 errors release the adapter's decoder slot. A lone decoder checks one peer marker per budget refresh. Shared lookahead divides bytes after multiplication and checks dimensions before computing the size.
+- [UPGRADE] A failed editor settings load leaves persistence unbound. The spike retains its last successful baseline so the next save still includes the pending toggle.
+
 ## Reproduce
 
 Use the pinned Windows native bundle, prepend its `bin` to `PATH`, and set `HLOUIS_NATIVE_DIR`, checkout-local `CARGO_TARGET_DIR`, and `CARGO_INCREMENTAL=0`. Set `HLOUIS_FFMPEG` and `HLOUIS_FFPROBE` to the bundle's tools for the generated media tests. Keep `TEMP` and `LOCALAPPDATA` inside the checkout for isolated runs.

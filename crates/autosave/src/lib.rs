@@ -11,10 +11,14 @@
 //! - Session locks record PID + process start time so crashed/killed instances are distinguished
 //!   from live instances even across PID reuse.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use std::borrow::Cow;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod ffi;
+
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
@@ -111,7 +115,19 @@ impl AutosaveConfig {
 /// basename in different directories never collide in the autosave directory.
 #[must_use]
 pub fn canonical_path_hash(path: &Path) -> u64 {
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| {
+        if let (Some(parent), Some(file_name)) = (path.parent(), path.file_name()) {
+            let parent_dir = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            if let Ok(canon_parent) = fs::canonicalize(parent_dir) {
+                return canon_parent.join(file_name);
+            }
+        }
+        path.to_path_buf()
+    });
     let lossy = canonical.to_string_lossy();
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in lossy.bytes() {
@@ -160,7 +176,7 @@ pub enum LockStatus {
     /// No lock file exists on disk.
     Absent,
     /// A lock file exists, but its owner process has exited (or PID was recycled) or the file is
-    /// corrupted — indicating an unclean shutdown / crash.
+    /// corrupted â€” indicating an unclean shutdown / crash.
     Stale,
     /// A lock file exists and its owner process is confirmed alive.
     Live { pid: u32, start_time: Option<u64> },
@@ -182,10 +198,20 @@ pub fn process_start_time(pid: u32) -> Option<u64> {
         let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         let rparen = stat.rfind(')')?;
         let rest = stat.get(rparen + 1..)?;
-        // Field 22 in /proc/<pid>/stat is starttime; after `)` (field 2), index 19 is field 22.
-        rest.split_ascii_whitespace().nth(19)?.parse::<u64>().ok()
+        let mut fields = rest.split_ascii_whitespace();
+        // Field 3 (index 0 after `)`) is process state; treat zombie/dead as not alive.
+        if matches!(fields.next(), Some("Z" | "X" | "x")) {
+            return None;
+        }
+        // Field 22 is starttime; after consuming field 3, index 18 is field 22.
+        fields.nth(18)?.parse::<u64>().ok()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        // A missing or inaccessible process has no usable start-time token.
+        ffi::live_start_time(pid).ok().flatten()
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = pid;
         None
@@ -218,20 +244,10 @@ pub fn is_process_alive(pid: u32, expected_start_time: Option<u64>) -> bool {
     }
     #[cfg(windows)]
     {
-        let _ = expected_start_time;
-        if pid == std::process::id() {
-            return true;
-        }
-        std::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
-            .output()
-            .is_ok_and(|out| {
-                if !out.status.success() {
-                    return false;
-                }
-                let text = String::from_utf8_lossy(&out.stdout);
-                text.contains(&format!("\"{pid}\""))
-            })
+        ffi::live_start_time(pid).is_ok_and(|actual| {
+            actual
+                .is_some_and(|actual| expected_start_time.is_none_or(|expected| expected == actual))
+        })
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -313,9 +329,10 @@ pub fn remove_lock_file_if_owned(lock_path: &Path, owner: &LockOwner) -> std::io
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    if let Some(on_disk) = parse_lock_owner(&content)
-        && (on_disk.pid != owner.pid || on_disk.start_time != owner.start_time)
-    {
+    let Some(on_disk) = parse_lock_owner(&content) else {
+        return Ok(());
+    };
+    if on_disk.pid != owner.pid || on_disk.start_time != owner.start_time {
         return Ok(());
     }
     match fs::remove_file(lock_path) {
@@ -472,6 +489,7 @@ pub fn create_autobackup(saved_file: &Path, backup_dir: &Path) -> Result<PathBuf
 pub struct SessionLock {
     lock_path: PathBuf,
     owner: Option<LockOwner>,
+    secondary: Option<(PathBuf, LockOwner)>,
     other_live_pid: Option<u32>,
     had_stale_lock: bool,
     autosave_stem: String,
@@ -497,49 +515,48 @@ impl SessionLock {
         let safe_stem = sanitize_stem(doc_stem);
         let lock_path = autosave_dir.join(format!("{safe_stem}.session.lock"));
 
-        match inspect_lock_file(&lock_path) {
-            LockStatus::Live { pid, .. } => {
-                let seq = INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
-                let cur_pid = std::process::id();
-                let isolated_stem = format!("{safe_stem}.p{cur_pid}-{seq}");
-                Ok((
-                    Self {
-                        lock_path,
-                        owner: None,
-                        other_live_pid: Some(pid),
-                        had_stale_lock: false,
-                        autosave_stem: isolated_stem,
-                    },
-                    false,
-                ))
-            }
-            LockStatus::Stale => {
-                let owner = write_lock_file(&lock_path)?;
-                Ok((
-                    Self {
-                        lock_path,
-                        owner: Some(owner),
-                        other_live_pid: None,
-                        had_stale_lock: true,
-                        autosave_stem: safe_stem.into_owned(),
-                    },
-                    true,
-                ))
-            }
-            LockStatus::Absent => {
-                let owner = write_lock_file(&lock_path)?;
-                Ok((
-                    Self {
-                        lock_path,
-                        owner: Some(owner),
-                        other_live_pid: None,
-                        had_stale_lock: false,
-                        autosave_stem: safe_stem.into_owned(),
-                    },
-                    false,
-                ))
-            }
+        // Serialize check, secondary scan, and marker publish across concurrent processes.
+        let _guard = lock_session_guard(&lock_path)?;
+
+        let status = inspect_lock_file(&lock_path);
+        let primary_live_pid = match status {
+            LockStatus::Live { pid, .. } => Some(pid),
+            _ => None,
+        };
+        let (secondary_live_pid, had_stale_secondary) =
+            inspect_secondary_markers(autosave_dir, &safe_stem)?;
+        let live_pid = primary_live_pid.or(secondary_live_pid);
+        if let Some(pid) = live_pid {
+            let seq = INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let cur_pid = std::process::id();
+            let isolated_stem = format!("{safe_stem}.p{cur_pid}-{seq}");
+            let sec_path = autosave_dir.join(format!("{isolated_stem}.session.lock"));
+            let sec_owner = write_lock_file(&sec_path)?;
+            return Ok((
+                Self {
+                    lock_path,
+                    owner: None,
+                    secondary: Some((sec_path, sec_owner)),
+                    other_live_pid: Some(pid),
+                    had_stale_lock: false,
+                    autosave_stem: isolated_stem,
+                },
+                false,
+            ));
         }
+        let had_stale_lock = status == LockStatus::Stale || had_stale_secondary;
+        let owner = write_lock_file(&lock_path)?;
+        Ok((
+            Self {
+                lock_path,
+                owner: Some(owner),
+                secondary: None,
+                other_live_pid: None,
+                had_stale_lock,
+                autosave_stem: safe_stem.into_owned(),
+            },
+            had_stale_lock,
+        ))
     }
 
     /// Acquires a path-namespaced session lock for `doc_path` (using [`namespaced_doc_stem`]).
@@ -589,16 +606,90 @@ impl SessionLock {
 
 impl Drop for SessionLock {
     fn drop(&mut self) {
-        let Some(ref owner) = self.owner else {
+        let lock = self
+            .owner
+            .as_ref()
+            .map(|owner| (&self.lock_path, owner))
+            .or_else(|| self.secondary.as_ref().map(|(path, owner)| (path, owner)));
+        let Some((path, owner)) = lock else {
             return;
         };
-        if let Err(e) = remove_lock_file_if_owned(&self.lock_path, owner) {
+        let _guard = lock_session_guard(&self.lock_path).ok();
+        if let Err(e) = remove_lock_file_if_owned(path, owner) {
             eprintln!(
                 "autosave: could not remove session lock {}: {e}",
-                self.lock_path.display()
+                path.display()
             );
         }
     }
+}
+
+fn lock_session_guard(lock_path: &Path) -> Result<fs::File, AutosaveError> {
+    let guard_path = lock_path.with_extension("guard");
+    let guard = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&guard_path)
+        .map_err(|e| classify_io_err(guard_path.clone(), e))?;
+    guard.lock().map_err(|e| classify_io_err(guard_path, e))?;
+    Ok(guard)
+}
+
+fn inspect_secondary_markers(dir: &Path, stem: &str) -> Result<(Option<u32>, bool), AutosaveError> {
+    let mut live_pid = None;
+    let mut had_stale = false;
+    let mut stale_markers: Vec<(String, PathBuf)> = Vec::new();
+    let mut autosave_names: Vec<String> = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|e| classify_io_err(dir.to_path_buf(), e))? {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            continue;
+        };
+        if is_secondary_marker(name, stem) {
+            match inspect_lock_file(&entry.path()) {
+                LockStatus::Live { pid, .. } => {
+                    live_pid.get_or_insert(pid);
+                }
+                LockStatus::Stale => {
+                    had_stale = true;
+                    if let Some(sec_stem) = name.strip_suffix(".session.lock") {
+                        stale_markers.push((format!("{sec_stem}.AUTOSAVE."), entry.path()));
+                    }
+                }
+                LockStatus::Absent => {}
+            }
+        } else if name.contains(".AUTOSAVE.") {
+            autosave_names.push(name.to_owned());
+        }
+    }
+    // Prune stale secondary markers that have no remaining autosaves so they never accumulate.
+    for (prefix, path) in stale_markers {
+        if !autosave_names.iter().any(|n| n.starts_with(&prefix)) {
+            let _ = fs::remove_file(path);
+        }
+    }
+    Ok((live_pid, had_stale))
+}
+
+fn is_secondary_marker(name: &str, stem: &str) -> bool {
+    name.strip_prefix(stem)
+        .and_then(|name| name.strip_prefix(".p"))
+        .and_then(|name| name.strip_suffix(".session.lock"))
+        .is_some_and(is_instance_tag)
+}
+
+fn crashed_secondary_snapshot(name: &str, stem: Option<&str>, dir: &Path) -> bool {
+    let Some(((snapshot, _), stem)) = name.rsplit_once(".AUTOSAVE.").zip(stem) else {
+        return false;
+    };
+    let marker = format!("{snapshot}.session.lock");
+    is_secondary_marker(&marker, stem)
+        && matches!(inspect_lock_file(&dir.join(marker)), LockStatus::Stale)
 }
 
 /// Candidate autosave file discovered for crash recovery.
@@ -615,7 +706,7 @@ pub struct RecoveryReport {
     pub unclean_shutdown_detected: bool,
     /// PID of another live instance currently holding a lock on this document, if any.
     pub locked_by_live_pid: Option<u32>,
-    /// Valid autosave files newer than `saved_file` (sorted newest-first), ignoring `.tmp-*` files.
+    /// Valid autosaves, including older snapshots of a crashed secondary window, newest first.
     pub candidates: Vec<RecoveryCandidate>,
     /// Human-readable reasons for autosave files that could not be inspected (never silently skipped),
     /// plus a note when the saved file's modification time could not be read.
@@ -633,12 +724,15 @@ fn matches_autosave_stem(file_name: &str, base_stem: &str) -> bool {
     }
     if let Some(after_p) = rest.strip_prefix(".p")
         && let Some((tag, _)) = after_p.split_once(".AUTOSAVE.")
-        && !tag.is_empty()
-        && tag.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+        && is_instance_tag(tag)
     {
         return true;
     }
     false
+}
+
+fn is_instance_tag(tag: &str) -> bool {
+    !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_digit() || b == b'-')
 }
 
 fn inspect_recovery_locks(
@@ -666,6 +760,37 @@ fn inspect_recovery_locks(
     (unclean_shutdown_detected, locked_by_live_pid)
 }
 
+fn snapshot_mtime(
+    entry: &fs::DirEntry,
+    path: &Path,
+    warnings: &mut Vec<String>,
+) -> Option<SystemTime> {
+    let meta = match entry.metadata() {
+        Ok(m) => m,
+        Err(e) => {
+            warnings.push(format!(
+                "could not inspect autosave {} ({e})",
+                path.display()
+            ));
+            return None;
+        }
+    };
+    if meta.len() == 0 {
+        warnings.push(format!("ignored empty autosave {}", path.display()));
+        return None;
+    }
+    match meta.modified() {
+        Ok(t) => Some(t),
+        Err(e) => {
+            warnings.push(format!(
+                "could not inspect autosave {} ({e}); it was not offered for recovery",
+                path.display()
+            ));
+            None
+        }
+    }
+}
+
 /// Scans `autosave_dir` for autosaves matching `doc_stem` (and, when `saved_file` is `Some`, its
 /// path-namespaced stem as well as legacy `<stem>.AUTOSAVE.<ts>.ass` names) that are newer than
 /// `saved_file` (or all valid autosaves if `saved_file` is `None` or missing).
@@ -679,7 +804,7 @@ pub fn discover_recoveries(
 ) -> Result<RecoveryReport, AutosaveError> {
     let legacy_stem = sanitize_stem(doc_stem);
     let namespaced_stem = saved_file.map(|p| namespaced_doc_stem(Some(p), doc_stem));
-    let (unclean_shutdown_detected, locked_by_live_pid) =
+    let (mut unclean_shutdown_detected, mut locked_by_live_pid) =
         inspect_recovery_locks(autosave_dir, namespaced_stem.as_deref(), &legacy_stem);
 
     if !autosave_dir.exists() {
@@ -723,6 +848,19 @@ pub fn discover_recoveries(
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
+        if namespaced_stem
+            .as_deref()
+            .is_some_and(|stem| is_secondary_marker(name, stem))
+        {
+            match inspect_lock_file(&path) {
+                LockStatus::Stale => unclean_shutdown_detected = true,
+                LockStatus::Live { pid, .. } => {
+                    locked_by_live_pid.get_or_insert(pid);
+                }
+                LockStatus::Absent => {}
+            }
+            continue;
+        }
         if name.starts_with('.')
             || !Path::new(name)
                 .extension()
@@ -737,31 +875,12 @@ pub fn discover_recoveries(
         if !matches {
             continue;
         }
-        let meta = match entry.metadata() {
-            Ok(m) => m,
-            Err(e) => {
-                warnings.push(format!(
-                    "could not inspect autosave {} ({e})",
-                    path.display()
-                ));
-                continue;
-            }
-        };
-        if meta.len() == 0 {
-            warnings.push(format!("ignored empty autosave {}", path.display()));
+        let Some(mtime) = snapshot_mtime(&entry, &path, &mut warnings) else {
             continue;
-        }
-        let mtime = match meta.modified() {
-            Ok(t) => t,
-            Err(e) => {
-                warnings.push(format!(
-                    "could not inspect autosave {} ({e}); it was not offered for recovery",
-                    path.display()
-                ));
-                continue;
-            }
         };
-        if saved_mtime.is_none_or(|sm| mtime > sm) {
+        if saved_mtime.is_none_or(|sm| mtime > sm)
+            || crashed_secondary_snapshot(name, namespaced_stem.as_deref(), autosave_dir)
+        {
             candidates.push(RecoveryCandidate {
                 path,
                 modified: mtime,
@@ -1314,6 +1433,39 @@ mod tests {
         assert_ne!(report.candidates.len(), 0);
         let newest = fs::read_to_string(&report.candidates[0].path).expect("read newest");
         assert_eq!(newest, "snapshot-99999");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn canonical_path_hash_matches_before_and_after_file_creation() {
+        let base = temp_test_dir("canon_new");
+        let new_file = base.join("brand_new.ass");
+        let before = canonical_path_hash(&new_file);
+        write_atomic(&new_file, b"hello").expect("create");
+        let after = canonical_path_hash(&new_file);
+        assert_eq!(before, after);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn acquire_detects_crashed_secondary_and_prunes_orphan_stale_secondary_marker() {
+        let base = temp_test_dir("stale_sec");
+        let dir = base.join("autosave");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let stale_sec = dir.join("ep09.p999999999-1.session.lock");
+        write_atomic(&stale_sec, b"pid=999999999\nstart_time=1\nts=1\n").expect("write stale");
+
+        let (lock, had_stale) = SessionLock::acquire(&dir, "ep09").expect("acquire");
+        assert!(lock.is_primary_owner());
+        assert!(
+            had_stale,
+            "reopening after secondary crash must report stale"
+        );
+        assert!(
+            !stale_sec.exists(),
+            "orphan stale secondary marker with no autosave must be pruned"
+        );
+        drop(lock);
         let _ = fs::remove_dir_all(&base);
     }
 }

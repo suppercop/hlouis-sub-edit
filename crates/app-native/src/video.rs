@@ -1,6 +1,7 @@
 //! [`NativeVideo`]: asynchronous `VideoProvider` over the background video worker
 //! (`BestSource` with instant fast-open, FFMS2 fallback, libass compositing).
 
+use crate::gpu_preview::GpuPreview;
 use crate::video_player::{PlaybackDrive, PlayerCmd, PlayerEvent, ReadyFrame, VideoPlayerHandle};
 use app_core::media::{MediaEvent, VideoMeta, VideoProvider};
 use app_core::transport::timecodes_for;
@@ -48,65 +49,12 @@ pub struct NativeVideo {
     latest: Option<ReadyFrame>,
     gpu: Option<GpuPreview>,
     revision: u64,
+    frame_request: u64,
     playing: bool,
     last_pct: i64,
     last_ass_error: Option<String>,
     subtitle_epoch: Option<u64>,
     playback_snapshot: bool,
-}
-
-struct GpuPreview {
-    state: egui_wgpu::RenderState,
-    texture: Option<(render::yuv::VideoTexture, egui::TextureId)>,
-}
-
-impl GpuPreview {
-    fn upload(&mut self, frame: &ReadyFrame) {
-        let Some(yuv) = &frame.yuv else { return };
-        let _trace = perf_metrics::frame_trace::span("ui.yuv_upload");
-        let state = &self.state;
-        if !self
-            .texture
-            .as_ref()
-            .is_some_and(|(tex, _)| tex.matches(frame.width, frame.height, yuv.depth))
-        {
-            let texture =
-                render::yuv::VideoTexture::new(&state.device, frame.width, frame.height, yuv.depth);
-            let view = texture
-                .output()
-                .create_view(&egui_wgpu::wgpu::TextureViewDescriptor::default());
-            let mut renderer = state.renderer.write();
-            if let Some((_, id)) = self.texture.take() {
-                renderer.free_texture(&id);
-            }
-            let id = renderer.register_native_texture(
-                &state.device,
-                &view,
-                egui_wgpu::wgpu::FilterMode::Linear,
-            );
-            self.texture = Some((texture, id));
-        }
-        if let Some((texture, _)) = &mut self.texture {
-            let len_y = yuv.strides[0] as usize * frame.height as usize;
-            let (luma, chroma) = frame.rgba.split_at(len_y);
-            texture.upload(
-                &state.device,
-                &state.queue,
-                [luma, chroma],
-                yuv.strides,
-                yuv.overlay.as_ref(),
-                yuv.color,
-            );
-        }
-    }
-}
-
-impl Drop for GpuPreview {
-    fn drop(&mut self) {
-        if let Some((_, id)) = self.texture.take() {
-            self.state.renderer.write().free_texture(&id);
-        }
-    }
 }
 
 fn meta_from(info: &VideoInfo) -> Option<VideoMeta> {
@@ -151,6 +99,10 @@ impl NativeVideo {
         instant_open: bool,
         index_preferences: (bool, u64),
     ) -> Result<Self, String> {
+        let gpu = gpu
+            .map(|state| GpuPreview::new(state, ctx.clone()))
+            .transpose()
+            .map_err(|e| format!("could not start GPU preview: {e}"))?;
         let handle = VideoPlayerHandle::spawn_inner(
             ass_text,
             index_preferences.0,
@@ -173,11 +125,9 @@ impl NativeVideo {
             timecodes,
             keyframes: Vec::new(),
             latest: None,
-            gpu: gpu.map(|state| GpuPreview {
-                state,
-                texture: None,
-            }),
+            gpu,
             revision: 0,
+            frame_request: 0,
             playing: false,
             last_pct: -100,
             last_ass_error: None,
@@ -187,11 +137,94 @@ impl NativeVideo {
     }
 
     fn adopt_frame(&mut self, frame: ReadyFrame) {
-        self.handle.release_frame_slots(1);
         if let Some(buffer) = self.latest.replace(frame).and_then(ReadyFrame::into_buffer) {
             self.handle.recycle_buffer(buffer);
         }
         self.revision += 1;
+    }
+
+    fn recycle_frame(&self, frame: ReadyFrame) {
+        if let Some(buffer) = frame.into_buffer() {
+            self.handle.recycle_buffer(buffer);
+        }
+    }
+
+    fn finish_frame(&mut self, frame: ReadyFrame, show: bool) {
+        self.handle.release_frame_slots(1);
+        if show {
+            self.adopt_frame(frame);
+        } else {
+            self.recycle_frame(frame);
+        }
+    }
+
+    fn invalidate_gpu_frames(&mut self, hide: bool) {
+        if let Some(frame) = self.gpu.as_mut().and_then(|gpu| gpu.invalidate(hide)) {
+            self.finish_frame(frame, false);
+        }
+    }
+
+    fn queue_frame(&mut self, frame: ReadyFrame) {
+        if frame.request != self.frame_request {
+            self.finish_frame(frame, false);
+        } else if frame.yuv.is_some()
+            && let Some(gpu) = &mut self.gpu
+        {
+            if let Some((frame, current)) = gpu.submit(frame) {
+                self.finish_frame(frame, current);
+            }
+        } else {
+            self.invalidate_gpu_frames(true);
+            self.finish_frame(frame, true);
+        }
+    }
+
+    fn adopt_uploaded_frame(&mut self) {
+        if let Some((frame, current)) = self
+            .gpu
+            .as_mut()
+            .and_then(|gpu| gpu.take_completed(self.frame_request))
+        {
+            self.finish_frame(frame, current);
+        }
+    }
+
+    fn send_frame_request(&mut self, target: u32, playback: bool) {
+        let request = self.frame_request.wrapping_add(1);
+        if self
+            .handle
+            .send(PlayerCmd::RequestFrame {
+                target: target as usize,
+                playback,
+                request,
+            })
+            .is_ok()
+        {
+            self.frame_request = request;
+            self.invalidate_gpu_frames(false);
+        }
+    }
+
+    fn report_exact_indexing(
+        &mut self,
+        phase: IndexPhase,
+        fraction: f32,
+        eta_secs: Option<u64>,
+        out: &mut Vec<MediaEvent>,
+    ) {
+        #[allow(clippy::cast_possible_truncation)]
+        let pct = (fraction * 100.0) as i64;
+        if pct - self.last_pct >= 5 || pct < self.last_pct {
+            self.last_pct = pct;
+            let what = match phase {
+                IndexPhase::Video => "video",
+                IndexPhase::Audio => "audio",
+            };
+            let eta = eta_secs.map_or(String::new(), |s| format!(", ETA {s} s"));
+            out.push(MediaEvent::Status(format!(
+                "Frame-exact {what} index {pct}%{eta}"
+            )));
+        }
     }
 
     fn adopt(&mut self, info: &VideoInfo) -> Option<VideoMeta> {
@@ -212,6 +245,7 @@ impl NativeVideo {
         out: &mut Vec<MediaEvent>,
     ) {
         if let Some(meta) = self.adopt(info) {
+            self.invalidate_gpu_frames(false);
             // Keep the existing pixels while the decoder confirms the frame on the new timeline.
             if let Some(frame) = &mut self.latest {
                 frame.exact = false;
@@ -268,21 +302,17 @@ impl VideoProvider for NativeVideo {
     }
     fn frame_texture(&self, _frame: u32) -> Option<egui::TextureId> {
         self.latest.as_ref()?.yuv.as_ref()?;
-        self.gpu.as_ref()?.texture.as_ref().map(|(_, id)| *id)
+        self.gpu.as_ref()?.visible
     }
 
     fn revision(&self, _frame: u32) -> u64 {
         self.revision
     }
     fn request_frame(&mut self, frame: u32) {
-        let _ = self.handle.send(PlayerCmd::SeekFrame(frame as usize));
+        self.send_frame_request(frame, false);
     }
     fn request_playback_frame(&mut self, frame: u32) {
-        if self.gpu.is_some() {
-            let _ = self.handle.send(PlayerCmd::PlaybackFrame(frame as usize));
-        } else {
-            self.request_frame(frame);
-        }
+        self.send_frame_request(frame, self.gpu.is_some());
     }
     fn set_subtitles(&mut self, ass_text: String) {
         if self.handle.send(PlayerCmd::LoadAssMemory(ass_text)).is_ok() {
@@ -333,8 +363,8 @@ impl VideoProvider for NativeVideo {
         self.subtitle_epoch.unwrap_or(0)
     }
     fn poll(&mut self, out: &mut Vec<MediaEvent>) {
-        let previous_revision = self.revision;
-        for evt in self.handle.drain_events() {
+        let mut events = self.handle.drain_events().into_iter().peekable();
+        while let Some(evt) = events.next() {
             match evt {
                 PlayerEvent::IndexingProgress { current, total } => {
                     if total > 0 {
@@ -381,19 +411,7 @@ impl VideoProvider for NativeVideo {
                     fraction,
                     eta_secs,
                 } => {
-                    #[allow(clippy::cast_possible_truncation)]
-                    let pct = (fraction * 100.0) as i64;
-                    if pct - self.last_pct >= 5 || pct < self.last_pct {
-                        self.last_pct = pct;
-                        let what = match phase {
-                            IndexPhase::Video => "video",
-                            IndexPhase::Audio => "audio",
-                        };
-                        let eta = eta_secs.map_or(String::new(), |s| format!(", ETA {s} s"));
-                        out.push(MediaEvent::Status(format!(
-                            "Frame-exact {what} index {pct}%{eta}"
-                        )));
-                    }
+                    self.report_exact_indexing(phase, fraction, eta_secs, out);
                 }
                 PlayerEvent::ExactAudioReady => self.gate.set(GateState::Ready),
                 PlayerEvent::ExactAudioFailed(msg) => {
@@ -413,7 +431,21 @@ impl VideoProvider for NativeVideo {
                     }
                 }
                 PlayerEvent::PlaybackEnded => {}
-                PlayerEvent::Frame(frame) => self.adopt_frame(frame),
+                PlayerEvent::Frame(frame) => {
+                    // The packet-map handoff queues its newly mapped hardware frame just
+                    // before the metadata. Refine first so that frame stays current.
+                    if let Some(PlayerEvent::PacketReady { info, position }) =
+                        events.next_if(|event| matches!(event, PlayerEvent::PacketReady { .. }))
+                    {
+                        self.refine(&info, Some(position), false, out);
+                    }
+                    if matches!(events.peek(), Some(PlayerEvent::Frame(next)) if next.request == frame.request)
+                    {
+                        self.finish_frame(frame, false);
+                    } else {
+                        self.queue_frame(frame);
+                    }
+                }
                 PlayerEvent::AssError(e) => {
                     if self.last_ass_error.as_deref() != Some(e.as_str()) {
                         out.push(MediaEvent::Error(format!("Subtitle rendering: {e}")));
@@ -423,17 +455,49 @@ impl VideoProvider for NativeVideo {
                 PlayerEvent::Error(e) => out.push(MediaEvent::Error(e)),
             }
         }
-        if self.revision != previous_revision
-            && let (Some(gpu), Some(frame)) = (&mut self.gpu, &self.latest)
-        {
-            gpu.upload(frame);
-        }
+        self.adopt_uploaded_frame();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn late_decodes_cannot_replace_the_frame_after_a_seek() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut provider = NativeVideo::open(
+            &dir.path().join("missing.mkv"),
+            &egui::Context::default(),
+            String::new(),
+            Arc::default(),
+        )
+        .unwrap();
+        let decoded = |frame_index, request| ReadyFrame {
+            generation: request,
+            request,
+            frame_index,
+            pts_ms: 0,
+            source_pts: None,
+            exact: true,
+            width: 1,
+            height: 1,
+            rgba: vec![0; 4],
+            preview_image: None,
+            yuv: None,
+            decode_ms: 0.0,
+            render_ms: 0.0,
+        };
+        provider.queue_frame(decoded(1, 0));
+        provider.request_frame(50);
+        provider.queue_frame(decoded(2, 0));
+        assert!(provider.presented_frame_exact(1));
+        provider.request_playback_frame(51);
+        provider.queue_frame(decoded(50, 1));
+        assert!(provider.presented_frame_exact(1));
+        provider.queue_frame(decoded(51, 2));
+        assert!(provider.presented_frame_exact(51));
+    }
 
     #[test]
     fn subtitle_updates_share_an_epoch_and_replace_non_script_snapshots() {

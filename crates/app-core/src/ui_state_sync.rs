@@ -7,9 +7,9 @@
 use crate::EditorApp;
 use dialogs_model::DialogsState;
 use edit_ops::SortKey;
-use std::fs;
-use std::path::PathBuf;
-use std::sync::mpsc;
+use settings::{AppSettings, SettingsError, merge_settings_file};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use ui_dialogs_extra::{ExportFormat, FramerateTransformMode};
@@ -48,43 +48,158 @@ pub(crate) struct UiStatePersistence {
     last_fingerprint: Option<u64>,
     last_poll_ns: u64,
     dirty_since: Option<DebounceStamp>,
-    writer_tx: Option<mpsc::Sender<(PathBuf, String)>>,
+    baseline: Option<Box<AppSettings>>,
+    writer: Option<SettingsWriter>,
+}
+
+struct SaveRequest {
+    settings: Box<AppSettings>,
+    finished: Option<mpsc::Sender<Result<(), SettingsError>>>,
+}
+
+#[derive(Debug)]
+struct SettingsWriter {
+    path: PathBuf,
+    requests: Option<mpsc::Sender<SaveRequest>>,
+    errors: mpsc::Receiver<SettingsError>,
+    baseline: Arc<Mutex<AppSettings>>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for SettingsWriter {
+    fn drop(&mut self) {
+        self.requests.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl UiStatePersistence {
-    fn send_async(&mut self, path: PathBuf, json: String) {
-        if self.writer_tx.is_none() {
-            let (tx, rx) = mpsc::channel::<(PathBuf, String)>();
-            let _ = thread::Builder::new()
+    pub(crate) fn reset_baseline(&mut self, settings: &AppSettings) {
+        // Join any in-flight writer before resetting baseline so stale saves cannot overwrite.
+        self.writer = None;
+        self.baseline = Some(Box::new(settings.clone()));
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn save(
+        &mut self,
+        path: &Path,
+        settings: &AppSettings,
+        wait: bool,
+    ) -> Result<(), SettingsError> {
+        if self
+            .writer
+            .as_ref()
+            .is_some_and(|writer| writer.path != path)
+            && let Some(prev) = self.writer.take()
+        {
+            let latest = Arc::clone(&prev.baseline);
+            drop(prev);
+            let synced = latest
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            self.baseline = Some(Box::new(synced));
+        }
+        if self
+            .writer
+            .as_ref()
+            .is_none_or(|writer| writer.path != path)
+        {
+            let (requests, rx) = mpsc::channel::<SaveRequest>();
+            let (error_tx, errors) = mpsc::channel();
+            let baseline = Arc::new(Mutex::new(
+                self.baseline.as_deref().cloned().unwrap_or_default(),
+            ));
+            let worker_baseline = Arc::clone(&baseline);
+            let dest = path.to_path_buf();
+            let handle = thread::Builder::new()
                 .name("hlouis-settings-save".to_owned())
                 .spawn(move || {
-                    while let Ok(mut item) = rx.recv() {
-                        // Drain any newer queued writes for the same path so we only write the latest.
-                        while let Ok(newer) = rx.try_recv() {
-                            item = newer;
+                    while let Ok(mut request) = rx.recv() {
+                        let mut waiters = Vec::new();
+                        if let Some(tx) = request.finished.take() {
+                            waiters.push(tx);
                         }
-                        let (dest, body) = item;
-                        let _ = write_atomic(&dest, &body);
+                        while let Ok(mut newer) = rx.try_recv() {
+                            if let Some(tx) = newer.finished.take() {
+                                waiters.push(tx);
+                            }
+                            request.settings = newer.settings;
+                        }
+                        let base_snapshot = worker_baseline
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .clone();
+                        let result = merge_settings_file(&dest, &base_snapshot, &request.settings);
+                        if result.is_ok() {
+                            *worker_baseline
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner) = *request.settings;
+                        }
+                        if waiters.is_empty() {
+                            if let Err(e) = result
+                                && let Err(e) = error_tx.send(e)
+                            {
+                                eprintln!("could not save settings: {}", e.0);
+                            }
+                        } else {
+                            let err_msg = result.as_ref().err().map(ToString::to_string);
+                            for tx in waiters {
+                                let res = match &err_msg {
+                                    None => Ok(()),
+                                    Some(msg) => Err(std::io::Error::other(msg.clone()).into()),
+                                };
+                                let _ = tx.send(res);
+                            }
+                        }
                     }
-                });
-            self.writer_tx = Some(tx);
+                })?;
+            self.writer = Some(SettingsWriter {
+                path: path.to_path_buf(),
+                requests: Some(requests),
+                errors,
+                baseline,
+                handle: Some(handle),
+            });
         }
-        if let Some(ref tx) = self.writer_tx {
-            let _ = tx.send((path, json));
+        let writer = self.writer.as_ref().ok_or_else(writer_disconnected)?;
+        let (finished, result) = if wait {
+            let (tx, rx) = mpsc::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let send_res = writer
+            .requests
+            .as_ref()
+            .ok_or_else(writer_disconnected)
+            .and_then(|tx| {
+                tx.send(SaveRequest {
+                    settings: Box::new(settings.clone()),
+                    finished,
+                })
+                .map_err(|_| writer_disconnected())
+            });
+        if let Err(err) = send_res {
+            self.writer = None;
+            return Err(err);
         }
+        if let Some(result) = result {
+            let res = result.recv().map_err(|_| writer_disconnected());
+            if res.is_err() {
+                self.writer = None;
+            }
+            res??;
+        }
+        Ok(())
     }
 }
 
-fn write_atomic(dest: &std::path::Path, body: &str) -> std::io::Result<()> {
-    if let Some(parent) = dest.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = dest.with_extension("json.tmp");
-    fs::write(&tmp, body)?;
-    fs::rename(&tmp, dest)?;
-    Ok(())
+fn writer_disconnected() -> SettingsError {
+    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "settings writer stopped").into()
 }
 
 #[inline]
@@ -294,7 +409,11 @@ impl EditorApp {
         u.video_zoom_fit = self.shell.video.zoom_mode == ZoomMode::Fit;
         u.video_zoom_tenths = self.shell.video.zoom_tenths.clamp(250, 4000);
 
-        u.dialogs_json = dialogs_val;
+        // Keep `dialogs_json` as `None` on fresh default instances that never changed dialog state,
+        // so exiting without opening dialogs never clobbers another instance's saved dialog state.
+        if u.dialogs_json.is_some() || dialogs_val != DialogsState::default().save_json().ok() {
+            u.dialogs_json = dialogs_val;
+        }
 
         sort_key_to_str(self.shell.sort_dialog.key).clone_into(&mut u.sort_key);
         u.sort_reverse = self.shell.sort_dialog.reverse;
@@ -356,6 +475,15 @@ impl EditorApp {
         if self.settings_path.is_none() {
             return;
         }
+        let mut errs = Vec::new();
+        if let Some(writer) = &self.ui_state_persist.writer {
+            while let Ok(e) = writer.errors.try_recv() {
+                errs.push(e);
+            }
+        }
+        for e in errs {
+            self.notify_error(e.to_string());
+        }
         if now_ns > 0
             && self.ui_state_persist.dirty_since.is_none()
             && self.ui_state_persist.last_fingerprint.is_some()
@@ -382,10 +510,12 @@ impl EditorApp {
         {
             self.ui_state_persist.dirty_since = None;
             self.snapshot_ui_state_into_settings();
-            if let Some(path) = self.settings_path.clone()
-                && let Ok(json) = self.shell.settings.save_json()
+            if let Some(path) = &self.settings_path
+                && let Err(e) = self
+                    .ui_state_persist
+                    .save(path, &self.shell.settings, false)
             {
-                self.ui_state_persist.send_async(path, json);
+                self.notify_error(e.to_string());
             }
         }
     }
@@ -396,10 +526,11 @@ impl EditorApp {
         self.snapshot_ui_state_into_settings();
         self.ui_state_persist.last_fingerprint = Some(self.compute_ui_state_fingerprint());
         self.ui_state_persist.dirty_since = None;
-        if let Some(ref path) = self.settings_path
-            && let Ok(json) = self.shell.settings.save_json()
+        if let Some(path) = &self.settings_path
+            && let Err(e) = self.ui_state_persist.save(path, &self.shell.settings, true)
         {
-            let _ = write_atomic(path, &json);
+            self.notify_error(e.to_string());
+            eprintln!("could not save settings: {e}");
         }
     }
 }

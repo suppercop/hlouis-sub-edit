@@ -332,6 +332,7 @@ struct SpikeApp {
     cached_locale: Locale,
     cached_headers: [String; 6],
     settings: AppSettings,
+    settings_baseline: AppSettings,
     theme_mode: ThemeMode,
     palette: ThemePalette,
     last_theme_check: Instant,
@@ -502,6 +503,7 @@ impl SpikeApp {
             i18n,
             cached_locale,
             cached_headers,
+            settings_baseline: settings.clone(),
             settings,
             theme_mode,
             palette,
@@ -997,7 +999,12 @@ impl SpikeApp {
             self.settings.video.idle_preindex_siblings = preindex;
             self.settings.video.index_cache_max_mb = cap_mb;
             self.settings.validate_and_clamp();
-            save_app_settings(&self.settings);
+            if let Some(path) = settings_file_path()
+                && let Err(error) =
+                    save_index_settings(&path, &mut self.settings_baseline, &self.settings)
+            {
+                self.provider_notice = Some(error.to_string());
+            }
             self.send_player_cmd(PlayerCmd::UpdateIndexSettings {
                 idle_preindex_siblings: self.settings.video.idle_preindex_siblings,
                 index_cache_max_mb: self.settings.video.index_cache_max_mb,
@@ -2239,6 +2246,16 @@ fn settings_file_path() -> Option<PathBuf> {
     Some(base.join("hlouis-sub-edit").join("settings.json"))
 }
 
+fn save_index_settings(
+    path: &Path,
+    baseline: &mut AppSettings,
+    settings: &AppSettings,
+) -> Result<(), settings::SettingsError> {
+    settings::merge_settings_file(path, baseline, settings)?;
+    baseline.clone_from(settings);
+    Ok(())
+}
+
 fn load_app_settings() -> AppSettings {
     let Some(path) = settings_file_path() else {
         return AppSettings::default();
@@ -2247,18 +2264,6 @@ fn load_app_settings() -> AppSettings {
         .ok()
         .and_then(|json| AppSettings::load_json(&json).ok())
         .unwrap_or_default()
-}
-
-fn save_app_settings(settings: &AppSettings) {
-    let Some(path) = settings_file_path() else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = settings.save_json() {
-        let _ = std::fs::write(path, json);
-    }
 }
 
 fn fv_usize(n: usize) -> FluentValue<'static> {
@@ -2420,6 +2425,35 @@ fn main() -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_settings_merge_keeps_pending_toggle_in_next_save() {
+        let dir =
+            std::env::temp_dir().join(format!("hlouis-spike-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let mut baseline = settings::AppSettings::default();
+        let mut current = baseline.clone();
+        current.video.idle_preindex_siblings = !baseline.video.idle_preindex_siblings;
+        std::fs::write(&path, b"invalid JSON").unwrap();
+        assert!(super::save_index_settings(&path, &mut baseline, &current).is_err());
+        assert_ne!(
+            baseline.video.idle_preindex_siblings,
+            current.video.idle_preindex_siblings
+        );
+
+        let mut disk = baseline.clone();
+        disk.appearance.theme_mode = settings::ThemeMode::Dark;
+        std::fs::write(&path, disk.save_json().unwrap()).unwrap();
+        current.video.index_cache_max_mb = 8192;
+        super::save_index_settings(&path, &mut baseline, &current).unwrap();
+        let saved =
+            settings::AppSettings::load_json(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.video, current.video);
+        assert_eq!(saved.appearance, disk.appearance);
+        assert_eq!(baseline, current);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     use super::*;
 
     #[test]
@@ -2617,6 +2651,7 @@ mod tests {
             exact: true,
             source_pts: None,
             generation: 1,
+            request: 0,
             frame_index,
             pts_ms,
             width: 2,

@@ -39,8 +39,8 @@ pub use bestsource::{
 };
 pub use ffi::bestsource::{DisplayPlane, PartialIndex};
 pub use ffi::win::{
-    ThreadPriority, process_cpu_time, process_memory_bytes, set_current_process_high_qos,
-    set_current_thread_eco_qos, set_current_thread_priority,
+    PreviewPresence, ThreadPriority, process_cpu_time, process_memory_bytes,
+    set_current_process_high_qos, set_current_thread_eco_qos, set_current_thread_priority,
 };
 pub use index_store::{DEFAULT_TMP_STALE_AGE, IndexStore};
 pub use preindex::{PreindexHandle, PreindexProgress, list_sibling_videos};

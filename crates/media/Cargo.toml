@@ -11,7 +11,7 @@ ffms2-sys = { path = "../ffms2-sys" }
 keyframes = { path = "../keyframes" }
 siphasher = "1"
 thiserror.workspace = true
-windows-sys = { workspace = true, features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Memory", "Win32_System_Power"] }
+windows-sys = { workspace = true, features = ["Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_Memory", "Win32_System_Power"] }
 
 [dev-dependencies]
 criterion.workspace = true
