@@ -123,6 +123,41 @@ All 45 current scrub probes produced nonzero PCM within 95 ms. One baseline and 
 
 Formatting, workspace Clippy with warnings denied, and the full workspace test suite passed on Windows. The DX12 readback test matched the legacy composite pixel for pixel for static, moving, and karaoke subtitles, including backward seeks, subtitle and style reloads, and transitions to frames without subtitles. The workspace run also passed the sparse-versus-sequential PCM fixture and the verifier helper integration test.
 
+## Sol-5 hardware playback
+
+The D3D11VA seek hash still uses BestSource's canonical XXH3 stream of Y, U and V bytes. The AVX2 implementation shifts P010 to 10-bit planar sample values and separates both chroma planes in one pass over the readback. FFmpeg's runtime CPU flags select the implementation. The scalar and AVX2 paths match a planar reference on padded and tightly packed, odd-size NV12 and P010 fixtures. During clock-driven playback of a full index, the next frame from an already positioned decoder can skip the hash when its PTS matches the index and the adjoining indexed PTS values are unambiguous. Seeks and decoder realignment still verify hashes.
+
+The video worker queues decoded YUV readbacks and renders subtitles when it sends the requested frame. It can keep up to four future frames, subject to the decoder adapter's DXGI memory headroom and a host-memory window that includes the current frame. With enough adapter headroom, that allows three future frames on the Look Back fixture. A seek or timeline replacement discards the queue. Pausing moves the nearest queued frames into the 64 MiB clean-frame cache so stepping and paused subtitle redraws can reuse them.
+
+The 60-second release probe uses the same files, Intel Iris Xe, 20,000 subtitle rows and 60 Hz offscreen DX12 rendering. CPU is editor process CPU divided by elapsed time and logical processor count. GPU decode is the mean of 56 one-second Windows GPU Engine `VideoDecode` samples for the editor PID. A frame is late if the transport has advanced past it when the UI first observes it. The probe counts unseen frames over the whole wall-clock window, including those at its tail. Seek-and-play measures the first UI observation of the exact requested frame at five separated positions.
+
+One run per warm input was made with each build. The warm rows show Sol-4b → Sol-5. The cold row is Sol-5 only. The timed build preceded the final guard that preserves a seek boundary when a clock request replaces its target in the command queue. The native tests exercise that guard.
+
+| Input | Interior unseen / tail unseen / shown late | Editor CPU | GPU decode | UI p50 / p99 (ms) | Seek-and-play median / worst (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Look Back 4K HEVC, warm | 6 / 7 / 18 → 0 / 7 / 6 | 9.01% → 8.15% | 8.50% → 10.88% | 2.511 / 8.465 → 2.398 / 8.032 | 349.47 / 622.36 → 350.53 / 599.24 |
+| TANK.CHAIR E08 local 1080p HEVC, warm | 0 / 15 / 0 → 0 / 5 / 0 | 3.25% → 2.97% | 3.74% → 3.97% | 2.280 / 4.941 → 2.181 / 4.826 | 82.68 / 174.25 → 90.39 / 187.87 |
+| Fool Night E01 1080p AV1, warm | 0 / 3 / 0 → 0 / 3 / 1 | 2.83% → 2.76% | 5.18% → 5.06% | 2.304 / 4.552 → 2.208 / 5.752 | 119.17 / 176.64 → 122.28 / 165.13 |
+| Look Back 4K HEVC, verifier active | 29 / 2 / 1,383 | 16.66% | 0.00% | 8.009 / 15.775 | — |
+
+The warm runs kept D3D11VA active. The cold Look Back trial started at packet-map readiness (17.661 s) and finished with the verifier still active. The editor used software preview throughout that window. The helper averaged 41.29% of logical CPU capacity over a separate 22.0-second sample inside the playback window. Distant seek-and-play continues to exceed the seek budget.
+
+The five-second play-and-type probe interleaved three fresh-cache runs per build using the same setup as the Sol-4b probe. Every run had zero UI samples over 16 ms. These are medians of the per-run percentiles.
+
+| Input | Sol-4b rerun p50 / p99 (ms) | Sol-5 p50 / p99 (ms) |
+| --- | ---: | ---: |
+| Look Back | 0.915 / 4.421 | 1.006 / 4.462 |
+| TANK.CHAIR E08 local | 0.867 / 2.091 | 0.902 / 2.071 |
+| Fool Night E01 | 0.900 / 2.099 | 0.893 / 1.816 |
+
+Formatting, workspace Clippy with warnings denied, and the full serial workspace suite passed. This includes the native end-to-end timing budgets, frame-check, seek coalescing, paused YUV reuse, shader readback, and the odd-dimension hash fixtures. The first parallel workspace run hit the previously observed DirectWrite Japanese-coverage failure. That target passed in isolation and in the full serial run.
+
+The release seek probe completed 80 deterministic hardware seeks per file. The clock-driven sequences matched strict hardware pixels and indexed PTS for 24 Look Back frames, 24 E08 frames, and 18 Fool Night frames. The strict Fool Night seek to frame 37,855 could not identify a hardware seek anchor in either build. In both builds, the software fallback matched a fresh indexed software decode at 1,578,869 ms.
+
+### Look Back verifier diagnostic
+
+On the 30.28-second video-only Look Back trim, a fresh in-process BestSource index took 3.432 s with 16 threads and 3.575 s with 12 threads (three-run medians). The isolated verifier took 3.923 s at 12 threads in Idle mode, 4.787 s at eight threads in Idle mode, and 6.706 s at 12 threads in Active mode (one run each, with the mode set over its control pipe). The legacy automatic count uses 16 threads on this PC, and the 4K helper policy caps the count at 12. The trim shows a cost for that cap and for running inside the helper, with a larger slowdown in Active mode. Attribution of the full 139 s difference still needs a full-file trace covering CPU placement, priority, and I/O.
+
 ## Reproduce
 
 Use the pinned Windows native bundle, prepend its `bin` to `PATH`, and set `HLOUIS_NATIVE_DIR`, checkout-local `CARGO_TARGET_DIR`, and `CARGO_INCREMENTAL=0`. Set `HLOUIS_FFMPEG` and `HLOUIS_FFPROBE` to the bundle's tools for the generated media tests. Keep `TEMP` and `LOCALAPPDATA` inside the checkout for isolated runs.
@@ -151,6 +186,8 @@ cargo test --offline -p app-native --lib sparse_decoder_matches_sequential_sampl
 
 For Sol-4b, compare the trace-only build of `fd05908` and the current release build using `--activity-preview`. For first PCM, run `--scrub-preview` on each binary with a fresh directory and alternate which binary runs first in each pair. Both binaries use Sol-4 streaming audio and the verifier helper in this comparison.
 
+For Sol-5, build `app-native --example hw_playback` and `media --example hw_seek` in release. Run `hw_playback VIDEO hardware` with a verified index and `hw_playback VIDEO hardware --indexing` with a fresh cache. The indexing mode waits for available video timing with verification in progress. Sample `\GPU Engine(*)\Utilization Percentage` during the playback window and select this process's `engtype_videodecode` instances. Use `hw_seek VIDEO CACHE_DIR hardware --check-sequential` to check deterministic seeks and compare optimized playback pixels with strictly hash-verified hardware frames.
+
 Use a fresh `LOCALAPPDATA` for each cold run and the same directory for its warm pair. `--baseline` selects Quick video, in-process BestSource verification and the pre-streaming audio gate in the same harness. `--preview --play` stops after first video, PCM and a clock advance. `--packet-preview --play` also waits for packet timing. Both preview modes cancel pending indexing. The full probe permits up to 45 minutes so it can record a slow 4K verification. Performance budgets apply independently of that observation window. Windows manages disk caching.
 
 ## Sol-4 verification
@@ -163,7 +200,7 @@ Use a fresh `LOCALAPPDATA` for each cold run and the same directory for its warm
 
 ## Open issues
 
-- Three-run quiet owner-PC acceptance, sustained playback while the 4K verifier is active, and a same-file Aegisub 3.5.1 trace remain open. The five-second Sol-4b probe measures UI CPU time during indexing. Full-file verification timings are from Sol-4.
+- Three-run quiet owner-PC acceptance and a same-file Aegisub 3.5.1 trace remain open. The Sol-5 60-second probe reproduced interior misses while the Look Back verifier was active. The warm runs reached every frame through their final observed frame, with trailing frames still outside the observation window. Full-file verification timings are from Sol-4.
 - Look Back and the local E08 encode still take longer than the in-process verifier. The original E08 and battery verification measurements remain open.
 - Windows background mode imposed a hard 32 MiB working-set ceiling on this machine. With the ceiling, the 4K helper read only 19.8 MB in 60 s and spent 171 of 203 CPU seconds in the kernel. Relaxing only the helper ceiling let its resident set grow to about 352 MB and its read position advance to 211 MB in the next observation at 125 s. The code now applies that process-local adjustment at startup. P-core/E-core residency still needs a scheduler trace.
 - Non-native providers can still use the synchronous spectrum viewport renderer.

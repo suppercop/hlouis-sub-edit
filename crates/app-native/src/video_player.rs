@@ -94,6 +94,7 @@ fn prepare_preview_image(rgba: &mut Vec<u8>, width: u32, height: u32) -> Arc<egu
 }
 
 /// Layout of the packed Y and UV planes and the separately cached subtitle overlay.
+#[derive(Clone)]
 pub struct ReadyYuv {
     pub depth: u32,
     pub stride: u32,
@@ -333,6 +334,19 @@ const PREINDEX_IDLE_COOLDOWN: Duration = Duration::from_millis(500);
 const MAX_POOLED_BUFFERS_PLAYING: usize = 4;
 const MAX_POOLED_BUFFERS_PAUSED: usize = 1;
 const MAX_CLEAN_PAUSED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_HARDWARE_LOOKAHEAD: usize = 4;
+// BestSource keeps 100 MiB of decoded frames by default. With room for the
+// displayed frame too, pausing after prefetch can reuse its readback.
+const HARDWARE_READBACK_WINDOW_BYTES: u64 = 100 * 1024 * 1024;
+
+fn hardware_lookahead_limit(budget: u64, frame_bytes: usize) -> usize {
+    let frame_bytes = frame_bytes.max(1) as u64;
+    let host_limit = (HARDWARE_READBACK_WINDOW_BYTES / frame_bytes).saturating_sub(1);
+    let adapter_limit = budget / frame_bytes;
+    usize::try_from(host_limit.min(adapter_limit.max(1)))
+        .unwrap_or(usize::MAX)
+        .min(MAX_HARDWARE_LOOKAHEAD)
+}
 
 struct CleanPausedFrame {
     frame_index: usize,
@@ -341,6 +355,7 @@ struct CleanPausedFrame {
     width: u32,
     height: u32,
     rgba: Vec<u8>,
+    yuv: Option<ReadyYuv>,
 }
 
 #[allow(clippy::struct_excessive_bools)]
@@ -365,7 +380,8 @@ struct WorkerState {
     buffer_pool: Vec<Vec<u8>>,
     hardware: bool,
     hardware_failed: bool,
-    lookahead: Option<ReadyFrame>,
+    lookahead: VecDeque<ReadyFrame>,
+    lookahead_limit: usize,
     clean_paused_cache: VecDeque<CleanPausedFrame>,
     idle_preindex_siblings: bool,
     index_cache_max_mb: u64,
@@ -418,7 +434,8 @@ impl WorkerState {
             buffer_pool: Vec::new(),
             hardware,
             hardware_failed: false,
-            lookahead: None,
+            lookahead: VecDeque::with_capacity(MAX_HARDWARE_LOOKAHEAD),
+            lookahead_limit: 0,
             clean_paused_cache: VecDeque::new(),
             idle_preindex_siblings,
             index_cache_max_mb,
@@ -474,9 +491,30 @@ impl WorkerState {
     }
 
     fn discard_lookahead(&mut self) {
-        if let Some(buffer) = self.lookahead.take().and_then(ReadyFrame::into_buffer) {
-            self.buffer_pool.push(buffer);
+        while let Some(frame) = self.lookahead.pop_front() {
+            self.buffer_pool.push(frame.rgba);
         }
+    }
+
+    fn park_lookahead(&mut self) {
+        let mut bytes: usize = self.clean_paused_cache.iter().map(|f| f.rgba.len()).sum();
+        // Keep the nearest future frames when the paused cache cannot hold the whole queue.
+        while let Some(frame) = self.lookahead.pop_front() {
+            if bytes + frame.rgba.len() > MAX_CLEAN_PAUSED_BYTES {
+                break;
+            }
+            bytes += frame.rgba.len();
+            self.clean_paused_cache.push_back(CleanPausedFrame {
+                frame_index: frame.frame_index,
+                source_pts: frame.source_pts,
+                pts_ms: frame.pts_ms,
+                width: frame.width,
+                height: frame.height,
+                rgba: frame.rgba,
+                yuv: frame.yuv,
+            });
+        }
+        self.discard_lookahead();
     }
 
     fn pause_preindex_for_activity(&mut self) {
@@ -514,6 +552,7 @@ impl WorkerState {
             self.clear_clean_paused();
             self.pause_preindex_for_activity();
         } else {
+            self.park_lookahead();
             self.trim_pool();
         }
     }
@@ -545,9 +584,10 @@ impl WorkerState {
         Ok(())
     }
 
-    fn render_hardware(
+    fn decode_hardware(
         &mut self,
         frame_index: usize,
+        playback: bool,
         evt_tx: &mpsc::Sender<PlayerEvent>,
     ) -> Result<Option<ReadyFrame>, String> {
         if !self.hardware || self.hardware_failed {
@@ -558,7 +598,12 @@ impl WorkerState {
         };
         let t_decode = Instant::now();
         let source_pts = video.presentation_ns(frame_index);
-        let display = match video.decode_d3d11(frame_index) {
+        let decoded = if playback {
+            video.decode_d3d11_playback(frame_index)
+        } else {
+            video.decode_d3d11(frame_index)
+        };
+        let display = match decoded {
             Ok(Some(frame)) => frame,
             Ok(None) => return Ok(None),
             Err(media::MediaError::Cancelled) => {
@@ -566,6 +611,7 @@ impl WorkerState {
             }
             Err(err) => {
                 self.hardware_failed = true;
+                self.discard_lookahead();
                 let _ = evt_tx.send(PlayerEvent::HardwareFallback(err.to_string()));
                 return Ok(None);
             }
@@ -586,17 +632,13 @@ impl WorkerState {
         for plane in &display.planes {
             plane.copy_packed_to(&mut rgba);
         }
+        self.lookahead_limit = hardware_lookahead_limit(display.lookahead_budget, rgba.len());
         let decode_ms = t_decode.elapsed().as_secs_f32() * 1000.0;
-        let t_render = Instant::now();
-        let _trace = perf_metrics::frame_trace::span("worker.yuv_overlay");
-        let overlay = self
-            .ensure_renderer(width, height)?
-            .subtitle_overlay(pts_ms, width, height);
         let yuv = ReadyYuv {
             depth,
             stride,
             color,
-            overlay,
+            overlay: None,
         };
         Ok(Some(ReadyFrame {
             generation: self.generation,
@@ -610,24 +652,74 @@ impl WorkerState {
             preview_image: None,
             yuv: Some(yuv),
             decode_ms,
-            render_ms: t_render.elapsed().as_secs_f32() * 1000.0,
+            render_ms: 0.0,
         }))
+    }
+
+    fn render_hardware(&mut self, mut frame: ReadyFrame) -> Result<ReadyFrame, String> {
+        let start = Instant::now();
+        let _trace = perf_metrics::frame_trace::span("worker.yuv_overlay");
+        if let Some(yuv) = &mut frame.yuv {
+            yuv.overlay = self
+                .ensure_renderer(frame.width, frame.height)?
+                .subtitle_overlay(frame.pts_ms, frame.width, frame.height);
+        }
+        frame.generation = self.generation;
+        frame.render_ms = start.elapsed().as_secs_f32() * 1000.0;
+        Ok(frame)
+    }
+
+    fn lookahead_target(&self) -> Option<usize> {
+        if !self.playing
+            || self.playback_drive != PlaybackDrive::Transport
+            || self.hardware_failed
+            || self.lookahead.len() >= self.lookahead_limit
+        {
+            return None;
+        }
+        let target = self
+            .lookahead
+            .back()
+            .map_or(self.current_frame, |f| f.frame_index)
+            + 1;
+        (target < self.video.as_ref()?.info().num_frames).then_some(target)
+    }
+
+    fn take_lookahead(&mut self, target: usize) -> Option<ReadyFrame> {
+        while self
+            .lookahead
+            .front()
+            .is_some_and(|f| f.frame_index < target)
+        {
+            if let Some(frame) = self.lookahead.pop_front() {
+                self.buffer_pool.push(frame.rgba);
+            }
+        }
+        if self
+            .lookahead
+            .front()
+            .is_some_and(|f| f.frame_index == target)
+        {
+            return self.lookahead.pop_front();
+        }
+        self.discard_lookahead();
+        None
     }
 
     fn render_frame(
         &mut self,
         frame_index: usize,
         cache_clean: bool,
+        playback: bool,
         evt_tx: &mpsc::Sender<PlayerEvent>,
     ) -> Result<ReadyFrame, String> {
         self.pause_preindex_for_activity();
         if let Some(video) = &self.video {
             video.note_activity();
         }
-        if let Some(frame) = self.render_hardware(frame_index, evt_tx)? {
-            return Ok(frame);
+        if playback && let Some(frame) = self.take_lookahead(frame_index) {
+            return self.render_hardware(frame);
         }
-        let mut rgba = self.buffer_pool.pop().unwrap_or_default();
         let cached = if cache_clean {
             self.clean_paused_cache
                 .iter()
@@ -636,6 +728,52 @@ impl WorkerState {
         } else {
             None
         };
+        if let Some(clean) = cached.as_ref().filter(|f| f.yuv.is_some()) {
+            let mut rgba = self.buffer_pool.pop().unwrap_or_default();
+            rgba.clear();
+            rgba.extend_from_slice(&clean.rgba);
+            let frame = ReadyFrame {
+                generation: self.generation,
+                frame_index,
+                pts_ms: clean.pts_ms,
+                source_pts: clean.source_pts,
+                exact: true,
+                width: clean.width,
+                height: clean.height,
+                rgba,
+                preview_image: None,
+                yuv: clean.yuv.clone(),
+                decode_ms: 0.0,
+                render_ms: 0.0,
+            };
+            self.clean_paused_cache.extend(cached);
+            return self.render_hardware(frame);
+        }
+        if let Some(frame) = self.decode_hardware(frame_index, playback, evt_tx)? {
+            if cache_clean && let Some(rgba) = self.clean_paused_buffer(&frame.rgba) {
+                self.clean_paused_cache.push_back(CleanPausedFrame {
+                    frame_index,
+                    source_pts: frame.source_pts,
+                    pts_ms: frame.pts_ms,
+                    width: frame.width,
+                    height: frame.height,
+                    rgba,
+                    yuv: frame.yuv.clone(),
+                });
+            }
+            return self.render_hardware(frame);
+        }
+        self.render_software(frame_index, cache_clean, cached, evt_tx)
+    }
+
+    fn render_software(
+        &mut self,
+        frame_index: usize,
+        cache_clean: bool,
+        cached: Option<CleanPausedFrame>,
+        evt_tx: &mpsc::Sender<PlayerEvent>,
+    ) -> Result<ReadyFrame, String> {
+        let mut rgba = self.buffer_pool.pop().unwrap_or_default();
         let (pts_ms, source_pts, width, height, exact, decode_ms) = if let Some(clean) = cached {
             rgba.clear();
             rgba.extend_from_slice(&clean.rgba);
@@ -686,6 +824,7 @@ impl WorkerState {
                     width,
                     height,
                     rgba: buf,
+                    yuv: None,
                 });
             }
             (pts_ms, source_pts, width, height, exact, decode_ms)
@@ -770,7 +909,8 @@ fn coalesce_commands(cmds: Vec<PlayerCmd>) -> Vec<PlayerCmd> {
     let mut out: Vec<PlayerCmd> = Vec::with_capacity(cmds.len());
     for cmd in cmds {
         match cmd {
-            PlayerCmd::SeekFrame(_) | PlayerCmd::PlaybackFrame(_) => {
+            PlayerCmd::SeekFrame(target) | PlayerCmd::PlaybackFrame(target) => {
+                let mut seek = matches!(cmd, PlayerCmd::SeekFrame(_));
                 while matches!(
                     out.last(),
                     Some(
@@ -779,9 +919,18 @@ fn coalesce_commands(cmds: Vec<PlayerCmd>) -> Vec<PlayerCmd> {
                             | PlayerCmd::StepFrame(_)
                     )
                 ) {
-                    out.pop();
+                    seek |= matches!(
+                        out.pop(),
+                        Some(PlayerCmd::SeekFrame(_) | PlayerCmd::StepFrame(_))
+                    );
                 }
-                out.push(cmd);
+                // A newer clock frame can replace the target, but still crosses
+                // the explicit seek boundary and must invalidate decoded lookahead.
+                out.push(if seek {
+                    PlayerCmd::SeekFrame(target)
+                } else {
+                    PlayerCmd::PlaybackFrame(target)
+                });
             }
             PlayerCmd::StepFrame(delta) => match out.last_mut() {
                 Some(PlayerCmd::StepFrame(prev)) => {
@@ -873,6 +1022,16 @@ fn worker_loop(
 
         if state.playing && state.playback_drive == PlaybackDrive::Worker {
             step_playback(&mut state, evt_tx, queued_frames, ctx);
+        } else if let Some(target) = state.lookahead_target() {
+            match state.decode_hardware(target, true, evt_tx) {
+                Ok(Some(frame)) => state.lookahead.push_back(frame),
+                Ok(None) => state.lookahead_limit = 0,
+                Err(err) => {
+                    state.lookahead_limit = 0;
+                    let _ = evt_tx.send(PlayerEvent::Error(err));
+                    ctx.request_repaint();
+                }
+            }
         }
     }
 }
@@ -916,6 +1075,12 @@ fn recv_next_cmd(
                 Err(mpsc::RecvTimeoutError::Disconnected) => NextCmd::Disconnected,
             }
         }
+    } else if state.lookahead_target().is_some() {
+        match cmd_rx.try_recv() {
+            Ok(c) => NextCmd::Command(c),
+            Err(mpsc::TryRecvError::Empty) => NextCmd::IdleTick,
+            Err(mpsc::TryRecvError::Disconnected) => NextCmd::Disconnected,
+        }
     } else if needs_poll {
         match cmd_rx.recv_timeout(EXACT_POLL_INTERVAL) {
             Ok(c) => NextCmd::Command(c),
@@ -954,7 +1119,7 @@ fn step_playback(
         return;
     };
 
-    match state.render_frame(next_frame, false, evt_tx) {
+    match state.render_frame(next_frame, false, true, evt_tx) {
         Ok(frame) => {
             state.current_frame = next_frame;
             state.displayed_pts = Some(frame.pts_ms);
@@ -1033,6 +1198,7 @@ fn handle_open_video(
             );
             state.video = Some(video);
             state.hardware_failed = false;
+            state.lookahead_limit = 0;
             state.audio_reported = false;
             state.current_video_path = Some(path.to_path_buf());
             state.displayed_pts = None;
@@ -1310,7 +1476,14 @@ fn handle_command(
     queued_frames: &AtomicUsize,
     ctx: &egui::Context,
 ) -> bool {
-    if !matches!(&cmd, PlayerCmd::PlaybackFrame(_)) {
+    if matches!(
+        &cmd,
+        PlayerCmd::OpenVideo { .. }
+            | PlayerCmd::SeekFrame(_)
+            | PlayerCmd::StepFrame(_)
+            | PlayerCmd::NextKeyframe
+            | PlayerCmd::PrevKeyframe
+    ) {
         state.discard_lookahead();
     }
     match cmd {
@@ -1438,29 +1611,18 @@ fn emit_seek_frame(
     queued_frames: &AtomicUsize,
     ctx: &egui::Context,
 ) {
-    emit_frame(state, target, !state.playing, evt_tx, queued_frames, ctx);
+    emit_frame(state, target, false, evt_tx, queued_frames, ctx);
 }
 
 fn emit_frame(
     state: &mut WorkerState,
     target: usize,
-    cache_clean: bool,
+    playback: bool,
     evt_tx: &mpsc::Sender<PlayerEvent>,
     queued_frames: &AtomicUsize,
     ctx: &egui::Context,
 ) {
-    let ready = match state.lookahead.take() {
-        Some(mut frame) if frame.frame_index == target => {
-            frame.generation = state.generation;
-            Ok(frame)
-        }
-        discarded => {
-            if let Some(buffer) = discarded.and_then(ReadyFrame::into_buffer) {
-                state.buffer_pool.push(buffer);
-            }
-            state.render_frame(target, cache_clean, evt_tx)
-        }
-    };
+    let ready = state.render_frame(target, !playback && !state.playing, playback, evt_tx);
     match ready {
         Ok(frame) => {
             state.current_frame = target;
@@ -1491,18 +1653,7 @@ fn emit_playback_frame(
     let max_idx = video.info().num_frames.saturating_sub(1);
     let target = frame.min(max_idx);
     state.generation = state.generation.wrapping_add(1);
-    emit_frame(state, target, false, evt_tx, queued_frames, ctx);
-    if target >= max_idx || state.current_frame != target {
-        return;
-    }
-    // Keep one verified future frame on the worker until the playback clock requests it.
-    match state.render_hardware(target + 1, evt_tx) {
-        Ok(frame) => state.lookahead = frame,
-        Err(err) => {
-            let _ = evt_tx.send(PlayerEvent::Error(err));
-            ctx.request_repaint();
-        }
-    }
+    emit_frame(state, target, true, evt_tx, queued_frames, ctx);
 }
 
 #[cfg(test)]
@@ -1688,6 +1839,75 @@ mod tests {
     }
 
     #[test]
+    fn hardware_queue_accounts_for_the_displayed_frame_and_small_adapters() {
+        let frame_4k = 3_840 * 2_160 * 3;
+        let frame_1080p = 1_920 * 1_080 * 3;
+        assert_eq!(hardware_lookahead_limit(u64::MAX, frame_4k), 3);
+        assert_eq!(hardware_lookahead_limit(u64::MAX, frame_1080p), 4);
+        assert_eq!(hardware_lookahead_limit(0, frame_4k), 1);
+        assert_eq!(hardware_lookahead_limit(u64::MAX, 7_680 * 4_320 * 3), 0);
+    }
+
+    #[test]
+    fn paused_steps_reuse_clean_hardware_frames_and_seeks_drop_prefetch() {
+        let mut state = test_state();
+        let (tx, _rx) = mpsc::channel();
+        let ctx = egui::Context::default();
+        let frame = ReadyFrame {
+            generation: state.generation,
+            frame_index: 1,
+            pts_ms: 40,
+            source_pts: Some(40_000_000),
+            exact: true,
+            width: 64,
+            height: 64,
+            rgba: vec![128; 64 * 64 * 3 / 2],
+            preview_image: None,
+            yuv: Some(ReadyYuv {
+                depth: 8,
+                stride: 64,
+                color: render::yuv::Color {
+                    coefficients: [104_597, 132_201, 25_675, 53_279],
+                    full_range: false,
+                    primaries: 1,
+                    transfer: 1,
+                },
+                overlay: None,
+            }),
+            decode_ms: 1.0,
+            render_ms: 0.0,
+        };
+        state.lookahead.push_back(frame);
+        state.set_playing(false);
+        assert!(state.lookahead.is_empty());
+        // There is no decoder in the fixture. Both the step and subtitle redraw
+        // must come from the parked YUV frame.
+        for _ in 0..2 {
+            let frame = state
+                .render_frame(1, true, false, &tx)
+                .expect("cached frame");
+            assert_eq!(frame.decode_ms.to_bits(), 0.0_f32.to_bits());
+            assert_eq!(frame.source_pts, Some(40_000_000));
+            assert!(frame.yuv.is_some());
+        }
+        let mut frame = state
+            .render_frame(1, true, false, &tx)
+            .expect("cached frame");
+        frame.frame_index = 2;
+        state.lookahead.push_back(frame);
+        handle_command(
+            PlayerCmd::SeekFrame(0),
+            &mut state,
+            &tx,
+            &AtomicU64::new(0),
+            &AtomicUsize::new(0),
+            &ctx,
+        );
+        assert!(state.lookahead.is_empty());
+        assert_eq!(state.clean_paused_cache.len(), 1);
+    }
+
+    #[test]
     fn oversized_clean_paused_frame_does_not_evict_cached_frames() {
         let mut state = test_state();
         state.clean_paused_cache.push_back(CleanPausedFrame {
@@ -1697,6 +1917,7 @@ mod tests {
             width: 1,
             height: 1,
             rgba: vec![0; 4],
+            yuv: None,
         });
         let rgba = vec![0; 7_680 * 4_320 * 4];
         assert!(state.clean_paused_buffer(&rgba).is_none());
@@ -1742,7 +1963,7 @@ mod tests {
             [
                 PlayerCmd::SeekFrame(90),
                 PlayerCmd::LoadAssMemory(_),
-                PlayerCmd::PlaybackFrame(13)
+                PlayerCmd::SeekFrame(13)
             ]
         ));
     }

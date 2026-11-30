@@ -91,6 +91,7 @@ pub struct bs_display_frame {
     pub primaries: c_int,
     pub transfer: c_int,
     pub coefficients: [c_int; 4],
+    pub lookahead_budget: u64,
 }
 
 unsafe extern "C" {
@@ -159,6 +160,7 @@ unsafe extern "C" {
     pub fn bs_video_get_frame_d3d11(
         v: *mut bs_video,
         n: i64,
+        playback: c_int,
         out: *mut bs_display_frame,
         err: *mut c_char,
         err_len: usize,
@@ -344,6 +346,28 @@ pub struct bs_quick_props {
 
 #[cfg(test)]
 mod tests {
+    unsafe extern "C" {
+        fn bs_test_display_hash(width: i32, height: i32, padded: i32) -> i32;
+    }
+
+    #[test]
+    fn semiplanar_hash_matches_planar_with_scalar_and_runtime_dispatch() {
+        for (width, height) in [
+            (1, 1),
+            (15, 3),
+            (17, 5),
+            (31, 7),
+            (33, 9),
+            (64, 8),
+            (65, 11),
+        ] {
+            for padded in [0, 1] {
+                // SAFETY: Positive, small dimensions for the shim's owned test fixture.
+                assert_eq!(unsafe { bs_test_display_hash(width, height, padded) }, 1);
+            }
+        }
+    }
+
     #[test]
     fn version_is_r23() {
         // SAFETY: `bs_version` has no preconditions.

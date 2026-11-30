@@ -20,6 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("expected software|hardware".into());
     }
     let hardware = mode == "hardware";
+    let check_sequential = args.next().is_some_and(|flag| flag == "--check-sequential");
     let mode = if hardware { "hardware" } else { "software" };
     let dir = PathBuf::from(cache);
     std::fs::create_dir_all(&dir)?;
@@ -94,5 +95,80 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ms(times[39])
         );
     }
+    if hardware && check_sequential {
+        verify_sequential(Path::new(&path), &options, &mut video)?;
+    }
+    Ok(())
+}
+
+fn verify_sequential(
+    path: &Path,
+    options: &BestSourceOptions,
+    video: &mut BestSourceProvider,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut strict =
+        BestSourceProvider::open_with_progress(path, options, &AtomicBool::new(false), |_, _| {})?;
+    let count = video.info().num_frames;
+    let mut expected = Vec::new();
+    let mut actual = Vec::new();
+    let mut checked = 0;
+    let tail = count.saturating_sub(6);
+    for start in [0, count / 2, count / 4, tail] {
+        for frame in start..start.saturating_add(6).min(count) {
+            let reference = match strict.decode_d3d11(frame) {
+                Ok(reference) => reference,
+                Err(err @ media::MediaError::BestSource(_)) if start == tail && frame == tail => {
+                    println!("Strict D3D11VA tail seek at frame {frame}: {err}");
+                    verify_software_fallback(path, options, &mut strict, frame)?;
+                    break;
+                }
+                Err(err) => return Err(format!("strict D3D11VA frame {frame}: {err}").into()),
+            };
+            let playback = if frame == start {
+                video
+                    .decode_d3d11(frame)
+                    .map_err(|err| format!("D3D11VA anchor frame {frame}: {err}"))?
+            } else {
+                video
+                    .decode_d3d11_playback(frame)
+                    .map_err(|err| format!("D3D11VA playback frame {frame} after {start}: {err}"))?
+                    .ok_or("expected indexed hardware playback")?
+            };
+            assert_eq!(reference.pts_ms, playback.pts_ms, "frame {frame}");
+            assert_eq!(reference.depth, playback.depth, "frame {frame}");
+            expected.clear();
+            actual.clear();
+            for (reference, playback) in reference.planes.iter().zip(&playback.planes) {
+                reference.copy_packed_to(&mut expected);
+                playback.copy_packed_to(&mut actual);
+            }
+            assert!(
+                expected == actual,
+                "playback pixels differ at frame {frame}"
+            );
+            checked += 1;
+        }
+    }
+    println!("{checked} playback frames matched strict seeks after forward and backward jumps");
+    Ok(())
+}
+
+fn verify_software_fallback(
+    path: &Path,
+    options: &BestSourceOptions,
+    source: &mut BestSourceProvider,
+    frame: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut reference =
+        BestSourceProvider::open_with_progress(path, options, &AtomicBool::new(false), |_, _| {})?;
+    let mut expected = Vec::new();
+    let mut actual = Vec::new();
+    let pts = source.decode_frame_into(frame, &mut actual)?;
+    assert_eq!(pts, reference.decode_frame_into(frame, &mut expected)?);
+    assert!(
+        expected == actual,
+        "software fallback differs at frame {frame}"
+    );
+    println!("Software fallback matched the indexed frame {frame} at {pts} ms");
     Ok(())
 }

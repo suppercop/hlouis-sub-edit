@@ -14,13 +14,20 @@ fn main() -> anyhow::Result<()> {
     }
     let mut args = std::env::args_os().skip(1);
     let Some(path) = args.next().map(PathBuf::from) else {
-        anyhow::bail!("usage: hw_playback VIDEO software|hardware");
+        anyhow::bail!("usage: hw_playback VIDEO software|hardware [--indexing]");
     };
     let mode = args.next().unwrap_or_default();
     anyhow::ensure!(
         mode == "software" || mode == "hardware",
         "expected software|hardware"
     );
+    let indexing = match args.next().as_deref() {
+        Some(flag) if flag == "--indexing" => true,
+        None => false,
+        _ => anyhow::bail!("expected --indexing or no flag"),
+    };
+    let _ = media::set_current_process_high_qos();
+    let _ = media::set_current_thread_eco_qos(false);
 
     let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     setup.instance_descriptor.backends = wgpu::Backends::DX12;
@@ -44,7 +51,7 @@ fn main() -> anyhow::Result<()> {
     let open = Instant::now();
     loop {
         preview.step(&mut app, &clock);
-        if app.shell.video_indexing_progress.is_none()
+        if app.shell.video_indexing_progress.is_some() == indexing
             && !app.video.keyframes().is_empty()
             && app.video.presented_frame().is_some()
             && app
@@ -53,8 +60,9 @@ fn main() -> anyhow::Result<()> {
                 .is_some_and(|audio| audio.duration_ms() > 0)
         {
             println!(
-                "exact video and audio ready in {:.3}s",
-                open.elapsed().as_secs_f64()
+                "video timing and audio ready in {:.3}s, indexing {indexing}, PID {}",
+                open.elapsed().as_secs_f64(),
+                std::process::id()
             );
             break;
         }
@@ -65,7 +73,11 @@ fn main() -> anyhow::Result<()> {
         );
         std::thread::sleep(PERIOD);
     }
-    measure_play(&preview, &mut app, &clock)
+    measure_play(&preview, &mut app, &clock)?;
+    if !indexing {
+        measure_seek_and_play(&preview, &mut app, &clock)?;
+    }
+    Ok(())
 }
 
 const SCREEN: [u32; 2] = [1400, 860];
@@ -163,11 +175,13 @@ fn measure_play(
 ) -> anyhow::Result<()> {
     let duration_ms = 60_000;
     let mut seen = vec![false; app.video.frame_count() as usize];
+    let mut late = 0;
     app.play_range(0, duration_ms, clock);
     let cpu = media::process_cpu_time();
     let start = Instant::now();
     let mut deadline = start;
     let mut samples = Vec::with_capacity(3_700);
+    println!("playback start");
     while start.elapsed() < Duration::from_millis(60_000) {
         let frame = Instant::now();
         preview.step(app, clock);
@@ -175,9 +189,18 @@ fn measure_play(
         if let Some(frame) = app
             .video
             .presented_frame()
-            .and_then(|i| seen.get_mut(i as usize))
+            .and_then(|i| seen.get_mut(i as usize).map(|seen| (i, seen)))
+            && !*frame.1
         {
-            *frame = true;
+            *frame.1 = true;
+            if app
+                .shell
+                .playback
+                .as_ref()
+                .is_some_and(|pb| pb.current_frame() > frame.0)
+            {
+                late += 1;
+            }
         }
         deadline += PERIOD;
         if let Some(delay) = deadline.checked_duration_since(Instant::now()) {
@@ -186,6 +209,7 @@ fn measure_play(
             deadline = Instant::now();
         }
     }
+    println!("playback end");
     let cpu = media::process_cpu_time().saturating_sub(cpu).as_secs_f64();
     let capacity = std::thread::available_parallelism()?.get() as f64;
     samples.sort_unstable();
@@ -198,15 +222,16 @@ fn measure_play(
         + 1;
     let shown = seen.iter().take(expected).filter(|&&shown| shown).count();
     println!(
-        "CPU {:.2}% of logical capacity, {} of {expected} frames unseen, UI p50 {:.3} ms / p99 {:.3} ms",
+        "CPU {:.2}% of logical capacity, {} of {expected} frames unseen, {late} shown late, UI p50 {:.3} ms / p99 {:.3} ms",
         cpu * 100.0 / (start.elapsed().as_secs_f64() * capacity),
         expected - shown,
         percentile(50),
         percentile(99),
     );
     println!(
-        "GPU preview active: {}, notice: {:?}",
+        "GPU preview active: {}, indexing still active: {}, notice: {:?}",
         app.video.frame_texture(0).is_some(),
+        app.shell.video_indexing_progress.is_some(),
         app.notice
     );
     if shown < expected {
@@ -219,5 +244,44 @@ fn measure_play(
             .collect();
         println!("Unseen frame indices (first 32): {unseen:?}");
     }
+    Ok(())
+}
+
+fn measure_seek_and_play(
+    preview: &Preview,
+    app: &mut EditorApp,
+    clock: &InstantClock,
+) -> anyhow::Result<()> {
+    let count = app.video.frame_count();
+    let mut samples = Vec::with_capacity(5);
+    for percentage in [64, 87, 35, 77, 15] {
+        let seek = count.saturating_sub(1) * percentage / 100;
+        let timecodes = app.video.timecodes();
+        let ms = timecodes.frame_to_time_ms(seek, keyframes::TimeType::Exact);
+        let target = timecodes.time_ms_to_frame(ms, keyframes::TimeType::Start);
+        let request = Instant::now();
+        app.play_range(ms, ms + 1000, clock);
+        loop {
+            preview.step(app, clock);
+            if app.video.presented_frame_exact(target) {
+                samples.push(request.elapsed().as_secs_f64() * 1000.0);
+                break;
+            }
+            anyhow::ensure!(
+                request.elapsed() < Duration::from_secs(3),
+                "seek-and-play target {target} was never presented exactly"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        app.stop_playback();
+        preview.step(app, clock);
+    }
+    samples.sort_by(f64::total_cmp);
+    println!(
+        "seek-and-play exact target, median {:.2} ms, worst {:.2} ms, n={}",
+        samples[2],
+        samples[4],
+        samples.len()
+    );
     Ok(())
 }

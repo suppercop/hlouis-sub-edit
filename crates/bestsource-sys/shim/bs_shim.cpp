@@ -14,6 +14,9 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#include <d3d11.h>
+#include <dxgi1_4.h>
+#include <wrl/client.h>
 
 #include "audiosource.h"
 #include "bsshared.h"
@@ -24,14 +27,18 @@
 
 extern "C" {
 #include <libavformat/avformat.h>
+#include <libavutil/cpu.h>
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_d3d11va.h>
 #include <libavutil/pixdesc.h>
 #include <libavutil/samplefmt.h>
 #include <libavutil/log.h>
 #include <libavutil/pixfmt.h>
 #include <libswscale/swscale.h>
 }
+
+#include "hash_semiplanar.h"
 
 namespace {
 
@@ -148,20 +155,42 @@ struct PartialIndexData {
 
 thread_local AVBufferRef *g_d3d11_device = nullptr;
 thread_local bool *g_decoder_reset = nullptr;
+thread_local int64_t g_previous_playback_frame = -1;
 
 struct ScopedDisplayDecoder {
     AVBufferRef *PreviousDevice = g_d3d11_device;
     bool *PreviousReset = g_decoder_reset;
+    int64_t PreviousFrame = g_previous_playback_frame;
 
-    ScopedDisplayDecoder(AVBufferRef *Device, bool &Reset) {
+    ScopedDisplayDecoder(AVBufferRef *Device, bool &Reset, int64_t PreviousPlaybackFrame = -1) {
         g_d3d11_device = Device;
         g_decoder_reset = &Reset;
+        g_previous_playback_frame = PreviousPlaybackFrame;
     }
     ~ScopedDisplayDecoder() {
         g_d3d11_device = PreviousDevice;
         g_decoder_reset = PreviousReset;
+        g_previous_playback_frame = PreviousFrame;
     }
 };
+
+uint64_t LookaheadBudget(const AVBufferRef *Device) {
+    using Microsoft::WRL::ComPtr;
+    const auto *Context = reinterpret_cast<const AVHWDeviceContext *>(Device->data);
+    const auto *D3D11 = static_cast<const AVD3D11VADeviceContext *>(Context->hwctx);
+    ComPtr<IDXGIDevice> DxgiDevice;
+    ComPtr<IDXGIAdapter> Adapter;
+    ComPtr<IDXGIAdapter3> Adapter3;
+    DXGI_QUERY_VIDEO_MEMORY_INFO Memory{};
+    if (FAILED(D3D11->device->QueryInterface(IID_PPV_ARGS(&DxgiDevice))) ||
+        FAILED(DxgiDevice->GetAdapter(&Adapter)) ||
+        FAILED(Adapter.As(&Adapter3)) ||
+        FAILED(Adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &Memory)))
+        return 0;
+    // Readbacks use host memory. Charge them an equivalent slice of the decoder
+    // adapter's headroom so memory-constrained devices keep a smaller queue.
+    return Memory.Budget > Memory.CurrentUsage ? (Memory.Budget - Memory.CurrentUsage) / 8 : 0;
+}
 
 thread_local PartialIndexData *g_partial_sink = nullptr;
 thread_local bool g_abort_on_cache_miss = false;
@@ -219,40 +248,15 @@ bool ConsumeDecoderReset() noexcept {
     return true;
 }
 
-template <typename Sample, int Shift>
-uint64_t HashSemiplanar(const AVFrame *F) {
-    // Match BestSource's software hash: visible Y rows, then all U rows, then all V rows.
-    // P010 stores the same 10-bit samples in the high bits; software YUV420P10 stores them low.
-    XXH3_state_t State;
-    XXH3_64bits_reset(&State);
-    thread_local std::vector<Sample> Row;
-    if constexpr (Shift != 0)
-        Row.resize(F->width);
-    for (int y = 0; y < F->height; ++y) {
-        const auto *Y = reinterpret_cast<const Sample *>(F->data[0] + y * F->linesize[0]);
-        if constexpr (Shift == 0) {
-            XXH3_64bits_update(&State, Y, F->width);
-        } else {
-            for (int x = 0; x < F->width; ++x)
-                Row[x] = Y[x] >> Shift;
-            XXH3_64bits_update(&State, Row.data(), F->width * sizeof(Sample));
-        }
-    }
-    const int Width = F->width / 2;
-    Row.resize(Width);
-    for (int plane = 0; plane < 2; ++plane) {
-        for (int y = 0; y < F->height / 2; ++y) {
-            const auto *UV = reinterpret_cast<const Sample *>(F->data[1] + y * F->linesize[1]);
-            for (int x = 0; x < Width; ++x)
-                Row[x] = UV[2 * x + plane] >> Shift;
-            XXH3_64bits_update(&State, Row.data(), Width * sizeof(Sample));
-        }
-    }
-    return XXH3_64bits_digest(&State);
+bool IsSequentialDisplayFrame(int64_t N) noexcept {
+    return g_previous_playback_frame >= 0 && N - 1 == g_previous_playback_frame;
 }
 
+uint64_t HashDisplayPlanesAvx2(const AVFrame *Frame);
+
 uint64_t HashD3D11Readback(const AVFrame *F) {
-    return F->format == AV_PIX_FMT_P010LE ? HashSemiplanar<uint16_t, 6>(F) : HashSemiplanar<uint8_t, 0>(F);
+    static const bool Avx2 = (av_get_cpu_flags() & AV_CPU_FLAG_AVX2) != 0;
+    return Avx2 ? HashDisplayPlanesAvx2(F) : HashDisplayPlanes(F);
 }
 
 int ProbeStreamInfo(AVFormatContext *Format) {
@@ -301,6 +305,46 @@ bool ShouldAbortOnCacheMiss() noexcept {
 }
 } // namespace bs_shim_hooks
 
+// Fixture entry point for the Rust unit test. Check against the original planar
+// byte order as well as comparing the scalar and runtime-dispatched implementations.
+template <typename Sample, int Shift>
+static bool CheckDisplayHash(int Width, int Height, bool Padded) {
+    const int YStride = Width + (Padded ? 7 : 0);
+    const int UVStride = (Width + 1) / 2 * 2 + (Padded ? 9 : 0);
+    std::vector<Sample> Y(static_cast<size_t>(YStride) * Height, 0x5a);
+    std::vector<Sample> UV(static_cast<size_t>(UVStride) * ((Height + 1) / 2), 0xa5);
+    for (int y = 0; y < Height; ++y)
+        for (int x = 0; x < Width; ++x)
+            Y[y * YStride + x] = static_cast<Sample>(((x * 173 + y * 71) << Shift) | ((1 << Shift) - 1));
+    for (int y = 0; y < (Height + 1) / 2; ++y)
+        for (int x = 0; x < (Width + 1) / 2 * 2; ++x)
+            UV[y * UVStride + x] = static_cast<Sample>(((x * 131 + y * 37) << Shift) | ((1 << Shift) - 1));
+
+    AVFrame Frame{};
+    Frame.format = Shift == 0 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_P010LE;
+    Frame.width = Width;
+    Frame.height = Height;
+    Frame.data[0] = reinterpret_cast<uint8_t *>(Y.data());
+    Frame.data[1] = reinterpret_cast<uint8_t *>(UV.data());
+    Frame.linesize[0] = YStride * sizeof(Sample);
+    Frame.linesize[1] = UVStride * sizeof(Sample);
+    std::vector<Sample> Planar;
+    for (int y = 0; y < Height; ++y)
+        for (int x = 0; x < Width; ++x)
+            Planar.push_back(Y[y * YStride + x] >> Shift);
+    for (int plane = 0; plane < 2; ++plane)
+        for (int y = 0; y < Height / 2; ++y)
+            for (int x = 0; x < Width / 2; ++x)
+                Planar.push_back(UV[y * UVStride + 2 * x + plane] >> Shift);
+    const auto Expected = XXH3_64bits(Planar.data(), Planar.size() * sizeof(Sample));
+    return HashDisplayPlanes(&Frame) == Expected && bs_shim_hooks::HashD3D11Readback(&Frame) == Expected;
+}
+
+extern "C" int bs_test_display_hash(int Width, int Height, int Padded) {
+    return CheckDisplayHash<uint8_t, 0>(Width, Height, Padded != 0) &&
+           CheckDisplayHash<uint16_t, 6>(Width, Height, Padded != 0);
+}
+
 struct bs_partial_index {
     std::shared_ptr<PartialIndexData> Data;
 };
@@ -311,6 +355,8 @@ struct bs_video {
     AVBufferRef *D3D11 = nullptr;
     bool ResetDecoder = false;
     bool TriedD3D11 = false;
+    int64_t LastDisplayFrame = -1;
+    uint64_t DisplayLookaheadBudget = 0;
     std::unique_ptr<BestVideoFrame> DisplayFrame;
     bs_cancel_cb CancelCb = nullptr;
     void *CancelUser = nullptr;
@@ -544,7 +590,7 @@ extern "C" int bs_video_get_frame_rgba(bs_video *v, int64_t n, uint8_t *dst, ptr
     });
 }
 
-extern "C" int bs_video_get_frame_d3d11(bs_video *v, int64_t n, bs_display_frame *out,
+extern "C" int bs_video_get_frame_d3d11(bs_video *v, int64_t n, int playback, bs_display_frame *out,
                                          char *err, size_t err_len) {
     const int rc = Guard(err, err_len, [&]() -> int {
         if (!v || !out)
@@ -555,9 +601,13 @@ extern "C" int bs_video_get_frame_d3d11(bs_video *v, int64_t n, bs_display_frame
             v->TriedD3D11 = true;
             if (av_hwdevice_ctx_create(&v->D3D11, AV_HWDEVICE_TYPE_D3D11VA, nullptr, nullptr, 0) < 0)
                 throw BestSourceHWDecoderException("could not create a D3D11VA video device");
+            v->LastDisplayFrame = -1;
             v->ResetDecoder = true;
         }
-        ScopedDisplayDecoder Scope(v->D3D11, v->ResetDecoder);
+        const auto Previous = playback ? v->LastDisplayFrame : -1;
+        const bool FirstFrame = v->LastDisplayFrame < 0;
+        v->LastDisplayFrame = -1;
+        ScopedDisplayDecoder Scope(v->D3D11, v->ResetDecoder, Previous);
         v->DisplayFrame.reset();
         v->DisplayFrame.reset(v->Src->GetFrame(n));
         if (!v->DisplayFrame)
@@ -571,8 +621,12 @@ extern "C" int bs_video_get_frame_d3d11(bs_video *v, int64_t n, bs_display_frame
             throw BestSourceHWDecoderException("D3D11VA frame timing or format differs from the software index");
         *out = {{F->data[0], F->data[1]}, {F->linesize[0], F->linesize[1]},
                 F->width, F->height, F->format == AV_PIX_FMT_P010LE ? 10 : 8, SwsColorspace(F),
-                F->color_range == AVCOL_RANGE_JPEG, F->color_primaries, F->color_trc, {}};
+                F->color_range == AVCOL_RANGE_JPEG, F->color_primaries, F->color_trc, {}, 0};
         std::copy_n(sws_getCoefficients(out->matrix), 4, out->coefficients);
+        if (FirstFrame)
+            v->DisplayLookaheadBudget = LookaheadBudget(v->D3D11);
+        out->lookahead_budget = v->DisplayLookaheadBudget;
+        v->LastDisplayFrame = n;
         return BS_OK;
     });
     if (rc != BS_OK && rc != BS_CANCELLED && v && v->D3D11) {

@@ -605,6 +605,7 @@ impl RawBsVideo {
         &mut self,
         n: i64,
         pts_ms: i64,
+        playback: bool,
     ) -> Result<crate::bestsource::DisplayFrame<'_>, MediaError> {
         let mut raw = sys::bs_display_frame::default();
         let mut err = [0 as c_char; ERR_LEN];
@@ -613,6 +614,7 @@ impl RawBsVideo {
             sys::bs_video_get_frame_d3d11(
                 self.handle.as_ptr(),
                 n,
+                c_int::from(playback),
                 &raw mut raw,
                 err.as_mut_ptr(),
                 ERR_LEN,
@@ -654,6 +656,7 @@ impl RawBsVideo {
             primaries: raw.primaries,
             transfer: raw.transfer,
             pts_ms,
+            lookahead_budget: raw.lookahead_budget,
         })
     }
 

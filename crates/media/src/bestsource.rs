@@ -97,6 +97,8 @@ pub struct DisplayFrame<'a> {
     pub primaries: i32,
     pub transfer: i32,
     pub pts_ms: i64,
+    /// Fraction of decoder-adapter memory headroom available to size the readback queue.
+    pub lookahead_budget: u64,
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -291,9 +293,18 @@ impl BestSourceProvider {
     /// Decodes an indexed frame using D3D11VA. The returned planes borrow this source
     /// until the next decode. Call the software method after a hardware failure.
     pub fn decode_d3d11(&mut self, frame_index: usize) -> Result<DisplayFrame<'_>, MediaError> {
+        self.decode_d3d11_for(frame_index, false)
+    }
+
+    fn decode_d3d11_for(
+        &mut self,
+        frame_index: usize,
+        playback: bool,
+    ) -> Result<DisplayFrame<'_>, MediaError> {
         self.check_range(frame_index)?;
         let n = i64::try_from(frame_index).map_err(|_| MediaError::InvalidMetadata)?;
-        self.raw.frame_d3d11(n, self.info.frame_pts_ms[frame_index])
+        self.raw
+            .frame_d3d11(n, self.info.frame_pts_ms[frame_index], playback)
     }
 
     fn check_range(&self, frame_index: usize) -> Result<(), MediaError> {
@@ -334,6 +345,13 @@ impl VideoProvider for BestSourceProvider {
     }
     fn decode_d3d11(&mut self, frame_index: usize) -> Result<Option<DisplayFrame<'_>>, MediaError> {
         Self::decode_d3d11(self, frame_index).map(Some)
+    }
+
+    fn decode_d3d11_playback(
+        &mut self,
+        frame_index: usize,
+    ) -> Result<Option<DisplayFrame<'_>>, MediaError> {
+        self.decode_d3d11_for(frame_index, true).map(Some)
     }
 
     fn kind(&self) -> ProviderKind {

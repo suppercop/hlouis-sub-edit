@@ -33,6 +33,7 @@ fn main() {
     println!("cargo:rerun-if-changed=shim/bs_shim.cpp");
     println!("cargo:rerun-if-changed=shim/bs_shim.h");
     println!("cargo:rerun-if-changed=shim/video_hash_avx2.cpp");
+    println!("cargo:rerun-if-changed=shim/hash_semiplanar.h");
 
     let native = native_dir();
     let src = native.join("src");
@@ -169,7 +170,7 @@ fn patch_videosource(src_path: &Path, out_dir: &Path) -> PathBuf {
     patch_once(
         &mut text,
         "#include \"version.h\"",
-        "#include \"version.h\"\n\nextern \"C\" {\n#include <libavutil/cpu.h>\n}\n\nnamespace bs_shim_hooks {\nvoid OnFrameIndexed(int64_t pts, bool keyframe) noexcept;\nbool ShouldAbortOnCacheMiss() noexcept;\nAVBufferRef *D3D11Device() noexcept;\nbool ConsumeDecoderReset() noexcept;\nuint64_t HashD3D11Readback(const AVFrame *frame);\nuint64_t HashVideoPlanesAvx2(const AVFrame *frame, const int *sample_sizes, int planes, int chroma_w, int chroma_h);\n}",
+        "#include \"version.h\"\n\nextern \"C\" {\n#include <libavutil/cpu.h>\n}\n\nnamespace bs_shim_hooks {\nvoid OnFrameIndexed(int64_t pts, bool keyframe) noexcept;\nbool ShouldAbortOnCacheMiss() noexcept;\nAVBufferRef *D3D11Device() noexcept;\nbool ConsumeDecoderReset() noexcept;\nbool IsSequentialDisplayFrame(int64_t frame) noexcept;\nuint64_t HashD3D11Readback(const AVFrame *frame);\nuint64_t HashVideoPlanesAvx2(const AVFrame *frame, const int *sample_sizes, int planes, int chroma_w, int chroma_h);\n}",
         "videosource hooks decl",
     );
     patch_once(
@@ -260,7 +261,6 @@ fn patch_d3d11(text: &mut String) {
         "D3D11VA linear mismatch",
     );
     // Only the requested frame needs readback after BestSource identifies the seek anchor.
-    // Sequential requests still verify every displayed frame against the same software index.
     patch_once(
         text,
         "        if (FrameNumber >= N - PreRoll) {\n            AVFrame *Frame = Decoder->GetNextFrame();",
@@ -272,6 +272,38 @@ fn patch_d3d11(text: &mut String) {
         "            Decoder->SkipFrames(N - PreRoll - FrameNumber);",
         "            Decoder->SkipFrames(FirstOutput - FrameNumber);",
         "D3D11VA skip to requested frame",
+    );
+    patch_once(
+        text,
+        "    if (!F)\n        F.reset(Linear ? GetFrameLinearInternal(N) : GetFrameInternal(N));",
+        r#"    if (!F) {
+        F.reset(Linear ? GetFrameLinearInternal(N) : GetFrameInternal(N));
+    } else if (bs_shim_hooks::D3D11Device() && !bs_shim_hooks::IsSequentialDisplayFrame(N) &&
+               TrackIndex.Frames[N].Hash != HashDecodedFrame(nullptr, F->GetAVFrame())) {
+        throw BestSourceHWDecoderException("D3D11VA cached frame does not match the software index");
+    }"#,
+        "D3D11VA verify cached seek targets",
+    );
+    patch_once(
+        text,
+        "    const bool SeekedDecoder = Decoder && Decoder->HasSeeked();",
+        r"    const bool SeekedDecoder = Decoder && Decoder->HasSeeked();
+    // Skip hashing only when continuing a positioned decoder at the very next
+    // frame in the full software index. Ambiguous timestamps still need hashes.
+    const bool SequentialDisplay = bs_shim_hooks::IsSequentialDisplayFrame(N) &&
+        SeekFrame < 0 && Decoder && Decoder->GetFrameNumber() == N && N > 0 &&
+        TrackIndex.Frames[N - 1].PTS != AV_NOPTS_VALUE &&
+        TrackIndex.Frames[N - 1].PTS < TrackIndex.Frames[N].PTS &&
+        (N + 1 == static_cast<int64_t>(TrackIndex.Frames.size()) ||
+         TrackIndex.Frames[N].PTS < TrackIndex.Frames[N + 1].PTS);",
+        "D3D11VA recognize exact sequential playback",
+    );
+    patch_once(
+        text,
+        "            if (!Frame || TrackIndex.Frames[FrameNumber].Hash != HashDecodedFrame(Decoder.get(), Frame)) {",
+        r"            if (!Frame || (!(SequentialDisplay && Frame->pts == TrackIndex.Frames[FrameNumber].PTS) &&
+                           TrackIndex.Frames[FrameNumber].Hash != HashDecodedFrame(Decoder.get(), Frame))) {",
+        "D3D11VA skip the hash on timestamp-matched sequential playback",
     );
 }
 

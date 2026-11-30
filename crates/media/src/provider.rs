@@ -100,6 +100,15 @@ pub trait VideoProvider: Send {
         Ok(None)
     }
 
+    /// Clock-driven hardware request. Providers may reuse an already-verified
+    /// sequential decoder position.
+    fn decode_d3d11_playback(
+        &mut self,
+        frame_index: usize,
+    ) -> Result<Option<crate::bestsource::DisplayFrame<'_>>, MediaError> {
+        self.decode_d3d11(frame_index)
+    }
+
     /// `true` when frame numbers, timestamps and keyframes are exact (indexed). An
     /// approximate source has no keyframe list and estimates frame numbers from time.
     fn is_frame_exact(&self) -> bool {
@@ -1134,6 +1143,13 @@ impl VideoProvider for HybridVideo {
         frame_index: usize,
     ) -> Result<Option<crate::bestsource::DisplayFrame<'_>>, MediaError> {
         self.active.decode_d3d11(frame_index)
+    }
+
+    fn decode_d3d11_playback(
+        &mut self,
+        frame_index: usize,
+    ) -> Result<Option<crate::bestsource::DisplayFrame<'_>>, MediaError> {
+        self.active.decode_d3d11_playback(frame_index)
     }
 
     fn kind(&self) -> ProviderKind {

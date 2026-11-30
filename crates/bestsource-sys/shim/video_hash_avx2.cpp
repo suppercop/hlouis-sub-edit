@@ -9,8 +9,14 @@ extern "C" {
 }
 
 #include "xxhash.h"
+#define BS_HASH_AVX2
+#include "hash_semiplanar.h"
 
 namespace bs_shim_hooks {
+uint64_t HashDisplayPlanesAvx2(const AVFrame *Frame) {
+    return HashDisplayPlanes(Frame);
+}
+
 uint64_t HashVideoPlanesAvx2(const AVFrame *Frame, const int *SampleSizes, int Planes, int ChromaW, int ChromaH) {
     XXH3_state_t State;
     XXH3_INITSTATE(&State);
