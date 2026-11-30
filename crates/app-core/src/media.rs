@@ -694,7 +694,14 @@ impl SubtitleRenderer for PlainTextBoxRenderer {
         frame_rgba: &mut [u8],
     ) -> Vec<SubtitleBBox> {
         let mut boxes = Vec::new();
-        let Ok(t_cs) = u32::try_from(time_ms.max(0) / 10) else {
+        // ASS timestamps are non-negative integer centiseconds (`start_cs * 10 <= time_ms < end_cs * 10`).
+        // For integer `time_ms >= 0`, truncating `time_ms / 10` (floor division) is exact:
+        // `start_cs <= time_ms / 10 < end_cs` iff `start_cs * 10 <= time_ms < end_cs * 10`
+        // (rounding would wrongly activate at `start*10 - 1` and hide at `end*10 - 1`).
+        if time_ms < 0 {
+            return boxes;
+        }
+        let Ok(t_cs) = u32::try_from(time_ms / 10) else {
             return boxes;
         };
         let mut stack = 0u32;
@@ -958,5 +965,66 @@ const fn bitmap_5x7(ch: char) -> [u8; 7] {
         '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
         'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
         _ => [0; 7],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_text_box_renderer_active_boundaries_match_libass_half_open_rule() {
+        let mut script = ScriptFile::new_default();
+        {
+            let sec = script.ensure_events_section_mut();
+            // Line 0: [100 cs, 200 cs) => active for 1000 ms <= time_ms < 2000 ms.
+            sec.push_event(ass_core::AssEvent::dialogue(
+                ass_core::AssTime::from_cs(100),
+                ass_core::AssTime::from_cs(200),
+                "Window",
+            ));
+            // Line 1: [0 cs, 50 cs) => active for 0 ms <= time_ms < 500 ms (never at -1 ms).
+            sec.push_event(ass_core::AssEvent::dialogue(
+                ass_core::AssTime::from_cs(0),
+                ass_core::AssTime::from_cs(50),
+                "AtZero",
+            ));
+        }
+        let r = PlainTextBoxRenderer;
+        let mut frame = vec![0u8; 320 * 180 * 4];
+
+        // Line 0 boundaries: start*10-1, start*10, end*10-1, end*10.
+        assert_eq!(
+            r.render_over_frame(&script, 999, 320, 180, &mut frame)
+                .len(),
+            0
+        );
+        let at_start = r.render_over_frame(&script, 1_000, 320, 180, &mut frame);
+        assert_eq!(at_start.len(), 1);
+        assert_eq!(at_start[0].line_index, 0);
+        let before_end = r.render_over_frame(&script, 1_999, 320, 180, &mut frame);
+        assert_eq!(before_end.len(), 1);
+        assert_eq!(before_end[0].line_index, 0);
+        assert_eq!(
+            r.render_over_frame(&script, 2_000, 320, 180, &mut frame)
+                .len(),
+            0
+        );
+
+        // Line 1 boundaries at start == 0: negative time_ms must not clamp to 0.
+        assert_eq!(
+            r.render_over_frame(&script, -1, 320, 180, &mut frame).len(),
+            0
+        );
+        let at_zero = r.render_over_frame(&script, 0, 320, 180, &mut frame);
+        assert_eq!(at_zero.len(), 1);
+        assert_eq!(at_zero[0].line_index, 1);
+        let before_zero_end = r.render_over_frame(&script, 499, 320, 180, &mut frame);
+        assert_eq!(before_zero_end.len(), 1);
+        assert_eq!(
+            r.render_over_frame(&script, 500, 320, 180, &mut frame)
+                .len(),
+            0
+        );
     }
 }

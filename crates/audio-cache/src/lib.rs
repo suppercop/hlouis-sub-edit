@@ -134,6 +134,8 @@ pub enum BlockState {
     Exact,
 }
 
+const LRU_NONE: usize = usize::MAX;
+
 struct BlockSlot<S: PcmSample> {
     data: Option<Box<[S]>>,
     state: BlockState,
@@ -141,6 +143,9 @@ struct BlockSlot<S: PcmSample> {
     spilled_bytes: usize,
     last_used: u64,
     revision: u64,
+    lru_prev: usize,
+    lru_next: usize,
+    in_lru: bool,
 }
 
 struct CacheInner<S: PcmSample> {
@@ -151,6 +156,60 @@ struct CacheInner<S: PcmSample> {
     spill_file: Option<File>,
     spill_path: Option<PathBuf>,
     io_scratch: Vec<u8>,
+    /// Least-recently-used RAM-resident slot index (`LRU_NONE` when empty).
+    lru_head: usize,
+    /// Most-recently-used RAM-resident slot index (`LRU_NONE` when empty).
+    lru_tail: usize,
+}
+
+impl<S: PcmSample> CacheInner<S> {
+    fn lru_unlink(&mut self, idx: usize) {
+        if !self.slots[idx].in_lru {
+            return;
+        }
+        let prev = self.slots[idx].lru_prev;
+        let next = self.slots[idx].lru_next;
+        if prev == LRU_NONE {
+            self.lru_head = next;
+        } else {
+            self.slots[prev].lru_next = next;
+        }
+        if next == LRU_NONE {
+            self.lru_tail = prev;
+        } else {
+            self.slots[next].lru_prev = prev;
+        }
+        self.slots[idx].lru_prev = LRU_NONE;
+        self.slots[idx].lru_next = LRU_NONE;
+        self.slots[idx].in_lru = false;
+    }
+
+    fn lru_push_back(&mut self, idx: usize) {
+        if self.slots[idx].in_lru {
+            self.lru_unlink(idx);
+        }
+        let old_tail = self.lru_tail;
+        self.slots[idx].lru_prev = old_tail;
+        self.slots[idx].lru_next = LRU_NONE;
+        self.slots[idx].in_lru = true;
+        if old_tail == LRU_NONE {
+            self.lru_head = idx;
+        } else {
+            self.slots[old_tail].lru_next = idx;
+        }
+        self.lru_tail = idx;
+    }
+
+    fn lru_find_victim(&self, mut skip: impl FnMut(usize) -> bool) -> Option<usize> {
+        let mut cur = self.lru_head;
+        while cur != LRU_NONE {
+            if !skip(cur) && self.slots[cur].data.is_some() {
+                return Some(cur);
+            }
+            cur = self.slots[cur].lru_next;
+        }
+        None
+    }
 }
 
 impl<S: PcmSample> Drop for CacheInner<S> {
@@ -228,6 +287,9 @@ impl<S: PcmSample> AudioCache<S> {
                 spilled_bytes: 0,
                 last_used: 0,
                 revision: 0,
+                lru_prev: LRU_NONE,
+                lru_next: LRU_NONE,
+                in_lru: false,
             });
         }
 
@@ -246,6 +308,8 @@ impl<S: PcmSample> AudioCache<S> {
                 spill_file,
                 spill_path,
                 io_scratch: Vec::new(),
+                lru_head: LRU_NONE,
+                lru_tail: LRU_NONE,
             }),
         })
     }
@@ -426,6 +490,9 @@ impl<S: PcmSample> AudioCache<S> {
                 spilled_bytes: 0,
                 last_used: 0,
                 revision: 0,
+                lru_prev: LRU_NONE,
+                lru_next: LRU_NONE,
+                in_lru: false,
             });
         }
         if state == BlockState::Provisional && inner.slots[block_index].state == BlockState::Exact {
@@ -446,6 +513,7 @@ impl<S: PcmSample> AudioCache<S> {
         let added_bytes = samples.len() * S::BYTES;
         if let Some(old) = inner.slots[block_index].data.take() {
             inner.ram_bytes = inner.ram_bytes.saturating_sub(old.len() * S::BYTES);
+            inner.lru_unlink(block_index);
         }
         // Invalidate any previously spilled bytes for this slot so newer Exact data cannot be
         // overwritten by a stale Provisional spill on reload.
@@ -454,13 +522,7 @@ impl<S: PcmSample> AudioCache<S> {
 
         // Evict LRU blocks while over budget (keep at least 1 block if budget is tiny).
         while inner.ram_bytes + added_bytes > self.config.max_ram_bytes && inner.ram_bytes > 0 {
-            let victim = inner
-                .slots
-                .iter()
-                .enumerate()
-                .filter(|(idx, s)| *idx != block_index && s.data.is_some())
-                .min_by_key(|(_, s)| s.last_used)
-                .map(|(idx, _)| idx);
+            let victim = inner.lru_find_victim(|idx| idx == block_index);
             let Some(v_idx) = victim else {
                 break;
             };
@@ -472,6 +534,7 @@ impl<S: PcmSample> AudioCache<S> {
         inner.slots[block_index].last_used = tick;
         inner.slots[block_index].revision = tick;
         inner.ram_bytes += added_bytes;
+        inner.lru_push_back(block_index);
 
         if state == BlockState::Exact {
             while inner
@@ -544,6 +607,7 @@ impl<S: PcmSample> AudioCache<S> {
         let Some(data) = inner.slots[idx].data.take() else {
             return Ok(());
         };
+        inner.lru_unlink(idx);
         let bytes_len = data.len() * S::BYTES;
         inner.ram_bytes = inner.ram_bytes.saturating_sub(bytes_len);
         if let Some(ref mut file) = inner.spill_file {
@@ -583,13 +647,7 @@ impl<S: PcmSample> AudioCache<S> {
         let to_read = inner.slots[idx].spilled_bytes.min(self.block_bytes);
         // Enforce RAM budget before bringing this block back into memory, never evicting pinned blocks.
         while inner.ram_bytes + to_read > self.config.max_ram_bytes && inner.ram_bytes > 0 {
-            let victim = inner
-                .slots
-                .iter()
-                .enumerate()
-                .filter(|(i, s)| !pinned.contains(i) && s.data.is_some())
-                .min_by_key(|(_, s)| s.last_used)
-                .map(|(i, _)| i);
+            let victim = inner.lru_find_victim(|i| pinned.contains(&i));
             let Some(v_idx) = victim else {
                 break;
             };
@@ -614,6 +672,7 @@ impl<S: PcmSample> AudioCache<S> {
         inner.ram_bytes += buf.len() * S::BYTES;
         inner.slots[idx].data = Some(buf);
         inner.slots[idx].last_used = tick;
+        inner.lru_push_back(idx);
         Ok(())
     }
 }
@@ -902,5 +961,61 @@ mod tests {
         assert_eq!(cache.read_frames(65_536 * 2, &mut out).expect("read b2"), 4);
         assert_eq!(out, [30; 4]);
         assert_eq!(cache.ram_bytes().expect("ram after b2"), 128 * 2);
+    }
+
+    #[test]
+    fn intrusive_lru_evicts_oldest_and_respects_pinned_and_min_one_block() {
+        let dir = tempdir().expect("tmp");
+        let block_frames = 256usize;
+        let block_bytes = block_frames * 2;
+        // Budget fits 2 blocks; test eviction order + pinned reload spanning 2 blocks.
+        let mut cfg = AudioCacheConfig::new(48_000, 1, (block_frames * 6) as u64, block_bytes * 2);
+        cfg.block_frames = block_frames;
+        cfg.spill_dir = Some(dir.path().to_path_buf());
+        let cache = AudioCache::<i16>::new(cfg).expect("cache");
+
+        for b in 0..4usize {
+            cache
+                .put_block(
+                    b,
+                    vec![i16::try_from(b + 1).expect("v"); block_frames].into_boxed_slice(),
+                )
+                .expect("put");
+        }
+        // Blocks 2 and 3 are newest -> still in RAM; 0 and 1 were evicted to disk.
+        assert_eq!(cache.ram_bytes().expect("ram"), block_bytes * 2);
+
+        // Cross-block read spanning spilled blocks 0 and 1 (8 frames of b0 + 8 frames of b1)
+        // pins both: neither may evict the other during reload.
+        let mut span = vec![0i16; 16];
+        let n = cache
+            .read_frames((block_frames - 8) as u64, &mut span)
+            .expect("cross-block read");
+        assert_eq!(n, 16);
+        assert!(span[..8].iter().all(|&s| s == 1));
+        assert!(span[8..16].iter().all(|&s| s == 2));
+        assert_eq!(
+            cache.ram_bytes().expect("ram after reload"),
+            block_bytes * 2
+        );
+
+        // Tiny budget (< 1 block): keep-at-least-1-block rule still allows storing the newest block.
+        let mut tiny_cfg = AudioCacheConfig::new(48_000, 1, (block_frames * 2) as u64, 64);
+        tiny_cfg.block_frames = block_frames;
+        let tiny = AudioCache::<i16>::new(tiny_cfg).expect("tiny");
+        tiny.put_block(0, vec![9; block_frames].into_boxed_slice())
+            .expect("tiny b0");
+        tiny.put_block(1, vec![10; block_frames].into_boxed_slice())
+            .expect("tiny b1");
+        assert_eq!(tiny.block_state(0).expect("s0"), BlockState::Empty);
+        assert_eq!(tiny.block_state(1).expect("s1"), BlockState::Exact);
+        assert_eq!(tiny.ram_bytes().expect("tiny ram"), block_bytes);
+        let mut out = [0i16; 4];
+        assert_eq!(
+            tiny.read_frames(block_frames as u64, &mut out)
+                .expect("read"),
+            4
+        );
+        assert_eq!(out, [10; 4]);
     }
 }

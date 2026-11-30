@@ -53,6 +53,30 @@ fn bench_audio_cache(c: &mut Criterion) {
             black_box(fill_cache.filled_frames());
         });
     });
+    // Long-file eviction stress: 4,096 blocks under a 64-block RAM cap (~4,032 evictions per iter).
+    let evict_blocks = 4_096usize;
+    let small_block_frames = 256usize;
+    let small_block_bytes = small_block_frames * 2 * 2;
+    let small_src = vec![7i16; small_block_frames * 2];
+    group.throughput(Throughput::Bytes((evict_blocks * small_block_bytes) as u64));
+    group.bench_function("fill_long_file_evicting", |b| {
+        let mut evict_cfg = AudioCacheConfig::new(
+            48_000,
+            2,
+            (evict_blocks * small_block_frames) as u64,
+            64 * small_block_bytes,
+        );
+        evict_cfg.block_frames = small_block_frames;
+        let evict_cache = AudioCache::<i16>::new(evict_cfg).expect("ec");
+        b.iter(|| {
+            for idx in 0..evict_blocks {
+                evict_cache
+                    .put_block(idx, small_src.clone().into_boxed_slice())
+                    .expect("put");
+            }
+            black_box(evict_cache.ram_bytes().expect("ram"));
+        });
+    });
     group.finish();
 
     let mut hr_pos = 10_000u64;

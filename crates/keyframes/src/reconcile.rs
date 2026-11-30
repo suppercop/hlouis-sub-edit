@@ -287,12 +287,14 @@ fn map_span_ns(map: &FrameTimeMap) -> i64 {
 }
 
 fn median_i64(values: &mut [i64]) -> i64 {
-    values.sort_unstable();
-    let mid = values.len() / 2;
-    if values.len() % 2 == 1 {
-        values[mid]
+    let len = values.len();
+    let mid = len / 2;
+    let (lower, &mut hi, _) = values.select_nth_unstable(mid);
+    if len % 2 == 1 {
+        hi
     } else {
-        i64::midpoint(values[mid - 1], values[mid])
+        let lo = lower.iter().copied().max().unwrap_or(hi);
+        i64::midpoint(lo, hi)
     }
 }
 
@@ -380,5 +382,62 @@ mod tests {
         let tc = Timecodes::from_cfr(30_000, 1_001).expect("cfr");
         let frame = remap_playhead_by_pts(1_001_000_000, &s2, &tc);
         assert_eq!(frame, 30);
+    }
+
+    fn median_i64_sort_reference(values: &mut [i64]) -> i64 {
+        values.sort_unstable();
+        let mid = values.len() / 2;
+        if values.len() % 2 == 1 {
+            values[mid]
+        } else {
+            i64::midpoint(values[mid - 1], values[mid])
+        }
+    }
+
+    #[test]
+    fn median_i64_matches_sort_reference_across_sizes_edges_and_permutations() {
+        let edge_cases: &[&[i64]] = &[
+            &[0],
+            &[i64::MIN],
+            &[i64::MAX],
+            &[i64::MIN, i64::MAX],
+            &[i64::MAX, i64::MIN],
+            &[i64::MIN, i64::MIN],
+            &[i64::MAX, i64::MAX],
+            &[-1, 0],
+            &[1, -2],
+            &[5, 5, 5, 5],
+            &[10, -10, 10, -10, 0],
+        ];
+        for &case in edge_cases {
+            let mut a = case.to_vec();
+            let mut b = case.to_vec();
+            assert_eq!(median_i64(&mut a), median_i64_sort_reference(&mut b));
+        }
+
+        // Deterministic splitmix64 property sweep over lengths 1..=64 (odd + even, duplicates + wide range).
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_i64 = || -> i64 {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            (z ^ (z >> 31)).cast_signed()
+        };
+        for len in 1..=64usize {
+            for trial in 0..16usize {
+                let mut a: Vec<i64> = (0..len)
+                    .map(|_| {
+                        if trial % 4 == 0 {
+                            next_i64() % 7
+                        } else {
+                            next_i64()
+                        }
+                    })
+                    .collect();
+                let mut b = a.clone();
+                assert_eq!(median_i64(&mut a), median_i64_sort_reference(&mut b));
+            }
+        }
     }
 }

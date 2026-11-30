@@ -351,6 +351,7 @@ pub struct ReconcileApplyResult {
 /// Returns `None` if no tracked keyframe-snapped or frame-locked boundary moved by more than
 /// [`RECONCILE_THRESHOLD_MS`] (5 ms). Never mutates `script`.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn plan_reconciliation(
     tracker: &Stage1TimingTracker,
     stage1_map: &FrameTimeMap,
@@ -359,12 +360,25 @@ pub fn plan_reconciliation(
     verified_tc: &Timecodes,
     script: &ScriptFile,
 ) -> Option<ReconcileProposal> {
-    let diff = classify_timeline_diff(stage1_map, verified_map);
     if tracker.lines.is_empty() || verified_map.pts_ns.is_empty() {
         return None;
     }
+    let has_movable = tracker.lines.values().any(|t| {
+        t.start
+            .is_some_and(|b| b.provenance != TimingProvenance::AudioOrTyped)
+            || t.end
+                .is_some_and(|b| b.provenance != TimingProvenance::AudioOrTyped)
+    });
+    if !has_movable {
+        return None;
+    }
 
-    let id_to_idx = build_id_index_map(script);
+    let diff = classify_timeline_diff(stage1_map, verified_map);
+    if diff.kind == keyframes::TimelineDiffKind::ExactMatch {
+        return None;
+    }
+
+    let id_to_idx = build_id_index_map_for(script, tracker.lines.keys().copied());
     let sec = script.events_section()?;
     let mut updates = Vec::new();
     let mut min_frame_delta = u32::MAX;
@@ -482,7 +496,15 @@ pub fn apply_reconciliation(
     doc: &mut DocumentController,
     proposal: &ReconcileProposal,
 ) -> Result<ReconcileApplyResult, DocumentError> {
-    let id_to_idx = build_id_index_map(doc.script());
+    if proposal.updates.is_empty() {
+        return Ok(ReconcileApplyResult {
+            applied: 0,
+            skipped_stale: 0,
+            affected_rows: Vec::new(),
+        });
+    }
+    let id_to_idx =
+        build_id_index_map_for(doc.script(), proposal.updates.iter().map(|u| u.stable_id));
     let mut changes = Vec::with_capacity(proposal.updates.len());
     let mut affected_rows = Vec::with_capacity(proposal.updates.len());
     let mut skipped_stale = 0usize;
@@ -547,14 +569,30 @@ pub fn apply_reconciliation(
     })
 }
 
-fn build_id_index_map(script: &ScriptFile) -> HashMap<u64, usize> {
+fn build_id_index_map_for(
+    script: &ScriptFile,
+    target_ids: impl IntoIterator<Item = u64>,
+) -> HashMap<u64, usize> {
     let Some(sec) = script.events_section() else {
         return HashMap::new();
     };
-    let mut map = HashMap::with_capacity(sec.event_count());
-    for (idx, ev) in sec.events().enumerate() {
-        map.insert(ev.stable_id(), idx);
+    let mut map: HashMap<u64, usize> = target_ids.into_iter().map(|id| (id, usize::MAX)).collect();
+    if map.is_empty() {
+        return map;
     }
+    let mut remaining = map.len();
+    for (idx, ev) in sec.events().enumerate() {
+        if let Some(slot) = map.get_mut(&ev.stable_id())
+            && *slot == usize::MAX
+        {
+            *slot = idx;
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+    }
+    map.retain(|_, idx| *idx != usize::MAX);
     map
 }
 
@@ -1033,5 +1071,84 @@ mod tests {
         assert!(matches!(diff.kind, TimelineDiffKind::RffExpansion { .. }));
         let resolved = resolve_verified_frame(10, &r1, &r2, &diff);
         assert_eq!(resolved, 12);
+    }
+
+    #[test]
+    fn plan_and_apply_on_200k_script_with_few_tracked_lines() {
+        let mut script = ScriptFile::new_default();
+        {
+            let sec = script.ensure_events_section_mut();
+            for i in 0..200_000u32 {
+                let s = i.saturating_mul(10);
+                sec.push_event(ass_core::AssEvent::dialogue(
+                    AssTime::from_cs(s),
+                    AssTime::from_cs(s + 50),
+                    "Line",
+                ));
+            }
+        }
+        let s1 = cfr_map(500, FRAME_23976_NS, 0, 24);
+        let s2_exact = s1.clone();
+        let s2_shift = cfr_map(500, FRAME_23976_NS, FRAME_23976_NS, 24);
+        let tc1 = vfr_from_map(&s1);
+        let tc2_shift = vfr_from_map(&s2_shift);
+
+        let tracked_rows = [5usize, 100, 250];
+        let mut tracker = Stage1TimingTracker::new();
+        tracker.begin_stage1();
+        // Set exact stage-1 snapped times on the 3 tracked rows.
+        let mut tracked_ids = Vec::new();
+        for &row in &tracked_rows {
+            let f = u32::try_from(row).expect("f");
+            let old_s = AssTime::from_cs(tc1.frame_to_time_cs(f, TimeType::Start));
+            let old_e = AssTime::from_cs(tc1.frame_to_time_cs(f + 12, TimeType::End));
+            let ev = script
+                .events_section_mut()
+                .expect("sec")
+                .get_event_mut(row)
+                .expect("ev");
+            ev.set_start(old_s);
+            ev.set_end(old_e);
+            let id = ev.stable_id();
+            tracked_ids.push(id);
+            tracker.record(
+                id,
+                BoundaryKind::Start,
+                TimingProvenance::FrameLocked { frame: f },
+                old_s,
+            );
+        }
+
+        // AudioOrTyped-only tracker must exit early with None even on shifted timelines.
+        let mut audio_only = Stage1TimingTracker::new();
+        audio_only.begin_stage1();
+        audio_only.record(
+            tracked_ids[0],
+            BoundaryKind::Start,
+            TimingProvenance::AudioOrTyped,
+            AssTime::ZERO,
+        );
+        assert!(
+            plan_reconciliation(&audio_only, &s1, &tc1, &s2_shift, &tc2_shift, &script).is_none()
+        );
+
+        // ExactMatch must return None without scanning/building the 200k map.
+        let t0 = std::time::Instant::now();
+        assert!(plan_reconciliation(&tracker, &s1, &tc1, &s2_exact, &tc1, &script).is_none());
+        let exact_us = t0.elapsed().as_micros();
+
+        // Shifted timeline: plan + apply for 3 tracked lines on 200k-line script.
+        let t1 = std::time::Instant::now();
+        let proposal =
+            plan_reconciliation(&tracker, &s1, &tc1, &s2_shift, &tc2_shift, &script).expect("prop");
+        let plan_us = t1.elapsed().as_micros();
+        assert_eq!(proposal.line_count(), 3);
+
+        let mut doc = DocumentController::new(script);
+        let t2 = std::time::Instant::now();
+        let applied = apply_reconciliation(&mut doc, &proposal).expect("apply");
+        let apply_us = t2.elapsed().as_micros();
+        assert_eq!(applied.applied, 3);
+        eprintln!("200k_reconcile: exact={exact_us}us plan={plan_us}us apply={apply_us}us");
     }
 }
