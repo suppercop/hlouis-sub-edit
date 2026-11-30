@@ -2,7 +2,8 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use std::fmt::Write as _;
 use std::hint::black_box;
 use timing_controller::{
-    DialogueTimingController, DragTarget, SnapIndex, TimingControllerConfig, VadConfig,
+    DialogueTimingController, DragTarget, QuickTimingConfig, SnapIndex, SpeechSegment,
+    TimingControllerConfig, VadConfig, compute_quick_timing_next_speech,
     detect_speech_segments_i16,
 };
 
@@ -100,5 +101,33 @@ fn bench_timing_controller(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_timing_controller);
+fn bench_quick_timing(c: &mut Criterion) {
+    let qt_segments: Vec<SpeechSegment> = (0..1_200i64)
+        .map(|i| SpeechSegment {
+            start_ms: i * 1_150 + 230,
+            end_ms: i * 1_150 + 930,
+        })
+        .collect();
+    let qt_snap = SnapIndex::from_raw((0..3_000).map(|i| i * 480).collect(), Vec::new());
+    let mut qt_prev = 0i64;
+    c.bench_function(
+        "timing_controller_quick_timing_next_speech_1200_segs",
+        |b| {
+            b.iter(|| {
+                qt_prev = (qt_prev + 1_150) % 1_300_000;
+                let res = compute_quick_timing_next_speech(
+                    black_box(&qt_segments),
+                    black_box(qt_prev),
+                    None,
+                    black_box(&qt_snap),
+                    1_440_000,
+                    QuickTimingConfig::default(),
+                );
+                black_box(res);
+            });
+        },
+    );
+}
+
+criterion_group!(benches, bench_timing_controller, bench_quick_timing);
 criterion_main!(benches);

@@ -4,7 +4,10 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use i18n_catalog::{Catalog, Locale};
 use std::hint::black_box;
 use theme::ThemeSpec;
-use ui_audio::{AudioColumnProvider, AudioPanelState, show_audio_panel};
+use timing_controller::{DialogueTimingController, SnapIndex, TimingControllerConfig};
+use ui_audio::{
+    AudioColumnProvider, AudioPanelState, show_audio_panel, show_audio_panel_with_snap,
+};
 
 struct BenchProvider;
 impl AudioColumnProvider for BenchProvider {
@@ -251,5 +254,114 @@ fn bench_ui_audio(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_ui_audio);
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn bench_ui_audio_timing_drag(c: &mut Criterion) {
+    let mut state = AudioPanelState::new(7_200_000);
+    state.viewport.ms_per_px = 5.0;
+    let provider = BenchProvider;
+    let kfs: Vec<i64> = (0..2_000).map(|i| i * 3_500).collect();
+    let bounds: Vec<i64> = (0..20_000).map(|i| i * 350).collect();
+    let markers = TimelineMarkerIndex::new(kfs.clone(), bounds.clone());
+    let snap_index = SnapIndex::from_raw(kfs, bounds);
+    let mut tc = DialogueTimingController::new(TimingControllerConfig::default(), 7_200_000);
+    tc.set_uncommitted_selection(1_000, 3_500);
+    state.active_selection = tc.selection_ms();
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(2040.0, 260.0));
+    let mut warm = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = show_audio_panel_with_snap(
+                    ui,
+                    &mut state,
+                    &provider,
+                    &markers,
+                    Some(&snap_index),
+                    Some(&mut tc),
+                    None,
+                    &pal,
+                    1,
+                    &cat,
+                );
+            });
+        },
+    );
+    warm.textures_delta.clear();
+
+    // Begin dragging the End marker (at x ~= 708 px) so each bench iteration exercises live drag + SnapIndex.
+    let mut start_drag = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    let start_pos = egui::Pos2::new(708.0, 80.0);
+    start_drag.events.push(egui::Event::PointerMoved(start_pos));
+    start_drag.events.push(egui::Event::PointerButton {
+        pos: start_pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let mut out0 = ctx.run_ui(start_drag, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            let _ = show_audio_panel_with_snap(
+                ui,
+                &mut state,
+                &provider,
+                &markers,
+                Some(&snap_index),
+                Some(&mut tc),
+                None,
+                &pal,
+                1,
+                &cat,
+            );
+        });
+    });
+    out0.textures_delta.clear();
+
+    let mut step = 0i32;
+    c.bench_function("ui_audio_timing_drag_frame_2000px", |b| {
+        b.iter(|| {
+            step = (step + 1) % 200;
+            let x = 600.0 + (step as f32) * 2.0;
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            raw.events
+                .push(egui::Event::PointerMoved(egui::Pos2::new(x, 80.0)));
+            let mut out = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let act = show_audio_panel_with_snap(
+                        ui,
+                        &mut state,
+                        &provider,
+                        &markers,
+                        Some(&snap_index),
+                        Some(&mut tc),
+                        None,
+                        &pal,
+                        1,
+                        &cat,
+                    );
+                    let _ = black_box(act);
+                });
+            });
+            out.textures_delta.clear();
+            black_box(out.shapes.len());
+        });
+    });
+}
+
+criterion_group!(benches, bench_ui_audio, bench_ui_audio_timing_drag);
 criterion_main!(benches);

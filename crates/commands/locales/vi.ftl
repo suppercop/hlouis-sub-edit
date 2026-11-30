@@ -378,3 +378,5 @@ cmd-grid-fold-collapse-all = Gập tất cả nhóm
 cmd-grid-fold-collapse-all-help = Thu gọn mọi nhóm gập trong bảng phụ đề
 cmd-grid-filter-toggle = Bật/Tắt thanh lọc nhanh
 cmd-grid-filter-toggle-help = Hiện hoặc ẩn thanh lọc nhanh trên bảng phụ đề
+cmd-timing-jump-to-next-speech = Nhảy tới đoạn thoại kế tiếp
+cmd-timing-jump-to-next-speech-help = Di chuyển khung âm thanh và con trỏ phát tới đoạn thoại tiếp theo sau dòng trước và chọn sẵn mốc thời gian

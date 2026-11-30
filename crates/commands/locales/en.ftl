@@ -378,3 +378,5 @@ cmd-grid-fold-collapse-all = Collapse All Folds
 cmd-grid-fold-collapse-all-help = Collapse all folds in the subtitle grid
 cmd-grid-filter-toggle = Toggle Quick Filter Bar
 cmd-grid-filter-toggle-help = Show or hide the grid quick filter bar
+cmd-timing-jump-to-next-speech = Jump to Next Speech
+cmd-timing-jump-to-next-speech-help = Jump audio view and playhead to the next speech span after the previous line and pre-select its snapped boundaries

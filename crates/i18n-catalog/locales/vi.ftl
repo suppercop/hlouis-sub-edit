@@ -247,3 +247,6 @@ reconcile-action-keep = Giữ nguyên
 reconcile-status-applied = Đã cập nhật { $applied } mốc thời gian theo chỉ mục video đã xác minh.
 reconcile-status-applied-skipped = Đã cập nhật { $applied } mốc thời gian (bỏ qua { $skipped } dòng bạn đã sửa).
 reconcile-status-all-skipped = Không cập nhật mốc nào (bỏ qua { $skipped } dòng bạn đã sửa).
+grid-ctx-jump-next-speech = Nhảy tới đoạn thoại kế tiếp
+cmd-timing-jump-to-next-speech = Nhảy tới đoạn thoại kế tiếp
+cmd-timing-jump-to-next-speech-help = Di chuyển khung âm thanh và con trỏ phát tới đoạn thoại tiếp theo sau dòng trước và chọn sẵn mốc thời gian

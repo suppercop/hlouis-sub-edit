@@ -3,20 +3,59 @@
 //!
 //! All internal times are in milliseconds (`i64`) and rounded to centiseconds on commit using
 //! [`ass_core::AssTime::from_ms_rounded`]. Snap queries use O(log N) binary search over pre-sorted
-//! keyframe and line-boundary indices with an L1-resident coarse bucket directory so mouse-move
-//! drag updates stay sub-microsecond even on 20,000-line scripts with 3,000 keyframes.
+//! keyframe and line-boundary indices with per-drag temporal locality hints so mouse-move
+//! drag updates stay well under 50 ns even on 20,000-line scripts with 3,000 keyframes.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod quick_timing;
 pub mod vad;
 
 use ass_core::{AssEvent, AssTime, EditCommand, EventKind, ScriptFile};
 use keyframes::{TimeType, Timecodes};
+pub use quick_timing::{QuickTimingConfig, QuickTimingResult, compute_quick_timing_next_speech};
 pub use vad::{
     AsyncVadCache, SpeechSegment, VadConfig, detect_speech_segments, detect_speech_segments_i16,
     snap_next_speech_segment,
 };
+
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn partition_point_hinted(sorted: &[i64], target_ms: i64, hint: &mut usize) -> usize {
+    let n = sorted.len();
+    if n == 0 {
+        return 0;
+    }
+    let h = (*hint).min(n - 1);
+    let pos = if sorted[h] < target_ms {
+        let end = (h + 5).min(n);
+        let mut i = h + 1;
+        while i < end && sorted[i] < target_ms {
+            i += 1;
+        }
+        if i < end || end == n {
+            i
+        } else {
+            end + sorted[end..].partition_point(|&t| t < target_ms)
+        }
+    } else if h == 0 || sorted[h - 1] < target_ms {
+        h
+    } else {
+        let start = h.saturating_sub(4);
+        let mut i = h - 1;
+        while i > start && sorted[i - 1] >= target_ms {
+            i -= 1;
+        }
+        if i > start || start == 0 {
+            i
+        } else {
+            sorted[..start].partition_point(|&t| t < target_ms)
+        }
+    };
+    *hint = pos;
+    pos
+}
 
 /// Which inactive lines' markers are displayed on the audio timeline (mirrors Aegisub
 /// `Audio/Inactive Lines Display Mode`).
@@ -155,7 +194,9 @@ impl SnapIndex {
     #[must_use]
     pub fn build(script: &ScriptFile, keyframes_ms: &[i64]) -> Self {
         let mut kf = keyframes_ms.to_vec();
-        kf.sort_unstable();
+        if !kf.is_sorted() {
+            kf.sort_unstable();
+        }
         kf.dedup();
 
         let (bounds, owners) = Self::build_line_boundaries(script);
@@ -180,14 +221,18 @@ impl SnapIndex {
             .iter()
             .map(|&f| timecodes.frame_to_time_ms(f, TimeType::Start))
             .collect();
-        kf_start.sort_unstable();
+        if !kf_start.is_sorted() {
+            kf_start.sort_unstable();
+        }
         kf_start.dedup();
 
         let mut kf_end: Vec<i64> = keyframe_frames
             .iter()
             .map(|&f| timecodes.frame_to_time_ms(f, TimeType::End))
             .collect();
-        kf_end.sort_unstable();
+        if !kf_end.is_sorted() {
+            kf_end.sort_unstable();
+        }
         kf_end.dedup();
 
         let (bounds, owners) = Self::build_line_boundaries(script);
@@ -201,32 +246,83 @@ impl SnapIndex {
     }
 
     fn build_line_boundaries(script: &ScriptFile) -> (Vec<i64>, Vec<u32>) {
-        let mut raw_bounds: Vec<(i64, u32)> = Vec::with_capacity(script.events().count() * 2);
-        for (idx, ev) in script.events().enumerate() {
+        let Some(sec) = script.events_section() else {
+            return (Vec::new(), Vec::new());
+        };
+        let cap = sec.event_count().saturating_mul(2);
+        let mut bounds: Vec<i64> = Vec::with_capacity(cap);
+        let mut owners: Vec<u32> = Vec::with_capacity(cap);
+        let mut last_ms = i64::MIN;
+        let mut raw_fallback: Option<Vec<(i64, u32)>> = None;
+
+        for (idx, ev) in sec.events().enumerate() {
             if ev.kind() != EventKind::Dialogue {
                 continue;
             }
             let owner = u32::try_from(idx).unwrap_or(u32::MAX);
-            raw_bounds.push((i64::try_from(ev.start().as_ms()).unwrap_or(i64::MAX), owner));
-            raw_bounds.push((i64::try_from(ev.end().as_ms()).unwrap_or(i64::MAX), owner));
-        }
-        raw_bounds.sort_unstable_by_key(|&(ms, _)| ms);
+            let s_ms = i64::from(ev.start().as_cs()) * 10;
+            let e_ms = i64::from(ev.end().as_cs()) * 10;
 
-        let mut bounds: Vec<i64> = Vec::with_capacity(raw_bounds.len());
-        let mut owners: Vec<u32> = Vec::with_capacity(raw_bounds.len());
-        for (ms, owner) in raw_bounds {
-            if let Some(&last_ms) = bounds.last()
-                && last_ms == ms
-            {
+            if let Some(raw) = raw_fallback.as_mut() {
+                raw.push((s_ms, owner));
+                raw.push((e_ms, owner));
+                continue;
+            }
+
+            if s_ms < last_ms || e_ms < s_ms {
+                let mut raw = Vec::with_capacity(cap);
+                for (&ms, &own) in bounds.iter().zip(owners.iter()) {
+                    raw.push((ms, own));
+                }
+                raw.push((s_ms, owner));
+                raw.push((e_ms, owner));
+                raw_fallback = Some(raw);
+                continue;
+            }
+
+            // Fast path: monotonically non-decreasing boundaries -> dedup in a single pass with
+            // zero intermediate `raw_bounds` allocation.
+            if s_ms == last_ms && !bounds.is_empty() {
                 if let Some(last_owner) = owners.last_mut()
                     && *last_owner != owner
                 {
-                    // Shared by multiple lines -> stays eligible even when one of them is active.
                     *last_owner = u32::MAX;
                 }
             } else {
-                bounds.push(ms);
+                last_ms = s_ms;
+                bounds.push(s_ms);
                 owners.push(owner);
+            }
+            if e_ms == last_ms {
+                if let Some(last_owner) = owners.last_mut()
+                    && *last_owner != owner
+                {
+                    *last_owner = u32::MAX;
+                }
+            } else {
+                last_ms = e_ms;
+                bounds.push(e_ms);
+                owners.push(owner);
+            }
+        }
+
+        if let Some(mut raw_bounds) = raw_fallback {
+            raw_bounds.sort_unstable_by_key(|&(ms, _)| ms);
+            bounds.clear();
+            owners.clear();
+            let mut prev = i64::MIN;
+            for (ms, owner) in raw_bounds {
+                if ms == prev && !bounds.is_empty() {
+                    if let Some(last_owner) = owners.last_mut()
+                        && *last_owner != owner
+                    {
+                        *last_owner = u32::MAX;
+                    }
+                } else {
+                    prev = ms;
+                    bounds.push(ms);
+                    owners.push(owner);
+                }
             }
         }
         (bounds, owners)
@@ -235,9 +331,13 @@ impl SnapIndex {
     /// Builds a sorted snap index from raw sorted or unsorted slices (useful for tests/benches).
     #[must_use]
     pub fn from_raw(mut keyframe_ms: Vec<i64>, mut line_boundary_ms: Vec<i64>) -> Self {
-        keyframe_ms.sort_unstable();
+        if !keyframe_ms.is_sorted() {
+            keyframe_ms.sort_unstable();
+        }
         keyframe_ms.dedup();
-        line_boundary_ms.sort_unstable();
+        if !line_boundary_ms.is_sorted() {
+            line_boundary_ms.sort_unstable();
+        }
         line_boundary_ms.dedup();
         Self {
             keyframe_start_ms: keyframe_ms,
@@ -247,15 +347,44 @@ impl SnapIndex {
         }
     }
 
-    /// Finds the nearest value in a sorted slice within `threshold_ms`, in O(log N) with zero allocs.
+    /// Nearest start-midpoint keyframe timestamp within `threshold_ms`, if any.
+    #[inline]
+    #[must_use]
+    pub fn nearest_keyframe_start(&self, target_ms: i64, threshold_ms: i64) -> Option<i64> {
+        Self::nearest_in_sorted(&self.keyframe_start_ms, target_ms, threshold_ms, None)
+            .map(|(_, ms)| ms)
+    }
+
+    /// Nearest end-midpoint keyframe timestamp within `threshold_ms`, if any.
+    #[inline]
+    #[must_use]
+    pub fn nearest_keyframe_end(&self, target_ms: i64, threshold_ms: i64) -> Option<i64> {
+        let kf_ms = if self.keyframe_end_ms.is_empty() {
+            &self.keyframe_start_ms
+        } else {
+            &self.keyframe_end_ms
+        };
+        Self::nearest_in_sorted(kf_ms, target_ms, threshold_ms, None).map(|(_, ms)| ms)
+    }
+
+    /// Finds the nearest value in a sorted slice within `threshold_ms`, in O(log N) (or O(1) with
+    /// locality hint) with zero allocs.
     #[inline(always)]
     #[allow(clippy::inline_always)]
-    fn nearest_in_sorted(sorted: &[i64], target_ms: i64, threshold_ms: i64) -> Option<(u64, i64)> {
+    fn nearest_in_sorted(
+        sorted: &[i64],
+        target_ms: i64,
+        threshold_ms: i64,
+        hint: Option<&mut usize>,
+    ) -> Option<(u64, i64)> {
         if sorted.is_empty() || threshold_ms < 0 {
             return None;
         }
         let max_d = threshold_ms.cast_unsigned();
-        let pos = sorted.partition_point(|&t| t < target_ms);
+        let pos = match hint {
+            Some(h) => partition_point_hinted(sorted, target_ms, h),
+            None => sorted.partition_point(|&t| t < target_ms),
+        };
         let mut best: Option<(u64, i64)> = None;
         if let Some(&right) = sorted.get(pos) {
             let d = right.abs_diff(target_ms);
@@ -285,12 +414,16 @@ impl SnapIndex {
         target_ms: i64,
         threshold_ms: i64,
         exclude_line: Option<usize>,
+        hint: Option<&mut usize>,
     ) -> Option<(u64, i64)> {
         if self.line_boundary_ms.is_empty() || threshold_ms < 0 {
             return None;
         }
         let max_d = threshold_ms.cast_unsigned();
-        let pos = self.line_boundary_ms.partition_point(|&t| t < target_ms);
+        let pos = match hint {
+            Some(h) => partition_point_hinted(&self.line_boundary_ms, target_ms, h),
+            None => self.line_boundary_ms.partition_point(|&t| t < target_ms),
+        };
         let excl = exclude_line
             .and_then(|i| u32::try_from(i).ok())
             .unwrap_or(u32::MAX);
@@ -379,6 +512,8 @@ impl SnapIndex {
             disable_snap,
             exclude_line,
             false,
+            None,
+            None,
         )
     }
 
@@ -394,6 +529,8 @@ impl SnapIndex {
         disable_snap: bool,
         exclude_line: Option<usize>,
         is_end: bool,
+        kf_hint: Option<&mut usize>,
+        bound_hint: Option<&mut usize>,
     ) -> SnapResult {
         if disable_snap || threshold_ms <= 0 {
             return SnapResult {
@@ -413,7 +550,7 @@ impl SnapIndex {
             } else {
                 &self.keyframe_start_ms
             };
-            if let Some((d, v)) = Self::nearest_in_sorted(kf_ms, target_ms, threshold_ms)
+            if let Some((d, v)) = Self::nearest_in_sorted(kf_ms, target_ms, threshold_ms, kf_hint)
                 && d < best_dist
             {
                 best_dist = d;
@@ -443,12 +580,18 @@ impl SnapIndex {
                 }
             }
         }
-        if cfg.snap_to_lines
-            && let Some((d, v)) = self.nearest_line_boundary(target_ms, threshold_ms, exclude_line)
-            && d < best_dist
-        {
-            best_val = v;
-            best_src = Some(SnapSource::LineBoundary);
+        if cfg.snap_to_lines {
+            let tight_thresh = i64::try_from(best_dist.saturating_sub(1)).unwrap_or(threshold_ms);
+            if let Some((d, v)) = self.nearest_line_boundary(
+                target_ms,
+                tight_thresh.min(threshold_ms),
+                exclude_line,
+                bound_hint,
+            ) && d < best_dist
+            {
+                best_val = v;
+                best_src = Some(SnapSource::LineBoundary);
+            }
         }
 
         SnapResult {
@@ -480,6 +623,11 @@ pub struct DialogueTimingController {
     video_marker: Option<VideoPositionMarker>,
     active_drag: Option<DragTarget>,
     dirty: bool,
+    /// Temporal locality hints for O(1) sequential drag snapping.
+    kf_hint_start: usize,
+    kf_hint_end: usize,
+    bound_hint_start: usize,
+    bound_hint_end: usize,
 }
 
 impl DialogueTimingController {
@@ -497,6 +645,10 @@ impl DialogueTimingController {
             video_marker: None,
             active_drag: None,
             dirty: false,
+            kf_hint_start: 0,
+            kf_hint_end: 0,
+            bound_hint_start: 0,
+            bound_hint_end: 0,
         }
     }
 
@@ -507,6 +659,35 @@ impl DialogueTimingController {
         } else {
             i64::MAX
         }
+    }
+
+    /// Updates the known audio duration in milliseconds.
+    pub fn set_audio_duration_ms(&mut self, audio_duration_ms: i64) {
+        self.audio_duration_ms = audio_duration_ms.max(0);
+    }
+
+    /// Index of the active line loaded into this controller.
+    #[must_use]
+    pub const fn active_line_index(&self) -> usize {
+        self.active_line_index
+    }
+
+    /// Currently active drag target, if a drag is in progress.
+    #[must_use]
+    pub const fn active_drag(&self) -> Option<DragTarget> {
+        self.active_drag
+    }
+
+    /// Pre-selects an uncommitted `[start_ms, end_ms]` range (e.g., from quick timing / VAD jump)
+    /// so the user can audition and commit in a single undo step, or press Escape to revert.
+    pub fn set_uncommitted_selection(&mut self, start_ms: i64, end_ms: i64) {
+        let upper = self.upper_bound_ms();
+        let s = start_ms.clamp(0, upper);
+        let e = end_ms.clamp(s, upper);
+        self.start_ms = s;
+        self.end_ms = e;
+        self.active_drag = None;
+        self.dirty = s != self.committed_start_ms || e != self.committed_end_ms;
     }
 
     /// Loads an active line from the script into the controller.
@@ -559,6 +740,11 @@ impl DialogueTimingController {
         });
     }
 
+    /// Clears the video position marker (call when video is closed).
+    pub fn clear_video_marker(&mut self) {
+        self.video_marker = None;
+    }
+
     /// Returns the current video position marker, if any.
     #[must_use]
     pub const fn video_marker(&self) -> Option<VideoPositionMarker> {
@@ -605,6 +791,8 @@ impl DialogueTimingController {
                     disable_snap,
                     exclude,
                     false,
+                    Some(&mut self.kf_hint_start),
+                    Some(&mut self.bound_hint_start),
                 );
                 let final_ms = snap.snapped_ms.clamp(0, self.end_ms.max(0));
                 if final_ms != snap.snapped_ms {
@@ -625,6 +813,8 @@ impl DialogueTimingController {
                     disable_snap,
                     exclude,
                     true,
+                    Some(&mut self.kf_hint_end),
+                    Some(&mut self.bound_hint_end),
                 );
                 let lo = self.start_ms.max(0);
                 let hi = upper.max(lo);
@@ -653,6 +843,8 @@ impl DialogueTimingController {
                     disable_snap,
                     exclude,
                     false,
+                    Some(&mut self.kf_hint_start),
+                    Some(&mut self.bound_hint_start),
                 );
                 let snap_end = snap_index.snap_excluding_kind(
                     desired_end,
@@ -662,6 +854,8 @@ impl DialogueTimingController {
                     disable_snap,
                     exclude,
                     true,
+                    Some(&mut self.kf_hint_end),
+                    Some(&mut self.bound_hint_end),
                 );
 
                 let (mut winner, raw_start) = match (snap_start.source, snap_end.source) {

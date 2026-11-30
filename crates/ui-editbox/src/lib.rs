@@ -18,17 +18,20 @@
 use ass_core::{AssEvent, AssTime, EditCommand, EventKind, ScriptFile};
 use document::{CommitType, DocumentController};
 use edit_box_ops::{
-    ShiftEnterMode, TextSelection, autocomplete_actors, autocomplete_effects,
-    default_fallback_timecodes, insert_hard_space, parse_time_or_frame, set_color, set_font_name,
-    toggle_bold, toggle_italic, toggle_strikeout, toggle_underline,
+    ShiftEnterAction, ShiftEnterMode, TextSelection, autocomplete_actors, autocomplete_effects,
+    default_fallback_timecodes, handle_shift_enter, insert_hard_space, parse_time_or_frame,
+    set_color, set_font_name, toggle_bold, toggle_italic, toggle_strikeout, toggle_underline,
 };
-use egui::text::{LayoutJob, TextFormat};
-use egui::{Color32, FontId, Galley, Key, Pos2, RichText, Sense, Stroke, TextEdit, Ui, Vec2};
+use egui::text::{ByteIndex, CCursor, CCursorRange, LayoutJob, LayoutSection, TextFormat};
+use egui::{
+    Color32, FontFamily, FontId, Galley, Key, Modifiers, Pos2, RichText, Sense, Stroke, TextEdit,
+    Ui, Vec2,
+};
 use i18n_catalog::Catalog;
 use keyframes::{TimeType, Timecodes};
 use std::fmt::Write as _;
 use std::sync::Arc;
-use syntax_highlight::{IncrementalTokenizer, TokenKind, TokenSpan, tokenize_into};
+use syntax_highlight::{IncrementalTokenizer, TokenKind, TokenSpan};
 use theme::Palette;
 use ui_theme::rgba;
 
@@ -124,6 +127,11 @@ const fn rgba_u32(c: theme::Rgba8) -> u32 {
 }
 
 #[inline]
+const fn is_light_palette(pal: &Palette) -> bool {
+    pal.grid_bg.r as u16 + pal.grid_bg.g as u16 + pal.grid_bg.b as u16 > 384
+}
+
+#[inline]
 const fn palette_syntax_sig(p: &Palette) -> [u32; 9] {
     [
         rgba_u32(p.syntax_plain),
@@ -136,6 +144,111 @@ const fn palette_syntax_sig(p: &Palette) -> [u32; 9] {
         rgba_u32(p.syntax_drawing),
         rgba_u32(p.syntax_error),
     ]
+}
+
+#[inline]
+const fn token_kind_index(kind: TokenKind) -> usize {
+    match kind {
+        TokenKind::PlainText => 0,
+        TokenKind::OverrideBrace => 1,
+        TokenKind::TagName => 2,
+        TokenKind::TagValue => 3,
+        TokenKind::KaraokeTag => 4,
+        TokenKind::Escape => 5,
+        TokenKind::Comment => 6,
+        TokenKind::DrawingCommand => 7,
+        TokenKind::Error => 8,
+    }
+}
+
+#[inline]
+fn char_to_byte_idx(text: &str, char_idx: usize) -> usize {
+    if text.is_ascii() {
+        char_idx.min(text.len())
+    } else {
+        text.char_indices()
+            .nth(char_idx)
+            .map_or(text.len(), |(b, _)| b)
+    }
+}
+
+#[inline]
+fn byte_to_char_idx(text: &str, byte_idx: usize) -> usize {
+    let clamped = byte_idx.min(text.len());
+    if text.is_ascii() {
+        clamped
+    } else {
+        let mut b = clamped;
+        while b > 0 && !text.is_char_boundary(b) {
+            b -= 1;
+        }
+        text[..b].chars().count()
+    }
+}
+
+/// Replaces raw `\r\n`, `\r`, and `\n` with `\N` and shifts `(primary_char, secondary_char)` by
+/// `+1` for each single-character `\r` or `\n` replaced before that cursor position.
+fn normalize_newlines_and_shift_cursors(
+    text: &str,
+    primary_char: usize,
+    secondary_char: usize,
+) -> (String, usize, usize) {
+    let mut out = String::with_capacity(text.len() + 4);
+    let mut p_delta = 0usize;
+    let mut s_delta = 0usize;
+    let mut chars = text.chars().enumerate().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '\r' => {
+                if let Some(&(_, '\n')) = chars.peek() {
+                    let _ = chars.next();
+                    out.push_str(r"\N");
+                    // `\r\n` (2 chars) -> `\N` (2 chars); only if cursor was strictly between `\r`
+                    // and `\n` (`idx + 1`) does it move past `\N`.
+                    if primary_char == idx + 1 {
+                        p_delta += 1;
+                    }
+                    if secondary_char == idx + 1 {
+                        s_delta += 1;
+                    }
+                } else {
+                    out.push_str(r"\N");
+                    if idx < primary_char {
+                        p_delta += 1;
+                    }
+                    if idx < secondary_char {
+                        s_delta += 1;
+                    }
+                }
+            }
+            '\n' => {
+                out.push_str(r"\N");
+                if idx < primary_char {
+                    p_delta += 1;
+                }
+                if idx < secondary_char {
+                    s_delta += 1;
+                }
+            }
+            _ => out.push(ch),
+        }
+    }
+    (out, primary_char + p_delta, secondary_char + s_delta)
+}
+
+#[inline]
+fn active_spell_errors(
+    enabled: bool,
+    errors: &[SpellErrorInfo],
+    key: Option<(usize, u64)>,
+    line_idx: usize,
+    text_hash: u64,
+) -> &[SpellErrorInfo] {
+    if enabled && !errors.is_empty() && key == Some((line_idx, text_hash)) {
+        errors
+    } else {
+        &[]
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -198,7 +311,7 @@ pub struct EditBoxState {
     max_len_buf: String,
     last_max_len: Option<usize>,
     max_len_galley: Option<(usize, u64, Color32, Arc<Galley>)>,
-    span_scratch: Vec<TokenSpan>,
+    tokenizer_sig: Option<(usize, u64)>,
     galley_epoch: ui_theme::GalleyEpoch,
     galley_cache: Option<CachedEditGalley>,
     ab_galleys: [Option<CachedAbGalley>; 4],
@@ -251,7 +364,7 @@ impl Default for EditBoxState {
             max_len_buf: String::with_capacity(12),
             last_max_len: None,
             max_len_galley: None,
-            span_scratch: Vec::with_capacity(128),
+            tokenizer_sig: None,
             galley_epoch: ui_theme::GalleyEpoch::default(),
             galley_cache: None,
             ab_galleys: [None, None, None, None],
@@ -262,16 +375,22 @@ impl Default for EditBoxState {
 }
 
 impl EditBoxState {
-    /// Returns the current cursor character index in `text_buf` when the edit box has focus,
-    /// or `None` when unfocused.
+    /// Returns the last known cursor character index in `text_buf` for the active line
+    /// (preserved across focus loss so menu actions like "Split at cursor" work, and reset when
+    /// the active line changes).
     #[must_use]
     pub const fn cursor_char_index(&self) -> Option<usize> {
         self.cursor_char_index
     }
 
-    /// Sets the focused cursor character index (used by tests and keyboard navigation).
+    /// Sets the cursor character index (used by tests and keyboard navigation).
     pub const fn set_cursor_char_index(&mut self, index: Option<usize>) {
         self.cursor_char_index = index;
+    }
+
+    fn set_tokenizer_for_text_buf(&mut self) {
+        self.tokenizer.set_text(&self.text_buf);
+        self.tokenizer_sig = Some((self.text_buf.len(), spell_text_hash(&self.text_buf)));
     }
 
     /// Synchronizes buffers when the active line or document revision changes, reusing the cached
@@ -287,6 +406,7 @@ impl EditBoxState {
 
         let Some(idx) = active else {
             self.active_line = None;
+            self.cursor_char_index = None;
             self.cached_event = None;
             self.cached_event_key = None;
             self.cached_doc_rev = Some(doc_rev);
@@ -295,6 +415,7 @@ impl EditBoxState {
             self.style_buf.clear();
             self.actor_buf.clear();
             self.effect_buf.clear();
+            self.tokenizer_sig = None;
             return;
         };
 
@@ -308,17 +429,21 @@ impl EditBoxState {
             {
                 self.text_buf.clear();
                 self.text_buf.push_str(text);
-                self.tokenizer.set_text(&self.text_buf);
+                self.set_tokenizer_for_text_buf();
             }
             self.cached_doc_rev = Some(doc_rev);
             self.event_cache_refreshes = self.event_cache_refreshes.saturating_add(1);
             return;
         }
 
+        let line_changed = self.active_line != Some(idx);
         self.active_line = Some(idx);
         self.cached_doc_rev = Some(doc_rev);
         self.text_buf.clear();
-        self.original_snapshot.clear();
+        if line_changed {
+            self.cursor_char_index = None;
+            self.original_snapshot.clear();
+        }
         self.style_buf.clear();
         self.actor_buf.clear();
         self.effect_buf.clear();
@@ -332,32 +457,14 @@ impl EditBoxState {
         {
             let text = doc.effective_event_text(idx).unwrap_or(ev.text());
             self.text_buf.push_str(text);
-            self.original_snapshot.push_str(ev.text());
+            if line_changed {
+                self.original_snapshot.push_str(ev.text());
+            }
             self.style_buf.push_str(ev.style());
             self.actor_buf.push_str(ev.name());
             self.effect_buf.push_str(ev.effect());
-            format_time_field_typed(
-                ev.start(),
-                self.frame_mode,
-                TimeType::Start,
-                timecodes,
-                &mut self.start_buf,
-            );
-            format_time_field_typed(
-                ev.end(),
-                self.frame_mode,
-                TimeType::End,
-                timecodes,
-                &mut self.end_buf,
-            );
-            format_duration_field(
-                ev.start(),
-                ev.end(),
-                self.frame_mode,
-                timecodes,
-                &mut self.dur_buf,
-            );
-            self.tokenizer.set_text(&self.text_buf);
+            sync_time_buffers(self, ev.start(), ev.end(), timecodes);
+            self.set_tokenizer_for_text_buf();
             let style_opt = doc
                 .script()
                 .styles()
@@ -394,13 +501,10 @@ impl EditBoxState {
     }
 }
 
-/// Maps a [`syntax_highlight::TokenKind`] to its [`theme::Palette`] colour (`\N` in subtle grey).
+/// Maps a [`syntax_highlight::TokenKind`] to its [`theme::Palette`] colour.
 #[inline]
 #[must_use]
 pub fn token_color(kind: TokenKind, palette: &Palette) -> Color32 {
-    if kind == TokenKind::Escape {
-        return Color32::from_rgb(138, 144, 154);
-    }
     let c = match kind {
         TokenKind::PlainText => palette.syntax_plain,
         TokenKind::OverrideBrace => palette.syntax_brace,
@@ -415,7 +519,47 @@ pub fn token_color(kind: TokenKind, palette: &Palette) -> Color32 {
     rgba(c)
 }
 
-/// Builds an [`egui::text::LayoutJob`] from pre-tokenized ASS spans into `job` (fast single pass).
+#[inline]
+fn fast_clone_font_id(font_id: &FontId) -> FontId {
+    match &font_id.family {
+        FontFamily::Proportional => FontId::proportional(font_id.size),
+        FontFamily::Monospace => FontId::monospace(font_id.size),
+        FontFamily::Name(name) => FontId::new(font_id.size, FontFamily::Name(Arc::clone(name))),
+    }
+}
+
+#[inline]
+fn push_layout_section(
+    sections: &mut Vec<LayoutSection>,
+    start: usize,
+    end: usize,
+    color: Color32,
+    underline: Stroke,
+    font_id: &FontId,
+) {
+    if end <= start {
+        return;
+    }
+    let start_idx = ByteIndex(start);
+    let end_idx = ByteIndex(end);
+    if let Some(last) = sections.last_mut()
+        && last.byte_range.end == start_idx
+        && last.format.color == color
+        && last.format.underline == underline
+    {
+        last.byte_range.end = end_idx;
+        return;
+    }
+    let mut format = TextFormat::simple(fast_clone_font_id(font_id), color);
+    format.underline = underline;
+    sections.push(LayoutSection {
+        leading_space: 0.0,
+        byte_range: start_idx..end_idx,
+        format,
+    });
+}
+
+/// Builds an [`egui::text::LayoutJob`] from pre-tokenized ASS spans (fast single pass).
 #[must_use]
 pub fn build_highlighted_layout_job(
     text: &str,
@@ -428,8 +572,10 @@ pub fn build_highlighted_layout_job(
 }
 
 /// Builds an [`egui::text::LayoutJob`] from pre-tokenized ASS spans and optional spell-check
-/// error spans (zero-overhead fast path when `spell_errors` is empty).
+/// error spans (zero-overhead fast path when `spell_errors` is empty, `O(T + E)` two-pointer
+/// merge when spell errors are present, with adjacent identical-style sections merged).
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn build_highlighted_layout_job_with_spell(
     text: &str,
     spans: &[TokenSpan],
@@ -438,71 +584,162 @@ pub fn build_highlighted_layout_job_with_spell(
     font_id: &FontId,
     wrap_width: f32,
 ) -> LayoutJob {
-    let mut job = LayoutJob::default();
+    let text_len = text.len();
+    let cap = spans
+        .len()
+        .min(text_len)
+        .saturating_add(spell_errors.len().saturating_mul(2))
+        .saturating_add(1);
+    let mut job = LayoutJob {
+        text: text.to_owned(),
+        sections: Vec::with_capacity(cap),
+        ..LayoutJob::default()
+    };
     job.wrap.max_width = wrap_width;
-    let plain_col = rgba(palette.syntax_plain);
-    let hard_stroke = egui::Stroke::new(1.5, Color32::from_rgb(224, 52, 52));
-    let soft_stroke = egui::Stroke::new(1.0, rgba(palette.warning));
+    if text_len == 0 {
+        return job;
+    }
 
-    let append_seg = |job: &mut LayoutJob, seg_s: usize, seg_e: usize, col: Color32| {
-        if seg_e <= seg_s || !text.is_char_boundary(seg_s) || !text.is_char_boundary(seg_e) {
-            return;
-        }
-        if spell_errors.is_empty() {
-            job.append(
-                &text[seg_s..seg_e],
-                0.0,
-                TextFormat::simple(font_id.clone(), col),
-            );
-            return;
-        }
-        let mut pos = seg_s;
-        for err in spell_errors {
-            if err.end <= pos {
-                continue;
-            }
-            if err.start >= seg_e {
-                break;
-            }
-            let ov_s = err.start.max(pos).min(seg_e);
-            let ov_e = err.end.min(seg_e);
-            if ov_s > pos && text.is_char_boundary(pos) && text.is_char_boundary(ov_s) {
-                job.append(
-                    &text[pos..ov_s],
-                    0.0,
-                    TextFormat::simple(font_id.clone(), col),
+    let colors: [Color32; 9] = [
+        rgba(palette.syntax_plain),
+        rgba(palette.syntax_brace),
+        rgba(palette.syntax_tag_name),
+        rgba(palette.syntax_tag_value),
+        rgba(palette.syntax_karaoke),
+        rgba(palette.syntax_escape),
+        rgba(palette.syntax_comment),
+        rgba(palette.syntax_drawing),
+        rgba(palette.syntax_error),
+    ];
+    let plain_col = colors[0];
+    let is_ascii = text.is_ascii();
+
+    if spell_errors.is_empty() {
+        let mut cursor = 0usize;
+        for span in spans {
+            let start = span.start.min(text_len);
+            let end = span.end.min(text_len);
+            if start > cursor
+                && (is_ascii || (text.is_char_boundary(cursor) && text.is_char_boundary(start)))
+            {
+                push_layout_section(
+                    &mut job.sections,
+                    cursor,
+                    start,
+                    plain_col,
+                    Stroke::NONE,
+                    font_id,
                 );
             }
-            if ov_e > ov_s && text.is_char_boundary(ov_s) && text.is_char_boundary(ov_e) {
-                let mut fmt = TextFormat::simple(font_id.clone(), col);
-                fmt.underline = if err.soft { soft_stroke } else { hard_stroke };
-                job.append(&text[ov_s..ov_e], 0.0, fmt);
-                pos = ov_e;
+            if end > start
+                && (is_ascii || (text.is_char_boundary(start) && text.is_char_boundary(end)))
+            {
+                let col = colors[token_kind_index(span.kind)];
+                push_layout_section(&mut job.sections, start, end, col, Stroke::NONE, font_id);
+                cursor = end;
             }
         }
-        if pos < seg_e && text.is_char_boundary(pos) && text.is_char_boundary(seg_e) {
-            job.append(
-                &text[pos..seg_e],
-                0.0,
-                TextFormat::simple(font_id.clone(), col),
+        if cursor < text_len && (is_ascii || text.is_char_boundary(cursor)) {
+            push_layout_section(
+                &mut job.sections,
+                cursor,
+                text_len,
+                plain_col,
+                Stroke::NONE,
+                font_id,
             );
         }
-    };
+        return job;
+    }
+
+    let hard_stroke = Stroke::new(1.5, Color32::from_rgb(224, 52, 52));
+    let soft_stroke = Stroke::new(1.0, rgba(palette.warning));
+    let mut err_idx = 0usize;
+
+    let mut append_seg =
+        |sections: &mut Vec<LayoutSection>, seg_s: usize, seg_e: usize, col: Color32| {
+            if seg_e <= seg_s
+                || (!is_ascii && (!text.is_char_boundary(seg_s) || !text.is_char_boundary(seg_e)))
+            {
+                return;
+            }
+            let mut pos = seg_s;
+            while err_idx < spell_errors.len() {
+                let err = &spell_errors[err_idx];
+                if err.end <= pos
+                    || err.start >= err.end
+                    || err.end > text_len
+                    || (!is_ascii
+                        && (!text.is_char_boundary(err.start) || !text.is_char_boundary(err.end)))
+                {
+                    err_idx += 1;
+                } else {
+                    break;
+                }
+            }
+            let mut k = err_idx;
+            while k < spell_errors.len() {
+                let err = &spell_errors[k];
+                if err.start >= err.end
+                    || err.end > text_len
+                    || (!is_ascii
+                        && (!text.is_char_boundary(err.start) || !text.is_char_boundary(err.end)))
+                {
+                    if k == err_idx {
+                        err_idx += 1;
+                    }
+                    k += 1;
+                    continue;
+                }
+                if err.end <= pos {
+                    if k == err_idx {
+                        err_idx += 1;
+                    }
+                    k += 1;
+                    continue;
+                }
+                if err.start >= seg_e {
+                    break;
+                }
+                let ov_s = err.start.max(pos);
+                let ov_e = err.end.min(seg_e);
+                if ov_s > pos {
+                    push_layout_section(sections, pos, ov_s, col, Stroke::NONE, font_id);
+                }
+                if ov_e > ov_s {
+                    let stroke = if err.soft { soft_stroke } else { hard_stroke };
+                    push_layout_section(sections, ov_s, ov_e, col, stroke, font_id);
+                    pos = ov_e;
+                }
+                if err.end <= seg_e {
+                    if k == err_idx {
+                        err_idx += 1;
+                    }
+                    k += 1;
+                } else {
+                    break;
+                }
+            }
+            if pos < seg_e {
+                push_layout_section(sections, pos, seg_e, col, Stroke::NONE, font_id);
+            }
+        };
 
     let mut cursor = 0usize;
     for span in spans {
-        let start = span.start.min(text.len());
-        let end = span.end.min(text.len());
+        let start = span.start.min(text_len);
+        let end = span.end.min(text_len);
         if start > cursor {
-            append_seg(&mut job, cursor, start, plain_col);
+            append_seg(&mut job.sections, cursor, start, plain_col);
         }
         if end > start {
-            append_seg(&mut job, start, end, token_color(span.kind, palette));
+            let col = colors[token_kind_index(span.kind)];
+            append_seg(&mut job.sections, start, end, col);
             cursor = end;
         }
     }
-    if cursor < text.len() {
-        append_seg(&mut job, cursor, text.len(), plain_col);
+    if cursor < text_len {
+        append_seg(&mut job.sections, cursor, text_len, plain_col);
     }
     job
 }
@@ -612,6 +849,7 @@ pub fn commit_time_field(
     timecodes: Option<&Timecodes>,
 ) -> bool {
     let mut after = ev_snapshot.clone();
+    let mut duration_frames: Option<u32> = None;
     let desc = match field {
         TimeFieldKind::Start => {
             let Ok(new_start) = parse_time_or_frame(
@@ -653,6 +891,7 @@ pub fn commit_time_field(
         TimeFieldKind::Duration => {
             let parsed_end = if state.frame_mode {
                 state.dur_buf.trim().parse::<u32>().ok().map(|frames| {
+                    duration_frames = Some(frames);
                     let fallback;
                     let tc = if let Some(tc) = timecodes {
                         tc
@@ -686,9 +925,9 @@ pub fn commit_time_field(
     let changed_end = new_end != ev_snapshot.end();
 
     let mut targets: Vec<usize> = doc.selection().to_vec();
-    if !targets.contains(&line_idx) {
-        targets.push(line_idx);
-    }
+    targets.push(line_idx);
+    targets.sort_unstable();
+    targets.dedup();
     let cmd = if targets.len() <= 1 {
         EditCommand::ModifyEvent {
             index: line_idx,
@@ -698,6 +937,17 @@ pub fn commit_time_field(
     } else {
         let mut cmds = Vec::with_capacity(targets.len());
         let dur_delta = new_end.as_cs().saturating_sub(new_start.as_cs());
+        let fallback;
+        let frame_tc = if duration_frames.is_some() {
+            Some(if let Some(tc) = timecodes {
+                tc
+            } else {
+                fallback = default_fallback_timecodes();
+                &fallback
+            })
+        } else {
+            None
+        };
         for idx in targets {
             let Some(ev) = doc
                 .script()
@@ -722,9 +972,16 @@ pub fn commit_time_field(
                     }
                 }
                 TimeFieldKind::Duration => {
-                    next.set_end(AssTime::from_cs(
-                        ev.start().as_cs().saturating_add(dur_delta),
-                    ));
+                    if let (Some(frames), Some(tc)) = (duration_frames, frame_tc) {
+                        let sf = tc.time_cs_to_frame(ev.start().as_cs(), TimeType::Start);
+                        next.set_end(AssTime::from_cs(
+                            tc.frame_to_time_cs(sf.saturating_add(frames), TimeType::End),
+                        ));
+                    } else {
+                        next.set_end(AssTime::from_cs(
+                            ev.start().as_cs().saturating_add(dur_delta),
+                        ));
+                    }
                 }
             }
             if next != ev {
@@ -740,6 +997,15 @@ pub fn commit_time_field(
 
     if doc.commit(desc, cmd, CommitType::TIMES).is_ok() {
         state.last_committed_time_edit = Some((line_idx, changed_start, changed_end));
+        state.cached_event = doc
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(line_idx))
+            .cloned();
+        if state.active_line == Some(line_idx) {
+            state.cached_event_key = Some((doc.non_text_revision(), line_idx));
+            state.cached_doc_rev = Some(doc.revision());
+        }
         sync_time_buffers(state, new_start, new_end, timecodes);
         true
     } else {
@@ -772,11 +1038,6 @@ pub fn count_visible_chars_and_cps(text: &str, dur_cs: u32) -> (usize, u32) {
             }
             continue;
         }
-        if ch == '{' {
-            in_tag = true;
-            prev_bs = false;
-            continue;
-        }
         if prev_bs {
             prev_bs = false;
             if matches!(ch, 'N' | 'n') {
@@ -788,6 +1049,13 @@ pub fn count_visible_chars_and_cps(text: &str, dur_cs: u32) -> (usize, u32) {
                 cur_line_chars += 1;
                 continue;
             }
+            // Literal `\` (not followed by N/n/h) is visible and non-whitespace.
+            cur_line_chars += 1;
+            total_chars += 1;
+        }
+        if ch == '{' {
+            in_tag = true;
+            continue;
         }
         if ch == '\\' {
             prev_bs = true;
@@ -798,9 +1066,12 @@ pub fn count_visible_chars_and_cps(text: &str, dur_cs: u32) -> (usize, u32) {
             total_chars += 1;
         }
     }
+    if prev_bs {
+        cur_line_chars += 1;
+        total_chars += 1;
+    }
     max_line_chars = max_line_chars.max(cur_line_chars);
-    #[allow(clippy::cast_possible_truncation)]
-    let c32 = total_chars as u32;
+    let c32 = u32::try_from(total_chars).unwrap_or(u32::MAX);
     let cps = c32
         .saturating_mul(100)
         .saturating_add(dur_cs / 2)
@@ -818,12 +1089,7 @@ pub fn parse_ass_colour_rgb(raw: &str) -> Option<Color32> {
         .or_else(|| trimmed.strip_prefix("&h"))
         .unwrap_or(trimmed);
     let val = u32::from_str_radix(hex, 16).ok()?;
-    #[allow(clippy::cast_possible_truncation)]
-    let r = (val & 0xFF) as u8;
-    #[allow(clippy::cast_possible_truncation)]
-    let g = ((val >> 8) & 0xFF) as u8;
-    #[allow(clippy::cast_possible_truncation)]
-    let b = ((val >> 16) & 0xFF) as u8;
+    let [r, g, b, _] = val.to_le_bytes();
     Some(Color32::from_rgb(r, g, b))
 }
 
@@ -838,8 +1104,7 @@ fn paint_ab_colour_button(
     tooltip: &str,
 ) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::click());
-    let is_light =
-        u16::from(pal.grid_bg.r) + u16::from(pal.grid_bg.g) + u16::from(pal.grid_bg.b) > 384;
+    let is_light = is_light_palette(pal);
     let bg = if resp.hovered() {
         if is_light {
             Color32::from_rgb(238, 244, 252)
@@ -926,7 +1191,7 @@ fn paint_commit_check_button(ui: &mut Ui, pal: &Palette) -> bool {
         ],
         st,
     );
-    resp.on_hover_text("Commit changes (Enter)").clicked()
+    resp.on_hover_text("Commit changes (Ctrl+Enter)").clicked()
 }
 
 /// Paints a spin box with compact up/down arrows (no text prefix, matching Aegisub Layer).
@@ -1098,6 +1363,25 @@ fn commit_field_for_selection(
     let _ = doc.commit(desc, cmd, CommitType::TEXT);
 }
 
+/// Applies an `edit_box_ops::TextEditResult` to `state`, updating cursor/selection/tokenizer,
+/// amending `doc`, and returning the byte selection `(start, end)` to restore on `TextEditState`.
+fn apply_edit_result(
+    state: &mut EditBoxState,
+    doc: &mut DocumentController,
+    line_idx: usize,
+    desc: &str,
+    res: edit_box_ops::TextEditResult,
+) -> (usize, usize) {
+    state.text_buf = res.text;
+    state.last_cursor_byte = res.selection.end;
+    state.last_sel_start_byte = res.selection.start;
+    state.last_sel_end_byte = res.selection.end;
+    state.cursor_char_index = Some(byte_to_char_idx(&state.text_buf, res.selection.end));
+    state.set_tokenizer_for_text_buf();
+    let _ = doc.amend_text(line_idx, desc, &state.text_buf);
+    (res.selection.start, res.selection.end)
+}
+
 /// Renders the full Aegisub 3.5.1 (3.2.2-style) Edit Box panel into `ui`.
 /// Returns `true` if the active line was modified on this frame.
 #[allow(clippy::too_many_lines)]
@@ -1129,6 +1413,7 @@ pub fn show_edit_box(
     let dur_cs = ev_end.as_cs().saturating_sub(ev_start.as_cs());
 
     let mut changed = false;
+    let mut pending_cursor_sync: Option<(usize, usize)> = None;
     let doc_rev = doc.revision();
     let (max_line_len, _cps) = match state.vis_cps_cache {
         Some(c) if c.line_idx == line_idx && c.doc_rev == doc_rev && c.dur_cs == dur_cs => {
@@ -1424,18 +1709,6 @@ pub fn show_edit_box(
         |ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
             ui.spacing_mut().interact_size.y = 22.0;
-            let apply_tag_result =
-                |state: &mut EditBoxState,
-                 doc: &mut DocumentController,
-                 desc: &str,
-                 res: edit_box_ops::TextEditResult| {
-                    state.text_buf = res.text;
-                    state.last_cursor_byte = res.selection.start;
-                    state.last_sel_start_byte = res.selection.start;
-                    state.last_sel_end_byte = res.selection.end;
-                    state.tokenizer.set_text(&state.text_buf);
-                    let _ = doc.amend_text(line_idx, desc, &state.text_buf);
-                };
             let biu_key = (doc.revision(), line_idx, sel.start);
             let eff_flags = if let Some((k, cached)) = state.biu_cache
                 && k == biu_key
@@ -1460,7 +1733,8 @@ pub fn show_edit_box(
             ) {
                 let styles: Vec<_> = doc.script().styles().cloned().collect();
                 let res = toggle_bold(&state.text_buf, sel, &state.style_buf, &styles);
-                apply_tag_result(state, doc, "bold", res);
+                pending_cursor_sync = Some(apply_edit_result(state, doc, line_idx, "bold", res));
+                state.request_focus = true;
                 changed = true;
             }
             if tag_toggle_button(
@@ -1472,7 +1746,8 @@ pub fn show_edit_box(
             ) {
                 let styles: Vec<_> = doc.script().styles().cloned().collect();
                 let res = toggle_italic(&state.text_buf, sel, &state.style_buf, &styles);
-                apply_tag_result(state, doc, "italic", res);
+                pending_cursor_sync = Some(apply_edit_result(state, doc, line_idx, "italic", res));
+                state.request_focus = true;
                 changed = true;
             }
             if tag_toggle_button(
@@ -1484,7 +1759,9 @@ pub fn show_edit_box(
             ) {
                 let styles: Vec<_> = doc.script().styles().cloned().collect();
                 let res = toggle_underline(&state.text_buf, sel, &state.style_buf, &styles);
-                apply_tag_result(state, doc, "underline", res);
+                pending_cursor_sync =
+                    Some(apply_edit_result(state, doc, line_idx, "underline", res));
+                state.request_focus = true;
                 changed = true;
             }
             if tag_toggle_button(
@@ -1496,7 +1773,9 @@ pub fn show_edit_box(
             ) {
                 let styles: Vec<_> = doc.script().styles().cloned().collect();
                 let res = toggle_strikeout(&state.text_buf, sel, &state.style_buf, &styles);
-                apply_tag_result(state, doc, "strikeout", res);
+                pending_cursor_sync =
+                    Some(apply_edit_result(state, doc, line_idx, "strikeout", res));
+                state.request_focus = true;
                 changed = true;
             }
             if ui
@@ -1508,7 +1787,8 @@ pub fn show_edit_box(
                 .clicked()
             {
                 let res = set_font_name(&state.text_buf, sel, "Arial");
-                apply_tag_result(state, doc, "font", res);
+                pending_cursor_sync = Some(apply_edit_result(state, doc, line_idx, "font", res));
+                state.request_focus = true;
                 changed = true;
             }
 
@@ -1530,7 +1810,9 @@ pub fn show_edit_box(
                 ) {
                     let sw = state.colour_swatches[idx];
                     if let Ok(res) = set_color(&state.text_buf, sel, chan, sw.r(), sw.g(), sw.b()) {
-                        apply_tag_result(state, doc, "colour", res);
+                        pending_cursor_sync =
+                            Some(apply_edit_result(state, doc, line_idx, "colour", res));
+                        state.request_focus = true;
                         changed = true;
                     }
                 }
@@ -1538,7 +1820,7 @@ pub fn show_edit_box(
 
             ui.add_space(4.0);
             if paint_commit_check_button(ui, palette) {
-                let _ = doc.amend_text(line_idx, "commit", &state.text_buf);
+                let _ = doc.flush_amend();
                 changed = true;
             }
 
@@ -1547,27 +1829,7 @@ pub fn show_edit_box(
             ui.radio_value(&mut state.frame_mode, false, "Time");
             ui.radio_value(&mut state.frame_mode, true, "Frame");
             if state.frame_mode != prev_frame_mode {
-                format_time_field_typed(
-                    ev_start,
-                    state.frame_mode,
-                    TimeType::Start,
-                    timecodes,
-                    &mut state.start_buf,
-                );
-                format_time_field_typed(
-                    ev_end,
-                    state.frame_mode,
-                    TimeType::End,
-                    timecodes,
-                    &mut state.end_buf,
-                );
-                format_duration_field(
-                    ev_start,
-                    ev_end,
-                    state.frame_mode,
-                    timecodes,
-                    &mut state.dur_buf,
-                );
+                sync_time_buffers(state, ev_start, ev_end, timecodes);
             }
 
             ui.checkbox(&mut state.show_original, "Show Original");
@@ -1586,6 +1848,41 @@ pub fn show_edit_box(
     }
 
     // ── Row 4: White (in Light mode) proportional UI font syntax-highlighted multiline TextEdit.
+    let edit_id = ui.make_persistent_id(("edit_box", line_idx));
+    let had_focus = ui.ctx().memory(|m| m.has_focus(edit_id));
+    if had_focus {
+        if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::Enter)) {
+            let _ = doc.flush_amend();
+            changed = true;
+        } else if ui.input_mut(|i| i.consume_key(Modifiers::SHIFT, Key::Enter)) {
+            let cur_sel = TextSelection::clamped(
+                state.last_sel_start_byte,
+                state.last_sel_end_byte,
+                &state.text_buf,
+            );
+            match handle_shift_enter(&state.text_buf, cur_sel, state.shift_enter_mode) {
+                ShiftEnterAction::TextEdited(res) => {
+                    pending_cursor_sync =
+                        Some(apply_edit_result(state, doc, line_idx, "shift enter", res));
+                    changed = true;
+                }
+                ShiftEnterAction::CommitAndAdvance => {
+                    let _ = doc.flush_amend();
+                    let total = doc
+                        .script()
+                        .events_section()
+                        .map_or(0, ass_core::EventsSection::event_count);
+                    if line_idx + 1 < total {
+                        let next_idx = line_idx + 1;
+                        doc.set_selection(Some(next_idx), &[next_idx]);
+                        state.request_focus = true;
+                    }
+                    changed = true;
+                }
+            }
+        }
+    }
+
     let use_monospace = state.use_monospace;
     let edit_font = if use_monospace {
         FontId::monospace(12.5)
@@ -1594,25 +1891,23 @@ pub fn show_edit_box(
     };
     let rem_h = ui.available_height().max(38.0);
     let rem_w = ui.available_width().max(80.0);
-    let is_light =
-        u16::from(palette.grid_bg.r) + u16::from(palette.grid_bg.g) + u16::from(palette.grid_bg.b)
-            > 384;
-    let bg_fill = if is_light {
+    let bg_fill = if is_light_palette(palette) {
         Color32::WHITE
     } else {
         rgba(palette.grid_bg)
     };
     let pal_sig = palette_syntax_sig(palette);
     let mut galley_cache = state.galley_cache.take();
-    let mut span_scratch = std::mem::take(&mut state.span_scratch);
-    let active_spell: &[SpellErrorInfo] = if state.spellcheck_enabled
-        && !state.spell_errors.is_empty()
-        && state.spell_errors_key == Some((line_idx, spell_text_hash(&state.text_buf)))
-    {
-        &state.spell_errors
-    } else {
-        &[]
-    };
+    let mut tokenizer = std::mem::take(&mut state.tokenizer);
+    let mut tokenizer_sig = state.tokenizer_sig;
+    let initial_text_hash = spell_text_hash(&state.text_buf);
+    let active_spell = active_spell_errors(
+        state.spellcheck_enabled,
+        &state.spell_errors,
+        state.spell_errors_key,
+        line_idx,
+        initial_text_hash,
+    );
     let spell_sig = spell_errors_sig(active_spell);
     let output = {
         let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, wrap_width: f32| {
@@ -1628,10 +1923,14 @@ pub fn show_edit_box(
             {
                 return Arc::clone(&c.galley);
             }
-            tokenize_into(s, &mut span_scratch);
+            let s_sig = (s.len(), spell_text_hash(s));
+            if tokenizer_sig != Some(s_sig) {
+                tokenizer.set_text(s);
+                tokenizer_sig = Some(s_sig);
+            }
             let job = build_highlighted_layout_job_with_spell(
                 s,
-                &span_scratch,
+                tokenizer.tokens(),
                 active_spell,
                 palette,
                 &edit_font,
@@ -1664,7 +1963,7 @@ pub fn show_edit_box(
         };
 
         TextEdit::multiline(&mut state.text_buf)
-            .id_salt(("edit_box", line_idx))
+            .id(edit_id)
             .background_color(bg_fill)
             .min_size(Vec2::new(rem_w, rem_h))
             .desired_width(f32::INFINITY)
@@ -1672,71 +1971,109 @@ pub fn show_edit_box(
             .show(ui)
     };
     state.galley_cache = galley_cache;
-    state.span_scratch = span_scratch;
+    state.tokenizer = tokenizer;
+    state.tokenizer_sig = tokenizer_sig;
 
     if state.request_focus {
         output.response.request_focus();
         state.request_focus = false;
     }
 
-    if output.response.has_focus()
+    let mut te_state = output.state;
+    let mut te_state_dirty = false;
+
+    if let Some((sel_start, sel_end)) = pending_cursor_sync {
+        let start_char = byte_to_char_idx(&state.text_buf, sel_start);
+        let end_char = byte_to_char_idx(&state.text_buf, sel_end);
+        te_state.cursor.set_char_range(Some(CCursorRange::two(
+            CCursor::new(start_char),
+            CCursor::new(end_char),
+        )));
+        te_state_dirty = true;
+    } else if output.response.has_focus()
         && let Some(range) = output.cursor_range
     {
         let p_char: usize = range.primary.index.into();
         let s_char: usize = range.secondary.index.into();
         state.cursor_char_index = Some(p_char);
-        let to_byte = |char_idx: usize| -> usize {
-            state
-                .text_buf
-                .char_indices()
-                .nth(char_idx)
-                .map_or(state.text_buf.len(), |(b, _)| b)
-        };
-        let p_byte = to_byte(p_char);
-        let s_byte = to_byte(s_char);
+        let p_byte = char_to_byte_idx(&state.text_buf, p_char);
+        let s_byte = char_to_byte_idx(&state.text_buf, s_char);
         state.last_cursor_byte = p_byte;
         state.last_sel_start_byte = p_byte.min(s_byte);
         state.last_sel_end_byte = p_byte.max(s_byte);
-    } else if !output.response.has_focus() {
-        state.cursor_char_index = None;
     }
 
-    // Ctrl+Shift+Space inserts `\h` without interfering with IME composition.
+    // Ctrl+Shift+Space inserts `\h` replacing the current selection without interfering with IME.
     if output.response.has_focus()
         && ui.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(Key::Space))
     {
         let cur_sel = TextSelection::clamped(
-            state.last_cursor_byte,
-            state.last_cursor_byte,
+            state.last_sel_start_byte,
+            state.last_sel_end_byte,
             &state.text_buf,
         );
         let res = insert_hard_space(&state.text_buf, cur_sel);
-        state.text_buf = res.text;
-        let _ = doc.amend_text(line_idx, "hard space", &state.text_buf);
+        let (sel_start, sel_end) = apply_edit_result(state, doc, line_idx, "hard space", res);
+        let start_char = byte_to_char_idx(&state.text_buf, sel_start);
+        let end_char = byte_to_char_idx(&state.text_buf, sel_end);
+        te_state.cursor.set_char_range(Some(CCursorRange::two(
+            CCursor::new(start_char),
+            CCursor::new(end_char),
+        )));
+        te_state_dirty = true;
         changed = true;
     }
 
     if output.response.changed() {
-        // ASS dialogue lines cannot contain raw CR/LF bytes; normalize Enter/paste to `\N`.
+        // ASS dialogue lines cannot contain raw CR/LF bytes; normalize Enter/paste to `\N`
+        // and shift the TextEdit cursor by +1 per replaced single-char newline.
         if state.text_buf.contains(['\r', '\n']) {
-            state.text_buf = state
-                .text_buf
-                .replace("\r\n", r"\N")
-                .replace(['\r', '\n'], r"\N");
+            let (p_char, s_char): (usize, usize) = output.cursor_range.map_or_else(
+                || {
+                    let c = state.cursor_char_index.unwrap_or(0);
+                    (c, c)
+                },
+                |r| (r.primary.index.into(), r.secondary.index.into()),
+            );
+            let (normalized, new_p, new_s) =
+                normalize_newlines_and_shift_cursors(&state.text_buf, p_char, s_char);
+            state.text_buf = normalized;
+            state.cursor_char_index = Some(new_p);
+            let p_byte = char_to_byte_idx(&state.text_buf, new_p);
+            let s_byte = char_to_byte_idx(&state.text_buf, new_s);
+            state.last_cursor_byte = p_byte;
+            state.last_sel_start_byte = p_byte.min(s_byte);
+            state.last_sel_end_byte = p_byte.max(s_byte);
+            te_state.cursor.set_char_range(Some(CCursorRange::two(
+                CCursor::new(new_p),
+                CCursor::new(new_s),
+            )));
+            te_state_dirty = true;
+            state.set_tokenizer_for_text_buf();
         }
-        state.tokenizer.set_text(&state.text_buf);
         let _ = doc.amend_text(line_idx, "typing", &state.text_buf);
         changed = true;
     }
 
-    // Right-click spell-check context menu: suggestions, add to dictionary, ignore for this script.
-    if state.spellcheck_enabled && !state.spell_errors.is_empty() {
+    if te_state_dirty {
+        te_state.store(ui.ctx(), output.response.id);
+    }
+
+    // Right-click spell-check context menu gated on active_spell (matching spell_errors_key).
+    let ctx_text_hash = spell_text_hash(&state.text_buf);
+    let ctx_spell = active_spell_errors(
+        state.spellcheck_enabled,
+        &state.spell_errors,
+        state.spell_errors_key,
+        line_idx,
+        ctx_text_hash,
+    );
+    if !ctx_spell.is_empty() {
         let cursor_b = state.last_cursor_byte;
-        let target_err = state
-            .spell_errors
+        let target_err = ctx_spell
             .iter()
             .find(|e| cursor_b >= e.start && cursor_b <= e.end)
-            .or_else(|| state.spell_errors.first())
+            .or_else(|| ctx_spell.first())
             .cloned();
         if let Some(err) = target_err {
             let mut chosen_replacement: Option<String> = None;
@@ -1783,7 +2120,7 @@ pub fn show_edit_box(
                 && state.text_buf.is_char_boundary(err.end)
             {
                 state.text_buf.replace_range(err.start..err.end, &rep);
-                state.tokenizer.set_text(&state.text_buf);
+                state.set_tokenizer_for_text_buf();
                 let _ = doc.amend_text(line_idx, "spell replace", &state.text_buf);
                 changed = true;
             }
@@ -1804,6 +2141,16 @@ pub fn apply_time_overwrite_edit(prev: &str, buf: &mut String) -> Option<usize> 
     let pb = prev.as_bytes();
     if pb.len() != 10 || pb[1] != b':' || pb[4] != b':' || pb[7] != b'.' {
         return None;
+    }
+    if !buf.is_ascii() {
+        let cb = buf.as_bytes();
+        let mut k = 0usize;
+        let limit = cb.len().min(10);
+        while k < limit && pb[k] == cb[k] {
+            k += 1;
+        }
+        prev.clone_into(buf);
+        return Some(k.min(10));
     }
     let cb = buf.as_bytes();
     if cb.len() == 11 {
@@ -1826,6 +2173,10 @@ pub fn apply_time_overwrite_edit(prev: &str, buf: &mut String) -> Option<usize> 
         if slot >= 10 {
             prev.clone_into(buf);
             return Some(10);
+        }
+        if (slot == 2 || slot == 5) && inserted > b'5' {
+            prev.clone_into(buf);
+            return Some(slot);
         }
         let mut out = [0u8; 10];
         out.copy_from_slice(pb);
@@ -1884,10 +2235,8 @@ fn show_overwrite_time_edit(
         && let Some(next_char) = apply_time_overwrite_edit(prev_str, buf)
     {
         let mut state = output.state;
-        let cc = egui::text::CCursor::new(next_char);
-        state
-            .cursor
-            .set_char_range(Some(egui::text::CCursorRange::one(cc)));
+        let cc = CCursor::new(next_char);
+        state.cursor.set_char_range(Some(CCursorRange::one(cc)));
         state.store(ui.ctx(), output.response.id);
     }
     output.response.response
@@ -2009,11 +2358,9 @@ fn tag_toggle_button(
     pal: &Palette,
     tooltip: &str,
 ) -> bool {
-    let is_light =
-        u16::from(pal.grid_bg.r) + u16::from(pal.grid_bg.g) + u16::from(pal.grid_bg.b) > 384;
     let mut btn = egui::Button::new(label);
     if active {
-        let fill = if is_light {
+        let fill = if is_light_palette(pal) {
             Color32::from_rgb(194, 222, 250)
         } else {
             rgba(pal.selection_bg)
@@ -2033,6 +2380,7 @@ mod tests {
     use ass_core::ScriptFile;
     use egui_kittest::Harness;
     use i18n_catalog::Locale;
+    use syntax_highlight::tokenize;
     use theme::ThemeSpec;
 
     #[test]
@@ -2270,6 +2618,11 @@ Dialogue: 0,0:00:00.00,0:00:02.00,Sign,,0,0,0,,Test
             .clone();
         assert_eq!(ev1.start().as_cs(), 150);
         assert_eq!(ev1.end().as_cs(), 300);
+        // cached_event is refreshed after commit_time_field succeeds.
+        assert_eq!(
+            state.cached_event.as_ref().map(AssEvent::start),
+            Some(AssTime::from_cs(150))
+        );
 
         // 2. Typed Duration recomputes End.
         "0:00:02.50".clone_into(&mut state.dur_buf);
@@ -2406,5 +2759,345 @@ Dialogue: 0,0:00:00.00,0:00:02.00,Sign,,0,0,0,,Test
         assert!(doc.undo().expect("undo").is_some());
         let evs_u: Vec<&AssEvent> = doc.script().events().collect();
         assert_eq!(evs_u[1].end().as_cs(), 400);
+    }
+
+    #[test]
+    fn non_char_boundary_spell_span_never_duplicates_text() {
+        let text = "Xin chào thế giới";
+        let spans = tokenize(text);
+        let pal = theme::palette(ThemeSpec::Dark);
+        let font = FontId::proportional(13.0);
+        // Byte 6 is inside multi-byte 'à' (bytes 5..7).
+        let bad_errors = vec![
+            SpellErrorInfo {
+                start: 4,
+                end: 6,
+                word: "chà".to_owned(),
+                suggestions: vec![],
+                soft: false,
+            },
+            SpellErrorInfo {
+                start: 6,
+                end: text.len(),
+                word: "o".to_owned(),
+                suggestions: vec![],
+                soft: true,
+            },
+        ];
+        let job =
+            build_highlighted_layout_job_with_spell(text, &spans, &bad_errors, &pal, &font, 400.0);
+        assert_eq!(job.text, text);
+        // Verify sections cover 0..text.len() contiguously with zero overlap or duplication.
+        let mut pos = 0usize;
+        for sec in &job.sections {
+            let s: usize = sec.byte_range.start.into();
+            let e: usize = sec.byte_range.end.into();
+            assert_eq!(s, pos);
+            assert!(e > s);
+            assert!(text.is_char_boundary(s));
+            assert!(text.is_char_boundary(e));
+            pos = e;
+        }
+        assert_eq!(pos, text.len());
+    }
+
+    #[test]
+    fn layout_job_merges_adjacent_identical_sections_and_uses_palette_escape() {
+        let mut pal = theme::palette(ThemeSpec::Dark);
+        pal.syntax_escape = theme::Rgba8::rgb(11, 22, 33);
+        assert_eq!(
+            token_color(TokenKind::Escape, &pal),
+            Color32::from_rgb(11, 22, 33)
+        );
+
+        let text = r"Hello\Nworld";
+        let spans = tokenize(text);
+        let font = FontId::monospace(14.0);
+        // Make Escape have the same colour as PlainText to verify adjacent section merging.
+        pal.syntax_escape = pal.syntax_plain;
+        let job = build_highlighted_layout_job(text, &spans, &pal, &font, 400.0);
+        assert_eq!(job.sections.len(), 1);
+        assert_eq!(
+            job.sections[0].byte_range,
+            ByteIndex(0)..ByteIndex(text.len())
+        );
+    }
+
+    #[test]
+    fn active_spell_errors_gates_stale_spell_key() {
+        let mut state = EditBoxState::default();
+        "hello wrld".clone_into(&mut state.text_buf);
+        state.spell_errors = vec![SpellErrorInfo {
+            start: 6,
+            end: 10,
+            word: "wrld".to_owned(),
+            suggestions: vec!["world".to_owned()],
+            soft: false,
+        }];
+        state.spell_errors_key = Some((0, spell_text_hash("hello wrld")));
+        assert_eq!(
+            active_spell_errors(
+                state.spellcheck_enabled,
+                &state.spell_errors,
+                state.spell_errors_key,
+                0,
+                spell_text_hash(&state.text_buf),
+            )
+            .len(),
+            1
+        );
+        // Wrong line index -> gated off.
+        assert_eq!(
+            active_spell_errors(
+                state.spellcheck_enabled,
+                &state.spell_errors,
+                state.spell_errors_key,
+                1,
+                spell_text_hash(&state.text_buf),
+            ),
+            []
+        );
+        // Edited text -> hash mismatch -> gated off.
+        "hello world!".clone_into(&mut state.text_buf);
+        assert_eq!(
+            active_spell_errors(
+                state.spellcheck_enabled,
+                &state.spell_errors,
+                state.spell_errors_key,
+                0,
+                spell_text_hash(&state.text_buf),
+            ),
+            []
+        );
+    }
+
+    #[test]
+    fn normalize_newlines_shifts_cursor_per_replaced_newline() {
+        // Single Enter at char 5 ("Hello\nWorld", cursor at 6 -> "Hello\NWorld", cursor at 7).
+        let (norm, p, s) = normalize_newlines_and_shift_cursors("Hello\nWorld", 6, 6);
+        assert_eq!(norm, r"Hello\NWorld");
+        assert_eq!((p, s), (7, 7));
+
+        // Multiline paste with two `\n` before cursor.
+        let (norm2, p2, s2) = normalize_newlines_and_shift_cursors("a\nb\nc", 5, 5);
+        assert_eq!(norm2, r"a\Nb\Nc");
+        assert_eq!((p2, s2), (7, 7));
+
+        // CRLF (`\r\n`, 2 chars -> `\N`, 2 chars) keeps cursor delta 0.
+        let (norm3, p3, s3) = normalize_newlines_and_shift_cursors("a\r\nb", 4, 4);
+        assert_eq!(norm3, r"a\Nb");
+        assert_eq!((p3, s3), (4, 4));
+    }
+
+    #[test]
+    fn apply_time_overwrite_rejects_non_ascii_and_invalid_tens_digits() {
+        // Non-ASCII multi-byte character rejected without corrupting 10-char mask.
+        let mut buf = "0:00:ệ20.90".to_owned();
+        let next = apply_time_overwrite_edit("0:00:20.90", &mut buf);
+        assert_eq!(buf, "0:00:20.90");
+        assert_eq!(next, Some(5));
+
+        // Tens-of-minutes > '5' (slot 2) rejected cleanly.
+        let mut buf_m = "0:600:20.90".to_owned();
+        let next_m = apply_time_overwrite_edit("0:00:20.90", &mut buf_m);
+        assert_eq!(buf_m, "0:00:20.90");
+        assert_eq!(next_m, Some(2));
+
+        // Tens-of-seconds > '5' (slot 5) rejected cleanly.
+        let mut buf_s = "0:00:920.90".to_owned();
+        let next_s = apply_time_overwrite_edit("0:00:20.90", &mut buf_s);
+        assert_eq!(buf_s, "0:00:20.90");
+        assert_eq!(next_s, Some(5));
+
+        // Tens-of-seconds == '5' is valid.
+        let mut buf_ok = "0:00:520.90".to_owned();
+        let next_ok = apply_time_overwrite_edit("0:00:20.90", &mut buf_ok);
+        assert_eq!(buf_ok, "0:00:50.90");
+        assert_eq!(next_ok, Some(6));
+    }
+
+    #[test]
+    fn count_visible_chars_counts_literal_backslashes() {
+        assert_eq!(count_visible_chars_and_cps(r"a\b", 100), (3, 3));
+        assert_eq!(count_visible_chars_and_cps(r"a\", 100), (2, 2));
+        assert_eq!(count_visible_chars_and_cps(r"a\\b", 100), (4, 4));
+        assert_eq!(count_visible_chars_and_cps(r"a\Nb", 100), (1, 2));
+        assert_eq!(count_visible_chars_and_cps(r"a\hb", 100), (3, 2));
+        assert_eq!(count_visible_chars_and_cps(r"a\{\b1}b", 100), (3, 3));
+    }
+
+    #[test]
+    fn original_snapshot_and_cursor_preserved_across_non_text_edits_and_focus_loss() {
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        sec.insert_event(
+            0,
+            AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(200), "Initial text"),
+        );
+        sec.insert_event(
+            1,
+            AssEvent::dialogue(AssTime::from_cs(200), AssTime::from_cs(400), "Second line"),
+        );
+        let mut doc = DocumentController::new(script);
+        let mut state = EditBoxState::default();
+        state.sync_active_line(&doc, None);
+        assert_eq!(state.original_snapshot, "Initial text");
+
+        // Edit text, flush, then perform a non-text edit (layer change) on the same line.
+        doc.amend_text(0, "typing", "Edited text").expect("amend");
+        doc.flush_amend().expect("flush");
+        commit_field_for_selection(&mut doc, 0, "layer", |ev| ev.set_layer(2));
+        state.set_cursor_char_index(Some(4));
+        state.sync_active_line(&doc, None);
+        // original_snapshot must NOT be clobbered by the non-text edit!
+        assert_eq!(state.original_snapshot, "Initial text");
+        // cursor_char_index must be preserved while active_line stays 0.
+        assert_eq!(state.cursor_char_index(), Some(4));
+
+        // Rendering unfocused preserves cursor_char_index for menu-triggered "Split at cursor".
+        let pal = theme::palette(ThemeSpec::Light);
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = show_edit_box(ui, &mut doc, &mut state, None, &pal, &cat);
+        });
+        out.textures_delta.clear();
+        assert_eq!(state.cursor_char_index(), Some(4));
+
+        // Switching active line resets cursor_char_index and updates original_snapshot.
+        doc.set_selection(Some(1), &[1]);
+        state.sync_active_line(&doc, None);
+        assert_eq!(state.cursor_char_index(), None);
+        assert_eq!(state.original_snapshot, "Second line");
+    }
+
+    #[test]
+    fn multiline_frame_mode_duration_computes_per_target_end_frame() {
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        sec.insert_event(
+            0,
+            AssEvent::dialogue(
+                AssTime::from_cs(tc.frame_to_time_cs(10, TimeType::Start)),
+                AssTime::from_cs(tc.frame_to_time_cs(20, TimeType::End)),
+                "L0",
+            ),
+        );
+        sec.insert_event(
+            1,
+            AssEvent::dialogue(
+                AssTime::from_cs(tc.frame_to_time_cs(100, TimeType::Start)),
+                AssTime::from_cs(tc.frame_to_time_cs(110, TimeType::End)),
+                "L1",
+            ),
+        );
+        let mut doc = DocumentController::new(script);
+        // Unsorted + duplicate selection to also verify sort & dedup.
+        doc.set_selection(Some(0), &[1, 0, 1]);
+        let mut state = EditBoxState {
+            frame_mode: true,
+            ..EditBoxState::default()
+        };
+        state.sync_active_line(&doc, Some(&tc));
+        let ev0 = state.cached_event.clone().expect("ev0");
+        "24".clone_into(&mut state.dur_buf);
+        assert!(commit_time_field(
+            &mut doc,
+            &mut state,
+            0,
+            &ev0,
+            TimeFieldKind::Duration,
+            Some(&tc)
+        ));
+        let evs: Vec<&AssEvent> = doc.script().events().collect();
+        assert_eq!(
+            evs[0].end().as_cs(),
+            tc.frame_to_time_cs(10 + 24, TimeType::End)
+        );
+        assert_eq!(
+            evs[1].end().as_cs(),
+            tc.frame_to_time_cs(100 + 24, TimeType::End)
+        );
+    }
+
+    #[test]
+    fn shift_enter_and_ctrl_enter_parity() {
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        sec.insert_event(
+            0,
+            AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(200), "HelloWorld"),
+        );
+        sec.insert_event(
+            1,
+            AssEvent::dialogue(AssTime::from_cs(200), AssTime::from_cs(400), "NextLine"),
+        );
+        let mut doc = DocumentController::new(script);
+        let mut state = EditBoxState {
+            shift_enter_mode: ShiftEnterMode::InsertSoftNewline,
+            request_focus: true,
+            ..EditBoxState::default()
+        };
+        let pal = theme::palette(ThemeSpec::Light);
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+
+        // Frame 1: focus the edit box.
+        let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = show_edit_box(ui, &mut doc, &mut state, None, &pal, &cat);
+        });
+        out1.textures_delta.clear();
+        state.last_sel_start_byte = 5;
+        state.last_sel_end_byte = 5;
+        state.last_cursor_byte = 5;
+
+        // Frame 2: Shift+Enter in InsertSoftNewline mode inserts `\n`.
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::SHIFT,
+        });
+        let mut out2 = ctx.run_ui(input, |ui| {
+            let _ = show_edit_box(ui, &mut doc, &mut state, None, &pal, &cat);
+        });
+        out2.textures_delta.clear();
+        assert_eq!(state.text_buf, r"Hello\nWorld");
+
+        // Frame 3: Ctrl+Enter commits in place via flush_amend (creates undo entry).
+        let undo_before = doc.undo_len();
+        let mut input_ctrl = egui::RawInput::default();
+        input_ctrl.events.push(egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL,
+        });
+        let mut out3 = ctx.run_ui(input_ctrl, |ui| {
+            let _ = show_edit_box(ui, &mut doc, &mut state, None, &pal, &cat);
+        });
+        out3.textures_delta.clear();
+        assert_eq!(doc.undo_len(), undo_before + 1);
+        assert_eq!(doc.active_line(), Some(0));
+
+        // Frame 4: Shift+Enter in CommitAndNextLine mode advances to line 1.
+        state.shift_enter_mode = ShiftEnterMode::CommitAndNextLine;
+        let mut input_adv = egui::RawInput::default();
+        input_adv.events.push(egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::SHIFT,
+        });
+        let mut out4 = ctx.run_ui(input_adv, |ui| {
+            let _ = show_edit_box(ui, &mut doc, &mut state, None, &pal, &cat);
+        });
+        out4.textures_delta.clear();
+        assert_eq!(doc.active_line(), Some(1));
     }
 }

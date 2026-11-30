@@ -247,3 +247,6 @@ reconcile-action-keep = Keep
 reconcile-status-applied = Updated { $applied } timings from verified video index.
 reconcile-status-applied-skipped = Updated { $applied } timings ({ $skipped } skipped because you edited them).
 reconcile-status-all-skipped = No timings updated ({ $skipped } skipped because you edited them).
+grid-ctx-jump-next-speech = Jump to next speech
+cmd-timing-jump-to-next-speech = Jump to Next Speech
+cmd-timing-jump-to-next-speech-help = Jump audio view and playhead to the next speech span after the previous line and pre-select its snapped boundaries

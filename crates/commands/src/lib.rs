@@ -1174,6 +1174,12 @@ pub const COMMANDS: &[CommandMeta] = &[
         ftl_help: "cmd-hlouis-clean-whitespace-help",
         aegisub_source: "hlouis-tools",
     },
+    CommandMeta {
+        id: "timing/jump_to_next_speech",
+        ftl_name: "cmd-timing-jump-to-next-speech",
+        ftl_help: "cmd-timing-jump-to-next-speech-help",
+        aegisub_source: "hlouis/quick_timing",
+    },
 ];
 
 /// Menu item entry (either a command ID or a separator).
@@ -2117,6 +2123,11 @@ impl CommandRegistry {
                 KeyChord::from_code(KeyChord::CTRL | KeyChord::ALT, b'W' as u16),
                 "hlouis/clean_whitespace",
             ),
+            (
+                HotkeyContext::SubtitleGrid,
+                KeyChord::from_code(KeyChord::CTRL | KeyChord::ALT, b'J' as u16),
+                "timing/jump_to_next_speech",
+            ),
         ];
         for &(ctx, chord, cmd) in DEFAULTS {
             self.bindings[ctx as usize].insert(chord, Cow::Borrowed(cmd));
@@ -2176,6 +2187,7 @@ pub fn default_menus() -> Vec<MenuGroup> {
                 MenuItem::Command("time/snap/scene"),
                 MenuItem::Command("time/continuous/start"),
                 MenuItem::Command("time/continuous/end"),
+                MenuItem::Command("timing/jump_to_next_speech"),
             ],
         },
         MenuGroup {
