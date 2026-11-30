@@ -297,6 +297,9 @@ fn is_probable_foreign_name(word: &str) -> bool {
     if chars.next().is_none() {
         return false;
     }
+    if has_vietnamese_diacritics(word) {
+        return false;
+    }
     !is_valid_vietnamese_syllable(word)
 }
 
@@ -506,6 +509,9 @@ impl SpellChecker {
         };
 
         let mut errors = Vec::new();
+        // Owner trial 4 (p9_2): in Auto as well as Vi, a capitalised word that looks like a foreign
+        // character name ("Naozumi", "KUROSAKA NAOZUMI") is not flagged, even on lines without
+        // Vietnamese diacritics. En mode still flags capitalised typos.
         let check_foreign_names = matches!(lang, SpellLanguage::Vi | SpellLanguage::Auto);
         for tok in tokens {
             if self.is_in_custom_lists(tok.text) {
@@ -669,7 +675,7 @@ pub struct AsyncSpellChecker {
     req_tx: mpsc::Sender<CheckRequest>,
     res_rx: mpsc::Receiver<CheckResponse>,
     cache: HashMap<SpellCacheKey, Vec<MisspelledSpan>>,
-    in_flight: HashMap<usize, u64>,
+    in_flight: HashMap<usize, SpellCacheKey>,
     dict_rev: u64,
 }
 
@@ -802,7 +808,7 @@ impl AsyncSpellChecker {
         while let Ok(res) = self.res_rx.try_recv() {
             let line_idx = res.key.line_idx;
             updated_lines.push(line_idx);
-            if self.in_flight.get(&line_idx) == Some(&res.key.text_hash) {
+            if self.in_flight.get(&line_idx) == Some(&res.key) {
                 self.in_flight.remove(&line_idx);
             }
             if res.key.dict_rev == self.dict_rev {
@@ -849,8 +855,8 @@ impl AsyncSpellChecker {
         if self.cache.contains_key(&key) {
             return self.cache.get(&key).map(Vec::as_slice);
         }
-        if self.in_flight.get(&line_idx) != Some(&text_hash) {
-            self.in_flight.insert(line_idx, text_hash);
+        if self.in_flight.get(&line_idx) != Some(&key) {
+            self.in_flight.insert(line_idx, key.clone());
             let _ = self.req_tx.send(CheckRequest {
                 key,
                 text: ass_text.to_owned(),
@@ -1162,5 +1168,32 @@ mod tests {
                 .get_or_queue_ready(8, line, &SpellLanguage::En, 0)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn capitalized_typos_cjk_skip_and_bare_p_drawing_reset() {
+        let checker = SpellChecker::with_bundled();
+        // Capitalized English typo in En mode must be flagged (Auto/Vi keep the owner's
+        // foreign-name skip, see app-core tests/owner_trial_4.rs p9_2).
+        let en_errs = checker.check_line("Subtitl is wrong.", &SpellLanguage::En, 5);
+        assert_eq!(en_errs.len(), 1);
+        assert_eq!(en_errs[0].word, "Subtitl");
+
+        // Capitalized Vietnamese typo with diacritics must be flagged.
+        let vi_errs = checker.check_line("Đầux rồi.", &SpellLanguage::Vi, 5);
+        assert_eq!(vi_errs.len(), 1);
+        assert_eq!(vi_errs[0].word, "Đầux");
+
+        // CJK text is not flagged as misspelled English/Vietnamese.
+        assert!(
+            checker
+                .check_line("日本語テスト and hello", &SpellLanguage::Auto, 5)
+                .is_empty()
+        );
+
+        // Bare `\p` exits drawing mode so trailing misspelled words are checked.
+        let p_errs = checker.check_line(r"{\p1}m 0 0{\p}speling", &SpellLanguage::En, 5);
+        assert_eq!(p_errs.len(), 1);
+        assert_eq!(p_errs[0].word, "speling");
     }
 }

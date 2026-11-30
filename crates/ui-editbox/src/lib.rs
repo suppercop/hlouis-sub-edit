@@ -602,6 +602,7 @@ fn sync_time_buffers(
 
 /// Parses and applies an edited Start, End, or Duration field, committing via `doc.commit`
 /// (`CommitType::TIMES`) when valid and reverting the buffer on invalid input.
+#[allow(clippy::too_many_lines)]
 pub fn commit_time_field(
     doc: &mut DocumentController,
     state: &mut EditBoxState,
@@ -683,18 +684,61 @@ pub fn commit_time_field(
     let (new_start, new_end) = (after.start(), after.end());
     let changed_start = new_start != ev_snapshot.start();
     let changed_end = new_end != ev_snapshot.end();
-    if doc
-        .commit(
-            desc,
-            EditCommand::ModifyEvent {
-                index: line_idx,
-                before: Box::new(ev_snapshot.clone()),
-                after: Box::new(after),
-            },
-            CommitType::TIMES,
-        )
-        .is_ok()
-    {
+
+    let mut targets: Vec<usize> = doc.selection().to_vec();
+    if !targets.contains(&line_idx) {
+        targets.push(line_idx);
+    }
+    let cmd = if targets.len() <= 1 {
+        EditCommand::ModifyEvent {
+            index: line_idx,
+            before: Box::new(ev_snapshot.clone()),
+            after: Box::new(after),
+        }
+    } else {
+        let mut cmds = Vec::with_capacity(targets.len());
+        let dur_delta = new_end.as_cs().saturating_sub(new_start.as_cs());
+        for idx in targets {
+            let Some(ev) = doc
+                .script()
+                .events_section()
+                .and_then(|s| s.get_event(idx))
+                .cloned()
+            else {
+                continue;
+            };
+            let mut next = ev.clone();
+            match field {
+                TimeFieldKind::Start => {
+                    next.set_start(new_start);
+                    if next.end() < new_start {
+                        next.set_end(new_start);
+                    }
+                }
+                TimeFieldKind::End => {
+                    next.set_end(new_end);
+                    if next.start() > new_end {
+                        next.set_start(new_end);
+                    }
+                }
+                TimeFieldKind::Duration => {
+                    next.set_end(AssTime::from_cs(
+                        ev.start().as_cs().saturating_add(dur_delta),
+                    ));
+                }
+            }
+            if next != ev {
+                cmds.push(EditCommand::ModifyEvent {
+                    index: idx,
+                    before: Box::new(ev),
+                    after: Box::new(next),
+                });
+            }
+        }
+        EditCommand::Batch(cmds)
+    };
+
+    if doc.commit(desc, cmd, CommitType::TIMES).is_ok() {
         state.last_committed_time_edit = Some((line_idx, changed_start, changed_end));
         sync_time_buffers(state, new_start, new_end, timecodes);
         true
@@ -1344,24 +1388,29 @@ pub fn show_edit_box(
             }
 
             // Plain margin number boxes (no "L:", "R:", "V:" prefixes).
-            let mut margins_changed = false;
-            margins_changed |= ui
+            let left_changed = ui
                 .add(egui::DragValue::new(&mut ml).range(0..=9999))
                 .on_hover_text("Left margin")
                 .changed();
-            margins_changed |= ui
+            let right_changed = ui
                 .add(egui::DragValue::new(&mut mr).range(0..=9999))
                 .on_hover_text("Right margin")
                 .changed();
-            margins_changed |= ui
+            let vert_changed = ui
                 .add(egui::DragValue::new(&mut mv).range(0..=9999))
                 .on_hover_text("Vertical margin")
                 .changed();
-            if margins_changed {
+            if left_changed || right_changed || vert_changed {
                 commit_field_for_selection(doc, line_idx, "change margins", |ev| {
-                    ev.set_margin_l(ml);
-                    ev.set_margin_r(mr);
-                    ev.set_margin_v(mv);
+                    if left_changed {
+                        ev.set_margin_l(ml);
+                    }
+                    if right_changed {
+                        ev.set_margin_r(mr);
+                    }
+                    if vert_changed {
+                        ev.set_margin_v(mv);
+                    }
                 });
                 changed = true;
             }
@@ -1668,6 +1717,13 @@ pub fn show_edit_box(
     }
 
     if output.response.changed() {
+        // ASS dialogue lines cannot contain raw CR/LF bytes; normalize Enter/paste to `\N`.
+        if state.text_buf.contains(['\r', '\n']) {
+            state.text_buf = state
+                .text_buf
+                .replace("\r\n", r"\N")
+                .replace(['\r', '\n'], r"\N");
+        }
         state.tokenizer.set_text(&state.text_buf);
         let _ = doc.amend_text(line_idx, "typing", &state.text_buf);
         changed = true;
@@ -1856,7 +1912,10 @@ pub fn effective_biu_flags_at(
             s.strike_out() != 0,
         ]
     });
-    let limit = byte_pos.min(text.len());
+    let mut limit = byte_pos.min(text.len());
+    while limit > 0 && !text.is_char_boundary(limit) {
+        limit -= 1;
+    }
     let bytes = text.as_bytes();
     let mut pos = 0usize;
     while pos < limit {
@@ -1896,13 +1955,22 @@ pub fn effective_biu_flags_at(
                         if rest.is_empty()
                             || rest.as_bytes().first().is_some_and(u8::is_ascii_digit) =>
                     {
-                        if let Ok(v) = rest.trim().parse::<i32>() {
-                            let idx = match first {
-                                b'b' => 0,
-                                b'i' => 1,
-                                b'u' => 2,
-                                _ => 3,
-                            };
+                        let idx = match first {
+                            b'b' => 0,
+                            b'i' => 1,
+                            b'u' => 2,
+                            _ => 3,
+                        };
+                        if rest.is_empty() {
+                            flags[idx] = base.is_some_and(|s| {
+                                [
+                                    s.bold() != 0,
+                                    s.italic() != 0,
+                                    s.underline() != 0,
+                                    s.strike_out() != 0,
+                                ][idx]
+                            });
+                        } else if let Ok(v) = rest.trim().parse::<i32>() {
                             flags[idx] = v != 0;
                         }
                     }
@@ -2303,5 +2371,40 @@ Dialogue: 0,0:00:00.00,0:00:02.00,Sign,,0,0,0,,Test
             .clone();
         let fb = default_fallback_timecodes();
         assert_eq!(ev_fb.end().as_cs(), fb.frame_to_time_cs(96, TimeType::End));
+    }
+
+    #[test]
+    fn effective_biu_flags_handles_mid_utf8_and_bare_reset_and_multiline_time_commit() {
+        let script = ass_core::parse_ass(
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line 1\nDialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,Line 2\n",
+        )
+        .value;
+        // Must not panic on any byte offset inside Vietnamese override text, and bare `\b` resets.
+        let vi = r"{\fnTiếng Việt\b1}foo{\b}bar";
+        for b in 0..=vi.len() {
+            let _ = effective_biu_flags_at(vi, "Default", &script, b);
+        }
+        assert!(!effective_biu_flags_at(vi, "Default", &script, vi.len())[0]);
+
+        // Multi-line commit_time_field updates all selected lines in one undo step.
+        let mut doc = DocumentController::new(script);
+        doc.set_selection(Some(0), &[0, 1]);
+        let ev0 = doc.script().events().next().expect("ev0").clone();
+        let mut state = EditBoxState::default();
+        "0:00:05.00".clone_into(&mut state.end_buf);
+        assert!(commit_time_field(
+            &mut doc,
+            &mut state,
+            0,
+            &ev0,
+            TimeFieldKind::End,
+            None
+        ));
+        let evs: Vec<&AssEvent> = doc.script().events().collect();
+        assert_eq!(evs[0].end().as_cs(), 500);
+        assert_eq!(evs[1].end().as_cs(), 500);
+        assert!(doc.undo().expect("undo").is_some());
+        let evs_u: Vec<&AssEvent> = doc.script().events().collect();
+        assert_eq!(evs_u[1].end().as_cs(), 400);
     }
 }

@@ -1262,7 +1262,8 @@ impl KeyChord {
     /// Constructs a compact [`KeyChord`] from modifier bitmask and raw key code (const).
     #[must_use]
     const fn from_code(mods: u8, code: u16) -> Self {
-        Self(((mods as u32) << 16) | (code as u32))
+        let clean_mods = mods & (Self::CTRL | Self::SHIFT | Self::ALT);
+        Self(((clean_mods as u32) << 16) | (code as u32))
     }
 
     /// Constructs a compact [`KeyChord`] from modifier bitmask and canonical key name.
@@ -1277,11 +1278,11 @@ impl KeyChord {
     pub fn from_aegisub(modifiers: &[String], key_name: &str) -> Option<Self> {
         let mut mask = 0u8;
         for m in modifiers {
-            match m.as_str() {
-                "Ctrl" | "Control" => mask |= Self::CTRL,
-                "Shift" => mask |= Self::SHIFT,
-                "Alt" => mask |= Self::ALT,
-                _ => {}
+            match m.to_ascii_lowercase().as_str() {
+                "ctrl" | "control" => mask |= Self::CTRL,
+                "shift" => mask |= Self::SHIFT,
+                "alt" => mask |= Self::ALT,
+                _ => return None,
             }
         }
         Self::from_parts(mask, key_name)
@@ -1320,52 +1321,55 @@ impl KeyChord {
 fn encode_key_name(name: &str) -> Option<u16> {
     let b = name.as_bytes();
     if b.len() == 1 {
+        if !b[0].is_ascii_graphic() {
+            return None;
+        }
         return Some(u16::from(b[0].to_ascii_uppercase()));
     }
-    match name {
-        "Space" => Some(256),
-        "Return" | "Enter" => Some(257),
-        "Escape" | "Esc" => Some(258),
-        "Tab" => Some(259),
-        "Backspace" => Some(260),
-        "Delete" => Some(261),
-        "Insert" => Some(262),
-        "Home" => Some(263),
-        "End" => Some(264),
-        "PageUp" | "Page_Up" => Some(265),
-        "PageDown" | "Page_Down" => Some(266),
-        "Left" => Some(267),
-        "Right" => Some(268),
-        "Up" => Some(269),
-        "Down" => Some(270),
-        "F1" => Some(281),
-        "F2" => Some(282),
-        "F3" => Some(283),
-        "F4" => Some(284),
-        "F5" => Some(285),
-        "F6" => Some(286),
-        "F7" => Some(287),
-        "F8" => Some(288),
-        "F9" => Some(289),
-        "F10" => Some(290),
-        "F11" => Some(291),
-        "F12" => Some(292),
-        "KP_0" | "Numpad0" => Some(300),
-        "KP_1" | "Numpad1" => Some(301),
-        "KP_2" | "Numpad2" => Some(302),
-        "KP_3" | "Numpad3" => Some(303),
-        "KP_4" | "Numpad4" => Some(304),
-        "KP_5" | "Numpad5" => Some(305),
-        "KP_6" | "Numpad6" => Some(306),
-        "KP_7" | "Numpad7" => Some(307),
-        "KP_8" | "Numpad8" => Some(308),
-        "KP_9" | "Numpad9" => Some(309),
-        "KP_Enter" | "NumpadEnter" => Some(310),
-        "KP_Add" | "NumpadAdd" => Some(311),
-        "KP_Subtract" | "NumpadSubtract" => Some(312),
-        "KP_Multiply" | "NumpadMultiply" => Some(313),
-        "KP_Divide" | "NumpadDivide" => Some(314),
-        "KP_Decimal" | "NumpadDecimal" => Some(315),
+    match name.to_ascii_lowercase().as_str() {
+        "space" => Some(256),
+        "return" | "enter" => Some(257),
+        "escape" | "esc" => Some(258),
+        "tab" => Some(259),
+        "backspace" | "back" => Some(260),
+        "delete" => Some(261),
+        "insert" => Some(262),
+        "home" => Some(263),
+        "end" => Some(264),
+        "pageup" | "page_up" | "page up" => Some(265),
+        "pagedown" | "page_down" | "page down" => Some(266),
+        "left" => Some(267),
+        "right" => Some(268),
+        "up" => Some(269),
+        "down" => Some(270),
+        "f1" => Some(281),
+        "f2" => Some(282),
+        "f3" => Some(283),
+        "f4" => Some(284),
+        "f5" => Some(285),
+        "f6" => Some(286),
+        "f7" => Some(287),
+        "f8" => Some(288),
+        "f9" => Some(289),
+        "f10" => Some(290),
+        "f11" => Some(291),
+        "f12" => Some(292),
+        "kp_0" | "numpad0" => Some(300),
+        "kp_1" | "numpad1" => Some(301),
+        "kp_2" | "numpad2" => Some(302),
+        "kp_3" | "numpad3" => Some(303),
+        "kp_4" | "numpad4" => Some(304),
+        "kp_5" | "numpad5" => Some(305),
+        "kp_6" | "numpad6" => Some(306),
+        "kp_7" | "numpad7" => Some(307),
+        "kp_8" | "numpad8" => Some(308),
+        "kp_9" | "numpad9" => Some(309),
+        "kp_enter" | "numpadenter" => Some(310),
+        "kp_add" | "numpadadd" => Some(311),
+        "kp_subtract" | "numpadsubtract" => Some(312),
+        "kp_multiply" | "numpadmultiply" => Some(313),
+        "kp_divide" | "numpaddivide" => Some(314),
+        "kp_decimal" | "numpaddecimal" => Some(315),
         _ => None,
     }
 }
@@ -1509,17 +1513,32 @@ impl CommandRegistry {
         if let Some(prev) = table.get(&chord)
             && prev.as_ref() != command_id
         {
-            self.conflicts.push(HotkeyConflict {
-                context,
-                chord,
-                commands: vec![prev.as_ref().to_owned(), command_id.to_owned()],
-            });
+            if let Some(existing) = self
+                .conflicts
+                .iter_mut()
+                .find(|c| c.context == context && c.chord == chord)
+            {
+                if !existing.commands.iter().any(|c| c == command_id) {
+                    existing.commands.push(command_id.to_owned());
+                }
+            } else {
+                self.conflicts.push(HotkeyConflict {
+                    context,
+                    chord,
+                    commands: vec![prev.as_ref().to_owned(), command_id.to_owned()],
+                });
+            }
         }
         table.insert(chord, Cow::Owned(command_id.to_owned()));
     }
 
     /// Applies user hotkey overrides imported by `aegisub-config`.
     pub fn apply_aegisub_hotkeys(&mut self, hotkeys: &HotkeySettings) {
+        let _ = self.apply_aegisub_hotkeys_counted(hotkeys);
+    }
+
+    fn apply_aegisub_hotkeys_counted(&mut self, hotkeys: &HotkeySettings) -> usize {
+        let mut applied = 0usize;
         for (ctx_name, entries) in &hotkeys.by_context {
             let Some(ctx) = HotkeyContext::from_aegisub_name(ctx_name) else {
                 continue;
@@ -1528,10 +1547,12 @@ impl CommandRegistry {
                 for combo in &entry.combos {
                     if let Some(chord) = KeyChord::from_aegisub(&combo.modifiers, &combo.key) {
                         self.bind(ctx, chord, &entry.aegisub_name);
+                        applied += 1;
                     }
                 }
             }
         }
+        applied
     }
 
     /// Looks up the command ID bound to `chord` strictly in `context` (no fallback).
@@ -1541,21 +1562,22 @@ impl CommandRegistry {
         self.bindings[context as usize].get(&chord).map(Cow::as_ref)
     }
 
-    /// Looks up the command ID bound to `chord` in `context`, falling back to `Default` and
-    /// `Always` (matches Aegisub `hotkey::Hotkey::Scan`). Zero heap allocations, < 50 ns.
+    /// Looks up the command ID bound to `chord` following Aegisub 3.5.1 `hotkey::Hotkey::Scan`
+    /// precedence: `Always` -> active `context` -> `Default`. Zero heap allocations, < 50 ns.
     #[inline]
     #[must_use]
     pub fn lookup(&self, context: HotkeyContext, chord: KeyChord) -> Option<&str> {
-        if let Some(cmd) = self.bindings[context as usize].get(&chord) {
-            return Some(cmd.as_ref());
-        }
-        if context != HotkeyContext::Default
-            && let Some(cmd) = self.bindings[HotkeyContext::Default as usize].get(&chord)
-        {
+        if let Some(cmd) = self.bindings[HotkeyContext::Always as usize].get(&chord) {
             return Some(cmd.as_ref());
         }
         if context != HotkeyContext::Always
-            && let Some(cmd) = self.bindings[HotkeyContext::Always as usize].get(&chord)
+            && let Some(cmd) = self.bindings[context as usize].get(&chord)
+        {
+            return Some(cmd.as_ref());
+        }
+        if context != HotkeyContext::Default
+            && context != HotkeyContext::Always
+            && let Some(cmd) = self.bindings[HotkeyContext::Default as usize].get(&chord)
         {
             return Some(cmd.as_ref());
         }
@@ -1603,13 +1625,7 @@ impl CommandRegistry {
         hotkey_json: &str,
     ) -> Result<usize, aegisub_config::ConfigImportError> {
         let parsed = aegisub_config::import_hotkey_json(hotkey_json)?;
-        let before = self.bindings.len();
-        self.apply_aegisub_hotkeys(&parsed);
-        Ok(self
-            .bindings
-            .len()
-            .saturating_sub(before)
-            .max(parsed.by_context.len()))
+        Ok(self.apply_aegisub_hotkeys_counted(&parsed))
     }
 
     /// Exports all active bindings to a deterministic JSON string grouped by Aegisub context.
@@ -1647,17 +1663,42 @@ impl CommandRegistry {
             if ci > 0 {
                 out.push_str(",\n");
             }
-            let _ = writeln!(out, "  \"{ctx_name}\": {{");
+            let _ = writeln!(out, "  \"{}\": {{", escape_json_str(ctx_name));
             for (ei, (chord_str, cmd)) in entries.iter().enumerate() {
                 let comma = if ei + 1 < entries.len() { "," } else { "" };
-                let _ = writeln!(out, "    \"{chord_str}\": \"{cmd}\"{comma}");
+                let _ = writeln!(
+                    out,
+                    "    \"{}\": \"{}\"{comma}",
+                    escape_json_str(chord_str),
+                    escape_json_str(cmd)
+                );
             }
             out.push_str("  }");
         }
         out.push_str("\n}\n");
         out
     }
+}
 
+fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+impl CommandRegistry {
     #[allow(clippy::too_many_lines)]
     fn load_default_hotkeys(&mut self) {
         const KEY_SPACE: u16 = 256;
@@ -2237,5 +2278,51 @@ mod tests {
             reg.lookup_in_context(HotkeyContext::Default, ctrl_space),
             Some("video/focus_seek")
         );
+    }
+
+    #[test]
+    fn always_precedence_import_count_json_escape_chord_validation_and_conflict_dedup() {
+        let mut reg = CommandRegistry::new_default();
+        let ctrl_f = KeyChord::from_parts(KeyChord::CTRL, "F").expect("Ctrl+F");
+        reg.bind(HotkeyContext::Always, ctrl_f, "cmd/always");
+        reg.bind(HotkeyContext::SubtitleGrid, ctrl_f, "cmd/grid");
+        assert_eq!(
+            reg.lookup(HotkeyContext::SubtitleGrid, ctrl_f),
+            Some("cmd/always")
+        );
+
+        // Unknown modifier and control-byte key rejected; high modifier bits masked.
+        assert!(KeyChord::from_aegisub(&["Meta".into()], "S").is_none());
+        assert!(KeyChord::from_parts(0, "\n").is_none());
+        assert_eq!(
+            KeyChord::from_parts(0xFF, "S"),
+            KeyChord::from_parts(KeyChord::CTRL | KeyChord::SHIFT | KeyChord::ALT, "S")
+        );
+
+        // Export escapes backslash and quote cleanly.
+        reg.bind(
+            HotkeyContext::Video,
+            KeyChord::from_parts(0, "\\").expect("bs"),
+            "cmd/bs",
+        );
+        reg.bind(
+            HotkeyContext::Video,
+            KeyChord::from_parts(0, "\"").expect("q"),
+            "cmd/q",
+        );
+        let exported = reg.export_hotkeys_json();
+        assert!(exported.contains("\"\\\\\": \"cmd/bs\""));
+        assert!(exported.contains("\"\\\"\": \"cmd/q\""));
+
+        // Conflict deduplication on repeated rebinds.
+        let mut r2 = CommandRegistry::new_default();
+        let k = KeyChord::from_parts(KeyChord::ALT, "Z").expect("Alt+Z");
+        r2.bind(HotkeyContext::Video, k, "a");
+        r2.bind(HotkeyContext::Video, k, "b");
+        r2.bind(HotkeyContext::Video, k, "c");
+        r2.bind(HotkeyContext::Video, k, "a");
+        let matching: Vec<_> = r2.conflicts().iter().filter(|c| c.chord == k).collect();
+        assert_eq!(matching.len(), 1);
+        assert_eq!(matching[0].commands, vec!["a", "b", "c"]);
     }
 }

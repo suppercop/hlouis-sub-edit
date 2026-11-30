@@ -199,6 +199,11 @@ pub fn remap_playhead_by_pts(
     } else {
         let prev = verified.pts_ns[pos - 1];
         let next = verified.pts_ns[pos];
+        if prev == i64::MIN || next == i64::MIN {
+            let ms = current_pts_ns / 1_000_000;
+            let fallback = verified_tc.time_ms_to_frame(ms, TimeType::Exact) as usize;
+            return u32::try_from(fallback.min(last)).unwrap_or(u32::MAX);
+        }
         if current_pts_ns.saturating_sub(prev) <= next.saturating_sub(current_pts_ns) {
             pos - 1
         } else {

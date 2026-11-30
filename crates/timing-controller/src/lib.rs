@@ -11,7 +11,7 @@
 
 pub mod vad;
 
-use ass_core::{AssEvent, AssTime, EditCommand, ScriptFile};
+use ass_core::{AssEvent, AssTime, EditCommand, EventKind, ScriptFile};
 use keyframes::{TimeType, Timecodes};
 pub use vad::{
     AsyncVadCache, SpeechSegment, VadConfig, detect_speech_segments, detect_speech_segments_i16,
@@ -134,24 +134,43 @@ pub fn threshold_ms_from_px(distance_px: f32, ms_per_px: f64) -> i64 {
 #[derive(Debug, Default, Clone)]
 pub struct SnapIndex {
     keyframe_ms: Vec<i64>,
-    line_boundary_ms: Vec<i64>,
+    /// Sorted `(timestamp_ms, owner_line_index)` entries. `owner_line_index` is `Some(i)` when
+    /// only line `i` owns that boundary timestamp, or `None` when multiple lines share it (or when
+    /// built via [`Self::from_raw`]).
+    line_boundary_ms: Vec<(i64, Option<usize>)>,
 }
 
 impl SnapIndex {
-    /// Builds a sorted snap index from script events and keyframe timestamps (ms).
+    /// Builds a sorted snap index from script dialogue events and keyframe timestamps (ms).
     #[must_use]
     pub fn build(script: &ScriptFile, keyframes_ms: &[i64]) -> Self {
         let mut kf = keyframes_ms.to_vec();
         kf.sort_unstable();
         kf.dedup();
 
-        let mut bounds = Vec::with_capacity(script.events().count() * 2);
-        for ev in script.events() {
-            bounds.push(ev.start().as_ms().cast_signed());
-            bounds.push(ev.end().as_ms().cast_signed());
+        let mut raw_bounds: Vec<(i64, usize)> = Vec::with_capacity(script.events().count() * 2);
+        for (idx, ev) in script.events().enumerate() {
+            if ev.kind() != EventKind::Dialogue {
+                continue;
+            }
+            raw_bounds.push((ev.start().as_ms().cast_signed(), idx));
+            raw_bounds.push((ev.end().as_ms().cast_signed(), idx));
         }
-        bounds.sort_unstable();
-        bounds.dedup();
+        raw_bounds.sort_unstable_by_key(|&(ms, _)| ms);
+
+        let mut bounds: Vec<(i64, Option<usize>)> = Vec::with_capacity(raw_bounds.len());
+        for (ms, idx) in raw_bounds {
+            if let Some(last) = bounds.last_mut()
+                && last.0 == ms
+            {
+                if last.1 != Some(idx) {
+                    // Shared by multiple lines -> stays eligible even when one of them is active.
+                    last.1 = None;
+                }
+            } else {
+                bounds.push((ms, Some(idx)));
+            }
+        }
 
         Self {
             keyframe_ms: kf,
@@ -168,31 +187,81 @@ impl SnapIndex {
         line_boundary_ms.dedup();
         Self {
             keyframe_ms,
-            line_boundary_ms,
+            line_boundary_ms: line_boundary_ms.into_iter().map(|ms| (ms, None)).collect(),
         }
     }
 
     /// Finds the nearest value in a sorted slice within `threshold_ms`, in O(log N) with zero allocs.
     #[inline]
-    fn nearest_in_sorted(sorted: &[i64], target_ms: i64, threshold_ms: i64) -> Option<(i64, i64)> {
+    fn nearest_in_sorted(sorted: &[i64], target_ms: i64, threshold_ms: i64) -> Option<(u64, i64)> {
         if sorted.is_empty() || threshold_ms < 0 {
             return None;
         }
+        let max_d = threshold_ms.cast_unsigned();
         let pos = sorted.partition_point(|&t| t < target_ms);
-        let mut best: Option<(i64, i64)> = None;
+        let mut best: Option<(u64, i64)> = None;
         if let Some(&right) = sorted.get(pos) {
-            let d = (right - target_ms).abs();
-            if d <= threshold_ms {
+            let d = right.abs_diff(target_ms);
+            if d <= max_d {
                 best = Some((d, right));
             }
         }
         if pos > 0 {
             let left = sorted[pos - 1];
-            let d = (target_ms - left).abs();
-            if d <= threshold_ms && best.is_none_or(|(bd, _)| d < bd) {
+            let d = target_ms.abs_diff(left);
+            if d <= max_d && best.is_none_or(|(bd, _)| d < bd) {
                 best = Some((d, left));
             }
         }
+        best
+    }
+
+    /// Finds the nearest line boundary in `self.line_boundary_ms` excluding entries owned solely by
+    /// `exclude_line`.
+    #[inline]
+    fn nearest_line_boundary(
+        &self,
+        target_ms: i64,
+        threshold_ms: i64,
+        exclude_line: Option<usize>,
+    ) -> Option<(u64, i64)> {
+        if self.line_boundary_ms.is_empty() || threshold_ms < 0 {
+            return None;
+        }
+        let max_d = threshold_ms.cast_unsigned();
+        let pos = self
+            .line_boundary_ms
+            .partition_point(|&(t, _)| t < target_ms);
+        let mut best: Option<(u64, i64)> = None;
+
+        // Scan rightward skipping at most entries owned solely by `exclude_line`.
+        for &(right, owner) in &self.line_boundary_ms[pos..] {
+            let d = right.abs_diff(target_ms);
+            if d > max_d {
+                break;
+            }
+            if exclude_line.is_some() && owner == exclude_line {
+                continue;
+            }
+            best = Some((d, right));
+            break;
+        }
+
+        // Scan leftward skipping entries owned solely by `exclude_line`.
+        for &(left, owner) in self.line_boundary_ms[..pos].iter().rev() {
+            let d = target_ms.abs_diff(left);
+            if d > max_d {
+                break;
+            }
+            if exclude_line.is_some() && owner == exclude_line {
+                continue;
+            }
+            if best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, left));
+            }
+            break;
+        }
+
         best
     }
 
@@ -207,6 +276,29 @@ impl SnapIndex {
         cfg: &TimingControllerConfig,
         disable_snap: bool,
     ) -> SnapResult {
+        self.snap_excluding(
+            target_ms,
+            threshold_ms,
+            video_pos_ms,
+            cfg,
+            disable_snap,
+            None,
+        )
+    }
+
+    /// Snaps `target_ms` against enabled snap sources within `threshold_ms`, ignoring line
+    /// boundaries owned exclusively by `exclude_line`.
+    #[inline]
+    #[must_use]
+    pub fn snap_excluding(
+        &self,
+        target_ms: i64,
+        threshold_ms: i64,
+        video_pos_ms: Option<i64>,
+        cfg: &TimingControllerConfig,
+        disable_snap: bool,
+        exclude_line: Option<usize>,
+    ) -> SnapResult {
         if disable_snap || threshold_ms <= 0 {
             return SnapResult {
                 snapped_ms: target_ms,
@@ -214,7 +306,8 @@ impl SnapIndex {
             };
         }
 
-        let mut best_dist = threshold_ms + 1;
+        let max_d = threshold_ms.cast_unsigned();
+        let mut best_dist = max_d.saturating_add(1);
         let mut best_val = target_ms;
         let mut best_src: Option<SnapSource> = None;
 
@@ -230,16 +323,15 @@ impl SnapIndex {
         if cfg.snap_to_video
             && let Some(vp) = video_pos_ms
         {
-            let d = (vp - target_ms).abs();
-            if d <= threshold_ms && d < best_dist {
+            let d = vp.abs_diff(target_ms);
+            if d <= max_d && d < best_dist {
                 best_dist = d;
                 best_val = vp;
                 best_src = Some(SnapSource::VideoPosition);
             }
         }
         if cfg.snap_to_lines
-            && let Some((d, v)) =
-                Self::nearest_in_sorted(&self.line_boundary_ms, target_ms, threshold_ms)
+            && let Some((d, v)) = self.nearest_line_boundary(target_ms, threshold_ms, exclude_line)
             && d < best_dist
         {
             best_val = v;
@@ -356,7 +448,7 @@ impl DialogueTimingController {
         snap_index: &SnapIndex,
     ) -> SnapResult {
         let clamped_ptr = pointer_ms.clamp(0, self.audio_duration_ms.max(pointer_ms.max(0)));
-        let video_ms = self.video_marker.map(|v| v.position_ms);
+        let exclude = Some(self.active_line_index);
 
         let Some(target) = self.active_drag else {
             return SnapResult {
@@ -365,40 +457,74 @@ impl DialogueTimingController {
             };
         };
 
-        let snap = snap_index.snap(
-            clamped_ptr,
-            snap_threshold_ms,
-            video_ms,
-            &self.config,
-            disable_snap,
-        );
+        // Match Aegisub's Start/End frame midpoint boundary semantics so centisecond rounding
+        // lands on the target video frame rather than slipping by 1 frame on ~50% of frames.
+        let video_ms = match target {
+            DragTarget::Start | DragTarget::Both { .. } => {
+                self.video_marker.map(|v| v.frame_start_ms)
+            }
+            DragTarget::End => self.video_marker.map(|v| v.frame_end_ms),
+        };
 
         match target {
             DragTarget::Start => {
-                self.start_ms = snap.snapped_ms.clamp(0, self.end_ms);
+                let mut snap = snap_index.snap_excluding(
+                    clamped_ptr,
+                    snap_threshold_ms,
+                    video_ms,
+                    &self.config,
+                    disable_snap,
+                    exclude,
+                );
+                let final_ms = snap.snapped_ms.clamp(0, self.end_ms);
+                if final_ms != snap.snapped_ms {
+                    snap.snapped_ms = final_ms;
+                    snap.source = None;
+                }
+                self.start_ms = final_ms;
                 self.dirty = true;
+                snap
             }
             DragTarget::End => {
-                self.end_ms = snap.snapped_ms.max(self.start_ms);
+                let mut snap = snap_index.snap_excluding(
+                    clamped_ptr,
+                    snap_threshold_ms,
+                    video_ms,
+                    &self.config,
+                    disable_snap,
+                    exclude,
+                );
+                let final_ms = snap.snapped_ms.max(self.start_ms);
+                if final_ms != snap.snapped_ms {
+                    snap.snapped_ms = final_ms;
+                    snap.source = None;
+                }
+                self.end_ms = final_ms;
                 self.dirty = true;
+                snap
             }
             DragTarget::Both { anchor_offset_ms } => {
                 let dur = self.end_ms - self.start_ms;
-                let desired_start = (clamped_ptr - anchor_offset_ms).max(0);
-                let snapped = snap_index.snap(
+                let desired_start = clamped_ptr.saturating_sub(anchor_offset_ms).max(0);
+                let mut snapped = snap_index.snap_excluding(
                     desired_start,
                     snap_threshold_ms,
                     video_ms,
                     &self.config,
                     disable_snap,
+                    exclude,
                 );
-                self.start_ms = snapped.snapped_ms.max(0);
-                self.end_ms = self.start_ms + dur;
+                let final_start = snapped.snapped_ms.max(0);
+                if final_start != snapped.snapped_ms {
+                    snapped.snapped_ms = final_start;
+                    snapped.source = None;
+                }
+                self.start_ms = final_start;
+                self.end_ms = self.start_ms.saturating_add(dur);
                 self.dirty = true;
-                return snapped;
+                snapped
             }
         }
-        snap
     }
 
     /// Ends the active drag; if `config.auto_commit` is enabled, commits immediately.
@@ -413,7 +539,7 @@ impl DialogueTimingController {
 
     /// Adds configured `lead_in_ms` to the start marker (clamped to `>= 0`).
     pub fn add_lead_in(&mut self) {
-        self.start_ms = (self.start_ms - self.config.lead_in_ms).max(0);
+        self.start_ms = self.start_ms.saturating_sub(self.config.lead_in_ms).max(0);
         self.dirty = true;
     }
 
@@ -451,6 +577,8 @@ impl DialogueTimingController {
 
         self.committed_start_ms = new_start.as_ms().cast_signed();
         self.committed_end_ms = new_end.as_ms().cast_signed();
+        self.start_ms = self.committed_start_ms;
+        self.end_ms = self.committed_end_ms;
         self.dirty = false;
 
         let advance_to_line =
@@ -682,5 +810,69 @@ mod tests {
                 source: None,
             }
         );
+    }
+
+    #[test]
+    fn video_marker_snap_uses_start_end_midpoints_for_exact_frame_roundtrip() {
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        // Frame 27 at 23.976 fps: exact = 1126 ms (rounds to 1130 > 1126 = frame 28!),
+        // Start midpoint = 1105 ms (rounds to 1110 = frame 27).
+        let script = ass_core::parse_ass(
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:03.00,Default,,0,0,0,,Line 0\n",
+        )
+        .value;
+        let ev0 = script.events().next().expect("ev0").clone();
+        let snap_idx = SnapIndex::build(&script, &[]);
+        let mut ctrl = DialogueTimingController::new(TimingControllerConfig::default(), 60_000);
+        ctrl.select_line(0, &ev0);
+        ctrl.set_video_frame(27, &tc);
+
+        ctrl.begin_drag(DragTarget::Start);
+        let expected_start = tc.frame_to_time_ms(27, TimeType::Start);
+        let snap = ctrl.update_drag(expected_start + 5, 30, false, &snap_idx);
+        assert_eq!(snap.source, Some(SnapSource::VideoPosition));
+        assert_eq!(snap.snapped_ms, expected_start);
+
+        let outcome = ctrl.commit(&script);
+        let mut script_after = script.clone();
+        outcome
+            .edit_command
+            .expect("cmd")
+            .apply(&mut script_after)
+            .expect("apply");
+        let committed = script_after.events().next().expect("ev0");
+        assert_eq!(
+            tc.time_cs_to_frame(committed.start().as_cs(), TimeType::Start),
+            27
+        );
+        // Live selection_ms must also stay synced to committed centiseconds.
+        assert_eq!(
+            ctrl.selection_ms().start_ms,
+            committed.start().as_ms().cast_signed()
+        );
+    }
+
+    #[test]
+    fn snap_excludes_active_line_own_boundaries_and_comments_and_clamps_result() {
+        let script = ass_core::parse_ass(
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Active\nComment: 0,0:00:01.02,0:00:02.00,Default,,0,0,0,,Comment\nDialogue: 0,0:00:03.50,0:00:05.00,Default,,0,0,0,,Other\n",
+        )
+        .value;
+        let ev0 = script.events().next().expect("ev0").clone();
+        let snap_idx = SnapIndex::build(&script, &[3_050]);
+        let mut ctrl = DialogueTimingController::new(TimingControllerConfig::default(), 60_000);
+        ctrl.select_line(0, &ev0);
+
+        // Nudging Start by +10 ms must NOT snap back to 1000 (own boundary) or 1020 (Comment).
+        ctrl.begin_drag(DragTarget::Start);
+        let nudge = ctrl.update_drag(1_010, 30, false, &snap_idx);
+        assert_eq!(nudge.source, None);
+        assert_eq!(nudge.snapped_ms, 1_010);
+
+        // Dragging Start near a keyframe beyond End (3050 > 3000) clamps both start_ms and SnapResult.
+        let clamped = ctrl.update_drag(3_040, 30, false, &snap_idx);
+        assert_eq!(clamped.snapped_ms, 3_000);
+        assert_eq!(clamped.source, None);
+        assert_eq!(ctrl.selection_ms().start_ms, 3_000);
     }
 }

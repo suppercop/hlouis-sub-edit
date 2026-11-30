@@ -58,6 +58,10 @@ pub enum FuriganaAlign {
 }
 
 /// Furigana entry parsed from `kanji|[!<>]reading` (`karaskel` `generate_furigana`).
+///
+/// Horizontal coordinates (`left`, `center`, `right`) are relative to `line.left`, matching
+/// Aegisub 3.5.1 `karaskel.lua`; vertical coordinates (`top`, `middle`, `bottom`) are positioned
+/// above `line.top`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FuriganaEntry {
     pub text_range: Range<usize>,
@@ -71,10 +75,16 @@ pub struct FuriganaEntry {
     pub left: f64,
     pub center: f64,
     pub right: f64,
+    pub top: f64,
+    pub middle: f64,
+    pub bottom: f64,
 }
 
 /// Preprocessed karaoke syllable (`syl` table in `karaskel.lua`) stored flat in
 /// [`KaraskelOutput::syllables`] with zero per-syllable heap allocations.
+///
+/// Horizontal coordinates (`left`, `center`, `right`) are relative to `line.left`, matching
+/// Aegisub 3.5.1 `karaskel.lua`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct KaraskelSyllable {
     /// 1-based syllable index (matching Lua `syl.i`).
@@ -529,8 +539,9 @@ fn preprocess_line_into(
         }
     };
 
-    // Lay out syllable & furigana X coordinates using cached extents for repeated runs.
-    let mut cursor_x = left;
+    // Lay out syllable & furigana X coordinates relative to `line.left` (matching Aegisub 3.5.1
+    // `karaskel.lua`, where `line.left + syl.center` yields the screen X coordinate).
+    let mut cursor_x = 0.0;
     for s_idx in syl_start..syl_end {
         let tr = out.syllables[s_idx].text_range.clone();
         let syl_str = &out.text_arena[tr];
@@ -559,6 +570,9 @@ fn preprocess_line_into(
             let f = &mut out.furigana[f_idx];
             f.width = fw;
             f.height = fh;
+            f.bottom = top;
+            f.middle = top - fh * 0.5;
+            f.top = top - fh;
             match f.align {
                 FuriganaAlign::Left => {
                     f.left = syl_left;
@@ -644,6 +658,7 @@ fn parse_syllables_into(
     let mut cur_text_start = out.text_arena.len();
     let mut have_started = false;
     let mut syl_counter = 0usize;
+    let line_syl_base = out.syllables.len();
 
     let flush_syl = |out: &mut KaraskelOutput,
                      syl_counter: &mut usize,
@@ -656,6 +671,33 @@ fn parse_syllables_into(
         let start_time = *cur_ms;
         let end_time = start_time + *cur_dur_ms;
         let raw_end = out.text_arena.len();
+
+        // Aegisub `karaskel.lua` multi-highlight syntax: a syllable whose text is `#` merges its
+        // timing slice as an additional highlight on the preceding syllable.
+        if *syl_counter > 0
+            && out.syllables.len() > line_syl_base
+            && &out.text_arena[*cur_text_start..raw_end] == "#"
+            && let Some(prev) = out.syllables.last_mut()
+        {
+            if out.highlights.len() == *cur_hl_start {
+                out.highlights.push(Highlight {
+                    start_time,
+                    end_time,
+                    duration: *cur_dur_ms,
+                });
+            }
+            let hl_end = out.highlights.len();
+            prev.end_time = end_time;
+            prev.duration += *cur_dur_ms;
+            prev.highlights_range.end = hl_end;
+            out.text_arena.truncate(*cur_text_start);
+            *cur_ms = end_time;
+            *cur_dur_ms = 0;
+            *cur_hl_start = hl_end;
+            *cur_text_start = out.text_arena.len();
+            return;
+        }
+
         let furi_start = out.furigana.len();
         let mut final_text_range = *cur_text_start..raw_end;
 
@@ -685,6 +727,9 @@ fn parse_syllables_into(
                         left: 0.0,
                         center: 0.0,
                         right: 0.0,
+                        top: 0.0,
+                        middle: 0.0,
+                        bottom: 0.0,
                     });
                 }
             }
@@ -725,59 +770,64 @@ fn parse_syllables_into(
     };
 
     while pos < len {
-        if bytes[pos] == b'{'
-            && let Some(rel_close) = bytes[pos + 1..].iter().position(|&c| c == b'}')
-        {
-            let block = &text[pos + 1..pos + 1 + rel_close];
-            for part in block.split('\\').skip(1) {
-                if let Some(fx_name) = part.strip_prefix('-') {
-                    if !have_started || out.text_arena.len() == cur_text_start {
-                        cur_fx_range = out.push_str(fx_name);
-                        cur_text_start = out.text_arena.len();
-                    } else {
-                        // Flush current syllable before changing fx
-                        flush_syl(
-                            out,
-                            &mut syl_counter,
-                            &mut cur_ms,
-                            &mut cur_dur_ms,
-                            cur_tag,
-                            &cur_fx_range,
-                            &mut cur_hl_start,
-                            &mut cur_text_start,
-                        );
-                        cur_fx_range = out.push_str(fx_name);
-                        cur_text_start = out.text_arena.len();
+        if bytes[pos] == b'{' {
+            if let Some(rel_close) = bytes[pos + 1..].iter().position(|&c| c == b'}') {
+                let block = &text[pos + 1..pos + 1 + rel_close];
+                for part in block.split('\\').skip(1) {
+                    if let Some(fx_name) = part.strip_prefix('-') {
+                        if !have_started || out.text_arena.len() == cur_text_start {
+                            cur_fx_range = out.push_str(fx_name);
+                            cur_text_start = out.text_arena.len();
+                        } else {
+                            // Flush current syllable before changing fx
+                            flush_syl(
+                                out,
+                                &mut syl_counter,
+                                &mut cur_ms,
+                                &mut cur_dur_ms,
+                                cur_tag,
+                                &cur_fx_range,
+                                &mut cur_hl_start,
+                                &mut cur_text_start,
+                            );
+                            cur_fx_range = out.push_str(fx_name);
+                            cur_text_start = out.text_arena.len();
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                if let Some((tag, cs)) = parse_k_tag(part) {
-                    if have_started && out.text_arena.len() > cur_text_start {
-                        flush_syl(
-                            out,
-                            &mut syl_counter,
-                            &mut cur_ms,
-                            &mut cur_dur_ms,
-                            cur_tag,
-                            &cur_fx_range,
-                            &mut cur_hl_start,
-                            &mut cur_text_start,
-                        );
+                    if let Some((tag, cs)) = parse_k_tag(part) {
+                        if have_started {
+                            flush_syl(
+                                out,
+                                &mut syl_counter,
+                                &mut cur_ms,
+                                &mut cur_dur_ms,
+                                cur_tag,
+                                &cur_fx_range,
+                                &mut cur_hl_start,
+                                &mut cur_text_start,
+                            );
+                        }
+                        let dur = i64::from(cs) * 10;
+                        let hl_start = cur_ms + cur_dur_ms;
+                        out.highlights.push(Highlight {
+                            start_time: hl_start,
+                            end_time: hl_start + dur,
+                            duration: dur,
+                        });
+                        cur_dur_ms += dur;
+                        cur_tag = tag;
+                        have_started = true;
                     }
-                    let dur = i64::from(cs) * 10;
-                    let hl_start = cur_ms + cur_dur_ms;
-                    out.highlights.push(Highlight {
-                        start_time: hl_start,
-                        end_time: hl_start + dur,
-                        duration: dur,
-                    });
-                    cur_dur_ms += dur;
-                    cur_tag = tag;
-                    have_started = true;
                 }
+                pos += rel_close + 2;
+                continue;
             }
-            pos += rel_close + 2;
-            continue;
+            // Unclosed `{`: no `}` exists anywhere in `text[pos + 1..]`, so treat the remainder
+            // as literal text (matching Aegisub `karaskel.lua` without looping forever).
+            out.text_arena.push_str(&text[pos..]);
+            have_started = true;
+            break;
         }
         let next_open = bytes[pos..]
             .iter()
@@ -788,7 +838,7 @@ fn parse_syllables_into(
         pos = next_open;
     }
 
-    if have_started && (out.text_arena.len() > cur_text_start || cur_dur_ms > 0) {
+    if have_started {
         flush_syl(
             out,
             &mut syl_counter,
@@ -853,7 +903,7 @@ Style: Romaji-furigana,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 Comment: 0,0:00:00.00,0:00:00.00,Romaji,,0,0,0,template syl noblank fx glow loop 3,{\\pos($center,$middle)}
-Dialogue: 0,0:00:01.00,0:00:03.00,Romaji,,0,0,0,,{\\k50\\-glow}夢|<ゆめ{\\k30}光|>ひかり{\\kf50}{\\kf50}星|!ほし
+Dialogue: 0,0:00:01.00,0:00:03.00,Romaji,,0,0,0,,{\\k50\\-glow}夢|<ゆめ{\\k30}光|>ひかり{\\kf50}星|!ほし{\\kf50}#
 ";
         let script = ass_core::parse_ass(raw).value;
         let out = preprocess_script(&script, &MonoExtents, true);
@@ -873,12 +923,16 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Romaji,,0,0,0,,{\\k50\\-glow}夢|<ゆめ{\\k30
         assert_eq!(syls.len(), 3);
         assert_eq!(out.syllable_text(&syls[0]), "夢");
         assert_eq!(out.syllable_fx(&syls[0]), "glow");
+        // Syllable X coordinates are relative to `line.left` (starting at 0.0).
+        assert!((syls[0].left - 0.0).abs() < 1e-6);
 
         let f0 = &out.syllable_furigana(&syls[0])[0];
         assert_eq!(out.furigana_text(f0), "ゆめ");
         assert_eq!(f0.align, FuriganaAlign::Left);
         assert!(f0.used_furigana_style);
         assert!((f0.left - syls[0].left).abs() < 1e-6);
+        assert!(f0.bottom <= line.top + 1e-6);
+        assert!(f0.top < line.top);
 
         let f1 = &out.syllable_furigana(&syls[1])[0];
         assert_eq!(f1.align, FuriganaAlign::Right);
@@ -888,5 +942,41 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Romaji,,0,0,0,,{\\k50\\-glow}夢|<ゆめ{\\k30
         assert_eq!(f2.align, FuriganaAlign::ForceCenter);
         assert_eq!(out.syllable_highlights(&syls[2]).len(), 2);
         assert_eq!(syls[2].duration, 1000);
+    }
+
+    #[test]
+    fn unclosed_brace_does_not_hang_and_lead_in_k_tags_stay_separate() {
+        let raw = "\
+[Script Info]
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\k20}hi {unclosed
+Dialogue: 0,0:00:03.00,0:00:05.00,Default,,0,0,0,,{\\k50}{\\k40}a{\\k0}
+";
+        let script = ass_core::parse_ass(raw).value;
+        let out = preprocess_script(&script, &MonoExtents, true);
+
+        let syls0 = out.line_syllables(&out.lines[0]);
+        assert_eq!(syls0.len(), 1);
+        assert_eq!(out.syllable_text(&syls0[0]), "hi {unclosed");
+
+        let syls1 = out.line_syllables(&out.lines[1]);
+        assert_eq!(syls1.len(), 3);
+        assert_eq!(out.syllable_text(&syls1[0]), "");
+        assert_eq!(syls1[0].start_time, 0);
+        assert_eq!(syls1[0].duration, 500);
+        assert_eq!(out.syllable_text(&syls1[1]), "a");
+        assert_eq!(syls1[1].start_time, 500);
+        assert_eq!(syls1[1].duration, 400);
+        assert_eq!(out.syllable_text(&syls1[2]), "");
+        assert_eq!(syls1[2].start_time, 900);
+        assert_eq!(syls1[2].duration, 0);
     }
 }

@@ -359,6 +359,7 @@ pub struct SubtitleGridState {
     time_buf_end: String,
     num_buf: String,
     old_text_buf: String,
+    old_markers_buf: Vec<u16>,
     galley_epoch: ui_theme::GalleyEpoch,
     header_galleys: [Option<CachedHeaderGalley>; 12],
     row_galley_cache: Vec<CachedGridRowGalleys>,
@@ -436,6 +437,7 @@ impl Default for SubtitleGridState {
             time_buf_end: String::with_capacity(16),
             num_buf: String::with_capacity(16),
             old_text_buf: String::with_capacity(128),
+            old_markers_buf: Vec::with_capacity(16),
             galley_epoch: ui_theme::GalleyEpoch::default(),
             header_galleys: std::array::from_fn(|_| None),
             row_galley_cache: vec![CachedGridRowGalleys::default(); 256],
@@ -593,7 +595,8 @@ impl SubtitleGridState {
             slot.hydrated = true;
             self.old_text_buf.clear();
             self.old_text_buf.push_str(&slot.display_text);
-            let old_markers_len = slot.marker_offsets.len();
+            self.old_markers_buf.clear();
+            self.old_markers_buf.extend_from_slice(&slot.marker_offsets);
             format_grid_row_text(
                 effective_text,
                 &self.display_cfg,
@@ -604,7 +607,7 @@ impl SubtitleGridState {
             );
             let text_changed = !was_hydrated
                 || self.old_text_buf != slot.display_text
-                || old_markers_len != slot.marker_offsets.len();
+                || self.old_markers_buf != slot.marker_offsets;
             if text_changed {
                 slot.text_rev = rev;
             }
@@ -631,10 +634,13 @@ impl SubtitleGridState {
             || self.tag_marker != prefs.hidden_tag_marker
             || self.hide_karaoke_only_markers != prefs.hide_karaoke_only_markers
         {
+            let prev_active = self.model.active_row();
+            let prev_sel = self.model.selected_indices();
             self.display_cfg.mode = mode;
             self.tag_marker = prefs.hidden_tag_marker;
             self.hide_karaoke_only_markers = prefs.hide_karaoke_only_markers;
             self.sync_from_script(script);
+            self.model.set_selection(prev_active, &prev_sel);
         }
     }
 
@@ -1879,7 +1885,7 @@ pub fn show_subtitle_grid(
                             &row.marker_offsets,
                             marker_advance(font_body.size),
                             &font_body,
-                            text_col,
+                            layout_col,
                         );
                         ctx.fonts_mut(|f| f.layout_job(job))
                     } else {
@@ -1899,68 +1905,67 @@ pub fn show_subtitle_grid(
                             text_col,
                         );
                     }
-                    GridColumn::Text if !row.marker_offsets.is_empty() => {
-                        let clip_p = row_painter.with_clip_rect(cell_rect);
-                        let origin = Pos2::new(cx + 4.0, cy - gsize.y * 0.5);
-                        // Aegisub circle uses ~70% alpha of theme text colour; subtle dot/sun ~45%.
-                        let marker_alpha = if state.tag_marker == HiddenTagMarker::AegisubCircle {
-                            178
-                        } else {
-                            115
-                        };
-                        let marker_col = Color32::from_rgba_unmultiplied(
-                            text_col.r(),
-                            text_col.g(),
-                            text_col.b(),
-                            marker_alpha,
-                        );
-                        let marker_d = marker_diameter(font_body.size);
-                        let marker_adv = marker_advance(font_body.size);
-                        let text_len = row.display_text.len();
-                        let offsets = &row.marker_offsets;
-                        let mut i = 0usize;
-                        while i < offsets.len() {
-                            let off_u16 = offsets[i];
-                            let mut run_end = i + 1;
-                            while run_end < offsets.len() && offsets[run_end] == off_u16 {
-                                run_end += 1;
-                            }
-                            let run_len = run_end - i;
-                            let off = usize::from(off_u16).min(text_len);
-                            let is_tail =
-                                off >= text_len || !row.display_text.is_char_boundary(off);
-                            let base_x = if is_tail {
-                                cell_galley.rect.max.x
-                            } else {
-                                let ci = row.display_text[..off].chars().count();
-                                cell_galley
-                                    .pos_from_cursor(egui::text::CCursor::new(ci))
-                                    .min
-                                    .x
-                            };
-                            for k in 0..run_len {
-                                #[allow(clippy::cast_precision_loss)]
-                                let x_rel = if is_tail {
-                                    base_x + (k as f32 + 0.5) * marker_adv
-                                } else {
-                                    base_x - ((run_len - k) as f32 - 0.5) * marker_adv
-                                };
-                                paint_tag_marker(
-                                    &clip_p,
-                                    Pos2::new(origin.x + x_rel, cy),
-                                    state.tag_marker,
-                                    marker_d,
-                                    marker_col,
-                                );
-                            }
-                            i = run_end;
-                        }
-                        clip_p.galley(origin, cell_galley, text_col);
-                    }
                     GridColumn::Text => {
                         let clip_p = row_painter.with_clip_rect(cell_rect);
                         let gx = cx + 4.0;
                         let gy = cy - gsize.y * 0.5;
+                        if !row.marker_offsets.is_empty() {
+                            let origin = Pos2::new(gx, gy);
+                            // Aegisub circle uses ~70% alpha of theme text colour; subtle dot/sun ~45%.
+                            let marker_alpha = if state.tag_marker == HiddenTagMarker::AegisubCircle
+                            {
+                                178
+                            } else {
+                                115
+                            };
+                            let marker_col = Color32::from_rgba_unmultiplied(
+                                text_col.r(),
+                                text_col.g(),
+                                text_col.b(),
+                                marker_alpha,
+                            );
+                            let marker_d = marker_diameter(font_body.size);
+                            let marker_adv = marker_advance(font_body.size);
+                            let text_len = row.display_text.len();
+                            let offsets = &row.marker_offsets;
+                            let mut i = 0usize;
+                            while i < offsets.len() {
+                                let off_u16 = offsets[i];
+                                let mut run_end = i + 1;
+                                while run_end < offsets.len() && offsets[run_end] == off_u16 {
+                                    run_end += 1;
+                                }
+                                let run_len = run_end - i;
+                                let off = usize::from(off_u16).min(text_len);
+                                let is_tail =
+                                    off >= text_len || !row.display_text.is_char_boundary(off);
+                                let base_x = if is_tail {
+                                    cell_galley.rect.max.x
+                                } else {
+                                    let ci = row.display_text[..off].chars().count();
+                                    cell_galley
+                                        .pos_from_cursor(egui::text::CCursor::new(ci))
+                                        .min
+                                        .x
+                                };
+                                for k in 0..run_len {
+                                    #[allow(clippy::cast_precision_loss)]
+                                    let x_rel = if is_tail {
+                                        base_x + (k as f32 + 0.5) * marker_adv
+                                    } else {
+                                        base_x - ((run_len - k) as f32 - 0.5) * marker_adv
+                                    };
+                                    paint_tag_marker(
+                                        &clip_p,
+                                        Pos2::new(origin.x + x_rel, cy),
+                                        state.tag_marker,
+                                        marker_d,
+                                        marker_col,
+                                    );
+                                }
+                                i = run_end;
+                            }
+                        }
                         if state.spell.enabled
                             && let Some(rs) = state.spell.rows.get_mut(&row_idx)
                         {

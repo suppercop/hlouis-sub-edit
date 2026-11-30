@@ -90,6 +90,7 @@ impl IncrementalTokenizer {
 
     /// Incrementally updates tokens after `text[edit_start..old_end]` was replaced with
     /// `new_text[edit_start..new_end]`.
+    #[allow(clippy::too_many_lines)]
     pub fn re_tokenize_edit(
         &mut self,
         new_text: &str,
@@ -111,7 +112,10 @@ impl IncrementalTokenizer {
         if first_tok > 0 && self.tokens[first_tok - 1].kind != TokenKind::OverrideBrace {
             first_tok = first_tok.saturating_sub(1);
         }
-        while first_tok > 0 && is_inside_override_token(self.tokens[first_tok].kind) {
+        while first_tok > 0
+            && first_tok < self.tokens.len()
+            && is_inside_override_token(self.tokens[first_tok].kind)
+        {
             first_tok = first_tok.saturating_sub(1);
         }
         if first_tok < self.tokens.len()
@@ -128,7 +132,10 @@ impl IncrementalTokenizer {
             }
         }
 
-        let relex_start = self.tokens.get(first_tok).map_or(0, |t| t.start);
+        let relex_start = self
+            .tokens
+            .get(first_tok)
+            .map_or_else(|| self.tokens.last().map_or(0, |t| t.end), |t| t.start);
         let drawing_before = if first_tok > 0 {
             self.tokens[first_tok - 1].drawing_after
         } else {
@@ -176,7 +183,21 @@ impl IncrementalTokenizer {
         } else {
             false
         };
-        let sync_broken = after_tok < self.tokens.len() && end_drawing != expected_drawing;
+        let unclosed_brace_tail = after_tok < self.tokens.len()
+            && self
+                .scratch
+                .last()
+                .is_some_and(|t| t.kind == TokenKind::Error);
+        let mergeable_boundary = after_tok < self.tokens.len()
+            && self.scratch.last().is_some_and(|last| {
+                let next_kind = self.tokens[after_tok].kind;
+                (matches!(last.kind, TokenKind::PlainText | TokenKind::DrawingCommand)
+                    && last.kind == next_kind)
+                    || new_text.as_bytes().get(last.end.saturating_sub(1)) == Some(&b'\\')
+            });
+        let sync_broken = (after_tok < self.tokens.len() && end_drawing != expected_drawing)
+            || unclosed_brace_tail
+            || mergeable_boundary;
         if sync_broken {
             // Re-lex the entire tail from `relex_start` to `new_text.len()`.
             self.scratch.clear();
@@ -796,5 +817,29 @@ mod tests {
             &mut out,
         );
         assert_eq!(out, "Hello wo...");
+    }
+
+    #[test]
+    fn incremental_re_tokenize_handles_trailing_brace_and_brace_or_escape_edits() {
+        let mut inc = IncrementalTokenizer::new();
+        // Append after trailing `}` must not panic.
+        inc.set_text(r"{\b1}");
+        inc.re_tokenize_edit(r"{\b1}a", 5, 5, 6);
+        assert_eq!(inc.tokens(), tokenize(r"{\b1}a").as_slice());
+
+        // Inserting `{` before an existing `{...}` block must match full tokenize().
+        inc.set_text(r"Hello {\b1}World");
+        inc.re_tokenize_edit(r"He{llo {\b1}World", 2, 2, 3);
+        assert_eq!(inc.tokens(), tokenize(r"He{llo {\b1}World").as_slice());
+
+        // Deleting `}` between two blocks must match full tokenize().
+        inc.set_text(r"{\b1}Hello{\i1}World");
+        inc.re_tokenize_edit(r"{\b1Hello{\i1}World", 4, 5, 4);
+        assert_eq!(inc.tokens(), tokenize(r"{\b1Hello{\i1}World").as_slice());
+
+        // Deleting `\` in `Hello\NWorld` must merge adjacent PlainText spans.
+        inc.set_text(r"Hello\NWorld");
+        inc.re_tokenize_edit("HelloNWorld", 5, 6, 5);
+        assert_eq!(inc.tokens(), tokenize("HelloNWorld").as_slice());
     }
 }

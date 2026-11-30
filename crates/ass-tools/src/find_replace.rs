@@ -271,9 +271,17 @@ fn replace_skipping_tags(
     replacement: &str,
     matcher: &mut SearchMatcher<'_>,
 ) -> Result<Option<(String, usize)>, ToolsError> {
-    // Fast pre-filter: if the query does not occur anywhere in `text`, it cannot match
-    // any plain dialogue span either.
-    if !matcher.may_match_line(text)? {
+    // Fast pre-filter for literal queries: if the literal query does not occur anywhere in `text`,
+    // it cannot match any plain dialogue span either. Skip for regexes because anchors like `^`,
+    // `$`, or `\b` can match a plain text span without matching the full tagged string.
+    if !matches!(
+        matcher,
+        SearchMatcher::Regex {
+            expand_captures: true,
+            ..
+        }
+    ) && !matcher.may_match_line(text)?
+    {
         return Ok(None);
     }
 
@@ -734,5 +742,29 @@ mod tests {
         assert_eq!(count3, 2);
         cmd3.apply(&mut script).expect("apply3");
         assert_eq!(script.events().nth(2).unwrap().text(), "Temp 27C and 27C");
+    }
+
+    #[test]
+    fn anchored_regex_matches_plain_span_when_skip_tags_is_enabled() {
+        let mut script = ass_core::parse_ass(
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\i1}Hello{\\i0}\n",
+        )
+        .value;
+        let (cmd, count) = find_and_replace(
+            &script,
+            FindReplaceOptions {
+                query: "^Hello$",
+                replacement: "World",
+                field: SearchField::Text,
+                case_sensitive: true,
+                use_regex: true,
+                skip_tags: true,
+                scope: SearchScope::All,
+            },
+        )
+        .expect("anchored regex");
+        assert_eq!(count, 1);
+        cmd.apply(&mut script).expect("apply");
+        assert_eq!(script.events().next().unwrap().text(), r"{\i1}World{\i0}");
     }
 }

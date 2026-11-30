@@ -169,9 +169,22 @@ pub fn align_to_video(
     };
 
     #[allow(clippy::cast_precision_loss)]
-    let sx = ((vx * options.play_res_x / (width as f64)) * 100.0).round() / 100.0;
+    let res_x = if options.play_res_x.is_finite() && options.play_res_x > 0.0 {
+        options.play_res_x
+    } else {
+        width as f64
+    };
     #[allow(clippy::cast_precision_loss)]
-    let sy = ((vy * options.play_res_y / (height as f64)) * 100.0).round() / 100.0;
+    let res_y = if options.play_res_y.is_finite() && options.play_res_y > 0.0 {
+        options.play_res_y
+    } else {
+        height as f64
+    };
+
+    #[allow(clippy::cast_precision_loss)]
+    let sx = ((vx * res_x / (width as f64)) * 100.0).round() / 100.0;
+    #[allow(clippy::cast_precision_loss)]
+    let sy = ((vy * res_y / (height as f64)) * 100.0).round() / 100.0;
 
     Ok(AlignResult {
         bbox,
@@ -180,8 +193,50 @@ pub fn align_to_video(
     })
 }
 
+/// Strips existing `\pos(...)`, `\move(...)`, and optionally `\an<digits>` tags from an ASS
+/// override block body (the text between `{` and `}`).
+fn strip_position_tags_from_block(block: &str, strip_an: bool) -> String {
+    let bytes = block.as_bytes();
+    let mut out = String::with_capacity(block.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\\' {
+                i += 1;
+            }
+            out.push_str(&block[start..i]);
+            continue;
+        }
+        let tag_start = i;
+        i += 1;
+        let mut parens = 0usize;
+        while i < bytes.len() {
+            let c = bytes[i];
+            if c == b'(' {
+                parens += 1;
+            } else if c == b')' && parens > 0 {
+                parens -= 1;
+            } else if parens == 0 && c == b'\\' {
+                break;
+            }
+            i += 1;
+        }
+        let raw = &block[tag_start + 1..i];
+        let is_pos_or_move = raw.starts_with("pos(") || raw.starts_with("move(");
+        let is_an = strip_an
+            && raw
+                .strip_prefix("an")
+                .is_some_and(|rest| rest.is_empty() || rest.as_bytes()[0].is_ascii_digit());
+        if !is_pos_or_move && !is_an {
+            out.push_str(&block[tag_start..i]);
+        }
+    }
+    out
+}
+
 /// Builds an atomic [`EditCommand::ModifyEventText`] applying `\pos(x,y)` (and `\an` if requested)
-/// to `event`.
+/// to `event`, replacing any existing `\pos`, `\move`, or `\an` tags in the leading override block.
 #[must_use]
 pub fn build_align_edit_command(
     line_index: usize,
@@ -189,22 +244,38 @@ pub fn build_align_edit_command(
     result: AlignResult,
     set_an_tag: Option<u8>,
 ) -> Option<EditCommand> {
+    let valid_an = set_an_tag.filter(|an| (1..=9).contains(an));
     let mut tag = String::with_capacity(32);
-    if let Some(an) = set_an_tag {
+    if let Some(an) = valid_an {
         let _ = write!(tag, "\\an{an}");
     }
-    let _ = write!(
-        tag,
-        "\\pos({},{})",
-        result.script_pos.0, result.script_pos.1
-    );
+    let sx = if result.script_pos.0.is_finite() {
+        if result.script_pos.0 == 0.0 {
+            0.0
+        } else {
+            result.script_pos.0
+        }
+    } else {
+        0.0
+    };
+    let sy = if result.script_pos.1.is_finite() {
+        if result.script_pos.1 == 0.0 {
+            0.0
+        } else {
+            result.script_pos.1
+        }
+    } else {
+        0.0
+    };
+    let _ = write!(tag, "\\pos({sx},{sy})");
 
     let text = event.text();
     let after = if let Some(rest) = text.strip_prefix('{') {
         if let Some(close) = rest.find('}') {
+            let cleaned = strip_position_tags_from_block(&rest[..close], valid_an.is_some());
             let mut out = String::with_capacity(text.len() + tag.len());
             out.push('{');
-            out.push_str(&rest[..close]);
+            out.push_str(&cleaned);
             out.push_str(&tag);
             out.push_str(&rest[close..]);
             out
@@ -243,14 +314,20 @@ pub fn flood_fill_region(
     max_pixels: usize,
     scratch: &mut AlignScratch,
 ) -> Result<RegionBBox, AlignError> {
-    if width == 0 || height == 0 || stride_bytes < width * 4 {
-        return Err(AlignError::InvalidFrame {
-            width,
-            height,
-            stride_bytes,
-        });
+    let invalid = || AlignError::InvalidFrame {
+        width,
+        height,
+        stride_bytes,
+    };
+    let row_bytes = width.checked_mul(4).ok_or_else(invalid)?;
+    if width == 0 || height == 0 || stride_bytes < row_bytes {
+        return Err(invalid());
     }
-    let required = (height - 1) * stride_bytes + width * 4;
+    let required = (height - 1)
+        .checked_mul(stride_bytes)
+        .and_then(|n| n.checked_add(row_bytes))
+        .ok_or_else(invalid)?;
+    let total_px = width.checked_mul(height).ok_or_else(invalid)?;
     if rgba.len() < required {
         return Err(AlignError::BufferTooShort {
             actual: rgba.len(),
@@ -272,7 +349,6 @@ pub fn flood_fill_region(
     let tol_man = tol * 3;
     let tol_euc_sq = tol * tol * 3;
 
-    let total_px = width * height;
     let words = total_px.div_ceil(64);
     if scratch.visited_bits.len() < words {
         scratch.visited_bits.resize(words, 0);
@@ -540,5 +616,56 @@ mod tests {
             cmd,
             EditCommand::ModifyEventText { after, .. } if after == r"{\an5\pos(768,432)}Sign"
         ));
+
+        // Re-aligning a line that already has \an and \pos replaces them instead of duplicating.
+        let ev2 = AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(100),
+            r"{\b1\an2\pos(100,200)}Sign",
+        );
+        let cmd2 = build_align_edit_command(0, &ev2, res, Some(5)).expect("cmd2");
+        assert!(matches!(
+            cmd2,
+            EditCommand::ModifyEventText { after, .. } if after == r"{\b1\an5\pos(768,432)}Sign"
+        ));
+    }
+
+    #[test]
+    fn flood_fill_rejects_overflow_and_align_guards_non_finite_play_res() {
+        let mut scratch = AlignScratch::new();
+        let err = flood_fill_region(
+            &[0; 16],
+            usize::MAX / 2,
+            2,
+            usize::MAX,
+            0,
+            0,
+            None,
+            10,
+            ColorMetric::MaxChannel,
+            0,
+            &mut scratch,
+        )
+        .expect_err("must reject overflow");
+        assert!(matches!(err, AlignError::InvalidFrame { .. }));
+
+        let rgba = vec![200u8; 4 * 4 * 4];
+        let res = align_to_video(
+            &rgba,
+            4,
+            4,
+            16,
+            1,
+            1,
+            AlignOptions {
+                play_res_x: f64::NAN,
+                play_res_y: f64::INFINITY,
+                ..AlignOptions::default()
+            },
+            &mut scratch,
+        )
+        .expect("finite fallback");
+        assert!(res.script_pos.0.is_finite());
+        assert!(res.script_pos.1.is_finite());
     }
 }

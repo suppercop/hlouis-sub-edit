@@ -141,9 +141,11 @@ pub fn effective_state_at(
     styles: &[AssStyle],
     byte_pos: usize,
 ) -> EffectiveStyleState {
-    let base_style = styles.iter().find(|s| s.name() == active_style_name);
+    let base_style = styles
+        .iter()
+        .find(|s| s.name().eq_ignore_ascii_case(active_style_name));
     let mut state = EffectiveStyleState::from_style(base_style);
-    let limit = byte_pos.min(text.len());
+    let limit = snap_char_boundary(text, byte_pos.min(text.len()));
     let bytes = text.as_bytes();
     let mut pos = 0usize;
 
@@ -164,6 +166,7 @@ pub fn effective_state_at(
     state
 }
 
+#[allow(clippy::too_many_lines)]
 fn apply_override_block_to_state(
     block: &str,
     base_style: Option<&AssStyle>,
@@ -227,25 +230,33 @@ fn apply_override_block_to_state(
                 rest.clone_into(&mut state.primary_color);
             }
         } else if let Some(rest) = tag.strip_prefix('b') {
-            if (rest.is_empty() || rest.as_bytes()[0].is_ascii_digit())
+            if rest.is_empty() {
+                state.bold = base_style.is_some_and(|s| s.bold() != 0);
+            } else if rest.as_bytes()[0].is_ascii_digit()
                 && let Ok(v) = rest.trim().parse::<i32>()
             {
                 state.bold = v != 0;
             }
         } else if let Some(rest) = tag.strip_prefix('i') {
-            if (rest.is_empty() || rest.as_bytes()[0].is_ascii_digit())
+            if rest.is_empty() {
+                state.italic = base_style.is_some_and(|s| s.italic() != 0);
+            } else if rest.as_bytes()[0].is_ascii_digit()
                 && let Ok(v) = rest.trim().parse::<i32>()
             {
                 state.italic = v != 0;
             }
         } else if let Some(rest) = tag.strip_prefix('u') {
-            if (rest.is_empty() || rest.as_bytes()[0].is_ascii_digit())
+            if rest.is_empty() {
+                state.underline = base_style.is_some_and(|s| s.underline() != 0);
+            } else if rest.as_bytes()[0].is_ascii_digit()
                 && let Ok(v) = rest.trim().parse::<i32>()
             {
                 state.underline = v != 0;
             }
         } else if let Some(rest) = tag.strip_prefix('s') {
-            if (rest.is_empty() || rest.as_bytes()[0].is_ascii_digit())
+            if rest.is_empty() {
+                state.strikeout = base_style.is_some_and(|s| s.strike_out() != 0);
+            } else if rest.as_bytes()[0].is_ascii_digit()
                 && let Ok(v) = rest.trim().parse::<i32>()
             {
                 state.strikeout = v != 0;
@@ -254,7 +265,10 @@ fn apply_override_block_to_state(
             if rest.is_empty() {
                 *state = EffectiveStyleState::from_style(base_style);
             } else {
-                let target = styles.iter().find(|s| s.name() == rest).or(base_style);
+                let target = styles
+                    .iter()
+                    .find(|s| s.name().eq_ignore_ascii_case(rest))
+                    .or(base_style);
                 *state = EffectiveStyleState::from_style(target);
             }
         }
@@ -278,12 +292,10 @@ pub fn set_tag(
     let (new_text, delta_at_start) = insert_or_merge_tag_at(text, sel.start, clean_name, value);
     let new_start = sel.start.saturating_add_signed(delta_at_start);
     let new_end = sel.end.saturating_add_signed(delta_at_start);
+    let selection = TextSelection::clamped(new_start, new_end, &new_text);
     TextEditResult {
         text: new_text,
-        selection: TextSelection {
-            start: new_start,
-            end: new_end,
-        },
+        selection,
     }
 }
 
@@ -407,9 +419,13 @@ pub fn set_color(
         let block_bytes = &bytes[block_start..close_idx];
         // Fast reject: if `\<channel>c` does not appear anywhere in the block, append before `}`.
         let tag_b = tag.as_bytes();
-        let has_candidate = block_bytes
-            .windows(3)
-            .any(|w| w[0] == b'\\' && w[1] == tag_b[0] && w[2] == tag_b[1]);
+        let has_candidate = block_bytes.windows(3).any(|w| {
+            (w[0] == b'\\' && w[1] == tag_b[0] && w[2] == tag_b[1])
+                || (channel == 1 && w[0] == b'\\' && w[1] == b'c' && !w[2].is_ascii_alphabetic())
+        }) || (channel == 1
+            && block_bytes.len() >= 2
+            && block_bytes[block_bytes.len() - 2] == b'\\'
+            && block_bytes[block_bytes.len() - 1] == b'c');
         if has_candidate {
             let mut val = String::with_capacity(9);
             push_ass_bgr_hex(&mut val, "&H", r, g, b);
@@ -436,12 +452,14 @@ pub fn set_color(
         (out, 14isize)
     };
 
+    let selection = TextSelection::clamped(
+        sel.start.saturating_add_signed(delta_at_start),
+        sel.end.saturating_add_signed(delta_at_start),
+        &new_text,
+    );
     Ok(TextEditResult {
         text: new_text,
-        selection: TextSelection {
-            start: sel.start.saturating_add_signed(delta_at_start),
-            end: sel.end.saturating_add_signed(delta_at_start),
-        },
+        selection,
     })
 }
 
@@ -552,14 +570,14 @@ pub fn set_alignment(
                 out.push_str(tag_str);
                 out.push_str(&text[e..]);
                 let d = 4isize - old_len.cast_signed();
-                (out, d, 1usize)
+                (out, d, s)
             }
         } else {
             let mut out = String::with_capacity(text.len() + 4);
             out.push_str(&text[..close_idx]);
             out.push_str(tag_str);
             out.push_str(&text[close_idx..]);
-            (out, 4isize, 1usize)
+            (out, 4isize, close_idx)
         }
     } else {
         let wrapped = [b'{', b'\\', b'a', b'n', digit, b'}'];
@@ -580,12 +598,10 @@ pub fn set_alignment(
     } else {
         sel.end
     };
+    let selection = TextSelection::clamped(new_start, new_end, &new_text);
     Ok(TextEditResult {
         text: new_text,
-        selection: TextSelection {
-            start: new_start,
-            end: new_end,
-        },
+        selection,
     })
 }
 
@@ -855,7 +871,9 @@ fn apply_block_binary_flag(
         }
         if !ignore_target_tag && first == tag_byte {
             let rest = &bytes[tag_start + 1..j];
-            if (rest.is_empty() || rest[0].is_ascii_digit())
+            if rest.is_empty() {
+                *flag = base_flag;
+            } else if rest[0].is_ascii_digit()
                 && let Some(nz) = parse_ascii_i32_nonzero(rest)
             {
                 *flag = nz;
@@ -867,7 +885,7 @@ fn apply_block_binary_flag(
             } else {
                 *flag = styles
                     .iter()
-                    .find(|s| s.name() == rest)
+                    .find(|s| s.name().eq_ignore_ascii_case(rest))
                     .map_or(base_flag, base_flag_of);
             }
         }
@@ -915,7 +933,9 @@ fn apply_block_binary_dual(
         }
         if first == tag_byte {
             let rest = &bytes[tag_start + 1..j];
-            if (rest.is_empty() || rest[0].is_ascii_digit())
+            if rest.is_empty() {
+                *flag_with = *flag_without;
+            } else if rest[0].is_ascii_digit()
                 && let Some(nz) = parse_ascii_i32_nonzero(rest)
             {
                 *flag_with = nz;
@@ -927,7 +947,7 @@ fn apply_block_binary_dual(
             } else {
                 styles
                     .iter()
-                    .find(|s| s.name() == rest)
+                    .find(|s| s.name().eq_ignore_ascii_case(rest))
                     .map_or(base_flag, base_flag_of)
             };
             *flag_with = reset_val;
@@ -949,7 +969,7 @@ fn toggle_binary_tag(
     let bytes = text.as_bytes();
     let base_flag = styles
         .iter()
-        .find(|s| s.name() == active_style_name)
+        .find(|s| s.name().eq_ignore_ascii_case(active_style_name))
         .is_some_and(base_flag_of);
 
     let start_block = find_enclosing_or_adjacent_block(bytes, sel.start);
@@ -1036,9 +1056,10 @@ fn toggle_binary_tag(
         let delta = out.len().cast_signed() - start_edit.span_end().cast_signed();
         out.push_str(&text[start_edit.span_end()..]);
         let new_start = sel.start.saturating_add_signed(delta);
+        let selection = TextSelection::clamped(new_start, new_start, &out);
         return TextEditResult {
             text: out,
-            selection: TextSelection::caret(new_start),
+            selection,
         };
     }
 
@@ -1070,12 +1091,10 @@ fn toggle_binary_tag(
         out.push_str(&text[start_edit.span_end()..]);
         let new_start = sel.start.saturating_add_signed(delta);
         let new_end = sel.end.saturating_add_signed(delta);
+        let selection = TextSelection::clamped(new_start, new_end, &out);
         return TextEditResult {
             text: out,
-            selection: TextSelection {
-                start: new_start,
-                end: new_end,
-            },
+            selection,
         };
     }
 
@@ -1240,7 +1259,35 @@ fn write_block_with_tag(out: &mut String, block: &str, clean_name: &str, value: 
     let target = clean_name.as_bytes();
     let takes_text = target == b"fn" || target == b"r";
     let len = bytes.len();
-    let mut i = 0usize;
+    // Preserve any tags appearing before the last `\r...` reset in the same block (unless editing `\r`).
+    let mut scan_start = 0usize;
+    if target != b"r" {
+        let mut k = 0usize;
+        while k < len {
+            if bytes[k] != b'\\' {
+                k += 1;
+                continue;
+            }
+            let mut m = k + 1;
+            let mut parens = 0usize;
+            while m < len {
+                let c = bytes[m];
+                if c == b'(' {
+                    parens += 1;
+                } else if c == b')' && parens > 0 {
+                    parens -= 1;
+                } else if parens == 0 && c == b'\\' {
+                    break;
+                }
+                m += 1;
+            }
+            if bytes.get(k + 1) == Some(&b'r') {
+                scan_start = m;
+            }
+            k = m;
+        }
+    }
+    let mut i = scan_start;
     let mut copy_from = 0usize;
     let mut written = false;
 
@@ -1264,10 +1311,14 @@ fn write_block_with_tag(out: &mut String, block: &str, clean_name: &str, value: 
             j += 1;
         }
         let raw = &bytes[start + 1..j];
-        let is_match = raw.starts_with(target) && {
+        let is_exact = raw.starts_with(target) && {
             let rest = &raw[target.len()..];
             takes_text || rest.is_empty() || !rest[0].is_ascii_alphabetic()
         };
+        let is_color_alias = target == b"1c"
+            && raw.starts_with(b"c")
+            && (raw.len() == 1 || !raw[1].is_ascii_alphabetic());
+        let is_match = is_exact || is_color_alias;
         if is_match {
             if copy_from < start {
                 out.push_str(&block[copy_from..start]);
@@ -1376,6 +1427,13 @@ fn find_enclosing_or_adjacent_block(bytes: &[u8], pos: usize) -> Option<(usize, 
             return None;
         }
     }
+    // Case 3: immediately before `{` (e.g. `|{\an8}Hello`)
+    if pos < bytes.len()
+        && bytes[pos] == b'{'
+        && let Some(rel_close) = bytes[pos + 1..].iter().position(|&b| b == b'}')
+    {
+        return Some((pos, pos + 1 + rel_close));
+    }
     None
 }
 
@@ -1452,7 +1510,7 @@ mod tests {
 
         // Color & alignment
         let r3 = set_color(&r2.text, TextSelection::caret(0), 1, 0x11, 0x22, 0x33).expect("c");
-        assert!(r3.text.starts_with(r"{\1c&H332211&}"));
+        assert!(r3.text.starts_with(r"{\b0\1c&H332211&}"));
         let r4 = set_alignment(&r3.text, TextSelection::caret(0), 8).expect("an");
         assert!(r4.text.contains(r"\an8"));
     }
@@ -1536,5 +1594,44 @@ mod tests {
         assert_eq!(c1.text, r"{\1c&HFFFFFF&}Hello");
         let c2 = set_color(&c1.text, c1.selection, 1, 0xFF, 0xFF, 0xFF).expect("c2");
         assert_eq!(c2.text, r"{\1c&HFFFFFF&}Hello");
+    }
+
+    #[test]
+    fn utf8_boundaries_bare_resets_r_order_leading_block_and_color_alias() {
+        // Non-char-boundary byte_pos inside Vietnamese override must not panic.
+        let vi = r"{\fnTiếng Việt\b1}Chào";
+        for b in 0..=vi.len() {
+            let _ = effective_state_at(vi, "Default", &[], b);
+        }
+        // set_alignment inside a Vietnamese block must keep selection on a UTF-8 char boundary.
+        let al = set_alignment(r"{\fnTế}Hi", TextSelection::caret(2), 8).expect("an8");
+        assert!(al.text.is_char_boundary(al.selection.start));
+        assert!(al.text.is_char_boundary(al.selection.end));
+
+        // Caret at 0 before `{\an8}` or `{\b1}` merges into the leading block.
+        let b0 = toggle_bold(r"{\an8}Hello", TextSelection::caret(0), "Default", &[]);
+        assert_eq!(b0.text, r"{\an8\b1}Hello");
+        let b1 = toggle_bold(r"{\b1}Hello", TextSelection::caret(0), "Default", &[]);
+        assert_eq!(b1.text, "Hello");
+
+        // Bare `\b` resets bold to style default.
+        let st = effective_state_at(r"{\b1}foo{\b}bar", "Default", &[], 12);
+        assert!(!st.bold);
+
+        // Toggling after `\r` in the same block appends after `\r` instead of replacing before `\r`.
+        let after_r = toggle_bold(r"{\b1\r}Hello", TextSelection::caret(7), "Default", &[]);
+        assert_eq!(after_r.text, r"{\b1\r\b1}Hello");
+
+        // Setting primary colour replaces shorthand `\c` alias.
+        let col = set_color(
+            r"{\c&H0000FF&}Hello",
+            TextSelection::caret(12),
+            1,
+            0x11,
+            0x22,
+            0x33,
+        )
+        .expect("color");
+        assert_eq!(col.text, r"{\1c&H332211&}Hello");
     }
 }

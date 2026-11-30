@@ -93,8 +93,8 @@ impl CoordTransform {
         let vx = (p.x - self.viewport_offset.x) * inv_z;
         let vy = (p.y - self.viewport_offset.y) * inv_z;
         Vec2::new(
-            vx * (self.play_res_x / self.video_w.max(1.0)),
-            vy * (self.play_res_y / self.video_h.max(1.0)),
+            vx * (self.play_res_x.max(1.0) / self.video_w.max(1.0)),
+            vy * (self.play_res_y.max(1.0) / self.video_h.max(1.0)),
         )
     }
 
@@ -257,6 +257,13 @@ pub fn constrained_delta(start: Vec2, current: Vec2, mods: Modifiers) -> Vec2 {
 #[inline]
 #[must_use]
 pub fn compute_frz_deg(origin: Vec2, pointer: Vec2, mods: Modifiers) -> f64 {
+    if !origin.x.is_finite()
+        || !origin.y.is_finite()
+        || !pointer.x.is_finite()
+        || !pointer.y.is_finite()
+    {
+        return 0.0;
+    }
     let raw = -(pointer.y - origin.y)
         .atan2(pointer.x - origin.x)
         .to_degrees();
@@ -265,7 +272,8 @@ pub fn compute_frz_deg(origin: Vec2, pointer: Vec2, mods: Modifiers) -> f64 {
     } else {
         raw
     };
-    (deg * 100.0).round() / 100.0
+    let rounded = (deg * 100.0).round() / 100.0;
+    if rounded == 0.0 { 0.0 } else { rounded }
 }
 
 /// Computes `(\frx, \fry)` rotation degrees from drag delta around `origin` (Shift locks dominant
@@ -281,8 +289,18 @@ pub fn compute_frxy_deg(
 ) -> (f64, f64) {
     let delta = constrained_delta(drag_start, pointer, mods);
     let scale = if mods.ctrl { 0.1 } else { 0.5 };
-    let frx = ((start_rot_x - delta.y * scale) * 100.0).round() / 100.0;
-    let fry = ((start_rot_y + delta.x * scale) * 100.0).round() / 100.0;
+    let rot_x = ((start_rot_x - delta.y * scale) * 100.0).round() / 100.0;
+    let rot_y = ((start_rot_y + delta.x * scale) * 100.0).round() / 100.0;
+    let frx = if !rot_x.is_finite() || rot_x == 0.0 {
+        0.0
+    } else {
+        rot_x
+    };
+    let fry = if !rot_y.is_finite() || rot_y == 0.0 {
+        0.0
+    } else {
+        rot_y
+    };
     (frx, fry)
 }
 
@@ -299,13 +317,18 @@ pub fn compute_scale_pct(
 ) -> (f64, f64) {
     let dx = pointer.x - drag_start.x;
     let dy = drag_start.y - pointer.y;
-    let sx = (initial_x + dx * 0.5).max(1.0);
+    let sx = (initial_x + dx * 0.5).max(0.0);
     let sy = if mods.shift && initial_x > 1e-6 {
-        (initial_y * (sx / initial_x)).max(1.0)
+        (initial_y * (sx / initial_x)).max(0.0)
     } else {
-        (initial_y + dy * 0.5).max(1.0)
+        (initial_y + dy * 0.5).max(0.0)
     };
-    ((sx * 100.0).round() / 100.0, (sy * 100.0).round() / 100.0)
+    let rx = (sx * 100.0).round() / 100.0;
+    let ry = (sy * 100.0).round() / 100.0;
+    (
+        if rx.is_finite() && rx != 0.0 { rx } else { 0.0 },
+        if ry.is_finite() && ry != 0.0 { ry } else { 0.0 },
+    )
 }
 
 /// Hit-tests `features` in screen space within `radius_px`.
@@ -372,8 +395,18 @@ pub fn build_multi_line_drag_command(
     let mut cmds = Vec::with_capacity(selected_events.len());
     let mut tag_buf = String::with_capacity(32);
     for &(line_idx, ev, initial_pos) in selected_events {
-        let nx = ((initial_pos.x + delta.x) * 100.0).round() / 100.0;
-        let ny = ((initial_pos.y + delta.y) * 100.0).round() / 100.0;
+        let pos_x = ((initial_pos.x + delta.x) * 100.0).round() / 100.0;
+        let pos_y = ((initial_pos.y + delta.y) * 100.0).round() / 100.0;
+        let nx = if pos_x.is_finite() && pos_x != 0.0 {
+            pos_x
+        } else {
+            0.0
+        };
+        let ny = if pos_y.is_finite() && pos_y != 0.0 {
+            pos_y
+        } else {
+            0.0
+        };
         tag_buf.clear();
         let _ = write!(tag_buf, "\\pos({nx},{ny})");
         let after = upsert_leading_tag(ev.text(), "pos", &tag_buf);
@@ -445,13 +478,17 @@ pub fn drag_move_tag(
     delta: Vec2,
     mods: Modifiers,
 ) -> Option<EditCommand> {
-    let mut mv = parse_move_tag(event.text())?;
+    let (abs_start, abs_end, mut mv) = parse_move_tag_with_span(event.text())?;
+    let canon = |v: f64| {
+        let r = (v * 100.0).round() / 100.0;
+        if r.is_finite() && r != 0.0 { r } else { 0.0 }
+    };
     if mods.shift {
-        mv.p2.x = ((mv.p2.x + delta.x) * 100.0).round() / 100.0;
-        mv.p2.y = ((mv.p2.y + delta.y) * 100.0).round() / 100.0;
+        mv.p2.x = canon(mv.p2.x + delta.x);
+        mv.p2.y = canon(mv.p2.y + delta.y);
     } else {
-        mv.p1.x = ((mv.p1.x + delta.x) * 100.0).round() / 100.0;
-        mv.p1.y = ((mv.p1.y + delta.y) * 100.0).round() / 100.0;
+        mv.p1.x = canon(mv.p1.x + delta.x);
+        mv.p1.y = canon(mv.p1.y + delta.y);
     }
     let mut tag = String::with_capacity(48);
     if let (Some(t1), Some(t2)) = (mv.t1, mv.t2) {
@@ -467,7 +504,11 @@ pub fn drag_move_tag(
             mv.p1.x, mv.p1.y, mv.p2.x, mv.p2.y
         );
     }
-    let after = upsert_leading_tag(event.text(), "move", &tag);
+    let text = event.text();
+    let mut after = String::with_capacity(text.len() + tag.len());
+    after.push_str(&text[..abs_start]);
+    after.push_str(&tag);
+    after.push_str(&text[abs_end..]);
     if after == event.text() {
         return None;
     }
@@ -478,7 +519,62 @@ pub fn drag_move_tag(
     })
 }
 
+fn parse_move_tag_with_span(text: &str) -> Option<(usize, usize, MoveTag)> {
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let rel_open = bytes[pos..].iter().position(|&b| b == b'{')?;
+        let b_start = pos + rel_open + 1;
+        let rel_close = bytes[b_start..].iter().position(|&b| b == b'}')?;
+        let body = &text[b_start..b_start + rel_close];
+        if let Some((s, e)) = find_exact_tag_span(body, "move") {
+            let tag = &body[s + 1..e];
+            if let Some(inner) = tag.strip_prefix("move(").and_then(|r| r.strip_suffix(')')) {
+                let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+                if parts.len() == 4 || parts.len() == 6 {
+                    let x1 = parts[0].parse::<f64>().ok()?;
+                    let y1 = parts[1].parse::<f64>().ok()?;
+                    let x2 = parts[2].parse::<f64>().ok()?;
+                    let y2 = parts[3].parse::<f64>().ok()?;
+                    let (t1, t2) = if parts.len() == 6 {
+                        (parts[4].parse::<i64>().ok(), parts[5].parse::<i64>().ok())
+                    } else {
+                        (None, None)
+                    };
+                    return Some((
+                        b_start + s,
+                        b_start + e,
+                        MoveTag {
+                            p1: Vec2::new(x1, y1),
+                            p2: Vec2::new(x2, y2),
+                            t1,
+                            t2,
+                        },
+                    ));
+                }
+            }
+        }
+        pos = b_start + rel_close + 1;
+    }
+    None
+}
+
 fn find_tag_span(body: &str, name: &str) -> Option<(usize, usize)> {
+    let aliases: &[&str] = match name {
+        "clip" | "iclip" => &["clip", "iclip"],
+        "frz" | "fr" => &["frz", "fr"],
+        "pos" | "move" => &["pos", "move"],
+        other => return find_exact_tag_span(body, other),
+    };
+    for &alias in aliases {
+        if let Some(span) = find_exact_tag_span(body, alias) {
+            return Some(span);
+        }
+    }
+    None
+}
+
+fn find_exact_tag_span(body: &str, name: &str) -> Option<(usize, usize)> {
     let bytes = body.as_bytes();
     let target = name.as_bytes();
     let len = bytes.len();
@@ -667,5 +763,64 @@ mod tests {
         );
         fh.write_tag_into(&mut tag);
         assert!(tag.contains(" b "));
+    }
+
+    #[test]
+    fn bezier_insert_remove_empty_bicubic_clip_alias_and_zero_scale() {
+        // Insert on cubic Bezier splits cleanly via de Casteljau preserving endpoint (100,0).
+        let mut p = VectorClipPath::parse("m 0 0 b 10 50 90 50 100 0", false);
+        assert!(p.insert_on_nearest_segment(Vec2::new(50.0, 37.5)).is_some());
+        let mut out = String::new();
+        p.write_tag_into(&mut out);
+        assert!(out.ends_with("100 0)"));
+
+        // Removing Move before a Bezier collapses orphaned control points instead of dropping endpoint.
+        let mut p2 = VectorClipPath::parse("m 0 0 b 10 10 20 20 30 30 l 40 40", false);
+        assert!(p2.remove_vertex(0));
+        p2.write_tag_into(&mut out);
+        assert_eq!(out, r"\clip(m 30 30 l 40 40)");
+
+        // Empty parsed path + append_bicubic clears raw_original.
+        let mut p3 = VectorClipPath::parse("", false);
+        p3.append_bicubic(Vec2::new(10.0, 20.0));
+        p3.write_tag_into(&mut out);
+        assert_eq!(out, r"\clip(m 10 20)");
+
+        // Non-finite coords ignored by parse.
+        assert_eq!(VectorClipPath::parse("m NaN inf", false).vertices.len(), 0);
+
+        // \clip <-> \iclip mutual exclusion, non-leading \move drag, zero scale, +0.0 frz.
+        assert_eq!(
+            upsert_leading_tag(r"{\clip(0,0,10,10)}Hi", "iclip", r"\iclip(0,0,20,20)"),
+            r"{\iclip(0,0,20,20)}Hi"
+        );
+        let ev = AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(100),
+            r"{\an8}Hi{\move(10,20,100,200)}",
+        );
+        let cmd = drag_move_tag(0, &ev, Vec2::new(5.0, 0.0), Modifiers::default()).expect("move");
+        assert!(
+            matches!(cmd, EditCommand::ModifyEventText { after, .. } if after == r"{\an8}Hi{\move(15,20,100,200)}")
+        );
+        assert!(
+            compute_frz_deg(
+                Vec2::new(5.0, 5.0),
+                Vec2::new(5.0, 5.0),
+                Modifiers::default()
+            )
+            .is_sign_positive()
+        );
+        assert_eq!(
+            compute_scale_pct(
+                0.0,
+                100.0,
+                Vec2::default(),
+                Vec2::new(-50.0, 0.0),
+                Modifiers::default()
+            )
+            .0,
+            0.0
+        );
     }
 }

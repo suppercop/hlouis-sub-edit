@@ -502,10 +502,8 @@ impl GridModel {
         if let Some(map) = &self.visible_map {
             let pos = map.partition_point(|&r| r <= from);
             map.get(pos).copied()
-        } else if from + 1 < self.row_count() {
-            Some(from + 1)
         } else {
-            None
+            from.checked_add(1).filter(|&n| n < self.row_count())
         }
     }
 
@@ -516,7 +514,7 @@ impl GridModel {
             let pos = map.partition_point(|&r| r < from);
             pos.checked_sub(1).and_then(|i| map.get(i).copied())
         } else {
-            from.checked_sub(1)
+            from.min(self.row_count()).checked_sub(1)
         }
     }
 
@@ -534,6 +532,17 @@ impl GridModel {
         folds.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| b.end.cmp(&a.end)));
         self.folds = folds;
         self.rebuild_visible_map();
+        if let Some(active) = self.active_row
+            && self.visible_index_of(active).is_none()
+        {
+            if let Some(first) = self.logical_row_at_visible(0) {
+                self.click(first);
+            } else {
+                self.clear_selection();
+                self.active_row = None;
+                self.anchor_row = None;
+            }
+        }
     }
 
     /// If a fold starts at `row`, returns `Some((collapsed, line_count))`.
@@ -718,11 +727,29 @@ impl GridModel {
     pub fn set_filter_mask(&mut self, mask: Option<Vec<u8>>) {
         self.filter_mask = mask.filter(|m| m.len() == self.row_count());
         self.rebuild_visible_map();
-        if let Some(active) = self.active_row
-            && self.visible_index_of(active).is_none()
-            && let Some(first) = self.logical_row_at_visible(0)
-        {
-            self.click(first);
+        if self.filter_mask.is_some() {
+            let n = self.row_count();
+            for r in 0..n {
+                if self.filter_mask.as_ref().is_some_and(|m| m[r] == 0) && self.is_selected(r) {
+                    self.set_bit(r, false);
+                }
+            }
+        }
+        let active_hidden = self
+            .active_row
+            .is_some_and(|active| self.visible_index_of(active).is_none());
+        if active_hidden || (self.active_row.is_none() && self.visible_row_count() > 0) {
+            if let Some(first) = self.logical_row_at_visible(0) {
+                self.click(first);
+            } else {
+                self.clear_selection();
+                self.active_row = None;
+                self.anchor_row = None;
+            }
+        } else if self.visible_row_count() == 0 {
+            self.clear_selection();
+            self.active_row = None;
+            self.anchor_row = None;
         }
     }
 
@@ -867,7 +894,13 @@ impl GridModel {
             (row, anchor)
         };
         for r in lo..=hi {
-            self.set_bit(r, true);
+            if self
+                .filter_mask
+                .as_ref()
+                .is_none_or(|m| m.get(r).copied().unwrap_or(0) != 0)
+            {
+                self.set_bit(r, true);
+            }
         }
         self.active_row = Some(row);
         self.anchor_row = Some(anchor);
@@ -902,17 +935,29 @@ impl GridModel {
         if n == 0 {
             return;
         }
-        let full_words = n / 64;
-        for w in &mut self.selected_bits[..full_words] {
-            *w = u64::MAX;
-        }
-        let rem = n % 64;
-        if rem > 0 {
-            self.selected_bits[full_words] = (1u64 << rem) - 1;
-        }
-        self.selected_count = n;
-        if self.active_row.is_none() {
-            self.active_row = Some(0);
+        if let Some(mask) = self.filter_mask.clone() {
+            self.clear_selection();
+            for (r, &vis) in mask.iter().enumerate() {
+                if vis != 0 {
+                    self.set_bit(r, true);
+                }
+            }
+            if self.active_row.is_none() {
+                self.active_row = self.logical_row_at_visible(0);
+            }
+        } else {
+            let full_words = n / 64;
+            for w in &mut self.selected_bits[..full_words] {
+                *w = u64::MAX;
+            }
+            let rem = n % 64;
+            if rem > 0 {
+                self.selected_bits[full_words] = (1u64 << rem) - 1;
+            }
+            self.selected_count = n;
+            if self.active_row.is_none() {
+                self.active_row = self.logical_row_at_visible(0);
+            }
         }
     }
 
@@ -1003,9 +1048,12 @@ impl GridModel {
         let Some(row) = self.active_row else {
             return;
         };
+        let Some(vis_idx) = self.visible_index_of(row) else {
+            return;
+        };
         let rh = font.row_height().max(1.0);
         #[allow(clippy::cast_precision_loss)]
-        let row_top = (row as f32) * rh;
+        let row_top = (vis_idx as f32) * rh;
         let row_bot = row_top + rh;
         if row_top < self.scroll_y {
             self.scroll_y = row_top;
@@ -1295,5 +1343,52 @@ mod tests {
             },
         ]);
         assert_eq!(model.visible_row_count(), 50_100);
+    }
+
+    #[test]
+    fn filter_fold_selection_scroll_and_visible_nav_edge_cases() {
+        let empty = GridModel::new();
+        assert_eq!(empty.prev_visible_row(1), None);
+        assert_eq!(empty.next_visible_row(usize::MAX), None);
+
+        let rows: Vec<RowTiming> = (0..100u32)
+            .map(|i| RowTiming {
+                start_cs: i * 10,
+                end_cs: i * 10 + 8,
+                is_comment: false,
+            })
+            .collect();
+        let mut model = GridModel::new();
+        model.load_rows(&rows);
+        assert_eq!(model.prev_visible_row(500), Some(99));
+
+        // Fold 0..=90 -> row 95 is at visible index 5, so scroll_to_active stays near top.
+        model.set_folds(vec![FoldRange {
+            id: 0,
+            start: 0,
+            end: 90,
+            collapsed: true,
+        }]);
+        model.click(95);
+        model.scroll_to_active(100.0, &FixedFont);
+        assert!(model.scroll_y < 100.0);
+
+        // Filter to [1, 5, 9]: shift_click and select_all must not select hidden rows.
+        model.set_folds(Vec::new());
+        let mut mask = vec![0u8; 100];
+        for &r in &[1usize, 5, 9] {
+            mask[r] = 1;
+        }
+        model.set_filter_mask(Some(mask));
+        model.click(1);
+        model.shift_click(9);
+        assert_eq!(model.selected_indices(), vec![1, 5, 9]);
+        model.select_all();
+        assert_eq!(model.selected_indices(), vec![1, 5, 9]);
+
+        // All-zero filter clears active_row and selection.
+        model.set_filter_mask(Some(vec![0u8; 100]));
+        assert_eq!(model.active_row(), None);
+        assert_eq!(model.selected_count(), 0);
     }
 }
