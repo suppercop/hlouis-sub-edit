@@ -401,9 +401,9 @@ fn parse_v2<'a>(lines: impl Iterator<Item = &'a str>) -> Result<Timecodes, Keyfr
     Timecodes::from_vfr_ms(timestamps_ms)
 }
 
-#[inline]
-fn cfr_frame_to_ms_u64(frame: u64, num: u64, den: u64) -> i64 {
-    // Round half-up: (frame * den * 1000 + num / 2) / num
+#[cold]
+#[inline(never)]
+fn cfr_frame_to_ms_u128(frame: u64, num: u64, den: u64) -> i64 {
     let numerator = u128::from(frame)
         .saturating_mul(u128::from(den))
         .saturating_mul(1_000)
@@ -412,13 +412,35 @@ fn cfr_frame_to_ms_u64(frame: u64, num: u64, den: u64) -> i64 {
     i64::try_from(ms).unwrap_or(i64::MAX)
 }
 
-#[inline]
-fn cfr_time_ms_to_frame(time_ms: i64, num: u64, den: u64, kind: TimeType) -> u32 {
-    let ms = u128::from(time_ms.cast_unsigned());
+#[cold]
+#[inline(never)]
+fn cfr_time_ms_to_frame_approx_u128(ms_u64: u64, num: u64, den: u64) -> u32 {
+    let ms = u128::from(ms_u64);
     let num128 = u128::from(num);
     let den128 = u128::from(den) * 1_000;
     let approx = (ms.saturating_mul(num128)) / den128;
-    let mut frame = u32::try_from(approx).unwrap_or(u32::MAX);
+    u32::try_from(approx).unwrap_or(u32::MAX)
+}
+
+#[inline]
+fn cfr_frame_to_ms_u64(frame: u64, num: u64, den: u64) -> i64 {
+    // Fast u64 path when `frame * den * 1000 + num / 2` cannot overflow u64.
+    if frame <= 10_000_000 && den <= 1_000_000 && num <= 1_000_000_000 {
+        let q = (frame * den * 1_000 + num / 2) / num;
+        return q.cast_signed();
+    }
+    cfr_frame_to_ms_u128(frame, num, den)
+}
+
+#[inline]
+fn cfr_time_ms_to_frame(time_ms: i64, num: u64, den: u64, kind: TimeType) -> u32 {
+    let ms_u64 = time_ms.cast_unsigned();
+    let mut frame = if ms_u64 <= 10_000_000_000 && num <= 1_000_000_000 && den <= 1_000_000 {
+        let q = (ms_u64 * num) / (den * 1_000);
+        u32::try_from(q).unwrap_or(u32::MAX)
+    } else {
+        cfr_time_ms_to_frame_approx_u128(ms_u64, num, den)
+    };
 
     match kind {
         TimeType::Exact => {

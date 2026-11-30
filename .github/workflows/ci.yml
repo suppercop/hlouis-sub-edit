@@ -68,6 +68,15 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Restore cached main crate bench runtimes
+        id: restore-times-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .bench-crate-times
+          key: bench-times-v1-windows-x64-${{ github.event.pull_request.base.sha || github.sha }}
+          restore-keys: |
+            bench-times-v1-windows-x64-
+          enableCrossOsArchive: true
       - name: Plan benchmark shards and resolve merge-base SHA
         id: plan
         shell: pwsh
@@ -76,15 +85,16 @@ jobs:
           $baseRef = "${{ github.event.pull_request.base.ref }}"
           if ([string]::IsNullOrWhiteSpace($baseRef)) { $baseRef = "main" }
 
+          $timesPath = ".bench-crate-times/crate-times.json"
           if ($isMain) {
               $baseSha = "${{ github.sha }}"
-              $matrixJson = ./scripts/select-bench-crates.ps1 -All -ShardCount 4
+              $matrixJson = ./scripts/select-bench-crates.ps1 -All -ShardCount 4 -TimesPath $timesPath
           } else {
               $baseSha = (git merge-base "origin/$baseRef" HEAD 2>$null | Select-Object -First 1)
               if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($baseSha)) {
                   $baseSha = "${{ github.event.pull_request.base.sha }}"
               }
-              $matrixJson = ./scripts/select-bench-crates.ps1 -BaseRef $baseRef -ShardCount 4
+              $matrixJson = ./scripts/select-bench-crates.ps1 -BaseRef $baseRef -ShardCount 4 -TimesPath $timesPath
           }
 
           Write-Host "is_main=$isMain base_ref=$baseRef base_sha=$baseSha"
@@ -166,6 +176,7 @@ jobs:
           }
           if ("${{ needs.bench-plan.outputs.is_main }}" -eq "true" -and "${{ needs.bench-shard.result }}" -eq "success") {
               $mergeArgs["MergedMainCacheDir"] = ".bench-main-cache"
+              $mergeArgs["MergedCrateTimesOutPath"] = ".bench-crate-times/crate-times.json"
           }
           ./scripts/merge-bench-results.ps1 @mergeArgs
       - name: Upload benchmark results artifact
@@ -180,6 +191,13 @@ jobs:
         with:
           path: .bench-main-cache
           key: bench-main-v1-windows-x64-${{ github.sha }}
+          enableCrossOsArchive: true
+      - name: Save main crate bench runtimes to cache
+        if: ${{ needs.bench-plan.outputs.is_main == 'true' && needs.bench-shard.result == 'success' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .bench-crate-times
+          key: bench-times-v1-windows-x64-${{ github.sha }}
           enableCrossOsArchive: true
       - name: Fail if any benchmark shard failed
         if: ${{ needs.bench-shard.result != 'success' }}

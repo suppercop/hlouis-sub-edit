@@ -79,16 +79,25 @@ impl YCbCrMatrix {
     /// Parses an ASS `YCbCr Matrix` value string.
     #[must_use]
     pub fn from_ass(s: &str) -> Self {
-        match s.trim().to_ascii_uppercase().as_str() {
-            "TV.601" => Self::Tv601,
-            "PC.601" => Self::Pc601,
-            "TV.709" => Self::Tv709,
-            "PC.709" => Self::Pc709,
-            "TV.FCC" => Self::TvFcc,
-            "PC.FCC" => Self::PcFcc,
-            "TV.240M" => Self::Tv240m,
-            "PC.240M" => Self::Pc240m,
-            _ => Self::None,
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("TV.601") {
+            Self::Tv601
+        } else if t.eq_ignore_ascii_case("PC.601") {
+            Self::Pc601
+        } else if t.eq_ignore_ascii_case("TV.709") {
+            Self::Tv709
+        } else if t.eq_ignore_ascii_case("PC.709") {
+            Self::Pc709
+        } else if t.eq_ignore_ascii_case("TV.FCC") {
+            Self::TvFcc
+        } else if t.eq_ignore_ascii_case("PC.FCC") {
+            Self::PcFcc
+        } else if t.eq_ignore_ascii_case("TV.240M") {
+            Self::Tv240m
+        } else if t.eq_ignore_ascii_case("PC.240M") {
+            Self::Pc240m
+        } else {
+            Self::None
         }
     }
 
@@ -233,15 +242,19 @@ impl ScriptProperties {
         let mut changes = Vec::new();
 
         let mut push_if_changed = |key: &'static str, new_val: String| {
-            let sanitized: String = new_val
-                .chars()
-                .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
-                .collect();
-            let old = info.get(key).map(ToOwned::to_owned);
-            if old.as_deref() != Some(sanitized.as_str()) {
+            let sanitized = if new_val.bytes().any(|b| b == b'\r' || b == b'\n') {
+                new_val
+                    .chars()
+                    .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
+                    .collect()
+            } else {
+                new_val
+            };
+            let old = info.get(key);
+            if old != Some(sanitized.as_str()) {
                 changes.push(ScriptInfoChange {
                     key,
-                    before: old,
+                    before: old.map(ToOwned::to_owned),
                     after: sanitized,
                 });
             }

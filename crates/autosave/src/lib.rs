@@ -14,12 +14,13 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -761,22 +762,22 @@ pub fn discover_recoveries(
 
 /// Background worker running autosave I/O off the UI thread.
 pub struct AutosaveWorker {
-    tx: mpsc::Sender<WorkerMsg>,
+    queue: Arc<(Mutex<WorkerQueue>, Condvar)>,
     rx: mpsc::Receiver<Result<PathBuf, AutosaveError>>,
     cancel: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
-enum WorkerMsg {
-    SaveBytes {
-        doc_stem: String,
-        bytes: Vec<u8>,
-    },
-    SaveClosure {
-        doc_stem: String,
-        produce: Box<dyn FnOnce() -> Vec<u8> + Send>,
-    },
-    Shutdown,
+enum PendingJob {
+    Bytes(Vec<u8>),
+    Closure(Box<dyn FnOnce() -> Vec<u8> + Send>),
+}
+
+struct WorkerQueue {
+    order: VecDeque<String>,
+    pending: HashMap<String, PendingJob>,
+    shutdown: bool,
+    worker_exited: bool,
 }
 
 impl AutosaveWorker {
@@ -785,7 +786,16 @@ impl AutosaveWorker {
     /// # Errors
     /// Returns an [`AutosaveError`] on I/O, permission, disk-full, or worker failures.
     pub fn spawn(config: AutosaveConfig) -> Result<Self, AutosaveError> {
-        let (tx, job_rx) = mpsc::channel::<WorkerMsg>();
+        let queue = Arc::new((
+            Mutex::new(WorkerQueue {
+                order: VecDeque::new(),
+                pending: HashMap::new(),
+                shutdown: false,
+                worker_exited: false,
+            }),
+            Condvar::new(),
+        ));
+        let queue_clone = Arc::clone(&queue);
         let (res_tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_clone = Arc::clone(&cancel);
@@ -793,45 +803,84 @@ impl AutosaveWorker {
         let handle = thread::Builder::new()
             .name("hlouis-autosave".to_owned())
             .spawn(move || {
-                while let Ok(msg) = job_rx.recv() {
-                    match msg {
-                        WorkerMsg::Shutdown => break,
-                        WorkerMsg::SaveBytes { doc_stem, bytes } => {
-                            let res = write_autosave_now(
-                                &config.autosave_dir,
-                                &doc_stem,
-                                &bytes,
-                                config.max_keep,
-                                Some(&cancel_clone),
-                            );
-                            let _ = res_tx.send(res);
+                let (lock, cvar) = &*queue_clone;
+                loop {
+                    let next = {
+                        let mut q = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        while q.order.is_empty() && !q.shutdown {
+                            q = cvar
+                                .wait(q)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
                         }
-                        WorkerMsg::SaveClosure { doc_stem, produce } => {
+                        if let Some(stem) = q.order.pop_front() {
+                            q.pending.remove(&stem).map(|job| (stem, job))
+                        } else {
+                            q.worker_exited = true;
+                            None
+                        }
+                    };
+                    let Some((doc_stem, job)) = next else {
+                        break;
+                    };
+                    let res = match job {
+                        PendingJob::Bytes(bytes) => write_autosave_now(
+                            &config.autosave_dir,
+                            &doc_stem,
+                            &bytes,
+                            config.max_keep,
+                            Some(&cancel_clone),
+                        ),
+                        PendingJob::Closure(produce) => {
                             if cancel_clone.load(Ordering::Relaxed) {
-                                let _ = res_tx.send(Err(AutosaveError::Cancelled));
-                                continue;
+                                Err(AutosaveError::Cancelled)
+                            } else {
+                                let bytes = produce();
+                                write_autosave_now(
+                                    &config.autosave_dir,
+                                    &doc_stem,
+                                    &bytes,
+                                    config.max_keep,
+                                    Some(&cancel_clone),
+                                )
                             }
-                            let bytes = produce();
-                            let res = write_autosave_now(
-                                &config.autosave_dir,
-                                &doc_stem,
-                                &bytes,
-                                config.max_keep,
-                                Some(&cancel_clone),
-                            );
-                            let _ = res_tx.send(res);
                         }
-                    }
+                    };
+                    let _ = res_tx.send(res);
                 }
             })
             .map_err(AutosaveError::WorkerSpawn)?;
 
         Ok(Self {
-            tx,
+            queue,
             rx,
             cancel,
             handle: Some(handle),
         })
+    }
+
+    fn enqueue_job(&self, doc_stem: String, job: PendingJob) -> Result<(), AutosaveError> {
+        self.cancel.store(false, Ordering::Relaxed);
+        let (lock, cvar) = &*self.queue;
+        let superseded = {
+            let mut q = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if q.shutdown || q.worker_exited {
+                return Err(AutosaveError::WorkerDisconnected);
+            }
+            if let Some(slot) = q.pending.get_mut(&doc_stem) {
+                Some(std::mem::replace(slot, job))
+            } else {
+                q.order.push_back(doc_stem.clone());
+                q.pending.insert(doc_stem, job);
+                cvar.notify_one();
+                None
+            }
+        };
+        drop(superseded);
+        Ok(())
     }
 
     /// Hands off a serialized byte snapshot to the background worker (non-blocking, < 1 ms).
@@ -843,13 +892,7 @@ impl AutosaveWorker {
         doc_stem: impl Into<String>,
         bytes: Vec<u8>,
     ) -> Result<(), AutosaveError> {
-        self.cancel.store(false, Ordering::Relaxed);
-        self.tx
-            .send(WorkerMsg::SaveBytes {
-                doc_stem: doc_stem.into(),
-                bytes,
-            })
-            .map_err(|_| AutosaveError::WorkerDisconnected)
+        self.enqueue_job(doc_stem.into(), PendingJob::Bytes(bytes))
     }
 
     /// Hands off a snapshot-producing closure to run on the background worker thread.
@@ -864,13 +907,7 @@ impl AutosaveWorker {
     where
         F: FnOnce() -> Vec<u8> + Send + 'static,
     {
-        self.cancel.store(false, Ordering::Relaxed);
-        self.tx
-            .send(WorkerMsg::SaveClosure {
-                doc_stem: doc_stem.into(),
-                produce: Box::new(produce),
-            })
-            .map_err(|_| AutosaveError::WorkerDisconnected)
+        self.enqueue_job(doc_stem.into(), PendingJob::Closure(Box::new(produce)))
     }
 
     /// Signals cancellation of pending/in-flight autosave jobs.
@@ -901,9 +938,16 @@ impl AutosaveWorker {
 
 impl Drop for AutosaveWorker {
     fn drop(&mut self) {
-        // Send Shutdown without cancelling already-queued snapshots so the latest autosave flushes
-        // cleanly before the worker thread exits.
-        let _ = self.tx.send(WorkerMsg::Shutdown);
+        // Signal shutdown without cancelling the coalesced latest pending snapshot per document
+        // so the newest state flushes cleanly before the worker thread exits.
+        let (lock, cvar) = &*self.queue;
+        {
+            let mut q = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.shutdown = true;
+            cvar.notify_all();
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -1170,5 +1214,41 @@ mod tests {
         assert_eq!(report.warnings.len(), 0);
         assert_eq!(report.candidates.len(), 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coalesces_100k_enqueues_and_flushes_only_newest_on_drop() {
+        use std::sync::atomic::AtomicUsize;
+        let base = temp_test_dir("coalesce_100k");
+        let cfg = AutosaveConfig {
+            max_keep: 3,
+            ..AutosaveConfig::from_base_dir(&base)
+        };
+        let executed = Arc::new(AtomicUsize::new(0));
+        let t0 = std::time::Instant::now();
+        {
+            let worker = AutosaveWorker::spawn(cfg.clone()).expect("spawn");
+            for i in 0..100_000usize {
+                let exec = Arc::clone(&executed);
+                worker
+                    .enqueue_snapshot("burst", move || {
+                        exec.fetch_add(1, Ordering::Relaxed);
+                        format!("snapshot-{i}").into_bytes()
+                    })
+                    .expect("enqueue");
+            }
+        }
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "100k coalesced enqueues + drop took too long: {elapsed:?}"
+        );
+        let runs = executed.load(Ordering::Relaxed);
+        assert!(runs < 25_000, "expected coalescing, got {runs} executions");
+        let report = discover_recoveries(&cfg.autosave_dir, "burst", None).expect("discover");
+        assert_ne!(report.candidates.len(), 0);
+        let newest = fs::read_to_string(&report.candidates[0].path).expect("read newest");
+        assert_eq!(newest, "snapshot-99999");
+        let _ = fs::remove_dir_all(&base);
     }
 }

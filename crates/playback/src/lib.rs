@@ -91,6 +91,9 @@ struct ScrubState {
     max_frame: u32,
 }
 
+/// Sentinel `anchor_wall_ns` value indicating the next `tick()` must reanchor to `now_ns`.
+const UNANCHORED_WALL_NS: u64 = u64::MAX;
+
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone)]
 pub struct PlaybackController {
@@ -110,7 +113,6 @@ pub struct PlaybackController {
     // Clock anchors
     anchor_wall_ns: u64,
     anchor_media_ms: i64,
-    needs_reanchor: bool,
 
     // Audio master clock state
     audio_master_active: bool,
@@ -153,7 +155,6 @@ impl PlaybackController {
             range_end_ms: max_ms.max(0),
             anchor_wall_ns: 0,
             anchor_media_ms: 0,
-            needs_reanchor: false,
             audio_master_active: false,
             audio_clock_ms: 0,
             audio_clock_wall_ns: 0,
@@ -223,7 +224,7 @@ impl PlaybackController {
         self.current_time_ms = pts_ms;
         self.anchor_media_ms = pts_ms;
         if self.is_playing() {
-            self.needs_reanchor = true;
+            self.anchor_wall_ns = UNANCHORED_WALL_NS;
         }
         self.audio_master_active = false;
         if pts_ms != old_time_ms {
@@ -354,7 +355,7 @@ impl PlaybackController {
         self.anchor_media_ms = self.current_time_ms;
         self.audio_master_active = false;
         if self.is_playing() {
-            self.needs_reanchor = true;
+            self.anchor_wall_ns = UNANCHORED_WALL_NS;
         }
     }
 
@@ -471,7 +472,7 @@ impl PlaybackController {
 
         // 2. Advance media clock if playing.
         if self.is_playing() {
-            if self.needs_reanchor {
+            if self.anchor_wall_ns == UNANCHORED_WALL_NS {
                 self.reanchor(now_ns, self.anchor_media_ms);
             }
             let wall_delta_ns = now_ns.saturating_sub(self.anchor_wall_ns);
@@ -585,7 +586,6 @@ impl PlaybackController {
     fn reanchor(&mut self, wall_ns: u64, media_ms: i64) {
         self.anchor_wall_ns = wall_ns;
         self.anchor_media_ms = media_ms;
-        self.needs_reanchor = false;
     }
 
     #[inline]

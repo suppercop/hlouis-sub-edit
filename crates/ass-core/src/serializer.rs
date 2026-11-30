@@ -67,7 +67,7 @@ fn estimate_capacity(script: &ScriptFile) -> usize {
                 cap = cap.saturating_add(
                     ev.entry_count()
                         .saturating_add(ev.pre_format_entries().len())
-                        .saturating_mul(128),
+                        .saturating_mul(152),
                 );
             }
             Section::Styles(st) => {
@@ -299,20 +299,48 @@ fn write_events_section(out: &mut String, sec: &EventsSection, nl: &mut NewlineW
         }
     }
 
-    for entry in sec.entries() {
-        nl.start_line(out);
-        match entry {
-            EventEntry::Event(ev) => {
-                if let Some(raw) = &ev.raw_line {
-                    out.push_str(raw);
-                } else if is_standard_order {
-                    write_standard_event(out, ev);
-                } else {
-                    write_custom_event(out, ev, &sec.format);
+    if nl.per_line.is_none() && nl.line_idx > 0 {
+        let default_nl = nl.default.as_str();
+        let mut last_clean_style = "";
+        let mut last_clean_name = "";
+        for entry in sec.entries() {
+            out.push_str(default_nl);
+            match entry {
+                EventEntry::Event(ev) => {
+                    if let Some(raw) = &ev.raw_line {
+                        out.push_str(raw);
+                    } else if is_standard_order {
+                        write_standard_event_cached(
+                            out,
+                            ev,
+                            &mut last_clean_style,
+                            &mut last_clean_name,
+                        );
+                    } else {
+                        write_custom_event(out, ev, &sec.format);
+                    }
                 }
+                EventEntry::Comment(line) | EventEntry::Raw(line) => out.push_str(line),
+                EventEntry::Blank => {}
             }
-            EventEntry::Comment(line) | EventEntry::Raw(line) => out.push_str(line),
-            EventEntry::Blank => {}
+        }
+        nl.line_idx += sec.entries().len();
+    } else {
+        for entry in sec.entries() {
+            nl.start_line(out);
+            match entry {
+                EventEntry::Event(ev) => {
+                    if let Some(raw) = &ev.raw_line {
+                        out.push_str(raw);
+                    } else if is_standard_order {
+                        write_standard_event(out, ev);
+                    } else {
+                        write_custom_event(out, ev, &sec.format);
+                    }
+                }
+                EventEntry::Comment(line) | EventEntry::Raw(line) => out.push_str(line),
+                EventEntry::Blank => {}
+            }
         }
     }
 }
@@ -357,8 +385,57 @@ fn write_i32_ascii(out: &mut String, val: i32) {
     }
 }
 
+#[inline]
+fn has_csv_forbidden(bytes: &[u8]) -> bool {
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    let mut acc = 0u64;
+    for chunk in chunks {
+        let w = u64::from_ne_bytes(*chunk);
+        let c = w ^ 0x2C2C_2C2C_2C2C_2C2C;
+        let r = w ^ 0x0D0D_0D0D_0D0D_0D0D;
+        let n = w ^ 0x0A0A_0A0A_0A0A_0A0A;
+        acc |= ((c.wrapping_sub(0x0101_0101_0101_0101) & !c)
+            | (r.wrapping_sub(0x0101_0101_0101_0101) & !r)
+            | (n.wrapping_sub(0x0101_0101_0101_0101) & !n))
+            & 0x8080_8080_8080_8080;
+    }
+    if acc != 0 {
+        return true;
+    }
+    let mut rem_hit = false;
+    for &b in remainder {
+        rem_hit |= b == b',' || b == b'\r' || b == b'\n';
+    }
+    rem_hit
+}
+
+#[inline]
+fn has_crlf(bytes: &[u8]) -> bool {
+    // Fast single-mask check for any byte <= 0x0D (which includes `\n`=0x0A and `\r`=0x0D,
+    // and excludes all printable ASCII >= 0x20 and all UTF-8 multibyte bytes >= 0x80).
+    // False positives on other control bytes (e.g. `\t`) fall through to the exact char loop.
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    let mut acc = 0u64;
+    for chunk in chunks {
+        let w = u64::from_ne_bytes(*chunk);
+        acc |= w.wrapping_sub(0x0E0E_0E0E_0E0E_0E0E) & !w & 0x8080_8080_8080_8080;
+    }
+    if acc != 0 {
+        return true;
+    }
+    let mut rem_hit = false;
+    for &b in remainder {
+        rem_hit |= b <= b'\r';
+    }
+    rem_hit
+}
+
+#[inline]
 fn write_sanitized_csv_field(out: &mut String, s: &str) {
-    if !s.bytes().any(|b| matches!(b, b',' | b'\r' | b'\n')) {
+    if s.is_empty() {
+        return;
+    }
+    if !has_csv_forbidden(s.as_bytes()) {
         out.push_str(s);
         return;
     }
@@ -369,8 +446,12 @@ fn write_sanitized_csv_field(out: &mut String, s: &str) {
     }
 }
 
+#[inline]
 fn write_sanitized_event_text(out: &mut String, s: &str) {
-    if !s.bytes().any(|b| matches!(b, b'\r' | b'\n')) {
+    if s.is_empty() {
+        return;
+    }
+    if !has_crlf(s.as_bytes()) {
         out.push_str(s);
         return;
     }
@@ -389,27 +470,72 @@ fn write_sanitized_event_text(out: &mut String, s: &str) {
     }
 }
 
+#[inline]
+fn write_sanitized_csv_field_cached<'a>(out: &mut String, s: &'a str, last_clean: &mut &'a str) {
+    if s.is_empty() {
+        return;
+    }
+    if s == *last_clean {
+        out.push_str(s);
+        return;
+    }
+    if !has_csv_forbidden(s.as_bytes()) {
+        *last_clean = s;
+        out.push_str(s);
+        return;
+    }
+    for ch in s.chars() {
+        if !matches!(ch, ',' | '\r' | '\n') {
+            out.push(ch);
+        }
+    }
+}
+
 fn write_standard_event(out: &mut String, ev: &AssEvent) {
-    out.push_str(ev.kind.as_str());
-    out.push_str(": ");
-    write_i32_ascii(out, ev.layer);
-    out.push(',');
+    let mut s = "";
+    let mut n = "";
+    write_standard_event_cached(out, ev, &mut s, &mut n);
+}
+
+fn write_standard_event_cached<'a>(
+    out: &mut String,
+    ev: &'a AssEvent,
+    last_clean_style: &mut &'a str,
+    last_clean_name: &mut &'a str,
+) {
+    if ev.layer == 0 {
+        match ev.kind {
+            crate::model::EventKind::Dialogue => out.push_str("Dialogue: 0,"),
+            crate::model::EventKind::Comment => out.push_str("Comment: 0,"),
+        }
+    } else {
+        match ev.kind {
+            crate::model::EventKind::Dialogue => out.push_str("Dialogue: "),
+            crate::model::EventKind::Comment => out.push_str("Comment: "),
+        }
+        write_i32_ascii(out, ev.layer);
+        out.push(',');
+    }
     ev.start.write_ass(out);
     out.push(',');
     ev.end.write_ass(out);
     out.push(',');
-    write_sanitized_csv_field(out, &ev.style);
+    write_sanitized_csv_field_cached(out, &ev.style, last_clean_style);
     out.push(',');
-    write_sanitized_csv_field(out, &ev.name);
-    out.push(',');
-    write_i32_ascii(out, ev.margin_l);
-    out.push(',');
-    write_i32_ascii(out, ev.margin_r);
-    out.push(',');
-    write_i32_ascii(out, ev.margin_v);
-    out.push(',');
-    write_sanitized_csv_field(out, &ev.effect);
-    out.push(',');
+    write_sanitized_csv_field_cached(out, &ev.name, last_clean_name);
+    if ev.margin_l == 0 && ev.margin_r == 0 && ev.margin_v == 0 && ev.effect.is_empty() {
+        out.push_str(",0,0,0,,");
+    } else {
+        out.push(',');
+        write_i32_ascii(out, ev.margin_l);
+        out.push(',');
+        write_i32_ascii(out, ev.margin_r);
+        out.push(',');
+        write_i32_ascii(out, ev.margin_v);
+        out.push(',');
+        write_sanitized_csv_field(out, &ev.effect);
+        out.push(',');
+    }
     write_sanitized_event_text(out, &ev.text);
 }
 

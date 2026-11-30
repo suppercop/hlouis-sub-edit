@@ -180,8 +180,12 @@ fn ensure_garbage_section_mut(script: &mut ScriptFile) -> &mut KeyValueSection {
     }
 }
 
-fn sanitize_single_line(s: &str) -> String {
-    s.chars().filter(|&c| !matches!(c, '\r' | '\n')).collect()
+#[inline]
+fn sanitize_single_line(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    std::borrow::Cow::Owned(s.chars().filter(|&c| !matches!(c, '\r' | '\n')).collect())
 }
 
 fn set_unique_key(sec: &mut KeyValueSection, key: &str, value: &str) {
@@ -209,8 +213,8 @@ fn sync_opt_str(sec: &mut KeyValueSection, key: &str, value: Option<&str>) {
     match value {
         Some(v) => {
             let clean = sanitize_single_line(v);
-            if sec.get(key) != Some(clean.as_str()) {
-                set_unique_key(sec, key, &clean);
+            if sec.get(key) != Some(clean.as_ref()) {
+                set_unique_key(sec, key, clean.as_ref());
             }
         }
         None => remove_key(sec, key),
@@ -367,18 +371,25 @@ pub fn resolve_project_path(script_dir: &str, stored: &str) -> String {
         return stored.to_owned();
     };
     let is_win = !root.is_empty();
-    let segs: Vec<&str> = if is_win {
-        stored.split(['/', '\\']).collect()
-    } else {
-        stored.split('/').collect()
-    };
-    for seg in segs {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                let _ = parts.pop();
+    if is_win {
+        for seg in stored.split(['/', '\\']) {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    let _ = parts.pop();
+                }
+                other => parts.push(other),
             }
-            other => parts.push(other),
+        }
+    } else {
+        for seg in stored.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    let _ = parts.pop();
+                }
+                other => parts.push(other),
+            }
         }
     }
     let sep = if root.starts_with(r"\\") || root.ends_with(':') {

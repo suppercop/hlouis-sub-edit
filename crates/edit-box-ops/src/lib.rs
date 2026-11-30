@@ -51,6 +51,7 @@ impl TextSelection {
     }
 
     /// Selection spanning `start..end` (clamped and normalized).
+    #[inline]
     #[must_use]
     pub fn clamped(start: usize, end: usize, text: &str) -> Self {
         let len = text.len();
@@ -377,23 +378,39 @@ pub fn set_font_size(text: &str, selection: TextSelection, size: f64) -> TextEdi
 
 #[inline]
 fn push_ass_bgr_hex(out: &mut String, prefix: &str, r: u8, g: u8, b: u8) {
-    const HEX: [&str; 16] = [
-        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F",
+    const HEX2: [&str; 256] = [
+        "00", "01", "02", "03", "04", "05", "06", "07", "08", "09", "0A", "0B", "0C", "0D", "0E",
+        "0F", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "1A", "1B", "1C", "1D",
+        "1E", "1F", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "2A", "2B", "2C",
+        "2D", "2E", "2F", "30", "31", "32", "33", "34", "35", "36", "37", "38", "39", "3A", "3B",
+        "3C", "3D", "3E", "3F", "40", "41", "42", "43", "44", "45", "46", "47", "48", "49", "4A",
+        "4B", "4C", "4D", "4E", "4F", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59",
+        "5A", "5B", "5C", "5D", "5E", "5F", "60", "61", "62", "63", "64", "65", "66", "67", "68",
+        "69", "6A", "6B", "6C", "6D", "6E", "6F", "70", "71", "72", "73", "74", "75", "76", "77",
+        "78", "79", "7A", "7B", "7C", "7D", "7E", "7F", "80", "81", "82", "83", "84", "85", "86",
+        "87", "88", "89", "8A", "8B", "8C", "8D", "8E", "8F", "90", "91", "92", "93", "94", "95",
+        "96", "97", "98", "99", "9A", "9B", "9C", "9D", "9E", "9F", "A0", "A1", "A2", "A3", "A4",
+        "A5", "A6", "A7", "A8", "A9", "AA", "AB", "AC", "AD", "AE", "AF", "B0", "B1", "B2", "B3",
+        "B4", "B5", "B6", "B7", "B8", "B9", "BA", "BB", "BC", "BD", "BE", "BF", "C0", "C1", "C2",
+        "C3", "C4", "C5", "C6", "C7", "C8", "C9", "CA", "CB", "CC", "CD", "CE", "CF", "D0", "D1",
+        "D2", "D3", "D4", "D5", "D6", "D7", "D8", "D9", "DA", "DB", "DC", "DD", "DE", "DF", "E0",
+        "E1", "E2", "E3", "E4", "E5", "E6", "E7", "E8", "E9", "EA", "EB", "EC", "ED", "EE", "EF",
+        "F0", "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "FA", "FB", "FC", "FD", "FE",
+        "FF",
     ];
     out.push_str(prefix);
-    out.push_str(HEX[usize::from(b >> 4)]);
-    out.push_str(HEX[usize::from(b & 0x0F)]);
-    out.push_str(HEX[usize::from(g >> 4)]);
-    out.push_str(HEX[usize::from(g & 0x0F)]);
-    out.push_str(HEX[usize::from(r >> 4)]);
-    out.push_str(HEX[usize::from(r & 0x0F)]);
-    out.push('&');
+    out.push_str(HEX2[usize::from(b)]);
+    out.push_str(HEX2[usize::from(g)]);
+    out.push_str(HEX2[usize::from(r)]);
+    #[allow(clippy::single_char_add_str)]
+    out.push_str("&");
 }
 
 /// Sets colour channel 1..=4 (`\1c`, `\2c`, `\3c`, `\4c`) formatted as `&HBBGGRR&`.
 ///
 /// # Errors
 /// Returns [`EditBoxError::InvalidColorChannel`] if `channel` is not in `1..=4`.
+#[allow(clippy::too_many_lines)]
 pub fn set_color(
     text: &str,
     selection: TextSelection,
@@ -417,22 +434,58 @@ pub fn set_color(
     let (new_text, delta_at_start) = if let Some((open_idx, close_idx)) = block_bounds {
         let block_start = open_idx + 1;
         let block_bytes = &bytes[block_start..close_idx];
-        // Fast reject: if `\<channel>c` does not appear anywhere in the block, append before `}`.
         let tag_b = tag.as_bytes();
-        let has_candidate = block_bytes.windows(3).any(|w| {
-            (w[0] == b'\\' && w[1] == tag_b[0] && w[2] == tag_b[1])
-                || (channel == 1 && w[0] == b'\\' && w[1] == b'c' && !w[2].is_ascii_alphabetic())
-        }) || (channel == 1
-            && block_bytes.len() >= 2
-            && block_bytes[block_bytes.len() - 2] == b'\\'
-            && block_bytes[block_bytes.len() - 1] == b'c');
-        if has_candidate {
+        let mut first_span: Option<(usize, usize)> = None;
+        let mut has_duplicate = false;
+        let mut paren_depth = 0u32;
+        let mut active_match_start: Option<usize> = None;
+        let len = block_bytes.len();
+        for (i, &b) in block_bytes.iter().enumerate() {
+            if b == b'\\' {
+                if paren_depth == 0 {
+                    if let Some(s) = active_match_start.take() {
+                        first_span = Some((s, block_start + i));
+                    }
+                    let rem = len - (i + 1);
+                    let is_match = (rem >= 2
+                        && block_bytes[i + 1] == tag_b[0]
+                        && block_bytes[i + 2] == tag_b[1])
+                        || (channel == 1
+                            && rem >= 1
+                            && block_bytes[i + 1] == b'c'
+                            && (rem == 1 || !block_bytes[i + 2].is_ascii_alphabetic()));
+                    if is_match {
+                        if first_span.is_none() {
+                            active_match_start = Some(block_start + i);
+                        } else {
+                            has_duplicate = true;
+                            break;
+                        }
+                    }
+                }
+            } else if b == b'(' {
+                paren_depth += 1;
+            } else if b == b')' {
+                paren_depth = paren_depth.saturating_sub(1);
+            }
+        }
+        if let Some(s) = active_match_start {
+            first_span = Some((s, close_idx));
+        }
+        if has_duplicate {
             let mut val = String::with_capacity(9);
             push_ass_bgr_hex(&mut val, "&H", r, g, b);
             let mut out = String::with_capacity(text.len() + 12);
             out.push_str(&text[..=open_idx]);
             write_block_with_tag(&mut out, &text[block_start..close_idx], tag, Some(&val));
             out.push_str(&text[close_idx..]);
+            let delta = out.len().cast_signed() - text.len().cast_signed();
+            (out, delta)
+        } else if let Some((s, e)) = first_span {
+            let mut out = String::with_capacity(text.len() - (e - s) + 12);
+            out.push_str(&text[..s]);
+            push_ass_bgr_hex(&mut out, prefix, r, g, b);
+            out.push_str(&text[e..]);
             let delta = out.len().cast_signed() - text.len().cast_signed();
             (out, delta)
         } else {
@@ -452,11 +505,20 @@ pub fn set_color(
         (out, 14isize)
     };
 
-    let selection = TextSelection::clamped(
-        sel.start.saturating_add_signed(delta_at_start),
-        sel.end.saturating_add_signed(delta_at_start),
-        &new_text,
-    );
+    let new_start = sel.start.saturating_add_signed(delta_at_start);
+    let new_end = sel.end.saturating_add_signed(delta_at_start);
+    let selection = if new_start <= new_end
+        && new_end <= new_text.len()
+        && new_text.is_char_boundary(new_start)
+        && new_text.is_char_boundary(new_end)
+    {
+        TextSelection {
+            start: new_start,
+            end: new_end,
+        }
+    } else {
+        TextSelection::clamped(new_start, new_end, &new_text)
+    };
     Ok(TextEditResult {
         text: new_text,
         selection,
@@ -498,6 +560,7 @@ pub fn set_alpha(
 ///
 /// # Errors
 /// Returns [`EditBoxError::InvalidAlignment`] if `alignment` is not in `1..=9`.
+#[allow(clippy::too_many_lines)]
 pub fn set_alignment(
     text: &str,
     selection: TextSelection,
@@ -543,6 +606,9 @@ pub fn set_alignment(
             if raw.starts_with(b"an") && (raw.len() == 2 || !raw[2].is_ascii_alphabetic()) {
                 if first_span.is_none() {
                     first_span = Some((start, j));
+                    if !bytes[j..close_idx].windows(3).any(|w| w == b"\\an") {
+                        break;
+                    }
                 } else {
                     has_duplicate = true;
                     break;
@@ -588,17 +654,21 @@ pub fn set_alignment(
         (out, 6isize, 0usize)
     };
 
-    let new_start = if sel.start >= insert_pos {
-        sel.start.saturating_add_signed(delta)
+    let selection = if delta == 0 {
+        sel
     } else {
-        sel.start
+        let new_start = if sel.start >= insert_pos {
+            sel.start.saturating_add_signed(delta)
+        } else {
+            sel.start
+        };
+        let new_end = if sel.end >= insert_pos {
+            sel.end.saturating_add_signed(delta)
+        } else {
+            sel.end
+        };
+        TextSelection::clamped(new_start, new_end, &new_text)
     };
-    let new_end = if sel.end >= insert_pos {
-        sel.end.saturating_add_signed(delta)
-    } else {
-        sel.end
-    };
-    let selection = TextSelection::clamped(new_start, new_end, &new_text);
     Ok(TextEditResult {
         text: new_text,
         selection,

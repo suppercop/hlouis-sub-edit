@@ -1458,6 +1458,8 @@ pub struct CommandRegistry {
     by_id: HashMap<&'static str, &'static CommandMeta>,
     /// Flat per-context lookup tables (`10` contexts) indexed by `KeyChord` for sub-50ns dispatch.
     bindings: [HashMap<KeyChord, Cow<'static, str>>; 10],
+    /// Pre-resolved effective lookup tables (`Always -> context -> Default`) for O(1) single-map lookup.
+    effective: [HashMap<KeyChord, Cow<'static, str>>; 10],
     /// Tracks multi-bound chords for conflict reporting.
     conflicts: Vec<HotkeyConflict>,
 }
@@ -1493,6 +1495,7 @@ impl CommandRegistry {
                     HashMap::with_capacity(cap)
                 }
             }),
+            effective: std::array::from_fn(|_| HashMap::new()),
             conflicts: Vec::new(),
         };
         reg.load_default_hotkeys();
@@ -1530,6 +1533,7 @@ impl CommandRegistry {
             }
         }
         table.insert(chord, Cow::Owned(command_id.to_owned()));
+        self.sync_effective_chord(chord);
     }
 
     /// Applies user hotkey overrides imported by `aegisub-config`.
@@ -1567,28 +1571,20 @@ impl CommandRegistry {
     #[inline]
     #[must_use]
     pub fn lookup(&self, context: HotkeyContext, chord: KeyChord) -> Option<&str> {
-        if let Some(cmd) = self.bindings[HotkeyContext::Always as usize].get(&chord) {
-            return Some(cmd.as_ref());
-        }
-        if context != HotkeyContext::Always
-            && let Some(cmd) = self.bindings[context as usize].get(&chord)
-        {
-            return Some(cmd.as_ref());
-        }
-        if context != HotkeyContext::Default
-            && context != HotkeyContext::Always
-            && let Some(cmd) = self.bindings[HotkeyContext::Default as usize].get(&chord)
-        {
-            return Some(cmd.as_ref());
-        }
-        None
+        self.effective[context as usize]
+            .get(&chord)
+            .map(Cow::as_ref)
     }
 
     /// Removes the binding for `chord` in `context` (if any).
     pub fn unbind(&mut self, context: HotkeyContext, chord: KeyChord) -> bool {
         self.conflicts
             .retain(|c| !(c.context == context && c.chord == chord));
-        self.bindings[context as usize].remove(&chord).is_some()
+        let removed = self.bindings[context as usize].remove(&chord).is_some();
+        if removed {
+            self.sync_effective_chord(chord);
+        }
+        removed
     }
 
     /// Clears all custom bindings and restores the default Aegisub hotkey table.
@@ -1596,8 +1592,59 @@ impl CommandRegistry {
         for table in &mut self.bindings {
             table.clear();
         }
+        for table in &mut self.effective {
+            table.clear();
+        }
         self.conflicts.clear();
         self.load_default_hotkeys();
+    }
+
+    fn sync_effective_chord(&mut self, chord: KeyChord) {
+        let always = self.bindings[HotkeyContext::Always as usize]
+            .get(&chord)
+            .cloned();
+        let default = self.bindings[HotkeyContext::Default as usize]
+            .get(&chord)
+            .cloned();
+        for ctx_idx in 0..self.effective.len() {
+            let resolved = if ctx_idx == HotkeyContext::Always as usize {
+                always.clone()
+            } else if let Some(ref a) = always {
+                Some(a.clone())
+            } else if let Some(c) = self.bindings[ctx_idx].get(&chord) {
+                Some(c.clone())
+            } else {
+                default.clone()
+            };
+            if let Some(cmd) = resolved {
+                self.effective[ctx_idx].insert(chord, cmd);
+            } else {
+                self.effective[ctx_idx].remove(&chord);
+            }
+        }
+    }
+
+    fn rebuild_effective(&mut self) {
+        for table in &mut self.effective {
+            table.clear();
+        }
+        let always_idx = HotkeyContext::Always as usize;
+        let default_idx = HotkeyContext::Default as usize;
+        for ctx_idx in 0..self.effective.len() {
+            if ctx_idx != always_idx {
+                for (&k, v) in &self.bindings[default_idx] {
+                    self.effective[ctx_idx].insert(k, v.clone());
+                }
+                if ctx_idx != default_idx {
+                    for (&k, v) in &self.bindings[ctx_idx] {
+                        self.effective[ctx_idx].insert(k, v.clone());
+                    }
+                }
+            }
+            for (&k, v) in &self.bindings[always_idx] {
+                self.effective[ctx_idx].insert(k, v.clone());
+            }
+        }
     }
 
     /// Returns all `(KeyChord, command_id)` bindings registered in `context`.
@@ -2027,6 +2074,7 @@ impl CommandRegistry {
         for &(ctx, chord, cmd) in DEFAULTS {
             self.bindings[ctx as usize].insert(chord, Cow::Borrowed(cmd));
         }
+        self.rebuild_effective();
     }
 }
 

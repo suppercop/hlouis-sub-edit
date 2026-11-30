@@ -161,11 +161,24 @@ $baseManifestMap = @{}
 $baseBinStash = $null
 
 try {
+    $crateTimesSec = @{}
     if ($IsMain) {
         foreach ($item in $curManifest.executables) {
             Write-Host "Running main bench: $($item.crate) :: $($item.target)"
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
             Invoke-BenchExe -ExePath $item.exe -Baseline "main" -CriterionHome $criterionDir
+            $sw.Stop()
+            if (-not $crateTimesSec.ContainsKey($item.crate)) {
+                $crateTimesSec[$item.crate] = 0.0
+            }
+            $crateTimesSec[$item.crate] = [double]$crateTimesSec[$item.crate] + $sw.Elapsed.TotalSeconds
         }
+
+        $orderedCrateTimes = [ordered]@{}
+        foreach ($k in ($crateTimesSec.Keys | Sort-Object)) {
+            $orderedCrateTimes[$k] = [Math]::Round([double]$crateTimesSec[$k], 3)
+        }
+        $orderedCrateTimes | ConvertTo-Json -Depth 3 | Set-Content -Path (Join-Path $OutDir "crate-times.json") -Encoding UTF8
 
         $failedPath = Join-Path $OutDir "failed.json"
         for ($attempt = 1; $attempt -le 2; $attempt++) {
@@ -234,6 +247,7 @@ try {
                 shard      = $ShardId
                 benchmarks = $stagedBenchmarks
             } | ConvertTo-Json -Depth 5 | Set-Content -Path (Join-Path $StageMainCacheDir "manifest.json") -Encoding UTF8
+            $orderedCrateTimes | ConvertTo-Json -Depth 3 | Set-Content -Path (Join-Path $StageMainCacheDir "crate-times.json") -Encoding UTF8
         }
     } else {
         # PR mode: restore cached main baseline + bench exes if available, else fall back to base worktree.
@@ -352,8 +366,20 @@ try {
         # Run PR benches.
         foreach ($item in $curManifest.executables) {
             Write-Host "Running PR bench: $($item.crate) :: $($item.target)"
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
             Invoke-BenchExe -ExePath $item.exe -Baseline "pr" -CriterionHome $criterionDir
+            $sw.Stop()
+            if (-not $crateTimesSec.ContainsKey($item.crate)) {
+                $crateTimesSec[$item.crate] = 0.0
+            }
+            $crateTimesSec[$item.crate] = [double]$crateTimesSec[$item.crate] + $sw.Elapsed.TotalSeconds
         }
+
+        $orderedCrateTimes = [ordered]@{}
+        foreach ($k in ($crateTimesSec.Keys | Sort-Object)) {
+            $orderedCrateTimes[$k] = [Math]::Round([double]$crateTimesSec[$k], 3)
+        }
+        $orderedCrateTimes | ConvertTo-Json -Depth 3 | Set-Content -Path (Join-Path $OutDir "crate-times.json") -Encoding UTF8
 
         # Compare and retry ONLY breached benches on both base & PR exes on this exact runner.
         $failedPath = Join-Path $OutDir "failed.json"

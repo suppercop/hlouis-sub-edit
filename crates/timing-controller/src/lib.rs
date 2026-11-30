@@ -134,10 +134,12 @@ pub fn threshold_ms_from_px(distance_px: f32, ms_per_px: f64) -> i64 {
 #[derive(Debug, Default, Clone)]
 pub struct SnapIndex {
     keyframe_ms: Vec<i64>,
-    /// Sorted `(timestamp_ms, owner_line_index)` entries. `owner_line_index` is `Some(i)` when
-    /// only line `i` owns that boundary timestamp, or `None` when multiple lines share it (or when
+    /// Sorted unique line-boundary timestamps (ms) kept dense (8 B/entry) for cache-friendly
+    /// binary search.
+    line_boundary_ms: Vec<i64>,
+    /// Parallel sole-owner line index per boundary (`usize::MAX` when shared by multiple lines or
     /// built via [`Self::from_raw`]).
-    line_boundary_ms: Vec<(i64, Option<usize>)>,
+    line_boundary_owner: Vec<usize>,
 }
 
 impl SnapIndex {
@@ -158,23 +160,28 @@ impl SnapIndex {
         }
         raw_bounds.sort_unstable_by_key(|&(ms, _)| ms);
 
-        let mut bounds: Vec<(i64, Option<usize>)> = Vec::with_capacity(raw_bounds.len());
+        let mut bounds: Vec<i64> = Vec::with_capacity(raw_bounds.len());
+        let mut owners: Vec<usize> = Vec::with_capacity(raw_bounds.len());
         for (ms, idx) in raw_bounds {
-            if let Some(last) = bounds.last_mut()
-                && last.0 == ms
+            if let Some(&last_ms) = bounds.last()
+                && last_ms == ms
             {
-                if last.1 != Some(idx) {
+                if let Some(last_owner) = owners.last_mut()
+                    && *last_owner != idx
+                {
                     // Shared by multiple lines -> stays eligible even when one of them is active.
-                    last.1 = None;
+                    *last_owner = usize::MAX;
                 }
             } else {
-                bounds.push((ms, Some(idx)));
+                bounds.push(ms);
+                owners.push(idx);
             }
         }
 
         Self {
             keyframe_ms: kf,
             line_boundary_ms: bounds,
+            line_boundary_owner: owners,
         }
     }
 
@@ -185,9 +192,11 @@ impl SnapIndex {
         keyframe_ms.dedup();
         line_boundary_ms.sort_unstable();
         line_boundary_ms.dedup();
+        let owners = vec![usize::MAX; line_boundary_ms.len()];
         Self {
             keyframe_ms,
-            line_boundary_ms: line_boundary_ms.into_iter().map(|ms| (ms, None)).collect(),
+            line_boundary_ms,
+            line_boundary_owner: owners,
         }
     }
 
@@ -229,18 +238,20 @@ impl SnapIndex {
             return None;
         }
         let max_d = threshold_ms.cast_unsigned();
-        let pos = self
-            .line_boundary_ms
-            .partition_point(|&(t, _)| t < target_ms);
+        let pos = self.line_boundary_ms.partition_point(|&t| t < target_ms);
+        let excl = exclude_line.unwrap_or(usize::MAX);
         let mut best: Option<(u64, i64)> = None;
 
         // Scan rightward skipping at most entries owned solely by `exclude_line`.
-        for &(right, owner) in &self.line_boundary_ms[pos..] {
+        let mut i = pos;
+        while i < self.line_boundary_ms.len() {
+            let right = self.line_boundary_ms[i];
             let d = right.abs_diff(target_ms);
             if d > max_d {
                 break;
             }
-            if exclude_line.is_some() && owner == exclude_line {
+            if excl != usize::MAX && self.line_boundary_owner[i] == excl {
+                i += 1;
                 continue;
             }
             best = Some((d, right));
@@ -248,12 +259,15 @@ impl SnapIndex {
         }
 
         // Scan leftward skipping entries owned solely by `exclude_line`.
-        for &(left, owner) in self.line_boundary_ms[..pos].iter().rev() {
+        let mut j = pos;
+        while j > 0 {
+            j -= 1;
+            let left = self.line_boundary_ms[j];
             let d = target_ms.abs_diff(left);
             if d > max_d {
                 break;
             }
-            if exclude_line.is_some() && owner == exclude_line {
+            if excl != usize::MAX && self.line_boundary_owner[j] == excl {
                 continue;
             }
             if best.is_none_or(|(bd, _)| d < bd) {

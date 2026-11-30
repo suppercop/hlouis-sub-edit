@@ -32,6 +32,139 @@ pub enum ContinuousMode {
     ChangeEnd,
 }
 
+/// Precomputed exact reciprocal-multiply CFR converter (avoids 64-bit hardware `div` per event).
+#[derive(Clone, Copy)]
+struct FastCfr {
+    num: u64,
+    den_1000: u64,
+    half_num: u64,
+    num_recip: u128,
+    num_shift: u32,
+    den1000_recip: u128,
+    den1000_shift: u32,
+}
+
+impl FastCfr {
+    #[inline]
+    fn from_timecodes(tc: &Timecodes) -> Option<Self> {
+        let Timecodes::Cfr { num, den } = *tc else {
+            return None;
+        };
+        if num == 0 || den == 0 || num > 1_000_000_000 || den > 1_000_000 {
+            return None;
+        }
+        let den_1000 = den * 1_000;
+        let (num_recip, num_shift) = Self::recip(num);
+        let (den1000_recip, den1000_shift) = Self::recip(den_1000);
+        Some(Self {
+            num,
+            den_1000,
+            half_num: num / 2,
+            num_recip,
+            num_shift,
+            den1000_recip,
+            den1000_shift,
+        })
+    }
+
+    #[inline]
+    const fn recip(d: u64) -> (u128, u32) {
+        let k = 64 - d.leading_zeros();
+        let shift = 63 + k;
+        let m = (1u128 << shift).div_ceil(d as u128);
+        (m, shift)
+    }
+
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    fn exact_ms(self, frame: u64) -> i64 {
+        let numerator = frame * self.den_1000 + self.half_num;
+        ((u128::from(numerator) * self.num_recip) >> self.num_shift) as i64
+    }
+
+    #[inline]
+    fn frame_to_time_cs(self, frame: u32, kind: TimeType) -> u32 {
+        let ms = match kind {
+            TimeType::Exact => self.exact_ms(u64::from(frame)),
+            TimeType::Start => {
+                if frame == 0 {
+                    0
+                } else {
+                    let prev = self.exact_ms(u64::from(frame - 1));
+                    let cur = self.exact_ms(u64::from(frame));
+                    i64::midpoint(prev, cur)
+                }
+            }
+            TimeType::End => {
+                let cur = self.exact_ms(u64::from(frame));
+                let next = self.exact_ms(u64::from(frame) + 1);
+                i64::midpoint(cur, next)
+            }
+        };
+        let cs = ms.max(0).saturating_add(5) / 10;
+        u32::try_from(cs).unwrap_or(u32::MAX)
+    }
+
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    fn time_cs_to_frame(self, time_cs: u32, kind: TimeType) -> u32 {
+        let millis = i64::from(time_cs) * 10;
+        let ms_u64 = millis.cast_unsigned();
+        let approx =
+            ((u128::from(ms_u64 * self.num) * self.den1000_recip) >> self.den1000_shift) as u64;
+        let mut frame = u32::try_from(approx).unwrap_or(u32::MAX);
+        match kind {
+            TimeType::Exact => {
+                while frame < u32::MAX && self.exact_ms(u64::from(frame) + 1) <= millis {
+                    frame += 1;
+                }
+                while frame > 0 && self.exact_ms(u64::from(frame)) > millis {
+                    frame -= 1;
+                }
+                frame
+            }
+            TimeType::Start => {
+                while frame < u32::MAX && self.exact_ms(u64::from(frame)) < millis {
+                    frame += 1;
+                }
+                while frame > 0 && self.exact_ms(u64::from(frame - 1)) >= millis {
+                    frame -= 1;
+                }
+                frame
+            }
+            TimeType::End => {
+                if millis <= 0 {
+                    return 0;
+                }
+                while frame < u32::MAX && self.exact_ms(u64::from(frame) + 1) < millis {
+                    frame += 1;
+                }
+                while frame > 0 && self.exact_ms(u64::from(frame)) >= millis {
+                    frame -= 1;
+                }
+                frame
+            }
+        }
+    }
+}
+
+#[inline]
+fn map_event_times_fast(
+    old_start: AssTime,
+    old_end: AssTime,
+    input: FastCfr,
+    output: FastCfr,
+) -> (AssTime, AssTime) {
+    let f_start = input.time_cs_to_frame(old_start.as_cs(), TimeType::Start);
+    let new_start = AssTime::from_cs(output.frame_to_time_cs(f_start, TimeType::Start));
+    if old_end <= old_start || old_end.as_cs() == 0 {
+        return (new_start, new_start);
+    }
+    let f_end = input.time_cs_to_frame(old_end.as_cs(), TimeType::End);
+    let new_end = AssTime::from_cs(output.frame_to_time_cs(f_end, TimeType::End)).max(new_start);
+    (new_start, new_end)
+}
+
 #[inline]
 fn map_event_times(
     old_start: AssTime,
@@ -68,10 +201,18 @@ pub fn transform_framerate_in_place(
         .ok_or(FrameToolsError::MissingEventsSection)?;
     let mut changed = 0usize;
 
+    let fast_pair = FastCfr::from_timecodes(input).zip(FastCfr::from_timecodes(output));
     for ev in sec.events_mut() {
         let old_start = ev.start();
         let old_end = ev.end();
-        let (new_start, new_end) = map_event_times(old_start, old_end, input, output);
+        let (new_start, new_end) = if let Some((fi, fo)) = fast_pair
+            && old_start.as_cs() <= 1_000_000_000
+            && old_end.as_cs() <= 1_000_000_000
+        {
+            map_event_times_fast(old_start, old_end, fi, fo)
+        } else {
+            map_event_times(old_start, old_end, input, output)
+        };
 
         let new_text = transform_text_time_tags(
             ev.text(),
@@ -172,6 +313,22 @@ pub fn snap_to_video_frames_in_place(
                     changed += 1;
                 }
                 sel_cursor += 1;
+            }
+        }
+    } else if let Some(fc) = FastCfr::from_timecodes(timecodes) {
+        for ev in sec.events_mut() {
+            let old_s = ev.start();
+            let old_e = ev.end();
+            let (new_s, new_e) = if old_s.as_cs() <= 1_000_000_000 && old_e.as_cs() <= 1_000_000_000
+            {
+                map_event_times_fast(old_s, old_e, fc, fc)
+            } else {
+                map_event_times(old_s, old_e, timecodes, timecodes)
+            };
+            if new_s != old_s || new_e != old_e {
+                ev.set_start(new_s);
+                ev.set_end(new_e);
+                changed += 1;
             }
         }
     } else {

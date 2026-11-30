@@ -593,6 +593,7 @@ impl FfmsVideo {
 
 /// Copies a decoded RGBA8 plane (`src` with byte stride `linesize`) into a tightly packed
 /// `width * height * 4` buffer `out_rgba`, reusing `out_rgba`'s existing allocation when sized.
+#[inline]
 pub fn copy_rgba_plane(
     src: &[u8],
     linesize: usize,
@@ -618,14 +619,17 @@ pub fn copy_rgba_plane(
         return Err(MediaError::InvalidMetadata);
     }
 
-    out_rgba.resize(total_bytes, 0);
+    if out_rgba.len() != total_bytes {
+        out_rgba.resize(total_bytes, 0);
+    }
     if linesize == row_bytes {
         out_rgba.copy_from_slice(&src[..total_bytes]);
     } else {
-        for y in 0..height_usize {
-            let src_row = &src[y * linesize..y * linesize + row_bytes];
-            let dst_row = &mut out_rgba[y * row_bytes..(y + 1) * row_bytes];
-            dst_row.copy_from_slice(src_row);
+        for (dst_row, src_row) in out_rgba
+            .chunks_exact_mut(row_bytes)
+            .zip(src.chunks(linesize))
+        {
+            dst_row.copy_from_slice(&src_row[..row_bytes]);
         }
     }
     Ok(())
@@ -688,6 +692,31 @@ mod tests {
         assert_eq!(pts_to_ms_rounded(i64::MIN, 1001, 24), 0);
         assert_eq!(pts_to_ms_rounded(10, 1001, 0), 0);
         assert_eq!(pts_to_ms_rounded(10, 1001, -24), 0);
+    }
+
+    #[test]
+    fn copy_rgba_plane_handles_padded_unpadded_and_invalid_inputs() {
+        let mut dst = Vec::new();
+        // Padded 2x2 frame (stride 12, row_bytes 8, exact required_src = 20).
+        let src: Vec<u8> = (0u8..20).collect();
+        copy_rgba_plane(&src, 12, 2, 2, &mut dst).expect("padded copy");
+        assert_eq!(
+            dst,
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 17, 18, 19]
+        );
+        // Unpadded 2x2 frame reusing existing allocation.
+        let tight: Vec<u8> = (10u8..26).collect();
+        copy_rgba_plane(&tight, 8, 2, 2, &mut dst).expect("tight copy");
+        assert_eq!(dst, tight);
+        // Invalid dimensions / short buffer rejected.
+        assert!(matches!(
+            copy_rgba_plane(&src, 12, 0, 2, &mut dst),
+            Err(MediaError::InvalidMetadata)
+        ));
+        assert!(matches!(
+            copy_rgba_plane(&src[..19], 12, 2, 2, &mut dst),
+            Err(MediaError::InvalidMetadata)
+        ));
     }
 
     #[test]
