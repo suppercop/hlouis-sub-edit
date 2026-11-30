@@ -123,6 +123,7 @@ pub fn load_decoded_subtitle(
         app.transport.invalidate();
         app.stage1_tracker.reset_lines();
         app.pending_reconcile = None;
+        app.release_session_lock();
         app.current_path = None;
         let stem = path
             .file_stem()
@@ -142,6 +143,7 @@ pub fn load_decoded_subtitle(
     if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
         name.clone_into(&mut app.shell.script_name);
     }
+    app.acquire_session_lock_for_current_doc();
     app.sync_ui_from_doc();
     Ok(())
 }

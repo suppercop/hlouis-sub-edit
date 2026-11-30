@@ -303,6 +303,202 @@ fn is_probable_foreign_name(word: &str) -> bool {
     !is_valid_vietnamese_syllable(word)
 }
 
+/// Returns `true` if `word` looks like romanised Japanese (Hepburn/Kunrei), Chinese (Pinyin),
+/// or Korean (Revised Romanization) so foreign character names like `"Naozumi"`,
+/// `"KUROSAKA"`, `"Nagi"`, `"Touko"`, `"Seojun"`, and `"Xiaoming"` are not flagged in `Auto` mode.
+#[must_use]
+fn looks_like_cjk_romanization(word: &str) -> bool {
+    if !word.is_ascii() || word.len() < 2 {
+        return false;
+    }
+    let lower = word.to_ascii_lowercase();
+    let b = lower.as_bytes();
+    is_japanese_romaji(b) || is_chinese_pinyin(b) || is_korean_romanization(b)
+}
+
+fn is_japanese_romaji(s: &[u8]) -> bool {
+    const VOWELS: &[u8] = b"aiueo";
+    const ONSETS: &[&[u8]] = &[
+        b"sh", b"ch", b"ts", b"ky", b"sy", b"ty", b"ny", b"hy", b"my", b"ry", b"gy", b"zy", b"jy",
+        b"by", b"py", b"dz", b"k", b"s", b"t", b"n", b"h", b"m", b"y", b"r", b"w", b"g", b"z",
+        b"j", b"d", b"b", b"f",
+    ];
+
+    let mut i = 0usize;
+    let mut morae = 0usize;
+    let mut prev_was_n = false;
+    while i < s.len() {
+        // Geminate consonant (sokuon): kk, ss, tt, pp, cch, tch (never word-initial).
+        if i > 0
+            && i + 1 < s.len()
+            && ((s[i] == b't' && s[i..].starts_with(b"tch"))
+                || (s[i] == s[i + 1] && matches!(s[i], b'k' | b's' | b't' | b'p' | b'c')))
+        {
+            i += 1;
+        }
+
+        // Allow 'p' onset after 'n' or geminate 'pp' (e.g. "Shinpei", "Teppei", "Sapporo"),
+        // avoiding false positives on English typos like "Seperate".
+        if s[i] == b'p' && (prev_was_n || (i > 0 && s[i - 1] == b'p')) {
+            i += 1;
+            if i < s.len() && s[i] == b'y' {
+                i += 1;
+            }
+            if i >= s.len() || !VOWELS.contains(&s[i]) {
+                return false;
+            }
+            i += 1;
+            morae += 1;
+            prev_was_n = false;
+            continue;
+        }
+
+        // Syllabic 'n' (before consonant or at word end, never word-initial).
+        if s[i] == b'n'
+            && i > 0
+            && (i + 1 == s.len() || !VOWELS.contains(&s[i + 1]) && s[i + 1] != b'y')
+        {
+            i += 1;
+            morae += 1;
+            prev_was_n = true;
+            continue;
+        }
+
+        // Bare vowel mora.
+        if VOWELS.contains(&s[i]) {
+            i += 1;
+            morae += 1;
+            prev_was_n = false;
+            continue;
+        }
+
+        // Consonant onset + vowel.
+        let mut matched = None;
+        for &onset in ONSETS {
+            if s[i..].starts_with(onset) {
+                matched = Some(onset.len());
+                break;
+            }
+        }
+        let Some(olen) = matched else {
+            return false;
+        };
+        i += olen;
+        if i >= s.len() || !VOWELS.contains(&s[i]) {
+            return false;
+        }
+        i += 1;
+        morae += 1;
+        prev_was_n = false;
+    }
+    morae >= 2
+}
+
+fn is_chinese_pinyin(s: &[u8]) -> bool {
+    // Only match multi-syllable or distinctive Pinyin forms (zh/x/q initials or -ng/-ao/-ou/-ei/-ia/-ie/-iu/-ua/-uo finals).
+    const INITIALS: &[&[u8]] = &[
+        b"zh", b"ch", b"sh", b"b", b"p", b"m", b"f", b"d", b"t", b"n", b"l", b"g", b"k", b"h",
+        b"j", b"q", b"x", b"r", b"z", b"c", b"s", b"y", b"w", b"",
+    ];
+    const FINALS: &[&[u8]] = &[
+        b"iang", b"iong", b"uang", b"ueng", b"ang", b"eng", b"ing", b"ong", b"ian", b"iao", b"uan",
+        b"uai", b"ai", b"ei", b"ao", b"ou", b"an", b"en", b"in", b"un", b"ia", b"ie", b"iu", b"ua",
+        b"uo", b"ui", b"ue", b"er", b"a", b"o", b"e", b"i", b"u", b"v",
+    ];
+
+    fn parse(s: &[u8], depth: usize, has_marker: bool) -> bool {
+        if s.is_empty() {
+            return depth >= 2 && has_marker;
+        }
+        if depth >= 3 {
+            return false;
+        }
+        for &init in INITIALS {
+            if let Some(after_init) = s.strip_prefix(init) {
+                for &fin in FINALS {
+                    if let Some(rest) = after_init.strip_prefix(fin) {
+                        let marker = has_marker
+                            || matches!(init, b"zh" | b"q" | b"x")
+                            || matches!(
+                                fin,
+                                b"iang"
+                                    | b"iong"
+                                    | b"uang"
+                                    | b"ang"
+                                    | b"eng"
+                                    | b"ong"
+                                    | b"iao"
+                                    | b"ao"
+                                    | b"ou"
+                                    | b"ei"
+                                    | b"uo"
+                                    | b"ue"
+                                    | b"iu"
+                            );
+                        if parse(rest, depth + 1, marker) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    parse(s, 0, false)
+}
+
+fn is_korean_romanization(s: &[u8]) -> bool {
+    const ONSETS: &[&[u8]] = &[
+        b"ch", b"kk", b"tt", b"pp", b"ss", b"jj", b"ng", b"g", b"k", b"n", b"d", b"t", b"r", b"l",
+        b"m", b"b", b"p", b"s", b"j", b"h", b"",
+    ];
+    const VOWELS: &[&[u8]] = &[
+        b"yeo", b"wae", b"yae", b"eo", b"eu", b"ae", b"oe", b"ui", b"ya", b"ye", b"yo", b"yu",
+        b"wa", b"wo", b"we", b"wi", b"oo", b"a", b"e", b"i", b"o", b"u",
+    ];
+    const CODAS: &[&[u8]] = &[b"ng", b"k", b"n", b"t", b"l", b"m", b"p", b""];
+
+    fn parse(s: &[u8], depth: usize) -> bool {
+        if s.is_empty() {
+            return depth >= 2;
+        }
+        if depth >= 3 {
+            return false;
+        }
+        for &init in ONSETS {
+            if let Some(after_init) = s.strip_prefix(init) {
+                for &v in VOWELS {
+                    if let Some(after_v) = after_init.strip_prefix(v) {
+                        for &coda in CODAS {
+                            if let Some(rest) = after_v.strip_prefix(coda)
+                                && parse(rest, depth + 1)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    // Require at least one distinctive Korean romanization digraph (eo, eu, yeo, ae, oe, ui, oo, hy)
+    // and valid Korean syllable structure so English typos are never misclassified as Korean.
+    let has_korean_marker = s.windows(2).any(|w| {
+        matches!(
+            w,
+            b"eo" | b"eu" | b"ae" | b"oe" | b"ui" | b"hy" | b"ji" | b"ju"
+        )
+    });
+    if !has_korean_marker {
+        return false;
+    }
+
+    parse(s, 0)
+}
+
 /// Synchronous spell checker holding loaded Hunspell dictionaries, per-user words, per-script
 /// ignored words, and per-file character/proper names.
 static BUNDLED_DICTS: OnceLock<(Arc<HunspellDict>, Arc<HunspellDict>)> = OnceLock::new();
@@ -482,6 +678,31 @@ impl SpellChecker {
         false
     }
 
+    /// In `Auto` mode, decides whether a capitalised unknown word is a typo (returns `Some(suggestions)`)
+    /// or should be skipped as a foreign/proper name (`None`).
+    fn classify_auto_capitalized_unknown(
+        &self,
+        word: &str,
+        suggest_dict_key: Option<&str>,
+        max_suggestions: usize,
+    ) -> Option<Vec<String>> {
+        if looks_like_cjk_romanization(word) {
+            return None;
+        }
+        let probe_limit = max_suggestions.max(1);
+        let close = suggest_dict_key
+            .and_then(|k| self.dicts.get(&k.to_ascii_lowercase()))
+            .map_or_default(|d| d.suggest(word, probe_limit));
+        if close.is_empty() {
+            return None;
+        }
+        Some(if max_suggestions > 0 {
+            close
+        } else {
+            Vec::new()
+        })
+    }
+
     /// Checks a single ASS dialogue line and returns misspelled spans.
     ///
     /// Strictly returns an empty `Vec` when no dictionary is loaded for the target language
@@ -509,15 +730,11 @@ impl SpellChecker {
         };
 
         let mut errors = Vec::new();
-        // Owner trial 4 (p9_2): in Auto as well as Vi, a capitalised word that looks like a foreign
-        // character name ("Naozumi", "KUROSAKA NAOZUMI") is not flagged, even on lines without
-        // Vietnamese diacritics. En mode still flags capitalised typos.
-        let check_foreign_names = matches!(lang, SpellLanguage::Vi | SpellLanguage::Auto);
         for tok in tokens {
             if self.is_in_custom_lists(tok.text) {
                 continue;
             }
-            if check_foreign_names && is_probable_foreign_name(tok.text) {
+            if *lang == SpellLanguage::Vi && is_probable_foreign_name(tok.text) {
                 continue;
             }
             let (is_ok, suggest_dict_key) = match lang {
@@ -570,13 +787,23 @@ impl SpellChecker {
             };
 
             if !is_ok {
-                let suggestions = if max_suggestions > 0 {
-                    suggest_dict_key
-                        .and_then(|k| self.dicts.get(&k.to_ascii_lowercase()))
-                        .map_or_default(|d| d.suggest(tok.text, max_suggestions))
-                } else {
-                    Vec::new()
-                };
+                let suggestions =
+                    if *lang == SpellLanguage::Auto && is_probable_foreign_name(tok.text) {
+                        let Some(s) = self.classify_auto_capitalized_unknown(
+                            tok.text,
+                            suggest_dict_key,
+                            max_suggestions,
+                        ) else {
+                            continue;
+                        };
+                        s
+                    } else if max_suggestions > 0 {
+                        suggest_dict_key
+                            .and_then(|k| self.dicts.get(&k.to_ascii_lowercase()))
+                            .map_or_default(|d| d.suggest(tok.text, max_suggestions))
+                    } else {
+                        Vec::new()
+                    };
                 errors.push(MisspelledSpan {
                     start: tok.start,
                     end: tok.end,
@@ -1173,11 +1400,40 @@ mod tests {
     #[test]
     fn capitalized_typos_cjk_skip_and_bare_p_drawing_reset() {
         let checker = SpellChecker::with_bundled();
-        // Capitalized English typo in En mode must be flagged (Auto/Vi keep the owner's
-        // foreign-name skip, see app-core tests/owner_trial_4.rs p9_2).
+        // Capitalized English typos in BOTH Auto and En mode must be flagged.
+        let auto_sub = checker.check_line("Subtitl is wrong.", &SpellLanguage::Auto, 5);
+        assert_eq!(
+            auto_sub.len(),
+            1,
+            "expected Subtitl flagged in Auto: {auto_sub:?}"
+        );
+        assert_eq!(auto_sub[0].word, "Subtitl");
+
+        let auto_rec = checker.check_line("Recieve the package.", &SpellLanguage::Auto, 5);
+        assert_eq!(
+            auto_rec.len(),
+            1,
+            "expected Recieve flagged in Auto: {auto_rec:?}"
+        );
+        assert_eq!(auto_rec[0].word, "Recieve");
+
         let en_errs = checker.check_line("Subtitl is wrong.", &SpellLanguage::En, 5);
         assert_eq!(en_errs.len(), 1);
         assert_eq!(en_errs[0].word, "Subtitl");
+
+        // Romanised Japanese/Korean/Chinese character names remain skipped in Auto mode.
+        for name_line in [
+            "Naozumi...",
+            r"{\fs50\pos(557,506)}KUROSAKA NAOZUMI",
+            "Nagi and Touko met Haruka.",
+            "Seojun called Xiaoming.",
+        ] {
+            let errs = checker.check_line(name_line, &SpellLanguage::Auto, 5);
+            assert!(
+                errs.is_empty(),
+                "foreign name line `{name_line}` must not be flagged in Auto: {errs:?}"
+            );
+        }
 
         // Capitalized Vietnamese typo with diacritics must be flagged.
         let vi_errs = checker.check_line("Đầux rồi.", &SpellLanguage::Vi, 5);

@@ -105,6 +105,9 @@ pub struct EditorApp {
     autosave_worker_cfg: Option<(PathBuf, usize)>,
     autosave_in_flight: usize,
     autosave_enqueued_commit: Option<u64>,
+    session_lock: Option<autosave::SessionLock>,
+    /// Non-blocking notice shown when the currently open file is also open in another window.
+    pub open_in_other_window_notice: Option<String>,
     pub settings_path: Option<PathBuf>,
     pub clipboard: String,
     pub close_prompt_open: bool,
@@ -174,6 +177,8 @@ impl EditorApp {
             autosave_worker_cfg: None,
             autosave_in_flight: 0,
             autosave_enqueued_commit: None,
+            session_lock: None,
+            open_in_other_window_notice: None,
             settings_path: None,
             clipboard: String::new(),
             close_prompt_open: false,
@@ -225,6 +230,8 @@ impl EditorApp {
             autosave_worker_cfg: None,
             autosave_in_flight: 0,
             autosave_enqueued_commit: None,
+            session_lock: None,
+            open_in_other_window_notice: None,
             settings_path: None,
             clipboard: String::new(),
             close_prompt_open: false,
@@ -268,6 +275,7 @@ impl EditorApp {
         self.transport.invalidate();
         self.stage1_tracker.reset_lines();
         self.pending_reconcile = None;
+        self.release_session_lock();
         self.current_path = None;
         self.close_confirmed = false;
         "Untitled.ass".clone_into(&mut self.shell.script_name);
@@ -380,9 +388,13 @@ impl EditorApp {
             .doc
             .save_as(dest)
             .map_err(|e| AppError::Document(e.to_string()))?;
+        let path_changed = self.current_path.as_deref() != Some(dest);
         self.current_path = Some(dest.to_path_buf());
         if let Some(name) = dest.file_name().and_then(|s| s.to_str()) {
             name.clone_into(&mut self.shell.script_name);
+        }
+        if path_changed || self.session_lock.is_none() {
+            self.acquire_session_lock_for_current_doc();
         }
         Ok(())
     }
@@ -443,6 +455,48 @@ impl EditorApp {
         }
     }
 
+    pub(crate) fn release_session_lock(&mut self) {
+        self.session_lock = None;
+        self.open_in_other_window_notice = None;
+    }
+
+    pub(crate) fn acquire_session_lock_for_current_doc(&mut self) {
+        self.release_session_lock();
+        let Some(ref path) = self.current_path else {
+            return;
+        };
+        let fallback = Path::new(&self.shell.script_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&self.shell.script_name);
+        if let Ok((lock, _had_stale)) = autosave::SessionLock::acquire_for_path(
+            &self.autosave_cfg.autosave_dir,
+            Some(path),
+            fallback,
+        ) {
+            if let Some(other_pid) = lock.other_live_pid() {
+                let msg = format!(
+                    "'{}' is already open in another window (PID {other_pid}). Edits are allowed and autosaves are isolated.",
+                    self.shell.script_name
+                );
+                self.open_in_other_window_notice = Some(msg.clone());
+                self.notice = Some(msg);
+            }
+            self.session_lock = Some(lock);
+        }
+    }
+
+    fn current_autosave_stem(&self) -> String {
+        if let Some(ref lock) = self.session_lock {
+            return lock.autosave_stem().to_owned();
+        }
+        let fallback = Path::new(&self.shell.script_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&self.shell.script_name);
+        autosave::namespaced_doc_stem(self.current_path.as_deref(), fallback)
+    }
+
     /// Polls the autosave interval, drains completed off-thread snapshots, and enqueues a new
     /// atomic autosave on [`AutosaveWorker`] when due without blocking the UI thread on disk I/O.
     pub fn poll_autosave(&mut self, now_ns: u64) -> Result<Option<PathBuf>, AppError> {
@@ -469,11 +523,7 @@ impl EditorApp {
                 .map_err(|e| AppError::Document(e.to_string()))?;
             let commit = self.shell.doc.commit_id();
             let bytes = serialize_ass(self.shell.doc.script()).into_bytes();
-            let stem = Path::new(&self.shell.script_name)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&self.shell.script_name)
-                .to_owned();
+            let stem = self.current_autosave_stem();
             self.ensure_autosave_worker()?
                 .enqueue_bytes(stem, bytes)
                 .map_err(|e| AppError::Autosave(e.to_string()))?;

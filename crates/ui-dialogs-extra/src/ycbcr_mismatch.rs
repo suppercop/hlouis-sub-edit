@@ -37,11 +37,11 @@ pub fn detect_ycbcr_mismatch(
         return None;
     }
     let props = ScriptProperties::from_script(script);
-    if props.ycbcr_matrix == video_matrix {
+    if props.ycbcr_matrix == Some(video_matrix) || props.ycbcr_matrix == Some(YCbCrMatrix::None) {
         return None;
     }
     Some(YCbCrMismatchInfo {
-        script_matrix: props.ycbcr_matrix,
+        script_matrix: props.ycbcr_matrix.unwrap_or(YCbCrMatrix::None),
         video_matrix,
         script_res: format!("{} x {}", props.play_res_x, props.play_res_y),
         video_res: format!("{video_w} x {video_h}"),

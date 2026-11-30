@@ -2,8 +2,8 @@
 
 use crate::charset::{DetectedEncoding, decode_bytes};
 use crate::model::{
-    AssEvent, AssStyle, DEFAULT_STYLE_FORMAT, EventEntry, EventKind, EventsSection, KeyValueEntry,
-    KeyValueSection, LineEnding, RawSection, ScriptFile, Section, StyleEntry, StylesSection,
+    AssEvent, AssStyle, EventEntry, EventKind, EventsSection, KeyValueEntry, KeyValueSection,
+    LineEnding, RawSection, ScriptFile, Section, StyleEntry, StylesSection,
 };
 use crate::time::AssTime;
 use crate::{ParseOutcome, ParseWarning};
@@ -187,17 +187,9 @@ fn start_section(raw_header: &str, trimmed: &str) -> Section {
     } else if trimmed.eq_ignore_ascii_case("[V4+ Styles]")
         || trimmed.eq_ignore_ascii_case("[V4 Styles]")
     {
-        Section::Styles(StylesSection {
-            header: raw_header.to_owned(),
-            format: DEFAULT_STYLE_FORMAT
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect(),
-            raw_format_line: None,
-            entries: Vec::new(),
-        })
+        Section::Styles(StylesSection::new_parsed(raw_header))
     } else if trimmed.eq_ignore_ascii_case("[Events]") {
-        Section::Events(EventsSection::new(raw_header))
+        Section::Events(EventsSection::new_parsed(raw_header))
     } else if trimmed.eq_ignore_ascii_case("[Fonts]") {
         Section::Fonts(RawSection {
             header: raw_header.to_owned(),
@@ -292,6 +284,9 @@ fn parse_style_line(
     if sec.raw_format_line.is_none()
         && let Some(cols) = parse_format_columns(raw_line)
     {
+        if sec.style_count() == 0 && !sec.entries.is_empty() {
+            sec.pre_format_entries = std::mem::take(&mut sec.entries);
+        }
         sec.format = cols;
         sec.raw_format_line = Some(raw_line.to_owned());
         return;
@@ -391,16 +386,19 @@ fn parse_event_line(
     default_fmt: &mut bool,
 ) {
     if raw_line.is_empty() {
-        sec.push_entry(EventEntry::Blank);
+        sec.push_entry_parsed(EventEntry::Blank);
         return;
     }
     if raw_line.starts_with(';') {
-        sec.push_entry(EventEntry::Comment(raw_line.to_owned()));
+        sec.push_entry_parsed(EventEntry::Comment(raw_line.to_owned()));
         return;
     }
     if sec.raw_format_line.is_none()
         && let Some(cols) = parse_format_columns(raw_line)
     {
+        if sec.event_count() == 0 && sec.entry_count() > 0 {
+            sec.move_entries_to_pre_format();
+        }
         *default_fmt = is_default_event_format(&cols);
         sec.format = cols;
         sec.raw_format_line = Some(raw_line.to_owned());
@@ -412,7 +410,7 @@ fn parse_event_line(
     } else if let Some(r) = raw_line.strip_prefix("Comment:") {
         (EventKind::Comment, r)
     } else {
-        sec.push_entry(EventEntry::Raw(raw_line.to_owned()));
+        sec.push_entry_parsed(EventEntry::Raw(raw_line.to_owned()));
         return;
     };
 
@@ -482,7 +480,7 @@ fn parse_event_line(
         event.raw_line = Some(raw_line.to_owned());
     }
 
-    sec.push_event(event);
+    sec.push_event_parsed(event);
 }
 
 #[inline]

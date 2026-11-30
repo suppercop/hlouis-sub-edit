@@ -796,14 +796,19 @@ impl PropertiesDialog {
     /// Returns [`ValidationError::InvalidResolution`].
     pub fn to_script_properties(&self) -> Result<ScriptProperties, ValidationError> {
         self.validate()?;
-        let mut props = ScriptProperties::default();
-        props.title.clone_from(&self.title);
-        props.play_res_x = self.play_res_x;
-        props.play_res_y = self.play_res_y;
-        props.wrap_style = WrapStyle::from_str_ass(&self.wrap_style.to_string());
-        props.scaled_border_and_shadow = self.scaled_border_and_shadow;
-        props.ycbcr_matrix = YCbCrMatrix::from_ass(&self.ycbcr_matrix);
-        Ok(props)
+        Ok(ScriptProperties {
+            title: Some(self.title.clone()),
+            play_res_x: self.play_res_x,
+            play_res_y: self.play_res_y,
+            wrap_style: Some(WrapStyle::from_str_ass(&self.wrap_style.to_string())),
+            scaled_border_and_shadow: Some(self.scaled_border_and_shadow),
+            ycbcr_matrix: if self.ycbcr_matrix.trim().is_empty() {
+                None
+            } else {
+                Some(YCbCrMatrix::from_ass(&self.ycbcr_matrix))
+            },
+            ..ScriptProperties::default()
+        })
     }
 }
 

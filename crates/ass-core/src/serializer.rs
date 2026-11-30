@@ -1,5 +1,6 @@
 //! Fast lossless ASS serializer preserving BOM, CRLF/LF, trailing newline, section order,
-//! custom `Format:` column orders, and verbatim `[Fonts]`/`[Graphics]`/unknown sections.
+//! custom `Format:` column orders, pre-`Format:` comments/blanks, missing `Format:` lines on
+//! untouched sections, and verbatim `[Fonts]`/`[Graphics]`/unknown sections.
 
 use crate::model::{
     AssEvent, AssStyle, EventEntry, EventsSection, KeyValueEntry, KeyValueSection, RawSection,
@@ -62,8 +63,21 @@ fn estimate_capacity(script: &ScriptFile) -> usize {
     let mut cap = 512usize;
     for sec in &script.sections {
         match sec {
-            Section::Events(ev) => cap = cap.saturating_add(ev.entry_count().saturating_mul(128)),
-            Section::Styles(st) => cap = cap.saturating_add(st.entries.len().saturating_mul(128)),
+            Section::Events(ev) => {
+                cap = cap.saturating_add(
+                    ev.entry_count()
+                        .saturating_add(ev.pre_format_entries().len())
+                        .saturating_mul(128),
+                );
+            }
+            Section::Styles(st) => {
+                cap = cap.saturating_add(
+                    st.entries
+                        .len()
+                        .saturating_add(st.pre_format_entries.len())
+                        .saturating_mul(128),
+                );
+            }
             Section::Fonts(r) | Section::Graphics(r) | Section::Unknown(r) => {
                 cap = cap.saturating_add(r.lines.len().saturating_mul(84));
             }
@@ -142,10 +156,19 @@ fn write_styles_section(out: &mut String, sec: &StylesSection, nl: &mut NewlineW
     nl.start_line(out);
     out.push_str(&sec.header);
 
+    for entry in &sec.pre_format_entries {
+        nl.start_line(out);
+        match entry {
+            StyleEntry::Style(style) => write_style_line(out, style, &sec.format),
+            StyleEntry::Comment(line) | StyleEntry::Raw(line) => out.push_str(line),
+            StyleEntry::Blank => {}
+        }
+    }
+
     if let Some(raw_fmt) = &sec.raw_format_line {
         nl.start_line(out);
         out.push_str(raw_fmt);
-    } else if !sec.format.is_empty() {
+    } else if sec.should_emit_format_if_missing() && !sec.format.is_empty() {
         nl.start_line(out);
         out.push_str("Format: ");
         for (i, col) in sec.format.iter().enumerate() {
@@ -243,10 +266,29 @@ fn write_events_section(out: &mut String, sec: &EventsSection, nl: &mut NewlineW
     nl.start_line(out);
     out.push_str(&sec.header);
 
+    let is_standard_order = is_default_event_format(&sec.format);
+
+    for entry in sec.pre_format_entries() {
+        nl.start_line(out);
+        match entry {
+            EventEntry::Event(ev) => {
+                if let Some(raw) = &ev.raw_line {
+                    out.push_str(raw);
+                } else if is_standard_order {
+                    write_standard_event(out, ev);
+                } else {
+                    write_custom_event(out, ev, &sec.format);
+                }
+            }
+            EventEntry::Comment(line) | EventEntry::Raw(line) => out.push_str(line),
+            EventEntry::Blank => {}
+        }
+    }
+
     if let Some(raw_fmt) = &sec.raw_format_line {
         nl.start_line(out);
         out.push_str(raw_fmt);
-    } else if !sec.format.is_empty() {
+    } else if sec.should_emit_format_if_missing() && !sec.format.is_empty() {
         nl.start_line(out);
         out.push_str("Format: ");
         for (i, col) in sec.format.iter().enumerate() {
@@ -256,8 +298,6 @@ fn write_events_section(out: &mut String, sec: &EventsSection, nl: &mut NewlineW
             out.push_str(col);
         }
     }
-
-    let is_standard_order = is_default_event_format(&sec.format);
 
     for entry in sec.entries() {
         nl.start_line(out);

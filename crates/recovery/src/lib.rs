@@ -6,6 +6,9 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub use autosave::AutosaveConfig;
+use autosave::{
+    LockOwner, LockStatus, inspect_lock_file, remove_lock_file_if_owned, write_lock_file,
+};
 use egui::{ScrollArea, Ui};
 use i18n_catalog::Catalog;
 use std::fs;
@@ -90,7 +93,7 @@ pub fn atomic_save_with_fsync(
     Ok(())
 }
 
-/// Tracks unclean shutdown via a session sentinel file inside the autosave directory.
+/// Tracks unclean shutdown via the unified PID + start-time session lock scheme from [`autosave`].
 #[derive(Debug, Clone)]
 pub struct SessionSentinel {
     marker_path: PathBuf,
@@ -105,35 +108,63 @@ impl SessionSentinel {
         }
     }
 
-    /// Returns `true` if a previous session exited uncleanly (sentinel still exists on disk).
+    /// Returns `true` if a previous session exited uncleanly (lock file exists and its recorded
+    /// PID + start time is no longer alive). A live secondary instance does **not** report an
+    /// unclean shutdown.
     #[must_use]
     pub fn was_unclean_shutdown(&self) -> bool {
-        self.marker_path.exists()
+        matches!(inspect_lock_file(&self.marker_path), LockStatus::Stale)
     }
 
-    /// Marks the start of a new session.
+    /// Returns the PID of another live instance holding the session lock, if any.
+    #[must_use]
+    pub fn live_other_pid(&self) -> Option<u32> {
+        match inspect_lock_file(&self.marker_path) {
+            LockStatus::Live { pid, .. } if pid != std::process::id() => Some(pid),
+            _ => None,
+        }
+    }
+
+    /// Returns the current [`LockStatus`] of this session sentinel.
+    #[must_use]
+    pub fn status(&self) -> LockStatus {
+        inspect_lock_file(&self.marker_path)
+    }
+
+    /// Marks the start of a new session using the unified PID + start-time lock format.
+    /// Does not overwrite a live lock owned by another running process.
     ///
     /// # Errors
     /// Returns I/O error if the sentinel cannot be written.
     pub fn mark_session_started(&self) -> Result<(), RecoveryError> {
-        if let Some(parent) = self.marker_path.parent() {
-            fs::create_dir_all(parent)?;
+        if let LockStatus::Live { pid, .. } = inspect_lock_file(&self.marker_path)
+            && pid != std::process::id()
+        {
+            return Ok(());
         }
-        let pid = std::process::id();
-        fs::write(&self.marker_path, format!("pid={pid}\n"))?;
+        write_lock_file(&self.marker_path).map_err(|e| match e {
+            autosave::AutosaveError::Io { source, .. }
+            | autosave::AutosaveError::ReadOnlyTarget { source, .. }
+            | autosave::AutosaveError::DiskFull { source, .. }
+            | autosave::AutosaveError::PruneFailed { source, .. }
+            | autosave::AutosaveError::WorkerSpawn(source) => RecoveryError::Io(source),
+            other => RecoveryError::Io(std::io::Error::other(other.to_string())),
+        })?;
         Ok(())
     }
 
-    /// Removes the sentinel on clean shutdown.
+    /// Removes the sentinel on clean shutdown (only if still owned by this process).
     ///
     /// # Errors
     /// Returns I/O error if removal fails (ignores `NotFound`).
     pub fn mark_clean_shutdown(&self) -> Result<(), RecoveryError> {
-        match fs::remove_file(&self.marker_path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(RecoveryError::Io(e)),
-        }
+        let me = LockOwner {
+            pid: std::process::id(),
+            start_time: autosave::current_process_start_time(),
+            ts: 0,
+        };
+        remove_lock_file_if_owned(&self.marker_path, &me)?;
+        Ok(())
     }
 }
 
@@ -393,8 +424,19 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let sentinel = SessionSentinel::new(dir.path());
         assert!(!sentinel.was_unclean_shutdown());
-        sentinel.mark_session_started().expect("start");
+
+        // Stale sentinel left by a dead process must be detected as an unclean shutdown.
+        fs::write(
+            dir.path().join(".hlouis_session.lock"),
+            "pid=999999999\nstart_time=1\nts=1\n",
+        )
+        .expect("write stale sentinel");
         assert!(sentinel.was_unclean_shutdown());
+
+        sentinel.mark_session_started().expect("start");
+        // Live current-process sentinel is active, not a stale crash.
+        assert!(!sentinel.was_unclean_shutdown());
+        assert!(matches!(sentinel.status(), LockStatus::Live { .. }));
 
         // Original good file on disk
         let target = dir.path().join("ep01.ass");
@@ -447,5 +489,6 @@ mod tests {
         assert!(!auto_file.exists());
         sentinel.mark_clean_shutdown().expect("clean");
         assert!(!sentinel.was_unclean_shutdown());
+        assert_eq!(sentinel.status(), LockStatus::Absent);
     }
 }

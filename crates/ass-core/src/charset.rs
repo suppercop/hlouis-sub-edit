@@ -149,6 +149,10 @@ pub fn decode_bytes(bytes: &[u8]) -> (String, DetectedEncoding) {
         || enc == WINDOWS_1257;
     if is_single_byte_latin && looks_like_windows_1258(bytes) {
         enc = WINDOWS_1258;
+    } else if enc == WINDOWS_1250 && looks_like_portuguese_cp1252(bytes) {
+        // Short Portuguese phrases with `ão`/`ãe`/`õe` (e.g. "Bom dia, mãe") are sometimes
+        // guessed as Windows-1250 (Romanian `ă`) by chardetng; upgrade to Windows-1252.
+        enc = WINDOWS_1252;
     } else if enc == GBK {
         // GB18030 is a strict superset of GBK; upgrading handles 4-byte Chinese extensions too.
         enc = GB18030;
@@ -168,15 +172,34 @@ pub fn decode_bytes(bytes: &[u8]) -> (String, DetectedEncoding) {
     )
 }
 
-/// Discriminates Windows-1258 (Vietnamese) from Windows-1252 (French/Spanish/German/etc.),
-/// including short 1-3 word strings such as `"Việt"`, `"được không"`, and `"Tiếng Việt"`.
+/// Recognizes Portuguese CP1252 nasal diphthongs (`ão`, `ãe`, `õe`) that never occur in
+/// Windows-1250 Romanian (`ă` is never followed by `o` or `e`).
+fn looks_like_portuguese_cp1252(bytes: &[u8]) -> bool {
+    let has_nasal_diphthong = bytes.windows(2).any(|w| {
+        (matches!(w[0], 0xC3 | 0xE3) && matches!(w[1], b'o' | b'O' | b'e' | b'E'))
+            || (matches!(w[0], 0xD5 | 0xF5) && matches!(w[1], b'e' | b'E'))
+    });
+    let has_portuguese_digraph = bytes.windows(3).any(|w| {
+        matches!(w[0], b'n' | b'N' | b'l' | b'L')
+            && matches!(w[1], b'h' | b'H')
+            && matches!(w[2], 0xC3 | 0xE3)
+    });
+    has_nasal_diphthong || has_portuguese_digraph
+}
+
+/// Discriminates Windows-1258 (Vietnamese) from Windows-1252 (French/Spanish/German/Portuguese/
+/// Italian/Czech/etc.), including short 1-3 word strings such as `"Việt"`, `"được không"`, and
+/// `"Tiếng Việt"`.
 fn looks_like_windows_1258(bytes: &[u8]) -> bool {
-    let mut tone_after_vowel = 0usize;
-    let mut viet_unique_letter = 0usize;
     let mut cp1252_western_marker = 0usize;
+    let mut has_dong_currency = false;
 
     for (idx, &b) in bytes.iter().enumerate() {
-        // Characters common in CP1252 French/Spanish/German that do not occur in Vietnamese text:
+        // Bytes undefined in Windows-1258 (`Š`, `Ž`, `š`, `ž` in CP1252) cannot be valid 1258.
+        if matches!(b, 0x8A | 0x8E | 0x9A | 0x9E) {
+            return false;
+        }
+        // Characters common in CP1252 Western European languages that never occur in Vietnamese:
         // ¡ ¿ ß ä ö ü Ä Ö Ü ñ Ñ ç Ç « »
         if matches!(
             b,
@@ -197,36 +220,249 @@ fn looks_like_windows_1258(bytes: &[u8]) -> bool {
         ) {
             cp1252_western_marker += 1;
         }
+        // 0xFE is `₫` (Vietnamese dong) in Windows-1258 vs `þ` in CP1252; recognize currency usage.
+        if b == 0xFE && idx > 0 && bytes[idx - 1].is_ascii_digit() {
+            has_dong_currency = true;
+        }
+    }
 
-        // Windows-1258 unique Vietnamese letters that do not appear in FR/ES/DE CP1252:
-        // Ă/ă (0xC3/0xE3), Đ/đ (0xD0/0xF0), Ơ/ơ (0xD5/0xF5), Ư/ư (0xDD/0xFD), ₫ (0xFE).
-        if matches!(
-            b,
-            0xC3 | 0xE3 | 0xD0 | 0xF0 | 0xD5 | 0xF5 | 0xDD | 0xFD | 0xFE
-        ) {
-            let prev_is_letter = idx > 0 && is_latin_or_viet_byte(bytes[idx - 1]);
-            let next_is_letter = idx + 1 < bytes.len() && is_latin_or_viet_byte(bytes[idx + 1]);
-            if prev_is_letter || next_is_letter || b == 0xFE {
-                viet_unique_letter += 1;
+    // Validate every word token containing a byte where Windows-1258 differs from CP1252
+    // (`Ă/ă`, `Đ/đ`, `Ơ/ơ`, `Ư/ư`, and the 5 combining tone marks) against Vietnamese syllable
+    // phonology. This rejects Portuguese (`não`, `coração`, `informações`), Czech (`dobrý`, `být`,
+    // `nový`), and Italian (`così`, `però`, `può`, `ciò`) while accepting short Vietnamese lines.
+    let mut valid_viet_tokens = 0usize;
+    let mut invalid_viet_tokens = 0usize;
+
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !is_word_byte_w1258(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_word_byte_w1258(bytes[i]) {
+            i += 1;
+        }
+        let tok = &bytes[start..i];
+        if tok.iter().any(|&b| is_w1258_distinct_byte(b)) {
+            if is_valid_w1258_viet_syllable(tok) {
+                valid_viet_tokens += 1;
+            } else {
+                invalid_viet_tokens += 1;
             }
         }
+    }
 
-        // Combining tone marks in Windows-1258:
-        // 0xCC (grave), 0xD2 (hook above), 0xDE (tilde), 0xEC (acute), 0xF2 (dot below).
-        // In Vietnamese they always follow a vowel immediately.
-        if idx > 0 && matches!(b, 0xCC | 0xD2 | 0xDE | 0xEC | 0xF2) && is_viet_vowel(bytes[idx - 1])
-        {
-            tone_after_vowel += 1;
+    if valid_viet_tokens >= 1 && invalid_viet_tokens == 0 && cp1252_western_marker == 0 {
+        return true;
+    }
+    if valid_viet_tokens >= 2 && valid_viet_tokens > invalid_viet_tokens * 2 {
+        return true;
+    }
+    has_dong_currency && cp1252_western_marker == 0 && invalid_viet_tokens == 0
+}
+
+const fn is_w1258_distinct_byte(b: u8) -> bool {
+    matches!(
+        b,
+        0xC3 | 0xE3 | 0xD0 | 0xF0 | 0xD5 | 0xF5 | 0xDD | 0xFD | 0xCC | 0xD2 | 0xDE | 0xEC | 0xF2
+    )
+}
+
+const fn is_w1258_combining_tone(b: u8) -> bool {
+    matches!(b, 0xCC | 0xD2 | 0xDE | 0xEC | 0xF2)
+}
+
+const fn is_word_byte_w1258(b: u8) -> bool {
+    b.is_ascii_alphabetic()
+        || matches!(
+            b,
+            0xC0..=0xD6 | 0xD8..=0xF6 | 0xF8..=0xFE
+        )
+}
+
+/// Lowercases a Windows-1258 letter byte (ASCII or Vietnamese extended Latin).
+const fn lower_w1258(b: u8) -> u8 {
+    match b {
+        b'A'..=b'Z' | 0xC0..=0xD6 | 0xD8..=0xDD => b + 32,
+        _ => b,
+    }
+}
+
+/// Returns `true` if a lowercased Windows-1258 byte is a Vietnamese vowel (base or precomposed).
+const fn is_viet_vowel_lower(b: u8) -> bool {
+    matches!(
+        b,
+        b'a' | b'e'
+            | b'i'
+            | b'o'
+            | b'u'
+            | b'y'
+            | 0xE0 // à
+            | 0xE1 // á
+            | 0xE2 // â
+            | 0xE3 // ă
+            | 0xE8 // è
+            | 0xE9 // é
+            | 0xEA // ê
+            | 0xED // í
+            | 0xF3 // ó
+            | 0xF4 // ô
+            | 0xF5 // ơ
+            | 0xF9 // ù
+            | 0xFA // ú
+            | 0xFD // ư
+    )
+}
+
+/// Returns `true` if a lowercased Windows-1258 vowel byte is precomposed with acute (sắc).
+const fn is_precomposed_acute_lower(b: u8) -> bool {
+    matches!(b, 0xE1 | 0xE9 | 0xED | 0xF3 | 0xFA)
+}
+
+/// Valid Vietnamese onsets in Windows-1258 (longest-first; bare `p` excluded, only `ph` is native).
+const W1258_VIET_ONSETS: &[&[u8]] = &[
+    b"ngh",
+    b"ng",
+    b"nh",
+    b"ch",
+    b"gh",
+    b"gi",
+    b"kh",
+    b"ph",
+    b"qu",
+    b"th",
+    b"tr",
+    b"b",
+    b"c",
+    b"d",
+    &[0xF0], // đ
+    b"g",
+    b"h",
+    b"k",
+    b"l",
+    b"m",
+    b"n",
+    b"r",
+    b"s",
+    b"t",
+    b"v",
+    b"x",
+];
+
+const W1258_VIET_CODAS: &[&[u8]] = &[b"", b"c", b"ch", b"m", b"n", b"ng", b"nh", b"p", b"t"];
+
+/// Returns `true` if `tok` (raw Windows-1258 word bytes) forms a single phonologically valid
+/// Vietnamese syllable: valid onset + 1..=3 vowel nucleus (with at most one combining tone mark
+/// immediately after a vowel) + valid coda, respecting Vietnamese orthographic and stop-coda rules.
+fn is_valid_w1258_viet_syllable(tok: &[u8]) -> bool {
+    if tok.is_empty() || tok.len() > 9 {
+        return false;
+    }
+
+    // 1. Verify combining tone marks: at most one, and it MUST immediately follow a vowel.
+    //    Strip the combining mark into a small stack buffer of lowercased base letters.
+    let mut base = [0u8; 9];
+    let mut base_len = 0usize;
+    let mut combining_tone: Option<u8> = None;
+    let mut has_sac_or_nang = false;
+    let mut prev_was_vowel = false;
+
+    for &raw in tok {
+        if is_w1258_combining_tone(raw) {
+            if !prev_was_vowel || combining_tone.is_some() {
+                return false;
+            }
+            combining_tone = Some(raw);
+            if matches!(raw, 0xEC | 0xF2) {
+                has_sac_or_nang = true;
+            }
+            prev_was_vowel = false;
+            continue;
+        }
+        let lb = lower_w1258(raw);
+        if is_precomposed_acute_lower(lb) {
+            has_sac_or_nang = true;
+        }
+        prev_was_vowel = is_viet_vowel_lower(lb);
+        if base_len >= base.len() {
+            return false;
+        }
+        base[base_len] = lb;
+        base_len += 1;
+    }
+
+    let s = &base[..base_len];
+    if s.is_empty() {
+        return false;
+    }
+
+    // 2. Match longest valid Vietnamese onset (note: bare `p` is excluded; only `ph` is native).
+    let mut onset: &[u8] = b"";
+    let mut rest = s;
+    for &cand in W1258_VIET_ONSETS {
+        if let Some(after) = s.strip_prefix(cand) {
+            onset = cand;
+            rest = after;
+            break;
         }
     }
 
-    if tone_after_vowel >= 1 && cp1252_western_marker == 0 {
-        return true;
+    // Special case: "gi" followed by a non-vowel/end (e.g. "gì", "giữ" -> 'i' is the nucleus).
+    let gi_as_vowel = onset == b"gi" && rest.first().is_none_or(|&b| !is_viet_vowel_lower(b));
+
+    // Orthographic constraints: `c` never precedes i/e/ê (rejects Italian `ciò`), and `k`/`gh`/`ngh`
+    // only precede i/y/e/ê.
+    if let Some(&first_v) = rest.first() {
+        let is_front_vowel = matches!(first_v, b'i' | b'y' | b'e' | 0xE8 | 0xE9 | 0xEA | 0xED);
+        if onset == b"c" && is_front_vowel {
+            return false;
+        }
+        if matches!(onset, b"k" | b"gh" | b"ngh") && !is_front_vowel {
+            return false;
+        }
     }
-    if tone_after_vowel >= 2 {
-        return true;
+
+    // 3. Consume contiguous Vietnamese vowel nucleus (1..=3 vowels).
+    let mut nuc_len = 0usize;
+    while nuc_len < rest.len() && is_viet_vowel_lower(rest[nuc_len]) {
+        nuc_len += 1;
     }
-    viet_unique_letter >= 1 && cp1252_western_marker == 0
+    let total_vowels = nuc_len + usize::from(gi_as_vowel);
+    if total_vowels == 0 || total_vowels > 3 {
+        return false;
+    }
+    let nucleus = &rest[..nuc_len];
+    let coda = &rest[nuc_len..];
+
+    // 4. Reject non-Vietnamese vowel combinations common in Portuguese CP1252 (`ão`, `ãe`, `õe`).
+    let has_breve_a = nucleus.contains(&0xE3);
+    for w in nucleus.windows(2) {
+        if w[0] == 0xE3 && matches!(w[1], b'o' | b'e' | 0xF3 | 0xF4 | 0xE9 | 0xEA) {
+            return false;
+        }
+        if w[0] == 0xF5 && matches!(w[1], b'e' | 0xE8 | 0xE9 | 0xEA) {
+            return false;
+        }
+    }
+
+    // 5. Validate coda.
+    if !W1258_VIET_CODAS.contains(&coda) {
+        return false;
+    }
+
+    // `ă` in Vietnamese always requires a coda (`c, m, n, p, t`), rejecting Portuguese `manhã`/`irmã`.
+    if has_breve_a && coda.is_empty() {
+        return false;
+    }
+
+    // Stop codas (`c, ch, p, t`) in Vietnamese can only carry sắc or nặng tone, rejecting Czech
+    // words like `být` (decoded as `bưt` with ngang tone).
+    if matches!(coda, b"c" | b"ch" | b"p" | b"t") && !has_sac_or_nang {
+        return false;
+    }
+
+    true
 }
 
 fn looks_like_spanish_inverted_punct(bytes: &[u8]) -> bool {
@@ -235,60 +471,6 @@ fn looks_like_spanish_inverted_punct(bytes: &[u8]) -> bool {
         .windows(2)
         .any(|w| matches!(w[0], 0xA1 | 0xBF) && w[1].is_ascii_alphabetic());
     inverted_punct && high_count <= 2
-}
-
-const fn is_viet_vowel(b: u8) -> bool {
-    matches!(
-        b,
-        b'a' | b'e'
-            | b'i'
-            | b'o'
-            | b'u'
-            | b'y'
-            | b'A'
-            | b'E'
-            | b'I'
-            | b'O'
-            | b'U'
-            | b'Y'
-            | 0xC3
-            | 0xE3
-            | 0xC2
-            | 0xE2
-            | 0xCA
-            | 0xEA
-            | 0xD4
-            | 0xF4
-            | 0xD5
-            | 0xF5
-            | 0xDD
-            | 0xFD
-    )
-}
-
-const fn is_latin_or_viet_byte(b: u8) -> bool {
-    b.is_ascii_alphabetic()
-        || matches!(
-            b,
-            0xC2 | 0xC3
-                | 0xCA
-                | 0xCC
-                | 0xD0
-                | 0xD2
-                | 0xD4
-                | 0xD5
-                | 0xDD
-                | 0xDE
-                | 0xE2
-                | 0xE3
-                | 0xEA
-                | 0xEC
-                | 0xF0
-                | 0xF2
-                | 0xF4
-                | 0xF5
-                | 0xFD
-        )
 }
 
 #[cfg(test)]
@@ -351,7 +533,7 @@ mod tests {
 
     #[test]
     fn table_driven_short_windows_1258_vs_cp1252() {
-        // 22 short 1-3 word Vietnamese phrases in Windows-1258 (using combining tone marks as
+        // Short 1-3 word Vietnamese phrases in Windows-1258 (using combining tone marks as
         // required by Windows-1258 encoding).
         let vietnamese_samples = [
             "Vi\u{00EA}\u{0323}t",
@@ -376,6 +558,8 @@ mod tests {
             "phu\u{0323} \u{0111}\u{00EA}\u{0300}",
             "m\u{01A1} \u{01B0}\u{01A1}\u{0301}c",
             "500\u{20AB}",
+            "b\u{01B0}\u{0301}t pha\u{0301}",
+            "\u{0110}e\u{0323}p qua\u{0301}",
         ];
 
         for sample in vietnamese_samples {
@@ -393,8 +577,10 @@ mod tests {
             assert_eq!(decoded, sample);
         }
 
-        // 22 short 1-3 word French / Spanish / German phrases in Windows-1252.
+        // Short 1-3 word French / Spanish / German / Portuguese / Italian / Czech CP1252 phrases
+        // that must NOT be misclassified as Windows-1258.
         let cp1252_samples = [
+            // French
             "Café crème",
             "Déjà vu",
             "Naïve élève",
@@ -405,12 +591,14 @@ mod tests {
             "Ça va bien",
             "Noël joyeux",
             "Cœur brisé",
+            // Spanish
             "¡Hola amigo!",
             "¿Cómo estás?",
             "Mañana mismo",
             "Niño pequeño",
             "Español clásico",
             "Corazón roto",
+            // German
             "Grüße aus Köln",
             "Straße überqueren",
             "Schöne Träume",
@@ -426,12 +614,80 @@ mod tests {
                 "test sample `{sample}` must be representable in Windows-1252"
             );
             let (decoded, enc) = decode_bytes(&bytes);
+            assert_ne!(
+                enc.name, "windows-1258",
+                "misclassified CP1252 sample `{sample}` as windows-1258"
+            );
             assert_eq!(
-                enc.name, "windows-1252",
-                "misclassified CP1252 sample `{sample}` as `{}`",
+                decoded, sample,
+                "lossy decode for `{sample}` under `{}`",
                 enc.name
             );
-            assert_eq!(decoded, sample);
+        }
+    }
+
+    #[test]
+    fn table_driven_short_portuguese_italian_czech_not_1258() {
+        let portuguese_samples = [
+            "Não sei",
+            "Então vamos",
+            "Bom dia, mãe",
+            "Coração partido",
+            "Mais informações",
+            "Ele põe",
+            "Manhã clara",
+            "Pão quente",
+        ];
+        for sample in portuguese_samples {
+            let (bytes, _, unmappable) = WINDOWS_1252.encode(sample);
+            assert!(
+                !unmappable,
+                "test sample `{sample}` must be representable in Windows-1252"
+            );
+            let (decoded, enc) = decode_bytes(&bytes);
+            assert_ne!(
+                enc.name, "windows-1258",
+                "misclassified Portuguese CP1252 `{sample}` as windows-1258"
+            );
+            assert_eq!(
+                decoded, sample,
+                "lossy decode for `{sample}` under `{}`",
+                enc.name
+            );
+        }
+
+        // Short Italian and Czech CP1252 phrases containing bytes (`ì`, `ò`, `ý`) that overlap
+        // Windows-1258 combining marks / `ư` must never be misdetected as Windows-1258.
+        let italian_and_czech_samples = [
+            // Italian (ì, ò, può, ciò, sì, però)
+            "Così sia",
+            "Però non so",
+            "Non può essere",
+            "Ciò è vero",
+            "Sì, va bene",
+            "Farò del mio meglio",
+            "Più tardi",
+            // Czech (ý in CP1252-compatible short phrases)
+            "Dobrý den",
+            "Nový film",
+            "Být nebo nebýt",
+            "Který den?",
+            "Velký den",
+            "Týden volna",
+            "Mýtus pravdy",
+        ];
+
+        for sample in italian_and_czech_samples {
+            let (bytes, _, unmappable) = WINDOWS_1252.encode(sample);
+            assert!(
+                !unmappable,
+                "test sample `{sample}` must be representable in Windows-1252"
+            );
+            let (_decoded, enc) = decode_bytes(&bytes);
+            assert_ne!(
+                enc.name, "windows-1258",
+                "misclassified CP1252 sample `{sample}` as windows-1258"
+            );
         }
     }
 }

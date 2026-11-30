@@ -124,7 +124,9 @@ impl ScriptFile {
                 .map(|s| (*s).to_owned())
                 .collect(),
             raw_format_line: None,
+            pre_format_entries: Vec::new(),
             entries: vec![StyleEntry::Style(Box::default()), StyleEntry::Blank],
+            emit_format_if_missing: true,
         };
         let events = EventsSection::new("[Events]".to_owned());
 
@@ -262,7 +264,9 @@ impl ScriptFile {
                     .map(|s| (*s).to_owned())
                     .collect(),
                 raw_format_line: None,
+                pre_format_entries: Vec::new(),
                 entries: Vec::new(),
+                emit_format_if_missing: true,
             }));
             self.sections.len() - 1
         };
@@ -399,16 +403,50 @@ pub struct RawSection {
 }
 
 /// `[V4+ Styles]` section preserving custom `Format:` order and raw non-style lines.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct StylesSection {
     pub header: String,
     pub format: Vec<String>,
     /// Original `Format: ...` line if present, for byte-identical serialization.
     pub raw_format_line: Option<String>,
+    /// Comments, blank lines, or raw lines that appeared before the `Format:` line.
+    pub pre_format_entries: Vec<StyleEntry>,
     pub entries: Vec<StyleEntry>,
+    pub(crate) emit_format_if_missing: bool,
+}
+
+impl PartialEq for StylesSection {
+    fn eq(&self, other: &Self) -> bool {
+        self.header == other.header
+            && self.format == other.format
+            && self.raw_format_line == other.raw_format_line
+            && self.pre_format_entries == other.pre_format_entries
+            && self.entries == other.entries
+    }
 }
 
 impl StylesSection {
+    pub(crate) fn new_parsed(header: impl Into<String>) -> Self {
+        Self {
+            header: header.into(),
+            format: DEFAULT_STYLE_FORMAT
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            raw_format_line: None,
+            pre_format_entries: Vec::new(),
+            entries: Vec::new(),
+            emit_format_if_missing: false,
+        }
+    }
+
+    /// Returns `true` if a missing `Format:` line should be synthesized during serialization.
+    #[inline]
+    #[must_use]
+    pub const fn should_emit_format_if_missing(&self) -> bool {
+        self.emit_format_if_missing
+    }
+
     /// Iterates over parsed `AssStyle` items.
     pub fn styles(&self) -> impl Iterator<Item = &AssStyle> {
         self.entries.iter().filter_map(|e| match e {
@@ -449,15 +487,17 @@ impl StylesSection {
 
     /// Gets a mutable style by logical style index.
     pub fn get_style_mut(&mut self, idx: usize) -> Option<&mut AssStyle> {
-        self.entry_index_of_style(idx)
-            .and_then(|i| match &mut self.entries[i] {
-                StyleEntry::Style(s) => Some(s.as_mut()),
-                _ => None,
-            })
+        let i = self.entry_index_of_style(idx)?;
+        self.emit_format_if_missing = true;
+        match &mut self.entries[i] {
+            StyleEntry::Style(s) => Some(s.as_mut()),
+            _ => None,
+        }
     }
 
     /// Inserts a style at logical index `idx` (clamped to `style_count()`).
     pub fn insert_style(&mut self, idx: usize, style: AssStyle) {
+        self.emit_format_if_missing = true;
         let entry_pos = self.entry_index_of_style(idx).unwrap_or_else(|| {
             self.entries
                 .iter()
@@ -471,6 +511,7 @@ impl StylesSection {
     /// Removes and returns the style at logical index `idx`.
     pub fn remove_style(&mut self, idx: usize) -> Option<AssStyle> {
         let entry_pos = self.entry_index_of_style(idx)?;
+        self.emit_format_if_missing = true;
         match self.entries.remove(entry_pos) {
             StyleEntry::Style(s) => Some(*s),
             _ => None,
@@ -825,9 +866,12 @@ pub struct EventsSection {
     pub format: Vec<String>,
     /// Original `Format: ...` line if present, for byte-identical serialization.
     pub raw_format_line: Option<String>,
+    /// Comments, blank lines, or raw lines that appeared before the `Format:` line.
+    pre_format_entries: Vec<EventEntry>,
     entries: Vec<EventEntry>,
     /// Strictly-ascending entry indices of every `EventEntry::Event(_)` in `entries`.
     event_positions: Vec<usize>,
+    emit_format_if_missing: bool,
 }
 
 impl PartialEq for EventsSection {
@@ -835,6 +879,7 @@ impl PartialEq for EventsSection {
         self.header == other.header
             && self.format == other.format
             && self.raw_format_line == other.raw_format_line
+            && self.pre_format_entries == other.pre_format_entries
             && self.entries == other.entries
     }
 }
@@ -852,9 +897,59 @@ impl EventsSection {
                 .map(|s| (*s).to_owned())
                 .collect(),
             raw_format_line: None,
+            pre_format_entries: Vec::new(),
             entries: Vec::new(),
             event_positions: Vec::new(),
+            emit_format_if_missing: true,
         }
+    }
+
+    pub(crate) fn new_parsed(header: impl Into<String>) -> Self {
+        Self {
+            header: header.into(),
+            format: DEFAULT_EVENT_FORMAT
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            raw_format_line: None,
+            pre_format_entries: Vec::new(),
+            entries: Vec::new(),
+            event_positions: Vec::new(),
+            emit_format_if_missing: false,
+        }
+    }
+
+    /// Borrows entries (comments, blank lines, or raw lines) that appeared before `Format:`.
+    #[inline]
+    #[must_use]
+    pub fn pre_format_entries(&self) -> &[EventEntry] {
+        &self.pre_format_entries
+    }
+
+    /// Returns `true` if a missing `Format:` line should be synthesized during serialization.
+    #[inline]
+    #[must_use]
+    pub const fn should_emit_format_if_missing(&self) -> bool {
+        self.emit_format_if_missing
+    }
+
+    pub(crate) fn move_entries_to_pre_format(&mut self) {
+        self.pre_format_entries = std::mem::take(&mut self.entries);
+        self.event_positions.clear();
+    }
+
+    #[inline]
+    pub(crate) fn push_entry_parsed(&mut self, entry: EventEntry) {
+        if matches!(entry, EventEntry::Event(_)) {
+            self.event_positions.push(self.entries.len());
+        }
+        self.entries.push(entry);
+    }
+
+    #[inline]
+    pub(crate) fn push_event_parsed(&mut self, event: AssEvent) {
+        self.event_positions.push(self.entries.len());
+        self.entries.push(EventEntry::Event(event));
     }
 
     fn rebuild_event_positions(&mut self) {
@@ -889,6 +984,7 @@ impl EventsSection {
     /// Appends a single entry (event, comment, blank, or raw line), keeping the O(1) index valid.
     #[inline]
     pub fn push_entry(&mut self, entry: EventEntry) {
+        self.emit_format_if_missing = true;
         if matches!(entry, EventEntry::Event(_)) {
             self.event_positions.push(self.entries.len());
         }
@@ -898,18 +994,21 @@ impl EventsSection {
     /// Appends a parsed `AssEvent` to the end of `[Events]`, keeping the O(1) index valid.
     #[inline]
     pub fn push_event(&mut self, event: AssEvent) {
+        self.emit_format_if_missing = true;
         self.event_positions.push(self.entries.len());
         self.entries.push(EventEntry::Event(event));
     }
 
     /// Removes all entries and clears the event index.
     pub fn clear(&mut self) {
+        self.emit_format_if_missing = true;
         self.entries.clear();
         self.event_positions.clear();
     }
 
     /// Replaces all entries and rebuilds the O(1) event index.
     pub fn set_entries(&mut self, entries: Vec<EventEntry>) {
+        self.emit_format_if_missing = true;
         self.entries = entries;
         self.rebuild_event_positions();
     }
@@ -919,6 +1018,7 @@ impl EventsSection {
     where
         F: FnMut(&EventEntry) -> bool,
     {
+        self.emit_format_if_missing = true;
         self.entries.retain(f);
         self.rebuild_event_positions();
     }
@@ -933,6 +1033,7 @@ impl EventsSection {
 
     /// Iterates mutably over parsed `AssEvent` items (never alters entry kinds or index validity).
     pub fn events_mut(&mut self) -> impl Iterator<Item = &mut AssEvent> {
+        self.emit_format_if_missing = true;
         self.entries.iter_mut().filter_map(|e| match e {
             EventEntry::Event(ev) => Some(ev),
             _ => None,
@@ -968,6 +1069,7 @@ impl EventsSection {
     #[inline]
     pub fn get_event_mut(&mut self, idx: usize) -> Option<&mut AssEvent> {
         let entry_idx = *self.event_positions.get(idx)?;
+        self.emit_format_if_missing = true;
         match &mut self.entries[entry_idx] {
             EventEntry::Event(ev) => Some(ev),
             _ => None,
@@ -977,6 +1079,7 @@ impl EventsSection {
     /// Inserts an event at logical index `idx` (clamped to `event_count()`), preserving raw/comment
     /// line order and keeping the O(1) index valid.
     pub fn insert_event(&mut self, idx: usize, event: AssEvent) {
+        self.emit_format_if_missing = true;
         let clamped_idx = idx.min(self.event_positions.len());
         let entry_pos = if let Some(&pos) = self.event_positions.get(clamped_idx) {
             pos
@@ -997,6 +1100,7 @@ impl EventsSection {
     /// keeping the O(1) index valid.
     pub fn remove_event(&mut self, idx: usize) -> Option<AssEvent> {
         let entry_pos = *self.event_positions.get(idx)?;
+        self.emit_format_if_missing = true;
         let removed = match self.entries.remove(entry_pos) {
             EventEntry::Event(ev) => Some(ev),
             _ => None,
@@ -1027,6 +1131,7 @@ impl EventsSection {
             unvisited[src] = true;
         }
 
+        self.emit_format_if_missing = true;
         // In-place cycle decomposition reuses `unvisited` (all entries currently true).
         for start in 0..n {
             if !unvisited[start] {
@@ -1084,6 +1189,7 @@ impl EventsSection {
             return Err(crate::AssError::EventIndexOutOfRange(last));
         }
 
+        self.emit_format_if_missing = true;
         let mut k = 0usize;
         let mut w = 0usize;
         let mut ev_idx = 0usize;
@@ -1133,6 +1239,7 @@ impl EventsSection {
             prev = Some(*idx);
         }
 
+        self.emit_format_if_missing = true;
         let old = std::mem::take(&mut self.entries);
         let trailing_blanks_start = old
             .iter()

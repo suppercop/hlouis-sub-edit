@@ -110,9 +110,15 @@ impl YCbCrMatrix {
 }
 
 /// Complete Script Properties model (`src/dialog_properties.cpp`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Optional header fields (`title`, `wrap_style`, `scaled_border_and_shadow`, `ycbcr_matrix`)
+/// distinguish an **absent** header (`None`) from an explicitly set value (`Some(...)`), including
+/// distinguishing an absent `YCbCr Matrix` (`None`) from an explicit `YCbCr Matrix: None`
+/// (`Some(YCbCrMatrix::None)`). Untouched scripts therefore produce zero diff changes and
+/// round-trip byte-identical.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ScriptProperties {
-    pub title: String,
+    pub title: Option<String>,
     pub original_script: String,
     pub original_translation: String,
     pub original_editing: String,
@@ -124,34 +130,10 @@ pub struct ScriptProperties {
     pub play_res_y: u32,
     pub layout_res_x: Option<u32>,
     pub layout_res_y: Option<u32>,
-    pub wrap_style: WrapStyle,
-    pub scaled_border_and_shadow: bool,
-    pub ycbcr_matrix: YCbCrMatrix,
+    pub wrap_style: Option<WrapStyle>,
+    pub scaled_border_and_shadow: Option<bool>,
+    pub ycbcr_matrix: Option<YCbCrMatrix>,
     pub kerning: bool,
-}
-
-impl Default for ScriptProperties {
-    /// Defaults for a new script matching Aegisub 3.5.1.
-    fn default() -> Self {
-        Self {
-            title: "Default Aegisub file".to_owned(),
-            original_script: String::new(),
-            original_translation: String::new(),
-            original_editing: String::new(),
-            original_timing: String::new(),
-            synch_point: String::new(),
-            updated_by: String::new(),
-            update_details: String::new(),
-            play_res_x: 0,
-            play_res_y: 0,
-            layout_res_x: None,
-            layout_res_y: None,
-            wrap_style: WrapStyle::SmartTopWider,
-            scaled_border_and_shadow: true,
-            ycbcr_matrix: YCbCrMatrix::None,
-            kerning: false,
-        }
-    }
 }
 
 impl ScriptProperties {
@@ -180,9 +162,7 @@ impl ScriptProperties {
                 ));
             }
         }
-        if let Some(v) = info.get("Title") {
-            v.clone_into(&mut props.title);
-        }
+        props.title = info.get("Title").map(ToOwned::to_owned);
         if let Some(v) = info.get("Original Script") {
             v.clone_into(&mut props.original_script);
         }
@@ -222,15 +202,11 @@ impl ScriptProperties {
         props.layout_res_y = info
             .get("LayoutResY")
             .and_then(|s| s.trim().parse::<u32>().ok());
-        if let Some(v) = info.get("WrapStyle") {
-            props.wrap_style = WrapStyle::from_str_ass(v);
-        }
-        if let Some(v) = info.get("ScaledBorderAndShadow") {
-            props.scaled_border_and_shadow = v.trim().eq_ignore_ascii_case("yes");
-        }
-        if let Some(v) = info.get("YCbCr Matrix") {
-            props.ycbcr_matrix = YCbCrMatrix::from_ass(v);
-        }
+        props.wrap_style = info.get("WrapStyle").map(WrapStyle::from_str_ass);
+        props.scaled_border_and_shadow = info
+            .get("ScaledBorderAndShadow")
+            .map(|v| v.trim().eq_ignore_ascii_case("yes"));
+        props.ycbcr_matrix = info.get("YCbCr Matrix").map(YCbCrMatrix::from_ass);
         if let Some(v) = info.get("Kerning") {
             props.kerning = v.trim().eq_ignore_ascii_case("yes");
         }
@@ -244,6 +220,9 @@ impl ScriptProperties {
     }
 
     /// Computes a minimal reversible [`ScriptInfoEdit`] diffing `self` against `script`.
+    ///
+    /// Optional header fields left as `None` are never synthesized into a script that never had
+    /// them.
     ///
     /// # Errors
     /// Returns [`ScriptPropsError::MissingScriptInfo`] if `[Script Info]` is absent.
@@ -268,7 +247,9 @@ impl ScriptProperties {
             }
         };
 
-        push_if_changed("Title", self.title.clone());
+        if let Some(ref title) = self.title {
+            push_if_changed("Title", title.clone());
+        }
         if !self.original_script.is_empty() || info.get("Original Script").is_some() {
             push_if_changed("Original Script", self.original_script.clone());
         }
@@ -302,16 +283,22 @@ impl ScriptProperties {
         if let Some(ly) = self.layout_res_y {
             push_if_changed("LayoutResY", ly.to_string());
         }
-        push_if_changed("WrapStyle", self.wrap_style.as_str().to_owned());
-        push_if_changed(
-            "ScaledBorderAndShadow",
-            if self.scaled_border_and_shadow {
-                "yes".to_owned()
-            } else {
-                "no".to_owned()
-            },
-        );
-        push_if_changed("YCbCr Matrix", self.ycbcr_matrix.as_str().to_owned());
+        if let Some(ws) = self.wrap_style {
+            push_if_changed("WrapStyle", ws.as_str().to_owned());
+        }
+        if let Some(scaled) = self.scaled_border_and_shadow {
+            push_if_changed(
+                "ScaledBorderAndShadow",
+                if scaled {
+                    "yes".to_owned()
+                } else {
+                    "no".to_owned()
+                },
+            );
+        }
+        if let Some(matrix) = self.ycbcr_matrix {
+            push_if_changed("YCbCr Matrix", matrix.as_str().to_owned());
+        }
         if self.kerning || info.get("Kerning").is_some() {
             push_if_changed(
                 "Kerning",
@@ -476,20 +463,26 @@ pub enum YCbCrMismatchDecision {
 }
 
 /// Evaluates Aegisub's YCbCr matrix mismatch rule (`src/video_controller.cpp`).
+///
+/// Distinguishes an absent `YCbCr Matrix` header (`None` -> `SetHeader(video_matrix)`) from an
+/// explicit `YCbCr Matrix: None` header (`Some(YCbCrMatrix::None)` -> `NoAction`, respecting the
+/// author's explicit opt-out).
 #[must_use]
 pub fn check_ycbcr_mismatch(
     props: &ScriptProperties,
     video_matrix: YCbCrMatrix,
 ) -> YCbCrMismatchDecision {
-    if video_matrix == YCbCrMatrix::None || props.ycbcr_matrix == video_matrix {
+    if video_matrix == YCbCrMatrix::None {
         return YCbCrMismatchDecision::NoAction;
     }
-    if props.ycbcr_matrix == YCbCrMatrix::None {
-        return YCbCrMismatchDecision::SetHeader(video_matrix);
-    }
-    YCbCrMismatchDecision::PromptUser {
-        script_matrix: props.ycbcr_matrix,
-        video_matrix,
+    match props.ycbcr_matrix {
+        None => YCbCrMismatchDecision::SetHeader(video_matrix),
+        Some(YCbCrMatrix::None) => YCbCrMismatchDecision::NoAction,
+        Some(script_matrix) if script_matrix == video_matrix => YCbCrMismatchDecision::NoAction,
+        Some(script_matrix) => YCbCrMismatchDecision::PromptUser {
+            script_matrix,
+            video_matrix,
+        },
     }
 }
 
@@ -506,7 +499,7 @@ mod tests {
 
         let mut props = ScriptProperties::from_script(&script);
         assert_eq!(props.play_res_x, 1280);
-        assert_eq!(props.ycbcr_matrix, YCbCrMatrix::Tv601);
+        assert_eq!(props.ycbcr_matrix, Some(YCbCrMatrix::Tv601));
 
         assert_eq!(
             check_resolution_mismatch(&props, 1920, 1080, true, ResCheckPolicy::Ask),
@@ -526,7 +519,7 @@ mod tests {
         );
 
         props.set_from_video(1920, 1080);
-        props.ycbcr_matrix = YCbCrMatrix::Tv709;
+        props.ycbcr_matrix = Some(YCbCrMatrix::Tv709);
         props.kerning = true;
         let edit = props.build_edit(&script).expect("edit");
         edit.apply(&mut script).expect("apply");
@@ -535,6 +528,42 @@ mod tests {
 
         edit.revert(&mut script).expect("revert");
         assert_eq!(ScriptProperties::from_script(&script).play_res_x, 1280);
+    }
+
+    #[test]
+    fn untouched_minimal_script_roundtrips_byte_identical_and_distinguishes_absent_ycbcr() {
+        let raw_absent = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n";
+        let mut script_absent = ass_core::parse_ass(raw_absent).value;
+        let props_absent = ScriptProperties::from_script(&script_absent);
+        assert_eq!(props_absent.title, None);
+        assert_eq!(props_absent.wrap_style, None);
+        assert_eq!(props_absent.scaled_border_and_shadow, None);
+        assert_eq!(props_absent.ycbcr_matrix, None);
+        assert_eq!(
+            check_ycbcr_mismatch(&props_absent, YCbCrMatrix::Tv709),
+            YCbCrMismatchDecision::SetHeader(YCbCrMatrix::Tv709)
+        );
+        let edit_absent = props_absent.build_edit(&script_absent).expect("edit");
+        assert!(
+            edit_absent.changes.is_empty(),
+            "untouched script must not synthesize absent headers: {:?}",
+            edit_absent.changes
+        );
+        edit_absent.apply(&mut script_absent).expect("apply");
+        assert_eq!(ass_core::serialize_ass(&script_absent), raw_absent);
+
+        let raw_explicit_none = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\nYCbCr Matrix: None\n";
+        let mut script_explicit = ass_core::parse_ass(raw_explicit_none).value;
+        let props_explicit = ScriptProperties::from_script(&script_explicit);
+        assert_eq!(props_explicit.ycbcr_matrix, Some(YCbCrMatrix::None));
+        assert_eq!(
+            check_ycbcr_mismatch(&props_explicit, YCbCrMatrix::Tv709),
+            YCbCrMismatchDecision::NoAction
+        );
+        let edit_explicit = props_explicit.build_edit(&script_explicit).expect("edit");
+        assert_eq!(edit_explicit.changes, [] as [ScriptInfoChange; 0]);
+        edit_explicit.apply(&mut script_explicit).expect("apply");
+        assert_eq!(ass_core::serialize_ass(&script_explicit), raw_explicit_none);
     }
 
     #[test]

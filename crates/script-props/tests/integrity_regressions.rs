@@ -15,12 +15,20 @@ fn ycbcr_case_insensitive_newline_sanitization_and_res_check_never_policy() {
         ResMismatchDecision::NoAction
     );
 
-    props.title = "My Show\nPlayResX: 9999\n[Events]".to_owned();
+    props.title = Some("My Show\nPlayResX: 9999\n[Events]".to_owned());
     let edit = props.build_edit(&script).expect("edit");
     edit.apply(&mut script).expect("apply");
     let reparsed = parse_ass(&serialize_ass(&script)).value;
     assert_eq!(
         reparsed.script_info().expect("info").get("PlayResX"),
         Some("1920")
+    );
+    assert!(
+        reparsed
+            .script_info()
+            .expect("info")
+            .get("WrapStyle")
+            .is_none(),
+        "absent WrapStyle must not be synthesized"
     );
 }
