@@ -393,14 +393,15 @@ pub fn convert_srt_events_to_ass(
 ) -> ScriptFile {
     let mut script = ScriptFile::new_default();
     let ev_sec = script.ensure_events_section_mut();
+    ev_sec.reserve_entries(events.len());
     let mut buf = String::with_capacity(256);
-    for (i, &(start, end, raw_text)) in events.iter().enumerate() {
+    for &(start, end, raw_text) in events {
         srt_text_to_ass_into(raw_text, &mut buf);
         let mut ev = AssEvent::dialogue(start, end, buf.as_str());
         if style_name != "Default" {
             ev.set_style(style_name);
         }
-        ev_sec.insert_event(i, ev);
+        ev_sec.push_event(ev);
     }
     script
 }
@@ -422,6 +423,7 @@ pub fn srt_text_to_ass_into(input: &str, out: &mut String) {
 #[allow(clippy::too_many_lines)]
 fn srt_text_to_ass_into_mode(input: &str, strip_webvtt: bool, out: &mut String) {
     out.clear();
+    out.reserve(input.len());
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -478,52 +480,81 @@ fn srt_text_to_ass_into_mode(input: &str, strip_webvtt: bool, out: &mut String) 
     }
 }
 
+#[inline]
 fn emit_html_tag_as_ass(tag: &str, out: &mut String) -> bool {
-    if tag.eq_ignore_ascii_case("i") {
-        out.push_str(r"{\i1}");
-        return true;
+    let b = tag.as_bytes();
+    match b.len() {
+        1 => match b[0] | 0x20 {
+            b'i' => {
+                out.push_str(r"{\i1}");
+                return true;
+            }
+            b'b' => {
+                out.push_str(r"{\b1}");
+                return true;
+            }
+            b'u' => {
+                out.push_str(r"{\u1}");
+                return true;
+            }
+            b's' => {
+                out.push_str(r"{\s1}");
+                return true;
+            }
+            _ => return false,
+        },
+        2 => {
+            if b[0] == b'/' {
+                match b[1] | 0x20 {
+                    b'i' => {
+                        out.push_str(r"{\i0}");
+                        return true;
+                    }
+                    b'b' => {
+                        out.push_str(r"{\b0}");
+                        return true;
+                    }
+                    b'u' => {
+                        out.push_str(r"{\u0}");
+                        return true;
+                    }
+                    b's' => {
+                        out.push_str(r"{\s0}");
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+            if tag.eq_ignore_ascii_case("br") {
+                out.push_str(r"\N");
+                return true;
+            }
+            return false;
+        }
+        3 => {
+            if tag.eq_ignore_ascii_case("br/") {
+                out.push_str(r"\N");
+                return true;
+            }
+            return false;
+        }
+        5 if tag.eq_ignore_ascii_case("/font") => {
+            out.push_str(r"{\r}");
+            return true;
+        }
+        6 if tag.eq_ignore_ascii_case("strike") => {
+            out.push_str(r"{\s1}");
+            return true;
+        }
+        7 if tag.eq_ignore_ascii_case("/strike") => {
+            out.push_str(r"{\s0}");
+            return true;
+        }
+        _ => {}
     }
-    if tag.eq_ignore_ascii_case("/i") {
-        out.push_str(r"{\i0}");
-        return true;
-    }
-    if tag.eq_ignore_ascii_case("b") {
-        out.push_str(r"{\b1}");
-        return true;
-    }
-    if tag.eq_ignore_ascii_case("/b") {
-        out.push_str(r"{\b0}");
-        return true;
-    }
-    if tag.eq_ignore_ascii_case("u") {
-        out.push_str(r"{\u1}");
-        return true;
-    }
-    if tag.eq_ignore_ascii_case("/u") {
-        out.push_str(r"{\u0}");
-        return true;
-    }
-    if tag.eq_ignore_ascii_case("s") || tag.eq_ignore_ascii_case("strike") {
-        out.push_str(r"{\s1}");
-        return true;
-    }
-    if tag.eq_ignore_ascii_case("/s") || tag.eq_ignore_ascii_case("/strike") {
-        out.push_str(r"{\s0}");
-        return true;
-    }
-    if tag.eq_ignore_ascii_case("/font") {
-        out.push_str(r"{\r}");
-        return true;
-    }
-    if tag.eq_ignore_ascii_case("br") || tag.eq_ignore_ascii_case("br/") {
-        out.push_str(r"\N");
-        return true;
-    }
-    if tag
-        .as_bytes()
-        .get(..4)
-        .is_some_and(|p| p.eq_ignore_ascii_case(b"font"))
-        && tag.as_bytes().get(4).is_none_or(u8::is_ascii_whitespace)
+    if b.len() >= 4
+        && b[..4].eq_ignore_ascii_case(b"font")
+        && b.get(4).is_none_or(u8::is_ascii_whitespace)
     {
         let rest = tag[4..].trim();
         if rest.is_empty() {
@@ -571,7 +602,23 @@ fn parse_font_attrs(mut s: &str, out: &mut String) {
 
         if key.eq_ignore_ascii_case("color") {
             if let Some((r, g, b)) = parse_html_color(val) {
-                let _ = write!(out, r"\c&H{b:02X}{g:02X}{r:02X}&");
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                let buf = [
+                    b'\\',
+                    b'c',
+                    b'&',
+                    b'H',
+                    HEX[usize::from(b >> 4)],
+                    HEX[usize::from(b & 0x0F)],
+                    HEX[usize::from(g >> 4)],
+                    HEX[usize::from(g & 0x0F)],
+                    HEX[usize::from(r >> 4)],
+                    HEX[usize::from(r & 0x0F)],
+                    b'&',
+                ];
+                if let Ok(s) = std::str::from_utf8(&buf) {
+                    out.push_str(s);
+                }
             }
         } else if key.eq_ignore_ascii_case("face") {
             if !val.is_empty() {
@@ -586,21 +633,32 @@ fn parse_font_attrs(mut s: &str, out: &mut String) {
     }
 }
 
+#[inline]
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn parse_html_color(val: &str) -> Option<(u8, u8, u8)> {
     let v = val.trim();
     if let Some(hex) = v.strip_prefix('#')
         && hex.is_ascii()
     {
-        if hex.len() == 6 {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+        let hb = hex.as_bytes();
+        if hb.len() == 6 {
+            let r = (hex_nibble(hb[0])? << 4) | hex_nibble(hb[1])?;
+            let g = (hex_nibble(hb[2])? << 4) | hex_nibble(hb[3])?;
+            let b = (hex_nibble(hb[4])? << 4) | hex_nibble(hb[5])?;
             return Some((r, g, b));
         }
-        if hex.len() == 3 {
-            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
-            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
-            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+        if hb.len() == 3 {
+            let r = hex_nibble(hb[0])? * 17;
+            let g = hex_nibble(hb[1])? * 17;
+            let b = hex_nibble(hb[2])? * 17;
             return Some((r, g, b));
         }
     }

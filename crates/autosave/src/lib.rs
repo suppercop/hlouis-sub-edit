@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
@@ -141,7 +142,7 @@ pub fn namespaced_doc_stem(doc_path: Option<&Path>, fallback_stem: &str) -> Stri
             let hash = canonical_path_hash(path);
             format!("{safe}.{hash:016x}")
         }
-        None => sanitize_stem(fallback_stem),
+        None => sanitize_stem(fallback_stem).into_owned(),
     }
 }
 
@@ -330,25 +331,37 @@ pub fn remove_lock_file_if_owned(lock_path: &Path, owner: &LockOwner) -> std::io
 /// # Errors
 /// Returns an [`AutosaveError`] on I/O, permission, disk-full, or worker failures.
 pub fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), AutosaveError> {
+    write_atomic_inner(dest, bytes, true)
+}
+
+fn write_atomic_inner(
+    dest: &Path,
+    bytes: &[u8],
+    check_existing_dest: bool,
+) -> Result<(), AutosaveError> {
     let parent = match dest.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    fs::create_dir_all(parent).map_err(|e| classify_io_err(parent.to_path_buf(), e))?;
 
-    // Fail fast if an existing target is a directory or marked read-only.
-    if let Ok(meta) = fs::metadata(dest) {
-        if meta.is_dir() {
-            return Err(AutosaveError::Io {
-                path: dest.to_path_buf(),
-                source: std::io::Error::new(ErrorKind::IsADirectory, "target path is a directory"),
-            });
-        }
-        if meta.permissions().readonly() {
-            return Err(AutosaveError::ReadOnlyTarget {
-                path: dest.to_path_buf(),
-                source: std::io::Error::new(ErrorKind::PermissionDenied, "target is read-only"),
-            });
+    if check_existing_dest {
+        // Fail fast if an existing target is a directory or marked read-only.
+        if let Ok(meta) = fs::metadata(dest) {
+            if meta.is_dir() {
+                return Err(AutosaveError::Io {
+                    path: dest.to_path_buf(),
+                    source: std::io::Error::new(
+                        ErrorKind::IsADirectory,
+                        "target path is a directory",
+                    ),
+                });
+            }
+            if meta.permissions().readonly() {
+                return Err(AutosaveError::ReadOnlyTarget {
+                    path: dest.to_path_buf(),
+                    source: std::io::Error::new(ErrorKind::PermissionDenied, "target is read-only"),
+                });
+            }
         }
     }
 
@@ -370,10 +383,21 @@ pub fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), AutosaveError> {
     let temp_path = parent.join(format!(".{short_name}.tmp-{pid}-{seq}"));
 
     let write_res = (|| -> Result<(), std::io::Error> {
-        let mut f = OpenOptions::new()
+        let mut f = match OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&temp_path)?;
+            .open(&temp_path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                fs::create_dir_all(parent)?;
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&temp_path)?
+            }
+            Err(e) => return Err(e),
+        };
         f.write_all(bytes)?;
         f.flush()?;
         f.sync_all()?;
@@ -420,7 +444,7 @@ pub fn write_autosave_now(
     let file_name = format!("{safe_stem}.AUTOSAVE.{ts}-{seq:04}.ass");
     let target = autosave_dir.join(file_name);
 
-    write_atomic(&target, bytes)?;
+    write_atomic_inner(&target, bytes, false)?;
     prune_old_autosaves(autosave_dir, &safe_stem, max_keep.max(1), Some(&target))?;
     Ok(target)
 }
@@ -497,7 +521,7 @@ impl SessionLock {
                         owner: Some(owner),
                         other_live_pid: None,
                         had_stale_lock: true,
-                        autosave_stem: safe_stem,
+                        autosave_stem: safe_stem.into_owned(),
                     },
                     true,
                 ))
@@ -510,7 +534,7 @@ impl SessionLock {
                         owner: Some(owner),
                         other_live_pid: None,
                         had_stale_lock: false,
-                        autosave_stem: safe_stem,
+                        autosave_stem: safe_stem.into_owned(),
                     },
                     false,
                 ))
@@ -994,7 +1018,7 @@ fn prune_old_autosaves(
     keep_target: Option<&Path>,
 ) -> Result<(), AutosaveError> {
     let prefix = format!("{safe_stem}.AUTOSAVE.");
-    let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
+    let mut files: Vec<PathBuf> = Vec::new();
 
     for entry in
         fs::read_dir(autosave_dir).map_err(|e| classify_io_err(autosave_dir.to_path_buf(), e))?
@@ -1008,22 +1032,18 @@ fn prune_old_autosaves(
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("ass"))
         {
-            let mtime = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .unwrap_or(UNIX_EPOCH);
-            files.push((mtime, path));
+            files.push(path);
         }
     }
 
-    // Sort oldest first by mtime then path, and never delete the just-written `keep_target` even
-    // if the wall clock stepped backward.
-    files.sort();
     if files.len() > max_keep {
+        // Filenames carry monotonically increasing epoch-ms + seq, so lexicographical sort = oldest
+        // first; explicitly skip `keep_target` so a backward clock step can never prune it.
+        files.sort();
         let to_remove = files.len() - max_keep;
         let mut first_failure: Option<AutosaveError> = None;
         let mut removed = 0usize;
-        for (_, old) in &files {
+        for old in &files {
             if removed >= to_remove {
                 break;
             }
@@ -1047,7 +1067,19 @@ fn prune_old_autosaves(
     Ok(())
 }
 
-fn sanitize_stem(stem: &str) -> String {
+fn sanitize_stem(stem: &str) -> Cow<'_, str> {
+    if !stem.is_empty()
+        && !stem.starts_with('.')
+        && stem.trim() == stem
+        && !stem.bytes().any(|b| {
+            matches!(
+                b,
+                b'/' | b'\\' | b':' | b'*' | b'?' | b'"' | b'<' | b'>' | b'|'
+            )
+        })
+    {
+        return Cow::Borrowed(stem);
+    }
     let mut cleaned: String = stem
         .chars()
         .map(|c| {
@@ -1064,9 +1096,9 @@ fn sanitize_stem(stem: &str) -> String {
     }
     let cleaned = cleaned.trim().to_owned();
     if cleaned.is_empty() {
-        "untitled".to_owned()
+        Cow::Borrowed("untitled")
     } else {
-        cleaned
+        Cow::Owned(cleaned)
     }
 }
 
