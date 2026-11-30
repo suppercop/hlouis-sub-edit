@@ -8,7 +8,7 @@
 pub use autosave::AutosaveConfig;
 use egui::{ScrollArea, Ui};
 use i18n_catalog::Catalog;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -84,7 +84,7 @@ pub fn atomic_save_with_fsync(
         return Err(RecoveryError::Io(err));
     }
     #[cfg(unix)]
-    if let Ok(dir) = File::open(parent) {
+    if let Ok(dir) = fs::File::open(parent) {
         let _ = dir.sync_all();
     }
     Ok(())
