@@ -3,7 +3,8 @@
 //! Parsing a line into [`KaraokeSyllable`]s and rebuilding it with [`rebuild_karaoke_line`]
 //! reproduces the original ASS `Text` byte-for-byte when no syllable is mutated.
 
-use ass_core::{KaraokeKind, RawOverrideItem, parse_karaoke_tag, scan_override_block};
+use crate::scan_override_block_fast;
+use ass_core::{KaraokeKind, RawOverrideItem, parse_karaoke_tag};
 
 /// A single karaoke syllable (or leading untimed prefix) parsed from an ASS line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,6 +22,23 @@ pub struct KaraokeSyllable {
 }
 
 impl KaraokeSyllable {
+    /// Constructs a new [`KaraokeSyllable`] directly without parsing.
+    #[must_use]
+    pub const fn new(
+        kind: Option<KaraokeKind>,
+        duration_cs: u32,
+        tags: String,
+        text: String,
+    ) -> Self {
+        Self {
+            kind,
+            duration_cs,
+            tags,
+            text,
+            raw_original: None,
+        }
+    }
+
     /// Updates the syllable's duration in centiseconds and invalidates cached raw text.
     pub fn set_duration_cs(&mut self, duration_cs: u32) {
         self.duration_cs = duration_cs;
@@ -52,7 +70,7 @@ pub fn parse_karaoke_syllables(text: &str) -> Vec<KaraokeSyllable> {
             } else {
                 let start = i + 1;
                 let mut has_karaoke = false;
-                let (next, closed) = scan_override_block(text, start, |item| {
+                let (next, closed) = scan_override_block_fast(text, start, |item| {
                     if let RawOverrideItem::Tag { name, raw_args } = item
                         && parse_karaoke_tag(name, raw_args).is_some()
                     {
@@ -63,7 +81,10 @@ pub fn parse_karaoke_syllables(text: &str) -> Vec<KaraokeSyllable> {
                 i = next;
             }
         } else {
-            let end = text[i..].find('{').map_or(bytes.len(), |rel| i + rel);
+            let mut end = i + 1;
+            while end < bytes.len() && bytes[end] != b'{' {
+                end += 1;
+            }
             state.cur_text.push_span(text, i, end);
             state.push_raw_range(i, end);
             state.has_started = true;
@@ -76,7 +97,7 @@ pub fn parse_karaoke_syllables(text: &str) -> Vec<KaraokeSyllable> {
 #[inline]
 fn try_parse_canonical_karaoke_block(bytes: &[u8], i: usize) -> Option<(KaraokeKind, u32, usize)> {
     let len = bytes.len();
-    if i + 4 >= len || bytes[i] != b'{' || bytes[i + 1] != b'\\' {
+    if i + 4 > len || bytes[i] != b'{' || bytes[i + 1] != b'\\' {
         return None;
     }
     let (kind, mut p) = match (bytes[i + 2], bytes[i + 3]) {
@@ -92,6 +113,10 @@ fn try_parse_canonical_karaoke_block(bytes: &[u8], i: usize) -> Option<(KaraokeK
     }
     if bytes[p] == b'0' {
         return (p + 1 < len && bytes[p + 1] == b'}').then_some((kind, 0, p + 2));
+    }
+    if p + 2 < len && bytes[p + 2] == b'}' && bytes[p + 1].is_ascii_digit() {
+        let val = u32::from(bytes[p] - b'0') * 10 + u32::from(bytes[p + 1] - b'0');
+        return Some((kind, val, p + 3));
     }
     let mut val = 0u64;
     while p < len && bytes[p].is_ascii_digit() {
@@ -113,7 +138,8 @@ fn try_parse_canonical_karaoke_block(bytes: &[u8], i: usize) -> Option<(KaraokeK
 /// are pushed (e.g. synthesizing `{...}` around split non-karaoke tags).
 #[derive(Default)]
 struct SpanBuf {
-    span: Option<(usize, usize)>,
+    start: usize,
+    end: usize,
     owned: String,
     is_owned: bool,
 }
@@ -121,15 +147,18 @@ struct SpanBuf {
 impl SpanBuf {
     #[inline]
     fn is_empty(&self) -> bool {
-        self.span.is_none() && (!self.is_owned || self.owned.is_empty())
+        self.start == self.end && (!self.is_owned || self.owned.is_empty())
     }
 
+    #[inline]
     fn clear(&mut self) {
-        self.span = None;
+        self.start = 0;
+        self.end = 0;
         self.owned.clear();
         self.is_owned = false;
     }
 
+    #[inline]
     fn push_span(&mut self, src: &str, start: usize, end: usize) {
         if start >= end {
             return;
@@ -138,38 +167,48 @@ impl SpanBuf {
             self.owned.push_str(&src[start..end]);
             return;
         }
-        match self.span {
-            None => self.span = Some((start, end)),
-            Some((a, b)) if b == start => self.span = Some((a, end)),
-            Some((a, b)) => {
-                self.owned.clear();
-                self.owned.reserve((b - a) + (end - start));
-                self.owned.push_str(&src[a..b]);
-                self.owned.push_str(&src[start..end]);
-                self.is_owned = true;
-                self.span = None;
-            }
+        if self.start == self.end {
+            self.start = start;
+            self.end = end;
+        } else if self.end == start {
+            self.end = end;
+        } else {
+            let (a, b) = (self.start, self.end);
+            self.owned.clear();
+            self.owned.reserve((b - a) + (end - start));
+            self.owned.push_str(&src[a..b]);
+            self.owned.push_str(&src[start..end]);
+            self.is_owned = true;
+            self.start = 0;
+            self.end = 0;
         }
     }
 
     fn push_char(&mut self, src: &str, ch: char) {
         if !self.is_owned {
             self.owned.clear();
-            if let Some((a, b)) = self.span.take() {
+            if self.start < self.end {
+                let (a, b) = (self.start, self.end);
                 self.owned.reserve((b - a) + 1);
                 self.owned.push_str(&src[a..b]);
+                self.start = 0;
+                self.end = 0;
             }
             self.is_owned = true;
         }
         self.owned.push(ch);
     }
 
+    #[inline]
     fn take_string(&mut self, src: &str) -> String {
         if self.is_owned {
             let s = self.owned.clone();
             self.clear();
             s
-        } else if let Some((a, b)) = self.span.take() {
+        } else if self.start < self.end {
+            let (a, b) = (self.start, self.end);
+            self.start = 0;
+            self.end = 0;
             src[a..b].to_owned()
         } else {
             String::new()
@@ -258,6 +297,7 @@ impl<'a> ParseAccum<'a> {
         self.needs_raw = false;
     }
 
+    #[allow(clippy::too_many_lines)]
     fn push_override(
         &mut self,
         brace_pos: usize,
@@ -278,10 +318,11 @@ impl<'a> ParseAccum<'a> {
 
         let mut cursor = start;
         let mut open_brace = false;
+        let mut karaoke_in_block = 0u32;
         let mut pending: Option<(usize, usize)> = None;
         let src = self.src;
 
-        let _ = scan_override_block(src, start, |item| {
+        let _ = scan_override_block_fast(src, start, |item| {
             let item_len = match item {
                 RawOverrideItem::Comment(c) => c.len(),
                 RawOverrideItem::Tag { name, raw_args } => 1 + name.len() + raw_args.len(),
@@ -290,47 +331,60 @@ impl<'a> ParseAccum<'a> {
             let item_end = cursor + item_len;
             cursor = item_end;
 
-            let karaoke = match item {
-                RawOverrideItem::Tag { name, raw_args } => parse_karaoke_tag(name, raw_args),
-                RawOverrideItem::Comment(_) => None,
+            let (karaoke, non_canonical_num) = match item {
+                RawOverrideItem::Tag { name, raw_args } => {
+                    let k = parse_karaoke_tag(name, raw_args);
+                    let non_canon = if k.is_some() {
+                        let trimmed = raw_args.trim();
+                        raw_args != trimmed
+                            || trimmed.starts_with('-')
+                            || trimmed.starts_with('+')
+                            || (trimmed.len() > 1 && trimmed.starts_with('0'))
+                    } else {
+                        false
+                    };
+                    (k, non_canon)
+                }
+                RawOverrideItem::Comment(_) => (None, false),
             };
 
             if let Some((kind, duration_cs)) = karaoke {
+                karaoke_in_block += 1;
+                let multi_k = karaoke_in_block > 1;
                 if self.has_started {
-                    if let Some((ps, pe)) = pending.take() {
-                        self.cur_tags.push_char(src, '{');
-                        self.cur_tags.push_span(src, ps, pe);
-                        self.cur_tags.push_char(src, '}');
-                        self.needs_raw = false;
-                        self.flush_current();
-                        self.needs_raw = false;
-                    } else {
-                        self.flush_current();
-                    }
-                } else if let Some((ps, pe)) = pending.take() {
-                    self.needs_raw = true;
+                    // Flush the previous syllable *before* attaching pending tags from this block,
+                    // so tags before `\k` stay with the new syllable instead of moving earlier.
+                    self.flush_current();
+                }
+
+                if let Some((ps, pe)) = pending.take() {
                     self.cur_tags.push_char(src, '{');
                     self.cur_tags.push_span(src, ps, pe);
                     self.cur_tags.push_char(src, '}');
+                    if !multi_k {
+                        self.needs_raw = true;
+                        if !open_brace {
+                            self.push_raw_range(brace_pos, brace_pos + 1);
+                            open_brace = true;
+                        }
+                        self.push_raw_range(ps, pe);
+                    }
+                }
+
+                if non_canonical_num && !multi_k {
+                    self.needs_raw = true;
+                }
+                if !multi_k && self.needs_raw {
                     if !open_brace {
                         self.push_raw_range(brace_pos, brace_pos + 1);
                         open_brace = true;
                     }
-                    self.push_raw_range(ps, pe);
-                }
-                if !open_brace && self.needs_raw {
-                    self.push_raw_range(brace_pos, brace_pos + 1);
-                    open_brace = true;
-                }
-                if self.needs_raw {
                     self.push_raw_range(item_start, item_end);
                 }
+
                 self.cur_kind = Some(kind);
                 self.cur_dur = u32::try_from(duration_cs.max(0)).unwrap_or(u32::MAX);
                 self.has_started = true;
-                if !open_brace {
-                    self.needs_raw = false;
-                }
             } else {
                 pending = Some(match pending {
                     None => (item_start, item_end),
@@ -339,20 +393,25 @@ impl<'a> ParseAccum<'a> {
             }
         });
 
+        let multi_k = karaoke_in_block > 1;
         if let Some((ps, pe)) = pending {
-            self.needs_raw = true;
             self.cur_tags.push_char(src, '{');
             self.cur_tags.push_span(src, ps, pe);
             self.cur_tags.push_char(src, '}');
-            if !open_brace {
-                self.push_raw_range(brace_pos, brace_pos + 1);
+            if !multi_k {
+                self.needs_raw = true;
+                if !open_brace {
+                    self.push_raw_range(brace_pos, brace_pos + 1);
+                }
+                self.push_raw_range(ps, pe);
             }
-            self.push_raw_range(ps, pe);
         }
-        if closed {
-            self.push_raw_range(next - 1, next);
-        } else {
-            self.needs_raw = true;
+        if !multi_k {
+            if closed {
+                self.push_raw_range(next - 1, next);
+            } else {
+                self.needs_raw = true;
+            }
         }
     }
 
@@ -364,48 +423,201 @@ impl<'a> ParseAccum<'a> {
     }
 }
 
-/// Rebuilds an ASS `Text` string from parsed or edited [`KaraokeSyllable`]s.
-#[must_use]
-pub fn rebuild_karaoke_line(syllables: &[KaraokeSyllable]) -> String {
-    let cap: usize = syllables
-        .iter()
-        .map(|s| {
-            s.raw_original
-                .as_ref()
-                .map_or(s.tags.len() + s.text.len() + 8, String::len)
-        })
-        .sum();
-    let mut out = String::with_capacity(cap);
+/// Rebuilds an ASS `Text` string from parsed or edited [`KaraokeSyllable`]s into `out`.
+pub fn rebuild_karaoke_line_into(syllables: &[KaraokeSyllable], out: &mut String) {
+    out.clear();
+    out.reserve(syllables.len().saturating_mul(12));
+    if syllables.len() <= 4 {
+        rebuild_karaoke_with_buf::<64>(syllables, out);
+    } else if syllables.len() <= 8 {
+        rebuild_karaoke_with_buf::<128>(syllables, out);
+    } else {
+        rebuild_karaoke_with_buf::<512>(syllables, out);
+    }
+}
+
+#[inline]
+fn rebuild_karaoke_with_buf<const N: usize>(syllables: &[KaraokeSyllable], out: &mut String) {
+    let mut buf = [0u8; N];
+    let mut bpos = 0usize;
     for syl in syllables {
         if let Some(ref raw) = syl.raw_original {
+            if bpos > 0 {
+                if let Ok(s) = std::str::from_utf8(&buf[..bpos]) {
+                    out.push_str(s);
+                }
+                bpos = 0;
+            }
             out.push_str(raw);
             continue;
         }
-        if let Some(kind) = syl.kind {
-            write_karaoke_block(&mut out, kind, syl.duration_cs);
+        let est_len = 16 + syl.tags.len() + syl.text.len();
+        if est_len <= buf.len() {
+            if bpos + est_len > buf.len() {
+                if let Ok(s) = std::str::from_utf8(&buf[..bpos]) {
+                    out.push_str(s);
+                }
+                bpos = 0;
+            }
+            if let Some(kind) = syl.kind {
+                bpos += write_karaoke_block_buf(&mut buf[bpos..], kind, syl.duration_cs);
+            }
+            if !syl.tags.is_empty() {
+                let tb = syl.tags.as_bytes();
+                buf[bpos..bpos + tb.len()].copy_from_slice(tb);
+                bpos += tb.len();
+            }
+            if !syl.text.is_empty() {
+                let xb = syl.text.as_bytes();
+                buf[bpos..bpos + xb.len()].copy_from_slice(xb);
+                bpos += xb.len();
+            }
+        } else {
+            if bpos > 0 {
+                if let Ok(s) = std::str::from_utf8(&buf[..bpos]) {
+                    out.push_str(s);
+                }
+                bpos = 0;
+            }
+            if let Some(kind) = syl.kind {
+                write_karaoke_block(out, kind, syl.duration_cs);
+            }
+            if !syl.tags.is_empty() {
+                out.push_str(&syl.tags);
+            }
+            if !syl.text.is_empty() {
+                out.push_str(&syl.text);
+            }
         }
-        out.push_str(&syl.tags);
-        out.push_str(&syl.text);
     }
+    if bpos > 0
+        && let Ok(s) = std::str::from_utf8(&buf[..bpos])
+    {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn write_karaoke_block_buf(dst: &mut [u8], kind: KaraokeKind, mut val: u32) -> usize {
+    dst[0] = b'{';
+    dst[1] = b'\\';
+    let mut pos;
+    match kind {
+        KaraokeKind::K => {
+            dst[2] = b'k';
+            pos = 3;
+        }
+        KaraokeKind::Kf => {
+            dst[2] = b'k';
+            dst[3] = b'f';
+            pos = 4;
+        }
+        KaraokeKind::CapitalK => {
+            dst[2] = b'K';
+            pos = 3;
+        }
+        KaraokeKind::Ko => {
+            dst[2] = b'k';
+            dst[3] = b'o';
+            pos = 4;
+        }
+        KaraokeKind::Kt => {
+            dst[2] = b'k';
+            dst[3] = b't';
+            pos = 4;
+        }
+    }
+    if val < 10 {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            dst[pos] = b'0' + val as u8;
+        }
+        pos += 1;
+    } else if val < 100 {
+        let idx = (val as usize) * 2;
+        dst[pos] = TWO_DIGITS[idx];
+        dst[pos + 1] = TWO_DIGITS[idx + 1];
+        pos += 2;
+    } else {
+        let mut tmp = [0u8; 12];
+        let mut tpos = tmp.len();
+        while val >= 100 {
+            let rem = (val % 100) as usize * 2;
+            val /= 100;
+            tpos -= 2;
+            tmp[tpos] = TWO_DIGITS[rem];
+            tmp[tpos + 1] = TWO_DIGITS[rem + 1];
+        }
+        if val < 10 {
+            tpos -= 1;
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                tmp[tpos] = b'0' + val as u8;
+            }
+        } else {
+            let idx = (val as usize) * 2;
+            tpos -= 2;
+            tmp[tpos] = TWO_DIGITS[idx];
+            tmp[tpos + 1] = TWO_DIGITS[idx + 1];
+        }
+        let n = tmp.len() - tpos;
+        dst[pos..pos + n].copy_from_slice(&tmp[tpos..]);
+        pos += n;
+    }
+    dst[pos] = b'}';
+    pos + 1
+}
+
+/// Rebuilds an ASS `Text` string from parsed or edited [`KaraokeSyllable`]s.
+#[must_use]
+pub fn rebuild_karaoke_line(syllables: &[KaraokeSyllable]) -> String {
+    let mut out = String::new();
+    rebuild_karaoke_line_into(syllables, &mut out);
     out
 }
+
+const TWO_DIGITS: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
 
 #[inline]
 fn write_karaoke_block(out: &mut String, kind: KaraokeKind, mut val: u32) {
     let mut buf = [0u8; 16];
     let mut pos = buf.len() - 1;
     buf[pos] = b'}';
-    if val == 0 {
+    if val < 10 {
         pos -= 1;
-        buf[pos] = b'0';
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            buf[pos] = b'0' + val as u8;
+        }
+    } else if val < 100 {
+        let idx = (val as usize) * 2;
+        pos -= 2;
+        buf[pos] = TWO_DIGITS[idx];
+        buf[pos + 1] = TWO_DIGITS[idx + 1];
     } else {
-        while val > 0 {
+        while val >= 100 {
+            let rem = (val % 100) as usize * 2;
+            val /= 100;
+            pos -= 2;
+            buf[pos] = TWO_DIGITS[rem];
+            buf[pos + 1] = TWO_DIGITS[rem + 1];
+        }
+        if val < 10 {
             pos -= 1;
             #[allow(clippy::cast_possible_truncation)]
             {
-                buf[pos] = b'0' + (val % 10) as u8;
+                buf[pos] = b'0' + val as u8;
             }
-            val /= 10;
+        } else {
+            let idx = (val as usize) * 2;
+            pos -= 2;
+            buf[pos] = TWO_DIGITS[idx];
+            buf[pos + 1] = TWO_DIGITS[idx + 1];
         }
     }
     let kbytes = karaoke_kind_str(kind).as_bytes();
@@ -420,6 +632,7 @@ fn write_karaoke_block(out: &mut String, kind: KaraokeKind, mut val: u32) {
 }
 
 /// Sets the duration of syllable `idx` in centiseconds. Returns `false` if `idx` is out of range.
+#[cfg(test)]
 pub fn set_syllable_duration(
     syllables: &mut [KaraokeSyllable],
     idx: usize,
@@ -432,8 +645,30 @@ pub fn set_syllable_duration(
     true
 }
 
+#[inline]
+fn visible_text_char_count(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'\\' && i + 1 < len && matches!(bytes[i + 1], b'N' | b'n' | b'h') {
+            i += 2;
+        } else if bytes[i] < 0x80 {
+            count += 1;
+            i += 1;
+        } else {
+            let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+            count += 1;
+            i += ch_len;
+        }
+    }
+    count
+}
+
 /// Splits syllable `idx` at UTF-8 byte offset `byte_offset` inside its `text`, dividing
-/// `duration_cs` proportionally by character count. Returns `false` if unable to split.
+/// `duration_cs` proportionally by visible character count (ignoring `\N`/`\n`/`\h`).
+/// Returns `false` if unable to split.
 pub fn split_syllable(
     syllables: &mut Vec<KaraokeSyllable>,
     idx: usize,
@@ -452,16 +687,16 @@ pub fn split_syllable(
 
     let left_text = syl.text[..split_at].to_owned();
     let right_text = syl.text[split_at..].to_owned();
-    let left_chars = left_text.chars().count();
-    let total_chars = left_chars + right_text.chars().count();
+    let left_chars = visible_text_char_count(&left_text) as u64;
+    let total_chars = left_chars + (visible_text_char_count(&right_text) as u64);
 
     let total_dur = syl.duration_cs;
-    let left_dur = if total_chars > 0 {
-        u32::try_from((u64::from(total_dur) * (left_chars as u64)) / (total_chars as u64))
-            .unwrap_or(total_dur / 2)
-    } else {
-        total_dur / 2
-    };
+    let left_dur = (u64::from(total_dur) * left_chars + total_chars / 2)
+        .checked_div(total_chars)
+        .map_or_else(
+            || total_dur.saturating_add(1) / 2,
+            |v| u32::try_from(v).unwrap_or(total_dur / 2),
+        );
     let right_dur = total_dur.saturating_sub(left_dur);
 
     let kind = syl.kind.or(Some(KaraokeKind::K));
@@ -499,11 +734,19 @@ pub fn merge_syllables(
     let mut total_dur = 0u32;
     let mut merged_text = String::new();
     let mut merged_tags = String::new();
-    let kind = syllables[start_idx].kind;
+    let kind = syllables[start_idx].kind.or_else(|| {
+        syllables[start_idx + 1..=end_idx_inclusive]
+            .iter()
+            .find_map(|s| s.kind)
+    });
 
-    for syl in &syllables[start_idx..=end_idx_inclusive] {
+    for (offset, syl) in syllables[start_idx..=end_idx_inclusive].iter().enumerate() {
         total_dur = total_dur.saturating_add(syl.duration_cs);
-        merged_tags.push_str(&syl.tags);
+        if offset == 0 || merged_text.is_empty() {
+            merged_tags.push_str(&syl.tags);
+        } else {
+            merged_text.push_str(&syl.tags);
+        }
         merged_text.push_str(&syl.text);
     }
 
@@ -575,5 +818,44 @@ mod tests {
         assert_eq!(rebuilt.matches('{').count(), rebuilt.matches('}').count());
         assert!(!rebuilt.contains(r"}\c"));
         assert!(!rebuilt.contains(r"Ka\k"));
+        assert_eq!(rebuilt, r"{\k50}Ka{\c&H00FF00&\k40}ra");
+    }
+
+    #[test]
+    fn multi_k_and_non_karaoke_tag_does_not_duplicate_and_preserves_leading_zero_and_negative() {
+        let multi = r"{\k30\k40\c&H00FF00&}ra";
+        let syls = parse_karaoke_syllables(multi);
+        assert_eq!(syls.len(), 2);
+        assert_eq!(rebuild_karaoke_line(&syls), r"{\k30}{\k40}{\c&H00FF00&}ra");
+
+        let zero_pad = r"{\k05}Ka{\k-10}ra";
+        let syls_z = parse_karaoke_syllables(zero_pad);
+        assert_eq!(rebuild_karaoke_line(&syls_z), zero_pad);
+
+        let eof_k0 = r"{\k0}";
+        let syls_e = parse_karaoke_syllables(eof_k0);
+        assert_eq!(syls_e.len(), 1);
+        assert_eq!(syls_e[0].duration_cs, 0);
+        assert_eq!(rebuild_karaoke_line(&syls_e), eof_k0);
+    }
+
+    #[test]
+    fn split_rounding_visible_chars_and_merge_untimed_with_timed() {
+        let mut syls = parse_karaoke_syllables(r"{\k10}a\Nbc");
+        // Visible chars: "a" (1) and "bc" (2), total 3; \N is 0 visible chars.
+        // Splitting at byte 3 ("a\N" vs "bc") gives 10 * 1 / 3 = 3.33 -> 3, right = 7.
+        assert!(split_syllable(&mut syls, 0, 3));
+        assert_eq!(syls[0].duration_cs, 3);
+        assert_eq!(syls[1].duration_cs, 7);
+
+        let mut mixed = parse_karaoke_syllables(r"Hello{\k50\c&H00FF00&}world");
+        assert!(merge_syllables(&mut mixed, 0, 1));
+        assert_eq!(mixed.len(), 1);
+        assert_eq!(mixed[0].kind, Some(KaraokeKind::K));
+        assert_eq!(mixed[0].duration_cs, 50);
+        assert_eq!(
+            rebuild_karaoke_line(&mixed),
+            r"{\k50}Hello{\c&H00FF00&}world"
+        );
     }
 }

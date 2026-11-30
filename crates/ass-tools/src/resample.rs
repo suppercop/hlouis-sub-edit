@@ -4,20 +4,23 @@
 //! - Resolves source resolution from `[Script Info]` (`PlayResX`/`PlayResY`, defaulting to 640×480
 //!   if missing/zero, or explicit `source_override`).
 //! - Computes horizontal/vertical scale factors (`rx`, `ry`), aspect-ratio stretch `ar = rx / ry`,
-//!   and coordinate offsets (`shift_x`, `shift_y`) according to `AspectRatioMode` and margin offsets:
-//!   - `Stretch` (anamorphic): scales X by `rx`, Y by `ry`, font/borders/shadows by `ry`, and
-//!     multiplies `ScaleX` and `\fscx` by `ar`.
+//!   and coordinate offsets (`shift_x`, `shift_right`, `shift_y`, `shift_bottom`) according to
+//!   `AspectRatioMode` and margin offsets:
+//!   - `Stretch` (anamorphic): scales X by `rx`, Y by `ry`, font/spacing/borders/shadows by `ry`,
+//!     and multiplies `ScaleX` and `\fscx` by `ar`.
 //!   - `AddBorders` (letterbox/pillarbox): uniform scale `r = min(rx, ry)`, centering content by
 //!     adding symmetric X or Y shift.
 //!   - `RemoveBorders` (crop): uniform scale `r = max(rx, ry)`, cropping symmetrically.
-//! - Scales `[Script Info]` (`PlayResX`, `PlayResY`, `LayoutResX`/`LayoutResY` if present, optional
-//!   `YCbCr Matrix`), all `[V4+ Styles]` (fontsize, outline, shadow, spacing, `scale_x`, margins),
-//!   and all event override tags (`\pos`, `\move`, `\org`, `\clip`/`\iclip` rect & vector, `\fs`,
-//!   `\fsp`, `\bord`, `\xbord`, `\ybord`, `\shad`, `\xshad`, `\yshad`, `\be`, `\blur`, `\fscx`,
-//!   `\pbo`, including tags nested inside `\t(...)`) plus `\p>0` vector drawing coordinates.
+//! - Scales `[Script Info]` (`PlayResX`, `PlayResY`, `LayoutResX`/`LayoutResY` if present,
+//!   `ScaledBorderAndShadow` `no -> yes`, optional `YCbCr Matrix`), all `[V4+ Styles]` (fontsize,
+//!   outline, shadow, spacing, `scale_x`, margins), and all event override tags (`\pos`, `\move`,
+//!   `\org`, `\clip`/`\iclip` rect & vector, `\fs`, `\fsp`, `\bord`, `\xbord`, `\ybord`, `\shad`,
+//!   `\xshad`, `\yshad`, `\be`, `\blur`, `\fscx`, `\pbo`, including tags nested inside `\t(...)`)
+//!   plus `\p>0` vector drawing coordinates.
 
-use crate::ToolsError;
-use ass_core::{AssStyle, EditCommand, RawOverrideItem, ScriptFile, scan_override_block};
+use crate::{ToolsError, scan_override_block_fast, update_drawing_level};
+use ass_core::{AssStyle, EditCommand, EventEntry, RawOverrideItem, ScriptFile};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 /// Aspect-ratio handling mode matching Aegisub 3.5.1's Resample Resolution dialog.
@@ -70,9 +73,12 @@ struct ResampleState {
     rx: f64,
     ry: f64,
     ar: f64,
+    border_rx: f64,
+    border_ry: f64,
     shift_x: f64,
     shift_right: f64,
     shift_y: f64,
+    shift_bottom: f64,
     color_conv: Option<YcbcrConverter>,
 }
 
@@ -80,6 +86,7 @@ struct ResampleState {
 enum YcbcrMatrix {
     Bt601,
     Bt709,
+    Bt2020,
     Fcc,
     Smpte240m,
 }
@@ -89,6 +96,7 @@ impl YcbcrMatrix {
         match self {
             Self::Bt601 => [0.299, 0.587, 0.114],
             Self::Bt709 => [0.2126, 0.7152, 0.0722],
+            Self::Bt2020 => [0.2627, 0.6780, 0.0593],
             Self::Fcc => [0.3, 0.59, 0.11],
             Self::Smpte240m => [0.212, 0.701, 0.087],
         }
@@ -239,6 +247,16 @@ fn parse_ycbcr_colorspace(s: &str) -> Option<YcbcrColorspace> {
             matrix: YcbcrMatrix::Bt709,
             range: YcbcrRange::Pc,
         })
+    } else if trimmed.eq_ignore_ascii_case("TV.2020") {
+        Some(YcbcrColorspace {
+            matrix: YcbcrMatrix::Bt2020,
+            range: YcbcrRange::Tv,
+        })
+    } else if trimmed.eq_ignore_ascii_case("PC.2020") {
+        Some(YcbcrColorspace {
+            matrix: YcbcrMatrix::Bt2020,
+            range: YcbcrRange::Pc,
+        })
     } else if trimmed.eq_ignore_ascii_case("TV.FCC") {
         Some(YcbcrColorspace {
             matrix: YcbcrMatrix::Fcc,
@@ -286,11 +304,13 @@ fn resolve_color_converter(script: &ScriptFile, opts: &ResampleOptions) -> Optio
 /// Resamples `script` to the target resolution in `opts`.
 ///
 /// Returns one atomic [`EditCommand::Batch`] updating `[Script Info]` (`PlayResX`, `PlayResY`,
-/// `LayoutResX`/`LayoutResY` when present, and `YCbCr Matrix` when requested), all `[V4+ Styles]`,
-/// and all `[Events]`. Does not mutate `script` until the returned command is executed.
+/// `LayoutResX`/`LayoutResY` when present, `ScaledBorderAndShadow` when `"no"`, and `YCbCr Matrix`
+/// when requested), all `[V4+ Styles]`, and all `[Events]`. Does not mutate `script` until the
+/// returned command is executed.
 ///
 /// # Errors
-/// Returns [`ToolsError`] if source or destination dimensions are zero.
+/// Returns [`ToolsError`] if source or destination dimensions are zero or invalid.
+#[allow(clippy::too_many_lines)]
 pub fn resample_resolution(
     script: &ScriptFile,
     opts: &ResampleOptions,
@@ -300,7 +320,12 @@ pub fn resample_resolution(
     }
 
     let (src_x, src_y) = resolve_source_res(script, opts.source_override)?;
-    let mut state = compute_state(src_x, src_y, opts);
+    let info = script.script_info();
+    let scaled_border_and_shadow = info
+        .and_then(|s| s.get("ScaledBorderAndShadow"))
+        .is_none_or(|v| !v.trim().eq_ignore_ascii_case("no"));
+
+    let mut state = compute_state(src_x, src_y, opts, scaled_border_and_shadow);
     state.color_conv = resolve_color_converter(script, opts);
 
     let ev_cap = script
@@ -310,7 +335,6 @@ pub fn resample_resolution(
     let mut cmds = Vec::with_capacity(ev_cap + st_cap + 6);
     let width_str = opts.dest_x.to_string();
     let height_str = opts.dest_y.to_string();
-    let info = script.script_info();
 
     let push_info = |cmds: &mut Vec<EditCommand>, key: &str, next: String| {
         let prev = info.and_then(|s| s.get(key)).map(str::to_owned);
@@ -331,48 +355,66 @@ pub fn resample_resolution(
     if info.and_then(|s| s.get("LayoutResY")).is_some() {
         push_info(&mut cmds, "LayoutResY", height_str);
     }
+    if !scaled_border_and_shadow {
+        push_info(&mut cmds, "ScaledBorderAndShadow", "yes".to_owned());
+    }
     if let Some(ref matrix) = opts.ycbcr_matrix {
         push_info(&mut cmds, "YCbCr Matrix", matrix.clone());
     }
 
-    // Scale all styles.
+    // Scale all styles and record style alignments for event MarginV shift.
+    let mut style_alignments: HashMap<&str, i32> = HashMap::with_capacity(st_cap);
     if let Some(styles_sec) = script.styles_section() {
         for (idx, st) in styles_sec.styles().enumerate() {
-            let after = resample_style(st, state);
-            cmds.push(EditCommand::ModifyStyle {
-                index: idx,
-                before: Box::new(st.clone()),
-                after: Box::new(after),
-            });
+            style_alignments.insert(st.name(), st.alignment());
+            let after = resample_style(st, &state);
+            if after != *st {
+                cmds.push(EditCommand::ModifyStyle {
+                    index: idx,
+                    before: Box::new(st.clone()),
+                    after: Box::new(after),
+                });
+            }
         }
     }
 
-    // Scale all events (margins + override tags + drawings).
+    // Scale all events (margins + override tags + drawings), reusing one scratch buffer.
     // Note (Aegisub resolution_resampler.cpp): non-zero per-line margins receive the margin/border
     // shift just like styles, whereas 0 means "use style margin" and stays 0.
     if let Some(events_sec) = script.events_section() {
-        for (idx, ev) in events_sec.events().enumerate() {
-            let margin_left = if ev.margin_l() == 0 {
-                0
-            } else {
-                scale_margin(ev.margin_l(), state.rx, state.shift_x)
-            };
-            let margin_right = if ev.margin_r() == 0 {
-                0
-            } else {
-                scale_margin(ev.margin_r(), state.rx, state.shift_right)
-            };
-            let margin_vert = if ev.margin_v() == 0 {
-                0
-            } else {
-                scale_margin(ev.margin_v(), state.ry, state.shift_y)
-            };
+        let mut scratch = String::with_capacity(256);
+        let mut process_ev = |idx: usize, ev: &ass_core::AssEvent| {
+            let (margin_left, margin_right, margin_vert) =
+                if ev.margin_l() == 0 && ev.margin_r() == 0 && ev.margin_v() == 0 {
+                    (0, 0, 0)
+                } else {
+                    let ml = if ev.margin_l() == 0 {
+                        0
+                    } else {
+                        scale_margin(ev.margin_l(), state.rx, state.shift_x)
+                    };
+                    let mr = if ev.margin_r() == 0 {
+                        0
+                    } else {
+                        scale_margin(ev.margin_r(), state.rx, state.shift_right)
+                    };
+                    let mv = if ev.margin_v() == 0 {
+                        0
+                    } else {
+                        let align =
+                            resolve_event_alignment(ev.text(), ev.style(), &style_alignments);
+                        let v_shift = vertical_shift_for_alignment(align, &state);
+                        scale_margin(ev.margin_v(), state.ry, v_shift)
+                    };
+                    (ml, mr, mv)
+                };
 
             // Fast path: skip tag parser when text contains no `{` override block.
-            let new_text = if ev.text().contains('{') {
-                resample_event_text(ev.text(), state)
+            let text = ev.text();
+            let changed_text = if text.as_bytes().contains(&b'{') {
+                resample_event_text_into(text, &state, &mut scratch)
             } else {
-                None
+                false
             };
 
             let margins_changed = margin_left != ev.margin_l()
@@ -384,27 +426,92 @@ pub fn resample_resolution(
                 after.set_margin_l(margin_left);
                 after.set_margin_r(margin_right);
                 after.set_margin_v(margin_vert);
-                if let Some(t) = new_text {
-                    after.set_text(t);
+                if changed_text {
+                    after.set_text(scratch.clone());
                 }
                 cmds.push(EditCommand::ModifyEvent {
                     index: idx,
                     before: Box::new(ev.clone()),
                     after: Box::new(after),
                 });
-            } else if let Some(t) = new_text
-                && t != ev.text()
-            {
+            } else if changed_text && scratch != text {
                 cmds.push(EditCommand::ModifyEventText {
                     index: idx,
-                    before: ev.text().to_owned(),
-                    after: t,
+                    before: text.to_owned(),
+                    after: scratch.clone(),
                 });
+            }
+        };
+
+        let entries = events_sec.entries();
+        if entries.len() == ev_cap {
+            for (idx, entry) in entries.iter().enumerate() {
+                if let EventEntry::Event(ev) = entry {
+                    process_ev(idx, ev);
+                }
+            }
+        } else {
+            for (idx, ev) in events_sec.events().enumerate() {
+                process_ev(idx, ev);
             }
         }
     }
 
     Ok(EditCommand::Batch(cmds))
+}
+
+#[inline]
+const fn vertical_shift_for_alignment(alignment: i32, s: &ResampleState) -> f64 {
+    match alignment {
+        7..=9 => s.shift_y,
+        4..=6 => 0.0,
+        _ => s.shift_bottom,
+    }
+}
+
+fn resolve_event_alignment(
+    text: &str,
+    style_name: &str,
+    style_alignments: &HashMap<&str, i32>,
+) -> i32 {
+    if text.contains(r"\a") {
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'{' {
+                let mut found: Option<i32> = None;
+                let (next, _) = scan_override_block_fast(text, i + 1, |item| {
+                    if found.is_some() {
+                        return;
+                    }
+                    if let RawOverrideItem::Tag { name, raw_args } = item {
+                        if name == "an"
+                            && let Ok(n) = raw_args.trim().parse::<i32>()
+                            && (1..=9).contains(&n)
+                        {
+                            found = Some(n);
+                        } else if name == "a"
+                            && let Ok(n) = raw_args.trim().parse::<i32>()
+                        {
+                            found = Some(match n {
+                                1..=3 => n,
+                                5..=7 => n + 2,
+                                9..=11 => n - 5,
+                                _ => 2,
+                            });
+                        }
+                    }
+                });
+                if let Some(al) = found {
+                    return al;
+                }
+                i = next;
+            } else {
+                i = text[i..].find('{').map_or(bytes.len(), |rel| i + rel);
+            }
+        }
+    }
+    style_alignments.get(style_name).copied().unwrap_or(2)
 }
 
 /// Resolves the source resolution. A *missing* `PlayRes` key falls back to Aegisub's 640x480
@@ -413,10 +520,10 @@ fn resolve_source_res(
     script: &ScriptFile,
     override_res: Option<(u32, u32)>,
 ) -> Result<(u32, u32), ToolsError> {
-    if let Some((x, y)) = override_res
-        && x > 0
-        && y > 0
-    {
+    if let Some((x, y)) = override_res {
+        if x == 0 || y == 0 {
+            return Err(ToolsError::InvalidResolution(x, y));
+        }
         return Ok((x, y));
     }
     let read = |key: &'static str, default: u32| -> Result<u32, ToolsError> {
@@ -434,7 +541,12 @@ fn resolve_source_res(
     Ok((read("PlayResX", 640)?, read("PlayResY", 480)?))
 }
 
-fn compute_state(src_x: u32, src_y: u32, opts: &ResampleOptions) -> ResampleState {
+fn compute_state(
+    src_x: u32,
+    src_y: u32,
+    opts: &ResampleOptions,
+    scaled_border_and_shadow: bool,
+) -> ResampleState {
     let eff_src_x =
         (f64::from(src_x) + f64::from(opts.margin_left) + f64::from(opts.margin_right)).max(1.0);
     let eff_src_y =
@@ -458,29 +570,39 @@ fn compute_state(src_x: u32, src_y: u32, opts: &ResampleOptions) -> ResampleStat
         }
     };
 
+    let (bscale_x, bscale_y) = if scaled_border_and_shadow {
+        (rx, ry)
+    } else {
+        (ar, 1.0)
+    };
+
     ResampleState {
         rx,
         ry,
         ar,
+        border_rx: bscale_x,
+        border_ry: bscale_y,
         shift_x: f64::from(opts.margin_left) * rx + border_x,
         shift_right: f64::from(opts.margin_right) * rx + border_x,
         shift_y: f64::from(opts.margin_top) * ry + border_y,
+        shift_bottom: f64::from(opts.margin_bottom) * ry + border_y,
         color_conv: None,
     }
 }
 
-fn resample_style(st: &AssStyle, s: ResampleState) -> AssStyle {
+fn resample_style(st: &AssStyle, s: &ResampleState) -> AssStyle {
     let mut out = st.clone();
     out.set_fontsize(round_2(st.fontsize() * s.ry));
-    out.set_outline(round_2(st.outline() * s.ry));
-    out.set_shadow(round_2(st.shadow() * s.ry));
-    out.set_spacing(round_2(st.spacing() * s.rx));
+    out.set_outline(round_2(st.outline() * s.border_ry));
+    out.set_shadow(round_2(st.shadow() * s.border_ry));
+    out.set_spacing(round_2(st.spacing() * s.ry));
     if (s.ar - 1.0).abs() > 1e-6 {
         out.set_scale_x(round_2(st.scale_x() * s.ar));
     }
     out.set_margin_l(scale_margin(st.margin_l(), s.rx, s.shift_x));
     out.set_margin_r(scale_margin(st.margin_r(), s.rx, s.shift_right));
-    out.set_margin_v(scale_margin(st.margin_v(), s.ry, s.shift_y));
+    let v_shift = vertical_shift_for_alignment(st.alignment(), s);
+    out.set_margin_v(scale_margin(st.margin_v(), s.ry, v_shift));
     if let Some(conv) = s.color_conv {
         if let Some(c) = convert_ass_style_colour(st.primary_colour(), conv) {
             out.set_primary_colour(c);
@@ -507,9 +629,10 @@ fn scale_margin(val: i32, factor: f64, shift: f64) -> i32 {
     res.max(0)
 }
 
-fn resample_event_text(text: &str, state: ResampleState) -> Option<String> {
+fn resample_event_text_into(text: &str, state: &ResampleState, out: &mut String) -> bool {
+    out.clear();
+    out.reserve(text.len() + 32);
     let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len() + 32);
     let mut changed = false;
     let mut drawing_level = 0u32;
     let mut i = 0usize;
@@ -517,15 +640,13 @@ fn resample_event_text(text: &str, state: ResampleState) -> Option<String> {
     while i < bytes.len() {
         if bytes[i] == b'{' {
             out.push('{');
-            let (next, closed) = scan_override_block(text, i + 1, |item| match item {
+            let (next, closed) = scan_override_block_fast(text, i + 1, |item| match item {
                 RawOverrideItem::Comment(c) => out.push_str(c),
                 RawOverrideItem::Tag { name, raw_args } => {
-                    if name == "p"
-                        && let Ok(lvl) = raw_args.trim().parse::<u32>()
-                    {
-                        drawing_level = lvl;
+                    if name == "p" {
+                        update_drawing_level(raw_args, &mut drawing_level);
                     }
-                    write_resampled_tag(&mut out, name, raw_args, state, &mut changed, 0);
+                    write_resampled_tag(out, name, raw_args, state, &mut changed, 0);
                 }
             });
             if closed {
@@ -533,26 +654,15 @@ fn resample_event_text(text: &str, state: ResampleState) -> Option<String> {
             }
             i = next;
         } else {
-            let end = bytes[i..]
-                .iter()
-                .position(|&b| b == b'{')
-                .map_or(bytes.len(), |rel| i + rel);
+            let end = text[i..].find('{').map_or(bytes.len(), |rel| i + rel);
             let segment = &text[i..end];
             if drawing_level > 0 {
                 // Aegisub resolution_resampler.cpp passes shift=(0, 0) and rx/ar for \p>0 drawings:
                 // drawings are positioned by \pos or alignment/margins (not screen borders), and
-                // dividing X by ar avoids double-stretching when Stretch scales ScaleX/scx by ar.
+                // dividing X by ar avoids double-stretching when Stretch scales ScaleX/\fscx by ar.
                 let drawing_rx = state.rx / state.ar;
                 let before = out.len();
-                scale_drawing_commands(
-                    &mut out,
-                    segment,
-                    drawing_rx,
-                    state.ry,
-                    0.0,
-                    0.0,
-                    drawing_level,
-                );
+                scale_drawing_commands(out, segment, drawing_rx, state.ry, 0.0, 0.0, drawing_level);
                 if out[before..] != *segment {
                     changed = true;
                 }
@@ -563,14 +673,14 @@ fn resample_event_text(text: &str, state: ResampleState) -> Option<String> {
         }
     }
 
-    changed.then_some(out)
+    changed
 }
 
 fn write_resampled_tag(
     out: &mut String,
     name: &str,
     raw_args: &str,
-    s: ResampleState,
+    s: &ResampleState,
     changed: &mut bool,
     depth: u8,
 ) {
@@ -634,18 +744,39 @@ fn write_resampled_tag(
                 return;
             }
         }
-        "fs" | "bord" | "ybord" | "shad" | "yshad" | "be" | "blur" | "pbo" => {
-            if write_scaled_scalar(out, raw_args, s.ry, changed) {
+        "fs" => {
+            if write_scaled_scalar(out, raw_args, s.ry, changed, true) {
                 return;
             }
         }
-        "fsp" | "xbord" | "xshad" => {
-            if write_scaled_scalar(out, raw_args, s.rx, changed) {
+        "fsp" => {
+            if write_scaled_scalar(out, raw_args, s.ry, changed, false) {
+                return;
+            }
+        }
+        "bord" | "ybord" | "shad" | "yshad" | "blur" => {
+            if write_scaled_scalar(out, raw_args, s.border_ry, changed, false) {
+                return;
+            }
+        }
+        "xbord" | "xshad" => {
+            if write_scaled_scalar(out, raw_args, s.border_rx, changed, false) {
+                return;
+            }
+        }
+        "be" => {
+            if write_scaled_int(out, raw_args, s.border_ry, changed) {
+                return;
+            }
+        }
+        "pbo" => {
+            if write_scaled_int(out, raw_args, s.ry, changed) {
                 return;
             }
         }
         "fscx"
-            if (s.ar - 1.0).abs() > 1e-6 && write_scaled_scalar(out, raw_args, s.ar, changed) =>
+            if (s.ar - 1.0).abs() > 1e-6
+                && write_scaled_scalar(out, raw_args, s.ar, changed, false) =>
         {
             return;
         }
@@ -658,7 +789,7 @@ fn write_resampled_tag(
 fn write_resampled_clip(
     out: &mut String,
     raw_args: &str,
-    s: ResampleState,
+    s: &ResampleState,
     changed: &mut bool,
 ) -> bool {
     let Some(inner) = strip_outer_parens(raw_args) else {
@@ -693,7 +824,7 @@ fn write_resampled_transform(
     out: &mut String,
     raw_args: &str,
     inner: &str,
-    s: ResampleState,
+    s: &ResampleState,
     changed: &mut bool,
     depth: u8,
 ) {
@@ -705,24 +836,20 @@ fn write_resampled_transform(
         match b {
             b'(' => depth_parens = depth_parens.saturating_add(1),
             b')' => depth_parens = depth_parens.saturating_sub(1),
-            b',' if depth_parens == 0 => {
-                if count < 4 {
-                    parts[count] = &inner[start..idx];
-                }
+            b',' if depth_parens == 0 && count < 3 => {
+                parts[count] = &inner[start..idx];
                 count += 1;
                 start = idx + 1;
             }
             _ => {}
         }
     }
-    if count < 4 {
-        parts[count] = &inner[start..];
-    }
+    parts[count] = &inner[start..];
     count += 1;
 
     let (t1, t2, accel, tags_str) = match count {
         1 => (None, None, None, parts[0]),
-        2 => (None, None, parts[0].trim().parse::<f64>().ok(), parts[1]),
+        2 => (None, None, fast_parse_f64(parts[0]), parts[1]),
         3 => (
             parts[0].trim().parse::<i64>().ok(),
             parts[1].trim().parse::<i64>().ok(),
@@ -732,7 +859,7 @@ fn write_resampled_transform(
         _ => (
             parts[0].trim().parse::<i64>().ok(),
             parts[1].trim().parse::<i64>().ok(),
-            parts[2].trim().parse::<f64>().ok(),
+            fast_parse_f64(parts[2]),
             parts[3],
         ),
     };
@@ -750,7 +877,7 @@ fn write_resampled_transform(
         out.push(',');
     }
     let mut inner_changed = false;
-    scan_override_block(tags_str, 0, |item| match item {
+    scan_override_block_fast(tags_str, 0, |item| match item {
         RawOverrideItem::Comment(c) => out.push_str(c),
         RawOverrideItem::Tag { name, raw_args } => {
             write_resampled_tag(out, name, raw_args, s, &mut inner_changed, depth + 1);
@@ -766,15 +893,41 @@ fn write_resampled_transform(
 }
 
 #[inline]
-fn write_scaled_scalar(out: &mut String, raw: &str, factor: f64, changed: &mut bool) -> bool {
-    let Ok(val) = raw.trim().parse::<f64>() else {
+fn write_scaled_scalar(
+    out: &mut String,
+    raw: &str,
+    factor: f64,
+    changed: &mut bool,
+    preserve_plus: bool,
+) -> bool {
+    let trimmed = raw.trim();
+    let Some(val) = fast_parse_f64(trimmed) else {
         return false;
     };
     if !val.is_finite() {
         return false;
     }
     *changed = true;
-    write_num(out, val * factor);
+    let res = val * factor;
+    if preserve_plus && trimmed.starts_with('+') && res > 0.0 {
+        out.push('+');
+    }
+    write_num(out, res);
+    true
+}
+
+#[inline]
+fn write_scaled_int(out: &mut String, raw: &str, factor: f64, changed: &mut bool) -> bool {
+    let Some(val) = fast_parse_f64(raw) else {
+        return false;
+    };
+    if !val.is_finite() {
+        return false;
+    }
+    *changed = true;
+    #[allow(clippy::cast_possible_truncation)]
+    let rounded = (val * factor).round() as i64;
+    write_i64_ascii(out, rounded);
     true
 }
 
@@ -816,6 +969,80 @@ fn strip_outer_parens(s: &str) -> Option<&str> {
     trimmed.strip_prefix('(')?.strip_suffix(')')
 }
 
+/// Fast-path ASCII `f64` parser for common ASS numbers (`[-+]?[0-9]+(\.[0-9]+)?`),
+/// falling back to `str::parse::<f64>()` for scientific notation or long digit runs.
+#[inline]
+fn fast_parse_f64(s: &str) -> Option<f64> {
+    let mut bytes = s.as_bytes();
+    while let Some(&b) = bytes.first() {
+        if b.is_ascii_whitespace() {
+            bytes = &bytes[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = bytes.last() {
+        if b.is_ascii_whitespace() {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    let neg = match bytes[0] {
+        b'-' => {
+            i = 1;
+            true
+        }
+        b'+' => {
+            i = 1;
+            false
+        }
+        _ => false,
+    };
+    if i >= bytes.len() {
+        return None;
+    }
+    let mut int_val = 0u64;
+    let mut digits = 0u32;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        digits += 1;
+        if digits > 15 {
+            return s.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+        }
+        int_val = int_val * 10 + u64::from(bytes[i] - b'0');
+        i += 1;
+    }
+    if i == bytes.len() {
+        #[allow(clippy::cast_precision_loss)]
+        let v = int_val as f64;
+        return Some(if neg { -v } else { v });
+    }
+    if bytes[i] == b'.' {
+        i += 1;
+        let mut frac_val = 0u64;
+        let mut frac_div = 1.0f64;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            digits += 1;
+            if digits > 15 {
+                return s.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+            }
+            frac_val = frac_val * 10 + u64::from(bytes[i] - b'0');
+            frac_div *= 10.0;
+            i += 1;
+        }
+        if i == bytes.len() && digits > 0 {
+            #[allow(clippy::cast_precision_loss)]
+            let v = (int_val as f64) + (frac_val as f64) / frac_div;
+            return Some(if neg { -v } else { v });
+        }
+    }
+    s.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
 #[inline]
 fn parse_paren_f64_2(raw: &str) -> Option<(f64, f64)> {
     let inner = strip_outer_parens(raw)?;
@@ -823,9 +1050,9 @@ fn parse_paren_f64_2(raw: &str) -> Option<(f64, f64)> {
     if b.contains(',') {
         return None;
     }
-    let x = a.trim().parse::<f64>().ok()?;
-    let y = b.trim().parse::<f64>().ok()?;
-    (x.is_finite() && y.is_finite()).then_some((x, y))
+    let x = fast_parse_f64(a)?;
+    let y = fast_parse_f64(b)?;
+    Some((x, y))
 }
 
 #[inline]
@@ -836,10 +1063,7 @@ fn parse_csv_f64_4(inner: &str) -> Option<[f64; 4]> {
         if count >= 4 {
             return None;
         }
-        let v = part.trim().parse::<f64>().ok()?;
-        if !v.is_finite() {
-            return None;
-        }
+        let v = fast_parse_f64(part)?;
         vals[count] = v;
         count += 1;
     }
@@ -855,10 +1079,7 @@ fn parse_paren_f64_up_to_6(raw: &str) -> Option<([f64; 6], usize)> {
         if count >= 6 {
             return None;
         }
-        let v = part.trim().parse::<f64>().ok()?;
-        if !v.is_finite() {
-            return None;
-        }
+        let v = fast_parse_f64(part)?;
         vals[count] = v;
         count += 1;
     }
@@ -867,15 +1088,10 @@ fn parse_paren_f64_up_to_6(raw: &str) -> Option<([f64; 6], usize)> {
 
 fn parse_ass_hex_abgr(raw: &str) -> Option<(u8, u8, u8, u8)> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let body = trimmed
-        .strip_prefix('&')
-        .unwrap_or(trimmed)
-        .strip_prefix(['H', 'h'])
-        .unwrap_or_else(|| trimmed.strip_prefix('&').unwrap_or(trimmed))
-        .trim_end_matches('&');
+    let rest = trimmed
+        .strip_prefix("&H")
+        .or_else(|| trimmed.strip_prefix("&h"))?;
+    let body = rest.trim_end_matches('&');
     if body.is_empty() || !body.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
@@ -898,7 +1114,7 @@ fn convert_ass_style_colour(raw: &str, conv: YcbcrConverter) -> Option<String> {
 }
 
 /// Scales `(x, y)` coordinate pairs inside an ASS vector drawing string (`m`, `n`, `l`, `b`, `s`, `p`, `c`),
-/// appending the result to `out`.
+/// including commands without a space after the command letter (e.g. `m0 0 l100 50`), appending to `out`.
 fn scale_drawing_commands(
     out: &mut String,
     cmds: &str,
@@ -913,22 +1129,68 @@ fn scale_drawing_commands(
     let sy = shift_y * scale_mul;
 
     let mut is_x = true;
-    for (idx, tok) in cmds.split_whitespace().enumerate() {
-        if idx > 0 {
-            out.push(' ');
+    if cmds.is_ascii() {
+        let bytes = cmds.as_bytes();
+        let len = bytes.len();
+        let mut i = 0usize;
+        let mut first = true;
+        while i < len {
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= len {
+                break;
+            }
+            let start = i;
+            i += 1;
+            while i < len && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if !first {
+                out.push(' ');
+            }
+            first = false;
+            let mut tok = &cmds[start..i];
+            if tok.len() > 1 && tok.as_bytes()[0].is_ascii_alphabetic() {
+                out.push(char::from(tok.as_bytes()[0]));
+                is_x = true;
+                tok = &tok[1..];
+            }
+            let b0 = tok.as_bytes()[0];
+            if tok.len() == 1 && b0.is_ascii_alphabetic() {
+                is_x = true;
+                out.push_str(tok);
+            } else if let Some(v) = fast_parse_f64(tok) {
+                let scaled = if is_x { v * rx + sx } else { v * ry + sy };
+                write_num(out, scaled);
+                is_x = !is_x;
+            } else {
+                is_x = true;
+                out.push_str(tok);
+            }
         }
-        let b0 = tok.as_bytes()[0];
-        if tok.len() == 1 && b0.is_ascii_alphabetic() {
-            // Drawing command letter resets x/y parity.
-            is_x = true;
-            out.push_str(tok);
-        } else if let Ok(v) = tok.parse::<f64>() {
-            let scaled = if is_x { v * rx + sx } else { v * ry + sy };
-            write_num(out, scaled);
-            is_x = !is_x;
-        } else {
-            is_x = true;
-            out.push_str(tok);
+    } else {
+        for (idx, mut tok) in cmds.split_whitespace().enumerate() {
+            if idx > 0 {
+                out.push(' ');
+            }
+            if tok.len() > 1 && tok.as_bytes()[0].is_ascii_alphabetic() {
+                out.push(char::from(tok.as_bytes()[0]));
+                is_x = true;
+                tok = &tok[1..];
+            }
+            let b0 = tok.as_bytes()[0];
+            if tok.len() == 1 && b0.is_ascii_alphabetic() {
+                is_x = true;
+                out.push_str(tok);
+            } else if let Some(v) = fast_parse_f64(tok) {
+                let scaled = if is_x { v * rx + sx } else { v * ry + sy };
+                write_num(out, scaled);
+                is_x = !is_x;
+            } else {
+                is_x = true;
+                out.push_str(tok);
+            }
         }
     }
 }
@@ -963,6 +1225,13 @@ fn write_i64_ascii(out: &mut String, val: i64) {
     }
 }
 
+const TWO_DIGITS: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
 /// Appends `v` rounded to 2 decimals with trailing zeroes trimmed (integers print without a point).
 #[inline]
 fn write_num(out: &mut String, v: f64) {
@@ -978,41 +1247,62 @@ fn write_num(out: &mut String, v: f64) {
         out.push('0');
         return;
     }
-    if scaled < 0 {
-        out.push('-');
-    }
     let abs = scaled.unsigned_abs();
     let whole = abs / 100;
     let frac = abs % 100;
-    let mut buf = [0u8; 20];
-    let mut pos = buf.len();
+    let mut buf = [0u8; 24];
+    let mut pos = 20usize;
+    let mut end_pos = 20usize;
+
     if whole == 0 {
         pos -= 1;
         buf[pos] = b'0';
     } else {
         let mut w = whole;
-        while w > 0 {
+        while w >= 100 {
+            let rem = (w % 100) as usize * 2;
+            w /= 100;
+            pos -= 2;
+            buf[pos] = TWO_DIGITS[rem];
+            buf[pos + 1] = TWO_DIGITS[rem + 1];
+        }
+        if w < 10 {
             pos -= 1;
             #[allow(clippy::cast_possible_truncation)]
             {
-                buf[pos] = b'0' + (w % 10) as u8;
+                buf[pos] = b'0' + w as u8;
             }
-            w /= 10;
+        } else {
+            #[allow(clippy::cast_possible_truncation)]
+            let idx = (w as usize) * 2;
+            pos -= 2;
+            buf[pos] = TWO_DIGITS[idx];
+            buf[pos + 1] = TWO_DIGITS[idx + 1];
         }
     }
-    if let Ok(s) = std::str::from_utf8(&buf[pos..]) {
-        out.push_str(s);
+
+    if scaled < 0 {
+        pos -= 1;
+        buf[pos] = b'-';
     }
+
     if frac != 0 {
-        out.push('.');
+        buf[end_pos] = b'.';
+        end_pos += 1;
         #[allow(clippy::cast_possible_truncation)]
         let tens = (frac / 10) as u8;
         #[allow(clippy::cast_possible_truncation)]
         let ones = (frac % 10) as u8;
-        out.push(char::from(b'0' + tens));
+        buf[end_pos] = b'0' + tens;
+        end_pos += 1;
         if ones != 0 {
-            out.push(char::from(b'0' + ones));
+            buf[end_pos] = b'0' + ones;
+            end_pos += 1;
         }
+    }
+
+    if let Ok(s) = std::str::from_utf8(&buf[pos..end_pos]) {
+        out.push_str(s);
     }
 }
 
@@ -1112,11 +1402,11 @@ PlayResY: 480
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,10,1
+Style: Default,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,2,0,1,2,1,2,10,10,10,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\fscx100\\pos(320,240)}Wide
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\fscx100\\fsp2\\pos(320,240)}Wide
 ";
         let mut script = parse_ass(raw).value;
         let mut opts = ResampleOptions::new(1920, 1080);
@@ -1126,8 +1416,9 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\fscx100\\pos(320,240)}Wide
 
         let st = script.styles().next().unwrap();
         assert!((st.scale_x() - 133.33).abs() < 0.02);
+        assert!((st.spacing() - 4.5).abs() < 1e-6);
         let ev = script.events().next().unwrap();
-        assert_eq!(ev.text(), r"{\fscx133.33\pos(960,540)}Wide");
+        assert_eq!(ev.text(), r"{\fscx133.33\fsp4.5\pos(960,540)}Wide");
     }
 
     #[test]
@@ -1301,5 +1592,69 @@ PlayResY: 480
         let mut opts = ResampleOptions::new(1920, 1080);
         opts.source_override = Some((640, 480));
         assert!(resample_resolution(&script, &opts).is_ok());
+
+        // Invalid source_override returns ToolsError::InvalidResolution.
+        opts.source_override = Some((0, 480));
+        assert!(matches!(
+            resample_resolution(&script, &opts),
+            Err(ToolsError::InvalidResolution(0, 480))
+        ));
+    }
+
+    #[test]
+    fn parity_fixes_fs_sign_be_pbo_int_compact_drawing_margin_bottom_scaled_border_bt2020_and_transform()
+     {
+        let raw = "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1280
+PlayResY: 720
+ScaledBorderAndShadow: no
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Top,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,1,8,10,10,10,1
+Style: Mid,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,1,5,10,10,10,1
+Style: Bot,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,Bot,,0,0,10,,{\\fs+10\\fs-4\\be1\\pbo3\\t(0,500,1,\\fs20,extra)}Hi
+Dialogue: 0,0:00:02.00,0:00:03.00,Bot,,0,0,0,,{\\p1}m0 0 l100 50{\\p}plain
+";
+        let mut script = parse_ass(raw).value;
+        let mut opts = ResampleOptions::new(1920, 1080);
+        opts.margin_top = 20;
+        opts.margin_bottom = 40;
+        let cmd = resample_resolution(&script, &opts).expect("resample");
+        cmd.apply(&mut script).expect("apply");
+
+        // ScaledBorderAndShadow updated no -> yes; borders/shadows stayed unscaled.
+        assert_eq!(
+            script.script_info().unwrap().get("ScaledBorderAndShadow"),
+            Some("yes")
+        );
+        let styles: Vec<_> = script.styles().collect();
+        assert!((styles[0].outline() - 2.0).abs() < 1e-6);
+        // MarginV: eff_src_y = 720 + 60 = 780, ry = 1080/780 = 1.384615...,
+        // Top (an8) uses margin_top=20, Mid (an5) uses 0, Bot (an2) uses margin_bottom=40.
+        assert!(styles[2].margin_v() > styles[0].margin_v());
+        assert!(styles[0].margin_v() > styles[1].margin_v());
+
+        let evs: Vec<_> = script.events().collect();
+        assert!(evs[0].text().contains(r"\fs+"));
+        assert!(evs[0].text().contains(r"\fs-"));
+        // \be1 stays integer 1 (ScaledBorderAndShadow=no), \pbo3 rounds to integer 4.
+        assert!(evs[0].text().contains(r"\be1"));
+        assert!(evs[0].text().contains(r"\pbo4"));
+        // Compact drawing `m0 0 l100 50` scaled and bare `{\p}` resets drawing mode.
+        assert!(!evs[1].text().contains("l100 "));
+        assert!(evs[1].text().ends_with(r"{\p}plain"));
+
+        // BT.2020 colorspace & strict `&H` hex prefix.
+        assert!(parse_ycbcr_colorspace("TV.2020").is_some());
+        assert!(parse_ycbcr_colorspace("PC.2020").is_some());
+        assert!(parse_ass_hex_abgr("00FF00").is_none());
+        assert!(parse_ass_hex_abgr("&H00FF00&").is_some());
     }
 }

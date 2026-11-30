@@ -3,15 +3,157 @@
 //!
 //! Arena-backed flat storage (`text_arena`, `syllables`, `highlights`, `furigana`) eliminates
 //! per-syllable heap allocations so preprocessing 2,000 karaoke lines (40,000 syllables) runs in
-//! < 3 ms. Supports `|!`, `|<`, `|>` furigana alignment prefixes and automatic
-//! `<Style>-furigana` style lookup.
+//! < 2 ms. Supports `|!`, `|<`, `|>` furigana alignment prefixes, multiple `|` furigana segments
+//! per syllable, and automatic `<Style>-furigana` style lookup.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use ass_core::{AssEvent, AssStyle, EventKind, ScriptFile};
-use std::collections::HashMap;
 use std::ops::Range;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CompactRange {
+    start: u32,
+    end: u32,
+}
+
+impl CompactRange {
+    const EMPTY: Self = Self { start: 0, end: 0 };
+
+    #[inline]
+    fn from_usize(start: usize, end: usize) -> Self {
+        Self {
+            start: u32::try_from(start).unwrap_or(u32::MAX),
+            end: u32::try_from(end).unwrap_or(u32::MAX),
+        }
+    }
+
+    #[inline]
+    fn to_range(self) -> Range<usize> {
+        self.start as usize..self.end as usize
+    }
+
+    #[inline]
+    fn len(self) -> usize {
+        self.end.saturating_sub(self.start) as usize
+    }
+}
+
+#[inline]
+fn pack_u64(b: &[u8]) -> u64 {
+    let mut buf = [0u8; 8];
+    buf[..b.len()].copy_from_slice(b);
+    u64::from_le_bytes(buf)
+}
+
+#[inline]
+fn pack_inline_key(b: &[u8]) -> [u64; 2] {
+    if b.len() <= 8 {
+        [pack_u64(b), 0]
+    } else {
+        let mut lo = [0u8; 8];
+        lo.copy_from_slice(&b[..8]);
+        [u64::from_le_bytes(lo), pack_u64(&b[8..])]
+    }
+}
+
+#[inline]
+fn fx_hash_inline(len: u8, key: [u64; 2]) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h = u64::from(len).wrapping_mul(K);
+    h = (h.rotate_left(5) ^ key[0]).wrapping_mul(K);
+    if len > 8 {
+        h = (h.rotate_left(5) ^ key[1]).wrapping_mul(K);
+    }
+    h ^ (h >> 32)
+}
+
+#[inline]
+fn fx_hash_bytes(mut bytes: &[u8]) -> u64 {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h = (bytes.len() as u64).wrapping_mul(K);
+    while bytes.len() >= 8 {
+        let chunk = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        h = (h.rotate_left(5) ^ chunk).wrapping_mul(K);
+        bytes = &bytes[8..];
+    }
+    if bytes.len() >= 4 {
+        let chunk = u64::from(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+        h = (h.rotate_left(5) ^ chunk).wrapping_mul(K);
+        bytes = &bytes[4..];
+    }
+    for &b in bytes {
+        h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+    }
+    h ^ (h >> 32)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct MetricCacheSlot {
+    /// For `len <= 16`: inline padded UTF-8 bytes `[w0, w1]`.
+    /// For `17..=24`: `[hash, ((end as u64) << 32) | (start as u64)]`.
+    key: [u64; 2],
+    epoch: u32,
+    len: u8,
+    metric: TextMetric,
+}
+
+#[derive(Debug, Clone)]
+struct StyleMetricCache {
+    slots: Vec<MetricCacheSlot>,
+    len: usize,
+    epoch: u32,
+}
+
+impl Default for StyleMetricCache {
+    fn default() -> Self {
+        Self {
+            slots: vec![MetricCacheSlot::default(); 128],
+            len: 0,
+            epoch: 1,
+        }
+    }
+}
+
+impl StyleMetricCache {
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+        if self.epoch == u32::MAX {
+            self.slots.fill(MetricCacheSlot::default());
+            self.epoch = 1;
+        } else {
+            self.epoch += 1;
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let new_cap = self.slots.len() * 2;
+        let new_mask = new_cap - 1;
+        let mut new_slots = vec![MetricCacheSlot::default(); new_cap];
+        let cur_epoch = self.epoch;
+        for slot in &self.slots {
+            if slot.epoch == cur_epoch {
+                let h = if slot.len <= 16 {
+                    fx_hash_inline(slot.len, slot.key)
+                } else {
+                    slot.key[0]
+                };
+                #[allow(clippy::cast_possible_truncation)]
+                let mut idx = (h as usize) & new_mask;
+                while new_slots[idx].epoch == cur_epoch {
+                    idx = (idx + 1) & new_mask;
+                }
+                new_slots[idx] = *slot;
+            }
+        }
+        self.slots = new_slots;
+    }
+}
 
 /// Font measurement output matching Aegisub `aegisub.text_extents`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -64,7 +206,7 @@ pub enum FuriganaAlign {
 /// above `line.top`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FuriganaEntry {
-    pub text_range: Range<usize>,
+    pub(crate) text_range: CompactRange,
     pub align: FuriganaAlign,
     pub used_furigana_style: bool,
     pub start_time: i64,
@@ -81,27 +223,58 @@ pub struct FuriganaEntry {
 }
 
 /// Preprocessed karaoke syllable (`syl` table in `karaskel.lua`) stored flat in
-/// [`KaraskelOutput::syllables`] with zero per-syllable heap allocations.
+/// `KaraskelOutput` with zero per-syllable heap allocations.
 ///
 /// Horizontal coordinates (`left`, `center`, `right`) are relative to `line.left`, matching
-/// Aegisub 3.5.1 `karaskel.lua`.
+/// Aegisub 3.5.1 `karaskel.lua`, and exclude leading/trailing whitespace (`prespace`/`postspace`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct KaraskelSyllable {
-    /// 1-based syllable index (matching Lua `syl.i`).
+    /// 0-based for pre-karaoke text (before first `\k` or untagged line), 1-based for `\k` syllables.
     pub i: usize,
     pub start_time: i64,
     pub end_time: i64,
     pub duration: i64,
+    pub mid_time: i64,
+    pub kdur: i64,
     pub tag: &'static str,
-    pub text_range: Range<usize>,
-    pub inline_fx_range: Range<usize>,
+    pub(crate) text_range: CompactRange,
+    pub(crate) prespace_len: u32,
+    pub(crate) postspace_len: u32,
+    pub(crate) inline_fx_range: CompactRange,
     pub width: f64,
     pub height: f64,
     pub left: f64,
     pub center: f64,
     pub right: f64,
-    pub highlights_range: Range<usize>,
-    pub furigana_range: Range<usize>,
+    pub(crate) highlights_range: CompactRange,
+    pub(crate) furigana_range: CompactRange,
+}
+
+impl KaraskelSyllable {
+    /// Constructs a synthetic syllable for `template line char` / `code char` iteration.
+    #[must_use]
+    pub fn synthetic_char(i: usize, duration_ms: i64, left: f64, width: f64, height: f64) -> Self {
+        Self {
+            i,
+            start_time: 0,
+            end_time: duration_ms,
+            duration: duration_ms,
+            mid_time: duration_ms / 2,
+            kdur: duration_ms / 10,
+            tag: "",
+            text_range: CompactRange::EMPTY,
+            prespace_len: 0,
+            postspace_len: 0,
+            inline_fx_range: CompactRange::EMPTY,
+            width,
+            height,
+            left,
+            center: left + width * 0.5,
+            right: left + width,
+            highlights_range: CompactRange::EMPTY,
+            furigana_range: CompactRange::EMPTY,
+        }
+    }
 }
 
 /// Preprocessed karaoke line (`line` table in `karaskel.lua`).
@@ -111,8 +284,8 @@ pub struct PreprocessedLine {
     pub start_ms: i64,
     pub end_ms: i64,
     pub duration_ms: i64,
-    pub style_range: Range<usize>,
-    pub text_range: Range<usize>,
+    pub(crate) style_range: CompactRange,
+    pub(crate) text_range: CompactRange,
     pub width: f64,
     pub height: f64,
     pub descent: f64,
@@ -125,14 +298,15 @@ pub struct PreprocessedLine {
     pub bottom: f64,
     pub x: f64,
     pub y: f64,
-    pub syllables_range: Range<usize>,
+    pub(crate) syllables_range: CompactRange,
 }
 
-/// `kara-templater.lua` template/code kind.
+/// `kara-templater.lua` template/code/mixin kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TemplateKind {
     Code,
     Template,
+    Mixin,
 }
 
 /// `kara-templater.lua` execution class.
@@ -155,15 +329,19 @@ pub struct TemplateModifiers {
     pub multi: bool,
     pub noblank: bool,
     pub notext: bool,
+    pub nobase: bool,
+    pub notime: bool,
+    pub nokeepbreak: bool,
+    pub line_mode: bool,
+    pub syl_mode: bool,
     pub char_mode: bool,
     pub furi_mode: bool,
     pub loop_count: Option<u32>,
-    pub repeat_count: Option<u32>,
     pub fx: Option<String>,
     pub fxgroup: Option<String>,
 }
 
-/// Classified template or code line for `kara-templater`.
+/// Classified template, code, or mixin line for `kara-templater` and `template-doctor`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TemplateLine {
     pub line_index: usize,
@@ -179,12 +357,14 @@ pub struct TemplateLine {
 #[derive(Debug, Default, Clone)]
 pub struct KaraskelOutput {
     pub meta: ScriptMeta,
-    pub text_arena: String,
+    text_arena: String,
     pub lines: Vec<PreprocessedLine>,
-    pub syllables: Vec<KaraskelSyllable>,
-    pub highlights: Vec<Highlight>,
-    pub furigana: Vec<FuriganaEntry>,
+    syllables: Vec<KaraskelSyllable>,
+    highlights: Vec<Highlight>,
+    furigana: Vec<FuriganaEntry>,
     pub templates: Vec<TemplateLine>,
+    metric_cache: Vec<StyleMetricCache>,
+    furi_style_for: Vec<Option<usize>>,
 }
 
 impl Default for ScriptMeta {
@@ -206,86 +386,132 @@ impl KaraskelOutput {
         self.highlights.clear();
         self.furigana.clear();
         self.templates.clear();
+        for c in &mut self.metric_cache {
+            c.clear();
+        }
+        self.furi_style_for.clear();
     }
 
     /// Returns the stripped text of `line`.
     #[inline]
     #[must_use]
     pub fn line_text(&self, line: &PreprocessedLine) -> &str {
-        &self.text_arena[line.text_range.clone()]
+        &self.text_arena[line.text_range.to_range()]
+    }
+
+    /// Returns the style name of `line`.
+    #[inline]
+    #[must_use]
+    pub fn line_style(&self, line: &PreprocessedLine) -> &str {
+        &self.text_arena[line.style_range.to_range()]
     }
 
     /// Returns the syllables belonging to `line`.
     #[inline]
     #[must_use]
     pub fn line_syllables(&self, line: &PreprocessedLine) -> &[KaraskelSyllable] {
-        &self.syllables[line.syllables_range.clone()]
+        &self.syllables[line.syllables_range.to_range()]
     }
 
-    /// Returns the stripped text of `syl`.
+    /// Returns the raw text of `syl` (including leading/trailing spaces).
     #[inline]
     #[must_use]
     pub fn syllable_text(&self, syl: &KaraskelSyllable) -> &str {
-        &self.text_arena[syl.text_range.clone()]
+        &self.text_arena[syl.text_range.to_range()]
+    }
+
+    /// Returns the leading whitespace of `syl`.
+    #[inline]
+    #[must_use]
+    pub fn syllable_prespace(&self, syl: &KaraskelSyllable) -> &str {
+        let start = syl.text_range.start as usize;
+        &self.text_arena[start..start + syl.prespace_len as usize]
+    }
+
+    /// Returns the space-stripped text of `syl`.
+    #[inline]
+    #[must_use]
+    pub fn syllable_text_spacestripped(&self, syl: &KaraskelSyllable) -> &str {
+        let start = syl.text_range.start as usize + syl.prespace_len as usize;
+        let end = (syl.text_range.end as usize).saturating_sub(syl.postspace_len as usize);
+        &self.text_arena[start..end]
+    }
+
+    /// Returns the trailing whitespace of `syl`.
+    #[inline]
+    #[must_use]
+    pub fn syllable_postspace(&self, syl: &KaraskelSyllable) -> &str {
+        let end = syl.text_range.end as usize;
+        let start = end.saturating_sub(syl.postspace_len as usize);
+        &self.text_arena[start..end]
     }
 
     /// Returns the inline-fx name of `syl`.
     #[inline]
     #[must_use]
     pub fn syllable_fx(&self, syl: &KaraskelSyllable) -> &str {
-        &self.text_arena[syl.inline_fx_range.clone()]
+        &self.text_arena[syl.inline_fx_range.to_range()]
     }
 
     /// Returns the highlight slices of `syl`.
     #[inline]
     #[must_use]
     pub fn syllable_highlights(&self, syl: &KaraskelSyllable) -> &[Highlight] {
-        &self.highlights[syl.highlights_range.clone()]
+        &self.highlights[syl.highlights_range.to_range()]
     }
 
     /// Returns the furigana entries of `syl`.
     #[inline]
     #[must_use]
     pub fn syllable_furigana(&self, syl: &KaraskelSyllable) -> &[FuriganaEntry] {
-        &self.furigana[syl.furigana_range.clone()]
+        &self.furigana[syl.furigana_range.to_range()]
     }
 
     /// Returns the text of a [`FuriganaEntry`].
     #[inline]
     #[must_use]
     pub fn furigana_text(&self, furi: &FuriganaEntry) -> &str {
-        &self.text_arena[furi.text_range.clone()]
+        &self.text_arena[furi.text_range.to_range()]
     }
 
     #[inline]
-    fn push_str(&mut self, s: &str) -> Range<usize> {
+    fn push_str(&mut self, s: &str) -> CompactRange {
         let start = self.text_arena.len();
         self.text_arena.push_str(s);
-        start..self.text_arena.len()
+        CompactRange::from_usize(start, self.text_arena.len())
     }
 }
 
 /// Extracts [`ScriptMeta`] (`karaskel.collect_head`).
+///
+/// Derives missing `PlayResX` or `PlayResY` using 4:3 aspect when only one is specified,
+/// matching Aegisub 3.5.1 `karaskel.lua`.
 #[must_use]
 pub fn collect_head(script: &ScriptFile, video_aspect_override: Option<f64>) -> ScriptMeta {
-    let mut res_x = 384.0_f64;
-    let mut res_y = 288.0_f64;
+    let mut parsed_x: Option<f64> = None;
+    let mut parsed_y: Option<f64> = None;
     if let Some(info) = script.script_info() {
         if let Some(x) = info
             .get("PlayResX")
             .and_then(|s| s.trim().parse::<f64>().ok())
             && x > 0.0
         {
-            res_x = x;
+            parsed_x = Some(x);
         }
         if let Some(y) = info
             .get("PlayResY")
             .and_then(|s| s.trim().parse::<f64>().ok())
             && y > 0.0
         {
-            res_y = y;
+            parsed_y = Some(y);
         }
     }
+    let (res_x, res_y) = match (parsed_x, parsed_y) {
+        (Some(x), Some(y)) => (x, y),
+        (Some(x), None) => (x, (x * 3.0 / 4.0).floor().max(1.0)),
+        (None, Some(y)) => ((y * 4.0 / 3.0).floor().max(1.0), y),
+        (None, None) => (384.0, 288.0),
+    };
     let script_aspect = res_x / res_y.max(1.0);
     let video_x_correct_factor =
         video_aspect_override.map_or(1.0, |va| (va / script_aspect).max(0.1));
@@ -296,73 +522,91 @@ pub fn collect_head(script: &ScriptFile, video_aspect_override: Option<f64>) -> 
     }
 }
 
-/// Classifies a `Comment` line as a `kara-templater.lua` `template` or `code` line.
+/// Classifies a `kara-templater.lua` `Effect` field into `(TemplateKind, TemplateClass, TemplateModifiers)`.
 #[must_use]
-pub fn classify_template_line(line_index: usize, event: &AssEvent) -> Option<TemplateLine> {
-    if event.kind() != EventKind::Comment {
-        return None;
-    }
-    let mut tokens = event.effect().split_whitespace();
+pub fn classify_template_effect(
+    effect: &str,
+) -> Option<(TemplateKind, TemplateClass, TemplateModifiers)> {
+    let mut tokens = effect.split_whitespace();
     let first = tokens.next()?;
     let kind = if first.eq_ignore_ascii_case("template") {
         TemplateKind::Template
     } else if first.eq_ignore_ascii_case("code") {
         TemplateKind::Code
+    } else if first.eq_ignore_ascii_case("mixin") {
+        TemplateKind::Mixin
     } else {
         return None;
     };
 
     let mut class = match kind {
         TemplateKind::Code => TemplateClass::Once,
-        TemplateKind::Template => TemplateClass::Line,
+        TemplateKind::Template | TemplateKind::Mixin => TemplateClass::Line,
     };
     let mut mods = TemplateModifiers::default();
 
     while let Some(tok) = tokens.next() {
-        match tok.to_ascii_lowercase().as_str() {
-            "once" => class = TemplateClass::Once,
-            "line" => class = TemplateClass::Line,
-            "syl" => class = TemplateClass::Syl,
-            "char" => {
-                mods.char_mode = true;
-                if class == TemplateClass::Line {
-                    class = TemplateClass::Char;
-                }
+        if tok.eq_ignore_ascii_case("once") {
+            class = TemplateClass::Once;
+        } else if tok.eq_ignore_ascii_case("line") {
+            mods.line_mode = true;
+            class = TemplateClass::Line;
+        } else if tok.eq_ignore_ascii_case("syl") {
+            mods.syl_mode = true;
+            class = TemplateClass::Syl;
+        } else if tok.eq_ignore_ascii_case("char") {
+            mods.char_mode = true;
+            if class == TemplateClass::Line {
+                class = TemplateClass::Char;
             }
-            "furi" => {
-                mods.furi_mode = true;
-                if class == TemplateClass::Line {
-                    class = TemplateClass::Furi;
-                }
+        } else if tok.eq_ignore_ascii_case("furi") {
+            mods.furi_mode = true;
+            if class == TemplateClass::Line {
+                class = TemplateClass::Furi;
             }
-            "pre-line" => class = TemplateClass::PreLine,
-            "all" => mods.all = true,
-            "keeptags" => mods.keeptags = true,
-            "multi" => mods.multi = true,
-            "noblank" => mods.noblank = true,
-            "notext" => mods.notext = true,
-            "loop" => {
-                mods.loop_count = tokens.next().and_then(|n| n.parse::<u32>().ok());
-            }
-            "repeat" => {
-                mods.repeat_count = tokens.next().and_then(|n| n.parse::<u32>().ok());
-            }
-            "fx" => {
-                mods.fx = tokens.next().map(ToOwned::to_owned);
-            }
-            "fxgroup" => {
-                mods.fxgroup = tokens.next().map(ToOwned::to_owned);
-            }
-            _ => {}
+        } else if tok.eq_ignore_ascii_case("pre-line") {
+            class = TemplateClass::PreLine;
+        } else if tok.eq_ignore_ascii_case("all") {
+            mods.all = true;
+        } else if tok.eq_ignore_ascii_case("keeptags") {
+            mods.keeptags = true;
+        } else if tok.eq_ignore_ascii_case("multi") {
+            mods.multi = true;
+        } else if tok.eq_ignore_ascii_case("noblank") {
+            mods.noblank = true;
+        } else if tok.eq_ignore_ascii_case("notext") {
+            mods.notext = true;
+        } else if tok.eq_ignore_ascii_case("nobase") {
+            mods.nobase = true;
+        } else if tok.eq_ignore_ascii_case("notime") {
+            mods.notime = true;
+        } else if tok.eq_ignore_ascii_case("nokeepbreak") {
+            mods.nokeepbreak = true;
+        } else if tok.eq_ignore_ascii_case("loop") || tok.eq_ignore_ascii_case("repeat") {
+            mods.loop_count = tokens.next().and_then(|n| n.parse::<u32>().ok());
+        } else if tok.eq_ignore_ascii_case("fx") {
+            mods.fx = tokens.next().map(ToOwned::to_owned);
+        } else if tok.eq_ignore_ascii_case("fxgroup") {
+            mods.fxgroup = tokens.next().map(ToOwned::to_owned);
         }
     }
 
+    Some((kind, class, mods))
+}
+
+/// Classifies a `Comment` line as a `kara-templater.lua` `template`, `code`, or `mixin` line.
+#[must_use]
+pub fn classify_template_line(line_index: usize, event: &AssEvent) -> Option<TemplateLine> {
+    if event.kind() != EventKind::Comment {
+        return None;
+    }
+    let (kind, class, modifiers) = classify_template_effect(event.effect())?;
     Some(TemplateLine {
         line_index,
         kind,
         class,
         style: event.style().to_owned(),
-        modifiers: mods,
+        modifiers,
         body: event.text().to_owned(),
     })
 }
@@ -379,6 +623,25 @@ pub fn preprocess_script(
     out
 }
 
+#[inline]
+fn find_style_ascii_ci(styles: &[&AssStyle], name: &str) -> Option<usize> {
+    styles
+        .iter()
+        .position(|st| st.name().eq_ignore_ascii_case(name))
+}
+
+#[inline]
+fn find_furi_style_ascii_ci(styles: &[&AssStyle], base_name: &str) -> Option<usize> {
+    let suffix = "-furigana";
+    let target_len = base_name.len() + suffix.len();
+    styles.iter().position(|st| {
+        let s = st.name();
+        s.len() == target_len
+            && s[..base_name.len()].eq_ignore_ascii_case(base_name)
+            && s[base_name.len()..].eq_ignore_ascii_case(suffix)
+    })
+}
+
 /// Preprocesses an entire [`ScriptFile`] into a reusable [`KaraskelOutput`] arena.
 ///
 /// Measures each distinct `(style_idx, text_run)` once via an internal measurement cache and
@@ -393,18 +656,12 @@ pub fn preprocess_script_into(
     out.meta = collect_head(script, None);
 
     let styles: Vec<&AssStyle> = script.styles().collect();
-    let mut style_map: HashMap<&str, usize> = HashMap::with_capacity(styles.len());
-    for (idx, st) in styles.iter().enumerate() {
-        style_map.insert(st.name(), idx);
-    }
-    // Pre-resolve `<Style>-furigana` lookup for every style (as karaskel.lua `styles[name.."-furigana"]`).
-    let mut furi_style_for: Vec<Option<usize>> = Vec::with_capacity(styles.len());
-    let mut furi_name_buf = String::with_capacity(64);
-    for st in &styles {
-        furi_name_buf.clear();
-        furi_name_buf.push_str(st.name());
-        furi_name_buf.push_str("-furigana");
-        furi_style_for.push(style_map.get(furi_name_buf.as_str()).copied());
+    if generate_furigana {
+        out.furi_style_for.reserve(styles.len());
+        for st in &styles {
+            out.furi_style_for
+                .push(find_furi_style_ascii_ci(&styles, st.name()));
+        }
     }
 
     // Reserve flat arenas once based on event count.
@@ -416,12 +673,14 @@ pub fn preprocess_script_into(
     out.highlights.reserve(ev_count * 16);
     out.text_arena.reserve(ev_count * 48);
 
-    // Per-style text extents cache (`Vec<HashMap<String, TextMetric>>`): `HashMap::get(&str)`
-    // performs zero heap allocations on cache hits via `Borrow<str>`.
-    let mut metric_cache: Vec<HashMap<String, TextMetric>> = (0..styles.len())
-        .map(|_| HashMap::with_capacity(128))
-        .collect();
+    if out.metric_cache.len() < styles.len() {
+        out.metric_cache
+            .resize_with(styles.len(), StyleMetricCache::default);
+    }
+
     let mut tmp_text = String::with_capacity(128);
+    let mut last_style_name = String::new();
+    let mut last_st_idx: Option<usize> = None;
 
     for (idx, ev) in script.events().enumerate() {
         if let Some(tpl) = classify_template_line(idx, ev) {
@@ -431,15 +690,33 @@ pub fn preprocess_script_into(
         if ev.kind() != EventKind::Dialogue {
             continue;
         }
-        let Some(&st_idx) =
-            style_map
-                .get(ev.style())
-                .or(if styles.is_empty() { None } else { Some(&0) })
-        else {
+        let ev_style = ev.style();
+        let st_idx = if last_st_idx.is_some() && last_style_name.eq_ignore_ascii_case(ev_style) {
+            last_st_idx
+        } else {
+            let found = find_style_ascii_ci(&styles, ev_style).or(if styles.is_empty() {
+                None
+            } else {
+                Some(0)
+            });
+            last_style_name.clear();
+            last_style_name.push_str(ev_style);
+            last_st_idx = found;
+            found
+        };
+        let Some(st_idx) = st_idx else {
             continue;
         };
         let style = styles[st_idx];
-        let furi_style = furi_style_for[st_idx].map(|fi| (fi, styles[fi]));
+        let furi_style = if generate_furigana {
+            out.furi_style_for
+                .get(st_idx)
+                .copied()
+                .flatten()
+                .map(|fi| (fi, styles[fi]))
+        } else {
+            None
+        };
         preprocess_line_into(
             idx,
             ev,
@@ -448,7 +725,6 @@ pub fn preprocess_script_into(
             furi_style,
             extents,
             generate_furigana,
-            &mut metric_cache,
             &mut tmp_text,
             out,
         );
@@ -464,7 +740,6 @@ fn preprocess_line_into(
     furi_style: Option<(usize, &AssStyle)>,
     extents: &dyn TextExtents,
     generate_furigana: bool,
-    metric_cache: &mut [HashMap<String, TextMetric>],
     tmp_text: &mut String,
     out: &mut KaraskelOutput,
 ) {
@@ -472,23 +747,50 @@ fn preprocess_line_into(
     let end_ms = event.end().as_ms().cast_signed();
     let duration_ms = (end_ms - start_ms).max(0);
 
-    let style_range = out.push_str(event.style());
+    // Deduplicate style_range when identical to previous line.
+    let style_range = if let Some(prev) = out.lines.last()
+        && &out.text_arena[prev.style_range.to_range()] == event.style()
+    {
+        prev.style_range
+    } else {
+        out.push_str(event.style())
+    };
+
     let syl_start = out.syllables.len();
     parse_syllables_into(event.text(), generate_furigana, furi_style.is_some(), out);
     let syl_end = out.syllables.len();
 
-    // Assemble stripped line text into `out.text_arena` in one contiguous slice.
-    let line_text_start = out.text_arena.len();
-    for s_idx in syl_start..syl_end {
-        let r = out.syllables[s_idx].text_range.clone();
-        // Copy within arena without extra allocation by appending via `tmp_text`.
-        tmp_text.clear();
-        tmp_text.push_str(&out.text_arena[r]);
-        out.text_arena.push_str(tmp_text);
-    }
-    let line_text_range = line_text_start..out.text_arena.len();
+    // Assemble stripped line text into `out.text_arena`.
+    // Fast path: if syllable texts are already contiguous in `text_arena`, slice directly.
+    let line_text_range = if syl_start == syl_end {
+        CompactRange::EMPTY
+    } else {
+        let first_start = out.syllables[syl_start].text_range.start;
+        let mut expected = first_start;
+        let mut contiguous = true;
+        for syl in &out.syllables[syl_start..syl_end] {
+            let r = syl.text_range;
+            if r.start != expected {
+                contiguous = false;
+                break;
+            }
+            expected = r.end;
+        }
+        if contiguous {
+            CompactRange {
+                start: first_start,
+                end: expected,
+            }
+        } else {
+            tmp_text.clear();
+            for syl in &out.syllables[syl_start..syl_end] {
+                tmp_text.push_str(&out.text_arena[syl.text_range.to_range()]);
+            }
+            out.push_str(tmp_text)
+        }
+    };
 
-    let lm = extents.extents(style, &out.text_arena[line_text_range.clone()]);
+    let lm = extents.extents(style, &out.text_arena[line_text_range.to_range()]);
     let margin_left = f64::from(if event.margin_l() > 0 {
         event.margin_l()
     } else {
@@ -541,30 +843,109 @@ fn preprocess_line_into(
 
     // Lay out syllable & furigana X coordinates relative to `line.left` (matching Aegisub 3.5.1
     // `karaskel.lua`, where `line.left + syl.center` yields the screen X coordinate).
+    // `syl.left`, `syl.center`, `syl.right`, `syl.width` exclude leading/trailing whitespace.
     let mut cursor_x = 0.0;
     for s_idx in syl_start..syl_end {
-        let tr = out.syllables[s_idx].text_range.clone();
-        let syl_str = &out.text_arena[tr];
-        let sm = cached_extents(st_idx, style, syl_str, extents, metric_cache);
-        let syl = &mut out.syllables[s_idx];
-        syl.width = sm.width;
-        syl.height = sm.height;
-        syl.left = cursor_x;
-        syl.center = cursor_x + sm.width * 0.5;
-        syl.right = cursor_x + sm.width;
-        let syl_left = syl.left;
-        let syl_center = syl.center;
-        let syl_right = syl.right;
-        let fr = syl.furigana_range.clone();
+        let (tr, pre_len, post_len, fr) = {
+            let syl = &out.syllables[s_idx];
+            (
+                syl.text_range,
+                syl.prespace_len,
+                syl.postspace_len,
+                syl.furigana_range,
+            )
+        };
+        let core_start = tr.start + pre_len;
+        let core_end = tr.end - post_len;
 
-        for f_idx in fr {
-            let ftr = out.furigana[f_idx].text_range.clone();
-            let f_str = &out.text_arena[ftr];
+        let pre_w = if pre_len == 0 {
+            0.0
+        } else {
+            cached_extents(
+                st_idx,
+                style,
+                &out.text_arena,
+                CompactRange {
+                    start: tr.start,
+                    end: core_start,
+                },
+                extents,
+                &mut out.metric_cache,
+            )
+            .width
+        };
+        let sm = if core_start >= core_end {
+            TextMetric {
+                width: 0.0,
+                height: lm.height,
+                descent: lm.descent,
+                ext_lead: lm.ext_lead,
+            }
+        } else {
+            cached_extents(
+                st_idx,
+                style,
+                &out.text_arena,
+                CompactRange {
+                    start: core_start,
+                    end: core_end,
+                },
+                extents,
+                &mut out.metric_cache,
+            )
+        };
+        let post_w = if post_len == 0 {
+            0.0
+        } else {
+            cached_extents(
+                st_idx,
+                style,
+                &out.text_arena,
+                CompactRange {
+                    start: core_end,
+                    end: tr.end,
+                },
+                extents,
+                &mut out.metric_cache,
+            )
+            .width
+        };
+
+        let syl_left = cursor_x + pre_w;
+        let syl_center = syl_left + sm.width * 0.5;
+        let syl_right = syl_left + sm.width;
+        {
+            let syl = &mut out.syllables[s_idx];
+            syl.width = sm.width;
+            syl.height = sm.height;
+            syl.left = syl_left;
+            syl.center = syl_center;
+            syl.right = syl_right;
+        }
+
+        let furi_count = fr.len();
+        if furi_count == 1 {
+            let f_idx = fr.start as usize;
+            let ftr = out.furigana[f_idx].text_range;
             let (fw, fh) = if let Some((fi, fst)) = furi_style {
-                let fm = cached_extents(fi, fst, f_str, extents, metric_cache);
+                let fm = cached_extents(
+                    fi,
+                    fst,
+                    &out.text_arena,
+                    ftr,
+                    extents,
+                    &mut out.metric_cache,
+                );
                 (fm.width, fm.height)
             } else {
-                let fm = cached_extents(st_idx, style, f_str, extents, metric_cache);
+                let fm = cached_extents(
+                    st_idx,
+                    style,
+                    &out.text_arena,
+                    ftr,
+                    extents,
+                    &mut out.metric_cache,
+                );
                 (fm.width * 0.5, fm.height * 0.5)
             };
             let f = &mut out.furigana[f_idx];
@@ -590,8 +971,80 @@ fn preprocess_line_into(
                     f.right = syl_center + fw * 0.5;
                 }
             }
+        } else if furi_count > 1 {
+            let mut default_total_w = 0.0;
+            let mut default_count = 0usize;
+            for f_idx in fr.to_range() {
+                let ftr = out.furigana[f_idx].text_range;
+                let (fw, fh) = if let Some((fi, fst)) = furi_style {
+                    let fm = cached_extents(
+                        fi,
+                        fst,
+                        &out.text_arena,
+                        ftr,
+                        extents,
+                        &mut out.metric_cache,
+                    );
+                    (fm.width, fm.height)
+                } else {
+                    let fm = cached_extents(
+                        st_idx,
+                        style,
+                        &out.text_arena,
+                        ftr,
+                        extents,
+                        &mut out.metric_cache,
+                    );
+                    (fm.width * 0.5, fm.height * 0.5)
+                };
+                let f = &mut out.furigana[f_idx];
+                f.width = fw;
+                f.height = fh;
+                f.bottom = top;
+                f.middle = top - fh * 0.5;
+                f.top = top - fh;
+                if f.align == FuriganaAlign::Default {
+                    default_total_w += fw;
+                    default_count += 1;
+                }
+            }
+
+            let mut default_cursor = syl_center - default_total_w * 0.5;
+            for f_idx in fr.to_range() {
+                let f = &mut out.furigana[f_idx];
+                let fw = f.width;
+                match f.align {
+                    FuriganaAlign::Left => {
+                        f.left = syl_left;
+                        f.center = syl_left + fw * 0.5;
+                        f.right = syl_left + fw;
+                    }
+                    FuriganaAlign::Right => {
+                        f.right = syl_right;
+                        f.center = syl_right - fw * 0.5;
+                        f.left = syl_right - fw;
+                    }
+                    FuriganaAlign::ForceCenter => {
+                        f.center = syl_center;
+                        f.left = syl_center - fw * 0.5;
+                        f.right = syl_center + fw * 0.5;
+                    }
+                    FuriganaAlign::Default => {
+                        if default_count > 1 {
+                            f.left = default_cursor;
+                            f.center = default_cursor + fw * 0.5;
+                            f.right = default_cursor + fw;
+                            default_cursor += fw;
+                        } else {
+                            f.center = syl_center;
+                            f.left = syl_center - fw * 0.5;
+                            f.right = syl_center + fw * 0.5;
+                        }
+                    }
+                }
+            }
         }
-        cursor_x += sm.width;
+        cursor_x += pre_w + sm.width + post_w;
     }
 
     out.lines.push(PreprocessedLine {
@@ -613,7 +1066,7 @@ fn preprocess_line_into(
         bottom,
         x,
         y,
-        syllables_range: syl_start..syl_end,
+        syllables_range: CompactRange::from_usize(syl_start, syl_end),
     });
 }
 
@@ -621,102 +1074,272 @@ fn preprocess_line_into(
 fn cached_extents(
     style_idx: usize,
     style: &AssStyle,
-    text: &str,
+    arena: &str,
+    range: CompactRange,
     extents: &dyn TextExtents,
-    cache: &mut [HashMap<String, TextMetric>],
+    cache: &mut [StyleMetricCache],
 ) -> TextMetric {
-    if text.len() <= 24
-        && let Some(style_cache) = cache.get_mut(style_idx)
+    let text = &arena[range.to_range()];
+    let len = text.len();
+    if len <= 16
+        && let Some(sc) = cache.get_mut(style_idx)
     {
-        if let Some(&m) = style_cache.get(text) {
-            return m;
+        #[allow(clippy::cast_possible_truncation)]
+        let len_u8 = len as u8;
+        let key = pack_inline_key(text.as_bytes());
+        let h = fx_hash_inline(len_u8, key);
+        let mask = sc.slots.len() - 1;
+        #[allow(clippy::cast_possible_truncation)]
+        let mut idx = (h as usize) & mask;
+        loop {
+            let slot = sc.slots[idx];
+            if slot.epoch != sc.epoch {
+                let m = extents.extents(style, text);
+                if sc.len < 2048 {
+                    sc.slots[idx] = MetricCacheSlot {
+                        key,
+                        epoch: sc.epoch,
+                        len: len_u8,
+                        metric: m,
+                    };
+                    sc.len += 1;
+                    if sc.len * 2 >= sc.slots.len() && sc.slots.len() < 4096 {
+                        sc.grow();
+                    }
+                }
+                return m;
+            }
+            if slot.len == len_u8 && slot.key == key {
+                return slot.metric;
+            }
+            idx = (idx + 1) & mask;
         }
-        let m = extents.extents(style, text);
-        if style_cache.len() < 2048 {
-            style_cache.insert(text.to_owned(), m);
+    } else if len <= 24
+        && let Some(sc) = cache.get_mut(style_idx)
+    {
+        #[allow(clippy::cast_possible_truncation)]
+        let len_u8 = len as u8;
+        let h = fx_hash_bytes(text.as_bytes());
+        let packed_range = (u64::from(range.end) << 32) | u64::from(range.start);
+        let mask = sc.slots.len() - 1;
+        #[allow(clippy::cast_possible_truncation)]
+        let mut idx = (h as usize) & mask;
+        loop {
+            let slot = sc.slots[idx];
+            if slot.epoch != sc.epoch {
+                let m = extents.extents(style, text);
+                if sc.len < 2048 {
+                    sc.slots[idx] = MetricCacheSlot {
+                        key: [h, packed_range],
+                        epoch: sc.epoch,
+                        len: len_u8,
+                        metric: m,
+                    };
+                    sc.len += 1;
+                    if sc.len * 2 >= sc.slots.len() && sc.slots.len() < 4096 {
+                        sc.grow();
+                    }
+                }
+                return m;
+            }
+            if slot.len == len_u8 && slot.key[0] == h {
+                #[allow(clippy::cast_possible_truncation)]
+                let s_start = (slot.key[1] as u32) as usize;
+                let s_end = (slot.key[1] >> 32) as usize;
+                if &arena[s_start..s_end] == text {
+                    return slot.metric;
+                }
+            }
+            idx = (idx + 1) & mask;
         }
-        return m;
     }
     extents.extents(style, text)
 }
 
-#[allow(clippy::too_many_lines)]
-fn parse_syllables_into(
-    text: &str,
+#[inline]
+fn push_plain_text_escaped(out: &mut KaraskelOutput, s: &str) {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut last = 0usize;
+    let mut i = 0usize;
+    while i + 1 < len {
+        if bytes[i] == b'\\' {
+            let next = bytes[i + 1];
+            if next == b'N' || next == b'n' {
+                out.text_arena.push_str(&s[last..i]);
+                out.text_arena.push(' ');
+                i += 2;
+                last = i;
+                continue;
+            }
+            if next == b'h' {
+                out.text_arena.push_str(&s[last..i]);
+                out.text_arena.push('\u{00A0}');
+                i += 2;
+                last = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.text_arena.push_str(&s[last..]);
+}
+
+#[inline]
+fn whitespace_lens(s: &str) -> (u32, u32) {
+    let b = s.as_bytes();
+    let len = b.len();
+    if len == 0 {
+        return (0, 0);
+    }
+    let first = b[0];
+    let last = b[len - 1];
+    if first < 0x80 && !first.is_ascii_whitespace() && last < 0x80 && !last.is_ascii_whitespace() {
+        return (0, 0);
+    }
+
+    let mut lead = 0usize;
+    while lead < len {
+        let c = b[lead];
+        if c < 0x80 {
+            if c.is_ascii_whitespace() {
+                lead += 1;
+            } else {
+                break;
+            }
+        } else {
+            let rest = &s[lead..];
+            lead += rest.len() - rest.trim_start().len();
+            break;
+        }
+    }
+
+    let mut trail = 0usize;
+    let mut end = len;
+    while end > lead {
+        let c = b[end - 1];
+        if c < 0x80 {
+            if c.is_ascii_whitespace() {
+                end -= 1;
+                trail += 1;
+            } else {
+                break;
+            }
+        } else {
+            let rest = &s[lead..end];
+            trail += rest.len() - rest.trim_end().len();
+            break;
+        }
+    }
+
+    (
+        u32::try_from(lead).unwrap_or(u32::MAX),
+        u32::try_from(trail).unwrap_or(u32::MAX),
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::inline_always
+)]
+#[inline(always)]
+fn flush_syl(
+    out: &mut KaraskelOutput,
     generate_furigana: bool,
     has_furi_style: bool,
-    out: &mut KaraskelOutput,
+    line_syl_base: usize,
+    syl_counter: &mut usize,
+    cur_ms: &mut i64,
+    cur_dur_ms: &mut i64,
+    cur_has_k: &mut bool,
+    cur_tag: &'static str,
+    cur_fx_range: &mut CompactRange,
+    pending_fx: &mut Option<&str>,
+    cur_hl_start: &mut usize,
+    cur_text_start: &mut usize,
 ) {
-    let bytes = text.as_bytes();
-    let len = bytes.len();
-    let mut pos = 0usize;
-    let mut cur_ms = 0i64;
-    let mut cur_fx_range = 0..0usize;
-    let mut cur_tag: &'static str = "";
-    let mut cur_dur_ms = 0i64;
-    let mut cur_hl_start = out.highlights.len();
-    let mut cur_text_start = out.text_arena.len();
-    let mut have_started = false;
-    let mut syl_counter = 0usize;
-    let line_syl_base = out.syllables.len();
+    let start_time = *cur_ms;
+    let end_time = start_time + *cur_dur_ms;
+    let raw_end = out.text_arena.len();
 
-    let flush_syl = |out: &mut KaraskelOutput,
-                     syl_counter: &mut usize,
-                     cur_ms: &mut i64,
-                     cur_dur_ms: &mut i64,
-                     cur_tag: &'static str,
-                     cur_fx_range: &Range<usize>,
-                     cur_hl_start: &mut usize,
-                     cur_text_start: &mut usize| {
-        let start_time = *cur_ms;
-        let end_time = start_time + *cur_dur_ms;
-        let raw_end = out.text_arena.len();
-
-        // Aegisub `karaskel.lua` multi-highlight syntax: a syllable whose text is `#` merges its
-        // timing slice as an additional highlight on the preceding syllable.
-        if *syl_counter > 0
-            && out.syllables.len() > line_syl_base
-            && &out.text_arena[*cur_text_start..raw_end] == "#"
-            && let Some(prev) = out.syllables.last_mut()
-        {
-            if out.highlights.len() == *cur_hl_start {
-                out.highlights.push(Highlight {
-                    start_time,
-                    end_time,
-                    duration: *cur_dur_ms,
-                });
-            }
-            let hl_end = out.highlights.len();
-            prev.end_time = end_time;
-            prev.duration += *cur_dur_ms;
-            prev.highlights_range.end = hl_end;
-            out.text_arena.truncate(*cur_text_start);
-            *cur_ms = end_time;
-            *cur_dur_ms = 0;
-            *cur_hl_start = hl_end;
-            *cur_text_start = out.text_arena.len();
-            return;
+    // Resolve any pending `\-fx` after `raw_end` so `text_arena[*cur_text_start..raw_end]`
+    // stays contiguous.
+    if let Some(fx) = pending_fx.take() {
+        if fx.is_empty() {
+            *cur_fx_range = CompactRange::EMPTY;
+        } else {
+            *cur_fx_range = out.push_str(fx);
         }
+    }
 
-        let furi_start = out.furigana.len();
-        let mut final_text_range = *cur_text_start..raw_end;
+    // Aegisub `karaskel.lua` multi-highlight syntax: a syllable whose trimmed text is `#` or
+    // fullwidth `＃` merges its timing slice as an additional highlight on the preceding syllable.
+    let raw_slice = &out.text_arena[*cur_text_start..raw_end];
+    let rb = raw_slice.as_bytes();
+    let is_hash = if rb.len() == 1 {
+        rb[0] == b'#'
+    } else if !rb.is_empty()
+        && (rb[0].is_ascii_whitespace()
+            || !rb[0].is_ascii()
+            || rb[rb.len() - 1].is_ascii_whitespace()
+            || !rb[rb.len() - 1].is_ascii())
+    {
+        let t = raw_slice.trim();
+        t == "#" || t == "＃"
+    } else {
+        false
+    };
 
-        if generate_furigana
-            && let Some(pipe_rel) = out.text_arena[*cur_text_start..raw_end].find('|')
-        {
-            let pipe_abs = *cur_text_start + pipe_rel;
-            final_text_range = *cur_text_start..pipe_abs;
-            let after_pipe = pipe_abs + 1;
-            if after_pipe < raw_end {
-                let (align, furi_text_start) = match out.text_arena.as_bytes()[after_pipe] {
-                    b'!' => (FuriganaAlign::ForceCenter, after_pipe + 1),
-                    b'<' => (FuriganaAlign::Left, after_pipe + 1),
-                    b'>' => (FuriganaAlign::Right, after_pipe + 1),
-                    _ => (FuriganaAlign::Default, after_pipe),
+    if *syl_counter > 0
+        && out.syllables.len() > line_syl_base
+        && is_hash
+        && let Some(prev) = out.syllables.last_mut()
+    {
+        if out.highlights.len() == *cur_hl_start {
+            out.highlights.push(Highlight {
+                start_time,
+                end_time,
+                duration: *cur_dur_ms,
+            });
+        }
+        let hl_end = out.highlights.len();
+        prev.end_time = end_time;
+        prev.duration += *cur_dur_ms;
+        prev.mid_time = prev.start_time + prev.duration / 2;
+        prev.kdur = prev.duration / 10;
+        prev.highlights_range.end = u32::try_from(hl_end).unwrap_or(u32::MAX);
+        out.text_arena.truncate(*cur_text_start);
+        *cur_ms = end_time;
+        *cur_dur_ms = 0;
+        *cur_has_k = false;
+        *cur_hl_start = hl_end;
+        *cur_text_start = out.text_arena.len();
+        return;
+    }
+
+    let furi_start = out.furigana.len();
+    let mut final_text_end = raw_end;
+
+    if generate_furigana && let Some(pipe_rel) = out.text_arena[*cur_text_start..raw_end].find('|')
+    {
+        let first_pipe_abs = *cur_text_start + pipe_rel;
+        final_text_end = first_pipe_abs;
+        let mut seg_start = first_pipe_abs + 1;
+        while seg_start < raw_end {
+            let seg_end = out.text_arena[seg_start..raw_end]
+                .find('|')
+                .map_or(raw_end, |rel| seg_start + rel);
+            if seg_start < seg_end {
+                let (align, furi_text_start) = match out.text_arena.as_bytes()[seg_start] {
+                    b'!' => (FuriganaAlign::ForceCenter, seg_start + 1),
+                    b'<' => (FuriganaAlign::Left, seg_start + 1),
+                    b'>' => (FuriganaAlign::Right, seg_start + 1),
+                    _ => (FuriganaAlign::Default, seg_start),
                 };
-                if furi_text_start < raw_end {
+                if furi_text_start < seg_end {
                     out.furigana.push(FuriganaEntry {
-                        text_range: furi_text_start..raw_end,
+                        text_range: CompactRange::from_usize(furi_text_start, seg_end),
                         align,
                         used_furigana_style: has_furi_style,
                         start_time,
@@ -733,107 +1356,165 @@ fn parse_syllables_into(
                     });
                 }
             }
+            seg_start = seg_end + 1;
         }
+    }
 
-        if out.highlights.len() == *cur_hl_start && *cur_dur_ms > 0 {
-            out.highlights.push(Highlight {
-                start_time,
-                end_time,
-                duration: *cur_dur_ms,
-            });
-        }
-        let hl_end = out.highlights.len();
-        let furi_end = out.furigana.len();
-        *syl_counter += 1;
+    let (prespace_len, postspace_len) =
+        whitespace_lens(&out.text_arena[*cur_text_start..final_text_end]);
 
-        out.syllables.push(KaraskelSyllable {
-            i: *syl_counter,
+    if out.highlights.len() == *cur_hl_start && *cur_dur_ms > 0 {
+        out.highlights.push(Highlight {
             start_time,
             end_time,
             duration: *cur_dur_ms,
-            tag: cur_tag,
-            text_range: final_text_range,
-            inline_fx_range: cur_fx_range.clone(),
-            width: 0.0,
-            height: 0.0,
-            left: 0.0,
-            center: 0.0,
-            right: 0.0,
-            highlights_range: *cur_hl_start..hl_end,
-            furigana_range: furi_start..furi_end,
         });
-
-        *cur_ms = end_time;
-        *cur_dur_ms = 0;
-        *cur_hl_start = hl_end;
-        *cur_text_start = out.text_arena.len();
+    }
+    let hl_end = out.highlights.len();
+    let furi_end = out.furigana.len();
+    let idx = if *cur_has_k {
+        *syl_counter += 1;
+        *syl_counter
+    } else {
+        0
     };
+
+    out.syllables.push(KaraskelSyllable {
+        i: idx,
+        start_time,
+        end_time,
+        duration: *cur_dur_ms,
+        mid_time: start_time + *cur_dur_ms / 2,
+        kdur: *cur_dur_ms / 10,
+        tag: cur_tag,
+        text_range: CompactRange::from_usize(*cur_text_start, final_text_end),
+        prespace_len,
+        postspace_len,
+        inline_fx_range: *cur_fx_range,
+        width: 0.0,
+        height: 0.0,
+        left: 0.0,
+        center: 0.0,
+        right: 0.0,
+        highlights_range: CompactRange::from_usize(*cur_hl_start, hl_end),
+        furigana_range: CompactRange::from_usize(furi_start, furi_end),
+    });
+
+    *cur_ms = end_time;
+    *cur_dur_ms = 0;
+    *cur_has_k = false;
+    *cur_hl_start = hl_end;
+    *cur_text_start = out.text_arena.len();
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_syllables_into(
+    text: &str,
+    generate_furigana: bool,
+    has_furi_style: bool,
+    out: &mut KaraskelOutput,
+) {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+    let mut cur_ms = 0i64;
+    let mut cur_fx_range = CompactRange::EMPTY;
+    let mut pending_fx: Option<&str> = None;
+    let mut cur_tag: &'static str = "";
+    let mut cur_dur_ms = 0i64;
+    let mut cur_has_k = false;
+    let mut cur_hl_start = out.highlights.len();
+    let mut cur_text_start = out.text_arena.len();
+    let mut have_started = false;
+    let mut syl_counter = 0usize;
+    let line_syl_base = out.syllables.len();
 
     while pos < len {
         if bytes[pos] == b'{' {
-            if let Some(rel_close) = bytes[pos + 1..].iter().position(|&c| c == b'}') {
-                let block = &text[pos + 1..pos + 1 + rel_close];
-                for part in block.split('\\').skip(1) {
-                    if let Some(fx_name) = part.strip_prefix('-') {
-                        if !have_started || out.text_arena.len() == cur_text_start {
-                            cur_fx_range = out.push_str(fx_name);
-                            cur_text_start = out.text_arena.len();
-                        } else {
-                            // Flush current syllable before changing fx
-                            flush_syl(
-                                out,
-                                &mut syl_counter,
-                                &mut cur_ms,
-                                &mut cur_dur_ms,
-                                cur_tag,
-                                &cur_fx_range,
-                                &mut cur_hl_start,
-                                &mut cur_text_start,
-                            );
-                            cur_fx_range = out.push_str(fx_name);
-                            cur_text_start = out.text_arena.len();
+            let mut close = pos + 1;
+            while close < len && bytes[close] != b'}' {
+                close += 1;
+            }
+            if close < len {
+                let mut i = pos + 1;
+                while i < close {
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                        let part_start = i;
+                        while i < close && bytes[i] != b'\\' {
+                            i += 1;
                         }
-                        continue;
-                    }
-                    if let Some((tag, cs)) = parse_k_tag(part) {
-                        if have_started {
-                            flush_syl(
-                                out,
-                                &mut syl_counter,
-                                &mut cur_ms,
-                                &mut cur_dur_ms,
-                                cur_tag,
-                                &cur_fx_range,
-                                &mut cur_hl_start,
-                                &mut cur_text_start,
-                            );
+                        let part = &text[part_start..i];
+                        if let Some(fx_name) = part.strip_prefix('-') {
+                            pending_fx = Some(fx_name);
+                            continue;
                         }
-                        let dur = i64::from(cs) * 10;
-                        let hl_start = cur_ms + cur_dur_ms;
-                        out.highlights.push(Highlight {
-                            start_time: hl_start,
-                            end_time: hl_start + dur,
-                            duration: dur,
-                        });
-                        cur_dur_ms += dur;
-                        cur_tag = tag;
-                        have_started = true;
+                        if let Some((tag, cs)) = parse_k_tag(part) {
+                            if have_started {
+                                flush_syl(
+                                    out,
+                                    generate_furigana,
+                                    has_furi_style,
+                                    line_syl_base,
+                                    &mut syl_counter,
+                                    &mut cur_ms,
+                                    &mut cur_dur_ms,
+                                    &mut cur_has_k,
+                                    cur_tag,
+                                    &mut cur_fx_range,
+                                    &mut pending_fx,
+                                    &mut cur_hl_start,
+                                    &mut cur_text_start,
+                                );
+                            }
+                            let dur = i64::from(cs) * 10;
+                            let hl_start = cur_ms + cur_dur_ms;
+                            out.highlights.push(Highlight {
+                                start_time: hl_start,
+                                end_time: hl_start + dur,
+                                duration: dur,
+                            });
+                            cur_dur_ms += dur;
+                            cur_has_k = true;
+                            cur_tag = tag;
+                            have_started = true;
+                        }
+                    } else {
+                        i += 1;
                     }
                 }
-                pos += rel_close + 2;
+                pos = close + 1;
                 continue;
             }
             // Unclosed `{`: no `}` exists anywhere in `text[pos + 1..]`, so treat the remainder
             // as literal text (matching Aegisub `karaskel.lua` without looping forever).
-            out.text_arena.push_str(&text[pos..]);
+            let rest = &text[pos..];
+            if rest.as_bytes().contains(&b'\\') {
+                push_plain_text_escaped(out, rest);
+            } else {
+                out.text_arena.push_str(rest);
+            }
             have_started = true;
             break;
         }
-        let next_open = bytes[pos..]
-            .iter()
-            .position(|&c| c == b'{')
-            .map_or(len, |r| pos + r);
-        out.text_arena.push_str(&text[pos..next_open]);
+        let mut next_open = pos;
+        let mut has_backslash = false;
+        while next_open < len {
+            let b = bytes[next_open];
+            if b == b'{' {
+                break;
+            }
+            if b == b'\\' {
+                has_backslash = true;
+            }
+            next_open += 1;
+        }
+        let plain = &text[pos..next_open];
+        if has_backslash {
+            push_plain_text_escaped(out, plain);
+        } else {
+            out.text_arena.push_str(plain);
+        }
         have_started = true;
         pos = next_open;
     }
@@ -841,11 +1522,16 @@ fn parse_syllables_into(
     if have_started {
         flush_syl(
             out,
+            generate_furigana,
+            has_furi_style,
+            line_syl_base,
             &mut syl_counter,
             &mut cur_ms,
             &mut cur_dur_ms,
+            &mut cur_has_k,
             cur_tag,
-            &cur_fx_range,
+            &mut cur_fx_range,
+            &mut pending_fx,
             &mut cur_hl_start,
             &mut cur_text_start,
         );
@@ -854,20 +1540,46 @@ fn parse_syllables_into(
 
 #[inline]
 fn parse_k_tag(part: &str) -> Option<(&'static str, u32)> {
-    for (prefix, canon) in [("kf", "kf"), ("ko", "ko"), ("k", "k"), ("K", "K")] {
-        if let Some(rest) = part.strip_prefix(prefix) {
-            let digits_end = rest
-                .as_bytes()
-                .iter()
-                .take_while(|b| b.is_ascii_digit())
-                .count();
-            if digits_end > 0 {
-                let cs = rest[..digits_end].parse::<u32>().ok()?;
-                return Some((canon, cs));
-            }
+    let b = part.as_bytes();
+    let (canon, mut i) = match *b.first()? {
+        b'k' => match b.get(1) {
+            Some(b'f') => ("kf", 2),
+            Some(b'o') => ("ko", 2),
+            _ => ("k", 1),
+        },
+        b'K' => ("K", 1),
+        _ => return None,
+    };
+    let len = b.len();
+    while i < len && (b[i] == b' ' || b[i] == b'\t') {
+        i += 1;
+    }
+    let mut is_neg = false;
+    if i < len {
+        if b[i] == b'-' {
+            is_neg = true;
+            i += 1;
+        } else if b[i] == b'+' {
+            i += 1;
         }
     }
-    None
+    let mut val = 0u64;
+    let mut digits = 0usize;
+    while i < len && b[i].is_ascii_digit() {
+        val = val
+            .saturating_mul(10)
+            .saturating_add(u64::from(b[i] - b'0'));
+        digits += 1;
+        i += 1;
+    }
+    if digits == 0 {
+        return None;
+    }
+    if is_neg {
+        Some((canon, 0))
+    } else {
+        Some((canon, u32::try_from(val).unwrap_or(u32::MAX)))
+    }
 }
 
 #[cfg(test)]
@@ -921,9 +1633,9 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Romaji,,0,0,0,,{\\k50\\-glow}夢|<ゆめ{\\k30
         let line = &out.lines[0];
         let syls = out.line_syllables(line);
         assert_eq!(syls.len(), 3);
+        assert_eq!(syls[0].i, 1);
         assert_eq!(out.syllable_text(&syls[0]), "夢");
         assert_eq!(out.syllable_fx(&syls[0]), "glow");
-        // Syllable X coordinates are relative to `line.left` (starting at 0.0).
         assert!((syls[0].left - 0.0).abs() < 1e-6);
 
         let f0 = &out.syllable_furigana(&syls[0])[0];
@@ -978,5 +1690,89 @@ Dialogue: 0,0:00:03.00,0:00:05.00,Default,,0,0,0,,{\\k50}{\\k40}a{\\k0}
         assert_eq!(out.syllable_text(&syls1[2]), "");
         assert_eq!(syls1[2].start_time, 900);
         assert_eq!(syls1[2].duration, 0);
+    }
+
+    #[test]
+    fn pre_karaoke_text_gets_index_zero_and_mid_syl_fx_does_not_split() {
+        let raw = "\
+[Script Info]
+PlayResX: 1280
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:03.00,default,,0,0,0,,pre {\\k 50}ab{\\-glow}cd{\\k-10}ef{\\k20} ＃
+Dialogue: 0,0:00:03.00,0:00:05.00,Default,,0,0,0,,plain\\Nline\\hhere
+";
+        let script = ass_core::parse_ass(raw).value;
+        let out = preprocess_script(&script, &MonoExtents, true);
+        assert_eq!(out.meta.res_x, 1280.0);
+        assert_eq!(out.meta.res_y, 960.0);
+
+        let syls0 = out.line_syllables(&out.lines[0]);
+        assert_eq!(syls0.len(), 3);
+        assert_eq!(syls0[0].i, 0);
+        assert_eq!(out.syllable_text(&syls0[0]), "pre ");
+        assert_eq!(out.syllable_prespace(&syls0[0]), "");
+        assert_eq!(out.syllable_text_spacestripped(&syls0[0]), "pre");
+        assert_eq!(out.syllable_postspace(&syls0[0]), " ");
+        assert_eq!(syls0[0].width, 30.0);
+
+        assert_eq!(syls0[1].i, 1);
+        assert_eq!(syls0[1].duration, 500);
+        assert_eq!(syls0[1].mid_time, 250);
+        assert_eq!(syls0[1].kdur, 50);
+        assert_eq!(out.syllable_text(&syls0[1]), "abcd");
+        assert_eq!(out.syllable_fx(&syls0[1]), "glow");
+
+        // `\k-10` clamped to 0, followed by `\k20 ＃` merged as multi-highlight!
+        assert_eq!(syls0[2].i, 2);
+        assert_eq!(out.syllable_text(&syls0[2]), "ef");
+        assert_eq!(syls0[2].duration, 200);
+        assert_eq!(out.syllable_highlights(&syls0[2]).len(), 2);
+
+        let syls1 = out.line_syllables(&out.lines[1]);
+        assert_eq!(syls1.len(), 1);
+        assert_eq!(syls1[0].i, 0);
+        assert_eq!(out.line_text(&out.lines[1]), "plain line\u{00A0}here");
+    }
+
+    #[test]
+    fn multiple_furigana_segments_and_unified_classifier() {
+        let raw = "\
+[Script Info]
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,mixin syl nobase notime nokeepbreak repeat 2,{\\bord2}
+Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\k50}東京|とう|!きょう
+";
+        let script = ass_core::parse_ass(raw).value;
+        let out = preprocess_script(&script, &MonoExtents, true);
+        assert_eq!(out.templates.len(), 1);
+        let tpl = &out.templates[0];
+        assert_eq!(tpl.kind, TemplateKind::Mixin);
+        assert!(tpl.modifiers.nobase);
+        assert!(tpl.modifiers.notime);
+        assert!(tpl.modifiers.nokeepbreak);
+        assert_eq!(tpl.modifiers.loop_count, Some(2));
+
+        let syl = &out.line_syllables(&out.lines[0])[0];
+        assert_eq!(out.syllable_text(syl), "東京");
+        let furis = out.syllable_furigana(syl);
+        assert_eq!(furis.len(), 2);
+        assert_eq!(out.furigana_text(&furis[0]), "とう");
+        assert_eq!(furis[0].align, FuriganaAlign::Default);
+        assert_eq!(out.furigana_text(&furis[1]), "きょう");
+        assert_eq!(furis[1].align, FuriganaAlign::ForceCenter);
     }
 }

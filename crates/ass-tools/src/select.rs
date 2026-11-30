@@ -8,7 +8,7 @@
 //! - Action on current selection: `Set`, `Add`, `Subtract`, or `Intersect`.
 
 use crate::ToolsError;
-use ass_core::{EventKind, ScriptFile};
+use ass_core::{AssEvent, EventEntry, EventKind, ScriptFile};
 use regex::RegexBuilder;
 use std::collections::BTreeSet;
 
@@ -52,10 +52,112 @@ pub struct SelectLinesOptions<'a> {
     pub action: SelectionAction,
 }
 
+enum SelectMatcher<'a> {
+    Exact {
+        pattern: &'a str,
+        contains: bool,
+    },
+    AsciiIcase {
+        lower: Vec<u8>,
+        contains: bool,
+        has_unicode_fold: bool,
+        fallback_regex: Option<regex::Regex>,
+        pattern: &'a str,
+    },
+    Regex(regex::Regex),
+}
+
+impl<'a> SelectMatcher<'a> {
+    fn new(opts: SelectLinesOptions<'a>) -> Result<Self, ToolsError> {
+        if opts.mode == MatchMode::Regex {
+            let re = RegexBuilder::new(opts.pattern)
+                .case_insensitive(!opts.case_sensitive)
+                .build()?;
+            return Ok(Self::Regex(re));
+        }
+        let contains = opts.mode == MatchMode::Contains;
+        if opts.case_sensitive {
+            return Ok(Self::Exact {
+                pattern: opts.pattern,
+                contains,
+            });
+        }
+        if opts.pattern.is_ascii() {
+            let lower: Vec<u8> = opts
+                .pattern
+                .bytes()
+                .map(|b| b.to_ascii_lowercase())
+                .collect();
+            let has_unicode_fold = lower.iter().any(|&b| b == b'k' || b == b's');
+            return Ok(Self::AsciiIcase {
+                lower,
+                contains,
+                has_unicode_fold,
+                fallback_regex: None,
+                pattern: opts.pattern,
+            });
+        }
+        let escaped = regex::escape(opts.pattern);
+        let pat = if contains {
+            escaped
+        } else {
+            format!(r"\A(?:{escaped})\z")
+        };
+        let re = RegexBuilder::new(&pat).case_insensitive(true).build()?;
+        Ok(Self::Regex(re))
+    }
+
+    #[inline]
+    fn is_match(&mut self, value: &str) -> Result<bool, ToolsError> {
+        match self {
+            Self::Exact { pattern, contains } => Ok(if *contains {
+                value.contains(*pattern)
+            } else {
+                value == *pattern
+            }),
+            Self::AsciiIcase {
+                lower,
+                contains,
+                has_unicode_fold,
+                fallback_regex,
+                pattern,
+            } => {
+                if !*has_unicode_fold || value.is_ascii() {
+                    Ok(if *contains {
+                        contains_ascii_ignore_case(value.as_bytes(), lower)
+                    } else {
+                        value.as_bytes().eq_ignore_ascii_case(lower)
+                    })
+                } else {
+                    if *contains && contains_ascii_ignore_case(value.as_bytes(), lower) {
+                        return Ok(true);
+                    }
+                    if !*contains && value.as_bytes().eq_ignore_ascii_case(lower) {
+                        return Ok(true);
+                    }
+                    if fallback_regex.is_none() {
+                        let escaped = regex::escape(pattern);
+                        let pat = if *contains {
+                            escaped
+                        } else {
+                            format!(r"\A(?:{escaped})\z")
+                        };
+                        *fallback_regex =
+                            Some(RegexBuilder::new(&pat).case_insensitive(true).build()?);
+                    }
+                    Ok(fallback_regex.as_ref().is_some_and(|re| re.is_match(value)))
+                }
+            }
+            Self::Regex(re) => Ok(re.is_match(value)),
+        }
+    }
+}
+
 /// Evaluates Select Lines against `script` and returns the resulting selection set.
 ///
 /// # Errors
 /// Returns [`ToolsError`] if the selection regex is invalid.
+#[allow(clippy::too_many_lines)]
 pub fn select_lines(
     script: &ScriptFile,
     current_selection: &BTreeSet<usize>,
@@ -68,78 +170,128 @@ pub fn select_lines(
         });
     };
 
-    let regex = if opts.mode == MatchMode::Regex {
-        Some(
-            RegexBuilder::new(opts.pattern)
-                .case_insensitive(!opts.case_sensitive)
-                .build()?,
-        )
-    } else {
-        None
-    };
+    let mut matcher = SelectMatcher::new(opts)?;
 
-    let needle_lower = if !opts.case_sensitive && opts.mode != MatchMode::Regex {
-        Some(opts.pattern.to_lowercase())
-    } else {
-        None
-    };
-
-    let mut matched = BTreeSet::new();
-
-    for (idx, ev) in events_sec.events().enumerate() {
-        let kind_ok = match ev.kind() {
-            EventKind::Dialogue => opts.match_dialogue,
-            EventKind::Comment => opts.match_comments,
-        };
-        if !kind_ok {
-            continue;
-        }
-
-        let value = match opts.field {
-            SelectField::Text => ev.text(),
-            SelectField::Style => ev.style(),
-            SelectField::Actor => ev.name(),
-            SelectField::Effect => ev.effect(),
-        };
-
-        let raw_match = match opts.mode {
-            MatchMode::Contains => {
-                if let Some(ref nl) = needle_lower {
-                    if value.is_ascii() && nl.is_ascii() {
-                        contains_ascii_ignore_case(value.as_bytes(), nl.as_bytes())
-                    } else {
-                        value.to_lowercase().contains(nl.as_str())
-                    }
-                } else {
-                    value.contains(opts.pattern)
-                }
-            }
-            MatchMode::Exact => {
-                if let Some(ref nl) = needle_lower {
-                    if value.is_ascii() && nl.is_ascii() {
-                        value.eq_ignore_ascii_case(nl)
-                    } else {
-                        value.to_lowercase() == *nl
-                    }
-                } else {
-                    value == opts.pattern
-                }
-            }
-            MatchMode::Regex => regex.as_ref().is_some_and(|re| re.is_match(value)),
-        };
-
-        if raw_match ^ opts.invert {
-            matched.insert(idx);
-        }
+    if !opts.match_dialogue && !opts.match_comments {
+        return Ok(match opts.action {
+            SelectionAction::Set | SelectionAction::Intersect => BTreeSet::new(),
+            SelectionAction::Add | SelectionAction::Subtract => current_selection.clone(),
+        });
     }
 
-    let result = match opts.action {
-        SelectionAction::Set => matched,
-        SelectionAction::Add => current_selection.union(&matched).copied().collect(),
-        SelectionAction::Subtract => current_selection.difference(&matched).copied().collect(),
-        SelectionAction::Intersect => current_selection.intersection(&matched).copied().collect(),
+    match opts.action {
+        SelectionAction::Intersect => {
+            let mut result = BTreeSet::new();
+            for &idx in current_selection {
+                if let Some(ev) = events_sec.get_event(idx)
+                    && event_matches(ev, opts, &mut matcher)?
+                {
+                    result.insert(idx);
+                }
+            }
+            Ok(result)
+        }
+        SelectionAction::Subtract => {
+            let mut result = current_selection.clone();
+            for &idx in current_selection {
+                if let Some(ev) = events_sec.get_event(idx)
+                    && event_matches(ev, opts, &mut matcher)?
+                {
+                    result.remove(&idx);
+                }
+            }
+            Ok(result)
+        }
+        SelectionAction::Set | SelectionAction::Add => {
+            let mut selected = BTreeSet::new();
+            let entries = events_sec.entries();
+            if entries.len() == events_sec.event_count() {
+                // Fast hoisted loop when all entries are EventEntry::Event.
+                match &mut matcher {
+                    SelectMatcher::AsciiIcase {
+                        lower,
+                        contains: true,
+                        has_unicode_fold: false,
+                        ..
+                    } if opts.match_dialogue && opts.match_comments && !opts.invert => {
+                        for (idx, entry) in entries.iter().enumerate() {
+                            if let EventEntry::Event(ev) = entry {
+                                let value = match opts.field {
+                                    SelectField::Text => ev.text(),
+                                    SelectField::Style => ev.style(),
+                                    SelectField::Actor => ev.name(),
+                                    SelectField::Effect => ev.effect(),
+                                };
+                                if contains_ascii_ignore_case(value.as_bytes(), lower) {
+                                    selected.insert(idx);
+                                }
+                            }
+                        }
+                    }
+                    SelectMatcher::Exact {
+                        pattern,
+                        contains: true,
+                    } if opts.match_dialogue && opts.match_comments && !opts.invert => {
+                        for (idx, entry) in entries.iter().enumerate() {
+                            if let EventEntry::Event(ev) = entry {
+                                let value = match opts.field {
+                                    SelectField::Text => ev.text(),
+                                    SelectField::Style => ev.style(),
+                                    SelectField::Actor => ev.name(),
+                                    SelectField::Effect => ev.effect(),
+                                };
+                                if value.contains(*pattern) {
+                                    selected.insert(idx);
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        for (idx, entry) in entries.iter().enumerate() {
+                            if let EventEntry::Event(ev) = entry
+                                && event_matches(ev, opts, &mut matcher)?
+                            {
+                                selected.insert(idx);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (idx, ev) in events_sec.events().enumerate() {
+                    if event_matches(ev, opts, &mut matcher)? {
+                        selected.insert(idx);
+                    }
+                }
+            }
+            if opts.action == SelectionAction::Add {
+                selected.extend(current_selection.iter().copied());
+            }
+            Ok(selected)
+        }
+    }
+}
+
+#[inline]
+fn event_matches(
+    ev: &AssEvent,
+    opts: SelectLinesOptions<'_>,
+    matcher: &mut SelectMatcher<'_>,
+) -> Result<bool, ToolsError> {
+    let kind_ok = match ev.kind() {
+        EventKind::Dialogue => opts.match_dialogue,
+        EventKind::Comment => opts.match_comments,
     };
-    Ok(result)
+    if !kind_ok {
+        return Ok(false);
+    }
+    let value = match opts.field {
+        SelectField::Text => ev.text(),
+        SelectField::Style => ev.style(),
+        SelectField::Actor => ev.name(),
+        SelectField::Effect => ev.effect(),
+    };
+    let raw_match = matcher.is_match(value)?;
+    Ok(raw_match ^ opts.invert)
 }
 
 #[inline]
@@ -147,18 +299,51 @@ fn contains_ascii_ignore_case(haystack: &[u8], needle_lower: &[u8]) -> bool {
     if needle_lower.is_empty() {
         return true;
     }
-    if needle_lower.len() > haystack.len() {
+    let nlen = needle_lower.len();
+    if nlen > haystack.len() {
         return false;
     }
     let first = needle_lower[0];
-    let nlen = needle_lower.len();
+    let is_alpha = first.is_ascii_lowercase();
     let end = haystack.len() - nlen;
-    for i in 0..=end {
-        if haystack[i].to_ascii_lowercase() == first
-            && haystack[i..i + nlen].eq_ignore_ascii_case(needle_lower)
-        {
+    let scan = &haystack[..=end];
+    let (chunks, _) = scan.as_chunks::<8>();
+    let mut i = 0usize;
+    for &chunk in chunks {
+        let w = u64::from_ne_bytes(chunk);
+        let folded = if is_alpha {
+            w | 0x2020_2020_2020_2020
+        } else {
+            w
+        };
+        if crate::swar_has_byte(folded, first) {
+            for j in 0..8 {
+                let pos = i + j;
+                let b = haystack[pos];
+                let b_match = if is_alpha {
+                    (b | 0x20) == first
+                } else {
+                    b == first
+                };
+                if b_match && haystack[pos + 1..pos + nlen].eq_ignore_ascii_case(&needle_lower[1..])
+                {
+                    return true;
+                }
+            }
+        }
+        i += 8;
+    }
+    while i <= end {
+        let b = haystack[i];
+        let b_match = if is_alpha {
+            (b | 0x20) == first
+        } else {
+            b == first
+        };
+        if b_match && haystack[i + 1..i + nlen].eq_ignore_ascii_case(&needle_lower[1..]) {
             return true;
         }
+        i += 1;
     }
     false
 }
@@ -253,5 +438,56 @@ mod tests {
         )
         .expect("subtract");
         assert!(sel4.is_empty());
+    }
+
+    #[test]
+    fn unicode_case_folding_is_consistent_across_contains_exact_and_regex() {
+        let mut script = ScriptFile::new_default();
+        script.ensure_events_section_mut().set_entries(vec![
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(100),
+                "300\u{212A}",
+            )),
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(200),
+                "Tiếng Việt",
+            )),
+        ]);
+
+        let sel_k = select_lines(
+            &script,
+            &BTreeSet::new(),
+            SelectLinesOptions {
+                pattern: "300k",
+                mode: MatchMode::Exact,
+                field: SelectField::Text,
+                case_sensitive: false,
+                match_dialogue: true,
+                match_comments: true,
+                invert: false,
+                action: SelectionAction::Set,
+            },
+        )
+        .expect("kelvin");
+        assert_eq!(sel_k, BTreeSet::from([0]));
+
+        let sel_vi = select_lines(
+            &script,
+            &BTreeSet::new(),
+            SelectLinesOptions {
+                pattern: "tiếng việt",
+                mode: MatchMode::Exact,
+                field: SelectField::Text,
+                case_sensitive: false,
+                match_dialogue: true,
+                match_comments: true,
+                invert: false,
+                action: SelectionAction::Set,
+            },
+        )
+        .expect("vi");
+        assert_eq!(sel_vi, BTreeSet::from([1]));
     }
 }

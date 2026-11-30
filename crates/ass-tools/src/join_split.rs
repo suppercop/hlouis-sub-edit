@@ -10,11 +10,11 @@
 //!   - `AtCursor(byte_pos)`: splits at a UTF-8 char boundary in `Text`, dividing duration proportionally
 //!     by visible character count (or 50/50 if both sides have 0 visible characters).
 //!   - `ByHardNewline`: splits on `\N` segments, distributing duration proportionally by visible chars.
-//!   - `ByKaraoke`: splits at each `\k`/`\kf`/`\K`/`\ko` syllable using exact syllable centisecond timings.
+//!   - `ByKaraoke`: splits at each `\k`/`\kf`/`\K`/`\ko`/`\kt` syllable using exact syllable centisecond timings.
 
-use crate::ToolsError;
 use crate::karaoke::parse_karaoke_syllables;
-use ass_core::{AssEvent, AssTime, EditCommand, ScriptFile, scan_override_block};
+use crate::{ToolsError, skip_override_block_tracking_drawing};
+use ass_core::{AssEvent, AssTime, EditCommand, EventEntry, KaraokeKind, ScriptFile};
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
@@ -36,7 +36,7 @@ pub enum SplitMode {
     AtCursor(usize),
     /// Split on `\N` hard line breaks.
     ByHardNewline,
-    /// Split into one line per karaoke syllable (`\k`, `\kf`, `\K`, `\ko`).
+    /// Split into one line per karaoke syllable (`\k`, `\kf`, `\K`, `\ko`, `\kt`).
     ByKaraoke,
 }
 
@@ -45,6 +45,7 @@ pub enum SplitMode {
 ///
 /// # Errors
 /// Returns [`ToolsError`] if fewer than two lines are selected or an index is out of range.
+#[allow(clippy::too_many_lines)]
 pub fn join_lines(
     script: &ScriptFile,
     selected: &BTreeSet<usize>,
@@ -57,70 +58,119 @@ pub fn join_lines(
         return Err(ToolsError::InsufficientLines);
     };
 
-    let indices: Vec<usize> = selected.iter().copied().collect();
-    let mut events = Vec::with_capacity(indices.len());
-    for &idx in &indices {
-        let ev = events_sec
+    let entries = events_sec.entries();
+    let all_events_only = entries.len() == events_sec.event_count();
+    let get_ev = |idx: usize| -> Result<&AssEvent, ToolsError> {
+        if all_events_only {
+            if let Some(EventEntry::Event(ev)) = entries.get(idx) {
+                return Ok(ev);
+            }
+            return Err(ToolsError::InvalidEventIndex(idx));
+        }
+        events_sec
             .get_event(idx)
-            .ok_or(ToolsError::InvalidEventIndex(idx))?;
-        events.push(ev);
-    }
+            .ok_or(ToolsError::InvalidEventIndex(idx))
+    };
 
-    let first = events[0];
-    let min_start = events
+    let first_idx = *selected
         .iter()
-        .map(|e| e.start())
-        .min()
-        .unwrap_or(first.start());
-    let max_end = events.iter().map(|e| e.end()).max().unwrap_or(first.end());
+        .next()
+        .ok_or(ToolsError::InsufficientLines)?;
+    let first = get_ev(first_idx)?;
+    let mut min_start = first.start();
+    let mut max_end = first.end();
+    let mut total_text_len = first.text().len();
+
+    let mut cmds = Vec::with_capacity(selected.len());
+    let first_cloned = first.clone();
+    cmds.push(EditCommand::ModifyEvent {
+        index: first_idx,
+        before: Box::new(first_cloned.clone()),
+        after: Box::new(first_cloned),
+    });
+    // Delete extra lines in reverse index order so earlier indices stay valid during apply & revert.
+    if all_events_only {
+        for &idx in selected.iter().rev() {
+            if idx == first_idx {
+                break;
+            }
+            let Some(EventEntry::Event(ev)) = entries.get(idx) else {
+                return Err(ToolsError::InvalidEventIndex(idx));
+            };
+            min_start = min_start.min(ev.start());
+            max_end = max_end.max(ev.end());
+            total_text_len = total_text_len.saturating_add(ev.text().len());
+            cmds.push(EditCommand::DeleteEvent {
+                index: idx,
+                event: ev.clone(),
+            });
+        }
+    } else {
+        for &idx in selected.iter().rev() {
+            if idx == first_idx {
+                break;
+            }
+            let ev = events_sec
+                .get_event(idx)
+                .ok_or(ToolsError::InvalidEventIndex(idx))?;
+            min_start = min_start.min(ev.start());
+            max_end = max_end.max(ev.end());
+            total_text_len = total_text_len.saturating_add(ev.text().len());
+            cmds.push(EditCommand::DeleteEvent {
+                index: idx,
+                event: ev.clone(),
+            });
+        }
+    }
 
     let joined_text = match mode {
         JoinMode::KeepFirst => first.text().to_owned(),
         JoinMode::Concatenate { separator } => {
-            let mut out = String::new();
-            for (i, ev) in events.iter().enumerate() {
-                if i > 0 {
+            let total_len = total_text_len.saturating_add(
+                separator
+                    .len()
+                    .saturating_mul(selected.len().saturating_sub(1)),
+            );
+            let mut out = String::with_capacity(total_len);
+            out.push_str(first.text());
+            for cmd in cmds[1..].iter().rev() {
+                if let EditCommand::DeleteEvent { event, .. } = cmd {
                     out.push_str(separator);
+                    out.push_str(event.text());
                 }
-                out.push_str(ev.text());
             }
             out
         }
         JoinMode::AsKaraoke => {
-            let mut out = String::new();
+            let mut out = String::with_capacity(total_text_len + selected.len() * 8);
             let mut prev_end = min_start;
-            for (i, ev) in events.iter().enumerate() {
-                if i > 0 && ev.start() > prev_end {
+            let mut push_karaoke = |ev: &AssEvent| {
+                if ev.start() > prev_end {
                     let gap = ev.start().as_cs().saturating_sub(prev_end.as_cs());
                     if gap > 0 {
                         let _ = write!(out, "{{\\k{gap}}}");
                     }
+                    prev_end = ev.start();
                 }
-                let dur = ev.end().as_cs().saturating_sub(ev.start().as_cs());
+                let eff_start = prev_end;
+                let dur = ev.end().as_cs().saturating_sub(eff_start.as_cs());
                 let _ = write!(out, "{{\\k{dur}}}{}", ev.text());
-                prev_end = ev.end();
+                prev_end = prev_end.max(ev.end());
+            };
+            push_karaoke(first);
+            for cmd in cmds[1..].iter().rev() {
+                if let EditCommand::DeleteEvent { event, .. } = cmd {
+                    push_karaoke(event);
+                }
             }
             out
         }
     };
 
-    let mut merged = first.clone();
-    merged.set_start(min_start);
-    merged.set_end(max_end);
-    merged.set_text(joined_text);
-
-    let mut cmds = Vec::with_capacity(indices.len());
-    cmds.push(EditCommand::ModifyEvent {
-        index: indices[0],
-        before: Box::new(first.clone()),
-        after: Box::new(merged),
-    });
-    // Delete extra lines in reverse index order so earlier indices stay valid during apply & revert.
-    for (&idx, &ev) in indices.iter().skip(1).zip(events.iter().skip(1)).rev() {
-        cmds.push(EditCommand::DeleteEvent {
-            index: idx,
-            event: ev.clone(),
-        });
+    if let Some(EditCommand::ModifyEvent { after, .. }) = cmds.first_mut() {
+        after.set_start(min_start);
+        after.set_end(max_end);
+        after.set_text(joined_text);
     }
 
     Ok(EditCommand::Batch(cmds))
@@ -183,7 +233,36 @@ fn split_at_cursor(ev: &AssEvent, byte_pos: usize) -> Vec<(AssTime, AssTime, Str
     while split_idx > 0 && !text.is_char_boundary(split_idx) {
         split_idx -= 1;
     }
-    if split_idx == 0 || split_idx == text.len() {
+
+    // Never slice inside an `{...}` override block.
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && i < split_idx {
+        if bytes[i] == b'{' {
+            let close = text[i + 1..]
+                .find('}')
+                .map_or(bytes.len(), |rel| i + 1 + rel);
+            if split_idx > i && split_idx <= close {
+                split_idx = if i > 0 {
+                    i
+                } else if close < bytes.len() {
+                    close + 1
+                } else {
+                    0
+                };
+                break;
+            }
+            i = if close < bytes.len() {
+                close + 1
+            } else {
+                bytes.len()
+            };
+        } else {
+            i = text[i..].find('{').map_or(bytes.len(), |rel| i + rel);
+        }
+    }
+
+    if split_idx == 0 || split_idx >= text.len() {
         return Vec::new();
     }
     let left = text[..split_idx].to_owned();
@@ -206,35 +285,24 @@ fn split_by_hard_newline(ev: &AssEvent) -> Vec<(AssTime, AssTime, String)> {
 
     while i < len {
         if bytes[i] == b'{' {
-            let (next, _) = scan_override_block(text, i + 1, |item| {
-                if let ass_core::RawOverrideItem::Tag {
-                    name: "p",
-                    raw_args,
-                } = item
-                    && let Ok(lvl) = raw_args.trim().parse::<u32>()
-                {
-                    drawing_level = lvl;
-                }
-            });
+            let next = skip_override_block_tracking_drawing(text, bytes, i, &mut drawing_level);
             seg.push_str(&text[i..next]);
             i = next;
-        } else if drawing_level == 0 && i + 1 < len && bytes[i] == b'\\' && bytes[i + 1] == b'N' {
-            texts.push(std::mem::take(&mut seg));
-            i += 2;
         } else {
-            let start = i;
-            i += 1;
-            while i < len && bytes[i] != b'{' && (drawing_level > 0 || bytes[i] != b'\\') {
-                i += 1;
+            let next_brace = text[i..].find('{').map_or(len, |rel| i + rel);
+            if drawing_level == 0 {
+                let mut seg_start = i;
+                while let Some(rel) = text[seg_start..next_brace].find(r"\N") {
+                    let nl_pos = seg_start + rel;
+                    seg.push_str(&text[seg_start..nl_pos]);
+                    texts.push(std::mem::take(&mut seg));
+                    seg_start = nl_pos + 2;
+                }
+                seg.push_str(&text[seg_start..next_brace]);
+            } else {
+                seg.push_str(&text[i..next_brace]);
             }
-            if i < len
-                && bytes[i] == b'\\'
-                && drawing_level == 0
-                && !(i + 1 < len && bytes[i + 1] == b'N')
-            {
-                i += 1;
-            }
-            seg.push_str(&text[start..i]);
+            i = next_brace;
         }
     }
     texts.push(seg);
@@ -248,19 +316,54 @@ fn split_by_hard_newline(ev: &AssEvent) -> Vec<(AssTime, AssTime, String)> {
 fn split_by_karaoke(ev: &AssEvent) -> Vec<(AssTime, AssTime, String)> {
     let syllables = parse_karaoke_syllables(ev.text());
     let has_karaoke = syllables.iter().any(|s| s.kind.is_some());
-    if !has_karaoke || syllables.len() < 2 {
+    if !has_karaoke {
         return Vec::new();
     }
 
-    let mut out = Vec::with_capacity(syllables.len());
-    let mut cursor = ev.start();
-    for syl in syllables {
-        let next = cursor.saturating_add_cs(syl.duration_cs).min(ev.end());
-        let mut text = String::with_capacity(syl.tags.len() + syl.text.len());
+    let mut leading_tags = String::new();
+    let mut items = Vec::with_capacity(syllables.len());
+    for (idx, syl) in syllables.into_iter().enumerate() {
+        if idx == 0 && syl.kind.is_none() && syl.text.is_empty() && !syl.tags.is_empty() {
+            leading_tags = syl.tags;
+            continue;
+        }
+        let mut text = String::with_capacity(leading_tags.len() + syl.tags.len() + syl.text.len());
+        if !leading_tags.is_empty() {
+            text.push_str(&leading_tags);
+            leading_tags.clear();
+        }
         text.push_str(&syl.tags);
         text.push_str(&syl.text);
-        out.push((cursor, next, text));
-        cursor = next;
+        items.push((syl.kind, syl.duration_cs, text));
+    }
+
+    if items.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut out = Vec::with_capacity(items.len());
+    let mut cursor = ev.start();
+    for i in 0..items.len() {
+        let (kind, dur_cs, ref text) = items[i];
+        let (syl_start, syl_end) = if kind == Some(KaraokeKind::Kt) {
+            let s = ev.start().saturating_add_cs(dur_cs).min(ev.end());
+            let e = if let Some(&(next_kind, next_dur, _)) = items.get(i + 1) {
+                if next_kind == Some(KaraokeKind::Kt) {
+                    ev.start().saturating_add_cs(next_dur).min(ev.end()).max(s)
+                } else {
+                    s.saturating_add_cs(next_dur).min(ev.end())
+                }
+            } else {
+                ev.end().max(s)
+            };
+            (s, e)
+        } else {
+            let s = cursor;
+            let e = s.saturating_add_cs(dur_cs).min(ev.end());
+            (s, e)
+        };
+        out.push((syl_start, syl_end, text.clone()));
+        cursor = syl_end;
     }
     out
 }
@@ -284,13 +387,14 @@ fn distribute_times_proportionally(
             end
         } else if let Some(offset_u64) = {
             acc_weight += weights[i];
-            (u64::from(total_cs) * acc_weight).checked_div(total_weight)
+            (u64::from(total_cs) * acc_weight + total_weight / 2).checked_div(total_weight)
         } {
             let offset = u32::try_from(offset_u64).unwrap_or(total_cs);
             start.saturating_add_cs(offset)
         } else {
-            let offset = total_cs.saturating_mul(u32::try_from(i + 1).unwrap_or(1))
-                / u32::try_from(count).unwrap_or(1);
+            let c = u64::try_from(count).unwrap_or(1);
+            let offset_u64 = (u64::from(total_cs) * u64::try_from(i + 1).unwrap_or(1) + c / 2) / c;
+            let offset = u32::try_from(offset_u64).unwrap_or(total_cs);
             start.saturating_add_cs(offset)
         };
         out.push((cursor, piece_end, text));
@@ -308,22 +412,9 @@ fn visible_chars_len(text: &str) -> usize {
 
     while i < len {
         if bytes[i] == b'{' {
-            let (next, _) = scan_override_block(text, i + 1, |item| {
-                if let ass_core::RawOverrideItem::Tag {
-                    name: "p",
-                    raw_args,
-                } = item
-                    && let Ok(lvl) = raw_args.trim().parse::<u32>()
-                {
-                    drawing_level = lvl;
-                }
-            });
-            i = next;
+            i = skip_override_block_tracking_drawing(text, bytes, i, &mut drawing_level);
         } else {
-            let next_brace = bytes[i..]
-                .iter()
-                .position(|&b| b == b'{')
-                .map_or(len, |rel| i + rel);
+            let next_brace = text[i..].find('{').map_or(len, |rel| i + rel);
             if drawing_level == 0 {
                 let mut j = i;
                 while j < next_brace {
@@ -450,5 +541,62 @@ mod tests {
         let cmd_c = split_line(&zero_script, 0, SplitMode::AtCursor(2)).expect("split cursor");
         cmd_c.apply(&mut zero_script).expect("apply cursor");
         assert_eq!(zero_script.events().count(), 2);
+    }
+
+    #[test]
+    fn join_as_karaoke_leading_gap_and_overlap_and_split_cursor_and_kt() {
+        // Overlapping lines + out-of-order start (events[0].start > min_start).
+        let mut script = ScriptFile::new_default();
+        script.ensure_events_section_mut().set_entries(vec![
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(250),
+                "A",
+            )),
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(200),
+                AssTime::from_cs(300),
+                "B",
+            )),
+        ]);
+        let sel = BTreeSet::from([0, 1]);
+        let cmd = join_lines(&script, &sel, &JoinMode::AsKaraoke).expect("join overlap");
+        cmd.apply(&mut script).expect("apply");
+        assert_eq!(script.events().next().unwrap().text(), r"{\k150}A{\k50}B");
+
+        // SplitMode::AtCursor inside {...} snaps cleanly out of braces.
+        let mut brace_script = ScriptFile::new_default();
+        brace_script
+            .ensure_events_section_mut()
+            .set_entries(vec![EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(10),
+                r"{\i1}Hello",
+            ))]);
+        let cmd_b = split_line(&brace_script, 0, SplitMode::AtCursor(2)).expect("cursor");
+        cmd_b.apply(&mut brace_script).expect("apply");
+        let evs: Vec<_> = brace_script.events().collect();
+        assert_eq!(evs[0].text(), r"{\i1}");
+        assert_eq!(evs[1].text(), "Hello");
+
+        // SplitMode::ByKaraoke with \kt and leading tag-only prefix, plus rounded time split.
+        let mut kt_script = ScriptFile::new_default();
+        kt_script
+            .ensure_events_section_mut()
+            .set_entries(vec![EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(300),
+                r"{\an8}{\kt20}Ka{\kt70}ra",
+            ))]);
+        let cmd_kt = split_line(&kt_script, 0, SplitMode::ByKaraoke).expect("kt");
+        cmd_kt.apply(&mut kt_script).expect("apply kt");
+        let kt_evs: Vec<_> = kt_script.events().collect();
+        assert_eq!(kt_evs.len(), 2);
+        assert_eq!(kt_evs[0].start(), AssTime::from_cs(120));
+        assert_eq!(kt_evs[0].end(), AssTime::from_cs(170));
+        assert_eq!(kt_evs[0].text(), r"{\an8}Ka");
+        assert_eq!(kt_evs[1].start(), AssTime::from_cs(170));
+        assert_eq!(kt_evs[1].end(), AssTime::from_cs(300));
+        assert_eq!(kt_evs[1].text(), "ra");
     }
 }
