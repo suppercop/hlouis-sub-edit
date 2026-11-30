@@ -44,6 +44,43 @@ pub struct QuickSelectReport {
     pub message_vi: String,
 }
 
+/// Compares two byte slices of known-equal length without calling `memcmp` on short style
+/// names (`<= 16` bytes), keeping hot event loops free of function-call register clobbers.
+#[inline]
+fn eq_same_len_bytes(ab: &[u8], bb: &[u8]) -> bool {
+    let len = ab.len();
+    if let (Some(ah), Some(bh), Some(at), Some(bt)) = (
+        ab.first_chunk::<8>(),
+        bb.first_chunk::<8>(),
+        ab.last_chunk::<8>(),
+        bb.last_chunk::<8>(),
+    ) {
+        if len <= 16 {
+            return ah == bh && at == bt;
+        }
+        return eq_bytes_long(ab, bb);
+    }
+    if let (Some(ah), Some(bh), Some(at), Some(bt)) = (
+        ab.first_chunk::<4>(),
+        bb.first_chunk::<4>(),
+        ab.last_chunk::<4>(),
+        bb.last_chunk::<4>(),
+    ) {
+        return ah == bh && at == bt;
+    }
+    if len == 0 {
+        return true;
+    }
+    ab[0] == bb[0] && ab[len >> 1] == bb[len >> 1] && ab[len - 1] == bb[len - 1]
+}
+
+#[cold]
+#[inline(never)]
+fn eq_bytes_long(a: &[u8], b: &[u8]) -> bool {
+    a == b
+}
+
+#[inline]
 fn collect_matching_style_indices(
     events_sec: &ass_core::EventsSection,
     target_style: &str,
@@ -51,39 +88,54 @@ fn collect_matching_style_indices(
     out: &mut Vec<usize>,
 ) {
     out.clear();
-    let entries = events_sec.entries();
-    let all_events_only = entries.len() == events_sec.event_count();
-    if include_comments {
-        if all_events_only {
-            for (idx, entry) in entries.iter().enumerate() {
-                if let EventEntry::Event(ev) = entry
-                    && ev.style() == target_style
-                {
-                    out.push(idx);
+    let tb = target_style.as_bytes();
+    let tlen = tb.len();
+
+    macro_rules! scan_entries {
+        ($matches_style:expr) => {{
+            let mut idx = 0usize;
+            if include_comments {
+                for entry in events_sec.entries() {
+                    let EventEntry::Event(ev) = entry else {
+                        continue;
+                    };
+                    if $matches_style(ev.style().as_bytes()) {
+                        out.push(idx);
+                    }
+                    idx += 1;
+                }
+            } else {
+                for entry in events_sec.entries() {
+                    let EventEntry::Event(ev) = entry else {
+                        continue;
+                    };
+                    if ev.kind() == EventKind::Dialogue && $matches_style(ev.style().as_bytes()) {
+                        out.push(idx);
+                    }
+                    idx += 1;
                 }
             }
-        } else {
-            for (idx, ev) in events_sec.events().enumerate() {
-                if ev.style() == target_style {
-                    out.push(idx);
-                }
-            }
-        }
-    } else if all_events_only {
-        for (idx, entry) in entries.iter().enumerate() {
-            if let EventEntry::Event(ev) = entry
-                && ev.kind() == EventKind::Dialogue
-                && ev.style() == target_style
-            {
-                out.push(idx);
-            }
-        }
+        }};
+    }
+
+    if (4..=7).contains(&tlen)
+        && let (Some(&head), Some(&tail)) = (tb.first_chunk::<4>(), tb.last_chunk::<4>())
+    {
+        scan_entries!(|sb: &[u8]| {
+            sb.len() == tlen
+                && sb.first_chunk::<4>() == Some(&head)
+                && sb.last_chunk::<4>() == Some(&tail)
+        });
+    } else if (8..=16).contains(&tlen)
+        && let (Some(&head), Some(&tail)) = (tb.first_chunk::<8>(), tb.last_chunk::<8>())
+    {
+        scan_entries!(|sb: &[u8]| {
+            sb.len() == tlen
+                && sb.first_chunk::<8>() == Some(&head)
+                && sb.last_chunk::<8>() == Some(&tail)
+        });
     } else {
-        for (idx, ev) in events_sec.events().enumerate() {
-            if ev.kind() == EventKind::Dialogue && ev.style() == target_style {
-                out.push(idx);
-            }
-        }
+        scan_entries!(|sb: &[u8]| sb.len() == tlen && eq_same_len_bytes(sb, tb));
     }
 }
 
@@ -208,62 +260,58 @@ pub fn build_style_counts(script: &ScriptFile) -> Vec<StyleCountEntry> {
     }
 
     if let Some(ev_sec) = script.events_section() {
-        // 2-slot cache with register-local dialogue counters and cold miss path avoids
-        // HashMap lookups, mem::swap thrashing, and register spills on alternating styles.
-        let mut c0_name: &str = "";
+        // 2-slot cache with inline short-string equality and register-local dialogue counters.
+        // Using `usize::MAX` as the empty-slot length sentinel combines emptiness and length
+        // checking into a single comparison per slot.
+        let mut c0_bytes: &[u8] = &[];
+        let mut c0_len: usize = usize::MAX;
         let mut c0_idx: usize = usize::MAX;
         let mut c0_dlg: usize = 0;
 
-        let mut c1_name: &str = "";
+        let mut c1_bytes: &[u8] = &[];
+        let mut c1_len: usize = usize::MAX;
         let mut c1_idx: usize = usize::MAX;
         let mut c1_dlg: usize = 0;
 
-        macro_rules! visit_style_ev {
-            ($ev:expr) => {{
-                let st_name = $ev.style();
-                let is_dlg = $ev.kind() == EventKind::Dialogue;
-                if c0_idx != usize::MAX && st_name == c0_name {
-                    if is_dlg {
-                        c0_dlg += 1;
-                    } else {
-                        entries[c0_idx].comment_count += 1;
-                    }
-                } else if c1_idx != usize::MAX && st_name == c1_name {
-                    if is_dlg {
-                        c1_dlg += 1;
-                    } else {
-                        entries[c1_idx].comment_count += 1;
-                    }
+        for entry in ev_sec.entries() {
+            let EventEntry::Event(ev) = entry else {
+                continue;
+            };
+            let st_name = ev.style();
+            let sb = st_name.as_bytes();
+            let slen = sb.len();
+            let is_dlg = ev.kind() == EventKind::Dialogue;
+            if slen == c0_len && eq_same_len_bytes(sb, c0_bytes) {
+                if is_dlg {
+                    c0_dlg += 1;
                 } else {
-                    if c1_idx != usize::MAX {
-                        entries[c1_idx].dialogue_count += c1_dlg;
-                    }
-                    c1_name = c0_name;
-                    c1_idx = c0_idx;
-                    c1_dlg = c0_dlg;
+                    entries[c0_idx].comment_count += 1;
+                }
+            } else if slen == c1_len && eq_same_len_bytes(sb, c1_bytes) {
+                if is_dlg {
+                    c1_dlg += 1;
+                } else {
+                    entries[c1_idx].comment_count += 1;
+                }
+            } else {
+                if c1_idx != usize::MAX {
+                    entries[c1_idx].dialogue_count += c1_dlg;
+                }
+                c1_bytes = c0_bytes;
+                c1_len = c0_len;
+                c1_idx = c0_idx;
+                c1_dlg = c0_dlg;
 
-                    let resolved = resolve_style_miss(st_name, &mut entries, &mut index_by_name);
-                    c0_name = st_name;
-                    c0_idx = resolved;
-                    if is_dlg {
-                        c0_dlg = 1;
-                    } else {
-                        c0_dlg = 0;
-                        entries[resolved].comment_count += 1;
-                    }
+                let resolved = resolve_style_miss(st_name, &mut entries, &mut index_by_name);
+                c0_bytes = sb;
+                c0_len = slen;
+                c0_idx = resolved;
+                if is_dlg {
+                    c0_dlg = 1;
+                } else {
+                    c0_dlg = 0;
+                    entries[resolved].comment_count += 1;
                 }
-            }};
-        }
-        let raw_entries = ev_sec.entries();
-        if raw_entries.len() == ev_sec.event_count() {
-            for entry in raw_entries {
-                if let EventEntry::Event(ev) = entry {
-                    visit_style_ev!(ev);
-                }
-            }
-        } else {
-            for ev in ev_sec.events() {
-                visit_style_ev!(ev);
             }
         }
 
@@ -1015,6 +1063,47 @@ mod tests {
                 .text(),
             "Hello"
         );
+    }
+
+    #[test]
+    fn style_matching_covers_all_length_buckets_and_near_misses() {
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        let styles = [
+            "",
+            "A",
+            "AB",
+            "ABC",
+            "Sign",
+            "Default",
+            "DefXult", // same len & head/tail? no, middle differs from "Default"
+            "12345678",
+            "1234567890123456",
+            "123456789012345X",
+            "VeryLongStyleNameOver16Bytes_A",
+            "VeryLongStyleNameOver16Bytes_B",
+        ];
+        for (i, st) in styles.iter().enumerate() {
+            let mut ev = ass_core::AssEvent::dialogue(
+                ass_core::AssTime::from_cs(0),
+                ass_core::AssTime::from_cs(100),
+                "hi",
+            );
+            ev.set_style(*st);
+            sec.insert_event(i, ev);
+        }
+        for (i, st) in styles.iter().enumerate() {
+            let rep = quick_select_by_style(&script, i, false);
+            assert_eq!(rep.selection, vec![i], "style {st:?} matched wrong rows");
+        }
+        let counts = build_style_counts(&script);
+        for st in styles {
+            let entry = counts
+                .iter()
+                .find(|c| c.name == st)
+                .unwrap_or_else(|| panic!("missing style {st:?}"));
+            assert_eq!(entry.dialogue_count, 1, "wrong count for {st:?}");
+        }
     }
 
     #[test]
