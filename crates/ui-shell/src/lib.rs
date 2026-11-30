@@ -1570,6 +1570,19 @@ impl AppShell {
                             ui.close();
                         }
                     }
+                    ui.separator();
+                    let mut sd_enabled = self.settings.video.scene_detection;
+                    if ui
+                        .checkbox(&mut sd_enabled, "Background Scene Detection")
+                        .changed()
+                    {
+                        self.execute_command("video/scene_detection/toggle");
+                        ui.close();
+                    }
+                    if ui.button("Align Subtitle to Video").clicked() {
+                        self.execute_command("video/align");
+                        ui.close();
+                    }
                 });
                 ui.menu_button(self.catalog.get("menu-audio").unwrap_or("Audio"), |ui| {
                     if ui.button("Open Audio...").clicked() {

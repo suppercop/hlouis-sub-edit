@@ -1174,6 +1174,18 @@ pub const COMMANDS: &[CommandMeta] = &[
         ftl_help: "cmd-hlouis-clean-whitespace-help",
         aegisub_source: "hlouis-tools",
     },
+    CommandMeta {
+        id: "video/scene_detection/toggle",
+        ftl_name: "cmd-video-scene-detection-toggle",
+        ftl_help: "cmd-video-scene-detection-toggle-help",
+        aegisub_source: "hlouis/scene-detect",
+    },
+    CommandMeta {
+        id: "video/align",
+        ftl_name: "cmd-video-align",
+        ftl_help: "cmd-video-align-help",
+        aegisub_source: "dialog_align.cpp",
+    },
 ];
 
 /// Menu item entry (either a command ID or a separator).

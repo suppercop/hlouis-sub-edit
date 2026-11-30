@@ -149,6 +149,23 @@ pub trait VideoProvider {
     }
     /// Drains background events (open progress, ready, errors) into `out`.
     fn poll(&mut self, _out: &mut Vec<MediaEvent>) {}
+    /// Attaches a [`crate::scene_detection::SceneFrameConsumer`] to piggy-back on the provider's
+    /// background index-verifier sequential decode pass (implemented on Windows `media`/`app-native`).
+    /// Returns `true` when the verifier accepted the consumer; `false` triggers the fallback pass.
+    fn attach_scene_consumer(
+        &mut self,
+        _consumer: Box<dyn crate::scene_detection::SceneFrameConsumer>,
+    ) -> bool {
+        false
+    }
+    /// Optional fallback frame source for low-priority background scene detection.
+    fn scene_detect_source(&self) -> Option<Box<dyn crate::scene_detection::SceneFrameSource>> {
+        None
+    }
+    /// Optional content-addressed cache key for scene detection (overrides file hashing for synthetic videos).
+    fn scene_cache_key(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Trait supplying PCM audio samples and waveform peak columns.
@@ -270,6 +287,8 @@ pub struct DummyVideoProvider {
     presented_frame: Option<u32>,
     subtitle_epoch: u64,
     last_subtitles: String,
+    scene_cuts: Vec<u32>,
+    custom_cache_key: Option<String>,
 }
 
 impl DummyVideoProvider {
@@ -297,6 +316,41 @@ impl DummyVideoProvider {
             presented_frame: None,
             subtitle_epoch: 0,
             last_subtitles: String::new(),
+            scene_cuts: Vec::new(),
+            custom_cache_key: None,
+        }
+    }
+
+    /// Creates a dummy video provider with distinct luminance scenes at `cut_frames` for
+    /// end-to-end scene detection and cache-hit testing.
+    #[must_use]
+    pub fn new_with_scene_cuts(
+        width: u32,
+        height: u32,
+        frame_count: u32,
+        cut_frames: &[u32],
+        cache_key: Option<String>,
+    ) -> Self {
+        let mut cuts: Vec<u32> = cut_frames
+            .iter()
+            .copied()
+            .filter(|&f| f > 0 && f < frame_count)
+            .collect();
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut prov = Self::new(width, height, frame_count, 8);
+        prov.keyframes = vec![0];
+        prov.scene_cuts = cuts;
+        prov.custom_cache_key = cache_key;
+        prov
+    }
+
+    /// Replaces the provider's RGBA frames with a single solid colour (useful for align-to-video tests).
+    pub fn fill_solid_rgba(&mut self, rgba: [u8; 4]) {
+        for buf in &mut self.ring {
+            for px in buf.as_chunks_mut::<4>().0 {
+                *px = rgba;
+            }
         }
     }
 
@@ -373,6 +427,49 @@ impl VideoProvider for DummyVideoProvider {
     }
     fn last_subtitle_epoch(&self) -> u64 {
         self.subtitle_epoch
+    }
+    fn scene_detect_source(&self) -> Option<Box<dyn crate::scene_detection::SceneFrameSource>> {
+        Some(Box::new(DummySceneSource {
+            width: self.width as usize,
+            height: self.height as usize,
+            frame_count: self.frame_count,
+            scene_cuts: self.scene_cuts.clone(),
+        }))
+    }
+    fn scene_cache_key(&self) -> Option<String> {
+        self.custom_cache_key.clone()
+    }
+}
+
+struct DummySceneSource {
+    width: usize,
+    height: usize,
+    frame_count: u32,
+    scene_cuts: Vec<u32>,
+}
+
+impl crate::scene_detection::SceneFrameSource for DummySceneSource {
+    fn frame_count(&self) -> u32 {
+        self.frame_count
+    }
+    fn width(&self) -> usize {
+        self.width
+    }
+    fn height(&self) -> usize {
+        self.height
+    }
+    fn read_luma_frame(&mut self, frame: u32, out_y8: &mut Vec<u8>) -> bool {
+        const LUMA_LEVELS: [u8; 4] = [28, 224, 96, 240];
+        if frame >= self.frame_count {
+            return false;
+        }
+        let scene_idx = self.scene_cuts.partition_point(|&cut| cut <= frame);
+        // Alternate strongly contrasting luma levels across scenes so WWXD detects every cut cleanly.
+        let luma = LUMA_LEVELS[scene_idx % LUMA_LEVELS.len()];
+        let len = self.width.saturating_mul(self.height);
+        out_y8.resize(len, 0);
+        out_y8.fill(luma);
+        true
     }
 }
 

@@ -142,9 +142,91 @@ fn bench_scene_detect_4k_and_stride(c: &mut Criterion) {
     });
 }
 
+fn make_test_frame_u16(
+    width: usize,
+    height: usize,
+    stride: usize,
+    mul: usize,
+    add: usize,
+) -> Vec<u16> {
+    let mut frame = vec![0u16; height * stride];
+    for y in 0..height {
+        for x in 0..width {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                frame[y * stride + x] =
+                    (((y * width + x).wrapping_mul(mul).wrapping_add(add) >> 2) & 0x3FF) as u16;
+            }
+        }
+    }
+    frame
+}
+
+fn bench_scene_detect_extra(c: &mut Criterion) {
+    let width = 1920usize;
+    let height = 1080usize;
+
+    c.bench_function("scene_detect_1080p_u16_10bit_quarter_res", |b| {
+        let f10_a = make_test_frame_u16(width, height, width, 13, 0);
+        let f10_b = make_test_frame_u16(width, height, width, 29, 77);
+        let mut det = SceneDetector::new(SceneDetectConfig::wwxd());
+        det.push_frame_u16(&f10_a, width, height, width, 10)
+            .expect("prime");
+        let mut toggle = false;
+        b.iter(|| {
+            toggle = !toggle;
+            let frame = if toggle { &f10_b } else { &f10_a };
+            let metrics = det
+                .push_frame_u16(black_box(frame), width, height, width, 10)
+                .expect("push_frame_u16");
+            black_box(metrics);
+        });
+    });
+
+    c.bench_function("scene_detect_480x270_downscaled_y8", |b| {
+        let dw = 480usize;
+        let dh = 270usize;
+        let fd_a = make_test_frame(dw, dh, dw, 13, 0);
+        let fd_b = make_test_frame(dw, dh, dw, 29, 77);
+        let mut det = SceneDetector::new(SceneDetectConfig::wwxd());
+        det.push_downscaled_frame(&fd_a, dw, dh, dw).expect("prime");
+        let mut toggle = false;
+        b.iter(|| {
+            toggle = !toggle;
+            let frame = if toggle { &fd_b } else { &fd_a };
+            let metrics = det
+                .push_downscaled_frame(black_box(frame), dw, dh, dw)
+                .expect("push_downscaled_frame");
+            black_box(metrics);
+        });
+    });
+
+    c.bench_function("scene_detect_to_aegisub_keyframes_500", |b| {
+        let w = 64usize;
+        let h = 64usize;
+        let dark = vec![20u8; w * h];
+        let bright = vec![220u8; w * h];
+        let mut det = SceneDetector::new(SceneDetectConfig {
+            min_scene_len: 1,
+            suppress_flashes: false,
+            ..SceneDetectConfig::wwxd()
+        });
+        for i in 0..500 {
+            let frame = if i % 2 == 0 { &dark } else { &bright };
+            det.push_frame(frame, w, h, w).expect("push");
+        }
+        let _ = det.finish();
+        b.iter(|| {
+            let out = det.to_aegisub_keyframes(black_box(Some(24000.0 / 1001.0)));
+            black_box(out);
+        });
+    });
+}
+
 criterion_group!(
     benches,
     bench_scene_detect_1080p,
-    bench_scene_detect_4k_and_stride
+    bench_scene_detect_4k_and_stride,
+    bench_scene_detect_extra
 );
 criterion_main!(benches);
