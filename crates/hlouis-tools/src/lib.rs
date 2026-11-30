@@ -215,14 +215,35 @@ pub fn quick_select_by_style_into(
     Some(out.len())
 }
 
+#[cold]
+#[inline(never)]
+fn resolve_style_miss<'a>(
+    st_name: &'a str,
+    entries: &mut Vec<StyleCountEntry>,
+    index_by_name: &mut HashMap<&'a str, usize>,
+) -> usize {
+    if let Some(&existing) = index_by_name.get(st_name) {
+        return existing;
+    }
+    let new_idx = entries.len();
+    index_by_name.insert(st_name, new_idx);
+    entries.push(StyleCountEntry {
+        name: st_name.to_owned(),
+        dialogue_count: 0,
+        comment_count: 0,
+        is_missing_from_styles: true,
+    });
+    new_idx
+}
+
 /// Builds the full list of styles defined in `[V4+ Styles]` PLUS any styles referenced only by
 /// events (flagged with `is_missing_from_styles = true`), with exact dialogue & comment counts.
 ///
 /// Runs in O(N) (< 3 ms on 200,000 lines).
 #[must_use]
 pub fn build_style_counts(script: &ScriptFile) -> Vec<StyleCountEntry> {
-    let mut entries: Vec<StyleCountEntry> = Vec::with_capacity(32);
-    let mut index_by_name: HashMap<&str, usize> = HashMap::with_capacity(32);
+    let mut entries: Vec<StyleCountEntry> = Vec::with_capacity(16);
+    let mut index_by_name: HashMap<&str, usize> = HashMap::with_capacity(16);
 
     for st in script.styles() {
         let name = st.name();
@@ -239,38 +260,66 @@ pub fn build_style_counts(script: &ScriptFile) -> Vec<StyleCountEntry> {
     }
 
     if let Some(ev_sec) = script.events_section() {
-        // Tiny 2-slot MRU cache avoids hashing on 99%+ of events (e.g. alternating dialogue/sign).
-        let mut cache0: (&str, usize) = ("", usize::MAX);
-        let mut cache1: (&str, usize) = ("", usize::MAX);
-        for ev in ev_sec.events() {
-            let st_name = ev.style();
-            let idx = if cache0.1 != usize::MAX && st_name == cache0.0 {
-                cache0.1
-            } else if cache1.1 != usize::MAX && st_name == cache1.0 {
-                std::mem::swap(&mut cache0, &mut cache1);
-                cache0.1
-            } else {
-                let resolved = if let Some(&existing) = index_by_name.get(st_name) {
-                    existing
-                } else {
-                    let new_idx = entries.len();
-                    index_by_name.insert(st_name, new_idx);
-                    entries.push(StyleCountEntry {
-                        name: st_name.to_owned(),
-                        dialogue_count: 0,
-                        comment_count: 0,
-                        is_missing_from_styles: true,
-                    });
-                    new_idx
-                };
-                cache1 = cache0;
-                cache0 = (st_name, resolved);
-                resolved
+        // 2-slot cache with inline short-string equality and register-local dialogue counters.
+        // Using `usize::MAX` as the empty-slot length sentinel combines emptiness and length
+        // checking into a single comparison per slot.
+        let mut c0_bytes: &[u8] = &[];
+        let mut c0_len: usize = usize::MAX;
+        let mut c0_idx: usize = usize::MAX;
+        let mut c0_dlg: usize = 0;
+
+        let mut c1_bytes: &[u8] = &[];
+        let mut c1_len: usize = usize::MAX;
+        let mut c1_idx: usize = usize::MAX;
+        let mut c1_dlg: usize = 0;
+
+        for entry in ev_sec.entries() {
+            let EventEntry::Event(ev) = entry else {
+                continue;
             };
-            match ev.kind() {
-                EventKind::Dialogue => entries[idx].dialogue_count += 1,
-                EventKind::Comment => entries[idx].comment_count += 1,
+            let st_name = ev.style();
+            let sb = st_name.as_bytes();
+            let slen = sb.len();
+            let is_dlg = ev.kind() == EventKind::Dialogue;
+            if slen == c0_len && eq_same_len_bytes(sb, c0_bytes) {
+                if is_dlg {
+                    c0_dlg += 1;
+                } else {
+                    entries[c0_idx].comment_count += 1;
+                }
+            } else if slen == c1_len && eq_same_len_bytes(sb, c1_bytes) {
+                if is_dlg {
+                    c1_dlg += 1;
+                } else {
+                    entries[c1_idx].comment_count += 1;
+                }
+            } else {
+                if c1_idx != usize::MAX {
+                    entries[c1_idx].dialogue_count += c1_dlg;
+                }
+                c1_bytes = c0_bytes;
+                c1_len = c0_len;
+                c1_idx = c0_idx;
+                c1_dlg = c0_dlg;
+
+                let resolved = resolve_style_miss(st_name, &mut entries, &mut index_by_name);
+                c0_bytes = sb;
+                c0_len = slen;
+                c0_idx = resolved;
+                if is_dlg {
+                    c0_dlg = 1;
+                } else {
+                    c0_dlg = 0;
+                    entries[resolved].comment_count += 1;
+                }
             }
+        }
+
+        if c0_idx != usize::MAX {
+            entries[c0_idx].dialogue_count += c0_dlg;
+        }
+        if c1_idx != usize::MAX {
+            entries[c1_idx].dialogue_count += c1_dlg;
         }
     }
     entries
