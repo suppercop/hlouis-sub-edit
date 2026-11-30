@@ -564,17 +564,20 @@ impl UndoHistory {
     }
 
     /// Prevents the next text edit from merging with the previous undo entry (e.g. on focus loss).
+    #[inline]
     pub fn break_coalescing(&mut self) {
         self.coalescing_open = false;
     }
 
     /// Number of steps currently on the undo stack.
+    #[inline]
     #[must_use]
     pub fn undo_len(&self) -> usize {
         self.undo_stack.len()
     }
 
     /// Number of steps currently on the redo stack.
+    #[inline]
     #[must_use]
     pub fn redo_len(&self) -> usize {
         self.redo_stack.len()

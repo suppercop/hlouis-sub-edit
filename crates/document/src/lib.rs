@@ -462,19 +462,18 @@ impl DocumentController {
         }
         self.undo.execute(&mut self.script, cmd)?;
         let new_len = self.undo.undo_len();
-        let evicted = (prev_len + 1).saturating_sub(new_len);
-        if evicted > 0 {
-            self.saved_undo_depth = self.saved_undo_depth.and_then(|d| d.checked_sub(evicted));
-        }
         self.undo_descs.push(description.into());
-        let excess = self.undo_descs.len().saturating_sub(new_len);
-        if excess > 0 {
-            self.undo_descs.drain(..excess);
+        if new_len <= prev_len {
+            self.trim_after_eviction(prev_len, new_len);
+            self.dirty = self.saved_undo_depth != Some(new_len);
+        } else {
+            self.dirty = true;
         }
-        self.redo_descs.clear();
+        if !self.redo_descs.is_empty() {
+            self.redo_descs.clear();
+        }
         self.commit_id += 1;
         self.non_text_revision = self.non_text_revision.wrapping_add(1);
-        self.dirty = self.saved_undo_depth != Some(new_len);
         self.autosave_dirty = true;
         self.notify(commit_type, false);
         Ok(self.commit_id)
@@ -589,7 +588,30 @@ impl DocumentController {
     ///
     /// # Errors
     /// Returns [`DocumentError::Ass`] if applying the flushed command fails.
+    #[inline]
     pub fn flush_amend(&mut self) -> Result<(), DocumentError> {
+        if self.amend_state.is_none() {
+            return Ok(());
+        }
+        self.flush_amend_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn trim_after_eviction(&mut self, prev_len: usize, new_len: usize) {
+        let evicted = (prev_len + 1).saturating_sub(new_len);
+        if evicted > 0 {
+            self.saved_undo_depth = self.saved_undo_depth.and_then(|d| d.checked_sub(evicted));
+        }
+        let excess = self.undo_descs.len().saturating_sub(new_len);
+        if excess > 0 {
+            self.undo_descs.drain(..excess);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_amend_slow(&mut self) -> Result<(), DocumentError> {
         let Some(active) = self.amend_state.take() else {
             return Ok(());
         };
@@ -611,15 +633,9 @@ impl DocumentController {
                 }
                 self.undo.execute(&mut self.script, cmd)?;
                 let new_len = self.undo.undo_len();
-                let evicted = (prev_len + 1).saturating_sub(new_len);
-                if evicted > 0 {
-                    self.saved_undo_depth =
-                        self.saved_undo_depth.and_then(|d| d.checked_sub(evicted));
-                }
                 self.undo_descs.push(self.amend_desc.clone());
-                let excess = self.undo_descs.len().saturating_sub(new_len);
-                if excess > 0 {
-                    self.undo_descs.drain(..excess);
+                if new_len <= prev_len {
+                    self.trim_after_eviction(prev_len, new_len);
                 }
                 self.redo_descs.clear();
                 self.non_text_revision = self.non_text_revision.wrapping_add(1);
@@ -656,15 +672,9 @@ impl DocumentController {
                 }
                 self.undo.execute(&mut self.script, cmd)?;
                 let new_len = self.undo.undo_len();
-                let evicted = (prev_len + 1).saturating_sub(new_len);
-                if evicted > 0 {
-                    self.saved_undo_depth =
-                        self.saved_undo_depth.and_then(|d| d.checked_sub(evicted));
-                }
                 self.undo_descs.push(self.amend_desc.clone());
-                let excess = self.undo_descs.len().saturating_sub(new_len);
-                if excess > 0 {
-                    self.undo_descs.drain(..excess);
+                if new_len <= prev_len {
+                    self.trim_after_eviction(prev_len, new_len);
                 }
                 self.redo_descs.clear();
                 self.non_text_revision = self.non_text_revision.wrapping_add(1);

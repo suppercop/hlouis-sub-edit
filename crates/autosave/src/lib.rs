@@ -774,8 +774,13 @@ enum PendingJob {
 }
 
 struct WorkerQueue {
+    /// Single-document fast-path slot avoiding `HashMap` hashing and String allocation when
+    /// repeated coalesced enqueues target the same `doc_stem`.
+    active_stem: String,
+    active_job: Option<PendingJob>,
     order: VecDeque<String>,
     pending: HashMap<String, PendingJob>,
+    waiting: bool,
     shutdown: bool,
     worker_exited: bool,
 }
@@ -788,8 +793,11 @@ impl AutosaveWorker {
     pub fn spawn(config: AutosaveConfig) -> Result<Self, AutosaveError> {
         let queue = Arc::new((
             Mutex::new(WorkerQueue {
+                active_stem: String::new(),
+                active_job: None,
                 order: VecDeque::new(),
                 pending: HashMap::new(),
+                waiting: false,
                 shutdown: false,
                 worker_exited: false,
             }),
@@ -804,30 +812,38 @@ impl AutosaveWorker {
             .name("hlouis-autosave".to_owned())
             .spawn(move || {
                 let (lock, cvar) = &*queue_clone;
+                let mut stem_buf = String::new();
                 loop {
                     let next = {
                         let mut q = lock
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        while q.order.is_empty() && !q.shutdown {
+                        while q.active_job.is_none() && q.order.is_empty() && !q.shutdown {
+                            q.waiting = true;
                             q = cvar
                                 .wait(q)
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            q.waiting = false;
                         }
-                        if let Some(stem) = q.order.pop_front() {
-                            q.pending.remove(&stem).map(|job| (stem, job))
+                        if let Some(job) = q.active_job.take() {
+                            stem_buf.clear();
+                            stem_buf.push_str(&q.active_stem);
+                            Some(job)
+                        } else if let Some(stem) = q.order.pop_front() {
+                            stem_buf = stem;
+                            q.pending.remove(&stem_buf)
                         } else {
                             q.worker_exited = true;
                             None
                         }
                     };
-                    let Some((doc_stem, job)) = next else {
+                    let Some(job) = next else {
                         break;
                     };
                     let res = match job {
                         PendingJob::Bytes(bytes) => write_autosave_now(
                             &config.autosave_dir,
-                            &doc_stem,
+                            &stem_buf,
                             &bytes,
                             config.max_keep,
                             Some(&cancel_clone),
@@ -839,7 +855,7 @@ impl AutosaveWorker {
                                 let bytes = produce();
                                 write_autosave_now(
                                     &config.autosave_dir,
-                                    &doc_stem,
+                                    &stem_buf,
                                     &bytes,
                                     config.max_keep,
                                     Some(&cancel_clone),
@@ -860,8 +876,10 @@ impl AutosaveWorker {
         })
     }
 
-    fn enqueue_job(&self, doc_stem: String, job: PendingJob) -> Result<(), AutosaveError> {
-        self.cancel.store(false, Ordering::Relaxed);
+    fn enqueue_job(&self, doc_stem: &str, job: PendingJob) -> Result<(), AutosaveError> {
+        if self.cancel.load(Ordering::Relaxed) {
+            self.cancel.store(false, Ordering::Relaxed);
+        }
         let (lock, cvar) = &*self.queue;
         let superseded = {
             let mut q = lock
@@ -870,12 +888,27 @@ impl AutosaveWorker {
             if q.shutdown || q.worker_exited {
                 return Err(AutosaveError::WorkerDisconnected);
             }
-            if let Some(slot) = q.pending.get_mut(&doc_stem) {
+            if q.active_job.is_some() && q.active_stem == doc_stem {
+                q.active_job.replace(job)
+            } else if q.active_job.is_none() && q.order.is_empty() {
+                if q.active_stem != doc_stem {
+                    q.active_stem.clear();
+                    q.active_stem.push_str(doc_stem);
+                }
+                q.active_job = Some(job);
+                if q.waiting {
+                    cvar.notify_one();
+                }
+                None
+            } else if let Some(slot) = q.pending.get_mut(doc_stem) {
                 Some(std::mem::replace(slot, job))
             } else {
-                q.order.push_back(doc_stem.clone());
-                q.pending.insert(doc_stem, job);
-                cvar.notify_one();
+                let owned = doc_stem.to_owned();
+                q.order.push_back(owned.clone());
+                q.pending.insert(owned, job);
+                if q.waiting {
+                    cvar.notify_one();
+                }
                 None
             }
         };
@@ -889,10 +922,10 @@ impl AutosaveWorker {
     /// Returns an [`AutosaveError`] on I/O, permission, disk-full, or worker failures.
     pub fn enqueue_bytes(
         &self,
-        doc_stem: impl Into<String>,
+        doc_stem: impl AsRef<str>,
         bytes: Vec<u8>,
     ) -> Result<(), AutosaveError> {
-        self.enqueue_job(doc_stem.into(), PendingJob::Bytes(bytes))
+        self.enqueue_job(doc_stem.as_ref(), PendingJob::Bytes(bytes))
     }
 
     /// Hands off a snapshot-producing closure to run on the background worker thread.
@@ -901,13 +934,13 @@ impl AutosaveWorker {
     /// Returns an [`AutosaveError`] on I/O, permission, disk-full, or worker failures.
     pub fn enqueue_snapshot<F>(
         &self,
-        doc_stem: impl Into<String>,
+        doc_stem: impl AsRef<str>,
         produce: F,
     ) -> Result<(), AutosaveError>
     where
         F: FnOnce() -> Vec<u8> + Send + 'static,
     {
-        self.enqueue_job(doc_stem.into(), PendingJob::Closure(Box::new(produce)))
+        self.enqueue_job(doc_stem.as_ref(), PendingJob::Closure(Box::new(produce)))
     }
 
     /// Signals cancellation of pending/in-flight autosave jobs.

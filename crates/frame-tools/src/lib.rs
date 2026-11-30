@@ -32,54 +32,84 @@ pub enum ContinuousMode {
     ChangeEnd,
 }
 
+/// Precomputed 64-bit `mulhi + shr` unsigned divisor (`((n as u128 * mul as u128) >> 64) as u64 >> post_shift`).
+/// Compiles to a single `mul r64` + `shr` on x86-64 (both Linux and Windows MSVC) with no `u128`
+/// runtime calls or 128-bit struct fields. Exact for all `n <= 2^63` and `d >= 2`.
+#[derive(Clone, Copy)]
+struct FastDiv {
+    mul: u64,
+    post_shift: u32,
+}
+
+impl FastDiv {
+    #[inline]
+    const fn new(d: u64) -> Option<Self> {
+        if d < 2 {
+            return None;
+        }
+        if d.is_power_of_two() {
+            Some(Self {
+                mul: 1u64 << 63,
+                post_shift: d.trailing_zeros() - 1,
+            })
+        } else {
+            let k = 64 - d.leading_zeros();
+            let shift = 63 + k;
+            let m = (1u128 << shift).div_ceil(d as u128);
+            #[allow(clippy::cast_possible_truncation)]
+            Some(Self {
+                mul: m as u64,
+                post_shift: k - 1,
+            })
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    const fn div(self, n: u64) -> u64 {
+        let hi = ((n as u128 * self.mul as u128) >> 64) as u64;
+        hi >> self.post_shift
+    }
+}
+
 /// Precomputed exact reciprocal-multiply CFR converter (avoids 64-bit hardware `div` per event).
 #[derive(Clone, Copy)]
 struct FastCfr {
     num: u64,
     den_1000: u64,
     half_num: u64,
-    num_recip: u128,
-    num_shift: u32,
-    den1000_recip: u128,
-    den1000_shift: u32,
+    num_div: FastDiv,
+    den1000_div: FastDiv,
 }
 
 impl FastCfr {
+    /// Max centiseconds handled on the fast path (~277 hours), guaranteeing `ms * num < 2^63`.
+    const MAX_CS: u32 = 100_000_000;
+
     #[inline]
     fn from_timecodes(tc: &Timecodes) -> Option<Self> {
         let Timecodes::Cfr { num, den } = *tc else {
             return None;
         };
-        if num == 0 || den == 0 || num > 1_000_000_000 || den > 1_000_000 {
+        if num < 2 || den == 0 || num > 10_000_000 || den > 1_000_000 {
             return None;
         }
         let den_1000 = den * 1_000;
-        let (num_recip, num_shift) = Self::recip(num);
-        let (den1000_recip, den1000_shift) = Self::recip(den_1000);
+        let num_div = FastDiv::new(num)?;
+        let den1000_div = FastDiv::new(den_1000)?;
         Some(Self {
             num,
             den_1000,
             half_num: num / 2,
-            num_recip,
-            num_shift,
-            den1000_recip,
-            den1000_shift,
+            num_div,
+            den1000_div,
         })
     }
 
     #[inline]
-    const fn recip(d: u64) -> (u128, u32) {
-        let k = 64 - d.leading_zeros();
-        let shift = 63 + k;
-        let m = (1u128 << shift).div_ceil(d as u128);
-        (m, shift)
-    }
-
-    #[inline]
-    #[allow(clippy::cast_possible_truncation)]
     fn exact_ms(self, frame: u64) -> i64 {
         let numerator = frame * self.den_1000 + self.half_num;
-        ((u128::from(numerator) * self.num_recip) >> self.num_shift) as i64
+        self.num_div.div(numerator).cast_signed()
     }
 
     #[inline]
@@ -106,12 +136,10 @@ impl FastCfr {
     }
 
     #[inline]
-    #[allow(clippy::cast_possible_truncation)]
     fn time_cs_to_frame(self, time_cs: u32, kind: TimeType) -> u32 {
         let millis = i64::from(time_cs) * 10;
         let ms_u64 = millis.cast_unsigned();
-        let approx =
-            ((u128::from(ms_u64 * self.num) * self.den1000_recip) >> self.den1000_shift) as u64;
+        let approx = self.den1000_div.div(ms_u64 * self.num);
         let mut frame = u32::try_from(approx).unwrap_or(u32::MAX);
         match kind {
             TimeType::Exact => {
@@ -146,6 +174,81 @@ impl FastCfr {
             }
         }
     }
+
+    /// Snaps a start timestamp directly in centiseconds, reusing `exact_ms` across the frame
+    /// search and midpoint calculation.
+    #[inline]
+    fn snap_start_cs(self, time_cs: u32) -> u32 {
+        let millis = i64::from(time_cs) * 10;
+        let ms_u64 = millis.cast_unsigned();
+        let approx = self.den1000_div.div(ms_u64 * self.num);
+        let mut frame = u32::try_from(approx).unwrap_or(u32::MAX);
+        let mut cur = self.exact_ms(u64::from(frame));
+        while frame < u32::MAX && cur < millis {
+            frame += 1;
+            cur = self.exact_ms(u64::from(frame));
+        }
+        let mut prev = if frame > 0 {
+            self.exact_ms(u64::from(frame - 1))
+        } else {
+            0
+        };
+        while frame > 0 && prev >= millis {
+            frame -= 1;
+            cur = prev;
+            prev = if frame > 0 {
+                self.exact_ms(u64::from(frame - 1))
+            } else {
+                0
+            };
+        }
+        let ms = if frame == 0 {
+            0
+        } else {
+            i64::midpoint(prev, cur)
+        };
+        let cs = ms.max(0).saturating_add(5) / 10;
+        u32::try_from(cs).unwrap_or(u32::MAX)
+    }
+
+    /// Snaps an end timestamp directly in centiseconds, reusing `exact_ms` across the frame
+    /// search and midpoint calculation.
+    #[inline]
+    fn snap_end_cs(self, time_cs: u32) -> u32 {
+        let millis = i64::from(time_cs) * 10;
+        if millis <= 0 {
+            let ms = i64::midpoint(self.exact_ms(0), self.exact_ms(1));
+            let cs = ms.max(0).saturating_add(5) / 10;
+            return u32::try_from(cs).unwrap_or(u32::MAX);
+        }
+        let ms_u64 = millis.cast_unsigned();
+        let approx = self.den1000_div.div(ms_u64 * self.num);
+        let mut frame = u32::try_from(approx).unwrap_or(u32::MAX);
+        let mut next = self.exact_ms(u64::from(frame) + 1);
+        while frame < u32::MAX && next < millis {
+            frame += 1;
+            next = self.exact_ms(u64::from(frame) + 1);
+        }
+        let mut cur = self.exact_ms(u64::from(frame));
+        while frame > 0 && cur >= millis {
+            frame -= 1;
+            next = cur;
+            cur = self.exact_ms(u64::from(frame));
+        }
+        let ms = i64::midpoint(cur, next);
+        let cs = ms.max(0).saturating_add(5) / 10;
+        u32::try_from(cs).unwrap_or(u32::MAX)
+    }
+}
+
+#[inline]
+fn snap_event_times_fast(old_start: AssTime, old_end: AssTime, fc: FastCfr) -> (AssTime, AssTime) {
+    let new_start = AssTime::from_cs(fc.snap_start_cs(old_start.as_cs()));
+    if old_end <= old_start || old_end.as_cs() == 0 {
+        return (new_start, new_start);
+    }
+    let new_end = AssTime::from_cs(fc.snap_end_cs(old_end.as_cs())).max(new_start);
+    (new_start, new_end)
 }
 
 #[inline]
@@ -206,8 +309,8 @@ pub fn transform_framerate_in_place(
         let old_start = ev.start();
         let old_end = ev.end();
         let (new_start, new_end) = if let Some((fi, fo)) = fast_pair
-            && old_start.as_cs() <= 1_000_000_000
-            && old_end.as_cs() <= 1_000_000_000
+            && old_start.as_cs() <= FastCfr::MAX_CS
+            && old_end.as_cs() <= FastCfr::MAX_CS
         {
             map_event_times_fast(old_start, old_end, fi, fo)
         } else {
@@ -319,12 +422,12 @@ pub fn snap_to_video_frames_in_place(
         for ev in sec.events_mut() {
             let old_s = ev.start();
             let old_e = ev.end();
-            let (new_s, new_e) = if old_s.as_cs() <= 1_000_000_000 && old_e.as_cs() <= 1_000_000_000
-            {
-                map_event_times_fast(old_s, old_e, fc, fc)
-            } else {
-                map_event_times(old_s, old_e, timecodes, timecodes)
-            };
+            let (new_s, new_e) =
+                if old_s.as_cs() <= FastCfr::MAX_CS && old_e.as_cs() <= FastCfr::MAX_CS {
+                    snap_event_times_fast(old_s, old_e, fc)
+                } else {
+                    map_event_times(old_s, old_e, timecodes, timecodes)
+                };
             if new_s != old_s || new_e != old_e {
                 ev.set_start(new_s);
                 ev.set_end(new_e);
@@ -801,6 +904,21 @@ mod tests {
             .expect("apply");
         for ev in script.events() {
             assert!(ev.start() <= ev.end());
+        }
+    }
+
+    #[test]
+    fn fast_cfr_matches_timecodes_across_common_and_pow2_rates() {
+        for (num, den) in [(24_000, 1_001), (25, 1), (30_000, 1_001), (60, 1), (64, 1)] {
+            let tc = Timecodes::from_cfr(num, den).expect("cfr");
+            let fc = FastCfr::from_timecodes(&tc).expect("fast");
+            for cs in (0..2_000u32).step_by(7) {
+                let s = AssTime::from_cs(cs);
+                let e = AssTime::from_cs(cs + 45);
+                let expected = map_event_times(s, e, &tc, &tc);
+                assert_eq!(map_event_times_fast(s, e, fc, fc), expected);
+                assert_eq!(snap_event_times_fast(s, e, fc), expected);
+            }
         }
     }
 }
