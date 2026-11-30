@@ -62,8 +62,8 @@ pub struct VideoDisplayState {
     pub rotation: Rotation,
     pub flip_h: bool,
     pub flip_v: bool,
-    sar_num: f64,
-    sar_den: f64,
+    /// Pre-validated positive finite stream sample aspect ratio (`num / den`, default `1.0`).
+    sar: f64,
 }
 
 impl VideoDisplayState {
@@ -82,8 +82,7 @@ impl VideoDisplayState {
             rotation: Rotation::Deg0,
             flip_h: false,
             flip_v: false,
-            sar_num: 1.0,
-            sar_den: 1.0,
+            sar: 1.0,
         }
     }
 
@@ -92,11 +91,14 @@ impl VideoDisplayState {
     #[must_use]
     pub const fn with_sar(mut self, num: f64, den: f64) -> Self {
         if num.is_finite() && num > 0.0 && den.is_finite() && den > 0.0 {
-            self.sar_num = num;
-            self.sar_den = den;
+            let ratio = num / den;
+            self.sar = if ratio.is_finite() && ratio > 0.0 {
+                ratio
+            } else {
+                1.0
+            };
         } else {
-            self.sar_num = 1.0;
-            self.sar_den = 1.0;
+            self.sar = 1.0;
         }
         self
     }
@@ -130,24 +132,11 @@ impl VideoDisplayState {
     }
 
     #[inline]
-    fn effective_sar(&self) -> f64 {
-        if self.sar_num.is_finite()
-            && self.sar_num > 0.0
-            && self.sar_den.is_finite()
-            && self.sar_den > 0.0
-        {
-            self.sar_num / self.sar_den
-        } else {
-            1.0
-        }
-    }
-
-    #[inline]
-    fn unrotated_base_dimensions(&self) -> (f64, f64) {
+    fn unrotated_base_dimensions_sanitized(&self) -> (f64, f64) {
         let vw = Self::sanitize_dim(self.video_w);
         let vh = Self::sanitize_dim(self.video_h);
         match self.aspect_mode {
-            AspectRatioMode::Default => (vw * self.effective_sar(), vh),
+            AspectRatioMode::Default => (vw * self.sar, vh),
             AspectRatioMode::Fullscreen4x3 => (vh * (4.0 / 3.0), vh),
             AspectRatioMode::Widescreen16x9 => (vh * (16.0 / 9.0), vh),
             AspectRatioMode::Cinematic235 => (vh * 2.35, vh),
@@ -155,7 +144,7 @@ impl VideoDisplayState {
                 let ar = if r.is_finite() && r > 0.0 {
                     r.max(0.1)
                 } else {
-                    (vw * self.effective_sar()) / vh
+                    (vw * self.sar) / vh
                 };
                 (vh * ar, vh)
             }
@@ -164,7 +153,7 @@ impl VideoDisplayState {
 
     #[inline]
     fn base_dimensions(&self) -> (f64, f64) {
-        let (uw, uh) = self.unrotated_base_dimensions();
+        let (uw, uh) = self.unrotated_base_dimensions_sanitized();
         match self.rotation {
             Rotation::Deg0 | Rotation::Deg180 => (uw, uh),
             Rotation::Deg90 | Rotation::Deg270 => (uh, uw),
@@ -180,9 +169,13 @@ impl VideoDisplayState {
         bw / bh
     }
 
-    /// Computes only the rendered video rectangle without letterbox/pillarbox bars.
-    #[inline]
-    fn video_rect(&self) -> DisplayRect {
+    /// Cold fallback for [`Self::video_rect_fast`] when any public field is non-finite or out of
+    /// domain.
+    #[cold]
+    #[inline(never)]
+    fn video_rect_sanitized(&self) -> (DisplayRect, f64, f64, f64, f64, f64) {
+        let vw = Self::sanitize_dim(self.video_w);
+        let vh = Self::sanitize_dim(self.video_h);
         let (base_w, base_h) = self.base_dimensions();
         let scale = self.sanitize_zoom() / self.sanitize_dpi();
         let draw_w = base_w * scale;
@@ -199,14 +192,73 @@ impl VideoDisplayState {
         } else {
             0.0
         };
-        let x = (vp_w - draw_w) * 0.5 + pan_x;
-        let y = (vp_h - draw_h) * 0.5 + pan_y;
-        DisplayRect {
-            x,
-            y,
+        let rect = DisplayRect {
+            x: (vp_w - draw_w) * 0.5 + pan_x,
+            y: (vp_h - draw_h) * 0.5 + pan_y,
             w: draw_w,
             h: draw_h,
+        };
+        (rect, vp_w, vp_h, vw, vh, scale)
+    }
+
+    /// Branch-free fast path returning `(video_rect, vp_w, vp_h, video_w, video_h, scale)`.
+    /// Falls back to [`Self::video_rect_sanitized`] only when any input is non-finite or invalid.
+    #[inline(always)]
+    #[allow(clippy::inline_always, clippy::needless_bitwise_bool)]
+    fn video_rect_fast(&self) -> (DisplayRect, f64, f64, f64, f64, f64) {
+        let vw = self.video_w;
+        let vh = self.video_h;
+        let (uw, uh, custom_ok) = match self.aspect_mode {
+            AspectRatioMode::Default => (vw * self.sar, vh, true),
+            AspectRatioMode::Fullscreen4x3 => (vh * (4.0 / 3.0), vh, true),
+            AspectRatioMode::Widescreen16x9 => (vh * (16.0 / 9.0), vh, true),
+            AspectRatioMode::Cinematic235 => (vh * 2.35, vh, true),
+            AspectRatioMode::Custom(r) => (vh * r.max(0.1), vh, r > 0.0 && r.is_finite()),
+        };
+        let (base_w, base_h) = match self.rotation {
+            Rotation::Deg0 | Rotation::Deg180 => (uw, uh),
+            Rotation::Deg90 | Rotation::Deg270 => (uh, uw),
+        };
+        let dpi = self.dpi_scale.max(0.25);
+        let scale = self.zoom / dpi;
+        let draw_w = base_w * scale;
+        let draw_h = base_h * scale;
+        let vp_w = self.viewport_w;
+        let vp_h = self.viewport_h;
+        let x = (vp_w - draw_w) * 0.5 + self.pan.x;
+        let y = (vp_h - draw_h) * 0.5 + self.pan.y;
+
+        // Combine all domain checks with bitwise `&` so there is only one predicted-taken branch.
+        let valid = custom_ok
+            & (vw > 0.0)
+            & (vh > 0.0)
+            & (self.zoom > 0.0)
+            & (vp_w >= 0.0)
+            & (vp_h >= 0.0)
+            & (draw_w + draw_h + x + y + dpi).is_finite();
+        if valid {
+            (
+                DisplayRect {
+                    x,
+                    y,
+                    w: draw_w,
+                    h: draw_h,
+                },
+                vp_w,
+                vp_h,
+                vw,
+                vh,
+                scale,
+            )
+        } else {
+            self.video_rect_sanitized()
         }
+    }
+
+    /// Computes only the rendered video rectangle without letterbox/pillarbox bars.
+    #[inline]
+    fn video_rect(&self) -> DisplayRect {
+        self.video_rect_fast().0
     }
 
     /// Computes the rendered video rectangle inside the viewport (logical pixels) and optional
@@ -214,9 +266,7 @@ impl VideoDisplayState {
     #[inline]
     #[must_use]
     pub fn layout(&self) -> VideoLayout {
-        let video_rect = self.video_rect();
-        let vp_w = Self::sanitize_viewport(self.viewport_w);
-        let vp_h = Self::sanitize_viewport(self.viewport_h);
+        let (video_rect, vp_w, vp_h, _, _, _) = self.video_rect_fast();
 
         let mut bars = [DisplayRect::default(); 4];
         let mut bar_count = 0usize;
@@ -337,7 +387,7 @@ impl VideoDisplayState {
     #[inline]
     #[must_use]
     pub fn screen_to_video(&self, screen: Vec2) -> Vec2 {
-        let rect = self.video_rect();
+        let (rect, _, _, vw, vh, _) = self.video_rect_fast();
         let mut u = (screen.x - rect.x) / rect.w.max(1e-6);
         let mut v = (screen.y - rect.y) / rect.h.max(1e-6);
         if self.flip_h {
@@ -352,8 +402,6 @@ impl VideoDisplayState {
             Rotation::Deg180 => (1.0 - u, 1.0 - v),
             Rotation::Deg270 => (1.0 - v, u),
         };
-        let vw = Self::sanitize_dim(self.video_w);
-        let vh = Self::sanitize_dim(self.video_h);
         Vec2::new(vu * vw, vv * vh)
     }
 
@@ -362,8 +410,7 @@ impl VideoDisplayState {
     #[inline]
     #[must_use]
     pub fn video_to_screen(&self, video: Vec2) -> Vec2 {
-        let vw = Self::sanitize_dim(self.video_w);
-        let vh = Self::sanitize_dim(self.video_h);
+        let (rect, _, _, vw, vh, _) = self.video_rect_fast();
         let vu = video.x / vw;
         let vv = video.y / vh;
         let (mut u, mut v) = match self.rotation {
@@ -378,7 +425,6 @@ impl VideoDisplayState {
         if self.flip_v {
             v = 1.0 - v;
         }
-        let rect = self.video_rect();
         Vec2::new(rect.x + u * rect.w, rect.y + v * rect.h)
     }
 
@@ -386,16 +432,18 @@ impl VideoDisplayState {
     #[inline]
     #[must_use]
     pub fn to_visual_coord_transform(&self, play_res_x: f64, play_res_y: f64) -> CoordTransform {
-        let rect = self.video_rect();
-        let vw = Self::sanitize_dim(self.video_w);
-        let vh = Self::sanitize_dim(self.video_h);
+        let (rect, _, _, vw, vh, scale) = self.video_rect_fast();
+        let zoom = match (self.aspect_mode, self.rotation) {
+            (AspectRatioMode::Default, Rotation::Deg0 | Rotation::Deg180) => self.sar * scale,
+            _ => rect.w / vw,
+        };
         CoordTransform {
             play_res_x,
             play_res_y,
             video_w: vw,
             video_h: vh,
             viewport_offset: Vec2::new(rect.x, rect.y),
-            zoom: rect.w / vw,
+            zoom,
         }
     }
 }
