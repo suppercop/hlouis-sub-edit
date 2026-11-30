@@ -32,6 +32,7 @@ pub mod gpu_spectrum;
 pub use gpu_spectrum::{GpuTileDraw, SpectrumGpuCallback};
 pub use spectrum::SpectrumFreqScale;
 use spectrum::{ColorLut, RealtimeSpectrumRenderer, SpectrumColorScheme, SpectrumViewportSpec};
+use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::sync::Arc;
@@ -183,6 +184,12 @@ pub struct AudioPanelState {
     // Reusable scratch buffers (0 heap allocations in steady state).
     columns_buf: Vec<PeakBucket>,
     partial_columns_buf: Vec<PeakBucket>,
+    prev_columns_buf: Vec<PeakBucket>,
+    /// Bounded LRU of fixed-width (`PEAK_TILE_COLS`) peak tiles keyed by `(ms_per_px_bits, tile_idx)`
+    /// so waveform jumps reuse previously computed peaks instead of rescanning PCM.
+    peak_tile_cache: VecDeque<((u64, i64), Vec<PeakBucket>)>,
+    peak_tile_scratch: Vec<PeakBucket>,
+    waveform_bg_lut: Vec<Color32>,
     pixel_buf: Vec<Color32>,
     partial_pixel_buf: Vec<Color32>,
     spectrum_renderer: RealtimeSpectrumRenderer,
@@ -299,6 +306,8 @@ impl AudioPanelState {
     pub fn invalidate_texture(&mut self) {
         self.cache_key = None;
         self.spectrum_refine_cursor = usize::MAX;
+        self.peak_tile_cache.clear();
+        self.prev_columns_buf.clear();
         self.spectrum_renderer.reset_calibration();
     }
 
@@ -343,6 +352,10 @@ impl AudioPanelState {
             ruler_pixel_buf: Vec::with_capacity(2048 * 32),
             columns_buf: Vec::with_capacity(2048),
             partial_columns_buf: Vec::with_capacity(256),
+            prev_columns_buf: Vec::with_capacity(2048),
+            peak_tile_cache: VecDeque::with_capacity(64),
+            peak_tile_scratch: Vec::with_capacity(128),
+            waveform_bg_lut: Vec::with_capacity(256),
             pixel_buf: Vec::with_capacity(2048 * 160),
             partial_pixel_buf: Vec::with_capacity(256 * 160),
             spectrum_renderer: RealtimeSpectrumRenderer::new(512),
@@ -387,6 +400,105 @@ impl AudioPanelState {
     #[must_use]
     pub const fn total_computed_columns(&self) -> u64 {
         self.total_computed_columns
+    }
+
+    /// Queries `width_px` peak columns for `[start_ms, end_ms]` into `self.columns_buf` (or
+    /// `self.partial_columns_buf` when `into_partial` is true), reusing aligned 128-column peak
+    /// tiles across jumps and scrolls at the same `ms_per_px`.
+    fn query_columns_cached(
+        &mut self,
+        provider: &dyn AudioColumnProvider,
+        start_ms: i64,
+        end_ms: i64,
+        width_px: usize,
+        into_partial: bool,
+    ) {
+        const PEAK_TILE_COLS: usize = 128;
+        const PEAK_TILE_COLS_I64: i64 = 128;
+        const MAX_PEAK_TILES: usize = 64;
+
+        let ms_per_px = self.viewport.ms_per_px;
+        let span_ms = (end_ms - start_ms).max(1) as f64;
+        let col_ms = span_ms / (width_px.max(1) as f64);
+        // Use tile cache only when column width matches viewport ms_per_px and range is non-negative.
+        let can_tile = width_px > 0
+            && start_ms >= 0
+            && ms_per_px > 0.0
+            && (col_ms - ms_per_px).abs() <= ms_per_px * 0.05;
+        if !can_tile {
+            let out = if into_partial {
+                &mut self.partial_columns_buf
+            } else {
+                &mut self.columns_buf
+            };
+            provider.query_columns_into(start_ms, end_ms, width_px, out);
+            return;
+        }
+
+        let zoom_bits = ms_per_px.to_bits();
+        let tile_ms = (PEAK_TILE_COLS as f64) * ms_per_px;
+        #[allow(clippy::cast_possible_truncation)]
+        let first_col = ((start_ms as f64) / ms_per_px).floor() as i64;
+        let last_col = first_col.saturating_add(i64::try_from(width_px).unwrap_or(0));
+        let first_tile = first_col.div_euclid(PEAK_TILE_COLS_I64);
+        let last_tile = (last_col - 1).div_euclid(PEAK_TILE_COLS_I64);
+
+        // Ensure every tile covering the visible slice is cached.
+        for tidx in first_tile..=last_tile {
+            let key = (zoom_bits, tidx);
+            if let Some(pos) = self.peak_tile_cache.iter().position(|(k, _)| *k == key) {
+                if pos + 1 != self.peak_tile_cache.len()
+                    && let Some(entry) = self.peak_tile_cache.remove(pos)
+                {
+                    self.peak_tile_cache.push_back(entry);
+                }
+            } else {
+                #[allow(clippy::cast_possible_truncation)]
+                let t_start = ((tidx as f64) * tile_ms).round() as i64;
+                #[allow(clippy::cast_possible_truncation)]
+                let t_end = (((tidx + 1) as f64) * tile_ms)
+                    .round()
+                    .max(t_start as f64 + 1.0) as i64;
+                provider.query_columns_into(
+                    t_start,
+                    t_end,
+                    PEAK_TILE_COLS,
+                    &mut self.peak_tile_scratch,
+                );
+                if self.peak_tile_cache.len() >= MAX_PEAK_TILES {
+                    self.peak_tile_cache.pop_front();
+                }
+                self.peak_tile_cache
+                    .push_back((key, self.peak_tile_scratch.clone()));
+            }
+        }
+
+        let out = if into_partial {
+            &mut self.partial_columns_buf
+        } else {
+            &mut self.columns_buf
+        };
+        out.clear();
+        out.reserve(width_px);
+        for x in 0..width_px {
+            let gcol = first_col.saturating_add(i64::try_from(x).unwrap_or(0));
+            let tidx = gcol.div_euclid(PEAK_TILE_COLS_I64);
+            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+            let off = gcol.rem_euclid(PEAK_TILE_COLS_I64) as usize;
+            let key = (zoom_bits, tidx);
+            let bucket = self
+                .peak_tile_cache
+                .iter()
+                .rev()
+                .find(|(k, _)| *k == key)
+                .and_then(|(_, cols)| cols.get(off).copied())
+                .unwrap_or(PeakBucket {
+                    min: 0,
+                    max: 0,
+                    rms: 0,
+                });
+            out.push(bucket);
+        }
     }
 
     fn ensure_spectrum_lut(&mut self, palette: &Palette, palette_rev: u64) {
@@ -453,6 +565,21 @@ impl AudioPanelState {
         let max_y_f = (height_px - 1) as f32;
         let inv_mid = 1.0 / mid_y.max(1.0);
 
+        if !self.spectrum_mode {
+            self.waveform_bg_lut.clear();
+            self.waveform_bg_lut.reserve(height_px);
+            for y in 0..height_px {
+                let dist = ((y as f32) - mid_y).abs() * inv_mid;
+                #[allow(clippy::cast_possible_truncation)]
+                let delta = (6.0 - dist * 12.0) as i16;
+                self.waveform_bg_lut.push(if y == mid_y_idx {
+                    zero_line_col
+                } else {
+                    shade_color(bg_base, delta)
+                });
+            }
+        }
+
         for x in c0..c1 {
             let col = self.columns_buf.get(x).copied().unwrap_or(PeakBucket {
                 min: 0,
@@ -478,14 +605,7 @@ impl AudioPanelState {
             } else {
                 // Subtle vertical background gradient + clear horizontal zero line.
                 for y in 0..height_px {
-                    let dist = ((y as f32) - mid_y).abs() * inv_mid;
-                    #[allow(clippy::cast_possible_truncation)]
-                    let delta = (6.0 - dist * 12.0) as i16;
-                    self.pixel_buf[y * width_px + x] = if y == mid_y_idx {
-                        zero_line_col
-                    } else {
-                        shade_color(bg_base, delta)
-                    };
+                    self.pixel_buf[y * width_px + x] = self.waveform_bg_lut[y];
                 }
 
                 // Anti-aliased min/max peak envelope (no horizontal smoothing so transients stay sharp).
@@ -1415,7 +1535,12 @@ pub fn show_audio_panel(
                             / state.viewport.ms_per_px.max(f64::EPSILON);
                         #[allow(clippy::cast_possible_truncation)]
                         let d = d_f.round() as isize;
-                        if d != 0 && d.unsigned_abs() < tex_w {
+                        let max_sync_shift = if key.spectrum_mode && sr > 0 {
+                            spectrum_cols_per_frame
+                        } else {
+                            tex_w.saturating_sub(1)
+                        };
+                        if d != 0 && d.unsigned_abs() <= max_sync_shift {
                             return Some(d);
                         }
                     }
@@ -1481,12 +1606,7 @@ pub fn show_audio_panel(
                         #[allow(clippy::cast_possible_truncation)]
                         let sub_e = vis.start_ms
                             + ((dirty_range.end as f64 / tex_w as f64) * span_f).round() as i64;
-                        provider.query_columns_into(
-                            sub_s,
-                            sub_e.max(sub_s + 1),
-                            d,
-                            &mut state.partial_columns_buf,
-                        );
+                        state.query_columns_cached(provider, sub_s, sub_e.max(sub_s + 1), d, true);
                         // Swap scratch buffers briefly to rasterize only the d-wide strip.
                         std::mem::swap(&mut state.columns_buf, &mut state.partial_columns_buf);
                         std::mem::swap(&mut state.pixel_buf, &mut state.partial_pixel_buf);
@@ -1574,6 +1694,7 @@ pub fn show_audio_panel(
                                     && pk.height_px == tex_h
                                     && pk.spectrum_mode
                                     && pk.freq_scale == key.freq_scale
+                                    && pk.ms_per_px_bits != key.ms_per_px_bits
                                     && state.pixel_buf.len() == total
                                     && pk.end_ms > key.start_ms
                                     && pk.start_ms < key.end_ms
@@ -1623,9 +1744,8 @@ pub fn show_audio_panel(
                                     && pk.freq_scale == key.freq_scale
                                     && pk.v_zoom_bits == key.v_zoom_bits
                                     && pk.palette_rev == key.palette_rev
-                                    && (pk.end_ms <= key.start_ms || pk.start_ms >= key.end_ms)
                             }) {
-                                // Disjoint line jump (e.g. selection click): skip 400 KB pixel_buf
+                                // Large line jump (e.g. selection click): skip 400 KB pixel_buf
                                 // fill/clone/upload on frame 0; incremental refinement starts on next frame.
                                 skip_full_upload = true;
                             } else {
@@ -1683,13 +1803,30 @@ pub fn show_audio_panel(
                             )
                             && state.pixel_buf.len() == tex_w.saturating_mul(tex_h);
                         if !spectrum_ok {
-                            provider.query_columns_into(
+                            state.query_columns_cached(
+                                provider,
                                 vis.start_ms,
                                 vis.end_ms,
                                 tex_w,
-                                &mut state.columns_buf,
+                                false,
                             );
-                            state.rasterize_columns_range(tex_w, tex_h, 0..tex_w, palette);
+                            let same_waveform = state.texture.is_some()
+                                && prev_ring == 0
+                                && prev_key.is_some_and(|pk| {
+                                    pk.width_px == tex_w
+                                        && pk.height_px == tex_h
+                                        && !pk.spectrum_mode
+                                        && pk.v_zoom_bits == key.v_zoom_bits
+                                        && pk.palette_rev == key.palette_rev
+                                })
+                                && state.columns_buf == state.prev_columns_buf;
+                            if same_waveform {
+                                skip_full_upload = true;
+                                computed_cols = 0;
+                            } else {
+                                state.rasterize_columns_range(tex_w, tex_h, 0..tex_w, palette);
+                                state.prev_columns_buf.clone_from(&state.columns_buf);
+                            }
                         }
                     }
 
@@ -3424,6 +3561,82 @@ mod tests {
         out.textures_delta.clear();
         assert!(
             state.texture_uploads() > uploads_before_scale && uploads_before_scale >= uploads_1
+        );
+    }
+
+    #[test]
+    fn waveform_jump_reuses_cached_peak_tiles() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingProvider {
+            calls: AtomicUsize,
+        }
+        impl AudioColumnProvider for CountingProvider {
+            fn duration_ms(&self) -> i64 {
+                120_000
+            }
+            fn query_columns_into(
+                &self,
+                start_ms: i64,
+                end_ms: i64,
+                width_px: usize,
+                out: &mut Vec<PeakBucket>,
+            ) {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                out.clear();
+                let span = (end_ms - start_ms).max(1) as f64;
+                for x in 0..width_px {
+                    let t = start_ms as f64 + (x as f64 / width_px.max(1) as f64) * span;
+                    #[allow(clippy::cast_possible_truncation)]
+                    let amp = ((t / 25.0).sin() * 12_000.0) as i16;
+                    out.push(PeakBucket {
+                        min: -amp.abs(),
+                        max: amp.abs(),
+                        rms: amp.unsigned_abs() / 2,
+                    });
+                }
+            }
+        }
+
+        let mut state = AudioPanelState::new(120_000);
+        state.spectrum_mode = false;
+        state.viewport.ms_per_px = 5.0;
+        let provider = CountingProvider {
+            calls: AtomicUsize::new(0),
+        };
+        let markers = TimelineMarkerIndex::default();
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 200.0))),
+            ..Default::default()
+        };
+
+        let mut render_at = |scroll_ms: f64| {
+            state.viewport.scroll_ms = scroll_ms;
+            state.viewport.target_scroll_ms = scroll_ms;
+            let mut out = ctx.run_ui(raw.clone(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = show_audio_panel(
+                        ui, &mut state, &provider, &markers, None, None, &pal, 1, &cat,
+                    );
+                });
+            });
+            out.textures_delta.clear();
+        };
+
+        render_at(1_000.0);
+        render_at(40_000.0);
+        let calls_after_two_jumps = provider.calls.load(Ordering::Relaxed);
+        assert!(calls_after_two_jumps > 0);
+
+        // Jump back to 1_000 ms and 40_000 ms: every tile is cached -> 0 new provider queries!
+        render_at(1_000.0);
+        render_at(40_000.0);
+        assert_eq!(
+            provider.calls.load(Ordering::Relaxed),
+            calls_after_two_jumps
         );
     }
 }

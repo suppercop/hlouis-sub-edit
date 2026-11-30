@@ -28,8 +28,8 @@ use ass_tools::{
 };
 use audio_view::TimelineMarkerIndex;
 use autosave::{
-    AutosaveConfig, RecoveryCandidate, create_autobackup, discover_recoveries, write_atomic,
-    write_autosave_now,
+    AutosaveConfig, AutosaveWorker, RecoveryCandidate, create_autobackup, discover_recoveries,
+    write_atomic,
 };
 use document::{CommitType, DocumentController};
 use edit_ops::{
@@ -101,6 +101,10 @@ pub struct EditorApp {
     pub current_path: Option<PathBuf>,
     pub mkv_source_path: Option<PathBuf>,
     pub autosave_cfg: AutosaveConfig,
+    autosave_worker: Option<AutosaveWorker>,
+    autosave_worker_cfg: Option<(PathBuf, usize)>,
+    autosave_in_flight: usize,
+    autosave_enqueued_commit: Option<u64>,
     pub settings_path: Option<PathBuf>,
     pub clipboard: String,
     pub close_prompt_open: bool,
@@ -166,6 +170,10 @@ impl EditorApp {
             current_path: None,
             mkv_source_path: None,
             autosave_cfg: AutosaveConfig::from_base_dir(&base_dir),
+            autosave_worker: None,
+            autosave_worker_cfg: None,
+            autosave_in_flight: 0,
+            autosave_enqueued_commit: None,
             settings_path: None,
             clipboard: String::new(),
             close_prompt_open: false,
@@ -213,6 +221,10 @@ impl EditorApp {
             current_path: None,
             mkv_source_path: None,
             autosave_cfg: AutosaveConfig::from_base_dir(&base_dir),
+            autosave_worker: None,
+            autosave_worker_cfg: None,
+            autosave_in_flight: 0,
+            autosave_enqueued_commit: None,
             settings_path: None,
             clipboard: String::new(),
             close_prompt_open: false,
@@ -396,27 +408,97 @@ impl EditorApp {
         Ok(true)
     }
 
-    /// Polls the autosave interval and writes an atomic autosave snapshot when due.
-    pub fn poll_autosave(&mut self, now_ns: u64) -> Result<Option<PathBuf>, AppError> {
-        if !self.shell.should_autosave(now_ns) {
-            return Ok(None);
-        }
-        self.shell
-            .doc
-            .flush_amend()
-            .map_err(|e| AppError::Document(e.to_string()))?;
-        let bytes = serialize_ass(self.shell.doc.script()).into_bytes();
-        let saved = write_autosave_now(
-            &self.autosave_cfg.autosave_dir,
-            &self.shell.script_name,
-            &bytes,
+    fn ensure_autosave_worker(&mut self) -> Result<&AutosaveWorker, AppError> {
+        let desired = (
+            self.autosave_cfg.autosave_dir.clone(),
             self.autosave_cfg.max_keep,
-            None,
-        )
-        .map_err(|e| AppError::Autosave(e.to_string()))?;
-        self.shell.doc.mark_autosaved();
-        self.shell.last_autosave_ns = now_ns;
-        Ok(Some(saved))
+        );
+        if self.autosave_worker.is_none() || self.autosave_worker_cfg.as_ref() != Some(&desired) {
+            self.autosave_worker = Some(
+                AutosaveWorker::spawn(self.autosave_cfg.clone())
+                    .map_err(|e| AppError::Autosave(e.to_string()))?,
+            );
+            self.autosave_worker_cfg = Some(desired);
+            self.autosave_in_flight = 0;
+        }
+        self.autosave_worker
+            .as_ref()
+            .ok_or_else(|| AppError::Autosave("autosave worker unavailable".to_owned()))
+    }
+
+    fn handle_autosave_result(
+        &mut self,
+        res: Result<PathBuf, autosave::AutosaveError>,
+    ) -> Result<PathBuf, AppError> {
+        self.autosave_in_flight = self.autosave_in_flight.saturating_sub(1);
+        match res {
+            Ok(path) => {
+                if self.autosave_enqueued_commit == Some(self.shell.doc.commit_id()) {
+                    self.shell.doc.mark_autosaved();
+                }
+                Ok(path)
+            }
+            Err(e) => Err(AppError::Autosave(e.to_string())),
+        }
+    }
+
+    /// Polls the autosave interval, drains completed off-thread snapshots, and enqueues a new
+    /// atomic autosave on [`AutosaveWorker`] when due without blocking the UI thread on disk I/O.
+    pub fn poll_autosave(&mut self, now_ns: u64) -> Result<Option<PathBuf>, AppError> {
+        let mut completed: Option<PathBuf> = None;
+        let mut first_err: Option<AppError> = None;
+        if let Some(worker) = self.autosave_worker.as_ref() {
+            let results = worker.drain_results();
+            for res in results {
+                match self.handle_autosave_result(res) {
+                    Ok(path) => completed = Some(path),
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.autosave_in_flight == 0 && self.shell.should_autosave(now_ns) {
+            self.shell
+                .doc
+                .flush_amend()
+                .map_err(|e| AppError::Document(e.to_string()))?;
+            let commit = self.shell.doc.commit_id();
+            let bytes = serialize_ass(self.shell.doc.script()).into_bytes();
+            let stem = Path::new(&self.shell.script_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&self.shell.script_name)
+                .to_owned();
+            self.ensure_autosave_worker()?
+                .enqueue_bytes(stem, bytes)
+                .map_err(|e| AppError::Autosave(e.to_string()))?;
+            self.autosave_in_flight = self.autosave_in_flight.saturating_add(1);
+            self.autosave_enqueued_commit = Some(commit);
+            self.shell.last_autosave_ns = now_ns;
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(completed)
+    }
+
+    /// Waits for any in-flight background autosave job to finish and returns its written path.
+    pub fn flush_autosave(&mut self) -> Result<Option<PathBuf>, AppError> {
+        let mut completed = None;
+        while self.autosave_in_flight > 0 {
+            let Some(worker) = self.autosave_worker.as_ref() else {
+                self.autosave_in_flight = 0;
+                break;
+            };
+            let res = worker.recv_result();
+            completed = Some(self.handle_autosave_result(res)?);
+        }
+        Ok(completed)
     }
 
     /// Scans `autosave_dir` for crash-recovery snapshots and opens the Crash Recovery dialog if

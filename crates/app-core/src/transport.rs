@@ -34,6 +34,9 @@ pub const SUBTITLE_EXTENSIONS: &[&str] = &["ass", "ssa", "srt"];
 /// Minimum interval between foreground-activity notifications to the background verifier (100 ms).
 const ACTIVITY_DEBOUNCE_NS: u64 = 100_000_000;
 
+/// Maximum number of earlier non-active overlapping lines pulled in for ASS transitive collisions.
+const MAX_TRANSITIVE_COLLISION_EXTRA: usize = 32;
+
 /// Per-session transport bookkeeping (what was last pushed to the providers).
 #[derive(Debug, Default)]
 pub struct TransportState {
@@ -41,6 +44,8 @@ pub struct TransportState {
     last_marker_rev: Option<u64>,
     subtitle_epoch: u64,
     last_snippet_frame_cs: Option<u32>,
+    /// Whether the renderer currently holds the complete script (rather than a per-frame snippet).
+    renderer_has_full_script: bool,
     /// Cached `(start_cs, end_cs, event_idx)` sorted by `start_cs`, plus prefix-max `end_cs`,
     /// for exact O(log N + k) lookup of events overlapping any frame timestamp.
     snippet_time_index: Vec<(u32, u32, usize)>,
@@ -65,6 +70,7 @@ impl TransportState {
         self.last_commit = None;
         self.last_marker_rev = None;
         self.last_snippet_frame_cs = None;
+        self.renderer_has_full_script = false;
         self.snippet_cache_rev = None;
         self.requested_frame = None;
     }
@@ -239,21 +245,48 @@ impl EditorApp {
         if total_events <= 64 {
             return self.render_ass_text();
         }
-        let active = doc.active_line();
-        let active_eff = active.and_then(|idx| doc.effective_event_text(idx));
         let mut sections = Vec::with_capacity(script.sections.len());
         for sec in &script.sections {
             match sec {
                 ass_core::Section::Events(ev_sec) => {
                     let mut filtered = ass_core::EventsSection::new(ev_sec.header.clone());
                     filtered.format.clone_from(&ev_sec.format);
+                    let mut indexed: Vec<(u32, u32, usize)> =
+                        Vec::with_capacity(ev_sec.event_count());
                     for (idx, ev) in ev_sec.events().enumerate() {
-                        if ev.kind() == ass_core::EventKind::Comment {
-                            continue;
+                        if ev.kind() != ass_core::EventKind::Comment {
+                            indexed.push((ev.start().as_cs(), ev.end().as_cs(), idx));
                         }
-                        if ev.start().as_cs() <= frame_cs && frame_cs <= ev.end().as_cs() {
-                            if active == Some(idx)
-                                && let Some(eff) = active_eff
+                    }
+                    indexed.sort_unstable_by_key(|&(s, _, idx)| (s, idx));
+                    let hi = indexed.partition_point(|&(s, _, _)| s <= frame_cs);
+                    let mut hits: Vec<usize> = Vec::with_capacity(8);
+                    let mut min_start: Option<u32> = None;
+                    let mut transitive_extra = 0usize;
+                    for &(s, e, ev_idx) in indexed[..hi].iter().rev() {
+                        if let Some(ms) = min_start {
+                            let direct = frame_cs <= e;
+                            if direct {
+                                hits.push(ev_idx);
+                                if s < ms {
+                                    min_start = Some(s);
+                                }
+                            } else if e > ms && transitive_extra < MAX_TRANSITIVE_COLLISION_EXTRA {
+                                hits.push(ev_idx);
+                                transitive_extra += 1;
+                                if s < ms {
+                                    min_start = Some(s);
+                                }
+                            }
+                        } else if frame_cs <= e {
+                            hits.push(ev_idx);
+                            min_start = Some(s);
+                        }
+                    }
+                    hits.sort_unstable();
+                    for ev_idx in hits {
+                        if let Some(ev) = ev_sec.get_event(ev_idx) {
+                            if let Some(eff) = doc.effective_event_text(ev_idx)
                                 && ev.text() != eff
                             {
                                 let mut patched = ev.clone();
@@ -358,6 +391,7 @@ impl EditorApp {
                 self.transport.requested_frame = None;
             }
             self.transport.last_snippet_frame_cs = None;
+            self.transport.renderer_has_full_script = false;
         } else {
             self.shell.attach_video(
                 meta.timecodes.clone(),
@@ -1297,7 +1331,8 @@ impl EditorApp {
     }
 
     /// O(log N + k) per-frame snippet builder using the cached header and sorted time index.
-    fn build_fast_snippet_for_time_cs(&mut self, frame_cs: u32) -> String {
+    /// Returns `(ass_text, is_full_script)`.
+    fn build_fast_snippet_for_time_cs(&mut self, frame_cs: u32) -> (String, bool) {
         let total_events = self
             .shell
             .doc
@@ -1305,7 +1340,7 @@ impl EditorApp {
             .events_section()
             .map_or(0, ass_core::EventsSection::event_count);
         if total_events <= 64 {
-            return self.render_ass_text();
+            return (self.render_ass_text(), true);
         }
         self.ensure_snippet_cache();
 
@@ -1313,23 +1348,45 @@ impl EditorApp {
         let max_ends = &self.transport.snippet_prefix_max_end;
         let hi = idx_slice.partition_point(|&(s, _, _)| s <= frame_cs);
         let mut hits: Vec<usize> = Vec::with_capacity(8);
+        let mut min_start: Option<u32> = None;
+        let mut transitive_extra = 0usize;
         let mut i = hi;
         while i > 0 {
             i -= 1;
-            if max_ends[i] < frame_cs {
-                break;
-            }
-            let (_, e, ev_idx) = idx_slice[i];
-            if frame_cs <= e {
-                hits.push(ev_idx);
+            let (s, e, ev_idx) = idx_slice[i];
+            if let Some(ms) = min_start {
+                if max_ends[i] < frame_cs
+                    && (max_ends[i] <= ms || transitive_extra >= MAX_TRANSITIVE_COLLISION_EXTRA)
+                {
+                    break;
+                }
+                let direct = frame_cs <= e;
+                if direct {
+                    hits.push(ev_idx);
+                    if s < ms {
+                        min_start = Some(s);
+                    }
+                } else if e > ms && transitive_extra < MAX_TRANSITIVE_COLLISION_EXTRA {
+                    hits.push(ev_idx);
+                    transitive_extra += 1;
+                    if s < ms {
+                        min_start = Some(s);
+                    }
+                }
+            } else {
+                if max_ends[i] < frame_cs {
+                    break;
+                }
+                if frame_cs <= e {
+                    hits.push(ev_idx);
+                    min_start = Some(s);
+                }
             }
         }
         hits.sort_unstable();
 
         let doc = &self.shell.doc;
         let script = doc.script();
-        let active = doc.active_line();
-        let active_eff = active.and_then(|idx| doc.effective_event_text(idx));
         let mut out =
             String::with_capacity(self.transport.snippet_header_prefix.len() + hits.len() * 128);
         out.push_str(&self.transport.snippet_header_prefix);
@@ -1338,8 +1395,7 @@ impl EditorApp {
             filtered.format.clone_from(&ev_sec.format);
             for ev_idx in hits {
                 if let Some(ev) = ev_sec.get_event(ev_idx) {
-                    if active == Some(ev_idx)
-                        && let Some(eff) = active_eff
+                    if let Some(eff) = doc.effective_event_text(ev_idx)
                         && ev.text() != eff
                     {
                         let mut patched = ev.clone();
@@ -1359,7 +1415,7 @@ impl EditorApp {
             };
             out.push_str(&serialize_ass(&ev_only));
         }
-        out
+        (out, false)
     }
 
     /// Pushes script changes to the audio markers and the video renderer.
@@ -1375,25 +1431,68 @@ impl EditorApp {
             }
         }
 
-        // Item 2: Re-render the current frame immediately on every keystroke or frame change
-        // using a minimal per-frame snippet (full [Script Info], all styles, all [Fonts]/[Graphics],
-        // only events overlapping the current frame timestamp), cancelling stale renders via epoch.
+        // Push subtitles to the renderer only when needed:
+        // - On playback start (or doc edit during playback): push the full script once, never on
+        //   every frame while playing.
+        // - On initial sync: push the full script once so paused line/frame jumps need zero pushes.
+        // - On paused document edits: push a minimal per-frame snippet immediately (no debounce).
+        // - On paused frame change after a snippet push: refresh the snippet for the new frame.
         let _ = (ctx, clock);
         let commit = self.shell.doc.commit_id();
+        let playing = self
+            .shell
+            .playback
+            .as_ref()
+            .is_some_and(playback::PlaybackController::is_playing);
         let frame_cs = self.shell.playback.as_ref().map_or(0, |pb| {
             AssTime::from_ms_rounded(u64::try_from(pb.current_time_ms().max(0)).unwrap_or(0))
                 .as_cs()
         });
+        let initial_push = self.transport.last_commit.is_none();
         let commit_changed = self.transport.last_commit != Some(commit);
         let frame_changed = self.transport.last_snippet_frame_cs != Some(frame_cs);
-        if commit_changed || frame_changed {
+        let has_video = self.shell.playback.is_some() || self.video_path.is_some();
+
+        if playing {
+            if commit_changed || !self.transport.renderer_has_full_script {
+                self.transport.last_commit = Some(commit);
+                self.transport.last_snippet_frame_cs = Some(frame_cs);
+                if has_video {
+                    self.transport.subtitle_epoch = self.transport.subtitle_epoch.wrapping_add(1);
+                    let epoch = self.transport.subtitle_epoch;
+                    let full = self.render_ass_text();
+                    self.video.set_subtitles_with_epoch(full, epoch);
+                    self.transport.renderer_has_full_script = true;
+                }
+            }
+        } else if initial_push {
             self.transport.last_commit = Some(commit);
             self.transport.last_snippet_frame_cs = Some(frame_cs);
-            if self.shell.playback.is_some() || self.video_path.is_some() {
+            if has_video {
                 self.transport.subtitle_epoch = self.transport.subtitle_epoch.wrapping_add(1);
                 let epoch = self.transport.subtitle_epoch;
-                let snippet = self.build_fast_snippet_for_time_cs(frame_cs);
+                let full = self.render_ass_text();
+                self.video.set_subtitles_with_epoch(full, epoch);
+                self.transport.renderer_has_full_script = true;
+            }
+        } else if commit_changed {
+            self.transport.last_commit = Some(commit);
+            self.transport.last_snippet_frame_cs = Some(frame_cs);
+            if has_video {
+                self.transport.subtitle_epoch = self.transport.subtitle_epoch.wrapping_add(1);
+                let epoch = self.transport.subtitle_epoch;
+                let (snippet, is_full) = self.build_fast_snippet_for_time_cs(frame_cs);
                 self.video.set_subtitles_with_epoch(snippet, epoch);
+                self.transport.renderer_has_full_script = is_full;
+            }
+        } else if frame_changed {
+            self.transport.last_snippet_frame_cs = Some(frame_cs);
+            if !self.transport.renderer_has_full_script && has_video {
+                self.transport.subtitle_epoch = self.transport.subtitle_epoch.wrapping_add(1);
+                let epoch = self.transport.subtitle_epoch;
+                let (snippet, is_full) = self.build_fast_snippet_for_time_cs(frame_cs);
+                self.video.set_subtitles_with_epoch(snippet, epoch);
+                self.transport.renderer_has_full_script = is_full;
             }
         }
     }

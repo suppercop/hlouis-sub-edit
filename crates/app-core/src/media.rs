@@ -228,7 +228,7 @@ pub struct DummyVideoProvider {
     timecodes: Timecodes,
     keyframes: Vec<u32>,
     ring: Vec<Vec<u8>>,
-    prefetch_cache: std::collections::VecDeque<(u32, Vec<u8>)>,
+    prefetch_cache: std::collections::VecDeque<(u32, usize)>,
     presented_frame: Option<u32>,
     subtitle_epoch: u64,
     last_subtitles: String,
@@ -298,8 +298,8 @@ impl VideoProvider for DummyVideoProvider {
         &self.keyframes
     }
     fn frame_rgba(&self, frame: u32) -> Option<&[u8]> {
-        if let Some((_, buf)) = self.prefetch_cache.iter().find(|(f, _)| *f == frame) {
-            return Some(buf.as_slice());
+        if let Some(&(_, ring_idx)) = self.prefetch_cache.iter().find(|(f, _)| *f == frame) {
+            return Some(self.ring[ring_idx].as_slice());
         }
         let idx = (frame as usize) % self.ring.len();
         Some(&self.ring[idx])
@@ -316,8 +316,7 @@ impl VideoProvider for DummyVideoProvider {
             self.prefetch_cache.pop_front();
         }
         let idx = (clamped as usize) % self.ring.len();
-        self.prefetch_cache
-            .push_back((clamped, self.ring[idx].clone()));
+        self.prefetch_cache.push_back((clamped, idx));
     }
     fn seek_and_present_frame(&mut self, frame: u32) {
         let clamped = frame.min(self.frame_count.saturating_sub(1));
