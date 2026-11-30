@@ -87,14 +87,12 @@ fn scaling_n_vs_2n_srt_conversion() {
     let sample = "<i>Hello</i> &amp; <b>world</b>\n<font color=\"#00FF80\">Subtitle line</font>";
     let ev1: Vec<(AssTime, AssTime, &str)> = (0..1_000u32)
         .map(|i| {
-            #[allow(clippy::cast_possible_truncation)]
             let s = i * 100;
             (AssTime::from_cs(s), AssTime::from_cs(s + 90), sample)
         })
         .collect();
     let ev2: Vec<(AssTime, AssTime, &str)> = (0..2_000u32)
         .map(|i| {
-            #[allow(clippy::cast_possible_truncation)]
             let s = i * 100;
             (AssTime::from_cs(s), AssTime::from_cs(s + 90), sample)
         })

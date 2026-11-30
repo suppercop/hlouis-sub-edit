@@ -4,7 +4,7 @@
 //! Mirrors Aegisub 3.5.1:
 //! - `src/dialog_selected_choices.cpp` / `src/mkv_wrap.cpp` (track selection & import)
 //! - `src/subtitle_format_srt.cpp` (`SRTSubtitleFormat::ConvertTags`: `<i>`, `<b>`, `<u>`, `<s>`,
-//!   `<font color/face/size>`, HTML entities, line breaks → `\N`)
+//!   `<font color/face/size>`, legacy `{i}`/`{b}`/`{u}`/`{s}`, HTML entities, line breaks → `\N`)
 //!
 //! Never fails silently on 0-event tracks or image-based subtitles (PGS/VobSub/DVBSub); always
 //! surfaces an explicit [`ImportError`] or row-level [`TrackPickerRow::unselectable_reason`].
@@ -12,9 +12,9 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use ass_core::{AssEvent, AssTime, ScriptFile};
+use ass_core::{AssEvent, AssTime, ScriptFile, Section};
 use mkv_subs::{ExtractedTrack, MkvError, SubtitleCodec, TrackInfo, TrackType};
-use std::fmt::Write as _;
+use std::collections::HashMap;
 use std::io::{Read, Seek};
 use thiserror::Error;
 
@@ -27,6 +27,8 @@ pub enum ImportError {
         "track {track} uses image-based subtitle codec `{codec}` which cannot be imported as text"
     )]
     UnsupportedImageTrack { track: u64, codec: String },
+    #[error("track {track} uses unsupported subtitle codec `{codec}` which cannot be imported")]
+    UnsupportedTrack { track: u64, codec: String },
     #[error("track {track} contains 0 subtitle events ({reason})")]
     ZeroEventsTrack { track: u64, reason: String },
     #[error("Matroska reader error: {0}")]
@@ -36,7 +38,7 @@ pub enum ImportError {
 /// How multiple selected tracks should be imported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MultiTrackMode {
-    /// Merge all selected tracks into a single [`ScriptFile`] with a distinct style per track.
+    /// Merge all selected tracks into a single [`ScriptFile`] with distinct styles per track.
     MergeSeparateStyles,
     /// Produce one independent [`ScriptFile`] per selected track.
     SeparateScripts,
@@ -72,6 +74,7 @@ pub struct TrackPickerRow {
 #[derive(Debug, Default, Clone)]
 pub struct TrackPickerModel {
     rows: Vec<TrackPickerRow>,
+    preview_warnings: Option<Box<[Vec<String>]>>,
 }
 
 impl TrackPickerModel {
@@ -82,6 +85,92 @@ impl TrackPickerModel {
     /// the first selectable track if none is marked default).
     #[must_use]
     pub fn from_tracks(tracks: &[TrackInfo]) -> Self {
+        let mut first_default_idx: Option<usize> = None;
+        let mut first_selectable_idx: Option<usize> = None;
+
+        let build_row = |row_idx: usize,
+                         t: &TrackInfo,
+                         first_default: &mut Option<usize>,
+                         first_selectable: &mut Option<usize>|
+         -> TrackPickerRow {
+            let (codec, selectable, unselectable_reason) = match &t.subtitle_codec {
+                SubtitleCodec::Ass => (SubtitleCodec::Ass, true, None),
+                SubtitleCodec::Ssa => (SubtitleCodec::Ssa, true, None),
+                SubtitleCodec::Srt => (SubtitleCodec::Srt, true, None),
+                SubtitleCodec::WebVtt => (SubtitleCodec::WebVtt, true, None),
+                other => (other.clone(), false, unselectable_reason_for(other)),
+            };
+            if selectable {
+                if first_selectable.is_none() {
+                    *first_selectable = Some(row_idx);
+                }
+                if t.is_default && first_default.is_none() {
+                    *first_default = Some(row_idx);
+                }
+            }
+            TrackPickerRow {
+                display_index: row_idx + 1,
+                track_number: t.number,
+                codec_id: t.codec_id.clone(),
+                codec,
+                language: t.display_language().unwrap_or("eng").to_owned(),
+                name: match t.name.as_deref() {
+                    Some(s) => s.to_owned(),
+                    None => String::new(),
+                },
+                is_default: t.is_default,
+                is_forced: t.is_forced,
+                event_count: None,
+                preview_lines: Vec::new(),
+                selectable,
+                unselectable_reason,
+                selected: false,
+            }
+        };
+
+        let mut rows: Vec<TrackPickerRow> =
+            if tracks.iter().all(|t| t.track_type == TrackType::Subtitle) {
+                tracks
+                    .iter()
+                    .enumerate()
+                    .map(|(row_idx, t)| {
+                        build_row(
+                            row_idx,
+                            t,
+                            &mut first_default_idx,
+                            &mut first_selectable_idx,
+                        )
+                    })
+                    .collect()
+            } else {
+                let mut v = Vec::with_capacity(tracks.len());
+                for t in tracks {
+                    if t.track_type != TrackType::Subtitle {
+                        continue;
+                    }
+                    let row_idx = v.len();
+                    v.push(build_row(
+                        row_idx,
+                        t,
+                        &mut first_default_idx,
+                        &mut first_selectable_idx,
+                    ));
+                }
+                v
+            };
+
+        if let Some(idx) = first_default_idx.or(first_selectable_idx) {
+            rows[idx].selected = true;
+        }
+        Self {
+            rows,
+            preview_warnings: None,
+        }
+    }
+
+    /// Builds a picker model by taking ownership of `tracks` (avoiding per-track string clones).
+    #[must_use]
+    pub fn from_tracks_owned(tracks: Vec<TrackInfo>) -> Self {
         let mut rows = Vec::with_capacity(tracks.len());
         let mut first_default_idx: Option<usize> = None;
         let mut first_selectable_idx: Option<usize> = None;
@@ -91,12 +180,10 @@ impl TrackPickerModel {
                 continue;
             }
             let selectable = t.subtitle_codec.is_supported_text();
-            let unselectable_reason = match &t.subtitle_codec {
-                SubtitleCodec::UnsupportedImage(c) => Some(format!(
-                    "Image subtitles ({c}) require OCR and cannot be imported directly as text"
-                )),
-                SubtitleCodec::Other(c) => Some(format!("Unsupported subtitle codec ({c})")),
-                _ => None,
+            let unselectable_reason = if selectable {
+                None
+            } else {
+                unselectable_reason_for(&t.subtitle_codec)
             };
 
             let row_idx = rows.len();
@@ -109,13 +196,18 @@ impl TrackPickerModel {
                 }
             }
 
+            let language = t
+                .language_bcp47
+                .or(t.language)
+                .unwrap_or_else(|| "eng".to_owned());
+
             rows.push(TrackPickerRow {
                 display_index: row_idx + 1,
                 track_number: t.number,
-                codec_id: t.codec_id.clone(),
-                codec: t.subtitle_codec.clone(),
-                language: t.display_language().unwrap_or("und").to_owned(),
-                name: t.name.clone().unwrap_or_default(),
+                codec_id: t.codec_id,
+                codec: t.subtitle_codec,
+                language,
+                name: t.name.unwrap_or_default(),
                 is_default: t.is_default,
                 is_forced: t.is_forced,
                 event_count: None,
@@ -129,7 +221,10 @@ impl TrackPickerModel {
         if let Some(idx) = first_default_idx.or(first_selectable_idx) {
             rows[idx].selected = true;
         }
-        Self { rows }
+        Self {
+            rows,
+            preview_warnings: None,
+        }
     }
 
     /// All subtitle rows in container order.
@@ -143,6 +238,19 @@ impl TrackPickerModel {
     #[inline]
     pub fn rows_mut(&mut self) -> &mut [TrackPickerRow] {
         &mut self.rows
+    }
+
+    /// Warnings captured during the last [`Self::load_preview`] call for `track_number`.
+    #[must_use]
+    pub fn preview_warnings(&self, track_number: u64) -> &[String] {
+        let Some(warnings) = self.preview_warnings.as_deref() else {
+            return &[];
+        };
+        self.rows
+            .iter()
+            .position(|r| r.track_number == track_number)
+            .and_then(|pos| warnings.get(pos))
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Returns `true` if `track_number` is currently selected (0 allocations).
@@ -212,12 +320,14 @@ impl TrackPickerModel {
         out
     }
 
-    /// Populates `preview_lines` (first `max_lines` events) and updates `event_count` if the
-    /// track has fewer events than `max_lines`, using [`mkv_subs::preview_track`].
+    /// Populates `preview_lines` (first `max_lines` events, with SRT/`WebVTT`->ASS tag conversion
+    /// applied consistently with [`import_tracks`]), stores any extraction warnings in
+    /// [`Self::preview_warnings`], and updates `event_count` if the track has fewer events than
+    /// `max_lines`.
     ///
     /// # Errors
-    /// Returns [`ImportError::UnsupportedImageTrack`], [`ImportError::ZeroEventsTrack`], or
-    /// [`ImportError::Mkv`].
+    /// Returns [`ImportError::UnsupportedImageTrack`], [`ImportError::UnsupportedTrack`],
+    /// [`ImportError::ZeroEventsTrack`], or [`ImportError::Mkv`].
     pub fn load_preview<R: Read + Seek>(
         &mut self,
         reader: R,
@@ -230,23 +340,48 @@ impl TrackPickerModel {
             .position(|r| r.track_number == track_number)
             .ok_or(ImportError::Mkv(MkvError::TrackNotFound(track_number)))?;
         if !self.rows[pos].selectable {
-            return Err(ImportError::UnsupportedImageTrack {
-                track: track_number,
-                codec: self.rows[pos].codec_id.clone(),
+            return Err(match &self.rows[pos].codec {
+                SubtitleCodec::UnsupportedImage(_) => ImportError::UnsupportedImageTrack {
+                    track: track_number,
+                    codec: self.rows[pos].codec_id.clone(),
+                },
+                _ => ImportError::UnsupportedTrack {
+                    track: track_number,
+                    codec: self.rows[pos].codec_id.clone(),
+                },
             });
         }
         let extracted = mkv_subs::preview_track(reader, track_number, max_lines.max(1), None)?;
-        if extracted.event_count == 0 {
-            return Err(ImportError::ZeroEventsTrack {
-                track: track_number,
-                reason: "no subtitle blocks found during preview".to_owned(),
-            });
-        }
+        let is_text_sub = matches!(
+            extracted.track.subtitle_codec,
+            SubtitleCodec::Srt | SubtitleCodec::WebVtt
+        );
+        let strip_webvtt = extracted.track.subtitle_codec == SubtitleCodec::WebVtt;
+
         let mut lines = Vec::with_capacity(extracted.event_count.min(max_lines));
+        let mut buf = String::with_capacity(128);
         for ev in extracted.script.events().take(max_lines) {
-            lines.push(ev.text().to_owned());
+            if is_text_sub {
+                srt_text_to_ass_into_mode(ev.text(), strip_webvtt, &mut buf);
+                lines.push(buf.clone());
+            } else {
+                lines.push(ev.text().to_owned());
+            }
         }
         self.rows[pos].preview_lines = lines;
+        if !extracted.warnings.is_empty() {
+            let row_count = self.rows.len();
+            let warnings = self
+                .preview_warnings
+                .get_or_insert_with(|| vec![Vec::new(); row_count].into_boxed_slice());
+            if pos < warnings.len() {
+                warnings[pos] = extracted.warnings;
+            }
+        } else if let Some(warnings) = self.preview_warnings.as_deref_mut()
+            && pos < warnings.len()
+        {
+            warnings[pos].clear();
+        }
         if extracted.event_count < max_lines {
             self.rows[pos].event_count = Some(extracted.event_count);
         }
@@ -254,26 +389,40 @@ impl TrackPickerModel {
     }
 }
 
-/// Imports one or more selected tracks from `reader` in a single pass via `mkv-subs`.
-///
-/// Converts SRT/`WebVTT` HTML-style tags into ASS override tags and fails explicitly on empty or
-/// image-based tracks.
+#[cold]
+fn unselectable_reason_for(codec: &SubtitleCodec) -> Option<String> {
+    match codec {
+        SubtitleCodec::UnsupportedImage(c) => Some(format!(
+            "Image subtitles ({c}) require OCR and cannot be imported directly as text"
+        )),
+        SubtitleCodec::Other(c) => Some(format!("Unsupported subtitle codec ({c})")),
+        _ => None,
+    }
+}
+
+/// Imports one or more selected tracks from `reader` in a single pass via `mkv-subs`, returning
+/// both the [`ImportOutput`] and any non-fatal warnings collected from [`ExtractedTrack::warnings`].
 ///
 /// # Errors
-/// Returns [`ImportError`] if no tracks are selected, a track is an unsupported image codec, or a
+/// Returns [`ImportError`] if no tracks are selected, a track uses an unsupported codec, or a
 /// track yields 0 events.
-pub fn import_tracks<R: Read + Seek>(
+pub fn import_tracks_with_warnings<R: Read + Seek>(
     reader: R,
     track_numbers: &[u64],
     mode: MultiTrackMode,
-) -> Result<ImportOutput, ImportError> {
+) -> Result<(ImportOutput, Vec<String>), ImportError> {
     if track_numbers.is_empty() {
         return Err(ImportError::NoTracksSelected);
     }
     let mut map =
         mkv_subs::extract_tracks(reader, track_numbers, None, |_, _| {}).map_err(|e| match e {
             MkvError::UnsupportedCodec { track, codec } => {
-                ImportError::UnsupportedImageTrack { track, codec }
+                match SubtitleCodec::from_codec_id(&codec) {
+                    SubtitleCodec::UnsupportedImage(_) => {
+                        ImportError::UnsupportedImageTrack { track, codec }
+                    }
+                    _ => ImportError::UnsupportedTrack { track, codec },
+                }
             }
             MkvError::EmptyTrack { track, reason } => {
                 ImportError::ZeroEventsTrack { track, reason }
@@ -282,6 +431,7 @@ pub fn import_tracks<R: Read + Seek>(
         })?;
 
     let mut ordered: Vec<ExtractedTrack> = Vec::with_capacity(track_numbers.len());
+    let mut warnings = Vec::new();
     let mut seen_tracks = Vec::with_capacity(track_numbers.len());
     for &num in track_numbers {
         if seen_tracks.contains(&num) {
@@ -294,11 +444,8 @@ pub fn import_tracks<R: Read + Seek>(
                 reason: "track was not present in extracted output".to_owned(),
             });
         };
-        if ext.event_count == 0 {
-            return Err(ImportError::ZeroEventsTrack {
-                track: num,
-                reason: "track contained 0 subtitle events".to_owned(),
-            });
+        for w in ext.warnings.drain(..) {
+            warnings.push(format!("Track {num}: {w}"));
         }
         // Normalize SRT / `WebVTT` tags to ASS tags in place.
         if matches!(
@@ -313,12 +460,30 @@ pub fn import_tracks<R: Read + Seek>(
         ordered.push(ext);
     }
 
-    match mode {
-        MultiTrackMode::SeparateScripts => Ok(ImportOutput::Separate(
-            ordered.into_iter().map(|e| (e.track, e.script)).collect(),
-        )),
-        MultiTrackMode::MergeSeparateStyles => Ok(ImportOutput::Merged(merge_extracted(ordered))),
-    }
+    let output = match mode {
+        MultiTrackMode::SeparateScripts => {
+            ImportOutput::Separate(ordered.into_iter().map(|e| (e.track, e.script)).collect())
+        }
+        MultiTrackMode::MergeSeparateStyles => ImportOutput::Merged(merge_extracted(ordered)),
+    };
+    Ok((output, warnings))
+}
+
+/// Imports one or more selected tracks from `reader` in a single pass via `mkv-subs`.
+///
+/// Converts SRT/`WebVTT` HTML-style tags into ASS override tags and fails explicitly on empty or
+/// image-based tracks.
+///
+/// # Errors
+/// Returns [`ImportError`] if no tracks are selected, a track is an unsupported codec, or a track
+/// yields 0 events.
+pub fn import_tracks<R: Read + Seek>(
+    reader: R,
+    track_numbers: &[u64],
+    mode: MultiTrackMode,
+) -> Result<ImportOutput, ImportError> {
+    let (output, _warnings) = import_tracks_with_warnings(reader, track_numbers, mode)?;
+    Ok(output)
 }
 
 fn merge_extracted(mut tracks: Vec<ExtractedTrack>) -> ScriptFile {
@@ -328,40 +493,64 @@ fn merge_extracted(mut tracks: Vec<ExtractedTrack>) -> ScriptFile {
         return first.script;
     }
     let mut merged = ScriptFile::new_default();
-    // Preserve `[Script Info]`, `[Fonts]`, and `[Graphics]` from the first track instead of
-    // wiping resolution/color-matrix metadata on multi-track merge.
-    if let Some(first) = tracks.first() {
-        if let Some(info) = first.script.script_info() {
-            *merged.ensure_script_info_mut() = info.clone();
-        }
-        for sec in &first.script.sections {
-            if matches!(
-                sec,
-                ass_core::Section::Fonts(_) | ass_core::Section::Graphics(_)
-            ) {
+    // Preserve `[Script Info]` from the first track instead of wiping resolution/color-matrix
+    // metadata on multi-track merge.
+    if let Some(first) = tracks.first()
+        && let Some(info) = first.script.script_info()
+    {
+        *merged.ensure_script_info_mut() = info.clone();
+    }
+
+    let mut ev_idx = 0usize;
+    let mut style_idx = merged
+        .styles_section()
+        .map_or(0, ass_core::StylesSection::style_count);
+
+    for ext in tracks {
+        let track_num = ext.track.number;
+        let lang = ext.track.display_language().unwrap_or("eng");
+        let default_style_name = format!("Track{track_num}_{lang}");
+
+        // Preserve `[Fonts]` and `[Graphics]` from every merged track.
+        for sec in &ext.script.sections {
+            if matches!(sec, Section::Fonts(_) | Section::Graphics(_)) {
                 merged.sections.push(sec.clone());
             }
         }
-    }
-    let base_style_idx = merged
-        .styles_section()
-        .map_or(0, ass_core::StylesSection::style_count);
-    let mut ev_idx = 0usize;
 
-    for (offset, ext) in tracks.into_iter().enumerate() {
-        let style_idx = base_style_idx + offset;
-        let lang = ext.track.display_language().unwrap_or("und");
-        let style_name = format!("Track{}_{}", ext.track.number, lang);
-        let mut st = ext.script.styles().next().cloned().unwrap_or_default();
-        st.set_name(style_name.clone());
-        merged
-            .ensure_styles_section_mut()
-            .insert_style(style_idx, st);
+        // Preserve all styles from each track, renaming with a unique per-track prefix.
+        let mut style_rename_map: HashMap<String, String> = HashMap::new();
+        let mut first_renamed: Option<String> = None;
+        for st in ext.script.styles() {
+            let orig_name = st.name().to_owned();
+            let new_name = format!("Track{track_num}_{orig_name}");
+            let mut cloned_st = st.clone();
+            cloned_st.set_name(new_name.clone());
+            merged
+                .ensure_styles_section_mut()
+                .insert_style(style_idx, cloned_st);
+            style_idx += 1;
+            if first_renamed.is_none() {
+                first_renamed = Some(new_name.clone());
+            }
+            style_rename_map.insert(orig_name, new_name);
+        }
+        if first_renamed.is_none() {
+            let mut st = ass_core::AssStyle::default();
+            st.set_name(default_style_name.clone());
+            merged
+                .ensure_styles_section_mut()
+                .insert_style(style_idx, st);
+            style_idx += 1;
+            first_renamed = Some(default_style_name);
+        }
+        let fallback_style = first_renamed.unwrap_or_default();
 
         let ev_sec = merged.ensure_events_section_mut();
         for ev in ext.script.events() {
             let mut cloned = ev.clone();
-            cloned.set_style(style_name.clone());
+            let mapped_style = style_rename_map.get(ev.style()).unwrap_or(&fallback_style);
+            cloned.set_style(mapped_style.clone());
             ev_sec.insert_event(ev_idx, cloned);
             ev_idx += 1;
         }
@@ -385,7 +574,7 @@ fn normalize_script_srt_tags(script: &mut ScriptFile, strip_webvtt: bool) {
 }
 
 /// Converts a slice of `(start, end, raw_srt_text)` entries into an ASS [`ScriptFile`] in one
-/// pass (reusing an internal scratch buffer for minimal allocations).
+/// pass.
 #[must_use]
 pub fn convert_srt_events_to_ass(
     events: &[(AssTime, AssTime, &str)],
@@ -394,10 +583,10 @@ pub fn convert_srt_events_to_ass(
     let mut script = ScriptFile::new_default();
     let ev_sec = script.ensure_events_section_mut();
     ev_sec.reserve_entries(events.len());
-    let mut buf = String::with_capacity(256);
     for &(start, end, raw_text) in events {
-        srt_text_to_ass_into(raw_text, &mut buf);
-        let mut ev = AssEvent::dialogue(start, end, buf.as_str());
+        let mut text = String::with_capacity(raw_text.len());
+        srt_text_to_ass_append_mode(raw_text, true, &mut text);
+        let mut ev = AssEvent::dialogue(start, end, text);
         if style_name != "Default" {
             ev.set_style(style_name);
         }
@@ -410,23 +599,241 @@ pub fn convert_srt_events_to_ass(
 /// `out`'s capacity for **0 heap allocations** in steady state).
 ///
 /// Mirrors Aegisub 3.5.1 `src/subtitle_format_srt.cpp` (`SRTSubtitleFormat::ConvertTags`):
-/// - `<i>`/`</i>` → `{\i1}`/`{\i0}`, `<b>`/`</b>` → `{\b1}`/`{\b0}`,
-///   `<u>`/`</u>` → `{\u1}`/`{\u0}`, `<s>`/`</s>` → `{\s1}`/`{\s0}`
-/// - `<font color="#RRGGBB" face="..." size="...">` → `{\c&HBBGGRR&\fn...\fs...}`, `</font>` → `{\r}`
-/// - HTML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&nbsp;`, `&#NNN;`, `&#xHHH;`)
+/// - `<i>`/`</i>`, `{i}`/`{/i}` → `{\i1}`/`{\i0}` (and `<b>`, `<u>`, `<s>`, `<strike>`)
+/// - `<font color="..." face="..." size="...">` with a tag stack so `</font>` restores only `<font>`
+///   attributes (preserving outer `{\i1}`/`{\b1}`/etc.)
+/// - HTML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&nbsp;` → `\h`, `&#NNN;`, `&#xHHH;`)
 /// - `\r\n` / `\n` → `\N`
-#[allow(clippy::too_many_lines)]
 pub fn srt_text_to_ass_into(input: &str, out: &mut String) {
     srt_text_to_ass_into_mode(input, true, out);
 }
 
-#[allow(clippy::too_many_lines)]
+/// 256-byte LUT marking bytes that require special handling in SRT->ASS conversion.
+const SPECIAL_BYTE_LUT: [bool; 256] = {
+    let mut lut = [false; 256];
+    lut[b'\r' as usize] = true;
+    lut[b'\n' as usize] = true;
+    lut[b'<' as usize] = true;
+    lut[b'&' as usize] = true;
+    lut[b'{' as usize] = true;
+    lut
+};
+
+#[inline]
+const fn has_zero_byte(x: u64) -> u64 {
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
+}
+
+#[inline]
+fn find_next_special(bytes: &[u8], mut i: usize) -> usize {
+    let len = bytes.len();
+    while i + 8 <= len {
+        let Ok(chunk): Result<[u8; 8], _> = bytes[i..i + 8].try_into() else {
+            break;
+        };
+        let w = u64::from_le_bytes(chunk);
+        let m = has_zero_byte(w ^ 0x0A0A_0A0A_0A0A_0A0A)
+            | has_zero_byte(w ^ 0x0D0D_0D0D_0D0D_0D0D)
+            | has_zero_byte(w ^ 0x3C3C_3C3C_3C3C_3C3C)
+            | has_zero_byte(w ^ 0x2626_2626_2626_2626)
+            | has_zero_byte(w ^ 0x7B7B_7B7B_7B7B_7B7B);
+        if m != 0 {
+            return i + (m.trailing_zeros() as usize >> 3);
+        }
+        i += 8;
+    }
+    while i < len && !SPECIAL_BYTE_LUT[usize::from(bytes[i])] {
+        i += 1;
+    }
+    i
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct FontState<'a> {
+    /// Packed `0x01_RR_GG_BB`, or `0` for none.
+    color: u32,
+    /// Font size (> 0), or `0` for none.
+    size: u32,
+    face: Option<&'a str>,
+}
+
+impl FontState<'_> {
+    #[inline]
+    const fn pack_color((r, g, b): (u8, u8, u8)) -> u32 {
+        0x0100_0000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+    }
+
+    #[inline]
+    const fn unpack_color(c: u32) -> Option<(u8, u8, u8)> {
+        if c == 0 {
+            None
+        } else {
+            Some((
+                ((c >> 16) & 0xFF) as u8,
+                ((c >> 8) & 0xFF) as u8,
+                (c & 0xFF) as u8,
+            ))
+        }
+    }
+}
+
+const MAX_FONT_STACK: usize = 16;
+
+#[derive(Default)]
+struct StyleStack {
+    italic: u16,
+    bold: u16,
+    underline: u16,
+    strike: u16,
+}
+
+impl StyleStack {
+    #[inline]
+    fn open_style(&mut self, kind: u8, out: &mut String) {
+        let (depth, tag) = match kind {
+            b'i' => (&mut self.italic, r"{\i1}"),
+            b'b' => (&mut self.bold, r"{\b1}"),
+            b'u' => (&mut self.underline, r"{\u1}"),
+            _ => (&mut self.strike, r"{\s1}"),
+        };
+        if *depth == 0 {
+            out.push_str(tag);
+        }
+        *depth = depth.saturating_add(1);
+    }
+
+    #[inline]
+    fn close_style(&mut self, kind: u8, out: &mut String) {
+        let (depth, tag) = match kind {
+            b'i' => (&mut self.italic, r"{\i0}"),
+            b'b' => (&mut self.bold, r"{\b0}"),
+            b'u' => (&mut self.underline, r"{\u0}"),
+            _ => (&mut self.strike, r"{\s0}"),
+        };
+        if *depth > 0 {
+            *depth -= 1;
+            if *depth == 0 {
+                out.push_str(tag);
+            }
+        }
+    }
+}
+
+struct FontStack<'a> {
+    cur: FontState<'a>,
+    stack: [FontState<'a>; MAX_FONT_STACK],
+    depth: usize,
+}
+
+impl<'a> FontStack<'a> {
+    const fn new() -> Self {
+        let empty = FontState {
+            color: 0,
+            size: 0,
+            face: None,
+        };
+        Self {
+            cur: empty,
+            stack: [empty; MAX_FONT_STACK],
+            depth: 0,
+        }
+    }
+
+    fn open_font(&mut self, attrs: &'a str, out: &mut String) {
+        if self.depth < MAX_FONT_STACK {
+            self.stack[self.depth] = self.cur;
+            self.depth += 1;
+        }
+        let parsed = parse_font_attrs(attrs);
+        let start_len = out.len();
+        out.push('{');
+        if let Some(c) = FontState::unpack_color(parsed.color) {
+            self.cur.color = parsed.color;
+            push_ass_color(c, out);
+        }
+        if let Some(f) = parsed.face {
+            self.cur.face = Some(f);
+            push_ass_face(f, out);
+        }
+        if parsed.size != 0 {
+            self.cur.size = parsed.size;
+            out.push_str(r"\fs");
+            push_u32_decimal(parsed.size, out);
+        }
+        if out.len() == start_len + 1 {
+            out.truncate(start_len);
+        } else {
+            out.push('}');
+        }
+    }
+
+    fn close_font(&mut self, out: &mut String) {
+        if self.depth == 0 {
+            return;
+        }
+        self.depth -= 1;
+        let prev = self.stack[self.depth];
+        let cur = self.cur;
+        self.cur = prev;
+
+        if cur == prev {
+            return;
+        }
+        let start_len = out.len();
+        out.push('{');
+        if cur.color != prev.color {
+            if let Some(c) = FontState::unpack_color(prev.color) {
+                push_ass_color(c, out);
+            } else {
+                out.push_str(r"\c&");
+            }
+        }
+        if cur.face != prev.face {
+            if let Some(f) = prev.face {
+                push_ass_face(f, out);
+            } else {
+                out.push_str(r"\fn");
+            }
+        }
+        if cur.size != prev.size {
+            if prev.size != 0 {
+                out.push_str(r"\fs");
+                push_u32_decimal(prev.size, out);
+            } else {
+                out.push_str(r"\fs");
+            }
+        }
+        if out.len() == start_len + 1 {
+            out.truncate(start_len);
+        } else {
+            out.push('}');
+        }
+    }
+}
+
+#[inline]
 fn srt_text_to_ass_into_mode(input: &str, strip_webvtt: bool, out: &mut String) {
     out.clear();
     out.reserve(input.len());
+    srt_text_to_ass_append_mode(input, strip_webvtt, out);
+}
+
+fn srt_text_to_ass_append_mode(input: &str, strip_webvtt: bool, out: &mut String) {
     let bytes = input.as_bytes();
     let len = bytes.len();
-    let mut i = 0usize;
+
+    let first = find_next_special(bytes, 0);
+    if first == len {
+        out.push_str(input);
+        return;
+    }
+    if first > 0 {
+        out.push_str(&input[..first]);
+    }
+
+    let mut style_stack: Option<StyleStack> = None;
+    let mut font_stack: Option<FontStack<'_>> = None;
+    let mut i = first;
 
     while i < len {
         match bytes[i] {
@@ -446,7 +853,8 @@ fn srt_text_to_ass_into_mode(input: &str, strip_webvtt: bool, out: &mut String) 
                 if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'>') {
                     let tag = &input[i + 1..i + 1 + rel_end];
                     let trimmed = tag.trim();
-                    if emit_html_tag_as_ass(trimmed, out) {
+                    let styles = style_stack.get_or_insert_with(StyleStack::default);
+                    if emit_html_tag_as_ass(trimmed, styles, &mut font_stack, out) {
                         i += rel_end + 2;
                         continue;
                     }
@@ -459,9 +867,24 @@ fn srt_text_to_ass_into_mode(input: &str, strip_webvtt: bool, out: &mut String) 
                 out.push('<');
                 i += 1;
             }
+            b'{' => {
+                if let Some(rel_end) = bytes[i + 1..].iter().take(8).position(|&b| b == b'}') {
+                    let inner = input[i + 1..i + 1 + rel_end].trim();
+                    let styles = style_stack.get_or_insert_with(StyleStack::default);
+                    if emit_legacy_brace_tag(inner, styles, out) {
+                        i += rel_end + 2;
+                        continue;
+                    }
+                }
+                out.push('{');
+                i += 1;
+            }
             b'&' => {
-                if let Some((ch, consumed)) = decode_html_entity(&input[i..]) {
-                    out.push(ch);
+                if let Some((ent, consumed)) = decode_html_entity(&input[i..]) {
+                    match ent {
+                        EntityValue::Char(ch) => out.push(ch),
+                        EntityValue::Str(s) => out.push_str(s),
+                    }
                     i += consumed;
                     continue;
                 }
@@ -470,35 +893,48 @@ fn srt_text_to_ass_into_mode(input: &str, strip_webvtt: bool, out: &mut String) 
             }
             _ => {
                 let start = i;
-                i += 1;
-                while i < len && !matches!(bytes[i], b'\r' | b'\n' | b'<' | b'&') {
-                    i += 1;
-                }
-                out.push_str(&input[start..i]);
+                let next = find_next_special(bytes, i + 1);
+                out.push_str(&input[start..next]);
+                i = next;
             }
         }
     }
 }
 
 #[inline]
-fn emit_html_tag_as_ass(tag: &str, out: &mut String) -> bool {
+fn emit_legacy_brace_tag(inner: &str, stack: &mut StyleStack, out: &mut String) -> bool {
+    let b = inner.as_bytes();
+    match b.len() {
+        1 => match b[0] | 0x20 {
+            k @ (b'i' | b'b' | b'u' | b's') => {
+                stack.open_style(k, out);
+                true
+            }
+            _ => false,
+        },
+        2 if b[0] == b'/' => match b[1] | 0x20 {
+            k @ (b'i' | b'b' | b'u' | b's') => {
+                stack.close_style(k, out);
+                true
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+#[inline]
+fn emit_html_tag_as_ass<'a>(
+    tag: &'a str,
+    styles: &mut StyleStack,
+    fonts: &mut Option<FontStack<'a>>,
+    out: &mut String,
+) -> bool {
     let b = tag.as_bytes();
     match b.len() {
         1 => match b[0] | 0x20 {
-            b'i' => {
-                out.push_str(r"{\i1}");
-                return true;
-            }
-            b'b' => {
-                out.push_str(r"{\b1}");
-                return true;
-            }
-            b'u' => {
-                out.push_str(r"{\u1}");
-                return true;
-            }
-            b's' => {
-                out.push_str(r"{\s1}");
+            k @ (b'i' | b'b' | b'u' | b's') => {
+                styles.open_style(k, out);
                 return true;
             }
             _ => return false,
@@ -506,20 +942,8 @@ fn emit_html_tag_as_ass(tag: &str, out: &mut String) -> bool {
         2 => {
             if b[0] == b'/' {
                 match b[1] | 0x20 {
-                    b'i' => {
-                        out.push_str(r"{\i0}");
-                        return true;
-                    }
-                    b'b' => {
-                        out.push_str(r"{\b0}");
-                        return true;
-                    }
-                    b'u' => {
-                        out.push_str(r"{\u0}");
-                        return true;
-                    }
-                    b's' => {
-                        out.push_str(r"{\s0}");
+                    k @ (b'i' | b'b' | b'u' | b's') => {
+                        styles.close_style(k, out);
                         return true;
                     }
                     _ => return false,
@@ -539,15 +963,17 @@ fn emit_html_tag_as_ass(tag: &str, out: &mut String) -> bool {
             return false;
         }
         5 if tag.eq_ignore_ascii_case("/font") => {
-            out.push_str(r"{\r}");
+            if let Some(f) = fonts.as_mut() {
+                f.close_font(out);
+            }
             return true;
         }
         6 if tag.eq_ignore_ascii_case("strike") => {
-            out.push_str(r"{\s1}");
+            styles.open_style(b's', out);
             return true;
         }
         7 if tag.eq_ignore_ascii_case("/strike") => {
-            out.push_str(r"{\s0}");
+            styles.close_style(b's', out);
             return true;
         }
         _ => {}
@@ -557,43 +983,93 @@ fn emit_html_tag_as_ass(tag: &str, out: &mut String) -> bool {
         && b.get(4).is_none_or(u8::is_ascii_whitespace)
     {
         let rest = tag[4..].trim();
-        if rest.is_empty() {
-            return true;
-        }
-        let start_len = out.len();
-        out.push('{');
-        parse_font_attrs(rest, out);
-        if out.len() == start_len + 1 {
-            out.truncate(start_len);
-        } else {
-            out.push('}');
-        }
+        fonts
+            .get_or_insert_with(FontStack::new)
+            .open_font(rest, out);
         return true;
     }
     false
 }
 
-fn parse_font_attrs(mut s: &str, out: &mut String) {
+#[inline]
+fn push_ass_color((r, g, b): (u8, u8, u8), out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    out.push_str(r"\c&H");
+    out.push(char::from(HEX[usize::from(b >> 4)]));
+    out.push(char::from(HEX[usize::from(b & 0x0F)]));
+    out.push(char::from(HEX[usize::from(g >> 4)]));
+    out.push(char::from(HEX[usize::from(g & 0x0F)]));
+    out.push(char::from(HEX[usize::from(r >> 4)]));
+    out.push(char::from(HEX[usize::from(r & 0x0F)]));
+    out.push('&');
+}
+
+fn push_ass_face(face: &str, out: &mut String) {
+    out.push_str(r"\fn");
+    if face.bytes().any(|b| b == b'}' || b == b'\\') {
+        for ch in face.chars() {
+            if ch != '}' && ch != '\\' {
+                out.push(ch);
+            }
+        }
+    } else {
+        out.push_str(face);
+    }
+}
+
+fn push_u32_decimal(mut n: u32, out: &mut String) {
+    if n == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 10];
+    let mut idx = buf.len();
+    while n > 0 {
+        idx -= 1;
+        buf[idx] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[idx..]) {
+        out.push_str(s);
+    }
+}
+
+fn parse_font_attrs(mut s: &str) -> FontState<'_> {
+    let mut state = FontState::default();
     while !s.is_empty() {
         s = s.trim_start();
-        let Some(eq) = s.find('=') else {
+        if s.is_empty() {
+            break;
+        }
+        // Scan attribute name up to ASCII whitespace or '=' so valueless attributes don't swallow the next key=val.
+        let tok_end = s
+            .as_bytes()
+            .iter()
+            .position(|&b| b == b'=' || b.is_ascii_whitespace());
+        let Some(delim_idx) = tok_end else {
             break;
         };
-        let key = s[..eq].trim();
-        s = s[eq + 1..].trim_start();
+        let key = s[..delim_idx].trim();
+        let after_key = s[delim_idx..].trim_start();
+        let Some(after_eq) = after_key.strip_prefix('=') else {
+            // Valueless attribute: skip token and continue.
+            s = after_key;
+            continue;
+        };
+        s = after_eq.trim_start();
         let (val, rest) = if let Some(after_q) = s.strip_prefix('"') {
-            if let Some(end_q) = after_q.find('"') {
+            if let Some(end_q) = after_q.as_bytes().iter().position(|&b| b == b'"') {
                 (&after_q[..end_q], &after_q[end_q + 1..])
             } else {
                 (after_q, "")
             }
         } else if let Some(after_q) = s.strip_prefix('\'') {
-            if let Some(end_q) = after_q.find('\'') {
+            if let Some(end_q) = after_q.as_bytes().iter().position(|&b| b == b'\'') {
                 (&after_q[..end_q], &after_q[end_q + 1..])
             } else {
                 (after_q, "")
             }
-        } else if let Some(sp) = s.find(char::is_whitespace) {
+        } else if let Some(sp) = s.as_bytes().iter().position(u8::is_ascii_whitespace) {
             (&s[..sp], &s[sp + 1..])
         } else {
             (s, "")
@@ -601,45 +1077,63 @@ fn parse_font_attrs(mut s: &str, out: &mut String) {
         s = rest;
 
         if key.eq_ignore_ascii_case("color") {
-            if let Some((r, g, b)) = parse_html_color(val) {
-                const HEX: &[u8; 16] = b"0123456789ABCDEF";
-                let buf = [
-                    b'\\',
-                    b'c',
-                    b'&',
-                    b'H',
-                    HEX[usize::from(b >> 4)],
-                    HEX[usize::from(b & 0x0F)],
-                    HEX[usize::from(g >> 4)],
-                    HEX[usize::from(g & 0x0F)],
-                    HEX[usize::from(r >> 4)],
-                    HEX[usize::from(r & 0x0F)],
-                    b'&',
-                ];
-                if let Ok(s) = std::str::from_utf8(&buf) {
-                    out.push_str(s);
-                }
+            if let Some(c) = parse_html_color(val) {
+                state.color = FontState::pack_color(c);
             }
         } else if key.eq_ignore_ascii_case("face") {
-            if !val.is_empty() {
-                out.push_str(r"\fn");
-                out.push_str(val);
+            let trimmed_face = val.trim();
+            if !trimmed_face.is_empty() {
+                state.face = Some(trimmed_face);
             }
         } else if key.eq_ignore_ascii_case("size")
-            && let Ok(sz) = val.trim().parse::<u32>()
+            && let Some(sz) = parse_font_size(val)
         {
-            let _ = write!(out, r"\fs{sz}");
+            state.size = sz;
         }
     }
+    state
 }
+
+fn parse_font_size(val: &str) -> Option<u32> {
+    let mut v = val.trim();
+    if v.len() >= 2 && v[v.len() - 2..].eq_ignore_ascii_case("px") {
+        v = v[..v.len() - 2].trim_end();
+    }
+    if v.starts_with('+') || v.starts_with('-') {
+        let delta = v.parse::<i32>().ok()?;
+        let computed = (20i32.saturating_add(delta.saturating_mul(4))).clamp(1, 400);
+        return u32::try_from(computed).ok();
+    }
+    v.parse::<u32>().ok().filter(|&n| n > 0)
+}
+
+const HEX_NIBBLE_LUT: [i8; 256] = {
+    let mut lut = [-1i8; 256];
+    let mut c = b'0';
+    while c <= b'9' {
+        lut[c as usize] = (c - b'0').cast_signed();
+        c += 1;
+    }
+    let mut c = b'a';
+    while c <= b'f' {
+        lut[c as usize] = (c - b'a' + 10).cast_signed();
+        c += 1;
+    }
+    let mut c = b'A';
+    while c <= b'F' {
+        lut[c as usize] = (c - b'A' + 10).cast_signed();
+        c += 1;
+    }
+    lut
+};
 
 #[inline]
 const fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
+    let v = HEX_NIBBLE_LUT[b as usize];
+    if v >= 0 {
+        Some(v.cast_unsigned())
+    } else {
+        None
     }
 }
 
@@ -661,7 +1155,24 @@ fn parse_html_color(val: &str) -> Option<(u8, u8, u8)> {
             let b = hex_nibble(hb[2])? * 17;
             return Some((r, g, b));
         }
+        return None;
     }
+    // Bare 6-digit hex without `#`
+    if v.len() == 6 && v.is_ascii() {
+        let hb = v.as_bytes();
+        if let (Some(r0), Some(r1), Some(g0), Some(g1), Some(b0), Some(b1)) = (
+            hex_nibble(hb[0]),
+            hex_nibble(hb[1]),
+            hex_nibble(hb[2]),
+            hex_nibble(hb[3]),
+            hex_nibble(hb[4]),
+            hex_nibble(hb[5]),
+        ) {
+            return Some(((r0 << 4) | r1, (g0 << 4) | g1, (b0 << 4) | b1));
+        }
+    }
+
+    // Standard CSS1 / HTML4 named colors (case-insensitive)
     if v.eq_ignore_ascii_case("white") {
         Some((255, 255, 255))
     } else if v.eq_ignore_ascii_case("black") {
@@ -670,14 +1181,32 @@ fn parse_html_color(val: &str) -> Option<(u8, u8, u8)> {
         Some((255, 0, 0))
     } else if v.eq_ignore_ascii_case("green") {
         Some((0, 128, 0))
+    } else if v.eq_ignore_ascii_case("lime") {
+        Some((0, 255, 0))
     } else if v.eq_ignore_ascii_case("blue") {
         Some((0, 0, 255))
     } else if v.eq_ignore_ascii_case("yellow") {
         Some((255, 255, 0))
-    } else if v.eq_ignore_ascii_case("cyan") {
+    } else if v.eq_ignore_ascii_case("cyan") || v.eq_ignore_ascii_case("aqua") {
         Some((0, 255, 255))
-    } else if v.eq_ignore_ascii_case("magenta") {
+    } else if v.eq_ignore_ascii_case("magenta") || v.eq_ignore_ascii_case("fuchsia") {
         Some((255, 0, 255))
+    } else if v.eq_ignore_ascii_case("gray") || v.eq_ignore_ascii_case("grey") {
+        Some((128, 128, 128))
+    } else if v.eq_ignore_ascii_case("silver") {
+        Some((192, 192, 192))
+    } else if v.eq_ignore_ascii_case("maroon") {
+        Some((128, 0, 0))
+    } else if v.eq_ignore_ascii_case("navy") {
+        Some((0, 0, 128))
+    } else if v.eq_ignore_ascii_case("olive") {
+        Some((128, 128, 0))
+    } else if v.eq_ignore_ascii_case("purple") {
+        Some((128, 0, 128))
+    } else if v.eq_ignore_ascii_case("teal") {
+        Some((0, 128, 128))
+    } else if v.eq_ignore_ascii_case("orange") {
+        Some((255, 165, 0))
     } else {
         None
     }
@@ -699,28 +1228,39 @@ fn is_webvtt_tag(tag: &str) -> bool {
         || tag == "/lang"
 }
 
-fn decode_html_entity(s: &str) -> Option<(char, usize)> {
+enum EntityValue {
+    Char(char),
+    Str(&'static str),
+}
+
+fn decode_html_entity(s: &str) -> Option<(EntityValue, usize)> {
     let semi = s.as_bytes().iter().take(12).position(|&b| b == b';')?;
     let body = &s[1..semi];
-    let ch = match body {
-        "amp" => '&',
-        "lt" => '<',
-        "gt" => '>',
-        "quot" => '"',
-        "apos" => '\'',
-        "nbsp" => ' ',
+    let bb = body.as_bytes();
+    let val = match bb.len() {
+        2 if bb.eq_ignore_ascii_case(b"lt") => EntityValue::Char('<'),
+        2 if bb.eq_ignore_ascii_case(b"gt") => EntityValue::Char('>'),
+        3 if bb.eq_ignore_ascii_case(b"amp") => EntityValue::Char('&'),
+        4 if bb.eq_ignore_ascii_case(b"quot") => EntityValue::Char('"'),
+        4 if bb.eq_ignore_ascii_case(b"apos") => EntityValue::Char('\''),
+        4 if bb.eq_ignore_ascii_case(b"nbsp") => EntityValue::Str(r"\h"),
         _ => {
-            if let Some(hex) = body.strip_prefix("#x").or_else(|| body.strip_prefix("#X")) {
-                let code = u32::from_str_radix(hex, 16).ok()?;
-                char::from_u32(code)?
-            } else {
-                let dec = body.strip_prefix('#')?;
-                let code = dec.parse::<u32>().ok()?;
-                char::from_u32(code)?
+            let code =
+                if let Some(hex) = body.strip_prefix("#x").or_else(|| body.strip_prefix("#X")) {
+                    u32::from_str_radix(hex, 16).ok()?
+                } else {
+                    let dec = body.strip_prefix('#')?;
+                    dec.parse::<u32>().ok()?
+                };
+            match code {
+                0 => return None,
+                10 => EntityValue::Str(r"\N"),
+                13 => EntityValue::Str(""),
+                _ => EntityValue::Char(char::from_u32(code)?),
             }
         }
     };
-    Some((ch, semi + 1))
+    Some((val, semi + 1))
 }
 
 #[cfg(test)]
@@ -772,7 +1312,7 @@ mod tests {
         );
         assert_eq!(
             out,
-            r"{\i1}Hello{\i0} & {\b1}world{\b0}\N{\c&H0080FF&\fnArial\fs48}Line 2 <ok>{\r}"
+            r"{\i1}Hello{\i0} & {\b1}world{\b0}\N{\c&H0080FF&\fnArial\fs48}Line 2 <ok>{\c&\fn\fs}"
         );
     }
 

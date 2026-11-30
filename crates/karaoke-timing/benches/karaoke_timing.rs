@@ -34,6 +34,31 @@ fn bench_karaoke_timing(c: &mut Criterion) {
             black_box(cmd);
         });
     });
+
+    c.bench_function("karaoke_timing_from_event_200_syllables", |b| {
+        b.iter(|| {
+            let c = KaraokeTimingController::from_event(0, black_box(&ev));
+            black_box(c.syllable_count());
+        });
+    });
+
+    c.bench_function("karaoke_timing_drag_no_snap_200_syllables", |b| {
+        let mut t = 14_950i64;
+        b.iter(|| {
+            t = if t > 15_050 { 14_950 } else { t + 10 };
+            let res = ctrl.update_drag_boundary(black_box(t), &[], 0, true);
+            black_box(res);
+        });
+    });
+
+    c.bench_function("karaoke_timing_split_and_join_200_syllables", |b| {
+        b.iter(|| {
+            let mut c = ctrl.clone();
+            let _ = c.split_at(100, 1);
+            let _ = c.join_range(100, 101);
+            black_box(c.syllable_count());
+        });
+    });
 }
 
 criterion_group!(benches, bench_karaoke_timing);

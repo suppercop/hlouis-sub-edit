@@ -1,6 +1,6 @@
 //! Native Rust implementations of the two `HLouis` Aegisub Lua macros:
-//! 1. **Select by Style** (`"Chọn dòng theo Style"`): quick single-key select + full multi-style
-//!    dialog model with missing-style detection and set/add/subtract/intersect actions.
+//! 1. **Select by Style** (`"Chọn dòng theo Style"`): quick single-key select + style-count
+//!    summaries with missing-style detection.
 //! 2. **Clean Whitespace & Redundant Line Breaks** (`"HLouis · Dọn khoảng trắng"`): single-pass,
 //!    zero-regex cleaner with `\p1+` drawing-segment awareness, Unicode space handling, dry-run
 //!    diff preview, and zero allocation for unchanged lines (< 40 ms on 200,000 lines).
@@ -8,9 +8,8 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use ass_core::{EditCommand, EventKind, ScriptFile};
-use ass_tools::SelectionAction;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use ass_core::{AssEvent, EditCommand, EventEntry, EventKind, ScriptFile};
+use std::collections::{BTreeSet, HashMap};
 
 // ===========================================================================
 // 1. Select by Style ("Chọn dòng theo Style")
@@ -45,11 +44,54 @@ pub struct QuickSelectReport {
     pub message_vi: String,
 }
 
+fn collect_matching_style_indices(
+    events_sec: &ass_core::EventsSection,
+    target_style: &str,
+    include_comments: bool,
+    out: &mut Vec<usize>,
+) {
+    out.clear();
+    let entries = events_sec.entries();
+    let all_events_only = entries.len() == events_sec.event_count();
+    if include_comments {
+        if all_events_only {
+            for (idx, entry) in entries.iter().enumerate() {
+                if let EventEntry::Event(ev) = entry
+                    && ev.style() == target_style
+                {
+                    out.push(idx);
+                }
+            }
+        } else {
+            for (idx, ev) in events_sec.events().enumerate() {
+                if ev.style() == target_style {
+                    out.push(idx);
+                }
+            }
+        }
+    } else if all_events_only {
+        for (idx, entry) in entries.iter().enumerate() {
+            if let EventEntry::Event(ev) = entry
+                && ev.kind() == EventKind::Dialogue
+                && ev.style() == target_style
+            {
+                out.push(idx);
+            }
+        }
+    } else {
+        for (idx, ev) in events_sec.events().enumerate() {
+            if ev.kind() == EventKind::Dialogue && ev.style() == target_style {
+                out.push(idx);
+            }
+        }
+    }
+}
+
 /// Quick Select by Style: selects every `Dialogue` (and optionally `Comment`) line whose style
 /// equals the active line's style, keeping `active_line`.
 ///
-/// Never performs a silent no-op if `active_line` is out of range or is a `Comment` line;
-/// reports the condition explicitly in `message_en` / `message_vi`.
+/// Never performs a silent no-op if `active_line` is out of range or is a `Comment` line when
+/// `include_comments == false`; reports the condition explicitly in `message_en` / `message_vi`.
 #[must_use]
 pub fn quick_select_by_style(
     script: &ScriptFile,
@@ -76,7 +118,7 @@ pub fn quick_select_by_style(
             message_vi: format!("Dòng hiện tại {active_line} nằm ngoài phạm vi."),
         };
     };
-    if active_ev.kind() != EventKind::Dialogue {
+    if !include_comments && active_ev.kind() != EventKind::Dialogue {
         return QuickSelectReport {
             matched_style: None,
             selection: Vec::new(),
@@ -88,12 +130,8 @@ pub fn quick_select_by_style(
     }
 
     let target_style = active_ev.style();
-    let mut selection = Vec::with_capacity(64);
-    for (idx, ev) in events_sec.events().enumerate() {
-        if (include_comments || ev.kind() == EventKind::Dialogue) && ev.style() == target_style {
-            selection.push(idx);
-        }
-    }
+    let mut selection = Vec::with_capacity(events_sec.event_count());
+    collect_matching_style_indices(events_sec, target_style, include_comments, &mut selection);
     let count = selection.len();
     let style_owned = target_style.to_owned();
     QuickSelectReport {
@@ -107,7 +145,8 @@ pub fn quick_select_by_style(
 }
 
 /// Writes quick-select matching indices into a caller-provided buffer (0 heap allocations once
-/// `out` has capacity). Returns `None` if `active_line` is not a dialogue line.
+/// `out` has capacity). Returns `None` if `active_line` is out of range or is a `Comment` when
+/// `include_comments == false`.
 pub fn quick_select_by_style_into(
     script: &ScriptFile,
     active_line: usize,
@@ -117,16 +156,32 @@ pub fn quick_select_by_style_into(
     out.clear();
     let events_sec = script.events_section()?;
     let active_ev = events_sec.get_event(active_line)?;
-    if active_ev.kind() != EventKind::Dialogue {
+    if !include_comments && active_ev.kind() != EventKind::Dialogue {
         return None;
     }
-    let target_style = active_ev.style();
-    for (idx, ev) in events_sec.events().enumerate() {
-        if (include_comments || ev.kind() == EventKind::Dialogue) && ev.style() == target_style {
-            out.push(idx);
-        }
-    }
+    collect_matching_style_indices(events_sec, active_ev.style(), include_comments, out);
     Some(out.len())
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_style_miss<'a>(
+    st_name: &'a str,
+    entries: &mut Vec<StyleCountEntry>,
+    index_by_name: &mut HashMap<&'a str, usize>,
+) -> usize {
+    if let Some(&existing) = index_by_name.get(st_name) {
+        return existing;
+    }
+    let new_idx = entries.len();
+    index_by_name.insert(st_name, new_idx);
+    entries.push(StyleCountEntry {
+        name: st_name.to_owned(),
+        dialogue_count: 0,
+        comment_count: 0,
+        is_missing_from_styles: true,
+    });
+    new_idx
 }
 
 /// Builds the full list of styles defined in `[V4+ Styles]` PLUS any styles referenced only by
@@ -135,8 +190,8 @@ pub fn quick_select_by_style_into(
 /// Runs in O(N) (< 3 ms on 200,000 lines).
 #[must_use]
 pub fn build_style_counts(script: &ScriptFile) -> Vec<StyleCountEntry> {
-    let mut entries: Vec<StyleCountEntry> = Vec::with_capacity(32);
-    let mut index_by_name: HashMap<&str, usize> = HashMap::with_capacity(32);
+    let mut entries: Vec<StyleCountEntry> = Vec::with_capacity(16);
+    let mut index_by_name: HashMap<&str, usize> = HashMap::with_capacity(16);
 
     for st in script.styles() {
         let name = st.name();
@@ -153,131 +208,73 @@ pub fn build_style_counts(script: &ScriptFile) -> Vec<StyleCountEntry> {
     }
 
     if let Some(ev_sec) = script.events_section() {
-        // Tiny 2-slot MRU cache avoids hashing on 99%+ of events (e.g. alternating dialogue/sign).
-        let mut cache0: (&str, usize) = ("", usize::MAX);
-        let mut cache1: (&str, usize) = ("", usize::MAX);
-        for ev in ev_sec.events() {
-            let st_name = ev.style();
-            let idx = if cache0.1 != usize::MAX && st_name == cache0.0 {
-                cache0.1
-            } else if cache1.1 != usize::MAX && st_name == cache1.0 {
-                std::mem::swap(&mut cache0, &mut cache1);
-                cache0.1
-            } else {
-                let resolved = if let Some(&existing) = index_by_name.get(st_name) {
-                    existing
+        // 2-slot cache with register-local dialogue counters and cold miss path avoids
+        // HashMap lookups, mem::swap thrashing, and register spills on alternating styles.
+        let mut c0_name: &str = "";
+        let mut c0_idx: usize = usize::MAX;
+        let mut c0_dlg: usize = 0;
+
+        let mut c1_name: &str = "";
+        let mut c1_idx: usize = usize::MAX;
+        let mut c1_dlg: usize = 0;
+
+        macro_rules! visit_style_ev {
+            ($ev:expr) => {{
+                let st_name = $ev.style();
+                let is_dlg = $ev.kind() == EventKind::Dialogue;
+                if c0_idx != usize::MAX && st_name == c0_name {
+                    if is_dlg {
+                        c0_dlg += 1;
+                    } else {
+                        entries[c0_idx].comment_count += 1;
+                    }
+                } else if c1_idx != usize::MAX && st_name == c1_name {
+                    if is_dlg {
+                        c1_dlg += 1;
+                    } else {
+                        entries[c1_idx].comment_count += 1;
+                    }
                 } else {
-                    let new_idx = entries.len();
-                    index_by_name.insert(st_name, new_idx);
-                    entries.push(StyleCountEntry {
-                        name: st_name.to_owned(),
-                        dialogue_count: 0,
-                        comment_count: 0,
-                        is_missing_from_styles: true,
-                    });
-                    new_idx
-                };
-                cache1 = cache0;
-                cache0 = (st_name, resolved);
-                resolved
-            };
-            match ev.kind() {
-                EventKind::Dialogue => entries[idx].dialogue_count += 1,
-                EventKind::Comment => entries[idx].comment_count += 1,
+                    if c1_idx != usize::MAX {
+                        entries[c1_idx].dialogue_count += c1_dlg;
+                    }
+                    c1_name = c0_name;
+                    c1_idx = c0_idx;
+                    c1_dlg = c0_dlg;
+
+                    let resolved = resolve_style_miss(st_name, &mut entries, &mut index_by_name);
+                    c0_name = st_name;
+                    c0_idx = resolved;
+                    if is_dlg {
+                        c0_dlg = 1;
+                    } else {
+                        c0_dlg = 0;
+                        entries[resolved].comment_count += 1;
+                    }
+                }
+            }};
+        }
+        let raw_entries = ev_sec.entries();
+        if raw_entries.len() == ev_sec.event_count() {
+            for entry in raw_entries {
+                if let EventEntry::Event(ev) = entry {
+                    visit_style_ev!(ev);
+                }
             }
+        } else {
+            for ev in ev_sec.events() {
+                visit_style_ev!(ev);
+            }
+        }
+
+        if c0_idx != usize::MAX {
+            entries[c0_idx].dialogue_count += c0_dlg;
+        }
+        if c1_idx != usize::MAX {
+            entries[c1_idx].dialogue_count += c1_dlg;
         }
     }
     entries
-}
-
-/// Dialog state for multi-style selection.
-#[derive(Debug, Clone)]
-pub struct StyleSelectDialog {
-    pub styles: Vec<StyleCountEntry>,
-    pub selected_styles: Vec<String>,
-    /// Default `true` per specification.
-    pub include_comments: bool,
-    pub action: SelectionAction,
-}
-
-impl StyleSelectDialog {
-    /// Initializes the dialog from `script`.
-    #[must_use]
-    pub fn from_script(script: &ScriptFile) -> Self {
-        Self {
-            styles: build_style_counts(script),
-            selected_styles: Vec::new(),
-            include_comments: true,
-            action: SelectionAction::Set,
-        }
-    }
-
-    /// Evaluates the dialog against `script` and `current_selection`, returning the new selection,
-    /// active line (first match), and explicit English + Vietnamese status messages.
-    #[must_use]
-    pub fn apply(
-        &self,
-        script: &ScriptFile,
-        current_selection: &BTreeSet<usize>,
-    ) -> DialogSelectReport {
-        if self.selected_styles.is_empty() {
-            return DialogSelectReport {
-                selection: current_selection.clone(),
-                active_line: current_selection.iter().next().copied(),
-                matched_count: 0,
-                message_en: "No style selected.".to_owned(),
-                message_vi: "Chưa chọn style nào.".to_owned(),
-            };
-        }
-        let wanted: HashSet<&str> = self.selected_styles.iter().map(String::as_str).collect();
-        let mut matched = BTreeSet::new();
-        if let Some(ev_sec) = script.events_section() {
-            for (idx, ev) in ev_sec.events().enumerate() {
-                if (self.include_comments || ev.kind() == EventKind::Dialogue)
-                    && wanted.contains(ev.style())
-                {
-                    matched.insert(idx);
-                }
-            }
-        }
-        let matched_count = matched.len();
-        let selection = match self.action {
-            SelectionAction::Set => matched,
-            SelectionAction::Add => current_selection.union(&matched).copied().collect(),
-            SelectionAction::Subtract => current_selection.difference(&matched).copied().collect(),
-            SelectionAction::Intersect => {
-                current_selection.intersection(&matched).copied().collect()
-            }
-        };
-        let active_line = selection.iter().next().copied();
-        let (message_en, message_vi) = if matched_count == 0 {
-            let joined = self.selected_styles.join(", ");
-            (
-                format!("No line uses style '{joined}'."),
-                format!("Không có dòng nào dùng style '{joined}'."),
-            )
-        } else {
-            let n = selection.len();
-            (format!("Selected {n} lines."), format!("Đã chọn {n} dòng."))
-        };
-        DialogSelectReport {
-            selection,
-            active_line,
-            matched_count,
-            message_en,
-            message_vi,
-        }
-    }
-}
-
-/// Result of applying [`StyleSelectDialog`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DialogSelectReport {
-    pub selection: BTreeSet<usize>,
-    pub active_line: Option<usize>,
-    pub matched_count: usize,
-    pub message_en: String,
-    pub message_vi: String,
 }
 
 // ===========================================================================
@@ -322,42 +319,38 @@ pub struct CleanReport {
     pub message_vi: String,
 }
 
-/// Returns `true` if `c` is a cleanable horizontal/Unicode space (never touches `\h` which is
-/// represented as two ASCII chars `\` + `h`).
+/// Updates drawing mode (`\p<N>`, bare `\p`, or `\p<=0`) by scanning an override block `{...}`
+/// without allocating.
 #[inline]
-#[must_use]
-pub const fn is_cleanable_space(c: char) -> bool {
-    matches!(
-        c,
-        ' ' | '\t' | '\u{00A0}' | '\u{2000}'..='\u{200B}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
-    )
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Token<'a> {
-    /// `{...}` override block (copied verbatim; never modified).
-    Tag(&'a str),
-    /// Drawing-mode text segment (`\p1+`, copied verbatim; never modified).
-    Drawing(&'a str),
-    /// `\N` or `\n` ASS line break.
-    Newline(&'a str),
-    /// `\h` hard non-breaking space (intentional, preserved verbatim).
-    HardSpace,
-    /// Run of one or more cleanable spaces.
-    Space(&'a str),
-    /// Normal visible non-space text run.
-    Text(&'a str),
-}
-
-/// Updates drawing mode (`\p<N>`) by scanning an override block `{...}` without allocating.
 fn update_drawing_mode(tag_block: &str, drawing_scale: &mut u32) {
     let bytes = tag_block.as_bytes();
+    if !bytes.contains(&b'p') {
+        return;
+    }
     let len = bytes.len();
     let mut i = 0usize;
     while i < len {
         if bytes[i] == b'\\' && i + 1 < len && bytes[i + 1] == b'p' {
-            // Check next byte: `\p0`, `\p1`, `\p2`... NOT `\pos`, `\pbo`.
-            let j = i + 2;
+            let mut j = i + 2;
+            while j < len && bytes[j] == b' ' {
+                j += 1;
+            }
+            if j >= len || bytes[j] == b'}' || bytes[j] == b'\\' {
+                *drawing_scale = 0;
+                i = j;
+                continue;
+            }
+            if bytes[j] == b'-' && j + 1 < len && bytes[j + 1].is_ascii_digit() {
+                *drawing_scale = 0;
+                i = j + 2;
+                while i < len && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[j] == b'+' {
+                j += 1;
+            }
             if j < len && bytes[j].is_ascii_digit() {
                 let mut val = 0u32;
                 let mut k = j;
@@ -378,21 +371,22 @@ fn update_drawing_mode(tag_block: &str, drawing_scale: &mut u32) {
 
 /// Returns the UTF-8 byte length of a cleanable space at `bytes[i]`, or `0` if not a space.
 ///
-/// Matches [`is_cleanable_space`] byte-for-byte without UTF-8 `char` decoding on non-space bytes:
+/// Covers without UTF-8 `char` decoding on non-space bytes:
 /// - ASCII: `' '` (`0x20`), `'\t'` (`0x09`)
 /// - 2-byte: U+00A0 (`C2 A0`)
-/// - 3-byte: U+2000..=U+200B (`E2 80 80..=8B`), U+202F (`E2 80 AF`), U+205F (`E2 81 9F`),
-///   U+3000 (`E3 80 80`)
+/// - 3-byte: U+1680 (`E1 9A 80`), U+2000..=U+200B (`E2 80 80..=8B`), U+202F (`E2 80 AF`),
+///   U+205F (`E2 81 9F`), U+2060 (`E2 81 A0`), U+3000 (`E3 80 80`), U+FEFF (`EF BB BF`)
 #[inline]
 fn cleanable_space_len(bytes: &[u8], i: usize) -> usize {
     match bytes[i] {
         b' ' | b'\t' => 1,
         0xC2 if i + 1 < bytes.len() && bytes[i + 1] == 0xA0 => 2,
+        0xE1 if i + 2 < bytes.len() && bytes[i + 1] == 0x9A && bytes[i + 2] == 0x80 => 3,
         0xE2 if i + 2 < bytes.len() => {
             let b1 = bytes[i + 1];
             let b2 = bytes[i + 2];
             if (b1 == 0x80 && ((0x80..=0x8B).contains(&b2) || b2 == 0xAF))
-                || (b1 == 0x81 && b2 == 0x9F)
+                || (b1 == 0x81 && (b2 == 0x9F || b2 == 0xA0))
             {
                 3
             } else {
@@ -400,108 +394,24 @@ fn cleanable_space_len(bytes: &[u8], i: usize) -> usize {
             }
         }
         0xE3 if i + 2 < bytes.len() && bytes[i + 1] == 0x80 && bytes[i + 2] == 0x80 => 3,
+        0xEF if i + 2 < bytes.len() && bytes[i + 1] == 0xBB && bytes[i + 2] == 0xBF => 3,
         _ => 0,
     }
 }
 
-/// Tokenizes `input` into a reusable `tokens` buffer (0 allocations once `tokens` has capacity).
-fn tokenize_line<'a>(input: &'a str, tokens: &mut Vec<Token<'a>>) {
-    tokens.clear();
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut drawing_scale = 0u32;
-
-    while i < len {
-        if bytes[i] == b'{' {
-            let start = i;
-            if let Some(rel) = bytes[i + 1..].iter().position(|&b| b == b'}') {
-                let end = i + 1 + rel + 1;
-                let block = &input[start..end];
-                update_drawing_mode(block, &mut drawing_scale);
-                tokens.push(Token::Tag(block));
-                i = end;
-                continue;
-            }
-            // Unclosed `{`: treat remainder as verbatim tag block.
-            tokens.push(Token::Tag(&input[start..]));
-            break;
-        }
-
-        if drawing_scale > 0 {
-            // Inside \p1+ drawing mode: consume verbatim until next `{` or end of line.
-            let start = i;
-            while i < len && bytes[i] != b'{' {
-                i += 1;
-            }
-            tokens.push(Token::Drawing(&input[start..i]));
-            continue;
-        }
-
-        if bytes[i] == b'\\' && i + 1 < len {
-            match bytes[i + 1] {
-                b'N' | b'n' => {
-                    tokens.push(Token::Newline(&input[i..i + 2]));
-                    i += 2;
-                    continue;
-                }
-                b'h' => {
-                    tokens.push(Token::HardSpace);
-                    i += 2;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-
-        let sp_len = cleanable_space_len(bytes, i);
-        if sp_len > 0 {
-            let start = i;
-            i += sp_len;
-            while i < len {
-                let n = cleanable_space_len(bytes, i);
-                if n == 0 {
-                    break;
-                }
-                i += n;
-            }
-            tokens.push(Token::Space(&input[start..i]));
-            continue;
-        }
-
-        // Normal visible text run until `{`, `\N`, `\n`, `\h`, or cleanable space.
-        let start = i;
-        i += 1;
-        while i < len {
-            let b = bytes[i];
-            if b == b'{' || b == b' ' || b == b'\t' {
-                break;
-            }
-            if b == b'\\' && i + 1 < len && matches!(bytes[i + 1], b'N' | b'n' | b'h') {
-                break;
-            }
-            if b >= 0xC2 && cleanable_space_len(bytes, i) > 0 {
-                break;
-            }
-            i += 1;
-        }
-        tokens.push(Token::Text(&input[start..i]));
-    }
-}
-
-#[inline]
-const fn swar_has_byte(word: u64, byte: u8) -> bool {
-    let mask = u64::from_ne_bytes([byte; 8]);
-    let x = word ^ mask;
-    (x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080) != 0
-}
-
 #[inline]
 fn has_special_byte_swar(bytes: &[u8]) -> bool {
+    const MASK_BRACE: u64 = u64::from_ne_bytes([b'{'; 8]);
+    const MASK_BSLASH: u64 = u64::from_ne_bytes([b'\\'; 8]);
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
     let (chunks, remainder) = bytes.as_chunks::<8>();
     for &chunk in chunks {
         let w = u64::from_ne_bytes(chunk);
-        if (w & 0x8080_8080_8080_8080) != 0 || swar_has_byte(w, b'{') || swar_has_byte(w, b'\\') {
+        let x1 = w ^ MASK_BRACE;
+        let x2 = w ^ MASK_BSLASH;
+        let hit = w | (x1.wrapping_sub(LO) & !x1) | (x2.wrapping_sub(LO) & !x2);
+        if (hit & HI) != 0 {
             return true;
         }
     }
@@ -534,10 +444,13 @@ fn line_might_need_cleaning(input: &str, opts: CleanOptions) -> bool {
         let mut i = 0usize;
         while i < bytes.len() {
             let b = bytes[i];
-            if b == b'{' || b >= 0x80 {
+            if b == b'{' {
                 return true;
             }
             if b == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'N' | b'n') {
+                return true;
+            }
+            if matches!(b, 0xC2 | 0xE1 | 0xE2 | 0xE3 | 0xEF) && cleanable_space_len(bytes, i) > 0 {
                 return true;
             }
             i += 1;
@@ -548,13 +461,16 @@ fn line_might_need_cleaning(input: &str, opts: CleanOptions) -> bool {
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
-        if b == b'{' || b >= 0x80 {
+        if b == b'{' || b == b'\t' {
             return true;
         }
         if b == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'N' | b'n') {
             return true;
         }
-        let is_sp = b == b' ' || b == b'\t';
+        if matches!(b, 0xC2 | 0xE1 | 0xE2 | 0xE3 | 0xEF) && cleanable_space_len(bytes, i) > 0 {
+            return true;
+        }
+        let is_sp = b == b' ';
         if is_sp && prev_space {
             return true;
         }
@@ -566,104 +482,314 @@ fn line_might_need_cleaning(input: &str, opts: CleanOptions) -> bool {
 
 /// Cleans a single ASS event text into `out`.
 ///
-/// Returns `true` if `out` differs from `input` (already-clean ASCII lines take the fast path
+/// Returns `true` if `out` differs from `input` (already-clean lines take the fast path
 /// with **zero heap allocations**).
 pub fn clean_line_into(input: &str, opts: CleanOptions, out: &mut String) -> bool {
     if !line_might_need_cleaning(input, opts) {
         return false;
     }
-    let mut tokens = Vec::with_capacity(16);
-    clean_line_with_scratch(input, opts, &mut tokens, out)
+    let mut scratch_tags = String::new();
+    clean_line_single_pass(input, opts, out, &mut scratch_tags)
 }
 
-fn clean_line_with_scratch<'a>(
-    input: &'a str,
+#[allow(clippy::too_many_lines)]
+fn clean_line_single_pass(
+    input: &str,
     opts: CleanOptions,
-    tokens: &mut Vec<Token<'a>>,
     out: &mut String,
+    scratch_tags: &mut String,
 ) -> bool {
     out.clear();
     if input.is_empty() {
         return false;
     }
 
-    tokenize_line(input, tokens);
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut drawing_scale = 0u32;
 
-    // Find first and last "content" tokens (Text, HardSpace, or Drawing).
-    // Any Space or Newline strictly before first_content or strictly after last_content is
-    // leading/trailing and must be stripped, while `{tags}` are always preserved!
-    let first_content = tokens
-        .iter()
-        .position(|t| matches!(t, Token::Text(_) | Token::HardSpace));
-    let last_content = tokens
-        .iter()
-        .rposition(|t| matches!(t, Token::Text(_) | Token::HardSpace));
+    let mut has_content = false;
+    let mut prev_was_drawing = false;
+    let mut last_content_out_len = 0usize;
+    let mut has_tags_after_last_content = false;
 
-    let Some(first_c) = first_content else {
-        // Line has only tags, spaces, and/or newlines -> keep only tags!
-        for &tok in tokens.iter() {
-            if let Token::Tag(s) | Token::Drawing(s) = tok {
-                out.push_str(s);
-            }
-        }
-        return out.as_str() != input;
-    };
-    let last_c = last_content.unwrap_or(first_c);
+    let mut pending_nl_count = 0u32;
+    let mut pending_nl_first = "";
+    let mut pending_sp: Option<&str> = None;
 
-    // Helper: is the next non-Tag token a Newline?
-    let mut prev_non_tag_was_newline = false;
-
-    for (idx, &tok) in tokens.iter().enumerate() {
-        match tok {
-            Token::Tag(s) => {
-                out.push_str(s);
-            }
-            Token::Drawing(s) | Token::Text(s) => {
-                out.push_str(s);
-                prev_non_tag_was_newline = false;
-            }
-            Token::HardSpace => {
-                out.push_str(r"\h");
-                prev_non_tag_was_newline = false;
-            }
-            Token::Newline(s) => {
-                // Strip leading/trailing redundant \N / \n.
-                if idx < first_c || idx > last_c {
-                    continue;
+    let flush_ws_before_content =
+        |out: &mut String,
+         pending_nl_count: &mut u32,
+         pending_nl_first: &mut &str,
+         pending_sp: &mut Option<&str>| {
+            if *pending_nl_count > 0 {
+                if opts.collapse_repeated_newlines {
+                    if *pending_nl_count == 1 {
+                        out.push_str(pending_nl_first);
+                    } else {
+                        out.push_str(r"\N");
+                    }
                 }
-                if prev_non_tag_was_newline && opts.collapse_repeated_newlines {
-                    continue;
-                }
-                out.push_str(s);
-                prev_non_tag_was_newline = true;
-            }
-            Token::Space(s) => {
-                // Strip leading/trailing spaces (even inside/adjacent to leading/trailing tags).
-                if idx < first_c || idx > last_c {
-                    continue;
-                }
-                // Strip spaces immediately after a \N / \n.
-                if prev_non_tag_was_newline {
-                    continue;
-                }
-                // Strip spaces immediately before a \N / \n (looking past any intervening {tags}
-                // or other spaces).
-                let next_non_tag = tokens[idx + 1..]
-                    .iter()
-                    .find(|t| !matches!(t, Token::Tag(_) | Token::Space(_)));
-                if matches!(next_non_tag, Some(Token::Newline(_))) {
-                    continue;
-                }
-                if opts.collapse_internal_spaces && (s.len() > 1 || s != " ") {
+                *pending_nl_count = 0;
+                *pending_nl_first = "";
+            } else if let Some(sp) = pending_sp.take() {
+                if opts.collapse_internal_spaces && (sp.len() > 1 || sp != " ") {
                     out.push(' ');
                 } else {
-                    out.push_str(s);
+                    out.push_str(sp);
                 }
             }
+        };
+
+    while i < len {
+        if bytes[i] == b'{' {
+            let start = i;
+            let end = bytes[i + 1..]
+                .iter()
+                .position(|&b| b == b'}')
+                .map_or(len, |rel| i + 1 + rel + 1);
+            let block = &input[start..end];
+            update_drawing_mode(block, &mut drawing_scale);
+            if has_content {
+                if end == len {
+                    pending_nl_count = 0;
+                    pending_nl_first = "";
+                    pending_sp = None;
+                } else {
+                    flush_ws_before_content(
+                        out,
+                        &mut pending_nl_count,
+                        &mut pending_nl_first,
+                        &mut pending_sp,
+                    );
+                    has_tags_after_last_content = true;
+                }
+            }
+            out.push_str(block);
+            i = end;
+            continue;
         }
+
+        if drawing_scale > 0 {
+            let start = i;
+            let end = input[i..].find('{').map_or(len, |rel| i + rel);
+            if has_content {
+                flush_ws_before_content(
+                    out,
+                    &mut pending_nl_count,
+                    &mut pending_nl_first,
+                    &mut pending_sp,
+                );
+            }
+            out.push_str(&input[start..end]);
+            has_content = true;
+            prev_was_drawing = true;
+            last_content_out_len = out.len();
+            has_tags_after_last_content = false;
+            i = end;
+            continue;
+        }
+
+        if bytes[i] == b'\\' && i + 1 < len {
+            match bytes[i + 1] {
+                b'N' | b'n' => {
+                    let nl = &input[i..i + 2];
+                    i += 2;
+                    if !has_content {
+                        continue;
+                    }
+                    // Any pending space immediately before `\N` is dropped.
+                    pending_sp = None;
+                    if has_tags_after_last_content && out.len() > last_content_out_len {
+                        // Strip any spaces flushed before intervening `{tags}` prior to this `\N`.
+                        strip_non_tags_in_tail(
+                            out,
+                            last_content_out_len,
+                            scratch_tags,
+                            !opts.collapse_repeated_newlines,
+                        );
+                    }
+                    prev_was_drawing = false;
+                    if pending_nl_count == 0 {
+                        pending_nl_first = nl;
+                    }
+                    pending_nl_count += 1;
+                    if !opts.collapse_repeated_newlines {
+                        out.push_str(nl);
+                    }
+                    continue;
+                }
+                b'h' => {
+                    if has_content {
+                        flush_ws_before_content(
+                            out,
+                            &mut pending_nl_count,
+                            &mut pending_nl_first,
+                            &mut pending_sp,
+                        );
+                    }
+                    out.push_str(r"\h");
+                    has_content = true;
+                    prev_was_drawing = false;
+                    last_content_out_len = out.len();
+                    has_tags_after_last_content = false;
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        let sp_len = cleanable_space_len(bytes, i);
+        if sp_len > 0 {
+            let start = i;
+            i += sp_len;
+            while i < len {
+                let n = cleanable_space_len(bytes, i);
+                if n == 0 {
+                    break;
+                }
+                i += n;
+            }
+            if has_content && pending_nl_count == 0 && !prev_was_drawing {
+                pending_sp = Some(&input[start..i]);
+            }
+            continue;
+        }
+
+        // Normal visible text run until `{`, `\N`, `\n`, `\h`, or cleanable space.
+        let start = i;
+        i += 1;
+        while i < len {
+            let b = bytes[i];
+            if b == b' ' {
+                if !opts.collapse_internal_spaces
+                    && i + 1 < len
+                    && !matches!(bytes[i + 1], b' ' | b'\t' | b'{' | b'\\')
+                    && bytes[i + 1] < 0x80
+                {
+                    i += 2;
+                    continue;
+                }
+                break;
+            }
+            if b == b'{' || b == b'\t' {
+                break;
+            }
+            if b == b'\\' && i + 1 < len && matches!(bytes[i + 1], b'N' | b'n' | b'h') {
+                break;
+            }
+            if matches!(b, 0xC2 | 0xE1 | 0xE2 | 0xE3 | 0xEF) && cleanable_space_len(bytes, i) > 0 {
+                break;
+            }
+            i += 1;
+        }
+        if has_content {
+            flush_ws_before_content(
+                out,
+                &mut pending_nl_count,
+                &mut pending_nl_first,
+                &mut pending_sp,
+            );
+        }
+        out.push_str(&input[start..i]);
+        has_content = true;
+        prev_was_drawing = false;
+        last_content_out_len = out.len();
+        has_tags_after_last_content = false;
+    }
+
+    if has_content && has_tags_after_last_content && out.len() > last_content_out_len {
+        strip_non_tags_in_tail(out, last_content_out_len, scratch_tags, false);
     }
 
     out.as_str() != input
+}
+
+/// Retains only `{...}` tag blocks (and optionally `\N`/`\n` when `keep_newlines` is true)
+/// in `out[tail_start..]`.
+fn strip_non_tags_in_tail(
+    out: &mut String,
+    tail_start: usize,
+    scratch_tags: &mut String,
+    keep_newlines: bool,
+) {
+    scratch_tags.clear();
+    let tail = &out[tail_start..];
+    let bytes = tail.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'{' {
+            let end = bytes[i + 1..]
+                .iter()
+                .position(|&b| b == b'}')
+                .map_or(len, |rel| i + 1 + rel + 1);
+            scratch_tags.push_str(&tail[i..end]);
+            i = end;
+        } else if keep_newlines
+            && bytes[i] == b'\\'
+            && i + 1 < len
+            && matches!(bytes[i + 1], b'N' | b'n')
+        {
+            scratch_tags.push_str(&tail[i..i + 2]);
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    if scratch_tags.len() != tail.len() {
+        out.truncate(tail_start);
+        out.push_str(scratch_tags);
+    }
+}
+
+fn for_each_cleaned_event(
+    script: &ScriptFile,
+    selected: &BTreeSet<usize>,
+    opts: CleanOptions,
+    mut on_change: impl FnMut(usize, &str, &str),
+) {
+    let Some(ev_sec) = script.events_section() else {
+        return;
+    };
+    let mut scratch = String::with_capacity(256);
+    let mut scratch_tags = String::new();
+
+    let mut visit = |idx: usize, ev: &AssEvent| {
+        if !opts.include_comments && ev.kind() != EventKind::Dialogue {
+            return;
+        }
+        let before = ev.text();
+        if !line_might_need_cleaning(before, opts) {
+            return;
+        }
+        if clean_line_single_pass(before, opts, &mut scratch, &mut scratch_tags) {
+            on_change(idx, before, &scratch);
+        }
+    };
+
+    if opts.selected_only {
+        for &idx in selected {
+            if let Some(ev) = ev_sec.get_event(idx) {
+                visit(idx, ev);
+            }
+        }
+    } else {
+        let entries = ev_sec.entries();
+        if entries.len() == ev_sec.event_count() {
+            for (idx, entry) in entries.iter().enumerate() {
+                if let EventEntry::Event(ev) = entry {
+                    visit(idx, ev);
+                }
+            }
+        } else {
+            for (idx, ev) in ev_sec.events().enumerate() {
+                visit(idx, ev);
+            }
+        }
+    }
 }
 
 /// Runs a dry-run preview of whitespace cleaning, returning the count of changed lines and
@@ -674,35 +800,21 @@ pub fn preview_clean(
     selected: &BTreeSet<usize>,
     opts: CleanOptions,
 ) -> CleanPreview {
-    let Some(ev_sec) = script.events_section() else {
-        return CleanPreview {
-            changed_count: 0,
-            diffs: Vec::new(),
-        };
+    let cap = if opts.selected_only {
+        selected.len()
+    } else {
+        script
+            .events_section()
+            .map_or(0, |s| s.event_count().min(256))
     };
-    let mut diffs = Vec::new();
-    let mut scratch = String::with_capacity(256);
-    let mut tokens = Vec::with_capacity(32);
-
-    for (idx, ev) in ev_sec.events().enumerate() {
-        if opts.selected_only && !selected.contains(&idx) {
-            continue;
-        }
-        if !opts.include_comments && ev.kind() != EventKind::Dialogue {
-            continue;
-        }
-        let before = ev.text();
-        if !line_might_need_cleaning(before, opts) {
-            continue;
-        }
-        if clean_line_with_scratch(before, opts, &mut tokens, &mut scratch) {
-            diffs.push(CleanDiff {
-                line_index: idx,
-                before: before.to_owned(),
-                after: scratch.clone(),
-            });
-        }
-    }
+    let mut diffs = Vec::with_capacity(cap);
+    for_each_cleaned_event(script, selected, opts, |idx, before, after| {
+        diffs.push(CleanDiff {
+            line_index: idx,
+            before: before.to_owned(),
+            after: after.to_owned(),
+        });
+    });
     let changed_count = diffs.len();
     CleanPreview {
         changed_count,
@@ -718,37 +830,27 @@ pub fn clean_whitespace(
     selected: &BTreeSet<usize>,
     opts: CleanOptions,
 ) -> CleanReport {
-    let Some(ev_sec) = script.events_section() else {
-        return CleanReport {
-            command: EditCommand::Batch(Vec::new()),
-            changed_count: 0,
-            message_en: "Cleaned 0 lines.".to_owned(),
-            message_vi: "Đã dọn 0 dòng.".to_owned(),
-        };
+    let cap = if opts.selected_only {
+        selected.len()
+    } else {
+        script
+            .events_section()
+            .map_or(0, |s| s.event_count().min(256))
     };
-    let mut cmds = Vec::new();
-    let mut scratch = String::with_capacity(256);
-    let mut tokens = Vec::with_capacity(32);
-
-    for (idx, ev) in ev_sec.events().enumerate() {
-        if opts.selected_only && !selected.contains(&idx) {
-            continue;
+    let ev_total = script
+        .events_section()
+        .map_or(0, ass_core::EventsSection::event_count);
+    let mut cmds = Vec::with_capacity(cap);
+    for_each_cleaned_event(script, selected, opts, |idx, before, after| {
+        if !opts.selected_only && cmds.len() == 256 && ev_total > 2048 {
+            cmds.reserve(ev_total / 10);
         }
-        if !opts.include_comments && ev.kind() != EventKind::Dialogue {
-            continue;
-        }
-        let before = ev.text();
-        if !line_might_need_cleaning(before, opts) {
-            continue;
-        }
-        if clean_line_with_scratch(before, opts, &mut tokens, &mut scratch) {
-            cmds.push(EditCommand::ModifyEventText {
-                index: idx,
-                before: before.to_owned(),
-                after: scratch.clone(),
-            });
-        }
-    }
+        cmds.push(EditCommand::ModifyEventText {
+            index: idx,
+            before: before.to_owned(),
+            after: after.to_owned(),
+        });
+    });
     let changed_count = cmds.len();
     CleanReport {
         command: EditCommand::Batch(cmds),
@@ -761,7 +863,7 @@ pub fn clean_whitespace(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ass_core::{AssEvent, AssTime, parse_ass};
+    use ass_core::parse_ass;
 
     fn clean_one(s: &str, opts: CleanOptions) -> String {
         let mut out = String::new();
@@ -793,13 +895,15 @@ mod tests {
             r"{\b1}Hello{\b0}"
         );
 
-        // 4. Consecutive \N\N kept by default, collapsed when option enabled
+        // 4. Consecutive \N\N kept by default, collapsed to \N when option enabled
         assert_eq!(clean_one(r"A \N \N B", def), r"A\N\NB");
         let collapse_nl = CleanOptions {
             collapse_repeated_newlines: true,
             ..def
         };
         assert_eq!(clean_one(r"A \N \N B", collapse_nl), r"A\NB");
+        assert_eq!(clean_one(r"A\n\nB", collapse_nl), r"A\NB");
+        assert_eq!(clean_one(r"A\n\NB", collapse_nl), r"A\NB");
 
         // 5. Internal runs of 2+ spaces kept by default, collapsed when option enabled
         assert_eq!(clean_one("A   B", def), "A   B");
@@ -808,10 +912,14 @@ mod tests {
             ..def
         };
         assert_eq!(clean_one("A  \u{00A0}  B", collapse_sp), "A B");
+        assert_eq!(clean_one("A\tB", collapse_sp), "A B");
 
-        // 6. NBSP (Word paste) & Unicode spaces (U+2000..U+200B, U+202F, U+205F, U+3000)
+        // 6. NBSP & Unicode spaces (U+1680, U+2000..U+200B, U+202F, U+205F, U+2060, U+3000, U+FEFF)
         assert_eq!(
-            clean_one("\u{00A0}\u{3000}Tiếng Việt\u{200B}\u{202F}\u{205F}", def),
+            clean_one(
+                "\u{00A0}\u{1680}\u{3000}Tiếng Việt\u{200B}\u{202F}\u{205F}\u{2060}\u{FEFF}",
+                def
+            ),
             "Tiếng Việt"
         );
         assert_eq!(
@@ -825,13 +933,21 @@ mod tests {
             r"{\fnTimes New Roman\c&HFFFFFF&}\hHello\h"
         );
 
-        // 8. Drawings mixed with normal text: skip ONLY \p1+ segment, clean \p0 segment!
+        // 8. Drawings mixed with normal text: skip ONLY \p1+ segment, clean \p0 / bare \p / \p-1!
         assert_eq!(
             clean_one(
                 r"{\p1} m 0 0 l 10 10 {\p0}  Cleaned text  \N  Line 2  ",
                 def
             ),
             r"{\p1} m 0 0 l 10 10 {\p0}Cleaned text\NLine 2"
+        );
+        assert_eq!(
+            clean_one(r"{\p1} m 0 0 {\p}  \N  after  ", def),
+            r"{\p1} m 0 0 {\p}\Nafter"
+        );
+        assert_eq!(
+            clean_one(r"{\p1} m 0 0 {\p-1}  after  ", def),
+            r"{\p1} m 0 0 {\p-1}after"
         );
 
         // 9. Karaoke tags preserved, spaces around \N cleaned
@@ -847,7 +963,7 @@ mod tests {
     }
 
     #[test]
-    fn select_by_style_quick_and_dialog_including_missing_styles() {
+    fn select_by_style_quick_and_counts_including_missing_styles() {
         let src = "[Script Info]\nPlayResX: 1920\nPlayResY: 1080\n\n\
                    [V4+ Styles]\n\
                    Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
@@ -861,32 +977,27 @@ mod tests {
                    Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,Again\n";
         let mut script = parse_ass(src).value;
 
-        // Active line 0 is Comment -> explicit report, not silent no-op
+        // Active line 0 is Comment -> explicit report when include_comments=false
         let r0 = quick_select_by_style(&script, 0, false);
         assert!(r0.active_was_not_dialogue);
         assert_eq!(r0.selection.len(), 0);
+
+        // Active line 0 is Comment with include_comments=true -> selects 0, 1, 3
+        let r0_inc = quick_select_by_style(&script, 0, true);
+        assert!(!r0_inc.active_was_not_dialogue);
+        assert_eq!(r0_inc.selection, vec![0, 1, 3]);
 
         // Active line 1 is Dialogue Default -> selects 1 and 3
         let r1 = quick_select_by_style(&script, 1, false);
         assert!(!r1.active_was_not_dialogue);
         assert_eq!(r1.selection, vec![1, 3]);
 
-        // Dialog style list includes defined + Unused + MissingStyle (flagged)
-        let mut dlg = StyleSelectDialog::from_script(&script);
-        assert_eq!(dlg.styles.len(), 3);
-        let missing = dlg
-            .styles
-            .iter()
-            .find(|s| s.name == "MissingStyle")
-            .unwrap();
+        // Style counts include defined + Unused + MissingStyle (flagged)
+        let counts = build_style_counts(&script);
+        assert_eq!(counts.len(), 3);
+        let missing = counts.iter().find(|s| s.name == "MissingStyle").unwrap();
         assert!(missing.is_missing_from_styles);
         assert_eq!(missing.dialogue_count, 1);
-
-        // Selecting Unused reports explicitly
-        dlg.selected_styles = vec!["Unused".to_owned()];
-        let unused_res = dlg.apply(&script, &BTreeSet::new());
-        assert_eq!(unused_res.matched_count, 0);
-        assert!(unused_res.message_en.contains("No line uses style"));
 
         // Clean whitespace applies as ONE undoable EditCommand and skips comments by default
         let preview = preview_clean(&script, &BTreeSet::new(), CleanOptions::default());
@@ -904,16 +1015,16 @@ mod tests {
                 .text(),
             "Hello"
         );
-        // Clean unused AssEvent import silence
-        let _ = (AssEvent::dialogue(AssTime::ZERO, AssTime::ZERO, ""),);
     }
 
     #[test]
-    fn clean_line_fast_path_matches_full_tokenizer_across_ascii_and_unicode_cases() {
+    fn clean_line_fast_path_matches_full_cleaner_across_ascii_and_unicode_cases() {
         let cases = [
             "",
             "Clean subtitle line without extra spaces",
+            "Clean Vietnamese Tiếng Việt without extra spaces",
             "Clean line with  two  internal spaces",
+            "A\tB",
             r"Hard\hspace stays intact",
             r"Literal \ backslash only",
             "  leading and trailing  ",
@@ -922,6 +1033,7 @@ mod tests {
             r"Line 1  \N  Line 2",
             r"Line 1 \n\n Line 2",
             "\u{00A0}NBSP lead\u{3000}",
+            "\u{FEFF}BOM\u{2060}WJ\u{1680}",
             r"{\p1}  m 0 0 l 10 10  {\p0}  after  ",
         ];
         let opt_sets = [
@@ -940,9 +1052,10 @@ mod tests {
             for input in cases {
                 let mut via_fast = String::new();
                 let changed_fast = clean_line_into(input, opts, &mut via_fast);
-                let mut tokens = Vec::new();
                 let mut via_full = String::new();
-                let changed_full = clean_line_with_scratch(input, opts, &mut tokens, &mut via_full);
+                let mut scratch_tags = String::new();
+                let changed_full =
+                    clean_line_single_pass(input, opts, &mut via_full, &mut scratch_tags);
                 assert_eq!(
                     changed_fast, changed_full,
                     "changed mismatch for {input:?} {opts:?}"

@@ -30,9 +30,11 @@ fn generate_20k_script() -> ScriptFile {
     script
 }
 
+#[allow(clippy::too_many_lines)]
 fn bench_ass_tools(c: &mut Criterion) {
     let script = generate_20k_script();
     let keyframes: Vec<u32> = (0..1_000u32).map(|k| k * 3_000).collect();
+    let frame_times: Vec<u32> = (0..80_000u32).map(|f| f * 4).collect();
     let empty_sel = BTreeSet::new();
 
     c.bench_function("shift_times_20k", |b| {
@@ -47,6 +49,24 @@ fn bench_ass_tools(c: &mut Criterion) {
                 },
             );
             black_box(cmd).expect("shift")
+        });
+    });
+
+    c.bench_function("shift_times_frames_20k", |b| {
+        b.iter(|| {
+            let cmd = shift_times(
+                black_box(&script),
+                ShiftOptions {
+                    amount: ShiftAmount::Frames {
+                        frames: 5,
+                        frame_times_cs: &frame_times,
+                    },
+                    direction: ShiftDirection::Forward,
+                    target: ShiftTarget::Both,
+                    affect: ShiftAffect::All,
+                },
+            );
+            black_box(cmd).expect("shift frames")
         });
     });
 
@@ -65,6 +85,42 @@ fn bench_ass_tools(c: &mut Criterion) {
                 },
             );
             black_box(res).expect("replace")
+        });
+    });
+
+    c.bench_function("find_replace_icase_20k", |b| {
+        b.iter(|| {
+            let res = find_and_replace(
+                black_box(&script),
+                FindReplaceOptions {
+                    query: "SAMPLE",
+                    replacement: "edited",
+                    field: SearchField::Text,
+                    case_sensitive: false,
+                    use_regex: false,
+                    skip_tags: true,
+                    scope: SearchScope::All,
+                },
+            );
+            black_box(res).expect("replace icase")
+        });
+    });
+
+    c.bench_function("find_replace_regex_20k", |b| {
+        b.iter(|| {
+            let res = find_and_replace(
+                black_box(&script),
+                FindReplaceOptions {
+                    query: r"line #(\d+)",
+                    replacement: "row #$1",
+                    field: SearchField::Text,
+                    case_sensitive: true,
+                    use_regex: true,
+                    skip_tags: true,
+                    scope: SearchScope::All,
+                },
+            );
+            black_box(res).expect("replace regex")
         });
     });
 
@@ -88,6 +144,26 @@ fn bench_ass_tools(c: &mut Criterion) {
         });
     });
 
+    c.bench_function("select_lines_regex_20k", |b| {
+        b.iter(|| {
+            let res = select_lines(
+                black_box(&script),
+                &empty_sel,
+                SelectLinesOptions {
+                    pattern: r"line #\d+00\b",
+                    mode: MatchMode::Regex,
+                    field: SelectField::Text,
+                    case_sensitive: true,
+                    match_dialogue: true,
+                    match_comments: true,
+                    invert: false,
+                    action: SelectionAction::Set,
+                },
+            );
+            black_box(res).expect("select regex")
+        });
+    });
+
     let join_sel: BTreeSet<usize> = (100..200).collect();
     c.bench_function("join_100_lines_in_20k", |b| {
         b.iter(|| {
@@ -102,10 +178,32 @@ fn bench_ass_tools(c: &mut Criterion) {
         });
     });
 
+    c.bench_function("join_as_karaoke_100_lines_in_20k", |b| {
+        b.iter(|| {
+            let res = join_lines(black_box(&script), &join_sel, &JoinMode::AsKaraoke);
+            black_box(res).expect("join karaoke")
+        });
+    });
+
     c.bench_function("split_by_newline_in_20k", |b| {
         b.iter(|| {
             let res = split_line(black_box(&script), 19_996, SplitMode::ByHardNewline);
             black_box(res).expect("split")
+        });
+    });
+
+    let mut kara_script = ScriptFile::new_default();
+    kara_script
+        .ensure_events_section_mut()
+        .set_entries(vec![EventEntry::Event(AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(3000),
+            r"{\k30}Ka{\kf40}ra{\ko50}o{\k60}ke",
+        ))]);
+    c.bench_function("split_by_karaoke_in_20k", |b| {
+        b.iter(|| {
+            let res = split_line(black_box(&kara_script), 0, SplitMode::ByKaraoke);
+            black_box(res).expect("split karaoke")
         });
     });
 
@@ -159,6 +257,30 @@ fn bench_resample_and_karaoke(c: &mut Criterion) {
         b.iter(|| {
             let cmd = resample_resolution(black_box(&resample_script), black_box(&opts));
             black_box(cmd).expect("resample")
+        });
+    });
+
+    let mut ycbcr_script = ScriptFile::new_default();
+    ycbcr_script.ensure_events_section_mut().set_entries(
+        (0..20_000u32)
+            .map(|i| {
+                let start = AssTime::from_cs(i * 150);
+                let end = start.saturating_add_cs(140);
+                let text = if i % 5 == 0 {
+                    r"{\p1\pbo4}m 0 0 l 120 0 120 40 0 40{\p0}".to_owned()
+                } else {
+                    format!(r"{{\pos(640,360)\fs40\bord2\c&H00FF00&}}Line #{i}")
+                };
+                EventEntry::Event(AssEvent::dialogue(start, end, text))
+            })
+            .collect(),
+    );
+    c.bench_function("resample_resolution_ycbcr_20k", |b| {
+        let mut opts = ResampleOptions::new(1920, 1080);
+        opts.ycbcr_matrix = Some("TV.709".to_owned());
+        b.iter(|| {
+            let cmd = resample_resolution(black_box(&ycbcr_script), black_box(&opts));
+            black_box(cmd).expect("resample ycbcr")
         });
     });
 

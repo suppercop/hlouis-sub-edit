@@ -1,4 +1,60 @@
-use mkv_import::srt_text_to_ass_into;
+use mkv_import::{
+    ImportError, ImportOutput, MultiTrackMode, TrackPickerModel, import_tracks_with_warnings,
+    srt_text_to_ass_into,
+};
+use mkv_subs::ebml::id;
+use mkv_subs::{SubtitleCodec, TrackInfo, TrackType};
+use std::io::Cursor;
+
+fn encode_id(element_id: u32, out: &mut Vec<u8>) {
+    if element_id <= 0xFF {
+        out.push(u8::try_from(element_id).expect("<= 0xFF"));
+    } else if element_id <= 0xFFFF {
+        out.extend_from_slice(&u16::try_from(element_id).expect("<= 0xFFFF").to_be_bytes());
+    } else if element_id <= 0x00FF_FFFF {
+        out.extend_from_slice(&element_id.to_be_bytes()[1..]);
+    } else {
+        out.extend_from_slice(&element_id.to_be_bytes());
+    }
+}
+
+fn encode_vint(val: u64, out: &mut Vec<u8>) {
+    if val < 0x7F {
+        out.push(u8::try_from(val).expect("< 0x7F") | 0x80);
+    } else if val < 0x3FFF {
+        out.extend_from_slice(&(u16::try_from(val).expect("< 0x3FFF") | 0x4000).to_be_bytes());
+    } else {
+        let v = u32::try_from(val).expect("fits 4-byte") | 0x1000_0000;
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+}
+
+fn elem(element_id: u32, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + payload.len());
+    encode_id(element_id, &mut out);
+    encode_vint(payload.len() as u64, &mut out);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn elem_uint(element_id: u32, val: u64) -> Vec<u8> {
+    let bytes = val.to_be_bytes();
+    let first_nz = bytes.iter().position(|&b| b != 0).unwrap_or(7);
+    elem(element_id, &bytes[first_nz..])
+}
+
+fn elem_str(element_id: u32, s: &str) -> Vec<u8> {
+    elem(element_id, s.as_bytes())
+}
+
+fn block_payload(track_num: u64, rel_ts: i16, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + data.len());
+    encode_vint(track_num, &mut out);
+    out.extend_from_slice(&rel_ts.to_be_bytes());
+    out.push(0);
+    out.extend_from_slice(data);
+    out
+}
 
 #[test]
 fn srt_tag_converter_does_not_panic_on_non_ascii_tags_or_hex_and_preserves_fontana() {
@@ -7,8 +63,167 @@ fn srt_tag_converter_does_not_panic_on_non_ascii_tags_or_hex_and_preserves_fonta
     assert_eq!(out, "<日本語>");
 
     srt_text_to_ass_into("<font color=\"#日本\">x</font>", &mut out);
-    assert_eq!(out, r"x{\r}");
+    assert_eq!(out, "x");
 
     srt_text_to_ass_into("<fontana>hello", &mut out);
     assert_eq!(out, "<fontana>hello");
+}
+
+#[test]
+fn srt_tag_stack_restores_nested_font_and_preserves_outer_styles() {
+    let mut out = String::new();
+    srt_text_to_ass_into(
+        "<i><font color=\"red\">R<font color=\"00FF00\">G</font>R2</font> plain_italic</i>",
+        &mut out,
+    );
+    assert_eq!(
+        out,
+        r"{\i1}{\c&H0000FF&}R{\c&H00FF00&}G{\c&H0000FF&}R2{\c&} plain_italic{\i0}"
+    );
+}
+
+#[test]
+fn legacy_brace_tags_and_ass_an_tags_and_entities_and_font_attrs() {
+    let mut out = String::new();
+    srt_text_to_ass_into(
+        r"{\an8}{i}Hi{/i} {B}there{/B} {u}u{/u} {s}s{/s} &AMP; &nbsp; &#10;&#0;&#13;!",
+        &mut out,
+    );
+    assert_eq!(
+        out,
+        r"{\an8}{\i1}Hi{\i0} {\b1}there{\b0} {\u1}u{\u0} {\s1}s{\s0} & \h \N&#0;!"
+    );
+
+    // Valueless attribute before color, +N/px size, CSS1 named colors, and face sanitization
+    srt_text_to_ass_into(
+        "<font bold color=\"teal\" size=\"+2\" face=\"My}Font\\X\">txt</font>",
+        &mut out,
+    );
+    assert_eq!(out, r"{\c&H808000&\fnMyFontX\fs28}txt{\c&\fn\fs}");
+
+    srt_text_to_ass_into("<font size=\"36px\" color=\"navy\">px</font>", &mut out);
+    assert_eq!(out, r"{\c&H800000&\fs36}px{\c&\fs}");
+}
+
+#[test]
+fn picker_defaults_omitted_language_to_eng_and_maps_other_codec_to_unsupported_track() {
+    let tracks = vec![
+        TrackInfo {
+            number: 1,
+            track_type: TrackType::Subtitle,
+            codec_id: "S_TEXT/UTF8".to_owned(),
+            subtitle_codec: SubtitleCodec::Srt,
+            language: None,
+            language_bcp47: None,
+            name: None,
+            is_default: true,
+            is_forced: false,
+            codec_private: None,
+            encodings: Vec::new(),
+        },
+        TrackInfo {
+            number: 2,
+            track_type: TrackType::Subtitle,
+            codec_id: "S_KATE".to_owned(),
+            subtitle_codec: SubtitleCodec::Other("S_KATE".to_owned()),
+            language: Some("jpn".to_owned()),
+            language_bcp47: None,
+            name: None,
+            is_default: false,
+            is_forced: false,
+            codec_private: None,
+            encodings: Vec::new(),
+        },
+    ];
+    let mut picker = TrackPickerModel::from_tracks_owned(tracks);
+    assert_eq!(picker.rows()[0].language, "eng");
+    assert!(!picker.rows()[1].selectable);
+
+    let err = picker
+        .load_preview(Cursor::new(Vec::<u8>::new()), 2, 5)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        ImportError::UnsupportedTrack { track: 2, .. }
+    ));
+}
+
+#[test]
+fn import_and_preview_surface_warnings_convert_srt_and_merge_all_styles_and_fonts() {
+    let ass1 = b"[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Main,Arial,48,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,20,1\nStyle: Sign,Impact,60,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,20,1\n\n[Fonts]\nfontname: font1.ttf\n";
+    let ass2 = b"[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Alt,Segoe UI,40,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,20,1\n\n[Fonts]\nfontname: font2.ttf\n";
+
+    let mut tracks_body = Vec::new();
+    let mut te1 = elem_uint(id::TRACK_NUMBER, 1);
+    te1.extend(elem_uint(id::TRACK_TYPE, 17));
+    te1.extend(elem_str(id::CODEC_ID, "S_TEXT/ASS"));
+    te1.extend(elem(id::CODEC_PRIVATE, ass1));
+    tracks_body.extend(elem(id::TRACK_ENTRY, &te1));
+
+    let mut te2 = elem_uint(id::TRACK_NUMBER, 2);
+    te2.extend(elem_uint(id::TRACK_TYPE, 17));
+    te2.extend(elem_str(id::CODEC_ID, "S_TEXT/ASS"));
+    te2.extend(elem(id::CODEC_PRIVATE, ass2));
+    tracks_body.extend(elem(id::TRACK_ENTRY, &te2));
+
+    let mut te3 = elem_uint(id::TRACK_NUMBER, 3);
+    te3.extend(elem_uint(id::TRACK_TYPE, 17));
+    te3.extend(elem_str(id::CODEC_ID, "S_TEXT/UTF8"));
+    tracks_body.extend(elem(id::TRACK_ENTRY, &te3));
+
+    let mut c_body = elem_uint(id::CLUSTER_TIMESTAMP, 0);
+    c_body.extend(elem(
+        id::SIMPLE_BLOCK,
+        &block_payload(1, 0, b"0,0,Sign,,0,0,0,,T1 Sign"),
+    ));
+    c_body.extend(elem(
+        id::SIMPLE_BLOCK,
+        &block_payload(2, 0, b"0,0,Alt,,0,0,0,,T2 Alt"),
+    ));
+    c_body.extend(elem(
+        id::SIMPLE_BLOCK,
+        &block_payload(3, 0, b"<i>SRT &amp; &nbsp;</i>"),
+    ));
+    // Empty SRT block to trigger a warning
+    c_body.extend(elem(id::SIMPLE_BLOCK, &block_payload(3, 10, b"")));
+
+    let mut seg = elem(id::INFO, &elem_uint(id::TIMESTAMP_SCALE, 1_000_000));
+    seg.extend(elem(id::TRACKS, &tracks_body));
+    seg.extend(elem(id::CLUSTER, &c_body));
+    let mut mkv = elem(id::EBML, &elem_str(0x4282, "matroska"));
+    mkv.extend(elem(id::SEGMENT, &seg));
+
+    // Preview on Track 3 converts SRT->ASS and records warning
+    let tracks = mkv_subs::list_tracks(Cursor::new(&mkv)).expect("list");
+    let mut picker = TrackPickerModel::from_tracks_owned(tracks);
+    let preview = picker
+        .load_preview(Cursor::new(&mkv), 3, 5)
+        .expect("preview");
+    assert_eq!(preview, &[r"{\i1}SRT & \h{\i0}"]);
+    assert_ne!(picker.preview_warnings(3), [] as [String; 0]);
+
+    // Merge Track 1 & Track 2: preserves all styles (Main, Sign, Alt) and both [Fonts] sections
+    let (out, warnings) = import_tracks_with_warnings(
+        Cursor::new(&mkv),
+        &[1, 2, 3],
+        MultiTrackMode::MergeSeparateStyles,
+    )
+    .expect("import");
+    assert_ne!(warnings, [] as [String; 0]);
+    let ImportOutput::Merged(merged) = out else {
+        panic!("expected merged");
+    };
+    let style_names: Vec<_> = merged.styles().map(ass_core::AssStyle::name).collect();
+    assert!(style_names.contains(&"Track1_Main"), "{style_names:?}");
+    assert!(style_names.contains(&"Track1_Sign"), "{style_names:?}");
+    assert!(style_names.contains(&"Track2_Alt"), "{style_names:?}");
+    let ev_styles: Vec<_> = merged.events().map(ass_core::AssEvent::style).collect();
+    assert_eq!(ev_styles[0], "Track1_Sign");
+    assert_eq!(ev_styles[1], "Track2_Alt");
+    let fonts_count = merged
+        .sections
+        .iter()
+        .filter(|s| matches!(s, ass_core::Section::Fonts(_)))
+        .count();
+    assert_eq!(fonts_count, 2);
 }

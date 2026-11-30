@@ -7,8 +7,8 @@
 //!   and `\p>0` drawing commands, replacing only inside plain dialogue spans.
 //! - Returns a single `EditCommand::Batch` so Replace All is undoable in one step.
 
-use crate::ToolsError;
-use ass_core::{EditCommand, RawOverrideItem, ScriptFile, scan_override_block};
+use crate::{ToolsError, skip_override_block_tracking_drawing};
+use ass_core::{AssEvent, EditCommand, EventEntry, ScriptFile};
 use regex::RegexBuilder;
 use std::collections::BTreeSet;
 
@@ -136,17 +136,43 @@ fn find_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
         return None;
     }
     let first = needle_lower[0];
-    let first_upper = first.to_ascii_uppercase();
+    let is_alpha = first.is_ascii_lowercase();
     let end = haystack.len() - nlen;
+    let scan = &haystack[..=end];
+    let (chunks, _) = scan.as_chunks::<8>();
     let mut i = 0usize;
+    for &chunk in chunks {
+        let w = u64::from_ne_bytes(chunk);
+        let folded = if is_alpha {
+            w | 0x2020_2020_2020_2020
+        } else {
+            w
+        };
+        if crate::swar_has_byte(folded, first) {
+            for j in 0..8 {
+                let pos = i + j;
+                let b = haystack[pos];
+                let b_match = if is_alpha {
+                    (b | 0x20) == first
+                } else {
+                    b == first
+                };
+                if b_match && haystack[pos + 1..pos + nlen].eq_ignore_ascii_case(&needle_lower[1..])
+                {
+                    return Some(pos);
+                }
+            }
+        }
+        i += 8;
+    }
     while i <= end {
         let b = haystack[i];
-        if (b == first || b == first_upper)
-            && haystack[i + 1..i + nlen]
-                .iter()
-                .zip(&needle_lower[1..])
-                .all(|(&h, &n)| h.to_ascii_lowercase() == n)
-        {
+        let b_match = if is_alpha {
+            (b | 0x20) == first
+        } else {
+            b == first
+        };
+        if b_match && haystack[i + 1..i + nlen].eq_ignore_ascii_case(&needle_lower[1..]) {
             return Some(i);
         }
         i += 1;
@@ -171,56 +197,55 @@ pub fn find_and_replace(
     };
 
     let mut matcher = SearchMatcher::new(opts)?;
-    let mut cmds = Vec::new();
+    let mut cmds = Vec::with_capacity(match opts.scope {
+        SearchScope::Selected(sel) => sel.len().min(256),
+        SearchScope::All => events_sec.event_count(),
+    });
     let mut total_replacements = 0usize;
 
-    for (idx, ev) in events_sec.events().enumerate() {
-        if let SearchScope::Selected(sel) = opts.scope
-            && !sel.contains(&idx)
-        {
-            continue;
-        }
-
-        let current_val = match opts.field {
-            SearchField::Text => ev.text(),
-            SearchField::Style => ev.style(),
-            SearchField::Actor => ev.name(),
-            SearchField::Effect => ev.effect(),
-        };
-
-        let (replaced, count) = if opts.field == SearchField::Text && opts.skip_tags {
-            match replace_skipping_tags(current_val, opts.replacement, &mut matcher)? {
-                Some(res) => res,
-                None => continue,
+    match opts.scope {
+        SearchScope::Selected(sel) => {
+            for &idx in sel {
+                let Some(ev) = events_sec.get_event(idx) else {
+                    continue;
+                };
+                process_event(
+                    idx,
+                    ev,
+                    opts,
+                    &mut matcher,
+                    &mut cmds,
+                    &mut total_replacements,
+                )?;
             }
-        } else {
-            replace_segment(current_val, opts.replacement, &mut matcher)?
-        };
-
-        if count == 0 || replaced == current_val {
-            continue;
         }
-        total_replacements += count;
-
-        if opts.field == SearchField::Text {
-            cmds.push(EditCommand::ModifyEventText {
-                index: idx,
-                before: current_val.to_owned(),
-                after: replaced,
-            });
-        } else {
-            let mut after = ev.clone();
-            match opts.field {
-                SearchField::Style => after.set_style(replaced),
-                SearchField::Actor => after.set_name(replaced),
-                SearchField::Effect => after.set_effect(replaced),
-                SearchField::Text => unreachable!(),
+        SearchScope::All => {
+            let entries = events_sec.entries();
+            if entries.len() == events_sec.event_count() {
+                for (idx, entry) in entries.iter().enumerate() {
+                    if let EventEntry::Event(ev) = entry {
+                        process_event(
+                            idx,
+                            ev,
+                            opts,
+                            &mut matcher,
+                            &mut cmds,
+                            &mut total_replacements,
+                        )?;
+                    }
+                }
+            } else {
+                for (idx, ev) in events_sec.events().enumerate() {
+                    process_event(
+                        idx,
+                        ev,
+                        opts,
+                        &mut matcher,
+                        &mut cmds,
+                        &mut total_replacements,
+                    )?;
+                }
             }
-            cmds.push(EditCommand::ModifyEvent {
-                index: idx,
-                before: Box::new(ev.clone()),
-                after: Box::new(after),
-            });
         }
     }
 
@@ -228,61 +253,125 @@ pub fn find_and_replace(
 }
 
 #[inline]
-fn skip_override_block_tracking_drawing(
-    text: &str,
-    bytes: &[u8],
-    open_idx: usize,
-    drawing_level: &mut u32,
-) -> usize {
-    let len = bytes.len();
-    let mut close = open_idx + 1;
-    let mut has_p_tag = false;
-    while close < len {
-        let b = bytes[close];
-        if b == b'}' {
-            break;
-        }
-        if b == b'\\' && close + 1 < len && bytes[close + 1] == b'p' {
-            has_p_tag = true;
-        }
-        close += 1;
-    }
-    if has_p_tag {
-        let (next, _) = scan_override_block(text, open_idx + 1, |item| {
-            if let RawOverrideItem::Tag {
-                name: "p",
-                raw_args,
-            } = item
-                && let Ok(lvl) = raw_args.trim().parse::<u32>()
-            {
-                *drawing_level = lvl;
-            }
-        });
-        next
-    } else if close < len {
-        close + 1
+fn process_event(
+    idx: usize,
+    ev: &AssEvent,
+    opts: FindReplaceOptions<'_>,
+    matcher: &mut SearchMatcher<'_>,
+    cmds: &mut Vec<EditCommand>,
+    total_replacements: &mut usize,
+) -> Result<(), ToolsError> {
+    let current_val = match opts.field {
+        SearchField::Text => ev.text(),
+        SearchField::Style => ev.style(),
+        SearchField::Actor => ev.name(),
+        SearchField::Effect => ev.effect(),
+    };
+
+    let Some((replaced, count)) = (if opts.field == SearchField::Text && opts.skip_tags {
+        replace_skipping_tags(current_val, opts.replacement, matcher)?
     } else {
-        len
+        replace_segment(current_val, opts.replacement, matcher)?
+    }) else {
+        return Ok(());
+    };
+
+    if count == 0 || (opts.query == opts.replacement && replaced == current_val) {
+        return Ok(());
     }
+    *total_replacements += count;
+
+    if opts.field == SearchField::Text {
+        cmds.push(EditCommand::ModifyEventText {
+            index: idx,
+            before: current_val.to_owned(),
+            after: replaced,
+        });
+    } else {
+        let mut after = ev.clone();
+        match opts.field {
+            SearchField::Style => after.set_style(replaced),
+            SearchField::Actor => after.set_name(replaced),
+            SearchField::Effect => after.set_effect(replaced),
+            SearchField::Text => unreachable!(),
+        }
+        cmds.push(EditCommand::ModifyEvent {
+            index: idx,
+            before: Box::new(ev.clone()),
+            after: Box::new(after),
+        });
+    }
+    Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn replace_skipping_tags(
     text: &str,
     replacement: &str,
     matcher: &mut SearchMatcher<'_>,
 ) -> Result<Option<(String, usize)>, ToolsError> {
-    // Fast pre-filter for literal queries: if the literal query does not occur anywhere in `text`,
-    // it cannot match any plain dialogue span either. Skip for regexes because anchors like `^`,
-    // `$`, or `\b` can match a plain text span without matching the full tagged string.
-    if !matches!(
-        matcher,
+    // Fast single-pass path for literal queries: find first match once, and if the line has no
+    // `{` or `\`, replace directly without scanning override blocks or re-searching.
+    match matcher {
+        SearchMatcher::Exact(query) => {
+            let Some(first_pos) = text.find(*query) else {
+                return Ok(None);
+            };
+            if !crate::contains_either_byte_swar(text.as_bytes(), b'{', b'\\') {
+                let mut out = String::with_capacity(text.len() + 16);
+                out.push_str(&text[..first_pos]);
+                out.push_str(replacement);
+                let mut last = first_pos + query.len();
+                let mut count = 1usize;
+                while text.len() - last >= query.len() {
+                    let Some(rel) = text[last..].find(*query) else {
+                        break;
+                    };
+                    let pos = last + rel;
+                    out.push_str(&text[last..pos]);
+                    out.push_str(replacement);
+                    last = pos + query.len();
+                    count += 1;
+                }
+                out.push_str(&text[last..]);
+                return Ok(Some((out, count)));
+            }
+        }
+        SearchMatcher::AsciiIcase {
+            lower,
+            has_unicode_fold,
+            ..
+        } if !*has_unicode_fold || text.is_ascii() => {
+            let bytes = text.as_bytes();
+            let Some(first_pos) = find_ascii_icase(bytes, lower) else {
+                return Ok(None);
+            };
+            if !crate::contains_either_byte_swar(bytes, b'{', b'\\') {
+                let mut out = String::with_capacity(text.len() + 16);
+                out.push_str(&text[..first_pos]);
+                out.push_str(replacement);
+                let mut last = first_pos + lower.len();
+                let mut count = 1usize;
+                while let Some(rel) = find_ascii_icase(&bytes[last..], lower) {
+                    let pos = last + rel;
+                    out.push_str(&text[last..pos]);
+                    out.push_str(replacement);
+                    last = pos + lower.len();
+                    count += 1;
+                }
+                out.push_str(&text[last..]);
+                return Ok(Some((out, count)));
+            }
+        }
         SearchMatcher::Regex {
             expand_captures: true,
             ..
+        } => {}
+        _ => {
+            if !matcher.may_match_line(text)? {
+                return Ok(None);
+            }
         }
-    ) && !matcher.may_match_line(text)?
-    {
-        return Ok(None);
     }
 
     let bytes = text.as_bytes();
@@ -297,10 +386,7 @@ fn replace_skipping_tags(
         if bytes[i] == b'{' {
             i = skip_override_block_tracking_drawing(text, bytes, i, &mut drawing_level);
         } else {
-            let next_brace = bytes[i..]
-                .iter()
-                .position(|&b| b == b'{')
-                .map_or(len, |rel| i + rel);
+            let next_brace = text[i..].find('{').map_or(len, |rel| i + rel);
             if drawing_level == 0 {
                 // Split plain text around `\N`, `\n`, `\h` escapes so they are skipped like tags.
                 let span_bytes = &bytes[i..next_brace];
@@ -502,15 +588,24 @@ fn replace_segment(
     input: &str,
     replacement: &str,
     matcher: &mut SearchMatcher<'_>,
-) -> Result<(String, usize), ToolsError> {
+) -> Result<Option<(String, usize)>, ToolsError> {
     match matcher {
         SearchMatcher::Exact(query) => {
-            let count = input.matches(*query).count();
-            if count == 0 {
-                Ok((input.to_owned(), 0))
-            } else {
-                Ok((input.replace(*query, replacement), count))
+            let mut iter = input.match_indices(*query).peekable();
+            if iter.peek().is_none() {
+                return Ok(None);
             }
+            let mut out = String::with_capacity(input.len() + 16);
+            let mut last = 0usize;
+            let mut count = 0usize;
+            for (start, matched) in iter {
+                out.push_str(&input[last..start]);
+                out.push_str(replacement);
+                last = start + matched.len();
+                count += 1;
+            }
+            out.push_str(&input[last..]);
+            Ok(Some((out, count)))
         }
         SearchMatcher::AsciiIcase {
             lower,
@@ -521,7 +616,7 @@ fn replace_segment(
             if !*has_unicode_fold || input.is_ascii() {
                 let bytes = input.as_bytes();
                 let Some(first_rel) = find_ascii_icase(bytes, lower) else {
-                    return Ok((input.to_owned(), 0));
+                    return Ok(None);
                 };
                 let mut out = String::with_capacity(input.len() + 16);
                 let mut last = 0usize;
@@ -538,7 +633,7 @@ fn replace_segment(
                     }
                 }
                 out.push_str(&input[last..]);
-                Ok((out, count))
+                Ok(Some((out, count)))
             } else {
                 let re = ensure_fallback_regex(fallback_regex, query)?;
                 Ok(replace_segment_regex(input, replacement, re, false))
@@ -561,19 +656,25 @@ fn replace_segment_regex(
     replacement: &str,
     re: &regex::Regex,
     expand_captures: bool,
-) -> (String, usize) {
+) -> Option<(String, usize)> {
+    let mut iter = re.captures_iter(input).peekable();
+    iter.peek()?;
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut last = 0usize;
     let mut count = 0usize;
-    let out = re.replace_all(input, |caps: &regex::Captures<'_>| {
-        count += 1;
+    for caps in iter {
+        let Some(m) = caps.get(0) else { continue };
+        out.push_str(&input[last..m.start()]);
         if expand_captures {
-            let mut expanded = String::new();
-            caps.expand(replacement, &mut expanded);
-            expanded
+            caps.expand(replacement, &mut out);
         } else {
-            replacement.to_owned()
+            out.push_str(replacement);
         }
-    });
-    (out.into_owned(), count)
+        last = m.end();
+        count += 1;
+    }
+    out.push_str(&input[last..]);
+    Some((out, count))
 }
 
 #[cfg(test)]
@@ -766,5 +867,41 @@ mod tests {
         assert_eq!(count, 1);
         cmd.apply(&mut script).expect("apply");
         assert_eq!(script.events().next().unwrap().text(), r"{\i1}World{\i0}");
+    }
+
+    #[test]
+    fn bare_p_resets_drawing_mode_and_pos_pbo_do_not_trigger_drawing_skip() {
+        let mut script = ScriptFile::new_default();
+        script.ensure_events_section_mut().set_entries(vec![
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(100),
+                r"{\p1}m 0 0 l 10 10{\p}foo",
+            )),
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(200),
+                r"{\pos(10,20)\pbo5}foo",
+            )),
+        ]);
+
+        let (cmd, count) = find_and_replace(
+            &script,
+            FindReplaceOptions {
+                query: "foo",
+                replacement: "bar",
+                field: SearchField::Text,
+                case_sensitive: true,
+                use_regex: false,
+                skip_tags: true,
+                scope: SearchScope::All,
+            },
+        )
+        .expect("replace");
+        assert_eq!(count, 2);
+        cmd.apply(&mut script).expect("apply");
+        let evs: Vec<&AssEvent> = script.events().collect();
+        assert_eq!(evs[0].text(), r"{\p1}m 0 0 l 10 10{\p}bar");
+        assert_eq!(evs[1].text(), r"{\pos(10,20)\pbo5}bar");
     }
 }

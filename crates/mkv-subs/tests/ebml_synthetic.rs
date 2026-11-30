@@ -433,11 +433,11 @@ fn lists_and_extracts_all_64_subtitle_tracks_with_compression_lacing_and_unknown
     assert_eq!(t2_evs[2].text(), "Unknown-size cluster line");
     assert_eq!(t2_evs[2].start(), AssTime::from_cs(1000));
 
-    // Track 3 (Xiph-laced SRT): 2 events with HTML->ASS conversion
+    // Track 3 (Xiph-laced SRT): 2 events (raw SRT cue text; HTML->ASS conversion is in mkv-import)
     let t3_evs: Vec<_> = extracted[&3].script.events().collect();
     assert_eq!(t3_evs.len(), 2);
-    assert_eq!(t3_evs[0].text(), r"{\i1}Laced Xiph 1{\i0}");
-    assert_eq!(t3_evs[1].text(), r"{\b1}Laced Xiph 2{\b0}");
+    assert_eq!(t3_evs[0].text(), "<i>Laced Xiph 1</i>");
+    assert_eq!(t3_evs[1].text(), "<b>Laced Xiph 2</b>");
 
     // Track 7 (EBML-laced SRT): 2 events
     let t7_evs: Vec<_> = extracted[&7].script.events().collect();
