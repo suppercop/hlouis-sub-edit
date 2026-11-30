@@ -67,6 +67,10 @@ pub trait VideoFrameSupplier {
     }
     /// Revision token for `frame` (bump when subtitle overlay changes to trigger re-upload).
     fn frame_revision(&self, frame: u32) -> u64;
+    /// Native GPU texture for providers that handle conversion and upload.
+    fn frame_texture(&self, _frame: u32) -> Option<egui::TextureId> {
+        None
+    }
     /// Borrows the RGBA8 pixels for `frame`.
     fn frame_rgba(&self, frame: u32) -> Option<RgbaFrameRef<'_>>;
 }
@@ -93,6 +97,12 @@ pub enum ZoomMode {
     Fixed,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrameAccuracy {
+    Exact,
+    Approximate,
+}
+
 /// Persistent UI state for the video panel + visual tool overlay.
 pub struct VideoPanelState {
     pub display: VideoDisplayState,
@@ -115,6 +125,8 @@ pub struct VideoPanelState {
     pub zoom_mode: ZoomMode,
     /// Zoom percentage × 10 (e.g. `375` = `37.5%`, `500` = `50%`, `1000` = `100%`).
     pub zoom_tenths: u16,
+    /// Preview is displaying an approximate frame while its source is being indexed or sought.
+    pub frame_accuracy: FrameAccuracy,
     pub active_line_start_ms: i64,
     pub active_line_end_ms: i64,
     pub overlay: VisualOverlayState,
@@ -135,7 +147,7 @@ pub struct VideoPanelState {
     poly_scratch: Vec<Pos2>,
     frame_time_buf: String,
     offset_buf: String,
-    last_readout_key: Option<(i64, u32, i64, i64)>,
+    last_readout_key: Option<(i64, u32, i64, i64, bool)>,
 }
 
 impl Default for VideoPanelState {
@@ -145,6 +157,11 @@ impl Default for VideoPanelState {
 }
 
 impl VideoPanelState {
+    #[must_use]
+    pub fn is_approximate(&self) -> bool {
+        self.frame_accuracy == FrameAccuracy::Approximate
+    }
+
     /// Creates a video panel state initialized for a `video_w × video_h` stream.
     #[must_use]
     pub fn new(video_w: u32, video_h: u32) -> Self {
@@ -191,6 +208,7 @@ impl VideoPanelState {
             show_visual_help: false,
             zoom_mode: ZoomMode::Fit,
             zoom_tenths: 375,
+            frame_accuracy: FrameAccuracy::Exact,
             active_line_start_ms: 0,
             active_line_end_ms: 2_000,
             overlay: VisualOverlayState::new(f64::from(video_w.max(1)), f64::from(video_h.max(1))),
@@ -597,7 +615,7 @@ pub fn show_video_panel(
     pb: &mut PlaybackController,
     clock: &dyn Clock,
     palette: &Palette,
-    _catalog: &Catalog,
+    catalog: &Catalog,
 ) -> Option<VideoPanelAction> {
     let mut action: Option<VideoPanelAction> = None;
     let ppp = ui.ctx().pixels_per_point();
@@ -734,7 +752,13 @@ pub fn show_video_panel(
 
         // Upload RGBA frame texture ONLY when `(frame, revision)` changes.
         let rev = supplier.frame_revision(frame);
-        if state.uploaded_key != Some((frame, rev))
+        let native = supplier.frame_texture(frame);
+        if native.is_some() {
+            state.texture = None;
+            state.uploaded_key = None;
+        }
+        if native.is_none()
+            && state.uploaded_key != Some((frame, rev))
             && let Some(raw) = supplier.frame_rgba(frame)
         {
             let img = ColorImage::from_rgba_unmultiplied(
@@ -756,9 +780,9 @@ pub fn show_video_panel(
 
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, Color32::from_rgb(18, 20, 26));
-        if let Some(ref tex) = state.texture {
+        if let Some(id) = native.or_else(|| state.texture.as_ref().map(egui::TextureHandle::id)) {
             painter.image(
-                tex.id(),
+                id,
                 video_rect,
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
@@ -944,6 +968,7 @@ pub fn show_video_panel(
             frame,
             state.active_line_start_ms,
             state.active_line_end_ms,
+            state.is_approximate(),
         );
         let time_box_id = ui.make_persistent_id("hlouis_video_time_frame_box");
         let time_box_focused = ui.ctx().memory(|m| m.has_focus(time_box_id));
@@ -959,7 +984,8 @@ pub fn show_video_panel(
                 let hrs = total_mins / 60;
                 let _ = write!(
                     state.frame_time_buf,
-                    "{hrs}:{mins:02}:{secs:02}.{millis:03} - {frame}"
+                    "{hrs}:{mins:02}:{secs:02}.{millis:03} - {}{frame}",
+                    if state.is_approximate() { "~" } else { "" }
                 );
             }
 
@@ -976,6 +1002,15 @@ pub fn show_video_panel(
                 .font(FontId::proportional(11.0))
                 .desired_width(time_w),
         );
+        let tf_resp = if state.is_approximate() {
+            tf_resp.on_hover_text(
+                catalog
+                    .get("status-video-approximate")
+                    .unwrap_or("status-video-approximate"),
+            )
+        } else {
+            tf_resp
+        };
         let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
         if can_seek && enter_pressed && (tf_resp.lost_focus() || tf_resp.has_focus()) {
             if let Some(target_f) = parse_video_seek_input(&state.frame_time_buf, frame, pb, total)

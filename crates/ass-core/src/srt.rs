@@ -109,6 +109,7 @@ pub fn parse_srt(input: &str) -> ParseOutcome<ScriptFile> {
         let joined = text_lines.join(r"\N");
         let ass_text = srt_html_to_ass(&joined);
         events.push(EventEntry::Event(AssEvent {
+            stable_id: crate::model::next_event_id(),
             kind: EventKind::Dialogue,
             layer: 0,
             start,

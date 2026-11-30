@@ -279,6 +279,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_kittest",
+ "frame-tools",
  "golden-tools",
  "hlouis-tools",
  "hound",
@@ -327,12 +328,14 @@ dependencies = [
  "audio-out",
  "audio-peaks",
  "egui",
+ "egui-wgpu",
  "egui_kittest",
  "fonts",
  "fonts-dwrite",
  "keyframes",
  "media",
  "playback",
+ "pollster",
  "render",
  "rfd",
  "spectrum",
@@ -2881,6 +2884,8 @@ dependencies = [
  "bestsource-sys",
  "criterion",
  "ffms2-sys",
+ "keyframes",
+ "siphasher",
  "thiserror 2.0.21",
  "windows-sys 0.61.2",
 ]
@@ -4221,6 +4226,7 @@ dependencies = [
  "criterion",
  "libass-sys",
  "thiserror 2.0.21",
+ "wgpu",
 ]
 
 [[package]]

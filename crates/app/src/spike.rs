@@ -695,10 +695,12 @@ impl SpikeApp {
                     eta_secs,
                 };
             }
-            PlayerEvent::ExactReady { info } => {
+            PlayerEvent::ExactReady { info, .. } => {
                 self.clear_exact_phase_ui(IndexPhase::Video);
                 self.video_info = Some(info);
             }
+            PlayerEvent::PacketReady { info, .. } => self.video_info = Some(info),
+            PlayerEvent::VerifiedFrameNumbersChanged => {}
             PlayerEvent::ExactAudioReady => {
                 self.clear_exact_phase_ui(IndexPhase::Audio);
             }
@@ -709,7 +711,7 @@ impl SpikeApp {
             PlayerEvent::ExactIndexFailed(msg) => {
                 self.exact_index = ExactIndexUi::Failed(msg);
             }
-            PlayerEvent::ProviderNotice(msg) => {
+            PlayerEvent::ProviderNotice(msg) | PlayerEvent::HardwareFallback(msg) => {
                 self.provider_notice = Some(msg);
             }
             PlayerEvent::PreindexStatus(status) => {
@@ -2612,12 +2614,15 @@ mod tests {
 
     fn make_ready_frame(frame_index: usize, pts_ms: i64) -> ReadyFrame {
         ReadyFrame {
+            exact: true,
+            source_pts: None,
             generation: 1,
             frame_index,
             pts_ms,
             width: 2,
             height: 2,
             rgba: vec![0; 16],
+            yuv: None,
             decode_ms: 1.0,
             render_ms: 0.5,
         }

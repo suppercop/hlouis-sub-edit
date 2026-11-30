@@ -3,7 +3,7 @@
 //! subtitles on the video, audio playback in sync, waveform/spectrum, grid and edit box.
 
 use app_core::EditorApp;
-use app_native::{InstantClock, native_editor};
+use app_native::{InstantClock, native_editor_with_gpu};
 use ass_core::ScriptFile;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,8 +26,8 @@ struct EditorShell {
 }
 
 impl EditorShell {
-    fn new(files: Vec<PathBuf>) -> Self {
-        let (mut app, problems) = native_editor(ScriptFile::new_default());
+    fn new(files: Vec<PathBuf>, gpu: Option<egui_wgpu::RenderState>) -> Self {
+        let (mut app, problems) = native_editor_with_gpu(ScriptFile::new_default(), gpu);
         app.new_script();
         app.shell.audio.use_gpu_spectrum = true;
         let mut first_run = true;
@@ -143,6 +143,12 @@ fn is_media(p: &Path) -> bool {
 }
 
 fn main() -> anyhow::Result<()> {
+    if media::dispatch_verify_helper()? {
+        return Ok(());
+    }
+    // Treat an unsupported QoS API as a scheduling hint failure. Startup can continue.
+    let _ = media::set_current_process_high_qos();
+    let _ = media::set_current_thread_eco_qos(false);
     // Command line: any mix of video / audio / subtitle paths; media first, subtitles last so the
     // video is already opening when the script loads.
     let mut files: Vec<PathBuf> = std::env::args_os()
@@ -180,7 +186,12 @@ fn main() -> anyhow::Result<()> {
                 } else {
                     egui::SystemTheme::Light
                 }));
-            Ok(Box::new(EditorShell::new(files)))
+            let gpu = if std::env::var_os("HLOUIS_SOFTWARE_VIDEO").is_some() {
+                None
+            } else {
+                cc.wgpu_render_state.clone()
+            };
+            Ok(Box::new(EditorShell::new(files, gpu)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("eframe failed: {e}"))

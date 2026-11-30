@@ -652,6 +652,7 @@ mod tests {
                 EditCommand::InsertEvent {
                     index: 0,
                     event: AssEvent {
+                        stable_id: crate::model::next_event_id(),
                         text: "H".to_owned(),
                         ..AssEvent::default()
                     },
@@ -771,6 +772,7 @@ mod tests {
         let entries: Vec<EventEntry> = (0..20_000)
             .map(|i| {
                 EventEntry::Event(AssEvent {
+                    stable_id: crate::model::next_event_id(),
                     start: AssTime::from_cs(i * 100),
                     end: AssTime::from_cs(i * 100 + 80),
                     text: format!("Line {i}"),

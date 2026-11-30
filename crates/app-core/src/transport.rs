@@ -22,7 +22,7 @@ use ui_video::VideoPanelAction;
 /// File extensions opened as video.
 pub const VIDEO_EXTENSIONS: &[&str] = &[
     "mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "mts", "wmv", "flv", "ogv", "mpg",
-    "mpeg",
+    "mpeg", "vob",
 ];
 /// File extensions opened as audio-only sources.
 pub const AUDIO_EXTENSIONS: &[&str] = &[
@@ -30,6 +30,9 @@ pub const AUDIO_EXTENSIONS: &[&str] = &[
 ];
 /// File extensions opened as subtitles.
 pub const SUBTITLE_EXTENSIONS: &[&str] = &["ass", "ssa", "srt"];
+
+/// Minimum interval between foreground-activity notifications to the background verifier (100 ms).
+const ACTIVITY_DEBOUNCE_NS: u64 = 100_000_000;
 
 /// Per-session transport bookkeeping (what was last pushed to the providers).
 #[derive(Debug, Default)]
@@ -50,7 +53,9 @@ pub struct TransportState {
     last_active_line: Option<usize>,
     was_playing: bool,
     audio_running: bool,
+    last_activity_ns: Option<u64>,
     /// Wall-clock playback started by an audio-only action (no video attached).
+    pending_audio: Option<TimeRangeMs>,
     pub audio_only_end_ms: Option<i64>,
 }
 
@@ -131,9 +136,14 @@ impl EditorApp {
             .open_video(path, ctx, ass_text)
             .map_err(AppError::Media)?;
         // Drop the previous source first (cancels its background indexing).
+        self.stop_playback();
         self.video = video;
         self.video_path = Some(path.to_path_buf());
         self.record_video_for_current_subtitle(path);
+        self.shell.video_indexing_progress = None;
+        self.stage1_tracker.clear();
+        self.stage1_timeline = None;
+        self.pending_reconcile = None;
         self.shell.detach_video();
         self.transport.invalidate();
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
@@ -159,6 +169,7 @@ impl EditorApp {
     pub fn open_audio(&mut self, path: &Path, ctx: &egui::Context) -> Result<(), AppError> {
         if let Some(factory) = self.factory.as_mut() {
             let audio = factory.open_audio(path, ctx).map_err(AppError::Media)?;
+            self.stop_audio_only();
             self.audio = Some(audio);
             self.audio_path = Some(path.to_path_buf());
             self.vad_cache.clear();
@@ -326,26 +337,39 @@ impl EditorApp {
         }
     }
 
-    fn apply_meta(&mut self, meta: &VideoMeta, refined: bool) {
-        let keep = self
-            .shell
-            .playback
-            .as_ref()
-            .map_or(0, playback::PlaybackController::current_frame);
-        self.shell.attach_video(
-            meta.timecodes.clone(),
-            meta.frame_count,
-            meta.keyframes.clone(),
-            meta.width,
-            meta.height,
-        );
-        self.shell.set_video_sar(meta.sar.0, meta.sar.1);
+    fn apply_meta(&mut self, meta: &VideoMeta, position: Option<(i64, u32)>, refined: bool) {
         if refined && let Some(pb) = self.shell.playback.as_mut() {
-            pb.seek_frame(keep);
+            let (pts_ms, frame) =
+                position.unwrap_or_else(|| (pb.current_time_ms(), pb.current_frame()));
+            if self.shell.timecodes_path.is_none() {
+                self.shell.loaded_timecodes = Some(meta.timecodes.clone());
+            }
+            if self.shell.keyframes_path.is_none() {
+                self.shell.loaded_keyframes.clone_from(&meta.keyframes);
+            }
+            pb.replace_timeline(
+                meta.timecodes.clone(),
+                meta.frame_count,
+                self.shell.loaded_keyframes.clone(),
+                pts_ms,
+                frame,
+            );
+            if !self.video.presented_frame_exact(pb.current_frame()) {
+                self.transport.requested_frame = None;
+            }
+        } else {
+            self.shell.attach_video(
+                meta.timecodes.clone(),
+                meta.frame_count,
+                meta.keyframes.clone(),
+                meta.width,
+                meta.height,
+            );
+            self.transport.invalidate();
         }
+        self.shell.set_video_sar(meta.sar.0, meta.sar.1);
         self.refresh_markers(&meta.keyframes, &meta.timecodes);
         crate::dialogs_extra_bridge::sync_video_details_from_provider(self);
-        self.transport.invalidate();
     }
 
     fn refresh_markers(&mut self, keyframes: &[u32], tc: &Timecodes) {
@@ -374,30 +398,141 @@ impl EditorApp {
         self.shell.audio_markers = TimelineMarkerIndex::new(kf_ms, bounds);
     }
 
-    fn handle_media_event(&mut self, ev: MediaEvent) {
+    fn handle_audio_ready(&mut self, duration_ms: i64) {
+        self.shell.audio_indexing_progress = None;
+        let markers = std::mem::take(&mut self.shell.audio_markers);
+        self.shell.attach_audio(duration_ms, markers);
+        self.rebuild_markers();
+        if let Some(range) = self.transport.pending_audio.take() {
+            let start = self
+                .shell
+                .playback
+                .as_ref()
+                .filter(|pb| pb.is_playing())
+                .map_or(
+                    range.start_ms,
+                    playback::PlaybackController::current_time_ms,
+                );
+            let end = if range.end_ms <= range.start_ms {
+                duration_ms
+            } else {
+                range.end_ms
+            };
+            if start < end {
+                self.start_audio(start, end);
+            }
+        }
+        self.notify_status(format!("Audio ready ({} s)", duration_ms / 1_000));
+    }
+
+    fn handle_video_refined(
+        &mut self,
+        meta: &VideoMeta,
+        position: Option<(i64, u32)>,
+        verified: bool,
+    ) {
+        let current_map = self.video.time_map().cloned().unwrap_or_else(|| {
+            keyframes::FrameTimeMap::from_timecodes(
+                &meta.timecodes,
+                meta.frame_count,
+                &meta.keyframes,
+            )
+        });
+        let resolved_pos = if verified {
+            self.shell.video_indexing_progress = None;
+            let mapped_pos = position.or_else(|| {
+                self.shell.playback.as_ref().map(|pb| {
+                    let current_ms = pb.current_time_ms();
+                    let playhead_ns = current_ms.saturating_mul(1_000_000);
+                    let frame = keyframes::remap_playhead_by_pts(
+                        playhead_ns,
+                        &current_map,
+                        &meta.timecodes,
+                    );
+                    (current_ms, frame)
+                })
+            });
+            if let Some((stage1_map, stage1_tc)) = self.stage1_timeline.take()
+                && let Some(proposal) = crate::reconcile::plan_reconciliation(
+                    &self.stage1_tracker,
+                    &stage1_map,
+                    &stage1_tc,
+                    &current_map,
+                    &meta.timecodes,
+                    self.shell.doc.script(),
+                )
+            {
+                self.pending_reconcile = Some(proposal);
+            }
+            self.stage1_tracker.clear();
+            mapped_pos
+        } else {
+            self.stage1_timeline = Some((current_map, meta.timecodes.clone()));
+            self.stage1_tracker.begin_stage1();
+            position
+        };
+        self.apply_meta(meta, resolved_pos, true);
+    }
+
+    /// Processes a media event delivered by a background video/audio provider.
+    pub fn handle_media_event(&mut self, ev: MediaEvent) {
         match ev {
             MediaEvent::VideoReady(meta) => {
                 // Keep video_indexing_progress if exact background indexing is still in progress;
                 // only clear if no percentage was reported yet.
                 self.shell.video_indexing_progress = None;
-                self.apply_meta(&meta, false);
+                self.apply_meta(&meta, None, false);
                 self.notify_status(format!(
                     "Video ready: {}x{}, {} frames",
                     meta.width, meta.height, meta.frame_count
                 ));
             }
-            MediaEvent::VideoRefined(meta) => {
+
+            MediaEvent::VideoRefined {
+                meta,
+                position,
+                verified,
+            } => self.handle_video_refined(&meta, position, verified),
+            MediaEvent::VideoVerified => {
                 self.shell.video_indexing_progress = None;
-                self.apply_meta(&meta, true);
+                self.stage1_timeline = None;
+                self.stage1_tracker.clear();
             }
-            MediaEvent::AudioReady { duration_ms } => {
-                self.shell.audio_indexing_progress = None;
-                let markers = std::mem::take(&mut self.shell.audio_markers);
-                self.shell.attach_audio(duration_ms, markers);
-                self.rebuild_markers();
-                self.notify_status(format!("Audio ready ({} s)", duration_ms / 1_000));
+            MediaEvent::VideoVerificationFailed(reason) => {
+                self.shell.video_indexing_progress = None;
+                let mut message = String::new();
+                if self.shell.catalog.format_into(
+                    "status-video-verification-failed",
+                    &[("reason", &reason)],
+                    &mut message,
+                ) {
+                    self.notify_error(message);
+                } else {
+                    self.notify_error(reason);
+                }
             }
+            MediaEvent::VideoFrameNumbersChanged => {
+                self.notify_status(
+                    self.shell
+                        .catalog
+                        .get("status-video-frame-numbers-changed")
+                        .unwrap_or("status-video-frame-numbers-changed"),
+                );
+            }
+            MediaEvent::AudioReady { duration_ms } => self.handle_audio_ready(duration_ms),
             MediaEvent::AudioDataChanged => self.shell.audio.invalidate_texture(),
+            MediaEvent::HardwareFallback(reason) => {
+                let mut message = String::new();
+                if self.shell.catalog.format_into(
+                    "status-video-hardware-fallback",
+                    &[("reason", &reason)],
+                    &mut message,
+                ) {
+                    self.notify_status(message);
+                } else {
+                    self.notify_status(reason);
+                }
+            }
             MediaEvent::Status(s) => {
                 let lower = s.to_ascii_lowercase();
                 let is_progress = lower.contains('%')
@@ -441,6 +576,17 @@ impl EditorApp {
         for ev in events {
             self.handle_media_event(ev);
         }
+
+        self.shell.video.frame_accuracy = if self
+            .shell
+            .playback
+            .as_ref()
+            .is_some_and(|pb| !self.video.presented_frame_exact(pb.current_frame()))
+        {
+            ui_video::FrameAccuracy::Approximate
+        } else {
+            ui_video::FrameAccuracy::Exact
+        };
         self.vad_cache.poll();
         if self.audio_path.is_some()
             && self.shell.settings.audio.smart_timing
@@ -527,6 +673,10 @@ impl EditorApp {
 
     fn start_audio(&mut self, start_ms: i64, end_ms: i64) {
         if let Some(a) = self.audio.as_mut() {
+            if a.duration_ms() == 0 {
+                self.transport.pending_audio = Some(TimeRangeMs { start_ms, end_ms });
+                return;
+            }
             a.play(start_ms, end_ms);
             self.transport.audio_running = true;
             self.transport.audio_only_end_ms = Some(end_ms);
@@ -541,6 +691,7 @@ impl EditorApp {
             a.stop();
         }
         self.transport.audio_running = false;
+        self.transport.pending_audio = None;
         self.transport.audio_only_end_ms = None;
         if let Some(pb) = self.shell.playback.as_mut() {
             pb.pause();
@@ -601,6 +752,7 @@ impl EditorApp {
     }
 
     fn stop_audio_only(&mut self) {
+        self.transport.pending_audio = None;
         if let Some(a) = self.audio.as_mut() {
             a.stop();
         }
@@ -660,8 +812,10 @@ impl EditorApp {
                 let sel = &mut self.shell.audio.active_selection;
                 if lead < 0 {
                     sel.start_ms = (sel.start_ms + lead).max(0);
+                    self.shell.audio.start_snapped_keyframe_ms = None;
                 } else {
                     sel.end_ms += lead;
+                    self.shell.audio.end_snapped_keyframe_ms = None;
                 }
             }
             AudioPanelAction::OpenTimingOptions => {
@@ -781,8 +935,16 @@ impl EditorApp {
                 self.transport.invalidate();
             }
             "video/close" => {
+                self.stop_playback();
+                self.video = Box::new(crate::DummyVideoProvider::new(2, 2, 1, 1));
                 self.shell.detach_video();
+                self.shell.video_indexing_progress = None;
+                self.stage1_tracker.clear();
+                self.stage1_timeline = None;
+                self.pending_reconcile = None;
                 self.video_path = None;
+                self.keyframe_ms.clear();
+                self.rebuild_markers();
             }
             "audio/close" => {
                 self.stop_playback();
@@ -890,9 +1052,85 @@ impl EditorApp {
         Ok(())
     }
 
+    fn record_editbox_time_edit(&mut self) {
+        if let Some((line_idx, changed_start, changed_end)) =
+            self.shell.editbox.last_committed_time_edit.take()
+            && let Some(ev) = self
+                .shell
+                .doc
+                .script()
+                .events_section()
+                .and_then(|s| s.get_event(line_idx))
+        {
+            let mut edits = Vec::new();
+            if changed_start {
+                edits.push((
+                    ev.stable_id(),
+                    crate::reconcile::BoundaryKind::Start,
+                    crate::reconcile::TimingProvenance::AudioOrTyped,
+                    ev.start(),
+                ));
+            }
+            if changed_end {
+                edits.push((
+                    ev.stable_id(),
+                    crate::reconcile::BoundaryKind::End,
+                    crate::reconcile::TimingProvenance::AudioOrTyped,
+                    ev.end(),
+                ));
+            }
+            self.stage1_tracker.record_commit(&edits);
+        }
+    }
+
     /// Per-frame work after the UI was laid out: handle forwarded commands and panel actions,
     /// keep audio cursor / selection / video frame / subtitle script in sync.
+    fn maybe_note_activity(&mut self, now_ns: u64) {
+        let should_send = self
+            .transport
+            .last_activity_ns
+            .is_none_or(|prev| now_ns.saturating_sub(prev) >= ACTIVITY_DEBOUNCE_NS);
+        if should_send {
+            self.transport.last_activity_ns = Some(now_ns);
+            self.video.note_activity();
+        }
+    }
+
+    /// Tells the background verifier the user is active (input, actions or playback).
+    fn note_verify_activity(&mut self, ctx: &egui::Context, clock: &dyn Clock) {
+        let is_playing = self
+            .shell
+            .playback
+            .as_ref()
+            .is_some_and(playback::PlaybackController::is_playing)
+            || self.transport.audio_running;
+        if self.shell.video_indexing_progress.is_some() {
+            let has_ui_input = is_playing
+                || self.shell.last_video_action.is_some()
+                || self.shell.last_audio_action.is_some()
+                || ctx.input(|i| {
+                    i.events.iter().any(|e| {
+                        matches!(
+                            e,
+                            egui::Event::PointerMoved(_)
+                                | egui::Event::PointerButton { .. }
+                                | egui::Event::Key { .. }
+                                | egui::Event::Text(_)
+                                | egui::Event::Ime(_)
+                                | egui::Event::MouseWheel { .. }
+                                | egui::Event::Touch { .. }
+                        )
+                    })
+                });
+            if has_ui_input {
+                self.maybe_note_activity(clock.now_ns());
+            }
+        }
+    }
+
     pub fn media_post_show(&mut self, ctx: &egui::Context, clock: &dyn Clock) {
+        self.note_verify_activity(ctx, clock);
+        self.record_editbox_time_edit();
         self.handle_pending_commands(ctx, clock);
 
         if let Some(act) = self.shell.last_video_action.take() {
@@ -908,7 +1146,10 @@ impl EditorApp {
             .playback
             .as_ref()
             .is_some_and(playback::PlaybackController::is_playing);
-        if self.transport.was_playing && !playing && self.transport.audio_running {
+        if self.transport.was_playing
+            && !playing
+            && (self.transport.audio_running || self.transport.pending_audio.is_some())
+        {
             self.stop_audio_only();
         }
         self.transport.was_playing = playing;
@@ -932,6 +1173,8 @@ impl EditorApp {
         if active_idx != self.transport.last_active_line {
             self.transport.last_active_line = active_idx;
             if let Some((_, s, e)) = self.active_event_times() {
+                self.shell.audio.start_snapped_keyframe_ms = None;
+                self.shell.audio.end_snapped_keyframe_ms = None;
                 self.shell.audio.active_selection = TimeRangeMs {
                     start_ms: s,
                     end_ms: e,
@@ -969,15 +1212,19 @@ impl EditorApp {
         }
 
         // Displayed frame changed: ask the provider for it.
-        if let Some(f) = self
+        if let Some((f, playing)) = self
             .shell
             .playback
             .as_ref()
-            .map(playback::PlaybackController::current_frame)
+            .map(|pb| (pb.current_frame(), pb.is_playing()))
             && self.transport.requested_frame != Some(f)
         {
             self.transport.requested_frame = Some(f);
-            self.video.request_frame(f);
+            if playing {
+                self.video.request_playback_frame(f);
+            } else {
+                self.video.request_frame(f);
+            }
         }
 
         self.sync_script_outputs(ctx, clock);
@@ -1274,6 +1521,149 @@ mod debounce_tests {
         fn now_ns(&self) -> u64 {
             self.0.load(Ordering::Relaxed)
         }
+    }
+
+    struct DelayedAudio {
+        duration_ms: Arc<AtomicU64>,
+        played: Arc<Mutex<Vec<TimeRangeMs>>>,
+    }
+
+    impl crate::media::AudioProvider for DelayedAudio {
+        fn sample_rate(&self) -> u32 {
+            48_000
+        }
+        fn channels(&self) -> u16 {
+            1
+        }
+        fn duration_ms(&self) -> i64 {
+            i64::try_from(self.duration_ms.load(Ordering::Relaxed)).expect("test duration")
+        }
+        fn read_mono_i16(&self, _: usize, _: usize, _: &mut Vec<i16>) {}
+        fn query_peaks_into(&self, _: i64, _: i64, _: usize, _: &mut Vec<audio_peaks::PeakBucket>) {
+        }
+        fn play(&mut self, start_ms: i64, end_ms: i64) {
+            self.played
+                .lock()
+                .expect("play calls")
+                .push(TimeRangeMs { start_ms, end_ms });
+        }
+    }
+
+    #[test]
+    fn early_audio_play_waits_for_pcm_and_stop_cancels_it() {
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(1));
+        let clock = ManualClock(AtomicU64::new(0));
+        let played = Arc::new(Mutex::new(Vec::new()));
+        let duration_ms = Arc::new(AtomicU64::new(0));
+        app.audio = Some(Box::new(DelayedAudio {
+            duration_ms: Arc::clone(&duration_ms),
+            played: Arc::clone(&played),
+        }));
+        app.play_range(25, 1000, &clock);
+        assert!(played.lock().expect("play calls").is_empty());
+        app.stop_playback();
+        duration_ms.store(2_000, Ordering::Relaxed);
+        app.handle_media_event(MediaEvent::AudioReady { duration_ms: 2_000 });
+        assert!(played.lock().expect("play calls").is_empty());
+
+        duration_ms.store(0, Ordering::Relaxed);
+        app.play_range(250, 1_000, &clock);
+        duration_ms.store(2_000, Ordering::Relaxed);
+        app.handle_media_event(MediaEvent::AudioReady { duration_ms: 2_000 });
+        assert_eq!(
+            *played.lock().expect("play calls"),
+            [TimeRangeMs {
+                start_ms: 250,
+                end_ms: 1_000
+            }]
+        );
+    }
+
+    struct ActivitySpyVideo {
+        inner: DummyVideoProvider,
+        calls: Arc<AtomicU64>,
+    }
+
+    impl crate::media::VideoProvider for ActivitySpyVideo {
+        fn width(&self) -> u32 {
+            self.inner.width()
+        }
+        fn height(&self) -> u32 {
+            self.inner.height()
+        }
+        fn frame_count(&self) -> u32 {
+            self.inner.frame_count()
+        }
+        fn keyframes(&self) -> &[u32] {
+            self.inner.keyframes()
+        }
+        fn timecodes(&self) -> &Timecodes {
+            self.inner.timecodes()
+        }
+        fn request_frame(&mut self, frame: u32) {
+            self.inner.request_frame(frame);
+        }
+        fn frame_rgba(&self, frame: u32) -> Option<&[u8]> {
+            self.inner.frame_rgba(frame)
+        }
+        fn note_activity(&mut self) {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn activity_notifications_cover_typing_pointer_and_playback_with_100ms_debounce() {
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(1));
+        let calls = Arc::new(AtomicU64::new(0));
+        app.video = Box::new(ActivitySpyVideo {
+            inner: DummyVideoProvider::new(16, 16, 100, 10),
+            calls: Arc::clone(&calls),
+        });
+        app.shell.video_indexing_progress = Some("50%".to_owned());
+        let clock = ManualClock(AtomicU64::new(1_000_000_000));
+        let ctx = egui::Context::default();
+
+        // Typing event fires immediately.
+        let mut raw = egui::RawInput::default();
+        raw.events.push(egui::Event::Text("a".to_owned()));
+        ctx.run_ui(raw, |_| {}).textures_delta.clear();
+        app.media_post_show(&ctx, &clock);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Pointer move 50 ms later is debounced.
+        clock.0.store(1_050_000_000, Ordering::Relaxed);
+        let mut raw = egui::RawInput::default();
+        raw.events
+            .push(egui::Event::PointerMoved(egui::Pos2::new(10.0, 20.0)));
+        ctx.run_ui(raw, |_| {}).textures_delta.clear();
+        app.media_post_show(&ctx, &clock);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Pointer move 100 ms after first notification fires again.
+        clock.0.store(1_100_000_000, Ordering::Relaxed);
+        let mut raw = egui::RawInput::default();
+        raw.events
+            .push(egui::Event::PointerMoved(egui::Pos2::new(12.0, 20.0)));
+        ctx.run_ui(raw, |_| {}).textures_delta.clear();
+        app.media_post_show(&ctx, &clock);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // Quiet frame with no input and not playing does not fire.
+        clock.0.store(1_300_000_000, Ordering::Relaxed);
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+        app.media_post_show(&ctx, &clock);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // Audio playback keeps activity alive every 100 ms even without UI events.
+        app.transport.audio_running = true;
+        clock.0.store(1_400_000_000, Ordering::Relaxed);
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+        app.media_post_show(&ctx, &clock);
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
     }
 
     struct SpyVideo {

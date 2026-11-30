@@ -6,6 +6,7 @@ use app_core::media::{AudioProvider, MediaEvent};
 use audio_cache::{AudioCache, AudioCacheConfig};
 use audio_out::{AudioOutput, PcmSource};
 use audio_peaks::{PeakBucket, WaveformPyramid};
+use media::StreamingAudio;
 use media::{
     AudioProvider as _, BestSourceAudio, BestSourceOptions, IndexStore, MediaError, track_types,
 };
@@ -30,6 +31,7 @@ enum Msg {
         pyramid: Pyramid,
         sample_rate: u32,
         channels: u16,
+        output: Box<Result<AudioOutput, String>>,
         total_frames: u64,
     },
     Progress(String),
@@ -108,10 +110,47 @@ fn convert_to_i16(bytes: &[u8], info: &media::AudioInfo, out: &mut Vec<i16>) {
 fn decode_thread(
     path: &Path,
     gate: Option<&AudioGate>,
+    stream: bool,
     cancel: &AtomicBool,
     tx: &Sender<Msg>,
     ctx: &egui::Context,
 ) -> Result<(), String> {
+    if stream {
+        match StreamingAudio::open(path) {
+            Ok(mut audio) => {
+                let info = audio.info().clone();
+                let (cache, pyramid) = prepare_cache(&info)?;
+                return fill(
+                    &info,
+                    &cache,
+                    &pyramid,
+                    cancel,
+                    tx,
+                    ctx,
+                    |frame, count, bytes| {
+                        audio
+                            .read(count, bytes)
+                            .map_err(|e| format!("audio decode at {frame}: {e}"))
+                    },
+                );
+            }
+            Err(error) => match track_types(path) {
+                Ok(types) if !types.contains(&bestsource_audio_type()) => {
+                    let _ = tx.send(Msg::NoAudio);
+                    ctx.request_repaint();
+                    return Ok(());
+                }
+                Ok(_) => {
+                    let _ = tx.send(Msg::Progress(format!(
+                        "Streaming audio unavailable ({error}); indexing audio"
+                    )));
+                    ctx.request_repaint();
+                }
+                Err(e) => return Err(format!("cannot inspect streams: {e}; {error}")),
+            },
+        }
+    }
+
     let store = IndexStore::default_location();
     let mut opts = BestSourceOptions::default();
     if let Some(store) = &store {
@@ -131,7 +170,7 @@ fn decode_thread(
     }
 
     let mut audio = if let Some(gate) = gate {
-        // The index worker builds the exact AUDIO index first (then video); wait for it.
+        // Wait for the exact audio index shared with the video worker.
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return Ok(());
@@ -164,6 +203,24 @@ fn decode_thread(
     };
 
     let info = audio.audio_info().clone();
+    let (cache, pyramid) = prepare_cache(&info)?;
+    fill(
+        &info,
+        &cache,
+        &pyramid,
+        cancel,
+        tx,
+        ctx,
+        |frame, count, bytes| {
+            audio
+                .samples_into(frame, count, bytes)
+                .map_err(|e| format!("audio decode at {frame}: {e}"))?;
+            Ok(count)
+        },
+    )
+}
+
+fn prepare_cache(info: &media::AudioInfo) -> Result<(Arc<AudioCache<i16>>, Pyramid), String> {
     let channels = u16::try_from(info.channels).map_err(|_| "too many audio channels")?;
     let total = info.num_samples;
     let mut pyr =
@@ -173,45 +230,38 @@ fn decode_thread(
     let mut cfg = AudioCacheConfig::new(info.sample_rate, channels, total, CACHE_RAM_BYTES);
     cfg.spill_dir = Some(std::env::temp_dir().join("hlouis-sub-edit-audio"));
     if let Some(d) = &cfg.spill_dir {
-        let _ = std::fs::create_dir_all(d);
+        std::fs::create_dir_all(d).map_err(|e| format!("audio cache directory: {e}"))?;
     }
     let cache = Arc::new(AudioCache::<i16>::new(cfg).map_err(|e| format!("audio cache: {e}"))?);
-    let _ = tx.send(Msg::Loaded {
-        cache: Arc::clone(&cache),
-        pyramid: Arc::clone(&pyramid),
-        sample_rate: info.sample_rate,
-        channels,
-        total_frames: total,
-    });
-    ctx.request_repaint();
-
-    fill(&mut audio, &info, &cache, &pyramid, cancel, tx, ctx)
+    Ok((cache, pyramid))
 }
 
 /// Decodes the whole track block by block into the PCM cache and the waveform pyramid.
 fn fill(
-    audio: &mut BestSourceAudio,
     info: &media::AudioInfo,
-    cache: &AudioCache<i16>,
+    cache: &Arc<AudioCache<i16>>,
     pyramid: &Pyramid,
     cancel: &AtomicBool,
     tx: &Sender<Msg>,
     ctx: &egui::Context,
+    mut read: impl FnMut(u64, usize, &mut Vec<u8>) -> Result<usize, String>,
 ) -> Result<(), String> {
     let ch = info.channels as usize;
     let total = info.num_samples;
     let mut bytes = Vec::new();
     let mut pcm = Vec::new();
     let mut frame = 0u64;
+    let mut ready = false;
     let mut block = 0usize;
     while frame < total {
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
         let count = BLOCK_FRAMES.min(usize::try_from(total - frame).unwrap_or(BLOCK_FRAMES));
-        audio
-            .samples_into(frame, count, &mut bytes)
-            .map_err(|e| format!("audio decode at {frame}: {e}"))?;
+        let got = read(frame, count, &mut bytes)?;
+        if got == 0 {
+            break;
+        }
         convert_to_i16(&bytes, info, &mut pcm);
         pcm.truncate(count * ch);
         pcm.resize(count * ch, 0);
@@ -222,12 +272,39 @@ fn fill(
         cache
             .put_block(block, pcm.clone().into_boxed_slice())
             .map_err(|e| format!("audio cache: {e}"))?;
-        frame += count as u64;
+        frame += got as u64;
         block += 1;
+
+        if !ready {
+            let output = AudioOutput::open_default(Arc::clone(cache) as Arc<dyn PcmSource>)
+                .map_err(|e| e.to_string());
+            let channels = u16::try_from(info.channels).map_err(|_| "too many audio channels")?;
+            if tx
+                .send(Msg::Loaded {
+                    cache: Arc::clone(cache),
+                    pyramid: Arc::clone(pyramid),
+                    sample_rate: info.sample_rate,
+                    channels,
+                    total_frames: total,
+                    output: Box::new(output),
+                })
+                .is_err()
+            {
+                return Ok(());
+            }
+            ctx.request_repaint();
+            ready = true;
+        }
         if block == 1 || block.is_multiple_of(8) {
             let _ = tx.send(Msg::DataChanged);
             ctx.request_repaint();
         }
+        if got < count {
+            break;
+        }
+    }
+    if !ready {
+        return Err("audio decoder returned no PCM samples".to_owned());
     }
     pyramid
         .lock()
@@ -251,6 +328,19 @@ impl NativeAudio {
         ctx: &egui::Context,
         gate: Option<Arc<AudioGate>>,
     ) -> Result<Self, String> {
+        Self::spawn(path, ctx, gate, false)
+    }
+
+    pub(crate) fn stream(path: &Path, ctx: &egui::Context) -> Result<Self, String> {
+        Self::spawn(path, ctx, None, true)
+    }
+
+    fn spawn(
+        path: &Path,
+        ctx: &egui::Context,
+        gate: Option<Arc<AudioGate>>,
+        stream: bool,
+    ) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let p: PathBuf = path.to_path_buf();
@@ -259,7 +349,7 @@ impl NativeAudio {
         let thread = std::thread::Builder::new()
             .name("hlouis-audio-decode".to_owned())
             .spawn(move || {
-                if let Err(e) = decode_thread(&p, gate.as_deref(), &c, &tx, &ctx2) {
+                if let Err(e) = decode_thread(&p, gate.as_deref(), stream, &c, &tx, &ctx2) {
                     let _ = tx.send(Msg::Error(e));
                     ctx2.request_repaint();
                 }
@@ -268,7 +358,7 @@ impl NativeAudio {
         Ok(Self {
             rx,
             cancel,
-            thread: Some(thread),
+            thread: if stream { None } else { Some(thread) },
             loaded: None,
             out: None,
             channels: 2,
@@ -372,9 +462,10 @@ impl AudioProvider for NativeAudio {
                     sample_rate,
                     channels,
                     total_frames,
+                    output,
                 } => {
                     self.channels = channels;
-                    match AudioOutput::open_default(Arc::clone(&cache) as Arc<dyn PcmSource>) {
+                    match *output {
                         Ok(o) => {
                             o.set_volume(self.volume);
                             self.out = Some(o);

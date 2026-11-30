@@ -17,8 +17,7 @@ pub enum GateState {
     Failed(String),
 }
 
-/// Hand-off between the index worker (which builds the audio index before the video index) and
-/// the audio decoder of the same file.
+/// Hand-off between the audio index worker and the audio decoder of the same file.
 #[derive(Debug, Default)]
 pub struct AudioGate(Mutex<Option<GateState>>);
 
@@ -47,9 +46,64 @@ pub struct NativeVideo {
     timecodes: Timecodes,
     keyframes: Vec<u32>,
     latest: Option<ReadyFrame>,
+    gpu: Option<GpuPreview>,
     revision: u64,
     last_pct: i64,
     last_ass_error: Option<String>,
+}
+
+struct GpuPreview {
+    state: egui_wgpu::RenderState,
+    texture: Option<(render::yuv::VideoTexture, egui::TextureId)>,
+}
+
+impl GpuPreview {
+    fn upload(&mut self, frame: &ReadyFrame) {
+        let Some(yuv) = &frame.yuv else { return };
+        let state = &self.state;
+        if !self
+            .texture
+            .as_ref()
+            .is_some_and(|(tex, _)| tex.matches(frame.width, frame.height, yuv.depth))
+        {
+            let texture =
+                render::yuv::VideoTexture::new(&state.device, frame.width, frame.height, yuv.depth);
+            let view = texture
+                .output()
+                .create_view(&egui_wgpu::wgpu::TextureViewDescriptor::default());
+            let mut renderer = state.renderer.write();
+            if let Some((_, id)) = self.texture.take() {
+                renderer.free_texture(&id);
+            }
+            let id = renderer.register_native_texture(
+                &state.device,
+                &view,
+                egui_wgpu::wgpu::FilterMode::Linear,
+            );
+            self.texture = Some((texture, id));
+        }
+        if let Some((texture, _)) = &self.texture {
+            let len_y = yuv.stride as usize * frame.height as usize;
+            let (luma, rest) = frame.rgba.split_at(len_y);
+            let (chroma, overlay) = rest.split_at(len_y / 2);
+            texture.upload(
+                &state.device,
+                &state.queue,
+                [luma, chroma],
+                [yuv.stride; 2],
+                overlay,
+                yuv.color,
+            );
+        }
+    }
+}
+
+impl Drop for GpuPreview {
+    fn drop(&mut self) {
+        if let Some((_, id)) = self.texture.take() {
+            self.state.renderer.write().free_texture(&id);
+        }
+    }
 }
 
 fn meta_from(info: &VideoInfo) -> Option<VideoMeta> {
@@ -82,8 +136,26 @@ impl NativeVideo {
         ass_text: String,
         gate: Arc<AudioGate>,
     ) -> Result<Self, String> {
-        let handle = VideoPlayerHandle::spawn(ass_text, false, 2_048, ctx.clone())
-            .map_err(|e| e.to_string())?;
+        Self::open_with_gpu(path, ctx, ass_text, gate, None, false)
+    }
+
+    pub(crate) fn open_with_gpu(
+        path: &Path,
+        ctx: &egui::Context,
+        ass_text: String,
+        gate: Arc<AudioGate>,
+        gpu: Option<egui_wgpu::RenderState>,
+        instant_open: bool,
+    ) -> Result<Self, String> {
+        let handle = VideoPlayerHandle::spawn_inner(
+            ass_text,
+            false,
+            2_048,
+            ctx.clone(),
+            gpu.is_some(),
+            instant_open,
+        )
+        .map_err(|e| e.to_string())?;
         handle.open_video(path.to_path_buf())?;
         let timecodes =
             Timecodes::from_cfr(24_000, 1_001).map_err(|e| format!("timecodes: {e}"))?;
@@ -96,6 +168,10 @@ impl NativeVideo {
             timecodes,
             keyframes: Vec::new(),
             latest: None,
+            gpu: gpu.map(|state| GpuPreview {
+                state,
+                texture: None,
+            }),
             revision: 0,
             last_pct: -100,
             last_ass_error: None,
@@ -110,6 +186,26 @@ impl NativeVideo {
         self.timecodes = meta.timecodes.clone();
         self.keyframes.clone_from(&meta.keyframes);
         Some(meta)
+    }
+
+    fn refine(
+        &mut self,
+        info: &VideoInfo,
+        position: Option<(i64, u32)>,
+        verified: bool,
+        out: &mut Vec<MediaEvent>,
+    ) {
+        if let Some(meta) = self.adopt(info) {
+            // Keep the existing pixels while the decoder confirms the frame on the new timeline.
+            if let Some(frame) = &mut self.latest {
+                frame.exact = false;
+            }
+            out.push(MediaEvent::VideoRefined {
+                meta,
+                position,
+                verified,
+            });
+        }
     }
 }
 
@@ -130,18 +226,45 @@ impl VideoProvider for NativeVideo {
         &self.keyframes
     }
     fn frame_rgba(&self, _frame: u32) -> Option<&[u8]> {
-        self.latest.as_ref().map(|f| f.rgba.as_slice())
+        self.latest
+            .as_ref()
+            .filter(|frame| frame.yuv.is_none())
+            .map(|f| f.rgba.as_slice())
     }
+    fn presented_frame(&self) -> Option<u32> {
+        u32::try_from(self.latest.as_ref()?.frame_index).ok()
+    }
+    fn presented_frame_exact(&self, frame: u32) -> bool {
+        self.latest
+            .as_ref()
+            .is_some_and(|f| f.exact && f.frame_index == frame as usize)
+    }
+    fn note_activity(&mut self) {
+        self.handle.note_activity();
+    }
+    fn frame_texture(&self, _frame: u32) -> Option<egui::TextureId> {
+        self.latest.as_ref()?.yuv.as_ref()?;
+        self.gpu.as_ref()?.texture.as_ref().map(|(_, id)| *id)
+    }
+
     fn revision(&self, _frame: u32) -> u64 {
         self.revision
     }
     fn request_frame(&mut self, frame: u32) {
         let _ = self.handle.send(PlayerCmd::SeekFrame(frame as usize));
     }
+    fn request_playback_frame(&mut self, frame: u32) {
+        if self.gpu.is_some() {
+            let _ = self.handle.send(PlayerCmd::PlaybackFrame(frame as usize));
+        } else {
+            self.request_frame(frame);
+        }
+    }
     fn set_subtitles(&mut self, ass_text: String) {
         let _ = self.handle.send(PlayerCmd::LoadAssMemory(ass_text));
     }
     fn poll(&mut self, out: &mut Vec<MediaEvent>) {
+        let previous_revision = self.revision;
         for evt in self.handle.drain_events() {
             match evt {
                 PlayerEvent::IndexingProgress { current, total } => {
@@ -166,9 +289,22 @@ impl VideoProvider for NativeVideo {
                         )));
                     }
                 }
-                PlayerEvent::ExactReady { info } => {
-                    if let Some(meta) = self.adopt(&info) {
-                        out.push(MediaEvent::VideoRefined(meta));
+
+                PlayerEvent::PacketReady { info, position } => {
+                    self.refine(&info, Some(position), false, out);
+                }
+                PlayerEvent::VerifiedFrameNumbersChanged => {
+                    out.push(MediaEvent::VideoFrameNumbersChanged);
+                }
+                PlayerEvent::ExactReady {
+                    info,
+                    position,
+                    timeline_unchanged,
+                } => {
+                    if timeline_unchanged {
+                        out.push(MediaEvent::VideoVerified);
+                    } else {
+                        self.refine(&info, position, true, out);
                     }
                 }
                 PlayerEvent::ExactIndexing {
@@ -196,11 +332,10 @@ impl VideoProvider for NativeVideo {
                     out.push(MediaEvent::Error(format!("Audio index failed: {msg}")));
                 }
                 PlayerEvent::ExactIndexFailed(msg) => {
-                    // Audio is indexed first and independently: a video index failure leaves the
-                    // audio gate alone.
-                    out.push(MediaEvent::Error(format!(
-                        "Frame-exact index failed ({msg}); seeking stays approximate"
-                    )));
+                    out.push(MediaEvent::VideoVerificationFailed(msg));
+                }
+                PlayerEvent::HardwareFallback(reason) => {
+                    out.push(MediaEvent::HardwareFallback(reason));
                 }
                 PlayerEvent::ProviderNotice(msg) => out.push(MediaEvent::Status(msg)),
                 PlayerEvent::PreindexStatus(_) | PlayerEvent::PlaybackEnded => {}
@@ -219,6 +354,11 @@ impl VideoProvider for NativeVideo {
                 }
                 PlayerEvent::Error(e) => out.push(MediaEvent::Error(e)),
             }
+        }
+        if self.revision != previous_revision
+            && let (Some(gpu), Some(frame)) = (&mut self.gpu, &self.latest)
+        {
+            gpu.upload(frame);
         }
     }
 }

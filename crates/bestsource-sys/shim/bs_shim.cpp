@@ -4,6 +4,7 @@
 #include "bs_shim.h"
 
 #include <cstdio>
+#include <cstdarg>
 #include <cstring>
 #include <algorithm>
 #include <exception>
@@ -19,10 +20,14 @@
 #include "tracklist.h"
 #include "version.h"
 #include "videosource.h"
+#include <xxhash.h>
 
 extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/frame.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/pixdesc.h>
+#include <libavutil/samplefmt.h>
 #include <libavutil/log.h>
 #include <libavutil/pixfmt.h>
 #include <libswscale/swscale.h>
@@ -141,8 +146,45 @@ struct PartialIndexData {
     std::vector<int64_t> Keyframes;
 };
 
+thread_local AVBufferRef *g_d3d11_device = nullptr;
+thread_local bool *g_decoder_reset = nullptr;
+
+struct ScopedDisplayDecoder {
+    AVBufferRef *PreviousDevice = g_d3d11_device;
+    bool *PreviousReset = g_decoder_reset;
+
+    ScopedDisplayDecoder(AVBufferRef *Device, bool &Reset) {
+        g_d3d11_device = Device;
+        g_decoder_reset = &Reset;
+    }
+    ~ScopedDisplayDecoder() {
+        g_d3d11_device = PreviousDevice;
+        g_decoder_reset = PreviousReset;
+    }
+};
+
 thread_local PartialIndexData *g_partial_sink = nullptr;
 thread_local bool g_abort_on_cache_miss = false;
+thread_local const AVFormatContext *g_stream_probe = nullptr;
+
+void BestSourceLog(void *Object, int Level, const char *Format, va_list Args) {
+    // FFmpeg emits this warning on the format context, not an AVStream. Scope the
+    // filter to our probe and use the reported stream index to identify attachments.
+    constexpr char MissingParameters[] = "Could not find codec parameters for stream %d (";
+    if (Level == AV_LOG_WARNING && g_stream_probe && Object == g_stream_probe &&
+        std::strncmp(Format, MissingParameters, sizeof(MissingParameters) - 1) == 0) {
+        va_list Copy;
+        va_copy(Copy, Args);
+        const unsigned Stream = va_arg(Copy, unsigned);
+        va_end(Copy);
+        if (Stream < g_stream_probe->nb_streams) {
+            const AVCodecParameters *Codec = g_stream_probe->streams[Stream]->codecpar;
+            if (Codec->codec_type == AVMEDIA_TYPE_ATTACHMENT && Codec->codec_id == AV_CODEC_ID_NONE)
+                return;
+        }
+    }
+    av_log_default_callback(Object, Level, Format, Args);
+}
 
 struct ScopedPartialHook {
     PartialIndexData *Prev;
@@ -159,6 +201,63 @@ struct ScopedCacheOnlyGuard {
 } // namespace
 
 namespace bs_shim_hooks {
+AVBufferRef *D3D11Device() noexcept {
+    return g_d3d11_device;
+}
+
+bool ConsumeDecoderReset() noexcept {
+    if (!g_decoder_reset || !*g_decoder_reset)
+        return false;
+    *g_decoder_reset = false;
+    return true;
+}
+
+template <typename Sample, int Shift>
+uint64_t HashSemiplanar(const AVFrame *F) {
+    // Match BestSource's software hash: visible Y rows, then all U rows, then all V rows.
+    // P010 stores the same 10-bit samples in the high bits; software YUV420P10 stores them low.
+    XXH3_state_t State;
+    XXH3_64bits_reset(&State);
+    thread_local std::vector<Sample> Row;
+    if constexpr (Shift != 0)
+        Row.resize(F->width);
+    for (int y = 0; y < F->height; ++y) {
+        const auto *Y = reinterpret_cast<const Sample *>(F->data[0] + y * F->linesize[0]);
+        if constexpr (Shift == 0) {
+            XXH3_64bits_update(&State, Y, F->width);
+        } else {
+            for (int x = 0; x < F->width; ++x)
+                Row[x] = Y[x] >> Shift;
+            XXH3_64bits_update(&State, Row.data(), F->width * sizeof(Sample));
+        }
+    }
+    const int Width = F->width / 2;
+    Row.resize(Width);
+    for (int plane = 0; plane < 2; ++plane) {
+        for (int y = 0; y < F->height / 2; ++y) {
+            const auto *UV = reinterpret_cast<const Sample *>(F->data[1] + y * F->linesize[1]);
+            for (int x = 0; x < Width; ++x)
+                Row[x] = UV[2 * x + plane] >> Shift;
+            XXH3_64bits_update(&State, Row.data(), Width * sizeof(Sample));
+        }
+    }
+    return XXH3_64bits_digest(&State);
+}
+
+uint64_t HashD3D11Readback(const AVFrame *F) {
+    return F->format == AV_PIX_FMT_P010LE ? HashSemiplanar<uint16_t, 6>(F) : HashSemiplanar<uint8_t, 0>(F);
+}
+
+int ProbeStreamInfo(AVFormatContext *Format) {
+    static std::once_flag LogInstalled;
+    std::call_once(LogInstalled, [] { av_log_set_callback(BestSourceLog); });
+    const AVFormatContext *Previous = g_stream_probe;
+    g_stream_probe = Format;
+    const int Result = avformat_find_stream_info(Format, nullptr);
+    g_stream_probe = Previous;
+    return Result;
+}
+
 void OnFrameIndexed(int64_t pts, bool keyframe) noexcept {
     if (PartialIndexData *Sink = g_partial_sink) {
         try {
@@ -184,8 +283,14 @@ struct bs_partial_index {
 struct bs_video {
     std::unique_ptr<BestVideoSource> Src;
     RgbaConverter Conv;
+    AVBufferRef *D3D11 = nullptr;
+    bool ResetDecoder = false;
+    bool TriedD3D11 = false;
+    std::unique_ptr<BestVideoFrame> DisplayFrame;
     bs_cancel_cb CancelCb = nullptr;
     void *CancelUser = nullptr;
+
+    ~bs_video() { av_buffer_unref(&D3D11); }
 };
 
 struct bs_audio {
@@ -393,6 +498,12 @@ extern "C" int bs_video_get_frame_rgba(bs_video *v, int64_t n, uint8_t *dst, ptr
         return BS_ERR;
     }
     return Guard(err, err_len, [&]() -> int {
+        if (v->D3D11) {
+            v->DisplayFrame.reset();
+            av_buffer_unref(&v->D3D11);
+            v->ResetDecoder = true;
+        }
+        ScopedDisplayDecoder Scope(nullptr, v->ResetDecoder);
         std::unique_ptr<BestVideoFrame> Frame(v->Src->GetFrame(n));
         if (!Frame)
             throw BestSourceException("failed to decode frame " + std::to_string(n));
@@ -408,6 +519,45 @@ extern "C" int bs_video_get_frame_rgba(bs_video *v, int64_t n, uint8_t *dst, ptr
     });
 }
 
+extern "C" int bs_video_get_frame_d3d11(bs_video *v, int64_t n, bs_display_frame *out,
+                                         char *err, size_t err_len) {
+    const int rc = Guard(err, err_len, [&]() -> int {
+        if (!v || !out)
+            throw BestSourceException("null D3D11VA argument");
+        if (!v->D3D11) {
+            if (v->TriedD3D11)
+                throw BestSourceHWDecoderException("D3D11VA is disabled for this file");
+            v->TriedD3D11 = true;
+            if (av_hwdevice_ctx_create(&v->D3D11, AV_HWDEVICE_TYPE_D3D11VA, nullptr, nullptr, 0) < 0)
+                throw BestSourceHWDecoderException("could not create a D3D11VA video device");
+            v->ResetDecoder = true;
+        }
+        ScopedDisplayDecoder Scope(v->D3D11, v->ResetDecoder);
+        v->DisplayFrame.reset();
+        v->DisplayFrame.reset(v->Src->GetFrame(n));
+        if (!v->DisplayFrame)
+            throw BestSourceHWDecoderException("D3D11VA failed to decode the requested indexed frame");
+        const AVFrame *F = v->DisplayFrame->GetAVFrame();
+        const auto &Indexed = v->Src->GetFrameInfo(n);
+        if (F->pts != Indexed.PTS || F->width != Indexed.Width || F->height != Indexed.Height ||
+            (F->format == AV_PIX_FMT_NV12 && Indexed.Format != AV_PIX_FMT_YUV420P &&
+             Indexed.Format != AV_PIX_FMT_YUVJ420P) ||
+            (F->format == AV_PIX_FMT_P010LE && Indexed.Format != AV_PIX_FMT_YUV420P10LE))
+            throw BestSourceHWDecoderException("D3D11VA frame timing or format differs from the software index");
+        *out = {{F->data[0], F->data[1]}, {F->linesize[0], F->linesize[1]},
+                F->width, F->height, F->format == AV_PIX_FMT_P010LE ? 10 : 8, SwsColorspace(F),
+                F->color_range == AVCOL_RANGE_JPEG, F->color_primaries, F->color_trc, {}};
+        std::copy_n(sws_getCoefficients(out->matrix), 4, out->coefficients);
+        return BS_OK;
+    });
+    if (rc != BS_OK && rc != BS_CANCELLED && v && v->D3D11) {
+        v->DisplayFrame.reset();
+        av_buffer_unref(&v->D3D11);
+        v->ResetDecoder = true;
+    }
+    return rc;
+}
+
 extern "C" int bs_video_get_frame_planar(bs_video *v, int64_t n, uint8_t *const dst[3], const ptrdiff_t stride[3],
                                          char *err, size_t err_len) {
     if (!v || !dst || !stride) {
@@ -415,6 +565,12 @@ extern "C" int bs_video_get_frame_planar(bs_video *v, int64_t n, uint8_t *const 
         return BS_ERR;
     }
     return Guard(err, err_len, [&]() -> int {
+        if (v->D3D11) {
+            v->DisplayFrame.reset();
+            av_buffer_unref(&v->D3D11);
+            v->ResetDecoder = true;
+        }
+        ScopedDisplayDecoder Scope(nullptr, v->ResetDecoder);
         std::unique_ptr<BestVideoFrame> Frame(v->Src->GetFrame(n));
         if (!Frame)
             throw BestSourceException("failed to decode frame " + std::to_string(n));
@@ -514,6 +670,172 @@ extern "C" int bs_audio_get_packed(bs_audio *a, uint8_t *dst, int64_t start, int
 /* Quick, index-free video                                                                          */
 /* ---------------------------------------------------------------------------------------------- */
 
+
+extern "C" int bs_scan_packets(const char *path, int track, bs_packet_cb cb, void *user,
+                               int *time_num, int *time_den, int64_t *duration_ns, int *trusted,
+                               char *err, size_t err_len) {
+    return Guard(err, err_len, [&]() -> int {
+        AVFormatContext *input = nullptr;
+        if (avformat_open_input(&input, path, nullptr, nullptr) < 0)
+            throw BestSourceException("cannot open the container for packet indexing");
+        const auto close = [](AVFormatContext *ctx) { avformat_close_input(&ctx); };
+        const std::unique_ptr<AVFormatContext, decltype(close)> context(input, close);
+        if (track < 0 || static_cast<unsigned>(track) >= input->nb_streams)
+            throw BestSourceException("no video stream for packet indexing");
+        const AVStream *stream = input->streams[track];
+        *time_num = stream->time_base.num;
+        *time_den = stream->time_base.den;
+        const auto container = std::string(input->iformat->name);
+        const auto codec = stream->codecpar->codec_id;
+        *trusted = (container == "matroska,webm" || container == "mov,mp4,m4a,3gp,3g2,mj2") &&
+                   (codec == AV_CODEC_ID_H264 || codec == AV_CODEC_ID_HEVC ||
+                    codec == AV_CODEC_ID_AV1 || codec == AV_CODEC_ID_VP9) &&
+                   (stream->codecpar->field_order == AV_FIELD_UNKNOWN ||
+                    stream->codecpar->field_order == AV_FIELD_PROGRESSIVE);
+        *duration_ns = input->duration > 0 ?
+            av_rescale_q(input->duration, AV_TIME_BASE_Q, AVRational{1, 1000000000}) : 0;
+        const auto free_packet = [](AVPacket *p) { av_packet_free(&p); };
+        const std::unique_ptr<AVPacket, decltype(free_packet)> packet(av_packet_alloc(), free_packet);
+        if (!packet)
+            throw BestSourceException("cannot allocate the packet index reader");
+        int64_t last_video_pts = AV_NOPTS_VALUE;
+        int64_t last_video_duration = 0;
+        int rc;
+        while ((rc = av_read_frame(input, packet.get())) >= 0) {
+            const bool video = packet->stream_index == track;
+            if (video && packet->pts != AV_NOPTS_VALUE && packet->pts >= last_video_pts) {
+                last_video_pts = packet->pts;
+                last_video_duration = packet->duration;
+            }
+            if (video && (packet->flags & (AV_PKT_FLAG_DISCARD | AV_PKT_FLAG_CORRUPT)))
+                *trusted = 0;
+            if (cb(user, packet->pts, packet->dts, packet->pos,
+                   video ? !!(packet->flags & AV_PKT_FLAG_KEY) : -1))
+                return BS_CANCELLED;
+            av_packet_unref(packet.get());
+        }
+        if (last_video_pts != AV_NOPTS_VALUE && last_video_duration > 0 &&
+            last_video_pts <= INT64_MAX - last_video_duration)
+            *duration_ns = av_rescale_q(last_video_pts + last_video_duration, stream->time_base,
+                                        AVRational{1, 1000000000});
+        if (rc != AVERROR_EOF)
+            throw BestSourceException("container read failed during packet indexing");
+        return BS_OK;
+    });
+}
+
+extern "C" int bs_partial_index_replace(bs_partial_index *index, const int64_t *pts, size_t count,
+                                        const int64_t *keys, size_t key_count) {
+    return Guard(nullptr, 0, [&]() -> int {
+        std::vector<int64_t> timestamps(pts, pts + count);
+        std::vector<int64_t> keyframes(keys, keys + key_count);
+        std::lock_guard<std::mutex> lock(index->Data->Mu);
+        index->Data->Pts.swap(timestamps);
+        index->Data->Keyframes.swap(keyframes);
+        return BS_OK;
+    });
+}
+
+struct bs_stream_audio {
+    std::unique_ptr<LWAudioDecoder> decoder;
+    AVFrame *frame = nullptr;
+    AVSampleFormat format = AV_SAMPLE_FMT_NONE;
+    int channels = 0;
+    int sample_rate = 0;
+    int offset = 0;
+    int64_t preroll = 0;
+    ~bs_stream_audio() { av_frame_free(&frame); }
+};
+
+extern "C" int bs_stream_audio_open(const char *path, bs_stream_audio **out, bs_audio_props *props,
+                                    char *err, size_t err_len) {
+    return Guard(err, err_len, [&]() -> int {
+        auto audio = std::make_unique<bs_stream_audio>();
+        const std::map<std::string, std::string> options;
+        audio->decoder = std::make_unique<LWAudioDecoder>(CreateProbablyUTF8Path(path), -1, 2, options, 0.0);
+        LWAudioProperties stream = {};
+        audio->decoder->GetAudioProperties(stream);
+        audio->frame = audio->decoder->GetNextFrame();
+        const AVFrame *f = audio->frame;
+        if (!f || f->sample_rate <= 0 || f->ch_layout.nb_channels <= 0)
+            throw BestSourceException("audio stream has no usable first frame");
+        audio->format = static_cast<AVSampleFormat>(f->format);
+        audio->channels = f->ch_layout.nb_channels;
+        audio->sample_rate = f->sample_rate;
+        const auto packed = av_get_packed_sample_fmt(audio->format);
+        if (packed != AV_SAMPLE_FMT_U8 && packed != AV_SAMPLE_FMT_S16 &&
+            packed != AV_SAMPLE_FMT_S32 && packed != AV_SAMPLE_FMT_FLT && packed != AV_SAMPLE_FMT_DBL)
+            throw BestSourceException("unsupported streaming audio sample format");
+        const auto pts = f->pts == AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts;
+        if (pts == AV_NOPTS_VALUE)
+            throw BestSourceException("first audio presentation timestamp is unavailable");
+        audio->preroll = av_rescale_q(pts, AVRational{stream.TimeBase.Num, stream.TimeBase.Den},
+                                     AVRational{1, f->sample_rate});
+        if (stream.NumSamples <= 0)
+            throw BestSourceException("audio stream duration is unavailable");
+        *props = {};
+        props->track = audio->decoder->GetTrack();
+        props->sample_rate = f->sample_rate;
+        props->channels = audio->channels;
+        props->bytes_per_sample = av_get_bytes_per_sample(packed);
+        props->bits_per_sample = props->bytes_per_sample * 8;
+        props->is_float = packed == AV_SAMPLE_FMT_FLT || packed == AV_SAMPLE_FMT_DBL;
+        props->num_samples = stream.NumSamples;
+        *out = audio.release();
+        return BS_OK;
+    });
+}
+
+extern "C" void bs_stream_audio_close(bs_stream_audio *audio) { delete audio; }
+
+extern "C" int bs_stream_audio_read(bs_stream_audio *audio, uint8_t *dst, size_t frames,
+                                    size_t *written, char *err, size_t err_len) {
+    return Guard(err, err_len, [&]() -> int {
+        *written = 0;
+        const auto format = audio->format;
+        const auto bytes = static_cast<size_t>(av_get_bytes_per_sample(format));
+        const auto channels = static_cast<size_t>(audio->channels);
+        const auto stride = bytes * channels;
+        if (audio->preroll > 0) {
+            const size_t n = std::min(frames, static_cast<size_t>(audio->preroll));
+            std::memset(dst, av_get_packed_sample_fmt(format) == AV_SAMPLE_FMT_U8 ? 128 : 0, n * stride);
+            audio->preroll -= static_cast<int64_t>(n);
+            *written += n;
+        }
+        while (*written < frames && audio->frame) {
+            const AVFrame *f = audio->frame;
+            if (f->format != format || f->ch_layout.nb_channels != audio->channels ||
+                f->sample_rate != audio->sample_rate)
+                throw BestSourceException("audio format changed during streaming decode");
+            if (audio->preroll < 0) {
+                const auto skip = std::min<int64_t>(f->nb_samples - audio->offset, -audio->preroll);
+                audio->offset += static_cast<int>(skip);
+                audio->preroll += skip;
+            }
+            const size_t count = std::min(frames - *written, static_cast<size_t>(f->nb_samples - audio->offset));
+            auto *out = dst + *written * stride;
+            if (av_sample_fmt_is_planar(format)) {
+                for (size_t i = 0; i < count; ++i) {
+                    for (size_t ch = 0; ch < channels; ++ch)
+                        std::memcpy(out + (i * channels + ch) * bytes,
+                                    f->extended_data[ch] + (static_cast<size_t>(audio->offset) + i) * bytes,
+                                    bytes);
+                }
+            } else if (count != 0) {
+                std::memcpy(out, f->extended_data[0] + static_cast<size_t>(audio->offset) * stride, count * stride);
+            }
+            *written += count;
+            audio->offset += static_cast<int>(count);
+            if (audio->offset == f->nb_samples && *written < frames) {
+                av_frame_free(&audio->frame);
+                audio->frame = audio->decoder->GetNextFrame();
+                audio->offset = 0;
+            }
+        }
+        return BS_OK;
+    });
+}
+
 struct bs_quick {
     std::unique_ptr<LWVideoDecoder> Dec;
     std::filesystem::path SourcePath;
@@ -523,6 +845,11 @@ struct bs_quick {
     AVFrame *Last = nullptr; /* the frame returned for slot LastN */
     int64_t LastN = -1;
     bool LastExact = false;
+    bool Linear = true;
+    std::vector<int64_t> LinearPts;
+    std::vector<int64_t> LinearKeys;
+    bool LinearPtsOrdered = true;
+    bool KeyframePreview = false;
     int64_t FirstPTS = 0;
     int Width = 0;
     int Height = 0;
@@ -578,34 +905,31 @@ struct bs_quick {
         size_t NumCandidates = 0;
     };
 
-    PartialSnapshot SnapshotPartial(int64_t N) const {
+    static PartialSnapshot Snapshot(int64_t N, const std::vector<int64_t> &pts, const std::vector<int64_t> &keys) {
         PartialSnapshot S;
-        if (!Partial)
-            return S;
-        std::lock_guard<std::mutex> Lock(Partial->Mu);
-        const size_t Count = Partial->Pts.size();
+        const size_t Count = pts.size();
         for (size_t Back = 0; Back < Count && Back < 16; Back++) {
             const size_t Idx = Count - 1 - Back;
-            if (Partial->Pts[Idx] != AV_NOPTS_VALUE) {
+            if (pts[Idx] != AV_NOPTS_VALUE) {
                 S.LastIndexedIdx = static_cast<int64_t>(Idx);
-                S.LastIndexedPts = Partial->Pts[Idx];
+                S.LastIndexedPts = pts[Idx];
                 break;
             }
         }
-        if (N >= 0 && static_cast<size_t>(N) < Count && Partial->Pts[static_cast<size_t>(N)] != AV_NOPTS_VALUE) {
+        if (N >= 0 && static_cast<size_t>(N) < Count && pts[static_cast<size_t>(N)] != AV_NOPTS_VALUE) {
             S.IsExact = true;
-            S.TargetPts = Partial->Pts[static_cast<size_t>(N)];
-            auto It = std::upper_bound(Partial->Keyframes.begin(), Partial->Keyframes.end(), N);
-            while (It != Partial->Keyframes.begin() && S.NumCandidates < 7) {
+            S.TargetPts = pts[static_cast<size_t>(N)];
+            auto It = std::upper_bound(keys.begin(), keys.end(), N);
+            while (It != keys.begin() && S.NumCandidates < 7) {
                 --It;
                 const int64_t KfIdx = *It;
                 if (KfIdx >= 0 && static_cast<size_t>(KfIdx) < Count) {
-                    const int64_t KfPts = Partial->Pts[static_cast<size_t>(KfIdx)];
+                    const int64_t KfPts = pts[static_cast<size_t>(KfIdx)];
                     if (KfPts != AV_NOPTS_VALUE)
                         S.CandidateKfPts[S.NumCandidates++] = KfPts;
                 }
             }
-            const int64_t ZeroPts = Partial->Pts[0];
+            const int64_t ZeroPts = pts[0];
             if (ZeroPts != AV_NOPTS_VALUE && S.NumCandidates < 8) {
                 bool HasZero = false;
                 for (size_t i = 0; i < S.NumCandidates; i++) {
@@ -619,6 +943,15 @@ struct bs_quick {
             }
         }
         return S;
+    }
+
+    PartialSnapshot SnapshotPartial(int64_t N) const {
+        if (Partial) {
+            std::lock_guard<std::mutex> Lock(Partial->Mu);
+            if (!Partial->Pts.empty())
+                return Snapshot(N, Partial->Pts, Partial->Keyframes);
+        }
+        return LinearPtsOrdered ? Snapshot(N, LinearPts, LinearKeys) : PartialSnapshot{};
     }
 
     void ReopenDecoder() {
@@ -689,6 +1022,9 @@ struct bs_quick {
                 F = Next;
             }
         }
+        // The instant preview remains usable on a packet mismatch while the verifier runs.
+        if (KeyframePreview)
+            return false;
         /* Fallback: reopen from frame 0 if seeking to start failed or overshot on this container. */
         ReopenDecoder();
         if (DecodeForwardExact(N, S.TargetPts))
@@ -714,10 +1050,31 @@ struct bs_quick {
 
     void Get(int64_t N) {
         const PartialSnapshot S = SnapshotPartial(N);
-        if (Last && LastN == N && (LastExact || !S.IsExact))
+        if (Last && LastN == N && (!S.IsExact || (LastExact && PtsOf(Last) == S.TargetPts)))
             return;
-        if (S.IsExact && GetExact(N, S))
+        if (S.IsExact) {
+            Linear = false;
+            if (GetExact(N, S))
+                return;
+        }
+
+        if (KeyframePreview && Linear && Last && N > LastN && N - LastN <= 48) {
+            while (LastN < N) {
+                AVFrame *F = Dec->GetNextFrame();
+                if (!F)
+                    break;
+                Keep(F, LastN + 1, true);
+                if (static_cast<size_t>(LastN) == LinearPts.size()) {
+                    const int64_t pts = PtsOf(F);
+                    LinearPtsOrdered = LinearPtsOrdered && pts != AV_NOPTS_VALUE && pts > LinearPts.back();
+                    LinearPts.push_back(pts);
+                    if (F->flags & AV_FRAME_FLAG_KEY)
+                        LinearKeys.push_back(LastN);
+                }
+            }
             return;
+        }
+        Linear = false;
 
         /* Forward within a short distance: just keep decoding. */
         if (Last && N > LastN && N - LastN <= 48) {
@@ -757,7 +1114,7 @@ struct bs_quick {
                 continue;
             }
             Keep(F, Slot, false);
-            if (Slot < N)
+            if (Slot < N && !KeyframePreview)
                 DecodeForwardTo(N, Slot);
             return;
         }
@@ -826,6 +1183,20 @@ extern "C" void bs_quick_set_partial_index(bs_quick *q, bs_partial_index *partia
     if (!q)
         return;
     q->Partial = partial ? partial->Data : nullptr;
+}
+
+extern "C" int bs_quick_last_exact(const bs_quick *q, int64_t frame) {
+    return q->LastExact && q->LastN == frame;
+}
+
+extern "C" int bs_quick_enable_keyframe_preview(bs_quick *q) {
+    return Guard(nullptr, 0, [&]() -> int {
+        q->LinearPts.push_back(bs_quick::PtsOf(q->Last));
+        if (q->Last->flags & AV_FRAME_FLAG_KEY)
+            q->LinearKeys.push_back(0);
+        q->KeyframePreview = true;
+        return BS_OK;
+    });
 }
 
 extern "C" void bs_quick_close(bs_quick *q) {

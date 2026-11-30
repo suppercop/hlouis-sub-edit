@@ -233,3 +233,14 @@ hlouis-select-by-style = Chọn theo Style
 hlouis-clean-whitespace = Dọn khoảng trắng & xuống dòng thừa
 kara-templater-run = Chạy Karaoke Templater
 template-doctor-title = Kiểm tra Template (Template Doctor)
+status-video-hardware-fallback = Đã chuyển sang giải mã video bằng phần mềm ({ $reason })
+
+status-video-approximate = Khung hình video gần đúng. Các lệnh theo khung hình sẽ khả dụng khi hiển thị đúng khung hình.
+status-video-frame-numbers-changed = Quá trình xác minh video đã cập nhật số khung hình. Thời gian phụ đề vẫn giữ nguyên.
+status-video-verification-failed = Không thể xác minh video ({ $reason }).
+reconcile-banner-message = { $count } mốc thời gian khớp keyframe đã dịch chuyển { $frames } khung hình
+reconcile-action-update = Cập nhật
+reconcile-action-keep = Giữ nguyên
+reconcile-status-applied = Đã cập nhật { $applied } mốc thời gian theo chỉ mục video đã xác minh.
+reconcile-status-applied-skipped = Đã cập nhật { $applied } mốc thời gian (bỏ qua { $skipped } dòng bạn đã sửa).
+reconcile-status-all-skipped = Không cập nhật mốc nào (bỏ qua { $skipped } dòng bạn đã sửa).

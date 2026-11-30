@@ -861,6 +861,18 @@ impl AppShell {
     /// Dispatches a canonical command ID (from menus, toolbar, context menu, palette, or hotkey).
     #[allow(clippy::too_many_lines)]
     pub fn execute_command(&mut self, cmd_id: &str) {
+        if self.video.is_approximate()
+            && (cmd_id.starts_with("time/snap/")
+                || cmd_id.starts_with("video/frame/")
+                || cmd_id == "edit/line/split/video")
+        {
+            self.status_message = self
+                .catalog
+                .get("status-video-approximate")
+                .unwrap_or("status-video-approximate")
+                .to_owned();
+            return;
+        }
         match cmd_id {
             "edit/undo" => {
                 if let Ok(Some(desc)) = self.doc.undo() {

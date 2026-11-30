@@ -77,9 +77,31 @@ pub struct PlanarFrame {
 pub struct BestSourceProvider {
     raw: RawBsVideo,
     info: VideoInfo,
+    time_map: keyframes::FrameTimeMap,
     planar: PlanarFormat,
     track: i32,
     cancel: Arc<AtomicBool>,
+}
+
+/// A verified D3D11VA readback in NV12 (8-bit) or P010 (10-bit, high bits).
+pub struct DisplayFrame<'a> {
+    pub planes: [crate::DisplayPlane<'a>; 2],
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    /// The swscale matrix ID selected by the software preview.
+    pub matrix: i32,
+    pub coefficients: [i32; 4],
+    pub full_range: bool,
+    /// `FFmpeg` color primaries and transfer enums, including BT.2020 and PQ.
+    pub primaries: i32,
+    pub transfer: i32,
+    pub pts_ms: i64,
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn duration_ms_to_ns(ms: f64) -> i64 {
+    (ms * 1_000_000.0).round() as i64
 }
 
 impl BestSourceProvider {
@@ -181,6 +203,7 @@ impl BestSourceProvider {
         } else {
             frame_pts_ms.last().copied().unwrap_or(0) as f64 + 1000.0 / fps.max(1.0)
         };
+        let pts_first = pts[0];
         let planar = planar_format(&p, width, height);
         Ok(Self {
             raw,
@@ -196,6 +219,26 @@ impl BestSourceProvider {
                 frame_pts_ms,
                 sar_num: u32::try_from(p.sar_num).unwrap_or(0),
                 sar_den: u32::try_from(p.sar_den).unwrap_or(0),
+            },
+            time_map: keyframes::FrameTimeMap {
+                pts_ns: pts
+                    .into_iter()
+                    .map(|t| crate::timestamp_ns(t, p.time_base_num, p.time_base_den))
+                    .collect(),
+                keyframes: key
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(i, k)| (k != 0).then_some(i))
+                    .collect(),
+                duration_ns: if p.duration > 0 && pts_first != i64::MIN {
+                    crate::timestamp_ns(
+                        pts_first.saturating_add(p.duration),
+                        p.time_base_num,
+                        p.time_base_den,
+                    )
+                } else {
+                    duration_ms_to_ns(duration_ms)
+                },
             },
             planar,
             track: p.track,
@@ -245,6 +288,14 @@ impl BestSourceProvider {
         )
     }
 
+    /// Decodes an indexed frame using D3D11VA. The returned planes borrow this source
+    /// until the next decode. Call the software method after a hardware failure.
+    pub fn decode_d3d11(&mut self, frame_index: usize) -> Result<DisplayFrame<'_>, MediaError> {
+        self.check_range(frame_index)?;
+        let n = i64::try_from(frame_index).map_err(|_| MediaError::InvalidMetadata)?;
+        self.raw.frame_d3d11(n, self.info.frame_pts_ms[frame_index])
+    }
+
     fn check_range(&self, frame_index: usize) -> Result<(), MediaError> {
         if frame_index >= self.info.num_frames {
             return Err(MediaError::FrameOutOfRange {
@@ -278,6 +329,13 @@ fn planar_format(p: &bestsource_sys::bs_video_props, width: u32, height: u32) ->
 }
 
 impl VideoProvider for BestSourceProvider {
+    fn time_map(&self) -> Option<&keyframes::FrameTimeMap> {
+        Some(&self.time_map)
+    }
+    fn decode_d3d11(&mut self, frame_index: usize) -> Result<Option<DisplayFrame<'_>>, MediaError> {
+        Self::decode_d3d11(self, frame_index).map(Some)
+    }
+
     fn kind(&self) -> ProviderKind {
         ProviderKind::BestSource
     }
