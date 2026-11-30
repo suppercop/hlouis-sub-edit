@@ -1,8 +1,8 @@
 [package]
 name = "spectrum"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
-license = "MIT OR Apache-2.0"
+license.workspace = true
 
 [lints]
 workspace = true

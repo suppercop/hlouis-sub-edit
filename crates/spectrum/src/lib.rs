@@ -9,11 +9,7 @@
 //!   with [`theme::Palette`].
 
 #![forbid(unsafe_code)]
-#![allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
+#![allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use rayon::prelude::*;
@@ -132,18 +128,8 @@ impl ColorLut {
     }
 }
 
-/// Aegisub 3.5.1 "Icy Blue" spectrum ramp: true black silence, deep indigo ambient floor,
-/// rich cobalt-blue formants, bright cyan harmonics, and crisp white peaks.
-fn icy_blue_color(t: f32) -> Rgba8 {
+fn sample_color_stops(stops: &[(f32, Rgba8)], t: f32) -> Rgba8 {
     let t = t.clamp(0.0, 1.0);
-    let stops: [(f32, Rgba8); 6] = [
-        (0.00, Rgba8::rgb(0, 0, 0)),
-        (0.18, Rgba8::rgb(6, 8, 36)),
-        (0.42, Rgba8::rgb(14, 42, 156)),
-        (0.68, Rgba8::rgb(42, 156, 224)),
-        (0.88, Rgba8::rgb(164, 228, 248)),
-        (1.00, Rgba8::rgb(255, 255, 255)),
-    ];
     for w in stops.windows(2) {
         let (t0, c0) = w[0];
         let (t1, c1) = w[1];
@@ -153,6 +139,20 @@ fn icy_blue_color(t: f32) -> Rgba8 {
         }
     }
     stops[stops.len() - 1].1
+}
+
+/// Aegisub 3.5.1 "Icy Blue" spectrum ramp: true black silence, deep indigo ambient floor,
+/// rich cobalt-blue formants, bright cyan harmonics, and crisp white peaks.
+fn icy_blue_color(t: f32) -> Rgba8 {
+    const STOPS: [(f32, Rgba8); 6] = [
+        (0.00, Rgba8::rgb(0, 0, 0)),
+        (0.18, Rgba8::rgb(6, 8, 36)),
+        (0.42, Rgba8::rgb(14, 42, 156)),
+        (0.68, Rgba8::rgb(42, 156, 224)),
+        (0.88, Rgba8::rgb(164, 228, 248)),
+        (1.00, Rgba8::rgb(255, 255, 255)),
+    ];
+    sample_color_stops(&STOPS, t)
 }
 
 fn green_color(t: f32) -> Rgba8 {
@@ -174,7 +174,6 @@ fn green_color(t: f32) -> Rgba8 {
 /// deep slate silence rising quickly through cerulean-teal into bright amber-gold formants and
 /// crisp ivory peaks so syllable onsets/ends stand out cleanly in both Light and Dark themes.
 fn perceptual_color(t: f32, palette: &Palette) -> Rgba8 {
-    let t = t.clamp(0.0, 1.0);
     let is_light =
         u16::from(palette.grid_bg.r) + u16::from(palette.grid_bg.g) + u16::from(palette.grid_bg.b)
             > 384;
@@ -199,15 +198,7 @@ fn perceptual_color(t: f32, palette: &Palette) -> Rgba8 {
             (1.00, Rgba8::rgb(255, 248, 224)),
         ]
     };
-    for w in stops.windows(2) {
-        let (t0, c0) = w[0];
-        let (t1, c1) = w[1];
-        if t <= t1 {
-            let local = ((t - t0) / (t1 - t0).max(f32::EPSILON)).clamp(0.0, 1.0);
-            return lerp_rgba(c0, c1, local);
-        }
-    }
-    stops[stops.len() - 1].1
+    sample_color_stops(&stops, t)
 }
 
 fn lerp_rgba(a: Rgba8, b: Rgba8, t: f32) -> Rgba8 {
@@ -218,6 +209,32 @@ fn lerp_rgba(a: Rgba8, b: Rgba8, t: f32) -> Rgba8 {
         (f32::from(a.g) * inv + f32::from(b.g) * t) as u8,
         (f32::from(a.b) * inv + f32::from(b.b) * t) as u8,
     )
+}
+
+#[inline]
+fn hann_window(size: usize) -> Vec<f32> {
+    let denom = size.saturating_sub(1).max(1) as f32;
+    (0..size)
+        .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / denom).cos()))
+        .collect()
+}
+
+/// Fast IEEE-754 `log10(v)` for positive `v` (zero libm calls).
+#[inline]
+pub(crate) fn fast_log10(v: f32) -> f32 {
+    let clamped = v.max(1e-12);
+    let bits = clamped.to_bits();
+    let exp = (bits >> 23).cast_signed() - 127;
+    let m = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
+    let x = m - 1.0;
+    let log2_m = x * (std::f32::consts::LOG2_E + x * (-0.721_347_5 + x * 0.278_652_5));
+    (exp as f32 + log2_m) * std::f32::consts::LOG10_2
+}
+
+/// Fast IEEE-754 `10 * log10(p)` for positive `p` (accurate to `< 0.01 dB`, zero libm calls).
+#[inline]
+fn fast_power_db(p: f32) -> f32 {
+    10.0 * fast_log10(p)
 }
 
 /// Key uniquely identifying a cached spectrum tile.
@@ -251,6 +268,7 @@ pub struct SpectrumCache {
 impl SpectrumCache {
     /// Builds the full zoom-level-0 tile cache from mono `samples` in parallel using `rayon`.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn build_from_mono(
         samples: &[f32],
         sample_rate: u32,
@@ -267,52 +285,96 @@ impl SpectrumCache {
         };
         let tile_count = total_cols.div_ceil(TILE_WIDTH);
 
-        let window: Vec<f32> = (0..fft_size)
-            .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / (fft_size - 1) as f32).cos()))
-            .collect();
+        let window = hann_window(fft_size);
         let mut planner = FftPlanner::<f32>::new();
         let fft: Arc<dyn rustfft::Fft<f32>> = planner.plan_fft_forward(fft_size);
-        let inv_fft = 1.0 / (fft_size as f32);
+        // Scale by 1/N^2 (with 512x reference calibration so Better/512 matches original brightness
+        // while Regular/High/Insane have identical sinusoid energy).
+        let inv_fft_sq = 512.0 / ((fft_size * fft_size) as f32);
         let scale = derivation_scale.max(0.1);
+        let gain = 256.0 * scale * inv_fft_sq;
+        let quarter_gain = 0.25 * gain;
 
         let built_tiles: Vec<(TileKey, SpectrumTile)> = (0..tile_count)
             .into_par_iter()
-            .map(|tile_idx| {
-                let col_start = tile_idx * TILE_WIDTH;
-                let width = (total_cols - col_start).min(TILE_WIDTH);
-                let mut intensities = vec![0u8; width * bins];
-                let mut buf = vec![Complex::new(0.0f32, 0.0f32); fft_size];
-                let mut scratch = vec![Complex::new(0.0f32, 0.0f32); fft.get_inplace_scratch_len()];
+            .map_init(
+                || {
+                    (
+                        vec![Complex::new(0.0f32, 0.0f32); fft_size],
+                        vec![Complex::new(0.0f32, 0.0f32); fft.get_inplace_scratch_len()],
+                    )
+                },
+                |(buf, scratch), tile_idx| {
+                    let col_start = tile_idx * TILE_WIDTH;
+                    let width = (total_cols - col_start).min(TILE_WIDTH);
+                    let mut intensities = vec![0u8; width * bins];
 
-                for local_col in 0..width {
-                    let s0 = (col_start + local_col) * hop;
-                    for i in 0..fft_size {
-                        buf[i] = Complex::new(samples[s0 + i] * window[i], 0.0);
+                    let pairs = width / 2;
+                    for p in 0..pairs {
+                        let s0 = (col_start + p * 2) * hop;
+                        let s1 = s0 + hop;
+                        let x0 = &samples[s0..s0 + fft_size];
+                        let x1 = &samples[s1..s1 + fft_size];
+                        for i in 0..fft_size {
+                            let w = window[i];
+                            buf[i] = Complex::new(x0[i] * w, x1[i] * w);
+                        }
+                        fft.process_with_scratch(buf, scratch);
+
+                        let base0 = p * 2 * bins;
+                        let base1 = base0 + bins;
+                        let z0 = buf[0];
+                        intensities[base0] =
+                            (fast_log10(1.0 + z0.re * z0.re * gain) * 96.0).clamp(0.0, 255.0) as u8;
+                        intensities[base1] =
+                            (fast_log10(1.0 + z0.im * z0.im * gain) * 96.0).clamp(0.0, 255.0) as u8;
+
+                        for bin in 1..bins {
+                            let a = buf[bin];
+                            let b = buf[fft_size - bin];
+                            let re0 = a.re + b.re;
+                            let im0 = a.im - b.im;
+                            let re1 = a.re - b.re;
+                            let im1 = a.im + b.im;
+                            let m0 = (re0 * re0 + im0 * im0) * quarter_gain;
+                            let m1 = (re1 * re1 + im1 * im1) * quarter_gain;
+                            intensities[base0 + bin] =
+                                (fast_log10(1.0 + m0) * 96.0).clamp(0.0, 255.0) as u8;
+                            intensities[base1 + bin] =
+                                (fast_log10(1.0 + m1) * 96.0).clamp(0.0, 255.0) as u8;
+                        }
                     }
-                    fft.process_with_scratch(&mut buf, &mut scratch);
 
-                    let base = local_col * bins;
-                    for bin in 0..bins {
-                        let c = buf[bin];
-                        let mag2 = (c.re * c.re + c.im * c.im) * inv_fft;
-                        // Aegisub-style logarithmic power curve: log10(1 + mag2 * gain)
-                        let db = (1.0 + mag2 * 256.0 * scale).log10() * 96.0;
-                        intensities[base + bin] = db.clamp(0.0, 255.0) as u8;
+                    if width % 2 == 1 {
+                        let local_col = width - 1;
+                        let s0 = (col_start + local_col) * hop;
+                        for i in 0..fft_size {
+                            buf[i] = Complex::new(samples[s0 + i] * window[i], 0.0);
+                        }
+                        fft.process_with_scratch(buf, scratch);
+
+                        let base = local_col * bins;
+                        for bin in 0..bins {
+                            let c = buf[bin];
+                            let mag2 = (c.re * c.re + c.im * c.im) * gain;
+                            let db = fast_log10(1.0 + mag2) * 96.0;
+                            intensities[base + bin] = db.clamp(0.0, 255.0) as u8;
+                        }
                     }
-                }
 
-                (
-                    TileKey {
-                        zoom_level: 0,
-                        tile_index: tile_idx as u32,
-                    },
-                    SpectrumTile {
-                        width,
-                        height: bins,
-                        intensities,
-                    },
-                )
-            })
+                    (
+                        TileKey {
+                            zoom_level: 0,
+                            tile_index: tile_idx as u32,
+                        },
+                        SpectrumTile {
+                            width,
+                            height: bins,
+                            intensities,
+                        },
+                    )
+                },
+            )
             .collect();
 
         let mut tiles = HashMap::with_capacity(built_tiles.len());
@@ -331,12 +393,15 @@ impl SpectrumCache {
 
     /// Builds a zoomed-out mipmap level (`zoom_level >= 1`) by 2× max-pooling from `zoom_level - 1`.
     pub fn build_zoom_level(&mut self, zoom_level: u8) {
-        if zoom_level == 0 {
+        if zoom_level == 0 || usize::from(zoom_level) >= usize::BITS as usize {
             return;
         }
         let prev_level = zoom_level - 1;
         let bins = self.quality.freq_bins();
-        let prev_cols = self.total_columns_zoom0 >> prev_level;
+        let mut prev_cols = self.total_columns_zoom0;
+        for _ in 0..prev_level {
+            prev_cols = prev_cols.div_ceil(2);
+        }
         let cur_cols = prev_cols.div_ceil(2);
         let tile_count = cur_cols.div_ceil(TILE_WIDTH);
 
@@ -428,42 +493,95 @@ impl SpectrumCache {
         lut: &ColorLut,
         rgba_out: &mut [u8],
     ) {
-        let needed = view_width * view_height * 4;
+        let Some(needed) = view_width
+            .checked_mul(view_height)
+            .and_then(|px| px.checked_mul(4))
+        else {
+            return;
+        };
         if rgba_out.len() < needed || view_width == 0 || view_height == 0 {
             return;
         }
         let bins = self.quality.freq_bins();
         let bg = lut.normal[0];
 
-        for x in 0..view_width {
-            let col = start_col + x;
-            let is_sel = sel_col_range.is_some_and(|(s, e)| col >= s && col < e);
-            let palette = if is_sel { &lut.selected } else { &lut.normal };
-
-            let key = TileKey {
-                zoom_level,
-                tile_index: (col / TILE_WIDTH) as u32,
+        let mut x = 0usize;
+        while x < view_width {
+            let Some(col0) = start_col.checked_add(x) else {
+                break;
             };
-            let local_col = col % TILE_WIDTH;
-            let col_slice = self.tiles.get(&key).and_then(|t| {
-                if local_col < t.width {
-                    let base = local_col * bins;
-                    Some(&t.intensities[base..base + bins])
-                } else {
-                    None
-                }
+            let tile_idx = col0 / TILE_WIDTH;
+            let local_start = col0 % TILE_WIDTH;
+            let span_w = (TILE_WIDTH - local_start).min(view_width - x);
+            let tile_opt = u32::try_from(tile_idx).ok().and_then(|ti| {
+                self.tiles.get(&TileKey {
+                    zoom_level,
+                    tile_index: ti,
+                })
             });
 
-            for y in 0..view_height {
-                // Flip vertically: low frequencies at bottom, high frequencies at top (Aegisub convention).
-                let bin = ((view_height - 1 - y) * bins) / view_height;
-                let c = col_slice.map_or(bg, |s| palette[usize::from(s[bin.min(bins - 1)])]);
-                let idx = (y * view_width + x) * 4;
-                rgba_out[idx] = c.r;
-                rgba_out[idx + 1] = c.g;
-                rgba_out[idx + 2] = c.b;
-                rgba_out[idx + 3] = 255;
+            // Hoist selection check out of the y/x pixel loop into at most 3 sub-spans.
+            let (sel_s, sel_e) = match sel_col_range {
+                Some((s, e)) if e > col0 && s < col0 + span_w => (
+                    s.saturating_sub(col0).min(span_w),
+                    e.saturating_sub(col0).min(span_w),
+                ),
+                _ => (0, 0),
+            };
+            let sub_spans: [(usize, usize, &[Rgba8; 256]); 3] = if sel_s < sel_e {
+                [
+                    (0, sel_s, &lut.normal),
+                    (sel_s, sel_e, &lut.selected),
+                    (sel_e, span_w, &lut.normal),
+                ]
+            } else {
+                [
+                    (0, span_w, &lut.normal),
+                    (0, 0, &lut.normal),
+                    (0, 0, &lut.normal),
+                ]
+            };
+
+            if let Some(t) = tile_opt {
+                let valid_end = t.width.saturating_sub(local_start).min(span_w);
+                for y in 0..view_height {
+                    // Flip vertically: low frequencies at bottom, high frequencies at top (Aegisub convention).
+                    let bin = (((view_height - 1 - y) * bins) / view_height).min(bins - 1);
+                    let row_dst = (y * view_width + x) * 4;
+                    for &(sa, sb, palette) in &sub_spans {
+                        if sa >= sb {
+                            continue;
+                        }
+                        let in_tile_end = sb.min(valid_end);
+                        if sa < in_tile_end {
+                            let dst = &mut rgba_out[row_dst + sa * 4..row_dst + in_tile_end * 4];
+                            for (lx_off, px) in dst.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                                let lc = local_start + sa + lx_off;
+                                let c = palette[usize::from(t.intensities[lc * bins + bin])];
+                                *px = [c.r, c.g, c.b, 255];
+                            }
+                        }
+                        if in_tile_end < sb {
+                            let oob_start = sa.max(in_tile_end);
+                            let dst = &mut rgba_out[row_dst + oob_start * 4..row_dst + sb * 4];
+                            for px in dst.as_chunks_mut::<4>().0 {
+                                *px = [bg.r, bg.g, bg.b, 255];
+                            }
+                        }
+                    }
+                }
+            } else {
+                for y in 0..view_height {
+                    let row_dst = (y * view_width + x) * 4;
+                    for px in rgba_out[row_dst..row_dst + span_w * 4]
+                        .as_chunks_mut::<4>()
+                        .0
+                    {
+                        *px = [bg.r, bg.g, bg.b, 255];
+                    }
+                }
             }
+            x += span_w;
         }
     }
 }
@@ -541,40 +659,124 @@ pub struct SpectrumViewportSpec {
     pub freq_scale: SpectrumFreqScale,
 }
 
+/// Maps normalized vertical fraction `frac` (`0.0` = bottom, `1.0` = top) to normalized Nyquist
+/// frequency `[0.0, 1.0]` for `freq_scale`.
+#[inline]
+pub(crate) fn map_freq_scale_norm(
+    frac: f32,
+    nyquist: f32,
+    f_min: f32,
+    ratio: f32,
+    mel_max: f32,
+    freq_scale: SpectrumFreqScale,
+) -> f32 {
+    match freq_scale {
+        SpectrumFreqScale::Linear => frac.clamp(0.0, 1.0),
+        SpectrumFreqScale::Log => {
+            let hz = f_min * ratio.powf(frac);
+            (hz / nyquist).clamp(0.0, 1.0)
+        }
+        SpectrumFreqScale::Mel => {
+            let mel = frac * mel_max;
+            let hz = 700.0_f32 * (10.0_f32.powf(mel / 2595.0) - 1.0);
+            (hz / nyquist).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// Shared O(bins) speech-likelihood scorer used by both [`RealtimeSpectrumRenderer`] and
+/// [`compute_gpu_tile_with`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_speech_likelihood(
+    bin_db: &[f32],
+    prev_bin_db: &[f32],
+    scratch: &mut Vec<f32>,
+    sp_lo: usize,
+    sp_hi: usize,
+    hi_lo: usize,
+    has_prev: bool,
+) -> f32 {
+    scratch.clear();
+    let mut flux_sum = 0.0_f32;
+    let mut sp_max = SPECTRUM_MIN_DBFS;
+    for b in sp_lo..sp_hi {
+        let db = bin_db[b];
+        scratch.push(db);
+        if db > sp_max {
+            sp_max = db;
+        }
+        flux_sum += (db - prev_bin_db[b]).abs();
+    }
+    let sp_n = scratch.len().max(1);
+    let mid_idx = sp_n / 2;
+    let sp_med = if sp_n >= 4 {
+        let (_, med, _) = scratch.select_nth_unstable_by(mid_idx, f32::total_cmp);
+        *med
+    } else {
+        sp_max
+    };
+    let mut hi_sum = 0.0_f32;
+    let hi_n = bin_db.len().saturating_sub(hi_lo);
+    for &db in &bin_db[hi_lo..] {
+        hi_sum += db;
+    }
+    let hi_mean = if hi_n > 0 {
+        hi_sum / hi_n as f32
+    } else {
+        SPECTRUM_MIN_DBFS
+    };
+    let harmonicity = ((sp_max - sp_med - 7.0) / 12.0).clamp(0.0, 1.0);
+    let band_focus = ((sp_max - hi_mean - 4.0) / 14.0).clamp(0.0, 1.0);
+    let flux_score = if has_prev {
+        ((flux_sum / sp_n as f32 - 1.5) / 8.0).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    (0.55 * harmonicity + 0.30 * band_focus + 0.15 * flux_score).clamp(0.0, 1.0)
+}
+
+#[inline]
+pub(crate) fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0).max(f32::EPSILON)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Smooth band-weighting curve around 300 Hz and 3400 Hz (matching `SPECTRUM_WGSL`).
+#[inline]
+pub(crate) fn speech_band_adjustment(
+    col_speech_db: f32,
+    v_bin: f32,
+    sp_lo_norm: f32,
+    sp_hi_norm: f32,
+) -> f32 {
+    let lo_w = smoothstep(sp_lo_norm - 0.004, sp_lo_norm + 0.004, v_bin);
+    let hi_w = 1.0 - smoothstep(sp_hi_norm - 0.015, sp_hi_norm + 0.015, v_bin);
+    let speech_w = lo_w * hi_w;
+    let out_adj = col_speech_db.min(-3.0);
+    out_adj + (col_speech_db - out_adj) * speech_w
+}
+
 /// Reusable, zero-steady-state-allocation STFT spectrum column renderer with a logarithmic
-/// frequency axis (`65 Hz..Nyquist`) and auto-adjusted `-90..-10 dBFS` dynamic range.
+/// frequency axis (`65 Hz..Nyquist`) and auto-adjusted `-90..-4 dBFS` dynamic range.
 pub struct RealtimeSpectrumRenderer {
     pub(crate) fft_size: usize,
     pub(crate) bins: usize,
-    fft: Arc<dyn rustfft::Fft<f32>>,
-    window: Vec<f32>,
-    fft_buf: Vec<Complex<f32>>,
-    fft_scratch: Vec<Complex<f32>>,
-    sample_scratch: Vec<i16>,
+    pub(crate) fft: Arc<dyn rustfft::Fft<f32>>,
+    pub(crate) window: Vec<f32>,
+    pub(crate) fft_buf: Vec<Complex<f32>>,
+    pub(crate) fft_scratch: Vec<Complex<f32>>,
+    pub(crate) sample_scratch: Vec<i16>,
     pub(crate) bin_db: Vec<f32>,
     pub(crate) prev_bin_db: Vec<f32>,
     pub(crate) speech_sort_scratch: Vec<f32>,
     auto_samples_scratch: Vec<f32>,
-    row_bins: Vec<(usize, usize, f32)>,
-    cached_row_key: (usize, u32, SpectrumFreqScale),
+    row_bins: Vec<(usize, usize, f32, f32)>,
+    cached_row_key: (usize, u32, SpectrumFreqScale, u32),
     auto_db_floor: f32,
     auto_db_ceil: f32,
     calibrated: bool,
+    cutoff_hz: f32,
     gamma_lut: [u8; 1024],
-}
-
-/// Fast IEEE-754 `10 * log10(p)` for positive `p` (accurate to `< 0.01 dB`, zero libm calls).
-#[inline]
-fn fast_power_db(p: f32) -> f32 {
-    let clamped = p.max(1e-12);
-    let bits = clamped.to_bits();
-    let exp = (bits >> 23).cast_signed() - 127;
-    // Mantissa m in [1.0, 2.0)
-    let m = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
-    // Minimax cubic for log2(m) on [1, 2): exact at endpoints, max error < 0.002 -> < 0.006 dB.
-    let x = m - 1.0;
-    let log2_m = x * (std::f32::consts::LOG2_E + x * (-0.721_347_5 + x * 0.278_652_5));
-    (exp as f32 + log2_m) * (10.0 * std::f32::consts::LOG10_2)
 }
 
 impl RealtimeSpectrumRenderer {
@@ -586,9 +788,7 @@ impl RealtimeSpectrumRenderer {
         let mut planner = FftPlanner::<f32>::new();
         let fft = planner.plan_fft_forward(size);
         let scratch_len = fft.get_inplace_scratch_len();
-        let window: Vec<f32> = (0..size)
-            .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / (size - 1) as f32).cos()))
-            .collect();
+        let window = hann_window(size);
         Self {
             fft_size: size,
             bins,
@@ -602,10 +802,11 @@ impl RealtimeSpectrumRenderer {
             speech_sort_scratch: Vec::with_capacity(bins),
             auto_samples_scratch: Vec::with_capacity(4096),
             row_bins: Vec::with_capacity(256),
-            cached_row_key: (0, 0, SpectrumFreqScale::Linear),
+            cached_row_key: (0, 0, SpectrumFreqScale::Linear, 0),
             auto_db_floor: -84.0,
             auto_db_ceil: -16.0,
             calibrated: false,
+            cutoff_hz: 0.0,
             gamma_lut: std::array::from_fn(|i| {
                 let lin = i as f32 / 1023.0;
                 (lin.powf(1.05) * 255.0).clamp(0.0, 255.0) as u8
@@ -613,12 +814,28 @@ impl RealtimeSpectrumRenderer {
         }
     }
 
+    /// Sets an optional upper frequency cutoff in Hz (`0.0` = full Nyquist, matching Aegisub's
+    /// `Audio/Spectrum/Cutoff`).
+    pub fn set_cutoff_hz(&mut self, cutoff_hz: f32) {
+        self.cutoff_hz = if cutoff_hz.is_finite() && cutoff_hz > 0.0 {
+            cutoff_hz
+        } else {
+            0.0
+        };
+    }
+
+    /// Returns the configured upper frequency cutoff in Hz (`0.0` = full Nyquist).
+    #[must_use]
+    pub const fn cutoff_hz(&self) -> f32 {
+        self.cutoff_hz
+    }
+
     /// Resets auto-range calibration so the next full render re-probes the audio clip.
     pub fn reset_calibration(&mut self) {
         self.calibrated = false;
     }
 
-    /// Returns the currently active `(db_floor, db_ceil)` range inside `[-90.0, -10.0]` dBFS.
+    /// Returns the currently active `(db_floor, db_ceil)` range inside `[-90.0, -4.0]` dBFS.
     #[must_use]
     pub const fn auto_db_range(&self) -> (f32, f32) {
         (self.auto_db_floor, self.auto_db_ceil)
@@ -630,41 +847,39 @@ impl RealtimeSpectrumRenderer {
         sample_rate: u32,
         freq_scale: SpectrumFreqScale,
     ) {
-        if self.cached_row_key == (height_px, sample_rate, freq_scale)
+        let cutoff_bits = self.cutoff_hz.to_bits();
+        if self.cached_row_key == (height_px, sample_rate, freq_scale, cutoff_bits)
             && self.row_bins.len() == height_px
         {
             return;
         }
         self.row_bins.clear();
         let sr = sample_rate.max(1) as f32;
-        let nyquist = (sr * 0.5).max(SPECTRUM_MIN_HZ * 2.0);
-        let f_min = SPECTRUM_MIN_HZ.min(nyquist * 0.5);
-        let ratio = nyquist / f_min;
-        let mel_max = 2595.0_f32 * (1.0 + nyquist / 700.0).log10();
+        let full_nyquist = (sr * 0.5).max(SPECTRUM_MIN_HZ * 2.0);
+        let eff_nyquist = if self.cutoff_hz > 0.0 {
+            self.cutoff_hz.clamp(SPECTRUM_MIN_HZ * 2.0, full_nyquist)
+        } else {
+            full_nyquist
+        };
+        let f_min = SPECTRUM_MIN_HZ.min(eff_nyquist * 0.5);
+        let ratio = eff_nyquist / f_min;
+        let mel_max = 2595.0_f32 * (1.0 + eff_nyquist / 700.0).log10();
         let max_bin = self.bins.saturating_sub(1);
         let max_bin_f = max_bin as f32;
         let denom = height_px.saturating_sub(1).max(1) as f32;
 
         for y in 0..height_px {
             let frac = (height_px - 1 - y) as f32 / denom;
-            let bin_f = match freq_scale {
-                SpectrumFreqScale::Linear => (frac * max_bin_f).clamp(0.0, max_bin_f),
-                SpectrumFreqScale::Log => {
-                    let hz = f_min * ratio.powf(frac);
-                    ((hz / nyquist) * max_bin_f).clamp(0.0, max_bin_f)
-                }
-                SpectrumFreqScale::Mel => {
-                    let mel = frac * mel_max;
-                    let hz = 700.0_f32 * (10.0_f32.powf(mel / 2595.0) - 1.0);
-                    ((hz / nyquist) * max_bin_f).clamp(0.0, max_bin_f)
-                }
-            };
+            let eff_norm =
+                map_freq_scale_norm(frac, eff_nyquist, f_min, ratio, mel_max, freq_scale);
+            let full_norm = (eff_norm * (eff_nyquist / full_nyquist)).clamp(0.0, 1.0);
+            let bin_f = (full_norm * max_bin_f).clamp(0.0, max_bin_f);
             let b0 = (bin_f.floor() as usize).min(max_bin);
             let b1 = (b0 + 1).min(max_bin);
             let alpha = (bin_f - b0 as f32).clamp(0.0, 1.0);
-            self.row_bins.push((b0, b1, alpha));
+            self.row_bins.push((b0, b1, alpha, full_norm));
         }
-        self.cached_row_key = (height_px, sample_rate, freq_scale);
+        self.cached_row_key = (height_px, sample_rate, freq_scale, cutoff_bits);
     }
 
     pub(crate) fn compute_column_db<F>(&mut self, center_sample: usize, read_samples: &mut F)
@@ -672,16 +887,22 @@ impl RealtimeSpectrumRenderer {
         F: FnMut(usize, usize, &mut Vec<i16>),
     {
         let half = self.fft_size / 2;
+        let left_pad = half.saturating_sub(center_sample);
         let s0 = center_sample.saturating_sub(half);
-        read_samples(s0, self.fft_size, &mut self.sample_scratch);
+        let read_len = self.fft_size - left_pad;
+        read_samples(s0, read_len, &mut self.sample_scratch);
 
-        let avail = self.sample_scratch.len().min(self.fft_size);
+        if left_pad > 0 {
+            self.fft_buf[..left_pad].fill(Complex::new(0.0, 0.0));
+        }
+        let avail = self.sample_scratch.len().min(read_len);
         let inv_i16 = 1.0 / 32_768.0f32;
         for i in 0..avail {
             let s = f32::from(self.sample_scratch[i]) * inv_i16;
-            self.fft_buf[i] = Complex::new(s * self.window[i], 0.0);
+            let buf_idx = left_pad + i;
+            self.fft_buf[buf_idx] = Complex::new(s * self.window[buf_idx], 0.0);
         }
-        self.fft_buf[avail..self.fft_size].fill(Complex::new(0.0, 0.0));
+        self.fft_buf[left_pad + avail..self.fft_size].fill(Complex::new(0.0, 0.0));
         self.fft
             .process_with_scratch(&mut self.fft_buf, &mut self.fft_scratch);
 
@@ -695,13 +916,13 @@ impl RealtimeSpectrumRenderer {
         }
     }
 
-    fn calibrate_auto_range<F>(&mut self, spec: SpectrumViewportSpec, read_samples: &mut F)
+    fn calibrate_auto_range<F>(&mut self, spec: SpectrumViewportSpec, read_samples: &mut F) -> bool
     where
         F: FnMut(usize, usize, &mut Vec<i16>),
     {
         self.auto_samples_scratch.clear();
         let probes = 32usize.min(spec.width_px).max(1);
-        let span_ms = (spec.end_ms - spec.start_ms).max(1) as f64;
+        let span_ms = spec.end_ms.saturating_sub(spec.start_ms).max(1) as f64;
         let sr_f = f64::from(spec.sample_rate.max(1));
 
         for p in 0..probes {
@@ -719,27 +940,24 @@ impl RealtimeSpectrumRenderer {
         if self.auto_samples_scratch.len() < 16 {
             self.auto_db_floor = -72.0;
             self.auto_db_ceil = -16.0;
-            return;
+            return false;
         }
         self.auto_samples_scratch.sort_unstable_by(f32::total_cmp);
         let n = self.auto_samples_scratch.len();
-        // Pin the per-clip 55th-percentile ambient noise floor to dark 0.0 so background noise
-        // stays truly dark while speech formants and harmonics span the bright upper range.
         let p50 = self.auto_samples_scratch[(n * 50) / 100];
         let p995 = self.auto_samples_scratch[((n * 995) / 1000).min(n - 1)];
 
-        // Pin silence/ambient floor cleanly dark while giving speech formants & syllable onsets
-        // strong contrast across the full luminous ramp.
         let floor = p50.max(-58.0).clamp(SPECTRUM_MIN_DBFS, -30.0);
         let ceil = (p995 + 1.0).clamp(floor + 32.0, SPECTRUM_MAX_DBFS);
         self.auto_db_floor = floor;
         self.auto_db_ceil = ceil;
+        true
     }
 
     /// Renders only the columns in `col_range` into `out_rgba` (row-major `width_px * height_px`).
     ///
     /// On a full-screen render (`col_range == 0..width_px`), auto-calibrates the dynamic range
-    /// inside `[-90, -10]` dBFS; on partial scroll updates, reuses the calibrated range so only
+    /// inside `[-90, -4]` dBFS; on partial scroll updates, reuses the calibrated range so only
     /// `col_range.len()` FFTs are computed with zero flicker.
     pub fn render_columns_range_with<F>(
         &mut self,
@@ -766,90 +984,48 @@ impl RealtimeSpectrumRenderer {
 
         self.ensure_row_lut(spec.height_px, spec.sample_rate, spec.freq_scale);
         if c0 == 0 && c1 == spec.width_px && !self.calibrated {
-            self.calibrate_auto_range(spec, &mut read_samples);
-            self.calibrated = true;
+            self.calibrated = self.calibrate_auto_range(spec, &mut read_samples);
         }
 
-        let span_ms = (spec.end_ms - spec.start_ms).max(1) as f64;
+        let span_ms = spec.end_ms.saturating_sub(spec.start_ms).max(1) as f64;
         let sr_f = f64::from(spec.sample_rate);
         let width_f = spec.width_px as f64;
-        let boost_db = (spec.v_zoom - 1.0) * 10.0;
+        let boost_db = 20.0 * spec.v_zoom.max(0.05).log10();
         let inv_span = 1.0 / (self.auto_db_ceil - self.auto_db_floor).max(1.0);
         let floor_db = self.auto_db_floor;
 
-        // Precompute speech-band (300..3400 Hz) & out-of-band bin bounds once per render call.
+        let nyquist = (spec.sample_rate as f32 * 0.5).max(SPECTRUM_MIN_HZ * 2.0);
         let hz_per_bin = (spec.sample_rate as f32) / (self.fft_size as f32).max(1.0);
         let sp_lo = ((300.0 / hz_per_bin).floor() as usize).clamp(1, self.bins.saturating_sub(1));
         let sp_hi = ((3_400.0 / hz_per_bin).ceil() as usize).clamp(sp_lo + 1, self.bins);
         let hi_lo = ((4_500.0 / hz_per_bin).floor() as usize).clamp(sp_hi, self.bins);
-        self.prev_bin_db.fill(SPECTRUM_MIN_DBFS);
+        let sp_lo_norm = (300.0 / nyquist).clamp(0.0, 1.0);
+        let sp_hi_norm = (3_400.0 / nyquist).clamp(0.0, 1.0);
+        if c0 == 0 {
+            self.prev_bin_db.fill(SPECTRUM_MIN_DBFS);
+        }
 
         for x in c0..c1 {
             let t_ms = spec.start_ms as f64 + ((x as f64 + 0.5) / width_f) * span_ms;
             let center_s = ((t_ms.max(0.0) * sr_f) / 1_000.0) as usize;
             self.compute_column_db(center_s, &mut read_samples);
 
-            // Fast O(bins) speech likelihood:
-            // - Harmonicity / peakiness in 300..3400 Hz: voiced speech has sharp formant peaks
-            //   well above the band median, whereas breath/white noise is spectrally flat.
-            // - Band focus: speech energy in 300..3400 Hz vs high-frequency breath/hiss (>4.5 kHz).
-            // - Spectral flux: speech syllables move across columns more than steady music drones.
-            self.speech_sort_scratch.clear();
-            let mut flux_sum = 0.0_f32;
-            let mut sp_max = SPECTRUM_MIN_DBFS;
-            for b in sp_lo..sp_hi {
-                let db = self.bin_db[b];
-                self.speech_sort_scratch.push(db);
-                if db > sp_max {
-                    sp_max = db;
-                }
-                flux_sum += (db - self.prev_bin_db[b]).abs();
-            }
-            let sp_n = self.speech_sort_scratch.len().max(1);
-            let mid_idx = sp_n / 2;
-            let sp_med = if sp_n >= 4 {
-                let (_, med, _) = self
-                    .speech_sort_scratch
-                    .select_nth_unstable_by(mid_idx, f32::total_cmp);
-                *med
-            } else {
-                sp_max
-            };
-            let mut hi_sum = 0.0_f32;
-            let hi_n = self.bins.saturating_sub(hi_lo);
-            for &db in &self.bin_db[hi_lo..self.bins] {
-                hi_sum += db;
-            }
-            let hi_mean = if hi_n > 0 {
-                hi_sum / hi_n as f32
-            } else {
-                SPECTRUM_MIN_DBFS
-            };
-            // Peak-to-median contrast (dB): >14 dB for voiced harmonics, <8 dB for noise/breaths.
-            let harmonicity = ((sp_max - sp_med - 7.0) / 12.0).clamp(0.0, 1.0);
-            // Speech-band dominance over high-frequency breath/hiss.
-            let band_focus = ((sp_max - hi_mean - 4.0) / 14.0).clamp(0.0, 1.0);
-            // Frame-to-frame spectral flux in speech band (0 when x == c0).
-            let flux_score = if x > c0 {
-                ((flux_sum / sp_n as f32 - 1.5) / 8.0).clamp(0.0, 1.0)
-            } else {
-                0.5
-            };
-            let speech_likelihood =
-                (0.55 * harmonicity + 0.30 * band_focus + 0.15 * flux_score).clamp(0.0, 1.0);
-            // Boost speech formants (+4 dB) and damp flat breath/music clutter (-9 dB).
+            let speech_likelihood = compute_speech_likelihood(
+                &self.bin_db,
+                &self.prev_bin_db,
+                &mut self.speech_sort_scratch,
+                sp_lo,
+                sp_hi,
+                hi_lo,
+                x > 0,
+            );
             let col_speech_db = -9.0 + speech_likelihood * 13.0;
             self.prev_bin_db.copy_from_slice(&self.bin_db);
 
             for y in 0..spec.height_px {
-                let (b0, b1, alpha) = self.row_bins[y];
+                let (b0, b1, alpha, v_bin) = self.row_bins[y];
                 let db = self.bin_db[b0] + (self.bin_db[b1] - self.bin_db[b0]) * alpha;
-                let in_speech_band = b0 >= sp_lo && b0 < sp_hi;
-                let band_adj = if in_speech_band {
-                    col_speech_db
-                } else {
-                    col_speech_db.min(-3.0)
-                };
+                let band_adj = speech_band_adjustment(col_speech_db, v_bin, sp_lo_norm, sp_hi_norm);
                 let linear = ((db + boost_db + band_adj - floor_db) * inv_span).clamp(0.0, 1.0);
                 let lut_idx = self.gamma_lut[(linear * 1023.0) as usize];
                 out_rgba[y * spec.width_px + x] = lut.normal[usize::from(lut_idx)];
@@ -892,8 +1068,10 @@ mod tests {
         assert!((15..=17).contains(&peak_bin), "peak_bin={peak_bin}");
         assert!(peak_val > 100);
 
-        // Zoom level 1 mipmap + colour LUTs
+        // Zoom level 1 & 2 mipmaps on odd column count + colour LUTs
         cache.build_zoom_level(1);
+        cache.build_zoom_level(2);
+        cache.build_zoom_level(100); // shift-overflow guard
         let pal = theme::palette(ThemeSpec::Dark);
         let lut_icy = ColorLut::build(SpectrumColorScheme::IcyBlue, &pal);
         let lut_green = ColorLut::build(SpectrumColorScheme::Green, &pal);
@@ -914,7 +1092,6 @@ mod tests {
             (0..sr as usize * 2)
                 .map(|i| {
                     let t = i as f32 / sr as f32;
-                    // Harmonics of a 140 Hz voice with a 1/k roll-off, syllable-like envelope.
                     let env = 0.5 + 0.5 * (2.0 * PI * 3.0 * t).sin();
                     let mut v = 0.0;
                     for k in 1..=24 {
@@ -937,7 +1114,6 @@ mod tests {
                 })
                 .expect("tile");
             let bins = SpectrumQuality::Better.freq_bins();
-            // Speech band: 0..4 kHz of the 0..24 kHz range.
             let band = bins / 6;
             let mut lit = 0usize;
             let mut total = 0usize;
@@ -952,15 +1128,11 @@ mod tests {
             lit as f32 / total as f32
         };
         let share_bright = |level: f32| share_scaled(level, DEFAULT_DERIVATION_SCALE);
-        // About -20 dBFS RMS speech-like level: a large part of the speech band is lit,
-        // far more than with the old unit gain (about 10%).
         assert!(share_bright(0.5) > 0.30, "speech band too dark");
         assert!(share_bright(0.5) > 3.0 * share_scaled(0.5, 1.0));
-        // A passage 20 dB quieter is still visible (it was completely black at unit gain).
         assert_eq!(share_scaled(0.05, 1.0), 0.0);
         assert!(share_bright(0.05) > 0.02, "quiet audio vanished");
 
-        // The theme colour map must be clearly different from the background at mid intensity.
         let pal = theme::palette(ThemeSpec::Dark);
         let lut = ColorLut::build(SpectrumColorScheme::ThemePalette, &pal);
         let bg = lut.normal[0];
@@ -1014,7 +1186,6 @@ mod tests {
         );
         let (fl, cl) = renderer.auto_db_range();
         assert!(fl >= SPECTRUM_MIN_DBFS && cl <= SPECTRUM_MAX_DBFS && cl > fl);
-        // Distinct non-floor pixels should be present (spectrum fills the panel).
         let bg = lut.normal[0];
         let non_bg = out.iter().filter(|&&c| c != bg).count();
         assert!(
@@ -1022,7 +1193,6 @@ mod tests {
             "expected dark background with lit harmonic band, got {non_bg}"
         );
 
-        // Partial render of 8 columns calls read_samples exactly 8 times (no recalibration).
         calls = 0;
         renderer.render_columns_range_with(
             spec,
@@ -1044,14 +1214,13 @@ mod tests {
     #[test]
     fn realtime_spectrum_keeps_noise_floor_dark_and_harmonics_bright() {
         let sr = 48_000u32;
-        let len = sr as usize; // 1 second
+        let len = sr as usize;
         let mut seed = 42u32;
         let pcm: Vec<i16> = (0..len)
             .map(|i| {
                 seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 let noise = ((seed >> 8) as f32 / 8_388_608.0 - 1.0) * 0.015;
                 let t = i as f32 / sr as f32;
-                // Speech burst in middle (0.3..0.7s) at 440/880/1320 Hz; quiet noise outside.
                 let sig = if (0.3..0.7).contains(&t) {
                     0.35 * (2.0 * PI * 440.0 * t).sin()
                         + 0.20 * (2.0 * PI * 880.0 * t).sin()
@@ -1088,7 +1257,6 @@ mod tests {
             },
             &mut out,
         );
-        // Quiet region (x = 10, t ~ 83 ms) should be dark across most rows.
         let mut quiet_dark = 0usize;
         for y in 0..spec.height_px {
             let px = out[y * spec.width_px + 10];
@@ -1101,7 +1269,6 @@ mod tests {
             "expected dark noise floor in quiet column, got {quiet_dark}/{}",
             spec.height_px
         );
-        // Active harmonic region (x = 60, t ~ 500 ms) must have bright harmonic peaks.
         let peak_luma = (0..spec.height_px)
             .map(|y| {
                 let px = out[y * spec.width_px + 60];
@@ -1161,8 +1328,6 @@ mod tests {
                 })
                 .unwrap_or(0)
         };
-        // Row 0 is top (Nyquist), row 127 is bottom (0 Hz).
-        // A 1 kHz tone sits very low in Linear (near 127), higher in Mel, and highest in Log.
         let y_lin = peak_row(SpectrumFreqScale::Linear);
         let y_mel = peak_row(SpectrumFreqScale::Mel);
         let y_log = peak_row(SpectrumFreqScale::Log);
@@ -1185,7 +1350,6 @@ mod tests {
             "light spectrum must have bright silence ({bg_luma}) and dark peaks ({peak_luma})"
         );
 
-        // Compare voiced speech harmonics (0.2..0.5s) vs breath/hiss noise (0.6..0.9s) of equal RMS.
         let sr = 48_000u32;
         let len = sr as usize;
         let mut seed = 99u32;
@@ -1195,13 +1359,11 @@ mod tests {
                 let white = (seed >> 8) as f32 / 8_388_608.0 - 1.0;
                 let t = i as f32 / sr as f32;
                 let sig = if (0.2..0.5).contains(&t) {
-                    // Voiced speech harmonics + background bass music
                     0.28 * (2.0 * PI * 440.0 * t).sin()
                         + 0.22 * (2.0 * PI * 880.0 * t).sin()
                         + 0.16 * (2.0 * PI * 1320.0 * t).sin()
                         + 0.15 * (2.0 * PI * 110.0 * t).sin()
                 } else if (0.6..0.9).contains(&t) {
-                    // Broadband breath/noise of comparable amplitude
                     white * 0.35
                 } else {
                     0.0
@@ -1251,5 +1413,54 @@ mod tests {
             speech_peak > breath_peak + 30,
             "expected voiced speech ({speech_peak}) to stand out clearly above breath/noise ({breath_peak})"
         );
+    }
+
+    #[test]
+    fn silent_opening_does_not_latch_calibration_and_cutoff_scales_axis() {
+        let sr = 48_000u32;
+        let pal = theme::palette(ThemeSpec::Dark);
+        let lut = ColorLut::build(SpectrumColorScheme::Perceptual, &pal);
+        let mut renderer = RealtimeSpectrumRenderer::new(512);
+        let spec = SpectrumViewportSpec {
+            width_px: 32,
+            height_px: 64,
+            start_ms: 0,
+            end_ms: 500,
+            sample_rate: sr,
+            v_zoom: 1.0,
+            freq_scale: SpectrumFreqScale::Linear,
+        };
+        let mut out = vec![Rgba8::rgb(0, 0, 0); 32 * 64];
+        // First render is completely silent -> must NOT latch `calibrated = true`.
+        renderer.render_columns_range_with(spec, 0..32, &lut, |_, n, b| b.resize(n, 0), &mut out);
+        assert!(!renderer.calibrated);
+
+        // Next render has a loud 4 kHz tone -> calibrates properly.
+        let samples: Vec<i16> = (0..24_000)
+            .map(|i| ((2.0 * PI * 4_000.0 * i as f32 / sr as f32).sin() * 24_000.0) as i16)
+            .collect();
+        renderer.set_cutoff_hz(8_000.0);
+        renderer.render_columns_range_with(
+            spec,
+            0..32,
+            &lut,
+            |s0, count, b| {
+                b.clear();
+                let s1 = (s0 + count).min(samples.len());
+                if s0 < s1 {
+                    b.extend_from_slice(&samples[s0..s1]);
+                }
+            },
+            &mut out,
+        );
+        assert!(renderer.calibrated);
+        // With 8 kHz cutoff, a 4 kHz tone sits near the vertical midpoint (row ~32).
+        let peak_y = (0..64)
+            .max_by_key(|&y| {
+                let px = out[y * 32 + 16];
+                u16::from(px.r) + u16::from(px.g) + u16::from(px.b)
+            })
+            .unwrap_or(0);
+        assert!((24..=40).contains(&peak_y), "peak_y={peak_y}");
     }
 }

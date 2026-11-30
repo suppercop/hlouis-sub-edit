@@ -30,12 +30,13 @@ fn generate_24min_stereo_i16() -> Vec<i16> {
 fn bench_audio_peaks(c: &mut Criterion) {
     let pcm_24m = generate_24min_stereo_i16();
     let first_screen_pcm = &pcm_24m[..10 * (SAMPLE_RATE as usize) * 2];
+    let mono_10s: Vec<i16> = first_screen_pcm.iter().step_by(2).copied().collect();
+    let surround_10s = vec![1024i16; 10 * (SAMPLE_RATE as usize) * 6];
 
     let mut full_pyr = WaveformPyramid::new(SAMPLE_RATE, 2).expect("pyr");
     full_pyr.reserve_frames(EPISODE_FRAMES as u64);
     full_pyr.push_interleaved_i16(&pcm_24m);
     full_pyr.finish();
-    #[allow(clippy::cast_precision_loss)]
     let mem_mb = (full_pyr.heap_bytes() as f64) / (1024.0 * 1024.0);
     println!("[audio-peaks] 24-min 48 kHz stereo pyramid heap: {mem_mb:.2} MiB (budget < 8 MB)");
     assert!(full_pyr.heap_bytes() < 8 * 1024 * 1024);
@@ -44,6 +45,24 @@ fn bench_audio_peaks(c: &mut Criterion) {
         b.iter(|| {
             let mut pyr = WaveformPyramid::new(SAMPLE_RATE, 2).expect("pyr");
             pyr.push_interleaved_i16(black_box(first_screen_pcm));
+            pyr.finish();
+            black_box(pyr.total_frames())
+        });
+    });
+
+    c.bench_function("waveform_first_screen_10s_mono", |b| {
+        b.iter(|| {
+            let mut pyr = WaveformPyramid::new(SAMPLE_RATE, 1).expect("pyr");
+            pyr.push_interleaved_i16(black_box(&mono_10s));
+            pyr.finish();
+            black_box(pyr.total_frames())
+        });
+    });
+
+    c.bench_function("waveform_first_screen_10s_5ch1", |b| {
+        b.iter(|| {
+            let mut pyr = WaveformPyramid::new(SAMPLE_RATE, 6).expect("pyr");
+            pyr.push_interleaved_i16(black_box(&surround_10s));
             pyr.finish();
             black_box(pyr.total_frames())
         });
@@ -65,6 +84,16 @@ fn bench_audio_peaks(c: &mut Criterion) {
         let mut cols: Vec<PeakBucket> = Vec::with_capacity(2000);
         b.iter(|| {
             full_pyr.query_columns(0, EPISODE_FRAMES as u64, 2000, &mut cols);
+            black_box(cols.len())
+        });
+    });
+
+    c.bench_function("waveform_query_2000px_zoomed_l0", |b| {
+        let mut cols: Vec<PeakBucket> = Vec::with_capacity(2000);
+        let start = u64::from(SAMPLE_RATE) * 120;
+        let end = start + u64::from(SAMPLE_RATE) / 2; // 500 ms window -> L0
+        b.iter(|| {
+            full_pyr.query_columns(start, end, 2000, &mut cols);
             black_box(cols.len())
         });
     });

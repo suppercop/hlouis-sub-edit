@@ -4,7 +4,7 @@
 //! - Drag point / control handle
 //! - Append line (`l`)
 //! - Append bicubic bezier (`b`)
-//! - Convert line <-> bezier
+//! - Convert line <-> bezier & bezier <-> B-spline
 //! - Insert point on segment
 //! - Remove point
 //! - Freehand draw + Ramer-Douglas-Peucker freehand smoothing
@@ -62,7 +62,51 @@ pub struct VectorClipPath {
     raw_original: Option<String>,
 }
 
+#[inline]
+fn is_cmd_token(tok: &str) -> bool {
+    if tok.len() != 1 {
+        return false;
+    }
+    matches!(
+        tok.as_bytes()[0].to_ascii_lowercase(),
+        b'm' | b'n' | b'l' | b'b' | b's' | b'p' | b'c'
+    )
+}
+
+#[inline]
+fn parse_finite_f64(tok: &str) -> Option<f64> {
+    let v = tok.parse::<f64>().ok()?;
+    v.is_finite().then_some(v)
+}
+
 impl VectorClipPath {
+    /// Coordinate scale factor (`2^(scale - 1)` when `scale > 1`, otherwise `1.0`) per ASS spec.
+    #[inline]
+    #[must_use]
+    pub fn coord_scale(&self) -> f64 {
+        if self.scale > 1 {
+            f64::from(1u32 << (self.scale - 1).min(30))
+        } else {
+            1.0
+        }
+    }
+
+    /// Converts a script-space coordinate to this clip's internal coordinate space.
+    #[inline]
+    #[must_use]
+    pub fn script_to_clip(&self, p: Vec2) -> Vec2 {
+        let s = self.coord_scale();
+        Vec2::new(p.x * s, p.y * s)
+    }
+
+    /// Converts a coordinate in this clip's internal space to script space.
+    #[inline]
+    #[must_use]
+    pub fn clip_to_script(&self, p: Vec2) -> Vec2 {
+        let inv = 1.0 / self.coord_scale();
+        Vec2::new(p.x * inv, p.y * inv)
+    }
+
     /// Parses an ASS vector drawing payload (the interior of `\clip(...)` or `\iclip(...)`).
     #[must_use]
     #[allow(clippy::too_many_lines)]
@@ -83,33 +127,29 @@ impl VectorClipPath {
         let mut cmd = 'm';
 
         while let Some(tok) = tokens.next() {
-            if tok.len() == 1 {
+            if is_cmd_token(tok) {
                 let c = tok.as_bytes()[0].to_ascii_lowercase() as char;
                 if c == 'c' {
                     vertices.push(VectorVertex {
                         kind: VectorVertexKind::SplineClose,
                         pos: Vec2::new(0.0, 0.0),
                     });
-                    cmd = 'c';
-                    continue;
                 }
-                if matches!(c, 'm' | 'n' | 'l' | 'b' | 's' | 'p') {
-                    cmd = c;
-                    continue;
-                }
+                cmd = c;
+                continue;
             }
-            let Ok(x) = tok.parse::<f64>() else {
+            let Some(x) = parse_finite_f64(tok) else {
                 continue;
             };
+            if tokens.peek().is_some_and(|&next| is_cmd_token(next)) {
+                continue;
+            }
             let Some(y_tok) = tokens.next() else {
                 break;
             };
-            let Ok(y) = y_tok.parse::<f64>() else {
+            let Some(y) = parse_finite_f64(y_tok) else {
                 continue;
             };
-            if !x.is_finite() || !y.is_finite() {
-                continue;
-            }
 
             match cmd {
                 'm' | 'n' => {
@@ -126,29 +166,37 @@ impl VectorClipPath {
                     });
                 }
                 'b' => {
-                    let Some(x2) = tokens.next().and_then(|t| t.parse::<f64>().ok()) else {
-                        break;
-                    };
-                    let Some(y2) = tokens.next().and_then(|t| t.parse::<f64>().ok()) else {
-                        break;
-                    };
-                    let Some(x3) = tokens.next().and_then(|t| t.parse::<f64>().ok()) else {
-                        break;
-                    };
-                    let Some(y3) = tokens.next().and_then(|t| t.parse::<f64>().ok()) else {
-                        break;
-                    };
+                    let mut coords = [0.0f64; 4];
+                    let mut ok = true;
+                    for slot in &mut coords {
+                        if tokens.peek().is_some_and(|&next| is_cmd_token(next)) {
+                            ok = false;
+                            break;
+                        }
+                        let Some(t) = tokens.next() else {
+                            ok = false;
+                            break;
+                        };
+                        let Some(v) = parse_finite_f64(t) else {
+                            ok = false;
+                            break;
+                        };
+                        *slot = v;
+                    }
+                    if !ok {
+                        continue;
+                    }
                     vertices.push(VectorVertex {
                         kind: VectorVertexKind::BezierCtrl1,
                         pos: Vec2::new(x, y),
                     });
                     vertices.push(VectorVertex {
                         kind: VectorVertexKind::BezierCtrl2,
-                        pos: Vec2::new(x2, y2),
+                        pos: Vec2::new(coords[0], coords[1]),
                     });
                     vertices.push(VectorVertex {
                         kind: VectorVertexKind::BezierEnd,
-                        pos: Vec2::new(x3, y3),
+                        pos: Vec2::new(coords[2], coords[3]),
                     });
                 }
                 's' => {
@@ -176,23 +224,41 @@ impl VectorClipPath {
     }
 
     /// Hit-tests `query` against all vertices within `radius_sq` (`radius * radius`).
-    /// Zero allocations; linear scan over contiguous `Vec<VectorVertex>` (< 1 µs for 500 pts).
+    /// Zero allocations; 4-wide unrolled scan over contiguous `Vec<VectorVertex>`.
     #[inline]
     #[must_use]
     pub fn hit_test_vertex(&self, query: Vec2, radius: f64) -> Option<usize> {
+        if !radius.is_finite() || radius < 0.0 || !query.x.is_finite() || !query.y.is_finite() {
+            return None;
+        }
         let mut best_d2 = radius * radius;
         let mut best_idx = None;
-        for (i, v) in self.vertices.iter().enumerate() {
-            if v.kind == VectorVertexKind::SplineClose {
-                continue;
+        let verts = self.vertices.as_slice();
+        let len = verts.len();
+        let mut i = 0usize;
+        while i + 4 <= len {
+            let d0 = verts[i].pos.dist_sq(query);
+            let d1 = verts[i + 1].pos.dist_sq(query);
+            let d2 = verts[i + 2].pos.dist_sq(query);
+            let d3 = verts[i + 3].pos.dist_sq(query);
+            if d0.min(d1).min(d2).min(d3) <= best_d2 {
+                for (off, d) in [(0, d0), (1, d1), (2, d2), (3, d3)] {
+                    let idx = i + off;
+                    if d <= best_d2 && verts[idx].kind != VectorVertexKind::SplineClose {
+                        best_d2 = d;
+                        best_idx = Some(idx);
+                    }
+                }
             }
-            let dx = v.pos.x - query.x;
-            let dy = v.pos.y - query.y;
-            let d2 = dx * dx + dy * dy;
-            if d2 <= best_d2 {
-                best_d2 = d2;
+            i += 4;
+        }
+        while i < len {
+            let d = verts[i].pos.dist_sq(query);
+            if d <= best_d2 && verts[i].kind != VectorVertexKind::SplineClose {
+                best_d2 = d;
                 best_idx = Some(i);
             }
+            i += 1;
         }
         best_idx
     }
@@ -200,7 +266,13 @@ impl VectorClipPath {
     /// Moves vertex `index` to `new_pos` in O(1) with zero heap allocations.
     #[inline]
     pub fn drag_vertex(&mut self, index: usize, new_pos: Vec2) {
+        if !new_pos.x.is_finite() || !new_pos.y.is_finite() {
+            return;
+        }
         if let Some(v) = self.vertices.get_mut(index) {
+            if v.kind == VectorVertexKind::SplineClose {
+                return;
+            }
             v.pos = new_pos;
             self.raw_original = None;
         }
@@ -208,6 +280,9 @@ impl VectorClipPath {
 
     /// Appends a line vertex (or `Move` if path is empty).
     pub fn append_line(&mut self, pos: Vec2) {
+        if !pos.x.is_finite() || !pos.y.is_finite() {
+            return;
+        }
         let kind = if self.vertices.is_empty() {
             VectorVertexKind::Move
         } else {
@@ -220,6 +295,9 @@ impl VectorClipPath {
     /// Appends a cubic bezier segment from the previous vertex to `end_pos` with 1/3 & 2/3
     /// default control handles (matching Aegisub's Bicubic tool).
     pub fn append_bicubic(&mut self, end_pos: Vec2) {
+        if !end_pos.x.is_finite() || !end_pos.y.is_finite() {
+            return;
+        }
         let Some(prev) = self
             .vertices
             .iter()
@@ -234,14 +312,8 @@ impl VectorClipPath {
             self.raw_original = None;
             return;
         };
-        let c1 = Vec2::new(
-            prev.x + (end_pos.x - prev.x) / 3.0,
-            prev.y + (end_pos.y - prev.y) / 3.0,
-        );
-        let c2 = Vec2::new(
-            prev.x + 2.0 * (end_pos.x - prev.x) / 3.0,
-            prev.y + 2.0 * (end_pos.y - prev.y) / 3.0,
-        );
+        let c1 = lerp_vec2(prev, end_pos, 1.0 / 3.0);
+        let c2 = lerp_vec2(prev, end_pos, 2.0 / 3.0);
         self.vertices.push(VectorVertex {
             kind: VectorVertexKind::BezierCtrl1,
             pos: c1,
@@ -258,23 +330,21 @@ impl VectorClipPath {
     }
 
     /// Converts a `Line` vertex at `index` into a cubic bezier (`Ctrl1, Ctrl2, End`), or a
-    /// `BezierEnd` at `index` back into a `Line` (removing its two preceding control points).
+    /// `BezierEnd` at `index` back into a `Line` (removing its two preceding control points),
+    /// or a `Spline` run into cubic beziers.
     pub fn convert_segment_at(&mut self, index: usize) -> bool {
         let Some(v) = self.vertices.get(index).copied() else {
             return false;
         };
         match v.kind {
             VectorVertexKind::Line if index > 0 => {
+                if self.vertices[index - 1].kind == VectorVertexKind::SplineClose {
+                    return false;
+                }
                 let prev = self.vertices[index - 1].pos;
                 let end = v.pos;
-                let c1 = Vec2::new(
-                    prev.x + (end.x - prev.x) / 3.0,
-                    prev.y + (end.y - prev.y) / 3.0,
-                );
-                let c2 = Vec2::new(
-                    prev.x + 2.0 * (end.x - prev.x) / 3.0,
-                    prev.y + 2.0 * (end.y - prev.y) / 3.0,
-                );
+                let c1 = lerp_vec2(prev, end, 1.0 / 3.0);
+                let c2 = lerp_vec2(prev, end, 2.0 / 3.0);
                 self.vertices[index].kind = VectorVertexKind::BezierEnd;
                 self.vertices.insert(
                     index,
@@ -325,6 +395,7 @@ impl VectorClipPath {
         if self.vertices[index].kind != VectorVertexKind::BezierEnd
             || self.vertices[index - 1].kind != VectorVertexKind::BezierCtrl2
             || self.vertices[index - 2].kind != VectorVertexKind::BezierCtrl1
+            || self.vertices[index - 3].kind == VectorVertexKind::SplineClose
         {
             return false;
         }
@@ -344,7 +415,7 @@ impl VectorClipPath {
             2.0 * b1.y - 7.0 * b2.y + 6.0 * b3.y,
         );
 
-        self.vertices[index - 3].pos = s0;
+        let prev_is_move = self.vertices[index - 3].kind == VectorVertexKind::Move;
         self.vertices[index - 2] = VectorVertex {
             kind: VectorVertexKind::Spline,
             pos: s1,
@@ -357,15 +428,26 @@ impl VectorClipPath {
             kind: VectorVertexKind::Spline,
             pos: s3,
         };
+        if prev_is_move {
+            self.vertices[index - 3].pos = s0;
+        } else {
+            // Preserve the preceding segment's endpoint by starting a new Move at `s0`.
+            self.vertices.insert(
+                index - 2,
+                VectorVertex {
+                    kind: VectorVertexKind::Move,
+                    pos: s0,
+                },
+            );
+        }
         self.raw_original = None;
         true
     }
 
-    /// Converts a uniform cubic B-spline segment (`s s1 s2 s3` following `s0`) into an equivalent
-    /// cubic Bezier segment (`b b1 b2 b3` starting at `b0`), matching Aegisub `src/spline.cpp`.
+    /// Converts a uniform cubic B-spline run (`s s1 s2 s3 ...` following `s0`) into equivalent
+    /// cubic Bezier segments (`b b1 b2 b3` starting at `b0`), matching Aegisub `src/spline.cpp`.
     ///
-    /// `index` may point to any of the three `Spline` control vertices (`s1`, `s2`, `s3`) of the
-    /// segment; the segment's 4 control points `(s0, s1, s2, s3)` are converted via:
+    /// For each consecutive 4-control-point window `(s0, s1, s2, s3)` in the spline run:
     /// - `B0 = (S0 + 4*S1 + S2) / 6`
     /// - `B1 = (2*S1 + S2) / 3`
     /// - `B2 = (S1 + 2*S2) / 3`
@@ -374,55 +456,88 @@ impl VectorClipPath {
         if index >= self.vertices.len() || self.vertices[index].kind != VectorVertexKind::Spline {
             return false;
         }
-        // Locate the start of the contiguous `Spline` run containing `index`.
         let mut run_start = index;
         while run_start > 0 && self.vertices[run_start - 1].kind == VectorVertexKind::Spline {
             run_start -= 1;
         }
-        if run_start == 0 || run_start + 2 >= self.vertices.len() {
+        if run_start == 0 || self.vertices[run_start - 1].kind == VectorVertexKind::SplineClose {
             return false;
         }
-        if self.vertices[run_start + 1].kind != VectorVertexKind::Spline
-            || self.vertices[run_start + 2].kind != VectorVertexKind::Spline
+        let mut run_end = run_start;
+        while run_end < self.vertices.len()
+            && self.vertices[run_end].kind == VectorVertexKind::Spline
         {
+            run_end += 1;
+        }
+        let spline_count = run_end - run_start;
+        if spline_count < 3 {
             return false;
         }
 
-        let s0 = self.vertices[run_start - 1].pos;
-        let s1 = self.vertices[run_start].pos;
-        let s2 = self.vertices[run_start + 1].pos;
-        let s3 = self.vertices[run_start + 2].pos;
+        // Collect all control points of the run: [s0, s1, ..., s_n]
+        let mut pts = Vec::with_capacity(spline_count + 1);
+        pts.push(self.vertices[run_start - 1].pos);
+        for v in &self.vertices[run_start..run_end] {
+            pts.push(v.pos);
+        }
 
+        // Convert every cubic B-spline span. A run with `k` Spline vertices (`pts.len() == k + 1`)
+        // defines `k - 2` cubic Bezier spans (for `k == 3`, 1 span; for `k > 3`, `k - 2` spans).
+        let span_count = spline_count - 2;
+        let first_s0 = pts[0];
+        let first_s1 = pts[1];
+        let first_s2 = pts[2];
         let b0 = Vec2::new(
-            (s0.x + 4.0 * s1.x + s2.x) / 6.0,
-            (s0.y + 4.0 * s1.y + s2.y) / 6.0,
+            (first_s0.x + 4.0 * first_s1.x + first_s2.x) / 6.0,
+            (first_s0.y + 4.0 * first_s1.y + first_s2.y) / 6.0,
         );
-        let b1 = Vec2::new((2.0 * s1.x + s2.x) / 3.0, (2.0 * s1.y + s2.y) / 3.0);
-        let b2 = Vec2::new((s1.x + 2.0 * s2.x) / 3.0, (s1.y + 2.0 * s2.y) / 3.0);
-        let b3 = Vec2::new(
-            (s1.x + 4.0 * s2.x + s3.x) / 6.0,
-            (s1.y + 4.0 * s2.y + s3.y) / 6.0,
-        );
+        let mut replacement = Vec::with_capacity(span_count * 3);
+        for w in 0..span_count {
+            let s1 = pts[w + 1];
+            let s2 = pts[w + 2];
+            let s3 = pts[w + 3];
+            let b1 = Vec2::new((2.0 * s1.x + s2.x) / 3.0, (2.0 * s1.y + s2.y) / 3.0);
+            let b2 = Vec2::new((s1.x + 2.0 * s2.x) / 3.0, (s1.y + 2.0 * s2.y) / 3.0);
+            let b3 = Vec2::new(
+                (s1.x + 4.0 * s2.x + s3.x) / 6.0,
+                (s1.y + 4.0 * s2.y + s3.y) / 6.0,
+            );
+            replacement.push(VectorVertex {
+                kind: VectorVertexKind::BezierCtrl1,
+                pos: b1,
+            });
+            replacement.push(VectorVertex {
+                kind: VectorVertexKind::BezierCtrl2,
+                pos: b2,
+            });
+            replacement.push(VectorVertex {
+                kind: VectorVertexKind::BezierEnd,
+                pos: b3,
+            });
+        }
 
-        self.vertices[run_start - 1].pos = b0;
-        self.vertices[run_start] = VectorVertex {
-            kind: VectorVertexKind::BezierCtrl1,
-            pos: b1,
-        };
-        self.vertices[run_start + 1] = VectorVertex {
-            kind: VectorVertexKind::BezierCtrl2,
-            pos: b2,
-        };
-        self.vertices[run_start + 2] = VectorVertex {
-            kind: VectorVertexKind::BezierEnd,
-            pos: b3,
-        };
+        if self.vertices[run_start - 1].kind == VectorVertexKind::Move {
+            self.vertices[run_start - 1].pos = b0;
+            self.vertices.splice(run_start..run_end, replacement);
+        } else {
+            let mut with_move = Vec::with_capacity(replacement.len() + 1);
+            with_move.push(VectorVertex {
+                kind: VectorVertexKind::Move,
+                pos: b0,
+            });
+            with_move.extend(replacement);
+            self.vertices.splice(run_start..run_end, with_move);
+        }
         self.raw_original = None;
         true
     }
 
-    /// Inserts a new `Line` vertex on the nearest segment to `pos`.
+    /// Inserts a new `Line` vertex on the nearest segment to `pos` (or splits a cubic Bezier).
+    #[allow(clippy::too_many_lines)]
     pub fn insert_on_nearest_segment(&mut self, pos: Vec2) -> Option<usize> {
+        if !pos.x.is_finite() || !pos.y.is_finite() {
+            return None;
+        }
         if self.vertices.len() < 2 {
             self.append_line(pos);
             return Some(self.vertices.len() - 1);
@@ -430,16 +545,46 @@ impl VectorClipPath {
         let mut best_i = None;
         let mut best_d2 = f64::INFINITY;
         let mut best_t = 0.5f64;
+        let mut is_closing_edge = false;
+        let mut contour_start: Option<usize> =
+            (self.vertices[0].kind == VectorVertexKind::Move).then_some(0);
+        let mut last_contour_end: Option<usize> = contour_start;
+
         for i in 1..self.vertices.len() {
-            match self.vertices[i].kind {
-                VectorVertexKind::Move
-                | VectorVertexKind::SplineClose
+            let kind = self.vertices[i].kind;
+            match kind {
+                VectorVertexKind::Move => {
+                    if let (Some(cs), Some(ce)) = (contour_start, last_contour_end)
+                        && ce > cs
+                    {
+                        let d2 = point_to_segment_dist_sq(
+                            pos,
+                            self.vertices[ce].pos,
+                            self.vertices[cs].pos,
+                        );
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best_i = Some(ce + 1);
+                            is_closing_edge = true;
+                        }
+                    }
+                    contour_start = Some(i);
+                    last_contour_end = Some(i);
+                }
+                VectorVertexKind::SplineClose
                 | VectorVertexKind::BezierCtrl1
-                | VectorVertexKind::BezierCtrl2 => {}
+                | VectorVertexKind::BezierCtrl2
+                | VectorVertexKind::Spline
+                | VectorVertexKind::SplineExtend => {
+                    if kind != VectorVertexKind::SplineClose {
+                        last_contour_end = Some(i);
+                    }
+                }
                 VectorVertexKind::BezierEnd
                     if i >= 3
                         && self.vertices[i - 1].kind == VectorVertexKind::BezierCtrl2
-                        && self.vertices[i - 2].kind == VectorVertexKind::BezierCtrl1 =>
+                        && self.vertices[i - 2].kind == VectorVertexKind::BezierCtrl1
+                        && self.vertices[i - 3].kind != VectorVertexKind::SplineClose =>
                 {
                     let (d2, t) = nearest_on_cubic_bezier(
                         pos,
@@ -452,26 +597,44 @@ impl VectorClipPath {
                         best_d2 = d2;
                         best_i = Some(i);
                         best_t = t;
+                        is_closing_edge = false;
                     }
+                    last_contour_end = Some(i);
                 }
                 _ => {
-                    let a = self.vertices[i - 1].pos;
-                    let b = self.vertices[i].pos;
-                    let d2 = point_to_segment_dist_sq(pos, a, b);
-                    if d2 < best_d2 {
-                        best_d2 = d2;
-                        best_i = Some(i);
+                    if self.vertices[i - 1].kind != VectorVertexKind::SplineClose {
+                        let a = self.vertices[i - 1].pos;
+                        let b = self.vertices[i].pos;
+                        let d2 = point_to_segment_dist_sq(pos, a, b);
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best_i = Some(i);
+                            is_closing_edge = false;
+                        }
                     }
+                    last_contour_end = Some(i);
                 }
             }
         }
+
+        // Check final contour's closing segment.
+        if let (Some(cs), Some(ce)) = (contour_start, last_contour_end)
+            && ce > cs
+        {
+            let d2 = point_to_segment_dist_sq(pos, self.vertices[ce].pos, self.vertices[cs].pos);
+            if d2 < best_d2 {
+                best_i = Some(ce + 1);
+                is_closing_edge = true;
+            }
+        }
+
         if let Some(idx) = best_i {
-            if self.vertices[idx].kind == VectorVertexKind::BezierEnd
+            if !is_closing_edge
+                && self.vertices.get(idx).map(|v| v.kind) == Some(VectorVertexKind::BezierEnd)
                 && idx >= 3
                 && self.vertices[idx - 1].kind == VectorVertexKind::BezierCtrl2
                 && self.vertices[idx - 2].kind == VectorVertexKind::BezierCtrl1
             {
-                // Split cubic Bezier via de Casteljau so both halves stay valid 3-vertex triplets.
                 let p0 = self.vertices[idx - 3].pos;
                 let p1 = self.vertices[idx - 2].pos;
                 let p2 = self.vertices[idx - 1].pos;
@@ -528,6 +691,7 @@ impl VectorClipPath {
             }
             VectorVertexKind::BezierCtrl1 | VectorVertexKind::BezierCtrl2 => false,
             _ => {
+                let was_move = v.kind == VectorVertexKind::Move;
                 self.vertices.remove(index);
                 // If removal orphaned a following Bezier triplet (`Ctrl1, Ctrl2, End`), collapse
                 // the control handles so `BezierEnd` becomes a valid `Move`/`Line` anchor.
@@ -540,8 +704,20 @@ impl VectorClipPath {
                     self.vertices[index + 2].kind = VectorVertexKind::Line;
                     self.vertices.drain(index..index + 2);
                 }
-                if index == 0 && !self.vertices.is_empty() {
-                    self.vertices[0].kind = VectorVertexKind::Move;
+                if was_move
+                    && let Some(next) = self.vertices.get_mut(index)
+                    && !matches!(
+                        next.kind,
+                        VectorVertexKind::Move | VectorVertexKind::SplineClose
+                    )
+                {
+                    next.kind = VectorVertexKind::Move;
+                }
+                if index == 0
+                    && let Some(first) = self.vertices.first_mut()
+                    && first.kind == VectorVertexKind::SplineClose
+                {
+                    self.vertices.remove(0);
                 }
                 self.raw_original = None;
                 true
@@ -552,13 +728,18 @@ impl VectorClipPath {
     /// Appends a freehand polyline stroke, optionally simplifying with Ramer-Douglas-Peucker
     /// (`tolerance_px > 0.0`) and converting to smooth cubic beziers when `smooth == true`.
     pub fn append_freehand(&mut self, stroke: &[Vec2], tolerance_px: f64, smooth: bool) {
-        if stroke.is_empty() {
+        let finite: Vec<Vec2> = stroke
+            .iter()
+            .copied()
+            .filter(|p| p.x.is_finite() && p.y.is_finite())
+            .collect();
+        if finite.is_empty() {
             return;
         }
-        let simplified = if tolerance_px > 0.0 && stroke.len() > 2 {
-            rdp_simplify(stroke, tolerance_px)
+        let simplified = if tolerance_px.is_finite() && tolerance_px > 0.0 && finite.len() > 2 {
+            rdp_simplify(&finite, tolerance_px)
         } else {
-            stroke.to_vec()
+            finite
         };
         if simplified.is_empty() {
             return;
@@ -601,6 +782,7 @@ impl VectorClipPath {
     }
 
     /// Formats the vector clip tag payload into `out` (reusing `out`'s allocation).
+    #[allow(clippy::too_many_lines)]
     pub fn write_tag_into(&self, out: &mut String) {
         out.clear();
         out.push_str(if self.inverted { r"\iclip(" } else { r"\clip(" });
@@ -610,65 +792,105 @@ impl VectorClipPath {
             return;
         }
         out.reserve(self.vertices.len().saturating_mul(12).saturating_add(16));
+
+        let mut buf = [0u8; 256];
+        let mut blen = 0usize;
+
         if self.scale > 1 {
-            push_u32(out, self.scale);
-            out.push(',');
+            blen = push_u32_buf(&mut buf, blen, self.scale);
+            buf[blen] = b',';
+            blen += 1;
         }
+
         let mut last_cmd = '\0';
         let verts = self.vertices.as_slice();
         let len = verts.len();
         let mut i = 0usize;
         while i < len {
+            if blen > 192 {
+                flush_buf(out, &buf[..blen]);
+                blen = 0;
+            }
             let v = verts[i];
             match v.kind {
                 VectorVertexKind::Move => {
-                    if last_cmd == '\0' {
-                        out.push('m');
-                    } else {
-                        out.push_str(" m");
+                    if last_cmd != '\0' {
+                        buf[blen] = b' ';
+                        blen += 1;
                     }
-                    push_space_xy(out, v.pos);
+                    buf[blen] = b'm';
+                    blen += 1;
+                    blen = push_space_xy_buf(&mut buf, blen, v.pos);
                     last_cmd = 'm';
                     i += 1;
                 }
                 VectorVertexKind::Line => {
                     if last_cmd != 'l' {
-                        out.push_str(" l");
+                        if last_cmd != '\0' {
+                            buf[blen] = b' ';
+                            blen += 1;
+                        }
+                        buf[blen] = b'l';
+                        blen += 1;
                         last_cmd = 'l';
                     }
-                    push_space_xy(out, v.pos);
+                    blen = push_space_xy_buf(&mut buf, blen, v.pos);
                     i += 1;
                 }
-                VectorVertexKind::BezierCtrl1 if i + 2 < len => {
+                VectorVertexKind::BezierCtrl1
+                    if i + 2 < len
+                        && verts[i + 1].kind == VectorVertexKind::BezierCtrl2
+                        && verts[i + 2].kind == VectorVertexKind::BezierEnd =>
+                {
                     let c2 = verts[i + 1].pos;
                     let end = verts[i + 2].pos;
                     if last_cmd != 'b' {
-                        out.push_str(" b");
+                        if last_cmd != '\0' {
+                            buf[blen] = b' ';
+                            blen += 1;
+                        }
+                        buf[blen] = b'b';
+                        blen += 1;
                         last_cmd = 'b';
                     }
-                    push_space_xy(out, v.pos);
-                    push_space_xy(out, c2);
-                    push_space_xy(out, end);
+                    blen = push_space_xy_buf(&mut buf, blen, v.pos);
+                    blen = push_space_xy_buf(&mut buf, blen, c2);
+                    blen = push_space_xy_buf(&mut buf, blen, end);
                     i += 3;
                 }
                 VectorVertexKind::Spline => {
                     if last_cmd != 's' {
-                        out.push_str(" s");
+                        if last_cmd != '\0' {
+                            buf[blen] = b' ';
+                            blen += 1;
+                        }
+                        buf[blen] = b's';
+                        blen += 1;
                         last_cmd = 's';
                     }
-                    push_space_xy(out, v.pos);
+                    blen = push_space_xy_buf(&mut buf, blen, v.pos);
                     i += 1;
                 }
                 VectorVertexKind::SplineExtend => {
                     if last_cmd != 'p' {
-                        out.push_str(" p");
+                        if last_cmd != '\0' {
+                            buf[blen] = b' ';
+                            blen += 1;
+                        }
+                        buf[blen] = b'p';
+                        blen += 1;
                         last_cmd = 'p';
                     }
-                    push_space_xy(out, v.pos);
+                    blen = push_space_xy_buf(&mut buf, blen, v.pos);
                     i += 1;
                 }
                 VectorVertexKind::SplineClose => {
-                    out.push_str(" c");
+                    if last_cmd != '\0' {
+                        buf[blen] = b' ';
+                        blen += 1;
+                    }
+                    buf[blen] = b'c';
+                    blen += 1;
                     last_cmd = 'c';
                     i += 1;
                 }
@@ -677,7 +899,16 @@ impl VectorClipPath {
                 }
             }
         }
-        out.push(')');
+        buf[blen] = b')';
+        blen += 1;
+        flush_buf(out, &buf[..blen]);
+    }
+}
+
+#[inline]
+fn flush_buf(out: &mut String, bytes: &[u8]) {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        out.push_str(s);
     }
 }
 
@@ -689,46 +920,74 @@ const DIGIT_PAIRS: &[u8; 200] = b"\
 8081828384858687888990919293949596979899";
 
 #[inline]
-fn push_u32(out: &mut String, mut n: u32) {
-    let mut buf = [0u8; 10];
-    let mut pos = buf.len();
+#[allow(clippy::cast_possible_truncation)]
+fn push_u32_buf(buf: &mut [u8; 256], blen: usize, mut n: u32) -> usize {
+    if n < 10 {
+        buf[blen] = b'0' + (n as u8);
+        return blen + 1;
+    }
+    if n < 100 {
+        let idx = (n as usize) * 2;
+        buf[blen] = DIGIT_PAIRS[idx];
+        buf[blen + 1] = DIGIT_PAIRS[idx + 1];
+        return blen + 2;
+    }
+    if n < 10_000 {
+        let hi = (n / 100) as usize;
+        let lo = (n % 100) as usize;
+        if hi >= 10 {
+            let hidx = hi * 2;
+            let lidx = lo * 2;
+            buf[blen] = DIGIT_PAIRS[hidx];
+            buf[blen + 1] = DIGIT_PAIRS[hidx + 1];
+            buf[blen + 2] = DIGIT_PAIRS[lidx];
+            buf[blen + 3] = DIGIT_PAIRS[lidx + 1];
+            return blen + 4;
+        }
+        let lidx = lo * 2;
+        buf[blen] = b'0' + (hi as u8);
+        buf[blen + 1] = DIGIT_PAIRS[lidx];
+        buf[blen + 2] = DIGIT_PAIRS[lidx + 1];
+        return blen + 3;
+    }
+    let mut tmp = [0u8; 10];
+    let mut pos = tmp.len();
     while n >= 100 {
         let idx = ((n % 100) as usize) * 2;
         n /= 100;
         pos -= 2;
-        buf[pos] = DIGIT_PAIRS[idx];
-        buf[pos + 1] = DIGIT_PAIRS[idx + 1];
+        tmp[pos] = DIGIT_PAIRS[idx];
+        tmp[pos + 1] = DIGIT_PAIRS[idx + 1];
     }
     if n >= 10 {
         let idx = (n as usize) * 2;
         pos -= 2;
-        buf[pos] = DIGIT_PAIRS[idx];
-        buf[pos + 1] = DIGIT_PAIRS[idx + 1];
+        tmp[pos] = DIGIT_PAIRS[idx];
+        tmp[pos + 1] = DIGIT_PAIRS[idx + 1];
     } else {
         pos -= 1;
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            buf[pos] = b'0' + (n as u8);
-        }
+        tmp[pos] = b'0' + (n as u8);
     }
-    if let Ok(s) = std::str::from_utf8(&buf[pos..]) {
-        out.push_str(s);
-    }
+    let count = tmp.len() - pos;
+    buf[blen..blen + count].copy_from_slice(&tmp[pos..]);
+    blen + count
 }
 
 #[inline]
-fn push_space_xy(out: &mut String, pos: Vec2) {
-    push_space_i32(out, round_i32(pos.x));
-    push_space_i32(out, round_i32(pos.y));
+fn push_space_xy_buf(buf: &mut [u8; 256], blen: usize, pos: Vec2) -> usize {
+    let blen = push_space_i32_buf(buf, blen, round_i32(pos.x));
+    push_space_i32_buf(buf, blen, round_i32(pos.y))
 }
 
 #[inline]
-fn push_space_i32(out: &mut String, n: i32) {
-    out.push(' ');
+fn push_space_i32_buf(buf: &mut [u8; 256], mut blen: usize, n: i32) -> usize {
+    buf[blen] = b' ';
+    blen += 1;
     if n < 0 {
-        out.push('-');
+        buf[blen] = b'-';
+        blen += 1;
     }
-    push_u32(out, n.unsigned_abs());
+    push_u32_buf(buf, blen, n.unsigned_abs())
 }
 
 #[inline]
@@ -765,9 +1024,11 @@ fn split_cubic_bezier(
 
 fn nearest_on_cubic_bezier(p: Vec2, p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2) -> (f64, f64) {
     const STEPS: usize = 16;
+    const PHI_INV: f64 = 0.618_033_988_749_894_9;
     let mut best_d2 = f64::INFINITY;
     let mut best_t = 0.5;
-    for s in 1..STEPS {
+    for s in 0..=STEPS {
+        #[allow(clippy::cast_precision_loss)]
         let t = (s as f64) / (STEPS as f64);
         let (_, _, pt, _, _) = split_cubic_bezier(p0, p1, p2, p3, t);
         let d2 = p.dist_sq(pt);
@@ -776,7 +1037,36 @@ fn nearest_on_cubic_bezier(p: Vec2, p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2) -> (
             best_t = t;
         }
     }
-    (best_d2, best_t)
+    // Refine locally with golden-section search in [best_t - 1/STEPS, best_t + 1/STEPS].
+    let step = 1.0 / (STEPS as f64);
+    let mut lo = (best_t - step).max(0.0);
+    let mut hi = (best_t + step).min(1.0);
+    let mut x1 = hi - PHI_INV * (hi - lo);
+    let mut x2 = lo + PHI_INV * (hi - lo);
+    let mut f1 = p.dist_sq(split_cubic_bezier(p0, p1, p2, p3, x1).2);
+    let mut f2 = p.dist_sq(split_cubic_bezier(p0, p1, p2, p3, x2).2);
+    for _ in 0..8 {
+        if f1 < f2 {
+            hi = x2;
+            x2 = x1;
+            f2 = f1;
+            x1 = hi - PHI_INV * (hi - lo);
+            f1 = p.dist_sq(split_cubic_bezier(p0, p1, p2, p3, x1).2);
+        } else {
+            lo = x1;
+            x1 = x2;
+            f1 = f2;
+            x2 = lo + PHI_INV * (hi - lo);
+            f2 = p.dist_sq(split_cubic_bezier(p0, p1, p2, p3, x2).2);
+        }
+    }
+    let refined_t = f64::midpoint(lo, hi);
+    let refined_d2 = p.dist_sq(split_cubic_bezier(p0, p1, p2, p3, refined_t).2);
+    if refined_d2 < best_d2 {
+        (refined_d2, refined_t)
+    } else {
+        (best_d2, best_t)
+    }
 }
 
 fn point_to_segment_dist_sq(p: Vec2, a: Vec2, b: Vec2) -> f64 {
@@ -784,16 +1074,10 @@ fn point_to_segment_dist_sq(p: Vec2, a: Vec2, b: Vec2) -> f64 {
     let aby = b.y - a.y;
     let len2 = abx * abx + aby * aby;
     if len2 < 1e-12 {
-        let dx = p.x - a.x;
-        let dy = p.y - a.y;
-        return dx * dx + dy * dy;
+        return p.dist_sq(a);
     }
     let t = (((p.x - a.x) * abx + (p.y - a.y) * aby) / len2).clamp(0.0, 1.0);
-    let px = a.x + t * abx;
-    let py = a.y + t * aby;
-    let dx = p.x - px;
-    let dy = p.y - py;
-    dx * dx + dy * dy
+    p.dist_sq(Vec2::new(a.x + t * abx, a.y + t * aby))
 }
 
 fn rdp_simplify(pts: &[Vec2], eps: f64) -> Vec<Vec2> {
@@ -801,26 +1085,37 @@ fn rdp_simplify(pts: &[Vec2], eps: f64) -> Vec<Vec2> {
         return pts.to_vec();
     }
     let eps2 = eps * eps;
-    let a = pts[0];
-    let b = pts[pts.len() - 1];
-    let mut max_d2 = 0.0;
-    let mut max_i = 0usize;
-    for (i, &p) in pts.iter().enumerate().take(pts.len() - 1).skip(1) {
-        let d2 = point_to_segment_dist_sq(p, a, b);
-        if d2 > max_d2 {
-            max_d2 = d2;
-            max_i = i;
+    let mut keep = vec![false; pts.len()];
+    keep[0] = true;
+    keep[pts.len() - 1] = true;
+    let mut stack = vec![(0usize, pts.len() - 1)];
+
+    while let Some((start, end)) = stack.pop() {
+        if end <= start + 1 {
+            continue;
+        }
+        let a = pts[start];
+        let b = pts[end];
+        let mut max_d2 = 0.0;
+        let mut max_i = 0usize;
+        for (i, &p) in pts.iter().enumerate().take(end).skip(start + 1) {
+            let d2 = point_to_segment_dist_sq(p, a, b);
+            if d2.is_finite() && d2 > max_d2 {
+                max_d2 = d2;
+                max_i = i;
+            }
+        }
+        if max_d2 > eps2 {
+            keep[max_i] = true;
+            stack.push((start, max_i));
+            stack.push((max_i, end));
         }
     }
-    if max_d2 > eps2 {
-        let mut left = rdp_simplify(&pts[..=max_i], eps);
-        let right = rdp_simplify(&pts[max_i..], eps);
-        left.pop();
-        left.extend_from_slice(&right);
-        left
-    } else {
-        vec![a, b]
-    }
+
+    pts.iter()
+        .zip(keep.iter())
+        .filter_map(|(&p, &k)| k.then_some(p))
+        .collect()
 }
 
 #[cfg(test)]
@@ -855,7 +1150,67 @@ mod tests {
         }
     }
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[test]
+    fn bezier_spline_multi_span_and_adjacent_segment_preservation() {
+        // Preceding Line must not be warped when converting a following Bezier to Spline.
+        let mut p = VectorClipPath::parse("m 0 0 l 10 20 b 40 80 120 90 180 30", false);
+        assert!(p.convert_bezier_to_spline_at(4));
+        assert_eq!(p.vertices[1].kind, VectorVertexKind::Line);
+        assert_eq!(p.vertices[1].pos, Vec2::new(10.0, 20.0));
+
+        // Multi-span spline (4 Spline vertices -> 2 cubic Bezier spans, no orphaned tail).
+        let mut sp = VectorClipPath::parse("m 0 0 s 10 20 30 40 50 60 70 80", false);
+        assert!(sp.convert_spline_to_bezier_at(1));
+        assert!(
+            !sp.vertices
+                .iter()
+                .any(|v| v.kind == VectorVertexKind::Spline)
+        );
+        assert_eq!(sp.vertices.len(), 7); // m + 2 * 3 bezier vertices
+    }
+
+    #[test]
+    fn parser_rejects_nan_bezier_and_preserves_following_commands() {
+        let p = VectorClipPath::parse("m 0 0 b 10 20 NaN inf 50 60 l 100 200", false);
+        assert_eq!(p.vertices.len(), 2);
+        assert_eq!(p.vertices[0].pos, Vec2::new(0.0, 0.0));
+        assert_eq!(p.vertices[1].kind, VectorVertexKind::Line);
+        assert_eq!(p.vertices[1].pos, Vec2::new(100.0, 200.0));
+
+        // Malformed single coord before 'l' must not swallow 'l'.
+        let p2 = VectorClipPath::parse("m 0 l 10 20", false);
+        assert_eq!(p2.vertices.len(), 1);
+        assert_eq!(p2.vertices[0].kind, VectorVertexKind::Line);
+        assert_eq!(p2.vertices[0].pos, Vec2::new(10.0, 20.0));
+    }
+
+    #[test]
+    fn closing_edge_insert_multi_contour_remove_and_guards() {
+        let mut p = VectorClipPath::parse("m 0 0 l 100 0 100 100", false);
+        // Click near closing edge (50, 50) vs (0,0)-(100,100)
+        assert!(p.insert_on_nearest_segment(Vec2::new(50.0, 50.0)).is_some());
+        assert_eq!(p.vertices.len(), 4);
+
+        // Removing second contour's Move promotes next Line to Move.
+        let mut mc = VectorClipPath::parse("m 0 0 l 10 0 m 50 50 l 60 50", false);
+        assert!(mc.remove_vertex(2));
+        assert_eq!(mc.vertices[2].kind, VectorVertexKind::Move);
+        assert_eq!(mc.vertices[2].pos, Vec2::new(60.0, 50.0));
+
+        // Negative radius / NaN guards.
+        assert_eq!(p.hit_test_vertex(Vec2::new(0.0, 0.0), -5.0), None);
+        assert_eq!(p.hit_test_vertex(Vec2::new(f64::NAN, 0.0), 5.0), None);
+
+        // Long freehand stroke does not stack-overflow in iterative RDP.
+        let long: Vec<Vec2> = (0..10_000)
+            .map(|i| Vec2::new(f64::from(i), (f64::from(i) * 0.05).sin() * 20.0))
+            .collect();
+        let mut fh = VectorClipPath::default();
+        fh.append_freehand(&long, 1.5, false);
+        assert!(fh.vertices.len() > 2 && fh.vertices.len() < 10_000);
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
     fn write_tag_into_reference(path: &VectorClipPath, out: &mut String) {
         use std::fmt::Write as _;
         out.clear();
@@ -889,7 +1244,10 @@ mod tests {
                 }
                 VectorVertexKind::Line => {
                     if last_cmd != 'l' {
-                        out.push_str(" l");
+                        if last_cmd != '\0' {
+                            out.push(' ');
+                        }
+                        out.push('l');
                         last_cmd = 'l';
                     }
                     let _ = write!(
@@ -900,11 +1258,18 @@ mod tests {
                     );
                     i += 1;
                 }
-                VectorVertexKind::BezierCtrl1 if i + 2 < len => {
+                VectorVertexKind::BezierCtrl1
+                    if i + 2 < len
+                        && path.vertices[i + 1].kind == VectorVertexKind::BezierCtrl2
+                        && path.vertices[i + 2].kind == VectorVertexKind::BezierEnd =>
+                {
                     let c2 = path.vertices[i + 1].pos;
                     let end = path.vertices[i + 2].pos;
                     if last_cmd != 'b' {
-                        out.push_str(" b");
+                        if last_cmd != '\0' {
+                            out.push(' ');
+                        }
+                        out.push('b');
                         last_cmd = 'b';
                     }
                     let _ = write!(
@@ -921,7 +1286,10 @@ mod tests {
                 }
                 VectorVertexKind::Spline => {
                     if last_cmd != 's' {
-                        out.push_str(" s");
+                        if last_cmd != '\0' {
+                            out.push(' ');
+                        }
+                        out.push('s');
                         last_cmd = 's';
                     }
                     let _ = write!(
@@ -934,7 +1302,10 @@ mod tests {
                 }
                 VectorVertexKind::SplineExtend => {
                     if last_cmd != 'p' {
-                        out.push_str(" p");
+                        if last_cmd != '\0' {
+                            out.push(' ');
+                        }
+                        out.push('p');
                         last_cmd = 'p';
                     }
                     let _ = write!(
@@ -946,7 +1317,10 @@ mod tests {
                     i += 1;
                 }
                 VectorVertexKind::SplineClose => {
-                    out.push_str(" c");
+                    if last_cmd != '\0' {
+                        out.push(' ');
+                    }
+                    out.push('c');
                     last_cmd = 'c';
                     i += 1;
                 }
