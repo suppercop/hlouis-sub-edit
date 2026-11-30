@@ -1,14 +1,17 @@
 //! Importer for Aegisub 3.5.1 `config.json` and `hotkey.json` into a typed settings model.
 //!
 //! Mirrors Aegisub `libaegisub/common/option.cpp`, `src/libresrc/default_config.json`, and
-//! `libaegisub/common/hotkey.cpp`. Tolerates missing, unknown, or differently typed fields
-//! without panicking, and collects unmapped hotkey commands for user inspection.
+//! `libaegisub/common/hotkey.cpp`. Uses single-pass streaming `serde` visitors to avoid
+//! intermediate `serde_json::Value` trees while tolerating missing, unknown, or differently
+//! typed fields without panicking, and collects unmapped hotkey commands for user inspection.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use serde_json::Value;
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::path::Path;
 use thiserror::Error;
@@ -30,18 +33,8 @@ pub enum ConfigImportError {
     },
 }
 
-fn json_kind(v: &Value) -> &'static str {
-    match v {
-        Value::Null => "null",
-        Value::Bool(_) => "a boolean",
-        Value::Number(_) => "a number",
-        Value::String(_) => "a string",
-        Value::Array(_) => "an array",
-        Value::Object(_) => "an object",
-    }
-}
-
-/// RGBA color parsed from Aegisub's `rgb(r, g, b)`, `rgba(r, g, b, a)`, or `#RRGGBB` strings.
+/// RGBA color parsed from Aegisub's `rgb(r, g, b)`, `rgba(r, g, b, a)`, `#RRGGBB`, `#RRGGBBAA`,
+/// or ASS `&HBBGGRR&` / `&HAABBGGRR&` strings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RgbaColor {
     pub r: u8,
@@ -57,7 +50,8 @@ impl RgbaColor {
         Self { r, g, b, a: 255 }
     }
 
-    /// Parses Aegisub color strings (`rgb(r, g, b)`, `rgba(r, g, b, a)`, `#RRGGBB`).
+    /// Parses Aegisub color strings (`rgb(r, g, b)`, `rgba(r, g, b, a)`, `#RRGGBB`, `#RRGGBBAA`,
+    /// or ASS `&HBBGGRR&` / `&HAABBGGRR&`).
     #[must_use]
     pub fn parse_aegisub(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
@@ -70,9 +64,15 @@ impl RgbaColor {
             let g = it.next()?.parse::<u8>().ok()?;
             let b = it.next()?.parse::<u8>().ok()?;
             let a_str = it.next()?;
+            if it.next().is_some() {
+                return None;
+            }
             let a = if let Ok(byte) = a_str.parse::<u8>() {
                 byte
             } else if let Ok(frac) = a_str.parse::<f32>() {
+                if !frac.is_finite() {
+                    return None;
+                }
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 {
                     (frac.clamp(0.0, 1.0) * 255.0).round() as u8
@@ -90,15 +90,52 @@ impl RgbaColor {
             let r = it.next()?.parse::<u8>().ok()?;
             let g = it.next()?.parse::<u8>().ok()?;
             let b = it.next()?.parse::<u8>().ok()?;
+            if it.next().is_some() {
+                return None;
+            }
             return Some(Self::rgb(r, g, b));
         }
         if let Some(hex) = trimmed.strip_prefix('#')
-            && hex.len() == 6
+            && hex.is_ascii()
         {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            return Some(Self::rgb(r, g, b));
+            if hex.len() == 6 {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                return Some(Self::rgb(r, g, b));
+            }
+            if hex.len() == 8 {
+                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+                return Some(Self { r, g, b, a });
+            }
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("&H")
+            .or_else(|| trimmed.strip_prefix("&h"))
+        {
+            let hex = rest.strip_suffix('&').unwrap_or(rest);
+            if hex.is_ascii() && hex.len() == 6 {
+                let b = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let r = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                return Some(Self::rgb(r, g, b));
+            }
+            if hex.is_ascii() && hex.len() == 8 {
+                // ASS alpha is inverted (`00` = opaque, `FF` = transparent).
+                let ass_a = u8::from_str_radix(&hex[0..2], 16).ok()?;
+                let b = u8::from_str_radix(&hex[2..4], 16).ok()?;
+                let g = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                let r = u8::from_str_radix(&hex[6..8], 16).ok()?;
+                return Some(Self {
+                    r,
+                    g,
+                    b,
+                    a: 255 - ass_a,
+                });
+            }
         }
         None
     }
@@ -327,8 +364,10 @@ impl Default for AutosaveSettings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CommandId {
     AppExit,
+    FileNew,
     FileOpen,
     FileSave,
+    FileSaveAs,
     EditUndo,
     EditRedo,
     EditFindReplace,
@@ -339,13 +378,34 @@ pub enum CommandId {
     EditLineDelete,
     EditLineDuplicate,
     EditLineSplitByKaraoke,
+    EditLineSplitByVideo,
+    EditLineJoinConcat,
+    EditLineJoinKeepFirst,
+    SubtitleSelectAll,
+    SubtitleSelectVisible,
     TimeShift,
+    TimeSnapStartVideo,
+    TimeSnapEndVideo,
+    TimeSnapScene,
     AudioPlaySelection,
+    AudioPlayLine,
+    AudioPlayBefore,
+    AudioPlayAfter,
+    AudioStop,
     AudioCommit,
+    AudioCommitStay,
+    AudioCommitNext,
+    AudioCommitPrev,
     AudioGoTo,
     VideoPlay,
+    VideoPlayLine,
+    VideoJump,
+    VideoDetach,
+    VideoFocusSeek,
     VideoFrameNext,
     VideoFramePrev,
+    ToolStyleManager,
+    ToolFontsCollector,
 }
 
 /// Key combination from `hotkey.json`.
@@ -425,363 +485,800 @@ pub fn import_aegisub_files(
 /// Returns [`ConfigImportError::Json`] if `config_json` is invalid JSON and
 /// [`ConfigImportError::NotAnObject`] if its top level is not an object.
 pub fn import_config_json(config_json: &str) -> Result<ImportedSettings, ConfigImportError> {
-    let root: Value = serde_json::from_str(config_json)?;
-    if !root.is_object() {
-        return Err(ConfigImportError::NotAnObject {
-            file: "config.json",
-            found: json_kind(&root),
-        });
-    }
+    let mut de = serde_json::Deserializer::from_str(config_json);
     let mut out = ImportedSettings::default();
-
-    if let Some(obj) = root.as_object() {
-        for key in obj.keys() {
-            if !matches!(
-                key.as_str(),
-                "App" | "Audio" | "Colour" | "Path" | "Subtitle" | "Timing" | "Tool" | "Video"
-            ) {
-                out.unknown_top_level_keys.push(key.clone());
-            }
-        }
+    let result = RootConfigSeed(&mut out).deserialize(&mut de)?;
+    de.end()?;
+    match result {
+        RootResult::Object => Ok(out),
+        RootResult::NotAnObject(found) => Err(ConfigImportError::NotAnObject {
+            file: "config.json",
+            found,
+        }),
     }
-
-    // Layout & Autosave
-    if let Some(v) = get_str(&root, &["App", "Language"]) {
-        v.clone_into(&mut out.layout.language);
-    }
-    if let Some(v) = get_bool(&root, &["App", "Show Toolbar"]) {
-        out.layout.show_toolbar = v;
-    }
-    if let Some(v) = get_bool(&root, &["App", "Show Video"]) {
-        out.layout.show_video = v;
-    }
-    if let Some(v) = get_bool(&root, &["App", "Show Audio"]) {
-        out.layout.show_audio = v;
-    }
-    if let Some(v) = get_str(&root, &["Subtitle", "Edit Box", "Font Face"]) {
-        v.clone_into(&mut out.layout.edit_box_font_face);
-    }
-    if let Some(v) = get_u32(&root, &["Subtitle", "Edit Box", "Font Size"]) {
-        out.layout.edit_box_font_size = v;
-    }
-
-    if let Some(v) = get_bool(&root, &["App", "Auto", "Save"]) {
-        out.autosave.enabled = v;
-    }
-    if let Some(v) = get_u64(&root, &["App", "Auto", "Save Every Seconds"]) {
-        out.autosave.interval_seconds = v;
-    }
-    if let Some(v) = get_bool(&root, &["App", "Auto", "Save on Every Change"]) {
-        out.autosave.on_every_change = v;
-    }
-    if let Some(v) = get_bool(&root, &["App", "Auto", "Backup"]) {
-        out.autosave.backup_enabled = v;
-    }
-    if let Some(v) = get_str(&root, &["Path", "Auto", "Save"]) {
-        v.clone_into(&mut out.autosave.autosave_dir);
-    }
-    if let Some(v) = get_str(&root, &["Path", "Auto", "Backup"]) {
-        v.clone_into(&mut out.autosave.autobackup_dir);
-    }
-
-    // Grid
-    if let Some(v) = get_str(&root, &["Subtitle", "Grid", "Font Face"]) {
-        v.clone_into(&mut out.grid.font_face);
-    }
-    if let Some(v) = get_u32(&root, &["Subtitle", "Grid", "Font Size"]) {
-        out.grid.font_size = v;
-    }
-    if let Some(v) = get_i64(&root, &["Subtitle", "Grid", "Hide Overrides"]) {
-        out.grid.hide_overrides_mode = v;
-    }
-    apply_grid_columns(&root, &mut out.grid.columns);
-    apply_grid_colors(&root, &mut out.colors);
-    apply_video_audio(&root, &mut out.video, &mut out.audio);
-    apply_timing(&root, &mut out.timing);
-
-    Ok(out)
 }
 
 /// Imports `hotkey.json` into [`HotkeySettings`], mapping known Aegisub commands to [`CommandId`]
 /// and recording unknown/custom commands in `unmapped`.
 ///
 /// # Errors
-/// Returns [`ConfigImportError::Json`] if `hotkey_json` is invalid JSON.
+/// Returns [`ConfigImportError::Json`] if `hotkey_json` is invalid JSON and
+/// [`ConfigImportError::NotAnObject`] if its top level is not an object.
 pub fn import_hotkey_json(hotkey_json: &str) -> Result<HotkeySettings, ConfigImportError> {
-    let root: Value = serde_json::from_str(hotkey_json)?;
+    let mut de = serde_json::Deserializer::from_str(hotkey_json);
     let mut out = HotkeySettings::default();
-
-    let Some(contexts) = root.as_object() else {
-        return Err(ConfigImportError::NotAnObject {
+    let result = RootHotkeySeed(&mut out).deserialize(&mut de)?;
+    de.end()?;
+    match result {
+        RootResult::Object => Ok(out),
+        RootResult::NotAnObject(found) => Err(ConfigImportError::NotAnObject {
             file: "hotkey.json",
-            found: json_kind(&root),
-        });
-    };
+            found,
+        }),
+    }
+}
 
-    for (ctx_name, ctx_val) in contexts {
-        let Some(cmd_map) = ctx_val.as_object() else {
-            continue;
-        };
-        let mut mapped_list = Vec::new();
-        for (aegisub_cmd, bindings_val) in cmd_map {
-            let combos = parse_combos(bindings_val);
-            if let Some(command) = map_aegisub_command(aegisub_cmd) {
-                mapped_list.push(MappedHotkey {
-                    command,
-                    aegisub_name: aegisub_cmd.clone(),
-                    combos,
-                });
-            } else {
-                out.unmapped.push(UnmappedHotkey {
-                    context: ctx_name.clone(),
-                    aegisub_name: aegisub_cmd.clone(),
-                    combos,
-                });
+// ---------------------------------------------------------------------------
+// Zero-Value streaming serde visitors
+// ---------------------------------------------------------------------------
+
+enum RootResult {
+    Object,
+    NotAnObject(&'static str),
+}
+
+/// Reads any JSON value, returning `Some(T)` if the JSON type matches and silently skipping
+/// mismatched types (arrays, objects, null, etc.) without erroring.
+struct TolerantStr;
+impl<'de> DeserializeSeed<'de> for TolerantStr {
+    type Value = Option<Cow<'de, str>>;
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Option<Cow<'de, str>>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_borrowed_str<E: de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+                Ok(Some(Cow::Borrowed(v)))
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(Some(Cow::Owned(v.to_owned())))
+            }
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(Some(Cow::Owned(v)))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(None)
             }
         }
-        if !mapped_list.is_empty() {
-            out.by_context.insert(ctx_name.clone(), mapped_list);
+        d.deserialize_any(V)
+    }
+}
+
+struct TolerantBool;
+impl<'de> DeserializeSeed<'de> for TolerantBool {
+    type Value = Option<bool>;
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Option<bool>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(Some(v))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
         }
-    }
-
-    Ok(out)
-}
-
-fn apply_grid_columns(root: &Value, cols: &mut GridColumns) {
-    if let Some(v) = get_bool(root, &["Subtitle", "Grid", "Column", "Layer"]) {
-        cols.layer = v;
-    }
-    if let Some(v) = get_bool(root, &["Subtitle", "Grid", "Column", "Start"]) {
-        cols.start = v;
-    }
-    if let Some(v) = get_bool(root, &["Subtitle", "Grid", "Column", "End"]) {
-        cols.end = v;
-    }
-    if let Some(v) = get_bool(root, &["Subtitle", "Grid", "Column", "Style"]) {
-        cols.style = v;
-    }
-    if let Some(v) = get_bool(root, &["Subtitle", "Grid", "Column", "Actor"]) {
-        cols.actor = v;
-    }
-    if let Some(v) = get_bool(root, &["Subtitle", "Grid", "Column", "Effect"]) {
-        cols.effect = v;
-    }
-    if let Some(v) = get_bool(root, &["Subtitle", "Grid", "Column", "MarginL"]) {
-        cols.margin_l = v;
-    }
-    if let Some(v) = get_bool(root, &["Subtitle", "Grid", "Column", "MarginR"]) {
-        cols.margin_r = v;
-    }
-    if let Some(v) = get_bool(root, &["Subtitle", "Grid", "Column", "MarginV"]) {
-        cols.margin_v = v;
-    }
-    if let Some(v) = get_bool(root, &["Subtitle", "Grid", "Column", "CPS"]) {
-        cols.cps = v;
+        d.deserialize_any(V)
     }
 }
 
-fn apply_grid_colors(root: &Value, c: &mut GridColors) {
-    if let Some(col) = get_color(
-        root,
-        &["Colour", "Subtitle Grid", "Background", "Background"],
-    ) {
-        c.background = col;
-    }
-    if let Some(col) = get_color(
-        root,
-        &["Colour", "Subtitle Grid", "Background", "Selection"],
-    ) {
-        c.selection = col;
-    }
-    if let Some(col) = get_color(root, &["Colour", "Subtitle Grid", "Background", "Comment"]) {
-        c.comment = col;
-    }
-    if let Some(col) = get_color(
-        root,
-        &["Colour", "Subtitle Grid", "Background", "Selected Comment"],
-    ) {
-        c.selected_comment = col;
-    }
-    if let Some(col) = get_color(root, &["Colour", "Subtitle Grid", "Background", "Inframe"]) {
-        c.inframe = col;
-    }
-    if let Some(col) = get_color(root, &["Colour", "Subtitle Grid", "Standard"]) {
-        c.standard_text = col;
-    }
-    if let Some(col) = get_color(root, &["Colour", "Subtitle Grid", "Collision"]) {
-        c.collision_text = col;
-    }
-    if let Some(col) = get_color(root, &["Colour", "Subtitle Grid", "Header"]) {
-        c.header = col;
-    }
-    if let Some(col) = get_color(root, &["Colour", "Subtitle Grid", "Active Border"]) {
-        c.active_border = col;
-    }
-}
-
-fn apply_video_audio(root: &Value, video: &mut VideoSettings, audio: &mut AudioSettings) {
-    if let Some(v) = get_str(root, &["Video", "Provider"]) {
-        v.clone_into(&mut video.provider);
-    }
-    if let Some(v) = get_str(root, &["Subtitle", "Provider"]) {
-        v.clone_into(&mut video.subtitle_provider);
-    }
-    if let Some(v) = get_i64(root, &["Video", "Default Zoom"]) {
-        video.default_zoom = v;
-    }
-    if let Some(v) = get_i64(root, &["Video", "Slider", "Fast Jump Step"]) {
-        video.fast_jump_step = v;
-    }
-    if let Some(v) = get_i64(root, &["Video", "Check Script Res"]) {
-        video.check_script_res = v;
-    }
-
-    if let Some(v) = get_str(root, &["Audio", "Provider"]) {
-        v.clone_into(&mut audio.provider);
-    }
-    if let Some(v) = get_bool(root, &["Audio", "Spectrum"]) {
-        audio.spectrum = v;
-    }
-    if let Some(v) = get_i64(root, &["Audio", "Spectrum Quality"]) {
-        audio.spectrum_quality = v;
-    }
-    if let Some(v) = get_i64(root, &["Audio", "Spectrum Cutoff"]) {
-        audio.spectrum_cutoff = v;
-    }
-    if let Some(v) = get_bool(root, &["Audio", "Medusa Timing Hotkeys"]) {
-        audio.medusa_hotkeys = v;
-    }
-    if let Some(v) = get_bool(root, &["Audio", "Auto", "Focus"]) {
-        audio.auto_focus = v;
-    }
-    if let Some(v) = get_bool(root, &["Audio", "Auto", "Commit"]) {
-        audio.auto_commit = v;
-    }
-    if let Some(v) = get_i64(root, &["Audio", "Lead", "IN"]) {
-        audio.lead_in_ms = v;
-    }
-    if let Some(v) = get_i64(root, &["Audio", "Lead", "OUT"]) {
-        audio.lead_out_ms = v;
+struct TolerantI64;
+impl<'de> DeserializeSeed<'de> for TolerantI64 {
+    type Value = Option<i64>;
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Option<i64>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(Some(v))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(i64::try_from(v).ok())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+        }
+        d.deserialize_any(V)
     }
 }
 
-fn apply_timing(root: &Value, timing: &mut TimingSettings) {
-    if let Some(v) = get_i64(root, &["Timing", "Default Duration"]) {
-        timing.default_duration_ms = v;
-    }
-    if let Some(v) = get_bool(
-        root,
-        &["Tool", "Timing Post Processor", "Enable", "Lead", "IN"],
-    ) {
-        timing.enable_lead_in = v;
-    }
-    if let Some(v) = get_bool(
-        root,
-        &["Tool", "Timing Post Processor", "Enable", "Lead", "OUT"],
-    ) {
-        timing.enable_lead_out = v;
-    }
-    if let Some(v) = get_bool(
-        root,
-        &["Tool", "Timing Post Processor", "Enable", "Adjacent"],
-    ) {
-        timing.enable_adjacent = v;
-    }
-    if let Some(v) = get_bool(
-        root,
-        &["Tool", "Timing Post Processor", "Enable", "Keyframe"],
-    ) {
-        timing.enable_keyframe = v;
-    }
-    if let Some(v) = get_i64(
-        root,
-        &["Tool", "Timing Post Processor", "Threshold", "Adjacent"],
-    ) {
-        timing.adjacent_threshold_ms = v;
-    }
-    if let Some(v) = get_f64(root, &["Tool", "Timing Post Processor", "Adjacent Bias"]) {
-        timing.adjacent_bias = v;
-    }
-    if let Some(v) = get_i64(
-        root,
-        &[
-            "Tool",
-            "Timing Post Processor",
-            "Threshold",
-            "Key Start Before",
-        ],
-    ) {
-        timing.key_start_before = v;
-    }
-    if let Some(v) = get_i64(
-        root,
-        &[
-            "Tool",
-            "Timing Post Processor",
-            "Threshold",
-            "Key Start After",
-        ],
-    ) {
-        timing.key_start_after = v;
-    }
-    if let Some(v) = get_i64(
-        root,
-        &[
-            "Tool",
-            "Timing Post Processor",
-            "Threshold",
-            "Key End Before",
-        ],
-    ) {
-        timing.key_end_before = v;
-    }
-    if let Some(v) = get_i64(
-        root,
-        &[
-            "Tool",
-            "Timing Post Processor",
-            "Threshold",
-            "Key End After",
-        ],
-    ) {
-        timing.key_end_after = v;
+struct TolerantU64;
+impl<'de> DeserializeSeed<'de> for TolerantU64 {
+    type Value = Option<u64>;
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Option<u64>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(Some(v))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(u64::try_from(v).ok())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+        }
+        d.deserialize_any(V)
     }
 }
 
-fn parse_combos(val: &Value) -> Vec<KeyCombo> {
-    let Some(arr) = val.as_array() else {
-        return Vec::new();
+struct TolerantF64;
+impl<'de> DeserializeSeed<'de> for TolerantF64 {
+    type Value = Option<f64>;
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Option<f64>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(Some(v))
+            }
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(Some(v as f64))
+            }
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(Some(v as f64))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(None)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// Macro defining a zero-allocation tolerant object seed that dispatches keys to arms.
+macro_rules! tolerant_object_seed {
+    ($name:ident, $state_ty:ty, |$state:ident, $key:ident, $map:ident| { $($arms:tt)* }) => {
+        struct $name<'a>(&'a mut $state_ty);
+        impl<'de> DeserializeSeed<'de> for $name<'_> {
+            type Value = ();
+            fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+                struct V<'a>(&'a mut $state_ty);
+                impl<'de> Visitor<'de> for V<'_> {
+                    type Value = ();
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("a JSON object")
+                    }
+                    fn visit_map<A: MapAccess<'de>>(self, mut $map: A) -> Result<(), A::Error> {
+                        let $state = self.0;
+                        while let Some(key) = $map.next_key::<Cow<'de, str>>()? {
+                            let $key: &str = &key;
+                            match $key {
+                                $($arms)*
+                                _ => {
+                                    let _ = $map.next_value::<IgnoredAny>()?;
+                                }
+                            }
+                        }
+                        Ok(())
+                    }
+                    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> { Ok(()) }
+                    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> { Ok(()) }
+                    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> { Ok(()) }
+                    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> { Ok(()) }
+                    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> { Ok(()) }
+                    fn visit_unit<E: de::Error>(self) -> Result<(), E> { Ok(()) }
+                    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                        while seq.next_element::<IgnoredAny>()?.is_some() {}
+                        Ok(())
+                    }
+                }
+                d.deserialize_any(V(self.0))
+            }
+        }
     };
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        let Some(key) = obj.get("key").and_then(Value::as_str) else {
-            continue;
-        };
-        let modifiers = obj
-            .get("modifiers")
-            .and_then(Value::as_array)
-            .map_or_default(|m| {
-                m.iter()
-                    .filter_map(Value::as_str)
-                    .map(ToOwned::to_owned)
-                    .collect()
-            });
-        out.push(KeyCombo {
-            modifiers,
-            key: key.to_owned(),
-        });
+}
+
+fn assign_cow(target: &mut String, val: Cow<'_, str>) {
+    match val {
+        Cow::Borrowed(s) => s.clone_into(target),
+        Cow::Owned(s) => *target = s,
     }
-    out
+}
+
+tolerant_object_seed!(AppAutoSeed, AutosaveSettings, |st, key, map| {
+    "Save" => if let Some(v) = map.next_value_seed(TolerantBool)? { st.enabled = v; },
+    "Save Every Seconds" => if let Some(v) = map.next_value_seed(TolerantU64)? { st.interval_seconds = v; },
+    "Save on Every Change" => if let Some(v) = map.next_value_seed(TolerantBool)? { st.on_every_change = v; },
+    "Backup" => if let Some(v) = map.next_value_seed(TolerantBool)? { st.backup_enabled = v; },
+});
+
+tolerant_object_seed!(AppSeed, ImportedSettings, |st, key, map| {
+    "Language" => if let Some(v) = map.next_value_seed(TolerantStr)? { assign_cow(&mut st.layout.language, v); },
+    "Show Toolbar" => if let Some(v) = map.next_value_seed(TolerantBool)? { st.layout.show_toolbar = v; },
+    "Show Video" => if let Some(v) = map.next_value_seed(TolerantBool)? { st.layout.show_video = v; },
+    "Show Audio" => if let Some(v) = map.next_value_seed(TolerantBool)? { st.layout.show_audio = v; },
+    "Auto" => { map.next_value_seed(AppAutoSeed(&mut st.autosave))?; },
+});
+
+tolerant_object_seed!(PathAutoSeed, AutosaveSettings, |st, key, map| {
+    "Save" => if let Some(v) = map.next_value_seed(TolerantStr)? { assign_cow(&mut st.autosave_dir, v); },
+    "Backup" => if let Some(v) = map.next_value_seed(TolerantStr)? { assign_cow(&mut st.autobackup_dir, v); },
+});
+
+tolerant_object_seed!(PathSeed, AutosaveSettings, |st, key, map| {
+    "Auto" => { map.next_value_seed(PathAutoSeed(st))?; },
+});
+
+tolerant_object_seed!(EditBoxSeed, LayoutSettings, |st, key, map| {
+    "Font Face" => if let Some(v) = map.next_value_seed(TolerantStr)? { assign_cow(&mut st.edit_box_font_face, v); },
+    "Font Size" => if let Some(v) = map.next_value_seed(TolerantU64)? && let Ok(v32) = u32::try_from(v) { st.edit_box_font_size = v32; },
+});
+
+tolerant_object_seed!(GridColumnSeed, GridColumns, |st, key, map| {
+    "Layer" => if let Some(v) = map.next_value_seed(TolerantBool)? { st.layer = v; },
+    "Start" => if let Some(v) = map.next_value_seed(TolerantBool)? { st.start = v; },
+    "End" => if let Some(v) = map.next_value_seed(TolerantBool)? { st.end = v; },
+    "Style" => if let Some(v) = map.next_value_seed(TolerantBool)? { st.style = v; },
+    "Actor" => if let Some(v) = map.next_value_seed(TolerantBool)? { st.actor = v; },
+    "Effect" => if let Some(v) = map.next_value_seed(TolerantBool)? { st.effect = v; },
+    "MarginL" => if let Some(v) = map.next_value_seed(TolerantBool)? { st.margin_l = v; },
+    "MarginR" => if let Some(v) = map.next_value_seed(TolerantBool)? { st.margin_r = v; },
+    "MarginV" => if let Some(v) = map.next_value_seed(TolerantBool)? { st.margin_v = v; },
+    "CPS" => if let Some(v) = map.next_value_seed(TolerantBool)? { st.cps = v; },
+});
+
+tolerant_object_seed!(GridSeed, GridSettings, |st, key, map| {
+    "Font Face" => if let Some(v) = map.next_value_seed(TolerantStr)? { assign_cow(&mut st.font_face, v); },
+    "Font Size" => if let Some(v) = map.next_value_seed(TolerantU64)? && let Ok(v32) = u32::try_from(v) { st.font_size = v32; },
+    "Hide Overrides" => if let Some(v) = map.next_value_seed(TolerantI64)? { st.hide_overrides_mode = v; },
+    "Column" => { map.next_value_seed(GridColumnSeed(&mut st.columns))?; },
+});
+
+tolerant_object_seed!(SubtitleSeed, ImportedSettings, |st, key, map| {
+    "Edit Box" => { map.next_value_seed(EditBoxSeed(&mut st.layout))?; },
+    "Grid" => { map.next_value_seed(GridSeed(&mut st.grid))?; },
+    "Provider" => if let Some(v) = map.next_value_seed(TolerantStr)? { assign_cow(&mut st.video.subtitle_provider, v); },
+});
+
+tolerant_object_seed!(GridColorBgSeed, GridColors, |st, key, map| {
+    "Background" => if let Some(v) = map.next_value_seed(TolerantStr)? && let Some(c) = RgbaColor::parse_aegisub(&v) { st.background = c; },
+    "Selection" => if let Some(v) = map.next_value_seed(TolerantStr)? && let Some(c) = RgbaColor::parse_aegisub(&v) { st.selection = c; },
+    "Comment" => if let Some(v) = map.next_value_seed(TolerantStr)? && let Some(c) = RgbaColor::parse_aegisub(&v) { st.comment = c; },
+    "Selected Comment" => if let Some(v) = map.next_value_seed(TolerantStr)? && let Some(c) = RgbaColor::parse_aegisub(&v) { st.selected_comment = c; },
+    "Inframe" => if let Some(v) = map.next_value_seed(TolerantStr)? && let Some(c) = RgbaColor::parse_aegisub(&v) { st.inframe = c; },
+});
+
+tolerant_object_seed!(GridColorSeed, GridColors, |st, key, map| {
+    "Background" => { map.next_value_seed(GridColorBgSeed(st))?; },
+    "Standard" => if let Some(v) = map.next_value_seed(TolerantStr)? && let Some(c) = RgbaColor::parse_aegisub(&v) { st.standard_text = c; },
+    "Collision" => if let Some(v) = map.next_value_seed(TolerantStr)? && let Some(c) = RgbaColor::parse_aegisub(&v) { st.collision_text = c; },
+    "Header" => if let Some(v) = map.next_value_seed(TolerantStr)? && let Some(c) = RgbaColor::parse_aegisub(&v) { st.header = c; },
+    "Active Border" => if let Some(v) = map.next_value_seed(TolerantStr)? && let Some(c) = RgbaColor::parse_aegisub(&v) { st.active_border = c; },
+});
+
+tolerant_object_seed!(ColourSeed, GridColors, |st, key, map| {
+    "Subtitle Grid" => { map.next_value_seed(GridColorSeed(st))?; },
+});
+
+tolerant_object_seed!(VideoSliderSeed, VideoSettings, |st, key, map| {
+    "Fast Jump Step" => if let Some(v) = map.next_value_seed(TolerantI64)? { st.fast_jump_step = v; },
+});
+
+tolerant_object_seed!(VideoSeed, VideoSettings, |st, key, map| {
+    "Provider" => if let Some(v) = map.next_value_seed(TolerantStr)? { assign_cow(&mut st.provider, v); },
+    "Default Zoom" => if let Some(v) = map.next_value_seed(TolerantI64)? { st.default_zoom = v; },
+    "Check Script Res" => if let Some(v) = map.next_value_seed(TolerantI64)? { st.check_script_res = v; },
+    "Slider" => { map.next_value_seed(VideoSliderSeed(st))?; },
+});
+
+tolerant_object_seed!(AudioAutoSeed, AudioSettings, |st, key, map| {
+    "Focus" => if let Some(v) = map.next_value_seed(TolerantBool)? { st.auto_focus = v; },
+    "Commit" => if let Some(v) = map.next_value_seed(TolerantBool)? { st.auto_commit = v; },
+});
+
+tolerant_object_seed!(AudioLeadSeed, AudioSettings, |st, key, map| {
+    "IN" => if let Some(v) = map.next_value_seed(TolerantI64)? { st.lead_in_ms = v; },
+    "OUT" => if let Some(v) = map.next_value_seed(TolerantI64)? { st.lead_out_ms = v; },
+});
+
+tolerant_object_seed!(AudioSeed, AudioSettings, |st, key, map| {
+    "Provider" => if let Some(v) = map.next_value_seed(TolerantStr)? { assign_cow(&mut st.provider, v); },
+    "Spectrum" => if let Some(v) = map.next_value_seed(TolerantBool)? { st.spectrum = v; },
+    "Spectrum Quality" => if let Some(v) = map.next_value_seed(TolerantI64)? { st.spectrum_quality = v; },
+    "Spectrum Cutoff" => if let Some(v) = map.next_value_seed(TolerantI64)? { st.spectrum_cutoff = v; },
+    "Medusa Timing Hotkeys" => if let Some(v) = map.next_value_seed(TolerantBool)? { st.medusa_hotkeys = v; },
+    "Auto" => { map.next_value_seed(AudioAutoSeed(st))?; },
+    "Lead" => { map.next_value_seed(AudioLeadSeed(st))?; },
+});
+
+tolerant_object_seed!(TimingSeed, TimingSettings, |st, key, map| {
+    "Default Duration" => if let Some(v) = map.next_value_seed(TolerantI64)? { st.default_duration_ms = v; },
+});
+
+tolerant_object_seed!(TppEnableLeadSeed, TimingSettings, |st, key, map| {
+    "IN" => if let Some(v) = map.next_value_seed(TolerantBool)? { st.enable_lead_in = v; },
+    "OUT" => if let Some(v) = map.next_value_seed(TolerantBool)? { st.enable_lead_out = v; },
+});
+
+tolerant_object_seed!(TppEnableSeed, TimingSettings, |st, key, map| {
+    "Lead" => { map.next_value_seed(TppEnableLeadSeed(st))?; },
+    "Adjacent" => if let Some(v) = map.next_value_seed(TolerantBool)? { st.enable_adjacent = v; },
+    "Keyframe" => if let Some(v) = map.next_value_seed(TolerantBool)? { st.enable_keyframe = v; },
+});
+
+tolerant_object_seed!(TppThresholdSeed, TimingSettings, |st, key, map| {
+    "Adjacent" => if let Some(v) = map.next_value_seed(TolerantI64)? { st.adjacent_threshold_ms = v; },
+    "Key Start Before" => if let Some(v) = map.next_value_seed(TolerantI64)? { st.key_start_before = v; },
+    "Key Start After" => if let Some(v) = map.next_value_seed(TolerantI64)? { st.key_start_after = v; },
+    "Key End Before" => if let Some(v) = map.next_value_seed(TolerantI64)? { st.key_end_before = v; },
+    "Key End After" => if let Some(v) = map.next_value_seed(TolerantI64)? { st.key_end_after = v; },
+});
+
+tolerant_object_seed!(TppSeed, TimingSettings, |st, key, map| {
+    "Enable" => { map.next_value_seed(TppEnableSeed(st))?; },
+    "Threshold" => { map.next_value_seed(TppThresholdSeed(st))?; },
+    "Adjacent Bias" => if let Some(v) = map.next_value_seed(TolerantF64)? { st.adjacent_bias = v; },
+});
+
+tolerant_object_seed!(ToolSeed, TimingSettings, |st, key, map| {
+    "Timing Post Processor" => { map.next_value_seed(TppSeed(st))?; },
+});
+
+struct RootConfigSeed<'a>(&'a mut ImportedSettings);
+
+impl<'de> DeserializeSeed<'de> for RootConfigSeed<'_> {
+    type Value = RootResult;
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<RootResult, D::Error> {
+        struct V<'a>(&'a mut ImportedSettings);
+        impl<'de> Visitor<'de> for V<'_> {
+            type Value = RootResult;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<RootResult, A::Error> {
+                let st = self.0;
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "App" => map.next_value_seed(AppSeed(st))?,
+                        "Audio" => map.next_value_seed(AudioSeed(&mut st.audio))?,
+                        "Colour" => map.next_value_seed(ColourSeed(&mut st.colors))?,
+                        "Path" => map.next_value_seed(PathSeed(&mut st.autosave))?,
+                        "Subtitle" => map.next_value_seed(SubtitleSeed(st))?,
+                        "Timing" => map.next_value_seed(TimingSeed(&mut st.timing))?,
+                        "Tool" => map.next_value_seed(ToolSeed(&mut st.timing))?,
+                        "Video" => map.next_value_seed(VideoSeed(&mut st.video))?,
+                        _ => {
+                            st.unknown_top_level_keys.push(key.into_owned());
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(RootResult::Object)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<RootResult, E> {
+                Ok(RootResult::NotAnObject("null"))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<RootResult, E> {
+                Ok(RootResult::NotAnObject("a boolean"))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<RootResult, E> {
+                Ok(RootResult::NotAnObject("a number"))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<RootResult, E> {
+                Ok(RootResult::NotAnObject("a number"))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<RootResult, E> {
+                Ok(RootResult::NotAnObject("a number"))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<RootResult, E> {
+                Ok(RootResult::NotAnObject("a string"))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<RootResult, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RootResult::NotAnObject("an array"))
+            }
+        }
+        d.deserialize_any(V(self.0))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hotkey streaming visitors
+// ---------------------------------------------------------------------------
+
+struct ModifiersSeed;
+impl<'de> DeserializeSeed<'de> for ModifiersSeed {
+    type Value = Vec<String>;
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Vec<String>, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Vec<String>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a modifier array")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<String>, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(item) = seq.next_element_seed(TolerantStr)? {
+                    if let Some(s) = item {
+                        out.push(s.into_owned());
+                    }
+                }
+                Ok(out)
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Vec<String>, E> {
+                Ok(Vec::new())
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Vec<String>, E> {
+                Ok(Vec::new())
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Vec<String>, E> {
+                Ok(Vec::new())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Vec<String>, E> {
+                Ok(Vec::new())
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Vec<String>, E> {
+                Ok(Vec::new())
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Vec<String>, E> {
+                Ok(Vec::new())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Vec<String>, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(Vec::new())
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+struct SingleComboSeed;
+impl<'de> DeserializeSeed<'de> for SingleComboSeed {
+    type Value = Option<KeyCombo>;
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Option<KeyCombo>, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Option<KeyCombo>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a hotkey binding object")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Option<KeyCombo>, A::Error> {
+                let mut key: Option<String> = None;
+                let mut modifiers: Vec<String> = Vec::new();
+                while let Some(k) = map.next_key::<Cow<'de, str>>()? {
+                    match k.as_ref() {
+                        "key" => {
+                            if let Some(s) = map.next_value_seed(TolerantStr)?
+                                && !s.trim().is_empty()
+                            {
+                                key = Some(s.into_owned());
+                            }
+                        }
+                        "modifiers" => {
+                            modifiers = map.next_value_seed(ModifiersSeed)?;
+                        }
+                        _ => {
+                            let _ = map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(key.map(|k| KeyCombo { modifiers, key: k }))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Option<KeyCombo>, E> {
+                Ok(None)
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Option<KeyCombo>, E> {
+                Ok(None)
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Option<KeyCombo>, E> {
+                Ok(None)
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Option<KeyCombo>, E> {
+                Ok(None)
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Option<KeyCombo>, E> {
+                Ok(None)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Option<KeyCombo>, E> {
+                Ok(None)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Option<KeyCombo>, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(None)
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+struct CombosSeed;
+impl<'de> DeserializeSeed<'de> for CombosSeed {
+    type Value = Vec<KeyCombo>;
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<Vec<KeyCombo>, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Vec<KeyCombo>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("an array of hotkey bindings")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<KeyCombo>, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(1));
+                while let Some(item) = seq.next_element_seed(SingleComboSeed)? {
+                    if let Some(combo) = item {
+                        out.push(combo);
+                    }
+                }
+                Ok(out)
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Vec<KeyCombo>, E> {
+                Ok(Vec::new())
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Vec<KeyCombo>, E> {
+                Ok(Vec::new())
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Vec<KeyCombo>, E> {
+                Ok(Vec::new())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Vec<KeyCombo>, E> {
+                Ok(Vec::new())
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<Vec<KeyCombo>, E> {
+                Ok(Vec::new())
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<Vec<KeyCombo>, E> {
+                Ok(Vec::new())
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Vec<KeyCombo>, A::Error> {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(Vec::new())
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+struct HotkeyContextSeed<'a> {
+    ctx_name: &'a str,
+    mapped: &'a mut Vec<MappedHotkey>,
+    unmapped: &'a mut Vec<UnmappedHotkey>,
+}
+
+impl<'de> DeserializeSeed<'de> for HotkeyContextSeed<'_> {
+    type Value = ();
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        struct V<'a> {
+            ctx_name: &'a str,
+            mapped: &'a mut Vec<MappedHotkey>,
+            unmapped: &'a mut Vec<UnmappedHotkey>,
+        }
+        impl<'de> Visitor<'de> for V<'_> {
+            type Value = ();
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a hotkey context object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+                while let Some(cmd_name) = map.next_key::<Cow<'de, str>>()? {
+                    let combos = map.next_value_seed(CombosSeed)?;
+                    if let Some(command) = map_aegisub_command(&cmd_name) {
+                        self.mapped.push(MappedHotkey {
+                            command,
+                            aegisub_name: cmd_name.into_owned(),
+                            combos,
+                        });
+                    } else {
+                        self.unmapped.push(UnmappedHotkey {
+                            context: self.ctx_name.to_owned(),
+                            aegisub_name: cmd_name.into_owned(),
+                            combos,
+                        });
+                    }
+                }
+                Ok(())
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+                Ok(())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+        d.deserialize_any(V {
+            ctx_name: self.ctx_name,
+            mapped: self.mapped,
+            unmapped: self.unmapped,
+        })
+    }
+}
+
+struct RootHotkeySeed<'a>(&'a mut HotkeySettings);
+
+impl<'de> DeserializeSeed<'de> for RootHotkeySeed<'_> {
+    type Value = RootResult;
+    fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> Result<RootResult, D::Error> {
+        struct V<'a>(&'a mut HotkeySettings);
+        impl<'de> Visitor<'de> for V<'_> {
+            type Value = RootResult;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<RootResult, A::Error> {
+                let out = self.0;
+                while let Some(ctx_name) = map.next_key::<Cow<'de, str>>()? {
+                    let mut mapped_list = Vec::new();
+                    map.next_value_seed(HotkeyContextSeed {
+                        ctx_name: &ctx_name,
+                        mapped: &mut mapped_list,
+                        unmapped: &mut out.unmapped,
+                    })?;
+                    if !mapped_list.is_empty() {
+                        out.by_context.insert(ctx_name.into_owned(), mapped_list);
+                    }
+                }
+                Ok(RootResult::Object)
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<RootResult, E> {
+                Ok(RootResult::NotAnObject("null"))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<RootResult, E> {
+                Ok(RootResult::NotAnObject("a boolean"))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<RootResult, E> {
+                Ok(RootResult::NotAnObject("a number"))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<RootResult, E> {
+                Ok(RootResult::NotAnObject("a number"))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<RootResult, E> {
+                Ok(RootResult::NotAnObject("a number"))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<RootResult, E> {
+                Ok(RootResult::NotAnObject("a string"))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<RootResult, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(RootResult::NotAnObject("an array"))
+            }
+        }
+        d.deserialize_any(V(self.0))
+    }
 }
 
 fn map_aegisub_command(name: &str) -> Option<CommandId> {
     match name {
         "app/exit" => Some(CommandId::AppExit),
+        "subtitle/new" => Some(CommandId::FileNew),
         "subtitle/open" => Some(CommandId::FileOpen),
         "subtitle/save" => Some(CommandId::FileSave),
+        "subtitle/save_as" => Some(CommandId::FileSaveAs),
+        "subtitle/select/all" => Some(CommandId::SubtitleSelectAll),
+        "subtitle/select/visible" => Some(CommandId::SubtitleSelectVisible),
         "edit/undo" => Some(CommandId::EditUndo),
         "edit/redo" => Some(CommandId::EditRedo),
         "edit/find_replace" => Some(CommandId::EditFindReplace),
@@ -792,51 +1289,34 @@ fn map_aegisub_command(name: &str) -> Option<CommandId> {
         "edit/line/delete" => Some(CommandId::EditLineDelete),
         "edit/line/duplicate" => Some(CommandId::EditLineDuplicate),
         "edit/line/split/by_karaoke" => Some(CommandId::EditLineSplitByKaraoke),
+        "edit/line/split/before" | "edit/line/split/after" => Some(CommandId::EditLineSplitByVideo),
+        "edit/line/join/concatenate" => Some(CommandId::EditLineJoinConcat),
+        "edit/line/join/keep_first" => Some(CommandId::EditLineJoinKeepFirst),
         "time/shift" => Some(CommandId::TimeShift),
+        "time/snap/start_video" => Some(CommandId::TimeSnapStartVideo),
+        "time/snap/end_video" => Some(CommandId::TimeSnapEndVideo),
+        "time/snap/scene" => Some(CommandId::TimeSnapScene),
         "audio/play/selection" => Some(CommandId::AudioPlaySelection),
+        "audio/play/line" => Some(CommandId::AudioPlayLine),
+        "audio/play/selection/before" => Some(CommandId::AudioPlayBefore),
+        "audio/play/selection/after" => Some(CommandId::AudioPlayAfter),
+        "audio/stop" => Some(CommandId::AudioStop),
         "audio/commit" => Some(CommandId::AudioCommit),
+        "audio/commit/stay" => Some(CommandId::AudioCommitStay),
+        "audio/commit/next" => Some(CommandId::AudioCommitNext),
+        "audio/commit/prev" => Some(CommandId::AudioCommitPrev),
         "audio/go_to" => Some(CommandId::AudioGoTo),
         "video/play" => Some(CommandId::VideoPlay),
+        "video/play/line" => Some(CommandId::VideoPlayLine),
+        "video/jump" => Some(CommandId::VideoJump),
+        "video/detach" => Some(CommandId::VideoDetach),
+        "video/focus_seek" => Some(CommandId::VideoFocusSeek),
         "video/frame/next" => Some(CommandId::VideoFrameNext),
         "video/frame/prev" => Some(CommandId::VideoFramePrev),
+        "tool/style_manager" => Some(CommandId::ToolStyleManager),
+        "tool/fonts_collector" => Some(CommandId::ToolFontsCollector),
         _ => None,
     }
-}
-
-fn walk<'a>(root: &'a Value, path: &[&str]) -> Option<&'a Value> {
-    let mut cur = root;
-    for &seg in path {
-        cur = cur.get(seg)?;
-    }
-    Some(cur)
-}
-
-fn get_str<'a>(root: &'a Value, path: &[&str]) -> Option<&'a str> {
-    walk(root, path)?.as_str()
-}
-
-fn get_bool(root: &Value, path: &[&str]) -> Option<bool> {
-    walk(root, path)?.as_bool()
-}
-
-fn get_i64(root: &Value, path: &[&str]) -> Option<i64> {
-    walk(root, path)?.as_i64()
-}
-
-fn get_u64(root: &Value, path: &[&str]) -> Option<u64> {
-    walk(root, path)?.as_u64()
-}
-
-fn get_u32(root: &Value, path: &[&str]) -> Option<u32> {
-    u32::try_from(walk(root, path)?.as_u64()?).ok()
-}
-
-fn get_f64(root: &Value, path: &[&str]) -> Option<f64> {
-    walk(root, path)?.as_f64()
-}
-
-fn get_color(root: &Value, path: &[&str]) -> Option<RgbaColor> {
-    RgbaColor::parse_aegisub(get_str(root, path)?)
 }
 
 /// Summary report produced when importing an Aegisub 3.5.1 config + hotkey directory.
@@ -849,8 +1329,9 @@ pub struct AegisubImportReport {
     pub unmapped_keys: Vec<String>,
 }
 
-/// Detects the user's existing Aegisub config directory (`%APPDATA%\Aegisub` on Windows or
-/// `~/.aegisub` / `$XDG_CONFIG_HOME/aegisub` on Unix) if `config.json` or `hotkey.json` exists.
+/// Detects the user's existing Aegisub config directory (`%APPDATA%\Aegisub` on Windows,
+/// `~/.aegisub` / `$XDG_CONFIG_HOME/aegisub` on Unix, or `~/Library/Application Support/Aegisub`
+/// on macOS) if `config.json` or `hotkey.json` exists.
 #[must_use]
 pub fn detect_aegisub_config_dir() -> Option<std::path::PathBuf> {
     let mut candidates = Vec::new();
@@ -861,7 +1342,14 @@ pub fn detect_aegisub_config_dir() -> Option<std::path::PathBuf> {
         candidates.push(std::path::PathBuf::from(xdg).join("aegisub"));
     }
     if let Some(home) = std::env::var_os("HOME") {
-        candidates.push(std::path::PathBuf::from(home).join(".aegisub"));
+        let home_path = std::path::PathBuf::from(home);
+        candidates.push(home_path.join(".aegisub"));
+        candidates.push(
+            home_path
+                .join("Library")
+                .join("Application Support")
+                .join("Aegisub"),
+        );
     }
     candidates
         .into_iter()
@@ -883,7 +1371,11 @@ pub fn import_aegisub_dir(
     let mut imported = if cfg_path.is_file() {
         let raw = fs::read_to_string(&cfg_path)?;
         report.config_loaded = true;
-        import_config_json(&raw)?
+        let parsed = import_config_json(&raw)?;
+        report
+            .unmapped_keys
+            .clone_from(&parsed.unknown_top_level_keys);
+        parsed
     } else {
         ImportedSettings::default()
     };
@@ -965,5 +1457,58 @@ mod tests {
         ));
         let err = import_hotkey_json("42").unwrap_err();
         assert!(err.to_string().contains("hotkey.json"));
+    }
+
+    #[test]
+    fn rgba_color_parse_rejects_utf8_panic_and_trailing_components() {
+        // Regression: 6-byte non-ASCII UTF-8 string after `#` must return None, never panic.
+        assert_eq!(RgbaColor::parse_aegisub("#€€"), None);
+        assert_eq!(RgbaColor::parse_aegisub("#ééé"), None);
+        // Trailing components rejected.
+        assert_eq!(RgbaColor::parse_aegisub("rgb(1, 2, 3, 4)"), None);
+        assert_eq!(RgbaColor::parse_aegisub("rgba(1, 2, 3, 255, 99)"), None);
+        // Valid 8-digit hex and ASS BGR/ABGR forms.
+        assert_eq!(
+            RgbaColor::parse_aegisub("#11223380"),
+            Some(RgbaColor {
+                r: 0x11,
+                g: 0x22,
+                b: 0x33,
+                a: 0x80
+            })
+        );
+        assert_eq!(
+            RgbaColor::parse_aegisub("&H00332211&"),
+            Some(RgbaColor {
+                r: 0x11,
+                g: 0x22,
+                b: 0x33,
+                a: 0xFF
+            })
+        );
+    }
+
+    #[test]
+    fn import_aegisub_dir_populates_unmapped_keys_and_ignores_empty_hotkey_keys() {
+        let dir = std::env::temp_dir().join(format!("aegisub_cfg_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        fs::write(dir.join("config.json"), CONFIG_FIXTURE).expect("write config");
+        fs::write(
+            dir.join("hotkey.json"),
+            r#"{"Audio":{"audio/commit/stay":[{"modifiers":[],"key":""},{"modifiers":[],"key":"Return"}]}}"#,
+        )
+        .expect("write hotkey");
+
+        let (imported, report) = import_aegisub_dir(&dir).expect("import dir");
+        assert!(report.config_loaded);
+        assert!(report.hotkeys_loaded);
+        assert_eq!(report.unmapped_keys, vec!["UnknownCustomSection"]);
+        assert_eq!(report.mapped_hotkeys, 1);
+        let audio = imported.hotkeys.by_context.get("Audio").expect("audio");
+        assert_eq!(audio[0].command, CommandId::AudioCommitStay);
+        assert_eq!(audio[0].combos.len(), 1);
+        assert_eq!(audio[0].combos[0].key, "Return");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

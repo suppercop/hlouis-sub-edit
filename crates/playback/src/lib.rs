@@ -3,7 +3,8 @@
 //! Mirrors Aegisub 3.5.1:
 //! - `src/video_controller.cpp` (`VideoController::Play`, `PlayLine`, `JumpToFrame`, `JumpToTime`,
 //!   `NextFrame`, `PrevFrame`, keyframe navigation, position broadcasts to audio view)
-//! - `src/audio_controller.cpp` (audio master clock synchronization & range playback)
+//! - `src/audio_controller.cpp` (audio master clock synchronization, range playback & variable
+//!   playback speed)
 //!
 //! Performance:
 //! - Per-tick scheduling decision: `< 200 ns`, **0 heap allocations**
@@ -12,7 +13,59 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod stretcher;
+
+pub use stretcher::{AudioTimeStretcher, StretchOutcome, WsolaTimeStretcher};
+
 use keyframes::{TimeType, Timecodes};
+
+/// Supported discrete playback speed multipliers (`0.5x` .. `2.0x`).
+pub const ALLOWED_PLAYBACK_SPEEDS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+
+/// Default normal-rate playback speed multiplier (`1.0x`).
+pub const DEFAULT_PLAYBACK_SPEED: f64 = 1.0;
+
+/// Snaps `speed` to the nearest entry in [`ALLOWED_PLAYBACK_SPEEDS`], returning
+/// [`DEFAULT_PLAYBACK_SPEED`] (`1.0`) for non-finite or non-positive inputs.
+#[must_use]
+pub fn snap_playback_speed(speed: f64) -> f64 {
+    if !speed.is_finite() || speed <= 0.0 {
+        return DEFAULT_PLAYBACK_SPEED;
+    }
+    let mut best = DEFAULT_PLAYBACK_SPEED;
+    let mut best_dist = f64::INFINITY;
+    for candidate in ALLOWED_PLAYBACK_SPEEDS {
+        let dist = (speed - candidate).abs();
+        if dist < best_dist {
+            best_dist = dist;
+            best = candidate;
+        }
+    }
+    best
+}
+
+/// Maps exact quarter-speed multipliers (`0.5`, `0.75`, `1.0`, `1.25`, `1.5`, `2.0`) to an exact
+/// integer numerator over 4 for drift-free integer nanosecond-to-millisecond conversion.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+const fn exact_speed_quarters(speed: f64) -> u32 {
+    let bits = speed.to_bits();
+    if bits == 1.0f64.to_bits() {
+        4
+    } else if bits == 0.5f64.to_bits() {
+        2
+    } else if bits == 0.75f64.to_bits() {
+        3
+    } else if bits == 1.25f64.to_bits() {
+        5
+    } else if bits == 1.5f64.to_bits() {
+        6
+    } else if bits == 2.0f64.to_bits() {
+        8
+    } else {
+        0
+    }
+}
 
 /// Monotonic nanosecond clock source (implemented by `Instant` in app, mocked in tests).
 pub trait Clock {
@@ -51,7 +104,7 @@ impl Default for PlaybackConfig {
             drop_threshold_ms: 45,
             max_drift_step_ms: 8,
             drift_deadband_ms: 4,
-            speed: 1.0,
+            speed: DEFAULT_PLAYBACK_SPEED,
         }
     }
 }
@@ -81,58 +134,99 @@ pub struct TickDecision {
     pub reached_end: bool,
 }
 
+/// Pending scrub target kind stored without branch-heavy `Option` tags.
+const SCRUB_NONE: u8 = 0;
+const SCRUB_FRAME: u8 = 1;
+const SCRUB_TIME_MS: u8 = 2;
+
 /// Coalesced scrub state kept cache-line aligned for rapid slider drags.
+///
+/// Time-based scrubs (`scrub_to_time_ms`) defer `Timecodes::time_ms_to_frame` until the scrub is
+/// actually applied in `tick()` or `commit_scrub()`, avoiding 999 redundant conversions per 1,000
+/// coalesced slider events.
 #[derive(Debug, Clone, Copy)]
 #[repr(C, align(32))]
 struct ScrubState {
-    pending_frame: Option<u32>,
     coalesced: u64,
+    pending_time_ms: i64,
+    pending_frame: u32,
     max_frame: u32,
+    pending_kind: u8,
+}
+
+impl ScrubState {
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    const fn new(max_frame: u32) -> Self {
+        Self {
+            coalesced: 0,
+            pending_time_ms: 0,
+            pending_frame: 0,
+            max_frame,
+            pending_kind: SCRUB_NONE,
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn clear(&mut self) {
+        self.pending_kind = SCRUB_NONE;
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    const fn has_pending(&self) -> bool {
+        self.pending_kind != SCRUB_NONE
+    }
 }
 
 /// Sentinel `anchor_wall_ns` value indicating the next `tick()` must reanchor to `now_ns`.
 const UNANCHORED_WALL_NS: u64 = u64::MAX;
 
 /// Pure, device-free video/audio playback state machine with VFR [`Timecodes`], keyframe seeks,
-/// scrub coalescing, A/V master-clock drift correction, and ahead-of-time decode scheduling.
+/// scrub coalescing, A/V master-clock drift correction, variable playback speed, and ahead-of-time
+/// decode scheduling.
 #[derive(Debug, Clone)]
 pub struct PlaybackController {
-    timecodes: Timecodes,
-    keyframes: Vec<u32>,
-    total_frames: u32,
-    config: PlaybackConfig,
-
+    // Hot tick() fields grouped together for L1 cache locality.
     state: PlayState,
     looping: bool,
+    audio_master_active: bool,
+    last_notified_playing: bool,
     current_frame: u32,
-    current_time_ms: i64,
-
-    // Cached [cur_frame_start_ms, next_frame_start_ms) window for O(1) same-frame tick fast path.
     cached_frame: u32,
-    cur_frame_start_ms: i64,
-    next_frame_start_ms: i64,
-
-    range_start_ms: i64,
-    range_end_ms: i64,
+    last_notified_frame: u32,
+    total_frames: u32,
     loop_start_frame: u32,
     loop_end_frame: u32,
+    speed_quarters: u32,
+
+    current_time_ms: i64,
+    cur_frame_start_ms: i64,
+    next_frame_start_ms: i64,
+    after_next_frame_start_ms: i64,
+    range_start_ms: i64,
+    range_end_ms: i64,
 
     // Clock anchors
     anchor_wall_ns: u64,
     anchor_media_ms: i64,
 
     // Audio master clock state
-    audio_master_active: bool,
     audio_clock_ms: i64,
     audio_clock_wall_ns: u64,
 
     // Coalesced scrubbing state
     scrub: ScrubState,
 
-    // Stats & change detection
+    // Config & stats
+    config: PlaybackConfig,
     total_dropped_frames: u64,
-    last_notified_frame: u32,
-    last_notified_playing: bool,
+    last_kf_idx: usize,
+
+    // Cold/large timeline storage
+    timecodes: Timecodes,
+    keyframes: Vec<u32>,
 }
 
 impl PlaybackController {
@@ -151,35 +245,35 @@ impl PlaybackController {
         let max_ms = timecodes
             .frame_to_time_ms(total.saturating_sub(1), TimeType::End)
             .max(0);
+        let speed_quarters = exact_speed_quarters(config.speed);
         let mut ctrl = Self {
-            timecodes,
-            keyframes,
-            total_frames: total,
-            config,
             state: PlayState::Paused,
             looping: false,
+            audio_master_active: false,
+            last_notified_playing: false,
             current_frame: 0,
-            current_time_ms: init_ms,
             cached_frame: u32::MAX,
-            cur_frame_start_ms: init_ms,
-            next_frame_start_ms: i64::MAX,
-            range_start_ms: 0,
-            range_end_ms: max_ms,
+            last_notified_frame: u32::MAX,
+            total_frames: total,
             loop_start_frame: 0,
             loop_end_frame: total - 1,
+            speed_quarters,
+            current_time_ms: init_ms,
+            cur_frame_start_ms: init_ms,
+            next_frame_start_ms: i64::MAX,
+            after_next_frame_start_ms: i64::MAX,
+            range_start_ms: 0,
+            range_end_ms: max_ms,
             anchor_wall_ns: 0,
             anchor_media_ms: init_ms,
-            audio_master_active: false,
             audio_clock_ms: 0,
             audio_clock_wall_ns: 0,
-            scrub: ScrubState {
-                pending_frame: None,
-                coalesced: 0,
-                max_frame: total - 1,
-            },
+            scrub: ScrubState::new(total - 1),
+            config,
             total_dropped_frames: 0,
-            last_notified_frame: u32::MAX,
-            last_notified_playing: false,
+            last_kf_idx: 0,
+            timecodes,
+            keyframes,
         };
         ctrl.update_frame_cache(0);
         ctrl
@@ -215,6 +309,7 @@ impl PlaybackController {
         keyframes.sort_unstable();
         keyframes.dedup();
         self.keyframes = keyframes;
+        self.last_kf_idx = 0;
     }
 
     /// Replaces provisional timing while keeping the playback state, master
@@ -246,7 +341,7 @@ impl PlaybackController {
         if pts != old_time_ms || self.current_frame != old_frame {
             self.last_notified_frame = u32::MAX;
         }
-        self.scrub.pending_frame = None;
+        self.scrub.clear();
         self.scrub.max_frame = self.total_frames - 1;
         self.update_frame_cache(self.current_frame);
         if self.range_end_ms == old_end {
@@ -295,6 +390,98 @@ impl PlaybackController {
         self.looping = looping;
     }
 
+    /// Returns the active playback speed multiplier (`1.0` = normal speed).
+    #[inline]
+    #[must_use]
+    pub const fn speed(&self) -> f64 {
+        self.config.speed
+    }
+
+    /// Sets the playback speed multiplier, snapping to the nearest value in
+    /// [`ALLOWED_PLAYBACK_SPEEDS`] (`0.5`, `0.75`, `1.0`, `1.25`, `1.5`, `2.0`).
+    ///
+    /// If called mid-playback, reanchors the media clock at [`Self::current_time_ms`] so the
+    /// next [`Self::tick`] resumes smoothly at the new rate with zero discontinuity.
+    /// Returns the applied speed multiplier.
+    pub fn set_speed(&mut self, speed: f64) -> f64 {
+        let snapped = snap_playback_speed(speed);
+        if snapped.to_bits() == self.config.speed.to_bits() {
+            return snapped;
+        }
+        self.config.speed = snapped;
+        self.speed_quarters = exact_speed_quarters(snapped);
+        if self.is_playing() {
+            self.anchor_media_ms = self.current_time_ms;
+            self.anchor_wall_ns = UNANCHORED_WALL_NS;
+            self.audio_master_active = false;
+        }
+        snapped
+    }
+
+    /// Sets the playback speed multiplier at `clock.now_ns()`, advancing the clock anchor up to
+    /// `now_ns` at the previous speed before switching so mid-tick speed changes have zero jump
+    /// and zero stall. Returns the applied speed multiplier.
+    pub fn set_speed_at(&mut self, speed: f64, clock: &dyn Clock) -> f64 {
+        let snapped = snap_playback_speed(speed);
+        if snapped.to_bits() == self.config.speed.to_bits() {
+            return snapped;
+        }
+        if self.is_playing() {
+            let now_ns = clock.now_ns();
+            if self.anchor_wall_ns == UNANCHORED_WALL_NS {
+                self.reanchor(now_ns, self.current_time_ms);
+            } else {
+                let wall_delta_ns = now_ns.saturating_sub(self.anchor_wall_ns);
+                let elapsed_ms =
+                    Self::elapsed_ms_from_ns(wall_delta_ns, self.config.speed, self.speed_quarters);
+                let media_ms = self
+                    .anchor_media_ms
+                    .saturating_add(elapsed_ms)
+                    .min(self.range_end_ms);
+                self.current_time_ms = media_ms.max(self.current_time_ms);
+                self.reanchor(now_ns, self.current_time_ms);
+            }
+            self.audio_master_active = false;
+        }
+        self.config.speed = snapped;
+        self.speed_quarters = exact_speed_quarters(snapped);
+        snapped
+    }
+
+    /// Steps playback speed up to the next entry in [`ALLOWED_PLAYBACK_SPEEDS`] (max `2.0`).
+    pub fn speed_up(&mut self) -> f64 {
+        let next = next_speed_step(self.config.speed, true);
+        self.set_speed(next)
+    }
+
+    /// Steps playback speed down to the previous entry in [`ALLOWED_PLAYBACK_SPEEDS`] (min `0.5`).
+    pub fn speed_down(&mut self) -> f64 {
+        let next = next_speed_step(self.config.speed, false);
+        self.set_speed(next)
+    }
+
+    /// Resets playback speed to [`DEFAULT_PLAYBACK_SPEED`] (`1.0`).
+    pub fn reset_speed(&mut self) -> f64 {
+        self.set_speed(DEFAULT_PLAYBACK_SPEED)
+    }
+
+    /// Steps playback speed up at `clock.now_ns()` without discontinuity.
+    pub fn speed_up_at(&mut self, clock: &dyn Clock) -> f64 {
+        let next = next_speed_step(self.config.speed, true);
+        self.set_speed_at(next, clock)
+    }
+
+    /// Steps playback speed down at `clock.now_ns()` without discontinuity.
+    pub fn speed_down_at(&mut self, clock: &dyn Clock) -> f64 {
+        let next = next_speed_step(self.config.speed, false);
+        self.set_speed_at(next, clock)
+    }
+
+    /// Resets playback speed to `1.0` at `clock.now_ns()` without discontinuity.
+    pub fn reset_speed_at(&mut self, clock: &dyn Clock) -> f64 {
+        self.set_speed_at(DEFAULT_PLAYBACK_SPEED, clock)
+    }
+
     /// Starts full-video playback from the current position (or restarts from frame 0 if at EOF).
     pub fn play(&mut self, clock: &dyn Clock) {
         let end_ms = self
@@ -308,7 +495,7 @@ impl PlaybackController {
         if self.current_time_ms >= end_ms {
             self.current_frame = 0;
             self.current_time_ms = self.timecodes.frame_to_time_ms(0, TimeType::Exact).max(0);
-            self.scrub.pending_frame = None;
+            self.scrub.clear();
             self.update_frame_cache(0);
         } else if self.cached_frame != self.current_frame {
             self.update_frame_cache(self.current_frame);
@@ -359,7 +546,7 @@ impl PlaybackController {
         let frame = self.clamp_frame(self.timecodes.time_ms_to_frame(s, TimeType::Start));
         self.current_frame = frame;
         self.current_time_ms = s;
-        self.scrub.pending_frame = None;
+        self.scrub.clear();
         self.audio_master_active = false;
         self.update_frame_cache(frame);
         self.update_loop_bounds();
@@ -379,12 +566,14 @@ impl PlaybackController {
     #[inline]
     pub fn seek_frame(&mut self, frame: u32) {
         let f = self.clamp_frame(frame);
+        let pts_ms = self.timecodes.frame_to_time_ms(f, TimeType::Exact).max(0);
         self.current_frame = f;
-        self.current_time_ms = self.timecodes.frame_to_time_ms(f, TimeType::Exact).max(0);
-        self.scrub.pending_frame = None;
-        self.anchor_media_ms = self.current_time_ms;
+        self.current_time_ms = pts_ms;
+        self.scrub.clear();
+        self.anchor_media_ms = pts_ms;
         self.audio_master_active = false;
-        self.update_frame_cache(f);
+        // Defer populating next/after_next frame timestamps until playback ticks.
+        self.cached_frame = u32::MAX;
         if self.is_playing() {
             self.anchor_wall_ns = UNANCHORED_WALL_NS;
         }
@@ -402,22 +591,38 @@ impl PlaybackController {
 
     /// Seeks to the next or previous video keyframe relative to [`Self::current_frame`].
     pub fn seek_keyframe(&mut self, forward: bool) -> u32 {
-        if self.keyframes.is_empty() {
+        let len = self.keyframes.len();
+        if len == 0 {
             return self.current_frame;
         }
+        let cur = self.current_frame;
         let target = if forward {
-            let pos = self
-                .keyframes
-                .partition_point(|&kf| kf <= self.current_frame);
-            self.keyframes
-                .get(pos)
-                .copied()
-                .unwrap_or(self.total_frames.saturating_sub(1))
+            // O(1) hint check when stepping sequentially between keyframes.
+            let pos = if self.last_kf_idx < len && self.keyframes[self.last_kf_idx] == cur {
+                self.last_kf_idx + 1
+            } else {
+                self.keyframes.partition_point(|&kf| kf <= cur)
+            };
+            if pos < len {
+                self.last_kf_idx = pos;
+                self.keyframes[pos]
+            } else {
+                self.last_kf_idx = len - 1;
+                self.total_frames.saturating_sub(1)
+            }
         } else {
-            let pos = self
-                .keyframes
-                .partition_point(|&kf| kf < self.current_frame);
-            if pos > 0 { self.keyframes[pos - 1] } else { 0 }
+            let pos = if self.last_kf_idx < len && self.keyframes[self.last_kf_idx] == cur {
+                self.last_kf_idx
+            } else {
+                self.keyframes.partition_point(|&kf| kf < cur)
+            };
+            if pos > 0 {
+                self.last_kf_idx = pos - 1;
+                self.keyframes[pos - 1]
+            } else {
+                self.last_kf_idx = 0;
+                0
+            }
         };
         self.seek_frame(target);
         self.current_frame
@@ -451,38 +656,68 @@ impl PlaybackController {
     #[allow(clippy::inline_always)]
     pub fn scrub_to_frame(&mut self, frame: u32) {
         let f = self.clamp_frame(frame);
-        if let Some(slot) = &mut self.scrub.pending_frame {
-            *slot = f;
+        if self.scrub.pending_kind == SCRUB_FRAME {
+            self.scrub.pending_frame = f;
             self.scrub.coalesced += 1;
         } else {
-            self.scrub.pending_frame = Some(f);
+            self.scrub.coalesced += u64::from(self.scrub.has_pending());
+            self.scrub.pending_frame = f;
+            self.scrub.pending_kind = SCRUB_FRAME;
         }
     }
 
     /// Queues a scrub-bar seek by timestamp `time_ms`, coalescing rapid events.
-    #[inline]
+    ///
+    /// Timecode resolution is deferred until the scrub is applied in [`Self::tick`] or
+    /// [`Self::commit_scrub`].
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub fn scrub_to_time_ms(&mut self, time_ms: i64) {
-        let f = self.clamp_frame(
-            self.timecodes
-                .time_ms_to_frame(time_ms.max(0), TimeType::Exact),
-        );
-        self.scrub_to_frame(f);
+        if self.scrub.pending_kind == SCRUB_TIME_MS {
+            self.scrub.pending_time_ms = time_ms;
+            self.scrub.coalesced += 1;
+        } else {
+            self.scrub.coalesced += u64::from(self.scrub.has_pending());
+            self.scrub.pending_time_ms = time_ms;
+            self.scrub.pending_kind = SCRUB_TIME_MS;
+        }
+    }
+
+    /// Resolves and clears any pending scrub target into a clamped frame index.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn take_pending_scrub(&mut self) -> Option<u32> {
+        match self.scrub.pending_kind {
+            SCRUB_NONE => None,
+            SCRUB_FRAME => {
+                self.scrub.pending_kind = SCRUB_NONE;
+                Some(self.scrub.pending_frame)
+            }
+            _ => {
+                self.scrub.pending_kind = SCRUB_NONE;
+                let ms = self.scrub.pending_time_ms.max(0);
+                Some(self.clamp_frame(self.timecodes.time_ms_to_frame(ms, TimeType::Exact)))
+            }
+        }
     }
 
     /// Applies any pending coalesced scrub target immediately, returning `Some(frame)` if a scrub
     /// was pending.
     #[inline]
     pub fn commit_scrub(&mut self, clock: &dyn Clock) -> Option<u32> {
-        let target = self.scrub.pending_frame.take()?;
-        self.current_frame = target;
-        self.current_time_ms = self
+        let target = self.take_pending_scrub()?;
+        let pts_ms = self
             .timecodes
             .frame_to_time_ms(target, TimeType::Exact)
             .max(0);
+        self.current_frame = target;
+        self.current_time_ms = pts_ms;
+        self.anchor_media_ms = pts_ms;
         self.audio_master_active = false;
-        self.update_frame_cache(target);
+        self.cached_frame = u32::MAX;
         if self.is_playing() {
-            self.reanchor(clock.now_ns(), self.current_time_ms);
+            self.update_frame_cache_with_start(target, pts_ms);
+            self.reanchor(clock.now_ns(), pts_ms);
         }
         Some(target)
     }
@@ -497,10 +732,14 @@ impl PlaybackController {
 
     #[inline(always)]
     #[allow(clippy::inline_always)]
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-    fn elapsed_ms_from_ns(delta_ns: u64, speed: f64) -> i64 {
-        if speed.to_bits() == 1.0f64.to_bits() {
+    #[allow(clippy::cast_possible_truncation)]
+    fn elapsed_ms_from_ns(delta_ns: u64, speed: f64, speed_quarters: u32) -> i64 {
+        if speed_quarters == 4 {
             return i64::try_from(delta_ns / 1_000_000).unwrap_or(i64::MAX);
+        }
+        if speed_quarters != 0 {
+            let scaled = (u128::from(delta_ns) * u128::from(speed_quarters)) / 4_000_000;
+            return i64::try_from(scaled).unwrap_or(i64::MAX);
         }
         if !speed.is_finite() || speed <= 0.0 {
             return 0;
@@ -527,14 +766,19 @@ impl PlaybackController {
         let now_ns = if playing { clock.now_ns() } else { 0 };
 
         // 1. Apply any coalesced scrub target first.
-        if let Some(target) = self.scrub.pending_frame.take() {
+        if let Some(target) = self.take_pending_scrub() {
             if target != self.current_frame {
-                self.current_frame = target;
-                self.current_time_ms = self
+                let pts_ms = self
                     .timecodes
                     .frame_to_time_ms(target, TimeType::Exact)
                     .max(0);
-                self.update_frame_cache(target);
+                self.current_frame = target;
+                self.current_time_ms = pts_ms;
+                if playing {
+                    self.update_frame_cache_with_start(target, pts_ms);
+                } else {
+                    self.cached_frame = u32::MAX;
+                }
                 present_frame = true;
             }
             if playing {
@@ -548,16 +792,24 @@ impl PlaybackController {
             if self.anchor_wall_ns == UNANCHORED_WALL_NS {
                 self.reanchor(now_ns, self.anchor_media_ms);
             }
+            if self.cached_frame != self.current_frame {
+                self.update_frame_cache(self.current_frame);
+            }
             let speed = self.config.speed;
+            let sq = self.speed_quarters;
             let wall_delta_ns = now_ns.saturating_sub(self.anchor_wall_ns);
-            let elapsed_ms = Self::elapsed_ms_from_ns(wall_delta_ns, speed);
+            let elapsed_ms = Self::elapsed_ms_from_ns(wall_delta_ns, speed, sq);
             let mut target_ms = self.anchor_media_ms.saturating_add(elapsed_ms);
 
             // A/V sync drift correction against audio master clock when active.
             // Negative drift slows/holds video rather than pulling it backwards.
             if self.audio_master_active {
                 let audio_wall_delta = now_ns.saturating_sub(self.audio_clock_wall_ns);
-                let audio_age_ms = Self::elapsed_ms_from_ns(audio_wall_delta, speed);
+                let audio_age_ms = if audio_wall_delta == 0 {
+                    0
+                } else {
+                    Self::elapsed_ms_from_ns(audio_wall_delta, speed, sq)
+                };
                 let expected_audio_ms = self.audio_clock_ms.saturating_add(audio_age_ms);
                 let drift = expected_audio_ms.saturating_sub(target_ms);
                 let max_step = self.config.max_drift_step_ms.max(0);
@@ -589,67 +841,88 @@ impl PlaybackController {
                 }
             }
 
-            let mut target_frame = if !did_wrap
-                && self.cached_frame == self.current_frame
-                && target_ms >= self.cur_frame_start_ms
-                && target_ms < self.next_frame_start_ms
+            if !did_wrap && target_ms < self.next_frame_start_ms {
+                // Fast path 1: still on the same frame (or before its exact PTS on tick 1).
+                self.current_time_ms = target_ms;
+            } else if !did_wrap
+                && target_ms < self.after_next_frame_start_ms
+                && self.current_frame + 1 < self.total_frames
             {
-                self.current_frame
+                // Fast path 2: advanced by exactly +1 frame — O(1) shift of 3-point cache.
+                let next_f = self.current_frame + 1;
+                self.current_frame = next_f;
+                self.current_time_ms = target_ms;
+                self.cached_frame = next_f;
+                self.cur_frame_start_ms = self.next_frame_start_ms;
+                self.next_frame_start_ms = self.after_next_frame_start_ms;
+                self.after_next_frame_start_ms = if next_f + 2 < self.total_frames {
+                    self.timecodes.frame_to_time_ms(next_f + 2, TimeType::Exact)
+                } else {
+                    i64::MAX
+                };
+                present_frame = true;
             } else {
-                self.clamp_frame(
+                // General path: multi-frame jump, loop wrap, or last frame.
+                let mut target_frame = self.clamp_frame(
                     self.timecodes
                         .time_ms_to_frame(target_ms.max(0), TimeType::Exact),
-                )
-            };
+                );
+                if did_wrap {
+                    target_frame = target_frame.max(self.loop_start_frame);
+                } else {
+                    target_frame = target_frame.max(self.current_frame);
+                }
 
-            if did_wrap {
-                target_frame = target_frame.max(self.loop_start_frame);
-            } else {
-                // Prevent tick-1 backwards jump when start_range aligned current_frame with
-                // TimeType::Start while anchor_media_ms started slightly before exact frame PTS.
-                target_frame = target_frame.max(self.current_frame);
-            }
-
-            if target_frame == self.current_frame {
-                self.current_time_ms = target_ms;
-            } else {
-                let delta = target_frame.saturating_sub(self.current_frame);
-                if delta > 1 {
-                    let cur_frame_ms = if self.cached_frame == self.current_frame {
-                        self.cur_frame_start_ms
-                    } else {
-                        self.timecodes
-                            .frame_to_time_ms(self.current_frame, TimeType::Exact)
-                    };
-                    if target_ms.saturating_sub(cur_frame_ms) >= self.config.drop_threshold_ms {
+                if target_frame == self.current_frame {
+                    self.current_time_ms = target_ms;
+                } else {
+                    let delta = target_frame.saturating_sub(self.current_frame);
+                    if delta > 1
+                        && target_ms.saturating_sub(self.cur_frame_start_ms)
+                            >= self.config.drop_threshold_ms
+                    {
                         dropped_in_tick = delta - 1;
                         self.total_dropped_frames += u64::from(dropped_in_tick);
                     }
+                    self.current_frame = target_frame;
+                    self.current_time_ms = target_ms;
+                    self.update_frame_cache(target_frame);
+                    present_frame = true;
                 }
-                self.current_frame = target_frame;
-                self.current_time_ms = target_ms;
-                self.update_frame_cache(target_frame);
-                present_frame = true;
             }
         }
 
-        // 3. Schedule ahead-of-time decode requests into caller's slice (0 allocations).
+        // 3. Schedule ahead-of-time decode requests into caller's slice (0 allocations, 0 divs).
         let depth = self.config.prefetch_depth.min(decode_queue_out.len());
         let req_count = if depth > 0 {
-            let max_frame = self.total_frames.saturating_sub(1);
             let start_f = self.current_frame;
             if self.looping && self.is_playing() {
                 let loop_start = self.loop_start_frame;
                 let loop_end = self.loop_end_frame;
-                let span = loop_end - loop_start + 1;
-                let base = start_f.saturating_sub(loop_start);
-                for (offset, slot) in decode_queue_out[..depth].iter_mut().enumerate() {
-                    #[allow(clippy::cast_possible_truncation)]
-                    let idx = (base + offset as u32) % span;
-                    *slot = loop_start + idx;
+                if start_f >= loop_start
+                    && u64::from(start_f) + (depth as u64) - 1 <= u64::from(loop_end)
+                {
+                    // Unwrapped fast path: no modulo or branch per element.
+                    for (offset, slot) in decode_queue_out[..depth].iter_mut().enumerate() {
+                        #[allow(clippy::cast_possible_truncation)]
+                        {
+                            *slot = start_f + offset as u32;
+                        }
+                    }
+                } else {
+                    let mut f = if start_f < loop_start || start_f > loop_end {
+                        loop_start
+                    } else {
+                        start_f
+                    };
+                    for slot in &mut decode_queue_out[..depth] {
+                        *slot = f;
+                        f = if f >= loop_end { loop_start } else { f + 1 };
+                    }
                 }
                 depth
             } else {
+                let max_frame = self.scrub.max_frame;
                 let avail = ((max_frame - start_f) as usize + 1).min(depth);
                 for (offset, slot) in decode_queue_out[..avail].iter_mut().enumerate() {
                     #[allow(clippy::cast_possible_truncation)]
@@ -700,10 +973,22 @@ impl PlaybackController {
     #[inline(always)]
     #[allow(clippy::inline_always)]
     fn update_frame_cache(&mut self, frame: u32) {
+        let cur_ms = self.timecodes.frame_to_time_ms(frame, TimeType::Exact);
+        self.update_frame_cache_with_start(frame, cur_ms);
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn update_frame_cache_with_start(&mut self, frame: u32, cur_ms: i64) {
         self.cached_frame = frame;
-        self.cur_frame_start_ms = self.timecodes.frame_to_time_ms(frame, TimeType::Exact);
+        self.cur_frame_start_ms = cur_ms;
         self.next_frame_start_ms = if frame + 1 < self.total_frames {
             self.timecodes.frame_to_time_ms(frame + 1, TimeType::Exact)
+        } else {
+            i64::MAX
+        };
+        self.after_next_frame_start_ms = if frame + 2 < self.total_frames {
+            self.timecodes.frame_to_time_ms(frame + 2, TimeType::Exact)
         } else {
             i64::MAX
         };
@@ -736,6 +1021,20 @@ impl PlaybackController {
     }
 }
 
+fn next_speed_step(current: f64, up: bool) -> f64 {
+    let snapped = snap_playback_speed(current);
+    let idx = ALLOWED_PLAYBACK_SPEEDS
+        .iter()
+        .position(|&s| s.to_bits() == snapped.to_bits())
+        .unwrap_or(2);
+    let target_idx = if up {
+        (idx + 1).min(ALLOWED_PLAYBACK_SPEEDS.len() - 1)
+    } else {
+        idx.saturating_sub(1)
+    };
+    ALLOWED_PLAYBACK_SPEEDS[target_idx]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -748,6 +1047,9 @@ mod tests {
         }
         fn advance_ms(&self, ms: u64) {
             self.0.set(self.0.get() + ms * 1_000_000);
+        }
+        fn advance_ns(&self, ns: u64) {
+            self.0.set(self.0.get() + ns);
         }
     }
     impl Clock for FakeClock {
@@ -1025,5 +1327,234 @@ mod tests {
         assert_eq!(pb.current_frame(), 4);
         pb.seek_line_end(158);
         assert_eq!(pb.current_frame(), 3);
+    }
+
+    #[test]
+    fn commit_scrub_deferred_time_ms_updates_state_and_anchor() {
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut pb = PlaybackController::new(tc.clone(), 240, vec![0], PlaybackConfig::default());
+        let clk = FakeClock::new(0);
+        pb.scrub_to_time_ms(100);
+        pb.scrub_to_time_ms(500);
+        pb.scrub_to_time_ms(1_000);
+        assert_eq!(pb.scrub_events_coalesced(), 2);
+        let committed = pb.commit_scrub(&clk);
+        let expected_frame = tc.time_ms_to_frame(1_000, TimeType::Exact);
+        assert_eq!(committed, Some(expected_frame));
+        assert_eq!(pb.current_frame(), expected_frame);
+        assert_eq!(
+            pb.current_time_ms(),
+            tc.frame_to_time_ms(expected_frame, TimeType::Exact)
+        );
+    }
+
+    #[test]
+    fn variable_speed_tick_sync_and_frame_exactness_all_allowed_speeds() {
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let clk = FakeClock::new(0);
+        let mut queue = [0u32; 4];
+
+        for &speed in &ALLOWED_PLAYBACK_SPEEDS {
+            let mut pb =
+                PlaybackController::new(tc.clone(), 2_400, vec![0], PlaybackConfig::default());
+            assert_eq!(pb.set_speed(speed).to_bits(), speed.to_bits());
+            assert_eq!(pb.speed().to_bits(), speed.to_bits());
+            pb.play(&clk);
+
+            // Simulate 4 seconds of wall time in 16 ms UI ticks (250 ticks).
+            let start_wall = clk.now_ns();
+            for _ in 0..250 {
+                clk.advance_ms(16);
+                let d = pb.tick(&clk, &mut queue);
+                let wall_ms = (clk.now_ns() - start_wall) / 1_000_000;
+                #[allow(clippy::cast_possible_truncation)]
+                let expected_media_ms = ((wall_ms as f64) * speed).floor() as i64;
+                assert_eq!(
+                    d.current_time_ms, expected_media_ms,
+                    "media time mismatch at speed {speed}x"
+                );
+                let expected_frame = tc.time_ms_to_frame(expected_media_ms, TimeType::Exact);
+                assert_eq!(
+                    d.current_frame, expected_frame,
+                    "frame mismatch at speed {speed}x"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn variable_speed_av_drift_bounded_for_every_speed() {
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut queue = [0u32; 4];
+
+        for &speed in &ALLOWED_PLAYBACK_SPEEDS {
+            let mut pb =
+                PlaybackController::new(tc.clone(), 10_000, vec![0], PlaybackConfig::default());
+            let clk = FakeClock::new(0);
+            pb.set_speed(speed);
+            pb.play(&clk);
+
+            // Audio clock leads video by 20 ms at t=0, then advances at exact `speed`.
+            let mut audio_ms = 20i64;
+            for _ in 0..60 {
+                clk.advance_ms(16);
+                #[allow(clippy::cast_possible_truncation)]
+                let step_ms = (16.0 * speed).round() as i64;
+                audio_ms += step_ms;
+                pb.update_audio_clock(audio_ms, clk.now_ns());
+                let _ = pb.tick(&clk, &mut queue);
+            }
+            let residual_drift = (audio_ms - pb.current_time_ms()).abs();
+            assert!(
+                residual_drift <= pb.config.drift_deadband_ms + 2,
+                "drift {residual_drift} ms exceeded deadband at speed {speed}x"
+            );
+        }
+    }
+
+    #[test]
+    fn speed_change_mid_playback_has_zero_discontinuity() {
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut pb = PlaybackController::new(tc, 10_000, vec![0], PlaybackConfig::default());
+        let clk = FakeClock::new(0);
+        let mut queue = [0u32; 4];
+
+        pb.play(&clk);
+        // Play 2000 ms at 1.0x
+        for _ in 0..125 {
+            clk.advance_ms(16);
+            let _ = pb.tick(&clk, &mut queue);
+        }
+        assert_eq!(pb.current_time_ms(), 2_000);
+
+        // Switch to 2.0x mid-playback using set_speed (without clock) — next tick must not jump.
+        assert_eq!(pb.set_speed(2.0).to_bits(), 2.0f64.to_bits());
+        clk.advance_ms(16);
+        let d_reanchor = pb.tick(&clk, &mut queue);
+        assert_eq!(d_reanchor.current_time_ms, 2_000);
+        clk.advance_ms(100);
+        let d_after = pb.tick(&clk, &mut queue);
+        assert_eq!(d_after.current_time_ms, 2_200);
+
+        // Switch mid-tick using set_speed_at(&clk) — zero jump and zero stall!
+        clk.advance_ms(50); // +100 ms at 2.0x -> 2300 ms
+        assert_eq!(pb.set_speed_at(0.5, &clk).to_bits(), 0.5f64.to_bits());
+        assert_eq!(pb.current_time_ms(), 2_300);
+        clk.advance_ms(200); // +100 ms at 0.5x -> 2400 ms
+        let d_slow = pb.tick(&clk, &mut queue);
+        assert_eq!(d_slow.current_time_ms, 2_400);
+
+        // Helper stepping & reset
+        pb.reset_speed();
+        assert_eq!(pb.speed().to_bits(), 1.0f64.to_bits());
+        assert_eq!(pb.speed_up().to_bits(), 1.25f64.to_bits());
+        assert_eq!(pb.speed_up().to_bits(), 1.5f64.to_bits());
+        assert_eq!(pb.speed_up().to_bits(), 2.0f64.to_bits());
+        assert_eq!(pb.speed_up().to_bits(), 2.0f64.to_bits()); // clamped
+        assert_eq!(pb.speed_down().to_bits(), 1.5f64.to_bits());
+        assert_eq!(pb.reset_speed_at(&clk).to_bits(), 1.0f64.to_bits());
+        assert_eq!(pb.speed_down_at(&clk).to_bits(), 0.75f64.to_bits());
+        assert_eq!(pb.speed_down_at(&clk).to_bits(), 0.5f64.to_bits());
+        assert_eq!(pb.speed_down_at(&clk).to_bits(), 0.5f64.to_bits()); // clamped
+        assert_eq!(pb.speed_up_at(&clk).to_bits(), 0.75f64.to_bits());
+
+        // Invalid speeds snap to 1.0
+        assert_eq!(snap_playback_speed(f64::NAN).to_bits(), 1.0f64.to_bits());
+        assert_eq!(snap_playback_speed(-1.0).to_bits(), 1.0f64.to_bits());
+        assert_eq!(snap_playback_speed(0.0).to_bits(), 1.0f64.to_bits());
+        assert_eq!(snap_playback_speed(1.3).to_bits(), 1.25f64.to_bits());
+        assert_eq!(snap_playback_speed(5.0).to_bits(), 2.0f64.to_bits());
+
+        // Sub-ms advance check
+        clk.advance_ns(500_000);
+        let _ = pb.tick(&clk, &mut queue);
+    }
+
+    #[test]
+    fn wsola_stretcher_bit_identical_unity_and_pitch_preserved_all_speeds() {
+        let sr = 48_000u32;
+        let ch = 2usize;
+
+        // 1. Exact bit-identical pass-through at 1.0x.
+        let mut s = WsolaTimeStretcher::new(sr, ch);
+        assert_eq!(s.sample_rate(), sr);
+        assert_eq!(s.channels(), ch);
+        assert_eq!(s.latency_frames(), 0);
+        let input: Vec<f32> = (0..960)
+            .map(|i| ((i as f32) * 0.031_25).sin() * 0.8)
+            .collect();
+        let mut output = vec![0.0f32; 960];
+        let out = s.process(&input, &mut output);
+        assert_eq!(out.input_frames_consumed, 480);
+        assert_eq!(out.output_frames_written, 480);
+        for (a, b) in input.iter().zip(output.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits(), "1.0x must be bit-identical");
+        }
+
+        // 2. Pitch preservation & duration scaling across all 6 speeds on a 440 Hz sine wave.
+        let freq = 440.0f64;
+        let total_in_frames = 48_000usize; // 1.0 s
+        let mut sine = Vec::with_capacity(total_in_frames * ch);
+        for n in 0..total_in_frames {
+            #[allow(clippy::cast_possible_truncation)]
+            let v =
+                (2.0 * std::f64::consts::PI * freq * (n as f64) / f64::from(sr)).sin() as f32 * 0.5;
+            sine.push(v);
+            sine.push(v);
+        }
+
+        for &speed in &ALLOWED_PLAYBACK_SPEEDS {
+            s.reset();
+            s.set_speed(speed);
+            assert_eq!(s.speed().to_bits(), speed.to_bits());
+
+            let mut in_pos = 0usize;
+            let mut rendered = Vec::new();
+            let mut chunk_out = vec![0.0f32; 480 * ch];
+            while in_pos < total_in_frames {
+                let end = (in_pos + 480).min(total_in_frames);
+                let res = s.process(&sine[in_pos * ch..end * ch], &mut chunk_out);
+                in_pos += res.input_frames_consumed;
+                rendered.extend_from_slice(&chunk_out[..res.output_frames_written * ch]);
+                if res.input_frames_consumed == 0 && res.output_frames_written == 0 {
+                    break;
+                }
+            }
+            // Drain any remaining buffered output frames after all input is fed.
+            loop {
+                let res = s.process(&[], &mut chunk_out);
+                rendered.extend_from_slice(&chunk_out[..res.output_frames_written * ch]);
+                if res.output_frames_written == 0 {
+                    break;
+                }
+            }
+
+            let out_frames = rendered.len() / ch;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let expected_frames = (total_in_frames as f64 / speed) as usize;
+            let len_err =
+                (out_frames as f64 - expected_frames as f64).abs() / (expected_frames as f64);
+            assert!(
+                len_err < 0.05,
+                "output length error {len_err:.3} too large at {speed}x (got {out_frames}, expected ~{expected_frames})"
+            );
+
+            // Estimate fundamental frequency from positive-going zero crossings in the middle 50%.
+            let start = out_frames / 4;
+            let end = (out_frames * 3) / 4;
+            let mut crossings = 0usize;
+            for i in (start + 1)..end {
+                let prev = rendered[(i - 1) * ch];
+                let curr = rendered[i * ch];
+                if prev <= 0.0 && curr > 0.0 {
+                    crossings += 1;
+                }
+            }
+            let est_freq = (crossings as f64) * f64::from(sr) / ((end - start) as f64);
+            assert!(
+                (est_freq - freq).abs() < 12.0,
+                "pitch shifted at {speed}x: estimated {est_freq:.1} Hz vs {freq} Hz"
+            );
+        }
     }
 }

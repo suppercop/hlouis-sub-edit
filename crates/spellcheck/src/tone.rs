@@ -7,7 +7,7 @@
 //! (`quý`, `già`) are never touched.
 
 use crate::nfc::{is_combining_mark, to_nfc};
-use crate::tokenize::{is_url_or_email, plain_segments};
+use crate::tokenize::{for_each_plain_segment, for_each_ws_chunk, is_url_or_email};
 
 /// Preferred tone-mark placement style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -69,19 +69,19 @@ pub struct ToneChange {
 }
 
 /// Vowel rows: base letter followed by its five toned forms (grave, hook, tilde, acute, dot).
-const VOWELS: [&str; 12] = [
-    "aàảãáạ",
-    "ăằẳẵắặ",
-    "âầẩẫấậ",
-    "eèẻẽéẹ",
-    "êềểễếệ",
-    "iìỉĩíị",
-    "oòỏõóọ",
-    "ôồổỗốộ",
-    "ơờởỡớợ",
-    "uùủũúụ",
-    "ưừửữứự",
-    "yỳỷỹýỵ",
+const VOWELS: [[char; 6]; 12] = [
+    ['a', 'à', 'ả', 'ã', 'á', 'ạ'],
+    ['ă', 'ằ', 'ẳ', 'ẵ', 'ắ', 'ặ'],
+    ['â', 'ầ', 'ẩ', 'ẫ', 'ấ', 'ậ'],
+    ['e', 'è', 'ẻ', 'ẽ', 'é', 'ẹ'],
+    ['ê', 'ề', 'ể', 'ễ', 'ế', 'ệ'],
+    ['i', 'ì', 'ỉ', 'ĩ', 'í', 'ị'],
+    ['o', 'ò', 'ỏ', 'õ', 'ó', 'ọ'],
+    ['ô', 'ồ', 'ổ', 'ỗ', 'ố', 'ộ'],
+    ['ơ', 'ờ', 'ở', 'ỡ', 'ớ', 'ợ'],
+    ['u', 'ù', 'ủ', 'ũ', 'ú', 'ụ'],
+    ['ư', 'ừ', 'ử', 'ữ', 'ứ', 'ự'],
+    ['y', 'ỳ', 'ỷ', 'ỹ', 'ý', 'ỵ'],
 ];
 
 const ROW_A: usize = 0;
@@ -90,29 +90,112 @@ const ROW_O: usize = 6;
 const ROW_U: usize = 9;
 const ROW_Y: usize = 11;
 
-/// Returns `(row, tone)` of a lowercase vowel; tone 0 means no tone mark.
-fn vowel_info(c: char) -> Option<(usize, usize)> {
-    for (row, s) in VOWELS.iter().enumerate() {
-        for (tone, ch) in s.chars().enumerate() {
-            if ch == c {
-                return Some((row, tone));
-            }
-        }
+/// Returns `(row, tone)` of a lowercase vowel in O(1); tone 0 means no tone mark.
+#[inline]
+const fn vowel_info(c: char) -> Option<(usize, usize)> {
+    match c {
+        'a' => Some((0, 0)),
+        'à' => Some((0, 1)),
+        'ả' => Some((0, 2)),
+        'ã' => Some((0, 3)),
+        'á' => Some((0, 4)),
+        'ạ' => Some((0, 5)),
+        'ă' => Some((1, 0)),
+        'ằ' => Some((1, 1)),
+        'ẳ' => Some((1, 2)),
+        'ẵ' => Some((1, 3)),
+        'ắ' => Some((1, 4)),
+        'ặ' => Some((1, 5)),
+        'â' => Some((2, 0)),
+        'ầ' => Some((2, 1)),
+        'ẩ' => Some((2, 2)),
+        'ẫ' => Some((2, 3)),
+        'ấ' => Some((2, 4)),
+        'ậ' => Some((2, 5)),
+        'e' => Some((3, 0)),
+        'è' => Some((3, 1)),
+        'ẻ' => Some((3, 2)),
+        'ẽ' => Some((3, 3)),
+        'é' => Some((3, 4)),
+        'ẹ' => Some((3, 5)),
+        'ê' => Some((4, 0)),
+        'ề' => Some((4, 1)),
+        'ể' => Some((4, 2)),
+        'ễ' => Some((4, 3)),
+        'ế' => Some((4, 4)),
+        'ệ' => Some((4, 5)),
+        'i' => Some((5, 0)),
+        'ì' => Some((5, 1)),
+        'ỉ' => Some((5, 2)),
+        'ĩ' => Some((5, 3)),
+        'í' => Some((5, 4)),
+        'ị' => Some((5, 5)),
+        'o' => Some((6, 0)),
+        'ò' => Some((6, 1)),
+        'ỏ' => Some((6, 2)),
+        'õ' => Some((6, 3)),
+        'ó' => Some((6, 4)),
+        'ọ' => Some((6, 5)),
+        'ô' => Some((7, 0)),
+        'ồ' => Some((7, 1)),
+        'ổ' => Some((7, 2)),
+        'ỗ' => Some((7, 3)),
+        'ố' => Some((7, 4)),
+        'ộ' => Some((7, 5)),
+        'ơ' => Some((8, 0)),
+        'ờ' => Some((8, 1)),
+        'ở' => Some((8, 2)),
+        'ỡ' => Some((8, 3)),
+        'ớ' => Some((8, 4)),
+        'ợ' => Some((8, 5)),
+        'u' => Some((9, 0)),
+        'ù' => Some((9, 1)),
+        'ủ' => Some((9, 2)),
+        'ũ' => Some((9, 3)),
+        'ú' => Some((9, 4)),
+        'ụ' => Some((9, 5)),
+        'ư' => Some((10, 0)),
+        'ừ' => Some((10, 1)),
+        'ử' => Some((10, 2)),
+        'ữ' => Some((10, 3)),
+        'ứ' => Some((10, 4)),
+        'ự' => Some((10, 5)),
+        'y' => Some((11, 0)),
+        'ỳ' => Some((11, 1)),
+        'ỷ' => Some((11, 2)),
+        'ỹ' => Some((11, 3)),
+        'ý' => Some((11, 4)),
+        'ỵ' => Some((11, 5)),
+        _ => None,
     }
-    None
 }
 
-fn vowel_char(row: usize, tone: usize) -> Option<char> {
-    VOWELS.get(row).and_then(|s| s.chars().nth(tone))
+#[inline]
+const fn vowel_char(row: usize, tone: usize) -> Option<char> {
+    if row < 12 && tone < 6 {
+        Some(VOWELS[row][tone])
+    } else {
+        None
+    }
 }
 
+#[inline]
 fn lower(c: char) -> char {
-    c.to_lowercase().next().unwrap_or(c)
+    if c.is_ascii() {
+        c.to_ascii_lowercase()
+    } else {
+        c.to_lowercase().next().unwrap_or(c)
+    }
 }
 
+#[inline]
 fn with_case(c: char, upper: bool) -> char {
     if upper {
-        c.to_uppercase().next().unwrap_or(c)
+        if c.is_ascii() {
+            c.to_ascii_uppercase()
+        } else {
+            c.to_uppercase().next().unwrap_or(c)
+        }
     } else {
         c
     }
@@ -120,13 +203,23 @@ fn with_case(c: char, upper: bool) -> char {
 
 /// Converts one NFC letter run (a single syllable) to `target`, or `None` if it does not differ.
 fn convert_syllable(run: &str, target: ToneStyle) -> Option<String> {
-    if target == ToneStyle::Both {
+    if target == ToneStyle::Both || run.is_ascii() {
         return None;
     }
-    let chars: Vec<char> = run.chars().collect();
-    let low: Vec<char> = chars.iter().map(|&c| lower(c)).collect();
+    // No Vietnamese syllable exceeds 7 chars; use a fixed stack buffer to avoid heap allocation.
+    let mut chars = ['\0'; 16];
+    let mut low = ['\0'; 16];
+    let mut len = 0usize;
+    for ch in run.chars() {
+        if len >= 16 {
+            return None;
+        }
+        chars[len] = ch;
+        low[len] = lower(ch);
+        len += 1;
+    }
     // Open syllable only: the run must end with its vowels (a final consonant never changes).
-    let vend = low.len();
+    let vend = len;
     let mut vstart = vend;
     while vstart > 0 && vowel_info(low[vstart - 1]).is_some() {
         vstart -= 1;
@@ -154,25 +247,22 @@ fn convert_syllable(run: &str, target: ToneStyle) -> Option<String> {
         return None;
     }
     let (new_t1, new_t2) = if want_first { (tone, 0) } else { (0, tone) };
-    let mut out = chars.clone();
-    out[vstart] = with_case(vowel_char(r1, new_t1)?, chars[vstart].is_uppercase());
-    out[vstart + 1] = with_case(vowel_char(r2, new_t2)?, chars[vstart + 1].is_uppercase());
-    Some(out.into_iter().collect())
+    chars[vstart] = with_case(vowel_char(r1, new_t1)?, chars[vstart].is_uppercase());
+    chars[vstart + 1] = with_case(vowel_char(r2, new_t2)?, chars[vstart + 1].is_uppercase());
+    let mut out = String::with_capacity(run.len());
+    for &c in &chars[..len] {
+        out.push(c);
+    }
+    Some(out)
 }
 
 /// Calls `f(start, end)` for every letter run (letters + combining marks) of plain text.
 fn for_each_run(text: &str, mut f: impl FnMut(usize, usize)) {
-    for (seg_s, seg_e) in plain_segments(text) {
+    for_each_plain_segment(text, |seg_s, seg_e| {
         let seg = &text[seg_s..seg_e];
-        let mut pos = 0usize;
-        for chunk in seg.split_whitespace() {
-            let Some(rel) = seg[pos..].find(chunk) else {
-                continue;
-            };
-            let abs = seg_s + pos + rel;
-            pos += rel + chunk.len();
+        for_each_ws_chunk(seg, seg_s, |abs, chunk| {
             if is_url_or_email(chunk) {
-                continue;
+                return;
             }
             let mut start: Option<usize> = None;
             for (i, ch) in chunk.char_indices() {
@@ -187,19 +277,29 @@ fn for_each_run(text: &str, mut f: impl FnMut(usize, usize)) {
             if let Some(s) = start {
                 f(abs + s, abs + chunk.len());
             }
-        }
-    }
+        });
+    });
 }
 
 /// Converts a single word (as returned by the tokenizer, possibly hyphenated) to `target`.
 #[must_use]
 pub fn convert_word(word: &str, target: ToneStyle) -> Option<String> {
-    let mut out = String::with_capacity(word.len());
+    if target == ToneStyle::Both || word.is_ascii() {
+        return None;
+    }
+    let mut out = String::new();
     let mut changed = false;
     let mut last = 0usize;
     for_each_run(word, |s, e| {
-        let nfc = to_nfc(&word[s..e]);
+        let slice = &word[s..e];
+        if slice.is_ascii() {
+            return;
+        }
+        let nfc = to_nfc(slice);
         if let Some(conv) = convert_syllable(&nfc, target) {
+            if !changed {
+                out.reserve(word.len());
+            }
             out.push_str(&word[last..s]);
             out.push_str(&conv);
             last = e;
@@ -219,16 +319,20 @@ pub fn convert_word(word: &str, target: ToneStyle) -> Option<String> {
 #[must_use]
 pub fn find_tone_changes(text: &str, target: ToneStyle) -> Vec<ToneChange> {
     let mut out = Vec::new();
-    if target == ToneStyle::Both || text.is_empty() {
+    if target == ToneStyle::Both || text.is_empty() || text.is_ascii() {
         return out;
     }
     for_each_run(text, |s, e| {
-        let nfc = to_nfc(&text[s..e]);
+        let slice = &text[s..e];
+        if slice.is_ascii() {
+            return;
+        }
+        let nfc = to_nfc(slice);
         if let Some(conv) = convert_syllable(&nfc, target) {
             out.push(ToneChange {
                 start: s,
                 end: e,
-                original: text[s..e].to_owned(),
+                original: slice.to_owned(),
                 converted: conv,
             });
         }

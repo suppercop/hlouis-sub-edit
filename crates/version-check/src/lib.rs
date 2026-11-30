@@ -8,6 +8,7 @@
 use egui::{ScrollArea, Ui};
 use i18n_catalog::Catalog;
 use serde::Deserialize;
+use std::fmt;
 use std::time::Duration;
 use thiserror::Error;
 
@@ -26,22 +27,89 @@ pub struct SemVer {
     pub patch: u32,
 }
 
+#[inline]
+fn parse_u32_bytes(b: &[u8], i: &mut usize) -> Option<u32> {
+    let start = *i;
+    let mut val = 0u32;
+    while *i < b.len() {
+        let d = b[*i].wrapping_sub(b'0');
+        if d > 9 {
+            break;
+        }
+        val = val.checked_mul(10)?.checked_add(u32::from(d))?;
+        *i += 1;
+    }
+    if *i == start { None } else { Some(val) }
+}
+
 impl SemVer {
-    /// Parses `"v1.2.3"` or `"1.2.3-beta.1"` (strips leading `v`/`V` and pre-release suffix)
-    /// with **0 heap allocations**.
+    /// Parses `"v1.2.3"` or `"1.2.3-beta.1"` (strips a single leading `v`/`V` and optional
+    /// pre-release/build suffix) with **0 heap allocations**.
+    #[inline]
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
-        let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-        let core = trimmed.split(['-', '+']).next()?;
-        let mut parts = core.split('.');
-        let major = parts.next()?.parse::<u32>().ok()?;
-        let minor = parts.next()?.parse::<u32>().ok()?;
-        let patch = parts.next().unwrap_or("0").parse::<u32>().ok()?;
+        let mut b = raw.as_bytes();
+        // Fast ASCII trim (falls back to Unicode trim only if non-ASCII bytes are at edges).
+        while let Some(&first) = b.first() {
+            if first.is_ascii_whitespace() {
+                b = &b[1..];
+            } else if first >= 0x80 {
+                b = raw.trim().as_bytes();
+                break;
+            } else {
+                break;
+            }
+        }
+        while let Some(&last) = b.last() {
+            if last.is_ascii_whitespace() {
+                b = &b[..b.len() - 1];
+            } else if last >= 0x80 {
+                b = raw.trim().as_bytes();
+                break;
+            } else {
+                break;
+            }
+        }
+
+        let mut i = 0usize;
+        if let Some(&first) = b.first()
+            && matches!(first, b'v' | b'V')
+        {
+            i = 1;
+        }
+
+        let major = parse_u32_bytes(b, &mut i)?;
+        if i >= b.len() || b[i] != b'.' {
+            return None;
+        }
+        i += 1;
+
+        let minor = parse_u32_bytes(b, &mut i)?;
+        let patch = if i < b.len() && b[i] == b'.' {
+            i += 1;
+            parse_u32_bytes(b, &mut i)?
+        } else {
+            0
+        };
+
+        if i < b.len() {
+            // Only a non-empty `-prerelease` or `+build` suffix is permitted after core version.
+            if !matches!(b[i], b'-' | b'+') || i + 1 >= b.len() {
+                return None;
+            }
+        }
+
         Some(Self {
             major,
             minor,
             patch,
         })
+    }
+}
+
+impl fmt::Display for SemVer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
     }
 }
 
@@ -106,13 +174,15 @@ impl ReleaseTransport for OfflineTransport {
 struct GitHubReleaseDto {
     tag_name: String,
     #[serde(default)]
-    name: String,
+    name: Option<String>,
     #[serde(default)]
-    html_url: String,
+    html_url: Option<String>,
     #[serde(default)]
-    body: String,
+    body: Option<String>,
     #[serde(default)]
-    published_at: String,
+    published_at: Option<String>,
+    #[serde(default)]
+    draft: bool,
 }
 
 /// Checks for updates against [`RELEASES_API_URL`] only when `opt_in_enabled` is `true`.
@@ -131,19 +201,23 @@ pub fn check_for_updates(
     let raw = transport.fetch_latest_json(RELEASES_API_URL, timeout)?;
     let dto: GitHubReleaseDto =
         serde_json::from_str(&raw).map_err(|e| UpdateError::InvalidPayload(e.to_string()))?;
+    if dto.draft {
+        return Ok(UpdateStatus::UpToDate { current });
+    }
     let latest_ver = SemVer::parse(&dto.tag_name)
         .ok_or_else(|| UpdateError::InvalidVersion(dto.tag_name.clone()))?;
 
     if latest_ver > current {
+        let name = dto.name.unwrap_or_default();
         Ok(UpdateStatus::UpdateAvailable {
             current,
             latest: ReleaseInfo {
                 version: latest_ver,
                 tag_name: dto.tag_name,
-                name: dto.name,
-                html_url: dto.html_url,
-                body: dto.body,
-                published_at: dto.published_at,
+                name,
+                html_url: dto.html_url.unwrap_or_default(),
+                body: dto.body.unwrap_or_default(),
+                published_at: dto.published_at.unwrap_or_default(),
             },
         })
     } else {
@@ -186,10 +260,7 @@ pub fn show_update_dialog(
                     .map_err(|e| e.to_string()),
             );
         }
-        ui.label(format!(
-            "Current version: {}.{}.{}",
-            current.major, current.minor, current.patch
-        ));
+        ui.label(format!("Current version: {current}"));
     });
 
     ui.separator();
@@ -204,11 +275,15 @@ pub fn show_update_dialog(
             ui.label("You are running the latest version.");
         }
         Some(Ok(UpdateStatus::UpdateAvailable { latest, .. })) => {
-            ui.strong(format!(
-                "New version available: {} ({})",
-                latest.name, latest.tag_name
-            ));
-            if !latest.html_url.is_empty() {
+            if latest.name.is_empty() || latest.name == latest.tag_name {
+                ui.strong(format!("New version available: {}", latest.tag_name));
+            } else {
+                ui.strong(format!(
+                    "New version available: {} ({})",
+                    latest.name, latest.tag_name
+                ));
+            }
+            if latest.html_url.starts_with("https://") || latest.html_url.starts_with("http://") {
                 ui.hyperlink_to("Open GitHub Release", &latest.html_url);
             }
             ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
@@ -276,5 +351,51 @@ mod tests {
             show_update_dialog(ui, &mut state, cur, &mock, &cat);
         });
         harness.run();
+    }
+
+    #[test]
+    fn semver_parse_rejects_malformed_and_github_null_fields_and_draft() {
+        // Regression: single 'v'/'V' prefix only, no extra dot parts, no '+' sign, no empty suffix.
+        assert_eq!(
+            SemVer::parse("v1.23.45-rc.1"),
+            Some(SemVer {
+                major: 1,
+                minor: 23,
+                patch: 45
+            })
+        );
+        assert_eq!(
+            SemVer::parse("V2.5"),
+            Some(SemVer {
+                major: 2,
+                minor: 5,
+                patch: 0
+            })
+        );
+        assert_eq!(SemVer::parse("vv1.2.3"), None);
+        assert_eq!(SemVer::parse("1.2.3.4"), None);
+        assert_eq!(SemVer::parse("1.+2.3"), None);
+        assert_eq!(SemVer::parse("1.2.3-"), None);
+        assert_eq!(SemVer::parse("1.2.3+"), None);
+        assert_eq!(SemVer::parse("1.2.3abc"), None);
+
+        // Regression: GitHub API returns null for name/body when unset.
+        let null_fields = MockTransport {
+            response: Ok(
+                r#"{"tag_name":"v0.4.0","name":null,"body":null,"html_url":null}"#.to_owned(),
+            ),
+        };
+        let cur = SemVer::parse("0.2.0").expect("cur");
+        let st = check_for_updates(cur, true, DEFAULT_TIMEOUT, &null_fields).expect("ok");
+        assert!(matches!(st, UpdateStatus::UpdateAvailable { .. }));
+
+        // Regression: draft releases must not be offered as updates.
+        let draft_rel = MockTransport {
+            response: Ok(r#"{"tag_name":"v9.9.9","draft":true}"#.to_owned()),
+        };
+        assert_eq!(
+            check_for_updates(cur, true, DEFAULT_TIMEOUT, &draft_rel).expect("ok"),
+            UpdateStatus::UpToDate { current: cur }
+        );
     }
 }

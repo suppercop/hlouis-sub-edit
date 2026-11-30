@@ -1,7 +1,7 @@
-//! Zero-allocation per-tick & scrub-coalescing + scaling tests for `playback`.
+//! Zero-allocation per-tick, scrub-coalescing, WSOLA stretcher & scaling tests for `playback`.
 
 use keyframes::Timecodes;
-use playback::{Clock, PlaybackConfig, PlaybackController};
+use playback::{AudioTimeStretcher, Clock, PlaybackConfig, PlaybackController, WsolaTimeStretcher};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -64,6 +64,27 @@ fn hot_path_tick_and_scrub_zero_alloc() {
     );
 }
 
+fn wsola_stretcher_zero_alloc() {
+    let mut stretcher = WsolaTimeStretcher::new(48_000, 2);
+    stretcher.set_speed(1.5);
+    let input: Vec<f32> = (0..960 * 2)
+        .map(|i| ((i as f32) * 0.05).sin() * 0.5)
+        .collect();
+    let mut output = vec![0.0f32; 480 * 2];
+
+    let before = allocs();
+    for _ in 0..50 {
+        let _ = stretcher.process(&input, &mut output);
+    }
+    let after = allocs();
+    assert_eq!(
+        after - before,
+        0,
+        "WSOLA stretcher allocated {} times during process()",
+        after - before
+    );
+}
+
 fn measure_min_ns(mut f: impl FnMut()) -> u128 {
     f();
     (0..5)
@@ -106,5 +127,6 @@ fn scaling_n_vs_2n_scrub_and_keyframe_seek() {
 #[test]
 fn zero_alloc_hot_path_and_scaling() {
     hot_path_tick_and_scrub_zero_alloc();
+    wsola_stretcher_zero_alloc();
     scaling_n_vs_2n_scrub_and_keyframe_seek();
 }

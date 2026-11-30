@@ -1,9 +1,9 @@
-//! Pure layout geometry for the classic Aegisub 3.2.2 four-panel workspace
+//! Pure layout geometry for the classic Aegisub 3.2.2 / 3.5.1 four-panel workspace
 //! (`src/frame_main.cpp` `FrameMain::SetDisplayMode`):
 //! video top-left, audio top-right, edit box under audio, subtitle grid across the bottom.
 //!
 //! Computes exact logical rectangles from window dimensions, DPI scale, view mode, splitter
-//! proportions, and detached-video state with zero heap allocations (< 50 ns per frame).
+//! proportions, and detached-video state with zero heap allocations (< 20 ns per frame).
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
@@ -36,6 +36,51 @@ pub enum ViewMode {
     AudioAndSubs,
     #[default]
     Full,
+}
+
+impl ViewMode {
+    /// Resolves a [`ViewMode`] from Aegisub `FrameMain::SetDisplayMode(video, audio)` flags.
+    #[inline]
+    #[must_use]
+    pub const fn from_panels(show_video: bool, show_audio: bool) -> Self {
+        match (show_video, show_audio) {
+            (false, false) => Self::SubsOnly,
+            (true, false) => Self::VideoAndSubs,
+            (false, true) => Self::AudioAndSubs,
+            (true, true) => Self::Full,
+        }
+    }
+
+    /// Returns `true` if the video panel is enabled in this view mode (ignoring detached state).
+    #[inline]
+    #[must_use]
+    pub const fn shows_video(self) -> bool {
+        matches!(self, Self::VideoAndSubs | Self::Full)
+    }
+
+    /// Returns `true` if the audio panel is enabled in this view mode.
+    #[inline]
+    #[must_use]
+    pub const fn shows_audio(self) -> bool {
+        matches!(self, Self::AudioAndSubs | Self::Full)
+    }
+}
+
+/// Built-in Aegisub 3.5.1 workspace layout presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WorkspacePreset {
+    /// Classic four-panel Aegisub layout (balanced video, audio, edit box, and grid).
+    Classic,
+    /// Wide audio panel for dialogue timing.
+    TimingFocus,
+    /// Large video preview for typesetting and visual tools.
+    TypesettingFocus,
+    /// Subtitles-only mode (edit box + grid, no video or audio).
+    SubsOnly,
+    /// Video + edit box + grid (audio hidden).
+    VideoAndSubs,
+    /// Audio + edit box + grid (video hidden).
+    AudioAndSubs,
 }
 
 /// DPI-independent minimum panel dimensions (logical points).
@@ -142,30 +187,78 @@ pub struct ComputedLayout {
     pub audio_edit_splitter: Option<Rect>,
 }
 
+/// Branchless clamp for finite bounds `lo <= hi`; also neutralizes `NaN` in `v` to `lo`.
+#[inline]
+fn clamp_fast(v: f32, lo: f32, hi: f32) -> f32 {
+    v.max(lo).min(hi)
+}
+
 impl LayoutState {
+    /// Builds a [`LayoutState`] for a built-in Aegisub 3.5.1 [`WorkspacePreset`].
+    #[must_use]
+    pub fn from_preset(preset: WorkspacePreset) -> Self {
+        match preset {
+            WorkspacePreset::Classic => Self::default(),
+            WorkspacePreset::TimingFocus => Self {
+                mode: ViewMode::Full,
+                top_height_ratio: 0.64,
+                video_width_ratio: 0.36,
+                audio_height_ratio: 0.62,
+                ..Self::default()
+            },
+            WorkspacePreset::TypesettingFocus => Self {
+                mode: ViewMode::Full,
+                top_height_ratio: 0.72,
+                video_width_ratio: 0.66,
+                audio_height_ratio: 0.45,
+                ..Self::default()
+            },
+            WorkspacePreset::SubsOnly => Self {
+                mode: ViewMode::SubsOnly,
+                ..Self::default()
+            },
+            WorkspacePreset::VideoAndSubs => Self {
+                mode: ViewMode::VideoAndSubs,
+                ..Self::default()
+            },
+            WorkspacePreset::AudioAndSubs => Self {
+                mode: ViewMode::AudioAndSubs,
+                ..Self::default()
+            },
+        }
+    }
+
+    /// Updates [`LayoutState::mode`] from Aegisub `SetDisplayMode(video, audio)` flags.
+    #[inline]
+    pub const fn set_display_mode(&mut self, show_video: bool, show_audio: bool) {
+        self.mode = ViewMode::from_panels(show_video, show_audio);
+    }
+
     /// Computes all panel and splitter rectangles directly in logical points (no extra DPI division).
     #[inline]
     #[must_use]
     pub fn compute_logical(&self, logical_w: f32, logical_h: f32) -> ComputedLayout {
-        self.compute(logical_w, logical_h, 1.0)
+        self.compute_scaled(logical_w.max(1.0), logical_h.max(1.0))
     }
 
     /// Computes all panel and splitter rectangles for a window of `win_w × win_h` physical pixels
     /// at `dpi_scale` (returns logical coordinates). Zero allocations.
     #[inline]
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn compute(&self, win_w: f32, win_h: f32, dpi_scale: f32) -> ComputedLayout {
-        let scale = dpi_scale.max(0.5);
-        let w = (win_w / scale).max(1.0);
-        let h = (win_h / scale).max(1.0);
-        let sp = self.mins.splitter;
+        let inv_scale = 1.0 / dpi_scale.max(0.5);
+        let w = (win_w * inv_scale).max(1.0);
+        let h = (win_h * inv_scale).max(1.0);
+        self.compute_scaled(w, h)
+    }
 
-        let show_video = matches!(self.mode, ViewMode::VideoAndSubs | ViewMode::Full)
-            && !self.detached_video.detached;
-        let show_audio = matches!(self.mode, ViewMode::AudioAndSubs | ViewMode::Full);
+    #[inline]
+    #[allow(clippy::too_many_lines)]
+    fn compute_scaled(&self, w: f32, h: f32) -> ComputedLayout {
+        let sp = self.mins.splitter.max(0.0);
+        let show_video = self.mode.shows_video() && !self.detached_video.detached;
+        let show_audio = self.mode.shows_audio();
 
-        // Minimum top height depends on which top panels are visible.
         let min_top_h = if show_audio {
             self.mins.audio_h + sp + self.mins.edit_h
         } else if show_video {
@@ -174,49 +267,33 @@ impl LayoutState {
             self.mins.edit_h
         };
         let max_top_h = (h - sp - self.mins.grid_h).max(min_top_h.min(h * 0.8));
-        let base_top_h = (h * self.top_height_ratio).clamp(min_top_h.min(max_top_h), max_top_h);
+        let lo_top_h = min_top_h.min(max_top_h);
+        let base_top_h = clamp_fast(h * self.top_height_ratio, lo_top_h, max_top_h);
         let top_h = if show_video
             && let Some((_, pref_h)) = self.preferred_video_size
-            && pref_h.is_finite()
             && pref_h > 0.0
             && pref_h < base_top_h
         {
-            pref_h.clamp(min_top_h.min(max_top_h), max_top_h)
+            clamp_fast(pref_h, lo_top_h, max_top_h)
         } else {
             base_top_h
         };
 
+        let rem_h = (h - top_h).max(0.0);
+        let h_sp = sp.min(rem_h);
         let main_h_splitter = Rect {
             x: 0.0,
             y: top_h,
             w,
-            h: sp,
+            h: h_sp,
         };
-        let grid_y = (top_h + sp).min(h);
+        let grid_y = top_h + h_sp;
         let grid = Rect {
             x: 0.0,
             y: grid_y,
             w,
             h: (h - grid_y).max(0.0),
         };
-
-        if !show_video && !show_audio {
-            // SubsOnly: edit box occupies the entire top area.
-            return ComputedLayout {
-                video: None,
-                audio: None,
-                edit_box: Rect {
-                    x: 0.0,
-                    y: 0.0,
-                    w,
-                    h: top_h,
-                },
-                grid,
-                main_h_splitter,
-                top_v_splitter: None,
-                audio_edit_splitter: None,
-            };
-        }
 
         if show_video {
             let right_min_w = if show_audio { self.mins.audio_w } else { 200.0 };
@@ -235,20 +312,21 @@ impl LayoutState {
                     _ => (w * self.video_width_ratio, self.mins.video_w),
                 },
             };
-            let vid_w = wanted_w.clamp(eff_min_vid_w.min(max_vid_w), max_vid_w);
+            let vid_w = clamp_fast(wanted_w, eff_min_vid_w.min(max_vid_w), max_vid_w);
             let video = Rect {
                 x: 0.0,
                 y: 0.0,
                 w: vid_w,
                 h: top_h,
             };
+            let v_sp = sp.min((w - vid_w).max(0.0));
             let top_v_splitter = Rect {
                 x: vid_w,
                 y: 0.0,
-                w: sp,
+                w: v_sp,
                 h: top_h,
             };
-            let rx = vid_w + sp;
+            let rx = vid_w + v_sp;
             let rw = (w - rx).max(0.0);
 
             if show_audio {
@@ -279,7 +357,7 @@ impl LayoutState {
                     audio_edit_splitter: None,
                 }
             }
-        } else {
+        } else if show_audio {
             // AudioAndSubs (or Full with detached video): audio + edit box span full width.
             let (audio, ae_split, edit_box) =
                 split_audio_and_edit(0.0, w, top_h, self.audio_height_ratio, self.mins);
@@ -292,6 +370,22 @@ impl LayoutState {
                 top_v_splitter: None,
                 audio_edit_splitter: Some(ae_split),
             }
+        } else {
+            // SubsOnly (or VideoAndSubs with detached video): edit box occupies the entire top area.
+            ComputedLayout {
+                video: None,
+                audio: None,
+                edit_box: Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w,
+                    h: top_h,
+                },
+                grid,
+                main_h_splitter,
+                top_v_splitter: None,
+                audio_edit_splitter: None,
+            }
         }
     }
 
@@ -301,18 +395,32 @@ impl LayoutState {
         if !self.detached_video.detached {
             return;
         }
-        self.detached_video.w = self
-            .detached_video
-            .w
-            .clamp(self.mins.video_w, mon.w.max(self.mins.video_w));
-        self.detached_video.h = self
-            .detached_video
-            .h
-            .clamp(self.mins.video_h, mon.h.max(self.mins.video_h));
-        let max_x = (mon.x + mon.w - self.detached_video.w).max(mon.x);
-        let max_y = (mon.y + mon.h - self.detached_video.h).max(mon.y);
-        self.detached_video.x = self.detached_video.x.clamp(mon.x, max_x);
-        self.detached_video.y = self.detached_video.y.clamp(mon.y, max_y);
+        let mon_x = if mon.x.is_finite() { mon.x } else { 0.0 };
+        let mon_y = if mon.y.is_finite() { mon.y } else { 0.0 };
+        let mon_w = if mon.w.is_finite() {
+            mon.w.max(0.0)
+        } else {
+            0.0
+        };
+        let mon_h = if mon.h.is_finite() {
+            mon.h.max(0.0)
+        } else {
+            0.0
+        };
+        self.detached_video.w = clamp_fast(
+            self.detached_video.w,
+            self.mins.video_w,
+            mon_w.max(self.mins.video_w),
+        );
+        self.detached_video.h = clamp_fast(
+            self.detached_video.h,
+            self.mins.video_h,
+            mon_h.max(self.mins.video_h),
+        );
+        let max_x = (mon_x + mon_w - self.detached_video.w).max(mon_x);
+        let max_y = (mon_y + mon_h - self.detached_video.h).max(mon_y);
+        self.detached_video.x = clamp_fast(self.detached_video.x, mon_x, max_x);
+        self.detached_video.y = clamp_fast(self.detached_video.y, mon_y, max_y);
     }
 }
 
@@ -324,22 +432,23 @@ fn split_audio_and_edit(
     audio_ratio: f32,
     mins: MinPanelSizes,
 ) -> (Rect, Rect, Rect) {
-    let sp = mins.splitter;
+    let sp = mins.splitter.max(0.0);
     let max_aud_h = (top_h - sp - mins.edit_h).max(mins.audio_h.min(top_h * 0.7));
-    let aud_h = (top_h * audio_ratio).clamp(mins.audio_h.min(max_aud_h), max_aud_h);
+    let aud_h = clamp_fast(top_h * audio_ratio, mins.audio_h.min(max_aud_h), max_aud_h);
     let audio = Rect {
         x,
         y: 0.0,
         w,
         h: aud_h,
     };
+    let ae_sp = sp.min((top_h - aud_h).max(0.0));
     let splitter = Rect {
         x,
         y: aud_h,
         w,
-        h: sp,
+        h: ae_sp,
     };
-    let ey = (aud_h + sp).min(top_h);
+    let ey = aud_h + ae_sp;
     let edit_box = Rect {
         x,
         y: ey,
@@ -435,5 +544,69 @@ mod tests {
         );
         assert!(restored.detached_video.x + restored.detached_video.w <= 1280.0);
         assert!(restored.detached_video.y + restored.detached_video.h <= 720.0);
+    }
+
+    #[test]
+    fn nan_ratios_and_tiny_windows_produce_finite_in_bounds_rects() {
+        let st = LayoutState {
+            top_height_ratio: f32::NAN,
+            video_width_ratio: f32::NAN,
+            audio_height_ratio: f32::NAN,
+            ..LayoutState::default()
+        };
+        let out = st.compute(1920.0, 1080.0, f32::NAN);
+        assert!(out.edit_box.x.is_finite() && out.edit_box.y.is_finite());
+        assert!(out.grid.y.is_finite() && out.grid.h.is_finite());
+        let vid = out.video.expect("video");
+        let aud = out.audio.expect("audio");
+        assert!(vid.w.is_finite() && aud.h.is_finite());
+
+        // Tiny window must not let splitters overflow window bounds.
+        let tiny = LayoutState::default().compute_logical(2.0, 2.0);
+        assert!(tiny.main_h_splitter.y + tiny.main_h_splitter.h <= 2.001);
+        assert!(tiny.grid.y + tiny.grid.h <= 2.001);
+        if let Some(ae) = tiny.audio_edit_splitter {
+            assert!(ae.y + ae.h <= tiny.main_h_splitter.y + 0.001);
+        }
+
+        // Detached video with NaN coordinates is sanitized inside monitor bounds.
+        let mut det = LayoutState {
+            detached_video: DetachedVideoState {
+                detached: true,
+                x: f32::NAN,
+                y: f32::NAN,
+                w: f32::NAN,
+                h: f32::NAN,
+            },
+            ..LayoutState::default()
+        };
+        det.clamp_detached_to_monitor(Rect {
+            x: 10.0,
+            y: 20.0,
+            w: 1280.0,
+            h: 720.0,
+        });
+        assert!(det.detached_video.x.is_finite() && det.detached_video.y.is_finite());
+        assert!(det.detached_video.w.is_finite() && det.detached_video.h.is_finite());
+        assert!(det.detached_video.x >= 10.0 && det.detached_video.y >= 20.0);
+    }
+
+    #[test]
+    fn workspace_presets_and_display_mode_flags() {
+        let mut st = LayoutState::from_preset(WorkspacePreset::TimingFocus);
+        assert_eq!(st.mode, ViewMode::Full);
+        assert!(st.video_width_ratio < LayoutState::default().video_width_ratio);
+
+        let ts = LayoutState::from_preset(WorkspacePreset::TypesettingFocus);
+        assert!(ts.video_width_ratio > LayoutState::default().video_width_ratio);
+
+        st.set_display_mode(true, false);
+        assert_eq!(st.mode, ViewMode::VideoAndSubs);
+        assert!(st.mode.shows_video() && !st.mode.shows_audio());
+
+        st.set_display_mode(false, true);
+        assert_eq!(st.mode, ViewMode::AudioAndSubs);
+        let out = st.compute_logical(1280.0, 720.0);
+        assert!(out.video.is_none() && out.audio.is_some());
     }
 }

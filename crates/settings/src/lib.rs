@@ -1,7 +1,8 @@
 //! Typed application preferences model covering Aegisub 3.5.1 preference pages plus
 //! `hlouis-sub-edit` additions (theme / Eye Comfort strength & schedule, performance overlay,
-//! layout), with JSON schema versioning/migrations, validation & clamping, unknown-key
-//! preservation, `aegisub-config` import, and key-based change notifications.
+//! layout, playback speed, and 10-band audio equalizer), with JSON schema versioning/migrations,
+//! validation & clamping, unknown-key preservation, `aegisub-config` import, and key-based
+//! change notifications.
 //!
 //! Mirrors Aegisub `src/preferences.cpp` and `src/libresrc/default_config.json`.
 
@@ -14,11 +15,70 @@ use serde_json::{Map, Value};
 use std::collections::HashMap;
 use thiserror::Error;
 
+mod fast_load;
 mod persistence;
 pub use persistence::merge_settings_file;
 
 /// Current JSON schema version for `settings.json`.
 pub const CURRENT_SCHEMA_VERSION: u32 = 3;
+
+/// Supported discrete playback speed multipliers (`0.5x` .. `2.0x`).
+pub const PLAYBACK_SPEED_STEPS: [f64; 6] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+
+/// Minimum equalizer band gain in decibels.
+pub const AUDIO_EQ_MIN_DB: f32 = -12.0;
+/// Maximum equalizer band gain in decibels.
+pub const AUDIO_EQ_MAX_DB: f32 = 12.0;
+
+/// Snaps `speed` to the nearest allowed playback speed step in [`PLAYBACK_SPEED_STEPS`].
+/// Non-finite values fall back to `1.0`.
+#[must_use]
+pub fn snap_playback_speed(speed: f64) -> f64 {
+    if !speed.is_finite() {
+        return 1.0;
+    }
+    let mut best = PLAYBACK_SPEED_STEPS[0];
+    let mut best_dist = (speed - best).abs();
+    for &step in &PLAYBACK_SPEED_STEPS[1..] {
+        let dist = (speed - step).abs();
+        if dist < best_dist {
+            best = step;
+            best_dist = dist;
+        }
+    }
+    best
+}
+
+/// Steps playback speed up by one discrete step (clamped at `2.0`).
+#[must_use]
+pub fn step_playback_speed_up(speed: f64) -> f64 {
+    let snapped = snap_playback_speed(speed);
+    for &step in &PLAYBACK_SPEED_STEPS {
+        if step > snapped + 1e-6 {
+            return step;
+        }
+    }
+    PLAYBACK_SPEED_STEPS[PLAYBACK_SPEED_STEPS.len() - 1]
+}
+
+/// Steps playback speed down by one discrete step (clamped at `0.5`).
+#[must_use]
+pub fn step_playback_speed_down(speed: f64) -> f64 {
+    let snapped = snap_playback_speed(speed);
+    for &step in PLAYBACK_SPEED_STEPS.iter().rev() {
+        if step < snapped - 1e-6 {
+            return step;
+        }
+    }
+    PLAYBACK_SPEED_STEPS[0]
+}
+
+/// User-saved 10-band graphic equalizer profile.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioEqProfile {
+    pub name: String,
+    pub bands_db: [f32; 10],
+}
 
 /// Errors returned by `settings`.
 #[derive(Debug, Error)]
@@ -328,7 +388,6 @@ impl Default for PathsPrefs {
     }
 }
 
-/// Advanced preference page.
 /// Spell-checker preferences (enabled toggle, default language, user dictionary, custom dict folder).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -356,6 +415,7 @@ impl Default for SpellcheckPrefs {
     }
 }
 
+/// Advanced preference page.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AdvancedPrefs {
@@ -467,6 +527,16 @@ pub struct AppSettings {
     pub ui_state: UiStatePrefs,
     /// Unknown top-level fields from newer/custom versions preserved verbatim on save.
     pub unknown: Map<String, Value>,
+    /// Playback speed multiplier (`0.5 / 0.75 / 1.0 / 1.25 / 1.5 / 2.0`, default `1.0`).
+    pub playback_speed: f64,
+    /// Whether the 10-band audio equalizer is enabled (default `false`).
+    pub audio_eq_enabled: bool,
+    /// Active audio equalizer preset or profile name (default `"flat"`).
+    pub audio_eq_active_preset: String,
+    /// Per-band audio equalizer gains in dB (`[-12.0, +12.0]`, default all `0.0`).
+    pub audio_eq_bands_db: [f32; 10],
+    /// User-saved audio equalizer profiles (default empty).
+    pub audio_eq_profiles: Vec<AudioEqProfile>,
 }
 
 impl<'de> Deserialize<'de> for AppSettings {
@@ -496,6 +566,11 @@ impl<'de> Deserialize<'de> for AppSettings {
                 let mut spellcheck: Option<SpellcheckPrefs> = None;
                 let mut advanced: Option<AdvancedPrefs> = None;
                 let mut ui_state: Option<UiStatePrefs> = None;
+                let mut playback_speed: Option<f64> = None;
+                let mut audio_eq_enabled: Option<bool> = None;
+                let mut audio_eq_active_preset: Option<String> = None;
+                let mut audio_eq_bands_db: Option<[f32; 10]> = None;
+                let mut audio_eq_profiles: Option<Vec<AudioEqProfile>> = None;
                 let mut unknown = Map::new();
 
                 while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
@@ -512,6 +587,13 @@ impl<'de> Deserialize<'de> for AppSettings {
                         "spellcheck" => spellcheck = Some(map.next_value()?),
                         "advanced" => advanced = Some(map.next_value()?),
                         "ui_state" => ui_state = Some(map.next_value()?),
+                        "playback_speed" => playback_speed = Some(map.next_value()?),
+                        "audio_eq_enabled" => audio_eq_enabled = Some(map.next_value()?),
+                        "audio_eq_active_preset" => {
+                            audio_eq_active_preset = Some(map.next_value()?);
+                        }
+                        "audio_eq_bands_db" => audio_eq_bands_db = Some(map.next_value()?),
+                        "audio_eq_profiles" => audio_eq_profiles = Some(map.next_value()?),
                         _ => {
                             let val: Value = map.next_value()?;
                             unknown.insert(key.into_owned(), val);
@@ -532,6 +614,12 @@ impl<'de> Deserialize<'de> for AppSettings {
                     advanced: advanced.unwrap_or_default(),
                     ui_state: ui_state.unwrap_or_default(),
                     unknown,
+                    playback_speed: playback_speed.unwrap_or(1.0),
+                    audio_eq_enabled: audio_eq_enabled.unwrap_or(false),
+                    audio_eq_active_preset: audio_eq_active_preset
+                        .unwrap_or_else(|| "flat".to_owned()),
+                    audio_eq_bands_db: audio_eq_bands_db.unwrap_or([0.0; 10]),
+                    audio_eq_profiles: audio_eq_profiles.unwrap_or_default(),
                 })
             }
         }
@@ -543,7 +631,7 @@ impl<'de> Deserialize<'de> for AppSettings {
 impl Serialize for AppSettings {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap as _;
-        let mut map = serializer.serialize_map(Some(12 + self.unknown.len()))?;
+        let mut map = serializer.serialize_map(Some(17 + self.unknown.len()))?;
         map.serialize_entry("schema_version", &self.schema_version)?;
         map.serialize_entry("general", &self.general)?;
         map.serialize_entry("appearance", &self.appearance)?;
@@ -556,6 +644,11 @@ impl Serialize for AppSettings {
         map.serialize_entry("spellcheck", &self.spellcheck)?;
         map.serialize_entry("advanced", &self.advanced)?;
         map.serialize_entry("ui_state", &self.ui_state)?;
+        map.serialize_entry("playback_speed", &self.playback_speed)?;
+        map.serialize_entry("audio_eq_enabled", &self.audio_eq_enabled)?;
+        map.serialize_entry("audio_eq_active_preset", &self.audio_eq_active_preset)?;
+        map.serialize_entry("audio_eq_bands_db", &self.audio_eq_bands_db)?;
+        map.serialize_entry("audio_eq_profiles", &self.audio_eq_profiles)?;
         for (k, v) in &self.unknown {
             map.serialize_entry(k, v)?;
         }
@@ -579,6 +672,11 @@ impl Default for AppSettings {
             advanced: AdvancedPrefs::default(),
             ui_state: UiStatePrefs::default(),
             unknown: Map::new(),
+            playback_speed: 1.0,
+            audio_eq_enabled: false,
+            audio_eq_active_preset: "flat".to_owned(),
+            audio_eq_bands_db: [0.0; 10],
+            audio_eq_profiles: Vec::new(),
         }
     }
 }
@@ -608,7 +706,7 @@ fn diff_json(
     }
 }
 
-const DEFAULT_UI_STATE_JSON: &str = concat!(
+pub(crate) const DEFAULT_UI_STATE_JSON: &str = concat!(
     ",\n  \"ui_state\": {\n",
     "    \"audio_h_zoom_ms_per_px\": 5.0,\n",
     "    \"audio_v_zoom\": 1.0,\n",
@@ -641,6 +739,194 @@ const DEFAULT_UI_STATE_JSON: &str = concat!(
     "    \"export_strip_comments\": false,\n",
     "    \"recent_video_for_sub\": {}\n",
     "  }"
+);
+
+pub(crate) const DEFAULT_WAVE2_TAIL_JSON: &str = concat!(
+    ",\n  \"playback_speed\": 1.0,\n",
+    "  \"audio_eq_enabled\": false,\n",
+    "  \"audio_eq_active_preset\": \"flat\",\n",
+    "  \"audio_eq_bands_db\": [\n",
+    "    0.0,\n",
+    "    0.0,\n",
+    "    0.0,\n",
+    "    0.0,\n",
+    "    0.0,\n",
+    "    0.0,\n",
+    "    0.0,\n",
+    "    0.0,\n",
+    "    0.0,\n",
+    "    0.0\n",
+    "  ],\n",
+    "  \"audio_eq_profiles\": []"
+);
+
+pub(crate) const DEFAULT_SETTINGS_JSON: &str = concat!(
+    "{\n",
+    "  \"schema_version\": 3,\n",
+    "  \"general\": {\n",
+    "    \"language\": \"en_US\",\n",
+    "    \"check_for_updates\": true,\n",
+    "    \"max_recent_files\": 16,\n",
+    "    \"undo_levels\": 200,\n",
+    "    \"undo_memory_mb\": 256,\n",
+    "    \"save_on_close\": true\n",
+    "  },\n",
+    "  \"appearance\": {\n",
+    "    \"theme_mode\": \"System\",\n",
+    "    \"eye_comfort_strength\": 60,\n",
+    "    \"eye_comfort_schedule_enabled\": false,\n",
+    "    \"eye_comfort_from_min\": 1200,\n",
+    "    \"eye_comfort_to_min\": 360,\n",
+    "    \"show_performance_overlay\": false,\n",
+    "    \"grid_font_face\": \"Tahoma\",\n",
+    "    \"grid_font_size\": 9,\n",
+    "    \"edit_box_font_face\": \"Consolas\",\n",
+    "    \"edit_box_font_size\": 11\n",
+    "  },\n",
+    "  \"interface\": {\n",
+    "    \"show_toolbar\": true,\n",
+    "    \"show_video\": true,\n",
+    "    \"show_audio\": true,\n",
+    "    \"hide_overrides_mode\": 1,\n",
+    "    \"hidden_tag_marker\": \"AegisubCircle\",\n",
+    "    \"hide_karaoke_only_markers\": false,\n",
+    "    \"show_col_layer\": true,\n",
+    "    \"show_col_actor\": true,\n",
+    "    \"show_col_effect\": true,\n",
+    "    \"show_col_margins\": true,\n",
+    "    \"show_col_cps\": true,\n",
+    "    \"grid_header_color\": [\n",
+    "      165,\n",
+    "      207,\n",
+    "      231,\n",
+    "      255\n",
+    "    ],\n",
+    "    \"grid_line_num_color\": [\n",
+    "      196,\n",
+    "      236,\n",
+    "      201,\n",
+    "      255\n",
+    "    ]\n",
+    "  },\n",
+    "  \"audio\": {\n",
+    "    \"provider\": \"FFmpegSource\",\n",
+    "    \"spectrum\": true,\n",
+    "    \"spectrum_quality\": 1,\n",
+    "    \"spectrum_freq_scale\": 0,\n",
+    "    \"spectrum_cutoff\": 0,\n",
+    "    \"medusa_hotkeys\": false,\n",
+    "    \"auto_focus\": true,\n",
+    "    \"auto_commit\": true,\n",
+    "    \"lead_in_ms\": 200,\n",
+    "    \"lead_out_ms\": 300,\n",
+    "    \"cache_ram_mb\": 512,\n",
+    "    \"auto_snap_keyframes\": true,\n",
+    "    \"snap_to_lines\": true,\n",
+    "    \"snap_distance_px\": 10,\n",
+    "    \"smart_timing\": true\n",
+    "  },\n",
+    "  \"video\": {\n",
+    "    \"provider\": \"FFmpegSource\",\n",
+    "    \"subtitle_provider\": \"libass\",\n",
+    "    \"default_zoom_idx\": 7,\n",
+    "    \"fast_jump_step\": 10,\n",
+    "    \"check_script_res\": 2,\n",
+    "    \"detached_video\": false,\n",
+    "    \"detached_video_x\": 80,\n",
+    "    \"detached_video_y\": 80,\n",
+    "    \"detached_video_w\": 854,\n",
+    "    \"detached_video_h\": 480,\n",
+    "    \"idle_preindex_siblings\": false,\n",
+    "    \"index_cache_max_mb\": 2048,\n",
+    "    \"scene_detection\": false,\n",
+    "    \"frame_cache_max_mb\": 256\n",
+    "  },\n",
+    "  \"timing\": {\n",
+    "    \"default_duration_ms\": 2000,\n",
+    "    \"enable_lead_in\": true,\n",
+    "    \"enable_lead_out\": true,\n",
+    "    \"enable_adjacent\": true,\n",
+    "    \"enable_keyframe\": true,\n",
+    "    \"adjacent_threshold_ms\": 300,\n",
+    "    \"adjacent_bias\": 1.0,\n",
+    "    \"key_start_before\": 6,\n",
+    "    \"key_start_after\": 5,\n",
+    "    \"key_end_before\": 15,\n",
+    "    \"key_end_after\": 10\n",
+    "  },\n",
+    "  \"autosave\": {\n",
+    "    \"enabled\": true,\n",
+    "    \"interval_seconds\": 60,\n",
+    "    \"on_every_change\": false,\n",
+    "    \"backup_enabled\": true,\n",
+    "    \"keep_count\": 10\n",
+    "  },\n",
+    "  \"paths\": {\n",
+    "    \"autosave_dir\": \"?user/autosave\",\n",
+    "    \"autobackup_dir\": \"?user/autoback\",\n",
+    "    \"styles_catalog_dir\": \"?user/catalog\"\n",
+    "  },\n",
+    "  \"spellcheck\": {\n",
+    "    \"enabled\": true,\n",
+    "    \"language\": \"auto\",\n",
+    "    \"tone_style\": \"traditional\",\n",
+    "    \"dict_dir\": null,\n",
+    "    \"user_dictionary\": []\n",
+    "  },\n",
+    "  \"advanced\": {\n",
+    "    \"worker_threads\": 0,\n",
+    "    \"hardware_decode\": true,\n",
+    "    \"log_max_entries\": 10000\n",
+    "  },\n",
+    "  \"ui_state\": {\n",
+    "    \"audio_h_zoom_ms_per_px\": 5.0,\n",
+    "    \"audio_v_zoom\": 1.0,\n",
+    "    \"audio_volume\": 1.0,\n",
+    "    \"audio_spectrum_mode\": true,\n",
+    "    \"top_height_ratio\": 0.62,\n",
+    "    \"video_width_ratio\": 0.52,\n",
+    "    \"audio_height_ratio\": 0.52,\n",
+    "    \"video_zoom_fit\": true,\n",
+    "    \"video_zoom_tenths\": 1000,\n",
+    "    \"window_width\": null,\n",
+    "    \"window_height\": null,\n",
+    "    \"window_x\": null,\n",
+    "    \"window_y\": null,\n",
+    "    \"window_maximized\": false,\n",
+    "    \"dialogs_json\": null,\n",
+    "    \"sort_key\": \"Start\",\n",
+    "    \"sort_reverse\": false,\n",
+    "    \"sort_selected_only\": false,\n",
+    "    \"export_format\": \"Ass\",\n",
+    "    \"export_fps_enabled\": false,\n",
+    "    \"export_fps_mode\": \"CfrToCfr\",\n",
+    "    \"export_input_fps\": 23.976023976023978,\n",
+    "    \"export_output_fps\": 25.0,\n",
+    "    \"export_fps_reverse\": false,\n",
+    "    \"export_clean_enabled\": true,\n",
+    "    \"export_strip_garbage\": true,\n",
+    "    \"export_strip_extra_info\": true,\n",
+    "    \"export_strip_unused_styles\": false,\n",
+    "    \"export_strip_comments\": false,\n",
+    "    \"recent_video_for_sub\": {}\n",
+    "  },\n",
+    "  \"playback_speed\": 1.0,\n",
+    "  \"audio_eq_enabled\": false,\n",
+    "  \"audio_eq_active_preset\": \"flat\",\n",
+    "  \"audio_eq_bands_db\": [\n",
+    "    0.0,\n",
+    "    0.0,\n",
+    "    0.0,\n",
+    "    0.0,\n",
+    "    0.0,\n",
+    "    0.0,\n",
+    "    0.0,\n",
+    "    0.0,\n",
+    "    0.0,\n",
+    "    0.0\n",
+    "  ],\n",
+    "  \"audio_eq_profiles\": []\n",
+    "}"
 );
 
 #[inline]
@@ -678,1852 +964,90 @@ fn is_default_ui_state(u: &UiStatePrefs) -> bool {
         && u.recent_video_for_sub.is_empty()
 }
 
-/// Zero-buffering byte-slice fast path for `AppSettings::load_json`.
-/// Returns `None` on any backslash escape, unknown key, or unusual syntax so the caller falls
-/// back to `serde_json::from_str` with 100% identical semantics and error reporting.
-mod fast_load {
-    use super::{
-        AdvancedPrefs, AppSettings, AppearancePrefs, AudioPrefs, AutosavePrefs,
-        CURRENT_SCHEMA_VERSION, GeneralPrefs, HiddenTagMarker, InterfacePrefs, PathsPrefs,
-        SpellcheckPrefs, ThemeMode, TimingPrefs, UiStatePrefs, VideoPrefs,
-    };
-    use serde_json::Map;
-    use std::collections::BTreeMap;
+#[inline]
+fn is_default_wave2_tail(s: &AppSettings) -> bool {
+    s.playback_speed.to_bits() == 1.0_f64.to_bits()
+        && !s.audio_eq_enabled
+        && s.audio_eq_active_preset == "flat"
+        && s.audio_eq_bands_db
+            .iter()
+            .all(|v| v.to_bits() == 0.0_f32.to_bits())
+        && s.audio_eq_profiles.is_empty()
+}
 
-    struct Scanner<'a> {
-        src: &'a str,
-        b: &'a [u8],
-        pos: usize,
-    }
-
-    impl<'a> Scanner<'a> {
-        #[inline]
-        const fn new(s: &'a str) -> Self {
-            Self {
-                src: s,
-                b: s.as_bytes(),
-                pos: 0,
-            }
-        }
-
-        #[inline]
-        fn skip_ws(&mut self) {
-            let b = self.b;
-            let mut p = self.pos;
-            while p < b.len() {
-                let c = b[p];
-                if c == b' ' || c == b'\n' || c == b'\r' || c == b'\t' {
-                    p += 1;
-                } else {
-                    break;
-                }
-            }
-            self.pos = p;
-        }
-
-        #[inline]
-        fn eat(&mut self, ch: u8) -> bool {
-            self.skip_ws();
-            if self.pos < self.b.len() && self.b[self.pos] == ch {
-                self.pos += 1;
-                true
-            } else {
-                false
-            }
-        }
-
-        #[inline]
-        fn peek(&mut self) -> Option<u8> {
-            self.skip_ws();
-            self.b.get(self.pos).copied()
-        }
-
-        /// Single-pass plain unescaped JSON string slice (returns `None` on `\` or control chars).
-        #[inline]
-        fn str_slice(&mut self) -> Option<&'a str> {
-            self.skip_ws();
-            let b = self.b;
-            let mut p = self.pos;
-            if p >= b.len() || b[p] != b'"' {
-                return None;
-            }
-            p += 1;
-            let start = p;
-            while p < b.len() {
-                let c = b[p];
-                if c == b'"' {
-                    self.pos = p + 1;
-                    return Some(&self.src[start..p]);
-                }
-                if c == b'\\' || c < 0x20 {
-                    return None;
-                }
-                p += 1;
-            }
-            None
-        }
-
-        #[inline]
-        fn set_string(&mut self, dst: &mut String) -> Option<()> {
-            let s = self.str_slice()?;
-            s.clone_into(dst);
-            Some(())
-        }
-
-        #[inline]
-        fn parse_opt_string(&mut self, dst: &mut Option<String>) -> Option<()> {
-            self.skip_ws();
-            let rest = self.b.get(self.pos..)?;
-            if rest.len() >= 4 && &rest[..4] == b"null" {
-                self.pos += 4;
-                *dst = None;
-                return Some(());
-            }
-            *dst = Some(self.str_slice()?.to_owned());
-            Some(())
-        }
-
-        #[inline]
-        fn bool_val(&mut self) -> Option<bool> {
-            self.skip_ws();
-            let rest = self.b.get(self.pos..)?;
-            match *rest.first()? {
-                b't' if rest.len() >= 4 && &rest[..4] == b"true" => {
-                    self.pos += 4;
-                    Some(true)
-                }
-                b'f' if rest.len() >= 5 && &rest[..5] == b"false" => {
-                    self.pos += 5;
-                    Some(false)
-                }
-                _ => None,
-            }
-        }
-
-        #[inline]
-        fn u64_val(&mut self) -> Option<u64> {
-            self.skip_ws();
-            self.u64_val_no_ws()
-        }
-
-        #[inline]
-        fn u64_val_no_ws(&mut self) -> Option<u64> {
-            let b = self.b;
-            let mut p = self.pos;
-            if p >= b.len() {
-                return None;
-            }
-            let d0 = b[p].wrapping_sub(b'0');
-            if d0 >= 10 {
-                return None;
-            }
-            let mut v = u64::from(d0);
-            p += 1;
-            // RFC 8259 forbids leading zeros on multi-digit integers.
-            if d0 == 0 && p < b.len() && b[p].is_ascii_digit() {
-                return None;
-            }
-            while p < b.len() {
-                let d = b[p].wrapping_sub(b'0');
-                if d >= 10 {
-                    break;
-                }
-                v = v.checked_mul(10)?.checked_add(u64::from(d))?;
-                p += 1;
-            }
-            self.pos = p;
-            Some(v)
-        }
-
-        #[inline]
-        fn i64_val(&mut self) -> Option<i64> {
-            self.skip_ws();
-            let neg = if self.pos < self.b.len() && self.b[self.pos] == b'-' {
-                self.pos += 1;
-                true
-            } else {
-                false
-            };
-            let u = self.u64_val_no_ws()?;
-            if neg {
-                i64::try_from(u).ok().and_then(i64::checked_neg)
-            } else {
-                i64::try_from(u).ok()
-            }
-        }
-
-        #[inline]
-        fn json_number_slice(&mut self) -> Option<&'a str> {
-            self.skip_ws();
-            let b = self.b;
-            let start = self.pos;
-            let mut p = start;
-            if p < b.len() && b[p] == b'-' {
-                p += 1;
-            }
-            if p >= b.len() {
-                return None;
-            }
-            match b[p] {
-                b'0' => {
-                    p += 1;
-                    if p < b.len() && b[p].is_ascii_digit() {
-                        return None;
-                    }
-                }
-                b'1'..=b'9' => {
-                    p += 1;
-                    while p < b.len() && b[p].is_ascii_digit() {
-                        p += 1;
-                    }
-                }
-                _ => return None,
-            }
-            if p < b.len() && b[p] == b'.' {
-                p += 1;
-                let frac_start = p;
-                while p < b.len() && b[p].is_ascii_digit() {
-                    p += 1;
-                }
-                if p == frac_start {
-                    return None;
-                }
-            }
-            if p < b.len() && (b[p] == b'e' || b[p] == b'E') {
-                p += 1;
-                if p < b.len() && (b[p] == b'+' || b[p] == b'-') {
-                    p += 1;
-                }
-                let exp_start = p;
-                while p < b.len() && b[p].is_ascii_digit() {
-                    p += 1;
-                }
-                if p == exp_start {
-                    return None;
-                }
-            }
-            self.pos = p;
-            Some(&self.src[start..p])
-        }
-
-        #[inline]
-        fn f64_val(&mut self) -> Option<f64> {
-            let s = self.json_number_slice()?;
-            if s == "1.0" {
-                return Some(1.0);
-            }
-            if s == "0.0" {
-                return Some(0.0);
-            }
-            s.parse::<f64>().ok().filter(|v| v.is_finite())
-        }
-
-        #[inline]
-        fn f32_val(&mut self) -> Option<f32> {
-            let s = self.json_number_slice()?;
-            if s == "1.0" {
-                return Some(1.0);
-            }
-            if s == "0.0" {
-                return Some(0.0);
-            }
-            s.parse::<f32>().ok().filter(|v| v.is_finite())
-        }
-
-        #[inline]
-        fn parse_opt_f32(&mut self, dst: &mut Option<f32>) -> Option<()> {
-            self.skip_ws();
-            let rest = self.b.get(self.pos..)?;
-            if rest.len() >= 4 && &rest[..4] == b"null" {
-                self.pos += 4;
-                *dst = None;
-                return Some(());
-            }
-            *dst = Some(self.f32_val()?);
-            Some(())
-        }
-
-        fn parse_string_map(&mut self, dst: &mut BTreeMap<String, String>) -> Option<()> {
-            dst.clear();
-            self.object(|k, s| {
-                let v = s.str_slice()?;
-                dst.insert(k.to_owned(), v.to_owned());
-                Some(())
-            })
-        }
-
-        fn parse_opt_rgba(&mut self, dst: &mut Option<[u8; 4]>) -> Option<()> {
-            self.skip_ws();
-            let rest = self.b.get(self.pos..)?;
-            if rest.len() >= 4 && &rest[..4] == b"null" {
-                self.pos += 4;
-                *dst = None;
-                return Some(());
-            }
-            if !self.eat(b'[') {
-                return None;
-            }
-            let r = u8::try_from(self.u64_val()?).ok()?;
-            if !self.eat(b',') {
-                return None;
-            }
-            let g = u8::try_from(self.u64_val()?).ok()?;
-            if !self.eat(b',') {
-                return None;
-            }
-            let b = u8::try_from(self.u64_val()?).ok()?;
-            if !self.eat(b',') {
-                return None;
-            }
-            let a = u8::try_from(self.u64_val()?).ok()?;
-            if !self.eat(b']') {
-                return None;
-            }
-            *dst = Some([r, g, b, a]);
-            Some(())
-        }
-
-        fn parse_string_vec(&mut self, dst: &mut Vec<String>) -> Option<()> {
-            if !self.eat(b'[') {
-                return None;
-            }
-            dst.clear();
-            if self.eat(b']') {
-                return Some(());
-            }
-            loop {
-                dst.push(self.str_slice()?.to_owned());
-                self.skip_ws();
-                let c = *self.b.get(self.pos)?;
-                self.pos += 1;
-                if c == b',' {
-                    continue;
-                }
-                if c == b']' {
-                    return Some(());
-                }
-                return None;
-            }
-        }
-
-        #[inline]
-        fn object(
-            &mut self,
-            mut on_field: impl FnMut(&str, &mut Self) -> Option<()>,
-        ) -> Option<()> {
-            if !self.eat(b'{') {
-                return None;
-            }
-            if self.eat(b'}') {
-                return Some(());
-            }
-            loop {
-                let key = self.str_slice()?;
-                if !self.eat(b':') {
-                    return None;
-                }
-                on_field(key, self)?;
-                self.skip_ws();
-                let c = *self.b.get(self.pos)?;
-                self.pos += 1;
-                if c == b',' {
-                    continue;
-                }
-                if c == b'}' {
-                    return Some(());
-                }
-                return None;
-            }
-        }
-    }
-
-    #[inline]
-    fn mark_seen(seen: &mut u32, bit: u32) -> Option<()> {
-        let mask = 1u32 << bit;
-        if *seen & mask != 0 {
-            return None;
-        }
-        *seen |= mask;
-        Some(())
-    }
-
-    fn parse_general(sc: &mut Scanner<'_>, dst: &mut GeneralPrefs) -> Option<()> {
-        let mut seen = 0u32;
-        let mut has_lang = false;
-        sc.object(|k, s| {
-            match k {
-                "language" => {
-                    mark_seen(&mut seen, 0)?;
-                    s.set_string(&mut dst.language)?;
-                    has_lang = true;
-                }
-                "check_for_updates" => {
-                    mark_seen(&mut seen, 1)?;
-                    dst.check_for_updates = s.bool_val()?;
-                }
-                "max_recent_files" => {
-                    mark_seen(&mut seen, 2)?;
-                    dst.max_recent_files = u32::try_from(s.u64_val()?).ok()?;
-                }
-                "undo_levels" => {
-                    mark_seen(&mut seen, 3)?;
-                    dst.undo_levels = u32::try_from(s.u64_val()?).ok()?;
-                }
-                "undo_memory_mb" => {
-                    mark_seen(&mut seen, 4)?;
-                    dst.undo_memory_mb = u32::try_from(s.u64_val()?).ok()?;
-                }
-                "save_on_close" => {
-                    mark_seen(&mut seen, 5)?;
-                    dst.save_on_close = s.bool_val()?;
-                }
-                _ => return None,
-            }
-            Some(())
-        })?;
-        if !has_lang {
-            "en_US".clone_into(&mut dst.language);
-        }
-        Some(())
-    }
-
-    fn parse_appearance(sc: &mut Scanner<'_>, dst: &mut AppearancePrefs) -> Option<()> {
-        let mut seen = 0u32;
-        let mut has_grid_font = false;
-        let mut has_edit_font = false;
-        sc.object(|k, s| {
-            match k {
-                "theme_mode" => {
-                    mark_seen(&mut seen, 0)?;
-                    dst.theme_mode = match s.str_slice()? {
-                        "System" => ThemeMode::System,
-                        "Light" => ThemeMode::Light,
-                        "Dark" => ThemeMode::Dark,
-                        "EyeComfortLight" => ThemeMode::EyeComfortLight,
-                        "EyeComfortDark" => ThemeMode::EyeComfortDark,
-                        _ => return None,
-                    };
-                }
-                "eye_comfort_strength" => {
-                    mark_seen(&mut seen, 1)?;
-                    dst.eye_comfort_strength = u8::try_from(s.u64_val()?).ok()?;
-                }
-                "eye_comfort_schedule_enabled" => {
-                    mark_seen(&mut seen, 2)?;
-                    dst.eye_comfort_schedule_enabled = s.bool_val()?;
-                }
-                "eye_comfort_from_min" => {
-                    mark_seen(&mut seen, 3)?;
-                    dst.eye_comfort_from_min = u16::try_from(s.u64_val()?).ok()?;
-                }
-                "eye_comfort_to_min" => {
-                    mark_seen(&mut seen, 4)?;
-                    dst.eye_comfort_to_min = u16::try_from(s.u64_val()?).ok()?;
-                }
-                "show_performance_overlay" => {
-                    mark_seen(&mut seen, 5)?;
-                    dst.show_performance_overlay = s.bool_val()?;
-                }
-                "grid_font_face" => {
-                    mark_seen(&mut seen, 6)?;
-                    s.set_string(&mut dst.grid_font_face)?;
-                    has_grid_font = true;
-                }
-                "grid_font_size" => {
-                    mark_seen(&mut seen, 7)?;
-                    dst.grid_font_size = u32::try_from(s.u64_val()?).ok()?;
-                }
-                "edit_box_font_face" => {
-                    mark_seen(&mut seen, 8)?;
-                    s.set_string(&mut dst.edit_box_font_face)?;
-                    has_edit_font = true;
-                }
-                "edit_box_font_size" => {
-                    mark_seen(&mut seen, 9)?;
-                    dst.edit_box_font_size = u32::try_from(s.u64_val()?).ok()?;
-                }
-                _ => return None,
-            }
-            Some(())
-        })?;
-        if !has_grid_font {
-            "Tahoma".clone_into(&mut dst.grid_font_face);
-        }
-        if !has_edit_font {
-            "Consolas".clone_into(&mut dst.edit_box_font_face);
-        }
-        Some(())
-    }
-
-    fn parse_interface(sc: &mut Scanner<'_>, dst: &mut InterfacePrefs) -> Option<()> {
-        let mut seen = 0u32;
-        sc.object(|k, s| {
-            match k {
-                "show_toolbar" => {
-                    mark_seen(&mut seen, 0)?;
-                    dst.show_toolbar = s.bool_val()?;
-                }
-                "show_video" => {
-                    mark_seen(&mut seen, 1)?;
-                    dst.show_video = s.bool_val()?;
-                }
-                "show_audio" => {
-                    mark_seen(&mut seen, 2)?;
-                    dst.show_audio = s.bool_val()?;
-                }
-                "hide_overrides_mode" => {
-                    mark_seen(&mut seen, 3)?;
-                    dst.hide_overrides_mode = u8::try_from(s.u64_val()?).ok()?;
-                }
-                "hidden_tag_marker" => {
-                    mark_seen(&mut seen, 4)?;
-                    dst.hidden_tag_marker = match s.str_slice()? {
-                        "AegisubCircle" => HiddenTagMarker::AegisubCircle,
-                        "SmallDot" => HiddenTagMarker::SmallDot,
-                        "AegisubSun" => HiddenTagMarker::AegisubSun,
-                        "None" => HiddenTagMarker::None,
-                        _ => return None,
-                    };
-                }
-                "hide_karaoke_only_markers" => {
-                    mark_seen(&mut seen, 5)?;
-                    dst.hide_karaoke_only_markers = s.bool_val()?;
-                }
-                "show_col_layer" => {
-                    mark_seen(&mut seen, 6)?;
-                    dst.show_col_layer = s.bool_val()?;
-                }
-                "show_col_actor" => {
-                    mark_seen(&mut seen, 7)?;
-                    dst.show_col_actor = s.bool_val()?;
-                }
-                "show_col_effect" => {
-                    mark_seen(&mut seen, 8)?;
-                    dst.show_col_effect = s.bool_val()?;
-                }
-                "show_col_margins" => {
-                    mark_seen(&mut seen, 9)?;
-                    dst.show_col_margins = s.bool_val()?;
-                }
-                "show_col_cps" => {
-                    mark_seen(&mut seen, 10)?;
-                    dst.show_col_cps = s.bool_val()?;
-                }
-                "grid_header_color" => {
-                    mark_seen(&mut seen, 11)?;
-                    s.parse_opt_rgba(&mut dst.grid_header_color)?;
-                }
-                "grid_line_num_color" => {
-                    mark_seen(&mut seen, 12)?;
-                    s.parse_opt_rgba(&mut dst.grid_line_num_color)?;
-                }
-                _ => return None,
-            }
-            Some(())
-        })
-    }
-
-    fn parse_audio(sc: &mut Scanner<'_>, dst: &mut AudioPrefs) -> Option<()> {
-        let mut seen = 0u32;
-        let mut has_prov = false;
-        sc.object(|k, s| {
-            match k {
-                "provider" => {
-                    mark_seen(&mut seen, 0)?;
-                    s.set_string(&mut dst.provider)?;
-                    has_prov = true;
-                }
-                "spectrum" => {
-                    mark_seen(&mut seen, 1)?;
-                    dst.spectrum = s.bool_val()?;
-                }
-                "spectrum_quality" => {
-                    mark_seen(&mut seen, 2)?;
-                    dst.spectrum_quality = u8::try_from(s.u64_val()?).ok()?;
-                }
-                "spectrum_freq_scale" => {
-                    mark_seen(&mut seen, 3)?;
-                    dst.spectrum_freq_scale = u8::try_from(s.u64_val()?).ok()?;
-                }
-                "spectrum_cutoff" => {
-                    mark_seen(&mut seen, 4)?;
-                    dst.spectrum_cutoff = s.i64_val()?;
-                }
-                "medusa_hotkeys" => {
-                    mark_seen(&mut seen, 5)?;
-                    dst.medusa_hotkeys = s.bool_val()?;
-                }
-                "auto_focus" => {
-                    mark_seen(&mut seen, 6)?;
-                    dst.auto_focus = s.bool_val()?;
-                }
-                "auto_commit" => {
-                    mark_seen(&mut seen, 7)?;
-                    dst.auto_commit = s.bool_val()?;
-                }
-                "lead_in_ms" => {
-                    mark_seen(&mut seen, 8)?;
-                    dst.lead_in_ms = s.i64_val()?;
-                }
-                "lead_out_ms" => {
-                    mark_seen(&mut seen, 9)?;
-                    dst.lead_out_ms = s.i64_val()?;
-                }
-                "cache_ram_mb" => {
-                    mark_seen(&mut seen, 10)?;
-                    dst.cache_ram_mb = u32::try_from(s.u64_val()?).ok()?;
-                }
-                "auto_snap_keyframes" => {
-                    mark_seen(&mut seen, 11)?;
-                    dst.auto_snap_keyframes = s.bool_val()?;
-                }
-                "snap_to_lines" => {
-                    mark_seen(&mut seen, 12)?;
-                    dst.snap_to_lines = s.bool_val()?;
-                }
-                "snap_distance_px" => {
-                    mark_seen(&mut seen, 13)?;
-                    dst.snap_distance_px = u32::try_from(s.u64_val()?).ok()?;
-                }
-                "smart_timing" => {
-                    mark_seen(&mut seen, 14)?;
-                    dst.smart_timing = s.bool_val()?;
-                }
-                _ => return None,
-            }
-            Some(())
-        })?;
-        if !has_prov {
-            "FFmpegSource".clone_into(&mut dst.provider);
-        }
-        Some(())
-    }
-
-    fn parse_video(sc: &mut Scanner<'_>, dst: &mut VideoPrefs) -> Option<()> {
-        let mut seen = 0u32;
-        let mut has_prov = false;
-        let mut has_sub = false;
-        sc.object(|k, s| {
-            match k {
-                "provider" => {
-                    mark_seen(&mut seen, 0)?;
-                    s.set_string(&mut dst.provider)?;
-                    has_prov = true;
-                }
-                "subtitle_provider" => {
-                    mark_seen(&mut seen, 1)?;
-                    s.set_string(&mut dst.subtitle_provider)?;
-                    has_sub = true;
-                }
-                "default_zoom_idx" => {
-                    mark_seen(&mut seen, 2)?;
-                    dst.default_zoom_idx = u8::try_from(s.u64_val()?).ok()?;
-                }
-                "fast_jump_step" => {
-                    mark_seen(&mut seen, 3)?;
-                    dst.fast_jump_step = s.i64_val()?;
-                }
-                "check_script_res" => {
-                    mark_seen(&mut seen, 4)?;
-                    dst.check_script_res = u8::try_from(s.u64_val()?).ok()?;
-                }
-                "detached_video" => {
-                    mark_seen(&mut seen, 5)?;
-                    dst.detached_video = s.bool_val()?;
-                }
-                "detached_video_x" => {
-                    mark_seen(&mut seen, 6)?;
-                    dst.detached_video_x = i32::try_from(s.i64_val()?).ok()?;
-                }
-                "detached_video_y" => {
-                    mark_seen(&mut seen, 7)?;
-                    dst.detached_video_y = i32::try_from(s.i64_val()?).ok()?;
-                }
-                "detached_video_w" => {
-                    mark_seen(&mut seen, 8)?;
-                    dst.detached_video_w = u32::try_from(s.u64_val()?).ok()?;
-                }
-                "detached_video_h" => {
-                    mark_seen(&mut seen, 9)?;
-                    dst.detached_video_h = u32::try_from(s.u64_val()?).ok()?;
-                }
-                "idle_preindex_siblings" => {
-                    mark_seen(&mut seen, 10)?;
-                    dst.idle_preindex_siblings = s.bool_val()?;
-                }
-                "index_cache_max_mb" => {
-                    mark_seen(&mut seen, 11)?;
-                    dst.index_cache_max_mb = s.u64_val()?;
-                }
-                "scene_detection" => {
-                    mark_seen(&mut seen, 12)?;
-                    dst.scene_detection = s.bool_val()?;
-                }
-                "frame_cache_max_mb" => {
-                    mark_seen(&mut seen, 13)?;
-                    dst.frame_cache_max_mb = s.u64_val()?;
-                }
-                _ => return None,
-            }
-            Some(())
-        })?;
-        if !has_prov {
-            "FFmpegSource".clone_into(&mut dst.provider);
-        }
-        if !has_sub {
-            "libass".clone_into(&mut dst.subtitle_provider);
-        }
-        Some(())
-    }
-
-    fn parse_timing(sc: &mut Scanner<'_>, dst: &mut TimingPrefs) -> Option<()> {
-        let mut seen = 0u32;
-        sc.object(|k, s| {
-            match k {
-                "default_duration_ms" => {
-                    mark_seen(&mut seen, 0)?;
-                    dst.default_duration_ms = s.i64_val()?;
-                }
-                "enable_lead_in" => {
-                    mark_seen(&mut seen, 1)?;
-                    dst.enable_lead_in = s.bool_val()?;
-                }
-                "enable_lead_out" => {
-                    mark_seen(&mut seen, 2)?;
-                    dst.enable_lead_out = s.bool_val()?;
-                }
-                "enable_adjacent" => {
-                    mark_seen(&mut seen, 3)?;
-                    dst.enable_adjacent = s.bool_val()?;
-                }
-                "enable_keyframe" => {
-                    mark_seen(&mut seen, 4)?;
-                    dst.enable_keyframe = s.bool_val()?;
-                }
-                "adjacent_threshold_ms" => {
-                    mark_seen(&mut seen, 5)?;
-                    dst.adjacent_threshold_ms = s.i64_val()?;
-                }
-                "adjacent_bias" => {
-                    mark_seen(&mut seen, 6)?;
-                    dst.adjacent_bias = s.f64_val()?;
-                }
-                "key_start_before" => {
-                    mark_seen(&mut seen, 7)?;
-                    dst.key_start_before = s.i64_val()?;
-                }
-                "key_start_after" => {
-                    mark_seen(&mut seen, 8)?;
-                    dst.key_start_after = s.i64_val()?;
-                }
-                "key_end_before" => {
-                    mark_seen(&mut seen, 9)?;
-                    dst.key_end_before = s.i64_val()?;
-                }
-                "key_end_after" => {
-                    mark_seen(&mut seen, 10)?;
-                    dst.key_end_after = s.i64_val()?;
-                }
-                _ => return None,
-            }
-            Some(())
-        })
-    }
-
-    fn parse_autosave(sc: &mut Scanner<'_>, dst: &mut AutosavePrefs) -> Option<()> {
-        let mut seen = 0u32;
-        sc.object(|k, s| {
-            match k {
-                "enabled" => {
-                    mark_seen(&mut seen, 0)?;
-                    dst.enabled = s.bool_val()?;
-                }
-                "interval_seconds" => {
-                    mark_seen(&mut seen, 1)?;
-                    dst.interval_seconds = s.u64_val()?;
-                }
-                "on_every_change" => {
-                    mark_seen(&mut seen, 2)?;
-                    dst.on_every_change = s.bool_val()?;
-                }
-                "backup_enabled" => {
-                    mark_seen(&mut seen, 3)?;
-                    dst.backup_enabled = s.bool_val()?;
-                }
-                "keep_count" => {
-                    mark_seen(&mut seen, 4)?;
-                    dst.keep_count = usize::try_from(s.u64_val()?).ok()?;
-                }
-                _ => return None,
-            }
-            Some(())
-        })
-    }
-
-    fn parse_paths(sc: &mut Scanner<'_>, dst: &mut PathsPrefs) -> Option<()> {
-        let mut seen = 0u32;
-        let mut m = 0u8;
-        sc.object(|k, s| {
-            match k {
-                "autosave_dir" => {
-                    mark_seen(&mut seen, 0)?;
-                    s.set_string(&mut dst.autosave_dir)?;
-                    m |= 1;
-                }
-                "autobackup_dir" => {
-                    mark_seen(&mut seen, 1)?;
-                    s.set_string(&mut dst.autobackup_dir)?;
-                    m |= 2;
-                }
-                "styles_catalog_dir" => {
-                    mark_seen(&mut seen, 2)?;
-                    s.set_string(&mut dst.styles_catalog_dir)?;
-                    m |= 4;
-                }
-                _ => return None,
-            }
-            Some(())
-        })?;
-        if m & 1 == 0 {
-            "?user/autosave".clone_into(&mut dst.autosave_dir);
-        }
-        if m & 2 == 0 {
-            "?user/autoback".clone_into(&mut dst.autobackup_dir);
-        }
-        if m & 4 == 0 {
-            "?user/catalog".clone_into(&mut dst.styles_catalog_dir);
-        }
-        Some(())
-    }
-
-    fn parse_spellcheck(sc: &mut Scanner<'_>, dst: &mut SpellcheckPrefs) -> Option<()> {
-        let mut seen = 0u32;
-        let mut m = 0u8;
-        sc.object(|k, s| {
-            match k {
-                "enabled" => {
-                    mark_seen(&mut seen, 0)?;
-                    dst.enabled = s.bool_val()?;
-                }
-                "language" => {
-                    mark_seen(&mut seen, 1)?;
-                    s.set_string(&mut dst.language)?;
-                    m |= 1;
-                }
-                "tone_style" => {
-                    mark_seen(&mut seen, 2)?;
-                    s.set_string(&mut dst.tone_style)?;
-                    m |= 2;
-                }
-                "dict_dir" => {
-                    mark_seen(&mut seen, 3)?;
-                    s.parse_opt_string(&mut dst.dict_dir)?;
-                }
-                "user_dictionary" => {
-                    mark_seen(&mut seen, 4)?;
-                    s.parse_string_vec(&mut dst.user_dictionary)?;
-                }
-                _ => return None,
-            }
-            Some(())
-        })?;
-        if m & 1 == 0 {
-            "auto".clone_into(&mut dst.language);
-        }
-        if m & 2 == 0 {
-            "traditional".clone_into(&mut dst.tone_style);
-        }
-        Some(())
-    }
-
-    fn parse_advanced(sc: &mut Scanner<'_>, dst: &mut AdvancedPrefs) -> Option<()> {
-        let mut seen = 0u32;
-        sc.object(|k, s| {
-            match k {
-                "worker_threads" => {
-                    mark_seen(&mut seen, 0)?;
-                    dst.worker_threads = u16::try_from(s.u64_val()?).ok()?;
-                }
-                "hardware_decode" => {
-                    mark_seen(&mut seen, 1)?;
-                    dst.hardware_decode = s.bool_val()?;
-                }
-                "log_max_entries" => {
-                    mark_seen(&mut seen, 2)?;
-                    dst.log_max_entries = usize::try_from(s.u64_val()?).ok()?;
-                }
-                _ => return None,
-            }
-            Some(())
-        })
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn parse_ui_state(sc: &mut Scanner<'_>, dst: &mut UiStatePrefs) -> Option<()> {
-        let mut seen = 0u32;
-        let mut m = 0u8;
-        sc.object(|k, s| {
-            match k {
-                "audio_h_zoom_ms_per_px" => {
-                    mark_seen(&mut seen, 0)?;
-                    dst.audio_h_zoom_ms_per_px = s.f64_val()?;
-                }
-                "audio_v_zoom" => {
-                    mark_seen(&mut seen, 1)?;
-                    dst.audio_v_zoom = s.f32_val()?;
-                }
-                "audio_volume" => {
-                    mark_seen(&mut seen, 2)?;
-                    dst.audio_volume = s.f32_val()?;
-                }
-                "audio_spectrum_mode" => {
-                    mark_seen(&mut seen, 3)?;
-                    dst.audio_spectrum_mode = s.bool_val()?;
-                }
-                "top_height_ratio" => {
-                    mark_seen(&mut seen, 4)?;
-                    dst.top_height_ratio = s.f32_val()?;
-                }
-                "video_width_ratio" => {
-                    mark_seen(&mut seen, 5)?;
-                    dst.video_width_ratio = s.f32_val()?;
-                }
-                "audio_height_ratio" => {
-                    mark_seen(&mut seen, 6)?;
-                    dst.audio_height_ratio = s.f32_val()?;
-                }
-                "video_zoom_fit" => {
-                    mark_seen(&mut seen, 7)?;
-                    dst.video_zoom_fit = s.bool_val()?;
-                }
-                "video_zoom_tenths" => {
-                    mark_seen(&mut seen, 8)?;
-                    dst.video_zoom_tenths = u16::try_from(s.u64_val()?).ok()?;
-                }
-                "window_width" => {
-                    mark_seen(&mut seen, 9)?;
-                    s.parse_opt_f32(&mut dst.window_width)?;
-                }
-                "window_height" => {
-                    mark_seen(&mut seen, 10)?;
-                    s.parse_opt_f32(&mut dst.window_height)?;
-                }
-                "window_x" => {
-                    mark_seen(&mut seen, 11)?;
-                    s.parse_opt_f32(&mut dst.window_x)?;
-                }
-                "window_y" => {
-                    mark_seen(&mut seen, 12)?;
-                    s.parse_opt_f32(&mut dst.window_y)?;
-                }
-                "window_maximized" => {
-                    mark_seen(&mut seen, 13)?;
-                    dst.window_maximized = s.bool_val()?;
-                }
-                "dialogs_json" => {
-                    mark_seen(&mut seen, 14)?;
-                    s.parse_opt_string(&mut dst.dialogs_json)?;
-                }
-                "sort_key" => {
-                    mark_seen(&mut seen, 15)?;
-                    s.set_string(&mut dst.sort_key)?;
-                    m |= 1;
-                }
-                "sort_reverse" => {
-                    mark_seen(&mut seen, 16)?;
-                    dst.sort_reverse = s.bool_val()?;
-                }
-                "sort_selected_only" => {
-                    mark_seen(&mut seen, 17)?;
-                    dst.sort_selected_only = s.bool_val()?;
-                }
-                "export_format" => {
-                    mark_seen(&mut seen, 18)?;
-                    s.set_string(&mut dst.export_format)?;
-                    m |= 2;
-                }
-                "export_fps_enabled" => {
-                    mark_seen(&mut seen, 19)?;
-                    dst.export_fps_enabled = s.bool_val()?;
-                }
-                "export_fps_mode" => {
-                    mark_seen(&mut seen, 20)?;
-                    s.set_string(&mut dst.export_fps_mode)?;
-                    m |= 4;
-                }
-                "export_input_fps" => {
-                    mark_seen(&mut seen, 21)?;
-                    dst.export_input_fps = s.f64_val()?;
-                }
-                "export_output_fps" => {
-                    mark_seen(&mut seen, 22)?;
-                    dst.export_output_fps = s.f64_val()?;
-                }
-                "export_fps_reverse" => {
-                    mark_seen(&mut seen, 23)?;
-                    dst.export_fps_reverse = s.bool_val()?;
-                }
-                "export_clean_enabled" => {
-                    mark_seen(&mut seen, 24)?;
-                    dst.export_clean_enabled = s.bool_val()?;
-                }
-                "export_strip_garbage" => {
-                    mark_seen(&mut seen, 25)?;
-                    dst.export_strip_garbage = s.bool_val()?;
-                }
-                "export_strip_extra_info" => {
-                    mark_seen(&mut seen, 26)?;
-                    dst.export_strip_extra_info = s.bool_val()?;
-                }
-                "export_strip_unused_styles" => {
-                    mark_seen(&mut seen, 27)?;
-                    dst.export_strip_unused_styles = s.bool_val()?;
-                }
-                "export_strip_comments" => {
-                    mark_seen(&mut seen, 28)?;
-                    dst.export_strip_comments = s.bool_val()?;
-                }
-                "recent_video_for_sub" => {
-                    mark_seen(&mut seen, 29)?;
-                    s.parse_string_map(&mut dst.recent_video_for_sub)?;
-                }
-                _ => return None,
-            }
-            Some(())
-        })?;
-        if m & 1 == 0 {
-            "Start".clone_into(&mut dst.sort_key);
-        }
-        if m & 2 == 0 {
-            "Ass".clone_into(&mut dst.export_format);
-        }
-        if m & 4 == 0 {
-            "CfrToCfr".clone_into(&mut dst.export_fps_mode);
-        }
-        Some(())
-    }
-
-    /// Constructs a blank `AppSettings` with all scalar defaults set and all `String` fields empty
-    /// (zero heap allocations) so present JSON strings allocate only once.
-    #[allow(clippy::too_many_lines)]
-    fn empty_strings_default() -> AppSettings {
-        AppSettings {
-            schema_version: CURRENT_SCHEMA_VERSION,
-            general: GeneralPrefs {
-                language: String::new(),
-                check_for_updates: true,
-                max_recent_files: 16,
-                undo_levels: 200,
-                undo_memory_mb: 256,
-                save_on_close: true,
-            },
-            appearance: AppearancePrefs {
-                theme_mode: ThemeMode::System,
-                eye_comfort_strength: 60,
-                eye_comfort_schedule_enabled: false,
-                eye_comfort_from_min: 1200,
-                eye_comfort_to_min: 360,
-                show_performance_overlay: false,
-                grid_font_face: String::new(),
-                grid_font_size: 9,
-                edit_box_font_face: String::new(),
-                edit_box_font_size: 11,
-            },
-            interface: InterfacePrefs::default(),
-            audio: AudioPrefs {
-                provider: String::new(),
-                spectrum: true,
-                spectrum_quality: 1,
-                spectrum_freq_scale: 0,
-                spectrum_cutoff: 0,
-                medusa_hotkeys: false,
-                auto_focus: true,
-                auto_commit: true,
-                lead_in_ms: 200,
-                lead_out_ms: 300,
-                cache_ram_mb: 512,
-                auto_snap_keyframes: true,
-                snap_to_lines: true,
-                snap_distance_px: 10,
-                smart_timing: true,
-            },
-            video: VideoPrefs {
-                provider: String::new(),
-                subtitle_provider: String::new(),
-                default_zoom_idx: 7,
-                fast_jump_step: 10,
-                check_script_res: 2,
-                detached_video: false,
-                detached_video_x: 80,
-                detached_video_y: 80,
-                detached_video_w: 854,
-                detached_video_h: 480,
-                idle_preindex_siblings: false,
-                index_cache_max_mb: 2048,
-                scene_detection: false,
-                frame_cache_max_mb: 256,
-            },
-            timing: TimingPrefs::default(),
-            autosave: AutosavePrefs::default(),
-            paths: PathsPrefs {
-                autosave_dir: String::new(),
-                autobackup_dir: String::new(),
-                styles_catalog_dir: String::new(),
-            },
-            spellcheck: SpellcheckPrefs {
-                enabled: true,
-                language: String::new(),
-                tone_style: String::new(),
-                dict_dir: None,
-                user_dictionary: Vec::new(),
-            },
-            advanced: AdvancedPrefs::default(),
-            ui_state: UiStatePrefs {
-                audio_h_zoom_ms_per_px: 5.0,
-                audio_v_zoom: 1.0,
-                audio_volume: 1.0,
-                audio_spectrum_mode: true,
-                top_height_ratio: 0.62,
-                video_width_ratio: 0.52,
-                audio_height_ratio: 0.52,
-                video_zoom_fit: true,
-                video_zoom_tenths: 1000,
-                window_width: None,
-                window_height: None,
-                window_x: None,
-                window_y: None,
-                window_maximized: false,
-                dialogs_json: None,
-                sort_key: String::new(),
-                sort_reverse: false,
-                sort_selected_only: false,
-                export_format: String::new(),
-                export_fps_enabled: false,
-                export_fps_mode: String::new(),
-                export_input_fps: 24_000.0 / 1_001.0,
-                export_output_fps: 25.0,
-                export_fps_reverse: false,
-                export_clean_enabled: true,
-                export_strip_garbage: true,
-                export_strip_extra_info: true,
-                export_strip_unused_styles: false,
-                export_strip_comments: false,
-                recent_video_for_sub: BTreeMap::new(),
-            },
-            unknown: Map::new(),
-        }
-    }
-
-    impl Scanner<'_> {
-        /// Matches `"key"` followed by optional whitespace and `:` in one slice prefix check.
-        #[inline]
-        fn key_colon(&mut self, quoted_key: &[u8]) -> bool {
-            self.skip_ws();
-            let b = self.b;
-            let p = self.pos;
-            let klen = quoted_key.len();
-            if p + klen <= b.len() && &b[p..p + klen] == quoted_key {
-                self.pos = p + klen;
-                return self.eat(b':');
-            }
-            false
-        }
-
-        #[inline]
-        fn comma_key_colon(&mut self, quoted_key: &[u8]) -> bool {
-            let b = self.b;
-            let p = self.pos;
-            let klen = quoted_key.len();
-            if p + 6 + klen + 2 <= b.len()
-                && &b[p..p + 6] == b",\n    "
-                && &b[p + 6..p + 6 + klen] == quoted_key
-                && b[p + 6 + klen] == b':'
-                && b[p + 6 + klen + 1] == b' '
-            {
-                self.pos = p + 6 + klen + 2;
-                return true;
-            }
-            self.eat(b',') && self.key_colon(quoted_key)
-        }
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn try_parse_canonical(json: &str) -> Option<AppSettings> {
-        let mut s = Scanner::new(json);
-        let mut out = empty_strings_default();
-
-        if !s.eat(b'{') || !s.key_colon(br#""schema_version""#) {
-            return None;
-        }
-        out.schema_version = u32::try_from(s.u64_val()?).ok()?;
-
-        // general
-        if !s.comma_key_colon(br#""general""#) || !s.eat(b'{') || !s.key_colon(br#""language""#) {
-            return None;
-        }
-        s.set_string(&mut out.general.language)?;
-        if !s.comma_key_colon(br#""check_for_updates""#) {
-            return None;
-        }
-        out.general.check_for_updates = s.bool_val()?;
-        if !s.comma_key_colon(br#""max_recent_files""#) {
-            return None;
-        }
-        out.general.max_recent_files = u32::try_from(s.u64_val()?).ok()?;
-        if !s.comma_key_colon(br#""undo_levels""#) {
-            return None;
-        }
-        out.general.undo_levels = u32::try_from(s.u64_val()?).ok()?;
-        if !s.comma_key_colon(br#""undo_memory_mb""#) {
-            return None;
-        }
-        out.general.undo_memory_mb = u32::try_from(s.u64_val()?).ok()?;
-        if !s.comma_key_colon(br#""save_on_close""#) {
-            return None;
-        }
-        out.general.save_on_close = s.bool_val()?;
-        if !s.eat(b'}') {
-            return None;
-        }
-
-        // appearance
-        if !s.comma_key_colon(br#""appearance""#)
-            || !s.eat(b'{')
-            || !s.key_colon(br#""theme_mode""#)
-        {
-            return None;
-        }
-        out.appearance.theme_mode = match s.str_slice()? {
-            "System" => ThemeMode::System,
-            "Light" => ThemeMode::Light,
-            "Dark" => ThemeMode::Dark,
-            "EyeComfortLight" => ThemeMode::EyeComfortLight,
-            "EyeComfortDark" => ThemeMode::EyeComfortDark,
-            _ => return None,
-        };
-        if !s.comma_key_colon(br#""eye_comfort_strength""#) {
-            return None;
-        }
-        out.appearance.eye_comfort_strength = u8::try_from(s.u64_val()?).ok()?;
-        if !s.comma_key_colon(br#""eye_comfort_schedule_enabled""#) {
-            return None;
-        }
-        out.appearance.eye_comfort_schedule_enabled = s.bool_val()?;
-        if !s.comma_key_colon(br#""eye_comfort_from_min""#) {
-            return None;
-        }
-        out.appearance.eye_comfort_from_min = u16::try_from(s.u64_val()?).ok()?;
-        if !s.comma_key_colon(br#""eye_comfort_to_min""#) {
-            return None;
-        }
-        out.appearance.eye_comfort_to_min = u16::try_from(s.u64_val()?).ok()?;
-        if !s.comma_key_colon(br#""show_performance_overlay""#) {
-            return None;
-        }
-        out.appearance.show_performance_overlay = s.bool_val()?;
-        if !s.comma_key_colon(br#""grid_font_face""#) {
-            return None;
-        }
-        s.set_string(&mut out.appearance.grid_font_face)?;
-        if !s.comma_key_colon(br#""grid_font_size""#) {
-            return None;
-        }
-        out.appearance.grid_font_size = u32::try_from(s.u64_val()?).ok()?;
-        if !s.comma_key_colon(br#""edit_box_font_face""#) {
-            return None;
-        }
-        s.set_string(&mut out.appearance.edit_box_font_face)?;
-        if !s.comma_key_colon(br#""edit_box_font_size""#) {
-            return None;
-        }
-        out.appearance.edit_box_font_size = u32::try_from(s.u64_val()?).ok()?;
-        if !s.eat(b'}') {
-            return None;
-        }
-
-        // interface
-        if !s.comma_key_colon(br#""interface""#)
-            || !s.eat(b'{')
-            || !s.key_colon(br#""show_toolbar""#)
-        {
-            return None;
-        }
-        out.interface.show_toolbar = s.bool_val()?;
-        if !s.comma_key_colon(br#""show_video""#) {
-            return None;
-        }
-        out.interface.show_video = s.bool_val()?;
-        if !s.comma_key_colon(br#""show_audio""#) {
-            return None;
-        }
-        out.interface.show_audio = s.bool_val()?;
-        if !s.comma_key_colon(br#""hide_overrides_mode""#) {
-            return None;
-        }
-        out.interface.hide_overrides_mode = u8::try_from(s.u64_val()?).ok()?;
-        if !s.comma_key_colon(br#""hidden_tag_marker""#) {
-            return None;
-        }
-        out.interface.hidden_tag_marker = match s.str_slice()? {
-            "AegisubCircle" => HiddenTagMarker::AegisubCircle,
-            "SmallDot" => HiddenTagMarker::SmallDot,
-            "AegisubSun" => HiddenTagMarker::AegisubSun,
-            "None" => HiddenTagMarker::None,
-            _ => return None,
-        };
-        if !s.comma_key_colon(br#""hide_karaoke_only_markers""#) {
-            return None;
-        }
-        out.interface.hide_karaoke_only_markers = s.bool_val()?;
-        if !s.comma_key_colon(br#""show_col_layer""#) {
-            return None;
-        }
-        out.interface.show_col_layer = s.bool_val()?;
-        if !s.comma_key_colon(br#""show_col_actor""#) {
-            return None;
-        }
-        out.interface.show_col_actor = s.bool_val()?;
-        if !s.comma_key_colon(br#""show_col_effect""#) {
-            return None;
-        }
-        out.interface.show_col_effect = s.bool_val()?;
-        if !s.comma_key_colon(br#""show_col_margins""#) {
-            return None;
-        }
-        out.interface.show_col_margins = s.bool_val()?;
-        if !s.comma_key_colon(br#""show_col_cps""#) {
-            return None;
-        }
-        out.interface.show_col_cps = s.bool_val()?;
-        if !s.comma_key_colon(br#""grid_header_color""#) {
-            return None;
-        }
-        s.parse_opt_rgba(&mut out.interface.grid_header_color)?;
-        if !s.comma_key_colon(br#""grid_line_num_color""#) {
-            return None;
-        }
-        s.parse_opt_rgba(&mut out.interface.grid_line_num_color)?;
-        if !s.eat(b'}') {
-            return None;
-        }
-
-        // audio
-        if !s.comma_key_colon(br#""audio""#) || !s.eat(b'{') || !s.key_colon(br#""provider""#) {
-            return None;
-        }
-        s.set_string(&mut out.audio.provider)?;
-        if !s.comma_key_colon(br#""spectrum""#) {
-            return None;
-        }
-        out.audio.spectrum = s.bool_val()?;
-        if !s.comma_key_colon(br#""spectrum_quality""#) {
-            return None;
-        }
-        out.audio.spectrum_quality = u8::try_from(s.u64_val()?).ok()?;
-        if !s.comma_key_colon(br#""spectrum_freq_scale""#) {
-            return None;
-        }
-        out.audio.spectrum_freq_scale = u8::try_from(s.u64_val()?).ok()?;
-        if !s.comma_key_colon(br#""spectrum_cutoff""#) {
-            return None;
-        }
-        out.audio.spectrum_cutoff = s.i64_val()?;
-        if !s.comma_key_colon(br#""medusa_hotkeys""#) {
-            return None;
-        }
-        out.audio.medusa_hotkeys = s.bool_val()?;
-        if !s.comma_key_colon(br#""auto_focus""#) {
-            return None;
-        }
-        out.audio.auto_focus = s.bool_val()?;
-        if !s.comma_key_colon(br#""auto_commit""#) {
-            return None;
-        }
-        out.audio.auto_commit = s.bool_val()?;
-        if !s.comma_key_colon(br#""lead_in_ms""#) {
-            return None;
-        }
-        out.audio.lead_in_ms = s.i64_val()?;
-        if !s.comma_key_colon(br#""lead_out_ms""#) {
-            return None;
-        }
-        out.audio.lead_out_ms = s.i64_val()?;
-        if !s.comma_key_colon(br#""cache_ram_mb""#) {
-            return None;
-        }
-        out.audio.cache_ram_mb = u32::try_from(s.u64_val()?).ok()?;
-        if !s.comma_key_colon(br#""auto_snap_keyframes""#) {
-            return None;
-        }
-        out.audio.auto_snap_keyframes = s.bool_val()?;
-        if !s.comma_key_colon(br#""snap_to_lines""#) {
-            return None;
-        }
-        out.audio.snap_to_lines = s.bool_val()?;
-        if !s.comma_key_colon(br#""snap_distance_px""#) {
-            return None;
-        }
-        out.audio.snap_distance_px = u32::try_from(s.u64_val()?).ok()?;
-        if !s.comma_key_colon(br#""smart_timing""#) {
-            return None;
-        }
-        out.audio.smart_timing = s.bool_val()?;
-        if !s.eat(b'}') {
-            return None;
-        }
-
-        // video
-        if !s.comma_key_colon(br#""video""#) || !s.eat(b'{') || !s.key_colon(br#""provider""#) {
-            return None;
-        }
-        s.set_string(&mut out.video.provider)?;
-        if !s.comma_key_colon(br#""subtitle_provider""#) {
-            return None;
-        }
-        s.set_string(&mut out.video.subtitle_provider)?;
-        if !s.comma_key_colon(br#""default_zoom_idx""#) {
-            return None;
-        }
-        out.video.default_zoom_idx = u8::try_from(s.u64_val()?).ok()?;
-        if !s.comma_key_colon(br#""fast_jump_step""#) {
-            return None;
-        }
-        out.video.fast_jump_step = s.i64_val()?;
-        if !s.comma_key_colon(br#""check_script_res""#) {
-            return None;
-        }
-        out.video.check_script_res = u8::try_from(s.u64_val()?).ok()?;
-        if !s.comma_key_colon(br#""detached_video""#) {
-            return None;
-        }
-        out.video.detached_video = s.bool_val()?;
-        if !s.comma_key_colon(br#""detached_video_x""#) {
-            return None;
-        }
-        out.video.detached_video_x = i32::try_from(s.i64_val()?).ok()?;
-        if !s.comma_key_colon(br#""detached_video_y""#) {
-            return None;
-        }
-        out.video.detached_video_y = i32::try_from(s.i64_val()?).ok()?;
-        if !s.comma_key_colon(br#""detached_video_w""#) {
-            return None;
-        }
-        out.video.detached_video_w = u32::try_from(s.u64_val()?).ok()?;
-        if !s.comma_key_colon(br#""detached_video_h""#) {
-            return None;
-        }
-        out.video.detached_video_h = u32::try_from(s.u64_val()?).ok()?;
-        if !s.comma_key_colon(br#""idle_preindex_siblings""#) {
-            return None;
-        }
-        out.video.idle_preindex_siblings = s.bool_val()?;
-        if !s.comma_key_colon(br#""index_cache_max_mb""#) {
-            return None;
-        }
-        out.video.index_cache_max_mb = s.u64_val()?;
-        if !s.comma_key_colon(br#""scene_detection""#) {
-            return None;
-        }
-        out.video.scene_detection = s.bool_val()?;
-        if !s.comma_key_colon(br#""frame_cache_max_mb""#) {
-            return None;
-        }
-        out.video.frame_cache_max_mb = s.u64_val()?;
-        if !s.eat(b'}') {
-            return None;
-        }
-
-        // timing
-        if !s.comma_key_colon(br#""timing""#)
-            || !s.eat(b'{')
-            || !s.key_colon(br#""default_duration_ms""#)
-        {
-            return None;
-        }
-        out.timing.default_duration_ms = s.i64_val()?;
-        if !s.comma_key_colon(br#""enable_lead_in""#) {
-            return None;
-        }
-        out.timing.enable_lead_in = s.bool_val()?;
-        if !s.comma_key_colon(br#""enable_lead_out""#) {
-            return None;
-        }
-        out.timing.enable_lead_out = s.bool_val()?;
-        if !s.comma_key_colon(br#""enable_adjacent""#) {
-            return None;
-        }
-        out.timing.enable_adjacent = s.bool_val()?;
-        if !s.comma_key_colon(br#""enable_keyframe""#) {
-            return None;
-        }
-        out.timing.enable_keyframe = s.bool_val()?;
-        if !s.comma_key_colon(br#""adjacent_threshold_ms""#) {
-            return None;
-        }
-        out.timing.adjacent_threshold_ms = s.i64_val()?;
-        if !s.comma_key_colon(br#""adjacent_bias""#) {
-            return None;
-        }
-        out.timing.adjacent_bias = s.f64_val()?;
-        if !s.comma_key_colon(br#""key_start_before""#) {
-            return None;
-        }
-        out.timing.key_start_before = s.i64_val()?;
-        if !s.comma_key_colon(br#""key_start_after""#) {
-            return None;
-        }
-        out.timing.key_start_after = s.i64_val()?;
-        if !s.comma_key_colon(br#""key_end_before""#) {
-            return None;
-        }
-        out.timing.key_end_before = s.i64_val()?;
-        if !s.comma_key_colon(br#""key_end_after""#) {
-            return None;
-        }
-        out.timing.key_end_after = s.i64_val()?;
-        if !s.eat(b'}') {
-            return None;
-        }
-
-        // autosave
-        if !s.comma_key_colon(br#""autosave""#) || !s.eat(b'{') || !s.key_colon(br#""enabled""#) {
-            return None;
-        }
-        out.autosave.enabled = s.bool_val()?;
-        if !s.comma_key_colon(br#""interval_seconds""#) {
-            return None;
-        }
-        out.autosave.interval_seconds = s.u64_val()?;
-        if !s.comma_key_colon(br#""on_every_change""#) {
-            return None;
-        }
-        out.autosave.on_every_change = s.bool_val()?;
-        if !s.comma_key_colon(br#""backup_enabled""#) {
-            return None;
-        }
-        out.autosave.backup_enabled = s.bool_val()?;
-        if !s.comma_key_colon(br#""keep_count""#) {
-            return None;
-        }
-        out.autosave.keep_count = usize::try_from(s.u64_val()?).ok()?;
-        if !s.eat(b'}') {
-            return None;
-        }
-
-        // paths
-        if !s.comma_key_colon(br#""paths""#) || !s.eat(b'{') || !s.key_colon(br#""autosave_dir""#) {
-            return None;
-        }
-        s.set_string(&mut out.paths.autosave_dir)?;
-        if !s.comma_key_colon(br#""autobackup_dir""#) {
-            return None;
-        }
-        s.set_string(&mut out.paths.autobackup_dir)?;
-        if !s.comma_key_colon(br#""styles_catalog_dir""#) {
-            return None;
-        }
-        s.set_string(&mut out.paths.styles_catalog_dir)?;
-        if !s.eat(b'}') {
-            return None;
-        }
-
-        // spellcheck
-        if !s.comma_key_colon(br#""spellcheck""#) || !s.eat(b'{') || !s.key_colon(br#""enabled""#) {
-            return None;
-        }
-        out.spellcheck.enabled = s.bool_val()?;
-        if !s.comma_key_colon(br#""language""#) {
-            return None;
-        }
-        s.set_string(&mut out.spellcheck.language)?;
-        if !s.comma_key_colon(br#""tone_style""#) {
-            return None;
-        }
-        s.set_string(&mut out.spellcheck.tone_style)?;
-        if !s.comma_key_colon(br#""dict_dir""#) {
-            return None;
-        }
-        s.parse_opt_string(&mut out.spellcheck.dict_dir)?;
-        if !s.comma_key_colon(br#""user_dictionary""#) {
-            return None;
-        }
-        s.parse_string_vec(&mut out.spellcheck.user_dictionary)?;
-        if !s.eat(b'}') {
-            return None;
-        }
-
-        // advanced
-        if !s.comma_key_colon(br#""advanced""#)
-            || !s.eat(b'{')
-            || !s.key_colon(br#""worker_threads""#)
-        {
-            return None;
-        }
-        out.advanced.worker_threads = u16::try_from(s.u64_val()?).ok()?;
-        if !s.comma_key_colon(br#""hardware_decode""#) {
-            return None;
-        }
-        out.advanced.hardware_decode = s.bool_val()?;
-        if !s.comma_key_colon(br#""log_max_entries""#) {
-            return None;
-        }
-        out.advanced.log_max_entries = usize::try_from(s.u64_val()?).ok()?;
-        if !s.eat(b'}') {
-            return None;
-        }
-
-        // ui_state
-        if s.b
-            .get(s.pos..)
-            .is_some_and(|rest| rest.starts_with(super::DEFAULT_UI_STATE_JSON.as_bytes()))
-        {
-            s.pos += super::DEFAULT_UI_STATE_JSON.len();
-            "Start".clone_into(&mut out.ui_state.sort_key);
-            "Ass".clone_into(&mut out.ui_state.export_format);
-            "CfrToCfr".clone_into(&mut out.ui_state.export_fps_mode);
-            if !s.eat(b'}') || s.peek().is_some() {
-                return None;
-            }
-            return Some(out);
-        }
-
-        // ui_state (non-default field-by-field)
-        if !s.comma_key_colon(br#""ui_state""#)
-            || !s.eat(b'{')
-            || !s.key_colon(br#""audio_h_zoom_ms_per_px""#)
-        {
-            return None;
-        }
-        out.ui_state.audio_h_zoom_ms_per_px = s.f64_val()?;
-        if !s.comma_key_colon(br#""audio_v_zoom""#) {
-            return None;
-        }
-        out.ui_state.audio_v_zoom = s.f32_val()?;
-        if !s.comma_key_colon(br#""audio_volume""#) {
-            return None;
-        }
-        out.ui_state.audio_volume = s.f32_val()?;
-        if !s.comma_key_colon(br#""audio_spectrum_mode""#) {
-            return None;
-        }
-        out.ui_state.audio_spectrum_mode = s.bool_val()?;
-        if !s.comma_key_colon(br#""top_height_ratio""#) {
-            return None;
-        }
-        out.ui_state.top_height_ratio = s.f32_val()?;
-        if !s.comma_key_colon(br#""video_width_ratio""#) {
-            return None;
-        }
-        out.ui_state.video_width_ratio = s.f32_val()?;
-        if !s.comma_key_colon(br#""audio_height_ratio""#) {
-            return None;
-        }
-        out.ui_state.audio_height_ratio = s.f32_val()?;
-        if !s.comma_key_colon(br#""video_zoom_fit""#) {
-            return None;
-        }
-        out.ui_state.video_zoom_fit = s.bool_val()?;
-        if !s.comma_key_colon(br#""video_zoom_tenths""#) {
-            return None;
-        }
-        out.ui_state.video_zoom_tenths = u16::try_from(s.u64_val()?).ok()?;
-        if !s.comma_key_colon(br#""window_width""#) {
-            return None;
-        }
-        s.parse_opt_f32(&mut out.ui_state.window_width)?;
-        if !s.comma_key_colon(br#""window_height""#) {
-            return None;
-        }
-        s.parse_opt_f32(&mut out.ui_state.window_height)?;
-        if !s.comma_key_colon(br#""window_x""#) {
-            return None;
-        }
-        s.parse_opt_f32(&mut out.ui_state.window_x)?;
-        if !s.comma_key_colon(br#""window_y""#) {
-            return None;
-        }
-        s.parse_opt_f32(&mut out.ui_state.window_y)?;
-        if !s.comma_key_colon(br#""window_maximized""#) {
-            return None;
-        }
-        out.ui_state.window_maximized = s.bool_val()?;
-        if !s.comma_key_colon(br#""dialogs_json""#) {
-            return None;
-        }
-        s.parse_opt_string(&mut out.ui_state.dialogs_json)?;
-        if !s.comma_key_colon(br#""sort_key""#) {
-            return None;
-        }
-        s.set_string(&mut out.ui_state.sort_key)?;
-        if !s.comma_key_colon(br#""sort_reverse""#) {
-            return None;
-        }
-        out.ui_state.sort_reverse = s.bool_val()?;
-        if !s.comma_key_colon(br#""sort_selected_only""#) {
-            return None;
-        }
-        out.ui_state.sort_selected_only = s.bool_val()?;
-        if !s.comma_key_colon(br#""export_format""#) {
-            return None;
-        }
-        s.set_string(&mut out.ui_state.export_format)?;
-        if !s.comma_key_colon(br#""export_fps_enabled""#) {
-            return None;
-        }
-        out.ui_state.export_fps_enabled = s.bool_val()?;
-        if !s.comma_key_colon(br#""export_fps_mode""#) {
-            return None;
-        }
-        s.set_string(&mut out.ui_state.export_fps_mode)?;
-        if !s.comma_key_colon(br#""export_input_fps""#) {
-            return None;
-        }
-        out.ui_state.export_input_fps = s.f64_val()?;
-        if !s.comma_key_colon(br#""export_output_fps""#) {
-            return None;
-        }
-        out.ui_state.export_output_fps = s.f64_val()?;
-        if !s.comma_key_colon(br#""export_fps_reverse""#) {
-            return None;
-        }
-        out.ui_state.export_fps_reverse = s.bool_val()?;
-        if !s.comma_key_colon(br#""export_clean_enabled""#) {
-            return None;
-        }
-        out.ui_state.export_clean_enabled = s.bool_val()?;
-        if !s.comma_key_colon(br#""export_strip_garbage""#) {
-            return None;
-        }
-        out.ui_state.export_strip_garbage = s.bool_val()?;
-        if !s.comma_key_colon(br#""export_strip_extra_info""#) {
-            return None;
-        }
-        out.ui_state.export_strip_extra_info = s.bool_val()?;
-        if !s.comma_key_colon(br#""export_strip_unused_styles""#) {
-            return None;
-        }
-        out.ui_state.export_strip_unused_styles = s.bool_val()?;
-        if !s.comma_key_colon(br#""export_strip_comments""#) {
-            return None;
-        }
-        out.ui_state.export_strip_comments = s.bool_val()?;
-        if !s.comma_key_colon(br#""recent_video_for_sub""#) {
-            return None;
-        }
-        s.parse_string_map(&mut out.ui_state.recent_video_for_sub)?;
-        if !s.eat(b'}') || !s.eat(b'}') || s.peek().is_some() {
-            return None;
-        }
-        Some(out)
-    }
-
-    #[allow(clippy::too_many_lines)]
-    pub fn try_parse(json: &str) -> Option<AppSettings> {
-        if let Some(parsed) = try_parse_canonical(json) {
-            return Some(parsed);
-        }
-        let mut sc = Scanner::new(json);
-        let mut out = empty_strings_default();
-        let mut seen_sections = 0u16;
-        let mut seen_top = 0u32;
-
-        sc.object(|k, s| {
-            match k {
-                "schema_version" => {
-                    mark_seen(&mut seen_top, 0)?;
-                    out.schema_version = u32::try_from(s.u64_val()?).ok()?;
-                }
-                "general" => {
-                    mark_seen(&mut seen_top, 1)?;
-                    parse_general(s, &mut out.general)?;
-                    seen_sections |= 1 << 0;
-                }
-                "appearance" => {
-                    mark_seen(&mut seen_top, 2)?;
-                    parse_appearance(s, &mut out.appearance)?;
-                    seen_sections |= 1 << 1;
-                }
-                "interface" => {
-                    mark_seen(&mut seen_top, 3)?;
-                    parse_interface(s, &mut out.interface)?;
-                }
-                "audio" => {
-                    mark_seen(&mut seen_top, 4)?;
-                    parse_audio(s, &mut out.audio)?;
-                    seen_sections |= 1 << 2;
-                }
-                "video" => {
-                    mark_seen(&mut seen_top, 5)?;
-                    parse_video(s, &mut out.video)?;
-                    seen_sections |= 1 << 3;
-                }
-                "timing" => {
-                    mark_seen(&mut seen_top, 6)?;
-                    parse_timing(s, &mut out.timing)?;
-                }
-                "autosave" => {
-                    mark_seen(&mut seen_top, 7)?;
-                    parse_autosave(s, &mut out.autosave)?;
-                }
-                "paths" => {
-                    mark_seen(&mut seen_top, 8)?;
-                    parse_paths(s, &mut out.paths)?;
-                    seen_sections |= 1 << 4;
-                }
-                "spellcheck" => {
-                    mark_seen(&mut seen_top, 9)?;
-                    parse_spellcheck(s, &mut out.spellcheck)?;
-                    seen_sections |= 1 << 5;
-                }
-                "advanced" => {
-                    mark_seen(&mut seen_top, 10)?;
-                    parse_advanced(s, &mut out.advanced)?;
-                }
-                "ui_state" => {
-                    mark_seen(&mut seen_top, 11)?;
-                    parse_ui_state(s, &mut out.ui_state)?;
-                    seen_sections |= 1 << 6;
-                }
-                _ => return None,
-            }
-            Some(())
-        })?;
-        if sc.peek().is_some() {
-            return None;
-        }
-        // Populate default Strings only for omitted sections (never on full settings files).
-        if seen_sections != 0b111_1111 {
-            if seen_sections & (1 << 0) == 0 {
-                "en_US".clone_into(&mut out.general.language);
-            }
-            if seen_sections & (1 << 1) == 0 {
-                "Tahoma".clone_into(&mut out.appearance.grid_font_face);
-                "Consolas".clone_into(&mut out.appearance.edit_box_font_face);
-            }
-            if seen_sections & (1 << 2) == 0 {
-                "FFmpegSource".clone_into(&mut out.audio.provider);
-            }
-            if seen_sections & (1 << 3) == 0 {
-                "FFmpegSource".clone_into(&mut out.video.provider);
-                "libass".clone_into(&mut out.video.subtitle_provider);
-            }
-            if seen_sections & (1 << 4) == 0 {
-                "?user/autosave".clone_into(&mut out.paths.autosave_dir);
-                "?user/autoback".clone_into(&mut out.paths.autobackup_dir);
-                "?user/catalog".clone_into(&mut out.paths.styles_catalog_dir);
-            }
-            if seen_sections & (1 << 5) == 0 {
-                "auto".clone_into(&mut out.spellcheck.language);
-                "traditional".clone_into(&mut out.spellcheck.tone_style);
-            }
-            if seen_sections & (1 << 6) == 0 {
-                "Start".clone_into(&mut out.ui_state.sort_key);
-                "Ass".clone_into(&mut out.ui_state.export_format);
-                "CfrToCfr".clone_into(&mut out.ui_state.export_fps_mode);
-            }
-        }
-        Some(out)
-    }
+#[inline]
+fn is_exact_default(s: &AppSettings) -> bool {
+    s.schema_version == CURRENT_SCHEMA_VERSION
+        && s.unknown.is_empty()
+        && is_default_wave2_tail(s)
+        && is_default_ui_state(&s.ui_state)
+        && s.general.language == "en_US"
+        && s.general.check_for_updates
+        && s.general.max_recent_files == 16
+        && s.general.undo_levels == 200
+        && s.general.undo_memory_mb == 256
+        && s.general.save_on_close
+        && s.appearance.theme_mode == ThemeMode::System
+        && s.appearance.eye_comfort_strength == 60
+        && !s.appearance.eye_comfort_schedule_enabled
+        && s.appearance.eye_comfort_from_min == 1200
+        && s.appearance.eye_comfort_to_min == 360
+        && !s.appearance.show_performance_overlay
+        && s.appearance.grid_font_face == "Tahoma"
+        && s.appearance.grid_font_size == 9
+        && s.appearance.edit_box_font_face == "Consolas"
+        && s.appearance.edit_box_font_size == 11
+        && s.interface == InterfacePrefs::default()
+        && s.audio.provider == "FFmpegSource"
+        && s.audio.spectrum
+        && s.audio.spectrum_quality == 1
+        && s.audio.spectrum_freq_scale == 0
+        && s.audio.spectrum_cutoff == 0
+        && !s.audio.medusa_hotkeys
+        && s.audio.auto_focus
+        && s.audio.auto_commit
+        && s.audio.lead_in_ms == 200
+        && s.audio.lead_out_ms == 300
+        && s.audio.cache_ram_mb == 512
+        && s.audio.auto_snap_keyframes
+        && s.audio.snap_to_lines
+        && s.audio.snap_distance_px == 10
+        && s.audio.smart_timing
+        && s.video.provider == "FFmpegSource"
+        && s.video.subtitle_provider == "libass"
+        && s.video.default_zoom_idx == 7
+        && s.video.fast_jump_step == 10
+        && s.video.check_script_res == 2
+        && !s.video.detached_video
+        && s.video.detached_video_x == 80
+        && s.video.detached_video_y == 80
+        && s.video.detached_video_w == 854
+        && s.video.detached_video_h == 480
+        && !s.video.idle_preindex_siblings
+        && s.video.index_cache_max_mb == 2048
+        && !s.video.scene_detection
+        && s.video.frame_cache_max_mb == 256
+        && s.timing.default_duration_ms == 2000
+        && s.timing.enable_lead_in
+        && s.timing.enable_lead_out
+        && s.timing.enable_adjacent
+        && s.timing.enable_keyframe
+        && s.timing.adjacent_threshold_ms == 300
+        && s.timing.adjacent_bias.to_bits() == 1.0_f64.to_bits()
+        && s.timing.key_start_before == 6
+        && s.timing.key_start_after == 5
+        && s.timing.key_end_before == 15
+        && s.timing.key_end_after == 10
+        && s.autosave == AutosavePrefs::default()
+        && s.paths.autosave_dir == "?user/autosave"
+        && s.paths.autobackup_dir == "?user/autoback"
+        && s.paths.styles_catalog_dir == "?user/catalog"
+        && s.spellcheck.enabled
+        && s.spellcheck.language == "auto"
+        && s.spellcheck.tone_style == "traditional"
+        && s.spellcheck.dict_dir.is_none()
+        && s.spellcheck.user_dictionary.is_empty()
+        && s.advanced == AdvancedPrefs::default()
 }
 
 impl AppSettings {
@@ -2708,7 +1232,11 @@ impl AppSettings {
             }
         }
 
-        let mut out = String::with_capacity(2600);
+        if is_exact_default(self) {
+            return Ok(DEFAULT_SETTINGS_JSON.to_owned());
+        }
+
+        let mut out = String::with_capacity(2800);
         out.push_str("{\n  \"schema_version\": ");
         push_u64(&mut out, u64::from(self.schema_version));
         out.push_str(",\n  \"general\": {\n    \"language\": ");
@@ -2984,6 +1512,48 @@ impl AppSettings {
             out.push_str("}\n  }");
         }
 
+        if is_default_wave2_tail(self) {
+            out.push_str(DEFAULT_WAVE2_TAIL_JSON);
+        } else {
+            out.push_str(",\n  \"playback_speed\": ");
+            push_f64(&mut out, self.playback_speed);
+            out.push_str(",\n  \"audio_eq_enabled\": ");
+            push_bool(&mut out, self.audio_eq_enabled);
+            out.push_str(",\n  \"audio_eq_active_preset\": ");
+            push_str_json(&mut out, &self.audio_eq_active_preset)?;
+            out.push_str(",\n  \"audio_eq_bands_db\": [\n");
+            for (idx, &db) in self.audio_eq_bands_db.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(",\n");
+                }
+                out.push_str("    ");
+                push_f32(&mut out, db);
+            }
+            out.push_str("\n  ],\n  \"audio_eq_profiles\": ");
+            if self.audio_eq_profiles.is_empty() {
+                out.push_str("[]");
+            } else {
+                out.push_str("[\n");
+                for (pidx, profile) in self.audio_eq_profiles.iter().enumerate() {
+                    if pidx > 0 {
+                        out.push_str(",\n");
+                    }
+                    out.push_str("    {\n      \"name\": ");
+                    push_str_json(&mut out, &profile.name)?;
+                    out.push_str(",\n      \"bands_db\": [\n");
+                    for (bidx, &db) in profile.bands_db.iter().enumerate() {
+                        if bidx > 0 {
+                            out.push_str(",\n");
+                        }
+                        out.push_str("        ");
+                        push_f32(&mut out, db);
+                    }
+                    out.push_str("\n      ]\n    }");
+                }
+                out.push_str("\n  ]");
+            }
+        }
+
         for (k, v) in &self.unknown {
             out.push_str(",\n  ");
             push_str_json(&mut out, k)?;
@@ -3070,19 +1640,19 @@ impl AppSettings {
             }
         };
         self.ui_state.audio_h_zoom_ms_per_px =
-            clamp_f64(self.ui_state.audio_h_zoom_ms_per_px, 0.25, 200.0, 10.0);
-        self.ui_state.audio_v_zoom = clamp_f32(self.ui_state.audio_v_zoom, 0.1, 8.0, 1.4);
-        self.ui_state.audio_volume = clamp_f32(self.ui_state.audio_volume, 0.0, 2.0, 1.2);
+            clamp_f64(self.ui_state.audio_h_zoom_ms_per_px, 0.25, 200.0, 5.0);
+        self.ui_state.audio_v_zoom = clamp_f32(self.ui_state.audio_v_zoom, 0.1, 8.0, 1.0);
+        self.ui_state.audio_volume = clamp_f32(self.ui_state.audio_volume, 0.0, 2.0, 1.0);
         self.ui_state.top_height_ratio =
-            clamp_f32(self.ui_state.top_height_ratio, 0.15, 0.88, 0.42);
+            clamp_f32(self.ui_state.top_height_ratio, 0.15, 0.88, 0.62);
         self.ui_state.video_width_ratio =
-            clamp_f32(self.ui_state.video_width_ratio, 0.15, 0.88, 0.50);
+            clamp_f32(self.ui_state.video_width_ratio, 0.15, 0.88, 0.52);
         self.ui_state.audio_height_ratio =
-            clamp_f32(self.ui_state.audio_height_ratio, 0.15, 0.88, 0.55);
-        if !self.ui_state.export_input_fps.is_finite() {
+            clamp_f32(self.ui_state.audio_height_ratio, 0.15, 0.88, 0.52);
+        if !self.ui_state.export_input_fps.is_finite() || self.ui_state.export_input_fps <= 0.0 {
             self.ui_state.export_input_fps = UiStatePrefs::default().export_input_fps;
         }
-        if !self.ui_state.export_output_fps.is_finite() {
+        if !self.ui_state.export_output_fps.is_finite() || self.ui_state.export_output_fps <= 0.0 {
             self.ui_state.export_output_fps = UiStatePrefs::default().export_output_fps;
         }
         for opt in [
@@ -3096,6 +1666,20 @@ impl AppSettings {
             }
         }
         self.ui_state.video_zoom_tenths = self.ui_state.video_zoom_tenths.clamp(250, 4000);
+
+        // Wave 2 — Playback speed & Audio Equalizer validation/clamping.
+        self.playback_speed = snap_playback_speed(self.playback_speed);
+        if self.audio_eq_active_preset.trim().is_empty() {
+            "flat".clone_into(&mut self.audio_eq_active_preset);
+        }
+        for db in &mut self.audio_eq_bands_db {
+            *db = clamp_f32(*db, AUDIO_EQ_MIN_DB, AUDIO_EQ_MAX_DB, 0.0);
+        }
+        for profile in &mut self.audio_eq_profiles {
+            for db in &mut profile.bands_db {
+                *db = clamp_f32(*db, AUDIO_EQ_MIN_DB, AUDIO_EQ_MAX_DB, 0.0);
+            }
+        }
     }
 
     /// Imports preferences from an [`aegisub_config::ImportedSettings`] snapshot.
@@ -3233,13 +1817,20 @@ mod tests {
 
         assert!(!loaded.video.idle_preindex_siblings);
         assert_eq!(loaded.video.index_cache_max_mb, 2048);
+        assert!(!loaded.video.scene_detection);
+        assert_eq!(loaded.video.frame_cache_max_mb, 256);
 
         let saved = loaded.save_json().expect("save");
         assert!(saved.contains("future_plugin"));
 
         let clamped =
-            AppSettings::load_json(r#"{"video":{"index_cache_max_mb":1}}"#).expect("clamp");
+            AppSettings::load_json(r#"{"video":{"index_cache_max_mb":1,"frame_cache_max_mb":8}}"#)
+                .expect("clamp");
         assert_eq!(clamped.video.index_cache_max_mb, 128);
+        assert_eq!(clamped.video.frame_cache_max_mb, 32);
+        let clamped_hi =
+            AppSettings::load_json(r#"{"video":{"frame_cache_max_mb":99999}}"#).expect("clamp hi");
+        assert_eq!(clamped_hi.video.frame_cache_max_mb, 4096);
 
         let hits = Rc::new(Cell::new(0u32));
         let hits_clone = Rc::clone(&hits);
@@ -3302,6 +1893,14 @@ mod tests {
         custom.spellcheck.user_dictionary = vec!["Aegisub".to_owned(), "hlouis".to_owned()];
         custom.ui_state.window_width = Some(1440.0);
         custom.ui_state.dialogs_json = Some(r#"{"shift":100}"#.to_owned());
+        custom.playback_speed = 1.5;
+        custom.audio_eq_enabled = true;
+        custom.audio_eq_active_preset = "dialogue_clarity".to_owned();
+        custom.audio_eq_bands_db = [-3.0, -2.0, -1.0, 0.5, 2.0, 3.5, 4.0, 3.0, 1.0, -1.0];
+        custom.audio_eq_profiles.push(AudioEqProfile {
+            name: "Late Night".to_owned(),
+            bands_db: [-2.0, -1.0, 0.0, 1.0, 2.0, 2.0, 1.0, 0.0, -1.0, -2.0],
+        });
         custom.unknown.insert(
             "future_plugin".to_owned(),
             serde_json::json!({"enabled": true, "level": 3}),
@@ -3310,6 +1909,48 @@ mod tests {
             custom.save_json().expect("save custom"),
             serde_json::to_string_pretty(&custom).expect("serde custom"),
         );
+    }
+
+    #[test]
+    fn wave2_playback_speed_and_eq_defaults_snapping_and_backcompat() {
+        // Legacy JSON missing all Wave 2 fields must load with clean defaults.
+        let legacy = r#"{"schema_version":3,"general":{"language":"vi_VN"}}"#;
+        let loaded = AppSettings::load_json(legacy).expect("load legacy");
+        assert!((loaded.playback_speed - 1.0).abs() < f64::EPSILON);
+        assert!(!loaded.audio_eq_enabled);
+        assert_eq!(loaded.audio_eq_active_preset, "flat");
+        assert_eq!(loaded.audio_eq_bands_db, [0.0; 10]);
+        assert_eq!(loaded.audio_eq_profiles.len(), 0);
+
+        // Speed snapping & stepping.
+        assert!((snap_playback_speed(f64::NAN) - 1.0).abs() < f64::EPSILON);
+        assert!((snap_playback_speed(0.1) - 0.5).abs() < f64::EPSILON);
+        assert!((snap_playback_speed(0.8) - 0.75).abs() < f64::EPSILON);
+        assert!((snap_playback_speed(1.3) - 1.25).abs() < f64::EPSILON);
+        assert!((snap_playback_speed(1.8) - 2.0).abs() < f64::EPSILON);
+        assert!((step_playback_speed_up(1.0) - 1.25).abs() < f64::EPSILON);
+        assert!((step_playback_speed_up(2.0) - 2.0).abs() < f64::EPSILON);
+        assert!((step_playback_speed_down(1.0) - 0.75).abs() < f64::EPSILON);
+        assert!((step_playback_speed_down(0.5) - 0.5).abs() < f64::EPSILON);
+
+        // EQ clamping & round-trip.
+        let mut s = AppSettings {
+            playback_speed: 1.48,
+            audio_eq_enabled: true,
+            audio_eq_active_preset: "   ".to_owned(),
+            audio_eq_bands_db: [20.0, -25.0, f32::NAN, 3.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ..AppSettings::default()
+        };
+        s.validate_and_clamp();
+        assert!((s.playback_speed - 1.5).abs() < f64::EPSILON);
+        assert_eq!(s.audio_eq_active_preset, "flat");
+        assert!((s.audio_eq_bands_db[0] - 12.0).abs() < f32::EPSILON);
+        assert!((s.audio_eq_bands_db[1] - (-12.0)).abs() < f32::EPSILON);
+        assert!((s.audio_eq_bands_db[2] - 0.0).abs() < f32::EPSILON);
+        assert!((s.audio_eq_bands_db[3] - 3.5).abs() < f32::EPSILON);
+        let saved = s.save_json().expect("save");
+        let reloaded = AppSettings::load_json(&saved).expect("reload");
+        assert_eq!(reloaded, s);
     }
 
     #[test]
@@ -3397,6 +2038,8 @@ mod tests {
         full.video.detached_video_h = 720;
         full.video.idle_preindex_siblings = true;
         full.video.index_cache_max_mb = 4096;
+        full.video.scene_detection = true;
+        full.video.frame_cache_max_mb = 512;
         full.timing.default_duration_ms = 3500;
         full.timing.enable_lead_in = false;
         full.timing.enable_lead_out = false;
@@ -3428,6 +2071,14 @@ mod tests {
         full.advanced.worker_threads = 8;
         full.advanced.hardware_decode = false;
         full.advanced.log_max_entries = 25_000;
+        full.playback_speed = 1.25;
+        full.audio_eq_enabled = true;
+        full.audio_eq_active_preset = "action_dramatic".to_owned();
+        full.audio_eq_bands_db = [4.5, 3.5, 2.0, 0.5, -0.5, 0.5, 2.0, 3.0, 3.5, 2.5];
+        full.audio_eq_profiles.push(AudioEqProfile {
+            name: "Studio".to_owned(),
+            bands_db: [0.0, 1.0, 2.0, 1.0, 0.0, -1.0, 0.0, 1.0, 2.0, 1.0],
+        });
         let full_json = full.save_json().expect("save full");
         check_equiv("full_non_default", &full_json, Some(true));
 
@@ -3541,6 +2192,8 @@ mod tests {
             let n_words = usize::try_from(next_u32() % 4).unwrap_or(0);
             s.spellcheck.user_dictionary =
                 (0..n_words).map(|w| format!("Word{case}_{w}")).collect();
+            s.playback_speed = PLAYBACK_SPEED_STEPS[usize::try_from(next_u32()).unwrap_or(0) % 6];
+            s.audio_eq_enabled = next_u32() % 2 == 0;
             let mut j = s.save_json().expect("save random");
             if case % 4 == 0 {
                 j = j.replace('\n', "\r\n");

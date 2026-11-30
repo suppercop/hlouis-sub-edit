@@ -1122,6 +1122,59 @@ impl AppShell {
                 self.dialogs.template_diags = lint_script(self.doc.script());
                 self.dialogs.open = Some(ActiveDialog::TemplateDoctor);
             }
+            "playback/speed_up" => {
+                let next = settings::step_playback_speed_up(self.settings.playback_speed);
+                self.settings.playback_speed = next;
+                let mut msg = String::new();
+                let speed_str = format!("{next:.2}");
+                let trimmed = speed_str.trim_end_matches('0').trim_end_matches('.');
+                if !self.catalog.format_into(
+                    "status-playback-speed",
+                    &[("speed", trimmed)],
+                    &mut msg,
+                ) {
+                    msg = format!("Playback speed: {trimmed}x");
+                }
+                self.status_message = msg;
+                self.pending_commands.push(cmd_id.to_owned());
+            }
+            "playback/speed_down" => {
+                let next = settings::step_playback_speed_down(self.settings.playback_speed);
+                self.settings.playback_speed = next;
+                let mut msg = String::new();
+                let speed_str = format!("{next:.2}");
+                let trimmed = speed_str.trim_end_matches('0').trim_end_matches('.');
+                if !self.catalog.format_into(
+                    "status-playback-speed",
+                    &[("speed", trimmed)],
+                    &mut msg,
+                ) {
+                    msg = format!("Playback speed: {trimmed}x");
+                }
+                self.status_message = msg;
+                self.pending_commands.push(cmd_id.to_owned());
+            }
+            "playback/speed_reset" => {
+                self.settings.playback_speed = 1.0;
+                let mut msg = String::new();
+                if !self
+                    .catalog
+                    .format_into("status-playback-speed", &[("speed", "1.0")], &mut msg)
+                {
+                    "Playback speed: 1.0x".clone_into(&mut msg);
+                }
+                self.status_message = msg;
+                self.pending_commands.push(cmd_id.to_owned());
+            }
+            "audio/equalizer" => {
+                self.dialogs.models.sync_from_settings(&self.settings);
+                self.status_message = self
+                    .catalog
+                    .get("dlg-eq-title")
+                    .unwrap_or("Audio Equalizer")
+                    .to_owned();
+                self.pending_commands.push(cmd_id.to_owned());
+            }
             _ => {
                 self.status_message = format!("Command: {cmd_id}");
                 self.pending_commands.push(cmd_id.to_owned());
@@ -1605,6 +1658,58 @@ impl AppShell {
                     ui.separator();
                     if ui.button("Toggle Karaoke Mode").clicked() {
                         self.audio.karaoke_mode = !self.audio.karaoke_mode;
+                        ui.close();
+                    }
+                    ui.separator();
+                    ui.menu_button(
+                        self.catalog
+                            .get("menu-playback-speed")
+                            .unwrap_or("Playback Speed"),
+                        |ui| {
+                            if ui
+                                .button(
+                                    self.catalog
+                                        .get("menu-playback-speed-up")
+                                        .unwrap_or("Speed Up"),
+                                )
+                                .clicked()
+                            {
+                                self.execute_command("playback/speed_up");
+                                ui.close();
+                            }
+                            if ui
+                                .button(
+                                    self.catalog
+                                        .get("menu-playback-speed-down")
+                                        .unwrap_or("Speed Down"),
+                                )
+                                .clicked()
+                            {
+                                self.execute_command("playback/speed_down");
+                                ui.close();
+                            }
+                            if ui
+                                .button(
+                                    self.catalog
+                                        .get("menu-playback-speed-reset")
+                                        .unwrap_or("Reset Speed (1.0x)"),
+                                )
+                                .clicked()
+                            {
+                                self.execute_command("playback/speed_reset");
+                                ui.close();
+                            }
+                        },
+                    );
+                    if ui
+                        .button(
+                            self.catalog
+                                .get("menu-audio-equalizer")
+                                .unwrap_or("Audio Equalizer..."),
+                        )
+                        .clicked()
+                    {
+                        self.execute_command("audio/equalizer");
                         ui.close();
                     }
                 });

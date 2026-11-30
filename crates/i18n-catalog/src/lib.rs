@@ -9,11 +9,56 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 /// Complete English Fluent catalog (`locales/en.ftl`).
 pub const EN_FTL: &str = include_str!("../locales/en.ftl");
 /// Complete Vietnamese Fluent catalog (`locales/vi.ftl`).
 pub const VI_FTL: &str = include_str!("../locales/vi.ftl");
+
+/// Fast deterministic non-cryptographic hasher (`FxHash`-style) for trusted static FTL keys.
+#[derive(Default)]
+struct FastStrHasher {
+    hash: u64,
+}
+
+impl FastStrHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    const fn mix(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FastStrHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.mix(u64::from_ne_bytes(*chunk));
+        }
+        let (chunks4, rem) = rem.as_chunks::<4>();
+        for chunk in chunks4 {
+            self.mix(u64::from(u32::from_ne_bytes(*chunk)));
+        }
+        for &b in rem {
+            self.mix(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+}
+
+type FastMap = HashMap<&'static str, &'static str, BuildHasherDefault<FastStrHasher>>;
 
 /// Supported UI locales.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -24,10 +69,16 @@ pub enum Locale {
 }
 
 impl Locale {
-    /// Parses a BCP-47 language tag prefix (`"vi"`, `"vi-VN"` -> `Vi`, otherwise `En`).
+    /// Parses a BCP-47 language tag prefix (`"vi"`, `"vi-VN"`, `"vi_VN"` -> `Vi`, otherwise `En`).
+    #[inline]
     #[must_use]
     pub fn from_tag(tag: &str) -> Self {
-        if tag.trim().to_ascii_lowercase().starts_with("vi") {
+        let b = tag.trim().as_bytes();
+        if b.len() >= 2
+            && b[0].eq_ignore_ascii_case(&b'v')
+            && b[1].eq_ignore_ascii_case(&b'i')
+            && (b.len() == 2 || b[2] == b'-' || b[2] == b'_')
+        {
             Self::Vi
         } else {
             Self::En
@@ -39,7 +90,7 @@ impl Locale {
 #[derive(Debug, Clone)]
 pub struct Catalog {
     locale: Locale,
-    entries: HashMap<&'static str, &'static str>,
+    entries: FastMap,
 }
 
 impl Catalog {
@@ -84,35 +135,37 @@ impl Catalog {
 
     /// Formats a message with `{ $var }` placeables into `out` (0 heap allocations when `out` has
     /// sufficient capacity). Returns `false` if `key` was not found.
+    #[inline]
     pub fn format_into(&self, key: &str, args: &[(&str, &str)], out: &mut String) -> bool {
         out.clear();
         let Some(template) = self.get(key) else {
             return false;
         };
         let bytes = template.as_bytes();
-        let len = bytes.len();
         let mut i = 0usize;
-        while i < len {
-            if bytes[i] == b'{'
-                && let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'}')
-            {
-                let inner = template[i + 1..i + 1 + rel_end].trim();
+        while let Some(rel_open) = bytes[i..].iter().position(|&b| b == b'{') {
+            if rel_open > 0 {
+                out.push_str(&template[i..i + rel_open]);
+            }
+            let open = i + rel_open;
+            if let Some(rel_close) = bytes[open + 1..].iter().position(|&b| b == b'}') {
+                let close = open + 1 + rel_close;
+                let inner = template[open + 1..close].trim_ascii();
                 if let Some(var_name) = inner.strip_prefix('$') {
                     if let Some(&(_, val)) = args.iter().find(|&&(k, _)| k == var_name) {
                         out.push_str(val);
                     } else {
-                        out.push_str(&template[i..=i + 1 + rel_end]);
+                        out.push_str(&template[open..=close]);
                     }
-                    i += rel_end + 2;
+                    i = close + 1;
                     continue;
                 }
             }
-            let start = i;
-            i += 1;
-            while i < len && bytes[i] != b'{' {
-                i += 1;
-            }
-            out.push_str(&template[start..i]);
+            out.push('{');
+            i = open + 1;
+        }
+        if i < bytes.len() {
+            out.push_str(&template[i..]);
         }
         true
     }
@@ -124,8 +177,8 @@ impl Catalog {
 }
 
 /// Parses a single-line-per-entry `.ftl` resource into zero-copy `(&'static str, &'static str)` pairs.
-fn parse_ftl_static(src: &'static str) -> HashMap<&'static str, &'static str> {
-    let mut map = HashMap::with_capacity(256);
+fn parse_ftl_static(src: &'static str) -> FastMap {
+    let mut map = HashMap::with_capacity_and_hasher(320, BuildHasherDefault::default());
     for raw_line in src.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -207,5 +260,14 @@ mod tests {
             &mut buf
         ));
         assert!(buf.contains("1280x720") && buf.contains("1920x1080"));
+    }
+
+    #[test]
+    fn locale_from_tag_handles_bcp47_and_rejects_false_prefixes() {
+        assert_eq!(Locale::from_tag("vi"), Locale::Vi);
+        assert_eq!(Locale::from_tag("VI-VN"), Locale::Vi);
+        assert_eq!(Locale::from_tag(" vi_VN "), Locale::Vi);
+        assert_eq!(Locale::from_tag("en-US"), Locale::En);
+        assert_eq!(Locale::from_tag("vienna"), Locale::En);
     }
 }
