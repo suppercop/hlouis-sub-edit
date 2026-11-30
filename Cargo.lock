@@ -2357,7 +2357,6 @@ name = "hlouis-tools"
 version = "0.1.0"
 dependencies = [
  "ass-core",
- "ass-tools",
  "criterion",
 ]
 
@@ -3861,7 +3860,6 @@ version = "0.1.0"
 dependencies = [
  "criterion",
  "keyframes",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -5496,7 +5494,6 @@ version = "0.1.0"
 dependencies = [
  "ass-core",
  "criterion",
- "thiserror 2.0.21",
 ]
 
 [[package]]
