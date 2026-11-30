@@ -2,7 +2,7 @@ use ass_core::ScriptFile;
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::fmt::Write as _;
 use std::hint::black_box;
-use style_editor::{StyleDraft, apply_style_edit};
+use style_editor::{AssColor, StyleDraft, apply_style_edit, sort_styles};
 
 fn build_20k_script() -> ScriptFile {
     let mut raw = String::with_capacity(20_000 * 80);
@@ -38,6 +38,15 @@ fn bench_style_editor(c: &mut Criterion) {
             let cmd =
                 apply_style_edit(black_box(&script), "Sign", &mut draft, true).expect("apply");
             black_box(cmd);
+        });
+    });
+
+    c.bench_function("style_editor_color_and_sort", |b| {
+        b.iter(|| {
+            let col = AssColor::parse_ass(black_box("&H80332211")).expect("col");
+            let s = col.to_ass_string();
+            let cmd = sort_styles(black_box(&script)).expect("sort");
+            black_box((s, cmd));
         });
     });
 }

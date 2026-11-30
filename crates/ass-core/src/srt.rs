@@ -1,7 +1,10 @@
 //! `SubRip` (`.srt`) reader and writer with HTML-style formatting <-> ASS override conversion.
 
 use crate::charset::{DetectedEncoding, decode_bytes};
-use crate::model::{AssEvent, EventEntry, EventKind, LineEnding, ScriptFile};
+use crate::model::{
+    AssEvent, CLEAN_CSV_FIELDS, CLEAN_TEXT_NO_CRLF, EventEntry, EventKind, LineEnding, ScriptFile,
+    SmallStr,
+};
 use crate::tags::{EscapeKind, OverrideItem, TextBlock, parse_text_blocks};
 use crate::time::AssTime;
 use crate::{ParseOutcome, ParseWarning};
@@ -25,10 +28,34 @@ pub fn parse_srt_bytes(bytes: &[u8]) -> (ParseOutcome<ScriptFile>, DetectedEncod
     (outcome, encoding)
 }
 
+fn collect_srt_cue_text<'a>(lines: &[&'a str], mut i: usize) -> (Vec<&'a str>, usize) {
+    let mut text_lines = Vec::new();
+    while i < lines.len() {
+        let cur = lines[i];
+        let cur_trim = cur.trim();
+        if cur_trim.is_empty() {
+            i += 1;
+            break;
+        }
+        if parse_srt_timing_line(cur_trim).is_some() {
+            break;
+        }
+        if cur_trim.bytes().all(|b| b.is_ascii_digit())
+            && i + 1 < lines.len()
+            && parse_srt_timing_line(lines[i + 1].trim()).is_some()
+        {
+            break;
+        }
+        text_lines.push(cur);
+        i += 1;
+    }
+    (text_lines, i)
+}
+
 /// Parses an SRT subtitle string into an ASS [`ScriptFile`].
 ///
 /// Tolerates UTF-8 BOM, CRLF/LF, missing blank lines between cues, and inline HTML formatting
-/// (`<i>`, `<b>`, `<u>`, `<s>`, `<font color="...">`).
+/// (`<i>`, `<b>`, `<u>`, `<s>`, `<br>`, `<font color="..." face="..." size="...">`).
 #[must_use]
 pub fn parse_srt(input: &str) -> ParseOutcome<ScriptFile> {
     let (has_bom, body) = match input.strip_prefix('\u{FEFF}') {
@@ -36,8 +63,12 @@ pub fn parse_srt(input: &str) -> ParseOutcome<ScriptFile> {
         None => (false, input),
     };
 
-    let line_ending = if body.contains("\r\n") {
-        LineEnding::CrLf
+    let line_ending = if let Some(pos) = body.find('\n') {
+        if pos > 0 && body.as_bytes()[pos - 1] == b'\r' {
+            LineEnding::CrLf
+        } else {
+            LineEnding::Lf
+        }
     } else {
         LineEnding::Lf
     };
@@ -61,7 +92,6 @@ pub fn parse_srt(input: &str) -> ParseOutcome<ScriptFile> {
             continue;
         }
 
-        // Optional numeric cue index line followed by a timestamp line.
         let timing_idx = if parse_srt_timing_line(trimmed).is_some() {
             i
         } else if trimmed.bytes().all(|b| b.is_ascii_digit())
@@ -82,52 +112,43 @@ pub fn parse_srt(input: &str) -> ParseOutcome<ScriptFile> {
             i = timing_idx + 1;
             continue;
         };
-
-        // Collect text lines until a blank line OR the start of the next cue (tolerant of missing blank lines).
-        let mut text_lines = Vec::new();
-        i = timing_idx + 1;
-        while i < lines.len() {
-            let cur = lines[i];
-            let cur_trim = cur.trim();
-            if cur_trim.is_empty() {
-                i += 1;
-                break;
-            }
-            if parse_srt_timing_line(cur_trim).is_some() {
-                break;
-            }
-            if cur_trim.bytes().all(|b| b.is_ascii_digit())
-                && i + 1 < lines.len()
-                && parse_srt_timing_line(lines[i + 1].trim()).is_some()
-            {
-                break;
-            }
-            text_lines.push(cur);
-            i += 1;
+        if end < start {
+            warnings.push(ParseWarning {
+                line: timing_idx + 1,
+                message: format!("SRT cue end timestamp ({end}) is earlier than start ({start})"),
+            });
         }
 
+        let (text_lines, next_i) = collect_srt_cue_text(&lines, timing_idx + 1);
+        i = next_i;
         let joined = text_lines.join(r"\N");
         let ass_text = srt_html_to_ass(&joined);
         events.push(EventEntry::Event(AssEvent {
             stable_id: crate::model::next_event_id(),
             kind: EventKind::Dialogue,
+            clean_flags: CLEAN_TEXT_NO_CRLF | CLEAN_CSV_FIELDS,
             layer: 0,
             start,
             end,
-            style: "Default".to_owned(),
-            name: String::new(),
+            style: SmallStr::DEFAULT_STYLE,
+            name: SmallStr::EMPTY,
             margin_l: 0,
             margin_r: 0,
             margin_v: 0,
-            effect: String::new(),
+            effect: SmallStr::EMPTY,
             text: ass_text,
             raw_line: None,
         }));
     }
 
-    let events_sec = script.ensure_events_section_mut();
-    events_sec.set_entries(events);
+    if events.is_empty() {
+        warnings.push(ParseWarning {
+            line: 1,
+            message: "SRT file contains 0 subtitle cues".to_owned(),
+        });
+    }
 
+    script.ensure_events_section_mut().set_entries(events);
     ParseOutcome {
         value: script,
         warnings,
@@ -135,7 +156,7 @@ pub fn parse_srt(input: &str) -> ParseOutcome<ScriptFile> {
 }
 
 /// Serializes all `Dialogue` events in `script` to SRT format, converting basic ASS tags
-/// (`\i`, `\b`, `\u`, `\s`, `\c`/`\1c`, `\N`/`\n`) back to SRT HTML formatting.
+/// (`\i`, `\b`, `\u`, `\s`, `\c`/`\1c`, `\r`, `\N`/`\n`) back to SRT HTML formatting.
 #[must_use]
 pub fn write_srt(script: &ScriptFile) -> String {
     let nl = script.line_ending.as_str();
@@ -171,9 +192,17 @@ fn parse_srt_timing_line(line: &str) -> Option<(AssTime, AssTime)> {
     Some((start, end))
 }
 
+#[derive(Default)]
+struct FontFrame {
+    color: Option<String>,
+    face: Option<String>,
+    size: Option<String>,
+}
+
 fn srt_html_to_ass(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
+    let mut font_stack: Vec<FontFrame> = Vec::new();
 
     while let Some(lt) = rest.find('<') {
         out.push_str(&rest[..lt]);
@@ -194,11 +223,62 @@ fn srt_html_to_ass(input: &str) -> String {
             "/u" => out.push_str(r"{\u0}"),
             "s" => out.push_str(r"{\s1}"),
             "/s" => out.push_str(r"{\s0}"),
-            "/font" => out.push_str(r"{\c}"),
-            _ if lower.starts_with("font ") || lower == "font" => {
-                if let Some(bgr) = extract_font_color_bgr(tag_content) {
-                    let _ = write!(out, r"{{\c&H{bgr}&}}");
+            "br" | "br/" | "br /" => out.push_str(r"\N"),
+            "/font" => {
+                if let Some(popped) = font_stack.pop() {
+                    let mut tags = String::new();
+                    if popped.color.is_some() {
+                        if let Some(prev) = font_stack.iter().rev().find_map(|f| f.color.as_deref())
+                        {
+                            let _ = write!(tags, r"\c&H{prev}&");
+                        } else {
+                            tags.push_str(r"\c");
+                        }
+                    }
+                    if popped.face.is_some() {
+                        if let Some(prev) = font_stack.iter().rev().find_map(|f| f.face.as_deref())
+                        {
+                            let _ = write!(tags, r"\fn{prev}");
+                        } else {
+                            tags.push_str(r"\fn");
+                        }
+                    }
+                    if popped.size.is_some() {
+                        if let Some(prev) = font_stack.iter().rev().find_map(|f| f.size.as_deref())
+                        {
+                            let _ = write!(tags, r"\fs{prev}");
+                        } else {
+                            tags.push_str(r"\fs");
+                        }
+                    }
+                    if !tags.is_empty() {
+                        let _ = write!(out, "{{{tags}}}");
+                    }
+                } else {
+                    out.push_str(r"{\c}");
                 }
+            }
+            _ if lower.starts_with("font ") || lower == "font" => {
+                let color = extract_font_color_bgr(tag_content);
+                let face = extract_html_attr(tag_content, "face").map(str::to_owned);
+                let size = extract_html_attr(tag_content, "size")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+                    .map(str::to_owned);
+                let mut tags = String::new();
+                if let Some(ref bgr) = color {
+                    let _ = write!(tags, r"\c&H{bgr}&");
+                }
+                if let Some(ref f) = face {
+                    let _ = write!(tags, r"\fn{f}");
+                }
+                if let Some(ref s) = size {
+                    let _ = write!(tags, r"\fs{s}");
+                }
+                if !tags.is_empty() {
+                    let _ = write!(out, "{{{tags}}}");
+                }
+                font_stack.push(FontFrame { color, face, size });
             }
             _ => {
                 // Unknown HTML-like tag (or literal `<...>`): keep verbatim.
@@ -212,30 +292,34 @@ fn srt_html_to_ass(input: &str) -> String {
     out
 }
 
-fn extract_font_color_bgr(tag_content: &str) -> Option<String> {
+fn extract_html_attr<'a>(tag_content: &'a str, attr: &str) -> Option<&'a str> {
     let lower = tag_content.to_ascii_lowercase();
     let bytes = lower.as_bytes();
+    let attr_len = attr.len();
     let mut search_from = 0usize;
     let idx = loop {
-        let rel = lower[search_from..].find("color")?;
+        let rel = lower[search_from..].find(attr)?;
         let pos = search_from + rel;
         let preceded_by_ws = pos == 0 || bytes[pos - 1].is_ascii_whitespace();
-        let followed_by_eq = tag_content[pos + 5..].trim_start().starts_with('=');
+        let followed_by_eq = tag_content[pos + attr_len..].trim_start().starts_with('=');
         if preceded_by_ws && followed_by_eq {
             break pos;
         }
-        search_from = pos + 5;
+        search_from = pos + attr_len;
     };
-    let after = tag_content[idx + 5..].trim_start();
+    let after = tag_content[idx + attr_len..].trim_start();
     let after_eq = after.strip_prefix('=')?.trim_start();
-    let val = if let Some(quoted) = after_eq.strip_prefix('"') {
-        quoted.split('"').next()?
+    if let Some(quoted) = after_eq.strip_prefix('"') {
+        quoted.split('"').next()
     } else if let Some(quoted) = after_eq.strip_prefix('\'') {
-        quoted.split('\'').next()?
+        quoted.split('\'').next()
     } else {
-        after_eq.split_whitespace().next()?
-    };
+        after_eq.split_whitespace().next()
+    }
+}
 
+fn extract_font_color_bgr(tag_content: &str) -> Option<String> {
+    let val = extract_html_attr(tag_content, "color")?;
     let lowered = val.trim().to_ascii_lowercase();
     let hex = match lowered.as_str() {
         "white" => "FFFFFF",
@@ -246,6 +330,15 @@ fn extract_font_color_bgr(tag_content: &str) -> Option<String> {
         "yellow" => "FFFF00",
         "cyan" | "aqua" => "00FFFF",
         "magenta" | "fuchsia" => "FF00FF",
+        "orange" => "FFA500",
+        "gray" | "grey" => "808080",
+        "silver" => "C0C0C0",
+        "purple" => "800080",
+        "lime" => "00FF00",
+        "navy" => "000080",
+        "teal" => "008080",
+        "maroon" => "800000",
+        "olive" => "808000",
         other => other.strip_prefix('#').unwrap_or(other),
     };
 
@@ -254,27 +347,83 @@ fn extract_font_color_bgr(tag_content: &str) -> Option<String> {
         let g = &hex[2..4];
         let b = &hex[4..6];
         Some(format!("{b}{g}{r}").to_ascii_uppercase())
+    } else if hex.len() == 3 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let hb = hex.as_bytes();
+        let r = hb[0] as char;
+        let g = hb[1] as char;
+        let b = hb[2] as char;
+        Some(format!("{b}{b}{g}{g}{r}{r}").to_ascii_uppercase())
     } else {
         None
+    }
+}
+
+#[derive(Default)]
+struct SrtTagState(u8);
+
+impl SrtTagState {
+    const ITALIC: u8 = 1 << 0;
+    const BOLD: u8 = 1 << 1;
+    const UNDERLINE: u8 = 1 << 2;
+    const STRIKE: u8 = 1 << 3;
+    const FONT: u8 = 1 << 4;
+
+    #[inline]
+    fn toggle(&mut self, out: &mut String, bit: u8, on: bool, open: &str, close: &str) {
+        let is_on = (self.0 & bit) != 0;
+        if on && !is_on {
+            out.push_str(open);
+            self.0 |= bit;
+        } else if !on && is_on {
+            out.push_str(close);
+            self.0 &= !bit;
+        }
+    }
+
+    fn close_all(&mut self, out: &mut String) {
+        if (self.0 & Self::FONT) != 0 {
+            out.push_str("</font>");
+        }
+        if (self.0 & Self::STRIKE) != 0 {
+            out.push_str("</s>");
+        }
+        if (self.0 & Self::UNDERLINE) != 0 {
+            out.push_str("</u>");
+        }
+        if (self.0 & Self::BOLD) != 0 {
+            out.push_str("</b>");
+        }
+        if (self.0 & Self::ITALIC) != 0 {
+            out.push_str("</i>");
+        }
+        self.0 = 0;
     }
 }
 
 fn ass_to_srt_html(text: &str, nl: &str) -> String {
     let blocks = parse_text_blocks(text);
     let mut out = String::with_capacity(text.len());
-    let mut italic = false;
-    let mut bold = false;
-    let mut underline = false;
-    let mut strike = false;
-    let mut font_open = false;
+    let mut tags = SrtTagState::default();
+    let mut last_was_newline = false;
 
     for block in &blocks {
         match block {
-            TextBlock::Plain(s) => out.push_str(s),
-            TextBlock::Escape(EscapeKind::HardNewline | EscapeKind::SoftNewline) => {
-                out.push_str(nl);
+            TextBlock::Plain(s) => {
+                if !s.is_empty() {
+                    out.push_str(s);
+                    last_was_newline = false;
+                }
             }
-            TextBlock::Escape(EscapeKind::HardSpace) => out.push(' '),
+            TextBlock::Escape(EscapeKind::HardNewline | EscapeKind::SoftNewline) => {
+                if !last_was_newline && !out.is_empty() {
+                    out.push_str(nl);
+                    last_was_newline = true;
+                }
+            }
+            TextBlock::Escape(EscapeKind::HardSpace) => {
+                out.push(' ');
+                last_was_newline = false;
+            }
             TextBlock::Drawing { .. } => {}
             TextBlock::Override { items, .. } => {
                 for item in items {
@@ -282,57 +431,35 @@ fn ass_to_srt_html(text: &str, nl: &str) -> String {
                         continue;
                     };
                     match tag.name.as_str() {
+                        "r" => tags.close_all(&mut out),
                         "i" => {
-                            let on = tag.raw_args.trim() == "1";
-                            if on && !italic {
-                                out.push_str("<i>");
-                                italic = true;
-                            } else if !on && italic {
-                                out.push_str("</i>");
-                                italic = false;
-                            }
+                            let on = tag.raw_args.trim().parse::<i32>().is_ok_and(|v| v != 0);
+                            tags.toggle(&mut out, SrtTagState::ITALIC, on, "<i>", "</i>");
                         }
                         "b" => {
                             let arg = tag.raw_args.trim();
-                            let on = arg == "1" || arg.parse::<i32>().is_ok_and(|w| w >= 600);
-                            if on && !bold {
-                                out.push_str("<b>");
-                                bold = true;
-                            } else if !on && bold {
-                                out.push_str("</b>");
-                                bold = false;
-                            }
+                            let on = arg == "1"
+                                || arg.parse::<i32>().is_ok_and(|w| !(0..600).contains(&w));
+                            tags.toggle(&mut out, SrtTagState::BOLD, on, "<b>", "</b>");
                         }
                         "u" => {
-                            let on = tag.raw_args.trim() == "1";
-                            if on && !underline {
-                                out.push_str("<u>");
-                                underline = true;
-                            } else if !on && underline {
-                                out.push_str("</u>");
-                                underline = false;
-                            }
+                            let on = tag.raw_args.trim().parse::<i32>().is_ok_and(|v| v != 0);
+                            tags.toggle(&mut out, SrtTagState::UNDERLINE, on, "<u>", "</u>");
                         }
                         "s" => {
-                            let on = tag.raw_args.trim() == "1";
-                            if on && !strike {
-                                out.push_str("<s>");
-                                strike = true;
-                            } else if !on && strike {
-                                out.push_str("</s>");
-                                strike = false;
-                            }
+                            let on = tag.raw_args.trim().parse::<i32>().is_ok_and(|v| v != 0);
+                            tags.toggle(&mut out, SrtTagState::STRIKE, on, "<s>", "</s>");
                         }
                         "c" | "1c" => {
                             if let Some(rgb) = ass_bgr_to_hex_rgb(&tag.raw_args) {
-                                if font_open {
+                                if (tags.0 & SrtTagState::FONT) != 0 {
                                     out.push_str("</font>");
                                 }
                                 let _ = write!(out, "<font color=\"#{rgb}\">");
-                                font_open = true;
-                            } else if font_open {
+                                tags.0 |= SrtTagState::FONT;
+                            } else if (tags.0 & SrtTagState::FONT) != 0 {
                                 out.push_str("</font>");
-                                font_open = false;
+                                tags.0 &= !SrtTagState::FONT;
                             }
                         }
                         _ => {}
@@ -342,22 +469,7 @@ fn ass_to_srt_html(text: &str, nl: &str) -> String {
         }
     }
 
-    if font_open {
-        out.push_str("</font>");
-    }
-    if strike {
-        out.push_str("</s>");
-    }
-    if underline {
-        out.push_str("</u>");
-    }
-    if bold {
-        out.push_str("</b>");
-    }
-    if italic {
-        out.push_str("</i>");
-    }
-
+    tags.close_all(&mut out);
     out
 }
 
@@ -402,5 +514,35 @@ mod tests {
         assert!(
             written.contains("<font color=\"#FF8000\">Orange</font> <u>line</u>\r\nSecond row")
         );
+    }
+
+    #[test]
+    fn nested_font_face_size_reset_and_empty_srt_warnings() {
+        let srt = "1\n00:00:01,000 --> 00:00:02,000\n<font color=\"#F00\" face=\"Arial\" size=\"24\">A<font color=\"blue\">B</font>C</font><br/>D\n";
+        let outcome = parse_srt(srt);
+        assert!(outcome.warnings.is_empty(), "{:?}", outcome.warnings);
+        let text = outcome.value.events().next().unwrap().text();
+        assert_eq!(
+            text,
+            r"{\c&H0000FF&\fnArial\fs24}A{\c&HFF0000&}B{\c&H0000FF&}C{\c\fn\fs}\ND"
+        );
+
+        // Reset tag closes open HTML tags and consecutive \N\N never creates blank lines inside a cue.
+        let mut script = ScriptFile::new_default();
+        script.line_ending = LineEnding::Lf;
+        script
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(200),
+                r"{\i-1\b1}Hi{\r}Plain\N\NNext",
+            ));
+        let out = write_srt(&script);
+        assert!(out.contains("<i><b>Hi</b></i>Plain\nNext"));
+        assert!(!out.contains("Plain\n\nNext"));
+
+        // Empty SRT emits explicit warning.
+        let empty = parse_srt("   \n\n");
+        assert_eq!(empty.warnings.len(), 1);
     }
 }

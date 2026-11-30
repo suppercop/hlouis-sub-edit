@@ -2,7 +2,7 @@
 
 use ass_core::{
     AssEvent, AssTime, EditCommand, EventEntry, EventsSection, UndoHistory, parse_ass,
-    serialize_ass,
+    parse_text_blocks, serialize_ass,
 };
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::fmt::Write as _;
@@ -88,6 +88,15 @@ fn bench_ass_core(c: &mut Criterion) {
         b.iter(|| {
             let ev = sec_200k.get_event(black_box(100_000));
             black_box(ev.map(AssEvent::start))
+        });
+    });
+
+    let tag_sample =
+        r"{\an5\pos(960,540)\frz-12\t(0,400,\fscx115\fscy115)\clip(0,0,1920,1080)}Styled\Nsign";
+    c.bench_function("parse_text_blocks_complex_line", |b| {
+        b.iter(|| {
+            let blocks = parse_text_blocks(black_box(tag_sample));
+            black_box(blocks.len())
         });
     });
 }

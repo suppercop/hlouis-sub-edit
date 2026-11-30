@@ -8,7 +8,8 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use ass_core::{EditCommand, ScriptFile};
+use ass_core::{EditCommand, KeyValueEntry, KeyValueSection, ScriptFile};
+use std::borrow::Cow;
 use thiserror::Error;
 
 /// Errors returned by `script-props`.
@@ -118,6 +119,115 @@ impl YCbCrMatrix {
     }
 }
 
+/// Parses an ASS boolean header (`"yes"` or `"1"` -> `true`, matching libass/Aegisub).
+#[inline]
+fn parse_ass_bool(s: &str) -> bool {
+    let t = s.trim();
+    t.eq_ignore_ascii_case("yes") || t == "1"
+}
+
+/// Maps a `[Script Info]` key to its slot index `0..16`, or `None` if not a tracked property.
+#[inline]
+fn info_key_slot(key: &str) -> Option<usize> {
+    let first = key.as_bytes().first()?.to_ascii_lowercase();
+    match (first, key.len()) {
+        (b't', 5) if key.eq_ignore_ascii_case("Title") => Some(0),
+        (b'o', 15) if key.eq_ignore_ascii_case("Original Script") => Some(1),
+        (b'o', 20) if key.eq_ignore_ascii_case("Original Translation") => Some(2),
+        (b'o', 16) if key.eq_ignore_ascii_case("Original Editing") => Some(3),
+        (b'o', 15) if key.eq_ignore_ascii_case("Original Timing") => Some(4),
+        (b's', 11) if key.eq_ignore_ascii_case("Synch Point") => Some(5),
+        (b's', 17) if key.eq_ignore_ascii_case("Script Updated By") => Some(6),
+        (b'u', 14) if key.eq_ignore_ascii_case("Update Details") => Some(7),
+        (b'p', 8) if key.eq_ignore_ascii_case("PlayResX") => Some(8),
+        (b'p', 8) if key.eq_ignore_ascii_case("PlayResY") => Some(9),
+        (b'l', 10) if key.eq_ignore_ascii_case("LayoutResX") => Some(10),
+        (b'l', 10) if key.eq_ignore_ascii_case("LayoutResY") => Some(11),
+        (b'w', 9) if key.eq_ignore_ascii_case("WrapStyle") => Some(12),
+        (b's', 21) if key.eq_ignore_ascii_case("ScaledBorderAndShadow") => Some(13),
+        (b'y', 12) if key.eq_ignore_ascii_case("YCbCr Matrix") => Some(14),
+        (b'k', 7) if key.eq_ignore_ascii_case("Kerning") => Some(15),
+        _ => None,
+    }
+}
+
+/// Sanitizes a `[Script Info]` header value: strips NULs and collapses `\r\n`, `\r`, `\n` to a
+/// single space. Zero-allocation fast path when no control characters are present.
+#[inline]
+fn sanitize_header_value(raw: &str) -> Cow<'_, str> {
+    if !raw.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')) {
+        return Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\0' => {}
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(' ');
+            }
+            '\n' => out.push(' '),
+            _ => out.push(c),
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Formats a `u32` into a 10-byte stack buffer without heap allocation.
+#[inline]
+fn format_u32_stack(mut v: u32, buf: &mut [u8; 10]) -> &str {
+    if v == 0 {
+        buf[9] = b'0';
+        return "0";
+    }
+    let mut pos = 10usize;
+    while v > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    std::str::from_utf8(&buf[pos..]).unwrap_or("0")
+}
+
+/// Extracts the first-match value for all 16 tracked `[Script Info]` slots in a single pass.
+#[inline]
+fn extract_existing_slots(info: &KeyValueSection) -> [Option<&str>; 16] {
+    let mut existing: [Option<&str>; 16] = [None; 16];
+    let mut seen_mask = 0u16;
+    for entry in &info.entries {
+        if let KeyValueEntry::KeyValue { key, value, .. } = entry
+            && let Some(slot) = info_key_slot(key)
+        {
+            let bit = 1u16 << slot;
+            if (seen_mask & bit) == 0 {
+                seen_mask |= bit;
+                existing[slot] = Some(value.as_str());
+            }
+        }
+    }
+    existing
+}
+
+#[inline]
+fn push_u32_if_changed(
+    changes: &mut Vec<ScriptInfoChange>,
+    old: Option<&str>,
+    key: &'static str,
+    val: u32,
+    num_buf: &mut [u8; 10],
+) {
+    if old.and_then(|s| s.trim().parse::<u32>().ok()) != Some(val) {
+        changes.push(ScriptInfoChange {
+            key,
+            before: old.map(ToOwned::to_owned),
+            after: format_u32_stack(val, num_buf).to_owned(),
+        });
+    }
+}
+
 /// Complete Script Properties model (`src/dialog_properties.cpp`).
 ///
 /// Optional header fields (`title`, `wrap_style`, `scaled_border_and_shadow`, `ycbcr_matrix`)
@@ -149,7 +259,7 @@ impl ScriptProperties {
     /// Reads all Script Properties from a [`ScriptFile`]'s `[Script Info]` section.
     #[must_use]
     pub fn from_script(script: &ScriptFile) -> Self {
-        Self::from_script_with_warnings(script).0
+        Self::from_script_inner(script, None)
     }
 
     /// Like [`ScriptProperties::from_script`] but also reports every resolution value that was
@@ -157,69 +267,92 @@ impl ScriptProperties {
     #[must_use]
     pub fn from_script_with_warnings(script: &ScriptFile) -> (Self, Vec<String>) {
         let mut warnings = Vec::new();
+        let props = Self::from_script_inner(script, Some(&mut warnings));
+        (props, warnings)
+    }
+
+    fn from_script_inner(script: &ScriptFile, mut warnings: Option<&mut Vec<String>>) -> Self {
         let mut props = Self::default();
         let Some(info) = script.script_info() else {
-            warnings.push("the script has no [Script Info] section; defaults were used".to_owned());
-            return (props, warnings);
+            if let Some(w) = warnings {
+                w.push("the script has no [Script Info] section; defaults were used".to_owned());
+            }
+            return props;
         };
-        for key in ["PlayResX", "PlayResY", "LayoutResX", "LayoutResY"] {
-            if let Some(v) = info.get(key)
-                && v.trim().parse::<u32>().is_err()
-            {
-                warnings.push(format!(
-                    "`{key}: {v}` is not a valid resolution; it was ignored"
-                ));
+
+        // Single-pass scan over `[Script Info]` entries; `seen_mask` preserves first-match-wins
+        // semantics matching `KeyValueSection::get`.
+        let mut seen_mask = 0u16;
+        for entry in &info.entries {
+            let KeyValueEntry::KeyValue { key, value, .. } = entry else {
+                continue;
+            };
+            let Some(slot) = info_key_slot(key) else {
+                continue;
+            };
+            let bit = 1u16 << slot;
+            if (seen_mask & bit) != 0 {
+                continue;
+            }
+            seen_mask |= bit;
+
+            match slot {
+                0 => props.title = Some(value.clone()),
+                1 => value.clone_into(&mut props.original_script),
+                2 => value.clone_into(&mut props.original_translation),
+                3 => value.clone_into(&mut props.original_editing),
+                4 => value.clone_into(&mut props.original_timing),
+                5 => value.clone_into(&mut props.synch_point),
+                6 => value.clone_into(&mut props.updated_by),
+                7 => value.clone_into(&mut props.update_details),
+                8 => match value.trim().parse::<u32>() {
+                    Ok(v) => props.play_res_x = v,
+                    Err(_) => {
+                        if let Some(w) = warnings.as_deref_mut() {
+                            w.push(format!(
+                                "`PlayResX: {value}` is not a valid resolution; it was ignored"
+                            ));
+                        }
+                    }
+                },
+                9 => match value.trim().parse::<u32>() {
+                    Ok(v) => props.play_res_y = v,
+                    Err(_) => {
+                        if let Some(w) = warnings.as_deref_mut() {
+                            w.push(format!(
+                                "`PlayResY: {value}` is not a valid resolution; it was ignored"
+                            ));
+                        }
+                    }
+                },
+                10 => match value.trim().parse::<u32>() {
+                    Ok(v) => props.layout_res_x = Some(v),
+                    Err(_) => {
+                        if let Some(w) = warnings.as_deref_mut() {
+                            w.push(format!(
+                                "`LayoutResX: {value}` is not a valid resolution; it was ignored"
+                            ));
+                        }
+                    }
+                },
+                11 => match value.trim().parse::<u32>() {
+                    Ok(v) => props.layout_res_y = Some(v),
+                    Err(_) => {
+                        if let Some(w) = warnings.as_deref_mut() {
+                            w.push(format!(
+                                "`LayoutResY: {value}` is not a valid resolution; it was ignored"
+                            ));
+                        }
+                    }
+                },
+                12 => props.wrap_style = Some(WrapStyle::from_str_ass(value)),
+                13 => props.scaled_border_and_shadow = Some(parse_ass_bool(value)),
+                14 => props.ycbcr_matrix = Some(YCbCrMatrix::from_ass(value)),
+                15 => props.kerning = parse_ass_bool(value),
+                _ => {}
             }
         }
-        props.title = info.get("Title").map(ToOwned::to_owned);
-        if let Some(v) = info.get("Original Script") {
-            v.clone_into(&mut props.original_script);
-        }
-        if let Some(v) = info.get("Original Translation") {
-            v.clone_into(&mut props.original_translation);
-        }
-        if let Some(v) = info.get("Original Editing") {
-            v.clone_into(&mut props.original_editing);
-        }
-        if let Some(v) = info.get("Original Timing") {
-            v.clone_into(&mut props.original_timing);
-        }
-        if let Some(v) = info.get("Synch Point") {
-            v.clone_into(&mut props.synch_point);
-        }
-        if let Some(v) = info.get("Script Updated By") {
-            v.clone_into(&mut props.updated_by);
-        }
-        if let Some(v) = info.get("Update Details") {
-            v.clone_into(&mut props.update_details);
-        }
-        if let Some(v) = info
-            .get("PlayResX")
-            .and_then(|s| s.trim().parse::<u32>().ok())
-        {
-            props.play_res_x = v;
-        }
-        if let Some(v) = info
-            .get("PlayResY")
-            .and_then(|s| s.trim().parse::<u32>().ok())
-        {
-            props.play_res_y = v;
-        }
-        props.layout_res_x = info
-            .get("LayoutResX")
-            .and_then(|s| s.trim().parse::<u32>().ok());
-        props.layout_res_y = info
-            .get("LayoutResY")
-            .and_then(|s| s.trim().parse::<u32>().ok());
-        props.wrap_style = info.get("WrapStyle").map(WrapStyle::from_str_ass);
-        props.scaled_border_and_shadow = info
-            .get("ScaledBorderAndShadow")
-            .map(|v| v.trim().eq_ignore_ascii_case("yes"));
-        props.ycbcr_matrix = info.get("YCbCr Matrix").map(YCbCrMatrix::from_ass);
-        if let Some(v) = info.get("Kerning") {
-            props.kerning = v.trim().eq_ignore_ascii_case("yes");
-        }
-        (props, warnings)
+        props
     }
 
     /// Sets `PlayResX`/`PlayResY` from the loaded video's dimensions ("From video" button).
@@ -239,88 +372,102 @@ impl ScriptProperties {
         let info = script
             .script_info()
             .ok_or(ScriptPropsError::MissingScriptInfo)?;
+        let existing = extract_existing_slots(info);
         let mut changes = Vec::new();
 
-        let mut push_if_changed = |key: &'static str, new_val: String| {
-            let sanitized = if new_val.bytes().any(|b| b == b'\r' || b == b'\n') {
-                new_val
-                    .chars()
-                    .map(|c| if matches!(c, '\r' | '\n') { ' ' } else { c })
-                    .collect()
-            } else {
-                new_val
-            };
-            let old = info.get(key);
-            if old != Some(sanitized.as_str()) {
+        let mut push_str_if_changed = |slot: usize, key: &'static str, new_raw: &str| {
+            let sanitized = sanitize_header_value(new_raw);
+            let old = existing[slot];
+            if old != Some(sanitized.as_ref()) {
                 changes.push(ScriptInfoChange {
                     key,
                     before: old.map(ToOwned::to_owned),
-                    after: sanitized,
+                    after: sanitized.into_owned(),
                 });
             }
         };
 
         if let Some(ref title) = self.title {
-            push_if_changed("Title", title.clone());
+            push_str_if_changed(0, "Title", title);
         }
-        if !self.original_script.is_empty() || info.get("Original Script").is_some() {
-            push_if_changed("Original Script", self.original_script.clone());
+        for (slot, key, val) in [
+            (1, "Original Script", self.original_script.as_str()),
+            (
+                2,
+                "Original Translation",
+                self.original_translation.as_str(),
+            ),
+            (3, "Original Editing", self.original_editing.as_str()),
+            (4, "Original Timing", self.original_timing.as_str()),
+            (5, "Synch Point", self.synch_point.as_str()),
+            (6, "Script Updated By", self.updated_by.as_str()),
+            (7, "Update Details", self.update_details.as_str()),
+        ] {
+            if !val.is_empty() || existing[slot].is_some() {
+                push_str_if_changed(slot, key, val);
+            }
         }
-        if !self.original_translation.is_empty() || info.get("Original Translation").is_some() {
-            push_if_changed("Original Translation", self.original_translation.clone());
-        }
-        if !self.original_editing.is_empty() || info.get("Original Editing").is_some() {
-            push_if_changed("Original Editing", self.original_editing.clone());
-        }
-        if !self.original_timing.is_empty() || info.get("Original Timing").is_some() {
-            push_if_changed("Original Timing", self.original_timing.clone());
-        }
-        if !self.synch_point.is_empty() || info.get("Synch Point").is_some() {
-            push_if_changed("Synch Point", self.synch_point.clone());
-        }
-        if !self.updated_by.is_empty() || info.get("Script Updated By").is_some() {
-            push_if_changed("Script Updated By", self.updated_by.clone());
-        }
-        if !self.update_details.is_empty() || info.get("Update Details").is_some() {
-            push_if_changed("Update Details", self.update_details.clone());
-        }
+
+        let mut num_buf = [0u8; 10];
         if self.play_res_x > 0 {
-            push_if_changed("PlayResX", self.play_res_x.to_string());
+            push_u32_if_changed(
+                &mut changes,
+                existing[8],
+                "PlayResX",
+                self.play_res_x,
+                &mut num_buf,
+            );
         }
         if self.play_res_y > 0 {
-            push_if_changed("PlayResY", self.play_res_y.to_string());
+            push_u32_if_changed(
+                &mut changes,
+                existing[9],
+                "PlayResY",
+                self.play_res_y,
+                &mut num_buf,
+            );
         }
         if let Some(lx) = self.layout_res_x {
-            push_if_changed("LayoutResX", lx.to_string());
+            push_u32_if_changed(&mut changes, existing[10], "LayoutResX", lx, &mut num_buf);
         }
         if let Some(ly) = self.layout_res_y {
-            push_if_changed("LayoutResY", ly.to_string());
+            push_u32_if_changed(&mut changes, existing[11], "LayoutResY", ly, &mut num_buf);
         }
-        if let Some(ws) = self.wrap_style {
-            push_if_changed("WrapStyle", ws.as_str().to_owned());
+        if let Some(ws) = self.wrap_style
+            && existing[12].map(WrapStyle::from_str_ass) != Some(ws)
+        {
+            changes.push(ScriptInfoChange {
+                key: "WrapStyle",
+                before: existing[12].map(ToOwned::to_owned),
+                after: ws.as_str().to_owned(),
+            });
         }
-        if let Some(scaled) = self.scaled_border_and_shadow {
-            push_if_changed(
-                "ScaledBorderAndShadow",
-                if scaled {
-                    "yes".to_owned()
-                } else {
-                    "no".to_owned()
-                },
-            );
+        if let Some(scaled) = self.scaled_border_and_shadow
+            && existing[13].map(parse_ass_bool) != Some(scaled)
+        {
+            changes.push(ScriptInfoChange {
+                key: "ScaledBorderAndShadow",
+                before: existing[13].map(ToOwned::to_owned),
+                after: if scaled { "yes" } else { "no" }.to_owned(),
+            });
         }
-        if let Some(matrix) = self.ycbcr_matrix {
-            push_if_changed("YCbCr Matrix", matrix.as_str().to_owned());
+        if let Some(matrix) = self.ycbcr_matrix
+            && existing[14].map(YCbCrMatrix::from_ass) != Some(matrix)
+        {
+            changes.push(ScriptInfoChange {
+                key: "YCbCr Matrix",
+                before: existing[14].map(ToOwned::to_owned),
+                after: matrix.as_str().to_owned(),
+            });
         }
-        if self.kerning || info.get("Kerning").is_some() {
-            push_if_changed(
-                "Kerning",
-                if self.kerning {
-                    "yes".to_owned()
-                } else {
-                    "no".to_owned()
-                },
-            );
+        if (self.kerning || existing[15].is_some())
+            && existing[15].map(parse_ass_bool) != Some(self.kerning)
+        {
+            changes.push(ScriptInfoChange {
+                key: "Kerning",
+                before: existing[15].map(ToOwned::to_owned),
+                after: if self.kerning { "yes" } else { "no" }.to_owned(),
+            });
         }
 
         Ok(ScriptInfoEdit { changes })
@@ -363,17 +510,16 @@ impl ScriptInfoEdit {
         Some(EditCommand::Batch(cmds))
     }
 
-    /// Applies all changes forward to `script` via [`EditCommand::SetScriptInfo`].
+    /// Applies all changes forward directly to `script`'s `[Script Info]` section.
     ///
     /// # Errors
     /// Returns [`ScriptPropsError::MissingScriptInfo`] if `[Script Info]` is absent.
     pub fn apply(&self, script: &mut ScriptFile) -> Result<(), ScriptPropsError> {
-        if script.script_info().is_none() {
-            return Err(ScriptPropsError::MissingScriptInfo);
-        }
-        if let Some(cmd) = self.to_command() {
-            cmd.apply(script)
-                .map_err(|e| ScriptPropsError::Core(e.to_string()))?;
+        let info = script
+            .script_info_mut()
+            .ok_or(ScriptPropsError::MissingScriptInfo)?;
+        for ch in &self.changes {
+            info.set(ch.key, ch.after.as_str());
         }
         Ok(())
     }
@@ -383,12 +529,16 @@ impl ScriptInfoEdit {
     /// # Errors
     /// Returns [`ScriptPropsError::MissingScriptInfo`] if `[Script Info]` is absent.
     pub fn revert(&self, script: &mut ScriptFile) -> Result<(), ScriptPropsError> {
-        if script.script_info().is_none() {
-            return Err(ScriptPropsError::MissingScriptInfo);
-        }
-        if let Some(cmd) = self.to_command() {
-            cmd.revert(script)
-                .map_err(|e| ScriptPropsError::Core(e.to_string()))?;
+        let info = script
+            .script_info_mut()
+            .ok_or(ScriptPropsError::MissingScriptInfo)?;
+        for ch in self.changes.iter().rev() {
+            match &ch.before {
+                Some(prev) => info.set(ch.key, prev.as_str()),
+                None => {
+                    info.remove(ch.key);
+                }
+            }
         }
         Ok(())
     }
@@ -436,21 +586,18 @@ pub fn check_resolution_mismatch(
     script_has_events: bool,
     policy: ResCheckPolicy,
 ) -> ResMismatchDecision {
-    if video_w == 0 || video_h == 0 {
+    if video_w == 0 || video_h == 0 || policy == ResCheckPolicy::Never {
         return ResMismatchDecision::NoAction;
     }
     if props.play_res_x == video_w && props.play_res_y == video_h {
         return ResMismatchDecision::NoAction;
     }
-    if policy == ResCheckPolicy::Never {
-        return ResMismatchDecision::NoAction;
-    }
     // Unset PlayRes (0x0) or empty new script: silently adopt video resolution as Aegisub does.
-    if props.play_res_x == 0 || props.play_res_y == 0 || !script_has_events {
+    if (props.play_res_x == 0 && props.play_res_y == 0) || !script_has_events {
         return ResMismatchDecision::SetToVideo { video_w, video_h };
     }
     match policy {
-        ResCheckPolicy::Never => ResMismatchDecision::NoAction,
+        ResCheckPolicy::Never => unreachable!("handled by early return above"),
         ResCheckPolicy::Ask => ResMismatchDecision::PromptUser {
             script_w: props.play_res_x,
             script_h: props.play_res_y,
@@ -581,14 +728,8 @@ mod tests {
 
     #[test]
     fn edit_goes_through_undo_history() {
-        let mut script = ass_core::parse_ass(
-            "[Script Info]
-Title: Old
-PlayResX: 1280
-PlayResY: 720
-",
-        )
-        .value;
+        let mut script =
+            ass_core::parse_ass("[Script Info]\nTitle: Old\nPlayResX: 1280\nPlayResY: 720\n").value;
         let mut props = ScriptProperties::from_script(&script);
         props.set_from_video(1920, 1080);
         props.kerning = true;
@@ -612,16 +753,45 @@ PlayResY: 720
 
     #[test]
     fn invalid_resolution_is_reported() {
-        let script = ass_core::parse_ass(
-            "[Script Info]
-PlayResX: wide
-PlayResY: 480
-",
-        )
-        .value;
+        let script = ass_core::parse_ass("[Script Info]\nPlayResX: wide\nPlayResY: 480\n").value;
         let (props, warnings) = ScriptProperties::from_script_with_warnings(&script);
         assert_eq!(props.play_res_y, 480);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("PlayResX"));
+    }
+
+    #[test]
+    fn non_canonical_casing_and_numeric_bool_produce_no_spurious_diff() {
+        let raw = "[Script Info]\nScaledBorderAndShadow: 1\nYCbCr Matrix: tv.709\nWrapStyle: 0\nPlayResX: 1920\nPlayResY: 1080\n";
+        let script = ass_core::parse_ass(raw).value;
+        let props = ScriptProperties::from_script(&script);
+        assert_eq!(props.scaled_border_and_shadow, Some(true));
+        assert_eq!(props.ycbcr_matrix, Some(YCbCrMatrix::Tv709));
+        let edit = props.build_edit(&script).expect("edit");
+        assert!(
+            edit.changes.is_empty(),
+            "unexpected diff: {:?}",
+            edit.changes
+        );
+    }
+
+    #[test]
+    fn crlf_and_nul_sanitized_cleanly_and_single_zero_res_prompts() {
+        let script =
+            ass_core::parse_ass("[Script Info]\nTitle: A\nPlayResX: 1280\nPlayResY: 0\n").value;
+        let mut props = ScriptProperties::from_script(&script);
+        assert_eq!(
+            check_resolution_mismatch(&props, 1920, 1080, true, ResCheckPolicy::Ask),
+            ResMismatchDecision::PromptUser {
+                script_w: 1280,
+                script_h: 0,
+                video_w: 1920,
+                video_h: 1080,
+            }
+        );
+        props.title = Some("Line1\r\nLine2\0!".to_owned());
+        let edit = props.build_edit(&script).expect("edit");
+        assert_eq!(edit.changes.len(), 1);
+        assert_eq!(edit.changes[0].after, "Line1 Line2!");
     }
 }

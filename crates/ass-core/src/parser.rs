@@ -2,8 +2,9 @@
 
 use crate::charset::{DetectedEncoding, decode_bytes};
 use crate::model::{
-    AssEvent, AssStyle, EventEntry, EventKind, EventsSection, KeyValueEntry, KeyValueSection,
-    LineEnding, RawSection, ScriptFile, Section, StyleEntry, StylesSection,
+    AssEvent, AssStyle, CLEAN_CSV_FIELDS, CLEAN_TEXT_NO_CRLF, EventEntry, EventKind, EventsSection,
+    KeyValueEntry, KeyValueSection, LineEnding, RawSection, ScriptFile, Section, SmallStr,
+    StyleEntry, StylesSection,
 };
 use crate::time::AssTime;
 use crate::{ParseOutcome, ParseWarning};
@@ -32,6 +33,42 @@ pub fn parse_ass(input: &str) -> ParseOutcome<ScriptFile> {
     parse_ass_inner(input, true)
 }
 
+struct EventIdBatch {
+    next: u64,
+    end: u64,
+}
+
+impl EventIdBatch {
+    #[inline]
+    const fn new() -> Self {
+        Self { next: 0, end: 0 }
+    }
+
+    #[inline]
+    fn alloc(&mut self) -> u64 {
+        if self.next >= self.end {
+            const CHUNK: u64 = 1024;
+            let start = crate::model::reserve_event_ids(CHUNK);
+            self.next = start;
+            self.end = start + CHUNK;
+        }
+        let id = self.next;
+        self.next += 1;
+        id
+    }
+}
+
+fn is_known_section_header(trimmed: &str) -> bool {
+    trimmed.eq_ignore_ascii_case("[Script Info]")
+        || trimmed.eq_ignore_ascii_case("[Aegisub Project Garbage]")
+        || trimmed.eq_ignore_ascii_case("[V4+ Styles]")
+        || trimmed.eq_ignore_ascii_case("[V4 Styles]")
+        || trimmed.eq_ignore_ascii_case("[Events]")
+        || trimmed.eq_ignore_ascii_case("[Fonts]")
+        || trimmed.eq_ignore_ascii_case("[Graphics]")
+        || trimmed.eq_ignore_ascii_case("[Aegisub Extradata]")
+}
+
 fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
     let (has_bom, body) = if strip_bom {
         match input.strip_prefix('\u{FEFF}') {
@@ -50,6 +87,7 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
     let mut current: Option<Section> = None;
     let mut mixed_endings: Option<Vec<LineEnding>> = None;
     let mut ev_default_fmt = true;
+    let mut id_batch = EventIdBatch::new();
 
     for (zero_idx, (raw_line, term)) in split_lines_with_endings(body).enumerate() {
         if let Some(le) = term {
@@ -70,18 +108,20 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
             let trimmed = raw_line.trim();
             // Inside `[Fonts]` / `[Graphics]`, ASS uuencoded payload uses ASCII 33..=96
             // (`!`..`` ` ``) which includes `[` and `]` but never lowercase ASCII or spaces.
+            // Still recognize known section headers case-insensitively (e.g. `[EVENTS]`).
             let in_uuencoded = matches!(current, Some(Section::Fonts(_) | Section::Graphics(_)));
             let valid_header = trimmed.starts_with('[')
                 && trimmed.ends_with(']')
                 && trimmed.len() >= 2
-                && (!in_uuencoded || trimmed.bytes().any(|b| b.is_ascii_lowercase() || b == b' '));
+                && (!in_uuencoded
+                    || is_known_section_header(trimmed)
+                    || trimmed.bytes().any(|b| b.is_ascii_lowercase() || b == b' '));
             if valid_header {
                 if let Some(sec) = current.take() {
                     sections.push(sec);
                 }
                 let mut next_sec = start_section(raw_line, trimmed);
                 if let Section::Events(ref mut ev) = next_sec {
-                    // Estimate event count from input size (typically ~100-130 bytes/line) to avoid Vec regrowth.
                     let est = (body.len() / 100).saturating_add(8);
                     ev.reserve_entries(est);
                     ev_default_fmt = true;
@@ -97,9 +137,16 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
 
         match current.as_mut() {
             Some(Section::Events(sec)) => {
-                parse_event_line(sec, raw_line, line_no, &mut warnings, &mut ev_default_fmt);
+                parse_event_line(
+                    sec,
+                    raw_line,
+                    line_no,
+                    &mut warnings,
+                    &mut ev_default_fmt,
+                    &mut id_batch,
+                );
             }
-            Some(sec) => push_section_line(sec, raw_line, line_no, &mut warnings),
+            Some(sec) => push_section_line(sec, raw_line, line_no, &mut warnings, &mut id_batch),
             None => {}
         }
     }
@@ -108,7 +155,6 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
         sections.push(sec);
     }
 
-    // Warn if standard sections are missing (tolerant: still returns a valid ScriptFile).
     if !sections.iter().any(|s| matches!(s, Section::ScriptInfo(_))) {
         warnings.push(ParseWarning {
             line: 1,
@@ -135,7 +181,6 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
 }
 
 fn detect_line_ending(text: &str) -> LineEnding {
-    // Inspect the first newline; default to CRLF if single-line.
     if let Some(pos) = text.find('\n') {
         if pos > 0 && text.as_bytes()[pos - 1] == b'\r' {
             return LineEnding::CrLf;
@@ -151,6 +196,7 @@ fn split_lines_with_endings(text: &str) -> impl Iterator<Item = (&str, Option<Li
     }
     impl<'a> Iterator for LineIter<'a> {
         type Item = (&'a str, Option<LineEnding>);
+        #[inline]
         fn next(&mut self) -> Option<Self::Item> {
             if self.rest.is_empty() {
                 return None;
@@ -213,6 +259,7 @@ fn push_section_line(
     raw_line: &str,
     line_no: usize,
     warnings: &mut Vec<ParseWarning>,
+    id_batch: &mut EventIdBatch,
 ) {
     match section {
         Section::Preamble(lines) => lines.push(raw_line.to_owned()),
@@ -222,7 +269,7 @@ fn push_section_line(
         Section::Styles(sec) => parse_style_line(sec, raw_line, line_no, warnings),
         Section::Events(sec) => {
             let mut default_fmt = is_default_event_format(&sec.format);
-            parse_event_line(sec, raw_line, line_no, warnings, &mut default_fmt);
+            parse_event_line(sec, raw_line, line_no, warnings, &mut default_fmt, id_batch);
         }
         Section::Fonts(raw) | Section::Graphics(raw) | Section::Unknown(raw) => {
             raw.lines.push(raw_line.to_owned());
@@ -255,16 +302,25 @@ fn parse_kv_entry(raw_line: &str) -> KeyValueEntry {
     KeyValueEntry::Raw(raw_line.to_owned())
 }
 
+#[inline]
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let b = s.as_bytes();
+    let p = prefix.as_bytes();
+    if b.len() >= p.len() && b[..p.len()].eq_ignore_ascii_case(p) {
+        Some(&s[p.len()..])
+    } else {
+        None
+    }
+}
+
 fn parse_format_columns(raw_line: &str) -> Option<Vec<String>> {
-    let rest = raw_line
-        .strip_prefix("Format:")
-        .or_else(|| raw_line.strip_prefix("format:"))?;
-    let cols: Vec<String> = rest
-        .split(',')
-        .map(|c| c.trim().to_owned())
-        .filter(|c| !c.is_empty())
-        .collect();
-    if cols.is_empty() { None } else { Some(cols) }
+    let rest = strip_prefix_ignore_ascii_case(raw_line, "Format:")?;
+    let cols: Vec<String> = rest.split(',').map(|c| c.trim().to_owned()).collect();
+    if cols.iter().all(String::is_empty) {
+        None
+    } else {
+        Some(cols)
+    }
 }
 
 fn parse_style_line(
@@ -291,10 +347,7 @@ fn parse_style_line(
         sec.raw_format_line = Some(raw_line.to_owned());
         return;
     }
-    let Some(rest) = raw_line
-        .strip_prefix("Style:")
-        .or_else(|| raw_line.strip_prefix("style:"))
-    else {
+    let Some(rest) = strip_prefix_ignore_ascii_case(raw_line, "Style:") else {
         sec.entries.push(StyleEntry::Raw(raw_line.to_owned()));
         return;
     };
@@ -384,16 +437,22 @@ fn parse_event_line(
     line_no: usize,
     warnings: &mut Vec<ParseWarning>,
     default_fmt: &mut bool,
+    id_batch: &mut EventIdBatch,
 ) {
     if raw_line.is_empty() {
         sec.push_entry_parsed(EventEntry::Blank);
         return;
     }
-    if raw_line.starts_with(';') {
+    if raw_line.as_bytes()[0] == b';' {
         sec.push_entry_parsed(EventEntry::Comment(raw_line.to_owned()));
         return;
     }
-    if sec.raw_format_line.is_none()
+
+    let (kind, rest, prefix_canonical) = if let Some(r) = raw_line.strip_prefix("Dialogue:") {
+        (EventKind::Dialogue, r, true)
+    } else if let Some(r) = raw_line.strip_prefix("Comment:") {
+        (EventKind::Comment, r, true)
+    } else if sec.raw_format_line.is_none()
         && let Some(cols) = parse_format_columns(raw_line)
     {
         if sec.event_count() == 0 && sec.entry_count() > 0 {
@@ -403,12 +462,10 @@ fn parse_event_line(
         sec.format = cols;
         sec.raw_format_line = Some(raw_line.to_owned());
         return;
-    }
-
-    let (kind, rest) = if let Some(r) = raw_line.strip_prefix("Dialogue:") {
-        (EventKind::Dialogue, r)
-    } else if let Some(r) = raw_line.strip_prefix("Comment:") {
-        (EventKind::Comment, r)
+    } else if let Some(r) = strip_prefix_ignore_ascii_case(raw_line, "Dialogue:") {
+        (EventKind::Dialogue, r, false)
+    } else if let Some(r) = strip_prefix_ignore_ascii_case(raw_line, "Comment:") {
+        (EventKind::Comment, r, false)
     } else {
         sec.push_entry_parsed(EventEntry::Raw(raw_line.to_owned()));
         return;
@@ -423,27 +480,66 @@ fn parse_event_line(
     }
 
     let has_canonical_space = rest.starts_with(' ');
-    let payload = rest.strip_prefix(' ').unwrap_or(rest);
-    let col_count = sec.format.len().max(1);
+    let payload = if has_canonical_space {
+        &rest[1..]
+    } else {
+        rest
+    };
+    let is_canonical = prefix_canonical && has_canonical_space;
 
-    let mut event = AssEvent {
-        stable_id: crate::model::next_event_id(),
+    if *default_fmt
+        && is_canonical
+        && let Some(ev) = parse_canonical_event_fast(kind, payload, id_batch)
+    {
+        sec.push_event_parsed(ev);
+        return;
+    }
+
+    let event = parse_event_slow(
+        sec,
+        raw_line,
         kind,
+        payload,
+        line_no,
+        warnings,
+        *default_fmt,
+        is_canonical,
+        id_batch,
+    );
+    sec.push_event_parsed(event);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_event_slow(
+    sec: &EventsSection,
+    raw_line: &str,
+    kind: EventKind,
+    payload: &str,
+    line_no: usize,
+    warnings: &mut Vec<ParseWarning>,
+    default_fmt: bool,
+    mut is_canonical: bool,
+    id_batch: &mut EventIdBatch,
+) -> AssEvent {
+    let col_count = sec.format.len().max(1);
+    let mut event = AssEvent {
+        stable_id: id_batch.alloc(),
+        kind,
+        clean_flags: CLEAN_TEXT_NO_CRLF | CLEAN_CSV_FIELDS,
         layer: 0,
         start: AssTime::ZERO,
         end: AssTime::ZERO,
-        style: String::new(),
-        name: String::new(),
+        style: SmallStr::EMPTY,
+        name: SmallStr::EMPTY,
         margin_l: 0,
         margin_r: 0,
         margin_v: 0,
-        effect: String::new(),
+        effect: SmallStr::EMPTY,
         text: String::new(),
         raw_line: None,
     };
 
-    let mut is_canonical = has_canonical_space;
-    let parsed_fields = if *default_fmt {
+    let parsed_fields = if default_fmt {
         parse_default_event_fields(&mut event, payload, line_no, warnings, &mut is_canonical)
     } else {
         let mut count = 0usize;
@@ -474,13 +570,70 @@ fn parse_event_line(
         });
     }
 
-    // Only allocate a backup raw_line when the line has non-canonical formatting (e.g. "0000"
-    // margins, "00:00:01.00" timestamps, missing space after ":", or unknown columns).
     if !is_canonical {
         event.raw_line = Some(raw_line.into());
     }
+    event
+}
 
-    sec.push_event_parsed(event);
+#[inline]
+fn parse_canonical_event_fast(
+    kind: EventKind,
+    payload: &str,
+    id_batch: &mut EventIdBatch,
+) -> Option<AssEvent> {
+    let bytes = payload.as_bytes();
+    if bytes.len() < 24
+        || bytes[0] != b'0'
+        || bytes[1] != b','
+        || bytes[12] != b','
+        || bytes[23] != b','
+    {
+        return None;
+    }
+    let (start, start_canon) = AssTime::parse_ass_10_bytes(&bytes[2..12])?;
+    let (end, end_canon) = AssTime::parse_ass_10_bytes(&bytes[13..23])?;
+    if !start_canon || !end_canon {
+        return None;
+    }
+    let rest = &payload[24..];
+    let (f_style, rest) = rest.split_once(',')?;
+    let (f_name, rest) = rest.split_once(',')?;
+    let f_text = rest.strip_prefix("0,0,0,,")?;
+
+    Some(AssEvent {
+        stable_id: id_batch.alloc(),
+        kind,
+        clean_flags: CLEAN_TEXT_NO_CRLF | CLEAN_CSV_FIELDS,
+        layer: 0,
+        start,
+        end,
+        style: SmallStr::from_str_slice(f_style),
+        name: SmallStr::from_str_slice(f_name),
+        margin_l: 0,
+        margin_r: 0,
+        margin_v: 0,
+        effect: SmallStr::EMPTY,
+        text: f_text.to_owned(),
+        raw_line: None,
+    })
+}
+
+#[inline]
+fn split_default_10_fields(payload: &str) -> Option<[&str; 10]> {
+    let (f0, r) = payload.split_once(',')?;
+    let (f1, r) = r.split_once(',')?;
+    let (f2, r) = r.split_once(',')?;
+    let (f3, r) = r.split_once(',')?;
+    let (f4, r) = r.split_once(',')?;
+    if let Some(f9) = r.strip_prefix("0,0,0,,") {
+        return Some([f0, f1, f2, f3, f4, "0", "0", "0", "", f9]);
+    }
+    let (f5, r) = r.split_once(',')?;
+    let (f6, r) = r.split_once(',')?;
+    let (f7, r) = r.split_once(',')?;
+    let (f8, f9) = r.split_once(',')?;
+    Some([f0, f1, f2, f3, f4, f5, f6, f7, f8, f9])
 }
 
 #[inline]
@@ -491,37 +644,11 @@ fn parse_default_event_fields(
     warnings: &mut Vec<ParseWarning>,
     is_canonical: &mut bool,
 ) -> usize {
-    // Fast path for complete 10-column lines using direct `split_once(',')` (memchr).
-    let Some((f_layer, r)) = payload.split_once(',') else {
+    let Some(f) = split_default_10_fields(payload) else {
         return parse_default_event_fields_partial(event, payload, line_no, warnings, is_canonical);
     };
-    let Some((f_start, r)) = r.split_once(',') else {
-        return parse_default_event_fields_partial(event, payload, line_no, warnings, is_canonical);
-    };
-    let Some((f_end, r)) = r.split_once(',') else {
-        return parse_default_event_fields_partial(event, payload, line_no, warnings, is_canonical);
-    };
-    let Some((f_style, r)) = r.split_once(',') else {
-        return parse_default_event_fields_partial(event, payload, line_no, warnings, is_canonical);
-    };
-    let Some((f_name, r)) = r.split_once(',') else {
-        return parse_default_event_fields_partial(event, payload, line_no, warnings, is_canonical);
-    };
-    let Some((left_m, r)) = r.split_once(',') else {
-        return parse_default_event_fields_partial(event, payload, line_no, warnings, is_canonical);
-    };
-    let Some((right_m, r)) = r.split_once(',') else {
-        return parse_default_event_fields_partial(event, payload, line_no, warnings, is_canonical);
-    };
-    let Some((vert_m, r)) = r.split_once(',') else {
-        return parse_default_event_fields_partial(event, payload, line_no, warnings, is_canonical);
-    };
-    let Some((f_eff, f_text)) = r.split_once(',') else {
-        return parse_default_event_fields_partial(event, payload, line_no, warnings, is_canonical);
-    };
-
     parse_event_int(
-        f_layer,
+        f[0],
         &mut event.layer,
         "Layer",
         line_no,
@@ -529,25 +656,18 @@ fn parse_default_event_fields(
         is_canonical,
     );
     parse_event_time(
-        f_start,
+        f[1],
         &mut event.start,
         "Start",
         line_no,
         warnings,
         is_canonical,
     );
-    parse_event_time(
-        f_end,
-        &mut event.end,
-        "End",
-        line_no,
-        warnings,
-        is_canonical,
-    );
-    f_style.clone_into(&mut event.style);
-    f_name.clone_into(&mut event.name);
+    parse_event_time(f[2], &mut event.end, "End", line_no, warnings, is_canonical);
+    event.style = SmallStr::from_str_slice(f[3]);
+    event.name = SmallStr::from_str_slice(f[4]);
     parse_event_int(
-        left_m,
+        f[5],
         &mut event.margin_l,
         "MarginL",
         line_no,
@@ -555,7 +675,7 @@ fn parse_default_event_fields(
         is_canonical,
     );
     parse_event_int(
-        right_m,
+        f[6],
         &mut event.margin_r,
         "MarginR",
         line_no,
@@ -563,15 +683,15 @@ fn parse_default_event_fields(
         is_canonical,
     );
     parse_event_int(
-        vert_m,
+        f[7],
         &mut event.margin_v,
         "MarginV",
         line_no,
         warnings,
         is_canonical,
     );
-    f_eff.clone_into(&mut event.effect);
-    f_text.clone_into(&mut event.text);
+    event.effect = SmallStr::from_str_slice(f[8]);
+    f[9].clone_into(&mut event.text);
     10
 }
 
@@ -619,11 +739,11 @@ fn parse_default_event_fields_partial(
     }
     if let Some(raw_val) = it.next() {
         parsed_fields += 1;
-        raw_val.clone_into(&mut event.style);
+        event.style = SmallStr::from_str_slice(raw_val);
     }
     if let Some(raw_val) = it.next() {
         parsed_fields += 1;
-        raw_val.clone_into(&mut event.name);
+        event.name = SmallStr::from_str_slice(raw_val);
     }
     if let Some(raw_val) = it.next() {
         parsed_fields += 1;
@@ -660,7 +780,7 @@ fn parse_default_event_fields_partial(
     }
     if let Some(raw_val) = it.next() {
         parsed_fields += 1;
-        raw_val.clone_into(&mut event.effect);
+        event.effect = SmallStr::from_str_slice(raw_val);
     }
     if let Some(raw_val) = it.next() {
         parsed_fields += 1;
@@ -715,8 +835,8 @@ fn apply_event_field(
                 is_canonical,
             );
         }
-        "style" => raw_val.clone_into(&mut event.style),
-        "name" | "actor" => raw_val.clone_into(&mut event.name),
+        "style" => event.style = SmallStr::from_str_slice(raw_val),
+        "name" | "actor" => event.name = SmallStr::from_str_slice(raw_val),
         "marginl" => {
             parse_event_int(
                 raw_val,
@@ -747,7 +867,7 @@ fn apply_event_field(
                 is_canonical,
             );
         }
-        "effect" => raw_val.clone_into(&mut event.effect),
+        "effect" => event.effect = SmallStr::from_str_slice(raw_val),
         "text" => raw_val.clone_into(&mut event.text),
         _ => {
             *is_canonical = false;

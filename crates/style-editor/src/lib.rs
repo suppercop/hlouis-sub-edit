@@ -3,13 +3,14 @@
 //!
 //! Handles all 23 V4+ Style fields, `&HAABBGGRR` colour/alpha conversion, border styles `1/3/4`,
 //! encodings including `-1`, clamping/validation, atomic `apply` with rename propagation via
-//! [`styles_catalog::rename_style`], copy/duplicate/delete with in-use warnings, and sorting.
+//! [`styles_catalog::propagate_style_rename_events`], copy/duplicate/delete with in-use warnings,
+//! and sorting.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use ass_core::{AssStyle, EditCommand, ScriptFile};
-use std::collections::HashSet;
+use std::cmp::Ordering;
 use thiserror::Error;
 
 /// Errors returned by `style-editor`.
@@ -32,6 +33,8 @@ pub enum StyleEditorError {
     Rename(String),
 }
 
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
 /// ASS V4+ colour (`&HAABBGGRR`, where `alpha == 0` is opaque and `255` is fully transparent).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AssColor {
@@ -43,29 +46,50 @@ pub struct AssColor {
 }
 
 impl AssColor {
-    /// Parses `&HAABBGGRR` (or `&HBBGGRR`) strings from `[V4+ Styles]`.
+    /// Parses `&HAABBGGRR` (or `&HBBGGRR`, or legacy decimal integer) strings from `[V4+ Styles]`.
     #[must_use]
     pub fn parse_ass(raw: &str) -> Option<Self> {
-        let stripped = raw
-            .trim()
+        let trimmed = raw.trim();
+        let val = if let Some(stripped) = trimmed
             .strip_prefix("&H")
-            .or_else(|| raw.trim().strip_prefix("&h"))?;
-        let hex = stripped.trim_end_matches('&');
-        let val = u32::from_str_radix(hex, 16).ok()?;
-        let alpha = u8::try_from((val >> 24) & 0xFF).ok()?;
-        let b = u8::try_from((val >> 16) & 0xFF).ok()?;
-        let g = u8::try_from((val >> 8) & 0xFF).ok()?;
-        let r = u8::try_from(val & 0xFF).ok()?;
-        Some(Self { r, g, b, alpha })
+            .or_else(|| trimmed.strip_prefix("&h"))
+        {
+            let hex = stripped.trim_end_matches('&');
+            if hex.is_empty() || hex.len() > 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            u32::from_str_radix(hex, 16).ok()?
+        } else {
+            let signed = trimmed.parse::<i64>().ok()?;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            {
+                signed as u32
+            }
+        };
+        Some(Self {
+            r: (val & 0xFF) as u8,
+            g: ((val >> 8) & 0xFF) as u8,
+            b: ((val >> 16) & 0xFF) as u8,
+            alpha: ((val >> 24) & 0xFF) as u8,
+        })
     }
 
-    /// Formats as canonical ASS `&HAABBGGRR`.
+    /// Formats as canonical ASS `&HAABBGGRR` into a 10-byte stack buffer without `fmt` overhead.
     #[must_use]
     pub fn to_ass_string(self) -> String {
-        format!(
-            "&H{:02X}{:02X}{:02X}{:02X}",
-            self.alpha, self.b, self.g, self.r
-        )
+        let buf = [
+            b'&',
+            b'H',
+            HEX_UPPER[usize::from(self.alpha >> 4)],
+            HEX_UPPER[usize::from(self.alpha & 0x0F)],
+            HEX_UPPER[usize::from(self.b >> 4)],
+            HEX_UPPER[usize::from(self.b & 0x0F)],
+            HEX_UPPER[usize::from(self.g >> 4)],
+            HEX_UPPER[usize::from(self.g & 0x0F)],
+            HEX_UPPER[usize::from(self.r >> 4)],
+            HEX_UPPER[usize::from(self.r & 0x0F)],
+        ];
+        String::from_utf8(buf.to_vec()).unwrap_or_default()
     }
 }
 
@@ -87,6 +111,26 @@ impl BorderStyle {
             _ => Self::OutlineAndShadow,
         }
     }
+}
+
+#[inline]
+fn strip_star(s: &str) -> &str {
+    if s.as_bytes().first() == Some(&b'*') {
+        s.trim_start_matches('*')
+    } else {
+        s
+    }
+}
+
+#[inline]
+fn cmp_ascii_ci(a: &str, b: &str) -> Ordering {
+    for (ba, bb) in a.bytes().zip(b.bytes()) {
+        let ord = ba.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
 }
 
 /// Editable draft of an [`AssStyle`] inside the Style Editor dialog.
@@ -153,7 +197,7 @@ impl StyleDraft {
                 b: 0,
                 alpha: 0,
             }),
-            bold: style.bold() < 0 || style.bold() >= 700,
+            bold: style.bold() < 0 || style.bold() == 1 || style.bold() >= 700,
             italic: style.italic() != 0,
             underline: style.underline() != 0,
             strike_out: style.strike_out() != 0,
@@ -176,26 +220,41 @@ impl StyleDraft {
     /// Sanitizes and clamps all fields into valid ASS ranges.
     ///
     /// # Errors
-    /// Returns [`StyleEditorError::EmptyName`] if `name` is empty after stripping commas/whitespace.
+    /// Returns [`StyleEditorError::EmptyName`] if `name` is empty after stripping forbidden
+    /// characters, whitespace, or leading `*` markers.
     pub fn validate_and_clamp(&mut self) -> Result<(), StyleEditorError> {
-        let cleaned: String = self
+        let needs_name_clean = self
             .name
-            .chars()
-            .filter(|&c| !matches!(c, ',' | '\r' | '\n' | '\\' | '}'))
-            .collect();
-        cleaned.trim().clone_into(&mut self.name);
-        if self.name.is_empty() {
+            .bytes()
+            .any(|b| matches!(b, b',' | b'\r' | b'\n' | b'\\' | b'}' | b'\0'))
+            || self.name.trim().len() != self.name.len();
+        if needs_name_clean {
+            let cleaned: String = self
+                .name
+                .chars()
+                .filter(|&c| !matches!(c, ',' | '\r' | '\n' | '\\' | '}' | '\0'))
+                .collect();
+            cleaned.trim().clone_into(&mut self.name);
+        }
+        if self.name.is_empty() || strip_star(&self.name).trim().is_empty() {
             return Err(StyleEditorError::EmptyName);
         }
-        if self.fontname.trim().is_empty() {
-            "Arial".clone_into(&mut self.fontname);
-        } else {
+
+        let needs_font_clean = self
+            .fontname
+            .bytes()
+            .any(|b| matches!(b, b',' | b'\r' | b'\n' | b'\0'));
+        if needs_font_clean {
             self.fontname = self
                 .fontname
                 .chars()
-                .filter(|&c| !matches!(c, ',' | '\r' | '\n'))
+                .filter(|&c| !matches!(c, ',' | '\r' | '\n' | '\0'))
                 .collect();
         }
+        if self.fontname.trim().is_empty() {
+            "Arial".clone_into(&mut self.fontname);
+        }
+
         let clamp_f64 = |v: f64, lo: f64, hi: f64, fallback: f64| {
             if v.is_finite() {
                 v.clamp(lo, hi)
@@ -203,7 +262,7 @@ impl StyleDraft {
                 fallback
             }
         };
-        self.fontsize = clamp_f64(self.fontsize, 1.0, 1000.0, 20.0);
+        self.fontsize = clamp_f64(self.fontsize, 1.0, 9999.0, 20.0);
         self.scale_x = clamp_f64(self.scale_x, 0.0, 10_000.0, 100.0);
         self.scale_y = clamp_f64(self.scale_y, 0.0, 10_000.0, 100.0);
         self.spacing = clamp_f64(self.spacing, -1000.0, 1000.0, 0.0);
@@ -247,8 +306,8 @@ impl StyleDraft {
 }
 
 /// Applies a [`StyleDraft`] to `script` (replacing `original_name`), propagating any rename to
-/// event `Style` fields and `\rOldName` tags via [`styles_catalog::rename_style`] as ONE atomic
-/// [`EditCommand::Batch`].
+/// event `Style` fields and `\rOldName` tags via [`styles_catalog::propagate_style_rename_events`]
+/// as ONE atomic [`EditCommand::Batch`].
 ///
 /// # Errors
 /// Returns [`StyleEditorError`] on validation failure, missing style, or duplicate target name.
@@ -262,24 +321,31 @@ pub fn apply_style_edit(
     let styles_sec = script
         .styles_section()
         .ok_or(StyleEditorError::MissingStylesSection)?;
-    let styles: Vec<&AssStyle> = styles_sec.styles().collect();
 
-    let style_idx = styles
-        .iter()
-        .position(|s| s.name() == original_name)
-        .ok_or_else(|| StyleEditorError::StyleNotFound(original_name.to_owned()))?;
-
+    let orig_trimmed = strip_star(original_name);
+    let draft_trimmed = strip_star(&draft.name);
     let renamed = draft.name != original_name;
-    if renamed
-        && styles
-            .iter()
-            .enumerate()
-            .any(|(i, s)| i != style_idx && s.name().eq_ignore_ascii_case(&draft.name))
-    {
+
+    let mut target: Option<(usize, &AssStyle)> = None;
+    let mut duplicate = false;
+    for (i, s) in styles_sec.styles().enumerate() {
+        let s_trimmed = strip_star(s.name());
+        if target.is_none()
+            && (s.name() == original_name || s_trimmed.eq_ignore_ascii_case(orig_trimmed))
+        {
+            target = Some((i, s));
+        } else if renamed && s_trimmed.eq_ignore_ascii_case(draft_trimmed) {
+            duplicate = true;
+        }
+    }
+
+    let (style_idx, target_style) =
+        target.ok_or_else(|| StyleEditorError::StyleNotFound(original_name.to_owned()))?;
+    if duplicate {
         return Err(StyleEditorError::DuplicateName(draft.name.clone()));
     }
 
-    let before = styles[style_idx].clone();
+    let before = target_style.clone();
     let mut after = before.clone();
     draft.write_into(&mut after);
 
@@ -291,25 +357,19 @@ pub fn apply_style_edit(
         });
     }
 
-    // Build rename propagation commands first via `styles-catalog`, then swap the style edit in
-    // so both field edits AND rename propagation happen in one atomic Batch.
-    let rename_cmd =
-        styles_catalog::rename_style(script, original_name, &draft.name, propagate_rename)
-            .map_err(|e| StyleEditorError::Rename(e.to_string()))?;
-
-    let mut cmds = Vec::new();
+    let mut cmds = Vec::with_capacity(if propagate_rename { 64 } else { 1 });
     cmds.push(EditCommand::ModifyStyle {
         index: style_idx,
         before: Box::new(before),
         after: Box::new(after),
     });
-    if let EditCommand::Batch(rename_items) = rename_cmd {
-        for item in rename_items {
-            // Skip the redundant ModifyStyle (already pushed with all updated draft fields).
-            if !matches!(item, EditCommand::ModifyStyle { .. }) {
-                cmds.push(item);
-            }
-        }
+    if propagate_rename {
+        styles_catalog::propagate_style_rename_events(
+            script,
+            original_name,
+            &draft.name,
+            &mut cmds,
+        );
     }
     Ok(EditCommand::Batch(cmds))
 }
@@ -325,27 +385,35 @@ pub fn duplicate_style(
     let sec = script
         .styles_section()
         .ok_or(StyleEditorError::MissingStylesSection)?;
-    let styles: Vec<&AssStyle> = sec.styles().collect();
-    let src = styles
-        .iter()
-        .find(|s| s.name() == style_name)
-        .ok_or_else(|| StyleEditorError::StyleNotFound(style_name.to_owned()))?;
+    let target_trimmed = strip_star(style_name);
+    let mut src: Option<&AssStyle> = None;
+    let mut count = 0usize;
+    for s in sec.styles() {
+        count += 1;
+        if src.is_none()
+            && (s.name() == style_name || strip_star(s.name()).eq_ignore_ascii_case(target_trimmed))
+        {
+            src = Some(s);
+        }
+    }
+    let src = src.ok_or_else(|| StyleEditorError::StyleNotFound(style_name.to_owned()))?;
 
-    let existing: HashSet<String> = styles
-        .iter()
-        .map(|s| s.name().to_ascii_lowercase())
-        .collect();
-    let mut candidate = format!("Copy of {style_name}");
+    let name_exists = |cand: &str| {
+        let cand_trimmed = strip_star(cand);
+        sec.styles()
+            .any(|s| strip_star(s.name()).eq_ignore_ascii_case(cand_trimmed))
+    };
+    let mut candidate = format!("Copy of {}", src.name());
     let mut n = 2usize;
-    while existing.contains(&candidate.to_ascii_lowercase()) {
-        candidate = format!("Copy of {style_name} ({n})");
+    while name_exists(&candidate) {
+        candidate = format!("Copy of {} ({n})", src.name());
         n += 1;
     }
 
-    let mut cloned = (*src).clone();
+    let mut cloned = src.clone();
     cloned.set_name(candidate);
     Ok(EditCommand::InsertStyle {
-        index: styles.len(),
+        index: count,
         style: Box::new(cloned),
     })
 }
@@ -368,65 +436,29 @@ pub fn prepare_delete_style(
     let sec = script
         .styles_section()
         .ok_or(StyleEditorError::MissingStylesSection)?;
-    let styles: Vec<&AssStyle> = sec.styles().collect();
-    let idx = styles
-        .iter()
-        .position(|s| s.name() == style_name)
+    let target_trimmed = strip_star(style_name);
+    let (idx, target_style) = sec
+        .styles()
+        .enumerate()
+        .find(|(_, s)| {
+            s.name() == style_name || strip_star(s.name()).eq_ignore_ascii_case(target_trimmed)
+        })
         .ok_or_else(|| StyleEditorError::StyleNotFound(style_name.to_owned()))?;
-    let target_key = style_name.trim_start_matches('*').to_ascii_lowercase();
+
     let in_use = script
         .events()
         .filter(|e| {
-            e.style()
-                .trim_start_matches('*')
-                .eq_ignore_ascii_case(&target_key)
-                || event_text_uses_r_style(e.text(), &target_key)
+            strip_star(e.style()).eq_ignore_ascii_case(target_trimmed)
+                || styles_catalog::event_text_uses_r_style(e.text(), target_trimmed)
         })
         .count();
     Ok(DeleteStylePlan {
         in_use_event_count: in_use,
         command: EditCommand::DeleteStyle {
             index: idx,
-            style: Box::new(styles[idx].clone()),
+            style: Box::new(target_style.clone()),
         },
     })
-}
-
-fn event_text_uses_r_style(text: &str, target_key_lower: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        let Some(rel_open) = bytes[pos..].iter().position(|&b| b == b'{') else {
-            break;
-        };
-        let block_start = pos + rel_open + 1;
-        let Some(rel_close) = bytes[block_start..].iter().position(|&b| b == b'}') else {
-            break;
-        };
-        let block_end = block_start + rel_close;
-        let mut i = block_start;
-        while i + 2 <= block_end {
-            if bytes[i] == b'\\' && bytes[i + 1] == b'r' {
-                let start = i + 2;
-                let mut end = start;
-                while end < block_end && bytes[end] != b'\\' && bytes[end] != b')' {
-                    end += 1;
-                }
-                if end > start
-                    && text[start..end]
-                        .trim_start_matches('*')
-                        .eq_ignore_ascii_case(target_key_lower)
-                {
-                    return true;
-                }
-                i = end;
-            } else {
-                i += 1;
-            }
-        }
-        pos = block_end + 1;
-    }
-    false
 }
 
 /// Sorts `[V4+ Styles]` alphabetically (case-insensitive) as one atomic [`EditCommand::Batch`].
@@ -439,12 +471,7 @@ pub fn sort_styles(script: &ScriptFile) -> Result<EditCommand, StyleEditorError>
         .ok_or(StyleEditorError::MissingStylesSection)?;
     let styles: Vec<&AssStyle> = sec.styles().collect();
     let mut order: Vec<usize> = (0..styles.len()).collect();
-    order.sort_by(|&a, &b| {
-        styles[a]
-            .name()
-            .to_lowercase()
-            .cmp(&styles[b].name().to_lowercase())
-    });
+    order.sort_by(|&a, &b| cmp_ascii_ci(styles[a].name(), styles[b].name()));
     let mut cmds = Vec::new();
     for (dst, &src) in order.iter().enumerate() {
         if dst != src {
@@ -475,15 +502,28 @@ mod tests {
             }
         );
         assert_eq!(col.to_ass_string(), "&H80332211");
+        // Reject invalid signs / too-long hex, accept legacy decimal.
+        assert_eq!(AssColor::parse_ass("&H+112233"), None);
+        assert_eq!(AssColor::parse_ass("&H123456789"), None);
+        assert_eq!(
+            AssColor::parse_ass("16777215"),
+            Some(AssColor {
+                r: 0xFF,
+                g: 0xFF,
+                b: 0xFF,
+                alpha: 0x00
+            })
+        );
 
         let mut script = ass_core::parse_ass(
-            "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Zebra,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,-1\nStyle: Alpha,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,3,2,2,8,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.00,Zebra,,0,0,0,,{\\rZebra}Hi\n",
+            "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Zebra,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,1,0,0,0,100,100,0,0,1,2,2,2,10,10,10,-1\nStyle: Alpha,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,3,2,2,8,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.00,Zebra,,0,0,0,,{\\rZebra}Hi\n",
         )
         .value;
 
         let z = script.styles().next().expect("z");
         assert_eq!(z.encoding(), -1);
         let mut draft = StyleDraft::from_style(z);
+        assert!(draft.bold, "Bold: 1 must parse as bold");
         draft.name = "SignMain".to_owned();
         draft.border_style = BorderStyle::ShadowBox;
         draft.fontsize = 54.0;
@@ -507,5 +547,19 @@ mod tests {
         sort_cmd.apply(&mut script).expect("apply sort");
         let names: Vec<&str> = script.styles().map(AssStyle::name).collect();
         assert_eq!(names, vec!["Alpha", "Copy of SignMain", "SignMain"]);
+    }
+
+    #[test]
+    fn validate_strips_commas_before_empty_font_check_and_rejects_stars_only_name() {
+        let mut draft = StyleDraft::from_style(&AssStyle::default());
+        draft.name = "***".to_owned();
+        assert_eq!(draft.validate_and_clamp(), Err(StyleEditorError::EmptyName));
+
+        draft.name = "Valid".to_owned();
+        draft.fontname = ",,,\r\n".to_owned();
+        draft.fontsize = 1500.0;
+        draft.validate_and_clamp().expect("valid");
+        assert_eq!(draft.fontname, "Arial");
+        assert!((draft.fontsize - 1500.0).abs() < f64::EPSILON);
     }
 }

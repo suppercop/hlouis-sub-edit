@@ -2,7 +2,10 @@
 
 use ass_core::{AssEvent, AssTime, EventEntry, ScriptFile};
 use criterion::{Criterion, criterion_group, criterion_main};
-use project::{ProjectLinks, read_project_links, write_project_links};
+use project::{
+    ProjectLinks, make_relative_to_script, read_project_links, resolve_project_path,
+    write_project_links,
+};
 use std::hint::black_box;
 
 fn bench_project(c: &mut Criterion) {
@@ -30,6 +33,17 @@ fn bench_project(c: &mut Criterion) {
             links.video_position = Some(links.video_position.unwrap_or(0).wrapping_add(1));
             write_project_links(&mut script, &links);
             black_box(links.video_position)
+        });
+    });
+
+    c.bench_function("project_resolve_and_relativize_win_paths", |b| {
+        b.iter(|| {
+            let rel = make_relative_to_script(
+                black_box(r"D:\Fansub\Season1\Ep01\subs"),
+                black_box(r"d:/fansub/season1/ep01/raws/video.mkv"),
+            );
+            let abs = resolve_project_path(black_box(r"D:\Fansub\Season1\Ep01\subs"), &rel);
+            black_box(abs.len())
         });
     });
 }

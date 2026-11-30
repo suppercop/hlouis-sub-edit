@@ -12,6 +12,121 @@ pub(crate) fn next_event_id() -> u64 {
     NEXT_EVENT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+#[inline]
+pub(crate) fn reserve_event_ids(count: u64) -> u64 {
+    NEXT_EVENT_ID.fetch_add(count, Ordering::Relaxed)
+}
+
+/// Clean-field bitflags on [`AssEvent`] allowing the serializer to skip redundant byte scans.
+pub(crate) const CLEAN_TEXT_NO_CRLF: u8 = 1 << 0;
+pub(crate) const CLEAN_CSV_FIELDS: u8 = 1 << 1;
+
+/// Compact inline string (24 bytes, stores up to 22 UTF-8 bytes inline with zero heap allocations).
+#[derive(Clone, Eq)]
+pub(crate) enum SmallStr {
+    Inline { len: u8, buf: [u8; 22] },
+    Heap(Box<str>),
+}
+
+impl SmallStr {
+    pub(crate) const EMPTY: Self = Self::Inline {
+        len: 0,
+        buf: [0; 22],
+    };
+
+    pub(crate) const DEFAULT_STYLE: Self = Self::Inline {
+        len: 7,
+        buf: *b"Default\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+    };
+
+    #[inline]
+    pub(crate) fn from_str_slice(s: &str) -> Self {
+        let bytes = s.as_bytes();
+        if bytes.is_empty() {
+            return Self::EMPTY;
+        }
+        if bytes.len() <= 22 {
+            let mut buf = [0u8; 22];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            #[allow(clippy::cast_possible_truncation)]
+            Self::Inline {
+                len: bytes.len() as u8,
+                buf,
+            }
+        } else {
+            Self::Heap(s.into())
+        }
+    }
+
+    #[inline]
+    pub(crate) fn from_string(s: String) -> Self {
+        if s.len() <= 22 {
+            Self::from_str_slice(&s)
+        } else {
+            Self::Heap(s.into_boxed_str())
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { len, buf } => {
+                let n = usize::from(*len);
+                if n == 0 {
+                    ""
+                } else {
+                    std::str::from_utf8(&buf[..n]).unwrap_or("")
+                }
+            }
+            Self::Heap(s) => s,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn is_empty(&self) -> bool {
+        matches!(self, Self::Inline { len: 0, .. })
+    }
+
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Inline { .. } => 0,
+            Self::Heap(s) => s.len(),
+        }
+    }
+}
+
+impl Default for SmallStr {
+    #[inline]
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl PartialEq for SmallStr {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Inline {
+                    len: l1, buf: b1, ..
+                },
+                Self::Inline {
+                    len: l2, buf: b2, ..
+                },
+            ) => l1 == l2 && b1[..usize::from(*l1)] == b2[..usize::from(*l2)],
+            (Self::Heap(a), Self::Heap(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl std::fmt::Debug for SmallStr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
 /// Default V4+ Styles `Format:` column order as written by Aegisub.
 pub const DEFAULT_STYLE_FORMAT: &[&str] = &[
     "Name",
@@ -869,8 +984,8 @@ pub struct EventsSection {
     /// Comments, blank lines, or raw lines that appeared before the `Format:` line.
     pre_format_entries: Vec<EventEntry>,
     entries: Vec<EventEntry>,
-    /// Strictly-ascending entry indices of every `EventEntry::Event(_)` in `entries`.
-    event_positions: Vec<usize>,
+    /// Strictly-ascending entry indices of every `EventEntry::Event(_)` in `entries` (32-bit for L2 cache density).
+    event_positions: Vec<u32>,
     emit_format_if_missing: bool,
 }
 
@@ -885,6 +1000,11 @@ impl PartialEq for EventsSection {
 }
 
 impl Eq for EventsSection {}
+
+#[inline]
+fn to_u32_pos(pos: usize) -> u32 {
+    u32::try_from(pos).unwrap_or(u32::MAX)
+}
 
 impl EventsSection {
     /// Creates an empty `[Events]` section with default V4+ columns.
@@ -941,14 +1061,14 @@ impl EventsSection {
     #[inline]
     pub(crate) fn push_entry_parsed(&mut self, entry: EventEntry) {
         if matches!(entry, EventEntry::Event(_)) {
-            self.event_positions.push(self.entries.len());
+            self.event_positions.push(to_u32_pos(self.entries.len()));
         }
         self.entries.push(entry);
     }
 
     #[inline]
     pub(crate) fn push_event_parsed(&mut self, event: AssEvent) {
-        self.event_positions.push(self.entries.len());
+        self.event_positions.push(to_u32_pos(self.entries.len()));
         self.entries.push(EventEntry::Event(event));
     }
 
@@ -956,7 +1076,7 @@ impl EventsSection {
         self.event_positions.clear();
         for (i, entry) in self.entries.iter().enumerate() {
             if matches!(entry, EventEntry::Event(_)) {
-                self.event_positions.push(i);
+                self.event_positions.push(to_u32_pos(i));
             }
         }
     }
@@ -986,7 +1106,7 @@ impl EventsSection {
     pub fn push_entry(&mut self, entry: EventEntry) {
         self.emit_format_if_missing = true;
         if matches!(entry, EventEntry::Event(_)) {
-            self.event_positions.push(self.entries.len());
+            self.event_positions.push(to_u32_pos(self.entries.len()));
         }
         self.entries.push(entry);
     }
@@ -995,7 +1115,7 @@ impl EventsSection {
     #[inline]
     pub fn push_event(&mut self, event: AssEvent) {
         self.emit_format_if_missing = true;
-        self.event_positions.push(self.entries.len());
+        self.event_positions.push(to_u32_pos(self.entries.len()));
         self.entries.push(EventEntry::Event(event));
     }
 
@@ -1051,15 +1171,15 @@ impl EventsSection {
     #[inline]
     #[must_use]
     pub fn entry_index_of_event(&self, idx: usize) -> Option<usize> {
-        self.event_positions.get(idx).copied()
+        self.event_positions.get(idx).map(|&p| p as usize)
     }
 
     /// Gets an event by logical event index in O(1).
     #[inline]
     #[must_use]
     pub fn get_event(&self, idx: usize) -> Option<&AssEvent> {
-        let entry_idx = *self.event_positions.get(idx)?;
-        match &self.entries[entry_idx] {
+        let entry_idx = *self.event_positions.get(idx)? as usize;
+        match self.entries.get(entry_idx)? {
             EventEntry::Event(ev) => Some(ev),
             _ => None,
         }
@@ -1068,9 +1188,9 @@ impl EventsSection {
     /// Gets a mutable event by logical event index in O(1).
     #[inline]
     pub fn get_event_mut(&mut self, idx: usize) -> Option<&mut AssEvent> {
-        let entry_idx = *self.event_positions.get(idx)?;
+        let entry_idx = *self.event_positions.get(idx)? as usize;
         self.emit_format_if_missing = true;
-        match &mut self.entries[entry_idx] {
+        match self.entries.get_mut(entry_idx)? {
             EventEntry::Event(ev) => Some(ev),
             _ => None,
         }
@@ -1082,7 +1202,7 @@ impl EventsSection {
         self.emit_format_if_missing = true;
         let clamped_idx = idx.min(self.event_positions.len());
         let entry_pos = if let Some(&pos) = self.event_positions.get(clamped_idx) {
-            pos
+            pos as usize
         } else {
             self.entries
                 .iter()
@@ -1090,7 +1210,8 @@ impl EventsSection {
                 .map_or(0, |i| i + 1)
         };
         self.entries.insert(entry_pos, EventEntry::Event(event));
-        self.event_positions.insert(clamped_idx, entry_pos);
+        self.event_positions
+            .insert(clamped_idx, to_u32_pos(entry_pos));
         for pos in &mut self.event_positions[clamped_idx + 1..] {
             *pos += 1;
         }
@@ -1099,7 +1220,7 @@ impl EventsSection {
     /// Removes and returns the event at logical index `idx`, preserving raw/comment lines and
     /// keeping the O(1) index valid.
     pub fn remove_event(&mut self, idx: usize) -> Option<AssEvent> {
-        let entry_pos = *self.event_positions.get(idx)?;
+        let entry_pos = *self.event_positions.get(idx)? as usize;
         self.emit_format_if_missing = true;
         let removed = match self.entries.remove(entry_pos) {
             EventEntry::Event(ev) => Some(ev),
@@ -1141,17 +1262,17 @@ impl EventsSection {
             if order[start] == start {
                 continue;
             }
-            let start_entry_idx = self.event_positions[start];
+            let start_entry_idx = self.event_positions[start] as usize;
             let saved = std::mem::replace(&mut self.entries[start_entry_idx], EventEntry::Blank);
             let mut cur = start;
             loop {
                 let src = order[cur];
-                let cur_entry_idx = self.event_positions[cur];
+                let cur_entry_idx = self.event_positions[cur] as usize;
                 if src == start {
                     self.entries[cur_entry_idx] = saved;
                     break;
                 }
-                let src_entry_idx = self.event_positions[src];
+                let src_entry_idx = self.event_positions[src] as usize;
                 let moved = std::mem::replace(&mut self.entries[src_entry_idx], EventEntry::Blank);
                 self.entries[cur_entry_idx] = moved;
                 unvisited[src] = false;
@@ -1203,7 +1324,7 @@ impl EventsSection {
                     k += 1;
                     continue;
                 }
-                self.event_positions.push(w);
+                self.event_positions.push(to_u32_pos(w));
             }
             if w != r {
                 self.entries.swap(w, r);
@@ -1254,7 +1375,7 @@ impl EventsSection {
         for (pos, entry) in old.into_iter().enumerate() {
             if pos >= trailing_blanks_start {
                 while k < items.len() {
-                    self.event_positions.push(merged.len());
+                    self.event_positions.push(to_u32_pos(merged.len()));
                     merged.push(EventEntry::Event(items[k].1.clone()));
                     k += 1;
                 }
@@ -1264,18 +1385,18 @@ impl EventsSection {
             let is_event = matches!(entry, EventEntry::Event(_));
             if is_event {
                 while k < items.len() && items[k].0 == out_ev_idx {
-                    self.event_positions.push(merged.len());
+                    self.event_positions.push(to_u32_pos(merged.len()));
                     merged.push(EventEntry::Event(items[k].1.clone()));
                     out_ev_idx += 1;
                     k += 1;
                 }
-                self.event_positions.push(merged.len());
+                self.event_positions.push(to_u32_pos(merged.len()));
                 out_ev_idx += 1;
             }
             merged.push(entry);
         }
         while k < items.len() {
-            self.event_positions.push(merged.len());
+            self.event_positions.push(to_u32_pos(merged.len()));
             merged.push(EventEntry::Event(items[k].1.clone()));
             k += 1;
         }
@@ -1320,15 +1441,16 @@ impl EventKind {
 pub struct AssEvent {
     pub(crate) stable_id: u64,
     pub(crate) kind: EventKind,
+    pub(crate) clean_flags: u8,
     pub(crate) layer: i32,
     pub(crate) start: AssTime,
     pub(crate) end: AssTime,
-    pub(crate) style: String,
-    pub(crate) name: String,
+    pub(crate) style: SmallStr,
+    pub(crate) name: SmallStr,
     pub(crate) margin_l: i32,
     pub(crate) margin_r: i32,
     pub(crate) margin_v: i32,
-    pub(crate) effect: String,
+    pub(crate) effect: SmallStr,
     pub(crate) text: String,
     pub(crate) raw_line: Option<Box<str>>,
 }
@@ -1355,15 +1477,16 @@ impl Default for AssEvent {
         Self {
             stable_id: next_event_id(),
             kind: EventKind::Dialogue,
+            clean_flags: CLEAN_TEXT_NO_CRLF | CLEAN_CSV_FIELDS,
             layer: 0,
             start: AssTime::ZERO,
             end: AssTime::from_cs(500),
-            style: "Default".to_owned(),
-            name: String::new(),
+            style: SmallStr::DEFAULT_STYLE,
+            name: SmallStr::EMPTY,
             margin_l: 0,
             margin_r: 0,
             margin_v: 0,
-            effect: String::new(),
+            effect: SmallStr::EMPTY,
             text: String::new(),
             raw_line: None,
         }
@@ -1379,6 +1502,7 @@ impl AssEvent {
             start,
             end,
             text: text.into(),
+            clean_flags: CLEAN_CSV_FIELDS,
             ..Self::default()
         }
     }
@@ -1445,22 +1569,24 @@ impl AssEvent {
     #[inline]
     #[must_use]
     pub fn style(&self) -> &str {
-        &self.style
+        self.style.as_str()
     }
     #[inline]
     pub fn set_style(&mut self, value: impl Into<String>) {
-        self.style = value.into();
+        self.style = SmallStr::from_string(value.into());
+        self.clean_flags &= !CLEAN_CSV_FIELDS;
         self.raw_line = None;
     }
 
     #[inline]
     #[must_use]
     pub fn name(&self) -> &str {
-        &self.name
+        self.name.as_str()
     }
     #[inline]
     pub fn set_name(&mut self, value: impl Into<String>) {
-        self.name = value.into();
+        self.name = SmallStr::from_string(value.into());
+        self.clean_flags &= !CLEAN_CSV_FIELDS;
         self.raw_line = None;
     }
 
@@ -1500,11 +1626,12 @@ impl AssEvent {
     #[inline]
     #[must_use]
     pub fn effect(&self) -> &str {
-        &self.effect
+        self.effect.as_str()
     }
     #[inline]
     pub fn set_effect(&mut self, value: impl Into<String>) {
-        self.effect = value.into();
+        self.effect = SmallStr::from_string(value.into());
+        self.clean_flags &= !CLEAN_CSV_FIELDS;
         self.raw_line = None;
     }
 
@@ -1516,6 +1643,7 @@ impl AssEvent {
     #[inline]
     pub fn set_text(&mut self, value: impl Into<String>) {
         self.text = value.into();
+        self.clean_flags &= !CLEAN_TEXT_NO_CRLF;
         self.raw_line = None;
     }
 
