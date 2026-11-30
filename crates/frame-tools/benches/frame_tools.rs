@@ -44,25 +44,17 @@ fn bench_frame_tools(c: &mut Criterion) {
     let tc_out = Timecodes::from_cfr(25, 1).expect("out");
 
     c.bench_function("frame_tools_transform_20k_lines_with_tags", |b| {
-        b.iter_batched(
+        b.iter_batched_ref(
             || base.clone(),
-            |mut s| {
-                let n = transform_framerate_in_place(black_box(&mut s), &tc_in, &tc_out)
-                    .expect("transform");
-                black_box(n);
-            },
+            |s| transform_framerate_in_place(black_box(s), &tc_in, &tc_out).expect("transform"),
             criterion::BatchSize::LargeInput,
         );
     });
 
     c.bench_function("frame_tools_snap_20k_lines", |b| {
-        b.iter_batched(
+        b.iter_batched_ref(
             || base.clone(),
-            |mut s| {
-                let n =
-                    snap_to_video_frames_in_place(black_box(&mut s), None, &tc_in).expect("snap");
-                black_box(n);
-            },
+            |s| snap_to_video_frames_in_place(black_box(s), None, &tc_in).expect("snap"),
             criterion::BatchSize::LargeInput,
         );
     });

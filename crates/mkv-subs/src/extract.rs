@@ -8,7 +8,7 @@ use crate::tracks::{
 };
 use ass_core::{AssEvent, AssTime, EventEntry, EventKind, ScriptFile, parse_ass_bytes, parse_srt};
 use flate2::read::ZlibDecoder;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{Read, Seek};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -33,6 +33,80 @@ struct RawSubPacket {
     payload: Vec<u8>,
 }
 
+/// Fast dense lookup table for selected Matroska track numbers.
+///
+/// Tracks `< 64` use a 1-cycle bitmask + direct `[u16; 64]` index table, avoiding per-block
+/// `HashMap`/`HashSet` hashing on skip-heavy streams; tracks `>= 64` fall back to `HashMap`.
+struct TrackPacketTable<'a> {
+    mask: u64,
+    fast_idx: [u16; 64],
+    overflow: HashMap<u64, usize>,
+    track_nums: Vec<u64>,
+    encodings: Vec<&'a [ContentEncodingInfo]>,
+    packets: Vec<Vec<RawSubPacket>>,
+}
+
+impl<'a> TrackPacketTable<'a> {
+    fn new(selected: &'a HashMap<u64, TrackInfo>) -> Self {
+        let count = selected.len();
+        let mut mask = 0u64;
+        let mut fast_idx = [u16::MAX; 64];
+        let mut overflow = HashMap::new();
+        let mut track_nums = Vec::with_capacity(count);
+        let mut encodings = Vec::with_capacity(count);
+        let mut packets = Vec::with_capacity(count);
+
+        for (&track_num, info) in selected {
+            let slot = track_nums.len();
+            track_nums.push(track_num);
+            encodings.push(info.encodings.as_slice());
+            packets.push(Vec::new());
+            if track_num < 64
+                && let Ok(slot_u16) = u16::try_from(slot)
+            {
+                let idx = usize::try_from(track_num).unwrap_or(0);
+                mask |= 1u64 << idx;
+                fast_idx[idx] = slot_u16;
+            } else {
+                overflow.insert(track_num, slot);
+            }
+        }
+
+        Self {
+            mask,
+            fast_idx,
+            overflow,
+            track_nums,
+            encodings,
+            packets,
+        }
+    }
+
+    #[inline]
+    fn slot_of(&self, track_num: u64) -> Option<usize> {
+        if track_num < 64 {
+            let idx = usize::try_from(track_num).unwrap_or(0);
+            if (self.mask & (1u64 << idx)) != 0 {
+                return Some(usize::from(self.fast_idx[idx]));
+            }
+            return None;
+        }
+        if self.overflow.is_empty() {
+            return None;
+        }
+        self.overflow.get(&track_num).copied()
+    }
+
+    #[inline]
+    fn all_reached(&self, limit: usize) -> bool {
+        self.packets.iter().all(|v| v.len() >= limit)
+    }
+
+    fn into_map(self) -> HashMap<u64, Vec<RawSubPacket>> {
+        self.track_nums.into_iter().zip(self.packets).collect()
+    }
+}
+
 /// Extracts one or more selected subtitle tracks in a single streaming pass.
 ///
 /// Non-selected blocks (video, audio, other subtitles) are skipped by `Seek` after reading only
@@ -49,10 +123,7 @@ pub fn extract_tracks<R: Read + Seek>(
     let mut ebml = EbmlReader::new(reader)?;
     let meta = read_metadata(&mut ebml, false)?;
     let selected = validate_selected_tracks(&meta, track_numbers)?;
-    let selected_set: HashSet<u64> = selected.keys().copied().collect();
-
-    let mut packets: HashMap<u64, Vec<RawSubPacket>> =
-        selected_set.iter().map(|&t| (t, Vec::new())).collect();
+    let mut table = TrackPacketTable::new(&selected);
 
     let scan_start = meta.first_cluster_pos.unwrap_or(meta.segment_data_start);
     ebml.seek_to(scan_start)?;
@@ -70,9 +141,7 @@ pub fn extract_tracks<R: Read + Seek>(
                 hdr.end_pos().map(|e| e.min(meta.segment_end)),
                 meta.segment_end,
                 meta.timestamp_scale_ns,
-                &selected_set,
-                &selected,
-                &mut packets,
+                &mut table,
                 None,
                 cancel,
             )?;
@@ -84,7 +153,7 @@ pub fn extract_tracks<R: Read + Seek>(
     }
 
     on_progress(total_len, total_len);
-    build_extracted_scripts(&selected, packets)
+    build_extracted_scripts(&selected, table.into_map())
 }
 
 /// Extracts at most the first `max_events` events of a single subtitle track.
@@ -103,8 +172,7 @@ pub fn preview_track<R: Read + Seek>(
     let mut ebml = EbmlReader::new(reader)?;
     let meta = read_metadata(&mut ebml, true)?;
     let selected = validate_selected_tracks(&meta, &[track_number])?;
-    let selected_set = HashSet::from([track_number]);
-    let mut packets: HashMap<u64, Vec<RawSubPacket>> = HashMap::from([(track_number, Vec::new())]);
+    let mut table = TrackPacketTable::new(&selected);
     let limit = max_events.max(1);
 
     if let Some(cued_clusters) = meta.cue_clusters_by_track.get(&track_number) {
@@ -112,7 +180,7 @@ pub fn preview_track<R: Read + Seek>(
             if is_cancelled(cancel) {
                 return Err(MkvError::Cancelled);
             }
-            if packets.get(&track_number).is_some_and(|v| v.len() >= limit) {
+            if table.all_reached(limit) {
                 break;
             }
             if cluster_pos >= meta.segment_end {
@@ -127,9 +195,7 @@ pub fn preview_track<R: Read + Seek>(
                     hdr.end_pos().map(|e| e.min(meta.segment_end)),
                     meta.segment_end,
                     meta.timestamp_scale_ns,
-                    &selected_set,
-                    &selected,
-                    &mut packets,
+                    &mut table,
                     Some(limit),
                     cancel,
                 )?;
@@ -142,7 +208,7 @@ pub fn preview_track<R: Read + Seek>(
             if is_cancelled(cancel) {
                 return Err(MkvError::Cancelled);
             }
-            if packets.get(&track_number).is_some_and(|v| v.len() >= limit) {
+            if table.all_reached(limit) {
                 break;
             }
             if hdr.id == id::CLUSTER {
@@ -151,9 +217,7 @@ pub fn preview_track<R: Read + Seek>(
                     hdr.end_pos().map(|e| e.min(meta.segment_end)),
                     meta.segment_end,
                     meta.timestamp_scale_ns,
-                    &selected_set,
-                    &selected,
-                    &mut packets,
+                    &mut table,
                     Some(limit),
                     cancel,
                 )?;
@@ -165,6 +229,7 @@ pub fn preview_track<R: Read + Seek>(
         }
     }
 
+    let mut packets = table.into_map();
     if let Some(list) = packets.get_mut(&track_number) {
         list.truncate(limit);
     }
@@ -203,9 +268,7 @@ fn scan_cluster<R: Read + Seek>(
     cluster_end_opt: Option<u64>,
     segment_end: u64,
     timestamp_scale_ns: u64,
-    selected_set: &HashSet<u64>,
-    selected_info: &HashMap<u64, TrackInfo>,
-    packets: &mut HashMap<u64, Vec<RawSubPacket>>,
+    table: &mut TrackPacketTable<'_>,
     early_stop_limit: Option<usize>,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), MkvError> {
@@ -233,28 +296,11 @@ fn scan_cluster<R: Read + Seek>(
                 let Some(sz) = hdr.size else {
                     break;
                 };
-                read_or_skip_block(
-                    reader,
-                    sz,
-                    cluster_ts,
-                    None,
-                    timestamp_scale_ns,
-                    selected_set,
-                    selected_info,
-                    packets,
-                )?;
+                read_or_skip_block(reader, sz, cluster_ts, None, timestamp_scale_ns, table)?;
             }
             id::BLOCK_GROUP => {
                 let bg_end = hdr.end_pos().map_or(limit, |e| e.min(limit));
-                parse_block_group(
-                    reader,
-                    bg_end,
-                    cluster_ts,
-                    timestamp_scale_ns,
-                    selected_set,
-                    selected_info,
-                    packets,
-                )?;
+                parse_block_group(reader, bg_end, cluster_ts, timestamp_scale_ns, table)?;
                 reader.seek_to(bg_end)?;
             }
             _ => {
@@ -267,9 +313,7 @@ fn scan_cluster<R: Read + Seek>(
         }
 
         if let Some(max_ev) = early_stop_limit
-            && selected_set
-                .iter()
-                .all(|t| packets.get(t).is_some_and(|v| v.len() >= max_ev))
+            && table.all_reached(max_ev)
         {
             break;
         }
@@ -283,9 +327,7 @@ fn parse_block_group<R: Read + Seek>(
     bg_end: u64,
     cluster_ts: u64,
     timestamp_scale_ns: u64,
-    selected_set: &HashSet<u64>,
-    selected_info: &HashMap<u64, TrackInfo>,
-    packets: &mut HashMap<u64, Vec<RawSubPacket>>,
+    table: &mut TrackPacketTable<'_>,
 ) -> Result<(), MkvError> {
     let mut block_span: Option<(u64, u64)> = None; // (data_pos, size)
     let mut block_duration_ticks: Option<u64> = None;
@@ -297,7 +339,7 @@ fn parse_block_group<R: Read + Seek>(
                 if let Some(sz) = hdr.size {
                     // Peek track number immediately to skip unselected BlockGroups without storing.
                     let (track_num, consumed) = reader.read_vint_uint()?;
-                    if selected_set.contains(&track_num) {
+                    if table.slot_of(track_num).is_some() {
                         block_span = Some((hdr.data_pos, sz));
                     }
                     if let Some(rem) = sz.checked_sub(consumed) {
@@ -324,25 +366,20 @@ fn parse_block_group<R: Read + Seek>(
             cluster_ts,
             duration_ms,
             timestamp_scale_ns,
-            selected_set,
-            selected_info,
-            packets,
+            table,
         )?;
     }
 
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn read_or_skip_block<R: Read + Seek>(
     reader: &mut EbmlReader<R>,
     block_size: u64,
     cluster_ts: u64,
     duration_ms: Option<u64>,
     timestamp_scale_ns: u64,
-    selected_set: &HashSet<u64>,
-    selected_info: &HashMap<u64, TrackInfo>,
-    packets: &mut HashMap<u64, Vec<RawSubPacket>>,
+    table: &mut TrackPacketTable<'_>,
 ) -> Result<(), MkvError> {
     if block_size < 4 {
         reader.skip(block_size)?;
@@ -356,10 +393,10 @@ fn read_or_skip_block<R: Read + Seek>(
     };
 
     // Fast path: unselected video/audio/subtitle track -> seek past payload with ZERO allocation.
-    if !selected_set.contains(&track_num) {
+    let Some(slot) = table.slot_of(track_num) else {
         reader.skip(remaining)?;
         return Ok(());
-    }
+    };
 
     if remaining < 3 {
         reader.skip(remaining)?;
@@ -382,20 +419,27 @@ fn read_or_skip_block<R: Read + Seek>(
     };
     let start_ms = ticks_to_ms(abs_ticks, timestamp_scale_ns);
 
-    let frames = unlace_frames(&raw_payload, lacing)?;
-    let encodings = selected_info
-        .get(&track_num)
-        .map_or(&[][..], |t| t.encodings.as_slice());
+    let encodings = table.encodings[slot];
+    let list = &mut table.packets[slot];
 
-    if let Some(list) = packets.get_mut(&track_num) {
-        for frame in frames {
-            let decoded = apply_content_encodings(track_num, frame, encodings)?;
-            list.push(RawSubPacket {
-                start_ms,
-                duration_ms,
-                payload: decoded,
-            });
-        }
+    // Common unlaced, unencoded subtitle block: move `raw_payload` directly with zero extra allocs.
+    if lacing == 0 && encodings.is_empty() {
+        list.push(RawSubPacket {
+            start_ms,
+            duration_ms,
+            payload: raw_payload,
+        });
+        return Ok(());
+    }
+
+    let frames = unlace_frames(&raw_payload, lacing)?;
+    for frame in frames {
+        let decoded = apply_content_encodings(track_num, frame, encodings)?;
+        list.push(RawSubPacket {
+            start_ms,
+            duration_ms,
+            payload: decoded,
+        });
     }
 
     Ok(())
@@ -774,21 +818,41 @@ fn build_text_script(packets: &[RawSubPacket], warnings: &mut Vec<String>) -> Sc
         let end =
             AssTime::from_ms_rounded(pkt.start_ms.saturating_add(pkt.duration_ms.unwrap_or(0)));
 
-        // Reuse ass-core's SRT HTML->ASS converter via a single synthetic cue.
-        let synthetic_srt = format!(
-            "1\n{} --> {}\n{}\n",
-            start.to_srt_string(),
-            end.to_srt_string(),
-            strip_webvtt_class_tags(cleaned)
-        );
-        let parsed = parse_srt(&synthetic_srt).value;
-        let first_ev = parsed.events().next().cloned();
-        if let Some(mut fixed) = first_ev {
-            fixed.set_start(start);
-            fixed.set_end(end);
-            entries.push(EventEntry::Event(fixed));
+        if cleaned.contains('<') {
+            // Reuse ass-core's SRT HTML->ASS converter via a single synthetic cue.
+            let synthetic_srt = format!(
+                "1\n{} --> {}\n{}\n",
+                start.to_srt_string(),
+                end.to_srt_string(),
+                strip_webvtt_class_tags(cleaned)
+            );
+            let parsed = parse_srt(&synthetic_srt).value;
+            let first_ev = parsed.events().next().cloned();
+            if let Some(mut fixed) = first_ev {
+                fixed.set_start(start);
+                fixed.set_end(end);
+                entries.push(EventEntry::Event(fixed));
+            } else {
+                unparsed += 1;
+            }
         } else {
-            unparsed += 1;
+            // Fast path: plain SRT/WebVTT block with no HTML/WebVTT tags; convert line breaks
+            // directly to `\N` without building a synthetic SRT file and full ScriptFile per block.
+            let ass_text = if cleaned.contains(['\r', '\n']) {
+                let mut buf = String::with_capacity(cleaned.len() + 4);
+                let mut first = true;
+                for line in cleaned.lines() {
+                    if !first {
+                        buf.push_str(r"\N");
+                    }
+                    buf.push_str(line.trim_end_matches('\r'));
+                    first = false;
+                }
+                buf
+            } else {
+                cleaned.to_owned()
+            };
+            entries.push(EventEntry::Event(AssEvent::dialogue(start, end, ass_text)));
         }
     }
     if empty > 0 {

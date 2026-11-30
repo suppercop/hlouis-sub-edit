@@ -88,6 +88,26 @@ impl LogRingBuffer {
         self.len == 0
     }
 
+    #[cold]
+    #[inline(never)]
+    fn push_growing(
+        &mut self,
+        timestamp_ms: u64,
+        level: LogLevel,
+        source: &'static str,
+        message: &str,
+    ) {
+        let mut msg = String::with_capacity(message.len().max(64));
+        msg.push_str(message);
+        self.slots.push(LogEntry {
+            timestamp_ms,
+            level,
+            source,
+            message: msg,
+        });
+        self.len = self.slots.len();
+    }
+
     /// Appends a log entry. Reuses the overwritten slot's `String` buffer once at capacity (< 50 ns).
     #[inline]
     pub fn push(
@@ -98,24 +118,18 @@ impl LogRingBuffer {
         message: &str,
     ) {
         if self.slots.len() < self.capacity {
-            let mut msg = String::with_capacity(message.len().max(64));
-            msg.push_str(message);
-            self.slots.push(LogEntry {
-                timestamp_ms,
-                level,
-                source,
-                message: msg,
-            });
-            self.len = self.slots.len();
-        } else {
-            let slot = &mut self.slots[self.head];
+            self.push_growing(timestamp_ms, level, source, message);
+            return;
+        }
+        if let Some(slot) = self.slots.get_mut(self.head) {
             slot.timestamp_ms = timestamp_ms;
             slot.level = level;
             slot.source = source;
             slot.message.clear();
             slot.message.push_str(message);
-            self.head = (self.head + 1) % self.capacity;
         }
+        let next = self.head + 1;
+        self.head = if next == self.capacity { 0 } else { next };
     }
 
     /// Returns the `logical_idx`-th entry from oldest (`0`) to newest (`len() - 1`).

@@ -83,6 +83,14 @@ pub struct TickDecision {
 
 /// Pure, device-free video/audio playback state machine with VFR [`Timecodes`], keyframe seeks,
 /// scrub coalescing, A/V master-clock drift correction, and ahead-of-time decode scheduling.
+#[derive(Debug, Clone, Copy)]
+#[repr(C, align(32))]
+struct ScrubState {
+    pending_frame: Option<u32>,
+    coalesced: u64,
+    max_frame: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct PlaybackController {
     timecodes: Timecodes,
@@ -109,8 +117,7 @@ pub struct PlaybackController {
     cumulative_drift_ms: i64,
 
     // Coalesced scrubbing state
-    pending_scrub_frame: Option<u32>,
-    scrub_events_coalesced: u64,
+    scrub: ScrubState,
 
     // Stats & change detection
     total_dropped_frames: u64,
@@ -148,8 +155,11 @@ impl PlaybackController {
             audio_clock_ms: 0,
             audio_clock_wall_ns: 0,
             cumulative_drift_ms: 0,
-            pending_scrub_frame: None,
-            scrub_events_coalesced: 0,
+            scrub: ScrubState {
+                pending_frame: None,
+                coalesced: 0,
+                max_frame: total - 1,
+            },
             total_dropped_frames: 0,
             last_notified_frame: u32::MAX,
             last_notified_playing: false,
@@ -206,7 +216,8 @@ impl PlaybackController {
         self.set_keyframes(keyframes);
         self.current_frame = frame.min(self.total_frames.saturating_sub(1));
         self.current_time_ms = pts_ms;
-        self.pending_scrub_frame = None;
+        self.scrub.pending_frame = None;
+        self.scrub.max_frame = self.total_frames - 1;
         if self.range_end_ms == old_end {
             self.range_end_ms = self
                 .timecodes
@@ -244,7 +255,7 @@ impl PlaybackController {
     #[inline]
     #[must_use]
     pub const fn scrub_events_coalesced(&self) -> u64 {
-        self.scrub_events_coalesced
+        self.scrub.coalesced
     }
 
     #[inline]
@@ -305,7 +316,7 @@ impl PlaybackController {
         let frame = self.clamp_frame(self.timecodes.time_ms_to_frame(s, TimeType::Start));
         self.current_frame = frame;
         self.current_time_ms = s;
-        self.pending_scrub_frame = None;
+        self.scrub.pending_frame = None;
         self.reanchor(clock.now_ns(), s);
     }
 
@@ -324,7 +335,7 @@ impl PlaybackController {
         let f = self.clamp_frame(frame);
         self.current_frame = f;
         self.current_time_ms = self.timecodes.frame_to_time_ms(f, TimeType::Exact);
-        self.pending_scrub_frame = None;
+        self.scrub.pending_frame = None;
         self.anchor_media_ms = self.current_time_ms;
     }
 
@@ -377,10 +388,12 @@ impl PlaybackController {
     #[inline]
     pub fn scrub_to_frame(&mut self, frame: u32) {
         let f = self.clamp_frame(frame);
-        if self.pending_scrub_frame.is_some() {
-            self.scrub_events_coalesced += 1;
+        if let Some(slot) = &mut self.scrub.pending_frame {
+            *slot = f;
+            self.scrub.coalesced += 1;
+        } else {
+            self.scrub.pending_frame = Some(f);
         }
-        self.pending_scrub_frame = Some(f);
     }
 
     /// Queues a scrub-bar seek by timestamp `time_ms`, coalescing rapid events.
@@ -397,7 +410,7 @@ impl PlaybackController {
     /// was pending.
     #[inline]
     pub fn commit_scrub(&mut self, clock: &dyn Clock) -> Option<u32> {
-        let target = self.pending_scrub_frame.take()?;
+        let target = self.scrub.pending_frame.take()?;
         self.current_frame = target;
         self.current_time_ms = self.timecodes.frame_to_time_ms(target, TimeType::Exact);
         if self.is_playing() {
@@ -425,7 +438,7 @@ impl PlaybackController {
         let mut reached_end = false;
 
         // 1. Apply any coalesced scrub target first.
-        if let Some(target) = self.pending_scrub_frame.take() {
+        if let Some(target) = self.scrub.pending_frame.take() {
             if target != self.current_frame {
                 self.current_frame = target;
                 self.current_time_ms = self.timecodes.frame_to_time_ms(target, TimeType::Exact);
@@ -552,7 +565,7 @@ impl PlaybackController {
 
     #[inline]
     fn clamp_frame(&self, frame: u32) -> u32 {
-        frame.min(self.total_frames.saturating_sub(1))
+        frame.min(self.scrub.max_frame)
     }
 }
 
