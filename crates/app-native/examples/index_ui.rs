@@ -2,6 +2,8 @@
 //! Set LOCALAPPDATA to a fresh directory for a cold persistent-index run.
 //! Pass --warm for a cached reopen, --preview to measure startup and cancel the index,
 //! --activity-preview to time playback with typing, or --scrub-preview for distant PCM reads.
+//! Add --continue-verification to record verification completion after the playback window.
+//! --observe-playback measures the same window without typing in a spectator process.
 
 use app_core::{EditorApp, build_demo_script};
 use app_native::{InstantClock, native_editor_with_gpu};
@@ -76,17 +78,18 @@ fn run_probe(
     let preview = flags.iter().any(|f| f == "--preview");
     let packet_preview = flags.iter().any(|f| f == "--packet-preview");
     let activity = flags.iter().any(|f| f == "--activity-preview");
+    let observe = flags.iter().any(|f| f == "--observe-playback");
+    let continue_verification = flags.iter().any(|f| f == "--continue-verification");
     let scrub = flags.iter().any(|f| f == "--scrub-preview");
-    let play = activity || flags.iter().any(|f| f == "--play");
-    let mut active_samples = Vec::new();
-    let mut typed = 0;
+    let play = activity || observe || flags.iter().any(|f| f == "--play");
+    let mut playback = PlaybackProbe::default();
     let mut startup = Startup::default();
     let mut samples = Vec::new();
     let mut saw_indexing = false;
     let period = Duration::from_micros(16_667);
     let mut next_frame = Instant::now();
     loop {
-        let active = activity
+        let active = (activity || observe)
             && startup.playback_started
             && editor
                 .borrow()
@@ -94,12 +97,8 @@ fn run_probe(
                 .playback
                 .as_ref()
                 .is_some_and(playback::PlaybackController::is_playing);
-        if active && typed < 90 {
-            harness
-                .input_mut()
-                .events
-                .push(egui::Event::Text("a".to_owned()));
-            typed += 1;
+        if active && activity {
+            playback.type_input(&mut harness);
         }
         let frame = Instant::now();
         {
@@ -118,8 +117,15 @@ fn run_probe(
         if activity && !started && startup.playback_started {
             app.shell.editbox.request_focus = true;
         }
-        if active && app.shell.video_indexing_progress.is_some() {
-            active_samples.push(frame_time);
+        if active {
+            playback.record(
+                frame_time,
+                warm || observe
+                    || continue_verification
+                    || app.shell.video_indexing_progress.is_some(),
+            );
+        } else if playback.finish(&app, activity)? && !continue_verification {
+            return Ok(());
         }
         if let Some(progress) = &app.shell.video_indexing_progress {
             if !saw_indexing {
@@ -135,20 +141,22 @@ fn run_probe(
         if scrub && startup_ready {
             return scrub_probe(&mut app, flags);
         }
-        if activity && startup.playback_started && !active && started {
-            return print_activity_result(&app, typed, active_samples);
-        }
         if warm && startup_ready {
             anyhow::ensure!(
                 !saw_indexing && startup.first_packet_map.is_some(),
                 "expected the verified cache on reopen"
             );
-            return Ok(());
+            if !(activity || observe) {
+                return Ok(());
+            }
         }
         if startup_ready && (preview || (packet_preview && startup.first_packet_map.is_some())) {
             return Ok(());
         }
-        if !activity && saw_indexing && app.shell.video_indexing_progress.is_none() && startup_ready
+        if (!(activity || observe) || (continue_verification && playback.reported))
+            && saw_indexing
+            && app.shell.video_indexing_progress.is_none()
+            && startup_ready
         {
             break;
         }
@@ -167,29 +175,78 @@ fn run_probe(
     print_index_result(&editor.borrow(), start, cpu, startup.first_frame, samples)
 }
 
-fn print_activity_result(
-    app: &EditorApp,
+#[derive(Default)]
+struct PlaybackProbe {
+    samples: Vec<Duration>,
     typed: usize,
-    mut active_samples: Vec<Duration>,
-) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !active_samples.is_empty() && typed > 0 && app.shell.editbox.text_buf.contains("aaa"),
-        "expected subtitle typing during playback and verification"
-    );
-    active_samples.sort_unstable();
-    println!(
-        "playing + typing during verification: {} UI samples, p50 {:.3}ms, p99 {:.3}ms, max {:.3}ms, >16ms {}, >33ms {}",
-        active_samples.len(),
-        percentile(&active_samples, 50),
-        percentile(&active_samples, 99),
-        percentile(&active_samples, 100),
-        active_samples.len() - active_samples.partition_point(|t| *t <= Duration::from_millis(16)),
-        active_samples.len() - active_samples.partition_point(|t| *t <= Duration::from_millis(33)),
-    );
-    if let Some(path) = std::env::var_os("HLOUIS_FRAME_TRACE") {
-        perf_metrics::frame_trace::write(std::io::BufWriter::new(std::fs::File::create(path)?))?;
+    start: Option<(Instant, Duration)>,
+    reported: bool,
+}
+
+impl PlaybackProbe {
+    fn type_input(&mut self, harness: &mut Harness<'_>) {
+        if self.typed < 90 {
+            harness
+                .input_mut()
+                .events
+                .push(egui::Event::Text("a".to_owned()));
+            self.typed += 1;
+        }
     }
-    Ok(())
+
+    fn record(&mut self, frame_time: Duration, eligible: bool) {
+        self.start
+            .get_or_insert_with(|| (Instant::now(), media::process_cpu_time()));
+        if eligible {
+            self.samples.push(frame_time);
+        }
+    }
+
+    fn finish(&mut self, app: &EditorApp, typing: bool) -> anyhow::Result<bool> {
+        let Some((window, cpu_start)) = self.start.take() else {
+            return Ok(false);
+        };
+        anyhow::ensure!(!self.samples.is_empty(), "missing playback samples");
+        if typing {
+            anyhow::ensure!(
+                self.typed > 0 && app.shell.editbox.text_buf.contains("aaa"),
+                "expected subtitle typing during playback"
+            );
+        }
+        let label = if typing {
+            "playing + typing"
+        } else {
+            "spectator playback"
+        };
+        print_percentiles(label, &mut self.samples);
+        let peak = media::process_memory_bytes().map(|(_, peak)| peak / (1024 * 1024));
+        let cpu = media::process_cpu_time().saturating_sub(cpu_start);
+        let cores = std::thread::available_parallelism()?.get();
+        println!(
+            "playback CPU {:.2}%, private commit peak {peak:?} MiB",
+            cpu.as_secs_f64() / window.elapsed().as_secs_f64() / cores as f64 * 100.0
+        );
+        if let Some(path) = std::env::var_os("HLOUIS_FRAME_TRACE") {
+            perf_metrics::frame_trace::write(std::io::BufWriter::new(std::fs::File::create(
+                path,
+            )?))?;
+        }
+        self.reported = true;
+        Ok(true)
+    }
+}
+
+fn print_percentiles(label: &str, samples: &mut [Duration]) {
+    samples.sort_unstable();
+    println!(
+        "{label}: {} UI samples, p50 {:.3}ms, p99 {:.3}ms, max {:.3}ms, >16ms {}, >33ms {}",
+        samples.len(),
+        percentile(samples, 50),
+        percentile(samples, 99),
+        percentile(samples, 100),
+        samples.len() - samples.partition_point(|t| *t <= Duration::from_millis(16)),
+        samples.len() - samples.partition_point(|t| *t <= Duration::from_millis(33)),
+    );
 }
 
 fn print_index_result(

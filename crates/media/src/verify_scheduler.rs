@@ -9,21 +9,47 @@
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+#[derive(Debug, Default)]
+struct ActivityState {
+    latest: Option<Instant>,
+    playing: bool,
+    playback_marker: Option<std::os::windows::io::OwnedHandle>,
+}
+
 /// Foreground signals shared with the verification monitor.
 #[derive(Debug, Default)]
-pub struct VerifyActivity(Mutex<(Option<Instant>, bool)>);
+pub struct VerifyActivity(Mutex<ActivityState>);
 
 impl VerifyActivity {
     pub fn note(&self) {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).0 = Some(Instant::now());
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).latest = Some(Instant::now());
     }
 
     pub fn set_playing(&self, playing: bool) {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).1 = playing;
+        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.playing == playing {
+            return;
+        }
+        state.playing = playing;
+        if playing {
+            match crate::ffi::win::open_playback_marker() {
+                Ok(marker) => state.playback_marker = Some(marker),
+                Err(err) => eprintln!("cannot coordinate verifier with editor playback: {err}"),
+            }
+        } else {
+            state.playback_marker = None;
+        }
+    }
+
+    pub(crate) fn other_editors_playing(&self) -> bool {
+        // Keep our playback marker stable during the session query.
+        let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        !state.playing && crate::ffi::win::any_editor_playing()
     }
 
     pub(crate) fn snapshot(&self) -> (Option<Instant>, bool) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        (state.latest, state.playing)
     }
 }
 

@@ -33,6 +33,11 @@ pub enum PlayerCmd {
     LoadAssFile(PathBuf),
     SeekFrame(usize),
     PlaybackFrame(usize),
+    RequestFrame {
+        target: usize,
+        playback: bool,
+        request: u64,
+    },
     StepFrame(isize),
     NextKeyframe,
     PrevKeyframe,
@@ -42,12 +47,14 @@ pub enum PlayerCmd {
         idle_preindex_siblings: bool,
         index_cache_max_mb: u64,
     },
+    FrameSlotAvailable,
     Shutdown,
 }
 
 /// Decoded and subtitle-blended RGBA frame ready for `wgpu` texture upload.
 pub struct ReadyFrame {
     pub generation: u64,
+    pub request: u64,
     pub frame_index: usize,
     pub pts_ms: i64,
     pub source_pts: Option<i64>,
@@ -290,11 +297,18 @@ impl VideoPlayerHandle {
         if count == 0 {
             return;
         }
-        let _ = self
+        let released_full_queue = self
             .queued_frames
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
                 Some(v.saturating_sub(count))
+            })
+            .is_ok_and(|old| {
+                old >= MAX_QUEUED_FRAMES && old.saturating_sub(count) < MAX_QUEUED_FRAMES
             });
+        if released_full_queue {
+            // Wake a paused transport whose latest request was deferred.
+            let _ = self.cmd_tx.send(PlayerCmd::FrameSlotAvailable);
+        }
     }
 
     /// Returns a consumed RGBA frame buffer to the worker pool to avoid OS page-fault reallocations.
@@ -378,6 +392,8 @@ struct WorkerState {
     playing: bool,
     loop_playback: bool,
     generation: u64,
+    frame_request: u64,
+    deferred_frame: Option<(usize, bool)>,
     buffer_pool: Vec<Vec<u8>>,
     hardware: bool,
     hardware_failed: bool,
@@ -459,6 +475,8 @@ impl WorkerState {
             playing: false,
             loop_playback: false,
             generation: 1,
+            frame_request: 0,
+            deferred_frame: None,
             buffer_pool: Vec::new(),
             hardware,
             hardware_failed: false,
@@ -682,6 +700,7 @@ impl WorkerState {
         };
         Ok(Some(ReadyFrame {
             generation: self.generation,
+            request: self.frame_request,
             frame_index,
             pts_ms,
             source_pts,
@@ -774,6 +793,7 @@ impl WorkerState {
             rgba.extend_from_slice(&clean.rgba);
             let frame = ReadyFrame {
                 generation: self.generation,
+                request: self.frame_request,
                 frame_index,
                 pts_ms: clean.pts_ms,
                 source_pts: clean.source_pts,
@@ -887,6 +907,7 @@ impl WorkerState {
             .then(|| prepare_preview_image(&mut rgba, width, height));
         Ok(ReadyFrame {
             generation: self.generation,
+            request: self.frame_request,
             frame_index,
             pts_ms,
             source_pts,
@@ -949,6 +970,25 @@ fn coalesce_commands(cmds: Vec<PlayerCmd>) -> Vec<PlayerCmd> {
     let mut out: Vec<PlayerCmd> = Vec::with_capacity(cmds.len());
     for cmd in cmds {
         match cmd {
+            PlayerCmd::FrameSlotAvailable => {}
+            PlayerCmd::RequestFrame {
+                target,
+                mut playback,
+                request,
+            } => {
+                if let Some(PlayerCmd::RequestFrame {
+                    playback: previous, ..
+                }) = out.last()
+                {
+                    playback &= *previous;
+                    out.pop();
+                }
+                out.push(PlayerCmd::RequestFrame {
+                    target,
+                    playback,
+                    request,
+                });
+            }
             PlayerCmd::SeekFrame(target) | PlayerCmd::PlaybackFrame(target) => {
                 let mut seek = matches!(cmd, PlayerCmd::SeekFrame(_));
                 while matches!(
@@ -1072,6 +1112,11 @@ fn worker_loop(
 
         poll_exact_index(&mut state, evt_tx, queued_frames, ctx);
         manage_preindexer(&mut state, evt_tx, ctx);
+        if queued_frames.load(Ordering::Relaxed) < MAX_QUEUED_FRAMES
+            && let Some((target, playback)) = state.deferred_frame.take()
+        {
+            emit_frame(&mut state, target, playback, evt_tx, queued_frames, ctx);
+        }
 
         if state.playing && state.playback_drive == PlaybackDrive::Worker {
             step_playback(&mut state, evt_tx, queued_frames, ctx);
@@ -1156,7 +1201,7 @@ fn step_playback(
 ) {
     let num_frames = state.video.as_ref().map_or(0, |v| v.info().num_frames);
     if num_frames == 0 {
-        state.playing = false;
+        state.set_playing(false);
         return;
     }
     let target = state.current_frame + 1;
@@ -1184,7 +1229,7 @@ fn step_playback(
             ctx.request_repaint();
         }
         Err(err) => {
-            state.playing = false;
+            state.set_playing(false);
             let _ = evt_tx.send(PlayerEvent::Error(err));
             ctx.request_repaint();
         }
@@ -1202,8 +1247,8 @@ fn handle_open_video(
     queued_frames: &AtomicUsize,
     ctx: &egui::Context,
 ) {
-    state.playing = false;
-    state.activity.set_playing(false);
+    state.deferred_frame = None;
+    state.set_playing(false);
     state.clear_clean_paused();
     state.stop_preindex(evt_tx);
     state.current_video_path = None;
@@ -1540,7 +1585,6 @@ fn handle_command(
     if matches!(
         &cmd,
         PlayerCmd::OpenVideo { .. }
-            | PlayerCmd::SeekFrame(_)
             | PlayerCmd::StepFrame(_)
             | PlayerCmd::NextKeyframe
             | PlayerCmd::PrevKeyframe
@@ -1548,6 +1592,7 @@ fn handle_command(
         state.discard_lookahead();
     }
     match cmd {
+        PlayerCmd::FrameSlotAvailable => {}
         PlayerCmd::Shutdown => return false,
         PlayerCmd::SetLoop(enabled) => {
             state.loop_playback = enabled;
@@ -1594,21 +1639,26 @@ fn handle_command(
         PlayerCmd::LoadAssFile(path) => {
             reload_ass_and_emit(state, AssContent::File(path), evt_tx, queued_frames, ctx);
         }
-        PlayerCmd::SeekFrame(frame) => {
-            if let Some(video) = state.video.as_ref() {
-                let max_idx = video.info().num_frames.saturating_sub(1);
-                let target = frame.min(max_idx);
-                state.generation = state.generation.wrapping_add(1);
-                emit_seek_frame(state, target, evt_tx, queued_frames, ctx);
-            }
+        PlayerCmd::RequestFrame {
+            target,
+            playback,
+            request,
+        } => {
+            state.frame_request = request;
+            emit_requested_frame(state, target, playback, evt_tx, queued_frames, ctx);
         }
-        PlayerCmd::PlaybackFrame(frame) => {
-            emit_playback_frame(state, frame, evt_tx, queued_frames, ctx);
-        }
+        PlayerCmd::SeekFrame(target) | PlayerCmd::PlaybackFrame(target) => emit_requested_frame(
+            state,
+            target,
+            matches!(cmd, PlayerCmd::PlaybackFrame(_)),
+            evt_tx,
+            queued_frames,
+            ctx,
+        ),
         PlayerCmd::StepFrame(delta) => {
             if let Some(video) = state.video.as_ref() {
-                state.playing = false;
                 let max_idx = video.info().num_frames.saturating_sub(1);
+                state.set_playing(false);
                 let target = state
                     .current_frame
                     .saturating_add_signed(delta)
@@ -1617,22 +1667,15 @@ fn handle_command(
                 emit_seek_frame(state, target, evt_tx, queued_frames, ctx);
             }
         }
-        PlayerCmd::NextKeyframe => {
-            if let Some(video) = state.video.as_ref()
-                && let Some(kf) = video.next_keyframe(state.current_frame)
-            {
-                state.playing = false;
+        PlayerCmd::NextKeyframe | PlayerCmd::PrevKeyframe => {
+            let keyframe = state.video.as_ref().and_then(|video| match cmd {
+                PlayerCmd::NextKeyframe => video.next_keyframe(state.current_frame),
+                _ => video.prev_keyframe(state.current_frame),
+            });
+            if let Some(target) = keyframe {
+                state.set_playing(false);
                 state.generation = state.generation.wrapping_add(1);
-                emit_seek_frame(state, kf, evt_tx, queued_frames, ctx);
-            }
-        }
-        PlayerCmd::PrevKeyframe => {
-            if let Some(video) = state.video.as_ref()
-                && let Some(kf) = video.prev_keyframe(state.current_frame)
-            {
-                state.playing = false;
-                state.generation = state.generation.wrapping_add(1);
-                emit_seek_frame(state, kf, evt_tx, queued_frames, ctx);
+                emit_seek_frame(state, target, evt_tx, queued_frames, ctx);
             }
         }
     }
@@ -1711,6 +1754,13 @@ fn emit_frame(
     queued_frames: &AtomicUsize,
     ctx: &egui::Context,
 ) {
+    if state.playback_drive == PlaybackDrive::Transport
+        && queued_frames.load(Ordering::Relaxed) >= MAX_QUEUED_FRAMES
+    {
+        state.deferred_frame = Some((target, playback));
+        return;
+    }
+    state.deferred_frame = None;
     let ready = state.render_frame(target, !playback && !state.playing, playback, evt_tx);
     match ready {
         Ok(frame) => {
@@ -1730,20 +1780,24 @@ fn emit_frame(
     ctx.request_repaint();
 }
 
-fn emit_playback_frame(
+fn emit_requested_frame(
     state: &mut WorkerState,
     frame: usize,
+    playback: bool,
     evt_tx: &mpsc::Sender<PlayerEvent>,
     queued_frames: &AtomicUsize,
     ctx: &egui::Context,
 ) {
+    if !playback {
+        state.discard_lookahead();
+    }
     let Some(video) = state.video.as_ref() else {
         return;
     };
     let max_idx = video.info().num_frames.saturating_sub(1);
     let target = frame.min(max_idx);
     state.generation = state.generation.wrapping_add(1);
-    emit_frame(state, target, true, evt_tx, queued_frames, ctx);
+    emit_frame(state, target, playback, evt_tx, queued_frames, ctx);
 }
 
 #[cfg(test)]
@@ -1881,7 +1935,7 @@ mod tests {
         let ctx = egui::Context::default();
         let id = AtomicU64::new(0);
         let queued = AtomicUsize::new(0);
-        emit_playback_frame(&mut state, 4, &tx, &queued, &ctx);
+        emit_requested_frame(&mut state, 4, true, &tx, &queued, &ctx);
         assert!(
             matches!(rx.try_recv().expect("preview frame"), PlayerEvent::Frame(frame) if frame.frame_index == 4)
         );
@@ -1902,7 +1956,7 @@ mod tests {
             &ctx,
         );
         assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
-        emit_playback_frame(&mut state, 5, &tx, &queued, &ctx);
+        emit_requested_frame(&mut state, 5, true, &tx, &queued, &ctx);
         assert!(
             matches!(rx.try_recv().expect("playback frame"), PlayerEvent::Frame(frame) if frame.frame_index == 5)
         );
@@ -2082,6 +2136,7 @@ mod tests {
         let ctx = egui::Context::default();
         let frame = ReadyFrame {
             generation: state.generation,
+            request: state.frame_request,
             frame_index: 1,
             pts_ms: 40,
             source_pts: Some(40_000_000),
@@ -2153,6 +2208,27 @@ mod tests {
 
     fn new_test_ass() -> String {
         String::from("[Script Info]\nScriptType: v4.00+\nPlayResX: 64\nPlayResY: 64\n")
+    }
+
+    #[test]
+    fn transport_defers_decode_while_the_upload_has_reserved_frame_slots() {
+        let mut state = WorkerState::new(
+            String::new(),
+            false,
+            2048,
+            true,
+            true,
+            PlaybackDrive::Transport,
+            Arc::default(),
+        );
+        let (tx, rx) = mpsc::channel();
+        let queued = AtomicUsize::new(MAX_QUEUED_FRAMES);
+        let ctx = egui::Context::default();
+        emit_frame(&mut state, 4, false, &tx, &queued, &ctx);
+        emit_frame(&mut state, 7, true, &tx, &queued, &ctx);
+        assert_eq!(state.deferred_frame, Some((7, true)));
+        assert_eq!(queued.load(Ordering::Relaxed), MAX_QUEUED_FRAMES);
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
     }
 
     #[test]

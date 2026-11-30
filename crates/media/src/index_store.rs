@@ -14,6 +14,7 @@ const SAMPLE: u64 = 64 * 1024;
 const SUFFIX: &str = ".bsindex";
 const TMP_SUFFIX: &str = ".tmp";
 const KEY_SCHEMA: &str = "v2";
+pub(crate) const STAGING_HELPER_PID: &str = "helper.pid";
 
 /// Default minimum age before an orphaned `.tmp` staging directory is swept.
 pub const DEFAULT_TMP_STALE_AGE: Duration = Duration::from_hours(1);
@@ -109,39 +110,93 @@ impl IndexStore {
 
     /// Removes orphaned `*.tmp` staging directories older than `min_age`.
     ///
-    /// Directories younger than `min_age` or owned by the current process (`*.<pid>-*.tmp`)
-    /// are left untouched so active verification helpers are never disturbed.
+    /// Directories younger than `min_age` or owned by a live process are left untouched.
     pub fn sweep_stale_tmp_dirs(&self, min_age: Duration) -> io::Result<usize> {
         let rd = match fs::read_dir(&self.dir) {
             Ok(rd) => rd,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(e) if retry_sweep(&e) => return Ok(0),
             Err(e) => return Err(e),
         };
         let now = SystemTime::now();
-        let own_pid_tag = format!(".{}-", std::process::id());
         let mut removed = 0usize;
-        for entry in rd.flatten() {
+        for entry in rd {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) if retry_sweep(&e) => continue,
+                Err(e) => return Err(e),
+            };
             let path = entry.path();
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if !name.ends_with(TMP_SUFFIX) || name.contains(&own_pid_tag) {
+            if name.ends_with(".verify.lock") || name.ends_with(".demand.lock") {
+                // Retire Sol-6 lock files only when no older editor has them open.
+                use std::os::windows::fs::OpenOptionsExt as _;
+                use windows_sys::Win32::Storage::FileSystem::{DELETE, FILE_FLAG_DELETE_ON_CLOSE};
+                match File::options()
+                    .access_mode(DELETE)
+                    .share_mode(0)
+                    .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+                    .open(&path)
+                {
+                    Ok(_) => {}
+                    Err(e) if retry_sweep(&e) => {}
+                    Err(e) => return Err(e),
+                }
                 continue;
             }
-            let Ok(meta) = entry.metadata() else {
+            let Some(owner) = name
+                .strip_suffix(TMP_SUFFIX)
+                .and_then(|stem| stem.rsplit_once('.'))
+                .map(|(_, owner)| owner)
+            else {
                 continue;
             };
-            if !meta.is_dir() {
+            let mut parts = owner.split('-');
+            let (Some(pid), Some(next)) = (
+                parts.next().and_then(|s| s.parse::<u32>().ok()),
+                parts.next(),
+            ) else {
                 continue;
-            }
-            if now
-                .duration_since(newest_staging_write(&path, &meta)?)
-                .map_or(true, |age| age < min_age)
-            {
-                continue;
-            }
-            if fs::remove_dir_all(&path).is_ok() {
-                removed += 1;
+            };
+            let start = parts.next().and_then(|_| next.parse().ok());
+            let result = (|| {
+                let meta = entry.metadata()?;
+                if !meta.is_dir()
+                    || now
+                        .duration_since(meta.modified()?)
+                        .map_or(true, |age| age < min_age)
+                    || live_owner(pid, start, || meta.created())?
+                {
+                    return Ok(false);
+                }
+                let newest = newest_staging_write(&path, &meta)?;
+                if now.duration_since(newest).map_or(true, |age| age < min_age) {
+                    return Ok(false);
+                }
+                let marker = path.join(STAGING_HELPER_PID);
+                match fs::read_to_string(&marker) {
+                    Ok(text) => {
+                        let mut fields = text.split_whitespace();
+                        if let Some(pid) = fields.next().and_then(|s| s.parse::<u32>().ok())
+                            && live_owner(pid, fields.next().and_then(|s| s.parse().ok()), || {
+                                fs::metadata(&marker)?.modified()
+                            })?
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+                fs::remove_dir_all(&path)?;
+                Ok(true)
+            })();
+            match result {
+                Ok(true) => removed += 1,
+                Ok(false) => {}
+                Err(e) if retry_sweep(&e) => {}
+                Err(e) => return Err(e),
             }
         }
         Ok(removed)
@@ -250,6 +305,38 @@ impl IndexStore {
         }
         Ok(out)
     }
+}
+
+fn retry_sweep(error: &io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_DELETE_PENDING, ERROR_SHARING_VIOLATION};
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+    ) || matches!(
+        error.raw_os_error().map(i32::cast_unsigned),
+        Some(ERROR_DELETE_PENDING | ERROR_SHARING_VIOLATION)
+    )
+}
+
+fn live_owner(
+    pid: u32,
+    expected: Option<u64>,
+    legacy_created: impl FnOnce() -> io::Result<SystemTime>,
+) -> io::Result<bool> {
+    const UNIX_EPOCH_FILETIME: u64 = 116_444_736_000_000_000;
+    let Some(actual) = crate::ffi::win::process_start_time(pid)? else {
+        return Ok(false);
+    };
+    if let Some(expected) = expected {
+        return Ok(actual == expected);
+    }
+    // Legacy markers had no creation token. A process created after the marker
+    // cannot own it, even if Windows has since recycled the PID.
+    let ticks = actual.saturating_sub(UNIX_EPOCH_FILETIME);
+    let started = UNIX_EPOCH
+        + Duration::from_secs(ticks / 10_000_000)
+        + Duration::from_nanos((ticks % 10_000_000) * 100);
+    Ok(started <= legacy_created()?)
 }
 
 fn newest_staging_write(path: &Path, meta: &fs::Metadata) -> io::Result<SystemTime> {
@@ -380,6 +467,36 @@ mod tests {
         );
         assert!(!stale.exists());
         assert!(fresh.exists() && own.exists());
+    }
+
+    #[test]
+    fn sweep_skips_shared_stage_and_reclaims_reused_pid_and_legacy_locks() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let d = tmp("sweep-contended");
+        let store = IndexStore::new(d.clone(), IndexStore::DEFAULT_MAX_BYTES);
+        let locked = d.join("abc.999999-0.tmp");
+        fs::create_dir(&locked).unwrap();
+        let marker = locked.join(STAGING_HELPER_PID);
+        fs::write(&marker, b"999999 1").unwrap();
+        let held = File::options()
+            .read(true)
+            .share_mode(0)
+            .open(marker)
+            .unwrap();
+
+        let reused = d.join(format!("abc.{}-1-0.tmp", std::process::id()));
+        fs::create_dir(&reused).unwrap();
+        let old_lock = d.join("abc.verify.lock");
+        fs::write(&old_lock, b"").unwrap();
+        let old_lock_held = File::open(&old_lock).unwrap();
+        assert_eq!(store.sweep_stale_tmp_dirs(Duration::ZERO).unwrap(), 1);
+        assert!(locked.exists() && old_lock.exists());
+        assert!(!reused.exists());
+
+        drop((held, old_lock_held));
+        assert_eq!(store.sweep_stale_tmp_dirs(Duration::ZERO).unwrap(), 1);
+        assert!(!locked.exists() && !old_lock.exists());
+        fs::remove_dir(&d).unwrap();
     }
 
     #[test]

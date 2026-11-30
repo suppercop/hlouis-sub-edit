@@ -1,0 +1,251 @@
+use crate::{AppSettings, SettingsError};
+use serde_json::Value;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Write as _};
+use std::path::Path;
+
+const MAX_RECENT_VIDEO_FOR_SUB: usize = 64;
+
+/// Atomically writes the fields changed since this instance last loaded or saved.
+///
+/// The sibling lock file is stable across renames and unlocked by Windows on
+/// process exit. Readers may open the old or new file without taking the lock.
+///
+/// # Errors
+/// Returns a typed error if locking, reading, merging or publishing fails.
+pub fn merge_settings_file(
+    path: &Path,
+    baseline: &AppSettings,
+    current: &AppSettings,
+) -> Result<(), SettingsError> {
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir)?;
+    let mut lock_path = path.as_os_str().to_os_string();
+    lock_path.push(".lock");
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    lock.lock()?;
+
+    let mut sanitized = current.clone();
+    sanitized.validate_and_clamp();
+    let json = sanitized.save_json()?;
+    let merged = match fs::read_to_string(path) {
+        Ok(raw) => {
+            // Validate on-disk JSON first so malformed files report an error without overwrite.
+            let _ = AppSettings::load_json(&raw)?;
+            if current == baseline {
+                return Ok(());
+            }
+            let mut disk: Value = serde_json::from_str(&raw)?;
+            let old: Value = serde_json::from_str(&baseline.save_json()?)?;
+            let new: Value = serde_json::from_str(&json)?;
+            merge_fields(&mut disk, &old, &new);
+            cap_recent_video_for_sub(&mut disk);
+            serde_json::to_string_pretty(&disk)?
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => json,
+        Err(e) => return Err(e.into()),
+    };
+    let mut temp = tempfile::Builder::new().make_in(dir, |path| {
+        File::options().write(true).create_new(true).open(path)
+    })?;
+    temp.write_all(merged.as_bytes())?;
+    temp.as_file().sync_all()?;
+    // std uses Windows POSIX rename semantics as a fallback when a reader
+    // still has the previous file open with delete sharing.
+    let staging = temp.into_temp_path();
+    fs::rename(&staging, path)?;
+    #[cfg(unix)]
+    if let Ok(dir_file) = File::open(dir) {
+        let _ = dir_file.sync_all();
+    }
+    Ok(())
+}
+
+fn merge_fields(disk: &mut Value, old: &Value, new: &Value) {
+    if old == new {
+        return;
+    }
+    match (old, new) {
+        (Value::Object(old_map), Value::Object(new_map)) => {
+            if !disk.is_object() {
+                *disk = new.clone();
+                return;
+            }
+            if let Value::Object(disk_map) = disk {
+                // Only remove a key from disk if this instance deleted it AND disk did not
+                // concurrently modify it (protects e.g. concurrent `recent_video_for_sub` updates).
+                disk_map.retain(|key, disk_val| {
+                    !old_map.contains_key(key)
+                        || new_map.contains_key(key)
+                        || old_map.get(key) != Some(disk_val)
+                });
+                for (key, value) in new_map {
+                    if let Some(previous) = old_map.get(key) {
+                        if previous != value {
+                            if let Some(existing) = disk_map.get_mut(key) {
+                                merge_fields(existing, previous, value);
+                            } else {
+                                disk_map.insert(key.clone(), value.clone());
+                            }
+                        }
+                    } else {
+                        disk_map.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        (Value::Array(old_arr), Value::Array(new_arr)) => {
+            if let Value::Array(disk_arr) = disk
+                && old_arr.iter().all(Value::is_string)
+                && new_arr.iter().all(Value::is_string)
+                && disk_arr.iter().all(Value::is_string)
+            {
+                // 3-way set-preserving merge for string lists (e.g. `spellcheck.user_dictionary`).
+                disk_arr.retain(|item| !old_arr.contains(item) || new_arr.contains(item));
+                for item in new_arr {
+                    if !old_arr.contains(item) && !disk_arr.contains(item) {
+                        disk_arr.push(item.clone());
+                    }
+                }
+            } else {
+                *disk = new.clone();
+            }
+        }
+        (Value::String(old_s), Value::String(new_s)) => {
+            if let Value::String(disk_s) = disk
+                && let (Ok(mut disk_obj), Ok(old_obj), Ok(new_obj)) = (
+                    serde_json::from_str::<Value>(disk_s),
+                    serde_json::from_str::<Value>(old_s),
+                    serde_json::from_str::<Value>(new_s),
+                )
+                && disk_obj.is_object()
+                && old_obj.is_object()
+                && new_obj.is_object()
+            {
+                merge_fields(&mut disk_obj, &old_obj, &new_obj);
+                if let Ok(reencoded) = serde_json::to_string(&disk_obj) {
+                    *disk_s = reencoded;
+                    return;
+                }
+            }
+            *disk = new.clone();
+        }
+        _ => {
+            *disk = new.clone();
+        }
+    }
+}
+
+fn cap_recent_video_for_sub(disk: &mut Value) {
+    let Some(map) = disk
+        .get_mut("ui_state")
+        .and_then(|u| u.get_mut("recent_video_for_sub"))
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    if map.len() <= MAX_RECENT_VIDEO_FOR_SUB {
+        return;
+    }
+    let excess = map.len() - MAX_RECENT_VIDEO_FOR_SUB;
+    let to_remove: Vec<String> = map.keys().take(excess).cloned().collect();
+    for key in to_remove {
+        map.remove(&key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn preserves_unknown_nested_keys_and_merges_string_arrays_and_dialogs_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+
+        let mut base = AppSettings::default();
+        base.spellcheck.user_dictionary = vec!["alpha".to_owned()];
+        base.ui_state.dialogs_json = Some(r#"{"find":"a","shift":10}"#.to_owned());
+        let mut raw_val: Value = serde_json::from_str(&base.save_json().unwrap()).unwrap();
+        raw_val["general"]["future_v4_flag"] = json!(true);
+        fs::write(&path, serde_json::to_string_pretty(&raw_val).unwrap()).unwrap();
+
+        // Instance A adds "beta" and changes dialogs.find; Instance B adds "gamma" and changes dialogs.shift.
+        let mut inst_a = base.clone();
+        inst_a.spellcheck.user_dictionary.push("beta".to_owned());
+        inst_a.ui_state.dialogs_json = Some(r#"{"find":"b","shift":10}"#.to_owned());
+        merge_settings_file(&path, &base, &inst_a).unwrap();
+
+        let mut inst_b = base.clone();
+        inst_b.spellcheck.user_dictionary.push("gamma".to_owned());
+        inst_b.ui_state.dialogs_json = Some(r#"{"find":"a","shift":20}"#.to_owned());
+        merge_settings_file(&path, &base, &inst_b).unwrap();
+
+        let final_raw = fs::read_to_string(&path).unwrap();
+        let final_val: Value = serde_json::from_str(&final_raw).unwrap();
+        assert_eq!(final_val["general"]["future_v4_flag"], json!(true));
+        let loaded = AppSettings::load_json(&final_raw).unwrap();
+        assert_eq!(
+            loaded.spellcheck.user_dictionary,
+            vec!["alpha", "beta", "gamma"]
+        );
+        let dialogs: Value =
+            serde_json::from_str(loaded.ui_state.dialogs_json.as_deref().unwrap()).unwrap();
+        assert_eq!(dialogs["find"], json!("b"));
+        assert_eq!(dialogs["shift"], json!(20));
+    }
+
+    #[test]
+    fn merge_fields_preserves_missing_disk_object_subkeys_and_concurrent_map_updates() {
+        let mut disk = json!({"a": "v2"});
+        let old = json!({"a": "v1", "ext": {"keep": 1, "edit": 2}});
+        let new = json!({"ext": {"keep": 1, "edit": 3}});
+        merge_fields(&mut disk, &old, &new);
+        // Disk concurrently modified "a" -> "v2", so deletion in old->new must not erase it.
+        assert_eq!(disk["a"], json!("v2"));
+        // "ext" was absent on disk, so both "keep" and "edit" must be preserved.
+        assert_eq!(disk["ext"], json!({"keep": 1, "edit": 3}));
+    }
+
+    #[test]
+    fn clamps_non_finite_floats_and_caps_recent_video_for_sub() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+
+        let mut base = AppSettings::default();
+        for i in 0..64 {
+            base.ui_state
+                .recent_video_for_sub
+                .insert(format!("sub_{i:02}.ass"), format!("vid_{i:02}.mkv"));
+        }
+        merge_settings_file(&path, &base, &base).unwrap();
+
+        let mut inst_a = base.clone();
+        inst_a
+            .ui_state
+            .recent_video_for_sub
+            .insert("z_extra_a.ass".to_owned(), "va.mkv".to_owned());
+        merge_settings_file(&path, &base, &inst_a).unwrap();
+
+        let mut inst_b = base.clone();
+        inst_b
+            .ui_state
+            .recent_video_for_sub
+            .insert("z_extra_b.ass".to_owned(), "vb.mkv".to_owned());
+        inst_b.timing.adjacent_bias = f64::NAN;
+        merge_settings_file(&path, &base, &inst_b).unwrap();
+
+        let loaded = AppSettings::load_json(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(loaded.timing.adjacent_bias.is_finite());
+        assert!(loaded.ui_state.recent_video_for_sub.len() <= MAX_RECENT_VIDEO_FOR_SUB);
+    }
+}

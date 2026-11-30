@@ -4,9 +4,10 @@
 
 use crate::{AppError, EditorApp, parse_srt_to_script};
 use ass_core::parse_ass;
-use document::{CommitType, DocumentController};
+use document::{CommitType, DiskStamp, DocumentController};
 use edit_ops::{PasteOverMask, paste_over};
 use std::fs;
+use std::io::Read as _;
 use std::path::Path;
 use ui_dialogs::ActiveDialog;
 use ui_dialogs_extra::{ChooseEncodingState, FontAvailability, VideoDetailsInfo, inspect_charset};
@@ -52,13 +53,17 @@ impl FontAvailability for FontProviderBridge<'_> {
 ///   opens directly and shows the chosen encoding in the status bar.
 /// - Otherwise opens the "Choose Encoding" dialog with a live preview.
 pub fn open_subtitle_with_charset_check(app: &mut EditorApp, path: &Path) -> Result<(), AppError> {
-    let bytes = fs::read(path)?;
+    let mut file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let stamp = DiskStamp::from_metadata(&file.metadata()?);
+    app.pending_encoding_stamp = None;
     // Fast zero-copy path for valid UTF-8 (with or without UTF-8 BOM): avoids re-copying multi-MB
     // scripts and avoids scanning every byte twice for non-ASCII counts.
     if !bytes.starts_with(&[0xFF, 0xFE]) && !bytes.starts_with(&[0xFE, 0xFF]) {
         match String::from_utf8(bytes) {
             Ok(text) => {
-                load_decoded_subtitle(app, path, &text)?;
+                load_with_stamp(app, path, &text, stamp)?;
                 app.shell.status_message = format!("Opened '{}' (UTF-8)", app.shell.script_name);
                 return Ok(());
             }
@@ -66,6 +71,7 @@ pub fn open_subtitle_with_charset_check(app: &mut EditorApp, path: &Path) -> Res
                 let bytes = err.into_bytes();
                 let inspection = inspect_charset(&bytes);
                 if !inspection.is_certain {
+                    app.pending_encoding_stamp = Some((path.to_path_buf(), stamp));
                     app.shell.choose_encoding = ChooseEncodingState::from_bytes(
                         path.to_path_buf(),
                         bytes,
@@ -78,7 +84,7 @@ pub fn open_subtitle_with_charset_check(app: &mut EditorApp, path: &Path) -> Res
                     );
                     return Ok(());
                 }
-                load_decoded_subtitle(app, path, &inspection.decoded_text)?;
+                load_with_stamp(app, path, &inspection.decoded_text, stamp)?;
                 app.shell.status_message = format!(
                     "Opened '{}' ({})",
                     app.shell.script_name, inspection.detected.name
@@ -89,6 +95,7 @@ pub fn open_subtitle_with_charset_check(app: &mut EditorApp, path: &Path) -> Res
     }
     let inspection = inspect_charset(&bytes);
     if !inspection.is_certain {
+        app.pending_encoding_stamp = Some((path.to_path_buf(), stamp));
         app.shell.choose_encoding =
             ChooseEncodingState::from_bytes(path.to_path_buf(), bytes, inspection.detected.name);
         app.shell.dialogs.open = Some(ActiveDialog::ChooseEncoding);
@@ -98,7 +105,7 @@ pub fn open_subtitle_with_charset_check(app: &mut EditorApp, path: &Path) -> Res
         );
         return Ok(());
     }
-    load_decoded_subtitle(app, path, &inspection.decoded_text)?;
+    load_with_stamp(app, path, &inspection.decoded_text, stamp)?;
     app.shell.status_message = format!(
         "Opened '{}' ({})",
         app.shell.script_name, inspection.detected.name
@@ -111,6 +118,20 @@ pub fn load_decoded_subtitle(
     app: &mut EditorApp,
     path: &Path,
     decoded_text: &str,
+) -> Result<(), AppError> {
+    load_with_stamp(
+        app,
+        path,
+        decoded_text,
+        DiskStamp::from_metadata(&fs::metadata(path)?),
+    )
+}
+
+fn load_with_stamp(
+    app: &mut EditorApp,
+    path: &Path,
+    decoded_text: &str,
+    stamp: DiskStamp,
 ) -> Result<(), AppError> {
     let ext = path
         .extension()
@@ -135,7 +156,9 @@ pub fn load_decoded_subtitle(
     }
 
     let script = parse_ass(decoded_text).value;
-    app.shell.doc = DocumentController::new(script);
+    let mut document = DocumentController::new(script);
+    document.associate_open_file(path, stamp);
+    app.shell.doc = document;
     app.transport.invalidate();
     app.stage1_tracker.reset_lines();
     app.pending_reconcile = None;
@@ -177,7 +200,13 @@ pub fn process_pending_extra_actions(app: &mut EditorApp) {
     }
 
     if let Some((path, decoded_text)) = app.shell.pending_encoding_open.take() {
-        if let Err(err) = load_decoded_subtitle(app, &path, &decoded_text) {
+        let result = match app.pending_encoding_stamp.take() {
+            Some((stamped_path, stamp)) if stamped_path == path => {
+                load_with_stamp(app, &path, &decoded_text, stamp)
+            }
+            _ => load_decoded_subtitle(app, &path, &decoded_text),
+        };
+        if let Err(err) = result {
             app.shell.status_message = format!("Open failed: {err}");
         } else {
             app.shell.status_message = format!(

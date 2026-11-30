@@ -15,6 +15,20 @@ fn settings_file_path() -> Option<PathBuf> {
     Some(base.join("hlouis-sub-edit").join("editor-settings.json"))
 }
 
+fn load_startup_settings(app: &mut EditorApp, path: PathBuf) -> bool {
+    match app.load_settings(&path) {
+        Ok(()) => false,
+        Err(app_core::AppError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            app.settings_path = Some(path);
+            true
+        }
+        Err(e) => {
+            app.notify_error(format!("Settings could not be loaded: {e}"));
+            false
+        }
+    }
+}
+
 struct EditorShell {
     app: EditorApp,
     clock: InstantClock,
@@ -30,16 +44,8 @@ impl EditorShell {
         let (mut app, problems) = native_editor_with_gpu(ScriptFile::new_default(), gpu);
         app.new_script();
         app.shell.audio.use_gpu_spectrum = true;
-        let mut first_run = true;
-        if let Some(path) = settings_file_path() {
-            if path.is_file() {
-                first_run = false;
-                if let Err(e) = app.load_settings(&path) {
-                    app.notify_error(format!("Settings could not be loaded: {e}"));
-                }
-            }
-            app.settings_path = Some(path);
-        }
+        let first_run =
+            settings_file_path().is_none_or(|path| load_startup_settings(&mut app, path));
         if first_run {
             app.check_first_run_aegisub_import(None);
         }
@@ -97,15 +103,7 @@ impl eframe::App for EditorShell {
     }
 
     fn on_exit(&mut self) {
-        self.app.snapshot_ui_state_into_settings();
-        if let Some(path) = self.app.settings_path.clone() {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            if let Err(e) = self.app.save_settings(&path) {
-                eprintln!("could not save settings: {e}");
-            }
-        }
+        self.app.flush_ui_state_save();
     }
 }
 
@@ -195,4 +193,24 @@ fn main() -> anyhow::Result<()> {
         }),
     )
     .map_err(|e| anyhow::anyhow!("eframe failed: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_load_failure_leaves_settings_unbound() {
+        let dir =
+            std::env::temp_dir().join(format!("hlouis-editor-settings-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = EditorApp::new(ScriptFile::new_default());
+        assert!(!load_startup_settings(&mut app, dir.clone()));
+        assert!(app.settings_path.is_none());
+        assert!(app.notice.is_some());
+        let absent = dir.join("editor-settings.json");
+        assert!(load_startup_settings(&mut app, absent.clone()));
+        assert_eq!(app.settings_path, Some(absent));
+        std::fs::remove_dir(dir).unwrap();
+    }
 }

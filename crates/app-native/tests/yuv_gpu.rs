@@ -285,6 +285,28 @@ fn legacy_composite(clean: &[u8], overlay: &[u8]) -> Vec<u8> {
 }
 
 #[test]
+fn uploading_the_back_output_preserves_the_presented_pixels() {
+    let (device, queue) = device();
+    let mut texture = VideoTexture::new(&device, WIDTH, HEIGHT, 8);
+    let y = vec![32; (WIDTH * HEIGHT) as usize];
+    let next = vec![148; y.len()];
+    let uv = vec![128; y.len() / 2];
+    let color = Color {
+        coefficients: [117_489, 138_438, 13_975, 34_925],
+        full_range: false,
+        primaries: 1,
+        transfer: 1,
+    };
+    texture.upload(&device, &queue, [&y, &uv], [WIDTH; 2], None, color);
+    let front = readback(&device, &queue, &texture);
+    texture.swap_output(&device);
+    texture.upload(&device, &queue, [&next, &uv], [WIDTH; 2], None, color);
+    assert_ne!(readback(&device, &queue, &texture), front);
+    texture.swap_output(&device);
+    assert_eq!(readback(&device, &queue, &texture), front);
+}
+
+#[test]
 fn cropped_overlay_matches_legacy_composite_after_reuse_seek_and_reload() {
     let (device, queue) = device();
     let mut texture = VideoTexture::new(&device, WIDTH, HEIGHT, 8);

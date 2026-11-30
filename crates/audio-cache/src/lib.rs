@@ -8,7 +8,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,8 +20,6 @@ pub mod priority;
 pub use priority::{
     BlockWindow, PlayStartDecision, PlayStartWaitPolicy, PriorityCoalescer, PriorityRequest,
 };
-
-static NEXT_SPILL_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Default frames per cache block (`65_536` frames ≈ 1.365 s at 48 kHz; 256 KiB stereo `i16`).
 pub const DEFAULT_BLOCK_FRAMES: usize = 65_536;
@@ -154,7 +152,6 @@ struct CacheInner<S: PcmSample> {
     sequential_frontier_block: usize,
     ram_bytes: usize,
     spill_file: Option<File>,
-    spill_path: Option<PathBuf>,
     io_scratch: Vec<u8>,
     /// Least-recently-used RAM-resident slot index (`LRU_NONE` when empty).
     lru_head: usize,
@@ -212,23 +209,6 @@ impl<S: PcmSample> CacheInner<S> {
     }
 }
 
-impl<S: PcmSample> Drop for CacheInner<S> {
-    fn drop(&mut self) {
-        self.spill_file = None;
-        if let Some(ref p) = self.spill_path {
-            // Drop cannot return an error; a leaked spill file is reported rather than ignored.
-            if let Err(e) = std::fs::remove_file(p)
-                && e.kind() != std::io::ErrorKind::NotFound
-            {
-                eprintln!(
-                    "audio-cache: could not remove spill file {}: {e}",
-                    p.display()
-                );
-            }
-        }
-    }
-}
-
 /// Thread-safe, block-indexed decoded-audio cache with LRU eviction and optional disk spill.
 pub struct AudioCache<S: PcmSample> {
     config: AudioCacheConfig,
@@ -273,20 +253,12 @@ impl<S: PcmSample> AudioCache<S> {
         )
         .map_err(|_| AudioCacheError::InvalidConfig("total_frames exceeds address space"))?;
 
-        let (spill_file, spill_path) = if let Some(ref dir) = config.spill_dir {
+        let spill_file = if let Some(ref dir) = config.spill_dir {
             std::fs::create_dir_all(dir)?;
-            let pid = std::process::id();
-            let spill_id = NEXT_SPILL_ID.fetch_add(1, Ordering::Relaxed);
-            let path = dir.join(format!("hlouis_audio_cache_{pid}_{spill_id}.pcm"));
-            let file = OpenOptions::new()
-                .create(true)
-                .truncate(true)
-                .read(true)
-                .write(true)
-                .open(&path)?;
-            (Some(file), Some(path))
+            // Windows closes this delete-on-close file even after forced termination.
+            Some(tempfile::tempfile_in(dir)?)
         } else {
-            (None, None)
+            None
         };
 
         let initial_total = config.total_frames;
@@ -325,7 +297,6 @@ impl<S: PcmSample> AudioCache<S> {
                 sequential_frontier_block: 0,
                 ram_bytes: 0,
                 spill_file,
-                spill_path,
                 io_scratch: Vec::new(),
                 lru_head: LRU_NONE,
                 lru_tail: LRU_NONE,
@@ -1005,6 +976,51 @@ mod tests {
         let mut out = [0i16; 4];
         assert_eq!(c2.read_frames(0, &mut out).expect("c2 read"), 4);
         assert_eq!(out, [7; 4]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_closes_audio_spill_after_process_kill() {
+        use std::time::{Duration, Instant};
+        if let Some(root) = std::env::var_os("HLOUIS_SPILL_TEST") {
+            let root = PathBuf::from(root);
+            let mut cfg = AudioCacheConfig::new(48_000, 1, 65_536 * 2, 65_536 * 2);
+            cfg.spill_dir = Some(root.join("spill"));
+            let cache = AudioCache::<i16>::new(cfg).unwrap();
+            cache
+                .put_block(0, vec![1; 65_536].into_boxed_slice())
+                .unwrap();
+            cache
+                .put_block(1, vec![2; 65_536].into_boxed_slice())
+                .unwrap();
+            std::fs::write(root.join("ready"), b"held").unwrap();
+            std::thread::sleep(Duration::from_secs(20));
+            return;
+        }
+        let dir = tempdir().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::windows_closes_audio_spill_after_process_kill",
+            ])
+            .env("HLOUIS_SPILL_TEST", dir.path())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !dir.path().join("ready").exists() {
+            assert!(Instant::now() < deadline, "spill process did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(
+            dir.path()
+                .join("spill")
+                .read_dir()
+                .unwrap()
+                .next()
+                .is_none()
+        );
     }
 
     #[test]
