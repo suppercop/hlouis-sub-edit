@@ -83,6 +83,9 @@ pub fn select_lines(
     } else {
         None
     };
+    let pattern_bytes = opts.pattern.as_bytes();
+    let needle_lower_bytes = needle_lower.as_deref().map(str::as_bytes);
+    let needle_is_ascii = needle_lower.as_deref().is_some_and(str::is_ascii);
 
     let mut matched = BTreeSet::new();
 
@@ -95,37 +98,51 @@ pub fn select_lines(
             continue;
         }
 
-        let value = match opts.field {
-            SelectField::Text => ev.text(),
-            SelectField::Style => ev.style(),
-            SelectField::Actor => ev.name(),
-            SelectField::Effect => ev.effect(),
-        };
-
         let raw_match = match opts.mode {
             MatchMode::Contains => {
-                if let Some(ref nl) = needle_lower {
-                    if value.is_ascii() && nl.is_ascii() {
-                        contains_ascii_ignore_case(value.as_bytes(), nl.as_bytes())
+                let bytes = match opts.field {
+                    SelectField::Text => ev.text().as_bytes(),
+                    SelectField::Style => ev.style_bytes(),
+                    SelectField::Actor => ev.name_bytes(),
+                    SelectField::Effect => ev.effect_bytes(),
+                };
+                if let Some(nl_bytes) = needle_lower_bytes {
+                    if needle_is_ascii && bytes.is_ascii() {
+                        contains_ascii_ignore_case(bytes, nl_bytes)
                     } else {
-                        value.to_lowercase().contains(nl.as_str())
+                        let value = event_field_str(ev, opts.field);
+                        needle_lower
+                            .as_deref()
+                            .is_some_and(|nl| value.to_lowercase().contains(nl))
                     }
                 } else {
-                    value.contains(opts.pattern)
+                    contains_bytes(bytes, pattern_bytes)
                 }
             }
             MatchMode::Exact => {
-                if let Some(ref nl) = needle_lower {
-                    if value.is_ascii() && nl.is_ascii() {
-                        value.eq_ignore_ascii_case(nl)
+                let bytes = match opts.field {
+                    SelectField::Text => ev.text().as_bytes(),
+                    SelectField::Style => ev.style_bytes(),
+                    SelectField::Actor => ev.name_bytes(),
+                    SelectField::Effect => ev.effect_bytes(),
+                };
+                if let Some(nl_bytes) = needle_lower_bytes {
+                    if needle_is_ascii && bytes.is_ascii() {
+                        bytes.len() == nl_bytes.len() && bytes.eq_ignore_ascii_case(nl_bytes)
                     } else {
-                        value.to_lowercase() == *nl
+                        let value = event_field_str(ev, opts.field);
+                        needle_lower
+                            .as_deref()
+                            .is_some_and(|nl| value.to_lowercase() == nl)
                     }
                 } else {
-                    value == opts.pattern
+                    bytes.len() == pattern_bytes.len() && bytes == pattern_bytes
                 }
             }
-            MatchMode::Regex => regex.as_ref().is_some_and(|re| re.is_match(value)),
+            MatchMode::Regex => {
+                let value = event_field_str(ev, opts.field);
+                regex.as_ref().is_some_and(|re| re.is_match(value))
+            }
         };
 
         if raw_match ^ opts.invert {
@@ -140,6 +157,37 @@ pub fn select_lines(
         SelectionAction::Intersect => current_selection.intersection(&matched).copied().collect(),
     };
     Ok(result)
+}
+
+#[inline]
+fn event_field_str(ev: &ass_core::AssEvent, field: SelectField) -> &str {
+    match field {
+        SelectField::Text => ev.text(),
+        SelectField::Style => ev.style(),
+        SelectField::Actor => ev.name(),
+        SelectField::Effect => ev.effect(),
+    }
+}
+
+#[inline]
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let first = needle[0];
+    let nlen = needle.len();
+    let end = haystack.len() - nlen;
+    let mut i = 0usize;
+    while i <= end {
+        if haystack[i] == first && &haystack[i..i + nlen] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 #[inline]

@@ -171,7 +171,7 @@ pub fn build_inserted_event(
     };
 
     let mut ev = AssEvent::dialogue(start, end, "");
-    if cur.style() != "Default" {
+    if !cur.style_eq("Default") {
         ev.set_style(cur.style().to_owned());
     }
     if cur.layer() != 0 {
@@ -661,20 +661,14 @@ fn radix_sort_packed_u64(pairs: &mut Vec<u64>, diff_mask: u32) {
 }
 
 #[inline]
-fn cmp_ascii_case_insensitive(a: &str, b: &str) -> Ordering {
-    let mut ia = a.bytes().map(|c| c.to_ascii_lowercase());
-    let mut ib = b.bytes().map(|c| c.to_ascii_lowercase());
-    loop {
-        match (ia.next(), ib.next()) {
-            (Some(ca), Some(cb)) => match ca.cmp(&cb) {
-                Ordering::Equal => {}
-                ord => return ord,
-            },
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
+fn cmp_ascii_case_insensitive_bytes(a: &[u8], b: &[u8]) -> Ordering {
+    for (&ca, &cb) in a.iter().zip(b.iter()) {
+        let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
+        if ord != Ordering::Equal {
+            return ord;
         }
     }
+    a.len().cmp(&b.len())
 }
 
 /// Returns `None` if already sorted; otherwise returns the full permutation `order`.
@@ -721,20 +715,20 @@ fn compute_sorted_all_direct(
             )
         }
         SortKey::Style | SortKey::Actor | SortKey::Effect => {
-            let mut keyed: Vec<(&str, usize)> = Vec::with_capacity(count);
+            let mut keyed: Vec<(&[u8], usize)> = Vec::with_capacity(count);
             for (idx, ev) in sec.events().enumerate() {
                 let k = match key {
-                    SortKey::Style => ev.style(),
-                    SortKey::Actor => ev.name(),
-                    SortKey::Effect => ev.effect(),
-                    _ => "",
+                    SortKey::Style => ev.style_bytes(),
+                    SortKey::Actor => ev.name_bytes(),
+                    SortKey::Effect => ev.effect_bytes(),
+                    _ => &[],
                 };
                 keyed.push((k, idx));
             }
             if descending {
-                keyed.sort_by(|a, b| cmp_ascii_case_insensitive(b.0, a.0));
+                keyed.sort_by(|a, b| cmp_ascii_case_insensitive_bytes(b.0, a.0));
             } else {
-                keyed.sort_by(|a, b| cmp_ascii_case_insensitive(a.0, b.0));
+                keyed.sort_by(|a, b| cmp_ascii_case_insensitive_bytes(a.0, b.0));
             }
             if keyed.iter().enumerate().all(|(dst, &(_, src))| dst == src) {
                 return None;
@@ -787,22 +781,22 @@ fn compute_sorted_slots(
             )
         }
         SortKey::Style | SortKey::Actor | SortKey::Effect => {
-            let mut keyed: Vec<(&str, usize)> = Vec::with_capacity(slots.len());
+            let mut keyed: Vec<(&[u8], usize)> = Vec::with_capacity(slots.len());
             for &idx in slots {
                 if let Some(ev) = sec.get_event(idx) {
                     let k = match key {
-                        SortKey::Style => ev.style(),
-                        SortKey::Actor => ev.name(),
-                        SortKey::Effect => ev.effect(),
-                        _ => "",
+                        SortKey::Style => ev.style_bytes(),
+                        SortKey::Actor => ev.name_bytes(),
+                        SortKey::Effect => ev.effect_bytes(),
+                        _ => &[],
                     };
                     keyed.push((k, idx));
                 }
             }
             if descending {
-                keyed.sort_by(|a, b| cmp_ascii_case_insensitive(b.0, a.0));
+                keyed.sort_by(|a, b| cmp_ascii_case_insensitive_bytes(b.0, a.0));
             } else {
-                keyed.sort_by(|a, b| cmp_ascii_case_insensitive(a.0, b.0));
+                keyed.sort_by(|a, b| cmp_ascii_case_insensitive_bytes(a.0, b.0));
             }
             if slots
                 .iter()
@@ -1002,12 +996,12 @@ pub fn paste_over(
             || before.layer() != after.layer()
             || before.start() != after.start()
             || before.end() != after.end()
-            || before.style() != after.style()
-            || before.name() != after.name()
+            || before.style_bytes() != after.style_bytes()
+            || before.name_bytes() != after.name_bytes()
             || before.margin_l() != after.margin_l()
             || before.margin_r() != after.margin_r()
             || before.margin_v() != after.margin_v()
-            || before.effect() != after.effect()
+            || before.effect_bytes() != after.effect_bytes()
             || before.text() != after.text();
 
         if changed {

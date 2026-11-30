@@ -90,7 +90,7 @@ pub fn quick_select_by_style(
     let target_style = active_ev.style();
     let mut selection = Vec::with_capacity(64);
     for (idx, ev) in events_sec.events().enumerate() {
-        if (include_comments || ev.kind() == EventKind::Dialogue) && ev.style() == target_style {
+        if (include_comments || ev.kind() == EventKind::Dialogue) && ev.style_eq(target_style) {
             selection.push(idx);
         }
     }
@@ -122,7 +122,7 @@ pub fn quick_select_by_style_into(
     }
     let target_style = active_ev.style();
     for (idx, ev) in events_sec.events().enumerate() {
-        if (include_comments || ev.kind() == EventKind::Dialogue) && ev.style() == target_style {
+        if (include_comments || ev.kind() == EventKind::Dialogue) && ev.style_eq(target_style) {
             out.push(idx);
         }
     }
@@ -136,13 +136,14 @@ pub fn quick_select_by_style_into(
 #[must_use]
 pub fn build_style_counts(script: &ScriptFile) -> Vec<StyleCountEntry> {
     let mut entries: Vec<StyleCountEntry> = Vec::with_capacity(32);
-    let mut index_by_name: HashMap<&str, usize> = HashMap::with_capacity(32);
+    let mut index_by_name: HashMap<&[u8], usize> = HashMap::with_capacity(32);
 
     for st in script.styles() {
         let name = st.name();
-        if !index_by_name.contains_key(name) {
+        let name_bytes = name.as_bytes();
+        if !index_by_name.contains_key(name_bytes) {
             let idx = entries.len();
-            index_by_name.insert(name, idx);
+            index_by_name.insert(name_bytes, idx);
             entries.push(StyleCountEntry {
                 name: name.to_owned(),
                 dialogue_count: 0,
@@ -154,23 +155,23 @@ pub fn build_style_counts(script: &ScriptFile) -> Vec<StyleCountEntry> {
 
     if let Some(ev_sec) = script.events_section() {
         // Tiny 2-slot MRU cache avoids hashing on 99%+ of events (e.g. alternating dialogue/sign).
-        let mut cache0: (&str, usize) = ("", usize::MAX);
-        let mut cache1: (&str, usize) = ("", usize::MAX);
+        let mut cache0: (&[u8], usize) = (&[], usize::MAX);
+        let mut cache1: (&[u8], usize) = (&[], usize::MAX);
         for ev in ev_sec.events() {
-            let st_name = ev.style();
-            let idx = if cache0.1 != usize::MAX && st_name == cache0.0 {
+            let st_bytes = ev.style_bytes();
+            let idx = if cache0.1 != usize::MAX && st_bytes == cache0.0 {
                 cache0.1
-            } else if cache1.1 != usize::MAX && st_name == cache1.0 {
+            } else if cache1.1 != usize::MAX && st_bytes == cache1.0 {
                 std::mem::swap(&mut cache0, &mut cache1);
                 cache0.1
             } else {
-                let resolved = if let Some(&existing) = index_by_name.get(st_name) {
+                let resolved = if let Some(&existing) = index_by_name.get(st_bytes) {
                     existing
                 } else {
                     let new_idx = entries.len();
-                    index_by_name.insert(st_name, new_idx);
+                    index_by_name.insert(st_bytes, new_idx);
                     entries.push(StyleCountEntry {
-                        name: st_name.to_owned(),
+                        name: ev.style().to_owned(),
                         dialogue_count: 0,
                         comment_count: 0,
                         is_missing_from_styles: true,
@@ -178,7 +179,7 @@ pub fn build_style_counts(script: &ScriptFile) -> Vec<StyleCountEntry> {
                     new_idx
                 };
                 cache1 = cache0;
-                cache0 = (st_name, resolved);
+                cache0 = (st_bytes, resolved);
                 resolved
             };
             match ev.kind() {
@@ -229,12 +230,12 @@ impl StyleSelectDialog {
                 message_vi: "Chưa chọn style nào.".to_owned(),
             };
         }
-        let wanted: HashSet<&str> = self.selected_styles.iter().map(String::as_str).collect();
+        let wanted: HashSet<&[u8]> = self.selected_styles.iter().map(String::as_bytes).collect();
         let mut matched = BTreeSet::new();
         if let Some(ev_sec) = script.events_section() {
             for (idx, ev) in ev_sec.events().enumerate() {
                 if (self.include_comments || ev.kind() == EventKind::Dialogue)
-                    && wanted.contains(ev.style())
+                    && wanted.contains(ev.style_bytes())
                 {
                     matched.insert(idx);
                 }
