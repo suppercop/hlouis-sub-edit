@@ -1,0 +1,104 @@
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$ShardsRoot,
+    [string]$OutDir = "dist/bench-results",
+    [string]$MergedMainCacheDir = ""
+)
+
+$ErrorActionPreference = "Stop"
+Set-StrictMode -Version Latest
+
+New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+
+$allRows = @()
+$mediansMap = @{}
+$shardDirs = @(Get-ChildItem -Path $ShardsRoot -Directory | Sort-Object Name)
+
+foreach ($sd in $shardDirs) {
+    $resPath = Join-Path $sd.FullName "bench-results/results.json"
+    if (Test-Path $resPath) {
+        $parsed = Get-Content -Raw $resPath | ConvertFrom-Json
+        foreach ($r in @($parsed)) {
+            if ($null -ne $r) { $allRows += $r }
+        }
+    }
+    $medPath = Join-Path $sd.FullName "bench-results/medians.json"
+    if (Test-Path $medPath) {
+        $mObj = Get-Content -Raw $medPath | ConvertFrom-Json
+        foreach ($prop in $mObj.PSObject.Properties) {
+            $mediansMap[$prop.Name] = [double]$prop.Value
+        }
+    }
+}
+
+$allRows = @($allRows | Sort-Object Benchmark)
+$orderedMedians = [ordered]@{}
+foreach ($k in ($mediansMap.Keys | Sort-Object)) {
+    $orderedMedians[$k] = $mediansMap[$k]
+}
+
+$mdLines = @(
+    "### Criterion Benchmark Results (Merged across $($shardDirs.Count) shard(s), $($allRows.Count) benchmark(s))"
+    ""
+    "| Benchmark | Baseline | Current | Mean | Delta | CI Ceiling | Status |"
+    "|---|---|---|---|---|---|---|"
+)
+foreach ($r in $allRows) {
+    $mdLines += "| ``$($r.Benchmark)`` | $($r.BaselineMedian) | $($r.CurrentMedian) | $($r.CurrentMean) | $($r.Delta) | $($r.CiCeiling) | $($r.Status) |"
+}
+$md = $mdLines -join "`n"
+
+Set-Content -Path (Join-Path $OutDir "summary.md") -Value $md -Encoding UTF8
+ConvertTo-Json -InputObject @($allRows) -Depth 4 | Set-Content -Path (Join-Path $OutDir "results.json") -Encoding UTF8
+$orderedMedians | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $OutDir "medians.json") -Encoding UTF8
+
+if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_STEP_SUMMARY)) {
+    Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "`n$md`n" -Encoding UTF8
+}
+
+if (-not [string]::IsNullOrWhiteSpace($MergedMainCacheDir)) {
+    $dstBin = Join-Path $MergedMainCacheDir "bin"
+    $dstCrit = Join-Path $MergedMainCacheDir "criterion"
+    New-Item -ItemType Directory -Force -Path $dstBin | Out-Null
+    New-Item -ItemType Directory -Force -Path $dstCrit | Out-Null
+
+    $mergedBenchmarks = [ordered]@{}
+    foreach ($sd in $shardDirs) {
+        $mcDir = Join-Path $sd.FullName "main-cache"
+        if (-not (Test-Path $mcDir)) { continue }
+
+        $mcBin = Join-Path $mcDir "bin"
+        if (Test-Path $mcBin) {
+            foreach ($f in Get-ChildItem -Path $mcBin -File) {
+                Copy-Item -Force $f.FullName (Join-Path $dstBin $f.Name)
+            }
+        }
+        $mcCrit = Join-Path $mcDir "criterion"
+        if (Test-Path $mcCrit) {
+            $mcCritRoot = (Resolve-Path $mcCrit).Path
+            foreach ($f in Get-ChildItem -Path $mcCrit -Recurse -File) {
+                $rel = $f.FullName.Substring($mcCritRoot.Length).TrimStart('\', '/')
+                $dst = Join-Path $dstCrit $rel
+                $dp = Split-Path -Parent $dst
+                if ($dp -and -not (Test-Path $dp)) {
+                    New-Item -ItemType Directory -Force -Path $dp | Out-Null
+                }
+                Copy-Item -Force $f.FullName $dst
+            }
+        }
+        $mcMan = Join-Path $mcDir "manifest.json"
+        if (Test-Path $mcMan) {
+            $manObj = Get-Content -Raw $mcMan | ConvertFrom-Json
+            if ($null -ne $manObj.benchmarks) {
+                foreach ($prop in $manObj.benchmarks.PSObject.Properties) {
+                    $mergedBenchmarks[$prop.Name] = $prop.Value
+                }
+            }
+        }
+    }
+
+    [PSCustomObject]@{
+        benchmarks = $mergedBenchmarks
+    } | ConvertTo-Json -Depth 5 | Set-Content -Path (Join-Path $MergedMainCacheDir "manifest.json") -Encoding UTF8
+}

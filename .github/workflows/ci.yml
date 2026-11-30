@@ -56,9 +56,52 @@ jobs:
       - name: Run workspace doc tests
         run: cargo test --workspace --doc
 
-  bench:
+  bench-plan:
     if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.calibrate_ceilings) }}
+    runs-on: ubuntu-latest
+    outputs:
+      is_main: ${{ steps.plan.outputs.is_main }}
+      base_ref: ${{ steps.plan.outputs.base_ref }}
+      base_sha: ${{ steps.plan.outputs.base_sha }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Plan benchmark shards and resolve merge-base SHA
+        id: plan
+        shell: pwsh
+        run: |
+          $isMain = ("${{ github.ref }}" -eq "refs/heads/main") -or ("${{ github.event_name }}" -eq "workflow_dispatch")
+          $baseRef = "${{ github.event.pull_request.base.ref }}"
+          if ([string]::IsNullOrWhiteSpace($baseRef)) { $baseRef = "main" }
+
+          if ($isMain) {
+              $baseSha = "${{ github.sha }}"
+              $matrixJson = ./scripts/select-bench-crates.ps1 -All -ShardCount 4
+          } else {
+              $baseSha = (git merge-base "origin/$baseRef" HEAD 2>$null | Select-Object -First 1)
+              if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($baseSha)) {
+                  $baseSha = "${{ github.event.pull_request.base.sha }}"
+              }
+              $matrixJson = ./scripts/select-bench-crates.ps1 -BaseRef $baseRef -ShardCount 4
+          }
+
+          Write-Host "is_main=$isMain base_ref=$baseRef base_sha=$baseSha"
+          Write-Host "matrix=$matrixJson"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "is_main=$($isMain.ToString().ToLowerInvariant())"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "base_ref=$baseRef"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "base_sha=$baseSha"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "matrix=$matrixJson"
+
+  bench-shard:
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.calibrate_ceilings) }}
+    needs: bench-plan
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.bench-plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -66,178 +109,84 @@ jobs:
       - uses: ./.github/actions/setup-rust-native
         with:
           cache-prefix: bench
-      - name: Run Criterion benchmarks and check regressions + CI ceilings
+      - name: Restore cached main bench baseline and executables
+        id: restore-main-cache
+        if: ${{ needs.bench-plan.outputs.is_main != 'true' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: .bench-main-cache
+          key: bench-main-v1-windows-x64-${{ needs.bench-plan.outputs.base_sha }}
+          # Saved by the ubuntu `bench` job; restoring a Linux-made cache on Windows needs this on both sides.
+          enableCrossOsArchive: true
+      - name: Run shard ${{ matrix.shard }} benchmarks
         shell: pwsh
         run: |
-          $isMain = ("${{ github.ref }}" -eq "refs/heads/main") -or ("${{ github.event_name }}" -eq "workflow_dispatch")
-          $baseRef = "${{ github.event.pull_request.base.ref }}"
-          if ([string]::IsNullOrWhiteSpace($baseRef)) { $baseRef = "main" }
-          $pkgSpec = if ($isMain) {
-              ./scripts/select-bench-crates.ps1 -All
-          } else {
-              ./scripts/select-bench-crates.ps1 -BaseRef $baseRef
+          $shardOut = "dist/shard-${{ matrix.shard }}/bench-results"
+          $argsList = @{
+              BaseSha          = "${{ needs.bench-plan.outputs.base_sha }}"
+              BaseRef          = "${{ needs.bench-plan.outputs.base_ref }}"
+              PkgArgs          = "${{ matrix.pkg_args }}"
+              ShardId          = ${{ matrix.shard }}
+              CeilingsPath     = "ci/bench-ceilings.json"
+              MaxRegressionPct = 10.0
+              OutDir           = $shardOut
           }
-          $pkgArgs = @($pkgSpec -split '\s+' | Where-Object { $_ -ne '' })
-          Write-Host "Benchmarking scope: $($pkgArgs -join ' ')"
-          if (Test-Path "target/criterion") {
-              Remove-Item -Recurse -Force "target/criterion"
+          if ("${{ needs.bench-plan.outputs.is_main }}" -eq "true") {
+              $argsList["IsMain"] = $true
+              $argsList["StageMainCacheDir"] = "dist/shard-${{ matrix.shard }}/main-cache"
+          } elseif ("${{ steps.restore-main-cache.outputs.cache-hit }}" -eq "true") {
+              $argsList["BaseCacheDir"] = ".bench-main-cache"
           }
-          if ($isMain) {
-              cargo bench @pkgArgs --bench '*' -- --save-baseline main
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-              # Retry once if ceiling exceeded (runner noise), then hard-fail on second breach.
-              for ($attempt = 1; $attempt -le 2; $attempt++) {
-                  try {
-                      ./scripts/compare-benches.ps1 `
-                          -CurrentBaseline main `
-                          -ReferenceBaseline main `
-                          -CeilingsPath ci/bench-ceilings.json `
-                          -FailOnCeiling `
-                          -RecordMedianJson dist/bench-results/medians.json `
-                          -OutDir dist/bench-results
-                      break
-                  } catch {
-                      if ($attempt -eq 1) {
-                          Write-Host "::warning::Bench ceiling check failed on first attempt: $_"
-                          Write-Host "Retrying benchmark run once to filter runner noise..."
-                          cargo bench @pkgArgs --bench '*' -- --save-baseline main
-                          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                      } else {
-                          throw
-                      }
-                  }
-              }
-          } else {
-              # Measure base and PR on the exact same runner to eliminate cross-runner hardware variance.
-              $repoRoot = (Get-Location).Path
-              $parentDir = Split-Path -Parent $repoRoot
-              $baseWorktree = Join-Path $parentDir "base-bench-wt"
-              $baseTargetDir = Join-Path $parentDir "base-bench-target"
-              $baseSha = "${{ github.event.pull_request.base.sha }}"
-              if ([string]::IsNullOrWhiteSpace($baseSha)) {
-                  $baseSha = "origin/$baseRef"
-              }
-              $null = git cat-file -e "$baseSha^{commit}" 2>$null
-              if ($LASTEXITCODE -ne 0) {
-                  $baseSha = "origin/$baseRef"
-              }
-              Write-Host "Measuring base commit '$baseSha' on the same runner in worktree '$baseWorktree'..."
+          ./scripts/run-bench-shard.ps1 @argsList
+      - name: Upload shard ${{ matrix.shard }} results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-shard-${{ matrix.shard }}
+          path: dist/shard-${{ matrix.shard }}/
+          retention-days: 1
 
-              if (Test-Path $baseWorktree) {
-                  git worktree remove --force $baseWorktree 2>$null
-                  if (Test-Path $baseWorktree) { Remove-Item -Recurse -Force $baseWorktree }
-              }
-              if (Test-Path $baseTargetDir) {
-                  Remove-Item -Recurse -Force $baseTargetDir
-              }
-
-              $nativeJunction = $null
-              try {
-                  git worktree add --detach $baseWorktree $baseSha
-                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-                  $srcNative = Join-Path $repoRoot ".native"
-                  if (Test-Path $srcNative) {
-                      $nativeJunction = Join-Path $baseWorktree ".native"
-                      if (-not (Test-Path $nativeJunction)) {
-                          New-Item -ItemType Junction -Path $nativeJunction -Target $srcNative | Out-Null
-                      }
-                  }
-
-                  # Filter PR package list to crates that exist with [[bench]] in the base commit
-                  # so PRs adding a new benchmarked crate do not fail the base run.
-                  $basePkgArgs = @()
-                  if ($pkgArgs -contains "--workspace") {
-                      $basePkgArgs = @("--workspace")
-                  } else {
-                      $baseBenchPkgs = New-Object System.Collections.Generic.HashSet[string]
-                      foreach ($toml in Get-ChildItem -Path (Join-Path $baseWorktree "crates") -Filter "Cargo.toml" -Depth 1) {
-                          $rawToml = Get-Content -Raw $toml.FullName
-                          if ($rawToml -notmatch '\[\[bench\]\]') { continue }
-                          if ($rawToml -match '(?m)^\s*name\s*=\s*"([^"]+)"') {
-                              [void]$baseBenchPkgs.Add($Matches[1])
-                          }
-                      }
-                      for ($i = 0; $i -lt $pkgArgs.Count; $i++) {
-                          if ($pkgArgs[$i] -eq "-p" -and ($i + 1) -lt $pkgArgs.Count) {
-                              $pkg = $pkgArgs[$i + 1]
-                              if ($baseBenchPkgs.Contains($pkg)) {
-                                  $basePkgArgs += "-p"
-                                  $basePkgArgs += $pkg
-                              } else {
-                                  Write-Host "Skipping new crate '$pkg' in base worktree (not present with [[bench]] at $baseSha)."
-                              }
-                              $i++
-                          }
-                      }
-                  }
-
-                  if ($basePkgArgs.Count -gt 0) {
-                      Write-Host "Base benchmarking scope: $($basePkgArgs -join ' ')"
-                      $prevTargetDir = $env:CARGO_TARGET_DIR
-                      Push-Location $baseWorktree
-                      try {
-                          $env:CARGO_TARGET_DIR = $baseTargetDir
-                          cargo bench @basePkgArgs --bench '*' -- --save-baseline main
-                          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                      } finally {
-                          Pop-Location
-                          if ($null -eq $prevTargetDir) {
-                              Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
-                          } else {
-                              $env:CARGO_TARGET_DIR = $prevTargetDir
-                          }
-                      }
-                      $baseCriterion = Join-Path $baseTargetDir "criterion"
-                      if (Test-Path $baseCriterion) {
-                          New-Item -ItemType Directory -Force -Path "target" | Out-Null
-                          Copy-Item -Recurse -Force $baseCriterion "target/criterion"
-                      }
-                  } else {
-                      Write-Host "No overlapping benchmarked crates in base commit; skipping base run."
-                  }
-              } finally {
-                  if ($nativeJunction -and (Test-Path $nativeJunction)) {
-                      (Get-Item -Force $nativeJunction).Delete()
-                  }
-                  git worktree remove --force $baseWorktree 2>$null
-                  if (Test-Path $baseTargetDir) {
-                      Remove-Item -Recurse -Force $baseTargetDir -ErrorAction SilentlyContinue
-                  }
-              }
-
-              cargo bench @pkgArgs --bench '*' -- --save-baseline pr
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-              # Retry once if regression or ceiling check failed (runner noise), then hard-fail on second breach.
-              for ($attempt = 1; $attempt -le 2; $attempt++) {
-                  try {
-                      ./scripts/compare-benches.ps1 `
-                          -CurrentBaseline pr `
-                          -ReferenceBaseline main `
-                          -MaxRegressionPct 10.0 `
-                          -CeilingsPath ci/bench-ceilings.json `
-                          -FailOnCeiling `
-                          -RecordMedianJson dist/bench-results/medians.json `
-                          -OutDir dist/bench-results
-                      break
-                  } catch {
-                      if ($attempt -eq 1) {
-                          Write-Host "::warning::Bench check failed on first attempt: $_"
-                          Write-Host "Retrying PR benchmark run once to filter runner noise..."
-                          cargo bench @pkgArgs --bench '*' -- --save-baseline pr
-                          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                      } else {
-                          throw
-                      }
-                  }
-              }
+  bench:
+    if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.calibrate_ceilings) && needs.bench-plan.result == 'success' }}
+    needs: [bench-plan, bench-shard]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download all shard results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bench-shard-*
+          path: dist/shards
+      - name: Merge shard benchmark results
+        shell: pwsh
+        run: |
+          $mergeArgs = @{
+              ShardsRoot = "dist/shards"
+              OutDir     = "dist/bench-results"
           }
+          if ("${{ needs.bench-plan.outputs.is_main }}" -eq "true" -and "${{ needs.bench-shard.result }}" -eq "success") {
+              $mergeArgs["MergedMainCacheDir"] = ".bench-main-cache"
+          }
+          ./scripts/merge-bench-results.ps1 @mergeArgs
       - name: Upload benchmark results artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: bench-results-windows-x64
           path: dist/bench-results/
+      - name: Save main bench baseline and executables to cache
+        if: ${{ needs.bench-plan.outputs.is_main == 'true' && needs.bench-shard.result == 'success' }}
+        uses: actions/cache/save@v4
+        with:
+          path: .bench-main-cache
+          key: bench-main-v1-windows-x64-${{ github.sha }}
+          enableCrossOsArchive: true
+      - name: Fail if any benchmark shard failed
+        if: ${{ needs.bench-shard.result != 'success' }}
+        shell: pwsh
+        run: |
+          Write-Error "One or more benchmark shards failed (bench-shard result: ${{ needs.bench-shard.result }})."
+          exit 1
 
   calibrate-ceilings:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.calibrate_ceilings == true }}

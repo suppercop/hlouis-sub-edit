@@ -10,7 +10,9 @@ param(
     # Use on the owner's PC only: scripts/compare-benches.ps1 -Strict
     [switch]$Strict,
     [string]$RecordMedianJson = "",
-    [string]$OutDir = "dist/bench-results"
+    [string]$OutDir = "dist/bench-results",
+    [string]$ManifestPath = "",
+    [string]$FailedOutPath = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -43,10 +45,20 @@ if (-not [string]::IsNullOrWhiteSpace($CeilingsPath) -and (Test-Path $CeilingsPa
     }
 }
 
-$benchDirs = Get-ChildItem -Path $CriterionDir -Recurse -Filter "estimates.json" |
+$manifestMap = @{}
+if (-not [string]::IsNullOrWhiteSpace($ManifestPath) -and (Test-Path $ManifestPath)) {
+    $mJson = Get-Content -Raw $ManifestPath | ConvertFrom-Json
+    if ($null -ne $mJson.benchmarks) {
+        foreach ($prop in $mJson.benchmarks.PSObject.Properties) {
+            $manifestMap[$prop.Name] = $prop.Value
+        }
+    }
+}
+
+$benchDirs = @(Get-ChildItem -Path $CriterionDir -Recurse -Filter "estimates.json" |
     Where-Object { $_.Directory.Name -eq $CurrentBaseline } |
     ForEach-Object { $_.Directory.Parent } |
-    Sort-Object FullName -Unique
+    Sort-Object FullName -Unique)
 
 if (-not $benchDirs -or $benchDirs.Count -eq 0) {
     throw "No Criterion '$CurrentBaseline' estimates.json files found under '$CriterionDir'"
@@ -55,21 +67,34 @@ if (-not $benchDirs -or $benchDirs.Count -eq 0) {
 $rows = @()
 $regressions = @()
 $ceilingBreaches = @()
+$failedEntries = @()
 $mediansExport = [ordered]@{}
 $compareMode = ($CurrentBaseline -ne $ReferenceBaseline)
+$resolvedCriterionRoot = (Resolve-Path $CriterionDir).Path
 
 foreach ($benchDir in $benchDirs) {
-    $relName = $benchDir.FullName.Substring((Resolve-Path $CriterionDir).Path.Length).TrimStart('\', '/').Replace('\', '/')
-    $curJsonPath = Join-Path $benchDir.FullName "$CurrentBaseline\estimates.json"
+    $relName = $benchDir.FullName.Substring($resolvedCriterionRoot.Length).TrimStart('\', '/').Replace('\', '/')
+    $curDir = Join-Path $benchDir.FullName $CurrentBaseline
+    $curJsonPath = Join-Path $curDir "estimates.json"
     $curData = Get-Content -Raw $curJsonPath | ConvertFrom-Json
     $curMedianNs = [double]$curData.median.point_estimate
     $curMeanNs = [double]$curData.mean.point_estimate
     $mediansExport[$relName] = $curMedianNs
 
-    $refJsonPath = Join-Path $benchDir.FullName "$ReferenceBaseline\estimates.json"
+    $fullId = $relName
+    $benchMetaPath = Join-Path $curDir "benchmark.json"
+    if (Test-Path $benchMetaPath) {
+        $metaObj = Get-Content -Raw $benchMetaPath | ConvertFrom-Json
+        if ($null -ne $metaObj.full_id -and -not [string]::IsNullOrWhiteSpace($metaObj.full_id)) {
+            $fullId = [string]$metaObj.full_id
+        }
+    }
+
+    $refJsonPath = Join-Path (Join-Path $benchDir.FullName $ReferenceBaseline) "estimates.json"
     $baseMedianNs = $null
     $deltaPct = $null
     $statuses = @()
+    $breached = $false
 
     if ($compareMode -and (Test-Path $refJsonPath)) {
         $refData = Get-Content -Raw $refJsonPath | ConvertFrom-Json
@@ -79,6 +104,7 @@ foreach ($benchDir in $benchDirs) {
             if ($deltaPct -gt $MaxRegressionPct) {
                 $statuses += "REGRESSION"
                 $regressions += "$relName (+$("{0:F2}" -f $deltaPct)%)"
+                $breached = $true
             }
             elseif ($deltaPct -lt -5.0) {
                 $statuses += "FASTER"
@@ -108,8 +134,26 @@ foreach ($benchDir in $benchDirs) {
                 if ($FailOnCeiling) {
                     $mode = if ($Strict) { "owner" } else { "CI" }
                     $ceilingBreaches += "$relName ($(Format-DurationNs $curMedianNs) > $(Format-DurationNs $ciMaxNs) [$mode ceiling])"
+                    $breached = $true
                 }
             }
+        }
+    }
+
+    if ($breached) {
+        $mEntry = $null
+        if ($manifestMap.ContainsKey($fullId)) {
+            $mEntry = $manifestMap[$fullId]
+        } elseif ($manifestMap.ContainsKey($relName)) {
+            $mEntry = $manifestMap[$relName]
+        }
+        $failedEntries += [PSCustomObject]@{
+            id      = $fullId
+            relName = $relName
+            crate   = if ($null -ne $mEntry) { [string]$mEntry.crate } else { "" }
+            target  = if ($null -ne $mEntry) { [string]$mEntry.target } else { "" }
+            exe     = if ($null -ne $mEntry) { [string]$mEntry.exe } else { "" }
+            reasons = @($statuses)
         }
     }
 
@@ -144,12 +188,18 @@ $md = $mdLines -join "`n"
 
 Write-Host $md
 Set-Content -Path (Join-Path $OutDir "summary.md") -Value $md -Encoding UTF8
-$rows | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $OutDir "results.json") -Encoding UTF8
+ConvertTo-Json -InputObject @($rows) -Depth 4 | Set-Content -Path (Join-Path $OutDir "results.json") -Encoding UTF8
 
 if (-not [string]::IsNullOrWhiteSpace($RecordMedianJson)) {
     $parent = Split-Path -Parent $RecordMedianJson
     if ($parent) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
     $mediansExport | ConvertTo-Json -Depth 4 | Set-Content -Path $RecordMedianJson -Encoding UTF8
+}
+
+if (-not [string]::IsNullOrWhiteSpace($FailedOutPath)) {
+    $fParent = Split-Path -Parent $FailedOutPath
+    if ($fParent) { New-Item -ItemType Directory -Force -Path $fParent | Out-Null }
+    ConvertTo-Json -InputObject @($failedEntries) -Depth 4 | Set-Content -Path $FailedOutPath -Encoding UTF8
 }
 
 if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_STEP_SUMMARY)) {
