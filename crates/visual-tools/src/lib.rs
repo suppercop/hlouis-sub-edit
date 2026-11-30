@@ -83,6 +83,21 @@ impl CoordTransform {
     #[inline]
     #[must_use]
     pub fn script_to_screen(&self, p: Vec2) -> Vec2 {
+        let z = self.zoom.max(1e-6);
+        let sx =
+            self.viewport_offset.x + p.x * (self.video_w.max(1.0) * z / self.play_res_x.max(1.0));
+        let sy =
+            self.viewport_offset.y + p.y * (self.video_h.max(1.0) * z / self.play_res_y.max(1.0));
+        if (sx + sy).is_finite() {
+            Vec2::new(sx, sy)
+        } else {
+            self.script_to_screen_sanitized(p)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn script_to_screen_sanitized(&self, p: Vec2) -> Vec2 {
         if !p.x.is_finite() || !p.y.is_finite() {
             return Vec2::new(0.0, 0.0);
         }
@@ -111,27 +126,46 @@ impl CoordTransform {
         } else {
             1.0
         };
-        let vx = p.x * (vw / rx);
-        let vy = p.y * (vh / ry);
-        Vec2::new(
-            self.viewport_offset.x + vx * z,
-            self.viewport_offset.y + vy * z,
-        )
+        let ox = if self.viewport_offset.x.is_finite() {
+            self.viewport_offset.x
+        } else {
+            0.0
+        };
+        let oy = if self.viewport_offset.y.is_finite() {
+            self.viewport_offset.y
+        } else {
+            0.0
+        };
+        Vec2::new(ox + p.x * (vw * z / rx), oy + p.y * (vh * z / ry))
     }
 
     /// Converts a screen pixel coordinate to script coordinates.
     #[inline]
     #[must_use]
     pub fn screen_to_script(&self, p: Vec2) -> Vec2 {
+        let z = self.zoom.max(1e-6);
+        let sx = (p.x - self.viewport_offset.x)
+            * (self.play_res_x.max(1.0) / (self.video_w.max(1.0) * z));
+        let sy = (p.y - self.viewport_offset.y)
+            * (self.play_res_y.max(1.0) / (self.video_h.max(1.0) * z));
+        if (sx + sy).is_finite() {
+            Vec2::new(sx, sy)
+        } else {
+            self.screen_to_script_sanitized(p)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn screen_to_script_sanitized(&self, p: Vec2) -> Vec2 {
         if !p.x.is_finite() || !p.y.is_finite() {
             return Vec2::new(0.0, 0.0);
         }
-        let inv_z = 1.0
-            / if self.zoom.is_finite() {
-                self.zoom.max(1e-6)
-            } else {
-                1.0
-            };
+        let z = if self.zoom.is_finite() {
+            self.zoom.max(1e-6)
+        } else {
+            1.0
+        };
         let vw = if self.video_w.is_finite() {
             self.video_w.max(1.0)
         } else {
@@ -152,15 +186,36 @@ impl CoordTransform {
         } else {
             1.0
         };
-        let vx = (p.x - self.viewport_offset.x) * inv_z;
-        let vy = (p.y - self.viewport_offset.y) * inv_z;
-        Vec2::new(vx * (rx / vw), vy * (ry / vh))
+        let ox = if self.viewport_offset.x.is_finite() {
+            self.viewport_offset.x
+        } else {
+            0.0
+        };
+        let oy = if self.viewport_offset.y.is_finite() {
+            self.viewport_offset.y
+        } else {
+            0.0
+        };
+        Vec2::new((p.x - ox) * (rx / (vw * z)), (p.y - oy) * (ry / (vh * z)))
     }
 
     /// Converts a screen pixel coordinate to video pixels (for Cross tool readout).
     #[inline]
     #[must_use]
     pub fn screen_to_video(&self, p: Vec2) -> Vec2 {
+        let inv_z = 1.0 / self.zoom.max(1e-6);
+        let vx = (p.x - self.viewport_offset.x) * inv_z;
+        let vy = (p.y - self.viewport_offset.y) * inv_z;
+        if (vx + vy).is_finite() {
+            Vec2::new(vx, vy)
+        } else {
+            self.screen_to_video_sanitized(p)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn screen_to_video_sanitized(&self, p: Vec2) -> Vec2 {
         if !p.x.is_finite() || !p.y.is_finite() {
             return Vec2::new(0.0, 0.0);
         }
@@ -170,10 +225,17 @@ impl CoordTransform {
             } else {
                 1.0
             };
-        Vec2::new(
-            (p.x - self.viewport_offset.x) * inv_z,
-            (p.y - self.viewport_offset.y) * inv_z,
-        )
+        let ox = if self.viewport_offset.x.is_finite() {
+            self.viewport_offset.x
+        } else {
+            0.0
+        };
+        let oy = if self.viewport_offset.y.is_finite() {
+            self.viewport_offset.y
+        } else {
+            0.0
+        };
+        Vec2::new((p.x - ox) * inv_z, (p.y - oy) * inv_z)
     }
 }
 
