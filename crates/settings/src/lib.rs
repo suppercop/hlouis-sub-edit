@@ -283,6 +283,10 @@ pub struct VideoPrefs {
     pub idle_preindex_siblings: bool,
     /// Persistent `BestSource` index cache size cap in MiB (default 2048 = 2 GiB).
     pub index_cache_max_mb: u64,
+    /// Opt-in background scene-cut detection for progressive keyframe markers (default off).
+    pub scene_detection: bool,
+    /// In-memory decoded video frame cache budget in MiB (default 256).
+    pub frame_cache_max_mb: u64,
 }
 
 impl Default for VideoPrefs {
@@ -300,6 +304,8 @@ impl Default for VideoPrefs {
             detached_video_h: 480,
             idle_preindex_siblings: false,
             index_cache_max_mb: 2048,
+            scene_detection: false,
+            frame_cache_max_mb: 256,
         }
     }
 }
@@ -831,7 +837,9 @@ pub(crate) const DEFAULT_SETTINGS_JSON: &str = concat!(
     "    \"detached_video_w\": 854,\n",
     "    \"detached_video_h\": 480,\n",
     "    \"idle_preindex_siblings\": false,\n",
-    "    \"index_cache_max_mb\": 2048\n",
+    "    \"index_cache_max_mb\": 2048,\n",
+    "    \"scene_detection\": false,\n",
+    "    \"frame_cache_max_mb\": 256\n",
     "  },\n",
     "  \"timing\": {\n",
     "    \"default_duration_ms\": 2000,\n",
@@ -1017,6 +1025,8 @@ fn is_exact_default(s: &AppSettings) -> bool {
         && s.video.detached_video_h == 480
         && !s.video.idle_preindex_siblings
         && s.video.index_cache_max_mb == 2048
+        && !s.video.scene_detection
+        && s.video.frame_cache_max_mb == 256
         && s.timing.default_duration_ms == 2000
         && s.timing.enable_lead_in
         && s.timing.enable_lead_out
@@ -1353,6 +1363,10 @@ impl AppSettings {
         push_bool(&mut out, self.video.idle_preindex_siblings);
         out.push_str(",\n    \"index_cache_max_mb\": ");
         push_u64(&mut out, self.video.index_cache_max_mb);
+        out.push_str(",\n    \"scene_detection\": ");
+        push_bool(&mut out, self.video.scene_detection);
+        out.push_str(",\n    \"frame_cache_max_mb\": ");
+        push_u64(&mut out, self.video.frame_cache_max_mb);
         out.push_str("\n  },\n  \"timing\": {\n    \"default_duration_ms\": ");
         push_i64(&mut out, self.timing.default_duration_ms);
         out.push_str(",\n    \"enable_lead_in\": ");
@@ -1601,6 +1615,7 @@ impl AppSettings {
         self.video.fast_jump_step = self.video.fast_jump_step.clamp(1, 1000);
         self.video.check_script_res = self.video.check_script_res.min(3);
         self.video.index_cache_max_mb = self.video.index_cache_max_mb.clamp(128, 65_536);
+        self.video.frame_cache_max_mb = self.video.frame_cache_max_mb.clamp(32, 4096);
         self.timing.default_duration_ms = self.timing.default_duration_ms.clamp(100, 60_000);
         self.timing.adjacent_bias = if self.timing.adjacent_bias.is_finite() {
             self.timing.adjacent_bias.clamp(0.0, 1.0)
@@ -1802,13 +1817,20 @@ mod tests {
 
         assert!(!loaded.video.idle_preindex_siblings);
         assert_eq!(loaded.video.index_cache_max_mb, 2048);
+        assert!(!loaded.video.scene_detection);
+        assert_eq!(loaded.video.frame_cache_max_mb, 256);
 
         let saved = loaded.save_json().expect("save");
         assert!(saved.contains("future_plugin"));
 
         let clamped =
-            AppSettings::load_json(r#"{"video":{"index_cache_max_mb":1}}"#).expect("clamp");
+            AppSettings::load_json(r#"{"video":{"index_cache_max_mb":1,"frame_cache_max_mb":8}}"#)
+                .expect("clamp");
         assert_eq!(clamped.video.index_cache_max_mb, 128);
+        assert_eq!(clamped.video.frame_cache_max_mb, 32);
+        let clamped_hi =
+            AppSettings::load_json(r#"{"video":{"frame_cache_max_mb":99999}}"#).expect("clamp hi");
+        assert_eq!(clamped_hi.video.frame_cache_max_mb, 4096);
 
         let hits = Rc::new(Cell::new(0u32));
         let hits_clone = Rc::clone(&hits);
@@ -2016,6 +2038,8 @@ mod tests {
         full.video.detached_video_h = 720;
         full.video.idle_preindex_siblings = true;
         full.video.index_cache_max_mb = 4096;
+        full.video.scene_detection = true;
+        full.video.frame_cache_max_mb = 512;
         full.timing.default_duration_ms = 3500;
         full.timing.enable_lead_in = false;
         full.timing.enable_lead_out = false;

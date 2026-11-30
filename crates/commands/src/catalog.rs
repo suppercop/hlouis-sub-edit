@@ -1181,4 +1181,23 @@ pub const COMMANDS: &[CommandMeta] = &[
         "cmd-audio-equalizer-help",
         "hlouis/audio_eq",
     ),
+    // Wave 2 — T & H additions
+    cmd(
+        "video/scene_detection/toggle",
+        "cmd-video-scene-detection-toggle",
+        "cmd-video-scene-detection-toggle-help",
+        "hlouis/scene-detect",
+    ),
+    cmd(
+        "video/align",
+        "cmd-video-align",
+        "cmd-video-align-help",
+        "dialog_align.cpp",
+    ),
+    cmd(
+        "timing/jump_to_next_speech",
+        "cmd-timing-jump-to-next-speech",
+        "cmd-timing-jump-to-next-speech-help",
+        "hlouis/quick_timing",
+    ),
 ];

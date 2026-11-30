@@ -770,6 +770,14 @@ fn parse_video(sc: &mut Scanner<'_>, dst: &mut VideoPrefs) -> Option<()> {
                 mark_seen(&mut seen, 11)?;
                 dst.index_cache_max_mb = s.u64_val()?;
             }
+            "scene_detection" => {
+                mark_seen(&mut seen, 12)?;
+                dst.scene_detection = s.bool_val()?;
+            }
+            "frame_cache_max_mb" => {
+                mark_seen(&mut seen, 13)?;
+                dst.frame_cache_max_mb = s.u64_val()?;
+            }
             _ => return None,
         }
         Some(())
@@ -1167,6 +1175,8 @@ fn empty_strings_default() -> AppSettings {
             detached_video_h: 480,
             idle_preindex_siblings: false,
             index_cache_max_mb: 2048,
+            scene_detection: false,
+            frame_cache_max_mb: 256,
         },
         timing: TimingPrefs::default(),
         autosave: AutosavePrefs::default(),
@@ -1497,6 +1507,14 @@ fn try_parse_canonical(json: &str) -> Option<AppSettings> {
         return None;
     }
     out.video.index_cache_max_mb = s.u64_val()?;
+    if !s.comma_key_colon(br#""scene_detection""#) {
+        return None;
+    }
+    out.video.scene_detection = s.bool_val()?;
+    if !s.comma_key_colon(br#""frame_cache_max_mb""#) {
+        return None;
+    }
+    out.video.frame_cache_max_mb = s.u64_val()?;
     if !s.eat(b'}') {
         return None;
     }

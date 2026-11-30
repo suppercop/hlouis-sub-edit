@@ -272,3 +272,6 @@ dlg-eq-delete-profile = Xóa hồ sơ
 dlg-eq-reset-flat = Đặt về phẳng (Flat)
 dlg-eq-headroom = Bù biên độ tự động: { $db } dB
 dlg-eq-band-db = { $db } dB
+grid-ctx-jump-next-speech = Nhảy tới đoạn thoại kế tiếp
+cmd-timing-jump-to-next-speech = Nhảy tới đoạn thoại kế tiếp
+cmd-timing-jump-to-next-speech-help = Di chuyển khung âm thanh và con trỏ phát tới đoạn thoại tiếp theo sau dòng trước và chọn sẵn mốc thời gian

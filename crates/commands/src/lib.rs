@@ -727,6 +727,12 @@ const DEFAULT_HOTKEYS: &[(HotkeyContext, KeyChord, &str)] = &[
         KeyChord::from_code(KeyChord::CTRL, b'0' as u16),
         "playback/speed_reset",
     ),
+    // Wave 2 — H additions
+    (
+        HotkeyContext::SubtitleGrid,
+        KeyChord::from_code(KeyChord::CTRL | KeyChord::ALT, b'J' as u16),
+        "timing/jump_to_next_speech",
+    ),
 ];
 
 #[inline]
@@ -1131,6 +1137,7 @@ pub fn default_menus() -> Vec<MenuGroup> {
                 MenuItem::Command("time/snap/scene"),
                 MenuItem::Command("time/continuous/start"),
                 MenuItem::Command("time/continuous/end"),
+                MenuItem::Command("timing/jump_to_next_speech"),
             ],
         },
         MenuGroup {

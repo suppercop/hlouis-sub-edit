@@ -272,3 +272,6 @@ dlg-eq-delete-profile = Delete Profile
 dlg-eq-reset-flat = Reset to Flat
 dlg-eq-headroom = Auto Headroom: { $db } dB
 dlg-eq-band-db = { $db } dB
+grid-ctx-jump-next-speech = Jump to next speech
+cmd-timing-jump-to-next-speech = Jump to Next Speech
+cmd-timing-jump-to-next-speech-help = Jump audio view and playhead to the next speech span after the previous line and pre-select its snapped boundaries
