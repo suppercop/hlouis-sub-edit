@@ -920,6 +920,11 @@ impl EditorApp {
                     self.notify_error(format!("Karaoke commit failed: {e}"));
                 }
             }
+            AudioPanelAction::Revert => {
+                self.shell.audio.active_selection = self.shell.dialogue_timing.selection_ms();
+                self.shell.audio.start_snapped_keyframe_ms = None;
+                self.shell.audio.end_snapped_keyframe_ms = None;
+            }
         }
     }
 
@@ -1105,6 +1110,20 @@ impl EditorApp {
             "app/exit" => {
                 if self.request_close() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            "timing/jump_to_next_speech" => {
+                if let Some(segs) = self.vad_cache.segments()
+                    && self.shell.audio.vad_segments != segs
+                {
+                    self.shell.audio.vad_segments = segs.to_vec();
+                }
+                self.stop_playback();
+                if self.shell.quick_timing_jump_to_next_speech() {
+                    self.transport.last_active_line = self.shell.doc.active_line();
+                    self.notify_status("Jumped to next speech");
+                } else {
+                    self.notify_status("No speech segment found after previous line");
                 }
             }
             other => {

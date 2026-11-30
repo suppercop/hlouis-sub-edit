@@ -9,6 +9,7 @@ pub(super) struct Job {
     pub spec: SpectrumViewportSpec,
     pub reader: TilePcmReader,
     pub lut: ColorLut,
+    pub cutoff_hz: f32,
     pub calibrate: bool,
 }
 
@@ -135,6 +136,7 @@ fn run(
         if job.calibrate {
             renderer.reset_calibration();
         }
+        renderer.set_cutoff_hz(job.cutoff_hz);
         pcm.clear();
         let mut pcm_start = 0usize;
         renderer.render_columns_range_with(
@@ -187,6 +189,7 @@ mod tests {
             sample_rate,
             spectrum_mode: true,
             freq_scale: SpectrumFreqScale::Linear,
+            cutoff_hz_bits: 0.0_f32.to_bits(),
             v_zoom_bits: 1.0_f32.to_bits(),
             ms_per_px_bits: 10.0_f64.to_bits(),
             palette_rev: 1,
@@ -235,6 +238,7 @@ mod tests {
                 spec: zero_spec,
                 reader: Arc::clone(&reader),
                 lut: dummy_lut(),
+                cutoff_hz: 0.0,
                 calibrate: true,
             },
             &ctx,
@@ -253,6 +257,7 @@ mod tests {
                 spec: overflow_spec,
                 reader,
                 lut: dummy_lut(),
+                cutoff_hz: 0.0,
                 calibrate: true,
             },
             &ctx,
@@ -284,6 +289,7 @@ mod tests {
                 spec,
                 reader: panicking_reader,
                 lut: dummy_lut(),
+                cutoff_hz: 0.0,
                 calibrate: true,
             },
             &ctx,
@@ -294,11 +300,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_possible_wrap,
-        clippy::cast_precision_loss
-    )]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     fn zero_sample_rate_job_clears_previous_pixels() {
         let ctx = egui::Context::default();
         let mut worker = SpectrumWorker::default();
@@ -326,6 +328,7 @@ mod tests {
                 },
                 reader: Arc::clone(&loud_reader),
                 lut: lut.clone(),
+                cutoff_hz: 0.0,
                 calibrate: true,
             },
             &ctx,
@@ -348,6 +351,7 @@ mod tests {
                 },
                 reader: loud_reader,
                 lut,
+                cutoff_hz: 0.0,
                 calibrate: false,
             },
             &ctx,

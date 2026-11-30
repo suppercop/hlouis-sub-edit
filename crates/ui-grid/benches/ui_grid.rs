@@ -80,6 +80,17 @@ fn bench_ui_grid(c: &mut Criterion) {
             black_box(out.shapes.len());
         });
     });
+
+    // Quick-filter scan over 200k rows with fresh state.
+    let mut filter_state = SubtitleGridState::default();
+    filter_state.sync_from_script(&script);
+    "dialogue line #123".clone_into(&mut filter_state.filter.text);
+    c.bench_function("ui_grid_quick_filter_200k", |b| {
+        b.iter(|| {
+            filter_state.apply_quick_filter(black_box(&script));
+            black_box(filter_state.model.visible_row_count());
+        });
+    });
 }
 
 criterion_group!(benches, bench_ui_grid);

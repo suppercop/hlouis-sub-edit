@@ -81,21 +81,31 @@ impl PcmSample for i16 {
     }
 }
 
-struct FftPlan {
-    n: usize,
+/// Real-to-complex FFT plan using the standard half-size `N/2` complex FFT packing trick:
+/// packs `x[0..N]` into `c[k] = x[2k] + i * x[2k+1]`, executes an `N/2`-point complex FFT,
+/// and unpacks bins `1..N/2` into real/imag spectra in `O(N)`.
+struct RealFftPlan {
+    half_n: usize,
     swap_pairs: Vec<(usize, usize)>,
-    /// Packed twiddles for each stage: stage `s` (half = `1 << s`) uses `half` pairs.
-    twiddles: Vec<(f32, f32)>,
+    /// Stage twiddles for the `half_n`-point complex FFT (split into separate re/im slices for
+    /// contiguous SIMD loads).
+    stage_tw_re: Vec<f32>,
+    stage_tw_im: Vec<f32>,
+    /// Unpack twiddles `cos(-2*pi*k/N)` and `sin(-2*pi*k/N)` for `k in 0..half_n`.
+    unpack_cos: Vec<f32>,
+    unpack_sin: Vec<f32>,
 }
 
-impl FftPlan {
+impl RealFftPlan {
     #[allow(clippy::cast_precision_loss)]
     fn new(n: usize) -> Self {
-        debug_assert!(n.is_power_of_two() && n >= 2);
-        let mut swap_pairs = Vec::with_capacity(n / 2);
+        debug_assert!(n.is_power_of_two() && n >= 4);
+        let half_n = n / 2;
+
+        let mut swap_pairs = Vec::with_capacity(half_n / 2);
         let mut j = 0usize;
-        for i in 1..n {
-            let mut bit = n >> 1;
+        for i in 1..half_n {
+            let mut bit = half_n >> 1;
             while j & bit != 0 {
                 j ^= bit;
                 bit >>= 1;
@@ -106,56 +116,148 @@ impl FftPlan {
             }
         }
 
-        let mut twiddles = Vec::with_capacity(n - 1);
+        let mut stage_tw_re = Vec::with_capacity(half_n.saturating_sub(1));
+        let mut stage_tw_im = Vec::with_capacity(half_n.saturating_sub(1));
         let mut len = 2usize;
-        while len <= n {
+        while len <= half_n {
             let half = len / 2;
             let step = -2.0 * PI / len as f32;
             for k in 0..half {
-                let angle = step * k as f32;
-                twiddles.push((angle.cos(), angle.sin()));
+                let (s, c) = (step * k as f32).sin_cos();
+                stage_tw_re.push(c);
+                stage_tw_im.push(s);
             }
             len <<= 1;
         }
 
+        let mut unpack_cos = Vec::with_capacity(half_n);
+        let mut unpack_sin = Vec::with_capacity(half_n);
+        let unpack_step = -2.0 * PI / n as f32;
+        for k in 0..half_n {
+            let (s, c) = (unpack_step * k as f32).sin_cos();
+            unpack_cos.push(c);
+            unpack_sin.push(s);
+        }
+
         Self {
-            n,
+            half_n,
             swap_pairs,
-            twiddles,
+            stage_tw_re,
+            stage_tw_im,
+            unpack_cos,
+            unpack_sin,
         }
     }
 
+    /// Executes the `half_n`-point complex FFT in place on `re[..half_n]`, `im[..half_n]`.
     #[inline]
-    fn execute(&self, re: &mut [f32], im: &mut [f32]) {
+    fn execute_half(&self, re: &mut [f32], im: &mut [f32]) {
+        let half_n = self.half_n;
+        let re = &mut re[..half_n];
+        let im = &mut im[..half_n];
+
         for &(i, j) in &self.swap_pairs {
             re.swap(i, j);
             im.swap(i, j);
         }
 
-        let mut tw_offset = 0usize;
-        let mut len = 2usize;
-        while len <= self.n {
+        // Stage 1 (len = 2, half = 1, w = (1, 0)): simple add/sub with zero multiplies.
+        for (rc, ic) in re
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(im.as_chunks_mut::<2>().0.iter_mut())
+        {
+            let u_r = rc[0];
+            let v_r = rc[1];
+            let u_i = ic[0];
+            let v_i = ic[1];
+            rc[0] = u_r + v_r;
+            rc[1] = u_r - v_r;
+            ic[0] = u_i + v_i;
+            ic[1] = u_i - v_i;
+        }
+
+        let mut tw_offset = 1usize;
+        let mut len = 4usize;
+        while len <= half_n {
             let half = len / 2;
-            let stage_tw = &self.twiddles[tw_offset..tw_offset + half];
-            let mut i = 0usize;
-            while i < self.n {
-                for (k, &(w_re, w_im)) in stage_tw.iter().enumerate() {
-                    let u_re = re[i + k];
-                    let u_im = im[i + k];
-                    let v_re = re[i + k + half];
-                    let v_im = im[i + k + half];
-                    let t_re = v_re * w_re - v_im * w_im;
-                    let t_im = v_re * w_im + v_im * w_re;
-                    re[i + k] = u_re + t_re;
-                    im[i + k] = u_im + t_im;
-                    re[i + k + half] = u_re - t_re;
-                    im[i + k + half] = u_im - t_im;
+            let tw_re = &self.stage_tw_re[tw_offset..tw_offset + half];
+            let tw_im = &self.stage_tw_im[tw_offset..tw_offset + half];
+
+            for (rc, ic) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
+                let (r_lo, r_hi) = rc.split_at_mut(half);
+                let (i_lo, i_hi) = ic.split_at_mut(half);
+                for k in 0..half {
+                    let wr = tw_re[k];
+                    let wi = tw_im[k];
+                    let vr = r_hi[k];
+                    let vi = i_hi[k];
+                    let tr = vr * wr - vi * wi;
+                    let ti = vr * wi + vi * wr;
+                    let ur = r_lo[k];
+                    let ui = i_lo[k];
+                    r_lo[k] = ur + tr;
+                    i_lo[k] = ui + ti;
+                    r_hi[k] = ur - tr;
+                    i_hi[k] = ui - ti;
                 }
-                i += len;
             }
             tw_offset += half;
             len <<= 1;
         }
+    }
+
+    /// Computes Wiener entropy (spectral flatness) directly from the `half_n`-point packed FFT
+    /// output across speech-band bins `bin_lo..bin_hi` (`1 <= bin_lo < bin_hi <= half_n`).
+    #[inline]
+    #[allow(clippy::cast_precision_loss)]
+    fn spectral_flatness_from_half(
+        &self,
+        re: &[f32],
+        im: &[f32],
+        bin_lo: usize,
+        bin_hi: usize,
+    ) -> f32 {
+        let half_n = self.half_n;
+        let hi = bin_hi.min(half_n);
+        let lo = bin_lo.clamp(1, hi);
+        let count = hi.saturating_sub(lo);
+        if count == 0 {
+            return 1.0;
+        }
+        let mut sum = 0.0f32;
+        let mut log2_sum = 0.0f32;
+        for k in lo..hi {
+            let mk = half_n - k;
+            let z_r = re[k];
+            let z_i = im[k];
+            let mirror_r = re[mk];
+            let mirror_i = im[mk];
+
+            // Even part E[k] = 0.5 * (Z[k] + conj(Z[half_n - k]))
+            // Odd  part O[k] = -0.5i * (Z[k] - conj(Z[half_n - k]))
+            let e_r = f32::midpoint(z_r, mirror_r);
+            let e_i = 0.5 * (z_i - mirror_i);
+            let o_r = f32::midpoint(z_i, mirror_i);
+            let o_i = 0.5 * (mirror_r - z_r);
+
+            let wr = self.unpack_cos[k];
+            let wi = self.unpack_sin[k];
+            let x_r = e_r + (o_r * wr - o_i * wi);
+            let x_i = e_i + (o_r * wi + o_i * wr);
+
+            let p = (x_r * x_r + x_i * x_i).max(1e-18);
+            sum += p;
+            log2_sum += fast_log2_f32(p);
+        }
+        let inv_count = 1.0 / count as f32;
+        let arith = sum * inv_count;
+        if arith <= 1e-18 {
+            return 1.0;
+        }
+        let geom = (log2_sum * inv_count).exp2();
+        (geom / arith).clamp(0.0, 1.0)
     }
 }
 
@@ -191,6 +293,9 @@ fn detect_speech_segments_impl<S: PcmSample>(
     sample_rate: u32,
     cfg: VadConfig,
 ) -> Vec<SpeechSegment> {
+    // 10 * log10(2) converts log2(mean_sq) directly to 20 * log10(rms).
+    const DB_PER_LOG2_POWER: f32 = 10.0 * std::f32::consts::LOG10_2;
+
     if samples.is_empty() || sample_rate < 200 {
         return Vec::new();
     }
@@ -203,24 +308,22 @@ fn detect_speech_segments_impl<S: PcmSample>(
     }
 
     let num_frames = (samples.len() - fft_len) / hop + 1;
+    let half_n = fft_len / 2;
     let window: Vec<f32> = (0..fft_len)
         .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / (fft_len - 1) as f32).cos()))
         .collect();
 
     // Speech band bin indices: 100 Hz .. 4000 Hz.
     let hz_per_bin = sample_rate as f32 / fft_len as f32;
-    let half_bins = fft_len / 2;
-    let bin_lo =
-        ((100.0 / hz_per_bin).floor() as usize).clamp(1, half_bins.saturating_sub(1).max(1));
-    let bin_hi =
-        ((4_000.0 / hz_per_bin).ceil() as usize).clamp((bin_lo + 1).min(half_bins), half_bins);
+    let bin_lo = ((100.0 / hz_per_bin).floor() as usize).clamp(1, half_n.saturating_sub(1).max(1));
+    let bin_hi = ((4_000.0 / hz_per_bin).ceil() as usize).clamp((bin_lo + 1).min(half_n), half_n);
 
-    let plan = FftPlan::new(fft_len);
+    let plan = RealFftPlan::new(fft_len);
     let mut energies_db = Vec::with_capacity(num_frames);
     let mut flatnesses = Vec::with_capacity(num_frames);
     let mut zcrs = Vec::with_capacity(num_frames);
-    let mut re = vec![0.0f32; fft_len];
-    let mut im = vec![0.0f32; fft_len];
+    let mut re = vec![0.0f32; half_n];
+    let mut im = vec![0.0f32; half_n];
     let inv_fft_len = 1.0 / fft_len as f32;
     let inv_zcr_denom = 1.0 / (fft_len - 1) as f32;
 
@@ -230,23 +333,36 @@ fn detect_speech_segments_impl<S: PcmSample>(
 
         let mut sum_sq = 0.0f32;
         let mut crossings = 0usize;
-        let mut prev = frame[0].to_f32_sanitized();
-        for (i, &raw_x) in frame.iter().enumerate() {
-            let x = raw_x.to_f32_sanitized();
-            sum_sq += x * x;
-            if i > 0 && ((x >= 0.0) != (prev >= 0.0)) {
-                crossings += 1;
-            }
-            prev = x;
-            re[i] = x * window[i];
-            im[i] = 0.0;
+        let mut prev_pos = frame[0].to_f32_sanitized() >= 0.0;
+
+        // Pack even samples into `re[k]` and odd samples into `im[k]` for the half-size real FFT.
+        for k in 0..half_n {
+            let idx = k * 2;
+            let x0 = frame[idx].to_f32_sanitized();
+            let x1 = frame[idx + 1].to_f32_sanitized();
+            sum_sq += x0 * x0 + x1 * x1;
+
+            let p0 = x0 >= 0.0;
+            let p1 = x1 >= 0.0;
+            crossings += usize::from(p0 != prev_pos) + usize::from(p1 != p0);
+            prev_pos = p1;
+
+            re[k] = x0 * window[idx];
+            im[k] = x1 * window[idx + 1];
         }
-        let rms = (sum_sq * inv_fft_len).sqrt();
-        let db = 20.0 * rms.max(1e-6).log10();
+
+        let mean_sq = (sum_sq * inv_fft_len).max(1e-12);
+        let db = fast_log2_f32(mean_sq) * DB_PER_LOG2_POWER;
         let zcr = crossings as f32 * inv_zcr_denom;
 
-        plan.execute(&mut re, &mut im);
-        let flatness = spectral_flatness(&re, &im, bin_lo, bin_hi);
+        // Frames below `min_energy_db` can never pass either speech or loose hangover thresholds,
+        // so skip the FFT and spectral flatness computation on silent frames.
+        let flatness = if db < cfg.min_energy_db || zcr > cfg.max_zcr {
+            1.0
+        } else {
+            plan.execute_half(&mut re, &mut im);
+            plan.spectral_flatness_from_half(&re, &im, bin_lo, bin_hi)
+        };
 
         energies_db.push(db);
         flatnesses.push(flatness);
@@ -397,31 +513,6 @@ fn fast_log2_f32(x: f32) -> f32 {
     let log2_m = -1.741_793_9
         + (2.821_202_6 + (-1.469_956_8 + (0.447_179_55 - 0.056_570_85 * m) * m) * m) * m;
     exp as f32 + log2_m
-}
-
-/// Computes Wiener entropy (spectral flatness = geometric mean / arithmetic mean) across
-/// frequency bins `bin_lo..bin_hi`. Returns a value in `[0.0, 1.0]`.
-#[inline]
-#[allow(clippy::cast_precision_loss)]
-fn spectral_flatness(re: &[f32], im: &[f32], bin_lo: usize, bin_hi: usize) -> f32 {
-    let count = bin_hi.saturating_sub(bin_lo);
-    if count == 0 {
-        return 1.0;
-    }
-    let mut sum = 0.0f32;
-    let mut log2_sum = 0.0f32;
-    for k in bin_lo..bin_hi {
-        let p = (re[k] * re[k] + im[k] * im[k]).max(1e-18);
-        sum += p;
-        log2_sum += fast_log2_f32(p);
-    }
-    let inv_count = 1.0 / count as f32;
-    let arith = sum * inv_count;
-    if arith <= 1e-18 {
-        return 1.0;
-    }
-    let geom = (log2_sum * inv_count).exp2();
-    (geom / arith).clamp(0.0, 1.0)
 }
 
 type VadResultMsg = (u64, String, VadConfig, Vec<SpeechSegment>);

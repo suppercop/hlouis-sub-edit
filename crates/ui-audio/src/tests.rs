@@ -1,0 +1,1181 @@
+use super::*;
+use ass_core::{AssEvent, AssTime, ScriptFile};
+use egui_kittest::Harness;
+use i18n_catalog::Locale;
+use keyframes::Timecodes;
+use theme::ThemeSpec;
+use timing_controller::{SnapIndex, SpeechSegment, TimingControllerConfig};
+
+struct SineProvider;
+impl AudioColumnProvider for SineProvider {
+    fn duration_ms(&self) -> i64 {
+        120_000
+    }
+    fn query_columns_into(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        width_px: usize,
+        out: &mut Vec<PeakBucket>,
+    ) {
+        out.clear();
+        let span = (end_ms - start_ms).max(1) as f32;
+        for i in 0..width_px {
+            let t = (start_ms as f32) + span * (i as f32 / width_px.max(1) as f32);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let v = ((t * 0.02).sin().abs() * 20_000.0) as i16;
+            out.push(PeakBucket {
+                min: -v,
+                max: v,
+                rms: v.unsigned_abs(),
+            });
+        }
+    }
+}
+
+#[test]
+fn audio_panel_uploads_texture_once_and_zero_when_unchanged() {
+    let mut state = AudioPanelState::new(120_000);
+    let provider = SineProvider;
+    let markers = TimelineMarkerIndex::new(vec![1000, 3000, 5000], vec![0, 2000, 4000]);
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+    let mut inited = false;
+
+    let mut harness = Harness::builder()
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            if !inited {
+                ui.ctx().set_fonts(fonts.clone());
+                inited = true;
+            }
+            let _ = show_audio_panel(
+                ui, &mut state, &provider, &markers, None, None, &pal, 1, &cat,
+            );
+            assert_eq!(state.texture_uploads(), 1);
+        });
+    harness.run();
+    harness.step();
+}
+
+fn flatten(shape: &egui::epaint::Shape, out: &mut Vec<egui::epaint::Shape>) {
+    if let egui::epaint::Shape::Vec(v) = shape {
+        for s in v {
+            flatten(s, out);
+        }
+    } else {
+        out.push(shape.clone());
+    }
+}
+
+/// The active-line selection overlay, its start/end markers and the keyframe lines must be
+/// painted over the decoded audio in both spectrum and waveform mode.
+#[test]
+fn selection_overlay_markers_and_keyframes_are_painted_in_both_modes() {
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let markers = TimelineMarkerIndex::new(vec![58_500, 59_700, 61_000], vec![57_900, 60_800]);
+    for spectrum in [true, false] {
+        let mut state = AudioPanelState::new(120_000);
+        state.spectrum_mode = spectrum;
+        state.viewport.scroll_ms = 55_000.0;
+        state.active_selection = TimeRangeMs {
+            start_ms: 57_900,
+            end_ms: 60_800,
+        };
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 300.0))),
+            ..Default::default()
+        };
+        let mut shapes = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(raw.clone(), |ui| {
+                let _ = show_audio_panel(
+                    ui,
+                    &mut state,
+                    &SineProvider,
+                    &markers,
+                    None,
+                    None,
+                    &pal,
+                    1,
+                    &cat,
+                );
+            });
+            out.textures_delta.clear();
+            shapes.clear();
+            for cs in &out.shapes {
+                flatten(&cs.shape, &mut shapes);
+            }
+        }
+        // Initial zoom shows several seconds, not a sliver.
+        let vis = state.viewport.visible_range_ms();
+        assert!(
+            vis.end_ms - vis.start_ms >= 6_000,
+            "visible span too small: {vis:?}"
+        );
+        let sel = role_color(ColorRole::SelectionFill, &pal);
+        assert!(sel.a() >= 96, "selection overlay must be clearly visible");
+        let has_fill = shapes.iter().any(
+            |s| matches!(s, egui::epaint::Shape::Rect(r) if r.fill == sel && r.rect.width() > 20.0),
+        );
+        assert!(
+            has_fill,
+            "selection overlay not painted (spectrum={spectrum})"
+        );
+        let line_colours: Vec<egui::Color32> = shapes
+            .iter()
+            .filter_map(|s| match s {
+                egui::epaint::Shape::LineSegment { stroke, .. } => Some(stroke.color),
+                _ => None,
+            })
+            .collect();
+        // Bright pink keyframe lines (theme-independent so they stay visible over any audio).
+        let key = Color32::from_rgb(196, 68, 228);
+        assert!(
+            line_colours.iter().filter(|&&c| c == key).count() >= 2,
+            "keyframe lines not painted (spectrum={spectrum})"
+        );
+        for c in [
+            Color32::from_rgb(238, 72, 72),
+            Color32::from_rgb(64, 148, 255),
+        ] {
+            assert!(
+                line_colours.contains(&c),
+                "selection start/end marker {c:?} missing (spectrum={spectrum})"
+            );
+        }
+    }
+}
+
+/// Regression: the cached ruler labels must never survive a font-atlas rebuild.
+#[test]
+fn ruler_galleys_are_fresh_after_atlas_rebuild() {
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let markers = TimelineMarkerIndex::new(vec![], vec![]);
+    let mut state = AudioPanelState::new(120_000);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 300.0))),
+        ..Default::default()
+    };
+    let mut frame = |ctx: &egui::Context| {
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            let _ = show_audio_panel(
+                ui,
+                &mut state,
+                &SineProvider,
+                &markers,
+                None,
+                None,
+                &pal,
+                1,
+                &cat,
+            );
+        });
+        out.textures_delta.clear();
+        let labels = ui_theme::galley_check::text_galleys(&out.shapes)
+            .iter()
+            .filter(|g| g.job.text.starts_with("0:00:"))
+            .count();
+        assert!(labels > 0, "ruler label missing");
+        ui_theme::galley_check::count_stale(ctx, &out.shapes)
+    };
+    assert_eq!(frame(&ctx), 0);
+    assert_eq!(frame(&ctx), 0);
+    ctx.set_pixels_per_point(1.5);
+    assert_eq!(frame(&ctx), 0);
+    ctx.set_fonts(egui::FontDefinitions::default());
+    assert_eq!(frame(&ctx), 0);
+    assert_eq!(frame(&ctx), 0);
+}
+
+struct SpeechLikePcmProvider {
+    samples: Vec<i16>,
+    sr: u32,
+}
+impl SpeechLikePcmProvider {
+    fn new(duration_ms: i64, sr: u32) -> Self {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let len = ((duration_ms.max(100) as u64 * u64::from(sr)) / 1_000) as usize;
+        let mut samples = Vec::with_capacity(len);
+        let mut rng = 0x1234_5678u32;
+        for i in 0..len {
+            rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let noise = ((rng >> 16) as f32 / 32_768.0 - 1.0) * 0.015;
+            let t = i as f32 / sr as f32;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let env = if ((t * 2.5) as usize).is_multiple_of(3) {
+                0.05
+            } else {
+                0.65
+            };
+            let s = noise
+                + env
+                    * (0.5 * (std::f32::consts::TAU * 175.0 * t).sin()
+                        + 0.3 * (std::f32::consts::TAU * 720.0 * t).sin()
+                        + 0.2 * (std::f32::consts::TAU * 2_200.0 * t).sin());
+            #[allow(clippy::cast_possible_truncation)]
+            samples.push((s.clamp(-1.0, 1.0) * 30_000.0) as i16);
+        }
+        Self { samples, sr }
+    }
+}
+impl AudioColumnProvider for SpeechLikePcmProvider {
+    fn duration_ms(&self) -> i64 {
+        #[allow(clippy::cast_possible_wrap)]
+        let n = self.samples.len() as i64;
+        (n * 1_000) / i64::from(self.sr.max(1))
+    }
+    fn sample_rate(&self) -> u32 {
+        self.sr
+    }
+    fn read_mono_i16(&self, start_sample: usize, count: usize, out: &mut Vec<i16>) {
+        out.clear();
+        if start_sample >= self.samples.len() {
+            return;
+        }
+        let end = (start_sample + count).min(self.samples.len());
+        out.extend_from_slice(&self.samples[start_sample..end]);
+    }
+    fn query_columns_into(
+        &self,
+        start_ms: i64,
+        end_ms: i64,
+        width_px: usize,
+        out: &mut Vec<PeakBucket>,
+    ) {
+        out.clear();
+        let span = (end_ms - start_ms).max(1) as f64;
+        let sr_f = f64::from(self.sr);
+        let n = self.samples.len();
+        for col in 0..width_px {
+            let t0 = start_ms as f64 + (col as f64 / width_px.max(1) as f64) * span;
+            let t1 = start_ms as f64 + ((col + 1) as f64 / width_px.max(1) as f64) * span;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let s0 = ((t0.max(0.0) * sr_f) / 1_000.0) as usize;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let s1 = (((t1.max(0.0) * sr_f) / 1_000.0) as usize).max(s0 + 1);
+            if s0 >= n {
+                out.push(PeakBucket {
+                    min: 0,
+                    max: 0,
+                    rms: 0,
+                });
+                continue;
+            }
+            let mut mn = i16::MAX;
+            let mut mx = i16::MIN;
+            let mut sq = 0u64;
+            let slice = &self.samples[s0..s1.min(n)];
+            for &s in slice {
+                mn = mn.min(s);
+                mx = mx.max(s);
+                let v = i64::from(s);
+                sq = sq.saturating_add((v * v).unsigned_abs());
+            }
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let rms = ((sq as f64 / slice.len().max(1) as f64).sqrt()) as u16;
+            out.push(PeakBucket {
+                min: mn,
+                max: mx,
+                rms,
+            });
+        }
+    }
+}
+
+#[test]
+fn column_computation_counts_zero_on_idle_and_n_on_scroll() {
+    let provider = SpeechLikePcmProvider::new(30_000, 16_000);
+    let markers = TimelineMarkerIndex::new(vec![1_000, 2_500, 4_000], vec![500, 2_000]);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 200.0))),
+        ..Default::default()
+    };
+
+    let mut state = AudioPanelState::new(30_000);
+    state.viewport.ms_per_px = 5.0; // 1 px = 5 ms
+    state.spectrum_mode = true;
+
+    // Frame 1: full screen computed.
+    let mut out1 = ctx.run_ui(raw.clone(), |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            let _ = show_audio_panel(
+                ui, &mut state, &provider, &markers, None, None, &pal, 1, &cat,
+            );
+        });
+    });
+    out1.textures_delta.clear();
+    assert!(state.last_computed_columns() > 100);
+    let uploads_after_first = state.texture_uploads();
+
+    // Frame 2: idle -> 0 columns computed, 0 texture uploads.
+    let mut out2 = ctx.run_ui(raw.clone(), |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            let _ = show_audio_panel(
+                ui, &mut state, &provider, &markers, None, None, &pal, 1, &cat,
+            );
+        });
+    });
+    out2.textures_delta.clear();
+    assert_eq!(state.last_computed_columns(), 0);
+    assert_eq!(state.texture_uploads(), uploads_after_first);
+
+    // Frame 3: scroll right by exactly 12 px (60 ms at 5 ms/px) -> computes only 12 columns.
+    state.viewport.scroll_ms += 60.0;
+    let mut out3 = ctx.run_ui(raw, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            let _ = show_audio_panel(
+                ui, &mut state, &provider, &markers, None, None, &pal, 1, &cat,
+            );
+        });
+    });
+    out3.textures_delta.clear();
+    assert_eq!(state.last_computed_columns(), 12);
+}
+
+#[test]
+fn snap_inside_outside_shift_and_zoom() {
+    let mut state = AudioPanelState::new(30_000);
+    state.auto_snap_keyframes = true;
+    state.snap_to_lines = true;
+    state.snap_distance_px = 10.0;
+    state.viewport.ms_per_px = 5.0; // 10 px = 50 ms
+    let markers = TimelineMarkerIndex::new(vec![2_000, 4_000], vec![1_500, 3_000]);
+
+    // Inside 50 ms threshold -> snaps to keyframe 2000.
+    let (ms, hint) = apply_snap(2_040, false, &state, &markers);
+    assert_eq!(ms, 2_000);
+    assert_eq!(
+        hint,
+        Some(SnapHint {
+            time_ms: 2_000,
+            is_keyframe: true,
+        })
+    );
+
+    // Outside 50 ms threshold -> no snap.
+    let (ms_out, hint_out) = apply_snap(2_060, false, &state, &markers);
+    assert_eq!(ms_out, 2_060);
+    assert_eq!(hint_out, None);
+
+    // Shift held -> disables snap even inside threshold.
+    let (ms_shift, hint_shift) = apply_snap(2_005, true, &state, &markers);
+    assert_eq!(ms_shift, 2_005);
+    assert_eq!(hint_shift, None);
+
+    // Zoomed out (20 ms/px -> 10 px = 200 ms): 2_060 is now inside threshold.
+    state.viewport.ms_per_px = 20.0;
+    let (ms_z, hint_z) = apply_snap(2_060, false, &state, &markers);
+    assert_eq!(ms_z, 2_000);
+    assert!(hint_z.is_some_and(|h| h.is_keyframe));
+}
+
+#[test]
+fn audio_panel_renders_waveform_spectrum_and_snap_hint_all_themes_100_200_dpi() {
+    let provider = SpeechLikePcmProvider::new(12_000, 16_000);
+    let markers = TimelineMarkerIndex::new(vec![1_000, 2_500, 4_000], vec![500, 2_200, 3_800]);
+    let cat = Catalog::for_locale(Locale::En);
+    let themes = [
+        ThemeSpec::Light,
+        ThemeSpec::Dark,
+        ThemeSpec::EyeComfort {
+            base: theme::BaseTheme::Dark,
+            strength: 65,
+        },
+    ];
+
+    for spec in themes {
+        let pal = theme::palette(spec);
+        for ppp in [1.0f32, 2.0f32] {
+            for spectrum_mode in [false, true] {
+                let mut state = AudioPanelState::new(12_000);
+                state.spectrum_mode = spectrum_mode;
+                state.viewport.ms_per_px = 5.0;
+                state.active_selection = TimeRangeMs {
+                    start_ms: 1_000,
+                    end_ms: 2_500,
+                };
+                state.inactive_spans.push(TimeRangeMs {
+                    start_ms: 2_600,
+                    end_ms: 3_800,
+                });
+                state.dragging = Some(DragTarget::Start);
+                state.active_snap_hint = Some(SnapHint {
+                    time_ms: 1_000,
+                    is_keyframe: true,
+                });
+                let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+                let mut inited = false;
+                let mut harness = Harness::builder()
+                    .with_size(Vec2::new(720.0, 220.0))
+                    .with_pixels_per_point(ppp)
+                    .with_accessibility_check(false)
+                    .build_ui(|ui| {
+                        if !inited {
+                            ui.ctx().set_fonts(fonts.clone());
+                            inited = true;
+                        }
+                        let _ = show_audio_panel(
+                            ui, &mut state, &provider, &markers, None, None, &pal, 1, &cat,
+                        );
+                    });
+                harness.run();
+            }
+        }
+    }
+}
+
+#[test]
+fn shift_wheel_zooms_vertical_and_freq_scale_re_renders_spectrum() {
+    let mut state = AudioPanelState::new(30_000);
+    state.spectrum_mode = true;
+    state.spectrum_freq_scale = SpectrumFreqScale::Linear;
+    let provider = SpeechLikePcmProvider::new(30_000, 16_000);
+    let markers = TimelineMarkerIndex::new(vec![], vec![]);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let start_v = state.v_zoom;
+    let start_h = state.h_zoom;
+    let start_scroll = state.viewport.scroll_ms;
+
+    // Frame 1: renders initial spectrum and establishes hover rect.
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 200.0))),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            let _ = show_audio_panel(
+                ui, &mut state, &provider, &markers, None, None, &pal, 1, &cat,
+            );
+        });
+    });
+    out.textures_delta.clear();
+    let uploads_1 = state.texture_uploads();
+
+    // Hover waveform and send Shift+wheel up -> v_zoom increases, h_zoom/scroll unchanged.
+    let mut raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 200.0))),
+        ..Default::default()
+    };
+    raw.events
+        .push(egui::Event::PointerMoved(Pos2::new(200.0, 80.0)));
+    raw.events.push(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: Vec2::new(0.0, 24.0),
+        modifiers: egui::Modifiers::SHIFT,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+    });
+    let mut out = ctx.run_ui(raw, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            let _ = show_audio_panel(
+                ui, &mut state, &provider, &markers, None, None, &pal, 1, &cat,
+            );
+        });
+    });
+    out.textures_delta.clear();
+    assert!(
+        state.v_zoom > start_v,
+        "expected Shift+wheel to raise v_zoom (was {start_v}, now {})",
+        state.v_zoom
+    );
+    assert!((state.h_zoom - start_h).abs() < f32::EPSILON);
+    assert!((state.viewport.scroll_ms - start_scroll).abs() < 1e-6);
+
+    // Switching frequency scale triggers a fresh spectrum render.
+    let uploads_before_scale = state.texture_uploads();
+    state.spectrum_freq_scale = SpectrumFreqScale::Mel;
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 200.0))),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            let _ = show_audio_panel(
+                ui, &mut state, &provider, &markers, None, None, &pal, 1, &cat,
+            );
+        });
+    });
+    out.textures_delta.clear();
+    assert!(state.texture_uploads() > uploads_before_scale && uploads_before_scale >= uploads_1);
+}
+
+#[test]
+fn waveform_jump_reuses_cached_peak_tiles() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingProvider {
+        calls: AtomicUsize,
+    }
+    impl AudioColumnProvider for CountingProvider {
+        fn duration_ms(&self) -> i64 {
+            120_000
+        }
+        fn query_columns_into(
+            &self,
+            start_ms: i64,
+            end_ms: i64,
+            width_px: usize,
+            out: &mut Vec<PeakBucket>,
+        ) {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            out.clear();
+            let span = (end_ms - start_ms).max(1) as f64;
+            for x in 0..width_px {
+                let t = start_ms as f64 + (x as f64 / width_px.max(1) as f64) * span;
+                #[allow(clippy::cast_possible_truncation)]
+                let amp = ((t / 25.0).sin() * 12_000.0) as i16;
+                out.push(PeakBucket {
+                    min: -amp.abs(),
+                    max: amp.abs(),
+                    rms: amp.unsigned_abs() / 2,
+                });
+            }
+        }
+    }
+
+    let mut state = AudioPanelState::new(120_000);
+    state.spectrum_mode = false;
+    state.viewport.ms_per_px = 5.0;
+    let provider = CountingProvider {
+        calls: AtomicUsize::new(0),
+    };
+    let markers = TimelineMarkerIndex::default();
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 200.0))),
+        ..Default::default()
+    };
+
+    let mut render_at = |scroll_ms: f64| {
+        state.viewport.scroll_ms = scroll_ms;
+        state.viewport.target_scroll_ms = scroll_ms;
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = show_audio_panel(
+                    ui, &mut state, &provider, &markers, None, None, &pal, 1, &cat,
+                );
+            });
+        });
+        out.textures_delta.clear();
+    };
+
+    render_at(1_000.0);
+    render_at(40_000.0);
+    let calls_after_two_jumps = provider.calls.load(Ordering::Relaxed);
+    assert!(calls_after_two_jumps > 0);
+
+    // Jump back to 1_000 ms and 40_000 ms: every tile is cached -> 0 new provider queries!
+    render_at(1_000.0);
+    render_at(40_000.0);
+    assert_eq!(
+        provider.calls.load(Ordering::Relaxed),
+        calls_after_two_jumps
+    );
+}
+
+struct DynamicSpectrumProvider {
+    sample_rate: std::sync::atomic::AtomicU32,
+    has_background: std::sync::atomic::AtomicBool,
+    reader: TilePcmReader,
+}
+
+impl AudioColumnProvider for DynamicSpectrumProvider {
+    fn duration_ms(&self) -> i64 {
+        10_000
+    }
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn query_columns_into(
+        &self,
+        _start_ms: i64,
+        _end_ms: i64,
+        width_px: usize,
+        out: &mut Vec<PeakBucket>,
+    ) {
+        out.clear();
+        out.resize(
+            width_px,
+            PeakBucket {
+                min: 0,
+                max: 0,
+                rms: 0,
+            },
+        );
+    }
+    fn read_mono_i16(&self, _start_sample: usize, count: usize, out: &mut Vec<i16>) {
+        out.clear();
+        out.resize(count, 0);
+    }
+    fn background_spectrum(&self) -> Option<&TilePcmReader> {
+        self.has_background
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then_some(&self.reader)
+    }
+}
+
+#[test]
+#[allow(clippy::cast_possible_truncation)]
+fn background_spectrum_transitions_none_to_some_and_tracks_sample_rate() {
+    let reader: TilePcmReader = Arc::new(|start, count, out| {
+        out.clear();
+        out.extend((0..count).map(|i| {
+            let t = (start + i) as f32 * 0.12;
+            (t.sin() * 18_000.0) as i16
+        }));
+    });
+    let provider = DynamicSpectrumProvider {
+        sample_rate: std::sync::atomic::AtomicU32::new(48_000),
+        has_background: std::sync::atomic::AtomicBool::new(false),
+        reader,
+    };
+    let mut state = AudioPanelState::new(10_000);
+    state.spectrum_mode = true;
+    let markers = TimelineMarkerIndex::new(vec![], vec![]);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 200.0))),
+        ..Default::default()
+    };
+
+    let step = |st: &mut AudioPanelState| {
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = show_audio_panel(ui, st, &provider, &markers, None, None, &pal, 1, &cat);
+            });
+        });
+        out.textures_delta.clear();
+    };
+
+    // Frame 1: background_spectrum() is None -> synchronous path caches key.
+    step(&mut state);
+    let uploads_sync = state.texture_uploads();
+    assert!(uploads_sync >= 1);
+
+    // Flip background_spectrum() to Some for the exact same viewport key.
+    provider
+        .has_background
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while state.texture_uploads() == uploads_sync && std::time::Instant::now() < deadline {
+        step(&mut state);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let uploads_bg = state.texture_uploads();
+    assert!(
+        uploads_bg > uploads_sync,
+        "background spectrum never uploaded after None -> Some transition"
+    );
+    assert!(!state.needs_spectrum_calibration);
+
+    // Invalidate texture -> re-enables calibration.
+    state.invalidate_texture();
+    assert!(state.needs_spectrum_calibration);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while state.texture_uploads() == uploads_bg && std::time::Instant::now() < deadline {
+        step(&mut state);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let uploads_recal = state.texture_uploads();
+    assert!(uploads_recal > uploads_bg);
+    assert!(!state.needs_spectrum_calibration);
+
+    // Changing sample_rate at the same viewport must miss TextureCacheKey and re-upload.
+    provider
+        .sample_rate
+        .store(44_100, std::sync::atomic::Ordering::Relaxed);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while state.texture_uploads() == uploads_recal && std::time::Instant::now() < deadline {
+        step(&mut state);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        state.texture_uploads() > uploads_recal,
+        "sample_rate change did not trigger a new spectrum upload"
+    );
+}
+
+fn sample_script_and_event() -> (ScriptFile, AssEvent) {
+    let text = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Hello world\nDialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,Second line\n";
+    let script = ass_core::parse_ass(text).value;
+    let ev = script
+        .events_section()
+        .and_then(|s| s.get_event(0))
+        .cloned()
+        .expect("dialogue event 0");
+    (script, ev)
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn timing_controller_drag_keyframe_midpoint_snap_commit_and_escape_revert() {
+    let (script, ev) = sample_script_and_event();
+    let timecodes = Timecodes::from_cfr(24_000, 1_001).expect("cfr timecodes");
+    // Keyframe at frame 48 (~2002 ms start midpoint) and frame 84 (~3503 ms end midpoint).
+    let kf_frames = [48u32, 84u32];
+    let snap_index = SnapIndex::build_with_timecodes(&script, &kf_frames, &timecodes);
+    let expected_kf_start = snap_index
+        .nearest_keyframe_start(2_000, 100)
+        .expect("kf start midpoint");
+    let expected_kf_end = snap_index
+        .nearest_keyframe_end(3_500, 100)
+        .expect("kf end midpoint");
+
+    let mut tc = DialogueTimingController::new(TimingControllerConfig::default(), 30_000);
+    tc.select_line(0, &ev);
+    tc.set_video_frame(60, &timecodes);
+
+    let mut state = AudioPanelState::new(30_000);
+    state.spectrum_mode = false;
+    state.viewport.ms_per_px = 10.0; // 1 px = 10 ms
+    state.viewport.scroll_ms = 0.0;
+    state.snap_distance_px = 12.0; // 120 ms snap threshold
+    state.active_selection = tc.selection_ms();
+    state.vad_segments = vec![SpeechSegment {
+        start_ms: 800,
+        end_ms: 2_800,
+    }];
+
+    let markers = TimelineMarkerIndex::new(
+        vec![expected_kf_start, expected_kf_end],
+        vec![1_000, 3_000, 4_000, 6_000],
+    );
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 220.0));
+
+    let run_frame = |raw: egui::RawInput,
+                     st: &mut AudioPanelState,
+                     controller: &mut DialogueTimingController|
+     -> (Option<AudioPanelAction>, Vec<egui::epaint::Shape>) {
+        let mut act = None;
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    act = show_audio_panel_with_snap(
+                        ui,
+                        st,
+                        &SineProvider,
+                        &markers,
+                        Some(&snap_index),
+                        Some(controller),
+                        None,
+                        &pal,
+                        1,
+                        &cat,
+                    );
+                });
+        });
+        out.textures_delta.clear();
+        let mut shapes = Vec::new();
+        for cs in &out.shapes {
+            flatten(&cs.shape, &mut shapes);
+        }
+        (act, shapes)
+    };
+
+    // Frame 1: warm up layout, verify VAD bar and VideoFrameArea are painted.
+    let (_, shapes) = run_frame(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        &mut state,
+        &mut tc,
+    );
+    let vad_col = Color32::from_rgba_unmultiplied(64, 210, 152, 110);
+    assert!(
+        shapes
+            .iter()
+            .any(|s| matches!(s, egui::epaint::Shape::Rect(r) if r.fill == vad_col)),
+        "expected VAD speech bar to be painted"
+    );
+    let vfa_col = role_color(ColorRole::VideoFrameArea, &pal);
+    assert!(
+        shapes.iter().any(
+            |s| matches!(s, egui::epaint::Shape::Rect(r) if r.fill == vfa_col && r.rect.width() > 0.5)
+        ),
+        "expected VideoFrameArea from tc.video_marker() to have positive width"
+    );
+
+    // Drag Start marker from x=100 (1000 ms) to x=200 (2000 ms -> snaps to keyframe start midpoint).
+    let y_mid = 60.0;
+    let start_pos = Pos2::new(100.0, y_mid);
+    let mut down = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    down.events.push(egui::Event::PointerMoved(start_pos));
+    down.events.push(egui::Event::PointerButton {
+        pos: start_pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = run_frame(down, &mut state, &mut tc);
+
+    // Move +4 px (within 6 px hit radius, past drag threshold) to start dragging StartMarker.
+    let mut drag_init = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    drag_init
+        .events
+        .push(egui::Event::PointerMoved(Pos2::new(104.0, y_mid)));
+    let _ = run_frame(drag_init, &mut state, &mut tc);
+
+    let drag_to = Pos2::new(201.0, y_mid);
+    let mut mv = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    mv.events.push(egui::Event::PointerMoved(drag_to));
+    let (act_drag, _) = run_frame(mv, &mut state, &mut tc);
+    assert!(matches!(
+        act_drag,
+        Some(AudioPanelAction::SelectionChanged(_))
+    ));
+    assert_eq!(state.active_selection.start_ms, expected_kf_start);
+    assert_eq!(tc.selection_ms().start_ms, expected_kf_start);
+    assert_eq!(state.start_snapped_keyframe_ms, Some(expected_kf_start));
+    assert!(tc.is_dirty());
+
+    // Press Escape while dragging -> reverts to original 1000..3000 ms and clears drag.
+    let mut esc = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    esc.events.push(egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let (act_esc, _) = run_frame(esc, &mut state, &mut tc);
+    assert_eq!(act_esc, Some(AudioPanelAction::Revert));
+    assert_eq!(state.active_selection.start_ms, 1_000);
+    assert_eq!(state.active_selection.end_ms, 3_000);
+    assert!(!tc.is_dirty());
+    assert!(state.dragging.is_none());
+
+    // Release mouse button.
+    let mut up = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    up.events.push(egui::Event::PointerButton {
+        pos: drag_to,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = run_frame(up, &mut state, &mut tc);
+
+    // Now drag End marker from x=300 (3000 ms) to x=350 (3500 ms -> snaps to keyframe end midpoint).
+    let end_pos = Pos2::new(300.0, y_mid);
+    let mut down_end = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    down_end.events.push(egui::Event::PointerMoved(end_pos));
+    down_end.events.push(egui::Event::PointerButton {
+        pos: end_pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = run_frame(down_end, &mut state, &mut tc);
+
+    let mut init_end = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    init_end
+        .events
+        .push(egui::Event::PointerMoved(Pos2::new(304.0, y_mid)));
+    let _ = run_frame(init_end, &mut state, &mut tc);
+
+    let drag_end = Pos2::new(350.0, y_mid);
+    let mut mv_end = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    mv_end.events.push(egui::Event::PointerMoved(drag_end));
+    let _ = run_frame(mv_end, &mut state, &mut tc);
+    assert_eq!(state.active_selection.end_ms, expected_kf_end);
+    assert_eq!(state.end_snapped_keyframe_ms, Some(expected_kf_end));
+
+    let mut up_end = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    up_end.events.push(egui::Event::PointerButton {
+        pos: drag_end,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = run_frame(up_end, &mut state, &mut tc);
+    assert!(state.dragging.is_none());
+
+    // Commit via controller produces an EditCommand.
+    let outcome = tc.commit(&script);
+    assert!(outcome.edit_command.is_some());
+    assert!(!tc.is_dirty());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn selection_body_drag_slides_preserving_duration_and_syllable_boundary_drags() {
+    let (script, ev) = sample_script_and_event();
+    let snap_index = SnapIndex::build(&script, &[]);
+    let mut tc = DialogueTimingController::new(TimingControllerConfig::default(), 30_000);
+    tc.select_line(0, &ev);
+
+    let mut state = AudioPanelState::new(30_000);
+    state.spectrum_mode = false;
+    state.viewport.ms_per_px = 10.0;
+    state.viewport.scroll_ms = 0.0;
+    state.active_selection = tc.selection_ms(); // 1000..3000 ms (x=100..300)
+
+    let markers = TimelineMarkerIndex::default();
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 220.0));
+
+    let step_panel = |raw: egui::RawInput,
+                      st: &mut AudioPanelState,
+                      mut controller: Option<&mut DialogueTimingController>,
+                      mut kara: Option<&mut KaraokeTimingController>|
+     -> Option<AudioPanelAction> {
+        let mut act = None;
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    act = show_audio_panel_with_snap(
+                        ui,
+                        st,
+                        &SineProvider,
+                        &markers,
+                        Some(&snap_index),
+                        controller.as_deref_mut(),
+                        kara.as_deref_mut(),
+                        &pal,
+                        1,
+                        &cat,
+                    );
+                });
+        });
+        out.textures_delta.clear();
+        act
+    };
+
+    // Warm up frame.
+    let _ = step_panel(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        &mut state,
+        Some(&mut tc),
+        None,
+    );
+
+    // Drag inside SelectionBody (x=200, middle of 100..300) right by +50 px (+500 ms).
+    let body_pos = Pos2::new(200.0, 60.0);
+    let mut down = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    down.events.push(egui::Event::PointerMoved(body_pos));
+    down.events.push(egui::Event::PointerButton {
+        pos: body_pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = step_panel(down, &mut state, Some(&mut tc), None);
+
+    let mut body_init = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    body_init
+        .events
+        .push(egui::Event::PointerMoved(Pos2::new(204.0, 60.0)));
+    let _ = step_panel(body_init, &mut state, Some(&mut tc), None);
+
+    let moved = Pos2::new(250.0, 60.0);
+    let mut mv = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    mv.events.push(egui::Event::PointerMoved(moved));
+    let _ = step_panel(mv, &mut state, Some(&mut tc), None);
+
+    assert!(matches!(state.dragging, Some(DragTarget::Both { .. })));
+    assert_eq!(
+        state.active_selection.end_ms - state.active_selection.start_ms,
+        2_000,
+        "SelectionBody drag must preserve duration"
+    );
+    assert_eq!(state.active_selection.start_ms, 1_500);
+    assert_eq!(state.active_selection.end_ms, 3_500);
+
+    let mut up = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    up.events.push(egui::Event::PointerButton {
+        pos: moved,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = step_panel(up, &mut state, Some(&mut tc), None);
+
+    // Now test Karaoke SyllableBoundary hit_test + drag.
+    let mut k_ev = AssEvent::default();
+    k_ev.set_start(AssTime::from_ms_rounded(1_000));
+    k_ev.set_end(AssTime::from_ms_rounded(3_000));
+    k_ev.set_text("{\\k100}ka{\\k100}ra");
+    let mut karaoke = KaraokeTimingController::from_event(0, &k_ev);
+    state.karaoke_mode = true;
+    state.active_selection = TimeRangeMs {
+        start_ms: 1_000,
+        end_ms: 3_000,
+    };
+
+    // Warm up karaoke frame so frame_layout has syllable boundaries (1000, 2000, 3000).
+    let _ = step_panel(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        &mut state,
+        None,
+        Some(&mut karaoke),
+    );
+
+    // Drag internal syllable boundary at x=200 (2000 ms) right to x=230 (2300 ms).
+    let b_pos = Pos2::new(200.0, 60.0);
+    let mut k_down = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    k_down.events.push(egui::Event::PointerMoved(b_pos));
+    k_down.events.push(egui::Event::PointerButton {
+        pos: b_pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = step_panel(k_down, &mut state, None, Some(&mut karaoke));
+
+    let mut k_init = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    k_init
+        .events
+        .push(egui::Event::PointerMoved(Pos2::new(204.0, 60.0)));
+    let _ = step_panel(k_init, &mut state, None, Some(&mut karaoke));
+
+    let k_moved = Pos2::new(230.0, 60.0);
+    let mut kara_move = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    kara_move.events.push(egui::Event::PointerMoved(k_moved));
+    let _ = step_panel(kara_move, &mut state, None, Some(&mut karaoke));
+    assert_eq!(state.karaoke_dragging_boundary, Some(1));
+    assert_eq!(karaoke.boundaries_ms()[1], 2_300);
+
+    let mut k_up = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    k_up.events.push(egui::Event::PointerButton {
+        pos: k_moved,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let k_act = step_panel(k_up, &mut state, None, Some(&mut karaoke));
+    assert_eq!(k_act, Some(AudioPanelAction::KaraokeCommit));
+    assert!(state.karaoke_dragging_boundary.is_none());
+}
+
+#[test]
+fn spectrum_cutoff_change_triggers_re_render() {
+    let provider = SpeechLikePcmProvider::new(10_000, 16_000);
+    let markers = TimelineMarkerIndex::default();
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 180.0))),
+        ..Default::default()
+    };
+    let mut state = AudioPanelState::new(10_000);
+    state.spectrum_mode = true;
+    state.spectrum_cutoff_hz = 0.0;
+
+    let mut out1 = ctx.run_ui(raw.clone(), |ui| {
+        let _ = show_audio_panel(
+            ui, &mut state, &provider, &markers, None, None, &pal, 1, &cat,
+        );
+    });
+    out1.textures_delta.clear();
+    let uploads_1 = state.texture_uploads();
+
+    state.spectrum_cutoff_hz = 4_000.0;
+    let mut out2 = ctx.run_ui(raw, |ui| {
+        let _ = show_audio_panel(
+            ui, &mut state, &provider, &markers, None, None, &pal, 1, &cat,
+        );
+    });
+    out2.textures_delta.clear();
+    assert!(
+        state.texture_uploads() > uploads_1,
+        "changing spectrum_cutoff_hz must miss TextureCacheKey and re-upload"
+    );
+}

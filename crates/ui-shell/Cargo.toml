@@ -20,8 +20,6 @@ hlouis-tools = { path = "../hlouis-tools" }
 i18n-catalog = { path = "../i18n-catalog" }
 keyframes = { path = "../keyframes" }
 layout = { path = "../layout" }
-mkv-import = { path = "../mkv-import" }
-mkv-subs = { path = "../mkv-subs" }
 perf-metrics = { path = "../perf-metrics" }
 playback = { path = "../playback" }
 rfd = { workspace = true }
@@ -30,6 +28,7 @@ settings = { path = "../settings" }
 spellcheck = { path = "../spellcheck" }
 template-doctor = { path = "../template-doctor" }
 theme = { path = "../theme" }
+timing-controller = { path = "../timing-controller" }
 ui-audio = { path = "../ui-audio" }
 ui-dialogs = { path = "../ui-dialogs" }
 ui-editbox = { path = "../ui-editbox" }

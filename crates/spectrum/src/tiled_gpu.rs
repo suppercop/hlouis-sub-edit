@@ -723,6 +723,12 @@ impl TiledSpectrumLru {
         self.fft_tiles_computed = self.fft_tiles_computed.wrapping_add(1);
         arc
     }
+
+    /// Read-only presence check without mutating LRU order or hit telemetry.
+    #[must_use]
+    pub fn contains(&self, key: GpuTileKey) -> bool {
+        self.index.contains_key(&key)
+    }
 }
 
 /// Thread-safe PCM sample reader callback for off-thread tile computation.

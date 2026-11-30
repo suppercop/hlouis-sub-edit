@@ -6,6 +6,7 @@ use egui::{Pos2, RawInput, Rect, Vec2};
 use keyframes::Timecodes;
 use playback::Clock;
 use std::hint::black_box;
+use timing_controller::SpeechSegment;
 use ui_audio::AudioColumnProvider;
 use ui_shell::AppShell;
 use ui_video::{RgbaFrameRef, VideoFrameSupplier};
@@ -136,6 +137,42 @@ fn bench_ui_shell(c: &mut Criterion) {
                 shell.show(ui, Some(&vid), Some(&aud), &ZeroClock);
             });
             black_box(out.shapes.len());
+        });
+    });
+
+    // Quick-timing VAD jump benchmark with fresh state.
+    let mut qt_script = ScriptFile::new_default();
+    let qt_sec = qt_script.ensure_events_section_mut();
+    for i in 0..500usize {
+        #[allow(clippy::cast_possible_truncation)]
+        let s = (i as u32) * 300;
+        qt_sec.insert_event(
+            i,
+            AssEvent::dialogue(AssTime::from_cs(s), AssTime::from_cs(s + 180), "Line"),
+        );
+    }
+    let mut qt_shell = AppShell::new(qt_script);
+    if let Ok(tc) = Timecodes::from_cfr(24_000, 1_001) {
+        let kfs: Vec<u32> = (0..3_000u32).map(|k| k * 48).collect();
+        qt_shell.attach_video(tc, 144_000, kfs, 128, 72);
+    }
+    qt_shell.attach_audio(6_000_000, TimelineMarkerIndex::new(Vec::new(), Vec::new()));
+    qt_shell.audio.viewport.width_px = 640.0;
+    qt_shell.audio.viewport.ms_per_px = 10.0;
+    qt_shell.audio.vad_segments = (0..1_000i64)
+        .map(|k| SpeechSegment {
+            start_ms: k * 3_000 + 250,
+            end_ms: k * 3_000 + 1_900,
+        })
+        .collect();
+    qt_shell.ensure_snap_index();
+
+    let mut line_idx = 1usize;
+    c.bench_function("ui_shell_quick_timing_jump", |b| {
+        b.iter(|| {
+            line_idx = 1 + (line_idx % 498);
+            qt_shell.doc.set_selection(Some(line_idx), &[line_idx]);
+            black_box(qt_shell.quick_timing_jump_to_next_speech());
         });
     });
 }

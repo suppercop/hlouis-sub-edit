@@ -21,8 +21,10 @@ timing-controller = { path = "../timing-controller" }
 ui-theme = { path = "../ui-theme" }
 
 [dev-dependencies]
+ass-core = { path = "../ass-core" }
 criterion.workspace = true
 egui_kittest = "0.37.0"
+keyframes = { path = "../keyframes" }
 
 [[bench]]
 name = "ui_audio"
