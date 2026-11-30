@@ -178,3 +178,201 @@ fn stage1_snap_three_lines_verified_1frame_offset_banner_update_and_single_undo(
     let after_undo: Vec<AssTime> = event_starts(&app);
     assert_eq!(after_undo, stage1_starts);
 }
+
+#[test]
+fn duplicate_line_keeps_original_reconciliation_and_does_not_misaddress_duplicate() {
+    let mut app = EditorApp::new_without_demo_media(seed_script());
+    let keyframes = vec![0, 24, 48, 72, 96, 120];
+    let tc1 = vfr_timecodes(200, 0);
+    let meta_s1 = video_meta(tc1, 200, keyframes.clone());
+    app.handle_media_event(MediaEvent::VideoReady(meta_s1.clone()));
+    app.handle_media_event(MediaEvent::VideoRefined {
+        meta: meta_s1,
+        position: None,
+        verified: false,
+    });
+
+    // Snap line 0 to keyframe 24.
+    app.shell.doc.set_selection(Some(0), &[0]);
+    app.shell.playback.as_mut().expect("pb").seek_frame(24);
+    app.execute_command("time/snap/start_video").expect("snap");
+
+    // Duplicate line 0 -> line 1 must receive a distinct stable_id.
+    app.execute_command("edit/line/duplicate").expect("dup");
+    let sec = app.shell.doc.script().events_section().expect("sec");
+    assert_ne!(
+        sec.get_event(0).expect("e0").stable_id(),
+        sec.get_event(1).expect("e1").stable_id()
+    );
+
+    // User edits duplicate (line 1) manually via audio commit.
+    app.shell.doc.set_selection(Some(1), &[1]);
+    app.shell.audio.active_selection.start_ms = 1_500;
+    app.shell.audio.active_selection.end_ms = 2_500;
+    app.shell.audio.start_snapped_keyframe_ms = None;
+    app.execute_command("audio/commit").expect("commit dup");
+
+    // Stage 2 swaps in with +2 frame offset -> line 0 MUST still reconcile, line 1 untouched.
+    let tc2 = vfr_timecodes(200, 2 * FRAME_23976_NS);
+    app.handle_media_event(MediaEvent::VideoRefined {
+        meta: video_meta(tc2.clone(), 200, keyframes),
+        position: None,
+        verified: true,
+    });
+    let prop = app.pending_reconcile.as_ref().expect("proposal");
+    assert_eq!(prop.line_count(), 1);
+    assert_eq!(prop.frame_range_label(), "2");
+    let res = app.accept_reconciliation().expect("accept").expect("res");
+    assert_eq!(res.applied, 1);
+    assert_eq!(res.affected_rows, vec![0]);
+    let sec = app.shell.doc.script().events_section().expect("sec");
+    assert_eq!(
+        sec.get_event(0).expect("e0").start(),
+        AssTime::from_cs(tc2.frame_to_time_cs(24, TimeType::Start))
+    );
+    assert_eq!(sec.get_event(1).expect("e1").start(), AssTime::from_cs(150));
+}
+
+#[test]
+fn undo_text_amend_does_not_drop_earlier_stage1_snap() {
+    let mut app = EditorApp::new_without_demo_media(seed_script());
+    let keyframes = vec![0, 24, 48, 72, 96, 120];
+    let tc1 = vfr_timecodes(200, 0);
+    let meta_s1 = video_meta(tc1, 200, keyframes.clone());
+    app.handle_media_event(MediaEvent::VideoReady(meta_s1.clone()));
+    app.handle_media_event(MediaEvent::VideoRefined {
+        meta: meta_s1,
+        position: None,
+        verified: false,
+    });
+
+    // Snap line 0 to keyframe 24.
+    app.shell.doc.set_selection(Some(0), &[0]);
+    app.shell.playback.as_mut().expect("pb").seek_frame(24);
+    app.execute_command("time/snap/start_video").expect("snap");
+
+    // Type text via amend_text, then Ctrl+Z ONCE to undo only the typing.
+    app.shell
+        .doc
+        .amend_text(0, "typing", "Edited text")
+        .expect("amend");
+    app.execute_command("edit/undo").expect("undo typing");
+
+    // Stage 2 swaps in -> line 0 is still snapped and MUST be proposed.
+    let tc2 = vfr_timecodes(200, FRAME_23976_NS);
+    app.handle_media_event(MediaEvent::VideoRefined {
+        meta: video_meta(tc2, 200, keyframes),
+        position: None,
+        verified: true,
+    });
+    let prop = app
+        .pending_reconcile
+        .as_ref()
+        .expect("proposal must survive text undo");
+    assert_eq!(prop.line_count(), 1);
+}
+
+#[test]
+fn snap_start_past_end_tracks_clamped_end_and_refined_swap_repushes_snippet() {
+    use app_core::media::{DummyVideoProvider, VideoProvider};
+    use std::sync::{Arc, Mutex};
+
+    struct PushSpy {
+        inner: DummyVideoProvider,
+        pushes: Arc<Mutex<Vec<String>>>,
+    }
+    impl VideoProvider for PushSpy {
+        fn width(&self) -> u32 {
+            self.inner.width()
+        }
+        fn height(&self) -> u32 {
+            self.inner.height()
+        }
+        fn frame_count(&self) -> u32 {
+            self.inner.frame_count()
+        }
+        fn timecodes(&self) -> &Timecodes {
+            self.inner.timecodes()
+        }
+        fn keyframes(&self) -> &[u32] {
+            self.inner.keyframes()
+        }
+        fn request_frame(&mut self, frame: u32) {
+            self.inner.request_frame(frame);
+        }
+        fn set_subtitles(&mut self, ass_text: String) {
+            self.pushes.lock().expect("lock").push(ass_text);
+        }
+        fn frame_rgba(&self, frame: u32) -> Option<&[u8]> {
+            self.inner.frame_rgba(frame)
+        }
+    }
+    struct ZeroClock;
+    impl playback::Clock for ZeroClock {
+        fn now_ns(&self) -> u64 {
+            0
+        }
+    }
+
+    let mut app = EditorApp::new_without_demo_media(seed_script());
+    let pushes = Arc::new(Mutex::new(Vec::new()));
+    app.video = Box::new(PushSpy {
+        inner: DummyVideoProvider::new(320, 180, 200, 24),
+        pushes: Arc::clone(&pushes),
+    });
+    let keyframes = vec![0, 24, 48, 72, 96, 120];
+    let tc1 = vfr_timecodes(200, 0);
+    let meta_s1 = video_meta(tc1, 200, keyframes.clone());
+    app.handle_media_event(MediaEvent::VideoReady(meta_s1.clone()));
+    app.handle_media_event(MediaEvent::VideoRefined {
+        meta: meta_s1,
+        position: None,
+        verified: false,
+    });
+
+    // Snap line 0's End to keyframe 24, then snap Start to keyframe 96 (clamping End to 96 too).
+    app.shell.doc.set_selection(Some(0), &[0]);
+    app.shell.playback.as_mut().expect("pb").seek_frame(24);
+    app.execute_command("time/snap/end_video")
+        .expect("snap end");
+    app.shell.playback.as_mut().expect("pb").seek_frame(96);
+    app.execute_command("time/snap/start_video")
+        .expect("snap start past end");
+
+    // Push initial subtitle snippet while paused at frame 96.
+    let ctx = egui::Context::default();
+    app.media_post_show(&ctx, &ZeroClock);
+    let count_before_swap = pushes.lock().expect("lock").len();
+
+    // Stage 2 swaps in with +2 frame offset while paused.
+    let tc2 = vfr_timecodes(200, 2 * FRAME_23976_NS);
+    app.handle_media_event(MediaEvent::VideoRefined {
+        meta: video_meta(tc2.clone(), 200, keyframes),
+        position: None,
+        verified: true,
+    });
+    // Refined swap must invalidate last_snippet_frame_cs so media_post_show re-pushes.
+    app.media_post_show(&ctx, &ZeroClock);
+    assert!(pushes.lock().expect("lock").len() > count_before_swap);
+
+    // Both Start and clamped End must reconcile cleanly.
+    let prop = app.pending_reconcile.as_ref().expect("proposal");
+    assert_eq!(prop.line_count(), 1);
+    assert!(prop.updates[0].new_start.is_some());
+    assert!(prop.updates[0].new_end.is_some());
+    let res = app.accept_reconciliation().expect("accept").expect("res");
+    assert_eq!(res.applied, 1);
+    let e0 = app
+        .shell
+        .doc
+        .script()
+        .events_section()
+        .expect("sec")
+        .get_event(0)
+        .expect("e0");
+    assert!(e0.end() >= e0.start());
+    assert_eq!(
+        e0.start(),
+        AssTime::from_cs(tc2.frame_to_time_cs(96, TimeType::Start))
+    );
+}

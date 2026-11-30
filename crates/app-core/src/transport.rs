@@ -357,6 +357,7 @@ impl EditorApp {
             if !self.video.presented_frame_exact(pb.current_frame()) {
                 self.transport.requested_frame = None;
             }
+            self.transport.last_snippet_frame_cs = None;
         } else {
             self.shell.attach_video(
                 meta.timecodes.clone(),
@@ -449,7 +450,12 @@ impl EditorApp {
                         &current_map,
                         &meta.timecodes,
                     );
-                    (current_ms, frame)
+                    let new_ms = if pb.is_playing() {
+                        current_ms
+                    } else {
+                        meta.timecodes.frame_to_time_ms(frame, TimeType::Exact)
+                    };
+                    (new_ms, frame)
                 })
             });
             if let Some((stage1_map, stage1_tc)) = self.stage1_timeline.take()
@@ -1079,7 +1085,8 @@ impl EditorApp {
                     ev.end(),
                 ));
             }
-            self.stage1_tracker.record_commit(&edits);
+            self.stage1_tracker
+                .record_commit_at_depth(self.shell.doc.undo_len(), &edits);
         }
     }
 
@@ -1131,6 +1138,9 @@ impl EditorApp {
     pub fn media_post_show(&mut self, ctx: &egui::Context, clock: &dyn Clock) {
         self.note_verify_activity(ctx, clock);
         self.record_editbox_time_edit();
+        if !self.shell.doc.can_redo() {
+            self.stage1_tracker.clear_redo();
+        }
         self.handle_pending_commands(ctx, clock);
 
         if let Some(act) = self.shell.last_video_action.take() {

@@ -237,7 +237,7 @@ pub fn duplicate_selected(
     for &idx in idxs.iter().rev() {
         cmds.push(EditCommand::InsertEvent {
             index: idx + 1,
-            event: evs[idx].clone(),
+            event: evs[idx].clone_with_new_id(),
         });
     }
     Ok(EditCommand::Batch(cmds))

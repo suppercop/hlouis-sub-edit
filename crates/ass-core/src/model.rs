@@ -1283,6 +1283,14 @@ impl AssEvent {
         self.stable_id
     }
 
+    /// Clones this event as a distinct line with a fresh [`Self::stable_id`].
+    #[must_use]
+    pub fn clone_with_new_id(&self) -> Self {
+        let mut cloned = self.clone();
+        cloned.stable_id = next_event_id();
+        cloned
+    }
+
     #[inline]
     #[must_use]
     pub const fn kind(&self) -> EventKind {

@@ -253,6 +253,8 @@ impl EditorApp {
             AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(500), ""),
         );
         self.shell.doc = DocumentController::new(script);
+        self.stage1_tracker.reset_lines();
+        self.pending_reconcile = None;
         self.current_path = None;
         self.close_confirmed = false;
         "Untitled.ass".clone_into(&mut self.shell.script_name);
@@ -541,6 +543,8 @@ impl EditorApp {
         };
         let imported_lines = script.events().count();
         self.shell.doc = DocumentController::new(script);
+        self.stage1_tracker.reset_lines();
+        self.pending_reconcile = None;
         self.current_path = None;
         let stem = mkv_path
             .file_stem()
@@ -682,7 +686,8 @@ impl EditorApp {
                     .undo()
                     .map_err(|e| AppError::Document(e.to_string()))?
                 {
-                    self.stage1_tracker.on_undo();
+                    self.stage1_tracker
+                        .on_undo_to_depth(self.shell.doc.undo_len());
                     self.sync_ui_from_doc();
                     self.shell.status_message = format!("Undo: {desc}");
                 }
@@ -694,7 +699,8 @@ impl EditorApp {
                     .redo()
                     .map_err(|e| AppError::Document(e.to_string()))?
                 {
-                    self.stage1_tracker.on_redo();
+                    self.stage1_tracker
+                        .on_redo_to_depth(self.shell.doc.undo_len());
                     self.sync_ui_from_doc();
                     self.shell.status_message = format!("Redo: {desc}");
                 }
@@ -1108,6 +1114,8 @@ impl EditorApp {
                     .apply(&mut clone, &metrics)
                     .map_err(|e| AppError::Edit(e.to_string()))?;
                 self.shell.doc = DocumentController::new(clone);
+                self.stage1_tracker.reset_lines();
+                self.pending_reconcile = None;
                 self.sync_ui_from_doc();
                 self.shell.status_message = format!(
                     "Karaoke Templater: {} lines generated",
@@ -1118,6 +1126,8 @@ impl EditorApp {
                 let mut clone = self.shell.doc.script().clone();
                 let removed = strip_fx_lines(&mut clone);
                 self.shell.doc = DocumentController::new(clone);
+                self.stage1_tracker.reset_lines();
+                self.pending_reconcile = None;
                 self.sync_ui_from_doc();
                 self.shell.status_message = format!("Removed {removed} fx line(s)");
             }
@@ -1348,7 +1358,8 @@ impl EditorApp {
             .doc
             .commit(desc, cmd, commit_type)
             .map_err(|e| AppError::Document(e.to_string()))?;
-        self.stage1_tracker.record_commit(tracked);
+        self.stage1_tracker
+            .record_commit_at_depth(self.shell.doc.undo_len(), tracked);
         self.sync_ui_from_doc();
         Ok(())
     }
@@ -1430,6 +1441,21 @@ impl EditorApp {
                     reconcile::BoundaryKind::End
                 };
                 tracked.push((ev.stable_id(), boundary, prov, target_time));
+                if is_start && after_end != before_end {
+                    tracked.push((
+                        ev.stable_id(),
+                        reconcile::BoundaryKind::End,
+                        prov,
+                        after_end,
+                    ));
+                } else if !is_start && after_start != before_start {
+                    tracked.push((
+                        ev.stable_id(),
+                        reconcile::BoundaryKind::Start,
+                        prov,
+                        after_start,
+                    ));
+                }
             }
         }
         if !changes.is_empty() {

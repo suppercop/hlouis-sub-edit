@@ -138,6 +138,7 @@ struct BlockSlot<S: PcmSample> {
     data: Option<Box<[S]>>,
     state: BlockState,
     on_disk: bool,
+    spilled_bytes: usize,
     last_used: u64,
 }
 
@@ -223,6 +224,7 @@ impl<S: PcmSample> AudioCache<S> {
                 data: None,
                 state: BlockState::Empty,
                 on_disk: false,
+                spilled_bytes: 0,
                 last_used: 0,
             });
         }
@@ -390,6 +392,7 @@ impl<S: PcmSample> AudioCache<S> {
                 data: None,
                 state: BlockState::Empty,
                 on_disk: false,
+                spilled_bytes: 0,
                 last_used: 0,
             });
         }
@@ -415,6 +418,7 @@ impl<S: PcmSample> AudioCache<S> {
         // Invalidate any previously spilled bytes for this slot so newer Exact data cannot be
         // overwritten by a stale Provisional spill on reload.
         inner.slots[block_index].on_disk = false;
+        inner.slots[block_index].spilled_bytes = 0;
 
         // Evict LRU blocks while over budget (keep at least 1 block if budget is tiny).
         while inner.ram_bytes + added_bytes > self.config.max_ram_bytes && inner.ram_bytes > 0 {
@@ -493,9 +497,10 @@ impl<S: PcmSample> AudioCache<S> {
             .inner
             .write()
             .map_err(|_| AudioCacheError::LockPoisoned)?;
+        let pinned = first_block..=last_block;
         for b in first_block..=last_block {
             if b < inner.slots.len() && inner.slots[b].data.is_none() && inner.slots[b].on_disk {
-                self.reload_slot(&mut inner, b, tick)?;
+                self.reload_slot(&mut inner, b, tick, &pinned)?;
             }
         }
         copy_range_from_slots(&inner.slots, start_frame, avail, bf, ch, out);
@@ -506,15 +511,28 @@ impl<S: PcmSample> AudioCache<S> {
         let Some(data) = inner.slots[idx].data.take() else {
             return Ok(());
         };
-        inner.ram_bytes = inner.ram_bytes.saturating_sub(data.len() * S::BYTES);
-        if let Some(ref mut file) = inner.spill_file
-            && !inner.slots[idx].on_disk
-        {
-            let offset = (idx as u64) * (self.block_bytes as u64);
-            file.seek(SeekFrom::Start(offset))?;
-            S::write_le_bytes(&data, &mut inner.io_scratch);
-            file.write_all(&inner.io_scratch)?;
-            inner.slots[idx].on_disk = true;
+        let bytes_len = data.len() * S::BYTES;
+        inner.ram_bytes = inner.ram_bytes.saturating_sub(bytes_len);
+        if let Some(ref mut file) = inner.spill_file {
+            if !inner.slots[idx].on_disk {
+                let offset = (idx as u64) * (self.block_bytes as u64);
+                file.seek(SeekFrom::Start(offset))?;
+                S::write_le_bytes(&data, &mut inner.io_scratch);
+                file.write_all(&inner.io_scratch)?;
+                inner.slots[idx].on_disk = true;
+                inner.slots[idx].spilled_bytes = inner.io_scratch.len();
+            }
+        } else {
+            // RAM-only cache: once evicted, the block's PCM is gone and must be marked Empty.
+            inner.slots[idx].state = BlockState::Empty;
+            inner.slots[idx].spilled_bytes = 0;
+            if idx < inner.sequential_frontier_block {
+                inner.sequential_frontier_block = idx;
+                let bf = self.config.block_frames as u64;
+                let frontier = ((inner.sequential_frontier_block as u64).saturating_mul(bf))
+                    .min(inner.total_frames);
+                self.sequential_frontier.store(frontier, Ordering::Relaxed);
+            }
         }
         Ok(())
     }
@@ -524,15 +542,40 @@ impl<S: PcmSample> AudioCache<S> {
         inner: &mut CacheInner<S>,
         idx: usize,
         tick: u64,
+        pinned: &std::ops::RangeInclusive<usize>,
     ) -> Result<(), AudioCacheError> {
+        if inner.spill_file.is_none() {
+            return Ok(());
+        }
+        let to_read = inner.slots[idx].spilled_bytes.min(self.block_bytes);
+        // Enforce RAM budget before bringing this block back into memory, never evicting pinned blocks.
+        while inner.ram_bytes + to_read > self.config.max_ram_bytes && inner.ram_bytes > 0 {
+            let victim = inner
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(i, s)| !pinned.contains(i) && s.data.is_some())
+                .min_by_key(|(_, s)| s.last_used)
+                .map(|(i, _)| i);
+            let Some(v_idx) = victim else {
+                break;
+            };
+            self.evict_slot(inner, v_idx)?;
+        }
         let Some(ref mut file) = inner.spill_file else {
             return Ok(());
         };
         let offset = (idx as u64) * (self.block_bytes as u64);
         file.seek(SeekFrom::Start(offset))?;
-        inner.io_scratch.resize(self.block_bytes, 0);
-        let n = file.read(&mut inner.io_scratch)?;
-        let sample_count = (n / S::BYTES).min(self.block_samples);
+        inner.io_scratch.resize(to_read, 0);
+        let mut total_read = 0usize;
+        while total_read < to_read {
+            match file.read(&mut inner.io_scratch[total_read..to_read])? {
+                0 => break,
+                k => total_read += k,
+            }
+        }
+        let sample_count = (total_read / S::BYTES).min(self.block_samples);
         let mut buf = vec![S::default(); sample_count].into_boxed_slice();
         S::read_le_bytes(&inner.io_scratch[..sample_count * S::BYTES], &mut buf);
         inner.ram_bytes += buf.len() * S::BYTES;
@@ -746,5 +789,72 @@ mod tests {
         let mut out = [0i16; 4];
         assert_eq!(c2.read_frames(0, &mut out).expect("c2 read"), 4);
         assert_eq!(out, [7; 4]);
+    }
+
+    #[test]
+    fn ram_only_eviction_resets_block_state_and_frontier() {
+        // Budget = 1 block, no spill_dir.
+        let cfg = AudioCacheConfig::new(48_000, 1, 65_536 * 2, 65_536 * 2);
+        let cache = AudioCache::<i16>::new(cfg).expect("cache");
+        cache
+            .put_block(0, vec![11; 65_536].into_boxed_slice())
+            .expect("b0");
+        assert_eq!(cache.block_state(0).expect("s0"), BlockState::Exact);
+        assert_eq!(cache.sequential_frontier(), 65_536);
+
+        // Putting block 1 evicts block 0 with no disk spill: block 0 must become Empty.
+        cache
+            .put_block(1, vec![22; 65_536].into_boxed_slice())
+            .expect("b1");
+        assert_eq!(cache.block_state(0).expect("s0 evicted"), BlockState::Empty);
+        assert!(!cache.has_block(0).expect("h0 evicted"));
+        assert!(!cache.has_range(0, 65_536).expect("r0 evicted"));
+        assert_eq!(cache.sequential_frontier(), 0);
+        // Provisional re-fill of evicted block 0 must succeed now that its data is gone.
+        assert!(
+            cache
+                .put_block_with_state(
+                    0,
+                    vec![33; 65_536].into_boxed_slice(),
+                    BlockState::Provisional,
+                )
+                .expect("refill prov")
+        );
+    }
+
+    #[test]
+    fn reload_slot_enforces_ram_budget_and_preserves_partial_block_len() {
+        let dir = tempdir().expect("tmp");
+        let block_bytes = 65_536 * 2;
+        let mut cfg = AudioCacheConfig::new(48_000, 1, 65_536 * 3, block_bytes);
+        cfg.spill_dir = Some(dir.path().to_path_buf());
+        let cache = AudioCache::<i16>::new(cfg).expect("cache");
+
+        cache
+            .put_block(0, vec![10; 65_536].into_boxed_slice())
+            .expect("b0");
+        cache
+            .put_block(1, vec![20; 65_536].into_boxed_slice())
+            .expect("b1");
+        // Partial block 2 (only 128 samples).
+        cache
+            .put_block(2, vec![30; 128].into_boxed_slice())
+            .expect("b2");
+        assert!(cache.ram_bytes().expect("ram") <= block_bytes);
+
+        // Reloading block 0 then block 1 must keep RAM within budget.
+        let mut out = [0i16; 4];
+        assert_eq!(cache.read_frames(0, &mut out).expect("read b0"), 4);
+        assert_eq!(out, [10; 4]);
+        assert!(cache.ram_bytes().expect("ram after b0") <= block_bytes);
+
+        assert_eq!(cache.read_frames(65_536, &mut out).expect("read b1"), 4);
+        assert_eq!(out, [20; 4]);
+        assert!(cache.ram_bytes().expect("ram after b1") <= block_bytes);
+
+        // Reloading partial block 2 must preserve its 128-sample payload and stay within budget.
+        assert_eq!(cache.read_frames(65_536 * 2, &mut out).expect("read b2"), 4);
+        assert_eq!(out, [30; 4]);
+        assert_eq!(cache.ram_bytes().expect("ram after b2"), 128 * 2);
     }
 }

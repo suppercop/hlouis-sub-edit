@@ -69,8 +69,8 @@ type TrackerDelta = Vec<(u64, Option<TrackedLine>, Option<TrackedLine>)>;
 pub struct Stage1TimingTracker {
     active: bool,
     lines: BTreeMap<u64, TrackedLine>,
-    undo_stack: Vec<TrackerDelta>,
-    redo_stack: Vec<TrackerDelta>,
+    undo_stack: Vec<(usize, TrackerDelta)>,
+    redo_stack: Vec<(usize, TrackerDelta)>,
 }
 
 impl Stage1TimingTracker {
@@ -101,9 +101,37 @@ impl Stage1TimingTracker {
         self.redo_stack.clear();
     }
 
+    /// Clears recorded lines and undo/redo history (e.g. when opening a new subtitle script)
+    /// while preserving whether Stage-1 video tracking is active.
+    pub fn reset_lines(&mut self) {
+        self.lines.clear();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+    }
+
+    /// Discards pending redo deltas (e.g. when a non-tracked edit cleared the document redo stack).
+    pub fn clear_redo(&mut self) {
+        self.redo_stack.clear();
+    }
+
     /// Records a batch of boundary provenance updates as a single undoable step aligned
     /// with a [`DocumentController`] commit (clearing any pending redo entries).
     pub fn record_commit(&mut self, edits: &[(u64, BoundaryKind, TimingProvenance, AssTime)]) {
+        let next_depth = self
+            .undo_stack
+            .last()
+            .map_or(1, |(d, _)| d.saturating_add(1));
+        self.record_commit_at_depth(next_depth, edits);
+    }
+
+    /// Records a batch of boundary provenance updates tagged with `doc_undo_depth`
+    /// (`DocumentController::undo_len()` right after the commit), so intervening non-tracked
+    /// commits (typing amends, style/shell edits) never desynchronise undo/redo.
+    pub fn record_commit_at_depth(
+        &mut self,
+        doc_undo_depth: usize,
+        edits: &[(u64, BoundaryKind, TimingProvenance, AssTime)],
+    ) {
         if !self.active {
             return;
         }
@@ -121,18 +149,73 @@ impl Stage1TimingTracker {
                 delta.push((stable_id, before, after));
             }
         }
-        self.undo_stack.push(delta);
+        if !delta.is_empty() {
+            self.undo_stack.push((doc_undo_depth, delta));
+        }
         self.redo_stack.clear();
     }
 
-    /// Reverts the most recent tracked commit (mirrors `DocumentController::undo`).
+    /// Reverts the most recent tracked commit.
     pub fn on_undo(&mut self) {
         if !self.active {
             return;
         }
-        let Some(delta) = self.undo_stack.pop() else {
+        let Some((depth, delta)) = self.undo_stack.pop() else {
             return;
         };
+        self.apply_undo_delta(&delta);
+        self.redo_stack.push((depth, delta));
+    }
+
+    /// Reverts all tracked commits recorded above `new_doc_undo_depth` (mirrors
+    /// `DocumentController::undo` without drifting on non-tracked text/UI commits).
+    pub fn on_undo_to_depth(&mut self, new_doc_undo_depth: usize) {
+        if !self.active {
+            return;
+        }
+        while self
+            .undo_stack
+            .last()
+            .is_some_and(|(d, _)| *d > new_doc_undo_depth)
+        {
+            if let Some((depth, delta)) = self.undo_stack.pop() {
+                self.apply_undo_delta(&delta);
+                self.redo_stack.push((depth, delta));
+            }
+        }
+    }
+
+    /// Re-applies the most recently undone tracked commit.
+    pub fn on_redo(&mut self) {
+        if !self.active {
+            return;
+        }
+        let Some((depth, delta)) = self.redo_stack.pop() else {
+            return;
+        };
+        self.apply_redo_delta(&delta);
+        self.undo_stack.push((depth, delta));
+    }
+
+    /// Re-applies all undone tracked commits at or below `new_doc_undo_depth` (mirrors
+    /// `DocumentController::redo` without drifting on non-tracked text/UI commits).
+    pub fn on_redo_to_depth(&mut self, new_doc_undo_depth: usize) {
+        if !self.active {
+            return;
+        }
+        while self
+            .redo_stack
+            .last()
+            .is_some_and(|(d, _)| *d <= new_doc_undo_depth)
+        {
+            if let Some((depth, delta)) = self.redo_stack.pop() {
+                self.apply_redo_delta(&delta);
+                self.undo_stack.push((depth, delta));
+            }
+        }
+    }
+
+    fn apply_undo_delta(&mut self, delta: &TrackerDelta) {
         for &(stable_id, before, _) in delta.iter().rev() {
             match before {
                 Some(line) => {
@@ -143,18 +226,10 @@ impl Stage1TimingTracker {
                 }
             }
         }
-        self.redo_stack.push(delta);
     }
 
-    /// Re-applies the most recently undone tracked commit (mirrors `DocumentController::redo`).
-    pub fn on_redo(&mut self) {
-        if !self.active {
-            return;
-        }
-        let Some(delta) = self.redo_stack.pop() else {
-            return;
-        };
-        for &(stable_id, _, after) in &delta {
+    fn apply_redo_delta(&mut self, delta: &TrackerDelta) {
+        for &(stable_id, _, after) in delta {
             match after {
                 Some(line) => {
                     self.lines.insert(stable_id, line);
@@ -164,7 +239,6 @@ impl Stage1TimingTracker {
                 }
             }
         }
-        self.undo_stack.push(delta);
     }
 
     /// Whether Stage-1 tracking is currently active.
@@ -520,7 +594,21 @@ fn compute_reconciled_boundary(
         return None;
     }
 
-    let frame_delta = new_frame.abs_diff(old_frame).max(1);
+    let frame_delta = if new_frame == old_frame {
+        let step_ms = (verified_tc.frame_to_time_ms(new_frame.saturating_add(1), TimeType::Exact)
+            - verified_tc.frame_to_time_ms(new_frame, TimeType::Exact))
+        .abs();
+        if step_ms > 0 {
+            let shift_ms = (new_ms - old_ms).abs();
+            u32::try_from((shift_ms + step_ms / 2) / step_ms)
+                .unwrap_or(u32::MAX)
+                .max(1)
+        } else {
+            1
+        }
+    } else {
+        new_frame.abs_diff(old_frame)
+    };
     Some((AssTime::from_cs(target_cs), frame_delta))
 }
 
@@ -575,9 +663,25 @@ fn resolve_verified_frame(
         keyframes::TimelineDiffKind::RffExpansion { .. } => {
             if let Some(&s1_pts) = stage1_map.pts_ns.get(stage1_frame as usize)
                 && s1_pts != i64::MIN
+                && !verified_map.pts_ns.is_empty()
             {
+                let last = verified_map.pts_ns.len() - 1;
                 let pos = verified_map.pts_ns.partition_point(|&p| p < s1_pts);
-                let idx = pos.min(verified_map.pts_ns.len().saturating_sub(1));
+                let idx = if pos == 0 {
+                    0
+                } else if pos > last {
+                    last
+                } else {
+                    let prev = verified_map.pts_ns[pos - 1];
+                    let next = verified_map.pts_ns[pos];
+                    if prev != i64::MIN
+                        && s1_pts.saturating_sub(prev) <= next.saturating_sub(s1_pts)
+                    {
+                        pos - 1
+                    } else {
+                        pos
+                    }
+                };
                 return u32::try_from(idx).unwrap_or(u32::MAX);
             }
             stage1_frame
@@ -892,5 +996,42 @@ mod tests {
                 .start(),
             AssTime::from_cs(tc2.frame_to_time_cs(24, TimeType::Start))
         );
+    }
+
+    #[test]
+    fn global_offset_reports_true_frame_delta_and_rff_picks_nearest_frame() {
+        // +3 frame global offset must report 3 frames, not 1.
+        let s1 = cfr_map(200, FRAME_23976_NS, 0, 24);
+        let s2 = cfr_map(200, FRAME_23976_NS, 3 * FRAME_23976_NS, 24);
+        let tc1 = vfr_from_map(&s1);
+        let tc2 = vfr_from_map(&s2);
+        let s_t = AssTime::from_cs(tc1.frame_to_time_cs(24, TimeType::Start));
+        let e_t = AssTime::from_cs(tc1.frame_to_time_cs(48, TimeType::End));
+        let script = parsed_script_with_lines(&[(s_t.as_cs(), e_t.as_cs())]);
+        let id0 = script.events().next().expect("ev").stable_id();
+        let mut tracker = Stage1TimingTracker::new();
+        tracker.begin_stage1();
+        tracker.record(
+            id0,
+            BoundaryKind::Start,
+            TimingProvenance::KeyframeSnapped { frame: 24 },
+            s_t,
+        );
+        let prop = plan_reconciliation(&tracker, &s1, &tc1, &s2, &tc2, &script).expect("prop");
+        assert_eq!(prop.min_frame_delta, 3);
+        assert_eq!(prop.max_frame_delta, 3);
+        assert_eq!(prop.frame_range_label(), "3");
+
+        // RFF expansion: stage1 frame 10 is at 417.083 ms; verified frame 12 is at 400.4 ms
+        // (16.7 ms earlier) while frame 13 is at 433.767 ms (16.7 ms later). Shift verified
+        // by -10 ms so frame 13 is 6.7 ms away and frame 12 is 26.7 ms away -> wait:
+        // shift verified by +15 ms so frame 12 is at 415.4 ms (1.7 ms away) and frame 13 is
+        // at 448.8 ms (31.7 ms away). Ceiling would pick 13, nearest must pick 12!
+        let r1 = cfr_map(240, FRAME_23976_NS, 0, 24);
+        let r2 = cfr_map(300, FRAME_2997_NS, 15_000_000, 30);
+        let diff = classify_timeline_diff(&r1, &r2);
+        assert!(matches!(diff.kind, TimelineDiffKind::RffExpansion { .. }));
+        let resolved = resolve_verified_frame(10, &r1, &r2, &diff);
+        assert_eq!(resolved, 12);
     }
 }

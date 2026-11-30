@@ -120,6 +120,8 @@ pub fn load_decoded_subtitle(
     if ext == "srt" {
         let script = parse_srt_to_script(decoded_text)?;
         app.shell.doc = DocumentController::new(script);
+        app.stage1_tracker.reset_lines();
+        app.pending_reconcile = None;
         app.current_path = None;
         let stem = path
             .file_stem()
@@ -132,6 +134,8 @@ pub fn load_decoded_subtitle(
 
     let script = parse_ass(decoded_text).value;
     app.shell.doc = DocumentController::new(script);
+    app.stage1_tracker.reset_lines();
+    app.pending_reconcile = None;
     app.current_path = Some(path.to_path_buf());
     if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
         name.clone_into(&mut app.shell.script_name);
@@ -145,12 +149,10 @@ pub fn apply_paste_over(app: &mut EditorApp, mask: PasteOverMask) -> Result<(), 
     let sel: Vec<usize> = app.shell.doc.selection().to_vec();
     let cmd = paste_over(app.shell.doc.script(), &sel, &app.clipboard, mask)
         .map_err(|e| AppError::Edit(e.to_string()))?;
-    app.shell
-        .doc
-        .commit("paste over", cmd, CommitType::TEXT)
-        .map_err(|e| AppError::Document(e.to_string()))?;
-    app.sync_ui_from_doc();
-    Ok(())
+    let tracked = app.collect_time_edits_for_cmd(&cmd, |_, _, _| {
+        crate::reconcile::TimingProvenance::AudioOrTyped
+    });
+    app.commit_and_sync_tracked("paste over", cmd, CommitType::TEXT, &tracked)
 }
 
 /// Drains pending dialog confirmations from `app.shell` that require `EditorApp` state

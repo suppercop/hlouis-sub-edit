@@ -391,6 +391,13 @@ impl DocumentController {
         self.non_text_revision = self.non_text_revision.wrapping_add(1);
     }
 
+    /// Number of committed undo steps currently on the undo stack (excluding any un-flushed amend).
+    #[inline]
+    #[must_use]
+    pub fn undo_len(&self) -> usize {
+        self.undo.undo_len()
+    }
+
     /// Whether an undo step is available.
     #[inline]
     #[must_use]
