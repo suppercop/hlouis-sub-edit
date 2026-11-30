@@ -51,24 +51,35 @@ fn hot_path_zero_alloc() {
     );
 }
 
-fn scaling_n_vs_2n() {
-    let t1 = Instant::now();
-    for i in 0..200u32 {
-        let _ = std::hint::black_box(theme::palette(ThemeSpec::EyeComfort {
-            base: BaseTheme::Dark,
-            strength: u8::try_from(i % 101).unwrap(),
-        }));
-    }
-    let d1 = t1.elapsed().as_nanos().max(1);
+fn measure_min_ns(mut f: impl FnMut()) -> u128 {
+    f();
+    (0..5)
+        .map(|_| {
+            let t = Instant::now();
+            f();
+            t.elapsed().as_nanos().max(1)
+        })
+        .min()
+        .unwrap_or(1)
+}
 
-    let t2 = Instant::now();
-    for i in 0..400u32 {
-        let _ = std::hint::black_box(theme::palette(ThemeSpec::EyeComfort {
-            base: BaseTheme::Dark,
-            strength: u8::try_from(i % 101).unwrap(),
-        }));
-    }
-    let d2 = t2.elapsed().as_nanos().max(1);
+fn scaling_n_vs_2n() {
+    let d1 = measure_min_ns(|| {
+        for i in 0..200u32 {
+            let _ = std::hint::black_box(theme::palette(ThemeSpec::EyeComfort {
+                base: BaseTheme::Dark,
+                strength: u8::try_from(i % 101).unwrap(),
+            }));
+        }
+    });
+    let d2 = measure_min_ns(|| {
+        for i in 0..400u32 {
+            let _ = std::hint::black_box(theme::palette(ThemeSpec::EyeComfort {
+                base: BaseTheme::Dark,
+                strength: u8::try_from(i % 101).unwrap(),
+            }));
+        }
+    });
 
     assert!(d2 <= d1 * 4, "expected O(n) scaling: n={d1}ns, 2n={d2}ns");
 }

@@ -55,23 +55,34 @@ fn hot_path_zero_alloc() {
     );
 }
 
+fn measure_min_ns(mut f: impl FnMut()) -> u128 {
+    f();
+    (0..5)
+        .map(|_| {
+            let t = Instant::now();
+            f();
+            t.elapsed().as_nanos().max(1)
+        })
+        .min()
+        .unwrap_or(1)
+}
+
 fn scaling_n_vs_2n() {
     let chunk = r"{\pos(100,200)\blur2\c&HFFFFFF&}Hello ";
     let s1 = chunk.repeat(30);
     let s2 = chunk.repeat(60);
     let mut spans = Vec::with_capacity(1024);
 
-    let t1 = Instant::now();
-    for _ in 0..500 {
-        tokenize_into(&s1, &mut spans);
-    }
-    let d1 = t1.elapsed().as_nanos().max(1);
-
-    let t2 = Instant::now();
-    for _ in 0..500 {
-        tokenize_into(&s2, &mut spans);
-    }
-    let d2 = t2.elapsed().as_nanos().max(1);
+    let d1 = measure_min_ns(|| {
+        for _ in 0..500 {
+            tokenize_into(&s1, &mut spans);
+        }
+    });
+    let d2 = measure_min_ns(|| {
+        for _ in 0..500 {
+            tokenize_into(&s2, &mut spans);
+        }
+    });
 
     assert!(d2 <= d1 * 4, "expected O(n) scaling: n={d1}ns, 2n={d2}ns");
 }

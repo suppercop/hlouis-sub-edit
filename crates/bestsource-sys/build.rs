@@ -32,6 +32,8 @@ fn main() {
     println!("cargo:rerun-if-env-changed=HLOUIS_NATIVE_DIR");
     println!("cargo:rerun-if-changed=shim/bs_shim.cpp");
     println!("cargo:rerun-if-changed=shim/bs_shim.h");
+    println!("cargo:rerun-if-changed=shim/video_hash_avx2.cpp");
+    println!("cargo:rerun-if-changed=shim/hash_semiplanar.h");
 
     let native = native_dir();
     let src = native.join("src");
@@ -63,6 +65,7 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is set"));
     let patched_video = patch_videosource(&bs.join("videosource.cpp"), &out_dir);
+    patch_audio_header(&bs.join("audiosource.h"), &out_dir);
     let patched_audio = patch_audiosource(&bs.join("audiosource.cpp"), &out_dir);
 
     let mut build = cc::Build::new();
@@ -79,14 +82,16 @@ fn main() {
         .define("P2P_SIMD", None)
         .define("XXH_INLINE_ALL", None)
         .define("__STDC_CONSTANT_MACROS", None)
+        .include(&out_dir)
         .include(&bs)
         .include(&p2p)
         .include(&xxh)
         .include(&include)
         .include("shim");
-    for f in ["bsshared.cpp", "gpuhash.cpp", "tracklist.cpp"] {
+    for f in ["bsshared.cpp", "gpuhash.cpp"] {
         build.file(bs.join(f));
     }
+    build.file(patch_tracklist(&bs.join("tracklist.cpp"), &out_dir));
     build.file(&patched_audio);
     build.file(&patched_video);
     for f in [
@@ -100,6 +105,19 @@ fn main() {
     }
     build.file("shim/bs_shim.cpp");
     build.compile("bestsource_shim");
+
+    // Only this translation unit may emit AVX2. The patched caller checks FFmpeg's
+    // runtime CPU flags before entering it, including OS support for saving YMM state.
+    cc::Build::new()
+        .cpp(true)
+        .std("c++17")
+        .flag("/arch:AVX2")
+        .define("XXH_INLINE_ALL", None)
+        .define("XXH_VECTOR", "XXH_AVX2")
+        .include(&xxh)
+        .include(&include)
+        .file("shim/video_hash_avx2.cpp")
+        .compile("bestsource_video_hash_avx2");
 
     println!("cargo:rustc-link-search=native={}", lib.display());
     for l in ["avformat", "avcodec", "avutil", "swscale"] {
@@ -118,6 +136,32 @@ fn patch_once(src: &mut String, anchor: &str, replacement: &str, label: &str) {
     *src = src.replacen(anchor, replacement, 1);
 }
 
+fn patch_stream_probe(text: &mut String, include: &str) {
+    patch_once(
+        text,
+        include,
+        &format!(
+            "{include}\n\nnamespace bs_shim_hooks {{\nint ProbeStreamInfo(AVFormatContext *format);\n}}"
+        ),
+        "stream probe hook declaration",
+    );
+    patch_once(
+        text,
+        "avformat_find_stream_info(FormatContext, nullptr)",
+        "bs_shim_hooks::ProbeStreamInfo(FormatContext)",
+        "stream probe hook",
+    );
+}
+
+fn patch_tracklist(src_path: &Path, out_dir: &Path) -> PathBuf {
+    println!("cargo:rerun-if-changed={}", src_path.display());
+    let mut text = std::fs::read_to_string(src_path).expect("read tracklist.cpp");
+    patch_stream_probe(&mut text, "#include \"tracklist.h\"");
+    let out = out_dir.join("tracklist.cpp");
+    std::fs::write(&out, text).expect("write patched tracklist.cpp");
+    out
+}
+
 fn patch_videosource(src_path: &Path, out_dir: &Path) -> PathBuf {
     let mut text = std::fs::read_to_string(src_path)
         .expect("read videosource.cpp")
@@ -126,8 +170,14 @@ fn patch_videosource(src_path: &Path, out_dir: &Path) -> PathBuf {
     patch_once(
         &mut text,
         "#include \"version.h\"",
-        "#include \"version.h\"\n\nnamespace bs_shim_hooks {\nvoid OnFrameIndexed(int64_t pts, bool keyframe) noexcept;\nbool ShouldAbortOnCacheMiss() noexcept;\n}",
+        "#include \"version.h\"\n\nextern \"C\" {\n#include <libavutil/cpu.h>\n}\n\nnamespace bs_shim_hooks {\nvoid OnFrameIndexed(int64_t pts, bool keyframe) noexcept;\nbool ShouldAbortOnCacheMiss() noexcept;\nAVBufferRef *D3D11Device() noexcept;\nbool ConsumeDecoderReset() noexcept;\nbool IsSequentialDisplayFrame(int64_t frame) noexcept;\nuint64_t HashD3D11Readback(const AVFrame *frame);\nuint64_t HashVideoPlanesAvx2(const AVFrame *frame, const int *sample_sizes, int planes, int chroma_w, int chroma_h);\n}",
         "videosource hooks decl",
+    );
+    patch_once(
+        &mut text,
+        "    XXH3_state_t *hctx = XXH3_createState();",
+        "    if (av_get_cpu_flags() & AV_CPU_FLAG_AVX2) {\n        const uint64_t Hash = bs_shim_hooks::HashVideoPlanesAvx2(Frame, SampleSize, NumPlanes, desc->log2_chroma_w, desc->log2_chroma_h);\n        static_assert(sizeof(Result) == sizeof(Hash));\n        memcpy(Result.data(), &Hash, sizeof(Hash));\n        return Result;\n    }\n\n    XXH3_state_t *hctx = XXH3_createState();",
+        "videosource runtime AVX2 frame hashing",
     );
     patch_once(
         &mut text,
@@ -153,10 +203,126 @@ fn patch_videosource(src_path: &Path, out_dir: &Path) -> PathBuf {
         "    for (const auto &FI : Index.Frames)\n        if (!av_pix_fmt_desc_get(static_cast<AVPixelFormat>(FI.Format)) || FI.Width <= 0 || FI.Height <= 0 || FI.RepeatPict < 0)\n            return false;",
         "videosource repeat_pict check",
     );
+    patch_d3d11(&mut text);
+    patch_stream_probe(&mut text, "#include \"version.h\"");
 
     let out = out_dir.join("videosource.cpp");
     std::fs::write(&out, text).expect("write patched videosource.cpp");
     out
+}
+
+fn patch_d3d11(text: &mut String) {
+    patch_once(
+        text,
+        "    const AVHWDeviceType Type = GPU ?",
+        "    if (auto *Device = bs_shim_hooks::D3D11Device()) {\n        SharedHWDevice = Device;\n        Threads = 1;\n        HWDeviceName = \"d3d11va\";\n    }\n    const AVHWDeviceType Type = (GPU || SharedHWDevice) ?",
+        "D3D11VA display decoder",
+    );
+    patch_once(
+        text,
+        "const char *const HWDeviceName",
+        "const char *HWDeviceName",
+        "D3D11VA device name",
+    );
+    patch_once(
+        text,
+        "                    if (LastGpuHashValid) {",
+        "                    if (bs_shim_hooks::D3D11Device()) {\n                        if (HWFrame->format != AV_PIX_FMT_D3D11 ||\n                            av_hwframe_transfer_data(DecodeFrame, HWFrame, 0) < 0 ||\n                            av_frame_copy_props(DecodeFrame, HWFrame) < 0 ||\n                            av_frame_apply_cropping(DecodeFrame, AV_FRAME_CROP_UNALIGNED) < 0 ||\n                            (DecodeFrame->format != AV_PIX_FMT_NV12 && DecodeFrame->format != AV_PIX_FMT_P010LE) ||\n                            (DecodeFrame->width & 1) || (DecodeFrame->height & 1))\n                            throw BestSourceHWDecoderException(\"D3D11VA frame readback failed\");\n                    } else if (LastGpuHashValid) {",
+        "D3D11VA semiplanar readback",
+    );
+    patch_once(
+        text,
+        "    return GetHash(Frame);",
+        "    if (bs_shim_hooks::D3D11Device()) {\n        std::array<uint8_t, HashSize> Result;\n        const auto Hash = bs_shim_hooks::HashD3D11Readback(Frame);\n        static_assert(sizeof(Result) == sizeof(Hash));\n        memcpy(Result.data(), &Hash, sizeof(Hash));\n        return Result;\n    }\n    return GetHash(Frame);",
+        "D3D11VA software-index hash",
+    );
+    patch_once(
+        text,
+        "    N = GetOriginalFrameNumber(N);\n\n    std::unique_ptr<BestVideoFrame>",
+        "    if (bs_shim_hooks::ConsumeDecoderReset()) {\n        FrameCache.Clear();\n        for (auto &Decoder : Decoders)\n            Decoder.reset();\n        BadSeekLocations.clear();\n        LinearMode = false;\n    }\n\n    N = GetOriginalFrameNumber(N);\n\n    std::unique_ptr<BestVideoFrame>",
+        "reset decoder state on backend change",
+    );
+    patch_once(
+        text,
+        "        if (RecordBadLocation)\n",
+        "        if (bs_shim_hooks::D3D11Device())\n            throw BestSourceHWDecoderException(\"D3D11VA could not identify the indexed seek position\");\n        if (RecordBadLocation)\n",
+        "D3D11VA seek mismatch",
+    );
+    patch_once(
+        text,
+        "    assert(!LinearMode);",
+        "    if (bs_shim_hooks::D3D11Device())\n        throw BestSourceHWDecoderException(\"D3D11VA seek failed\");\n    assert(!LinearMode);",
+        "D3D11VA seek fallback",
+    );
+    patch_once(
+        text,
+        "                if (Decoder->HasSeeked()) {",
+        "                if (bs_shim_hooks::D3D11Device())\n                    throw BestSourceHWDecoderException(\"D3D11VA decoded frame does not match the software index\");\n                if (Decoder->HasSeeked()) {",
+        "D3D11VA linear mismatch",
+    );
+    // Only the requested frame needs readback after BestSource identifies the seek anchor.
+    patch_once(
+        text,
+        "        if (FrameNumber >= N - PreRoll) {\n            AVFrame *Frame = Decoder->GetNextFrame();",
+        "        const int64_t FirstOutput = N - (bs_shim_hooks::D3D11Device() ? 0 : PreRoll);\n        if (FrameNumber >= FirstOutput) {\n            AVFrame *Frame = Decoder->GetNextFrame();",
+        "D3D11VA skip intermediate readbacks",
+    );
+    patch_once(
+        text,
+        "            Decoder->SkipFrames(N - PreRoll - FrameNumber);",
+        "            Decoder->SkipFrames(FirstOutput - FrameNumber);",
+        "D3D11VA skip to requested frame",
+    );
+    patch_once(
+        text,
+        "    if (!F)\n        F.reset(Linear ? GetFrameLinearInternal(N) : GetFrameInternal(N));",
+        r#"    if (!F) {
+        F.reset(Linear ? GetFrameLinearInternal(N) : GetFrameInternal(N));
+    } else if (bs_shim_hooks::D3D11Device() && !bs_shim_hooks::IsSequentialDisplayFrame(N) &&
+               TrackIndex.Frames[N].Hash != HashDecodedFrame(nullptr, F->GetAVFrame())) {
+        throw BestSourceHWDecoderException("D3D11VA cached frame does not match the software index");
+    }"#,
+        "D3D11VA verify cached seek targets",
+    );
+    patch_once(
+        text,
+        "    const bool SeekedDecoder = Decoder && Decoder->HasSeeked();",
+        r"    const bool SeekedDecoder = Decoder && Decoder->HasSeeked();
+    // Skip hashing only when continuing a positioned decoder at the very next
+    // frame in the full software index. Ambiguous timestamps still need hashes.
+    const bool SequentialDisplay = bs_shim_hooks::IsSequentialDisplayFrame(N) &&
+        SeekFrame < 0 && Decoder && Decoder->GetFrameNumber() == N && N > 0 &&
+        TrackIndex.Frames[N - 1].PTS != AV_NOPTS_VALUE &&
+        TrackIndex.Frames[N - 1].PTS < TrackIndex.Frames[N].PTS &&
+        (N + 1 == static_cast<int64_t>(TrackIndex.Frames.size()) ||
+         TrackIndex.Frames[N].PTS < TrackIndex.Frames[N + 1].PTS);",
+        "D3D11VA recognize exact sequential playback",
+    );
+    patch_once(
+        text,
+        "            if (!Frame || TrackIndex.Frames[FrameNumber].Hash != HashDecodedFrame(Decoder.get(), Frame)) {",
+        r"            if (!Frame || (!(SequentialDisplay && Frame->pts == TrackIndex.Frames[FrameNumber].PTS) &&
+                           TrackIndex.Frames[FrameNumber].Hash != HashDecodedFrame(Decoder.get(), Frame))) {",
+        "D3D11VA skip the hash on timestamp-matched sequential playback",
+    );
+}
+
+fn patch_audio_header(audio_header: &Path, out_dir: &Path) {
+    println!("cargo:rerun-if-changed={}", audio_header.display());
+    let mut header = std::fs::read_to_string(audio_header).expect("read audiosource.h");
+    patch_once(
+        &mut header,
+        "    bool SkipFrames(int64_t Count);",
+        "    int GetSeekPreroll() const;\n    bool SkipFrames(int64_t Count);",
+        "audiosource seek preroll",
+    );
+    patch_once(
+        &mut header,
+        "bool Seek(int64_t PTS);",
+        "bool Seek(int64_t PTS, bool UseVideoAnchors = false);",
+        "audiosource streaming seek",
+    );
+    std::fs::write(out_dir.join("audiosource.h"), header).expect("write patched audiosource.h");
 }
 
 fn patch_audiosource(src_path: &Path, out_dir: &Path) -> PathBuf {
@@ -182,7 +348,46 @@ fn patch_audiosource(src_path: &Path, out_dir: &Path) -> PathBuf {
         "        int DictSize = ReadInt(F);\n        if (DictSize < 0 || DictSize > 0xFF)\n            return false;",
         "audiosource dict size check",
     );
+    patch_stream_probe(&mut text, "#include \"version.h\"");
+    patch_once(
+        &mut text,
+        "int ProbeStreamInfo(AVFormatContext *format);",
+        "int ProbeAudioStreamInfo(AVFormatContext *format, int track);",
+        "audiosource fast probe declaration",
+    );
+    patch_once(
+        &mut text,
+        "bs_shim_hooks::ProbeStreamInfo(FormatContext)",
+        "bs_shim_hooks::ProbeAudioStreamInfo(FormatContext, TrackNumber)",
+        "audiosource fast probe call",
+    );
+    patch_once(
+        &mut text,
+        "bool LWAudioDecoder::Seek(int64_t PTS)",
+        "bool LWAudioDecoder::Seek(int64_t PTS, bool UseVideoAnchors)",
+        "audiosource streaming seek implementation",
+    );
+    patch_once(
+        &mut text,
+        "    DecodeSuccess = (av_seek_frame(FormatContext, TrackNumber, PTS, AVSEEK_FLAG_BACKWARD) >= 0);",
+        r#"    if (UseVideoAnchors && !strcmp(FormatContext->iformat->name, "matroska,webm")) {
+        for (unsigned i = 0; i < FormatContext->nb_streams; ++i) {
+            const AVStream *Video = FormatContext->streams[i];
+            if (Video->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && !(Video->disposition & AV_DISPOSITION_ATTACHED_PIC)) {
+                const int64_t VideoPTS = av_rescale_q(PTS, FormatContext->streams[TrackNumber]->time_base, Video->time_base);
+                if (av_seek_frame(FormatContext, i, VideoPTS, AVSEEK_FLAG_BACKWARD) >= 0) {
+                    DecodeSuccess = true;
+                    return true;
+                }
+                break;
+            }
+        }
+    }
+    DecodeSuccess = (av_seek_frame(FormatContext, TrackNumber, PTS, AVSEEK_FLAG_BACKWARD) >= 0);"#,
+        "audiosource consult Matroska video cues",
+    );
 
+    text.push_str("\nint LWAudioDecoder::GetSeekPreroll() const {\n    return FormatContext->streams[TrackNumber]->codecpar->seek_preroll;\n}\n");
     let out = out_dir.join("audiosource.cpp");
     std::fs::write(&out, text).expect("write patched audiosource.cpp");
     out

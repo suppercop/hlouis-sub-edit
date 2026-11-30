@@ -77,6 +77,213 @@ pub(crate) struct OpenArgs<'a> {
     pub cache_path: Option<&'a Path>,
 }
 
+pub(crate) struct Packet {
+    pub pts: i64,
+    // Preserve demux order and seek diagnostics separately from presentation order.
+    pub dts: i64,
+    pub position: i64,
+    pub key: bool,
+}
+
+pub(crate) struct PacketScan {
+    pub packets: Vec<Packet>,
+    pub time_base: (i32, i32),
+    pub duration_ns: i64,
+    pub trusted: bool,
+}
+
+struct ScanState<'a> {
+    cancel: &'a AtomicBool,
+    packets: Vec<Packet>,
+}
+
+unsafe extern "C" fn on_packet(
+    user: *mut c_void,
+    pts: i64,
+    dts: i64,
+    position: i64,
+    key: c_int,
+) -> c_int {
+    // SAFETY: user points to the live ScanState on the synchronous caller's stack.
+    let state = unsafe { &mut *user.cast::<ScanState<'_>>() };
+    if state.cancel.load(Ordering::Relaxed) {
+        return 1;
+    }
+    if key >= 0 {
+        state.packets.push(Packet {
+            pts,
+            dts,
+            position,
+            key: key != 0,
+        });
+    }
+    0
+}
+
+pub(crate) fn scan_packets(
+    path: &Path,
+    track: i32,
+    cancel: &AtomicBool,
+) -> Result<PacketScan, MediaError> {
+    let path = c_path(path)?;
+    let mut state = ScanState {
+        cancel,
+        packets: Vec::new(),
+    };
+    let (mut num, mut den, mut duration_ns, mut trusted) = (0, 0, 0, 0);
+    let mut err = [0; ERR_LEN];
+    // SAFETY: all output pointers and callback state are live for the synchronous call.
+    let rc = unsafe {
+        sys::bs_scan_packets(
+            path.as_ptr(),
+            track,
+            on_packet,
+            (&raw mut state).cast(),
+            &raw mut num,
+            &raw mut den,
+            &raw mut duration_ns,
+            &raw mut trusted,
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    map_rc(rc, &err)?;
+    Ok(PacketScan {
+        packets: state.packets,
+        time_base: (num, den),
+        duration_ns,
+        trusted: trusted != 0,
+    })
+}
+
+/// Sequential decoder for progressively filling the PCM cache.
+pub struct StreamingAudio {
+    handle: NonNull<sys::bs_stream_audio>,
+    info: crate::AudioInfo,
+}
+
+impl StreamingAudio {
+    pub fn open(path: &Path) -> Result<Self, MediaError> {
+        let path = c_path(path)?;
+        let mut handle = std::ptr::null_mut();
+        let mut p = sys::bs_audio_props::default();
+        let mut err = [0; ERR_LEN];
+        // SAFETY: the input string and output buffers live through the call.
+        let rc = unsafe {
+            sys::bs_stream_audio_open(
+                path.as_ptr(),
+                &raw mut handle,
+                &raw mut p,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        map_rc(rc, &err)?;
+        let handle = NonNull::new(handle).ok_or(MediaError::InvalidMetadata)?;
+        let mut audio = Self {
+            handle,
+            info: crate::AudioInfo {
+                track: p.track,
+                sample_rate: 0,
+                channels: 0,
+                bits_per_sample: 0,
+                bytes_per_sample: 0,
+                is_float: p.is_float != 0,
+                num_samples: 0,
+                start_time_s: 0.0,
+            },
+        };
+        audio.info.sample_rate =
+            u32::try_from(p.sample_rate).map_err(|_| MediaError::InvalidMetadata)?;
+        audio.info.channels = u32::try_from(p.channels).map_err(|_| MediaError::InvalidMetadata)?;
+        audio.info.bits_per_sample =
+            u32::try_from(p.bits_per_sample).map_err(|_| MediaError::InvalidMetadata)?;
+        audio.info.bytes_per_sample =
+            u32::try_from(p.bytes_per_sample).map_err(|_| MediaError::InvalidMetadata)?;
+        audio.info.num_samples =
+            u64::try_from(p.num_samples).map_err(|_| MediaError::InvalidMetadata)?;
+        Ok(audio)
+    }
+
+    #[must_use]
+    pub fn info(&self) -> &crate::AudioInfo {
+        &self.info
+    }
+
+    /// Seeks to a sample on the container timeline and primes the decoder before that sample.
+    pub fn seek(&mut self, frame: u64) -> Result<(), MediaError> {
+        let frame = i64::try_from(frame).map_err(|_| MediaError::InvalidMetadata)?;
+        let mut err = [0; ERR_LEN];
+        // SAFETY: the decoder is exclusively owned and the error buffer is writable.
+        let rc = unsafe {
+            sys::bs_stream_audio_seek(self.handle.as_ptr(), frame, err.as_mut_ptr(), err.len())
+        };
+        map_rc(rc, &err)
+    }
+
+    pub fn read(&mut self, frames: usize, out: &mut Vec<u8>) -> Result<usize, MediaError> {
+        let stride = self.info.frame_bytes();
+        out.resize(
+            frames
+                .checked_mul(stride)
+                .ok_or(MediaError::InvalidMetadata)?,
+            0,
+        );
+        let mut count = 0;
+        let mut err = [0; ERR_LEN];
+        // SAFETY: handle is owned, and out has capacity for frames interleaved samples.
+        let rc = unsafe {
+            sys::bs_stream_audio_read(
+                self.handle.as_ptr(),
+                out.as_mut_ptr(),
+                frames,
+                &raw mut count,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        map_rc(rc, &err)?;
+        out.truncate(count * stride);
+        Ok(count)
+    }
+}
+
+impl Drop for StreamingAudio {
+    fn drop(&mut self) {
+        // SAFETY: the successful open gave us sole ownership of this handle.
+        unsafe { sys::bs_stream_audio_close(self.handle.as_ptr()) };
+    }
+}
+
+pub(crate) fn verify_video_meta(
+    path: &Path,
+    track: i32,
+) -> Result<(u32, u32, crate::verify_scheduler::VideoCodecClass), MediaError> {
+    let path = c_path(path)?;
+    let (mut width, mut height, mut codec) = (0, 0, std::ptr::null());
+    let mut err = [0; ERR_LEN];
+    // SAFETY: all pointer arguments refer to live inputs and output buffers.
+    let rc = unsafe {
+        sys::bs_verify_video_meta(
+            path.as_ptr(),
+            track,
+            &raw mut width,
+            &raw mut height,
+            &raw mut codec,
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    map_rc(rc, &err)?;
+    // SAFETY: a successful probe returns a static NUL-terminated FFmpeg codec name.
+    let codec = unsafe { std::ffi::CStr::from_ptr(codec) }.to_string_lossy();
+    Ok((
+        width.max(0).cast_unsigned(),
+        height.max(0).cast_unsigned(),
+        crate::verify_scheduler::VideoCodecClass::from_codec_name(&codec),
+    ))
+}
+
 struct RawPartialIndex(NonNull<sys::bs_partial_index>);
 
 // SAFETY: the C++ `bs_partial_index` guards all mutable state (`Pts` and `Keyframes`) with an
@@ -105,6 +312,64 @@ impl PartialIndex {
         let nn = NonNull::new(ptr)
             .ok_or_else(|| MediaError::BestSource("failed to allocate partial index".to_owned()))?;
         Ok(Self(Arc::new(RawPartialIndex(nn))))
+    }
+
+    pub(crate) fn read_batch(&self, start: usize, batch: &mut Vec<(i64, bool)>) {
+        let mut pts = [0; 512];
+        let mut keys = [0; 512];
+        // SAFETY: both output arrays are writable for the supplied capacity.
+        let count = unsafe {
+            sys::bs_partial_index_read(
+                self.as_ptr(),
+                start,
+                pts.as_mut_ptr(),
+                keys.as_mut_ptr(),
+                pts.len(),
+            )
+        };
+        batch.clear();
+        batch.extend((0..count).map(|i| (pts[i], keys[i] != 0)));
+    }
+
+    pub(crate) fn append(&self, start: usize, pts: &[i64], keys: &[i64]) -> Result<(), MediaError> {
+        // SAFETY: both slices are live through the call, and the shim holds its index mutex.
+        let rc = unsafe {
+            sys::bs_partial_index_append(
+                self.as_ptr(),
+                start,
+                pts.as_ptr(),
+                pts.len(),
+                keys.as_ptr(),
+                keys.len(),
+            )
+        };
+        if rc == sys::BS_OK {
+            Ok(())
+        } else {
+            Err(MediaError::BestSource(
+                "cannot extend the verified frame prefix".to_owned(),
+            ))
+        }
+    }
+
+    pub(crate) fn replace(&self, pts: &[i64], keys: &[i64]) -> Result<(), MediaError> {
+        // SAFETY: the slices remain live for the call and the shim replaces its table under a mutex.
+        let rc = unsafe {
+            sys::bs_partial_index_replace(
+                self.as_ptr(),
+                pts.as_ptr(),
+                pts.len(),
+                keys.as_ptr(),
+                keys.len(),
+            )
+        };
+        if rc == sys::BS_OK {
+            Ok(())
+        } else {
+            Err(MediaError::BestSource(
+                "cannot allocate the packet time map".to_owned(),
+            ))
+        }
     }
 
     /// Number of frames indexed so far.
@@ -171,6 +436,42 @@ impl Drop for RawBsVideo {
         unsafe {
             sys::bs_video_set_cancel(self.handle.as_ptr(), None, std::ptr::null_mut());
             sys::bs_video_close(self.handle.as_ptr());
+        }
+    }
+}
+
+/// A borrowed readback plane. Row padding may be uninitialized, so only the
+/// visible bytes of each row are exposed or copied.
+pub struct DisplayPlane<'a> {
+    data: NonNull<u8>,
+    stride: usize,
+    row_bytes: usize,
+    rows: usize,
+    borrow: std::marker::PhantomData<&'a [u8]>,
+}
+
+impl DisplayPlane<'_> {
+    /// Appends the visible rows in order without stride padding.
+    pub fn copy_packed_to(&self, out: &mut Vec<u8>) {
+        if self.stride == self.row_bytes {
+            // SAFETY: the native frame is alive for this borrow and the checked,
+            // tightly packed range contains only initialized visible pixels.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(self.data.as_ptr(), self.rows * self.row_bytes)
+            };
+            out.extend_from_slice(bytes);
+        } else {
+            for row in 0..self.rows {
+                // SAFETY: each checked row fits the retained frame, and the
+                // slice excludes the native decoder's padding.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        self.data.as_ptr().add(row * self.stride),
+                        self.row_bytes,
+                    )
+                };
+                out.extend_from_slice(bytes);
+            }
         }
     }
 }
@@ -300,6 +601,84 @@ impl RawBsVideo {
     }
 
     /// Decodes frame `n` into `dst` as RGBA8 (`width * height * 4` bytes, tightly packed).
+    pub(crate) fn frame_d3d11(
+        &mut self,
+        n: i64,
+        pts_ms: i64,
+        playback: bool,
+    ) -> Result<crate::bestsource::DisplayFrame<'_>, MediaError> {
+        let mut raw = sys::bs_display_frame::default();
+        let mut err = [0 as c_char; ERR_LEN];
+        // SAFETY: the handle is live and the stack-allocated outputs are writable.
+        let rc = unsafe {
+            sys::bs_video_get_frame_d3d11(
+                self.handle.as_ptr(),
+                n,
+                c_int::from(playback),
+                &raw mut raw,
+                err.as_mut_ptr(),
+                ERR_LEN,
+            )
+        };
+        map_rc(rc, &err)?;
+        display_frame(self, &raw, pts_ms)
+    }
+}
+
+// Native plane storage belongs to `owner` until its next mutable decode.
+fn display_frame<'a, T>(
+    _owner: &'a T,
+    raw: &sys::bs_display_frame,
+    pts_ms: i64,
+) -> Result<crate::bestsource::DisplayFrame<'a>, MediaError> {
+    let positive = |value| u32::try_from(value).map_err(|_| MediaError::InvalidMetadata);
+    let width = positive(raw.width)?;
+    let height = positive(raw.height)?;
+    let depth = positive(raw.depth)?;
+    let strides = [positive(raw.strides[0])?, positive(raw.strides[1])?];
+    let sample_bytes = if depth == 10 { 2 } else { 1 };
+    let luma_bytes = width
+        .checked_mul(sample_bytes)
+        .ok_or(MediaError::InvalidMetadata)?;
+    let chroma_bytes = width
+        .div_ceil(2)
+        .checked_mul(2 * sample_bytes)
+        .ok_or(MediaError::InvalidMetadata)?;
+    let plane = |i: usize, rows: u32, row_bytes: u32| {
+        let data = NonNull::new(raw.planes[i].cast_mut()).ok_or(MediaError::InvalidMetadata)?;
+        let stride = strides[i];
+        if rows == 0 || row_bytes == 0 || stride < row_bytes {
+            return Err(MediaError::InvalidMetadata);
+        }
+        let len = u64::from(rows - 1) * u64::from(stride) + u64::from(row_bytes);
+        isize::try_from(len).map_err(|_| MediaError::InvalidMetadata)?;
+        Ok(DisplayPlane {
+            data,
+            stride: stride as usize,
+            row_bytes: row_bytes as usize,
+            rows: rows as usize,
+            borrow: std::marker::PhantomData,
+        })
+    };
+    Ok(crate::bestsource::DisplayFrame {
+        planes: [
+            plane(0, height, luma_bytes)?,
+            plane(1, height.div_ceil(2), chroma_bytes)?,
+        ],
+        width,
+        height,
+        depth,
+        matrix: raw.matrix,
+        coefficients: raw.coefficients,
+        full_range: raw.full_range != 0,
+        primaries: raw.primaries,
+        transfer: raw.transfer,
+        pts_ms,
+        lookahead_budget: raw.lookahead_budget,
+    })
+}
+
+impl RawBsVideo {
     pub(crate) fn frame_rgba(
         &mut self,
         n: i64,
@@ -577,6 +956,49 @@ impl Drop for RawBsQuick {
 }
 
 impl RawBsQuick {
+    pub(crate) fn frame_d3d11(
+        &mut self,
+        n: i64,
+        pts_ms: i64,
+    ) -> Result<Option<crate::bestsource::DisplayFrame<'_>>, MediaError> {
+        let mut raw = sys::bs_display_frame::default();
+        let mut err = [0 as c_char; ERR_LEN];
+        // SAFETY: the handle is live and the stack-allocated outputs are writable.
+        let rc = unsafe {
+            sys::bs_quick_get_frame_d3d11(
+                self.handle.as_ptr(),
+                n,
+                &raw mut raw,
+                err.as_mut_ptr(),
+                ERR_LEN,
+            )
+        };
+        map_rc(rc, &err)?;
+        if raw.planes[0].is_null() {
+            return Ok(None);
+        }
+        display_frame(self, &raw, pts_ms).map(Some)
+    }
+
+    pub(crate) fn enable_keyframe_preview(&mut self) -> Result<(), MediaError> {
+        // SAFETY: this handle is exclusively owned by self.
+        let code = unsafe { sys::bs_quick_enable_keyframe_preview(self.handle.as_ptr()) };
+        if code == sys::BS_OK {
+            Ok(())
+        } else {
+            Err(MediaError::BestSource(
+                "cannot initialize sequential video timing".to_owned(),
+            ))
+        }
+    }
+
+    pub(crate) fn last_exact(&self, frame: usize) -> bool {
+        let Ok(frame) = i64::try_from(frame) else {
+            return false;
+        };
+        // SAFETY: this handle is live and the query does not mutate it.
+        unsafe { sys::bs_quick_last_exact(self.handle.as_ptr(), frame) != 0 }
+    }
     pub(crate) fn open(path: &Path, track: i32, threads: i32) -> Result<Self, MediaError> {
         let p = c_path(path)?;
         let mut out: *mut sys::bs_quick = std::ptr::null_mut();

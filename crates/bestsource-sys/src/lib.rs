@@ -78,6 +78,22 @@ pub struct bs_audio_props {
     pub channel_layout: u64,
 }
 
+#[repr(C)]
+#[derive(Default)]
+pub struct bs_display_frame {
+    pub planes: [*const u8; 2],
+    pub strides: [c_int; 2],
+    pub width: c_int,
+    pub height: c_int,
+    pub depth: c_int,
+    pub matrix: c_int,
+    pub full_range: c_int,
+    pub primaries: c_int,
+    pub transfer: c_int,
+    pub coefficients: [c_int; 4],
+    pub lookahead_budget: u64,
+}
+
 unsafe extern "C" {
     pub fn bs_partial_index_create() -> *mut bs_partial_index;
     pub fn bs_partial_index_free(p: *mut bs_partial_index);
@@ -141,6 +157,15 @@ unsafe extern "C" {
         keyframe: *mut u8,
         count: i64,
     ) -> c_int;
+    pub fn bs_video_get_frame_d3d11(
+        v: *mut bs_video,
+        n: i64,
+        playback: c_int,
+        out: *mut bs_display_frame,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+
     pub fn bs_video_get_frame_rgba(
         v: *mut bs_video,
         n: i64,
@@ -205,6 +230,13 @@ unsafe extern "C" {
     ) -> c_int;
     pub fn bs_quick_set_partial_index(q: *mut bs_quick, partial: *mut bs_partial_index);
     pub fn bs_quick_close(q: *mut bs_quick);
+    pub fn bs_quick_get_frame_d3d11(
+        q: *mut bs_quick,
+        n: i64,
+        out: *mut bs_display_frame,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
     pub fn bs_quick_get_props(q: *const bs_quick, out: *mut bs_quick_props);
     pub fn bs_quick_get_frame_rgba(
         q: *mut bs_quick,
@@ -214,6 +246,83 @@ unsafe extern "C" {
         width: c_int,
         height: c_int,
         pts_out: *mut i64,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+}
+
+#[repr(C)]
+pub struct bs_stream_audio {
+    _private: [u8; 0],
+}
+
+type PacketCallback = unsafe extern "C" fn(*mut c_void, i64, i64, i64, c_int) -> c_int;
+
+unsafe extern "C" {
+    pub fn bs_scan_packets(
+        path: *const c_char,
+        track: c_int,
+        cb: PacketCallback,
+        user: *mut c_void,
+        time_num: *mut c_int,
+        time_den: *mut c_int,
+        duration_ns: *mut i64,
+        trusted: *mut c_int,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    pub fn bs_verify_video_meta(
+        path: *const c_char,
+        track: c_int,
+        width: *mut c_int,
+        height: *mut c_int,
+        codec: *mut *const c_char,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    pub fn bs_partial_index_read(
+        index: *const bs_partial_index,
+        start: usize,
+        pts: *mut i64,
+        keys: *mut u8,
+        capacity: usize,
+    ) -> usize;
+    pub fn bs_partial_index_append(
+        index: *mut bs_partial_index,
+        start: usize,
+        pts: *const i64,
+        count: usize,
+        keys: *const i64,
+        key_count: usize,
+    ) -> c_int;
+    pub fn bs_partial_index_replace(
+        index: *mut bs_partial_index,
+        pts: *const i64,
+        count: usize,
+        keys: *const i64,
+        key_count: usize,
+    ) -> c_int;
+    pub fn bs_quick_enable_keyframe_preview(q: *mut bs_quick) -> c_int;
+    pub fn bs_quick_last_exact(q: *const bs_quick, frame: i64) -> c_int;
+    pub fn bs_stream_audio_open(
+        path: *const c_char,
+        out: *mut *mut bs_stream_audio,
+        props: *mut bs_audio_props,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    pub fn bs_stream_audio_close(audio: *mut bs_stream_audio);
+    pub fn bs_stream_audio_seek(
+        audio: *mut bs_stream_audio,
+        target: i64,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    pub fn bs_stream_audio_read(
+        audio: *mut bs_stream_audio,
+        dst: *mut u8,
+        frames: usize,
+        written: *mut usize,
         err: *mut c_char,
         err_len: usize,
     ) -> c_int;
@@ -244,6 +353,28 @@ pub struct bs_quick_props {
 
 #[cfg(test)]
 mod tests {
+    unsafe extern "C" {
+        fn bs_test_display_hash(width: i32, height: i32, padded: i32) -> i32;
+    }
+
+    #[test]
+    fn semiplanar_hash_matches_planar_with_scalar_and_runtime_dispatch() {
+        for (width, height) in [
+            (1, 1),
+            (15, 3),
+            (17, 5),
+            (31, 7),
+            (33, 9),
+            (64, 8),
+            (65, 11),
+        ] {
+            for padded in [0, 1] {
+                // SAFETY: Positive, small dimensions for the shim's owned test fixture.
+                assert_eq!(unsafe { bs_test_display_hash(width, height, padded) }, 1);
+            }
+        }
+    }
+
     #[test]
     fn version_is_r23() {
         // SAFETY: `bs_version` has no preconditions.

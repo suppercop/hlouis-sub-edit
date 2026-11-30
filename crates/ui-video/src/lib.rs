@@ -44,6 +44,7 @@ pub enum ActiveVisualTool {
     Scale,
     RectClip,
     VectorClip,
+    Perspective,
 }
 
 /// Borrowed RGBA8 video frame returned by [`VideoFrameSupplier`].
@@ -52,6 +53,21 @@ pub struct RgbaFrameRef<'a> {
     pub width: u32,
     pub height: u32,
     pub rgba: &'a [u8],
+}
+
+fn prepare_frame_image(
+    supplier: &dyn VideoFrameSupplier,
+    frame: u32,
+) -> Option<std::sync::Arc<ColorImage>> {
+    let _trace = perf_metrics::frame_trace::span("ui.rgba_prepare");
+    if let Some(image) = supplier.frame_image(frame) {
+        return Some(std::sync::Arc::clone(image));
+    }
+    let raw = supplier.frame_rgba(frame)?;
+    Some(std::sync::Arc::new(ColorImage::from_rgba_unmultiplied(
+        [raw.width as usize, raw.height as usize],
+        raw.rgba,
+    )))
 }
 
 /// Trait supplying decoded RGBA8 video frames (plus optional composited subtitles) to the UI.
@@ -66,6 +82,14 @@ pub trait VideoFrameSupplier {
     }
     /// Revision token for `frame` (bump when subtitle overlay changes to trigger re-upload).
     fn frame_revision(&self, frame: u32) -> u64;
+    /// Native GPU texture for providers that handle conversion and upload.
+    fn frame_texture(&self, _frame: u32) -> Option<egui::TextureId> {
+        None
+    }
+    /// Already prepared egui image for a software frame.
+    fn frame_image(&self, _frame: u32) -> Option<&std::sync::Arc<ColorImage>> {
+        None
+    }
     /// Borrows the RGBA8 pixels for `frame`.
     fn frame_rgba(&self, frame: u32) -> Option<RgbaFrameRef<'_>>;
 }
@@ -92,6 +116,12 @@ pub enum ZoomMode {
     Fixed,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrameAccuracy {
+    Exact,
+    Approximate,
+}
+
 /// Persistent UI state for the video panel + visual tool overlay.
 pub struct VideoPanelState {
     pub display: VideoDisplayState,
@@ -103,6 +133,8 @@ pub struct VideoPanelState {
     pub rotate_z_deg: f64,
     pub rotate_xy_deg: [f64; 2],
     pub scale_pct: [f64; 2],
+    pub perspective_quad: [[f64; 2]; 4],
+    pub perspective_ref_half: [f64; 2],
     pub dragging_vertex: Option<usize>,
     pub show_overscan: bool,
     pub auto_scroll_video: bool,
@@ -112,6 +144,8 @@ pub struct VideoPanelState {
     pub zoom_mode: ZoomMode,
     /// Zoom percentage × 10 (e.g. `375` = `37.5%`, `500` = `50%`, `1000` = `100%`).
     pub zoom_tenths: u16,
+    /// Preview is displaying an approximate frame while its source is being indexed or sought.
+    pub frame_accuracy: FrameAccuracy,
     pub active_line_start_ms: i64,
     pub active_line_end_ms: i64,
     pub overlay: VisualOverlayState,
@@ -132,7 +166,7 @@ pub struct VideoPanelState {
     poly_scratch: Vec<Pos2>,
     frame_time_buf: String,
     offset_buf: String,
-    last_readout_key: Option<(i64, u32, i64, i64)>,
+    last_readout_key: Option<(i64, u32, i64, i64, bool)>,
 }
 
 impl Default for VideoPanelState {
@@ -142,6 +176,11 @@ impl Default for VideoPanelState {
 }
 
 impl VideoPanelState {
+    #[must_use]
+    pub fn is_approximate(&self) -> bool {
+        self.frame_accuracy == FrameAccuracy::Approximate
+    }
+
     /// Creates a video panel state initialized for a `video_w × video_h` stream.
     #[must_use]
     pub fn new(video_w: u32, video_h: u32) -> Self {
@@ -160,12 +199,35 @@ impl VideoPanelState {
             rotate_z_deg: 0.0,
             rotate_xy_deg: [0.0, 0.0],
             scale_pct: [100.0, 100.0],
+            perspective_quad: [
+                [
+                    f64::from(video_w.max(1)) * 0.35,
+                    f64::from(video_h.max(1)) * 0.40,
+                ],
+                [
+                    f64::from(video_w.max(1)) * 0.65,
+                    f64::from(video_h.max(1)) * 0.40,
+                ],
+                [
+                    f64::from(video_w.max(1)) * 0.65,
+                    f64::from(video_h.max(1)) * 0.60,
+                ],
+                [
+                    f64::from(video_w.max(1)) * 0.35,
+                    f64::from(video_h.max(1)) * 0.60,
+                ],
+            ],
+            perspective_ref_half: [
+                f64::from(video_w.max(1)) * 0.15,
+                f64::from(video_h.max(1)) * 0.10,
+            ],
             dragging_vertex: None,
             show_overscan: false,
             auto_scroll_video: true,
             show_visual_help: false,
             zoom_mode: ZoomMode::Fit,
             zoom_tenths: 375,
+            frame_accuracy: FrameAccuracy::Exact,
             active_line_start_ms: 0,
             active_line_end_ms: 2_000,
             overlay: VisualOverlayState::new(f64::from(video_w.max(1)), f64::from(video_h.max(1))),
@@ -572,7 +634,7 @@ pub fn show_video_panel(
     pb: &mut PlaybackController,
     clock: &dyn Clock,
     palette: &Palette,
-    _catalog: &Catalog,
+    catalog: &Catalog,
 ) -> Option<VideoPanelAction> {
     let mut action: Option<VideoPanelAction> = None;
     let ppp = ui.ctx().pixels_per_point();
@@ -628,6 +690,46 @@ pub fn show_video_panel(
                     state.active_tool = tool;
                 }
             }
+            {
+                let active = state.active_tool == ActiveVisualTool::Perspective;
+                let (pr, presp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                let pp = ui.painter();
+                let bg = if active {
+                    rgba(palette.grid_active_bg)
+                } else if presp.hovered() {
+                    rgba(palette.grid_selected_bg)
+                } else {
+                    rgba(palette.toolbar_bg)
+                };
+                pp.rect_filled(pr, 2.0, bg);
+                pp.rect_stroke(
+                    pr,
+                    2.0,
+                    Stroke::new(1.0, rgba(palette.border)),
+                    egui::StrokeKind::Inside,
+                );
+                let fg = if active {
+                    Color32::WHITE
+                } else {
+                    rgba(palette.text_primary)
+                };
+                let c = pr.center();
+                let q = [
+                    Pos2::new(c.x - 5.0, c.y - 5.0),
+                    Pos2::new(c.x + 5.0, c.y - 3.5),
+                    Pos2::new(c.x + 6.5, c.y + 5.5),
+                    Pos2::new(c.x - 6.5, c.y + 4.5),
+                ];
+                for i in 0..4 {
+                    pp.line_segment([q[i], q[(i + 1) % 4]], Stroke::new(1.3, fg));
+                }
+                if presp
+                    .on_hover_text("Perspective quad (\\frx/\\fry/\\frz/\\fax/\\fscx/\\fscy/\\org)")
+                    .clicked()
+                {
+                    state.active_tool = ActiveVisualTool::Perspective;
+                }
+            }
             if visual_atlas_button(
                 ui,
                 atlas_id,
@@ -660,7 +762,7 @@ pub fn show_video_panel(
                 (rect.width(), rect.width() / video_aspect)
             }
         } else {
-            let scale = (f32::from(state.zoom_tenths) / 1000.0).max(0.05);
+            let scale = (f32::from(state.zoom_tenths.max(250)) / 1000.0).max(0.25);
             (vh * scale * video_aspect, vh * scale)
         };
         let video_rect = Rect::from_center_size(rect.center(), Vec2::new(draw_w, draw_h));
@@ -669,13 +771,16 @@ pub fn show_video_panel(
 
         // Upload RGBA frame texture ONLY when `(frame, revision)` changes.
         let rev = supplier.frame_revision(frame);
-        if state.uploaded_key != Some((frame, rev))
-            && let Some(raw) = supplier.frame_rgba(frame)
+        let native = supplier.frame_texture(frame);
+        if native.is_some() {
+            state.texture = None;
+            state.uploaded_key = None;
+        }
+        if native.is_none()
+            && state.uploaded_key != Some((frame, rev))
+            && let Some(img) = prepare_frame_image(supplier, frame)
         {
-            let img = ColorImage::from_rgba_unmultiplied(
-                [raw.width as usize, raw.height as usize],
-                raw.rgba,
-            );
+            let _trace = perf_metrics::frame_trace::span("ui.rgba_upload");
             if let Some(ref mut tex) = state.texture {
                 tex.set(img, TextureOptions::LINEAR);
             } else {
@@ -691,9 +796,9 @@ pub fn show_video_panel(
 
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, Color32::from_rgb(18, 20, 26));
-        if let Some(ref tex) = state.texture {
+        if let Some(id) = native.or_else(|| state.texture.as_ref().map(egui::TextureHandle::id)) {
             painter.image(
-                tex.id(),
+                id,
                 video_rect,
                 Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                 Color32::WHITE,
@@ -733,14 +838,21 @@ pub fn show_video_panel(
         egui::StrokeKind::Inside,
     );
 
-    // Draw black keyframe tick marks across the seek track without stride-missing real keyframes.
+    // Draw purple keyframe tick marks across the seek track (external loaded keyframes take
+    // precedence via `pb.keyframes()`, falling back to `supplier.keyframes()`).
     let max_f = total.saturating_sub(1).max(1);
     let tick_col = if is_light {
-        Color32::from_rgb(24, 24, 28)
+        Color32::from_rgb(176, 48, 214)
     } else {
-        rgba(palette.text_secondary)
+        Color32::from_rgb(208, 108, 245)
     };
-    if let Some(kfs) = supplier.keyframes() {
+    let pb_kfs = pb.keyframes();
+    let kfs_slice: Option<&[u32]> = if pb_kfs.is_empty() {
+        supplier.keyframes()
+    } else {
+        Some(pb_kfs)
+    };
+    if let Some(kfs) = kfs_slice {
         let step = (kfs.len() / 320).max(1);
         for &kf_f in kfs.iter().step_by(step) {
             if kf_f < total {
@@ -865,26 +977,33 @@ pub fn show_video_panel(
         let time_w = (boxes_w * 0.52).max(48.0);
         let offset_w = (boxes_w - time_w).max(48.0);
 
+        let can_seek = supplier.total_frames() > 1;
         let cur_ms = pb.current_time_ms();
         let rkey = (
             cur_ms,
             frame,
             state.active_line_start_ms,
             state.active_line_end_ms,
+            state.is_approximate(),
         );
+        let time_box_id = ui.make_persistent_id("hlouis_video_time_frame_box");
+        let time_box_focused = ui.ctx().memory(|m| m.has_focus(time_box_id));
         if state.last_readout_key != Some(rkey) {
-            state.frame_time_buf.clear();
-            let clamped = cur_ms.max(0);
-            let millis = clamped % 1_000;
-            let total_secs = clamped / 1_000;
-            let secs = total_secs % 60;
-            let total_mins = total_secs / 60;
-            let mins = total_mins % 60;
-            let hrs = total_mins / 60;
-            let _ = write!(
-                state.frame_time_buf,
-                "{hrs}:{mins:02}:{secs:02}.{millis:03} - {frame}"
-            );
+            if !time_box_focused {
+                state.frame_time_buf.clear();
+                let clamped = cur_ms.max(0);
+                let millis = clamped % 1_000;
+                let total_secs = clamped / 1_000;
+                let secs = total_secs % 60;
+                let total_mins = total_secs / 60;
+                let mins = total_mins % 60;
+                let hrs = total_mins / 60;
+                let _ = write!(
+                    state.frame_time_buf,
+                    "{hrs}:{mins:02}:{secs:02}.{millis:03} - {}{frame}",
+                    if state.is_approximate() { "~" } else { "" }
+                );
+            }
 
             let from_start = cur_ms - state.active_line_start_ms;
             let to_end = cur_ms - state.active_line_end_ms;
@@ -892,12 +1011,33 @@ pub fn show_video_panel(
             let _ = write!(state.offset_buf, "{from_start:+}ms; {to_end:+}ms");
             state.last_readout_key = Some(rkey);
         }
-        ui.add_enabled(
-            false,
+        let tf_resp = ui.add_enabled(
+            can_seek,
             egui::TextEdit::singleline(&mut state.frame_time_buf)
+                .id(time_box_id)
                 .font(FontId::proportional(11.0))
                 .desired_width(time_w),
         );
+        let tf_resp = if state.is_approximate() {
+            tf_resp.on_hover_text(
+                catalog
+                    .get("status-video-approximate")
+                    .unwrap_or("status-video-approximate"),
+            )
+        } else {
+            tf_resp
+        };
+        let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if can_seek && enter_pressed && (tf_resp.lost_focus() || tf_resp.has_focus()) {
+            if let Some(target_f) = parse_video_seek_input(&state.frame_time_buf, frame, pb, total)
+            {
+                pb.scrub_to_frame(target_f);
+                action = Some(VideoPanelAction::SeekFrame(target_f));
+            }
+            state.last_readout_key = None;
+        } else if tf_resp.lost_focus() {
+            state.last_readout_key = None;
+        }
 
         ui.add_enabled(
             false,
@@ -938,6 +1078,71 @@ pub fn show_video_panel(
     });
 
     action
+}
+
+/// Parses user input in the video time/frame box (`"123"`, `"0:01:23.456"`, `"0:01:23.45"`, or
+/// `"0:01:23.456 - 123"`), returning the clamped target frame index.
+#[must_use]
+pub fn parse_video_seek_input(
+    input: &str,
+    current_frame: u32,
+    pb: &PlaybackController,
+    total_frames: u32,
+) -> Option<u32> {
+    let max_f = total_frames.saturating_sub(1);
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(f) = trimmed.parse::<u32>() {
+        return Some(f.min(max_f));
+    }
+    if let Some((left, right)) = trimmed.split_once(" - ") {
+        let parsed_frame = right
+            .trim()
+            .trim_start_matches('~')
+            .trim()
+            .parse::<u32>()
+            .ok();
+        let parsed_time = parse_hms_ms(left.trim());
+        if let Some(f) = parsed_frame
+            && f != current_frame
+        {
+            return Some(f.min(max_f));
+        }
+        if let Some(ms) = parsed_time {
+            return Some(pb.frame_for_time_ms(ms).min(max_f));
+        }
+        return parsed_frame.map(|f| f.min(max_f));
+    }
+    let ms = parse_hms_ms(trimmed)?;
+    Some(pb.frame_for_time_ms(ms).min(max_f))
+}
+
+fn parse_hms_ms(s: &str) -> Option<i64> {
+    let mut parts = s.split(':');
+    let h: i64 = parts.next()?.trim().parse().ok()?;
+    let m: i64 = parts.next()?.trim().parse().ok()?;
+    let sec_part = parts.next()?.trim();
+    if parts.next().is_some() {
+        return None;
+    }
+    let (sec_str, frac_str) = sec_part.split_once('.').unwrap_or((sec_part, "0"));
+    let sec: i64 = sec_str.parse().ok()?;
+    if !frac_str.is_ascii() {
+        return None;
+    }
+    let frac_ms: i64 = match frac_str.len() {
+        0 => 0,
+        1 => frac_str.parse::<i64>().ok()? * 100,
+        2 => frac_str.parse::<i64>().ok()? * 10,
+        _ => frac_str[..3].parse::<i64>().ok()?,
+    };
+    let total_secs = h
+        .checked_mul(3600)?
+        .checked_add(m.checked_mul(60)?)?
+        .checked_add(sec)?;
+    total_secs.checked_mul(1_000)?.checked_add(frac_ms)
 }
 
 #[cfg(test)]
@@ -1010,5 +1215,21 @@ mod tests {
             });
         harness.run();
         harness.step();
+    }
+
+    #[test]
+    fn parse_video_seek_input_handles_tilde_non_ascii_and_overflow() {
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let pb = PlaybackController::new(tc, 240, vec![0], PlaybackConfig::default());
+        assert_eq!(
+            parse_video_seek_input("0:00:00.000 - ~100", 0, &pb, 240),
+            Some(100)
+        );
+        assert_eq!(parse_video_seek_input("0:00:01.éé", 0, &pb, 240), None);
+        assert_eq!(parse_video_seek_input("0:00:01.aé", 0, &pb, 240), None);
+        assert_eq!(
+            parse_video_seek_input("9999999999999999:00:00.000", 0, &pb, 240),
+            None
+        );
     }
 }

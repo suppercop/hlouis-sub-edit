@@ -1,0 +1,368 @@
+//! `egui_wgpu` paint callback for GPU-accelerated spectrogram rendering using
+//! [`spectrum::SPECTRUM_WGSL`], `Rg8Unorm` dB+speech tiles, and a `256 × 1` `Rgba8Unorm`
+//! 1D palette LUT texture.
+//!
+//! Palette, theme, contrast, `v_zoom`, and frequency-scale (`Linear`/`Log`/`Mel`) changes update
+//! only the tiny uniform buffer / 1D LUT texture — **zero FFTs are recomputed**.
+
+use egui::PaintCallback;
+use egui_wgpu::{Callback, CallbackResources, CallbackTrait, ScreenDescriptor, wgpu};
+use spectrum::{ColorLut, GpuSpectrumTile, GpuTileKey, SPECTRUM_WGSL, SpectrumShaderUniforms};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// One visible tile slice to be drawn by [`SpectrumGpuCallback`].
+#[derive(Clone)]
+pub struct GpuTileDraw {
+    pub tile: Arc<GpuSpectrumTile>,
+    pub uniforms: SpectrumShaderUniforms,
+    /// Horizontal pixel fraction `[x0_frac, x1_frac]` inside the callback viewport (`0.0..=1.0`).
+    pub x0_frac: f32,
+    pub x1_frac: f32,
+}
+
+/// Paint callback submitted to `egui::Painter::add` when rendering on an `egui_wgpu` backend.
+pub struct SpectrumGpuCallback {
+    pub palette_rev: u64,
+    pub lut_rgba: Arc<[u8; 256 * 4]>,
+    pub draws: Vec<GpuTileDraw>,
+}
+
+impl SpectrumGpuCallback {
+    /// Converts a [`ColorLut`] into a tightly packed `256 × 1` `Rgba8Unorm` byte array.
+    #[must_use]
+    pub fn pack_lut_rgba(lut: &ColorLut) -> Arc<[u8; 256 * 4]> {
+        let mut bytes = [0u8; 256 * 4];
+        for (i, c) in lut.normal.iter().enumerate() {
+            bytes[i * 4] = c.r;
+            bytes[i * 4 + 1] = c.g;
+            bytes[i * 4 + 2] = c.b;
+            bytes[i * 4 + 3] = 255;
+        }
+        Arc::new(bytes)
+    }
+
+    /// Wraps this callback as an [`egui::PaintCallback`] covering `rect`.
+    #[must_use]
+    pub fn into_paint_callback(self, rect: egui::Rect) -> PaintCallback {
+        Callback::new_paint_callback(rect, self)
+    }
+}
+
+struct CachedGpuTile {
+    revision: u64,
+    _texture: wgpu::Texture,
+    view: wgpu::TextureView,
+}
+
+struct PreparedDraw {
+    uniform_buf: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    x0_frac: f32,
+    x1_frac: f32,
+}
+
+/// Persistent GPU pipeline, sampler, 1D LUT texture, and uploaded tile textures stored in
+/// `egui_wgpu::CallbackResources`.
+struct SpectrumGpuResources {
+    pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    lut_texture: wgpu::Texture,
+    lut_view: wgpu::TextureView,
+    lut_rev: u64,
+    tile_textures: HashMap<GpuTileKey, CachedGpuTile>,
+    prepared: Vec<PreparedDraw>,
+}
+
+impl SpectrumGpuResources {
+    fn create_bind_group_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("hlouis_spectrum_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        })
+    }
+
+    fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("hlouis_spectrum_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(SPECTRUM_WGSL.into()),
+        });
+        let bind_group_layout = Self::create_bind_group_layout(device);
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("hlouis_spectrum_pl"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("hlouis_spectrum_pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("hlouis_spectrum_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let lut_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("hlouis_spectrum_lut"),
+            size: wgpu::Extent3d {
+                width: 256,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let lut_view = lut_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Self {
+            pipeline,
+            bind_group_layout,
+            sampler,
+            lut_texture,
+            lut_view,
+            lut_rev: u64::MAX,
+            tile_textures: HashMap::with_capacity(64),
+            prepared: Vec::with_capacity(8),
+        }
+    }
+
+    fn ensure_tile(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tile: &GpuSpectrumTile,
+    ) -> &wgpu::TextureView {
+        let needs_upload = self
+            .tile_textures
+            .get(&tile.key)
+            .is_none_or(|c| c.revision != tile.revision);
+        if needs_upload {
+            if self.tile_textures.len() >= 64 {
+                self.tile_textures.clear();
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let w = tile.cols.max(1) as u32;
+            #[allow(clippy::cast_possible_truncation)]
+            let h = tile.bins.max(1) as u32;
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("hlouis_spectrum_tile"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rg8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &tile.rg8,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 2),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            self.tile_textures.insert(
+                tile.key,
+                CachedGpuTile {
+                    revision: tile.revision,
+                    _texture: tex,
+                    view,
+                },
+            );
+        }
+        &self.tile_textures[&tile.key].view
+    }
+}
+
+impl CallbackTrait for SpectrumGpuCallback {
+    fn prepare(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        _screen_descriptor: &ScreenDescriptor,
+        _egui_encoder: &mut wgpu::CommandEncoder,
+        resources: &mut CallbackResources,
+    ) -> Vec<wgpu::CommandBuffer> {
+        if resources.get::<SpectrumGpuResources>().is_none() {
+            resources.insert(SpectrumGpuResources::new(
+                device,
+                wgpu::TextureFormat::Bgra8UnormSrgb,
+            ));
+        }
+        let Some(res) = resources.get_mut::<SpectrumGpuResources>() else {
+            return Vec::new();
+        };
+        if res.lut_rev != self.palette_rev {
+            res.lut_rev = self.palette_rev;
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &res.lut_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &self.lut_rgba[..],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256 * 4),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width: 256,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+
+        res.prepared.clear();
+        for d in &self.draws {
+            let uniform_bytes = d.uniforms.to_le_bytes();
+            let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("hlouis_spectrum_uniforms"),
+                size: uniform_bytes.len() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            queue.write_buffer(&uniform_buf, 0, &uniform_bytes);
+            let _ = res.ensure_tile(device, queue, &d.tile);
+            let tile_view = &res.tile_textures[&d.tile.key].view;
+            let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("hlouis_spectrum_bg"),
+                layout: &res.bind_group_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(tile_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&res.lut_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(&res.sampler),
+                    },
+                ],
+            });
+            res.prepared.push(PreparedDraw {
+                uniform_buf,
+                bind_group,
+                x0_frac: d.x0_frac,
+                x1_frac: d.x1_frac,
+            });
+        }
+        Vec::new()
+    }
+
+    fn paint(
+        &self,
+        info: egui::PaintCallbackInfo,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        resources: &CallbackResources,
+    ) {
+        let Some(res) = resources.get::<SpectrumGpuResources>() else {
+            return;
+        };
+        let vp = info.viewport_in_pixels();
+        if vp.width_px <= 0 || vp.height_px <= 0 {
+            return;
+        }
+        render_pass.set_pipeline(&res.pipeline);
+        for d in &res.prepared {
+            let x0 = vp.left_px as f32 + d.x0_frac * vp.width_px as f32;
+            let x1 = vp.left_px as f32 + d.x1_frac * vp.width_px as f32;
+            let w = (x1 - x0).max(1.0);
+            render_pass.set_viewport(x0, vp.top_px as f32, w, vp.height_px as f32, 0.0, 1.0);
+            render_pass.set_bind_group(0, &d.bind_group, &[]);
+            let _ = &d.uniform_buf;
+            render_pass.draw(0..6, 0..1);
+        }
+    }
+}

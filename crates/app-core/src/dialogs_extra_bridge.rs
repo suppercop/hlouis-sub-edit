@@ -53,6 +53,40 @@ impl FontAvailability for FontProviderBridge<'_> {
 /// - Otherwise opens the "Choose Encoding" dialog with a live preview.
 pub fn open_subtitle_with_charset_check(app: &mut EditorApp, path: &Path) -> Result<(), AppError> {
     let bytes = fs::read(path)?;
+    // Fast zero-copy path for valid UTF-8 (with or without UTF-8 BOM): avoids re-copying multi-MB
+    // scripts and avoids scanning every byte twice for non-ASCII counts.
+    if !bytes.starts_with(&[0xFF, 0xFE]) && !bytes.starts_with(&[0xFE, 0xFF]) {
+        match String::from_utf8(bytes) {
+            Ok(text) => {
+                load_decoded_subtitle(app, path, &text)?;
+                app.shell.status_message = format!("Opened '{}' (UTF-8)", app.shell.script_name);
+                return Ok(());
+            }
+            Err(err) => {
+                let bytes = err.into_bytes();
+                let inspection = inspect_charset(&bytes);
+                if !inspection.is_certain {
+                    app.shell.choose_encoding = ChooseEncodingState::from_bytes(
+                        path.to_path_buf(),
+                        bytes,
+                        inspection.detected.name,
+                    );
+                    app.shell.dialogs.open = Some(ActiveDialog::ChooseEncoding);
+                    app.shell.status_message = format!(
+                        "Uncertain encoding ({}); please confirm encoding.",
+                        inspection.detected.name
+                    );
+                    return Ok(());
+                }
+                load_decoded_subtitle(app, path, &inspection.decoded_text)?;
+                app.shell.status_message = format!(
+                    "Opened '{}' ({})",
+                    app.shell.script_name, inspection.detected.name
+                );
+                return Ok(());
+            }
+        }
+    }
     let inspection = inspect_charset(&bytes);
     if !inspection.is_certain {
         app.shell.choose_encoding =
@@ -86,6 +120,10 @@ pub fn load_decoded_subtitle(
     if ext == "srt" {
         let script = parse_srt_to_script(decoded_text)?;
         app.shell.doc = DocumentController::new(script);
+        app.transport.invalidate();
+        app.stage1_tracker.reset_lines();
+        app.pending_reconcile = None;
+        app.release_session_lock();
         app.current_path = None;
         let stem = path
             .file_stem()
@@ -98,10 +136,14 @@ pub fn load_decoded_subtitle(
 
     let script = parse_ass(decoded_text).value;
     app.shell.doc = DocumentController::new(script);
+    app.transport.invalidate();
+    app.stage1_tracker.reset_lines();
+    app.pending_reconcile = None;
     app.current_path = Some(path.to_path_buf());
     if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
         name.clone_into(&mut app.shell.script_name);
     }
+    app.acquire_session_lock_for_current_doc();
     app.sync_ui_from_doc();
     Ok(())
 }
@@ -111,18 +153,20 @@ pub fn apply_paste_over(app: &mut EditorApp, mask: PasteOverMask) -> Result<(), 
     let sel: Vec<usize> = app.shell.doc.selection().to_vec();
     let cmd = paste_over(app.shell.doc.script(), &sel, &app.clipboard, mask)
         .map_err(|e| AppError::Edit(e.to_string()))?;
-    app.shell
-        .doc
-        .commit("paste over", cmd, CommitType::TEXT)
-        .map_err(|e| AppError::Document(e.to_string()))?;
-    app.sync_ui_from_doc();
-    Ok(())
+    let tracked = app.collect_time_edits_for_cmd(&cmd, |_, _, _| {
+        crate::reconcile::TimingProvenance::AudioOrTyped
+    });
+    app.commit_and_sync_tracked("paste over", cmd, CommitType::TEXT, &tracked)
 }
 
 /// Drains pending dialog confirmations from `app.shell` that require `EditorApp` state
 /// (Paste-Over clipboard apply, Choose Encoding file load).
 pub fn process_pending_extra_actions(app: &mut EditorApp) {
-    app.shell.clipboard_preview_lines = app.clipboard.lines().count();
+    app.shell.clipboard_preview_lines = if app.clipboard.is_empty() {
+        0
+    } else {
+        app.clipboard.lines().count()
+    };
 
     if let Some(mask) = app.shell.pending_paste_over.take() {
         if let Err(err) = apply_paste_over(app, mask) {

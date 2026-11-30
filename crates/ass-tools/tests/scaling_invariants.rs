@@ -71,23 +71,26 @@ use std::time::{Duration, Instant};
 
 fn build_script(n: usize) -> ScriptFile {
     let mut script = ScriptFile::new_default();
-    script.ensure_events_section_mut().entries = (0..n)
-        .map(|i| {
-            let start = AssTime::from_cs(u32::try_from(i * 150).unwrap_or(u32::MAX));
-            let end = start.saturating_add_cs(135);
-            let text = if i % 4 == 0 {
-                format!(r"{{\an8\pos(640,360)\fs40}}Sample line #{i}")
-            } else {
-                format!("Dialogue sample #{i}")
-            };
-            EventEntry::Event(AssEvent::dialogue(start, end, text))
-        })
-        .collect();
+    script.ensure_events_section_mut().set_entries(
+        (0..n)
+            .map(|i| {
+                let start = AssTime::from_cs(u32::try_from(i * 150).unwrap_or(u32::MAX));
+                let end = start.saturating_add_cs(135);
+                let text = if i % 4 == 0 {
+                    format!(r"{{\an8\pos(640,360)\fs40}}Sample line #{i}")
+                } else {
+                    format!("Dialogue sample #{i}")
+                };
+                EventEntry::Event(AssEvent::dialogue(start, end, text))
+            })
+            .collect(),
+    );
     script
 }
 
 fn min_resample_time(s: &ScriptFile, opts: &ResampleOptions) -> Duration {
-    (0..3)
+    let _ = std::hint::black_box(resample_resolution(s, opts));
+    (0..5)
         .map(|_| {
             let t = Instant::now();
             let _ = std::hint::black_box(resample_resolution(s, opts));

@@ -7,7 +7,7 @@
 //! - Times: Start only, End only, or Both Start and End.
 
 use crate::ToolsError;
-use ass_core::{AssTime, EditCommand, EventTimeChange, ScriptFile};
+use ass_core::{AssTime, EditCommand, EventEntry, EventTimeChange, ScriptFile};
 use std::collections::BTreeSet;
 
 /// Amount to shift timestamps by.
@@ -58,6 +58,7 @@ pub struct ShiftOptions<'a> {
 ///
 /// # Errors
 /// Returns [`ToolsError`] if shifting by frame fails without valid timecodes.
+#[allow(clippy::too_many_lines)]
 pub fn shift_times(script: &ScriptFile, opts: ShiftOptions<'_>) -> Result<EditCommand, ToolsError> {
     if let ShiftAmount::Frames { frame_times_cs, .. } = opts.amount
         && frame_times_cs.is_empty()
@@ -69,11 +70,103 @@ pub fn shift_times(script: &ScriptFile, opts: ShiftOptions<'_>) -> Result<EditCo
         return Ok(EditCommand::Batch(Vec::new()));
     };
 
+    if let ShiftAmount::TimeCs(0) = opts.amount {
+        return Ok(EditCommand::ModifyEventTimes(Vec::new()));
+    }
+
+    let event_count = events_sec.event_count();
     let mut changes = Vec::with_capacity(match opts.affect {
-        ShiftAffect::All => events_sec.entries.len(),
+        ShiftAffect::All => event_count,
         ShiftAffect::Selected(sel) => sel.len(),
-        ShiftAffect::SelectionOnward(first) => events_sec.entries.len().saturating_sub(first),
+        ShiftAffect::SelectionOnward(first) => event_count.saturating_sub(first),
     });
+
+    // Hot path: uniform TimeCs shift on Both endpoints across All events (hoists all option
+    // branches out of the per-event loop).
+    if let (ShiftAmount::TimeCs(cs), ShiftTarget::Both, ShiftAffect::All) =
+        (opts.amount, opts.target, opts.affect)
+    {
+        let entries = events_sec.entries();
+        let all_events_only = entries.len() == event_count;
+        match opts.direction {
+            ShiftDirection::Forward => {
+                if all_events_only {
+                    for (idx, entry) in entries.iter().enumerate() {
+                        if let EventEntry::Event(ev) = entry {
+                            let start = ev.start();
+                            let end = ev.end();
+                            let new_start = start.saturating_add_cs(cs);
+                            let new_end = end.saturating_add_cs(cs);
+                            if new_start != start || new_end != end {
+                                changes.push(EventTimeChange {
+                                    index: idx,
+                                    before_start: start,
+                                    before_end: end,
+                                    after_start: new_start,
+                                    after_end: new_end,
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    for (idx, ev) in events_sec.events().enumerate() {
+                        let start = ev.start();
+                        let end = ev.end();
+                        let new_start = start.saturating_add_cs(cs);
+                        let new_end = end.saturating_add_cs(cs);
+                        if new_start != start || new_end != end {
+                            changes.push(EventTimeChange {
+                                index: idx,
+                                before_start: start,
+                                before_end: end,
+                                after_start: new_start,
+                                after_end: new_end,
+                            });
+                        }
+                    }
+                }
+            }
+            ShiftDirection::Backward => {
+                if all_events_only {
+                    for (idx, entry) in entries.iter().enumerate() {
+                        if let EventEntry::Event(ev) = entry {
+                            let start = ev.start();
+                            let end = ev.end();
+                            let new_start = start.saturating_sub_cs(cs);
+                            let new_end = end.saturating_sub_cs(cs);
+                            if new_start != start || new_end != end {
+                                changes.push(EventTimeChange {
+                                    index: idx,
+                                    before_start: start,
+                                    before_end: end,
+                                    after_start: new_start,
+                                    after_end: new_end,
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    for (idx, ev) in events_sec.events().enumerate() {
+                        let start = ev.start();
+                        let end = ev.end();
+                        let new_start = start.saturating_sub_cs(cs);
+                        let new_end = end.saturating_sub_cs(cs);
+                        if new_start != start || new_end != end {
+                            changes.push(EventTimeChange {
+                                index: idx,
+                                before_start: start,
+                                before_end: end,
+                                after_start: new_start,
+                                after_end: new_end,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(EditCommand::ModifyEventTimes(changes));
+    }
+
     for (idx, ev) in events_sec.events().enumerate() {
         let affected = match opts.affect {
             ShiftAffect::All => true,
@@ -84,17 +177,19 @@ pub fn shift_times(script: &ScriptFile, opts: ShiftOptions<'_>) -> Result<EditCo
             continue;
         }
 
+        let start = ev.start();
+        let end = ev.end();
         let new_start = match opts.target {
             ShiftTarget::Start | ShiftTarget::Both => {
-                shift_single_time(ev.start(), opts.amount, opts.direction)
+                shift_single_time(start, opts.amount, opts.direction)
             }
-            ShiftTarget::End => ev.start(),
+            ShiftTarget::End => start,
         };
         let new_end = match opts.target {
             ShiftTarget::End | ShiftTarget::Both => {
-                shift_single_time(ev.end(), opts.amount, opts.direction)
+                shift_single_time(end, opts.amount, opts.direction)
             }
-            ShiftTarget::Start => ev.end(),
+            ShiftTarget::Start => end,
         };
 
         // Ensure end never precedes start when shifting only one endpoint (matches Aegisub clamping).
@@ -104,11 +199,11 @@ pub fn shift_times(script: &ScriptFile, opts: ShiftOptions<'_>) -> Result<EditCo
             ShiftTarget::Both => (new_start, new_end),
         };
 
-        if final_start != ev.start() || final_end != ev.end() {
+        if final_start != start || final_end != end {
             changes.push(EventTimeChange {
                 index: idx,
-                before_start: ev.start(),
-                before_end: ev.end(),
+                before_start: start,
+                before_end: end,
                 after_start: final_start,
                 after_end: final_end,
             });
@@ -166,17 +261,19 @@ mod tests {
 
     fn make_script(ranges: &[(u32, u32)]) -> ScriptFile {
         let mut script = ScriptFile::new_default();
-        script.ensure_events_section_mut().entries = ranges
-            .iter()
-            .enumerate()
-            .map(|(i, &(s, e))| {
-                EventEntry::Event(AssEvent::dialogue(
-                    AssTime::from_cs(s),
-                    AssTime::from_cs(e),
-                    format!("Line {i}"),
-                ))
-            })
-            .collect();
+        script.ensure_events_section_mut().set_entries(
+            ranges
+                .iter()
+                .enumerate()
+                .map(|(i, &(s, e))| {
+                    EventEntry::Event(AssEvent::dialogue(
+                        AssTime::from_cs(s),
+                        AssTime::from_cs(e),
+                        format!("Line {i}"),
+                    ))
+                })
+                .collect(),
+        );
         script
     }
 

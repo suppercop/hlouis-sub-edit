@@ -12,7 +12,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use ass_core::{AssEvent, AssStyle, AssTime, ScriptFile};
+use ass_core::{AssEvent, AssTime, ScriptFile};
 use mkv_subs::{ExtractedTrack, MkvError, SubtitleCodec, TrackInfo, TrackType};
 use std::fmt::Write as _;
 use std::io::{Read, Seek};
@@ -282,7 +282,12 @@ pub fn import_tracks<R: Read + Seek>(
         })?;
 
     let mut ordered: Vec<ExtractedTrack> = Vec::with_capacity(track_numbers.len());
+    let mut seen_tracks = Vec::with_capacity(track_numbers.len());
     for &num in track_numbers {
+        if seen_tracks.contains(&num) {
+            continue;
+        }
+        seen_tracks.push(num);
         let Some(mut ext) = map.remove(&num) else {
             return Err(ImportError::ZeroEventsTrack {
                 track: num,
@@ -300,7 +305,10 @@ pub fn import_tracks<R: Read + Seek>(
             ext.track.subtitle_codec,
             SubtitleCodec::Srt | SubtitleCodec::WebVtt
         ) {
-            normalize_script_srt_tags(&mut ext.script);
+            normalize_script_srt_tags(
+                &mut ext.script,
+                ext.track.subtitle_codec == SubtitleCodec::WebVtt,
+            );
         }
         ordered.push(ext);
     }
@@ -320,6 +328,21 @@ fn merge_extracted(mut tracks: Vec<ExtractedTrack>) -> ScriptFile {
         return first.script;
     }
     let mut merged = ScriptFile::new_default();
+    // Preserve `[Script Info]`, `[Fonts]`, and `[Graphics]` from the first track instead of
+    // wiping resolution/color-matrix metadata on multi-track merge.
+    if let Some(first) = tracks.first() {
+        if let Some(info) = first.script.script_info() {
+            *merged.ensure_script_info_mut() = info.clone();
+        }
+        for sec in &first.script.sections {
+            if matches!(
+                sec,
+                ass_core::Section::Fonts(_) | ass_core::Section::Graphics(_)
+            ) {
+                merged.sections.push(sec.clone());
+            }
+        }
+    }
     let base_style_idx = merged
         .styles_section()
         .map_or(0, ass_core::StylesSection::style_count);
@@ -329,7 +352,7 @@ fn merge_extracted(mut tracks: Vec<ExtractedTrack>) -> ScriptFile {
         let style_idx = base_style_idx + offset;
         let lang = ext.track.display_language().unwrap_or("und");
         let style_name = format!("Track{}_{}", ext.track.number, lang);
-        let mut st = AssStyle::default();
+        let mut st = ext.script.styles().next().cloned().unwrap_or_default();
         st.set_name(style_name.clone());
         merged
             .ensure_styles_section_mut()
@@ -346,13 +369,13 @@ fn merge_extracted(mut tracks: Vec<ExtractedTrack>) -> ScriptFile {
     merged
 }
 
-fn normalize_script_srt_tags(script: &mut ScriptFile) {
+fn normalize_script_srt_tags(script: &mut ScriptFile, strip_webvtt: bool) {
     let mut buf = String::with_capacity(256);
     if let Some(sec) = script.events_section_mut() {
         let count = sec.event_count();
         for i in 0..count {
             if let Some(ev) = sec.get_event_mut(i) {
-                srt_text_to_ass_into(ev.text(), &mut buf);
+                srt_text_to_ass_into_mode(ev.text(), strip_webvtt, &mut buf);
                 if buf != ev.text() {
                     ev.set_text(buf.clone());
                 }
@@ -370,14 +393,15 @@ pub fn convert_srt_events_to_ass(
 ) -> ScriptFile {
     let mut script = ScriptFile::new_default();
     let ev_sec = script.ensure_events_section_mut();
+    ev_sec.reserve_entries(events.len());
     let mut buf = String::with_capacity(256);
-    for (i, &(start, end, raw_text)) in events.iter().enumerate() {
+    for &(start, end, raw_text) in events {
         srt_text_to_ass_into(raw_text, &mut buf);
         let mut ev = AssEvent::dialogue(start, end, buf.as_str());
         if style_name != "Default" {
             ev.set_style(style_name);
         }
-        ev_sec.insert_event(i, ev);
+        ev_sec.push_event(ev);
     }
     script
 }
@@ -393,7 +417,13 @@ pub fn convert_srt_events_to_ass(
 /// - `\r\n` / `\n` → `\N`
 #[allow(clippy::too_many_lines)]
 pub fn srt_text_to_ass_into(input: &str, out: &mut String) {
+    srt_text_to_ass_into_mode(input, true, out);
+}
+
+#[allow(clippy::too_many_lines)]
+fn srt_text_to_ass_into_mode(input: &str, strip_webvtt: bool, out: &mut String) {
     out.clear();
+    out.reserve(input.len());
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
@@ -421,7 +451,7 @@ pub fn srt_text_to_ass_into(input: &str, out: &mut String) {
                         continue;
                     }
                     // Strip known `WebVTT` cue tags (`<c...>`, `</c>`, `<v ...>`, `</v>`, `<00:..>`).
-                    if is_webvtt_tag(trimmed) {
+                    if strip_webvtt && is_webvtt_tag(trimmed) {
                         i += rel_end + 2;
                         continue;
                     }
@@ -450,48 +480,82 @@ pub fn srt_text_to_ass_into(input: &str, out: &mut String) {
     }
 }
 
+#[inline]
 fn emit_html_tag_as_ass(tag: &str, out: &mut String) -> bool {
-    if tag.eq_ignore_ascii_case("i") {
-        out.push_str(r"{\i1}");
-        return true;
+    let b = tag.as_bytes();
+    match b.len() {
+        1 => match b[0] | 0x20 {
+            b'i' => {
+                out.push_str(r"{\i1}");
+                return true;
+            }
+            b'b' => {
+                out.push_str(r"{\b1}");
+                return true;
+            }
+            b'u' => {
+                out.push_str(r"{\u1}");
+                return true;
+            }
+            b's' => {
+                out.push_str(r"{\s1}");
+                return true;
+            }
+            _ => return false,
+        },
+        2 => {
+            if b[0] == b'/' {
+                match b[1] | 0x20 {
+                    b'i' => {
+                        out.push_str(r"{\i0}");
+                        return true;
+                    }
+                    b'b' => {
+                        out.push_str(r"{\b0}");
+                        return true;
+                    }
+                    b'u' => {
+                        out.push_str(r"{\u0}");
+                        return true;
+                    }
+                    b's' => {
+                        out.push_str(r"{\s0}");
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+            if tag.eq_ignore_ascii_case("br") {
+                out.push_str(r"\N");
+                return true;
+            }
+            return false;
+        }
+        3 => {
+            if tag.eq_ignore_ascii_case("br/") {
+                out.push_str(r"\N");
+                return true;
+            }
+            return false;
+        }
+        5 if tag.eq_ignore_ascii_case("/font") => {
+            out.push_str(r"{\r}");
+            return true;
+        }
+        6 if tag.eq_ignore_ascii_case("strike") => {
+            out.push_str(r"{\s1}");
+            return true;
+        }
+        7 if tag.eq_ignore_ascii_case("/strike") => {
+            out.push_str(r"{\s0}");
+            return true;
+        }
+        _ => {}
     }
-    if tag.eq_ignore_ascii_case("/i") {
-        out.push_str(r"{\i0}");
-        return true;
-    }
-    if tag.eq_ignore_ascii_case("b") {
-        out.push_str(r"{\b1}");
-        return true;
-    }
-    if tag.eq_ignore_ascii_case("/b") {
-        out.push_str(r"{\b0}");
-        return true;
-    }
-    if tag.eq_ignore_ascii_case("u") {
-        out.push_str(r"{\u1}");
-        return true;
-    }
-    if tag.eq_ignore_ascii_case("/u") {
-        out.push_str(r"{\u0}");
-        return true;
-    }
-    if tag.eq_ignore_ascii_case("s") || tag.eq_ignore_ascii_case("strike") {
-        out.push_str(r"{\s1}");
-        return true;
-    }
-    if tag.eq_ignore_ascii_case("/s") || tag.eq_ignore_ascii_case("/strike") {
-        out.push_str(r"{\s0}");
-        return true;
-    }
-    if tag.eq_ignore_ascii_case("/font") {
-        out.push_str(r"{\r}");
-        return true;
-    }
-    if tag.eq_ignore_ascii_case("br") || tag.eq_ignore_ascii_case("br/") {
-        out.push_str(r"\N");
-        return true;
-    }
-    if tag.len() >= 4 && tag[..4].eq_ignore_ascii_case("font") {
+    if b.len() >= 4
+        && b[..4].eq_ignore_ascii_case(b"font")
+        && b.get(4).is_none_or(u8::is_ascii_whitespace)
+    {
         let rest = tag[4..].trim();
         if rest.is_empty() {
             return true;
@@ -538,7 +602,23 @@ fn parse_font_attrs(mut s: &str, out: &mut String) {
 
         if key.eq_ignore_ascii_case("color") {
             if let Some((r, g, b)) = parse_html_color(val) {
-                let _ = write!(out, r"\c&H{b:02X}{g:02X}{r:02X}&");
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                let buf = [
+                    b'\\',
+                    b'c',
+                    b'&',
+                    b'H',
+                    HEX[usize::from(b >> 4)],
+                    HEX[usize::from(b & 0x0F)],
+                    HEX[usize::from(g >> 4)],
+                    HEX[usize::from(g & 0x0F)],
+                    HEX[usize::from(r >> 4)],
+                    HEX[usize::from(r & 0x0F)],
+                    b'&',
+                ];
+                if let Ok(s) = std::str::from_utf8(&buf) {
+                    out.push_str(s);
+                }
             }
         } else if key.eq_ignore_ascii_case("face") {
             if !val.is_empty() {
@@ -553,19 +633,32 @@ fn parse_font_attrs(mut s: &str, out: &mut String) {
     }
 }
 
+#[inline]
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn parse_html_color(val: &str) -> Option<(u8, u8, u8)> {
     let v = val.trim();
-    if let Some(hex) = v.strip_prefix('#') {
-        if hex.len() == 6 {
-            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    if let Some(hex) = v.strip_prefix('#')
+        && hex.is_ascii()
+    {
+        let hb = hex.as_bytes();
+        if hb.len() == 6 {
+            let r = (hex_nibble(hb[0])? << 4) | hex_nibble(hb[1])?;
+            let g = (hex_nibble(hb[2])? << 4) | hex_nibble(hb[3])?;
+            let b = (hex_nibble(hb[4])? << 4) | hex_nibble(hb[5])?;
             return Some((r, g, b));
         }
-        if hex.len() == 3 {
-            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
-            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
-            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+        if hb.len() == 3 {
+            let r = hex_nibble(hb[0])? * 17;
+            let g = hex_nibble(hb[1])? * 17;
+            let b = hex_nibble(hb[2])? * 17;
             return Some((r, g, b));
         }
     }

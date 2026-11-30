@@ -25,20 +25,18 @@ pub enum PrefsPage {
     Video,
     InterfaceColours,
     Hotkeys,
-    Backup,
     Spelling,
     Advanced,
 }
 
 impl PrefsPage {
     /// All pages in sidebar display order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 7] = [
         Self::General,
         Self::Audio,
         Self::Video,
         Self::InterfaceColours,
         Self::Hotkeys,
-        Self::Backup,
         Self::Spelling,
         Self::Advanced,
     ];
@@ -52,7 +50,6 @@ impl PrefsPage {
             Self::Video => "prefs-page-video",
             Self::InterfaceColours => "prefs-page-interface",
             Self::Hotkeys => "prefs-page-hotkeys",
-            Self::Backup => "prefs-page-backup",
             Self::Spelling => "prefs-page-spelling",
             Self::Advanced => "prefs-page-advanced",
         }
@@ -346,22 +343,6 @@ pub fn show_preferences_dialog(
                         catalog,
                     );
                 }
-                PrefsPage::Backup => {
-                    ui.heading(
-                        catalog
-                            .get("prefs-page-backup")
-                            .unwrap_or("Backup & Autosave"),
-                    );
-                    ui.checkbox(&mut settings.autosave.enabled, "Enable autosave");
-                    ui.checkbox(&mut settings.autosave.backup_enabled, "Enable .bak backups");
-                    ui.horizontal(|ui| {
-                        ui.label("Autosave interval (s):");
-                        ui.add(
-                            egui::DragValue::new(&mut settings.autosave.interval_seconds)
-                                .range(10..=3600),
-                        );
-                    });
-                }
                 PrefsPage::Spelling => show_spelling_page(ui, settings, catalog),
                 PrefsPage::Advanced => {
                     ui.heading(catalog.get("prefs-page-advanced").unwrap_or("Advanced"));
@@ -499,7 +480,7 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(PrefsPage::ALL.len(), 8);
+        assert_eq!(PrefsPage::ALL.len(), 7);
         for page in PrefsPage::ALL {
             state.active_page = page;
             let builder = Harness::builder().with_accessibility_check(false);

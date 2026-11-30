@@ -1,5 +1,6 @@
 //! Keyframe file reader/writer supporting Aegisub v1, `XviD` pass-1 logs, x264/x265 `--stats`,
-//! and plain frame-number lists (Lavf / WWXD-style) with automatic format detection.
+//! x264/x265 `.qpfile`, and plain frame-number lists (Lavf / WWXD-style) with automatic format
+//! detection.
 
 use crate::KeyframeError;
 use std::fmt::Write as _;
@@ -13,6 +14,8 @@ pub enum KeyframeFormat {
     XvidPassLog,
     /// x264 / x265 `--stats` log (`in:N ... type:I`).
     X264Stats,
+    /// x264 / x265 `.qpfile` (`<frame> <I|i|K|P|B|b> [qp]`).
+    Qpfile,
     /// Plain one-frame-number-per-line list (Lavf / WWXD).
     PlainFrameList,
 }
@@ -25,6 +28,7 @@ impl KeyframeFormat {
             Self::AegisubV1 => "an Aegisub keyframe file",
             Self::XvidPassLog => "an XviD pass log",
             Self::X264Stats => "an x264/x265 stats log",
+            Self::Qpfile => "an x264/x265 qpfile",
             Self::PlainFrameList => "a plain frame list",
         }
     }
@@ -43,6 +47,7 @@ pub fn parse_keyframes(input: &str) -> Result<(Vec<u32>, KeyframeFormat), Keyfra
         KeyframeFormat::AegisubV1 => parse_aegisub_v1(&lines)?,
         KeyframeFormat::XvidPassLog => parse_xvid(&lines),
         KeyframeFormat::X264Stats => parse_x264_stats(&lines)?,
+        KeyframeFormat::Qpfile => parse_qpfile(&lines)?,
         KeyframeFormat::PlainFrameList => parse_plain_list(&lines)?,
     };
 
@@ -89,7 +94,7 @@ fn detect_format(lines: &[&str]) -> Result<KeyframeFormat, KeyframeError> {
         if t.eq_ignore_ascii_case("# keyframe format v1") {
             return Ok(KeyframeFormat::AegisubV1);
         }
-        if t.starts_with("# `XviD` 2pass stat file") {
+        if t.starts_with("# XviD 2pass stat file") || t.starts_with("# `XviD` 2pass stat file") {
             return Ok(KeyframeFormat::XvidPassLog);
         }
         if t.starts_with("#options:") || (t.contains("in:") && t.contains("type:")) {
@@ -101,7 +106,10 @@ fn detect_format(lines: &[&str]) -> Result<KeyframeFormat, KeyframeError> {
         if is_xvid_frame_line(t) {
             return Ok(KeyframeFormat::XvidPassLog);
         }
-        if t.parse::<u32>().is_ok() {
+        if is_qpfile_line(t) {
+            return Ok(KeyframeFormat::Qpfile);
+        }
+        if is_plain_frame_line(t) {
             return Ok(KeyframeFormat::PlainFrameList);
         }
         return Err(KeyframeError::UnrecognizedFormat);
@@ -114,17 +122,57 @@ fn is_xvid_frame_line(trimmed: &str) -> bool {
     let Some(first) = parts.next() else {
         return false;
     };
-    matches!(first, "i" | "p" | "b" | "I" | "P" | "B") && parts.next().is_some()
+    matches!(
+        first,
+        "i" | "p" | "b" | "s" | "d" | "I" | "P" | "B" | "S" | "D"
+    ) && parts.next().is_some()
+}
+
+fn is_xvid_frame_token(trimmed: &str) -> bool {
+    let Some(first) = trimmed.split_whitespace().next() else {
+        return false;
+    };
+    matches!(
+        first,
+        "i" | "p" | "b" | "s" | "d" | "I" | "P" | "B" | "S" | "D"
+    )
+}
+
+fn is_qpfile_line(trimmed: &str) -> bool {
+    let mut parts = trimmed.split_whitespace();
+    let (Some(frame_tok), Some(kind_tok)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    frame_tok.parse::<u32>().is_ok() && matches!(kind_tok, "I" | "i" | "K" | "P" | "B" | "b")
+}
+
+fn is_plain_frame_line(trimmed: &str) -> bool {
+    let mut parts = trimmed.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if first.parse::<u32>().is_err() {
+        return false;
+    }
+    match parts.next() {
+        None => true,
+        Some(rest) => rest.starts_with('#') || rest.starts_with(';'),
+    }
 }
 
 fn parse_aegisub_v1(lines: &[&str]) -> Result<Vec<u32>, KeyframeError> {
     let mut out = Vec::new();
     for (idx, &raw) in lines.iter().enumerate() {
         let t = raw.trim();
-        if t.is_empty() || t.starts_with('#') || t.starts_with(';') || t.starts_with("fps ") {
+        if t.is_empty()
+            || t.starts_with('#')
+            || t.starts_with(';')
+            || t.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("fps"))
+        {
             continue;
         }
-        let frame = t
+        let token = t.split_whitespace().next().unwrap_or("");
+        let frame = token
             .parse::<u32>()
             .map_err(|_| KeyframeError::InvalidKeyframeLine {
                 line: idx + 1,
@@ -143,7 +191,7 @@ fn parse_xvid(lines: &[&str]) -> Vec<u32> {
         if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
             continue;
         }
-        if is_xvid_frame_line(t) {
+        if is_xvid_frame_token(t) {
             if t.starts_with('i') || t.starts_with('I') {
                 out.push(frame_idx);
             }
@@ -193,6 +241,29 @@ fn parse_x264_stats(lines: &[&str]) -> Result<Vec<u32>, KeyframeError> {
     Ok(out)
 }
 
+fn parse_qpfile(lines: &[&str]) -> Result<Vec<u32>, KeyframeError> {
+    let mut out = Vec::new();
+    for (idx, &raw) in lines.iter().enumerate() {
+        let t = raw.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+            continue;
+        }
+        let mut parts = t.split_whitespace();
+        let frame_tok = parts.next().unwrap_or("");
+        let kind_tok = parts.next().unwrap_or("");
+        let frame = frame_tok
+            .parse::<u32>()
+            .map_err(|_| KeyframeError::InvalidKeyframeLine {
+                line: idx + 1,
+                message: format!("expected frame number in qpfile, got `{t}`"),
+            })?;
+        if matches!(kind_tok, "I" | "i" | "K") {
+            out.push(frame);
+        }
+    }
+    Ok(out)
+}
+
 fn parse_plain_list(lines: &[&str]) -> Result<Vec<u32>, KeyframeError> {
     let mut out = Vec::new();
     for (idx, &raw) in lines.iter().enumerate() {
@@ -200,8 +271,19 @@ fn parse_plain_list(lines: &[&str]) -> Result<Vec<u32>, KeyframeError> {
         if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
             continue;
         }
-        // Tolerate inline comments after the frame number (e.g. "48 # scene cut").
-        let token = t.split_whitespace().next().unwrap_or("");
+        // Tolerate inline comments after the frame number (e.g. "48 # scene cut"), but reject
+        // non-comment trailing tokens so qpfiles are never misparsed as plain lists.
+        let mut parts = t.split_whitespace();
+        let token = parts.next().unwrap_or("");
+        if let Some(rest) = parts.next()
+            && !rest.starts_with('#')
+            && !rest.starts_with(';')
+        {
+            return Err(KeyframeError::InvalidKeyframeLine {
+                line: idx + 1,
+                message: format!("unexpected trailing token `{rest}` in plain frame list"),
+            });
+        }
         let frame = token
             .parse::<u32>()
             .map_err(|_| KeyframeError::InvalidKeyframeLine {

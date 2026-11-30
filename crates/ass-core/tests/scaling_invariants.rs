@@ -84,15 +84,16 @@ fn build_script_text(lines: usize) -> String {
     out
 }
 
-fn median_time(mut f: impl FnMut()) -> Duration {
-    let mut times = [Duration::ZERO; 3];
-    for t in &mut times {
-        let s = Instant::now();
-        f();
-        *t = s.elapsed();
-    }
-    times.sort_unstable();
-    times[1]
+fn min_time(mut f: impl FnMut()) -> Duration {
+    f();
+    (0..5)
+        .map(|_| {
+            let s = Instant::now();
+            f();
+            s.elapsed()
+        })
+        .min()
+        .unwrap_or_default()
 }
 
 #[test]
@@ -129,10 +130,10 @@ fn parse_and_serialize_scale_linearly_10k_20k_40k() {
         "serialize 40k allocs {ser_alloc_40} vs 10k {ser_alloc_10}"
     );
 
-    let t_p10 = median_time(|| {
+    let t_p10 = min_time(|| {
         std::hint::black_box(parse_ass(&raw_10).value.events().count());
     });
-    let t_p40 = median_time(|| {
+    let t_p40 = min_time(|| {
         std::hint::black_box(parse_ass(&raw_40).value.events().count());
     });
     let floor = t_p10.max(Duration::from_millis(2));

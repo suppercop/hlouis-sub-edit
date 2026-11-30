@@ -48,10 +48,10 @@ impl SubtitleCodec {
     #[must_use]
     pub fn from_codec_id(codec_id: &str) -> Self {
         match codec_id {
-            "S_TEXT/ASS" => Self::Ass,
-            "S_TEXT/SSA" => Self::Ssa,
-            "S_TEXT/UTF8" => Self::Srt,
-            "S_TEXT/WEBVTT" => Self::WebVtt,
+            "S_TEXT/ASS" | "S_ASS" => Self::Ass,
+            "S_TEXT/SSA" | "S_SSA" => Self::Ssa,
+            "S_TEXT/UTF8" | "S_TEXT/ASCII" => Self::Srt,
+            "S_TEXT/WEBVTT" | "D_WEBVTT/SUBTITLES" | "D_WEBVTT/CAPTIONS" => Self::WebVtt,
             "S_HDMV/PGS" | "S_VOBSUB" | "S_DVBSUB" | "S_HDMV/TEXTST" => {
                 Self::UnsupportedImage(codec_id.to_owned())
             }
@@ -496,7 +496,11 @@ fn parse_content_encodings<R: Read + Seek>(
                 reader.seek_to(sub_end)?;
             }
 
-            if enc_type == 0 {
+            if enc_type == 1 {
+                return Err(MkvError::InvalidFormat(
+                    "encrypted Matroska subtitle tracks are not supported".to_owned(),
+                ));
+            } else if enc_type == 0 {
                 out.push(ContentEncodingInfo {
                     order,
                     scope,

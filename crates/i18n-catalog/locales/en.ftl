@@ -233,3 +233,14 @@ hlouis-select-by-style = Select by Style
 hlouis-clean-whitespace = Clean Whitespace & Line Breaks
 kara-templater-run = Apply Karaoke Template
 template-doctor-title = Template Doctor
+status-video-hardware-fallback = Switched to software video decoding ({ $reason })
+
+status-video-approximate = Approximate video frame. Frame commands are available once the exact frame is displayed.
+status-video-frame-numbers-changed = Video verification updated frame numbers. Subtitle times are unchanged.
+status-video-verification-failed = Video verification failed ({ $reason }).
+reconcile-banner-message = { $count } timings snapped to keyframes moved { $frames } frames
+reconcile-action-update = Update
+reconcile-action-keep = Keep
+reconcile-status-applied = Updated { $applied } timings from verified video index.
+reconcile-status-applied-skipped = Updated { $applied } timings ({ $skipped } skipped because you edited them).
+reconcile-status-all-skipped = No timings updated ({ $skipped } skipped because you edited them).

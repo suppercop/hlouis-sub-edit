@@ -101,17 +101,25 @@ fn update_drawing_level(block: &str, level: &mut u32) {
     while i + 1 < bytes.len() {
         if bytes[i] == b'\\' && bytes[i + 1] == b'p' {
             let next = bytes.get(i + 2).copied();
-            if let Some(d) = next
-                && d.is_ascii_digit()
-            {
-                let mut val: u32 = 0;
+            // Skip other `\p*` tags such as `\pos`, `\pbo`, `\pax`, etc.
+            if !next.is_some_and(|b| b.is_ascii_alphabetic()) {
                 let mut k = i + 2;
+                while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < bytes.len() && bytes[k] == b'-' {
+                    *level = 0;
+                    i = k + 1;
+                    continue;
+                }
+                let mut val: u32 = 0;
                 while k < bytes.len() && bytes[k].is_ascii_digit() {
                     val = val
                         .saturating_mul(10)
                         .saturating_add(u32::from(bytes[k] - b'0'));
                     k += 1;
                 }
+                // Bare `\p` (no digits) resets drawing level to 0 per ASS spec.
                 *level = val;
                 i = k;
                 continue;
@@ -214,6 +222,21 @@ fn should_ignore_word(word: &str) -> bool {
     if !word.chars().any(char::is_alphabetic) {
         return true;
     }
+    if word.chars().any(is_cjk_char) {
+        return true;
+    }
     let char_count = word.chars().count();
     (2..=5).contains(&char_count) && word.chars().all(|c| c.is_ascii_uppercase())
+}
+
+#[inline]
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3040..=0x30FF // Hiragana & Katakana
+            | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xAC00..=0xD7AF // Hangul Syllables
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+    )
 }

@@ -3,7 +3,7 @@
 //! subtitles on the video, audio playback in sync, waveform/spectrum, grid and edit box.
 
 use app_core::EditorApp;
-use app_native::{InstantClock, native_editor};
+use app_native::{InstantClock, native_editor_with_gpu};
 use ass_core::ScriptFile;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,12 +20,16 @@ struct EditorShell {
     clock: InstantClock,
     startup: Vec<PathBuf>,
     startup_done: bool,
+    last_titlebar_dark: Option<bool>,
+    titlebar_sync_frames: u8,
+    last_title: String,
 }
 
 impl EditorShell {
-    fn new(files: Vec<PathBuf>) -> Self {
-        let (mut app, problems) = native_editor(ScriptFile::new_default());
+    fn new(files: Vec<PathBuf>, gpu: Option<egui_wgpu::RenderState>) -> Self {
+        let (mut app, problems) = native_editor_with_gpu(ScriptFile::new_default(), gpu);
         app.new_script();
+        app.shell.audio.use_gpu_spectrum = true;
         let mut first_run = true;
         if let Some(path) = settings_file_path() {
             if path.is_file() {
@@ -48,6 +52,9 @@ impl EditorShell {
             clock: InstantClock::default(),
             startup: files,
             startup_done: false,
+            last_titlebar_dark: None,
+            titlebar_sync_frames: 0,
+            last_title: String::new(),
         }
     }
 }
@@ -72,10 +79,25 @@ impl eframe::App for EditorShell {
         if let Err(e) = self.app.poll_autosave(now) {
             self.app.notify_error(format!("Autosave failed: {e}"));
         }
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.app.shell.window_title()));
+        let is_dark = self.app.is_dark_theme();
+        if self.last_titlebar_dark != Some(is_dark) || self.titlebar_sync_frames < 2 {
+            self.last_titlebar_dark = Some(is_dark);
+            self.titlebar_sync_frames = self.titlebar_sync_frames.saturating_add(1);
+            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if is_dark {
+                egui::SystemTheme::Dark
+            } else {
+                egui::SystemTheme::Light
+            }));
+        }
+        let title = self.app.shell.window_title();
+        if title != self.last_title {
+            self.last_title.clone_from(&title);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
     }
 
     fn on_exit(&mut self) {
+        self.app.snapshot_ui_state_into_settings();
         if let Some(path) = self.app.settings_path.clone() {
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
@@ -121,6 +143,12 @@ fn is_media(p: &Path) -> bool {
 }
 
 fn main() -> anyhow::Result<()> {
+    if media::dispatch_verify_helper()? {
+        return Ok(());
+    }
+    // Treat an unsupported QoS API as a scheduling hint failure. Startup can continue.
+    let _ = media::set_current_process_high_qos();
+    let _ = media::set_current_thread_eco_qos(false);
     // Command line: any mix of video / audio / subtitle paths; media first, subtitles last so the
     // video is already opening when the script loads.
     let mut files: Vec<PathBuf> = std::env::args_os()
@@ -129,20 +157,42 @@ fn main() -> anyhow::Result<()> {
         .filter(|p| !p.to_string_lossy().starts_with("--"))
         .collect();
     files.sort_by_key(|p| u8::from(!is_media(p)));
+    let app_title = EditorApp::app_display_title();
+    let initial_dark = settings_file_path()
+        .filter(|p| p.is_file())
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| settings::AppSettings::load_json_with_report(&s).ok())
+        .is_some_and(|(s, _)| matches!(s.appearance.theme_mode, settings::ThemeMode::Dark));
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1400.0, 860.0])
             .with_min_inner_size([840.0, 520.0])
             .with_drag_and_drop(true)
-            .with_title("hlouis-sub-edit"),
+            .with_maximized(true)
+            .with_title(app_title.clone()),
+        centered: true,
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: wgpu_options(),
         ..Default::default()
     };
     eframe::run_native(
-        "hlouis-sub-edit",
+        &app_title,
         native_options,
-        Box::new(move |_cc| Ok(Box::new(EditorShell::new(files)))),
+        Box::new(move |cc| {
+            // Title bar theme on the very first frame (light theme started with a black title bar).
+            cc.egui_ctx
+                .send_viewport_cmd(egui::ViewportCommand::SetTheme(if initial_dark {
+                    egui::SystemTheme::Dark
+                } else {
+                    egui::SystemTheme::Light
+                }));
+            let gpu = if std::env::var_os("HLOUIS_SOFTWARE_VIDEO").is_some() {
+                None
+            } else {
+                cc.wgpu_render_state.clone()
+            };
+            Ok(Box::new(EditorShell::new(files, gpu)))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("eframe failed: {e}"))
 }

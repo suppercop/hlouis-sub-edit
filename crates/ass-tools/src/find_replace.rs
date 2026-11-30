@@ -40,6 +40,120 @@ pub struct FindReplaceOptions<'a> {
     pub scope: SearchScope<'a>,
 }
 
+/// Active matcher for a single [`find_and_replace`] invocation.
+enum SearchMatcher<'a> {
+    /// Plain case-sensitive substring match.
+    Exact(&'a str),
+    /// Plain ASCII case-insensitive match with optional lazy Unicode regex fallback
+    /// when a non-ASCII line could match ASCII `k`/`s` via Unicode case folding (`\u{212A}`/`\u{017F}`).
+    AsciiIcase {
+        lower: Vec<u8>,
+        has_unicode_fold: bool,
+        fallback_regex: Option<regex::Regex>,
+        query: &'a str,
+    },
+    /// Compiled regex (used for `use_regex == true` or non-ASCII case-insensitive plain queries).
+    Regex {
+        re: regex::Regex,
+        expand_captures: bool,
+    },
+}
+
+impl<'a> SearchMatcher<'a> {
+    fn new(opts: FindReplaceOptions<'a>) -> Result<Self, ToolsError> {
+        if opts.use_regex {
+            let re = RegexBuilder::new(opts.query)
+                .case_insensitive(!opts.case_sensitive)
+                .build()?;
+            return Ok(Self::Regex {
+                re,
+                expand_captures: true,
+            });
+        }
+        if opts.case_sensitive {
+            return Ok(Self::Exact(opts.query));
+        }
+        if opts.query.is_ascii() {
+            let lower: Vec<u8> = opts.query.bytes().map(|b| b.to_ascii_lowercase()).collect();
+            let has_unicode_fold = lower.iter().any(|&b| b == b'k' || b == b's');
+            return Ok(Self::AsciiIcase {
+                lower,
+                has_unicode_fold,
+                fallback_regex: None,
+                query: opts.query,
+            });
+        }
+        let pattern = regex::escape(opts.query);
+        let re = RegexBuilder::new(&pattern).case_insensitive(true).build()?;
+        Ok(Self::Regex {
+            re,
+            expand_captures: false,
+        })
+    }
+
+    /// Cheap whole-line pre-filter before scanning override blocks.
+    #[inline]
+    fn may_match_line(&mut self, text: &str) -> Result<bool, ToolsError> {
+        match self {
+            Self::Exact(q) => Ok(text.contains(*q)),
+            Self::AsciiIcase {
+                lower,
+                has_unicode_fold,
+                fallback_regex,
+                query,
+            } => {
+                if !*has_unicode_fold || text.is_ascii() {
+                    Ok(find_ascii_icase(text.as_bytes(), lower).is_some())
+                } else {
+                    if find_ascii_icase(text.as_bytes(), lower).is_some() {
+                        return Ok(true);
+                    }
+                    let re = ensure_fallback_regex(fallback_regex, query)?;
+                    Ok(re.is_match(text))
+                }
+            }
+            Self::Regex { re, .. } => Ok(re.is_match(text)),
+        }
+    }
+}
+
+fn ensure_fallback_regex<'r>(
+    slot: &'r mut Option<regex::Regex>,
+    query: &str,
+) -> Result<&'r regex::Regex, ToolsError> {
+    if slot.is_none() {
+        let pattern = regex::escape(query);
+        let re = RegexBuilder::new(&pattern).case_insensitive(true).build()?;
+        *slot = Some(re);
+    }
+    Ok(slot.as_ref().unwrap_or_else(|| unreachable!()))
+}
+
+#[inline]
+fn find_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    let nlen = needle_lower.len();
+    if nlen == 0 || nlen > haystack.len() {
+        return None;
+    }
+    let first = needle_lower[0];
+    let first_upper = first.to_ascii_uppercase();
+    let end = haystack.len() - nlen;
+    let mut i = 0usize;
+    while i <= end {
+        let b = haystack[i];
+        if (b == first || b == first_upper)
+            && haystack[i + 1..i + nlen]
+                .iter()
+                .zip(&needle_lower[1..])
+                .all(|(&h, &n)| h.to_ascii_lowercase() == n)
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Runs Find & Replace across `script` and returns `(EditCommand::Batch, replacement_count)`.
 ///
 /// # Errors
@@ -56,21 +170,7 @@ pub fn find_and_replace(
         return Ok((EditCommand::Batch(Vec::new()), 0));
     };
 
-    let regex = if opts.use_regex || !opts.case_sensitive {
-        let pattern = if opts.use_regex {
-            opts.query.to_owned()
-        } else {
-            regex::escape(opts.query)
-        };
-        Some(
-            RegexBuilder::new(&pattern)
-                .case_insensitive(!opts.case_sensitive)
-                .build()?,
-        )
-    } else {
-        None
-    };
-
+    let mut matcher = SearchMatcher::new(opts)?;
     let mut cmds = Vec::new();
     let mut total_replacements = 0usize;
 
@@ -89,24 +189,12 @@ pub fn find_and_replace(
         };
 
         let (replaced, count) = if opts.field == SearchField::Text && opts.skip_tags {
-            match replace_skipping_tags(
-                current_val,
-                opts.query,
-                opts.replacement,
-                regex.as_ref(),
-                opts.use_regex,
-            ) {
+            match replace_skipping_tags(current_val, opts.replacement, &mut matcher)? {
                 Some(res) => res,
                 None => continue,
             }
         } else {
-            replace_segment(
-                current_val,
-                opts.query,
-                opts.replacement,
-                regex.as_ref(),
-                opts.use_regex,
-            )
+            replace_segment(current_val, opts.replacement, &mut matcher)?
         };
 
         if count == 0 || replaced == current_val {
@@ -180,15 +268,21 @@ fn skip_override_block_tracking_drawing(
 
 fn replace_skipping_tags(
     text: &str,
-    query: &str,
     replacement: &str,
-    regex: Option<&regex::Regex>,
-    use_regex: bool,
-) -> Option<(String, usize)> {
-    // Fast pre-filter: if no regex is used and `query` does not occur anywhere in `text`,
-    // it cannot match any plain dialogue span either.
-    if regex.is_none() && !text.contains(query) {
-        return None;
+    matcher: &mut SearchMatcher<'_>,
+) -> Result<Option<(String, usize)>, ToolsError> {
+    // Fast pre-filter for literal queries: if the literal query does not occur anywhere in `text`,
+    // it cannot match any plain dialogue span either. Skip for regexes because anchors like `^`,
+    // `$`, or `\b` can match a plain text span without matching the full tagged string.
+    if !matches!(
+        matcher,
+        SearchMatcher::Regex {
+            expand_captures: true,
+            ..
+        }
+    ) && !matcher.may_match_line(text)?
+    {
+        return Ok(None);
     }
 
     let bytes = text.as_bytes();
@@ -223,14 +317,12 @@ fn replace_skipping_tags(
                                     text,
                                     seg_start,
                                     &text[seg_start..j],
-                                    query,
                                     replacement,
-                                    regex,
-                                    use_regex,
+                                    matcher,
                                     &mut out,
                                     &mut copied_until,
                                     &mut total,
-                                );
+                                )?;
                             }
                             j += 2;
                             seg_start = j;
@@ -243,28 +335,24 @@ fn replace_skipping_tags(
                             text,
                             seg_start,
                             &text[seg_start..next_brace],
-                            query,
                             replacement,
-                            regex,
-                            use_regex,
+                            matcher,
                             &mut out,
                             &mut copied_until,
                             &mut total,
-                        );
+                        )?;
                     }
                 } else {
                     apply_plain_replace(
                         text,
                         i,
                         &text[i..next_brace],
-                        query,
                         replacement,
-                        regex,
-                        use_regex,
+                        matcher,
                         &mut out,
                         &mut copied_until,
                         &mut total,
-                    );
+                    )?;
                 }
             }
             i = next_brace;
@@ -272,10 +360,10 @@ fn replace_skipping_tags(
     }
 
     if total == 0 {
-        None
+        Ok(None)
     } else {
         out.push_str(&text[copied_until..]);
-        Some((out, total))
+        Ok(Some((out, total)))
     }
 }
 
@@ -284,86 +372,208 @@ fn apply_plain_replace(
     full_text: &str,
     plain_start: usize,
     plain: &str,
-    query: &str,
     replacement: &str,
-    regex: Option<&regex::Regex>,
-    use_regex: bool,
+    matcher: &mut SearchMatcher<'_>,
+    out: &mut String,
+    copied_until: &mut usize,
+    total: &mut usize,
+) -> Result<(), ToolsError> {
+    match matcher {
+        SearchMatcher::Exact(query) => {
+            let mut iter = plain.match_indices(*query).peekable();
+            if iter.peek().is_none() {
+                return Ok(());
+            }
+            if out.capacity() == 0 {
+                out.reserve(full_text.len() + 16);
+            }
+            out.push_str(&full_text[*copied_until..plain_start]);
+            let mut last = 0usize;
+            for (start, matched) in iter {
+                out.push_str(&plain[last..start]);
+                out.push_str(replacement);
+                last = start + matched.len();
+                *total += 1;
+            }
+            out.push_str(&plain[last..]);
+            *copied_until = plain_start + plain.len();
+        }
+        SearchMatcher::AsciiIcase {
+            lower,
+            has_unicode_fold,
+            fallback_regex,
+            query,
+        } => {
+            if !*has_unicode_fold || plain.is_ascii() {
+                let bytes = plain.as_bytes();
+                let Some(first_rel) = find_ascii_icase(bytes, lower) else {
+                    return Ok(());
+                };
+                if out.capacity() == 0 {
+                    out.reserve(full_text.len() + 16);
+                }
+                out.push_str(&full_text[*copied_until..plain_start]);
+                let mut last = 0usize;
+                let mut pos = first_rel;
+                loop {
+                    out.push_str(&plain[last..pos]);
+                    out.push_str(replacement);
+                    last = pos + lower.len();
+                    *total += 1;
+                    match find_ascii_icase(&bytes[last..], lower) {
+                        Some(rel) => pos = last + rel,
+                        None => break,
+                    }
+                }
+                out.push_str(&plain[last..]);
+                *copied_until = plain_start + plain.len();
+            } else {
+                let re = ensure_fallback_regex(fallback_regex, query)?;
+                apply_regex_replace(
+                    full_text,
+                    plain_start,
+                    plain,
+                    replacement,
+                    re,
+                    false,
+                    out,
+                    copied_until,
+                    total,
+                );
+            }
+        }
+        SearchMatcher::Regex {
+            re,
+            expand_captures,
+        } => {
+            apply_regex_replace(
+                full_text,
+                plain_start,
+                plain,
+                replacement,
+                re,
+                *expand_captures,
+                out,
+                copied_until,
+                total,
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_regex_replace(
+    full_text: &str,
+    plain_start: usize,
+    plain: &str,
+    replacement: &str,
+    re: &regex::Regex,
+    expand_captures: bool,
     out: &mut String,
     copied_until: &mut usize,
     total: &mut usize,
 ) {
-    if let Some(re) = regex {
-        let mut iter = re.captures_iter(plain).peekable();
-        if iter.peek().is_none() {
-            return;
-        }
-        if out.capacity() == 0 {
-            out.reserve(full_text.len() + 16);
-        }
-        out.push_str(&full_text[*copied_until..plain_start]);
-        let mut last = 0usize;
-        for caps in iter {
-            let Some(m) = caps.get(0) else { continue };
-            out.push_str(&plain[last..m.start()]);
-            if use_regex {
-                caps.expand(replacement, out);
-            } else {
-                out.push_str(replacement);
-            }
-            last = m.end();
-            *total += 1;
-        }
-        out.push_str(&plain[last..]);
-        *copied_until = plain_start + plain.len();
-    } else {
-        let mut iter = plain.match_indices(query).peekable();
-        if iter.peek().is_none() {
-            return;
-        }
-        if out.capacity() == 0 {
-            out.reserve(full_text.len() + 16);
-        }
-        out.push_str(&full_text[*copied_until..plain_start]);
-        let mut last = 0usize;
-        for (start, matched) in iter {
-            out.push_str(&plain[last..start]);
-            out.push_str(replacement);
-            last = start + matched.len();
-            *total += 1;
-        }
-        out.push_str(&plain[last..]);
-        *copied_until = plain_start + plain.len();
+    let mut iter = re.captures_iter(plain).peekable();
+    if iter.peek().is_none() {
+        return;
     }
+    if out.capacity() == 0 {
+        out.reserve(full_text.len() + 16);
+    }
+    out.push_str(&full_text[*copied_until..plain_start]);
+    let mut last = 0usize;
+    for caps in iter {
+        let Some(m) = caps.get(0) else { continue };
+        out.push_str(&plain[last..m.start()]);
+        if expand_captures {
+            caps.expand(replacement, out);
+        } else {
+            out.push_str(replacement);
+        }
+        last = m.end();
+        *total += 1;
+    }
+    out.push_str(&plain[last..]);
+    *copied_until = plain_start + plain.len();
 }
 
 fn replace_segment(
     input: &str,
-    query: &str,
     replacement: &str,
-    regex: Option<&regex::Regex>,
-    use_regex: bool,
-) -> (String, usize) {
-    if let Some(re) = regex {
-        let mut count = 0usize;
-        let out = re.replace_all(input, |caps: &regex::Captures<'_>| {
-            count += 1;
-            if use_regex {
-                let mut expanded = String::new();
-                caps.expand(replacement, &mut expanded);
-                expanded
+    matcher: &mut SearchMatcher<'_>,
+) -> Result<(String, usize), ToolsError> {
+    match matcher {
+        SearchMatcher::Exact(query) => {
+            let count = input.matches(*query).count();
+            if count == 0 {
+                Ok((input.to_owned(), 0))
             } else {
-                replacement.to_owned()
+                Ok((input.replace(*query, replacement), count))
             }
-        });
-        (out.into_owned(), count)
-    } else {
-        let count = input.matches(query).count();
-        if count == 0 {
-            (input.to_owned(), 0)
-        } else {
-            (input.replace(query, replacement), count)
         }
+        SearchMatcher::AsciiIcase {
+            lower,
+            has_unicode_fold,
+            fallback_regex,
+            query,
+        } => {
+            if !*has_unicode_fold || input.is_ascii() {
+                let bytes = input.as_bytes();
+                let Some(first_rel) = find_ascii_icase(bytes, lower) else {
+                    return Ok((input.to_owned(), 0));
+                };
+                let mut out = String::with_capacity(input.len() + 16);
+                let mut last = 0usize;
+                let mut pos = first_rel;
+                let mut count = 0usize;
+                loop {
+                    out.push_str(&input[last..pos]);
+                    out.push_str(replacement);
+                    last = pos + lower.len();
+                    count += 1;
+                    match find_ascii_icase(&bytes[last..], lower) {
+                        Some(rel) => pos = last + rel,
+                        None => break,
+                    }
+                }
+                out.push_str(&input[last..]);
+                Ok((out, count))
+            } else {
+                let re = ensure_fallback_regex(fallback_regex, query)?;
+                Ok(replace_segment_regex(input, replacement, re, false))
+            }
+        }
+        SearchMatcher::Regex {
+            re,
+            expand_captures,
+        } => Ok(replace_segment_regex(
+            input,
+            replacement,
+            re,
+            *expand_captures,
+        )),
     }
+}
+
+fn replace_segment_regex(
+    input: &str,
+    replacement: &str,
+    re: &regex::Regex,
+    expand_captures: bool,
+) -> (String, usize) {
+    let mut count = 0usize;
+    let out = re.replace_all(input, |caps: &regex::Captures<'_>| {
+        count += 1;
+        if expand_captures {
+            let mut expanded = String::new();
+            caps.expand(replacement, &mut expanded);
+            expanded
+        } else {
+            replacement.to_owned()
+        }
+    });
+    (out.into_owned(), count)
 }
 
 #[cfg(test)]
@@ -374,7 +584,7 @@ mod tests {
     #[test]
     fn skip_tags_preserves_override_blocks_and_is_undoable_in_one_step() {
         let mut script = ScriptFile::new_default();
-        script.ensure_events_section_mut().entries = vec![
+        script.ensure_events_section_mut().set_entries(vec![
             EventEntry::Event(AssEvent::dialogue(
                 AssTime::ZERO,
                 AssTime::from_cs(200),
@@ -385,7 +595,7 @@ mod tests {
                 AssTime::from_cs(400),
                 r"{\p1}m 0 0 l 10 10{\p0}Arial",
             )),
-        ];
+        ]);
 
         let (cmd, count) = find_and_replace(
             &script,
@@ -419,7 +629,7 @@ mod tests {
     #[test]
     fn regex_capture_replacement_works_on_selection() {
         let mut script = ScriptFile::new_default();
-        script.ensure_events_section_mut().entries = vec![
+        script.ensure_events_section_mut().set_entries(vec![
             EventEntry::Event(AssEvent::dialogue(
                 AssTime::ZERO,
                 AssTime::from_cs(100),
@@ -430,7 +640,7 @@ mod tests {
                 AssTime::from_cs(200),
                 "Ep 02",
             )),
-        ];
+        ]);
         let sel = BTreeSet::from([1usize]);
         let (cmd, count) = find_and_replace(
             &script,
@@ -450,5 +660,111 @@ mod tests {
         let evs: Vec<&AssEvent> = script.events().collect();
         assert_eq!(evs[0].text(), "Ep 01");
         assert_eq!(evs[1].text(), "Episode #02");
+    }
+
+    #[test]
+    fn ascii_icase_fast_path_and_unicode_case_folding_match_with_and_without_skip_tags() {
+        let mut script = ScriptFile::new_default();
+        script.ensure_events_section_mut().set_entries(vec![
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::ZERO,
+                AssTime::from_cs(100),
+                r"{\fnHello}HELLO\Nhello\hHeLLo",
+            )),
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(200),
+                r"{\i1}TIẾNG Việt và tiếng việt",
+            )),
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(200),
+                AssTime::from_cs(300),
+                "Temp 300\u{212A} and 300k",
+            )),
+        ]);
+
+        // 1. ASCII case-insensitive fast path with skip_tags preserves `\fnHello` and `\N`/`\h`.
+        let (cmd1, count1) = find_and_replace(
+            &script,
+            FindReplaceOptions {
+                query: "hello",
+                replacement: "hi",
+                field: SearchField::Text,
+                case_sensitive: false,
+                use_regex: false,
+                skip_tags: true,
+                scope: SearchScope::All,
+            },
+        )
+        .expect("ascii icase");
+        assert_eq!(count1, 3);
+        cmd1.apply(&mut script).expect("apply1");
+        assert_eq!(
+            script.events().next().unwrap().text(),
+            r"{\fnHello}hi\Nhi\hhi"
+        );
+
+        // 2. Non-ASCII Unicode case-insensitive search (Vietnamese diacritics) still matches.
+        let (cmd2, count2) = find_and_replace(
+            &script,
+            FindReplaceOptions {
+                query: "Tiếng",
+                replacement: "Ngôn ngữ",
+                field: SearchField::Text,
+                case_sensitive: false,
+                use_regex: false,
+                skip_tags: true,
+                scope: SearchScope::All,
+            },
+        )
+        .expect("unicode icase");
+        assert_eq!(count2, 2);
+        cmd2.apply(&mut script).expect("apply2");
+        assert_eq!(
+            script.events().nth(1).unwrap().text(),
+            r"{\i1}Ngôn ngữ Việt và Ngôn ngữ việt"
+        );
+
+        // 3. ASCII 'k' on non-ASCII line falls back to Unicode regex so Kelvin U+212A matches too.
+        let (cmd3, count3) = find_and_replace(
+            &script,
+            FindReplaceOptions {
+                query: "300k",
+                replacement: "27C",
+                field: SearchField::Text,
+                case_sensitive: false,
+                use_regex: false,
+                skip_tags: false,
+                scope: SearchScope::All,
+            },
+        )
+        .expect("kelvin icase");
+        assert_eq!(count3, 2);
+        cmd3.apply(&mut script).expect("apply3");
+        assert_eq!(script.events().nth(2).unwrap().text(), "Temp 27C and 27C");
+    }
+
+    #[test]
+    fn anchored_regex_matches_plain_span_when_skip_tags_is_enabled() {
+        let mut script = ass_core::parse_ass(
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\i1}Hello{\\i0}\n",
+        )
+        .value;
+        let (cmd, count) = find_and_replace(
+            &script,
+            FindReplaceOptions {
+                query: "^Hello$",
+                replacement: "World",
+                field: SearchField::Text,
+                case_sensitive: true,
+                use_regex: true,
+                skip_tags: true,
+                scope: SearchScope::All,
+            },
+        )
+        .expect("anchored regex");
+        assert_eq!(count, 1);
+        cmd.apply(&mut script).expect("apply");
+        assert_eq!(script.events().next().unwrap().text(), r"{\i1}World{\i0}");
     }
 }

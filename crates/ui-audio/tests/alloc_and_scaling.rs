@@ -76,24 +76,33 @@ fn hot_path_zero_alloc() {
     );
 }
 
+fn measure_min_ns(mut f: impl FnMut()) -> u128 {
+    f();
+    (0..5)
+        .map(|_| {
+            let t = Instant::now();
+            f();
+            t.elapsed().as_nanos().max(1)
+        })
+        .min()
+        .unwrap_or(1)
+}
+
 fn scaling_n_vs_2n() {
     let mut s1 = AudioPanelState::new(60_000);
     let mut s2 = AudioPanelState::new(60_000);
     let pal = theme::palette(ThemeSpec::Dark);
-    s1.rasterize_columns(500, 100, &pal);
-    s2.rasterize_columns(1000, 100, &pal);
 
-    let t1 = Instant::now();
-    for _ in 0..100 {
-        s1.rasterize_columns(500, 100, &pal);
-    }
-    let d1 = t1.elapsed().as_nanos().max(1);
-
-    let t2 = Instant::now();
-    for _ in 0..100 {
-        s2.rasterize_columns(1000, 100, &pal);
-    }
-    let d2 = t2.elapsed().as_nanos().max(1);
+    let d1 = measure_min_ns(|| {
+        for _ in 0..100 {
+            s1.rasterize_columns(500, 100, &pal);
+        }
+    });
+    let d2 = measure_min_ns(|| {
+        for _ in 0..100 {
+            s2.rasterize_columns(1000, 100, &pal);
+        }
+    });
 
     assert!(d2 <= d1 * 4, "expected O(n) scaling: n={d1}ns, 2n={d2}ns");
 }

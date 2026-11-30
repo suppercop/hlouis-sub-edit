@@ -180,11 +180,41 @@ fn ensure_garbage_section_mut(script: &mut ScriptFile) -> &mut KeyValueSection {
     }
 }
 
+#[inline]
+fn sanitize_single_line(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    std::borrow::Cow::Owned(s.chars().filter(|&c| !matches!(c, '\r' | '\n')).collect())
+}
+
+fn set_unique_key(sec: &mut KeyValueSection, key: &str, value: &str) {
+    let mut kept_first = false;
+    sec.entries.retain_mut(|e| match e {
+        KeyValueEntry::KeyValue {
+            key: k, value: v, ..
+        } if k.eq_ignore_ascii_case(key) => {
+            if kept_first {
+                false
+            } else {
+                kept_first = true;
+                value.clone_into(v);
+                true
+            }
+        }
+        _ => true,
+    });
+    if !kept_first {
+        sec.set(key, value);
+    }
+}
+
 fn sync_opt_str(sec: &mut KeyValueSection, key: &str, value: Option<&str>) {
     match value {
         Some(v) => {
-            if sec.get(key) != Some(v) {
-                sec.set(key, v);
+            let clean = sanitize_single_line(v);
+            if sec.get(key) != Some(clean.as_ref()) {
+                set_unique_key(sec, key, clean.as_ref());
             }
         }
         None => remove_key(sec, key),
@@ -195,10 +225,18 @@ fn sync_opt_i32(sec: &mut KeyValueSection, key: &str, value: Option<i32>) {
     match value {
         Some(v) => {
             if sec.get(key).and_then(|s| s.trim().parse::<i32>().ok()) != Some(v) {
-                sec.set(key, v.to_string());
+                set_unique_key(sec, key, &v.to_string());
             }
         }
-        None => remove_key(sec, key),
+        None => {
+            // Preserve unparseable raw values untouched instead of silently deleting them.
+            if sec
+                .get(key)
+                .is_some_and(|s| s.trim().parse::<i32>().is_ok())
+            {
+                remove_key(sec, key);
+            }
+        }
     }
 }
 
@@ -206,10 +244,17 @@ fn sync_opt_usize(sec: &mut KeyValueSection, key: &str, value: Option<usize>) {
     match value {
         Some(v) => {
             if sec.get(key).and_then(|s| s.trim().parse::<usize>().ok()) != Some(v) {
-                sec.set(key, v.to_string());
+                set_unique_key(sec, key, &v.to_string());
             }
         }
-        None => remove_key(sec, key),
+        None => {
+            if sec
+                .get(key)
+                .is_some_and(|s| s.trim().parse::<usize>().is_ok())
+            {
+                remove_key(sec, key);
+            }
+        }
     }
 }
 
@@ -217,22 +262,39 @@ fn sync_opt_u32(sec: &mut KeyValueSection, key: &str, value: Option<u32>) {
     match value {
         Some(v) => {
             if sec.get(key).and_then(|s| s.trim().parse::<u32>().ok()) != Some(v) {
-                sec.set(key, v.to_string());
+                set_unique_key(sec, key, &v.to_string());
             }
         }
-        None => remove_key(sec, key),
+        None => {
+            if sec
+                .get(key)
+                .is_some_and(|s| s.trim().parse::<u32>().is_ok())
+            {
+                remove_key(sec, key);
+            }
+        }
     }
 }
 
 fn sync_opt_f64(sec: &mut KeyValueSection, key: &str, value: Option<f64>) {
     match value {
         Some(v) => {
+            if !v.is_finite() {
+                return;
+            }
             let existing = sec.get(key).and_then(|s| s.trim().parse::<f64>().ok());
             if existing.is_none_or(|e| (e - v).abs() > 1e-9) {
-                sec.set(key, format!("{v:.6}"));
+                set_unique_key(sec, key, &format!("{v:.6}"));
             }
         }
-        None => remove_key(sec, key),
+        None => {
+            if sec
+                .get(key)
+                .is_some_and(|s| s.trim().parse::<f64>().is_ok_and(f64::is_finite))
+            {
+                remove_key(sec, key);
+            }
+        }
     }
 }
 
@@ -270,10 +332,17 @@ pub fn make_relative_to_script(script_dir: &str, target_path: &str) -> String {
         return target_path.to_owned();
     }
 
+    let case_insensitive = !base_root.is_empty();
     let common = base_parts
         .iter()
         .zip(tgt_parts.iter())
-        .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+        .take_while(|(a, b)| {
+            if case_insensitive {
+                a.eq_ignore_ascii_case(b)
+            } else {
+                a == b
+            }
+        })
         .count();
 
     let mut rel = vec![".."; base_parts.len() - common];
@@ -292,19 +361,35 @@ pub fn make_relative_to_script(script_dir: &str, target_path: &str) -> String {
 /// Preserves Aegisub `?` markers and absolute Windows/UNC paths unchanged.
 #[must_use]
 pub fn resolve_project_path(script_dir: &str, stored: &str) -> String {
+    if stored.is_empty() {
+        return String::new();
+    }
     if is_aegisub_marker(stored) || split_win_path(stored).is_some() {
         return stored.to_owned();
     }
     let Some((root, mut parts)) = split_win_path(script_dir) else {
         return stored.to_owned();
     };
-    for seg in stored.split(['/', '\\']) {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                let _ = parts.pop();
+    let is_win = !root.is_empty();
+    if is_win {
+        for seg in stored.split(['/', '\\']) {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    let _ = parts.pop();
+                }
+                other => parts.push(other),
             }
-            other => parts.push(other),
+        }
+    } else {
+        for seg in stored.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    let _ = parts.pop();
+                }
+                other => parts.push(other),
+            }
         }
     }
     let sep = if root.starts_with(r"\\") || root.ends_with(':') {
@@ -323,6 +408,16 @@ pub fn resolve_project_path(script_dir: &str, stored: &str) -> String {
 /// path into `(root, normalized_components)`. Returns `None` for relative paths.
 fn split_win_path(path: &str) -> Option<(String, Vec<&str>)> {
     let trimmed = path.trim();
+    // Strip Windows extended-length prefixes (`\\?\UNC\...` and `\\?\C:\...`).
+    if let Some(unc) = trimmed.strip_prefix(r"\\?\UNC\") {
+        let mut iter = unc.split(['\\', '/']).filter(|s| !s.is_empty());
+        let server = iter.next()?;
+        let share = iter.next()?;
+        let root = format!(r"\\{server}\{share}");
+        let parts = normalize_parts(iter);
+        return Some((root, parts));
+    }
+    let trimmed = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
     // UNC path: \\server\share\... or //server/share/...
     if let Some(rest) = trimmed
         .strip_prefix(r"\\")
@@ -337,7 +432,11 @@ fn split_win_path(path: &str) -> Option<(String, Vec<&str>)> {
     }
     // Windows drive letter: C:\... or C:/...
     let bytes = trimmed.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
         let root = trimmed[..2].to_ascii_uppercase();
         let rest = &trimmed[2..];
         let parts = normalize_parts(rest.split(['\\', '/']).filter(|s| !s.is_empty()));

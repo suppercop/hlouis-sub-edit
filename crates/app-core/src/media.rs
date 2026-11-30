@@ -40,13 +40,25 @@ pub enum MediaEvent {
     /// The video source is ready: attach it to the playback controller.
     VideoReady(VideoMeta),
     /// A frame-exact index replaced the fast-open source: refresh timing metadata in place.
-    VideoRefined(VideoMeta),
+    VideoRefined {
+        meta: VideoMeta,
+        position: Option<(i64, u32)>,
+        verified: bool,
+    },
+    /// The decoded pass verified the existing timeline.
+    VideoVerified,
+    /// The decoded pass failed, leaving the current preview usable.
+    VideoVerificationFailed(String),
+    /// The decoded timeline changed the packet-derived frame numbering.
+    VideoFrameNumbersChanged,
     /// Decoded audio is available with this total duration.
     AudioReady { duration_ms: i64 },
     /// More decoded audio became available: redraw waveform/spectrum.
-    AudioDataChanged,
+    AudioDataChanged { start_ms: i64, end_ms: i64 },
     /// Informational progress (indexing %, ETA, provider fallback notices, ...).
     Status(String),
+    /// The exact provider switched from D3D11VA to software for this file.
+    HardwareFallback(String),
     /// A failure that must be shown to the user; the provider fell back or stopped.
     Error(String),
 }
@@ -63,14 +75,78 @@ pub trait VideoProvider {
     }
     /// Returns tightly packed RGBA8 pixels (`width * height * 4`) for `frame`.
     fn frame_rgba(&self, frame: u32) -> Option<&[u8]>;
+    /// Index of the last frame delivered by an asynchronous provider.
+    fn presented_frame(&self) -> Option<u32> {
+        None
+    }
+    /// Whether the requested frame is currently presented with an exact number.
+    fn presented_frame_exact(&self, _frame: u32) -> bool {
+        true
+    }
+    /// Reports foreground interaction to the background verifier.
+    fn note_activity(&mut self) {}
+    /// Reports whether the transport is playing video.
+    fn set_playing(&mut self, _playing: bool) {}
+    /// Integer-nanosecond presentation timeline when available (stage-1 packet or stage-2 verified).
+    fn time_map(&self) -> Option<&keyframes::FrameTimeMap> {
+        None
+    }
+    /// Native texture of the composited video frame, when the provider renders on the GPU.
+    fn frame_texture(&self, _frame: u32) -> Option<egui::TextureId> {
+        None
+    }
+    /// Prepared egui image for software video preview, when available.
+    fn frame_image(&self, _frame: u32) -> Option<&std::sync::Arc<egui::ColorImage>> {
+        None
+    }
     /// Content revision of the pixels returned by [`Self::frame_rgba`] (bump on any change).
     fn revision(&self, frame: u32) -> u64 {
         u64::from(frame) + 1
     }
     /// Hints that the UI now shows `frame` (asynchronous providers start decoding it).
     fn request_frame(&mut self, _frame: u32) {}
+    /// Hints that `frame` (e.g. a neighboring line's start frame) should be decoded ahead into
+    /// the provider's frame cache so switching to it is instant.
+    fn prefetch_frame(&mut self, _frame: u32) {}
+    /// Seeks and presents `frame` immediately before playback starts (frame-exact on keyframes).
+    fn seek_and_present_frame(&mut self, frame: u32) {
+        self.request_frame(frame);
+    }
+    /// Requests a frame selected by the playback clock and allows decoding ahead.
+    fn request_playback_frame(&mut self, frame: u32) {
+        self.request_frame(frame);
+    }
     /// Supplies the current subtitle script (full `.ass` text) for compositing on frames.
     fn set_subtitles(&mut self, _ass_text: String) {}
+    /// Supplies a current-frame `.ass` subtitle snippet with a monotonic `epoch` so stale async
+    /// renders can be cancelled immediately.
+    fn set_subtitles_with_epoch(&mut self, ass_text: String, _epoch: u64) {
+        self.set_subtitles(ass_text);
+    }
+    /// Hands off playback subtitles to a worker. The previous full snapshot can be reused
+    /// for an edit-box text amend when `reuse_snapshot` is true.
+    fn set_playback_subtitles(
+        &mut self,
+        _script: &ass_core::ScriptFile,
+        _edit: Option<(usize, &str)>,
+        _reuse_snapshot: bool,
+    ) -> bool {
+        false
+    }
+    /// Supplies playback subtitles with the same monotonic epoch as paused subtitle updates.
+    fn set_playback_subtitles_with_epoch(
+        &mut self,
+        script: &ass_core::ScriptFile,
+        edit: Option<(usize, &str)>,
+        reuse_snapshot: bool,
+        _epoch: u64,
+    ) -> bool {
+        self.set_playback_subtitles(script, edit, reuse_snapshot)
+    }
+    /// Returns the latest subtitle epoch applied by this provider (0 if untracked).
+    fn last_subtitle_epoch(&self) -> u64 {
+        0
+    }
     /// Drains background events (open progress, ready, errors) into `out`.
     fn poll(&mut self, _out: &mut Vec<MediaEvent>) {}
 }
@@ -94,6 +170,10 @@ pub trait AudioProvider {
     fn play(&mut self, _start_ms: i64, _end_ms: i64) {}
     /// Stops audible playback.
     fn stop(&mut self) {}
+    /// Whether playback is waiting for the first decoded audio block.
+    fn play_pending(&self) -> bool {
+        false
+    }
     /// Current playback position in ms while audible playback is running, else `None`.
     fn position_ms(&self) -> Option<i64> {
         None
@@ -113,10 +193,22 @@ pub trait AudioProvider {
     ) -> bool {
         false
     }
+    /// Optional PCM source for background viewport spectrum rendering.
+    fn background_spectrum(&self) -> Option<&ui_audio::TilePcmReader> {
+        None
+    }
+    /// Requests sparse PCM near the center of the visible spectrum.
+    fn request_spectrum_audio(&self, _center_ms: i64) {}
+    /// Optional thread-safe PCM reader for background GPU spectrum tile precomputation.
+    fn tile_pcm_reader(&self) -> Option<ui_audio::TilePcmReader> {
+        None
+    }
 }
 
 /// Creates native (or any other) media providers on demand; implemented by the platform layer.
 pub trait MediaFactory {
+    /// Applies the video cache preferences before opening a source.
+    fn set_video_index_preferences(&mut self, _preindex: bool, _max_mb: u64) {}
     /// Starts opening `path` as a video (returns immediately; readiness arrives as events).
     fn open_video(
         &mut self,
@@ -165,7 +257,8 @@ pub trait FontProvider {
     fn available_fonts(&self) -> Vec<String>;
 }
 
-/// Built-in procedural dummy video provider (solid slate-blue backdrop + crisp 5×7 frame counter).
+/// Built-in procedural dummy video provider (solid slate-blue backdrop + crisp 5×7 frame counter)
+/// with a small neighboring-frame prefetch cache and subtitle epoch tracking.
 pub struct DummyVideoProvider {
     width: u32,
     height: u32,
@@ -173,6 +266,10 @@ pub struct DummyVideoProvider {
     timecodes: Timecodes,
     keyframes: Vec<u32>,
     ring: Vec<Vec<u8>>,
+    prefetch_cache: std::collections::VecDeque<(u32, usize)>,
+    presented_frame: Option<u32>,
+    subtitle_epoch: u64,
+    last_subtitles: String,
 }
 
 impl DummyVideoProvider {
@@ -196,7 +293,29 @@ impl DummyVideoProvider {
             timecodes: tc,
             keyframes,
             ring,
+            prefetch_cache: std::collections::VecDeque::with_capacity(8),
+            presented_frame: None,
+            subtitle_epoch: 0,
+            last_subtitles: String::new(),
         }
+    }
+
+    /// Returns the last frame explicitly presented via [`VideoProvider::seek_and_present_frame`].
+    #[must_use]
+    pub const fn presented_frame(&self) -> Option<u32> {
+        self.presented_frame
+    }
+
+    /// Returns whether `frame` is currently warm in the neighboring-frame prefetch cache.
+    #[must_use]
+    pub fn is_prefetched(&self, frame: u32) -> bool {
+        self.prefetch_cache.iter().any(|(f, _)| *f == frame)
+    }
+
+    /// Returns the latest `.ass` subtitle text pushed to this provider.
+    #[must_use]
+    pub fn last_subtitles(&self) -> &str {
+        &self.last_subtitles
     }
 }
 
@@ -217,8 +336,43 @@ impl VideoProvider for DummyVideoProvider {
         &self.keyframes
     }
     fn frame_rgba(&self, frame: u32) -> Option<&[u8]> {
+        if let Some(&(_, ring_idx)) = self.prefetch_cache.iter().find(|(f, _)| *f == frame) {
+            return Some(self.ring[ring_idx].as_slice());
+        }
         let idx = (frame as usize) % self.ring.len();
         Some(&self.ring[idx])
+    }
+    fn revision(&self, frame: u32) -> u64 {
+        (u64::from(frame) + 1) ^ self.subtitle_epoch.rotate_left(17)
+    }
+    fn prefetch_frame(&mut self, frame: u32) {
+        let clamped = frame.min(self.frame_count.saturating_sub(1));
+        if self.prefetch_cache.iter().any(|(f, _)| *f == clamped) {
+            return;
+        }
+        if self.prefetch_cache.len() >= 8 {
+            self.prefetch_cache.pop_front();
+        }
+        let idx = (clamped as usize) % self.ring.len();
+        self.prefetch_cache.push_back((clamped, idx));
+    }
+    fn seek_and_present_frame(&mut self, frame: u32) {
+        let clamped = frame.min(self.frame_count.saturating_sub(1));
+        self.prefetch_frame(clamped);
+        self.presented_frame = Some(clamped);
+    }
+    fn set_subtitles(&mut self, ass_text: String) {
+        self.last_subtitles = ass_text;
+        self.subtitle_epoch = self.subtitle_epoch.wrapping_add(1);
+    }
+    fn set_subtitles_with_epoch(&mut self, ass_text: String, epoch: u64) {
+        if epoch > self.subtitle_epoch {
+            self.last_subtitles = ass_text;
+            self.subtitle_epoch = epoch;
+        }
+    }
+    fn last_subtitle_epoch(&self) -> u64 {
+        self.subtitle_epoch
     }
 }
 
@@ -238,6 +392,12 @@ impl VideoFrameSupplier for VideoSupplierAdapter<'_> {
     fn keyframes(&self) -> Option<&[u32]> {
         Some(self.0.keyframes())
     }
+    fn frame_texture(&self, frame: u32) -> Option<egui::TextureId> {
+        self.0.frame_texture(frame)
+    }
+    fn frame_image(&self, frame: u32) -> Option<&std::sync::Arc<egui::ColorImage>> {
+        self.0.frame_image(frame)
+    }
     fn frame_rgba(&self, frame: u32) -> Option<RgbaFrameRef<'_>> {
         let rgba = self.0.frame_rgba(frame)?;
         Some(RgbaFrameRef {
@@ -252,7 +412,7 @@ impl VideoFrameSupplier for VideoSupplierAdapter<'_> {
 pub struct WavAudioProvider {
     sample_rate: u32,
     channels: u16,
-    mono_samples: Vec<i16>,
+    mono_samples: std::sync::Arc<Vec<i16>>,
 }
 
 impl WavAudioProvider {
@@ -309,7 +469,7 @@ impl WavAudioProvider {
         Ok(Self {
             sample_rate: spec.sample_rate.max(1),
             channels: spec.channels.max(1),
-            mono_samples: mono,
+            mono_samples: std::sync::Arc::new(mono),
         })
     }
 
@@ -418,12 +578,23 @@ impl WavAudioProvider {
         Self {
             sample_rate: sr,
             channels: 1,
-            mono_samples: mono,
+            mono_samples: std::sync::Arc::new(mono),
         }
     }
 }
 
 impl AudioProvider for WavAudioProvider {
+    fn tile_pcm_reader(&self) -> Option<ui_audio::TilePcmReader> {
+        let pcm = std::sync::Arc::clone(&self.mono_samples);
+        Some(std::sync::Arc::new(move |start, count, out| {
+            out.clear();
+            if start >= pcm.len() || count == 0 {
+                return;
+            }
+            let end = start.saturating_add(count).min(pcm.len());
+            out.extend_from_slice(&pcm[start..end]);
+        }))
+    }
     fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
@@ -524,6 +695,12 @@ impl AudioColumnProvider for AudioColumnAdapter<'_> {
     fn sample_rate(&self) -> u32 {
         self.0.sample_rate()
     }
+    fn background_spectrum(&self) -> Option<&ui_audio::TilePcmReader> {
+        self.0.background_spectrum()
+    }
+    fn request_spectrum_audio(&self, center_ms: i64) {
+        self.0.request_spectrum_audio(center_ms);
+    }
     fn read_mono_i16(&self, start_sample: usize, count: usize, out: &mut Vec<i16>) {
         self.0.read_mono_i16(start_sample, count, out);
     }
@@ -556,7 +733,14 @@ impl SubtitleRenderer for PlainTextBoxRenderer {
         frame_rgba: &mut [u8],
     ) -> Vec<SubtitleBBox> {
         let mut boxes = Vec::new();
-        let Ok(t_cs) = u32::try_from(time_ms.max(0) / 10) else {
+        // ASS timestamps are non-negative integer centiseconds (`start_cs * 10 <= time_ms < end_cs * 10`).
+        // For integer `time_ms >= 0`, truncating `time_ms / 10` (floor division) is exact:
+        // `start_cs <= time_ms / 10 < end_cs` iff `start_cs * 10 <= time_ms < end_cs * 10`
+        // (rounding would wrongly activate at `start*10 - 1` and hide at `end*10 - 1`).
+        if time_ms < 0 {
+            return boxes;
+        }
+        let Ok(t_cs) = u32::try_from(time_ms / 10) else {
             return boxes;
         };
         let mut stack = 0u32;
@@ -820,5 +1004,66 @@ const fn bitmap_5x7(ch: char) -> [u8; 7] {
         '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
         'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
         _ => [0; 7],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_text_box_renderer_active_boundaries_match_libass_half_open_rule() {
+        let mut script = ScriptFile::new_default();
+        {
+            let sec = script.ensure_events_section_mut();
+            // Line 0: [100 cs, 200 cs) => active for 1000 ms <= time_ms < 2000 ms.
+            sec.push_event(ass_core::AssEvent::dialogue(
+                ass_core::AssTime::from_cs(100),
+                ass_core::AssTime::from_cs(200),
+                "Window",
+            ));
+            // Line 1: [0 cs, 50 cs) => active for 0 ms <= time_ms < 500 ms (never at -1 ms).
+            sec.push_event(ass_core::AssEvent::dialogue(
+                ass_core::AssTime::from_cs(0),
+                ass_core::AssTime::from_cs(50),
+                "AtZero",
+            ));
+        }
+        let r = PlainTextBoxRenderer;
+        let mut frame = vec![0u8; 320 * 180 * 4];
+
+        // Line 0 boundaries: start*10-1, start*10, end*10-1, end*10.
+        assert_eq!(
+            r.render_over_frame(&script, 999, 320, 180, &mut frame)
+                .len(),
+            0
+        );
+        let at_start = r.render_over_frame(&script, 1_000, 320, 180, &mut frame);
+        assert_eq!(at_start.len(), 1);
+        assert_eq!(at_start[0].line_index, 0);
+        let before_end = r.render_over_frame(&script, 1_999, 320, 180, &mut frame);
+        assert_eq!(before_end.len(), 1);
+        assert_eq!(before_end[0].line_index, 0);
+        assert_eq!(
+            r.render_over_frame(&script, 2_000, 320, 180, &mut frame)
+                .len(),
+            0
+        );
+
+        // Line 1 boundaries at start == 0: negative time_ms must not clamp to 0.
+        assert_eq!(
+            r.render_over_frame(&script, -1, 320, 180, &mut frame).len(),
+            0
+        );
+        let at_zero = r.render_over_frame(&script, 0, 320, 180, &mut frame);
+        assert_eq!(at_zero.len(), 1);
+        assert_eq!(at_zero[0].line_index, 1);
+        let before_zero_end = r.render_over_frame(&script, 499, 320, 180, &mut frame);
+        assert_eq!(before_zero_end.len(), 1);
+        assert_eq!(
+            r.render_over_frame(&script, 500, 320, 180, &mut frame)
+                .len(),
+            0
+        );
     }
 }

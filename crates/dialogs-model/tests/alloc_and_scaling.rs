@@ -54,33 +54,40 @@ fn hot_path_field_updates_and_validation_zero_alloc() {
     );
 }
 
-fn scaling_n_vs_2n_validation() -> bool {
+fn measure_min_ns(mut f: impl FnMut()) -> u128 {
+    f();
+    (0..5)
+        .map(|_| {
+            let t = Instant::now();
+            f();
+            t.elapsed().as_nanos().max(1)
+        })
+        .min()
+        .unwrap_or(1)
+}
+
+fn scaling_n_vs_2n_validation() {
     let mut state = DialogsState::default();
     state.jump_to.total_frames = 100_000;
 
-    let t1 = Instant::now();
-    for i in 1..=10_000u32 {
-        let _ = std::hint::black_box(state.resample.set_dest_resolution(1280 + (i % 640), 720));
-        let _ = std::hint::black_box(state.jump_to.set_frame(i));
-    }
-    let d1 = t1.elapsed().as_nanos().max(1);
+    let d1 = measure_min_ns(|| {
+        for i in 1..=10_000u32 {
+            let _ = std::hint::black_box(state.resample.set_dest_resolution(1280 + (i % 640), 720));
+            let _ = std::hint::black_box(state.jump_to.set_frame(i));
+        }
+    });
+    let d2 = measure_min_ns(|| {
+        for i in 1..=20_000u32 {
+            let _ = std::hint::black_box(state.resample.set_dest_resolution(1280 + (i % 640), 720));
+            let _ = std::hint::black_box(state.jump_to.set_frame(i));
+        }
+    });
 
-    let t2 = Instant::now();
-    for i in 1..=20_000u32 {
-        let _ = std::hint::black_box(state.resample.set_dest_resolution(1280 + (i % 640), 720));
-        let _ = std::hint::black_box(state.jump_to.set_frame(i));
-    }
-    let d2 = t2.elapsed().as_nanos().max(1);
-
-    d2 <= d1 * 4
+    assert!(d2 <= d1 * 4, "expected O(n) scaling: n={d1}ns, 2n={d2}ns");
 }
 
 #[test]
 fn zero_alloc_hot_path_and_scaling() {
     hot_path_field_updates_and_validation_zero_alloc();
-    // Wall-clock ratios are noisy on a loaded machine: accept the first of a few attempts.
-    assert!(
-        (0..5).any(|_| scaling_n_vs_2n_validation()),
-        "expected O(n) scaling in 5 consecutive attempts"
-    );
+    scaling_n_vs_2n_validation();
 }

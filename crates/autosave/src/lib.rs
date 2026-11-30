@@ -1,25 +1,33 @@
-//! Crash-safe autosave, autobackup, session-lock crash recovery, and off-UI-thread worker.
+//! Crash-safe autosave, autobackup, unified PID + start-time session locks, path-namespaced
+//! crash recovery, and off-UI-thread worker.
 //!
 //! Reference behaviour (Aegisub 3.5.1 `src/subs_controller.cpp` & `src/auto4_base.cpp`):
-//! - Autosave files are named `<stem>.AUTOSAVE.<timestamp>.ass` inside a caller-supplied base
-//!   directory (never hardcoded to `%APPDATA%`); the newest `max_keep` files per stem are kept.
+//! - Autosave files are named `<stem>.<path_hash>.AUTOSAVE.<timestamp>.ass` (with per-instance
+//!   isolation when a second window opens the same file), while recovery also discovers legacy
+//!   `<stem>.AUTOSAVE.<timestamp>.ass` files.
 //! - Autobackup copies the prior saved file to `<stem>.ORIGINAL.ass` in the backup directory.
 //! - All writes use write-to-temp in the same directory + `flush()` + `sync_all()` + atomic
 //!   `std::fs::rename`, preventing half-written files on crash or power loss.
+//! - Session locks record PID + process start time so crashed/killed instances are distinguished
+//!   from live instances even across PID reuse.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Typed errors returned by `autosave` operations.
 #[derive(Debug, Error)]
@@ -99,23 +107,262 @@ impl AutosaveConfig {
     }
 }
 
+/// Computes a stable 64-bit FNV-1a hash of the canonicalized document path so files sharing a
+/// basename in different directories never collide in the autosave directory.
+#[must_use]
+pub fn canonical_path_hash(path: &Path) -> u64 {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let lossy = canonical.to_string_lossy();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in lossy.bytes() {
+        let norm = if b == b'\\' {
+            b'/'
+        } else if cfg!(windows) {
+            b.to_ascii_lowercase()
+        } else {
+            b
+        };
+        h ^= u64::from(norm);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Returns a path-namespaced autosave stem (`<safe_stem>.<hash16>`) when `doc_path` is `Some`,
+/// or `<safe_stem>` for unsaved/untitled documents.
+#[must_use]
+pub fn namespaced_doc_stem(doc_path: Option<&Path>, fallback_stem: &str) -> String {
+    match doc_path {
+        Some(path) => {
+            let base = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(fallback_stem);
+            let safe = sanitize_stem(base);
+            let hash = canonical_path_hash(path);
+            format!("{safe}.{hash:016x}")
+        }
+        None => sanitize_stem(fallback_stem).into_owned(),
+    }
+}
+
+/// Metadata recorded in a unified session lock file (`pid`, process `start_time`, timestamp).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockOwner {
+    pub pid: u32,
+    pub start_time: Option<u64>,
+    pub ts: u64,
+}
+
+/// Liveness classification of an on-disk session lock file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockStatus {
+    /// No lock file exists on disk.
+    Absent,
+    /// A lock file exists, but its owner process has exited (or PID was recycled) or the file is
+    /// corrupted — indicating an unclean shutdown / crash.
+    Stale,
+    /// A lock file exists and its owner process is confirmed alive.
+    Live { pid: u32, start_time: Option<u64> },
+}
+
+/// Returns the current process's monotonic start time token (clock ticks since boot on Linux),
+/// used alongside PID to detect PID recycling.
+#[must_use]
+pub fn current_process_start_time() -> Option<u64> {
+    process_start_time(std::process::id())
+}
+
+/// Reads the OS start-time token for `pid`, returning `None` if the process does not exist or
+/// start-time inspection is unavailable on this platform.
+#[must_use]
+pub fn process_start_time(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rparen = stat.rfind(')')?;
+        let rest = stat.get(rparen + 1..)?;
+        // Field 22 in /proc/<pid>/stat is starttime; after `)` (field 2), index 19 is field 22.
+        rest.split_ascii_whitespace().nth(19)?.parse::<u64>().ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Returns `true` if `pid` is currently alive and (when `expected_start_time` is known on a
+/// platform that supports start-time inspection) matches `expected_start_time`.
+#[must_use]
+pub fn is_process_alive(pid: u32, expected_start_time: Option<u64>) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Some(actual) = process_start_time(pid) else {
+            return false;
+        };
+        expected_start_time.is_none_or(|exp| exp == actual)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let _ = expected_start_time;
+        std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "pid="])
+            .output()
+            .is_ok_and(|out| {
+                out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
+            })
+    }
+    #[cfg(windows)]
+    {
+        let _ = expected_start_time;
+        if pid == std::process::id() {
+            return true;
+        }
+        std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .output()
+            .is_ok_and(|out| {
+                if !out.status.success() {
+                    return false;
+                }
+                let text = String::from_utf8_lossy(&out.stdout);
+                text.contains(&format!("\"{pid}\""))
+            })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = expected_start_time;
+        pid == std::process::id()
+    }
+}
+
+fn parse_lock_owner(content: &str) -> Option<LockOwner> {
+    let mut pid: Option<u32> = None;
+    let mut start_time: Option<u64> = None;
+    let mut ts: u64 = 0;
+    for line in content.lines() {
+        if let Some(v) = line.strip_prefix("pid=") {
+            pid = v.trim().parse::<u32>().ok();
+        } else if let Some(v) = line.strip_prefix("start_time=") {
+            start_time = v.trim().parse::<u64>().ok();
+        } else if let Some(v) = line.strip_prefix("ts=") {
+            ts = v.trim().parse::<u64>().unwrap_or(0);
+        }
+    }
+    Some(LockOwner {
+        pid: pid?,
+        start_time,
+        ts,
+    })
+}
+
+/// Inspects a session lock file on disk and classifies it as [`LockStatus::Absent`],
+/// [`LockStatus::Stale`], or [`LockStatus::Live`].
+#[must_use]
+pub fn inspect_lock_file(lock_path: &Path) -> LockStatus {
+    let content = match fs::read_to_string(lock_path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == ErrorKind::NotFound => return LockStatus::Absent,
+        Err(_) => return LockStatus::Stale,
+    };
+    let Some(owner) = parse_lock_owner(&content) else {
+        return LockStatus::Stale;
+    };
+    if is_process_alive(owner.pid, owner.start_time) {
+        LockStatus::Live {
+            pid: owner.pid,
+            start_time: owner.start_time,
+        }
+    } else {
+        LockStatus::Stale
+    }
+}
+
+/// Writes the current process's unified PID + start-time lock file atomically to `lock_path`.
+///
+/// # Errors
+/// Returns an [`AutosaveError`] on I/O, permission, disk-full, or clock failures.
+pub fn write_lock_file(lock_path: &Path) -> Result<LockOwner, AutosaveError> {
+    let ts_str = timestamp_tag()?;
+    let ts = ts_str.parse::<u64>().unwrap_or(0);
+    let owner = LockOwner {
+        pid: std::process::id(),
+        start_time: current_process_start_time(),
+        ts,
+    };
+    let mut marker = format!("pid={}\n", owner.pid);
+    if let Some(st) = owner.start_time {
+        let _ = writeln!(marker, "start_time={st}");
+    }
+    let _ = writeln!(marker, "ts={ts_str}");
+    write_atomic(lock_path, marker.as_bytes())?;
+    Ok(owner)
+}
+
+/// Removes `lock_path` only if it is still owned by `owner` (matching PID and start time).
+///
+/// # Errors
+/// Returns any underlying I/O error other than `NotFound`.
+pub fn remove_lock_file_if_owned(lock_path: &Path, owner: &LockOwner) -> std::io::Result<()> {
+    let content = match fs::read_to_string(lock_path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if let Some(on_disk) = parse_lock_owner(&content)
+        && (on_disk.pid != owner.pid || on_disk.start_time != owner.start_time)
+    {
+        return Ok(());
+    }
+    match fs::remove_file(lock_path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Crash-safely writes `bytes` to `dest` by writing a sibling temp file, flushing, calling
 /// `sync_all()`, and atomically renaming over `dest`.
 ///
 /// # Errors
 /// Returns an [`AutosaveError`] on I/O, permission, disk-full, or worker failures.
 pub fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), AutosaveError> {
-    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|e| classify_io_err(parent.to_path_buf(), e))?;
+    write_atomic_inner(dest, bytes, true)
+}
 
-    // Fail fast if an existing target is marked read-only.
-    if let Ok(meta) = fs::metadata(dest)
-        && meta.permissions().readonly()
-    {
-        return Err(AutosaveError::ReadOnlyTarget {
-            path: dest.to_path_buf(),
-            source: std::io::Error::new(ErrorKind::PermissionDenied, "target is read-only"),
-        });
+fn write_atomic_inner(
+    dest: &Path,
+    bytes: &[u8],
+    check_existing_dest: bool,
+) -> Result<(), AutosaveError> {
+    let parent = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+
+    if check_existing_dest {
+        // Fail fast if an existing target is a directory or marked read-only.
+        if let Ok(meta) = fs::metadata(dest) {
+            if meta.is_dir() {
+                return Err(AutosaveError::Io {
+                    path: dest.to_path_buf(),
+                    source: std::io::Error::new(
+                        ErrorKind::IsADirectory,
+                        "target path is a directory",
+                    ),
+                });
+            }
+            if meta.permissions().readonly() {
+                return Err(AutosaveError::ReadOnlyTarget {
+                    path: dest.to_path_buf(),
+                    source: std::io::Error::new(ErrorKind::PermissionDenied, "target is read-only"),
+                });
+            }
+        }
     }
 
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -123,13 +370,34 @@ pub fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), AutosaveError> {
     let file_name = dest
         .file_name()
         .map_or_else(|| "file".to_owned(), |n| n.to_string_lossy().into_owned());
-    let temp_path = parent.join(format!(".{file_name}.tmp-{pid}-{seq}"));
+    // Cap temp-file prefix length so valid filenames near the 255-byte FS limit never fail with ENAMETOOLONG.
+    let short_name = if file_name.len() > 160 {
+        let mut cut = 64.min(file_name.len());
+        while cut > 0 && !file_name.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        &file_name[..cut]
+    } else {
+        file_name.as_str()
+    };
+    let temp_path = parent.join(format!(".{short_name}.tmp-{pid}-{seq}"));
 
     let write_res = (|| -> Result<(), std::io::Error> {
-        let mut f = OpenOptions::new()
+        let mut f = match OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&temp_path)?;
+            .open(&temp_path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                fs::create_dir_all(parent)?;
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&temp_path)?
+            }
+            Err(e) => return Err(e),
+        };
         f.write_all(bytes)?;
         f.flush()?;
         f.sync_all()?;
@@ -144,6 +412,12 @@ pub fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), AutosaveError> {
     if let Err(err) = fs::rename(&temp_path, dest) {
         let _ = fs::remove_file(&temp_path);
         return Err(classify_io_err(dest.to_path_buf(), err));
+    }
+
+    // Sync parent directory entry so the atomic rename survives power loss on POSIX filesystems.
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
     }
 
     Ok(())
@@ -170,8 +444,8 @@ pub fn write_autosave_now(
     let file_name = format!("{safe_stem}.AUTOSAVE.{ts}-{seq:04}.ass");
     let target = autosave_dir.join(file_name);
 
-    write_atomic(&target, bytes)?;
-    prune_old_autosaves(autosave_dir, &safe_stem, max_keep.max(1))?;
+    write_atomic_inner(&target, bytes, false)?;
+    prune_old_autosaves(autosave_dir, &safe_stem, max_keep.max(1), Some(&target))?;
     Ok(target)
 }
 
@@ -193,25 +467,92 @@ pub fn create_autobackup(saved_file: &Path, backup_dir: &Path) -> Result<PathBuf
     Ok(dest)
 }
 
-/// Active session lock marker (`<stem>.session.lock`) used to detect unclean exits / crashes.
+/// Active session lock marker (`<stem>.session.lock`) recording PID + process start time to
+/// distinguish live instances from crashed/stale locks and isolate multi-instance autosaves.
 pub struct SessionLock {
     lock_path: PathBuf,
+    owner: Option<LockOwner>,
+    other_live_pid: Option<u32>,
+    had_stale_lock: bool,
+    autosave_stem: String,
 }
 
 impl SessionLock {
-    /// Acquires a session marker file in `autosave_dir` for `doc_stem`.
-    /// Returns `(lock, had_stale_lock)` where `had_stale_lock` is `true` if a prior session crashed.
+    /// Acquires a session lock in `autosave_dir` for `doc_stem`.
+    ///
+    /// Returns `(lock, had_stale_lock)`:
+    /// - If no lock existed: acquires ownership (`is_primary_owner() == true`, `had_stale_lock == false`).
+    /// - If a stale lock from a dead/killed process existed: replaces it (`is_primary_owner() == true`,
+    ///   `had_stale_lock == true`).
+    /// - If a live instance already holds the lock: does **not** overwrite the live lock, sets
+    ///   `other_live_pid() == Some(pid)`, `had_stale_lock == false`, and assigns a disjoint
+    ///   per-instance `autosave_stem()` so the two instances never overwrite or prune each other's
+    ///   autosaves.
     ///
     /// # Errors
-    /// Returns an [`AutosaveError`] on I/O, permission, disk-full, or worker failures.
+    /// Returns an [`AutosaveError`] on I/O, permission, disk-full, or clock failures.
     pub fn acquire(autosave_dir: &Path, doc_stem: &str) -> Result<(Self, bool), AutosaveError> {
         fs::create_dir_all(autosave_dir)
             .map_err(|e| classify_io_err(autosave_dir.to_path_buf(), e))?;
-        let lock_path = autosave_dir.join(format!("{}.session.lock", sanitize_stem(doc_stem)));
-        let had_stale = lock_path.exists();
-        let marker = format!("pid={}\nts={}\n", std::process::id(), timestamp_tag()?);
-        write_atomic(&lock_path, marker.as_bytes())?;
-        Ok((Self { lock_path }, had_stale))
+        let safe_stem = sanitize_stem(doc_stem);
+        let lock_path = autosave_dir.join(format!("{safe_stem}.session.lock"));
+
+        match inspect_lock_file(&lock_path) {
+            LockStatus::Live { pid, .. } => {
+                let seq = INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+                let cur_pid = std::process::id();
+                let isolated_stem = format!("{safe_stem}.p{cur_pid}-{seq}");
+                Ok((
+                    Self {
+                        lock_path,
+                        owner: None,
+                        other_live_pid: Some(pid),
+                        had_stale_lock: false,
+                        autosave_stem: isolated_stem,
+                    },
+                    false,
+                ))
+            }
+            LockStatus::Stale => {
+                let owner = write_lock_file(&lock_path)?;
+                Ok((
+                    Self {
+                        lock_path,
+                        owner: Some(owner),
+                        other_live_pid: None,
+                        had_stale_lock: true,
+                        autosave_stem: safe_stem.into_owned(),
+                    },
+                    true,
+                ))
+            }
+            LockStatus::Absent => {
+                let owner = write_lock_file(&lock_path)?;
+                Ok((
+                    Self {
+                        lock_path,
+                        owner: Some(owner),
+                        other_live_pid: None,
+                        had_stale_lock: false,
+                        autosave_stem: safe_stem.into_owned(),
+                    },
+                    false,
+                ))
+            }
+        }
+    }
+
+    /// Acquires a path-namespaced session lock for `doc_path` (using [`namespaced_doc_stem`]).
+    ///
+    /// # Errors
+    /// Returns an [`AutosaveError`] on I/O, permission, disk-full, or clock failures.
+    pub fn acquire_for_path(
+        autosave_dir: &Path,
+        doc_path: Option<&Path>,
+        fallback_stem: &str,
+    ) -> Result<(Self, bool), AutosaveError> {
+        let stem = namespaced_doc_stem(doc_path, fallback_stem);
+        Self::acquire(autosave_dir, &stem)
     }
 
     /// Path to the session lock file.
@@ -219,15 +560,39 @@ impl SessionLock {
     pub fn path(&self) -> &Path {
         &self.lock_path
     }
+
+    /// If another live instance already holds this document's lock, returns its PID.
+    #[must_use]
+    pub const fn other_live_pid(&self) -> Option<u32> {
+        self.other_live_pid
+    }
+
+    /// Returns `true` if this handle owns the lock file on disk.
+    #[must_use]
+    pub const fn is_primary_owner(&self) -> bool {
+        self.owner.is_some()
+    }
+
+    /// Returns `true` if acquiring this lock replaced a stale lock left by a crashed instance.
+    #[must_use]
+    pub const fn had_stale_lock(&self) -> bool {
+        self.had_stale_lock
+    }
+
+    /// Autosave stem to use for this session (isolated per secondary instance so concurrent
+    /// windows never overwrite or prune each other's autosaves).
+    #[must_use]
+    pub fn autosave_stem(&self) -> &str {
+        &self.autosave_stem
+    }
 }
 
 impl Drop for SessionLock {
     fn drop(&mut self) {
-        // Drop cannot return an error; a stale lock only triggers the (visible) recovery prompt
-        // next start, so report it on stderr instead of ignoring it.
-        if let Err(e) = fs::remove_file(&self.lock_path)
-            && e.kind() != ErrorKind::NotFound
-        {
+        let Some(ref owner) = self.owner else {
+            return;
+        };
+        if let Err(e) = remove_lock_file_if_owned(&self.lock_path, owner) {
             eprintln!(
                 "autosave: could not remove session lock {}: {e}",
                 self.lock_path.display()
@@ -246,8 +611,10 @@ pub struct RecoveryCandidate {
 /// Result of scanning for recoverable autosaves on startup.
 #[derive(Debug, Clone, Default)]
 pub struct RecoveryReport {
-    /// `true` if a stale `.session.lock` file was present from an unclean exit.
+    /// `true` if a stale `.session.lock` file from a dead/crashed process was present.
     pub unclean_shutdown_detected: bool,
+    /// PID of another live instance currently holding a lock on this document, if any.
+    pub locked_by_live_pid: Option<u32>,
     /// Valid autosave files newer than `saved_file` (sorted newest-first), ignoring `.tmp-*` files.
     pub candidates: Vec<RecoveryCandidate>,
     /// Human-readable reasons for autosave files that could not be inspected (never silently skipped),
@@ -255,8 +622,53 @@ pub struct RecoveryReport {
     pub warnings: Vec<String>,
 }
 
-/// Scans `autosave_dir` for autosaves matching `doc_stem` that are newer than `saved_file`
-/// (or all valid autosaves if `saved_file` is `None` or missing).
+/// Returns `true` if `file_name` is an autosave for `base_stem`, matching both primary
+/// `<base_stem>.AUTOSAVE.<ts>.ass` and secondary-instance `<base_stem>.p<pid>-<seq>.AUTOSAVE.<ts>.ass`.
+fn matches_autosave_stem(file_name: &str, base_stem: &str) -> bool {
+    let Some(rest) = file_name.strip_prefix(base_stem) else {
+        return false;
+    };
+    if rest.starts_with(".AUTOSAVE.") {
+        return true;
+    }
+    if let Some(after_p) = rest.strip_prefix(".p")
+        && let Some((tag, _)) = after_p.split_once(".AUTOSAVE.")
+        && !tag.is_empty()
+        && tag.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+    {
+        return true;
+    }
+    false
+}
+
+fn inspect_recovery_locks(
+    autosave_dir: &Path,
+    namespaced_stem: Option<&str>,
+    legacy_stem: &str,
+) -> (bool, Option<u32>) {
+    let mut unclean_shutdown_detected = false;
+    let mut locked_by_live_pid: Option<u32> = None;
+    for stem in namespaced_stem
+        .into_iter()
+        .chain(std::iter::once(legacy_stem))
+    {
+        let lock_path = autosave_dir.join(format!("{stem}.session.lock"));
+        match inspect_lock_file(&lock_path) {
+            LockStatus::Stale => unclean_shutdown_detected = true,
+            LockStatus::Live { pid, .. } => {
+                if locked_by_live_pid.is_none() {
+                    locked_by_live_pid = Some(pid);
+                }
+            }
+            LockStatus::Absent => {}
+        }
+    }
+    (unclean_shutdown_detected, locked_by_live_pid)
+}
+
+/// Scans `autosave_dir` for autosaves matching `doc_stem` (and, when `saved_file` is `Some`, its
+/// path-namespaced stem as well as legacy `<stem>.AUTOSAVE.<ts>.ass` names) that are newer than
+/// `saved_file` (or all valid autosaves if `saved_file` is `None` or missing).
 ///
 /// # Errors
 /// Returns an [`AutosaveError`] on I/O, permission, disk-full, or worker failures.
@@ -265,42 +677,45 @@ pub fn discover_recoveries(
     doc_stem: &str,
     saved_file: Option<&Path>,
 ) -> Result<RecoveryReport, AutosaveError> {
-    let safe_stem = sanitize_stem(doc_stem);
-    let lock_path = autosave_dir.join(format!("{safe_stem}.session.lock"));
-    let unclean_shutdown_detected = lock_path.exists();
+    let legacy_stem = sanitize_stem(doc_stem);
+    let namespaced_stem = saved_file.map(|p| namespaced_doc_stem(Some(p), doc_stem));
+    let (unclean_shutdown_detected, locked_by_live_pid) =
+        inspect_recovery_locks(autosave_dir, namespaced_stem.as_deref(), &legacy_stem);
 
     if !autosave_dir.exists() {
         return Ok(RecoveryReport {
             unclean_shutdown_detected,
+            locked_by_live_pid,
             candidates: Vec::new(),
             warnings: Vec::new(),
         });
     }
 
     let mut warnings = Vec::new();
-    let saved_mtime = match saved_file {
-        None => None,
-        Some(p) => match fs::metadata(p).and_then(|m| m.modified()) {
-            Ok(t) => Some(t),
-            // A saved file that does not exist yet (never saved) is a normal state, not a problem.
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) => {
-                warnings.push(format!(
-                    "could not read the modification time of {} ({e}); offering every autosave",
-                    p.display()
-                ));
-                None
-            }
-        },
-    };
+    let saved_mtime = saved_file.and_then(|p| match fs::metadata(p).and_then(|m| m.modified()) {
+        Ok(t) => Some(t),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => {
+            warnings.push(format!(
+                "could not read the modification time of {} ({e}); offering every autosave",
+                p.display()
+            ));
+            None
+        }
+    });
 
-    let prefix = format!("{safe_stem}.AUTOSAVE.");
     let mut candidates = Vec::new();
     let entries =
         fs::read_dir(autosave_dir).map_err(|e| classify_io_err(autosave_dir.to_path_buf(), e))?;
 
     for entry in entries {
-        let entry = entry.map_err(|e| classify_io_err(autosave_dir.to_path_buf(), e))?;
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                warnings.push(format!("could not read autosave directory entry ({e})"));
+                continue;
+            }
+        };
         let path = entry.path();
         if !path.is_file() {
             continue;
@@ -309,14 +724,34 @@ pub fn discover_recoveries(
             continue;
         };
         if name.starts_with('.')
-            || !name.starts_with(&prefix)
             || !Path::new(name)
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("ass"))
         {
             continue;
         }
-        let mtime = match entry.metadata().and_then(|m| m.modified()) {
+        let matches = namespaced_stem
+            .as_deref()
+            .is_some_and(|ns| matches_autosave_stem(name, ns))
+            || matches_autosave_stem(name, &legacy_stem);
+        if !matches {
+            continue;
+        }
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                warnings.push(format!(
+                    "could not inspect autosave {} ({e})",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        if meta.len() == 0 {
+            warnings.push(format!("ignored empty autosave {}", path.display()));
+            continue;
+        }
+        let mtime = match meta.modified() {
             Ok(t) => t,
             Err(e) => {
                 warnings.push(format!(
@@ -343,6 +778,7 @@ pub fn discover_recoveries(
 
     Ok(RecoveryReport {
         unclean_shutdown_detected,
+        locked_by_live_pid,
         candidates,
         warnings,
     })
@@ -350,22 +786,27 @@ pub fn discover_recoveries(
 
 /// Background worker running autosave I/O off the UI thread.
 pub struct AutosaveWorker {
-    tx: mpsc::Sender<WorkerMsg>,
+    queue: Arc<(Mutex<WorkerQueue>, Condvar)>,
     rx: mpsc::Receiver<Result<PathBuf, AutosaveError>>,
     cancel: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
-enum WorkerMsg {
-    SaveBytes {
-        doc_stem: String,
-        bytes: Vec<u8>,
-    },
-    SaveClosure {
-        doc_stem: String,
-        produce: Box<dyn FnOnce() -> Vec<u8> + Send>,
-    },
-    Shutdown,
+enum PendingJob {
+    Bytes(Vec<u8>),
+    Closure(Box<dyn FnOnce() -> Vec<u8> + Send>),
+}
+
+struct WorkerQueue {
+    /// Single-document fast-path slot avoiding `HashMap` hashing and String allocation when
+    /// repeated coalesced enqueues target the same `doc_stem`.
+    active_stem: String,
+    active_job: Option<PendingJob>,
+    order: VecDeque<String>,
+    pending: HashMap<String, PendingJob>,
+    waiting: bool,
+    shutdown: bool,
+    worker_exited: bool,
 }
 
 impl AutosaveWorker {
@@ -374,7 +815,19 @@ impl AutosaveWorker {
     /// # Errors
     /// Returns an [`AutosaveError`] on I/O, permission, disk-full, or worker failures.
     pub fn spawn(config: AutosaveConfig) -> Result<Self, AutosaveError> {
-        let (tx, job_rx) = mpsc::channel::<WorkerMsg>();
+        let queue = Arc::new((
+            Mutex::new(WorkerQueue {
+                active_stem: String::new(),
+                active_job: None,
+                order: VecDeque::new(),
+                pending: HashMap::new(),
+                waiting: false,
+                shutdown: false,
+                worker_exited: false,
+            }),
+            Condvar::new(),
+        ));
+        let queue_clone = Arc::clone(&queue);
         let (res_tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_clone = Arc::clone(&cancel);
@@ -382,45 +835,109 @@ impl AutosaveWorker {
         let handle = thread::Builder::new()
             .name("hlouis-autosave".to_owned())
             .spawn(move || {
-                while let Ok(msg) = job_rx.recv() {
-                    match msg {
-                        WorkerMsg::Shutdown => break,
-                        WorkerMsg::SaveBytes { doc_stem, bytes } => {
-                            let res = write_autosave_now(
-                                &config.autosave_dir,
-                                &doc_stem,
-                                &bytes,
-                                config.max_keep,
-                                Some(&cancel_clone),
-                            );
-                            let _ = res_tx.send(res);
+                let (lock, cvar) = &*queue_clone;
+                let mut stem_buf = String::new();
+                loop {
+                    let next = {
+                        let mut q = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        while q.active_job.is_none() && q.order.is_empty() && !q.shutdown {
+                            q.waiting = true;
+                            q = cvar
+                                .wait(q)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            q.waiting = false;
                         }
-                        WorkerMsg::SaveClosure { doc_stem, produce } => {
+                        if let Some(job) = q.active_job.take() {
+                            stem_buf.clear();
+                            stem_buf.push_str(&q.active_stem);
+                            Some(job)
+                        } else if let Some(stem) = q.order.pop_front() {
+                            stem_buf = stem;
+                            q.pending.remove(&stem_buf)
+                        } else {
+                            q.worker_exited = true;
+                            None
+                        }
+                    };
+                    let Some(job) = next else {
+                        break;
+                    };
+                    let res = match job {
+                        PendingJob::Bytes(bytes) => write_autosave_now(
+                            &config.autosave_dir,
+                            &stem_buf,
+                            &bytes,
+                            config.max_keep,
+                            Some(&cancel_clone),
+                        ),
+                        PendingJob::Closure(produce) => {
                             if cancel_clone.load(Ordering::Relaxed) {
-                                let _ = res_tx.send(Err(AutosaveError::Cancelled));
-                                continue;
+                                Err(AutosaveError::Cancelled)
+                            } else {
+                                let bytes = produce();
+                                write_autosave_now(
+                                    &config.autosave_dir,
+                                    &stem_buf,
+                                    &bytes,
+                                    config.max_keep,
+                                    Some(&cancel_clone),
+                                )
                             }
-                            let bytes = produce();
-                            let res = write_autosave_now(
-                                &config.autosave_dir,
-                                &doc_stem,
-                                &bytes,
-                                config.max_keep,
-                                Some(&cancel_clone),
-                            );
-                            let _ = res_tx.send(res);
                         }
-                    }
+                    };
+                    let _ = res_tx.send(res);
                 }
             })
             .map_err(AutosaveError::WorkerSpawn)?;
 
         Ok(Self {
-            tx,
+            queue,
             rx,
             cancel,
             handle: Some(handle),
         })
+    }
+
+    fn enqueue_job(&self, doc_stem: &str, job: PendingJob) -> Result<(), AutosaveError> {
+        if self.cancel.load(Ordering::Relaxed) {
+            self.cancel.store(false, Ordering::Relaxed);
+        }
+        let (lock, cvar) = &*self.queue;
+        let superseded = {
+            let mut q = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if q.shutdown || q.worker_exited {
+                return Err(AutosaveError::WorkerDisconnected);
+            }
+            if q.active_job.is_some() && q.active_stem == doc_stem {
+                q.active_job.replace(job)
+            } else if q.active_job.is_none() && q.order.is_empty() {
+                if q.active_stem != doc_stem {
+                    q.active_stem.clear();
+                    q.active_stem.push_str(doc_stem);
+                }
+                q.active_job = Some(job);
+                if q.waiting {
+                    cvar.notify_one();
+                }
+                None
+            } else if let Some(slot) = q.pending.get_mut(doc_stem) {
+                Some(std::mem::replace(slot, job))
+            } else {
+                let owned = doc_stem.to_owned();
+                q.order.push_back(owned.clone());
+                q.pending.insert(owned, job);
+                if q.waiting {
+                    cvar.notify_one();
+                }
+                None
+            }
+        };
+        drop(superseded);
+        Ok(())
     }
 
     /// Hands off a serialized byte snapshot to the background worker (non-blocking, < 1 ms).
@@ -429,16 +946,10 @@ impl AutosaveWorker {
     /// Returns an [`AutosaveError`] on I/O, permission, disk-full, or worker failures.
     pub fn enqueue_bytes(
         &self,
-        doc_stem: impl Into<String>,
+        doc_stem: impl AsRef<str>,
         bytes: Vec<u8>,
     ) -> Result<(), AutosaveError> {
-        self.cancel.store(false, Ordering::Relaxed);
-        self.tx
-            .send(WorkerMsg::SaveBytes {
-                doc_stem: doc_stem.into(),
-                bytes,
-            })
-            .map_err(|_| AutosaveError::WorkerDisconnected)
+        self.enqueue_job(doc_stem.as_ref(), PendingJob::Bytes(bytes))
     }
 
     /// Hands off a snapshot-producing closure to run on the background worker thread.
@@ -447,19 +958,13 @@ impl AutosaveWorker {
     /// Returns an [`AutosaveError`] on I/O, permission, disk-full, or worker failures.
     pub fn enqueue_snapshot<F>(
         &self,
-        doc_stem: impl Into<String>,
+        doc_stem: impl AsRef<str>,
         produce: F,
     ) -> Result<(), AutosaveError>
     where
         F: FnOnce() -> Vec<u8> + Send + 'static,
     {
-        self.cancel.store(false, Ordering::Relaxed);
-        self.tx
-            .send(WorkerMsg::SaveClosure {
-                doc_stem: doc_stem.into(),
-                produce: Box::new(produce),
-            })
-            .map_err(|_| AutosaveError::WorkerDisconnected)
+        self.enqueue_job(doc_stem.as_ref(), PendingJob::Closure(Box::new(produce)))
     }
 
     /// Signals cancellation of pending/in-flight autosave jobs.
@@ -490,8 +995,16 @@ impl AutosaveWorker {
 
 impl Drop for AutosaveWorker {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
-        let _ = self.tx.send(WorkerMsg::Shutdown);
+        // Signal shutdown without cancelling the coalesced latest pending snapshot per document
+        // so the newest state flushes cleanly before the worker thread exits.
+        let (lock, cvar) = &*self.queue;
+        {
+            let mut q = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.shutdown = true;
+            cvar.notify_all();
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -502,6 +1015,7 @@ fn prune_old_autosaves(
     autosave_dir: &Path,
     safe_stem: &str,
     max_keep: usize,
+    keep_target: Option<&Path>,
 ) -> Result<(), AutosaveError> {
     let prefix = format!("{safe_stem}.AUTOSAVE.");
     let mut files: Vec<PathBuf> = Vec::new();
@@ -522,12 +1036,20 @@ fn prune_old_autosaves(
         }
     }
 
-    // Filenames contain monotonically increasing epoch-ms + seq, so lexicographical sort = oldest first.
-    files.sort();
     if files.len() > max_keep {
+        // Filenames carry monotonically increasing epoch-ms + seq, so lexicographical sort = oldest
+        // first; explicitly skip `keep_target` so a backward clock step can never prune it.
+        files.sort();
         let to_remove = files.len() - max_keep;
         let mut first_failure: Option<AutosaveError> = None;
-        for old in &files[..to_remove] {
+        let mut removed = 0usize;
+        for old in &files {
+            if removed >= to_remove {
+                break;
+            }
+            if keep_target.is_some_and(|kt| kt == old.as_path()) {
+                continue;
+            }
             if let Err(e) = fs::remove_file(old)
                 && first_failure.is_none()
             {
@@ -536,6 +1058,7 @@ fn prune_old_autosaves(
                     source: e,
                 });
             }
+            removed += 1;
         }
         if let Some(err) = first_failure {
             return Err(err);
@@ -544,8 +1067,20 @@ fn prune_old_autosaves(
     Ok(())
 }
 
-fn sanitize_stem(stem: &str) -> String {
-    let cleaned: String = stem
+fn sanitize_stem(stem: &str) -> Cow<'_, str> {
+    if !stem.is_empty()
+        && !stem.starts_with('.')
+        && stem.trim() == stem
+        && !stem.bytes().any(|b| {
+            matches!(
+                b,
+                b'/' | b'\\' | b':' | b'*' | b'?' | b'"' | b'<' | b'>' | b'|'
+            )
+        })
+    {
+        return Cow::Borrowed(stem);
+    }
+    let mut cleaned: String = stem
         .chars()
         .map(|c| {
             if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
@@ -555,10 +1090,15 @@ fn sanitize_stem(stem: &str) -> String {
             }
         })
         .collect();
+    // Avoid leading `.` so autosaves are never hidden dotfiles skipped by discovery/pruning.
+    while cleaned.starts_with('.') {
+        cleaned.remove(0);
+    }
+    let cleaned = cleaned.trim().to_owned();
     if cleaned.is_empty() {
-        "untitled".to_owned()
+        Cow::Borrowed("untitled")
     } else {
-        cleaned
+        Cow::Owned(cleaned)
     }
 }
 
@@ -629,16 +1169,15 @@ mod tests {
         let base = temp_test_dir("recovery_worker");
         let cfg = AutosaveConfig::from_base_dir(&base);
 
-        // Simulate a saved file, then a newer autosave + a stale half-written .tmp file + stale lock.
+        // Simulate a saved file, then a stale lock from a dead process + a newer autosave + .tmp.
         let saved = base.join("ep02.ass");
         write_atomic(&saved, b"old saved").expect("write saved");
         std::thread::sleep(Duration::from_millis(20));
 
-        let (lock, had_stale) = SessionLock::acquire(&cfg.autosave_dir, "ep02").expect("lock");
-        assert!(!had_stale);
-        // Simulate crash by forgetting the lock (leaving lock file on disk).
-        let lock_path = lock.path().to_path_buf();
-        std::mem::forget(lock);
+        fs::create_dir_all(&cfg.autosave_dir).expect("mkdir");
+        let lock_path = cfg.autosave_dir.join("ep02.session.lock");
+        // Write a stale lock belonging to a dead PID.
+        write_atomic(&lock_path, b"pid=999999999\nstart_time=1\nts=1\n").expect("stale lock");
 
         // Write half-written temp file that must be ignored by recovery.
         let junk_tmp = cfg.autosave_dir.join(".ep02.AUTOSAVE.tmp-999-0");
@@ -658,6 +1197,42 @@ mod tests {
         assert_eq!(report.candidates[0].path, saved_auto);
 
         let _ = fs::remove_file(lock_path);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn path_namespacing_isolates_same_basename_files_and_recovers_legacy_names() {
+        let base = temp_test_dir("path_namespace");
+        let dir_a = base.join("season1");
+        let dir_b = base.join("season2");
+        let autosave_dir = base.join("autosave");
+        let file_a = dir_a.join("ep01.ass");
+        let file_b = dir_b.join("ep01.ass");
+        write_atomic(&file_a, b"s1 original").expect("write a");
+        write_atomic(&file_b, b"s2 original").expect("write b");
+        std::thread::sleep(Duration::from_millis(20));
+
+        let stem_a = namespaced_doc_stem(Some(&file_a), "ep01");
+        let stem_b = namespaced_doc_stem(Some(&file_b), "ep01");
+        assert_ne!(stem_a, stem_b);
+
+        // max_keep = 1 on both must NOT prune each other's autosaves!
+        let auto_a = write_autosave_now(&autosave_dir, &stem_a, b"s1 auto", 1, None).expect("a");
+        let auto_b = write_autosave_now(&autosave_dir, &stem_b, b"s2 auto", 1, None).expect("b");
+        assert!(auto_a.exists());
+        assert!(auto_b.exists());
+
+        // Legacy `<stem>.AUTOSAVE.<ts>.ass` is still discovered during recovery.
+        let legacy = write_autosave_now(&autosave_dir, "ep01", b"legacy auto", 1, None).expect("l");
+        let rep_a = discover_recoveries(&autosave_dir, "ep01", Some(&file_a)).expect("rep a");
+        let paths_a: Vec<&Path> = rep_a.candidates.iter().map(|c| c.path.as_path()).collect();
+        assert!(paths_a.contains(&auto_a.as_path()));
+        assert!(paths_a.contains(&legacy.as_path()));
+        assert!(
+            !paths_a.contains(&auto_b.as_path()),
+            "different-folder ep01.ass autosave must not leak into season1 recovery"
+        );
+
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -704,5 +1279,41 @@ mod tests {
         assert_eq!(report.warnings.len(), 0);
         assert_eq!(report.candidates.len(), 0);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coalesces_100k_enqueues_and_flushes_only_newest_on_drop() {
+        use std::sync::atomic::AtomicUsize;
+        let base = temp_test_dir("coalesce_100k");
+        let cfg = AutosaveConfig {
+            max_keep: 3,
+            ..AutosaveConfig::from_base_dir(&base)
+        };
+        let executed = Arc::new(AtomicUsize::new(0));
+        let t0 = std::time::Instant::now();
+        {
+            let worker = AutosaveWorker::spawn(cfg.clone()).expect("spawn");
+            for i in 0..100_000usize {
+                let exec = Arc::clone(&executed);
+                worker
+                    .enqueue_snapshot("burst", move || {
+                        exec.fetch_add(1, Ordering::Relaxed);
+                        format!("snapshot-{i}").into_bytes()
+                    })
+                    .expect("enqueue");
+            }
+        }
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "100k coalesced enqueues + drop took too long: {elapsed:?}"
+        );
+        let runs = executed.load(Ordering::Relaxed);
+        assert!(runs < 25_000, "expected coalescing, got {runs} executions");
+        let report = discover_recoveries(&cfg.autosave_dir, "burst", None).expect("discover");
+        assert_ne!(report.candidates.len(), 0);
+        let newest = fs::read_to_string(&report.candidates[0].path).expect("read newest");
+        assert_eq!(newest, "snapshot-99999");
+        let _ = fs::remove_dir_all(&base);
     }
 }

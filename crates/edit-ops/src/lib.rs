@@ -237,7 +237,7 @@ pub fn duplicate_selected(
     for &idx in idxs.iter().rev() {
         cmds.push(EditCommand::InsertEvent {
             index: idx + 1,
-            event: evs[idx].clone(),
+            event: evs[idx].clone_with_new_id(),
         });
     }
     Ok(EditCommand::Batch(cmds))
@@ -258,7 +258,7 @@ pub fn delete_selected(
         return Ok(EditCommand::Batch(Vec::new()));
     }
 
-    let entries = &sec.entries;
+    let entries = sec.entries();
     let fast_all_events = entries
         .iter()
         .all(|e| matches!(e, ass_core::EventEntry::Event(_)));
@@ -578,13 +578,7 @@ pub fn stable_sort_in_place(
     let sec = script
         .events_section_mut()
         .ok_or(EditOpsError::MissingEventsSection)?;
-    let event_entry_positions: Vec<usize> = sec
-        .entries
-        .iter()
-        .enumerate()
-        .filter_map(|(pos, e)| matches!(e, ass_core::EventEntry::Event(_)).then_some(pos))
-        .collect();
-    let count = event_entry_positions.len();
+    let count = sec.event_count();
     let slots: Vec<usize> = match selection {
         Some(sel) => normalize_selection(sel, count),
         None => (0..count).collect(),
@@ -594,50 +588,15 @@ pub fn stable_sort_in_place(
     }
 
     let sorted = {
-        let evs: Vec<&AssEvent> = event_entry_positions
-            .iter()
-            .filter_map(|&pos| match &sec.entries[pos] {
-                ass_core::EventEntry::Event(ev) => Some(ev),
-                _ => None,
-            })
-            .collect();
+        let evs: Vec<&AssEvent> = sec.events().collect();
         compute_sorted_order(&evs, &slots, key, descending)
     };
 
-    // Apply permutation in-place via cycle decomposition (zero AssEvent clones).
-    let mut visited = vec![false; slots.len()];
-    let mut slot_pos_map = vec![usize::MAX; count];
-    for (slot_i, &ev_idx) in slots.iter().enumerate() {
-        slot_pos_map[ev_idx] = slot_i;
+    let mut full_order: Vec<usize> = (0..count).collect();
+    for (&dst_slot, &src_ev) in slots.iter().zip(sorted.iter()) {
+        full_order[dst_slot] = src_ev;
     }
-
-    for start_i in 0..slots.len() {
-        if visited[start_i] || sorted[start_i] == slots[start_i] {
-            visited[start_i] = true;
-            continue;
-        }
-        let mut cur = start_i;
-        visited[cur] = true;
-        let saved = std::mem::replace(
-            &mut sec.entries[event_entry_positions[slots[cur]]],
-            ass_core::EventEntry::Blank,
-        );
-        loop {
-            let src_ev = sorted[cur];
-            let next = slot_pos_map[src_ev];
-            if next == start_i {
-                sec.entries[event_entry_positions[slots[cur]]] = saved;
-                break;
-            }
-            let moved_entry = std::mem::replace(
-                &mut sec.entries[event_entry_positions[slots[next]]],
-                ass_core::EventEntry::Blank,
-            );
-            sec.entries[event_entry_positions[slots[cur]]] = moved_entry;
-            visited[next] = true;
-            cur = next;
-        }
-    }
+    let _ = sec.permute_events(&full_order);
 
     Ok(sorted)
 }

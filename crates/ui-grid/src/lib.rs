@@ -18,7 +18,8 @@ use ass_core::{AssEvent, AssTime, EventKind, ScriptFile};
 use egui::{
     Align, Color32, FontId, Galley, Key, Layout, Pos2, Rect, ScrollArea, Sense, Stroke, Ui, Vec2,
 };
-use grid_model::{ColumnVisibility, GridColumn, GridModel, KeyNav, RowFlags, RowTiming};
+pub use grid_model::GridColumn;
+use grid_model::{ColumnVisibility, GridModel, KeyNav, RowFlags, RowTiming};
 use i18n_catalog::Catalog;
 pub use settings::HiddenTagMarker;
 use settings::InterfacePrefs;
@@ -53,10 +54,13 @@ impl std::fmt::Debug for CachedHeaderGalley {
 #[derive(Clone)]
 struct CachedGridRowGalleys {
     row_idx: usize,
-    rev: u64,
+    meta_rev: u64,
+    cps_rev: u64,
+    text_rev: u64,
     text_col: Color32,
     font_bits: u32,
     generation: u64,
+    warm: bool,
     cols: [Option<Arc<Galley>>; 12],
 }
 
@@ -64,10 +68,13 @@ impl Default for CachedGridRowGalleys {
     fn default() -> Self {
         Self {
             row_idx: usize::MAX,
-            rev: 0,
+            meta_rev: 0,
+            cps_rev: 0,
+            text_rev: 0,
             text_col: Color32::TRANSPARENT,
             font_bits: 0,
             generation: 0,
+            warm: false,
             cols: std::array::from_fn(|_| None),
         }
     }
@@ -77,7 +84,9 @@ impl std::fmt::Debug for CachedGridRowGalleys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CachedGridRowGalleys")
             .field("row_idx", &self.row_idx)
-            .field("rev", &self.rev)
+            .field("meta_rev", &self.meta_rev)
+            .field("cps_rev", &self.cps_rev)
+            .field("text_rev", &self.text_rev)
             .finish_non_exhaustive()
     }
 }
@@ -120,12 +129,86 @@ fn fill_spell_underlines(
 pub enum GridAction {
     SelectionChanged { active: Option<usize> },
     Command(&'static str),
+    FoldChanged,
+}
+
+/// Compact quick-filter state for the subtitle grid (zero per-frame cost when closed/inactive).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GridFilter {
+    /// Whether the compact quick-filter bar is currently shown above the grid header.
+    pub open: bool,
+    pub style: String,
+    pub actor: String,
+    pub effect: String,
+    pub text: String,
+    pub overlaps_only: bool,
+}
+
+impl GridFilter {
+    /// Returns `true` if any filter criterion is active.
+    #[inline]
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.overlaps_only
+            || !self.style.is_empty()
+            || !self.actor.is_empty()
+            || !self.effect.is_empty()
+            || !self.text.is_empty()
+    }
+
+    /// Clears all filter criteria while leaving `open` unchanged.
+    pub fn clear(&mut self) {
+        self.style.clear();
+        self.actor.clear();
+        self.effect.clear();
+        self.text.clear();
+        self.overlaps_only = false;
+    }
+}
+
+/// Zero-allocation ASCII case-insensitive substring search (falls back to UTF-8 lowercase only
+/// when `needle` contains non-ASCII bytes).
+#[inline]
+fn contains_icase(haystack: &str, needle_lower_ascii: &[u8], needle_utf8_lower: &str) -> bool {
+    if needle_lower_ascii.is_empty() {
+        return true;
+    }
+    if needle_lower_ascii.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nlen = needle_lower_ascii.len();
+        if nlen > hb.len() {
+            return false;
+        }
+        let first = needle_lower_ascii[0];
+        let limit = hb.len() - nlen;
+        for i in 0..=limit {
+            if hb[i].to_ascii_lowercase() == first {
+                let mut ok = true;
+                for j in 1..nlen {
+                    if hb[i + j].to_ascii_lowercase() != needle_lower_ascii[j] {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    return true;
+                }
+            }
+        }
+        false
+    } else {
+        haystack.to_lowercase().contains(needle_utf8_lower)
+    }
 }
 
 #[derive(Debug, Clone)]
 struct CachedRow {
-    rev: u64,
+    hydrated: bool,
+    meta_rev: u64,
+    cps_rev: u64,
+    text_rev: u64,
     is_comment: bool,
+    cps_exempt: bool,
     layer: i32,
     start_cs: u32,
     end_cs: u32,
@@ -223,6 +306,27 @@ impl GridSpell {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CachedTimeGalley {
+    cs: u32,
+    text_col: Color32,
+    font_bits: u32,
+    generation: u64,
+    galley: Option<Arc<Galley>>,
+}
+
+impl Default for CachedTimeGalley {
+    fn default() -> Self {
+        Self {
+            cs: u32::MAX,
+            text_col: Color32::TRANSPARENT,
+            font_bits: 0,
+            generation: 0,
+            galley: None,
+        }
+    }
+}
+
 /// Persistent UI state + reusable scratch buffers for the virtualised subtitle grid.
 #[derive(Debug, Clone)]
 pub struct SubtitleGridState {
@@ -244,6 +348,12 @@ pub struct SubtitleGridState {
     pub classic_light_colors: bool,
     /// Spell-check underlines (byte ranges relative to each row's display text).
     pub spell: GridSpell,
+    pub filter: GridFilter,
+    /// Bitmask of optional columns that contain at least one non-default value across the script
+    /// (bit 0 = Layer, 1 = Effect, 2 = `MarginL`, 3 = `MarginR`, 4 = `MarginV`, 5 = Actor).
+    non_default_cols: u8,
+    pending_scroll_offset: Option<f32>,
+    last_viewport_h: f32,
     grid_rev: u64,
     cached_rows: Vec<CachedRow>,
     visible_buf: Vec<RowFlags>,
@@ -251,28 +361,37 @@ pub struct SubtitleGridState {
     time_buf_end: String,
     num_buf: String,
     old_text_buf: String,
+    old_markers_buf: Vec<u16>,
     galley_epoch: ui_theme::GalleyEpoch,
     header_galleys: [Option<CachedHeaderGalley>; 12],
     row_galley_cache: Vec<CachedGridRowGalleys>,
+    style_galley_cache: Vec<(String, Color32, u32, u64, Arc<Galley>)>,
+    cps_galley_cache: Vec<Option<Arc<Galley>>>,
+    cps_galley_key: (Color32, u32, u64),
+    time_galley_cache: Vec<CachedTimeGalley>,
+    /// Pre-shaped single-char galleys for `'0'..='9'`, `':'`, `'.'` (0 layout calls on jumps!).
+    digit_galleys: [Option<(Arc<Galley>, f32)>; 12],
+    digit_galleys_key: (u32, u64),
 }
 
 impl Default for SubtitleGridState {
     fn default() -> Self {
         let mut model = GridModel::new();
-        // Owner's Aegisub 3.2.2-style default: #, Start, End, CPS, Style, Text
-        // (Layer, Actor, Effect, Margins hidden by default).
-        model.columns.layer = false;
-        model.columns.actor = false;
-        model.columns.effect = false;
-        model.columns.margin_l = false;
-        model.columns.margin_r = false;
-        model.columns.margin_v = false;
+        // Layer, Actor, Effect, L, R, V, CPS on by default; empty/default columns auto-hide
+        // (except Actor, which is always shown).
+        model.columns.layer = true;
+        model.columns.actor = true;
+        model.columns.effect = true;
+        model.columns.margin_l = true;
+        model.columns.margin_r = true;
+        model.columns.margin_v = true;
+        model.columns.cps = true;
         Self {
             model,
             display_cfg: GridDisplayConfig::default(),
             tag_marker: HiddenTagMarker::AegisubCircle,
             hide_karaoke_only_markers: false,
-            row_height: 14.0,
+            row_height: 20.85,
             column_order: vec![
                 GridColumn::LineNumber,
                 GridColumn::Layer,
@@ -289,7 +408,7 @@ impl Default for SubtitleGridState {
             ],
             column_widths: [
                 40.0,  // LineNumber
-                34.0,  // Layer (hidden by default)
+                42.0,  // Layer (hidden by default)
                 74.0,  // Start
                 74.0,  // End
                 34.0,  // Cps
@@ -301,14 +420,18 @@ impl Default for SubtitleGridState {
                 38.0,  // MarginV (hidden by default)
                 480.0, // Text (fills remaining)
             ],
-            cps_warn_threshold: 20,
-            cps_error_threshold: 30,
+            cps_warn_threshold: 17,
+            cps_error_threshold: 18,
             scroll_to_active_requested: false,
             classic_light_colors: true,
+            filter: GridFilter::default(),
             spell: GridSpell {
                 enabled: true,
                 ..GridSpell::default()
             },
+            non_default_cols: 0,
+            pending_scroll_offset: None,
+            last_viewport_h: 240.0,
             grid_rev: 1,
             cached_rows: Vec::new(),
             visible_buf: Vec::with_capacity(128),
@@ -316,9 +439,16 @@ impl Default for SubtitleGridState {
             time_buf_end: String::with_capacity(16),
             num_buf: String::with_capacity(16),
             old_text_buf: String::with_capacity(128),
+            old_markers_buf: Vec::with_capacity(16),
             galley_epoch: ui_theme::GalleyEpoch::default(),
             header_galleys: std::array::from_fn(|_| None),
-            row_galley_cache: vec![CachedGridRowGalleys::default(); 128],
+            row_galley_cache: vec![CachedGridRowGalleys::default(); 256],
+            style_galley_cache: Vec::with_capacity(16),
+            cps_galley_cache: vec![None; 64],
+            cps_galley_key: (Color32::TRANSPARENT, 0, 0),
+            time_galley_cache: vec![CachedTimeGalley::default(); 256],
+            digit_galleys: std::array::from_fn(|_| None),
+            digit_galleys_key: (0, 0),
         }
     }
 }
@@ -334,39 +464,72 @@ impl SubtitleGridState {
         let mut rows = Vec::with_capacity(count);
         self.cached_rows.clear();
         self.cached_rows.reserve(count);
+        self.non_default_cols = 0;
         let mut tmp = String::with_capacity(128);
-        for ev in script.events() {
+        for (idx, ev) in script.events().enumerate() {
+            self.non_default_cols |= Self::event_non_default_bits(ev);
             let is_comment = ev.kind() == EventKind::Comment;
+            let start_cs = ev.start().as_cs();
+            let end_cs = ev.end().as_cs();
             rows.push(RowTiming {
-                start_cs: ev.start().as_cs(),
-                end_cs: ev.end().as_cs(),
+                start_cs,
+                end_cs,
                 is_comment,
             });
-            let mut markers = Vec::new();
-            format_grid_row_text(
-                ev.text(),
-                &self.display_cfg,
-                self.tag_marker,
-                self.hide_karaoke_only_markers,
-                &mut tmp,
-                &mut markers,
-            );
-            self.cached_rows.push(CachedRow {
-                rev,
-                is_comment,
-                layer: ev.layer(),
-                start_cs: ev.start().as_cs(),
-                end_cs: ev.end().as_cs(),
-                cps: compute_event_cps(ev),
-                margin_l: ev.margin_l(),
-                margin_r: ev.margin_r(),
-                margin_v: ev.margin_v(),
-                style: ev.style().to_owned(),
-                actor: ev.name().to_owned(),
-                effect: ev.effect().to_owned(),
-                display_text: tmp.clone(),
-                marker_offsets: markers,
-            });
+            if idx < 64 {
+                let mut markers = Vec::new();
+                format_grid_row_text(
+                    ev.text(),
+                    &self.display_cfg,
+                    self.tag_marker,
+                    self.hide_karaoke_only_markers,
+                    &mut tmp,
+                    &mut markers,
+                );
+                self.cached_rows.push(CachedRow {
+                    hydrated: true,
+                    meta_rev: rev,
+                    cps_rev: rev,
+                    text_rev: rev,
+                    is_comment,
+                    cps_exempt: is_cps_exempt_line(is_comment, ev.effect(), ev.text()),
+                    layer: ev.layer(),
+                    start_cs,
+                    end_cs,
+                    cps: compute_event_cps(ev),
+                    margin_l: ev.margin_l(),
+                    margin_r: ev.margin_r(),
+                    margin_v: ev.margin_v(),
+                    style: ev.style().to_owned(),
+                    actor: ev.name().to_owned(),
+                    effect: ev.effect().to_owned(),
+                    display_text: tmp.clone(),
+                    marker_offsets: markers,
+                });
+            } else {
+                // Lazy hydration: defer per-row String/tag formatting until the row scrolls into
+                // view so opening a 200k-line script does zero per-row heap allocations.
+                self.cached_rows.push(CachedRow {
+                    hydrated: false,
+                    meta_rev: rev,
+                    cps_rev: rev,
+                    text_rev: rev,
+                    is_comment,
+                    cps_exempt: is_comment,
+                    layer: 0,
+                    start_cs,
+                    end_cs,
+                    cps: 0,
+                    margin_l: 0,
+                    margin_r: 0,
+                    margin_v: 0,
+                    style: String::new(),
+                    actor: String::new(),
+                    effect: String::new(),
+                    display_text: String::new(),
+                    marker_offsets: Vec::new(),
+                });
+            }
         }
         self.model.load_rows(&rows);
         self.spell.all_dirty = true;
@@ -376,43 +539,80 @@ impl SubtitleGridState {
 
     /// Updates a single edited row in O(1) without rescanning the script.
     pub fn sync_row(&mut self, row_idx: usize, ev: &AssEvent) {
+        self.sync_row_with_text(row_idx, ev, ev.text());
+    }
+
+    /// Updates a single edited row in O(1) using `effective_text` without cloning `AssEvent`.
+    pub fn sync_row_with_text(&mut self, row_idx: usize, ev: &AssEvent, effective_text: &str) {
         self.grid_rev = self.grid_rev.wrapping_add(1);
+        self.non_default_cols |= Self::event_non_default_bits(ev);
         let rev = self.grid_rev;
         let is_comment = ev.kind() == EventKind::Comment;
+        let new_start = ev.start().as_cs();
+        let new_end = ev.end().as_cs();
         self.model.update_row_timing(
             row_idx,
             RowTiming {
-                start_cs: ev.start().as_cs(),
-                end_cs: ev.end().as_cs(),
+                start_cs: new_start,
+                end_cs: new_end,
                 is_comment,
             },
         );
         if let Some(slot) = self.cached_rows.get_mut(row_idx) {
-            slot.rev = rev;
-            slot.is_comment = is_comment;
-            slot.layer = ev.layer();
-            slot.start_cs = ev.start().as_cs();
-            slot.end_cs = ev.end().as_cs();
-            slot.cps = compute_event_cps(ev);
-            slot.margin_l = ev.margin_l();
-            slot.margin_r = ev.margin_r();
-            slot.margin_v = ev.margin_v();
-            slot.style.clear();
-            slot.style.push_str(ev.style());
-            slot.actor.clear();
-            slot.actor.push_str(ev.name());
-            slot.effect.clear();
-            slot.effect.push_str(ev.effect());
+            let new_cps = compute_text_cps(effective_text, new_start, new_end);
+            let meta_changed = !slot.hydrated
+                || slot.is_comment != is_comment
+                || slot.layer != ev.layer()
+                || slot.start_cs != new_start
+                || slot.end_cs != new_end
+                || slot.margin_l != ev.margin_l()
+                || slot.margin_r != ev.margin_r()
+                || slot.margin_v != ev.margin_v()
+                || slot.style != ev.style()
+                || slot.actor != ev.name()
+                || slot.effect != ev.effect();
+            if meta_changed {
+                slot.meta_rev = rev;
+                slot.is_comment = is_comment;
+                slot.layer = ev.layer();
+                slot.start_cs = new_start;
+                slot.end_cs = new_end;
+                slot.margin_l = ev.margin_l();
+                slot.margin_r = ev.margin_r();
+                slot.margin_v = ev.margin_v();
+                slot.style.clear();
+                slot.style.push_str(ev.style());
+                slot.actor.clear();
+                slot.actor.push_str(ev.name());
+                slot.effect.clear();
+                slot.effect.push_str(ev.effect());
+            }
+            let new_cps_exempt = is_cps_exempt_line(is_comment, ev.effect(), effective_text);
+            if !slot.hydrated || slot.cps != new_cps || slot.cps_exempt != new_cps_exempt {
+                slot.cps = new_cps;
+                slot.cps_exempt = new_cps_exempt;
+                slot.cps_rev = rev;
+            }
+            let was_hydrated = slot.hydrated;
+            slot.hydrated = true;
             self.old_text_buf.clear();
             self.old_text_buf.push_str(&slot.display_text);
+            self.old_markers_buf.clear();
+            self.old_markers_buf.extend_from_slice(&slot.marker_offsets);
             format_grid_row_text(
-                ev.text(),
+                effective_text,
                 &self.display_cfg,
                 self.tag_marker,
                 self.hide_karaoke_only_markers,
                 &mut slot.display_text,
                 &mut slot.marker_offsets,
             );
+            let text_changed = !was_hydrated
+                || self.old_text_buf != slot.display_text
+                || self.old_markers_buf != slot.marker_offsets;
+            if text_changed {
+                slot.text_rev = rev;
+            }
             // Offsets of the old text are meaningless once the text changed: drop them until
             // re-checked (an identical re-sync keeps the underlines).
             if self.old_text_buf != slot.display_text {
@@ -436,14 +636,27 @@ impl SubtitleGridState {
             || self.tag_marker != prefs.hidden_tag_marker
             || self.hide_karaoke_only_markers != prefs.hide_karaoke_only_markers
         {
+            let prev_active = self.model.active_row();
+            let prev_sel = self.model.selected_indices();
             self.display_cfg.mode = mode;
             self.tag_marker = prefs.hidden_tag_marker;
             self.hide_karaoke_only_markers = prefs.hide_karaoke_only_markers;
             self.sync_from_script(script);
+            self.model.set_selection(prev_active, &prev_sel);
         }
     }
 
     /// Returns the cached display text for `row`, if present (O(1)).
+    /// Returns cached `(is_comment, effect)` for `row` in O(1) when hydrated (avoids script lookups).
+    #[inline]
+    #[must_use]
+    pub fn row_meta_for_spell(&self, row: usize) -> Option<(bool, &str)> {
+        self.cached_rows
+            .get(row)
+            .filter(|r| r.hydrated)
+            .map(|r| (r.is_comment, r.effect.as_str()))
+    }
+
     #[must_use]
     pub fn row_display_text(&self, row: usize) -> Option<&str> {
         self.cached_rows.get(row).map(|r| r.display_text.as_str())
@@ -451,6 +664,34 @@ impl SubtitleGridState {
 
     /// Requests scrolling the viewport to the active row on the next frame.
     #[inline]
+    /// Recomputes the quick-filter visibility mask against `script` in O(N) with zero per-row
+    /// allocations on ASCII queries (~1-2 ms for 200k lines).
+    pub fn apply_quick_filter(&mut self, script: &ScriptFile) {
+        if !self.filter.is_active() {
+            self.model.clear_filter();
+            return;
+        }
+        let Some(sec) = script.events_section() else {
+            self.model.clear_filter();
+            return;
+        };
+        let style_l = self.filter.style.trim().to_lowercase();
+        let actor_l = self.filter.actor.trim().to_lowercase();
+        let effect_l = self.filter.effect.trim().to_lowercase();
+        let text_l = self.filter.text.trim().to_lowercase();
+        let overlaps_only = self.filter.overlaps_only;
+        let mut mask = Vec::with_capacity(sec.event_count());
+        for (idx, ev) in sec.events().enumerate() {
+            let pass = (!overlaps_only || self.model.is_overlapping(idx))
+                && contains_icase(ev.style(), style_l.as_bytes(), &style_l)
+                && contains_icase(ev.name(), actor_l.as_bytes(), &actor_l)
+                && contains_icase(ev.effect(), effect_l.as_bytes(), &effect_l)
+                && contains_icase(ev.text(), text_l.as_bytes(), &text_l);
+            mask.push(u8::from(pass));
+        }
+        self.model.set_filter_mask(Some(mask));
+    }
+
     pub fn scroll_to_active(&mut self) {
         self.scroll_to_active_requested = true;
     }
@@ -486,6 +727,49 @@ impl SubtitleGridState {
     }
 
     #[inline]
+    fn event_non_default_bits(ev: &AssEvent) -> u8 {
+        let mut bits = 0u8;
+        if ev.layer() != 0 {
+            bits |= 1 << 0;
+        }
+        if !ev.effect().is_empty() {
+            bits |= 1 << 1;
+        }
+        if ev.margin_l() != 0 {
+            bits |= 1 << 2;
+        }
+        if ev.margin_r() != 0 {
+            bits |= 1 << 3;
+        }
+        if ev.margin_v() != 0 {
+            bits |= 1 << 4;
+        }
+        if !ev.name().is_empty() {
+            bits |= 1 << 5;
+        }
+        bits
+    }
+
+    const fn is_non_default_col_populated(mask: u8, col: GridColumn) -> bool {
+        match col {
+            GridColumn::Layer => mask & (1 << 0) != 0,
+            GridColumn::Effect => mask & (1 << 1) != 0,
+            GridColumn::MarginL => mask & (1 << 2) != 0,
+            GridColumn::MarginR => mask & (1 << 3) != 0,
+            GridColumn::MarginV => mask & (1 << 4) != 0,
+            GridColumn::Actor => mask & (1 << 5) != 0,
+            _ => true,
+        }
+    }
+
+    /// Returns `true` when `col` is enabled in column preferences AND not auto-hidden for being
+    /// empty/default across the entire file (`Actor` is never auto-hidden).
+    #[must_use]
+    pub const fn is_column_shown(&self, col: GridColumn) -> bool {
+        Self::is_column_visible(&self.model.columns, col)
+            && Self::is_non_default_col_populated(self.non_default_cols, col)
+    }
+
     #[must_use]
     pub const fn is_column_visible(vis: &ColumnVisibility, col: GridColumn) -> bool {
         match col {
@@ -724,14 +1008,63 @@ fn marker_text_job(
 #[inline]
 #[must_use]
 pub fn compute_event_cps(ev: &AssEvent) -> u32 {
-    let dur_cs = ev.end().as_cs().saturating_sub(ev.start().as_cs());
+    compute_text_cps(ev.text(), ev.start().as_cs(), ev.end().as_cs())
+}
+
+/// Returns `true` when a line is non-dialogue and should never receive CPS warning colours
+/// (comments, lines with a non-empty Effect such as `fx`/`karaoke`/`template`/`code`,
+/// vector drawings `\p1..\p9`, or lines containing only override tags/whitespace).
+#[must_use]
+pub fn is_cps_exempt_line(is_comment: bool, effect: &str, raw_text: &str) -> bool {
+    if is_comment || !effect.trim().is_empty() {
+        return true;
+    }
+    let bytes = raw_text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_tag = false;
+    let mut has_non_ws_text = false;
+    while i < len {
+        let b = bytes[i];
+        if in_tag {
+            if b == b'}' {
+                in_tag = false;
+            } else if b == b'\\' && i + 2 < len && bytes[i + 1] == b'p' {
+                let d = bytes[i + 2];
+                if (b'1'..=b'9').contains(&d) {
+                    return true;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'{' {
+            in_tag = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < len && matches!(bytes[i + 1], b'N' | b'n' | b'h') {
+            i += 2;
+            continue;
+        }
+        if !b.is_ascii_whitespace() {
+            has_non_ws_text = true;
+        }
+        i += 1;
+    }
+    !has_non_ws_text
+}
+
+#[inline]
+fn compute_text_cps(text: &str, start_cs: u32, end_cs: u32) -> u32 {
+    let dur_cs = end_cs.saturating_sub(start_cs);
     if dur_cs == 0 {
         return 0;
     }
     let mut visible_chars = 0u32;
     let mut in_tag = false;
     let mut prev_bs = false;
-    for ch in ev.text().chars() {
+    for ch in text.chars() {
         if in_tag {
             if ch == '}' {
                 in_tag = false;
@@ -791,24 +1124,99 @@ impl grid_model::FontMetrics for RowH {
 #[allow(clippy::too_many_lines)]
 pub fn show_subtitle_grid(
     ui: &mut Ui,
-    _script: &ScriptFile,
+    script: &ScriptFile,
     state: &mut SubtitleGridState,
     video_time_cs: Option<u32>,
     palette: &Palette,
     catalog: &Catalog,
 ) -> Option<GridAction> {
     let mut action: Option<GridAction> = None;
-    let total_rows = state.model.row_count();
+    if state.filter.open {
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(egui::RichText::new("Filter:").small().strong());
+            changed |= ui
+                .add(
+                    egui::TextEdit::singleline(&mut state.filter.style)
+                        .desired_width(72.0)
+                        .hint_text("Style"),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::TextEdit::singleline(&mut state.filter.actor)
+                        .desired_width(72.0)
+                        .hint_text("Actor"),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::TextEdit::singleline(&mut state.filter.effect)
+                        .desired_width(72.0)
+                        .hint_text("Effect"),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::TextEdit::singleline(&mut state.filter.text)
+                        .desired_width(130.0)
+                        .hint_text("Text"),
+                )
+                .changed();
+            if ui
+                .selectable_label(state.filter.overlaps_only, "Overlaps")
+                .on_hover_text("Show only overlapping lines")
+                .clicked()
+            {
+                state.filter.overlaps_only = !state.filter.overlaps_only;
+                changed = true;
+            }
+            if ui
+                .add_enabled(state.filter.is_active(), egui::Button::new("Clear").small())
+                .clicked()
+            {
+                state.filter.clear();
+                changed = true;
+            }
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}/{}",
+                    state.model.visible_row_count(),
+                    state.model.row_count()
+                ))
+                .small()
+                .weak(),
+            );
+            if ui
+                .small_button("×")
+                .on_hover_text("Close filter bar")
+                .clicked()
+            {
+                state.filter.open = false;
+            }
+        });
+        if changed {
+            state.apply_quick_filter(script);
+            action = Some(GridAction::SelectionChanged {
+                active: state.model.active_row(),
+            });
+        }
+    }
+    let total_rows = state.model.visible_row_count();
     let ppp = ui.ctx().pixels_per_point();
     let border_stroke = one_px_stroke(palette.border, ppp);
-    // Aegisub uses the proportional UI font for times and text alike.
-    let font_body = FontId::proportional(10.0);
+    // Aegisub 3.5.1 uses ~12 pt proportional UI font with 22 px row height.
+    let font_body = FontId::proportional(12.0);
     let use_classic_light = state.classic_light_colors && is_light_palette(palette);
 
     // 1. Keyboard navigation when grid has focus or no text edit owns focus.
     if !ui.ctx().egui_wants_keyboard_input() && total_rows > 0 {
         let shift = ui.input(|i| i.modifiers.shift);
         let nav = ui.input(|i| {
+            if i.modifiers.ctrl || i.modifiers.alt || i.modifiers.command {
+                return None;
+            }
             if i.key_pressed(Key::ArrowUp) {
                 Some(KeyNav::Up)
             } else if i.key_pressed(Key::ArrowDown) {
@@ -826,8 +1234,11 @@ pub fn show_subtitle_grid(
             }
         });
         if let Some(dir) = nav {
+            let row_stride = state.row_height;
+            let body_h = (ui.available_height() - state.row_height).max(row_stride);
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let page = ((ui.available_height() / state.row_height).max(1.0)) as usize;
+            let visible_rows = ((body_h / row_stride).floor().max(1.0)) as usize;
+            let page = visible_rows.saturating_sub(1).max(1);
             state.model.key_move(dir, shift, page);
             state.scroll_to_active_requested = true;
             action = Some(GridAction::SelectionChanged {
@@ -837,7 +1248,7 @@ pub fn show_subtitle_grid(
     }
 
     // 2. Column header row (light blue in classic Light mode, matching Aegisub).
-    let header_h = state.row_height + 2.0;
+    let header_h = state.row_height;
     let (header_rect, header_resp) = ui.allocate_exact_size(
         Vec2::new(ui.available_width().max(100.0), header_h),
         Sense::click(),
@@ -870,7 +1281,7 @@ pub fn show_subtitle_grid(
     let font_bits = font_body.size.to_bits();
     let mut hx = header_rect.left();
     for &col in &state.column_order {
-        if !SubtitleGridState::is_column_visible(&state.model.columns, col) {
+        if !state.is_column_shown(col) {
             continue;
         }
         let col_idx = SubtitleGridState::column_index(col);
@@ -906,8 +1317,17 @@ pub fn show_subtitle_grid(
             }
         };
         let gh = hgalley.size().y;
+        let gw = hgalley.size().x;
+        let label_x = if matches!(
+            col,
+            GridColumn::LineNumber | GridColumn::Layer | GridColumn::Cps
+        ) {
+            hx + (col_w - gw) * 0.5
+        } else {
+            hx + 6.0
+        };
         painter.galley(
-            Pos2::new(hx + 4.0, header_rect.center().y - gh * 0.5),
+            Pos2::new(label_x, header_rect.center().y - gh * 0.5),
             hgalley,
             header_text_col,
         );
@@ -957,25 +1377,43 @@ pub fn show_subtitle_grid(
         );
     });
 
-    // 3. Virtualised scrollable row area.
+    // 3. Virtualised scrollable row area (zero vertical row gap so selection highlight sits tight).
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let row_height = state.row_height;
+    let row_stride = row_height;
+    let body_h = ui.available_height().max(row_stride);
+    state.last_viewport_h = body_h;
     let mut scroll_area = ScrollArea::vertical()
         .id_salt("hlouis_subtitle_grid_scroll")
+        .animated(false)
         .auto_shrink([false, false]);
-    if state.scroll_to_active_requested
-        && let Some(active) = state.model.active_row()
-    {
-        #[allow(clippy::cast_precision_loss)]
-        let off = (active as f32) * state.row_height;
+    if let Some(off) = state.pending_scroll_offset.take() {
         scroll_area = scroll_area.vertical_scroll_offset(off);
+        state.scroll_to_active_requested = false;
+    } else if state.scroll_to_active_requested
+        && let Some(active) = state.model.active_row()
+        && let Some(vis_active) = state.model.visible_index_of(active)
+    {
+        // Aegisub MakeRowVisible: only scroll when active row would leave the viewport, and
+        // then by the exact minimum amount using egui's true `row_stride`.
+        #[allow(clippy::cast_precision_loss)]
+        let active_y = (vis_active as f32) * row_stride;
+        let cur_y = state.model.scroll_y;
+        let bottom_y = cur_y + body_h - row_stride;
+        if active_y < cur_y {
+            scroll_area = scroll_area.vertical_scroll_offset(active_y.max(0.0));
+        } else if active_y > bottom_y {
+            let target_y = (active_y + row_stride - body_h).max(0.0);
+            scroll_area = scroll_area.vertical_scroll_offset(target_y);
+        }
         state.scroll_to_active_requested = false;
     }
 
-    let row_height = state.row_height;
     let avail_w = ui.available_width().max(100.0);
 
     state.model.visible_rows_into(
-        ui.available_height().max(row_height),
-        &RowH(row_height),
+        ui.available_height().max(row_stride),
+        &RowH(row_stride),
         video_time_cs,
         &mut state.visible_buf,
     );
@@ -985,21 +1423,63 @@ pub fn show_subtitle_grid(
         .zip(state.visible_buf.last())
         .map_or(0..0, |(f, l)| f.row_index..(l.row_index + 1));
 
-    let out_scroll = scroll_area.show_rows(ui, row_height, total_rows, |ui, row_range| {
-        let shift_down = ui.input(|i| i.modifiers.shift);
-        let ctrl_down = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+    if state.digit_galleys_key != (font_bits, generation) {
+        const CHARS: [&str; 12] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ":", "."];
+        ctx.fonts_mut(|f| {
+            for (i, ch) in CHARS.iter().enumerate() {
+                let g = f.layout_no_wrap((*ch).to_owned(), font_body.clone(), Color32::PLACEHOLDER);
+                let adv = g.size().x;
+                state.digit_galleys[i] = Some((g, adv));
+            }
+        });
+        state.digit_galleys_key = (font_bits, generation);
+    }
 
-        for row_idx in row_range {
+    let out_scroll = scroll_area.show_rows(ui, row_height, total_rows, |ui, vis_range| {
+        let (shift_down, ctrl_down) =
+            ui.input(|i| (i.modifiers.shift, i.modifiers.command || i.modifiers.ctrl));
+
+        let events_sec = script.events_section();
+        for vis_idx in vis_range {
+            let Some(row_idx) = state.model.logical_row_at_visible(vis_idx) else {
+                continue;
+            };
+            if let Some(slot) = state.cached_rows.get_mut(row_idx)
+                && !slot.hydrated
+                && let Some(ev) = events_sec.and_then(|s| s.get_event(row_idx))
+            {
+                slot.hydrated = true;
+                slot.is_comment = ev.kind() == EventKind::Comment;
+                slot.cps_exempt = is_cps_exempt_line(slot.is_comment, ev.effect(), ev.text());
+                slot.layer = ev.layer();
+                slot.start_cs = ev.start().as_cs();
+                slot.end_cs = ev.end().as_cs();
+                slot.cps = compute_event_cps(ev);
+                slot.margin_l = ev.margin_l();
+                slot.margin_r = ev.margin_r();
+                slot.margin_v = ev.margin_v();
+                slot.style.clear();
+                slot.style.push_str(ev.style());
+                slot.actor.clear();
+                slot.actor.push_str(ev.name());
+                slot.effect.clear();
+                slot.effect.push_str(ev.effect());
+                format_grid_row_text(
+                    ev.text(),
+                    &state.display_cfg,
+                    state.tag_marker,
+                    state.hide_karaoke_only_markers,
+                    &mut slot.display_text,
+                    &mut slot.marker_offsets,
+                );
+            }
             let Some(row) = state.cached_rows.get(row_idx) else {
                 continue;
             };
             let is_comment = row.is_comment;
             let is_selected = state.model.is_selected(row_idx);
             let is_active = state.model.active_row() == Some(row_idx);
-            let is_overlap = state
-                .visible_buf
-                .binary_search_by_key(&row_idx, |f| f.row_index)
-                .is_ok_and(|idx| state.visible_buf[idx].is_overlapping);
+            let is_overlap = state.model.is_overlapping(row_idx);
             let is_vis_frame =
                 video_time_cs.is_some_and(|t| !is_comment && row.start_cs <= t && t < row.end_cs);
 
@@ -1054,24 +1534,41 @@ pub fn show_subtitle_grid(
 
             let mut cx = row_rect.left();
             let cy = row_rect.center().y;
-            let cache_slot = &mut state.row_galley_cache[row_idx & 127];
+            let non_default_mask = state.non_default_cols;
+            let cache_slot = &mut state.row_galley_cache[row_idx & 255];
+            let layout_col = Color32::PLACEHOLDER;
             if cache_slot.row_idx != row_idx
-                || cache_slot.rev != row.rev
-                || cache_slot.text_col != text_col
+                || cache_slot.meta_rev != row.meta_rev
+                || cache_slot.text_col != layout_col
                 || cache_slot.font_bits != font_bits
                 || cache_slot.generation != generation
             {
                 cache_slot.row_idx = row_idx;
-                cache_slot.rev = row.rev;
-                cache_slot.text_col = text_col;
+                cache_slot.meta_rev = row.meta_rev;
+                cache_slot.cps_rev = row.cps_rev;
+                cache_slot.text_rev = row.text_rev;
+                cache_slot.text_col = layout_col;
                 cache_slot.font_bits = font_bits;
                 cache_slot.generation = generation;
+                cache_slot.warm = false;
                 for c in &mut cache_slot.cols {
                     *c = None;
                 }
+            } else {
+                cache_slot.warm = true;
+                if cache_slot.cps_rev != row.cps_rev {
+                    cache_slot.cps_rev = row.cps_rev;
+                    cache_slot.cols[SubtitleGridState::column_index(GridColumn::Cps)] = None;
+                }
+                if cache_slot.text_rev != row.text_rev {
+                    cache_slot.text_rev = row.text_rev;
+                    cache_slot.cols[SubtitleGridState::column_index(GridColumn::Text)] = None;
+                }
             }
             for &col in &state.column_order {
-                if !SubtitleGridState::is_column_visible(&state.model.columns, col) {
+                if !SubtitleGridState::is_column_visible(&state.model.columns, col)
+                    || !SubtitleGridState::is_non_default_col_populated(non_default_mask, col)
+                {
                     continue;
                 }
                 let col_idx = SubtitleGridState::column_index(col);
@@ -1085,34 +1582,257 @@ pub fn show_subtitle_grid(
                     Vec2::new(col_w, row_height),
                 );
 
-                if col == GridColumn::LineNumber && use_classic_light {
-                    let num_bg = if is_active || is_selected {
-                        Color32::from_rgb(156, 226, 180)
-                    } else {
-                        Color32::from_rgb(196, 236, 201)
-                    };
-                    row_painter.rect_filled(cell_rect, 0.0, num_bg);
-                } else if col == GridColumn::Cps {
+                if col == GridColumn::LineNumber {
+                    if use_classic_light {
+                        let num_bg = if is_active || is_selected {
+                            Color32::from_rgb(156, 226, 180)
+                        } else {
+                            Color32::from_rgb(196, 236, 201)
+                        };
+                        row_painter.rect_filled(cell_rect, 0.0, num_bg);
+                    }
+                    if let Some((collapsed, _cnt)) = state.model.fold_header_at(row_idx) {
+                        let mx = cell_rect.left() + 6.0;
+                        let my = cell_rect.center().y;
+                        let tri = if collapsed {
+                            vec![
+                                Pos2::new(mx - 2.5, my - 3.5),
+                                Pos2::new(mx + 3.0, my),
+                                Pos2::new(mx - 2.5, my + 3.5),
+                            ]
+                        } else {
+                            vec![
+                                Pos2::new(mx - 3.5, my - 2.0),
+                                Pos2::new(mx + 3.5, my - 2.0),
+                                Pos2::new(mx, my + 3.0),
+                            ]
+                        };
+                        row_painter.add(egui::Shape::convex_polygon(tri, text_col, Stroke::NONE));
+                    }
+                } else if col == GridColumn::Cps && !row.cps_exempt {
                     let cps = row.cps;
                     if cps >= state.cps_error_threshold {
                         let tint = if use_classic_light {
-                            Color32::from_rgb(255, 206, 206)
+                            Color32::from_rgb(248, 166, 166)
                         } else {
-                            Color32::from_rgba_unmultiplied(210, 60, 60, 75)
+                            Color32::from_rgba_unmultiplied(215, 55, 55, 110)
                         };
                         row_painter.rect_filled(cell_rect, 0.0, tint);
                     } else if cps >= state.cps_warn_threshold {
                         let tint = if use_classic_light {
-                            Color32::from_rgb(255, 240, 198)
+                            Color32::from_rgb(255, 214, 214)
                         } else {
-                            Color32::from_rgba_unmultiplied(210, 165, 50, 65)
+                            Color32::from_rgba_unmultiplied(215, 85, 85, 62)
                         };
                         row_painter.rect_filled(cell_rect, 0.0, tint);
                     }
                 }
 
+                let is_empty_text_col = match col {
+                    GridColumn::Style => row.style.is_empty(),
+                    GridColumn::Actor => row.actor.is_empty(),
+                    GridColumn::Effect => row.effect.is_empty(),
+                    GridColumn::Text => {
+                        row.display_text.is_empty() && row.marker_offsets.is_empty()
+                    }
+                    _ => false,
+                };
+                if is_empty_text_col {
+                    cx += col_w;
+                    row_painter.line_segment(
+                        [
+                            Pos2::new(cx, row_rect.top()),
+                            Pos2::new(cx, row_rect.bottom()),
+                        ],
+                        border_stroke,
+                    );
+                    continue;
+                }
+
+                if !cache_slot.warm
+                    && cache_slot.cols[col_idx].is_none()
+                    && matches!(
+                        col,
+                        GridColumn::LineNumber
+                            | GridColumn::Layer
+                            | GridColumn::Cps
+                            | GridColumn::Start
+                            | GridColumn::End
+                    )
+                {
+                    let s: &str = match col {
+                        GridColumn::LineNumber => {
+                            state.num_buf.clear();
+                            let _ = write!(state.num_buf, "{}", row_idx + 1);
+                            &state.num_buf
+                        }
+                        GridColumn::Layer => {
+                            state.num_buf.clear();
+                            let _ = write!(state.num_buf, "{}", row.layer);
+                            &state.num_buf
+                        }
+                        GridColumn::Cps => {
+                            state.num_buf.clear();
+                            let _ = write!(state.num_buf, "{}", row.cps);
+                            &state.num_buf
+                        }
+                        GridColumn::Start => {
+                            format_ass_time_into(
+                                AssTime::from_cs(row.start_cs),
+                                &mut state.time_buf_start,
+                            );
+                            &state.time_buf_start
+                        }
+                        GridColumn::End => {
+                            format_ass_time_into(
+                                AssTime::from_cs(row.end_cs),
+                                &mut state.time_buf_end,
+                            );
+                            &state.time_buf_end
+                        }
+                        _ => "",
+                    };
+                    let mut total_w = 0.0_f32;
+                    let mut gh = 12.0_f32;
+                    let mut all_ok = true;
+                    for &b in s.as_bytes() {
+                        let di = match b {
+                            b'0'..=b'9' => (b - b'0') as usize,
+                            b':' => 10,
+                            b'.' => 11,
+                            _ => {
+                                all_ok = false;
+                                break;
+                            }
+                        };
+                        if let Some((ref g, adv)) = state.digit_galleys[di] {
+                            total_w += adv;
+                            gh = g.size().y;
+                        } else {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if all_ok {
+                        let mut dx = if matches!(
+                            col,
+                            GridColumn::LineNumber | GridColumn::Layer | GridColumn::Cps
+                        ) {
+                            cx + (col_w - total_w) * 0.5
+                        } else {
+                            cx + 4.0
+                        };
+                        let dy = cy - gh * 0.5;
+                        for &b in s.as_bytes() {
+                            let di = match b {
+                                b'0'..=b'9' => (b - b'0') as usize,
+                                b':' => 10,
+                                _ => 11,
+                            };
+                            if let Some((ref g, adv)) = state.digit_galleys[di] {
+                                row_painter.galley(Pos2::new(dx, dy), Arc::clone(g), text_col);
+                                dx += adv;
+                            }
+                        }
+                        cx += col_w;
+                        let sx = snap_px(cx, ppp);
+                        row_painter.line_segment(
+                            [
+                                Pos2::new(sx, row_rect.top()),
+                                Pos2::new(sx, row_rect.bottom()),
+                            ],
+                            Stroke::new(1.0 / ppp.max(0.5), rgba(palette.border)),
+                        );
+                        continue;
+                    }
+                }
+
                 let cell_galley = if let Some(ref existing) = cache_slot.cols[col_idx] {
                     Arc::clone(existing)
+                } else if col == GridColumn::Style {
+                    let built = if let Some(entry) = state.style_galley_cache.iter().find(|e| {
+                        e.0 == row.style
+                            && e.1 == layout_col
+                            && e.2 == font_bits
+                            && e.3 == generation
+                    }) {
+                        Arc::clone(&entry.4)
+                    } else {
+                        let g = ctx.fonts_mut(|f| {
+                            f.layout_no_wrap(row.style.clone(), font_body.clone(), layout_col)
+                        });
+                        if state.style_galley_cache.len() >= 16 {
+                            state.style_galley_cache.clear();
+                        }
+                        state.style_galley_cache.push((
+                            row.style.clone(),
+                            layout_col,
+                            font_bits,
+                            generation,
+                            Arc::clone(&g),
+                        ));
+                        g
+                    };
+                    cache_slot.cols[col_idx] = Some(Arc::clone(&built));
+                    built
+                } else if col == GridColumn::Cps
+                    && (row.cps as usize) < state.cps_galley_cache.len()
+                {
+                    let cps_key = (layout_col, font_bits, generation);
+                    if state.cps_galley_key != cps_key {
+                        for s in &mut state.cps_galley_cache {
+                            *s = None;
+                        }
+                        state.cps_galley_key = cps_key;
+                    }
+                    let idx = row.cps as usize;
+                    let built = if let Some(ref g) = state.cps_galley_cache[idx] {
+                        Arc::clone(g)
+                    } else {
+                        state.num_buf.clear();
+                        let _ = write!(state.num_buf, "{}", row.cps);
+                        let g = ctx.fonts_mut(|f| {
+                            f.layout_no_wrap(state.num_buf.clone(), font_body.clone(), layout_col)
+                        });
+                        state.cps_galley_cache[idx] = Some(Arc::clone(&g));
+                        g
+                    };
+                    cache_slot.cols[col_idx] = Some(Arc::clone(&built));
+                    built
+                } else if col == GridColumn::Start || col == GridColumn::End {
+                    let cs = if col == GridColumn::Start {
+                        row.start_cs
+                    } else {
+                        row.end_cs
+                    };
+                    let tslot = &mut state.time_galley_cache[(cs as usize) & 255];
+                    let built = if tslot.cs == cs
+                        && tslot.text_col == layout_col
+                        && tslot.font_bits == font_bits
+                        && tslot.generation == generation
+                        && let Some(ref g) = tslot.galley
+                    {
+                        Arc::clone(g)
+                    } else {
+                        format_ass_time_into(AssTime::from_cs(cs), &mut state.time_buf_start);
+                        let g = ctx.fonts_mut(|f| {
+                            f.layout_no_wrap(
+                                state.time_buf_start.clone(),
+                                font_body.clone(),
+                                layout_col,
+                            )
+                        });
+                        *tslot = CachedTimeGalley {
+                            cs,
+                            text_col: layout_col,
+                            font_bits,
+                            generation,
+                            galley: Some(Arc::clone(&g)),
+                        };
+                        g
+                    };
+                    cache_slot.cols[col_idx] = Some(Arc::clone(&built));
+                    built
                 } else {
                     let cell_txt: &str = match col {
                         GridColumn::LineNumber => {
@@ -1170,12 +1890,12 @@ pub fn show_subtitle_grid(
                             &row.marker_offsets,
                             marker_advance(font_body.size),
                             &font_body,
-                            text_col,
+                            layout_col,
                         );
                         ctx.fonts_mut(|f| f.layout_job(job))
                     } else {
                         ctx.fonts_mut(|f| {
-                            f.layout_no_wrap(cell_txt.to_owned(), font_body.clone(), text_col)
+                            f.layout_no_wrap(cell_txt.to_owned(), font_body.clone(), layout_col)
                         })
                     };
                     cache_slot.cols[col_idx] = Some(Arc::clone(&built));
@@ -1183,82 +1903,74 @@ pub fn show_subtitle_grid(
                 };
                 let gsize = cell_galley.size();
                 match col {
-                    GridColumn::LineNumber => {
-                        row_painter.galley(
-                            Pos2::new(cx + col_w - 5.0 - gsize.x, cy - gsize.y * 0.5),
-                            cell_galley,
-                            text_col,
-                        );
-                    }
-                    GridColumn::Cps => {
+                    GridColumn::LineNumber | GridColumn::Layer | GridColumn::Cps => {
                         row_painter.galley(
                             Pos2::new(cx + (col_w - gsize.x) * 0.5, cy - gsize.y * 0.5),
                             cell_galley,
                             text_col,
                         );
                     }
-                    GridColumn::Text if !row.marker_offsets.is_empty() => {
-                        let clip_p = row_painter.with_clip_rect(cell_rect);
-                        let origin = Pos2::new(cx + 4.0, cy - gsize.y * 0.5);
-                        // Aegisub circle uses ~70% alpha of theme text colour; subtle dot/sun ~45%.
-                        let marker_alpha = if state.tag_marker == HiddenTagMarker::AegisubCircle {
-                            178
-                        } else {
-                            115
-                        };
-                        let marker_col = Color32::from_rgba_unmultiplied(
-                            text_col.r(),
-                            text_col.g(),
-                            text_col.b(),
-                            marker_alpha,
-                        );
-                        let marker_d = marker_diameter(font_body.size);
-                        let marker_adv = marker_advance(font_body.size);
-                        let text_len = row.display_text.len();
-                        let offsets = &row.marker_offsets;
-                        let mut i = 0usize;
-                        while i < offsets.len() {
-                            let off_u16 = offsets[i];
-                            let mut run_end = i + 1;
-                            while run_end < offsets.len() && offsets[run_end] == off_u16 {
-                                run_end += 1;
-                            }
-                            let run_len = run_end - i;
-                            let off = usize::from(off_u16).min(text_len);
-                            let is_tail =
-                                off >= text_len || !row.display_text.is_char_boundary(off);
-                            let base_x = if is_tail {
-                                cell_galley.rect.max.x
-                            } else {
-                                let ci = row.display_text[..off].chars().count();
-                                cell_galley
-                                    .pos_from_cursor(egui::text::CCursor::new(ci))
-                                    .min
-                                    .x
-                            };
-                            for k in 0..run_len {
-                                #[allow(clippy::cast_precision_loss)]
-                                let x_rel = if is_tail {
-                                    base_x + (k as f32 + 0.5) * marker_adv
-                                } else {
-                                    base_x - ((run_len - k) as f32 - 0.5) * marker_adv
-                                };
-                                paint_tag_marker(
-                                    &clip_p,
-                                    Pos2::new(origin.x + x_rel, cy),
-                                    state.tag_marker,
-                                    marker_d,
-                                    marker_col,
-                                );
-                            }
-                            i = run_end;
-                        }
-                        clip_p.galley(origin, cell_galley, text_col);
-                    }
                     GridColumn::Text => {
                         let clip_p = row_painter.with_clip_rect(cell_rect);
                         let gx = cx + 4.0;
                         let gy = cy - gsize.y * 0.5;
+                        if !row.marker_offsets.is_empty() {
+                            let origin = Pos2::new(gx, gy);
+                            // Aegisub circle uses ~70% alpha of theme text colour; subtle dot/sun ~45%.
+                            let marker_alpha = if state.tag_marker == HiddenTagMarker::AegisubCircle
+                            {
+                                178
+                            } else {
+                                115
+                            };
+                            let marker_col = Color32::from_rgba_unmultiplied(
+                                text_col.r(),
+                                text_col.g(),
+                                text_col.b(),
+                                marker_alpha,
+                            );
+                            let marker_d = marker_diameter(font_body.size);
+                            let marker_adv = marker_advance(font_body.size);
+                            let text_len = row.display_text.len();
+                            let offsets = &row.marker_offsets;
+                            let mut i = 0usize;
+                            while i < offsets.len() {
+                                let off_u16 = offsets[i];
+                                let mut run_end = i + 1;
+                                while run_end < offsets.len() && offsets[run_end] == off_u16 {
+                                    run_end += 1;
+                                }
+                                let run_len = run_end - i;
+                                let off = usize::from(off_u16).min(text_len);
+                                let is_tail =
+                                    off >= text_len || !row.display_text.is_char_boundary(off);
+                                let base_x = if is_tail {
+                                    cell_galley.rect.max.x
+                                } else {
+                                    let ci = row.display_text[..off].chars().count();
+                                    cell_galley
+                                        .pos_from_cursor(egui::text::CCursor::new(ci))
+                                        .min
+                                        .x
+                                };
+                                for k in 0..run_len {
+                                    #[allow(clippy::cast_precision_loss)]
+                                    let x_rel = if is_tail {
+                                        base_x + (k as f32 + 0.5) * marker_adv
+                                    } else {
+                                        base_x - ((run_len - k) as f32 - 0.5) * marker_adv
+                                    };
+                                    paint_tag_marker(
+                                        &clip_p,
+                                        Pos2::new(origin.x + x_rel, cy),
+                                        state.tag_marker,
+                                        marker_d,
+                                        marker_col,
+                                    );
+                                }
+                                i = run_end;
+                            }
+                        }
                         if state.spell.enabled
                             && let Some(rs) = state.spell.rows.get_mut(&row_idx)
                         {
@@ -1294,8 +2006,7 @@ pub fn show_subtitle_grid(
                             text_col,
                         );
                     }
-                    GridColumn::Layer
-                    | GridColumn::Start
+                    GridColumn::Start
                     | GridColumn::End
                     | GridColumn::MarginL
                     | GridColumn::MarginR
@@ -1336,29 +2047,40 @@ pub fn show_subtitle_grid(
                 );
             }
 
-            // Click selection (Aegisub semantics).
+            // Click selection (or fold toggle when clicking the left fold marker).
             if resp.clicked() {
-                if shift_down {
-                    state.model.shift_click(row_idx);
-                } else if ctrl_down {
-                    state.model.ctrl_click(row_idx);
+                let clicked_fold = state.model.fold_header_at(row_idx).is_some()
+                    && resp
+                        .interact_pointer_pos()
+                        .is_some_and(|p| p.x <= row_rect.left() + 14.0);
+                if clicked_fold {
+                    if state.model.toggle_fold_at(row_idx) {
+                        action = Some(GridAction::FoldChanged);
+                    }
                 } else {
-                    state.model.click(row_idx);
+                    if shift_down {
+                        state.model.shift_click(row_idx);
+                    } else if ctrl_down {
+                        state.model.ctrl_click(row_idx);
+                    } else {
+                        state.model.click(row_idx);
+                    }
+                    // Aegisub MakeRowVisible: if the clicked row is partly clipped at the top or
+                    // bottom of the viewport, scroll by the minimum amount to show it fully.
+                    let clip = ui.clip_rect();
+                    if row_rect.top() < clip.top() - 0.5 || row_rect.bottom() > clip.bottom() + 0.5
+                    {
+                        state.scroll_to_active_requested = true;
+                        ui.ctx().request_repaint();
+                    }
+                    action = Some(GridAction::SelectionChanged {
+                        active: state.model.active_row(),
+                    });
                 }
-                action = Some(GridAction::SelectionChanged {
-                    active: state.model.active_row(),
-                });
-            }
-            // Right-clicking an unselected row selects it; right-clicking an already-selected
-            // row preserves the multi-selection so context-menu actions apply to all selected rows.
-            if resp.secondary_clicked() && !state.model.is_selected(row_idx) {
-                state.model.click(row_idx);
-                action = Some(GridAction::SelectionChanged {
-                    active: state.model.active_row(),
-                });
             }
 
             // Context menu with all Aegisub grid actions + HLouis submenu.
+            // Aegisub 3.5.1: right-clicking any row preserves the current selection untouched.
             let sel_count = state.model.selected_count();
             resp.context_menu(|ui| {
                 ui.with_layout(Layout::top_down_justified(Align::LEFT), |ui| {
@@ -1374,8 +2096,38 @@ pub fn show_subtitle_grid(
                         action = Some(GridAction::Command("edit/line/duplicate"));
                         ui.close();
                     }
-                    if ui.button("Delete").clicked() {
-                        action = Some(GridAction::Command("edit/line/delete"));
+                    ui.separator();
+                    ui.menu_button("Folding", |ui| {
+                        if ui
+                            .add_enabled(
+                                sel_count >= 2,
+                                egui::Button::new("Create Fold from Selection"),
+                            )
+                            .clicked()
+                        {
+                            action = Some(GridAction::Command("grid/fold/create"));
+                            ui.close();
+                        }
+                        if ui.button("Toggle Fold").clicked() {
+                            action = Some(GridAction::Command("grid/fold/toggle"));
+                            ui.close();
+                        }
+                        if ui.button("Remove Fold").clicked() {
+                            action = Some(GridAction::Command("grid/fold/remove"));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Expand All Folds").clicked() {
+                            action = Some(GridAction::Command("grid/fold/expand_all"));
+                            ui.close();
+                        }
+                        if ui.button("Collapse All Folds").clicked() {
+                            action = Some(GridAction::Command("grid/fold/collapse_all"));
+                            ui.close();
+                        }
+                    });
+                    if ui.button("Quick Filter...").clicked() {
+                        action = Some(GridAction::Command("grid/filter/toggle"));
                         ui.close();
                     }
                     ui.separator();
@@ -1498,10 +2250,15 @@ mod tests {
         let script = sample_script(1_000);
         let mut state = SubtitleGridState::default();
         state.sync_from_script(&script);
-        assert!(!state.model.columns.layer);
-        assert!(!state.model.columns.actor);
-        assert!(!state.model.columns.effect);
-        assert!(!state.model.columns.margin_l);
+        assert!(state.model.columns.layer);
+        assert!(state.model.columns.actor);
+        assert!(state.model.columns.effect);
+        assert!(state.model.columns.margin_l);
+        assert!(state.model.columns.cps);
+        assert!(!state.is_column_shown(GridColumn::Actor));
+        assert!(!state.is_column_shown(GridColumn::Layer));
+        assert!(!state.is_column_shown(GridColumn::Effect));
+        assert!(!state.is_column_shown(GridColumn::MarginL));
 
         let pal = theme::palette(ThemeSpec::Light);
         let cat = Catalog::for_locale(Locale::En);
@@ -1746,5 +2503,50 @@ mod tests {
                 });
             harness.run();
         }
+    }
+
+    #[test]
+    fn quick_filter_matches_fields_and_overlaps_and_clears() {
+        let src = concat!(
+            "[Script Info]\n",
+            "ScriptType: v4.00+\n\n",
+            "[Events]\n",
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+            "Dialogue: 0,0:00:01.00,0:00:04.00,Default,Alice,0,0,0,fx1,Hello world\n",
+            "Dialogue: 0,0:00:02.00,0:00:05.00,Sign,Bob,0,0,0,,Overlapping sign\n",
+            "Dialogue: 0,0:00:10.00,0:00:12.00,Default,Charlie,0,0,0,kara,Solo line\n",
+        );
+        let script = ass_core::parse_ass(src).value;
+        let mut grid = SubtitleGridState::default();
+        grid.sync_from_script(&script);
+        assert_eq!(grid.model.visible_row_count(), 3);
+
+        // Filter by Style
+        grid.filter.style = "sign".to_string();
+        grid.apply_quick_filter(&script);
+        assert_eq!(grid.model.visible_row_count(), 1);
+        assert_eq!(grid.model.logical_row_at_visible(0), Some(1));
+
+        // Filter by Overlaps only
+        grid.filter.clear();
+        grid.filter.overlaps_only = true;
+        grid.apply_quick_filter(&script);
+        assert_eq!(grid.model.visible_row_count(), 2);
+        assert_eq!(grid.model.logical_row_at_visible(0), Some(0));
+        assert_eq!(grid.model.logical_row_at_visible(1), Some(1));
+
+        // Filter by Actor + Effect + Text
+        grid.filter.clear();
+        grid.filter.actor = "char".to_string();
+        grid.filter.effect = "KARA".to_string();
+        grid.filter.text = "solo".to_string();
+        grid.apply_quick_filter(&script);
+        assert_eq!(grid.model.visible_row_count(), 1);
+        assert_eq!(grid.model.logical_row_at_visible(0), Some(2));
+
+        // Clear restores all rows
+        grid.filter.clear();
+        grid.apply_quick_filter(&script);
+        assert_eq!(grid.model.visible_row_count(), 3);
     }
 }

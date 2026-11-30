@@ -18,6 +18,7 @@ commands = { path = "../commands" }
 dialogs-model = { path = "../dialogs-model" }
 document = { path = "../document" }
 edit-ops = { path = "../edit-ops" }
+frame-tools = { path = "../frame-tools" }
 eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
 egui = { workspace = true, features = ["default_fonts"] }
 egui_kittest = { version = "0.37.0", features = ["wgpu", "snapshot"] }

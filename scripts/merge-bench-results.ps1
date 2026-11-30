@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$ShardsRoot,
     [string]$OutDir = "dist/bench-results",
-    [string]$MergedMainCacheDir = ""
+    [string]$MergedMainCacheDir = "",
+    [string]$MergedCrateTimesOutPath = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -13,6 +14,7 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 $allRows = @()
 $mediansMap = @{}
+$crateTimesMap = @{}
 $shardDirs = @(Get-ChildItem -Path $ShardsRoot -Directory | Sort-Object Name)
 
 foreach ($sd in $shardDirs) {
@@ -30,12 +32,26 @@ foreach ($sd in $shardDirs) {
             $mediansMap[$prop.Name] = [double]$prop.Value
         }
     }
+    $timesPath = Join-Path $sd.FullName "bench-results/crate-times.json"
+    if (-not (Test-Path $timesPath)) {
+        $timesPath = Join-Path $sd.FullName "main-cache/crate-times.json"
+    }
+    if (Test-Path $timesPath) {
+        $tObj = Get-Content -Raw $timesPath | ConvertFrom-Json
+        foreach ($prop in $tObj.PSObject.Properties) {
+            $crateTimesMap[$prop.Name] = [double]$prop.Value
+        }
+    }
 }
 
 $allRows = @($allRows | Sort-Object Benchmark)
 $orderedMedians = [ordered]@{}
 foreach ($k in ($mediansMap.Keys | Sort-Object)) {
     $orderedMedians[$k] = $mediansMap[$k]
+}
+$orderedCrateTimes = [ordered]@{}
+foreach ($k in ($crateTimesMap.Keys | Sort-Object)) {
+    $orderedCrateTimes[$k] = [Math]::Round([double]$crateTimesMap[$k], 3)
 }
 
 $mdLines = @(
@@ -52,6 +68,16 @@ $md = $mdLines -join "`n"
 Set-Content -Path (Join-Path $OutDir "summary.md") -Value $md -Encoding UTF8
 ConvertTo-Json -InputObject @($allRows) -Depth 4 | Set-Content -Path (Join-Path $OutDir "results.json") -Encoding UTF8
 $orderedMedians | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $OutDir "medians.json") -Encoding UTF8
+if ($orderedCrateTimes.Count -gt 0) {
+    $orderedCrateTimes | ConvertTo-Json -Depth 3 | Set-Content -Path (Join-Path $OutDir "crate-times.json") -Encoding UTF8
+    if (-not [string]::IsNullOrWhiteSpace($MergedCrateTimesOutPath)) {
+        $timesParent = Split-Path -Parent $MergedCrateTimesOutPath
+        if ($timesParent -and -not (Test-Path $timesParent)) {
+            New-Item -ItemType Directory -Force -Path $timesParent | Out-Null
+        }
+        $orderedCrateTimes | ConvertTo-Json -Depth 3 | Set-Content -Path $MergedCrateTimesOutPath -Encoding UTF8
+    }
+}
 
 if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_STEP_SUMMARY)) {
     Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "`n$md`n" -Encoding UTF8
@@ -101,4 +127,7 @@ if (-not [string]::IsNullOrWhiteSpace($MergedMainCacheDir)) {
     [PSCustomObject]@{
         benchmarks = $mergedBenchmarks
     } | ConvertTo-Json -Depth 5 | Set-Content -Path (Join-Path $MergedMainCacheDir "manifest.json") -Encoding UTF8
+    if ($orderedCrateTimes.Count -gt 0) {
+        $orderedCrateTimes | ConvertTo-Json -Depth 3 | Set-Content -Path (Join-Path $MergedMainCacheDir "crate-times.json") -Encoding UTF8
+    }
 }

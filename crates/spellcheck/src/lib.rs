@@ -15,7 +15,8 @@ pub use tone::{ToneChange, ToneStyle, convert_word, find_tone_changes, normalize
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::path::Path;
-use std::sync::{Arc, RwLock, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock, RwLock, mpsc};
 use std::thread;
 
 const BUNDLED_VI_AFF: &str = include_str!("../dicts/vi_VN.aff");
@@ -156,13 +157,367 @@ pub fn detect_language(ass_text: &str) -> &'static str {
     }
 }
 
-/// Synchronous spell checker holding loaded Hunspell dictionaries, per-user words, and per-script
-/// ignored words.
+const fn is_vn_vowel(ch: char) -> bool {
+    matches!(
+        ch,
+        'a' | 'ă'
+            | 'â'
+            | 'e'
+            | 'ê'
+            | 'i'
+            | 'o'
+            | 'ô'
+            | 'ơ'
+            | 'u'
+            | 'ư'
+            | 'y'
+            | 'à'
+            | 'á'
+            | 'ả'
+            | 'ã'
+            | 'ạ'
+            | 'ằ'
+            | 'ắ'
+            | 'ẳ'
+            | 'ẵ'
+            | 'ặ'
+            | 'ầ'
+            | 'ấ'
+            | 'ẩ'
+            | 'ẫ'
+            | 'ậ'
+            | 'è'
+            | 'é'
+            | 'ẻ'
+            | 'ẽ'
+            | 'ẹ'
+            | 'ề'
+            | 'ế'
+            | 'ể'
+            | 'ễ'
+            | 'ệ'
+            | 'ì'
+            | 'í'
+            | 'ỉ'
+            | 'ĩ'
+            | 'ị'
+            | 'ò'
+            | 'ó'
+            | 'ỏ'
+            | 'õ'
+            | 'ọ'
+            | 'ồ'
+            | 'ố'
+            | 'ổ'
+            | 'ỗ'
+            | 'ộ'
+            | 'ờ'
+            | 'ớ'
+            | 'ở'
+            | 'ỡ'
+            | 'ợ'
+            | 'ù'
+            | 'ú'
+            | 'ủ'
+            | 'ũ'
+            | 'ụ'
+            | 'ừ'
+            | 'ứ'
+            | 'ử'
+            | 'ữ'
+            | 'ự'
+            | 'ỳ'
+            | 'ý'
+            | 'ỷ'
+            | 'ỹ'
+            | 'ỵ'
+    )
+}
+
+/// Returns `true` if `word` has the phonetic structure of a single valid Vietnamese syllable:
+/// optional Vietnamese onset + 1..=3 Vietnamese vowels + optional Vietnamese coda (no non-VN
+/// letters like `f`, `j`, `w`, `z`, and no second vowel group after a coda).
+#[must_use]
+pub fn is_valid_vietnamese_syllable(word: &str) -> bool {
+    const ONSETS: &[&str] = &[
+        "ngh", "ng", "nh", "ch", "gh", "gi", "kh", "ph", "qu", "th", "tr", "b", "c", "d", "đ", "g",
+        "h", "k", "l", "m", "n", "p", "r", "s", "t", "v", "x", "",
+    ];
+    const CODAS: &[&str] = &["ch", "ng", "nh", "c", "m", "n", "p", "t", ""];
+
+    let norm = to_nfc(word.trim()).to_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+
+    // Match the longest valid Vietnamese onset.
+    let mut rest = norm.as_str();
+    let mut matched_onset = "";
+    for &onset in ONSETS {
+        if !onset.is_empty()
+            && let Some(r) = rest.strip_prefix(onset)
+        {
+            matched_onset = onset;
+            rest = r;
+            break;
+        }
+    }
+    // Special case: "gi" followed by a coda/end (e.g. "gì", "giữ" -> "gi" is onset+vowel "i").
+    let mut vowel_count =
+        usize::from(matched_onset == "gi" && rest.chars().next().is_none_or(|c| !is_vn_vowel(c)));
+
+    // Consume contiguous Vietnamese vowel nucleus.
+    let mut idx = 0usize;
+    for (byte_i, ch) in rest.char_indices() {
+        if is_vn_vowel(ch) {
+            vowel_count += 1;
+            idx = byte_i + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if vowel_count == 0 || vowel_count > 3 {
+        return false;
+    }
+    let coda = &rest[idx..];
+    CODAS.contains(&coda)
+}
+
+/// Returns `true` when `word` is a capitalised proper name that cannot be a Vietnamese syllable
+/// (e.g. `"Naozumi"`, `"Nagi"`, `"Touko"`).
+#[must_use]
+fn is_probable_foreign_name(word: &str) -> bool {
+    let mut chars = word.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_uppercase() {
+        return false;
+    }
+    if chars.next().is_none() {
+        return false;
+    }
+    if has_vietnamese_diacritics(word) {
+        return false;
+    }
+    !is_valid_vietnamese_syllable(word)
+}
+
+/// Returns `true` if `word` looks like romanised Japanese (Hepburn/Kunrei), Chinese (Pinyin),
+/// or Korean (Revised Romanization) so foreign character names like `"Naozumi"`,
+/// `"KUROSAKA"`, `"Nagi"`, `"Touko"`, `"Seojun"`, and `"Xiaoming"` are not flagged in `Auto` mode.
+#[must_use]
+fn looks_like_cjk_romanization(word: &str) -> bool {
+    if !word.is_ascii() || word.len() < 2 {
+        return false;
+    }
+    let lower = word.to_ascii_lowercase();
+    let b = lower.as_bytes();
+    is_japanese_romaji(b) || is_chinese_pinyin(b) || is_korean_romanization(b)
+}
+
+fn is_japanese_romaji(s: &[u8]) -> bool {
+    const VOWELS: &[u8] = b"aiueo";
+    const ONSETS: &[&[u8]] = &[
+        b"sh", b"ch", b"ts", b"ky", b"sy", b"ty", b"ny", b"hy", b"my", b"ry", b"gy", b"zy", b"jy",
+        b"by", b"py", b"dz", b"k", b"s", b"t", b"n", b"h", b"m", b"y", b"r", b"w", b"g", b"z",
+        b"j", b"d", b"b", b"f",
+    ];
+
+    let mut i = 0usize;
+    let mut morae = 0usize;
+    let mut prev_was_n = false;
+    while i < s.len() {
+        // Geminate consonant (sokuon): kk, ss, tt, pp, cch, tch (never word-initial).
+        if i > 0
+            && i + 1 < s.len()
+            && ((s[i] == b't' && s[i..].starts_with(b"tch"))
+                || (s[i] == s[i + 1] && matches!(s[i], b'k' | b's' | b't' | b'p' | b'c')))
+        {
+            i += 1;
+        }
+
+        // Allow 'p' onset after 'n' or geminate 'pp' (e.g. "Shinpei", "Teppei", "Sapporo"),
+        // avoiding false positives on English typos like "Seperate".
+        if s[i] == b'p' && (prev_was_n || (i > 0 && s[i - 1] == b'p')) {
+            i += 1;
+            if i < s.len() && s[i] == b'y' {
+                i += 1;
+            }
+            if i >= s.len() || !VOWELS.contains(&s[i]) {
+                return false;
+            }
+            i += 1;
+            morae += 1;
+            prev_was_n = false;
+            continue;
+        }
+
+        // Syllabic 'n' (before consonant or at word end, never word-initial).
+        if s[i] == b'n'
+            && i > 0
+            && (i + 1 == s.len() || !VOWELS.contains(&s[i + 1]) && s[i + 1] != b'y')
+        {
+            i += 1;
+            morae += 1;
+            prev_was_n = true;
+            continue;
+        }
+
+        // Bare vowel mora.
+        if VOWELS.contains(&s[i]) {
+            i += 1;
+            morae += 1;
+            prev_was_n = false;
+            continue;
+        }
+
+        // Consonant onset + vowel.
+        let mut matched = None;
+        for &onset in ONSETS {
+            if s[i..].starts_with(onset) {
+                matched = Some(onset.len());
+                break;
+            }
+        }
+        let Some(olen) = matched else {
+            return false;
+        };
+        i += olen;
+        if i >= s.len() || !VOWELS.contains(&s[i]) {
+            return false;
+        }
+        i += 1;
+        morae += 1;
+        prev_was_n = false;
+    }
+    morae >= 2
+}
+
+fn is_chinese_pinyin(s: &[u8]) -> bool {
+    // Only match multi-syllable or distinctive Pinyin forms (zh/x/q initials or -ng/-ao/-ou/-ei/-ia/-ie/-iu/-ua/-uo finals).
+    const INITIALS: &[&[u8]] = &[
+        b"zh", b"ch", b"sh", b"b", b"p", b"m", b"f", b"d", b"t", b"n", b"l", b"g", b"k", b"h",
+        b"j", b"q", b"x", b"r", b"z", b"c", b"s", b"y", b"w", b"",
+    ];
+    const FINALS: &[&[u8]] = &[
+        b"iang", b"iong", b"uang", b"ueng", b"ang", b"eng", b"ing", b"ong", b"ian", b"iao", b"uan",
+        b"uai", b"ai", b"ei", b"ao", b"ou", b"an", b"en", b"in", b"un", b"ia", b"ie", b"iu", b"ua",
+        b"uo", b"ui", b"ue", b"er", b"a", b"o", b"e", b"i", b"u", b"v",
+    ];
+
+    fn parse(s: &[u8], depth: usize, has_marker: bool) -> bool {
+        if s.is_empty() {
+            return depth >= 2 && has_marker;
+        }
+        if depth >= 3 {
+            return false;
+        }
+        for &init in INITIALS {
+            if let Some(after_init) = s.strip_prefix(init) {
+                for &fin in FINALS {
+                    if let Some(rest) = after_init.strip_prefix(fin) {
+                        let marker = has_marker
+                            || matches!(init, b"zh" | b"q" | b"x")
+                            || matches!(
+                                fin,
+                                b"iang"
+                                    | b"iong"
+                                    | b"uang"
+                                    | b"ang"
+                                    | b"eng"
+                                    | b"ong"
+                                    | b"iao"
+                                    | b"ao"
+                                    | b"ou"
+                                    | b"ei"
+                                    | b"uo"
+                                    | b"ue"
+                                    | b"iu"
+                            );
+                        if parse(rest, depth + 1, marker) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    parse(s, 0, false)
+}
+
+fn is_korean_romanization(s: &[u8]) -> bool {
+    const ONSETS: &[&[u8]] = &[
+        b"ch", b"kk", b"tt", b"pp", b"ss", b"jj", b"ng", b"g", b"k", b"n", b"d", b"t", b"r", b"l",
+        b"m", b"b", b"p", b"s", b"j", b"h", b"",
+    ];
+    const VOWELS: &[&[u8]] = &[
+        b"yeo", b"wae", b"yae", b"eo", b"eu", b"ae", b"oe", b"ui", b"ya", b"ye", b"yo", b"yu",
+        b"wa", b"wo", b"we", b"wi", b"oo", b"a", b"e", b"i", b"o", b"u",
+    ];
+    const CODAS: &[&[u8]] = &[b"ng", b"k", b"n", b"t", b"l", b"m", b"p", b""];
+
+    fn parse(s: &[u8], depth: usize) -> bool {
+        if s.is_empty() {
+            return depth >= 2;
+        }
+        if depth >= 3 {
+            return false;
+        }
+        for &init in ONSETS {
+            if let Some(after_init) = s.strip_prefix(init) {
+                for &v in VOWELS {
+                    if let Some(after_v) = after_init.strip_prefix(v) {
+                        for &coda in CODAS {
+                            if let Some(rest) = after_v.strip_prefix(coda)
+                                && parse(rest, depth + 1)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    // Require at least one distinctive Korean romanization digraph (eo, eu, yeo, ae, oe, ui, oo, hy)
+    // and valid Korean syllable structure so English typos are never misclassified as Korean.
+    let has_korean_marker = s.windows(2).any(|w| {
+        matches!(
+            w,
+            b"eo" | b"eu" | b"ae" | b"oe" | b"ui" | b"hy" | b"ji" | b"ju"
+        )
+    });
+    if !has_korean_marker {
+        return false;
+    }
+
+    parse(s, 0)
+}
+
+/// Synchronous spell checker holding loaded Hunspell dictionaries, per-user words, per-script
+/// ignored words, and per-file character/proper names.
+static BUNDLED_DICTS: OnceLock<(Arc<HunspellDict>, Arc<HunspellDict>)> = OnceLock::new();
+
+fn bundled_dicts() -> &'static (Arc<HunspellDict>, Arc<HunspellDict>) {
+    BUNDLED_DICTS.get_or_init(|| {
+        (
+            Arc::new(HunspellDict::from_str(BUNDLED_VI_AFF, BUNDLED_VI_DIC)),
+            Arc::new(HunspellDict::from_str(BUNDLED_EN_AFF, BUNDLED_EN_DIC)),
+        )
+    })
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SpellChecker {
-    dicts: HashMap<String, HunspellDict>,
+    dicts: HashMap<String, Arc<HunspellDict>>,
     user_dict: HashSet<String>,
     script_ignored: HashSet<String>,
+    script_names: HashSet<String>,
     tone_style: ToneStyle,
 }
 
@@ -189,20 +544,26 @@ impl SpellChecker {
     #[must_use]
     pub fn with_bundled() -> Self {
         let mut checker = Self::empty();
-        checker.dicts.insert(
-            "vi".to_owned(),
-            HunspellDict::from_str(BUNDLED_VI_AFF, BUNDLED_VI_DIC),
-        );
-        checker.dicts.insert(
-            "en".to_owned(),
-            HunspellDict::from_str(BUNDLED_EN_AFF, BUNDLED_EN_DIC),
-        );
+        checker.insert_bundled_dicts();
         checker
+    }
+
+    /// Installs the shared bundled Vietnamese (`vi`) and English (`en`) dictionaries without
+    /// overwriting any user-supplied dictionaries already registered for those codes.
+    pub fn insert_bundled_dicts(&mut self) {
+        let (vi, en) = bundled_dicts();
+        self.dicts
+            .entry("vi".to_owned())
+            .or_insert_with(|| Arc::clone(vi));
+        self.dicts
+            .entry("en".to_owned())
+            .or_insert_with(|| Arc::clone(en));
     }
 
     /// Inserts or replaces a dictionary for canonical language code `lang`.
     pub fn insert_dict(&mut self, lang: impl Into<String>, dict: HunspellDict) {
-        self.dicts.insert(lang.into().to_ascii_lowercase(), dict);
+        self.dicts
+            .insert(lang.into().to_ascii_lowercase(), Arc::new(dict));
     }
 
     /// Returns `true` if a dictionary for `lang` is loaded.
@@ -234,7 +595,7 @@ impl SpellChecker {
                     "en" | "en_us" | "en-us" | "en_gb" | "en-gb" => "en".to_owned(),
                     other => other.to_owned(),
                 };
-                self.dicts.insert(code, dict);
+                self.dicts.insert(code, Arc::new(dict));
             }
         }
     }
@@ -272,9 +633,36 @@ impl SpellChecker {
         self.script_ignored.clear();
     }
 
+    /// Adds a proper/character name to the per-file names list (case-insensitive, NFC).
+    pub fn add_script_name(&mut self, name: &str) {
+        let key = to_nfc(name.trim()).to_lowercase();
+        if !key.is_empty() {
+            self.script_names.insert(key);
+        }
+    }
+
+    /// Replaces the per-file names list (e.g. loaded from script metadata or Actor column).
+    pub fn set_script_names<I, S>(&mut self, names: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.script_names.clear();
+        for n in names {
+            self.add_script_name(n.as_ref());
+        }
+    }
+
+    /// Clears the per-file names list (call when opening a new script).
+    pub fn clear_script_names(&mut self) {
+        self.script_names.clear();
+    }
+
     fn is_in_custom_lists(&self, word: &str) -> bool {
         let key = to_nfc(word).to_lowercase();
-        self.user_dict.contains(&key) || self.script_ignored.contains(&key)
+        self.user_dict.contains(&key)
+            || self.script_ignored.contains(&key)
+            || self.script_names.contains(&key)
     }
 
     fn check_word_with_dict(dict: &HunspellDict, word: &str) -> bool {
@@ -288,6 +676,31 @@ impl SpellChecker {
             }
         }
         false
+    }
+
+    /// In `Auto` mode, decides whether a capitalised unknown word is a typo (returns `Some(suggestions)`)
+    /// or should be skipped as a foreign/proper name (`None`).
+    fn classify_auto_capitalized_unknown(
+        &self,
+        word: &str,
+        suggest_dict_key: Option<&str>,
+        max_suggestions: usize,
+    ) -> Option<Vec<String>> {
+        if looks_like_cjk_romanization(word) {
+            return None;
+        }
+        let probe_limit = max_suggestions.max(1);
+        let close = suggest_dict_key
+            .and_then(|k| self.dicts.get(&k.to_ascii_lowercase()))
+            .map_or_default(|d| d.suggest(word, probe_limit));
+        if close.is_empty() {
+            return None;
+        }
+        Some(if max_suggestions > 0 {
+            close
+        } else {
+            Vec::new()
+        })
     }
 
     /// Checks a single ASS dialogue line and returns misspelled spans.
@@ -319,6 +732,9 @@ impl SpellChecker {
         let mut errors = Vec::new();
         for tok in tokens {
             if self.is_in_custom_lists(tok.text) {
+                continue;
+            }
+            if *lang == SpellLanguage::Vi && is_probable_foreign_name(tok.text) {
                 continue;
             }
             let (is_ok, suggest_dict_key) = match lang {
@@ -371,13 +787,23 @@ impl SpellChecker {
             };
 
             if !is_ok {
-                let suggestions = if max_suggestions > 0 {
-                    suggest_dict_key
-                        .and_then(|k| self.dicts.get(&k.to_ascii_lowercase()))
-                        .map_or_default(|d| d.suggest(tok.text, max_suggestions))
-                } else {
-                    Vec::new()
-                };
+                let suggestions =
+                    if *lang == SpellLanguage::Auto && is_probable_foreign_name(tok.text) {
+                        let Some(s) = self.classify_auto_capitalized_unknown(
+                            tok.text,
+                            suggest_dict_key,
+                            max_suggestions,
+                        ) else {
+                            continue;
+                        };
+                        s
+                    } else if max_suggestions > 0 {
+                        suggest_dict_key
+                            .and_then(|k| self.dicts.get(&k.to_ascii_lowercase()))
+                            .map_or_default(|d| d.suggest(tok.text, max_suggestions))
+                    } else {
+                        Vec::new()
+                    };
                 errors.push(MisspelledSpan {
                     start: tok.start,
                     end: tok.end,
@@ -472,10 +898,11 @@ struct CheckResponse {
 /// `(line index, text hash, language)` so typing latency is unaffected.
 pub struct AsyncSpellChecker {
     checker: Arc<RwLock<SpellChecker>>,
+    bundled_loaded: Arc<AtomicBool>,
     req_tx: mpsc::Sender<CheckRequest>,
     res_rx: mpsc::Receiver<CheckResponse>,
     cache: HashMap<SpellCacheKey, Vec<MisspelledSpan>>,
-    in_flight: HashMap<usize, u64>,
+    in_flight: HashMap<usize, SpellCacheKey>,
     dict_rev: u64,
 }
 
@@ -483,14 +910,27 @@ impl AsyncSpellChecker {
     /// Spawns a dedicated background worker thread wrapping `checker`.
     #[must_use]
     pub fn new(checker: SpellChecker) -> Self {
+        Self::spawn_worker(checker, false)
+    }
+
+    fn spawn_worker(checker: SpellChecker, load_bundled_in_bg: bool) -> Self {
         let shared = Arc::new(RwLock::new(checker));
+        let bundled_loaded = Arc::new(AtomicBool::new(!load_bundled_in_bg));
         let worker_checker = Arc::clone(&shared);
+        let worker_loaded = Arc::clone(&bundled_loaded);
         let (req_tx, req_rx) = mpsc::channel::<CheckRequest>();
         let (res_tx, res_rx) = mpsc::channel::<CheckResponse>();
 
         let _ = thread::Builder::new()
             .name("hlouis-spellcheck".to_owned())
             .spawn(move || {
+                if load_bundled_in_bg && !worker_loaded.load(Ordering::Acquire) {
+                    let _ = bundled_dicts();
+                    if let Ok(mut c) = worker_checker.write() {
+                        c.insert_bundled_dicts();
+                    }
+                    worker_loaded.store(true, Ordering::Release);
+                }
                 let mut pending: Vec<CheckRequest> = Vec::with_capacity(32);
                 while let Ok(first) = req_rx.recv() {
                     pending.clear();
@@ -526,6 +966,7 @@ impl AsyncSpellChecker {
 
         Self {
             checker: shared,
+            bundled_loaded,
             req_tx,
             res_rx,
             cache: HashMap::with_capacity(256),
@@ -535,9 +976,26 @@ impl AsyncSpellChecker {
     }
 
     /// Creates an async checker using the bundled `vi_VN` and `en_US` dictionaries.
+    ///
+    /// Dictionary parsing runs off the UI thread on the background worker so startup is
+    /// non-blocking; synchronous checks (`check_sync_cached`) ensure dicts are loaded first.
     #[must_use]
     pub fn with_bundled() -> Self {
-        Self::new(SpellChecker::with_bundled())
+        if BUNDLED_DICTS.get().is_some() {
+            Self::spawn_worker(SpellChecker::with_bundled(), false)
+        } else {
+            Self::spawn_worker(SpellChecker::empty(), true)
+        }
+    }
+
+    fn ensure_bundled_loaded(&self) {
+        if !self.bundled_loaded.load(Ordering::Acquire) {
+            let _ = bundled_dicts();
+            if let Ok(mut c) = self.checker.write() {
+                c.insert_bundled_dicts();
+            }
+            self.bundled_loaded.store(true, Ordering::Release);
+        }
     }
 
     /// Sets the accepted Vietnamese tone-mark style; invalidates cached results when it changes.
@@ -577,7 +1035,7 @@ impl AsyncSpellChecker {
         while let Ok(res) = self.res_rx.try_recv() {
             let line_idx = res.key.line_idx;
             updated_lines.push(line_idx);
-            if self.in_flight.get(&line_idx) == Some(&res.key.text_hash) {
+            if self.in_flight.get(&line_idx) == Some(&res.key) {
                 self.in_flight.remove(&line_idx);
             }
             if res.key.dict_rev == self.dict_rev {
@@ -624,8 +1082,8 @@ impl AsyncSpellChecker {
         if self.cache.contains_key(&key) {
             return self.cache.get(&key).map(Vec::as_slice);
         }
-        if self.in_flight.get(&line_idx) != Some(&text_hash) {
-            self.in_flight.insert(line_idx, text_hash);
+        if self.in_flight.get(&line_idx) != Some(&key) {
+            self.in_flight.insert(line_idx, key.clone());
             let _ = self.req_tx.send(CheckRequest {
                 key,
                 text: ass_text.to_owned(),
@@ -642,6 +1100,7 @@ impl AsyncSpellChecker {
         lang: &SpellLanguage,
         max_suggestions: usize,
     ) -> &[MisspelledSpan] {
+        self.ensure_bundled_loaded();
         let text_hash = hash_text_fnv1a(ass_text);
         let key = SpellCacheKey {
             line_idx,
@@ -698,6 +1157,20 @@ impl AsyncSpellChecker {
             c.ignore_in_script(word);
         }
         self.invalidate_all();
+    }
+
+    /// Replaces the per-file character/proper names list and invalidates the cache.
+    pub fn set_script_names<I, S>(&mut self, names: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        if let Ok(mut c) = self.checker.write() {
+            c.set_script_names(names);
+        }
+        self.dict_rev = self.dict_rev.wrapping_add(1);
+        self.cache.clear();
+        self.in_flight.clear();
     }
 
     /// Clears per-script ignored words and invalidates the cache (call on script open/new).
@@ -845,19 +1318,38 @@ mod tests {
         let mixed = checker.check_line("Tớ mở file video mới rồi.", &SpellLanguage::Auto, 5);
         assert!(mixed.is_empty(), "mixed vi+en failed: {mixed:?}");
 
-        let before = checker.check_line("Chào HLouisFansub nhé.", &SpellLanguage::Auto, 5);
+        let before = checker.check_line("Chào hlouisfansub nhé.", &SpellLanguage::Auto, 5);
         assert_eq!(before.len(), 1);
-        checker.ignore_in_script("HLouisFansub");
+        checker.ignore_in_script("hlouisfansub");
         assert!(
             checker
-                .check_line("Chào HLouisFansub nhé.", &SpellLanguage::Auto, 5)
+                .check_line("Chào hlouisfansub nhé.", &SpellLanguage::Auto, 5)
                 .is_empty()
         );
         checker.clear_script_ignored();
-        checker.add_user_word("HLouisFansub");
+        checker.add_user_word("hlouisfansub");
         assert!(
             checker
-                .check_line("Chào HLouisFansub nhé.", &SpellLanguage::Auto, 5)
+                .check_line("Chào hlouisfansub nhé.", &SpellLanguage::Auto, 5)
+                .is_empty()
+        );
+
+        // Capitalised non-Vietnamese character names (Naozumi, Nagi) are not flagged in Vietnamese.
+        assert!(
+            checker
+                .check_line("Trò Nagi... Naozumi...", &SpellLanguage::Vi, 5)
+                .is_empty()
+        );
+        assert!(
+            checker
+                .check_line("Trò Nagi... Naozumi...", &SpellLanguage::Auto, 5)
+                .is_empty()
+        );
+        // Per-file names list suppresses even lowercase/custom character names.
+        checker.add_script_name("kurosaka");
+        assert!(
+            checker
+                .check_line("Chào kurosaka nhé.", &SpellLanguage::Vi, 5)
                 .is_empty()
         );
     }
@@ -903,5 +1395,61 @@ mod tests {
                 .get_or_queue_ready(8, line, &SpellLanguage::En, 0)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn capitalized_typos_cjk_skip_and_bare_p_drawing_reset() {
+        let checker = SpellChecker::with_bundled();
+        // Capitalized English typos in BOTH Auto and En mode must be flagged.
+        let auto_sub = checker.check_line("Subtitl is wrong.", &SpellLanguage::Auto, 5);
+        assert_eq!(
+            auto_sub.len(),
+            1,
+            "expected Subtitl flagged in Auto: {auto_sub:?}"
+        );
+        assert_eq!(auto_sub[0].word, "Subtitl");
+
+        let auto_rec = checker.check_line("Recieve the package.", &SpellLanguage::Auto, 5);
+        assert_eq!(
+            auto_rec.len(),
+            1,
+            "expected Recieve flagged in Auto: {auto_rec:?}"
+        );
+        assert_eq!(auto_rec[0].word, "Recieve");
+
+        let en_errs = checker.check_line("Subtitl is wrong.", &SpellLanguage::En, 5);
+        assert_eq!(en_errs.len(), 1);
+        assert_eq!(en_errs[0].word, "Subtitl");
+
+        // Romanised Japanese/Korean/Chinese character names remain skipped in Auto mode.
+        for name_line in [
+            "Naozumi...",
+            r"{\fs50\pos(557,506)}KUROSAKA NAOZUMI",
+            "Nagi and Touko met Haruka.",
+            "Seojun called Xiaoming.",
+        ] {
+            let errs = checker.check_line(name_line, &SpellLanguage::Auto, 5);
+            assert!(
+                errs.is_empty(),
+                "foreign name line `{name_line}` must not be flagged in Auto: {errs:?}"
+            );
+        }
+
+        // Capitalized Vietnamese typo with diacritics must be flagged.
+        let vi_errs = checker.check_line("Đầux rồi.", &SpellLanguage::Vi, 5);
+        assert_eq!(vi_errs.len(), 1);
+        assert_eq!(vi_errs[0].word, "Đầux");
+
+        // CJK text is not flagged as misspelled English/Vietnamese.
+        assert!(
+            checker
+                .check_line("日本語テスト and hello", &SpellLanguage::Auto, 5)
+                .is_empty()
+        );
+
+        // Bare `\p` exits drawing mode so trailing misspelled words are checked.
+        let p_errs = checker.check_line(r"{\p1}m 0 0{\p}speling", &SpellLanguage::En, 5);
+        assert_eq!(p_errs.len(), 1);
+        assert_eq!(p_errs[0].word, "speling");
     }
 }

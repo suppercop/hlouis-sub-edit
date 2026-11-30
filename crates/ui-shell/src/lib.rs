@@ -134,6 +134,12 @@ pub struct AppShell {
     pub command_palette_query: String,
     pub script_name: String,
     pub status_message: String,
+    /// Optional audio/video indexing progress shown to the right of the app name in the title bar.
+    pub indexing_progress: Option<String>,
+    /// Independent video indexing progress (e.g. `"Video 45%"`), cleared when video indexing finishes.
+    pub video_indexing_progress: Option<String>,
+    /// Independent audio indexing progress (e.g. `"Audio 30%"`), cleared when audio indexing finishes.
+    pub audio_indexing_progress: Option<String>,
     pub dropped_files: Vec<PathBuf>,
     pub last_autosave_ns: u64,
     pub autosave_interval_ns: u64,
@@ -142,6 +148,10 @@ pub struct AppShell {
     /// Command IDs the shell does not handle itself (open video/audio, save, ...), drained by the
     /// application layer every frame.
     pub pending_commands: Vec<String>,
+    /// System clipboard text supplied by `egui::Event::Paste` when pasting lines in the grid.
+    pub pending_paste_text: Option<String>,
+    /// Text queued by `edit/line/copy` or `edit/line/cut` to write to the system clipboard.
+    pub pending_copy_text: Option<String>,
     /// Last action emitted by the video panel this frame (cleared by the host after handling).
     pub last_video_action: Option<ui_video::VideoPanelAction>,
     /// Last action emitted by the audio panel this frame (cleared by the host after handling).
@@ -150,7 +160,6 @@ pub struct AppShell {
     last_theme_rev: u64,
     cached_active_timing: Option<(u64, usize, i64, i64)>,
     active_timing_lookups: u64,
-    status_line_cache: (Option<usize>, usize, String),
     toolbar_atlas: Option<egui::TextureHandle>,
     toolbar_atlas_key: Option<(u32, bool)>,
 }
@@ -533,6 +542,7 @@ impl AppShell {
     pub fn new(script: ScriptFile) -> Self {
         let mut grid = SubtitleGridState::default();
         grid.sync_from_script(&script);
+        grid.model.set_folds(ass_core::extract_folds(&script));
         let mut dialogs = DialogHostState::new();
         let script_style_names: Vec<String> =
             script.styles().map(|st| st.name().to_owned()).collect();
@@ -584,19 +594,23 @@ impl AppShell {
             command_palette_query: String::new(),
             script_name: "Untitled.ass".to_owned(),
             status_message: String::new(),
+            indexing_progress: None,
+            video_indexing_progress: None,
+            audio_indexing_progress: None,
             dropped_files: Vec::new(),
             last_autosave_ns: 0,
             autosave_interval_ns: 60_000_000_000,
             system_is_dark: true,
             last_pane_rects: LastPaneRects::default(),
             pending_commands: Vec::new(),
+            pending_paste_text: None,
+            pending_copy_text: None,
             last_video_action: None,
             last_audio_action: None,
             fonts_installed: false,
             last_theme_rev: 0,
             cached_active_timing: None,
             active_timing_lookups: 0,
-            status_line_cache: (None, usize::MAX, String::with_capacity(32)),
             toolbar_atlas: None,
             toolbar_atlas_key: None,
         }
@@ -608,13 +622,55 @@ impl AppShell {
         self.active_timing_lookups
     }
 
-    /// Returns the window title (`"<script name> - hlouis-sub-edit"`, prefixed with `"*"` when modified).
+    /// Application display name (single source of truth for window title).
+    pub const APP_NAME: &'static str = "HLouisSub";
+    /// Application version label (single source of truth for window title).
+    pub const APP_VERSION: &'static str = "0";
+
+    /// Returns `true` when the active resolved theme is dark (used to sync native titlebar theme).
+    #[must_use]
+    pub fn is_dark_theme(&self) -> bool {
+        let p = self.theme.palette();
+        u16::from(p.grid_bg.r) + u16::from(p.grid_bg.g) + u16::from(p.grid_bg.b) <= 384
+    }
+
+    /// Returns the window title (`"<script name> - HLouisSub v0"`, prefixed with `"*"` when
+    /// modified, and followed by audio/video indexing progress when active).
     #[must_use]
     pub fn window_title(&self) -> String {
-        if self.doc.is_dirty() {
-            format!("*{} - hlouis-sub-edit", self.script_name)
+        let dirty = if self.doc.is_dirty() { "*" } else { "" };
+        let mut parts: Vec<&str> = Vec::with_capacity(3);
+        if let Some(ref v) = self.video_indexing_progress
+            && !v.is_empty()
+        {
+            parts.push(v.as_str());
+        }
+        if let Some(ref a) = self.audio_indexing_progress
+            && !a.is_empty()
+        {
+            parts.push(a.as_str());
+        }
+        if parts.is_empty()
+            && let Some(ref prog) = self.indexing_progress
+            && !prog.is_empty()
+        {
+            parts.push(prog.as_str());
+        }
+        if parts.is_empty() {
+            format!(
+                "{dirty}{} - {} v{}",
+                self.script_name,
+                Self::APP_NAME,
+                Self::APP_VERSION
+            )
         } else {
-            format!("{} - hlouis-sub-edit", self.script_name)
+            let joined = parts.join(" | ");
+            format!(
+                "{dirty}{} - {} v{} [{joined}]",
+                self.script_name,
+                Self::APP_NAME,
+                Self::APP_VERSION
+            )
         }
     }
 
@@ -655,9 +711,28 @@ impl AppShell {
         self.audio.video_marker_ms = None;
     }
 
-    /// Attaches real audio duration and timeline markers.
+    /// Attaches real audio duration and timeline markers while preserving the user's zoom,
+    /// volume, and spectrum/waveform mode.
     pub fn attach_audio(&mut self, duration_ms: i64, markers: TimelineMarkerIndex) {
+        let prev_ms_per_px = self.audio.viewport.ms_per_px;
+        let prev_horiz_zoom = self.audio.h_zoom;
+        let prev_vert_zoom = self.audio.v_zoom;
+        let prev_volume = self.audio.volume;
+        let prev_spectrum = self.audio.spectrum_mode;
+        let prev_auto_commit = self.audio.auto_commit;
+        let prev_auto_snap = self.audio.auto_snap_keyframes;
+        let prev_snap_lines = self.audio.snap_to_lines;
+        let prev_snap_px = self.audio.snap_distance_px;
         self.audio = AudioPanelState::new(duration_ms.max(0));
+        self.audio.viewport.ms_per_px = prev_ms_per_px;
+        self.audio.h_zoom = prev_horiz_zoom;
+        self.audio.v_zoom = prev_vert_zoom;
+        self.audio.volume = prev_volume;
+        self.audio.spectrum_mode = prev_spectrum;
+        self.audio.auto_commit = prev_auto_commit;
+        self.audio.auto_snap_keyframes = prev_auto_snap;
+        self.audio.snap_to_lines = prev_snap_lines;
+        self.audio.snap_distance_px = prev_snap_px;
         self.audio_markers = markers;
     }
 
@@ -670,6 +745,24 @@ impl AppShell {
         let (kfs, _fmt) =
             keyframes::parse_keyframes(&raw).map_err(|e| format!("parse keyframes failed: {e}"))?;
         let count = kfs.len();
+        if let Some(pb) = self.playback.as_mut() {
+            pb.set_keyframes(kfs.clone());
+        }
+        let fallback_tc = keyframes::Timecodes::from_cfr(24_000, 1_001).ok();
+        let tc = self.loaded_timecodes.as_ref().or(fallback_tc.as_ref());
+        let kf_ms: Vec<i64> = if let Some(tc) = tc {
+            kfs.iter()
+                .map(|&f| tc.frame_to_time_ms(f, keyframes::TimeType::Start))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut bounds = Vec::new();
+        for ev in self.doc.script().events() {
+            bounds.push(i64::from(ev.start().as_cs()) * 10);
+            bounds.push(i64::from(ev.end().as_cs()) * 10);
+        }
+        self.audio_markers = TimelineMarkerIndex::new(kf_ms, bounds);
         self.loaded_keyframes = kfs;
         self.keyframes_path = Some(path.to_path_buf());
         self.status_message = format!("Loaded {count} keyframe(s) from {}", path.display());
@@ -690,6 +783,15 @@ impl AppShell {
     pub fn close_keyframes(&mut self) {
         self.loaded_keyframes.clear();
         self.keyframes_path = None;
+        if let Some(pb) = self.playback.as_mut() {
+            pb.set_keyframes(Vec::new());
+        }
+        let mut bounds = Vec::new();
+        for ev in self.doc.script().events() {
+            bounds.push(i64::from(ev.start().as_cs()) * 10);
+            bounds.push(i64::from(ev.end().as_cs()) * 10);
+        }
+        self.audio_markers = TimelineMarkerIndex::new(Vec::new(), bounds);
         "Closed keyframes.".clone_into(&mut self.status_message);
     }
 
@@ -759,6 +861,18 @@ impl AppShell {
     /// Dispatches a canonical command ID (from menus, toolbar, context menu, palette, or hotkey).
     #[allow(clippy::too_many_lines)]
     pub fn execute_command(&mut self, cmd_id: &str) {
+        if self.video.is_approximate()
+            && (cmd_id.starts_with("time/snap/")
+                || cmd_id.starts_with("video/frame/")
+                || cmd_id == "edit/line/split/video")
+        {
+            self.status_message = self
+                .catalog
+                .get("status-video-approximate")
+                .unwrap_or("status-video-approximate")
+                .to_owned();
+            return;
+        }
         match cmd_id {
             "edit/undo" => {
                 if let Ok(Some(desc)) = self.doc.undo() {
@@ -1083,22 +1197,47 @@ impl AppShell {
         //   Space types a space; only modifier chords in SubtitleEditBox / Always / Ctrl+Space
         //   fire.
         if self.dialogs.open.is_none() && !self.command_palette_open {
+            if let Some(copy_txt) = self.pending_copy_text.take() {
+                ctx.copy_text(copy_txt);
+            }
             let in_text = ctx.egui_wants_keyboard_input();
-            let pressed: Vec<(egui::Modifiers, Key)> = ctx.input(|i| {
-                i.events
-                    .iter()
-                    .filter_map(|ev| match *ev {
+            let mut pressed = [(egui::Modifiers::NONE, Key::Space); 8];
+            let mut n_pressed = 0usize;
+            let mut saw_copy = false;
+            let mut saw_cut = false;
+            let mut pasted_text: Option<String> = None;
+            ctx.input(|i| {
+                for ev in &i.events {
+                    match ev {
                         egui::Event::Key {
                             key,
                             pressed: true,
                             modifiers,
                             ..
-                        } => Some((modifiers, key)),
-                        _ => None,
-                    })
-                    .collect()
+                        } if n_pressed < pressed.len() => {
+                            pressed[n_pressed] = (*modifiers, *key);
+                            n_pressed += 1;
+                        }
+                        egui::Event::Copy if !in_text => saw_copy = true,
+                        egui::Event::Cut if !in_text => saw_cut = true,
+                        egui::Event::Paste(text) if !in_text => {
+                            pasted_text = Some(text.clone());
+                        }
+                        _ => {}
+                    }
+                }
             });
-            for (mods, key) in pressed {
+            if saw_copy {
+                self.execute_command("edit/line/copy");
+            }
+            if saw_cut {
+                self.execute_command("edit/line/cut");
+            }
+            if let Some(txt) = pasted_text {
+                self.pending_paste_text = Some(txt);
+                self.execute_command("edit/line/paste");
+            }
+            for &(mods, key) in &pressed[..n_pressed] {
                 if !in_text && mods.ctrl && mods.shift && key == Key::P {
                     self.command_palette_open = !self.command_palette_open;
                     continue;
@@ -1107,7 +1246,13 @@ impl AppShell {
                     continue;
                 };
                 let cmd = if in_text {
-                    if mods.ctrl || mods.alt {
+                    // Preserve native TextEdit Ctrl+A/C/X/V for text editing; forward all other
+                    // Ctrl/Alt chords (Ctrl+S/O/N/Z/Y/F/H/G/I/Shift+V/Space) to editor commands.
+                    let is_text_clip_or_sel = mods.ctrl
+                        && !mods.shift
+                        && !mods.alt
+                        && matches!(key, Key::A | Key::C | Key::X | Key::V);
+                    if (mods.ctrl || mods.alt) && !is_text_clip_or_sel {
                         self.commands
                             .lookup_in_context(HotkeyContext::SubtitleEditBox, chord)
                             .or_else(|| {
@@ -1115,12 +1260,8 @@ impl AppShell {
                                     .lookup_in_context(HotkeyContext::Always, chord)
                             })
                             .or_else(|| {
-                                (key == Key::Space)
-                                    .then(|| {
-                                        self.commands
-                                            .lookup_in_context(HotkeyContext::Default, chord)
-                                    })
-                                    .flatten()
+                                self.commands
+                                    .lookup_in_context(HotkeyContext::Default, chord)
                             })
                     } else {
                         None
@@ -1197,6 +1338,9 @@ impl AppShell {
         // 1. Classic 9 top-level Aegisub 3.2.2 menus in exact order:
         //    File, Edit, Subtitle, Timing, Video, Audio, Automation, View, Help.
         Panel::top("hlouis_menubar").show(ui, |ui| {
+            // Match Aegisub 3.5.1 menu bar horizontal spacing between top-level menu titles.
+            ui.spacing_mut().item_spacing.x = 10.0;
+            ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button(self.catalog.get("menu-file").unwrap_or("File"), |ui| {
                     if ui.button("New Subtitles").clicked() {
@@ -1342,6 +1486,15 @@ impl AppShell {
                     }
                 });
                 ui.menu_button(self.catalog.get("menu-video").unwrap_or("Video"), |ui| {
+                    if ui.button("Open Video...").clicked() {
+                        self.execute_command("video/open");
+                        ui.close();
+                    }
+                    if ui.button("Close Video").clicked() {
+                        self.execute_command("video/close");
+                        ui.close();
+                    }
+                    ui.separator();
                     if ui.button("Jump To...").clicked() {
                         self.execute_command("video/jump");
                         ui.close();
@@ -1372,7 +1525,13 @@ impl AppShell {
                         self.execute_command("video/keyframes/save");
                         ui.close();
                     }
-                    if ui.button("Close Keyframes").clicked() {
+                    if ui
+                        .add_enabled(
+                            self.keyframes_path.is_some(),
+                            egui::Button::new("Close Keyframes"),
+                        )
+                        .clicked()
+                    {
                         self.execute_command("video/keyframes/close");
                         ui.close();
                     }
@@ -1390,9 +1549,16 @@ impl AppShell {
                         ui.close();
                     }
                     ui.separator();
+                    if ui.button("Zoom Fit").clicked() {
+                        self.video.zoom_mode = ui_video::ZoomMode::Fit;
+                        self.video_split = VideoSplit::Auto;
+                        ui.close();
+                    }
                     for (tenths, label) in [
-                        (375u16, "37.5%"),
+                        (250u16, "25%"),
+                        (375, "37.5%"),
                         (500, "50%"),
+                        (750, "75%"),
                         (1000, "100%"),
                         (1500, "150%"),
                         (2000, "200%"),
@@ -1400,11 +1566,21 @@ impl AppShell {
                         if ui.button(format!("Zoom {label}")).clicked() {
                             self.video.zoom_tenths = tenths;
                             self.video.zoom_mode = ui_video::ZoomMode::Fixed;
+                            self.video_split = VideoSplit::Auto;
                             ui.close();
                         }
                     }
                 });
                 ui.menu_button(self.catalog.get("menu-audio").unwrap_or("Audio"), |ui| {
+                    if ui.button("Open Audio...").clicked() {
+                        self.execute_command("audio/open");
+                        ui.close();
+                    }
+                    if ui.button("Close Audio").clicked() {
+                        self.execute_command("audio/close");
+                        ui.close();
+                    }
+                    ui.separator();
                     if ui.button("Waveform Mode").clicked() {
                         self.audio.spectrum_mode = false;
                         ui.close();
@@ -1683,44 +1859,12 @@ impl AppShell {
             });
         });
 
-        // 2. Compact Aegisub-style status bar (empty left area + right info; no "Ready" label).
+        // 2. Compact empty bottom status bar (clean, non-distracting).
         Panel::bottom("hlouis_statusbar")
             .exact_size(19.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if !self.status_message.is_empty() {
-                        ui.small(&self.status_message);
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let total = self.grid.model.row_count();
-                        let active_opt = self.doc.active_line();
-                        if self.status_line_cache.0 != active_opt
-                            || self.status_line_cache.1 != total
-                        {
-                            self.status_line_cache.0 = active_opt;
-                            self.status_line_cache.1 = total;
-                            self.status_line_cache.2.clear();
-                            let active = active_opt.map_or(0, |i| i + 1);
-                            let _ = std::fmt::Write::write_fmt(
-                                &mut self.status_line_cache.2,
-                                format_args!("Line {active} / {total}"),
-                            );
-                        }
-                        ui.small(self.status_line_cache.2.as_str());
-                        if self.doc.is_dirty() {
-                            ui.separator();
-                            ui.small(self.catalog.get("status-unsaved").unwrap_or("Modified"));
-                        }
-                        if self.settings.appearance.show_performance_overlay {
-                            ui.separator();
-                            ui.monospace(format!(
-                                "p50={}us p95={}us worst={}us",
-                                self.metrics.frame_time.p50(),
-                                self.metrics.frame_time.p95(),
-                                self.metrics.frame_time.worst()
-                            ));
-                        }
-                    });
+                    ui.small("");
                 });
             });
 
@@ -1738,6 +1882,31 @@ impl AppShell {
                     && self.video.display_aspect.is_finite()
                     && self.video.display_aspect > 0.0)
                     .then_some(self.video.display_aspect);
+                // In Fixed zoom mode (25% minimum), shrink the video panel to match the zoomed
+                // video dimensions (like Aegisub) so the audio, edit box, and grid get the space.
+                self.layout_state.preferred_video_size = if self.playback.is_some()
+                    && self.video_split == VideoSplit::Auto
+                    && self.video.zoom_mode == ui_video::ZoomMode::Fixed
+                {
+                    let vw = self.video.display.video_w.max(1.0) as f32;
+                    let vh = self.video.display.video_h.max(1.0) as f32;
+                    let aspect = if self.video.display_aspect.is_finite()
+                        && self.video.display_aspect > 0.0
+                    {
+                        self.video.display_aspect
+                    } else {
+                        vw / vh
+                    };
+                    let scale = (f32::from(self.video.zoom_tenths.max(250)) / 1000.0).max(0.25);
+                    let draw_h = vh * scale;
+                    let draw_w = draw_h * aspect;
+                    Some((
+                        layout::VIDEO_PANEL_CHROME_W + draw_w,
+                        layout::VIDEO_PANEL_CHROME_H + draw_h,
+                    ))
+                } else {
+                    None
+                };
                 let comp = self
                     .layout_state
                     .compute_logical(avail.width().max(320.0), avail.height().max(240.0));
@@ -1860,11 +2029,11 @@ impl AppShell {
                             .events_section()
                             .and_then(|s| s.get_event(active))
                     {
-                        let mut synced = ev.clone();
-                        if let Some(txt) = self.doc.effective_event_text(active) {
-                            synced.set_text(txt);
-                        }
-                        self.grid.sync_row(active, &synced);
+                        let txt = self
+                            .doc
+                            .effective_event_text(active)
+                            .unwrap_or_else(|| ev.text());
+                        self.grid.sync_row_with_text(active, ev, txt);
                     }
                     if self.editbox.edit_style_requested {
                         self.editbox.edit_style_requested = false;
@@ -1887,10 +2056,11 @@ impl AppShell {
                     rects.grid = Some(gr);
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(gr));
                     child.set_clip_rect(gr);
-                    let vid_cs = self
-                        .playback
-                        .as_ref()
-                        .and_then(|pb| u32::try_from(pb.current_time_ms().max(0) / 10).ok());
+                    let vid_cs = self.playback.as_ref().and_then(|pb| {
+                        u64::try_from(pb.current_time_ms().max(0))
+                            .ok()
+                            .map(|ms| ass_core::AssTime::from_ms_rounded(ms).as_cs())
+                    });
                     if let Some(act) = show_subtitle_grid(
                         &mut child,
                         self.doc.script(),
@@ -1901,6 +2071,13 @@ impl AppShell {
                     ) {
                         match act {
                             GridAction::SelectionChanged { active } => {
+                                // Clicking any grid line while video is playing stops playback (Aegisub).
+                                if let Some(ref mut pb) = self.playback
+                                    && pb.is_playing()
+                                {
+                                    pb.toggle_play(clock);
+                                    self.last_video_action = Some(ui_video::VideoPanelAction::Stop);
+                                }
                                 let sel = self.grid.model.selected_indices();
                                 let act_row = active.or_else(|| sel.first().copied());
                                 if !sel.is_empty() {
@@ -1910,6 +2087,12 @@ impl AppShell {
                                 }
                             }
                             GridAction::Command(cmd) => self.execute_command(cmd),
+                            GridAction::FoldChanged => {
+                                self.doc.sync_folds_to_script(self.grid.model.folds());
+                                if let Some(act_row) = self.grid.model.active_row() {
+                                    self.doc.set_selection(Some(act_row), &[act_row]);
+                                }
+                            }
                         }
                     }
                 }
@@ -2312,6 +2495,7 @@ impl AppShell {
         if self.command_palette_open {
             let mut chosen: Option<&'static str> = None;
             egui::Window::new("Command Palette")
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .order(Order::Foreground)
                 .collapsible(false)
                 .show(ctx, |ui| {
@@ -3012,7 +3196,7 @@ mod tests {
         assert!(!shell.doc.is_dirty());
         assert_eq!(
             shell.window_title(),
-            "Demons' Crest - 05.ass - hlouis-sub-edit"
+            "Demons' Crest - 05.ass - HLouisSub v0"
         );
 
         shell
@@ -3022,7 +3206,7 @@ mod tests {
         assert!(shell.doc.is_dirty());
         assert_eq!(
             shell.window_title(),
-            "*Demons' Crest - 05.ass - hlouis-sub-edit"
+            "*Demons' Crest - 05.ass - HLouisSub v0"
         );
     }
 

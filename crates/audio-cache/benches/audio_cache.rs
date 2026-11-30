@@ -1,4 +1,6 @@
-use audio_cache::{AudioCache, AudioCacheConfig, DEFAULT_BLOCK_FRAMES};
+use audio_cache::{
+    AudioCache, AudioCacheConfig, DEFAULT_BLOCK_FRAMES, PriorityCoalescer, PriorityRequest,
+};
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use std::hint::black_box;
 
@@ -51,7 +53,55 @@ fn bench_audio_cache(c: &mut Criterion) {
             black_box(fill_cache.filled_frames());
         });
     });
+    // Long-file eviction stress: 4,096 blocks under a 64-block RAM cap (~4,032 evictions per iter).
+    let evict_blocks = 4_096usize;
+    let small_block_frames = 256usize;
+    let small_block_bytes = small_block_frames * 2 * 2;
+    let small_src = vec![7i16; small_block_frames * 2];
+    group.throughput(Throughput::Bytes((evict_blocks * small_block_bytes) as u64));
+    group.bench_function("fill_long_file_evicting", |b| {
+        let mut evict_cfg = AudioCacheConfig::new(
+            48_000,
+            2,
+            (evict_blocks * small_block_frames) as u64,
+            64 * small_block_bytes,
+        );
+        evict_cfg.block_frames = small_block_frames;
+        let evict_cache = AudioCache::<i16>::new(evict_cfg).expect("ec");
+        b.iter(|| {
+            for idx in 0..evict_blocks {
+                evict_cache
+                    .put_block(idx, small_src.clone().into_boxed_slice())
+                    .expect("put");
+            }
+            black_box(evict_cache.ram_bytes().expect("ram"));
+        });
+    });
     group.finish();
+
+    let mut hr_pos = 10_000u64;
+    c.bench_function("audio_cache_has_range_100ms", |b| {
+        b.iter(|| {
+            hr_pos = (hr_pos + 97_331) % (total_frames - 4_800);
+            let present = cache
+                .has_range(black_box(hr_pos), black_box(4_800))
+                .expect("has_range");
+            black_box(present);
+        });
+    });
+
+    c.bench_function("audio_cache_priority_coalescer_burst", |b| {
+        let mut coalescer = PriorityCoalescer::new();
+        let mut center = 0usize;
+        b.iter(|| {
+            for _ in 0..8 {
+                center = (center + 7) % 1_024;
+                coalescer.submit(PriorityRequest::new(black_box(center), 1, 3));
+            }
+            let win = coalescer.take_window(1_024, |idx| idx % 5 == 0);
+            black_box(win);
+        });
+    });
 }
 
 criterion_group!(benches, bench_audio_cache);

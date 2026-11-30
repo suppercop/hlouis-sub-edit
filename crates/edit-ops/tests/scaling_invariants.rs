@@ -65,14 +65,16 @@ use std::time::{Duration, Instant};
 
 fn build_script(n: usize) -> ScriptFile {
     let mut script = ScriptFile::new_default();
-    script.ensure_events_section_mut().entries = (0..n)
-        .map(|i| {
-            let t0 = ((i.wrapping_mul(7919)) % n.max(1)) * 10;
-            let start = AssTime::from_cs(u32::try_from(t0).unwrap_or(u32::MAX));
-            let end = start.saturating_add_cs(150);
-            EventEntry::Event(AssEvent::dialogue(start, end, format!("Line #{i}")))
-        })
-        .collect();
+    script.ensure_events_section_mut().set_entries(
+        (0..n)
+            .map(|i| {
+                let t0 = ((i.wrapping_mul(7919)) % n.max(1)) * 10;
+                let start = AssTime::from_cs(u32::try_from(t0).unwrap_or(u32::MAX));
+                let end = start.saturating_add_cs(150);
+                EventEntry::Event(AssEvent::dialogue(start, end, format!("Line #{i}")))
+            })
+            .collect(),
+    );
     script
 }
 
@@ -85,10 +87,11 @@ fn sort_and_delete_scale_o_n_log_n_and_o_n() {
     let (_, a_sort10) = ffi::measure(|| stable_sort(&s10, SortKey::Start, false, None));
     let (_, a_sort20) = ffi::measure(|| stable_sort(&s20, SortKey::Start, false, None));
     let (_, a_sort40) = ffi::measure(|| stable_sort(&s40, SortKey::Start, false, None));
-    // Min-of-3 wall times, taken after the warm-up runs above, so a single
-    // scheduler hiccup on a shared runner cannot fail the O(N log N) check.
-    let min_of_3 = |s: &ScriptFile| {
-        (0..3)
+    // Warm-up + min-of-5 wall times so a scheduler hiccup on a shared runner
+    // cannot fail the O(N log N) check.
+    let min_of_5 = |s: &ScriptFile| {
+        let _ = std::hint::black_box(stable_sort(s, SortKey::Start, false, None));
+        (0..5)
             .map(|_| {
                 let t = Instant::now();
                 let _ = std::hint::black_box(stable_sort(s, SortKey::Start, false, None));
@@ -97,8 +100,8 @@ fn sort_and_delete_scale_o_n_log_n_and_o_n() {
             .min()
             .unwrap_or_default()
     };
-    let d10 = min_of_3(&s10);
-    let d40 = min_of_3(&s40);
+    let d10 = min_of_5(&s10);
+    let d40 = min_of_5(&s40);
 
     assert!(a_sort20 * 10 <= a_sort10 * 25 + 64);
     assert!(a_sort40 * 10 <= a_sort10 * 48 + 64);

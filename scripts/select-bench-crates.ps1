@@ -1,7 +1,8 @@
 param(
     [string]$BaseRef = "main",
     [switch]$All,
-    [int]$ShardCount = 0
+    [int]$ShardCount = 0,
+    [string]$TimesPath = ""
 )
 
 Set-StrictMode -Version Latest
@@ -93,6 +94,55 @@ if ($ShardCount -le 0) {
 }
 
 # Greedy LPT bin packing into min(ShardCount, selected.Count) balanced shards.
+# Prefer measured per-crate runtimes (seconds) when available, falling back to bench count.
+$resolvedTimesPath = $TimesPath
+if ([string]::IsNullOrWhiteSpace($resolvedTimesPath)) {
+    foreach ($candidate in @(
+        ".bench-crate-times/crate-times.json",
+        ".bench-main-cache/crate-times.json",
+        "ci/bench-crate-times.json"
+    )) {
+        if (Test-Path $candidate) {
+            $resolvedTimesPath = $candidate
+            break
+        }
+    }
+}
+
+$measuredSecByPkg = @{}
+if (-not [string]::IsNullOrWhiteSpace($resolvedTimesPath) -and (Test-Path $resolvedTimesPath)) {
+    try {
+        $parsedTimes = Get-Content -Raw $resolvedTimesPath | ConvertFrom-Json
+        if ($null -ne $parsedTimes) {
+            foreach ($prop in $parsedTimes.PSObject.Properties) {
+                $sec = 0.0
+                if ([double]::TryParse([string]$prop.Value, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$sec) -and $sec -gt 0.0) {
+                    $measuredSecByPkg[$prop.Name] = $sec
+                }
+            }
+        }
+    } catch {
+        Write-Warning "Ignoring unreadable bench times file '$resolvedTimesPath': $_"
+        $measuredSecByPkg = @{}
+    }
+}
+
+$useMeasuredTimes = $measuredSecByPkg.Count -gt 0
+$fallbackSecPerBench = 10.0
+if ($useMeasuredTimes) {
+    $totalSec = 0.0
+    $totalBenches = 0
+    foreach ($kv in $measuredSecByPkg.GetEnumerator()) {
+        if ($weightByPkg.ContainsKey($kv.Key)) {
+            $totalSec += [double]$kv.Value
+            $totalBenches += [int]$weightByPkg[$kv.Key]
+        }
+    }
+    if ($totalBenches -gt 0 -and $totalSec -gt 0.0) {
+        $fallbackSecPerBench = [Math]::Max(1.0, $totalSec / $totalBenches)
+    }
+}
+
 $effectiveShards = [Math]::Min($ShardCount, $selected.Count)
 if ($effectiveShards -lt 1) { $effectiveShards = 1 }
 
@@ -101,26 +151,36 @@ for ($i = 0; $i -lt $effectiveShards; $i++) {
     $bins += [PSCustomObject]@{
         shard  = $i + 1
         crates = New-Object System.Collections.Generic.List[string]
-        weight = 0
+        weight = 0.0
     }
 }
 
 $ordered = $selected | ForEach-Object {
+    $benchCount = if ($weightByPkg.ContainsKey($_)) { [int]$weightByPkg[$_] } else { 1 }
+    $w = if ($useMeasuredTimes) {
+        if ($measuredSecByPkg.ContainsKey($_)) {
+            [double]$measuredSecByPkg[$_]
+        } else {
+            [double]$benchCount * $fallbackSecPerBench
+        }
+    } else {
+        [double]$benchCount
+    }
     [PSCustomObject]@{
         name   = $_
-        weight = if ($weightByPkg.ContainsKey($_)) { [int]$weightByPkg[$_] } else { 1 }
+        weight = $w
     }
-} | Sort-Object @{ Expression = { -$_.weight } }, @{ Expression = { $_.name } }
+} | Sort-Object @{ Expression = { -[double]$_.weight } }, @{ Expression = { $_.name } }
 
 foreach ($item in $ordered) {
     $best = $bins[0]
     foreach ($b in $bins) {
-        if ($b.weight -lt $best.weight -or ($b.weight -eq $best.weight -and $b.crates.Count -lt $best.crates.Count)) {
+        if ([double]$b.weight -lt [double]$best.weight -or ([double]$b.weight -eq [double]$best.weight -and $b.crates.Count -lt $best.crates.Count)) {
             $best = $b
         }
     }
     [void]$best.crates.Add($item.name)
-    $best.weight += $item.weight
+    $best.weight = [double]$best.weight + [double]$item.weight
 }
 
 $matrix = @()
@@ -136,7 +196,7 @@ foreach ($b in $bins) {
         shard    = $b.shard
         crates   = $sortedCrates
         pkg_args = ($pkgParts -join " ")
-        weight   = $b.weight
+        weight   = [Math]::Round([double]$b.weight, 2)
     }
 }
 

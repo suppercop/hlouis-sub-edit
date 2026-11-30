@@ -3,25 +3,46 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub use ffi::bestsource::StreamingAudio;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use thiserror::Error;
 
+fn timestamp_ns(pts: i64, num: i32, den: i32) -> i64 {
+    if pts == i64::MIN || num <= 0 || den <= 0 {
+        return i64::MIN;
+    }
+    let ns = i128::from(pts) * i128::from(num) * 1_000_000_000;
+    let den = i128::from(den);
+    let rounded = (ns.abs() + den / 2) / den * ns.signum();
+    i64::try_from(rounded).unwrap_or(if rounded < 0 { i64::MIN + 1 } else { i64::MAX })
+}
+
 mod bestsource;
 mod index_store;
+pub mod partial_protocol;
+mod verify;
+pub mod verify_scheduler;
+pub use partial_protocol::{PartialBatchAccumulator, decode_frame_batch, encode_frame_batch};
+pub use verify::dispatch_verify_helper;
+pub use verify_scheduler::{
+    PowerSource, VerifyMode, VerifyScheduler, VerifySchedulerConfig, VideoCodecClass,
+    recommended_verify_threads,
+};
 mod preindex;
 mod provider;
 mod quick;
 
 pub use bestsource::{
-    BestSourceAudio, BestSourceOptions, BestSourceProvider, IndexCache, PlanarFormat, PlanarFrame,
-    track_types,
+    BestSourceAudio, BestSourceOptions, BestSourceProvider, DisplayFrame, IndexCache, PlanarFormat,
+    PlanarFrame, track_types,
 };
-pub use ffi::bestsource::PartialIndex;
+pub use ffi::bestsource::{DisplayPlane, PartialIndex};
 pub use ffi::win::{
-    ThreadPriority, process_cpu_time, process_memory_bytes, set_current_thread_priority,
+    ThreadPriority, process_cpu_time, process_memory_bytes, set_current_process_high_qos,
+    set_current_thread_eco_qos, set_current_thread_priority,
 };
-pub use index_store::IndexStore;
+pub use index_store::{DEFAULT_TMP_STALE_AGE, IndexStore};
 pub use preindex::{PreindexHandle, PreindexProgress, list_sibling_videos};
 pub use provider::{
     AudioInfo, AudioProvider, AudioUpgradeStatus, FastOpen, HybridOptions, HybridVideo, IndexPhase,
@@ -572,6 +593,7 @@ impl FfmsVideo {
 
 /// Copies a decoded RGBA8 plane (`src` with byte stride `linesize`) into a tightly packed
 /// `width * height * 4` buffer `out_rgba`, reusing `out_rgba`'s existing allocation when sized.
+#[inline]
 pub fn copy_rgba_plane(
     src: &[u8],
     linesize: usize,
@@ -597,14 +619,17 @@ pub fn copy_rgba_plane(
         return Err(MediaError::InvalidMetadata);
     }
 
-    out_rgba.resize(total_bytes, 0);
+    if out_rgba.len() != total_bytes {
+        out_rgba.resize(total_bytes, 0);
+    }
     if linesize == row_bytes {
         out_rgba.copy_from_slice(&src[..total_bytes]);
     } else {
-        for y in 0..height_usize {
-            let src_row = &src[y * linesize..y * linesize + row_bytes];
-            let dst_row = &mut out_rgba[y * row_bytes..(y + 1) * row_bytes];
-            dst_row.copy_from_slice(src_row);
+        for (dst_row, src_row) in out_rgba
+            .chunks_exact_mut(row_bytes)
+            .zip(src.chunks(linesize))
+        {
+            dst_row.copy_from_slice(&src_row[..row_bytes]);
         }
     }
     Ok(())
@@ -667,6 +692,31 @@ mod tests {
         assert_eq!(pts_to_ms_rounded(i64::MIN, 1001, 24), 0);
         assert_eq!(pts_to_ms_rounded(10, 1001, 0), 0);
         assert_eq!(pts_to_ms_rounded(10, 1001, -24), 0);
+    }
+
+    #[test]
+    fn copy_rgba_plane_handles_padded_unpadded_and_invalid_inputs() {
+        let mut dst = Vec::new();
+        // Padded 2x2 frame (stride 12, row_bytes 8, exact required_src = 20).
+        let src: Vec<u8> = (0u8..20).collect();
+        copy_rgba_plane(&src, 12, 2, 2, &mut dst).expect("padded copy");
+        assert_eq!(
+            dst,
+            vec![0, 1, 2, 3, 4, 5, 6, 7, 12, 13, 14, 15, 16, 17, 18, 19]
+        );
+        // Unpadded 2x2 frame reusing existing allocation.
+        let tight: Vec<u8> = (10u8..26).collect();
+        copy_rgba_plane(&tight, 8, 2, 2, &mut dst).expect("tight copy");
+        assert_eq!(dst, tight);
+        // Invalid dimensions / short buffer rejected.
+        assert!(matches!(
+            copy_rgba_plane(&src, 12, 0, 2, &mut dst),
+            Err(MediaError::InvalidMetadata)
+        ));
+        assert!(matches!(
+            copy_rgba_plane(&src[..19], 12, 2, 2, &mut dst),
+            Err(MediaError::InvalidMetadata)
+        ));
     }
 
     #[test]

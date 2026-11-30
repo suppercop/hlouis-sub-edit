@@ -6,8 +6,11 @@ use crate::model::{AssEvent, AssStyle, RawSection, ScriptFile, Section};
 use crate::time::AssTime;
 use std::collections::VecDeque;
 
-/// Default memory cap for undo + redo stacks (64 MiB).
-pub const DEFAULT_MAX_HISTORY_BYTES: usize = 64 * 1024 * 1024;
+/// Default memory cap for undo + redo stacks (256 MiB).
+pub const DEFAULT_MAX_HISTORY_BYTES: usize = 256 * 1024 * 1024;
+
+/// Minimum number of most-recent undo steps guaranteed never to be evicted by the byte budget.
+pub const DEFAULT_MIN_HISTORY_STEPS: usize = 10;
 
 /// Compact timestamp change record for bulk timing operations (`Shift Times`, `TPP`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,9 +84,12 @@ impl EditCommand {
     pub fn apply(&self, script: &mut ScriptFile) -> Result<(), AssError> {
         match self {
             Self::InsertEvent { index, event } => {
-                script
-                    .ensure_events_section_mut()
-                    .insert_event(*index, event.clone());
+                let sec = script.ensure_events_section_mut();
+                if *index > sec.event_count() {
+                    return Err(AssError::EventIndexOutOfRange(*index));
+                }
+                sec.insert_event(*index, event.clone());
+                script.line_endings = None;
                 Ok(())
             }
             Self::DeleteEvent { index, .. } => {
@@ -93,6 +99,7 @@ impl EditCommand {
                 if removed.is_none() {
                     return Err(AssError::EventIndexOutOfRange(*index));
                 }
+                script.line_endings = None;
                 Ok(())
             }
             Self::DeleteEvents(items) => {
@@ -103,7 +110,9 @@ impl EditCommand {
                 let sec = script
                     .events_section_mut()
                     .ok_or(AssError::EventIndexOutOfRange(indices[0]))?;
-                sec.remove_events_by_sorted_indices(&indices)
+                sec.remove_events_by_sorted_indices(&indices)?;
+                script.line_endings = None;
+                Ok(())
             }
             Self::PermuteEvents(order) => {
                 if order.is_empty() {
@@ -112,7 +121,9 @@ impl EditCommand {
                 let sec = script
                     .events_section_mut()
                     .ok_or(AssError::InvalidPermutation(order.len()))?;
-                sec.permute_events(order)
+                sec.permute_events(order)?;
+                script.line_endings = None;
+                Ok(())
             }
             Self::ModifyEventTimes(changes) => {
                 if changes.is_empty() {
@@ -141,9 +152,12 @@ impl EditCommand {
                 Ok(())
             }
             Self::InsertStyle { index, style } => {
-                script
-                    .ensure_styles_section_mut()
-                    .insert_style(*index, (**style).clone());
+                let sec = script.ensure_styles_section_mut();
+                if *index > sec.style_count() {
+                    return Err(AssError::StyleIndexOutOfRange(*index));
+                }
+                sec.insert_style(*index, (**style).clone());
+                script.line_endings = None;
                 Ok(())
             }
             Self::DeleteStyle { index, .. } => {
@@ -153,6 +167,7 @@ impl EditCommand {
                 if removed.is_none() {
                     return Err(AssError::StyleIndexOutOfRange(*index));
                 }
+                script.line_endings = None;
                 Ok(())
             }
             Self::ModifyStyle { index, after, .. } => {
@@ -165,6 +180,7 @@ impl EditCommand {
             }
             Self::SetScriptInfo { key, after, .. } => {
                 apply_script_info_value(script, key, after.as_deref());
+                script.line_endings = None;
                 Ok(())
             }
             Self::ReplaceAttachments {
@@ -173,11 +189,17 @@ impl EditCommand {
                 ..
             } => {
                 apply_attachment_sections(script, after_fonts.as_ref(), after_graphics.as_ref());
+                script.line_endings = None;
                 Ok(())
             }
             Self::Batch(cmds) => {
-                for cmd in cmds {
-                    cmd.apply(script)?;
+                for (applied, cmd) in cmds.iter().enumerate() {
+                    if let Err(err) = cmd.apply(script) {
+                        for prev in cmds[..applied].iter().rev() {
+                            let _ = prev.revert(script);
+                        }
+                        return Err(err);
+                    }
                 }
                 Ok(())
             }
@@ -199,12 +221,14 @@ impl EditCommand {
                 if removed.is_none() {
                     return Err(AssError::EventIndexOutOfRange(*index));
                 }
+                script.line_endings = None;
                 Ok(())
             }
             Self::DeleteEvent { index, event } => {
                 script
                     .ensure_events_section_mut()
                     .insert_event(*index, event.clone());
+                script.line_endings = None;
                 Ok(())
             }
             Self::DeleteEvents(items) => {
@@ -213,7 +237,9 @@ impl EditCommand {
                 }
                 script
                     .ensure_events_section_mut()
-                    .insert_events_sorted(items)
+                    .insert_events_sorted(items)?;
+                script.line_endings = None;
+                Ok(())
             }
             Self::PermuteEvents(order) => {
                 if order.is_empty() {
@@ -223,7 +249,9 @@ impl EditCommand {
                 let sec = script
                     .events_section_mut()
                     .ok_or(AssError::InvalidPermutation(order.len()))?;
-                sec.permute_events(&inv)
+                sec.permute_events(&inv)?;
+                script.line_endings = None;
+                Ok(())
             }
             Self::ModifyEventTimes(changes) => {
                 if changes.is_empty() {
@@ -258,12 +286,14 @@ impl EditCommand {
                 if removed.is_none() {
                     return Err(AssError::StyleIndexOutOfRange(*index));
                 }
+                script.line_endings = None;
                 Ok(())
             }
             Self::DeleteStyle { index, style } => {
                 script
                     .ensure_styles_section_mut()
                     .insert_style(*index, (**style).clone());
+                script.line_endings = None;
                 Ok(())
             }
             Self::ModifyStyle { index, before, .. } => {
@@ -276,6 +306,7 @@ impl EditCommand {
             }
             Self::SetScriptInfo { key, before, .. } => {
                 apply_script_info_value(script, key, before.as_deref());
+                script.line_endings = None;
                 Ok(())
             }
             Self::ReplaceAttachments {
@@ -284,11 +315,18 @@ impl EditCommand {
                 ..
             } => {
                 apply_attachment_sections(script, before_fonts.as_ref(), before_graphics.as_ref());
+                script.line_endings = None;
                 Ok(())
             }
             Self::Batch(cmds) => {
-                for cmd in cmds.iter().rev() {
-                    cmd.revert(script)?;
+                for (reverted, cmd) in cmds.iter().rev().enumerate() {
+                    if let Err(err) = cmd.revert(script) {
+                        let start = cmds.len() - reverted;
+                        for prev in &cmds[start..] {
+                            let _ = prev.apply(script);
+                        }
+                        return Err(err);
+                    }
                 }
                 Ok(())
             }
@@ -402,43 +440,23 @@ fn apply_time_changes(
     changes: &[EventTimeChange],
     forward: bool,
 ) -> Result<(), AssError> {
-    if sec.refresh_all_events_cache() {
-        for ch in changes {
-            let Some(crate::model::EventEntry::Event(ev)) = sec.entries.get_mut(ch.index) else {
-                return Err(AssError::EventIndexOutOfRange(ch.index));
-            };
-            let (s, e) = if forward {
-                (ch.after_start, ch.after_end)
-            } else {
-                (ch.before_start, ch.before_end)
-            };
-            ev.set_start(s);
-            ev.set_end(e);
-        }
-        return Ok(());
-    }
-
-    // Fallback when non-event entries (comments/blanks) exist: single O(N + M) pass if sorted,
-    // or indexed lookup otherwise.
-    let mut entry_positions: Vec<usize> = Vec::with_capacity(sec.entries.len());
-    for (pos, entry) in sec.entries.iter().enumerate() {
-        if matches!(entry, crate::model::EventEntry::Event(_)) {
-            entry_positions.push(pos);
+    let count = sec.event_count();
+    for ch in changes {
+        if ch.index >= count {
+            return Err(AssError::EventIndexOutOfRange(ch.index));
         }
     }
     for ch in changes {
-        let Some(&pos) = entry_positions.get(ch.index) else {
+        let Some(ev) = sec.get_event_mut(ch.index) else {
             return Err(AssError::EventIndexOutOfRange(ch.index));
         };
-        if let crate::model::EventEntry::Event(ref mut ev) = sec.entries[pos] {
-            let (s, e) = if forward {
-                (ch.after_start, ch.after_end)
-            } else {
-                (ch.before_start, ch.before_end)
-            };
-            ev.set_start(s);
-            ev.set_end(e);
-        }
+        let (s, e) = if forward {
+            (ch.after_start, ch.after_end)
+        } else {
+            (ch.before_start, ch.before_end)
+        };
+        ev.set_start(s);
+        ev.set_end(e);
     }
     Ok(())
 }
@@ -471,7 +489,7 @@ fn event_heap_bytes(ev: &AssEvent) -> usize {
         + ev.name.capacity()
         + ev.effect.capacity()
         + ev.text.capacity()
-        + ev.raw_line.as_ref().map_or(0, String::capacity)
+        + ev.raw_line.as_ref().map_or(0, |s| s.len())
 }
 
 fn style_heap_bytes(st: &AssStyle) -> usize {
@@ -495,40 +513,71 @@ pub struct UndoHistory {
     redo_stack: Vec<HistoryEntry>,
     used_bytes: usize,
     max_bytes: usize,
+    min_steps: usize,
     coalescing_open: bool,
 }
 
 impl Default for UndoHistory {
     fn default() -> Self {
-        Self::new(DEFAULT_MAX_HISTORY_BYTES)
+        Self::with_budget(DEFAULT_MAX_HISTORY_BYTES, DEFAULT_MIN_HISTORY_STEPS)
     }
 }
 
 impl UndoHistory {
-    /// Creates a new history capped at `max_bytes` approximate memory.
+    /// Creates a new history capped at `max_bytes` approximate memory (retains at least 1 step).
     #[must_use]
     pub fn new(max_bytes: usize) -> Self {
+        Self::with_budget(max_bytes, 1)
+    }
+
+    /// Creates a new history capped at `max_bytes` while always preserving at least `min_steps`.
+    #[must_use]
+    pub fn with_budget(max_bytes: usize, min_steps: usize) -> Self {
         Self {
             undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             used_bytes: 0,
             max_bytes: max_bytes.max(1024),
+            min_steps: min_steps.max(1),
             coalescing_open: false,
         }
     }
 
+    /// Updates the memory budget and minimum retained step count, immediately evicting oldest
+    /// entries beyond `min_steps` if over budget.
+    pub fn set_budget(&mut self, max_bytes: usize, min_steps: usize) {
+        self.max_bytes = max_bytes.max(1024);
+        self.min_steps = min_steps.max(1);
+        self.evict_oldest_if_over_budget();
+    }
+
+    /// Configured memory budget in bytes.
+    #[must_use]
+    pub const fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    /// Minimum number of undo steps always retained regardless of byte budget.
+    #[must_use]
+    pub const fn min_steps(&self) -> usize {
+        self.min_steps
+    }
+
     /// Prevents the next text edit from merging with the previous undo entry (e.g. on focus loss).
+    #[inline]
     pub fn break_coalescing(&mut self) {
         self.coalescing_open = false;
     }
 
     /// Number of steps currently on the undo stack.
+    #[inline]
     #[must_use]
     pub fn undo_len(&self) -> usize {
         self.undo_stack.len()
     }
 
     /// Number of steps currently on the redo stack.
+    #[inline]
     #[must_use]
     pub fn redo_len(&self) -> usize {
         self.redo_stack.len()
@@ -594,7 +643,10 @@ impl UndoHistory {
         let Some(entry) = self.undo_stack.pop_back() else {
             return Ok(false);
         };
-        entry.cmd.revert(script)?;
+        if let Err(err) = entry.cmd.revert(script) {
+            self.undo_stack.push_back(entry);
+            return Err(err);
+        }
         self.redo_stack.push(entry);
         Ok(true)
     }
@@ -608,7 +660,10 @@ impl UndoHistory {
         let Some(entry) = self.redo_stack.pop() else {
             return Ok(false);
         };
-        entry.cmd.apply(script)?;
+        if let Err(err) = entry.cmd.apply(script) {
+            self.redo_stack.push(entry);
+            return Err(err);
+        }
         self.undo_stack.push_back(entry);
         Ok(true)
     }
@@ -620,7 +675,8 @@ impl UndoHistory {
     }
 
     fn evict_oldest_if_over_budget(&mut self) {
-        while self.used_bytes > self.max_bytes && self.undo_stack.len() > 1 {
+        let floor = self.min_steps.max(1);
+        while self.used_bytes > self.max_bytes && self.undo_stack.len() > floor {
             if let Some(oldest) = self.undo_stack.pop_front() {
                 self.used_bytes = self.used_bytes.saturating_sub(oldest.bytes);
             }
@@ -646,6 +702,7 @@ mod tests {
                 EditCommand::InsertEvent {
                     index: 0,
                     event: AssEvent {
+                        stable_id: crate::model::next_event_id(),
                         text: "H".to_owned(),
                         ..AssEvent::default()
                     },
@@ -765,6 +822,7 @@ mod tests {
         let entries: Vec<EventEntry> = (0..20_000)
             .map(|i| {
                 EventEntry::Event(AssEvent {
+                    stable_id: crate::model::next_event_id(),
                     start: AssTime::from_cs(i * 100),
                     end: AssTime::from_cs(i * 100 + 80),
                     text: format!("Line {i}"),
@@ -772,7 +830,7 @@ mod tests {
                 })
             })
             .collect();
-        script.ensure_events_section_mut().entries = entries;
+        script.ensure_events_section_mut().set_entries(entries);
 
         let mut history = UndoHistory::default();
         history
@@ -881,11 +939,11 @@ Dialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,Three
         assert_eq!(texts, vec!["Two", "Three", "Zero", "One"]);
         // Non-event entries stay in place.
         assert!(matches!(
-            script.events_section().unwrap().entries[0],
+            script.events_section().unwrap().entries()[0],
             EventEntry::Comment(_)
         ));
         assert!(matches!(
-            script.events_section().unwrap().entries[3],
+            script.events_section().unwrap().entries()[3],
             EventEntry::Comment(_)
         ));
 
@@ -956,5 +1014,70 @@ Dialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,Three
                 .iter()
                 .any(|s| matches!(s, Section::Fonts(r) if r == &fonts_sec))
         );
+    }
+
+    #[test]
+    fn undo_budget_evicts_oldest_but_never_loses_last_min_steps() {
+        let mut script = ScriptFile::new_default();
+        script.ensure_events_section_mut().insert_event(
+            0,
+            AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(100), "init"),
+        );
+        let mut history = UndoHistory::with_budget(2048, 5);
+        for i in 0..12 {
+            history.break_coalescing();
+            let big = format!("step-{i}-{}", "x".repeat(400));
+            let prev = script
+                .events_section()
+                .unwrap()
+                .get_event(0)
+                .unwrap()
+                .text()
+                .to_owned();
+            history
+                .execute(
+                    &mut script,
+                    EditCommand::ModifyEventText {
+                        index: 0,
+                        before: prev,
+                        after: big,
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            history.undo_len(),
+            5,
+            "must always retain at least min_steps=5"
+        );
+        assert!(history.undo(&mut script).unwrap());
+        assert_eq!(history.undo_len(), 4);
+    }
+
+    #[test]
+    fn structural_edit_invalidates_mixed_line_endings_and_preserves_primary_lf_or_crlf() {
+        let mixed_lf = "[Script Info]\nScriptType: v4.00+\r\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,One\n";
+        let mut script = crate::parse_ass(mixed_lf).value;
+        assert!(script.line_endings.is_some());
+        assert_eq!(script.line_ending, crate::model::LineEnding::Lf);
+
+        let mut history = UndoHistory::default();
+        history
+            .execute(
+                &mut script,
+                EditCommand::InsertEvent {
+                    index: 0,
+                    event: AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(50), "Inserted"),
+                },
+            )
+            .expect("insert");
+        assert!(script.line_endings.is_none());
+
+        let out = crate::serialize_ass(&script);
+        assert!(
+            !out.contains("\r\n"),
+            "LF-primary script should serialize with uniform LF after structural edit"
+        );
+        assert!(out.contains("Dialogue: 0,0:00:00.00,0:00:00.50,Default,,0,0,0,,Inserted\n"));
     }
 }

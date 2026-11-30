@@ -645,7 +645,14 @@ pub fn apply_visual_op_into(
             };
             tag_scratch.clear();
             let _ = write!(tag_scratch, "\\frz{deg}");
-            upsert_tag_replacing_into(baseline_text, "frz", None, tag_scratch, rel_window, out);
+            upsert_tag_replacing_into(
+                baseline_text,
+                "frz",
+                Some("fr"),
+                tag_scratch,
+                rel_window,
+                out,
+            );
         }
         VisualEditOp::RotateXY {
             abs_x,
@@ -843,10 +850,15 @@ pub fn upsert_tag_replacing_into(
     out: &mut String,
 ) {
     out.clear();
-    if let Some(rest) = src.strip_prefix('{')
+    // Preserve any leading Aegisub `{=<id>}` extradata/fold prefix untouched before editing tags.
+    let (_, after_extradata) = ass_core::extradata::parse_event_extradata_prefix(src);
+    let prefix_len = src.len() - after_extradata.len();
+    let extradata_prefix = &src[..prefix_len];
+    if let Some(rest) = after_extradata.strip_prefix('{')
         && let Some(close) = rest.find('}')
     {
         let body = &rest[..close];
+        out.push_str(extradata_prefix);
 
         // Frame-accurate `\t(...)` handling: if `rel_window` is provided and an active `\t`
         // block contains `tag_name` (or `also_remove`) and `rel_ms > t1`, update inside `\t`.
@@ -897,10 +909,11 @@ pub fn upsert_tag_replacing_into(
         return;
     }
 
+    out.push_str(extradata_prefix);
     out.push('{');
     out.push_str(tag_with_value);
     out.push('}');
-    out.push_str(src);
+    out.push_str(after_extradata);
 }
 
 #[inline]
@@ -909,7 +922,8 @@ fn round2(v: f64) -> f64 {
 }
 
 fn leading_block_body(text: &str) -> Option<&str> {
-    let rest = text.strip_prefix('{')?;
+    let (_, after_extradata) = ass_core::extradata::parse_event_extradata_prefix(text);
+    let rest = after_extradata.strip_prefix('{')?;
     let close = rest.find('}')?;
     Some(&rest[..close])
 }
@@ -1167,6 +1181,271 @@ fn parse_transform_block(body: &str, start: usize, end: usize) -> Option<Transfo
     })
 }
 
+/// Libass / `VSFilter` virtual camera distance `screen_z` for a given `PlayResY`.
+#[inline]
+#[must_use]
+pub fn libass_screen_z(play_res_y: f64) -> f64 {
+    312.5 * (play_res_y.max(1.0) / 200.0)
+}
+
+/// ASS perspective override tags produced by [`solve_perspective_quad`], matching
+/// `arch.Perspective` / `arch1t3cht/Aegisub`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PerspectiveTags {
+    pub pos: Point2,
+    pub org: Point2,
+    pub frx: f64,
+    pub fry: f64,
+    pub frz: f64,
+    pub fscx: f64,
+    pub fscy: f64,
+    pub fax: f64,
+    pub fay: f64,
+}
+
+/// Forward-projects a local point `(lx, ly)` (relative to text center) through the libass /
+/// `VSFilter` 3D transform (`fscx`, `fscy`, `fax`, `fay`, `frz`, `fry`, `frx`, `org`, `screen_z`).
+#[must_use]
+pub fn project_perspective_point(
+    tags: &PerspectiveTags,
+    lx: f64,
+    ly: f64,
+    screen_z: f64,
+) -> Option<Point2> {
+    let sx = tags.fscx / 100.0;
+    let sy = tags.fscy / 100.0;
+    let x1 = sx * (lx + tags.fax * ly);
+    let y1 = sy * (tags.fay * lx + ly);
+
+    let (sin_z, cos_z) = tags.frz.to_radians().sin_cos();
+    let xz = x1 * cos_z + y1 * sin_z;
+    let yz = -x1 * sin_z + y1 * cos_z;
+
+    let (sin_pitch_y, cos_pitch_y) = tags.fry.to_radians().sin_cos();
+    let xy = xz * cos_pitch_y;
+    let yy = yz;
+    let zy = -xz * sin_pitch_y;
+
+    let (sin_roll_x, cos_roll_x) = tags.frx.to_radians().sin_cos();
+    let xx = xy;
+    let yx = yy * cos_roll_x - zy * sin_roll_x;
+    let zx = yy * sin_roll_x + zy * cos_roll_x;
+
+    let w = screen_z + zx;
+    if w.abs() < 1e-6 {
+        return None;
+    }
+    let scale = screen_z / w;
+    Some(Point2::new(
+        tags.org.x + xx * scale,
+        tags.org.y + yx * scale,
+    ))
+}
+
+/// Solves an 8x8 linear system `A x = b` via Gaussian elimination with partial pivoting.
+fn solve_linear_8(mut a: [[f64; 9]; 8]) -> Option<[f64; 8]> {
+    for col in 0..8 {
+        let mut pivot = col;
+        let mut max_val = a[col][col].abs();
+        for (row, r_vals) in a.iter().enumerate().skip(col + 1) {
+            let v = r_vals[col].abs();
+            if v > max_val {
+                max_val = v;
+                pivot = row;
+            }
+        }
+        if max_val < 1e-12 {
+            return None;
+        }
+        if pivot != col {
+            a.swap(col, pivot);
+        }
+        let diag = a[col][col];
+        for entry in &mut a[col][col..=8] {
+            *entry /= diag;
+        }
+        for row in 0..8 {
+            if row == col {
+                continue;
+            }
+            let factor = a[row][col];
+            if factor.abs() < 1e-15 {
+                continue;
+            }
+            let pivot_row = a[col];
+            for c in col..=8 {
+                a[row][c] -= factor * pivot_row[c];
+            }
+        }
+    }
+    let mut x = [0.0; 8];
+    for (i, row) in a.iter().enumerate() {
+        x[i] = row[8];
+    }
+    Some(x)
+}
+
+/// Solves for the ASS 3D perspective tags (`\pos`, `\org`, `\frx`, `\fry`, `\frz`, `\fscx`,
+/// `\fscy`, `\fax`, `\fay`) that map the local rectangle `[-half_w, half_w] x [-half_h, half_h]`
+/// onto the 4 screen/script quad corners `[TL, TR, BR, BL]` under libass projection
+/// (`screen_z = libass_screen_z(play_res_y)`), matching `arch.Perspective` / `arch1t3cht/Aegisub`.
+#[must_use]
+pub fn solve_perspective_quad(
+    quad: [Point2; 4],
+    half_w: f64,
+    half_h: f64,
+    play_res_y: f64,
+) -> Option<PerspectiveTags> {
+    let hw = half_w.max(1.0);
+    let hh = half_h.max(1.0);
+    let src = [
+        Point2::new(-hw, -hh),
+        Point2::new(hw, -hh),
+        Point2::new(hw, hh),
+        Point2::new(-hw, hh),
+    ];
+
+    // Planar homography H (H[2][2] = 1):
+    //   x' = (h0*x + h1*y + h2) / (h6*x + h7*y + 1)
+    //   y' = (h3*x + h4*y + h5) / (h6*x + h7*y + 1)
+    let mut m = [[0.0_f64; 9]; 8];
+    for i in 0..4 {
+        let sx = src[i].x;
+        let sy = src[i].y;
+        let dx = quad[i].x;
+        let dy = quad[i].y;
+        m[2 * i] = [sx, sy, 1.0, 0.0, 0.0, 0.0, -dx * sx, -dx * sy, dx];
+        m[2 * i + 1] = [0.0, 0.0, 0.0, sx, sy, 1.0, -dy * sx, -dy * sy, dy];
+    }
+    let h = solve_linear_8(m)?;
+    let screen_z = libass_screen_z(play_res_y);
+
+    // Center (0, 0) maps directly to (h[2], h[5]) = org = pos.
+    let ox = h[2];
+    let oy = h[5];
+
+    // 3D basis vectors of the projected plane shifted to origin (ox, oy, 0).
+    let u = [h[0] - ox * h[6], h[3] - oy * h[6], screen_z * h[6]];
+    let v = [h[1] - ox * h[7], h[4] - oy * h[7], screen_z * h[7]];
+
+    // Plane normal n = normalize(u x v), oriented with n.z >= 0.
+    let mut nx = u[1] * v[2] - u[2] * v[1];
+    let mut ny = u[2] * v[0] - u[0] * v[2];
+    let mut nz = u[0] * v[1] - u[1] * v[0];
+    let nlen = (nx * nx + ny * ny + nz * nz).sqrt();
+    if !nlen.is_finite() || nlen < 1e-12 {
+        return None;
+    }
+    nx /= nlen;
+    ny /= nlen;
+    nz /= nlen;
+    if nz < 0.0 {
+        nx = -nx;
+        ny = -ny;
+        nz = -nz;
+    }
+
+    // Decompose n = Rx(frx) * Ry(fry) * (0, 0, 1) = (sin(ry), -sin(rx)*cos(ry), cos(rx)*cos(ry)).
+    let yaw_y = nx.clamp(-1.0, 1.0).asin();
+    let pitch_x = (-ny).atan2(nz);
+
+    // Un-rotate u and v by Ry(-fry) * Rx(-frx) into the z = 0 plane.
+    let (sin_pitch, cos_pitch) = pitch_x.sin_cos();
+    let (sin_yaw, cos_yaw) = yaw_y.sin_cos();
+    let unrot = |w: [f64; 3]| -> (f64, f64) {
+        let x1 = w[0];
+        let y1 = w[1] * cos_pitch + w[2] * sin_pitch;
+        let z1 = -w[1] * sin_pitch + w[2] * cos_pitch;
+        let x2 = x1 * cos_yaw - z1 * sin_yaw;
+        (x2, y1)
+    };
+    let (ux, uy) = unrot(u);
+    let (vx, vy) = unrot(v);
+
+    // Decompose [[ux, vx], [uy, vy]] = Rz(frz) * [[sx, sx*fax], [0, sy]].
+    let sx = ux.hypot(uy);
+    if !sx.is_finite() || sx < 1e-6 {
+        return None;
+    }
+    let roll_z = (-uy).atan2(ux);
+    let (sin_roll, cos_roll) = roll_z.sin_cos();
+    let shear_x = vx * cos_roll - vy * sin_roll;
+    let scale_y = vx * sin_roll + vy * cos_roll;
+    let sy = scale_y;
+    if !sy.is_finite() || sy.abs() < 1e-6 {
+        return None;
+    }
+    let fax = shear_x / sx;
+
+    let clean = |v: f64| if v.abs() < 1e-4 { 0.0 } else { v };
+    Some(PerspectiveTags {
+        pos: Point2::new(ox, oy),
+        org: Point2::new(ox, oy),
+        frx: clean(pitch_x.to_degrees()),
+        fry: clean(yaw_y.to_degrees()),
+        frz: clean(roll_z.to_degrees()),
+        fscx: sx * 100.0,
+        fscy: sy * 100.0,
+        fax: clean(fax),
+        fay: 0.0,
+    })
+}
+
+/// Writes all ASS override tags from `tags` (`\pos`, `\org`, `\frz`, `\fry`, `\frx`, `\fscx`,
+/// `\fscy`, `\fax`, `\fay`) into `out`, reusing caller scratch buffers.
+pub fn apply_perspective_tags_into(
+    base_text: &str,
+    tags: &PerspectiveTags,
+    tag_buf: &mut String,
+    scratch: &mut String,
+    out: &mut String,
+) {
+    out.clear();
+    out.push_str(base_text);
+
+    let mut apply_one = |name: &str, alt: Option<&str>, formatted: &str| {
+        scratch.clear();
+        upsert_tag_replacing_into(out, name, alt, formatted, None, scratch);
+        std::mem::swap(out, scratch);
+    };
+
+    tag_buf.clear();
+    let _ = write!(tag_buf, r"\pos({:.2},{:.2})", tags.pos.x, tags.pos.y);
+    apply_one("pos", Some("move"), tag_buf);
+
+    tag_buf.clear();
+    let _ = write!(tag_buf, r"\org({:.2},{:.2})", tags.org.x, tags.org.y);
+    apply_one("org", None, tag_buf);
+
+    tag_buf.clear();
+    let _ = write!(tag_buf, r"\frz{:.2}", tags.frz);
+    apply_one("frz", Some("fr"), tag_buf);
+
+    tag_buf.clear();
+    let _ = write!(tag_buf, r"\fry{:.2}", tags.fry);
+    apply_one("fry", None, tag_buf);
+
+    tag_buf.clear();
+    let _ = write!(tag_buf, r"\frx{:.2}", tags.frx);
+    apply_one("frx", None, tag_buf);
+
+    tag_buf.clear();
+    let _ = write!(tag_buf, r"\fscx{:.2}", tags.fscx);
+    apply_one("fscx", None, tag_buf);
+
+    tag_buf.clear();
+    let _ = write!(tag_buf, r"\fscy{:.2}", tags.fscy);
+    apply_one("fscy", None, tag_buf);
+
+    tag_buf.clear();
+    let _ = write!(tag_buf, r"\fax{:.4}", tags.fax);
+    apply_one("fax", None, tag_buf);
+
+    tag_buf.clear();
+    let _ = write!(tag_buf, r"\fay{:.4}", tags.fay);
+    apply_one("fay", None, tag_buf);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1285,5 +1564,75 @@ mod tests {
             parse_visual_tags(ev.text()).pos,
             Some(Point2::new(10.0, 20.0))
         );
+    }
+
+    #[test]
+    fn perspective_quad_known_values_and_3d_roundtrip() {
+        let play_res_y = 1080.0;
+        let screen_z = libass_screen_z(play_res_y);
+        let hw = 200.0;
+        let hh = 100.0;
+
+        // 1. Identity rectangle centered at (960, 540).
+        let id_quad = [
+            Point2::new(760.0, 440.0),
+            Point2::new(1160.0, 440.0),
+            Point2::new(1160.0, 640.0),
+            Point2::new(760.0, 640.0),
+        ];
+        let id = solve_perspective_quad(id_quad, hw, hh, play_res_y).expect("identity solve");
+        assert!((id.pos.x - 960.0).abs() < 1e-4 && (id.pos.y - 540.0).abs() < 1e-4);
+        assert!((id.fscx - 100.0).abs() < 1e-4 && (id.fscy - 100.0).abs() < 1e-4);
+        assert!(id.frx.abs() < 1e-4 && id.fry.abs() < 1e-4 && id.frz.abs() < 1e-4);
+        assert!(id.fax.abs() < 1e-4 && id.fay.abs() < 1e-4);
+
+        // 2. Pure 2x X / 1.5x Y scale.
+        let sc_quad = [
+            Point2::new(960.0 - 400.0, 540.0 - 150.0),
+            Point2::new(960.0 + 400.0, 540.0 - 150.0),
+            Point2::new(960.0 + 400.0, 540.0 + 150.0),
+            Point2::new(960.0 - 400.0, 540.0 + 150.0),
+        ];
+        let sc = solve_perspective_quad(sc_quad, hw, hh, play_res_y).expect("scale solve");
+        assert!((sc.fscx - 200.0).abs() < 1e-3 && (sc.fscy - 150.0).abs() < 1e-3);
+        assert!(sc.frx.abs() < 1e-3 && sc.fry.abs() < 1e-3 && sc.frz.abs() < 1e-3);
+
+        // 3. 3D tilted perspective trapezoid with non-zero frx, fry, frz, fax.
+        let trap_quad = [
+            Point2::new(740.0, 380.0),
+            Point2::new(1120.0, 410.0),
+            Point2::new(1240.0, 690.0),
+            Point2::new(680.0, 640.0),
+        ];
+        let solved = solve_perspective_quad(trap_quad, hw, hh, play_res_y).expect("3d solve");
+        assert!(
+            solved.frx.abs() > 1.0,
+            "expected non-zero frx, got {}",
+            solved.frx
+        );
+        let local_corners = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)];
+        for (i, &(lx, ly)) in local_corners.iter().enumerate() {
+            let proj = project_perspective_point(&solved, lx, ly, screen_z).expect("project");
+            assert!(
+                (proj.x - trap_quad[i].x).abs() < 1e-3 && (proj.y - trap_quad[i].y).abs() < 1e-3,
+                "corner {i} mismatch: got ({:.4}, {:.4}), want ({:.4}, {:.4})",
+                proj.x,
+                proj.y,
+                trap_quad[i].x,
+                trap_quad[i].y
+            );
+        }
+
+        // 4. Tag serialization produces all expected ASS perspective tags cleanly.
+        let mut tag_buf = String::new();
+        let mut scratch = String::new();
+        let mut out = String::new();
+        apply_perspective_tags_into("Sign", &solved, &mut tag_buf, &mut scratch, &mut out);
+        for needle in [
+            r"\pos(", r"\org(", r"\frx", r"\fry", r"\frz", r"\fscx", r"\fscy", r"\fax", r"\fay",
+        ] {
+            assert!(out.contains(needle), "missing {needle} in {out}");
+        }
+        assert!(out.ends_with("}Sign"), "unexpected tail: {out}");
     }
 }

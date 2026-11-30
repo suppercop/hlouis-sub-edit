@@ -55,31 +55,38 @@ fn hot_path_record_and_percentile_zero_alloc() {
     );
 }
 
-fn scaling_n_vs_2n_record() -> bool {
+fn measure_min_ns(mut f: impl FnMut()) -> u128 {
+    f();
+    (0..5)
+        .map(|_| {
+            let t = Instant::now();
+            f();
+            t.elapsed().as_nanos().max(1)
+        })
+        .min()
+        .unwrap_or(1)
+}
+
+fn scaling_n_vs_2n_record() {
     let mut h1 = HdrHistogram::new();
     let mut h2 = HdrHistogram::new();
 
-    let t1 = Instant::now();
-    for i in 0..50_000u64 {
-        h1.record(i % 20_000);
-    }
-    let d1 = t1.elapsed().as_nanos().max(1);
+    let d1 = measure_min_ns(|| {
+        for i in 0..50_000u64 {
+            h1.record(i % 20_000);
+        }
+    });
+    let d2 = measure_min_ns(|| {
+        for i in 0..100_000u64 {
+            h2.record(i % 20_000);
+        }
+    });
 
-    let t2 = Instant::now();
-    for i in 0..100_000u64 {
-        h2.record(i % 20_000);
-    }
-    let d2 = t2.elapsed().as_nanos().max(1);
-
-    d2 <= d1 * 4
+    assert!(d2 <= d1 * 4, "expected O(n) scaling: n={d1}ns, 2n={d2}ns");
 }
 
 #[test]
 fn zero_alloc_hot_path_and_scaling() {
     hot_path_record_and_percentile_zero_alloc();
-    // Wall-clock ratios are noisy on a loaded machine: accept the first of a few attempts.
-    assert!(
-        (0..5).any(|_| scaling_n_vs_2n_record()),
-        "expected O(n) scaling in 5 consecutive attempts"
-    );
+    scaling_n_vs_2n_record();
 }

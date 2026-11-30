@@ -107,6 +107,10 @@ pub struct LayoutState {
     /// Aegisub sizes its video window), so Fit mode shows no letterbox bars when the layout
     /// allows it. Cleared when the user drags the video/right splitter.
     pub video_aspect: Option<f32>,
+    /// Target `(panel_w, panel_h)` in logical points when the video is at a fixed zoom level
+    /// (e.g. 25%..200%). When `Some`, the video panel shrinks to the zoomed video size (down to
+    /// 25%) so the audio/edit/grid panels get the freed space, like Aegisub. `None` in Fit mode.
+    pub preferred_video_size: Option<(f32, f32)>,
     pub detached_video: DetachedVideoState,
     pub mins: MinPanelSizes,
 }
@@ -119,6 +123,7 @@ impl Default for LayoutState {
             video_width_ratio: 0.52,
             audio_height_ratio: 0.52,
             video_aspect: None,
+            preferred_video_size: None,
             detached_video: DetachedVideoState::default(),
             mins: MinPanelSizes::default(),
         }
@@ -169,7 +174,17 @@ impl LayoutState {
             self.mins.edit_h
         };
         let max_top_h = (h - sp - self.mins.grid_h).max(min_top_h.min(h * 0.8));
-        let top_h = (h * self.top_height_ratio).clamp(min_top_h.min(max_top_h), max_top_h);
+        let base_top_h = (h * self.top_height_ratio).clamp(min_top_h.min(max_top_h), max_top_h);
+        let top_h = if show_video
+            && let Some((_, pref_h)) = self.preferred_video_size
+            && pref_h.is_finite()
+            && pref_h > 0.0
+            && pref_h < base_top_h
+        {
+            pref_h.clamp(min_top_h.min(max_top_h), max_top_h)
+        } else {
+            base_top_h
+        };
 
         let main_h_splitter = Rect {
             x: 0.0,
@@ -206,13 +221,21 @@ impl LayoutState {
         if show_video {
             let right_min_w = if show_audio { self.mins.audio_w } else { 200.0 };
             let max_vid_w = (w - sp - right_min_w).max(self.mins.video_w.min(w * 0.7));
-            let wanted_w = match self.video_aspect {
-                Some(aspect) if aspect.is_finite() && aspect > 0.0 => {
-                    VIDEO_PANEL_CHROME_W + (top_h - VIDEO_PANEL_CHROME_H).max(1.0) * aspect
+            let (wanted_w, eff_min_vid_w) = match self.preferred_video_size {
+                Some((pref_w, _)) if pref_w.is_finite() && pref_w > 0.0 => {
+                    // Allow shrinking below `mins.video_w` down to a compact chrome floor (160 pt)
+                    // so 25% video zoom gives freed horizontal space to audio + edit box.
+                    (pref_w, 160.0f32.min(self.mins.video_w))
                 }
-                _ => w * self.video_width_ratio,
+                _ => match self.video_aspect {
+                    Some(aspect) if aspect.is_finite() && aspect > 0.0 => (
+                        VIDEO_PANEL_CHROME_W + (top_h - VIDEO_PANEL_CHROME_H).max(1.0) * aspect,
+                        self.mins.video_w,
+                    ),
+                    _ => (w * self.video_width_ratio, self.mins.video_w),
+                },
             };
-            let vid_w = wanted_w.clamp(self.mins.video_w.min(max_vid_w), max_vid_w);
+            let vid_w = wanted_w.clamp(eff_min_vid_w.min(max_vid_w), max_vid_w);
             let video = Rect {
                 x: 0.0,
                 y: 0.0,

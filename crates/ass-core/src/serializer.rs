@@ -1,5 +1,6 @@
 //! Fast lossless ASS serializer preserving BOM, CRLF/LF, trailing newline, section order,
-//! custom `Format:` column orders, and verbatim `[Fonts]`/`[Graphics]`/unknown sections.
+//! custom `Format:` column orders, pre-`Format:` comments/blanks, missing `Format:` lines on
+//! untouched sections, and verbatim `[Fonts]`/`[Graphics]`/unknown sections.
 
 use crate::model::{
     AssEvent, AssStyle, EventEntry, EventsSection, KeyValueEntry, KeyValueSection, RawSection,
@@ -62,8 +63,21 @@ fn estimate_capacity(script: &ScriptFile) -> usize {
     let mut cap = 512usize;
     for sec in &script.sections {
         match sec {
-            Section::Events(ev) => cap = cap.saturating_add(ev.entries.len().saturating_mul(128)),
-            Section::Styles(st) => cap = cap.saturating_add(st.entries.len().saturating_mul(128)),
+            Section::Events(ev) => {
+                cap = cap.saturating_add(
+                    ev.entry_count()
+                        .saturating_add(ev.pre_format_entries().len())
+                        .saturating_mul(152),
+                );
+            }
+            Section::Styles(st) => {
+                cap = cap.saturating_add(
+                    st.entries
+                        .len()
+                        .saturating_add(st.pre_format_entries.len())
+                        .saturating_mul(128),
+                );
+            }
             Section::Fonts(r) | Section::Graphics(r) | Section::Unknown(r) => {
                 cap = cap.saturating_add(r.lines.len().saturating_mul(84));
             }
@@ -142,10 +156,19 @@ fn write_styles_section(out: &mut String, sec: &StylesSection, nl: &mut NewlineW
     nl.start_line(out);
     out.push_str(&sec.header);
 
+    for entry in &sec.pre_format_entries {
+        nl.start_line(out);
+        match entry {
+            StyleEntry::Style(style) => write_style_line(out, style, &sec.format),
+            StyleEntry::Comment(line) | StyleEntry::Raw(line) => out.push_str(line),
+            StyleEntry::Blank => {}
+        }
+    }
+
     if let Some(raw_fmt) = &sec.raw_format_line {
         nl.start_line(out);
         out.push_str(raw_fmt);
-    } else if !sec.format.is_empty() {
+    } else if sec.should_emit_format_if_missing() && !sec.format.is_empty() {
         nl.start_line(out);
         out.push_str("Format: ");
         for (i, col) in sec.format.iter().enumerate() {
@@ -226,6 +249,10 @@ fn write_style_line(out: &mut String, style: &AssStyle, format: &[String]) {
 }
 
 fn write_ass_number(out: &mut String, val: f64) {
+    if !val.is_finite() {
+        out.push('0');
+        return;
+    }
     if val.fract() == 0.0 && val.abs() < 1e15 {
         #[allow(clippy::cast_possible_truncation)]
         let int_val = val as i64;
@@ -239,23 +266,9 @@ fn write_events_section(out: &mut String, sec: &EventsSection, nl: &mut NewlineW
     nl.start_line(out);
     out.push_str(&sec.header);
 
-    if let Some(raw_fmt) = &sec.raw_format_line {
-        nl.start_line(out);
-        out.push_str(raw_fmt);
-    } else if !sec.format.is_empty() {
-        nl.start_line(out);
-        out.push_str("Format: ");
-        for (i, col) in sec.format.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            out.push_str(col);
-        }
-    }
-
     let is_standard_order = is_default_event_format(&sec.format);
 
-    for entry in &sec.entries {
+    for entry in sec.pre_format_entries() {
         nl.start_line(out);
         match entry {
             EventEntry::Event(ev) => {
@@ -269,6 +282,65 @@ fn write_events_section(out: &mut String, sec: &EventsSection, nl: &mut NewlineW
             }
             EventEntry::Comment(line) | EventEntry::Raw(line) => out.push_str(line),
             EventEntry::Blank => {}
+        }
+    }
+
+    if let Some(raw_fmt) = &sec.raw_format_line {
+        nl.start_line(out);
+        out.push_str(raw_fmt);
+    } else if sec.should_emit_format_if_missing() && !sec.format.is_empty() {
+        nl.start_line(out);
+        out.push_str("Format: ");
+        for (i, col) in sec.format.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(col);
+        }
+    }
+
+    if nl.per_line.is_none() && nl.line_idx > 0 {
+        let default_nl = nl.default.as_str();
+        let mut last_clean_style = "";
+        let mut last_clean_name = "";
+        for entry in sec.entries() {
+            out.push_str(default_nl);
+            match entry {
+                EventEntry::Event(ev) => {
+                    if let Some(raw) = &ev.raw_line {
+                        out.push_str(raw);
+                    } else if is_standard_order {
+                        write_standard_event_cached(
+                            out,
+                            ev,
+                            &mut last_clean_style,
+                            &mut last_clean_name,
+                        );
+                    } else {
+                        write_custom_event(out, ev, &sec.format);
+                    }
+                }
+                EventEntry::Comment(line) | EventEntry::Raw(line) => out.push_str(line),
+                EventEntry::Blank => {}
+            }
+        }
+        nl.line_idx += sec.entries().len();
+    } else {
+        for entry in sec.entries() {
+            nl.start_line(out);
+            match entry {
+                EventEntry::Event(ev) => {
+                    if let Some(raw) = &ev.raw_line {
+                        out.push_str(raw);
+                    } else if is_standard_order {
+                        write_standard_event(out, ev);
+                    } else {
+                        write_custom_event(out, ev, &sec.format);
+                    }
+                }
+                EventEntry::Comment(line) | EventEntry::Raw(line) => out.push_str(line),
+                EventEntry::Blank => {}
+            }
         }
     }
 }
@@ -313,28 +385,158 @@ fn write_i32_ascii(out: &mut String, val: i32) {
     }
 }
 
+#[inline]
+fn has_csv_forbidden(bytes: &[u8]) -> bool {
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    let mut acc = 0u64;
+    for chunk in chunks {
+        let w = u64::from_ne_bytes(*chunk);
+        let c = w ^ 0x2C2C_2C2C_2C2C_2C2C;
+        let r = w ^ 0x0D0D_0D0D_0D0D_0D0D;
+        let n = w ^ 0x0A0A_0A0A_0A0A_0A0A;
+        acc |= ((c.wrapping_sub(0x0101_0101_0101_0101) & !c)
+            | (r.wrapping_sub(0x0101_0101_0101_0101) & !r)
+            | (n.wrapping_sub(0x0101_0101_0101_0101) & !n))
+            & 0x8080_8080_8080_8080;
+    }
+    if acc != 0 {
+        return true;
+    }
+    let mut rem_hit = false;
+    for &b in remainder {
+        rem_hit |= b == b',' || b == b'\r' || b == b'\n';
+    }
+    rem_hit
+}
+
+#[inline]
+fn has_crlf(bytes: &[u8]) -> bool {
+    // Fast single-mask check for any byte <= 0x0D (which includes `\n`=0x0A and `\r`=0x0D,
+    // and excludes all printable ASCII >= 0x20 and all UTF-8 multibyte bytes >= 0x80).
+    // False positives on other control bytes (e.g. `\t`) fall through to the exact char loop.
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    let mut acc = 0u64;
+    for chunk in chunks {
+        let w = u64::from_ne_bytes(*chunk);
+        acc |= w.wrapping_sub(0x0E0E_0E0E_0E0E_0E0E) & !w & 0x8080_8080_8080_8080;
+    }
+    if acc != 0 {
+        return true;
+    }
+    let mut rem_hit = false;
+    for &b in remainder {
+        rem_hit |= b <= b'\r';
+    }
+    rem_hit
+}
+
+#[inline]
+fn write_sanitized_csv_field(out: &mut String, s: &str) {
+    if s.is_empty() {
+        return;
+    }
+    if !has_csv_forbidden(s.as_bytes()) {
+        out.push_str(s);
+        return;
+    }
+    for ch in s.chars() {
+        if !matches!(ch, ',' | '\r' | '\n') {
+            out.push(ch);
+        }
+    }
+}
+
+#[inline]
+fn write_sanitized_event_text(out: &mut String, s: &str) {
+    if s.is_empty() {
+        return;
+    }
+    if !has_crlf(s.as_bytes()) {
+        out.push_str(s);
+        return;
+    }
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+            }
+            out.push_str("\\N");
+        } else if ch == '\n' {
+            out.push_str("\\N");
+        } else {
+            out.push(ch);
+        }
+    }
+}
+
+#[inline]
+fn write_sanitized_csv_field_cached<'a>(out: &mut String, s: &'a str, last_clean: &mut &'a str) {
+    if s.is_empty() {
+        return;
+    }
+    if s == *last_clean {
+        out.push_str(s);
+        return;
+    }
+    if !has_csv_forbidden(s.as_bytes()) {
+        *last_clean = s;
+        out.push_str(s);
+        return;
+    }
+    for ch in s.chars() {
+        if !matches!(ch, ',' | '\r' | '\n') {
+            out.push(ch);
+        }
+    }
+}
+
 fn write_standard_event(out: &mut String, ev: &AssEvent) {
-    out.push_str(ev.kind.as_str());
-    out.push_str(": ");
-    write_i32_ascii(out, ev.layer);
-    out.push(',');
+    let mut s = "";
+    let mut n = "";
+    write_standard_event_cached(out, ev, &mut s, &mut n);
+}
+
+fn write_standard_event_cached<'a>(
+    out: &mut String,
+    ev: &'a AssEvent,
+    last_clean_style: &mut &'a str,
+    last_clean_name: &mut &'a str,
+) {
+    if ev.layer == 0 {
+        match ev.kind {
+            crate::model::EventKind::Dialogue => out.push_str("Dialogue: 0,"),
+            crate::model::EventKind::Comment => out.push_str("Comment: 0,"),
+        }
+    } else {
+        match ev.kind {
+            crate::model::EventKind::Dialogue => out.push_str("Dialogue: "),
+            crate::model::EventKind::Comment => out.push_str("Comment: "),
+        }
+        write_i32_ascii(out, ev.layer);
+        out.push(',');
+    }
     ev.start.write_ass(out);
     out.push(',');
     ev.end.write_ass(out);
     out.push(',');
-    out.push_str(&ev.style);
+    write_sanitized_csv_field_cached(out, &ev.style, last_clean_style);
     out.push(',');
-    out.push_str(&ev.name);
-    out.push(',');
-    write_i32_ascii(out, ev.margin_l);
-    out.push(',');
-    write_i32_ascii(out, ev.margin_r);
-    out.push(',');
-    write_i32_ascii(out, ev.margin_v);
-    out.push(',');
-    out.push_str(&ev.effect);
-    out.push(',');
-    out.push_str(&ev.text);
+    write_sanitized_csv_field_cached(out, &ev.name, last_clean_name);
+    if ev.margin_l == 0 && ev.margin_r == 0 && ev.margin_v == 0 && ev.effect.is_empty() {
+        out.push_str(",0,0,0,,");
+    } else {
+        out.push(',');
+        write_i32_ascii(out, ev.margin_l);
+        out.push(',');
+        write_i32_ascii(out, ev.margin_r);
+        out.push(',');
+        write_i32_ascii(out, ev.margin_v);
+        out.push(',');
+        write_sanitized_csv_field(out, &ev.effect);
+        out.push(',');
+    }
+    write_sanitized_event_text(out, &ev.text);
 }
 
 fn write_custom_event(out: &mut String, ev: &AssEvent, format: &[String]) {
@@ -350,8 +552,8 @@ fn write_custom_event(out: &mut String, ev: &AssEvent, format: &[String]) {
             }
             "start" => ev.start.write_ass(out),
             "end" => ev.end.write_ass(out),
-            "style" => out.push_str(&ev.style),
-            "name" | "actor" => out.push_str(&ev.name),
+            "style" => write_sanitized_csv_field(out, &ev.style),
+            "name" | "actor" => write_sanitized_csv_field(out, &ev.name),
             "marginl" => {
                 let _ = write!(out, "{}", ev.margin_l);
             }
@@ -361,8 +563,8 @@ fn write_custom_event(out: &mut String, ev: &AssEvent, format: &[String]) {
             "marginv" => {
                 let _ = write!(out, "{}", ev.margin_v);
             }
-            "effect" => out.push_str(&ev.effect),
-            "text" => out.push_str(&ev.text),
+            "effect" => write_sanitized_csv_field(out, &ev.effect),
+            "text" => write_sanitized_event_text(out, &ev.text),
             _ => {}
         }
     }

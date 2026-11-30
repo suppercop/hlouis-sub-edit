@@ -153,7 +153,7 @@ impl StyleDraft {
                 b: 0,
                 alpha: 0,
             }),
-            bold: style.bold() != 0,
+            bold: style.bold() < 0 || style.bold() >= 700,
             italic: style.italic() != 0,
             underline: style.underline() != 0,
             strike_out: style.strike_out() != 0,
@@ -178,7 +178,11 @@ impl StyleDraft {
     /// # Errors
     /// Returns [`StyleEditorError::EmptyName`] if `name` is empty after stripping commas/whitespace.
     pub fn validate_and_clamp(&mut self) -> Result<(), StyleEditorError> {
-        let cleaned = self.name.replace(',', "");
+        let cleaned: String = self
+            .name
+            .chars()
+            .filter(|&c| !matches!(c, ',' | '\r' | '\n' | '\\' | '}'))
+            .collect();
         cleaned.trim().clone_into(&mut self.name);
         if self.name.is_empty() {
             return Err(StyleEditorError::EmptyName);
@@ -186,15 +190,26 @@ impl StyleDraft {
         if self.fontname.trim().is_empty() {
             "Arial".clone_into(&mut self.fontname);
         } else {
-            self.fontname = self.fontname.replace(',', "");
+            self.fontname = self
+                .fontname
+                .chars()
+                .filter(|&c| !matches!(c, ',' | '\r' | '\n'))
+                .collect();
         }
-        self.fontsize = self.fontsize.clamp(1.0, 1000.0);
-        self.scale_x = self.scale_x.clamp(0.0, 10_000.0);
-        self.scale_y = self.scale_y.clamp(0.0, 10_000.0);
-        self.spacing = self.spacing.clamp(-1000.0, 1000.0);
-        self.angle = self.angle.clamp(-3600.0, 3600.0);
-        self.outline = self.outline.clamp(0.0, 500.0);
-        self.shadow = self.shadow.clamp(0.0, 500.0);
+        let clamp_f64 = |v: f64, lo: f64, hi: f64, fallback: f64| {
+            if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                fallback
+            }
+        };
+        self.fontsize = clamp_f64(self.fontsize, 1.0, 1000.0, 20.0);
+        self.scale_x = clamp_f64(self.scale_x, 0.0, 10_000.0, 100.0);
+        self.scale_y = clamp_f64(self.scale_y, 0.0, 10_000.0, 100.0);
+        self.spacing = clamp_f64(self.spacing, -1000.0, 1000.0, 0.0);
+        self.angle = clamp_f64(self.angle, -3600.0, 3600.0, 0.0);
+        self.outline = clamp_f64(self.outline, 0.0, 500.0, 2.0);
+        self.shadow = clamp_f64(self.shadow, 0.0, 500.0, 2.0);
         self.alignment = self.alignment.clamp(1, 9);
         self.margin_l = self.margin_l.clamp(0, 9999);
         self.margin_r = self.margin_r.clamp(0, 9999);
@@ -255,7 +270,12 @@ pub fn apply_style_edit(
         .ok_or_else(|| StyleEditorError::StyleNotFound(original_name.to_owned()))?;
 
     let renamed = draft.name != original_name;
-    if renamed && styles.iter().any(|s| s.name() == draft.name) {
+    if renamed
+        && styles
+            .iter()
+            .enumerate()
+            .any(|(i, s)| i != style_idx && s.name().eq_ignore_ascii_case(&draft.name))
+    {
         return Err(StyleEditorError::DuplicateName(draft.name.clone()));
     }
 
@@ -311,10 +331,13 @@ pub fn duplicate_style(
         .find(|s| s.name() == style_name)
         .ok_or_else(|| StyleEditorError::StyleNotFound(style_name.to_owned()))?;
 
-    let existing: HashSet<&str> = styles.iter().map(|s| s.name()).collect();
+    let existing: HashSet<String> = styles
+        .iter()
+        .map(|s| s.name().to_ascii_lowercase())
+        .collect();
     let mut candidate = format!("Copy of {style_name}");
     let mut n = 2usize;
-    while existing.contains(candidate.as_str()) {
+    while existing.contains(&candidate.to_ascii_lowercase()) {
         candidate = format!("Copy of {style_name} ({n})");
         n += 1;
     }
@@ -350,7 +373,16 @@ pub fn prepare_delete_style(
         .iter()
         .position(|s| s.name() == style_name)
         .ok_or_else(|| StyleEditorError::StyleNotFound(style_name.to_owned()))?;
-    let in_use = script.events().filter(|e| e.style() == style_name).count();
+    let target_key = style_name.trim_start_matches('*').to_ascii_lowercase();
+    let in_use = script
+        .events()
+        .filter(|e| {
+            e.style()
+                .trim_start_matches('*')
+                .eq_ignore_ascii_case(&target_key)
+                || event_text_uses_r_style(e.text(), &target_key)
+        })
+        .count();
     Ok(DeleteStylePlan {
         in_use_event_count: in_use,
         command: EditCommand::DeleteStyle {
@@ -358,6 +390,43 @@ pub fn prepare_delete_style(
             style: Box::new(styles[idx].clone()),
         },
     })
+}
+
+fn event_text_uses_r_style(text: &str, target_key_lower: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let Some(rel_open) = bytes[pos..].iter().position(|&b| b == b'{') else {
+            break;
+        };
+        let block_start = pos + rel_open + 1;
+        let Some(rel_close) = bytes[block_start..].iter().position(|&b| b == b'}') else {
+            break;
+        };
+        let block_end = block_start + rel_close;
+        let mut i = block_start;
+        while i + 2 <= block_end {
+            if bytes[i] == b'\\' && bytes[i + 1] == b'r' {
+                let start = i + 2;
+                let mut end = start;
+                while end < block_end && bytes[end] != b'\\' && bytes[end] != b')' {
+                    end += 1;
+                }
+                if end > start
+                    && text[start..end]
+                        .trim_start_matches('*')
+                        .eq_ignore_ascii_case(target_key_lower)
+                {
+                    return true;
+                }
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+        pos = block_end + 1;
+    }
+    false
 }
 
 /// Sorts `[V4+ Styles]` alphabetically (case-insensitive) as one atomic [`EditCommand::Batch`].

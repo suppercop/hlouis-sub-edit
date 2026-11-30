@@ -19,9 +19,9 @@ pub fn convert_time_ms(t_ms: i64, input: &Timecodes, output: &Timecodes) -> i64 
     let in_f1 = input.frame_to_time_ms(f.saturating_add(1), TimeType::Exact);
     let out_f0 = output.frame_to_time_ms(f, TimeType::Exact);
     let out_f1 = output.frame_to_time_ms(f.saturating_add(1), TimeType::Exact);
-    let in_dur = (in_f1 - in_f0).max(1);
-    let frac = ((clamped - in_f0) as f64) / (in_dur as f64);
-    out_f0 + (frac * ((out_f1 - out_f0) as f64)).round() as i64
+    let in_dur = in_f1.saturating_sub(in_f0).max(1);
+    let frac = (clamped.saturating_sub(in_f0) as f64) / (in_dur as f64);
+    out_f0.saturating_add((frac * (out_f1.saturating_sub(out_f0) as f64)).round() as i64)
 }
 
 /// Rewrites `\t`, `\move`, `\fad`, `\fade`, and `\k`/`\K`/`\kf`/`\ko`/`\kt` times inside `text`.
@@ -82,9 +82,11 @@ pub fn transform_text_time_tags(
                 j += 1;
             }
             let raw = &text[tag_start + 1..j];
+            let trimmed = raw.trim_end();
+            let trailing = &raw[trimmed.len()..];
 
             if let Some(replacement) = rewrite_single_tag(
-                raw,
+                trimmed,
                 old_start_ms,
                 old_end_ms,
                 exact_new_start,
@@ -97,6 +99,7 @@ pub fn transform_text_time_tags(
                 let buf = out.get_or_insert_with(|| String::with_capacity(text.len() + 16));
                 buf.push_str(&text[last_copied..tag_start]);
                 buf.push_str(&replacement);
+                buf.push_str(trailing);
                 last_copied = j;
             }
 
@@ -113,7 +116,7 @@ pub fn transform_text_time_tags(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn rewrite_single_tag(
     raw: &str,
     old_start_ms: i64,
@@ -130,8 +133,16 @@ fn rewrite_single_tag(
         let (a, b) = inner.split_once(',')?;
         let t1 = a.trim().parse::<i64>().ok()?;
         let t2 = b.trim().parse::<i64>().ok()?;
-        let nt1 = (convert_time_ms(old_start_ms + t1, input, output) - new_start_ms).max(0);
-        let nt2 = (new_end_ms - convert_time_ms((old_end_ms - t2).max(0), input, output)).max(0);
+        let nt1 = convert_time_ms(old_start_ms.saturating_add(t1), input, output)
+            .saturating_sub(new_start_ms)
+            .max(0);
+        let nt2 = new_end_ms
+            .saturating_sub(convert_time_ms(
+                old_end_ms.saturating_sub(t2).max(0),
+                input,
+                output,
+            ))
+            .max(0);
         return Some(format!("\\fad({nt1},{nt2})"));
     }
 
@@ -143,8 +154,11 @@ fn rewrite_single_tag(
             let t2 = parts[4].parse::<i64>().ok()?;
             let t3 = parts[5].parse::<i64>().ok()?;
             let t4 = parts[6].parse::<i64>().ok()?;
-            let map =
-                |t: i64| (convert_time_ms(old_start_ms + t, input, output) - new_start_ms).max(0);
+            let map = |t: i64| {
+                convert_time_ms(old_start_ms.saturating_add(t), input, output)
+                    .saturating_sub(new_start_ms)
+                    .max(0)
+            };
             return Some(format!(
                 "\\fade({},{},{},{},{},{},{})",
                 parts[0],
@@ -164,8 +178,12 @@ fn rewrite_single_tag(
         if parts.len() == 6 {
             let t1 = parts[4].parse::<i64>().ok()?;
             let t2 = parts[5].parse::<i64>().ok()?;
-            let nt1 = (convert_time_ms(old_start_ms + t1, input, output) - new_start_ms).max(0);
-            let nt2 = (convert_time_ms(old_start_ms + t2, input, output) - new_start_ms).max(0);
+            let nt1 = convert_time_ms(old_start_ms.saturating_add(t1), input, output)
+                .saturating_sub(new_start_ms)
+                .max(0);
+            let nt2 = convert_time_ms(old_start_ms.saturating_add(t2), input, output)
+                .saturating_sub(new_start_ms)
+                .max(0);
             return Some(format!(
                 "\\move({},{},{},{},{nt1},{nt2})",
                 parts[0], parts[1], parts[2], parts[3]
@@ -182,8 +200,12 @@ fn rewrite_single_tag(
                 parts[1].trim().parse::<i64>(),
             )
         {
-            let nt1 = (convert_time_ms(old_start_ms + t1, input, output) - new_start_ms).max(0);
-            let nt2 = (convert_time_ms(old_start_ms + t2, input, output) - new_start_ms).max(0);
+            let nt1 = convert_time_ms(old_start_ms.saturating_add(t1), input, output)
+                .saturating_sub(new_start_ms)
+                .max(0);
+            let nt2 = convert_time_ms(old_start_ms.saturating_add(t2), input, output)
+                .saturating_sub(new_start_ms)
+                .max(0);
             let mut s = String::with_capacity(raw.len() + 8);
             let _ = write!(s, "\\t({nt1},{nt2},{}", parts[2]);
             if parts.len() == 4 {
@@ -202,19 +224,25 @@ fn rewrite_single_tag(
             && val_str.as_bytes()[0].is_ascii_digit()
             && let Ok(cs) = val_str.trim().parse::<i64>()
         {
+            let cs_ms = cs.saturating_mul(10);
             if prefix == "kt" {
-                let nt =
-                    (convert_time_ms(old_start_ms + cs * 10, input, output) - new_start_ms).max(0);
-                let ncs = (nt + 5) / 10;
-                *kara_old_ms = old_start_ms + cs * 10;
-                *kara_new_ms = new_start_ms + ncs * 10;
+                let nt = convert_time_ms(old_start_ms.saturating_add(cs_ms), input, output)
+                    .saturating_sub(new_start_ms)
+                    .max(0);
+                let ncs = nt.saturating_add(5) / 10;
+                *kara_old_ms = old_start_ms.saturating_add(cs_ms);
+                *kara_new_ms = new_start_ms.saturating_add(ncs.saturating_mul(10));
                 return Some(format!("\\kt{ncs}"));
             }
-            let next_old = *kara_old_ms + cs * 10;
+            let next_old = kara_old_ms.saturating_add(cs_ms);
             let next_new = convert_time_ms(next_old, input, output);
-            let dur_cs = ((next_new - *kara_new_ms).max(0) + 5) / 10;
+            let dur_cs = next_new
+                .saturating_sub(*kara_new_ms)
+                .max(0)
+                .saturating_add(5)
+                / 10;
             *kara_old_ms = next_old;
-            *kara_new_ms += dur_cs * 10;
+            *kara_new_ms = kara_new_ms.saturating_add(dur_cs.saturating_mul(10));
             return Some(format!("\\{prefix}{dur_cs}"));
         }
     }

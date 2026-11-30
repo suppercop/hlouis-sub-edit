@@ -1,0 +1,358 @@
+use super::{
+    ColorImage, ColorLut, RealtimeSpectrumRenderer, SpectrumViewportSpec, TextureCacheKey,
+    TilePcmReader,
+};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+
+pub(super) struct Job {
+    pub key: TextureCacheKey,
+    pub spec: SpectrumViewportSpec,
+    pub reader: TilePcmReader,
+    pub lut: ColorLut,
+    pub calibrate: bool,
+}
+
+pub(super) struct SpectrumResult {
+    pub image: ColorImage,
+    pub current: bool,
+}
+
+struct Connection {
+    tx: Sender<(u64, Job)>,
+    rx: Receiver<(u64, TextureCacheKey, ColorImage)>,
+}
+
+/// One in-flight viewport is enough. Intermediate decode updates and scroll positions coalesce.
+#[derive(Default)]
+pub(super) struct SpectrumWorker {
+    connection: Option<Connection>,
+    pending: bool,
+    revision: u64,
+    displayed: Option<TextureCacheKey>,
+    failed: bool,
+}
+
+impl SpectrumWorker {
+    pub fn invalidate(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn forget_displayed(&mut self) {
+        self.displayed = None;
+    }
+
+    pub fn available(&self) -> bool {
+        !self.failed
+    }
+
+    pub fn displays(&self, key: TextureCacheKey) -> bool {
+        self.displayed == Some(key)
+    }
+
+    pub fn busy(&self) -> bool {
+        self.pending
+    }
+
+    pub fn poll(&mut self, key: TextureCacheKey) -> Option<SpectrumResult> {
+        match self.connection.as_ref()?.rx.try_recv() {
+            Ok((revision, rendered_key, image)) => {
+                self.pending = false;
+                if key != rendered_key {
+                    return None;
+                }
+                self.displayed = Some(key);
+                Some(SpectrumResult {
+                    image,
+                    current: revision == self.revision,
+                })
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.pending = false;
+                self.connection = None;
+                self.failed = true;
+                None
+            }
+        }
+    }
+
+    pub fn request(&mut self, job: Job, ctx: &egui::Context) {
+        if self.failed
+            || job.spec.width_px == 0
+            || job.spec.height_px == 0
+            || job.spec.width_px.checked_mul(job.spec.height_px).is_none()
+        {
+            return;
+        }
+        if self.connection.is_none() {
+            let (tx, jobs) = mpsc::channel();
+            let (results, rx) = mpsc::channel();
+            let worker_ctx = ctx.clone();
+            if std::thread::Builder::new()
+                .name("hlouis-spectrum-viewport".into())
+                .spawn(move || run(&jobs, &results, &worker_ctx))
+                .is_err()
+            {
+                self.failed = true;
+                ctx.request_repaint();
+                return;
+            }
+            self.connection = Some(Connection { tx, rx });
+        }
+        self.pending = self
+            .connection
+            .as_ref()
+            .is_some_and(|connection| connection.tx.send((self.revision, job)).is_ok());
+        if !self.pending {
+            self.connection = None;
+            self.failed = true;
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn run(
+    jobs: &Receiver<(u64, Job)>,
+    results: &Sender<(u64, TextureCacheKey, ColorImage)>,
+    ctx: &egui::Context,
+) {
+    let mut renderer = RealtimeSpectrumRenderer::new(512);
+    let mut pixels = Vec::new();
+    let mut pcm = Vec::new();
+    while let Ok((revision, job)) = jobs.recv() {
+        let _trace = perf_metrics::frame_trace::span("worker.spectrum_fft");
+        let spec = job.spec;
+        let Some(pixel_count) = spec.width_px.checked_mul(spec.height_px) else {
+            continue;
+        };
+        if pixel_count == 0 {
+            continue;
+        }
+        // Always fill with the background color so an early return in `render_columns_range_with`
+        // (e.g. `sample_rate == 0`) can never expose stale pixels from a previous job.
+        pixels.clear();
+        pixels.resize(pixel_count, job.lut.normal[0]);
+        if job.calibrate {
+            renderer.reset_calibration();
+        }
+        pcm.clear();
+        let mut pcm_start = 0usize;
+        renderer.render_columns_range_with(
+            spec,
+            0..spec.width_px,
+            &job.lut,
+            |sample, count, out| {
+                // Reuse overlapping FFT windows inside a job. A fresh job rereads PCM
+                // so an Exact block can replace a previous Provisional or empty block.
+                if sample < pcm_start
+                    || sample.saturating_add(count) > pcm_start.saturating_add(pcm.len())
+                {
+                    pcm_start = sample;
+                    (job.reader)(sample, count.max(8_192), &mut pcm);
+                }
+                let offset = sample - pcm_start;
+                let end = offset.saturating_add(count).min(pcm.len());
+                out.clear();
+                out.extend_from_slice(&pcm[offset..end]);
+            },
+            &mut pixels,
+        );
+        let image = ColorImage::new(
+            [spec.width_px, spec.height_px],
+            pixels
+                .iter()
+                .map(|c| egui::Color32::from_rgb(c.r, c.g, c.b))
+                .collect(),
+        );
+        if results.send((revision, job.key, image)).is_err() {
+            return;
+        }
+        ctx.request_repaint();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{SpectrumColorScheme, SpectrumFreqScale};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn dummy_key(width_px: usize, height_px: usize, sample_rate: u32) -> TextureCacheKey {
+        TextureCacheKey {
+            start_ms: 0,
+            end_ms: 1_000,
+            width_px,
+            height_px,
+            sample_rate,
+            spectrum_mode: true,
+            freq_scale: SpectrumFreqScale::Linear,
+            v_zoom_bits: 1.0_f32.to_bits(),
+            ms_per_px_bits: 10.0_f64.to_bits(),
+            palette_rev: 1,
+        }
+    }
+
+    fn dummy_lut() -> ColorLut {
+        let palette = theme::palette(theme::ThemeSpec::Dark);
+        ColorLut::build(SpectrumColorScheme::ThemePalette, &palette)
+    }
+
+    fn wait_result(worker: &mut SpectrumWorker, key: TextureCacheKey) -> Option<SpectrumResult> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if let Some(res) = worker.poll(key) {
+                return Some(res);
+            }
+            if !worker.busy() {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        None
+    }
+
+    #[test]
+    fn zero_width_and_overflow_jobs_are_ignored_without_panicking() {
+        let ctx = egui::Context::default();
+        let mut worker = SpectrumWorker::default();
+        let reader: TilePcmReader = Arc::new(|_, count, out| {
+            out.clear();
+            out.resize(count, 0);
+        });
+        let zero_spec = SpectrumViewportSpec {
+            width_px: 0,
+            height_px: 16,
+            start_ms: 0,
+            end_ms: 1_000,
+            sample_rate: 48_000,
+            v_zoom: 1.0,
+            freq_scale: SpectrumFreqScale::Linear,
+        };
+        worker.request(
+            Job {
+                key: dummy_key(0, 16, 48_000),
+                spec: zero_spec,
+                reader: Arc::clone(&reader),
+                lut: dummy_lut(),
+                calibrate: true,
+            },
+            &ctx,
+        );
+        assert!(!worker.busy());
+        assert!(worker.available());
+
+        let overflow_spec = SpectrumViewportSpec {
+            width_px: usize::MAX,
+            height_px: 2,
+            ..zero_spec
+        };
+        worker.request(
+            Job {
+                key: dummy_key(usize::MAX, 2, 48_000),
+                spec: overflow_spec,
+                reader,
+                lut: dummy_lut(),
+                calibrate: true,
+            },
+            &ctx,
+        );
+        assert!(!worker.busy());
+        assert!(worker.available());
+    }
+
+    #[test]
+    fn worker_panic_marks_failed_instead_of_respawn_loop() {
+        let ctx = egui::Context::default();
+        let mut worker = SpectrumWorker::default();
+        let panicking_reader: TilePcmReader = Arc::new(|_, _, _| {
+            panic!("simulated reader failure");
+        });
+        let key = dummy_key(16, 16, 48_000);
+        let spec = SpectrumViewportSpec {
+            width_px: 16,
+            height_px: 16,
+            start_ms: 0,
+            end_ms: 1_000,
+            sample_rate: 48_000,
+            v_zoom: 1.0,
+            freq_scale: SpectrumFreqScale::Linear,
+        };
+        worker.request(
+            Job {
+                key,
+                spec,
+                reader: panicking_reader,
+                lut: dummy_lut(),
+                calibrate: true,
+            },
+            &ctx,
+        );
+        assert!(wait_result(&mut worker, key).is_none());
+        assert!(!worker.available());
+        assert!(!worker.busy());
+    }
+
+    #[test]
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_precision_loss
+    )]
+    fn zero_sample_rate_job_clears_previous_pixels() {
+        let ctx = egui::Context::default();
+        let mut worker = SpectrumWorker::default();
+        let lut = dummy_lut();
+        let bg = egui::Color32::from_rgb(lut.normal[0].r, lut.normal[0].g, lut.normal[0].b);
+        // Broadband multi-tone signal so all frequency rows light up above background.
+        let loud_reader: TilePcmReader = Arc::new(|start, count, out| {
+            out.clear();
+            out.extend((0..count).map(|i| {
+                ((start + i).wrapping_mul(1_103_515_245).wrapping_add(12_345) >> 16) as i16
+            }));
+        });
+        let key1 = dummy_key(16, 64, 48_000);
+        worker.request(
+            Job {
+                key: key1,
+                spec: SpectrumViewportSpec {
+                    width_px: 16,
+                    height_px: 64,
+                    start_ms: 0,
+                    end_ms: 1_000,
+                    sample_rate: 48_000,
+                    v_zoom: 1.4,
+                    freq_scale: SpectrumFreqScale::Linear,
+                },
+                reader: Arc::clone(&loud_reader),
+                lut: lut.clone(),
+                calibrate: true,
+            },
+            &ctx,
+        );
+        let res1 = wait_result(&mut worker, key1).expect("job 1 result");
+        assert!(res1.image.pixels.iter().any(|&p| p != bg));
+
+        let key2 = dummy_key(16, 64, 0);
+        worker.request(
+            Job {
+                key: key2,
+                spec: SpectrumViewportSpec {
+                    width_px: 16,
+                    height_px: 64,
+                    start_ms: 0,
+                    end_ms: 1_000,
+                    sample_rate: 0,
+                    v_zoom: 1.4,
+                    freq_scale: SpectrumFreqScale::Linear,
+                },
+                reader: loud_reader,
+                lut,
+                calibrate: false,
+            },
+            &ctx,
+        );
+        let res2 = wait_result(&mut worker, key2).expect("job 2 result");
+        assert!(res2.image.pixels.iter().all(|&p| p == bg));
+    }
+}

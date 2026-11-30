@@ -8,7 +8,7 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use ass_core::{AssEvent, EventEntry, EventKind, ScriptFile, serialize_ass};
+use ass_core::{AssEvent, EventKind, ScriptFile, serialize_ass};
 use keyframes::{TimeType, Timecodes};
 use render::AssSubRenderer;
 use std::fmt;
@@ -230,8 +230,8 @@ pub fn check_script(
         result.last_frame = Some(last);
 
         if let Some(sec) = base.events_section_mut() {
-            sec.entries.clear();
-            sec.entries.push(EventEntry::Event(ev.clone()));
+            sec.clear();
+            sec.push_event(ev.clone());
         }
         renderer.load_ass_memory(&serialize_ass(&base))?;
         let mut present = |frame: u32| -> Result<bool, FrameCheckError> {

@@ -46,19 +46,30 @@ fn hot_path_zero_alloc() {
     );
 }
 
+fn measure_min_ns(mut f: impl FnMut()) -> u128 {
+    f();
+    (0..5)
+        .map(|_| {
+            let t = Instant::now();
+            f();
+            t.elapsed().as_nanos().max(1)
+        })
+        .min()
+        .unwrap_or(1)
+}
+
 fn scaling_n_vs_2n() {
     let mut models = DialogsState::default();
-    let t1 = Instant::now();
-    for i in 1..=10_000u32 {
-        let _ = std::hint::black_box(models.shift_times.set_time_cs(i));
-    }
-    let d1 = t1.elapsed().as_nanos().max(1);
-
-    let t2 = Instant::now();
-    for i in 1..=20_000u32 {
-        let _ = std::hint::black_box(models.shift_times.set_time_cs(i));
-    }
-    let d2 = t2.elapsed().as_nanos().max(1);
+    let d1 = measure_min_ns(|| {
+        for i in 1..=10_000u32 {
+            let _ = std::hint::black_box(models.shift_times.set_time_cs(i));
+        }
+    });
+    let d2 = measure_min_ns(|| {
+        for i in 1..=20_000u32 {
+            let _ = std::hint::black_box(models.shift_times.set_time_cs(i));
+        }
+    });
 
     assert!(d2 <= d1 * 4, "expected O(n) scaling: n={d1}ns, 2n={d2}ns");
 }

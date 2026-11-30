@@ -7,6 +7,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod charset;
+pub mod extradata;
 pub mod history;
 pub mod model;
 pub mod parser;
@@ -18,7 +19,13 @@ pub mod time;
 use thiserror::Error;
 
 pub use charset::{DetectedEncoding, decode_bytes};
-pub use history::{DEFAULT_MAX_HISTORY_BYTES, EditCommand, EventTimeChange, UndoHistory};
+pub use extradata::{
+    EXTRADATA_HEADER, ExtradataEntry, FOLD_DATA_KEY, FoldRange, extract_folds, parse_extradata,
+    write_folds,
+};
+pub use history::{
+    DEFAULT_MAX_HISTORY_BYTES, DEFAULT_MIN_HISTORY_STEPS, EditCommand, EventTimeChange, UndoHistory,
+};
 pub use model::{
     AssEvent, AssStyle, EventEntry, EventKind, EventsSection, KeyValueEntry, KeyValueSection,
     LineEnding, RawSection, ScriptFile, Section, StyleEntry, StylesSection,

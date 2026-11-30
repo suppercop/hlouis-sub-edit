@@ -9,7 +9,8 @@ use std::sync::Arc;
 /// Creates [`NativeVideo`] / [`NativeAudio`] providers.
 #[derive(Default)]
 pub struct NativeFactory {
-    last_gate: Option<(PathBuf, Arc<AudioGate>)>,
+    index_preferences: Option<(bool, u64)>,
+    gpu: Option<egui_wgpu::RenderState>,
 }
 
 impl NativeFactory {
@@ -18,9 +19,27 @@ impl NativeFactory {
     pub fn new() -> Self {
         Self::default()
     }
+
+    pub(crate) fn with_gpu(gpu: Option<egui_wgpu::RenderState>) -> Self {
+        let gpu = gpu.filter(|state| {
+            state
+                .adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(egui_wgpu::wgpu::DownlevelFlags::COMPUTE_SHADERS)
+        });
+        Self {
+            gpu,
+            ..Self::default()
+        }
+    }
 }
 
 impl MediaFactory for NativeFactory {
+    fn set_video_index_preferences(&mut self, preindex: bool, max_mb: u64) {
+        self.index_preferences = Some((preindex, max_mb));
+    }
+
     fn open_video(
         &mut self,
         path: &Path,
@@ -28,8 +47,15 @@ impl MediaFactory for NativeFactory {
         ass_text: String,
     ) -> Result<Box<dyn VideoProvider>, String> {
         let gate = Arc::new(AudioGate::default());
-        let video = NativeVideo::open(path, ctx, ass_text, Arc::clone(&gate))?;
-        self.last_gate = Some((path.to_path_buf(), gate));
+        let video = NativeVideo::open_with_gpu(
+            path,
+            ctx,
+            ass_text,
+            Arc::clone(&gate),
+            self.gpu.clone(),
+            true,
+            self.index_preferences.unwrap_or((false, 2_048)),
+        )?;
         Ok(Box::new(video))
     }
 
@@ -38,12 +64,7 @@ impl MediaFactory for NativeFactory {
         path: &Path,
         ctx: &egui::Context,
     ) -> Result<Box<dyn AudioProvider>, String> {
-        let gate = self
-            .last_gate
-            .as_ref()
-            .filter(|(p, _)| p == path)
-            .map(|(_, g)| Arc::clone(g));
-        Ok(Box::new(NativeAudio::open(path, ctx, gate)?))
+        Ok(Box::new(NativeAudio::stream(path, ctx)?))
     }
 }
 
@@ -61,7 +82,7 @@ impl FileDialogs for NativeFileDialogs {
             PickKind::Video => d.set_title("Open video").add_filter(
                 "Video",
                 &[
-                    "mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "wmv",
+                    "mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "vob", "wmv",
                 ],
             ),
             PickKind::Audio => d.set_title("Open audio").add_filter(

@@ -65,6 +65,7 @@ pub struct VectorClipPath {
 impl VectorClipPath {
     /// Parses an ASS vector drawing payload (the interior of `\clip(...)` or `\iclip(...)`).
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn parse(payload: &str, inverted: bool) -> Self {
         let trimmed = payload.trim();
         let (scale, body) = if let Some((first, rest)) = trimmed.split_once(',') {
@@ -106,6 +107,9 @@ impl VectorClipPath {
             let Ok(y) = y_tok.parse::<f64>() else {
                 continue;
             };
+            if !x.is_finite() || !y.is_finite() {
+                continue;
+            }
 
             match cmd {
                 'm' | 'n' => {
@@ -216,11 +220,18 @@ impl VectorClipPath {
     /// Appends a cubic bezier segment from the previous vertex to `end_pos` with 1/3 & 2/3
     /// default control handles (matching Aegisub's Bicubic tool).
     pub fn append_bicubic(&mut self, end_pos: Vec2) {
-        let Some(prev) = self.vertices.last().map(|v| v.pos) else {
+        let Some(prev) = self
+            .vertices
+            .iter()
+            .rev()
+            .find(|v| v.kind != VectorVertexKind::SplineClose)
+            .map(|v| v.pos)
+        else {
             self.vertices.push(VectorVertex {
                 kind: VectorVertexKind::Move,
                 pos: end_pos,
             });
+            self.raw_original = None;
             return;
         };
         let c1 = Vec2::new(
@@ -418,22 +429,76 @@ impl VectorClipPath {
         }
         let mut best_i = None;
         let mut best_d2 = f64::INFINITY;
+        let mut best_t = 0.5f64;
         for i in 1..self.vertices.len() {
-            if matches!(
-                self.vertices[i].kind,
-                VectorVertexKind::BezierCtrl1 | VectorVertexKind::BezierCtrl2
-            ) {
-                continue;
-            }
-            let a = self.vertices[i - 1].pos;
-            let b = self.vertices[i].pos;
-            let d2 = point_to_segment_dist_sq(pos, a, b);
-            if d2 < best_d2 {
-                best_d2 = d2;
-                best_i = Some(i);
+            match self.vertices[i].kind {
+                VectorVertexKind::Move
+                | VectorVertexKind::SplineClose
+                | VectorVertexKind::BezierCtrl1
+                | VectorVertexKind::BezierCtrl2 => {}
+                VectorVertexKind::BezierEnd
+                    if i >= 3
+                        && self.vertices[i - 1].kind == VectorVertexKind::BezierCtrl2
+                        && self.vertices[i - 2].kind == VectorVertexKind::BezierCtrl1 =>
+                {
+                    let (d2, t) = nearest_on_cubic_bezier(
+                        pos,
+                        self.vertices[i - 3].pos,
+                        self.vertices[i - 2].pos,
+                        self.vertices[i - 1].pos,
+                        self.vertices[i].pos,
+                    );
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_i = Some(i);
+                        best_t = t;
+                    }
+                }
+                _ => {
+                    let a = self.vertices[i - 1].pos;
+                    let b = self.vertices[i].pos;
+                    let d2 = point_to_segment_dist_sq(pos, a, b);
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_i = Some(i);
+                    }
+                }
             }
         }
         if let Some(idx) = best_i {
+            if self.vertices[idx].kind == VectorVertexKind::BezierEnd
+                && idx >= 3
+                && self.vertices[idx - 1].kind == VectorVertexKind::BezierCtrl2
+                && self.vertices[idx - 2].kind == VectorVertexKind::BezierCtrl1
+            {
+                // Split cubic Bezier via de Casteljau so both halves stay valid 3-vertex triplets.
+                let p0 = self.vertices[idx - 3].pos;
+                let p1 = self.vertices[idx - 2].pos;
+                let p2 = self.vertices[idx - 1].pos;
+                let p3 = self.vertices[idx].pos;
+                let (q1, q2, m, r1, r2) = split_cubic_bezier(p0, p1, p2, p3, best_t);
+                self.vertices[idx - 2].pos = q1;
+                self.vertices[idx - 1].pos = q2;
+                self.vertices.splice(
+                    idx..idx,
+                    [
+                        VectorVertex {
+                            kind: VectorVertexKind::BezierEnd,
+                            pos: m,
+                        },
+                        VectorVertex {
+                            kind: VectorVertexKind::BezierCtrl1,
+                            pos: r1,
+                        },
+                        VectorVertex {
+                            kind: VectorVertexKind::BezierCtrl2,
+                            pos: r2,
+                        },
+                    ],
+                );
+                self.raw_original = None;
+                return Some(idx);
+            }
             self.vertices.insert(
                 idx,
                 VectorVertex {
@@ -464,6 +529,17 @@ impl VectorClipPath {
             VectorVertexKind::BezierCtrl1 | VectorVertexKind::BezierCtrl2 => false,
             _ => {
                 self.vertices.remove(index);
+                // If removal orphaned a following Bezier triplet (`Ctrl1, Ctrl2, End`), collapse
+                // the control handles so `BezierEnd` becomes a valid `Move`/`Line` anchor.
+                if self.vertices.get(index).map(|v| v.kind) == Some(VectorVertexKind::BezierCtrl1)
+                    && self.vertices.get(index + 1).map(|v| v.kind)
+                        == Some(VectorVertexKind::BezierCtrl2)
+                    && self.vertices.get(index + 2).map(|v| v.kind)
+                        == Some(VectorVertexKind::BezierEnd)
+                {
+                    self.vertices[index + 2].kind = VectorVertexKind::Line;
+                    self.vertices.drain(index..index + 2);
+                }
                 if index == 0 && !self.vertices.is_empty() {
                     self.vertices[0].kind = VectorVertexKind::Move;
                 }
@@ -664,6 +740,43 @@ fn round_i32(v: f64) -> i32 {
         return t;
     }
     v.round() as i32
+}
+
+#[inline]
+fn lerp_vec2(a: Vec2, b: Vec2, t: f64) -> Vec2 {
+    Vec2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
+}
+
+fn split_cubic_bezier(
+    p0: Vec2,
+    p1: Vec2,
+    p2: Vec2,
+    p3: Vec2,
+    t: f64,
+) -> (Vec2, Vec2, Vec2, Vec2, Vec2) {
+    let q1 = lerp_vec2(p0, p1, t);
+    let p12 = lerp_vec2(p1, p2, t);
+    let r2 = lerp_vec2(p2, p3, t);
+    let q2 = lerp_vec2(q1, p12, t);
+    let r1 = lerp_vec2(p12, r2, t);
+    let m = lerp_vec2(q2, r1, t);
+    (q1, q2, m, r1, r2)
+}
+
+fn nearest_on_cubic_bezier(p: Vec2, p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2) -> (f64, f64) {
+    const STEPS: usize = 16;
+    let mut best_d2 = f64::INFINITY;
+    let mut best_t = 0.5;
+    for s in 1..STEPS {
+        let t = (s as f64) / (STEPS as f64);
+        let (_, _, pt, _, _) = split_cubic_bezier(p0, p1, p2, p3, t);
+        let d2 = p.dist_sq(pt);
+        if d2 < best_d2 {
+            best_d2 = d2;
+            best_t = t;
+        }
+    }
+    (best_d2, best_t)
 }
 
 fn point_to_segment_dist_sq(p: Vec2, a: Vec2, b: Vec2) -> f64 {

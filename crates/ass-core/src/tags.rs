@@ -244,16 +244,27 @@ fn parse_plain_segment(segment: &str, blocks: &mut Vec<TextBlock>) {
     }
 }
 
+const MAX_TRANSFORM_DEPTH: usize = 32;
+
 fn parse_override_block(
     text: &str,
     i: usize,
     drawing_level: &mut u32,
 ) -> (Vec<OverrideItem>, usize, bool) {
+    parse_override_block_depth(text, i, drawing_level, 0)
+}
+
+fn parse_override_block_depth(
+    text: &str,
+    i: usize,
+    drawing_level: &mut u32,
+    depth: usize,
+) -> (Vec<OverrideItem>, usize, bool) {
     let mut items = Vec::new();
     let (next, closed) = scan_override_block(text, i, |raw| match raw {
         RawOverrideItem::Comment(c) => items.push(OverrideItem::Comment(c.to_owned())),
         RawOverrideItem::Tag { name, raw_args } => {
-            let args = parse_tag_args(name, raw_args);
+            let args = parse_tag_args_depth(name, raw_args, depth);
             if let TagArgs::DrawingMode(lvl) = args {
                 *drawing_level = lvl;
             }
@@ -355,6 +366,10 @@ pub fn parse_karaoke_tag(name: &str, raw_args: &str) -> Option<(KaraokeKind, i64
 /// Parses the structured arguments of tag `name` from its exact `raw_args` text.
 #[must_use]
 pub fn parse_tag_args(name: &str, raw_args: &str) -> TagArgs {
+    parse_tag_args_depth(name, raw_args, 0)
+}
+
+fn parse_tag_args_depth(name: &str, raw_args: &str, depth: usize) -> TagArgs {
     match name {
         "pos" | "org" => {
             if let Some(nums) = parse_paren_f64_list(raw_args)
@@ -417,8 +432,10 @@ pub fn parse_tag_args(name: &str, raw_args: &str) -> TagArgs {
             }
         }
         "t" => {
-            if let Some(inner) = strip_outer_parens(raw_args) {
-                return parse_transform_args(inner);
+            if depth < MAX_TRANSFORM_DEPTH
+                && let Some(inner) = strip_outer_parens(raw_args)
+            {
+                return parse_transform_args(inner, depth + 1);
             }
         }
         "k" | "kf" | "K" | "ko" | "kt" => {
@@ -475,7 +492,7 @@ fn parse_clip_args(inverted: bool, raw_args: &str) -> Option<TagArgs> {
     })
 }
 
-fn parse_transform_args(inner: &str) -> TagArgs {
+fn parse_transform_args(inner: &str, rec_depth: usize) -> TagArgs {
     let mut parts = Vec::new();
     let mut depth: u32 = 0;
     let mut start = 0usize;
@@ -511,7 +528,7 @@ fn parse_transform_args(inner: &str) -> TagArgs {
     };
 
     let mut dummy_level = 0u32;
-    let (items, _, _) = parse_override_block(tags_str, 0, &mut dummy_level);
+    let (items, _, _) = parse_override_block_depth(tags_str, 0, &mut dummy_level, rec_depth);
     TagArgs::Transform {
         t1,
         t2,

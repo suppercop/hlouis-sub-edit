@@ -109,6 +109,7 @@ pub fn parse_srt(input: &str) -> ParseOutcome<ScriptFile> {
         let joined = text_lines.join(r"\N");
         let ass_text = srt_html_to_ass(&joined);
         events.push(EventEntry::Event(AssEvent {
+            stable_id: crate::model::next_event_id(),
             kind: EventKind::Dialogue,
             layer: 0,
             start,
@@ -125,7 +126,7 @@ pub fn parse_srt(input: &str) -> ParseOutcome<ScriptFile> {
     }
 
     let events_sec = script.ensure_events_section_mut();
-    events_sec.entries = events;
+    events_sec.set_entries(events);
 
     ParseOutcome {
         value: script,
@@ -213,7 +214,18 @@ fn srt_html_to_ass(input: &str) -> String {
 
 fn extract_font_color_bgr(tag_content: &str) -> Option<String> {
     let lower = tag_content.to_ascii_lowercase();
-    let idx = lower.find("color")?;
+    let bytes = lower.as_bytes();
+    let mut search_from = 0usize;
+    let idx = loop {
+        let rel = lower[search_from..].find("color")?;
+        let pos = search_from + rel;
+        let preceded_by_ws = pos == 0 || bytes[pos - 1].is_ascii_whitespace();
+        let followed_by_eq = tag_content[pos + 5..].trim_start().starts_with('=');
+        if preceded_by_ws && followed_by_eq {
+            break pos;
+        }
+        search_from = pos + 5;
+    };
     let after = tag_content[idx + 5..].trim_start();
     let after_eq = after.strip_prefix('=')?.trim_start();
     let val = if let Some(quoted) = after_eq.strip_prefix('"') {

@@ -17,7 +17,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use ass_core::{
-    AssError, AssTime, DEFAULT_MAX_HISTORY_BYTES, EditCommand, ScriptFile, UndoHistory, parse_ass,
+    AssError, AssTime, DEFAULT_MAX_HISTORY_BYTES, EditCommand, ScriptFile, UndoHistory,
     serialize_ass_bytes,
 };
 use autosave::{AutosaveError, write_atomic};
@@ -151,6 +151,8 @@ pub struct DocumentController {
     // amend-while-typing fields on the same cache lines.
     non_text_revision: u32,
     saved_commit_id: u64,
+    saved_undo_depth: Option<usize>,
+    undo_min_steps: usize,
     // Pre-allocated amend buffers for 0-allocation keystroke merging while typing.
     amend_state: Option<ActiveAmend>,
     amend_desc: String,
@@ -174,6 +176,7 @@ impl DocumentController {
             .map_or(0, ass_core::EventsSection::event_count);
         let active_line = if count > 0 { Some(0) } else { None };
         let selection = if count > 0 { vec![0] } else { Vec::new() };
+        let has_bom = script.has_bom;
         Self {
             script,
             undo: UndoHistory::new(DEFAULT_MAX_HISTORY_BYTES),
@@ -185,11 +188,13 @@ impl DocumentController {
             autosave_dirty: false,
             path: None,
             encoding: "UTF-8".to_owned(),
-            has_bom: true,
+            has_bom,
             last_disk_stamp: None,
             commit_id: 0,
             non_text_revision: 0,
             saved_commit_id: 0,
+            saved_undo_depth: Some(0),
+            undo_min_steps: 1,
             amend_state: None,
             amend_desc: String::with_capacity(64),
             amend_orig_text: String::with_capacity(512),
@@ -204,12 +209,11 @@ impl DocumentController {
     /// Returns [`DocumentError::Io`] if reading the file fails.
     pub fn open_file(path: &Path) -> Result<Self, DocumentError> {
         let bytes = fs::read(path)?;
-        let has_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
-        let text = String::from_utf8_lossy(&bytes);
-        let parsed = parse_ass(&text).value;
-        let mut ctrl = Self::new(parsed);
+        let (outcome, enc) = ass_core::parse_ass_bytes(&bytes);
+        let mut ctrl = Self::new(outcome.value);
         ctrl.path = Some(path.to_path_buf());
-        ctrl.has_bom = has_bom;
+        enc.name.clone_into(&mut ctrl.encoding);
+        ctrl.has_bom = enc.has_bom;
         ctrl.last_disk_stamp = DiskStamp::from_path(path).ok();
         Ok(ctrl)
     }
@@ -249,6 +253,19 @@ impl DocumentController {
     #[must_use]
     pub fn active_line(&self) -> Option<usize> {
         self.active_line
+    }
+
+    /// Returns `(event_index, effective_text)` if an un-flushed [`Self::amend_text`] is active.
+    #[inline]
+    #[must_use]
+    pub fn amended_text_line(&self) -> Option<(usize, &str)> {
+        match self.amend_state {
+            Some(ActiveAmend {
+                field: AmendField::Text(index),
+                ..
+            }) => Some((index, self.amend_cur_text.as_str())),
+            _ => None,
+        }
     }
 
     /// Returns the sorted selection slice.
@@ -362,6 +379,55 @@ impl DocumentController {
 
     /// Whether an undo step is available.
     #[inline]
+    /// Updates the undo history byte cap while always preserving at least `min_steps` entries.
+    pub fn set_undo_budget(&mut self, max_bytes: usize, min_steps: usize) {
+        self.undo_min_steps = min_steps.max(1);
+        let prev_len = self.undo.undo_len();
+        self.undo.set_budget(max_bytes, min_steps);
+        let new_len = self.undo.undo_len();
+        let evicted = prev_len.saturating_sub(new_len);
+        if evicted > 0 {
+            self.saved_undo_depth = self.saved_undo_depth.and_then(|d| d.checked_sub(evicted));
+        }
+        let excess = self.undo_descs.len().saturating_sub(new_len);
+        if excess > 0 {
+            self.undo_descs.drain(..excess);
+        }
+    }
+
+    /// Approximate tracked memory usage of the undo + redo stacks in bytes.
+    #[must_use]
+    pub const fn undo_used_bytes(&self) -> usize {
+        self.undo.used_bytes()
+    }
+
+    /// Configured undo memory cap in bytes.
+    #[must_use]
+    pub const fn undo_max_bytes(&self) -> usize {
+        self.undo.max_bytes()
+    }
+
+    /// Persists Aegisub-compatible `_aegi_folddata` folds into `[Aegisub Extradata]` and event
+    /// `{=<id>}` prefixes on the live script, marking the document modified.
+    pub fn sync_folds_to_script(&mut self, folds: &[ass_core::FoldRange]) {
+        let _ = self.flush_amend();
+        ass_core::write_folds(&mut self.script, folds);
+        self.dirty = true;
+        self.autosave_dirty = true;
+        self.saved_undo_depth = None;
+        self.commit_id = self.commit_id.wrapping_add(1);
+        self.non_text_revision = self.non_text_revision.wrapping_add(1);
+    }
+
+    /// Number of committed undo steps currently on the undo stack (excluding any un-flushed amend).
+    #[inline]
+    #[must_use]
+    pub fn undo_len(&self) -> usize {
+        self.undo.undo_len()
+    }
+
+    /// Whether an undo step is available.
+    #[inline]
     #[must_use]
     pub fn can_undo(&self) -> bool {
         self.amend_state.is_some() || self.undo.undo_len() > 0
@@ -386,13 +452,28 @@ impl DocumentController {
         commit_type: CommitType,
     ) -> Result<u64, DocumentError> {
         self.flush_amend()?;
+        if matches!(&cmd, EditCommand::Batch(cmds) if cmds.is_empty()) {
+            return Ok(self.commit_id);
+        }
         self.undo.break_coalescing();
+        let prev_len = self.undo.undo_len();
+        if self.saved_undo_depth.is_some_and(|d| d > prev_len) {
+            self.saved_undo_depth = None;
+        }
         self.undo.execute(&mut self.script, cmd)?;
+        let new_len = self.undo.undo_len();
         self.undo_descs.push(description.into());
-        self.redo_descs.clear();
+        if new_len <= prev_len {
+            self.trim_after_eviction(prev_len, new_len);
+            self.dirty = self.saved_undo_depth != Some(new_len);
+        } else {
+            self.dirty = true;
+        }
+        if !self.redo_descs.is_empty() {
+            self.redo_descs.clear();
+        }
         self.commit_id += 1;
         self.non_text_revision = self.non_text_revision.wrapping_add(1);
-        self.dirty = self.commit_id != self.saved_commit_id;
         self.autosave_dirty = true;
         self.notify(commit_type, false);
         Ok(self.commit_id)
@@ -438,7 +519,6 @@ impl DocumentController {
                 orig_time: AssTime::ZERO,
                 cur_time: AssTime::ZERO,
             });
-            self.redo_descs.clear();
         }
         self.amend_cur_text.clear();
         self.amend_cur_text.push_str(new_text);
@@ -482,7 +562,6 @@ impl DocumentController {
                 orig_time,
                 cur_time: new_time,
             });
-            self.redo_descs.clear();
         } else if let Some(ref mut a) = self.amend_state {
             a.cur_time = new_time;
         }
@@ -509,13 +588,37 @@ impl DocumentController {
     ///
     /// # Errors
     /// Returns [`DocumentError::Ass`] if applying the flushed command fails.
+    #[inline]
     pub fn flush_amend(&mut self) -> Result<(), DocumentError> {
+        if self.amend_state.is_none() {
+            return Ok(());
+        }
+        self.flush_amend_slow()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn trim_after_eviction(&mut self, prev_len: usize, new_len: usize) {
+        let evicted = (prev_len + 1).saturating_sub(new_len);
+        if evicted > 0 {
+            self.saved_undo_depth = self.saved_undo_depth.and_then(|d| d.checked_sub(evicted));
+        }
+        let excess = self.undo_descs.len().saturating_sub(new_len);
+        if excess > 0 {
+            self.undo_descs.drain(..excess);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn flush_amend_slow(&mut self) -> Result<(), DocumentError> {
         let Some(active) = self.amend_state.take() else {
             return Ok(());
         };
         match active.field {
             AmendField::Text(index) => {
                 if self.amend_orig_text == self.amend_cur_text {
+                    self.dirty = self.saved_undo_depth != Some(self.undo.undo_len());
                     return Ok(());
                 }
                 let cmd = EditCommand::ModifyEventText {
@@ -524,13 +627,23 @@ impl DocumentController {
                     after: self.amend_cur_text.clone(),
                 };
                 self.undo.break_coalescing();
+                let prev_len = self.undo.undo_len();
+                if self.saved_undo_depth.is_some_and(|d| d > prev_len) {
+                    self.saved_undo_depth = None;
+                }
                 self.undo.execute(&mut self.script, cmd)?;
+                let new_len = self.undo.undo_len();
                 self.undo_descs.push(self.amend_desc.clone());
+                if new_len <= prev_len {
+                    self.trim_after_eviction(prev_len, new_len);
+                }
                 self.redo_descs.clear();
                 self.non_text_revision = self.non_text_revision.wrapping_add(1);
+                self.dirty = self.saved_undo_depth != Some(new_len);
             }
             AmendField::StartTime(index) | AmendField::EndTime(index) => {
                 if active.orig_time == active.cur_time {
+                    self.dirty = self.saved_undo_depth != Some(self.undo.undo_len());
                     return Ok(());
                 }
                 let Some(current) = self
@@ -553,10 +666,19 @@ impl DocumentController {
                     after: Box::new(current),
                 };
                 self.undo.break_coalescing();
+                let prev_len = self.undo.undo_len();
+                if self.saved_undo_depth.is_some_and(|d| d > prev_len) {
+                    self.saved_undo_depth = None;
+                }
                 self.undo.execute(&mut self.script, cmd)?;
+                let new_len = self.undo.undo_len();
                 self.undo_descs.push(self.amend_desc.clone());
+                if new_len <= prev_len {
+                    self.trim_after_eviction(prev_len, new_len);
+                }
                 self.redo_descs.clear();
                 self.non_text_revision = self.non_text_revision.wrapping_add(1);
+                self.dirty = self.saved_undo_depth != Some(new_len);
             }
         }
         let _ = active.commit_type;
@@ -576,8 +698,8 @@ impl DocumentController {
         self.redo_descs.push(desc.clone());
         self.commit_id += 1;
         self.non_text_revision = self.non_text_revision.wrapping_add(1);
-        self.dirty = self.commit_id != self.saved_commit_id;
-        self.autosave_dirty = true;
+        self.dirty = self.saved_undo_depth != Some(self.undo.undo_len());
+        self.autosave_dirty = self.dirty;
         self.notify(CommitType::EVERYTHING, false);
         Ok(Some(desc))
     }
@@ -595,8 +717,8 @@ impl DocumentController {
         self.undo_descs.push(desc.clone());
         self.commit_id += 1;
         self.non_text_revision = self.non_text_revision.wrapping_add(1);
-        self.dirty = self.commit_id != self.saved_commit_id;
-        self.autosave_dirty = true;
+        self.dirty = self.saved_undo_depth != Some(self.undo.undo_len());
+        self.autosave_dirty = self.dirty;
         self.notify(CommitType::EVERYTHING, false);
         Ok(Some(desc))
     }
@@ -623,6 +745,7 @@ impl DocumentController {
         write_atomic(dest, &bytes)?;
         self.path = Some(dest.to_path_buf());
         self.saved_commit_id = self.commit_id;
+        self.saved_undo_depth = Some(self.undo.undo_len());
         self.dirty = false;
         self.autosave_dirty = false;
         self.last_disk_stamp = DiskStamp::from_path(dest).ok();
@@ -651,16 +774,26 @@ impl DocumentController {
             return Err(DocumentError::NoPath);
         };
         let bytes = fs::read(&path)?;
-        self.has_bom = bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
-        let text = String::from_utf8_lossy(&bytes);
-        self.script = parse_ass(&text).value;
-        self.undo = UndoHistory::new(DEFAULT_MAX_HISTORY_BYTES);
+        let (outcome, enc) = ass_core::parse_ass_bytes(&bytes);
+        enc.name.clone_into(&mut self.encoding);
+        self.has_bom = enc.has_bom;
+        self.script = outcome.value;
+        let max_bytes = self.undo.max_bytes();
+        self.undo = UndoHistory::new(max_bytes);
+        self.undo.set_budget(max_bytes, self.undo_min_steps);
         self.undo_descs.clear();
         self.redo_descs.clear();
         self.amend_state = None;
+        let count = self
+            .script
+            .events_section()
+            .map_or(0, ass_core::EventsSection::event_count);
+        self.active_line = if count > 0 { Some(0) } else { None };
+        self.selection = if count > 0 { vec![0] } else { Vec::new() };
         self.commit_id += 1;
         self.non_text_revision = self.non_text_revision.wrapping_add(1);
         self.saved_commit_id = self.commit_id;
+        self.saved_undo_depth = Some(0);
         self.dirty = false;
         self.autosave_dirty = false;
         self.last_disk_stamp = DiskStamp::from_path(&path).ok();

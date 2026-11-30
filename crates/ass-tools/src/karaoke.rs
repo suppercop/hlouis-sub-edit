@@ -298,15 +298,15 @@ impl<'a> ParseAccum<'a> {
             if let Some((kind, duration_cs)) = karaoke {
                 if self.has_started {
                     if let Some((ps, pe)) = pending.take() {
-                        self.needs_raw = true;
+                        self.cur_tags.push_char(src, '{');
                         self.cur_tags.push_span(src, ps, pe);
-                        if !open_brace {
-                            self.push_raw_range(brace_pos, brace_pos + 1);
-                            open_brace = true;
-                        }
-                        self.push_raw_range(ps, pe);
+                        self.cur_tags.push_char(src, '}');
+                        self.needs_raw = false;
+                        self.flush_current();
+                        self.needs_raw = false;
+                    } else {
+                        self.flush_current();
                     }
-                    self.flush_current();
                 } else if let Some((ps, pe)) = pending.take() {
                     self.needs_raw = true;
                     self.cur_tags.push_char(src, '{');
@@ -318,15 +318,19 @@ impl<'a> ParseAccum<'a> {
                     }
                     self.push_raw_range(ps, pe);
                 }
-                if !open_brace {
+                if !open_brace && self.needs_raw {
                     self.push_raw_range(brace_pos, brace_pos + 1);
                     open_brace = true;
                 }
-                self.push_raw_range(item_start, item_end);
+                if self.needs_raw {
+                    self.push_raw_range(item_start, item_end);
+                }
                 self.cur_kind = Some(kind);
                 self.cur_dur = u32::try_from(duration_cs.max(0)).unwrap_or(u32::MAX);
                 self.has_started = true;
-                self.needs_raw = true;
+                if !open_brace {
+                    self.needs_raw = false;
+                }
             } else {
                 pending = Some(match pending {
                     None => (item_start, item_end),
@@ -561,5 +565,15 @@ mod tests {
         assert_eq!(syls.len(), 2);
         assert_eq!(syls[0].duration_cs, 50);
         assert_eq!(syls[0].text, "Hell");
+    }
+
+    #[test]
+    fn pre_karaoke_tag_in_subsequent_block_keeps_balanced_braces_on_rebuild() {
+        let mut syls = parse_karaoke_syllables(r"{\k30}Ka{\c&H00FF00&\k40}ra");
+        assert!(set_syllable_duration(&mut syls, 0, 50));
+        let rebuilt = rebuild_karaoke_line(&syls);
+        assert_eq!(rebuilt.matches('{').count(), rebuilt.matches('}').count());
+        assert!(!rebuilt.contains(r"}\c"));
+        assert!(!rebuilt.contains(r"Ka\k"));
     }
 }

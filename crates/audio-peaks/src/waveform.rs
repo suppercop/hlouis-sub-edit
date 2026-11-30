@@ -11,6 +11,10 @@ const NUM_MIP_LEVELS: usize = 5;
 /// Factor between adjacent mip levels.
 const MIP_RATIO: usize = 4;
 
+/// Number of audio frames in one random-access pyramid block (`65,536` frames = `256` L0 buckets,
+/// `64` L1, `16` L2, `4` L3, `1` L4), matching `audio_cache::DEFAULT_BLOCK_FRAMES`.
+pub const PYRAMID_BLOCK_FRAMES: usize = BASE_BUCKET_FRAMES * 256;
+
 /// Compact 6-byte peak summary for a contiguous span of audio frames.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PeakBucket {
@@ -101,6 +105,19 @@ impl WaveformPyramid {
         }
     }
 
+    /// Pre-sizes all mip levels with zeroed buckets for `expected_frames` so random-access
+    /// [`Self::write_block_i16`] calls perform zero heap allocations.
+    pub fn resize_for_frames(&mut self, expected_frames: u64) {
+        let mut stride = BASE_BUCKET_FRAMES as u64;
+        for lvl in &mut self.levels {
+            let len = usize::try_from(expected_frames.div_ceil(stride)).unwrap_or(0);
+            if len > lvl.len() {
+                lvl.resize(len, PeakBucket::default());
+            }
+            stride = stride.saturating_mul(MIP_RATIO as u64);
+        }
+    }
+
     /// Sample rate in Hz.
     #[inline]
     #[must_use]
@@ -178,6 +195,89 @@ impl WaveformPyramid {
         }
 
         self.fold_higher_levels();
+    }
+
+    /// Writes a single block-aligned chunk of interleaved `i16` PCM at `block_index`
+    /// (`block_index * PYRAMID_BLOCK_FRAMES`), updating all 5 mip levels in place.
+    ///
+    /// Because `PYRAMID_BLOCK_FRAMES` (`65,536`) equals `256 * 4^4`, each block maps to exact,
+    /// non-overlapping bucket slices at every level (`256` L0, `64` L1, `16` L2, `4` L3, `1` L4).
+    /// Zero heap allocations when pre-sized via [`Self::resize_for_frames`].
+    pub fn write_block_i16(&mut self, block_index: usize, samples: &[i16]) {
+        let ch = self.channels;
+        let frame_count = (samples.len() / ch).min(PYRAMID_BLOCK_FRAMES);
+        if frame_count == 0 {
+            return;
+        }
+        let block_start_frame = (block_index as u64).saturating_mul(PYRAMID_BLOCK_FRAMES as u64);
+        let block_end_frame = block_start_frame.saturating_add(frame_count as u64);
+        if block_end_frame > self.total_frames {
+            self.total_frames = block_end_frame;
+        }
+
+        let base_start = block_index.saturating_mul(256);
+        let num_l0 = frame_count.div_ceil(BASE_BUCKET_FRAMES);
+        let base_end = base_start.saturating_add(num_l0);
+        if self.levels[0].len() < base_end {
+            self.levels[0].resize(base_end, PeakBucket::default());
+        }
+
+        let full_buckets = frame_count / BASE_BUCKET_FRAMES;
+        let full_slice = &samples[..full_buckets * BASE_BUCKET_FRAMES * ch];
+        match ch {
+            1 => {
+                for (i, chunk) in full_slice
+                    .as_chunks::<BASE_BUCKET_FRAMES>()
+                    .0
+                    .iter()
+                    .enumerate()
+                {
+                    self.levels[0][base_start + i] = reduce_mono_i16_256(chunk);
+                }
+            }
+            2 => {
+                for (i, chunk) in full_slice
+                    .as_chunks::<{ BASE_BUCKET_FRAMES * 2 }>()
+                    .0
+                    .iter()
+                    .enumerate()
+                {
+                    self.levels[0][base_start + i] = reduce_stereo_i16_256(chunk);
+                }
+            }
+            _ => {
+                for (i, chunk) in full_slice.chunks_exact(BASE_BUCKET_FRAMES * ch).enumerate() {
+                    self.levels[0][base_start + i] = reduce_generic_i16(chunk, ch);
+                }
+            }
+        }
+
+        let rem_start = full_buckets * BASE_BUCKET_FRAMES;
+        if rem_start < frame_count {
+            let tail = &samples[rem_start * ch..frame_count * ch];
+            self.levels[0][base_start + full_buckets] = reduce_partial_i16(tail, ch);
+        }
+
+        // Fold L0 -> L1 -> L2 -> L3 -> L4 strictly within this block's exact index slice.
+        let mut child_start = base_start;
+        let mut child_count = num_l0;
+        for lvl in 1..NUM_MIP_LEVELS {
+            let parent_start = child_start / MIP_RATIO;
+            let parent_count = child_count.div_ceil(MIP_RATIO);
+            let parent_end = parent_start.saturating_add(parent_count);
+            if self.levels[lvl].len() < parent_end {
+                self.levels[lvl].resize(parent_end, PeakBucket::default());
+            }
+            let src_len = self.levels[lvl - 1].len();
+            for p in 0..parent_count {
+                let c0 = (parent_start + p) * MIP_RATIO;
+                let c1 = (c0 + MIP_RATIO).min(src_len);
+                let merged = PeakBucket::merge_slice(&self.levels[lvl - 1][c0..c1]);
+                self.levels[lvl][parent_start + p] = merged;
+            }
+            child_start = parent_start;
+            child_count = parent_count;
+        }
     }
 
     /// Pushes interleaved `f32` PCM samples (in `-1.0..=1.0`) incrementally.
@@ -393,6 +493,30 @@ fn reduce_generic_i16(chunk: &[i16], channels: usize) -> PeakBucket {
 }
 
 #[inline]
+fn reduce_partial_i16(slice: &[i16], channels: usize) -> PeakBucket {
+    let mut min_v = i16::MAX;
+    let mut max_v = i16::MIN;
+    let mut sum_sq = 0u64;
+    let mut count = 0u64;
+    for frame in slice.chunks_exact(channels) {
+        let m = mix_frame_i16(frame);
+        min_v = min_v.min(m);
+        max_v = max_v.max(m);
+        let v = i64::from(m);
+        sum_sq += (v * v).cast_unsigned();
+        count += 1;
+    }
+    if count == 0 {
+        return PeakBucket::default();
+    }
+    PeakBucket {
+        min: min_v,
+        max: max_v,
+        rms: integer_sqrt_u64(sum_sq / count),
+    }
+}
+
+#[inline]
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -400,4 +524,52 @@ fn reduce_generic_i16(chunk: &[i16], channels: usize) -> PeakBucket {
 )]
 fn integer_sqrt_u64(v: u64) -> u16 {
     (v as f64).sqrt().min(f64::from(u16::MAX)) as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_block_i16_out_of_order_matches_sequential_push() {
+        let total = PYRAMID_BLOCK_FRAMES * 2 + 1_000;
+        let mut pcm = Vec::with_capacity(total * 2);
+        for i in 0..total {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let s = (((i.wrapping_mul(2_654_435_761)) >> 17) as i16) / 2;
+            pcm.push(s);
+            pcm.push(s.saturating_neg());
+        }
+
+        let mut seq = WaveformPyramid::new(48_000, 2).expect("seq");
+        seq.push_interleaved_i16(&pcm);
+        seq.finish();
+
+        let mut sparse = WaveformPyramid::new(48_000, 2).expect("sparse");
+        sparse.resize_for_frames(total as u64);
+        // Write blocks out of order: block 2, then 0, then 1.
+        sparse.write_block_i16(2, &pcm[PYRAMID_BLOCK_FRAMES * 2 * 2..]);
+        sparse.write_block_i16(0, &pcm[..PYRAMID_BLOCK_FRAMES * 2]);
+        sparse.write_block_i16(
+            1,
+            &pcm[PYRAMID_BLOCK_FRAMES * 2..PYRAMID_BLOCK_FRAMES * 2 * 2],
+        );
+
+        assert_eq!(sparse.total_frames(), seq.total_frames());
+        let mut cols_seq = Vec::new();
+        let mut cols_sparse = Vec::new();
+        for (start, end, px) in [
+            (0, total as u64, 512),
+            (
+                PYRAMID_BLOCK_FRAMES as u64,
+                (PYRAMID_BLOCK_FRAMES * 2) as u64,
+                256,
+            ),
+            (0, 10_000, 128),
+        ] {
+            seq.query_columns(start, end, px, &mut cols_seq);
+            sparse.query_columns(start, end, px, &mut cols_sparse);
+            assert_eq!(cols_sparse, cols_seq);
+        }
+    }
 }

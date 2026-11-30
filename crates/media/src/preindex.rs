@@ -1,11 +1,11 @@
-//! Idle-time sibling pre-indexing: indexes uncached video files in the same folder at
-//! `ThreadPriority::Idle`, pausing whenever the user is actively playing or decoding and
-//! respecting the [`IndexStore`] byte cap.
+//! Idle-time sibling pre-indexing through the video-only verification helper,
+//! with foreground pause signals and the [`IndexStore`] byte cap.
 
 use crate::MediaError;
-use crate::bestsource::{BestSourceAudio, BestSourceOptions, BestSourceProvider, track_types};
+use crate::bestsource::{BestSourceOptions, BestSourceProvider};
 use crate::ffi::win::{ThreadPriority, set_current_thread_priority};
 use crate::index_store::IndexStore;
+use crate::verify_scheduler::VerifyActivity;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,7 +14,8 @@ use std::thread::JoinHandle;
 
 /// Video container extensions considered when scanning sibling files in a folder.
 pub const VIDEO_EXTENSIONS: &[&str] = &[
-    "mkv", "mp4", "webm", "avi", "mov", "ts", "m2ts", "m4v", "flv", "wmv",
+    "mkv", "mp4", "webm", "avi", "mov", "ts", "m2ts", "mts", "m4v", "flv", "wmv", "mpg", "mpeg",
+    "vob",
 ];
 
 fn lowercase_filename(path: &Path) -> String {
@@ -84,9 +85,17 @@ struct Control {
     mu: Mutex<ControlState>,
     cv: Condvar,
     cancel_flag: AtomicBool,
+    activity: Arc<VerifyActivity>,
 }
 
 impl Control {
+    fn is_paused(&self) -> bool {
+        self.mu
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .paused
+    }
+
     fn wait_while_paused(&self) -> bool {
         let mut guard = self.mu.lock().unwrap_or_else(PoisonError::into_inner);
         while guard.paused && !guard.cancelled {
@@ -98,7 +107,7 @@ impl Control {
     }
 }
 
-/// Background sibling pre-indexer running at [`ThreadPriority::Idle`].
+/// Background sibling pre-indexer sharing the foreground verifier's scheduler.
 pub struct PreindexHandle {
     ctrl: Arc<Control>,
     worker: Option<JoinHandle<()>>,
@@ -113,6 +122,24 @@ impl PreindexHandle {
         store: IndexStore,
         threads: i32,
         initially_paused: bool,
+    ) -> Option<Self> {
+        Self::start_with_activity(
+            current_video,
+            store,
+            threads,
+            initially_paused,
+            Arc::default(),
+        )
+    }
+
+    /// Starts sibling pre-indexing with the editor's shared foreground activity signals.
+    #[must_use]
+    pub fn start_with_activity(
+        current_video: &Path,
+        store: IndexStore,
+        threads: i32,
+        initially_paused: bool,
+        activity: Arc<VerifyActivity>,
     ) -> Option<Self> {
         if store.max_bytes() == 0 {
             return None;
@@ -141,22 +168,16 @@ impl PreindexHandle {
             }),
             cv: Condvar::new(),
             cancel_flag: AtomicBool::new(false),
+            activity,
         });
         let worker_ctrl = Arc::clone(&ctrl);
         let current_video = current_video.to_path_buf();
-        let decode_threads = if threads > 0 { threads.min(2) } else { 2 };
 
         let worker = std::thread::Builder::new()
             .name("bestsource-preindex".to_owned())
             .spawn(move || {
                 let _ = set_current_thread_priority(ThreadPriority::Idle);
-                run_preindex_loop(
-                    &current_video,
-                    &targets,
-                    &store,
-                    decode_threads,
-                    &worker_ctrl,
-                );
+                run_preindex_loop(&current_video, &targets, &store, threads, &worker_ctrl);
             })
             .ok()?;
 
@@ -233,30 +254,39 @@ fn preindex_one_sibling(
             let mut g = ctrl.mu.lock().unwrap_or_else(PoisonError::into_inner);
             g.snapshot.current_fraction = frac;
         }
-        if ctrl.wait_while_paused() {
-            ctrl.cancel_flag.store(true, Ordering::Release);
-        }
     };
-    let _video =
-        BestSourceProvider::open_with_progress(sibling, &opts, &ctrl.cancel_flag, on_progress)?;
+    if crate::verify::available() {
+        crate::verify::build(
+            sibling,
+            &opts,
+            None,
+            &ctrl.cancel_flag,
+            &ctrl.activity,
+            || ctrl.is_paused(),
+            on_progress,
+        )?;
+    } else {
+        let fallback = BestSourceOptions {
+            threads: if decode_threads > 0 {
+                decode_threads.min(2)
+            } else {
+                2
+            },
+            ..opts
+        };
+        BestSourceProvider::open_with_progress(
+            sibling,
+            &fallback,
+            &ctrl.cancel_flag,
+            |cur, tot| {
+                on_progress(cur, tot);
+                ctrl.wait_while_paused();
+            },
+        )?;
+    }
     let _ = store.touch(current_video);
     let _ = store.enforce_limit_preserving(Some(current_video));
-    if !store.has_index(sibling) {
-        return Ok(false);
-    }
-    if !ctrl.wait_while_paused()
-        && track_types(sibling)
-            .is_ok_and(|types| types.contains(&bestsource_sys::AVMEDIA_TYPE_AUDIO))
-    {
-        let _audio =
-            BestSourceAudio::open_with_progress(sibling, &opts, &ctrl.cancel_flag, on_progress)?;
-        let _ = store.touch(current_video);
-        let _ = store.enforce_limit_preserving(Some(current_video));
-        if !store.has_index(sibling) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    Ok(store.has_index(sibling))
 }
 
 fn run_preindex_loop(

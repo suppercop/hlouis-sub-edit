@@ -26,7 +26,7 @@ fn generate_20k_script() -> ScriptFile {
             EventEntry::Event(AssEvent::dialogue(start, end, text))
         })
         .collect();
-    script.ensure_events_section_mut().entries = entries;
+    script.ensure_events_section_mut().set_entries(entries);
     script
 }
 
@@ -139,18 +139,20 @@ fn bench_ass_tools(c: &mut Criterion) {
 
 fn bench_resample_and_karaoke(c: &mut Criterion) {
     let mut resample_script = ScriptFile::new_default();
-    resample_script.ensure_events_section_mut().entries = (0..20_000u32)
-        .map(|i| {
-            let start = AssTime::from_cs(i * 150);
-            let end = start.saturating_add_cs(140);
-            let text = if i % 5 == 0 {
-                r"{\p1\pbo4}m 0 0 l 120 0 120 40 0 40{\p0}".to_owned()
-            } else {
-                format!(r"{{\pos(640,360)\fs40\bord2}}Line #{i}")
-            };
-            EventEntry::Event(AssEvent::dialogue(start, end, text))
-        })
-        .collect();
+    resample_script.ensure_events_section_mut().set_entries(
+        (0..20_000u32)
+            .map(|i| {
+                let start = AssTime::from_cs(i * 150);
+                let end = start.saturating_add_cs(140);
+                let text = if i % 5 == 0 {
+                    r"{\p1\pbo4}m 0 0 l 120 0 120 40 0 40{\p0}".to_owned()
+                } else {
+                    format!(r"{{\pos(640,360)\fs40\bord2}}Line #{i}")
+                };
+                EventEntry::Event(AssEvent::dialogue(start, end, text))
+            })
+            .collect(),
+    );
 
     c.bench_function("resample_resolution_20k_tags_drawings", |b| {
         let opts = ResampleOptions::new(1920, 1080);

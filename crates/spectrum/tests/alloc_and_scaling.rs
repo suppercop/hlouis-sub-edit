@@ -52,17 +52,32 @@ fn zero_alloc_scroll_and_linear_scaling() {
         after - before
     );
 
-    // Scaling n vs 2n
+    // Scaling n vs 2n (warm-up + min of 5 repetitions per size)
+    let measure_min_ns = |f: &mut dyn FnMut()| -> u128 {
+        f();
+        (0..5)
+            .map(|_| {
+                let t = Instant::now();
+                f();
+                t.elapsed().as_nanos().max(1)
+            })
+            .min()
+            .unwrap_or(1)
+    };
     let s1 = vec![0.1f32; 48_000 * 10];
-    let t1 = Instant::now();
-    let c1 = SpectrumCache::build_from_mono(&s1, 48_000, SpectrumQuality::Regular, 1.0);
-    let d1 = t1.elapsed().as_nanos().max(1);
+    let mut cols1 = 0;
+    let d1 = measure_min_ns(&mut || {
+        cols1 = SpectrumCache::build_from_mono(&s1, 48_000, SpectrumQuality::Regular, 1.0)
+            .total_columns();
+    });
 
     let s2 = vec![0.1f32; 48_000 * 20];
-    let t2 = Instant::now();
-    let c2 = SpectrumCache::build_from_mono(&s2, 48_000, SpectrumQuality::Regular, 1.0);
-    let d2 = t2.elapsed().as_nanos().max(1);
+    let mut cols2 = 0;
+    let d2 = measure_min_ns(&mut || {
+        cols2 = SpectrumCache::build_from_mono(&s2, 48_000, SpectrumQuality::Regular, 1.0)
+            .total_columns();
+    });
 
-    assert!(c2.total_columns() >= c1.total_columns());
+    assert!(cols2 >= cols1);
     assert!(d2 <= d1 * 5, "expected O(n) scaling: n={d1}ns 2n={d2}ns");
 }

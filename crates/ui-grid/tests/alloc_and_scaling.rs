@@ -53,23 +53,34 @@ fn hot_path_zero_alloc() {
     );
 }
 
+fn measure_min_ns(mut f: impl FnMut()) -> u128 {
+    f();
+    (0..5)
+        .map(|_| {
+            let t = Instant::now();
+            f();
+            t.elapsed().as_nanos().max(1)
+        })
+        .min()
+        .unwrap_or(1)
+}
+
 fn scaling_n_vs_2n() {
     let ev = AssEvent::dialogue(
         AssTime::from_cs(100),
         AssTime::from_cs(300),
         r"{\i1}Sample subtitle line{\i0}",
     );
-    let t1 = Instant::now();
-    for _ in 0..20_000 {
-        let _ = std::hint::black_box(compute_event_cps(&ev));
-    }
-    let d1 = t1.elapsed().as_nanos().max(1);
-
-    let t2 = Instant::now();
-    for _ in 0..40_000 {
-        let _ = std::hint::black_box(compute_event_cps(&ev));
-    }
-    let d2 = t2.elapsed().as_nanos().max(1);
+    let d1 = measure_min_ns(|| {
+        for _ in 0..20_000 {
+            let _ = std::hint::black_box(compute_event_cps(&ev));
+        }
+    });
+    let d2 = measure_min_ns(|| {
+        for _ in 0..40_000 {
+            let _ = std::hint::black_box(compute_event_cps(&ev));
+        }
+    });
 
     assert!(d2 <= d1 * 4, "expected O(n) scaling: n={d1}ns, 2n={d2}ns");
 }

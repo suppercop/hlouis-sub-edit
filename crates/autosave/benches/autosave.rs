@@ -5,20 +5,23 @@ use ass_core::{AssEvent, AssTime, EventEntry, ScriptFile, serialize_ass_bytes};
 use autosave::{AutosaveConfig, AutosaveWorker, write_autosave_now};
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
+use std::sync::Arc;
 
 fn generate_20k_bytes() -> Vec<u8> {
     let mut script = ScriptFile::new_default();
-    script.ensure_events_section_mut().entries = (0..20_000u32)
-        .map(|i| {
-            let s = AssTime::from_cs(i * 150);
-            let e = s.saturating_add_cs(140);
-            EventEntry::Event(AssEvent::dialogue(
-                s,
-                e,
-                format!(r"{{\an8\k30}}Dialogue line #{i} — Tiếng Việt & 日本語"),
-            ))
-        })
-        .collect();
+    script.ensure_events_section_mut().set_entries(
+        (0..20_000u32)
+            .map(|i| {
+                let s = AssTime::from_cs(i * 150);
+                let e = s.saturating_add_cs(140);
+                EventEntry::Event(AssEvent::dialogue(
+                    s,
+                    e,
+                    format!(r"{{\an8\k30}}Dialogue line #{i} — Tiếng Việt & 日本語"),
+                ))
+            })
+            .collect(),
+    );
     serialize_ass_bytes(&script)
 }
 
@@ -46,12 +49,14 @@ fn bench_autosave(c: &mut Criterion) {
     });
 
     let worker = AutosaveWorker::spawn(cfg).expect("spawn");
+    let shared_bytes = Arc::new(bytes);
     c.bench_function("autosave_20k_snapshot_handoff", |b| {
         b.iter(|| {
-            // Measure caller-thread hand-off (closure or bytes) without waiting for disk I/O.
-            let len = bytes.len();
+            // Measure caller-thread hand-off of the full 20k-line (~2 MB) snapshot without
+            // blocking on disk I/O (the worker materializes the full payload off-thread).
+            let snap = Arc::clone(&shared_bytes);
             worker
-                .enqueue_snapshot("handoff", move || vec![b'a'; len.min(64)])
+                .enqueue_snapshot("handoff", move || snap.as_ref().clone())
                 .expect("enqueue");
             let _ = worker.drain_results();
         });

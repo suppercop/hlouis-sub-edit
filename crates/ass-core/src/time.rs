@@ -176,7 +176,16 @@ impl AssTime {
         };
 
         let t = Self::from_hms_cs(hours, minutes, seconds, cs);
+        let exact_u32 = u32::try_from(
+            u64::from(hours)
+                .saturating_mul(360_000)
+                .saturating_add(u64::from(minutes).saturating_mul(6_000))
+                .saturating_add(u64::from(seconds).saturating_mul(100))
+                .saturating_add(u64::from(cs)),
+        )
+        .is_ok();
         let canonical = s.len() == input.len()
+            && exact_u32
             && hours >= 10
             && minutes < 60
             && seconds < 60

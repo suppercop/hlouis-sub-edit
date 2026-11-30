@@ -6,10 +6,13 @@ use crate::EditorApp;
 use ass_core::AssEvent;
 use document::CommitType;
 use edit_ops::visual::{
-    MoveDragTarget, Point2, RectClipSpec, ScriptCoords, VisualEditOp, apply_vector_clip_tag_into,
-    apply_visual_op_into, build_visual_edit_command, evaluate_visual_state_with_text,
+    MoveDragTarget, Point2, RectClipSpec, ScriptCoords, VisualEditOp, apply_perspective_tags_into,
+    apply_vector_clip_tag_into, apply_visual_op_into, build_visual_edit_command,
+    evaluate_visual_state_with_text, solve_perspective_quad,
 };
-use ui_video::{ActiveVisualTool, OverlayMoveTarget, VectorClipPath, VisualOverlayEvent};
+use ui_video::{
+    ActiveVisualTool, OverlayMoveTarget, VectorClipMode, VectorClipPath, VisualOverlayEvent,
+};
 
 /// Persistent drag/amend session + O(1) per-frame caches stored inside [`EditorApp`] so:
 /// - idle frames and typing frames on 200k-line scripts perform **zero** `EventsSection::get_event`
@@ -52,19 +55,52 @@ impl Default for VisualDragSession {
     }
 }
 
-/// Handles `tool/visual/*` command IDs from the command registry / hotkeys.
+/// Handles `tool/visual/*` command IDs from the command registry / hotkeys (including
+/// Perspective and all hotkey-bindable Vector Clip sub-modes).
 pub fn try_run_visual_command(app: &mut EditorApp, cmd_id: &str) -> bool {
-    let tool = match cmd_id {
-        "tool/visual/cross" => ActiveVisualTool::Cross,
-        "tool/visual/drag" => ActiveVisualTool::Drag,
-        "tool/visual/rotatez" => ActiveVisualTool::RotateZ,
-        "tool/visual/rotatexy" => ActiveVisualTool::RotateXY,
-        "tool/visual/scale" => ActiveVisualTool::Scale,
-        "tool/visual/clip" => ActiveVisualTool::RectClip,
-        "tool/visual/vector_clip" => ActiveVisualTool::VectorClip,
+    match cmd_id {
+        "tool/visual/cross" => app.shell.video.active_tool = ActiveVisualTool::Cross,
+        "tool/visual/drag" => app.shell.video.active_tool = ActiveVisualTool::Drag,
+        "tool/visual/rotatez" => app.shell.video.active_tool = ActiveVisualTool::RotateZ,
+        "tool/visual/rotatexy" => app.shell.video.active_tool = ActiveVisualTool::RotateXY,
+        "tool/visual/scale" => app.shell.video.active_tool = ActiveVisualTool::Scale,
+        "tool/visual/clip" => app.shell.video.active_tool = ActiveVisualTool::RectClip,
+        "tool/visual/vector_clip" => app.shell.video.active_tool = ActiveVisualTool::VectorClip,
+        "tool/visual/perspective" => app.shell.video.active_tool = ActiveVisualTool::Perspective,
+        "tool/visual/vector_clip/drag" => {
+            app.shell.video.active_tool = ActiveVisualTool::VectorClip;
+            app.shell.video.vclip_mode = VectorClipMode::Drag;
+        }
+        "tool/visual/vector_clip/line" => {
+            app.shell.video.active_tool = ActiveVisualTool::VectorClip;
+            app.shell.video.vclip_mode = VectorClipMode::Line;
+        }
+        "tool/visual/vector_clip/bezier" => {
+            app.shell.video.active_tool = ActiveVisualTool::VectorClip;
+            app.shell.video.vclip_mode = VectorClipMode::Bicubic;
+        }
+        "tool/visual/vector_clip/convert" => {
+            app.shell.video.active_tool = ActiveVisualTool::VectorClip;
+            app.shell.video.vclip_mode = VectorClipMode::Convert;
+        }
+        "tool/visual/vector_clip/insert" => {
+            app.shell.video.active_tool = ActiveVisualTool::VectorClip;
+            app.shell.video.vclip_mode = VectorClipMode::Insert;
+        }
+        "tool/visual/vector_clip/delete" => {
+            app.shell.video.active_tool = ActiveVisualTool::VectorClip;
+            app.shell.video.vclip_mode = VectorClipMode::Remove;
+        }
+        "tool/visual/vector_clip/freehand" => {
+            app.shell.video.active_tool = ActiveVisualTool::VectorClip;
+            app.shell.video.vclip_mode = VectorClipMode::Freehand;
+        }
+        "tool/visual/vector_clip/freehand_smooth" => {
+            app.shell.video.active_tool = ActiveVisualTool::VectorClip;
+            app.shell.video.vclip_mode = VectorClipMode::FreehandSmooth;
+        }
         _ => return false,
-    };
-    app.shell.video.active_tool = tool;
+    }
     true
 }
 
@@ -453,6 +489,22 @@ pub fn process_pending_visual_events(app: &mut EditorApp) {
                     &VisualEditOp::SetVectorClip { tag, inverted },
                 );
             }
+            VisualOverlayEvent::Perspective {
+                quad,
+                half_w,
+                half_h,
+            } => {
+                let qpts = [
+                    Point2::new(quad[0][0], quad[0][1]),
+                    Point2::new(quad[1][0], quad[1][1]),
+                    Point2::new(quad[2][0], quad[2][1]),
+                    Point2::new(quad[3][0], quad[3][1]),
+                ];
+                if let Some(tags) = solve_perspective_quad(qpts, half_w, half_h, coords.play_res_y)
+                {
+                    apply_live_perspective(app, &tags);
+                }
+            }
             VisualOverlayEvent::DragEnd { .. } => {
                 end_drag_session(app);
             }
@@ -651,4 +703,36 @@ fn apply_live_vector_clip(
         time_ms,
         &VisualEditOp::SetVectorClip { tag, inverted },
     );
+}
+
+fn apply_live_perspective(app: &mut EditorApp, tags: &edit_ops::visual::PerspectiveTags) {
+    let Some(active) = app.shell.doc.active_line() else {
+        return;
+    };
+    let base = app
+        .visual_drag
+        .baselines
+        .iter()
+        .find(|(idx, _)| *idx == active)
+        .map(|(_, s)| s.clone())
+        .or_else(|| {
+            app.shell
+                .doc
+                .effective_event_text(active)
+                .map(str::to_owned)
+        })
+        .unwrap_or_default();
+    let mut scratch = String::with_capacity(base.len() + 128);
+    apply_perspective_tags_into(
+        &base,
+        tags,
+        &mut app.visual_drag.tag_scratch,
+        &mut scratch,
+        &mut app.visual_drag.text_scratch,
+    );
+    let updated = app.visual_drag.text_scratch.clone();
+    let _ = app
+        .shell
+        .doc
+        .amend_text(active, "visual perspective", &updated);
 }

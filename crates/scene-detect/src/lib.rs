@@ -459,7 +459,10 @@ fn validate_frame(
     if stride < width {
         return Err(SceneDetectError::InvalidStride { stride, width });
     }
-    let required = (height - 1) * stride + width;
+    let required = (height - 1)
+        .checked_mul(stride)
+        .and_then(|n| n.checked_add(width))
+        .ok_or(SceneDetectError::InvalidDimensions { width, height })?;
     if y_plane.len() < required {
         return Err(SceneDetectError::BufferTooShort {
             actual: y_plane.len(),
@@ -785,5 +788,14 @@ mod tests {
             .process_stream([a.as_slice()], w, h, stride, &cancel, |_| {})
             .expect_err("cancelled");
         assert_eq!(err, SceneDetectError::Cancelled { frame: 0 });
+    }
+
+    #[test]
+    fn validate_frame_rejects_dimension_stride_overflow() {
+        let mut det = SceneDetector::new(SceneDetectConfig::default());
+        let err = det
+            .push_frame(&[0u8; 16], usize::MAX / 2, 4, usize::MAX / 2)
+            .expect_err("overflow must be rejected");
+        assert!(matches!(err, SceneDetectError::InvalidDimensions { .. }));
     }
 }

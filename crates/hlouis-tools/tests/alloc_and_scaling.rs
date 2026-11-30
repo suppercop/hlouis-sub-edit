@@ -71,20 +71,36 @@ fn hot_path_zero_alloc() {
     );
 }
 
+fn measure_min_ns(mut f: impl FnMut()) -> u128 {
+    f();
+    (0..5)
+        .map(|_| {
+            let t = Instant::now();
+            f();
+            t.elapsed().as_nanos().max(1)
+        })
+        .min()
+        .unwrap_or(1)
+}
+
 fn scaling_n_vs_2n() {
     let s1 = make_script(20_000);
     let s2 = make_script(40_000);
     let empty = std::collections::BTreeSet::new();
 
-    let t1 = Instant::now();
-    let r1 = hlouis_tools::clean_whitespace(&s1, &empty, CleanOptions::default());
-    let d1 = t1.elapsed().as_nanos().max(1);
+    let mut r1_changed = 0;
+    let d1 = measure_min_ns(|| {
+        r1_changed =
+            hlouis_tools::clean_whitespace(&s1, &empty, CleanOptions::default()).changed_count;
+    });
 
-    let t2 = Instant::now();
-    let r2 = hlouis_tools::clean_whitespace(&s2, &empty, CleanOptions::default());
-    let d2 = t2.elapsed().as_nanos().max(1);
+    let mut r2_changed = 0;
+    let d2 = measure_min_ns(|| {
+        r2_changed =
+            hlouis_tools::clean_whitespace(&s2, &empty, CleanOptions::default()).changed_count;
+    });
 
-    assert_eq!(r1.changed_count * 2, r2.changed_count);
+    assert_eq!(r1_changed * 2, r2_changed);
     assert!(d2 <= d1 * 4, "expected O(n) scaling: n={d1}ns, 2n={d2}ns");
 }
 

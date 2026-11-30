@@ -5,11 +5,13 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use ass_core::parse_ass;
 pub use autosave::AutosaveConfig;
+use autosave::{
+    LockOwner, LockStatus, inspect_lock_file, remove_lock_file_if_owned, write_lock_file,
+};
 use egui::{ScrollArea, Ui};
 use i18n_catalog::Catalog;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -42,12 +44,25 @@ pub fn atomic_save_with_fsync(
     bytes: &[u8],
     fault: FaultMode,
 ) -> Result<(), RecoveryError> {
-    if let Some(parent) = target.parent() {
+    static RECOVERY_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let parent = match target.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if parent != Path::new(".") {
         fs::create_dir_all(parent)?;
     }
-    let tmp_path = target.with_extension("ass.tmp");
-    {
-        let mut f = File::create(&tmp_path)?;
+    let seq = RECOVERY_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let base = target
+        .file_name()
+        .map_or_else(|| "file".to_owned(), |n| n.to_string_lossy().into_owned());
+    let tmp_path = parent.join(format!(".{base}.tmp-{pid}-{seq}"));
+    let write_res = (|| -> Result<(), RecoveryError> {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
         if fault == FaultMode::CrashMidWrite {
             let half = bytes.len() / 2;
             f.write_all(&bytes[..half])?;
@@ -56,15 +71,29 @@ pub fn atomic_save_with_fsync(
         f.write_all(bytes)?;
         f.flush()?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        if !matches!(err, RecoveryError::InjectedCrash(_)) {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        return Err(err);
     }
     if fault == FaultMode::CrashBeforeRename {
         return Err(RecoveryError::InjectedCrash("before-rename"));
     }
-    fs::rename(&tmp_path, target)?;
+    if let Err(err) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(RecoveryError::Io(err));
+    }
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
     Ok(())
 }
 
-/// Tracks unclean shutdown via a session sentinel file inside the autosave directory.
+/// Tracks unclean shutdown via the unified PID + start-time session lock scheme from [`autosave`].
 #[derive(Debug, Clone)]
 pub struct SessionSentinel {
     marker_path: PathBuf,
@@ -79,35 +108,63 @@ impl SessionSentinel {
         }
     }
 
-    /// Returns `true` if a previous session exited uncleanly (sentinel still exists on disk).
+    /// Returns `true` if a previous session exited uncleanly (lock file exists and its recorded
+    /// PID + start time is no longer alive). A live secondary instance does **not** report an
+    /// unclean shutdown.
     #[must_use]
     pub fn was_unclean_shutdown(&self) -> bool {
-        self.marker_path.exists()
+        matches!(inspect_lock_file(&self.marker_path), LockStatus::Stale)
     }
 
-    /// Marks the start of a new session.
+    /// Returns the PID of another live instance holding the session lock, if any.
+    #[must_use]
+    pub fn live_other_pid(&self) -> Option<u32> {
+        match inspect_lock_file(&self.marker_path) {
+            LockStatus::Live { pid, .. } if pid != std::process::id() => Some(pid),
+            _ => None,
+        }
+    }
+
+    /// Returns the current [`LockStatus`] of this session sentinel.
+    #[must_use]
+    pub fn status(&self) -> LockStatus {
+        inspect_lock_file(&self.marker_path)
+    }
+
+    /// Marks the start of a new session using the unified PID + start-time lock format.
+    /// Does not overwrite a live lock owned by another running process.
     ///
     /// # Errors
     /// Returns I/O error if the sentinel cannot be written.
     pub fn mark_session_started(&self) -> Result<(), RecoveryError> {
-        if let Some(parent) = self.marker_path.parent() {
-            fs::create_dir_all(parent)?;
+        if let LockStatus::Live { pid, .. } = inspect_lock_file(&self.marker_path)
+            && pid != std::process::id()
+        {
+            return Ok(());
         }
-        let pid = std::process::id();
-        fs::write(&self.marker_path, format!("pid={pid}\n"))?;
+        write_lock_file(&self.marker_path).map_err(|e| match e {
+            autosave::AutosaveError::Io { source, .. }
+            | autosave::AutosaveError::ReadOnlyTarget { source, .. }
+            | autosave::AutosaveError::DiskFull { source, .. }
+            | autosave::AutosaveError::PruneFailed { source, .. }
+            | autosave::AutosaveError::WorkerSpawn(source) => RecoveryError::Io(source),
+            other => RecoveryError::Io(std::io::Error::other(other.to_string())),
+        })?;
         Ok(())
     }
 
-    /// Removes the sentinel on clean shutdown.
+    /// Removes the sentinel on clean shutdown (only if still owned by this process).
     ///
     /// # Errors
     /// Returns I/O error if removal fails (ignores `NotFound`).
     pub fn mark_clean_shutdown(&self) -> Result<(), RecoveryError> {
-        match fs::remove_file(&self.marker_path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(RecoveryError::Io(e)),
-        }
+        let me = LockOwner {
+            pid: std::process::id(),
+            start_time: autosave::current_process_start_time(),
+            ts: 0,
+        };
+        remove_lock_file_if_owned(&self.marker_path, &me)?;
+        Ok(())
     }
 }
 
@@ -134,20 +191,36 @@ pub fn list_recoverable_scripts(
     }
     let mut entries = Vec::new();
     for dir_entry in fs::read_dir(autosave_dir)? {
-        let dir_entry = dir_entry?;
+        let Ok(dir_entry) = dir_entry else {
+            continue;
+        };
         let path = dir_entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("ass") {
+        if !path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ass"))
+        {
             continue;
         }
-        let meta = dir_entry.metadata()?;
+        let Ok(meta) = dir_entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            continue;
+        }
         let modified_unix_secs = meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_secs());
-        let raw = fs::read_to_string(&path).unwrap_or_default();
-        let parsed = parse_ass(&raw).value;
-        let event_line_count = parsed.events().count();
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let (parsed, enc) = ass_core::parse_ass_bytes(&bytes);
+        if enc.had_errors {
+            continue;
+        }
+        let event_line_count = parsed.value.events().count();
         let display_name = path.file_name().map_or_else(
             || "untitled.ass".to_owned(),
             |n| n.to_string_lossy().into_owned(),
@@ -160,7 +233,11 @@ pub fn list_recoverable_scripts(
             display_name,
         });
     }
-    entries.sort_by_key(|a| std::cmp::Reverse(a.modified_unix_secs));
+    entries.sort_by(|a, b| {
+        b.modified_unix_secs
+            .cmp(&a.modified_unix_secs)
+            .then_with(|| b.display_name.cmp(&a.display_name))
+    });
     Ok(entries)
 }
 
@@ -260,6 +337,9 @@ pub fn show_recovery_dialog(
     catalog: &Catalog,
 ) -> RecoveryDialogAction {
     let mut action = RecoveryDialogAction::None;
+    if !state.entries.is_empty() {
+        state.selected = state.selected.min(state.entries.len() - 1);
+    }
     ui.heading(catalog.get("recovery-title").unwrap_or("Crash Recovery"));
     ui.separator();
 
@@ -344,8 +424,19 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let sentinel = SessionSentinel::new(dir.path());
         assert!(!sentinel.was_unclean_shutdown());
-        sentinel.mark_session_started().expect("start");
+
+        // Stale sentinel left by a dead process must be detected as an unclean shutdown.
+        fs::write(
+            dir.path().join(".hlouis_session.lock"),
+            "pid=999999999\nstart_time=1\nts=1\n",
+        )
+        .expect("write stale sentinel");
         assert!(sentinel.was_unclean_shutdown());
+
+        sentinel.mark_session_started().expect("start");
+        // Live current-process sentinel is active, not a stale crash.
+        assert!(!sentinel.was_unclean_shutdown());
+        assert!(matches!(sentinel.status(), LockStatus::Live { .. }));
 
         // Original good file on disk
         let target = dir.path().join("ep01.ass");
@@ -398,5 +489,6 @@ mod tests {
         assert!(!auto_file.exists());
         sentinel.mark_clean_shutdown().expect("clean");
         assert!(!sentinel.was_unclean_shutdown());
+        assert_eq!(sentinel.status(), LockStatus::Absent);
     }
 }
