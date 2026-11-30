@@ -74,6 +74,9 @@ fn main() -> anyhow::Result<()> {
         std::thread::sleep(PERIOD);
     }
     measure_play(&preview, &mut app, &clock)?;
+    if let Some(path) = std::env::var_os("HLOUIS_FRAME_TRACE") {
+        perf_metrics::frame_trace::write(std::io::BufWriter::new(std::fs::File::create(path)?))?;
+    }
     if !indexing {
         measure_seek_and_play(&preview, &mut app, &clock)?;
     }
@@ -181,10 +184,14 @@ fn measure_play(
     let start = Instant::now();
     let mut deadline = start;
     let mut samples = Vec::with_capacity(3_700);
+    let playback_trace = perf_metrics::frame_trace::span("probe.playback");
     println!("playback start");
     while start.elapsed() < Duration::from_millis(60_000) {
         let frame = Instant::now();
-        preview.step(app, clock);
+        {
+            let _trace = perf_metrics::frame_trace::span("probe.playback_frame");
+            preview.step(app, clock);
+        }
         samples.push(frame.elapsed());
         if let Some(frame) = app
             .video
@@ -209,6 +216,7 @@ fn measure_play(
             deadline = Instant::now();
         }
     }
+    drop(playback_trace);
     println!("playback end");
     let cpu = media::process_cpu_time().saturating_sub(cpu).as_secs_f64();
     let capacity = std::thread::available_parallelism()?.get() as f64;

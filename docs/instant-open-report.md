@@ -158,6 +158,58 @@ The release seek probe completed 80 deterministic hardware seeks per file. The c
 
 On the 30.28-second video-only Look Back trim, a fresh in-process BestSource index took 3.432 s with 16 threads and 3.575 s with 12 threads (three-run medians). The isolated verifier took 3.923 s at 12 threads in Idle mode, 4.787 s at eight threads in Idle mode, and 6.706 s at 12 threads in Active mode (one run each, with the mode set over its control pipe). The legacy automatic count uses 16 threads on this PC, and the 4K helper policy caps the count at 12. The trim shows a cost for that cap and for running inside the helper, with a larger slowdown in Active mode. Attribution of the full 139 s difference still needs a full-file trace covering CPU placement, priority, and I/O.
 
+## Sol-5b hardware preview during verification
+
+The cold Sol-5 probe used QuickVideo from first display until the full index arrived. QuickVideo had no D3D11VA decode method, so packet-map readiness still left playback on the software preview. The verifier ran in a separate process with its own software decoder and index.
+
+QuickVideo now opens a separate D3D11VA decoder once a trusted packet map is available. It accepts a hardware frame when its decoded PTS matches the packet target and uses that timestamp for subtitle rendering. On a paused open, the worker prepares and queues that hardware frame before publishing packet-map readiness, so the transport can start with the decoder and preview ready. During a short forward catch-up, the hardware decoder skips readback for frames that will not be shown and checks the requested frame's PTS. A packet mismatch can use the existing software preview for that request. Streams without a trusted packet map keep the existing preview until the verified index arrives. The completed BestSource index still uses the existing seek hashes and sequential checks.
+
+In Active mode on sources above 1080p, the helper keeps Windows background CPU and I/O priorities and EcoQoS. Where the original affinity permits it, the helper runs on up to two logical CPUs while keeping its configured FFmpeg thread count. On AC, Idle restores the original affinity and the existing idle boost without restarting the decoder or losing index progress.
+
+Pausing or reaching the worker's end frame redraws any pending subtitle edit. Text amends can use memory and file subtitles, and consecutive playback snapshots are coalesced. A failed sparse-audio request releases its duplicate guard without dropping a newer request. Failed video lookahead leaves the foreground request responsible for reporting errors. Chroma textures and upload strides round up for odd 4:2:0 dimensions.
+
+Native playback and paused subtitle updates share a monotonic epoch. The playback method accepts the transport's epoch through `set_playback_subtitles_with_epoch`. The existing entry point advances the native epoch locally until the transport call is switched.
+
+### Cold Look Back 4K HEVC
+
+The release probe used the same Iris Xe and DX12 setup, 20,000-row script, fresh index cache and 60-second window as Sol-5. The verifier was still active when playback ended. The GPU counter used 56 one-second samples. The helper was observed with its affinity set to two logical CPUs while the editor retained its original affinity.
+
+| Build | Interior unseen | Tail unseen | Shown late / expected | Editor CPU | GPU decode | UI p50 / p99 | Packet timing and audio ready |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sol-5 | 29 | 2 | 1,383 / 1,439 (96.11%) | 16.66% | 0.00% | 8.009 / 15.775 ms | 17.661 s |
+| Sol-5b run 1 | 0 | 1 | 11 / 1,439 (0.76%) | 6.12% | 11.83% | 2.374 / 8.582 ms | 18.608 s |
+| Sol-5b run 2 | 8 | 2 | 18 / 1,439 (1.25%) | 6.62% | 9.60% | 2.350 / 9.401 ms | 18.096 s |
+| Sol-5b final, trace enabled | 0 | 1 | 8 / 1,439 (0.56%) | 6.60% | 10.74% | 2.383 / 9.007 ms | 18.061 s |
+
+Verifier CPU averaged 12.20%, 12.08% and 12.08% of the machine's logical capacity over 57.5, 57.4 and 58.1 seconds. The Sol-5 sample averaged 41.29% over 22 seconds. The first two Sol-5b runs preceded the catch-up readback change. The second missed eight frames around 50 seconds. All three used hardware to the end and met the UI p99 budget. The first and final runs met the interior-miss and late-frame targets.
+
+In the final run, hardware decode and readback held the video worker for 27.749 ms at p99 and 38.632 ms at worst. The longest UI frame was 28.993 ms, including 26.423 ms in YUV upload. The burst from run 2 did not recur, so its initial trigger remains unknown.
+
+### Warm playback
+
+One 60-second run per verified input used the same caches and probe as Sol-5. All unseen frames in these three runs were at the tail of the wall-clock window.
+
+| Input | Interior unseen / tail unseen / shown late | Editor CPU | GPU decode | UI p50 / p99 | Seek-and-play median / worst |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Look Back | 0 / 8 / 9 | 8.05% | 9.83% | 2.405 / 8.893 ms | 334.88 / 596.92 ms |
+| TANK.CHAIR E08 local | 0 / 4 / 0 | 3.05% | 3.68% | 2.151 / 5.140 ms | 88.11 / 169.20 ms |
+| Fool Night E01 | 0 / 3 / 0 | 2.76% | 4.78% | 2.253 / 5.188 ms | 117.66 / 167.25 ms |
+
+### Verification speed
+
+The standalone helper ran the same 30.28-second Look Back trim with 12 configured FFmpeg threads and a fresh index for each run. Each Active trial renewed the control byte every 120 ms to keep the same pacing used during playback. Each Idle trial sent the idle control byte once. These are medians of three interleaved trials per mode and build.
+
+| Mode | Sol-5 | Sol-5b |
+| --- | ---: | ---: |
+| Sustained Active | 7.788 s | 27.011 s |
+| Idle | 3.952 s | 3.933 s |
+
+Sustained Active verification took 3.47× as long on this trim. Idle throughput was within 1% of Sol-5. Full-file verification wall time during editing depends on the fraction of time spent in Active mode and has yet to be measured.
+
+### Regression checks
+
+Formatting, workspace Clippy with warnings denied, and the full workspace suite passed on Windows. The regressions cover pending subtitle redraw on pause and end, memory and file text amends, a missing subtitle file, same-position audio retry, speculative decode errors, odd 4:2:0 uploads, epoch ordering, command coalescing and the Active affinity limit.
+
 ## Reproduce
 
 Use the pinned Windows native bundle, prepend its `bin` to `PATH`, and set `HLOUIS_NATIVE_DIR`, checkout-local `CARGO_TARGET_DIR`, and `CARGO_INCREMENTAL=0`. Set `HLOUIS_FFMPEG` and `HLOUIS_FFPROBE` to the bundle's tools for the generated media tests. Keep `TEMP` and `LOCALAPPDATA` inside the checkout for isolated runs.
@@ -188,6 +240,8 @@ For Sol-4b, compare the trace-only build of `fd05908` and the current release bu
 
 For Sol-5, build `app-native --example hw_playback` and `media --example hw_seek` in release. Run `hw_playback VIDEO hardware` with a verified index and `hw_playback VIDEO hardware --indexing` with a fresh cache. The indexing mode waits for available video timing with verification in progress. Sample `\GPU Engine(*)\Utilization Percentage` during the playback window and select this process's `engtype_videodecode` instances. Use `hw_seek VIDEO CACHE_DIR hardware --check-sequential` to check deterministic seeks and compare optimized playback pixels with strictly hash-verified hardware frames.
 
+For the Sol-5b diagnostic, set `HLOUIS_FRAME_TRACE` to a writable CSV path before running `hw_playback` to capture playback-frame, hardware-decode and UI upload spans.
+
 Use a fresh `LOCALAPPDATA` for each cold run and the same directory for its warm pair. `--baseline` selects Quick video, in-process BestSource verification and the pre-streaming audio gate in the same harness. `--preview --play` stops after first video, PCM and a clock advance. `--packet-preview --play` also waits for packet timing. Both preview modes cancel pending indexing. The full probe permits up to 45 minutes so it can record a slow 4K verification. Performance budgets apply independently of that observation window. Windows manages disk caching.
 
 ## Sol-4 verification
@@ -200,7 +254,7 @@ Use a fresh `LOCALAPPDATA` for each cold run and the same directory for its warm
 
 ## Open issues
 
-- Three-run quiet owner-PC acceptance and a same-file Aegisub 3.5.1 trace remain open. The Sol-5 60-second probe reproduced interior misses while the Look Back verifier was active. The warm runs reached every frame through their final observed frame, with trailing frames still outside the observation window. Full-file verification timings are from Sol-4.
+- Three-run quiet owner-PC acceptance and a same-file Aegisub 3.5.1 trace remain open. Full-file verification timings are from Sol-4. The reserved transport call site still needs to pass its own epoch to the new playback method.
 - Look Back and the local E08 encode still take longer than the in-process verifier. The original E08 and battery verification measurements remain open.
 - Windows background mode imposed a hard 32 MiB working-set ceiling on this machine. With the ceiling, the 4K helper read only 19.8 MB in 60 s and spent 171 of 203 CPU seconds in the kernel. Relaxing only the helper ceiling let its resident set grow to about 352 MB and its read position advance to 211 MB in the next observation at 125 s. The code now applies that process-local adjustment at startup. P-core/E-core residency still needs a scheduler trace.
 - Non-native providers can still use the synchronous spectrum viewport renderer.

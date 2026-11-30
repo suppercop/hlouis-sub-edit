@@ -17,6 +17,7 @@ pub struct QuickVideo {
     partial: Option<PartialIndex>,
     packet_map: Option<keyframes::FrameTimeMap>,
     last_pts_ns: Option<i64>,
+    last_hardware_frame: Option<usize>,
     keyframe_preview: bool,
 }
 
@@ -94,6 +95,7 @@ impl QuickVideo {
             partial,
             packet_map: None,
             last_pts_ns: None,
+            last_hardware_frame: None,
             keyframe_preview: false,
         })
     }
@@ -116,7 +118,10 @@ impl VideoProvider for QuickVideo {
         ProviderKind::Quick
     }
 
-    fn presentation_ns(&self, _frame: usize) -> Option<i64> {
+    fn presentation_ns(&self, frame: usize) -> Option<i64> {
+        if self.last_hardware_frame.is_some() {
+            return self.packet_map.as_ref()?.pts_ns.get(frame).copied();
+        }
         self.last_pts_ns
     }
     fn selected_track(&self) -> Option<i32> {
@@ -155,6 +160,7 @@ impl VideoProvider for QuickVideo {
             .collect();
         self.info.duration_ms = map.duration_ns as f64 / 1_000_000.0;
         self.info.keyframes.clone_from(&map.keyframes);
+        self.last_hardware_frame = None;
         self.packet_map = Some(map);
         Ok(true)
     }
@@ -168,11 +174,38 @@ impl VideoProvider for QuickVideo {
     }
 
     fn decoded_frame_exact(&self, frame: usize) -> bool {
+        if let Some(last) = self.last_hardware_frame {
+            return frame == last;
+        }
         if self.keyframe_preview {
             self.raw.last_exact(frame)
         } else {
             self.partial.as_ref().is_some_and(|p| p.is_exact_at(frame))
         }
+    }
+
+    fn decode_d3d11(
+        &mut self,
+        frame_index: usize,
+    ) -> Result<Option<crate::bestsource::DisplayFrame<'_>>, MediaError> {
+        if self.packet_map.is_none() {
+            return Ok(None);
+        }
+        let pts_ms =
+            *self
+                .info
+                .frame_pts_ms
+                .get(frame_index)
+                .ok_or(MediaError::FrameOutOfRange {
+                    frame: frame_index,
+                    total: self.info.num_frames,
+                })?;
+        let n = i64::try_from(frame_index).map_err(|_| MediaError::InvalidMetadata)?;
+        let display = self.raw.frame_d3d11(n, pts_ms)?;
+        if display.is_some() {
+            self.last_hardware_frame = Some(frame_index);
+        }
+        Ok(display)
     }
 
     fn info(&self) -> &VideoInfo {
@@ -199,6 +232,7 @@ impl VideoProvider for QuickVideo {
         let pts = self
             .raw
             .frame_rgba(n, out_rgba, self.info.width, self.info.height)?;
+        self.last_hardware_frame = None;
         let props = self.raw.props();
         let ns = crate::timestamp_ns(pts, props.time_base_num, props.time_base_den);
         self.last_pts_ns = (ns != i64::MIN).then_some(ns);

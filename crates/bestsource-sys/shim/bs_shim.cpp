@@ -590,6 +590,13 @@ extern "C" int bs_video_get_frame_rgba(bs_video *v, int64_t n, uint8_t *dst, ptr
     });
 }
 
+static void WriteDisplayFrame(const AVFrame *F, uint64_t Budget, bs_display_frame *out) {
+    *out = {{F->data[0], F->data[1]}, {F->linesize[0], F->linesize[1]},
+            F->width, F->height, F->format == AV_PIX_FMT_P010LE ? 10 : 8, SwsColorspace(F),
+            F->color_range == AVCOL_RANGE_JPEG, F->color_primaries, F->color_trc, {}, Budget};
+    std::copy_n(sws_getCoefficients(out->matrix), 4, out->coefficients);
+}
+
 extern "C" int bs_video_get_frame_d3d11(bs_video *v, int64_t n, int playback, bs_display_frame *out,
                                          char *err, size_t err_len) {
     const int rc = Guard(err, err_len, [&]() -> int {
@@ -619,13 +626,9 @@ extern "C" int bs_video_get_frame_d3d11(bs_video *v, int64_t n, int playback, bs
              Indexed.Format != AV_PIX_FMT_YUVJ420P) ||
             (F->format == AV_PIX_FMT_P010LE && Indexed.Format != AV_PIX_FMT_YUV420P10LE))
             throw BestSourceHWDecoderException("D3D11VA frame timing or format differs from the software index");
-        *out = {{F->data[0], F->data[1]}, {F->linesize[0], F->linesize[1]},
-                F->width, F->height, F->format == AV_PIX_FMT_P010LE ? 10 : 8, SwsColorspace(F),
-                F->color_range == AVCOL_RANGE_JPEG, F->color_primaries, F->color_trc, {}, 0};
-        std::copy_n(sws_getCoefficients(out->matrix), 4, out->coefficients);
         if (FirstFrame)
             v->DisplayLookaheadBudget = LookaheadBudget(v->D3D11);
-        out->lookahead_budget = v->DisplayLookaheadBudget;
+        WriteDisplayFrame(F, v->DisplayLookaheadBudget, out);
         v->LastDisplayFrame = n;
         return BS_OK;
     });
@@ -633,6 +636,7 @@ extern "C" int bs_video_get_frame_d3d11(bs_video *v, int64_t n, int playback, bs
         v->DisplayFrame.reset();
         av_buffer_unref(&v->D3D11);
         v->ResetDecoder = true;
+        v->TriedD3D11 = false;
     }
     return rc;
 }
@@ -1061,7 +1065,14 @@ struct bs_quick {
     int Track = -1;
     std::shared_ptr<PartialIndexData> Partial;
     RgbaConverter Conv;
-    ~bs_quick() { av_frame_free(&Last); }
+    AVBufferRef *D3D11 = nullptr;
+    std::unique_ptr<bs_quick> Display;
+    uint64_t DisplayLookaheadBudget = 0;
+    ~bs_quick() {
+        Display.reset();
+        av_buffer_unref(&D3D11);
+        av_frame_free(&Last);
+    }
 
     static int64_t PtsOf(const AVFrame *F) {
         if (F->pts != AV_NOPTS_VALUE)
@@ -1186,7 +1197,10 @@ struct bs_quick {
     bool GetExact(int64_t N, const PartialSnapshot &S) {
         /* Sequential or short forward step from an already-exact decoder position needs no seek. */
         if (Last && LastExact && N > LastN && N - LastN <= 48) {
-            if (DecodeForwardExact(N, S.TargetPts))
+            // During hardware catch-up, decode skipped frames without transferring them to the CPU.
+            // A packet-count mismatch is handled by the exact PTS check and the seek below.
+            if ((!bs_shim_hooks::D3D11Device() || Dec->SkipFrames(N - LastN - 1)) &&
+                DecodeForwardExact(N, S.TargetPts))
                 return true;
         }
         for (size_t i = 0; i < S.NumCandidates; i++) {
@@ -1388,6 +1402,8 @@ extern "C" void bs_quick_set_partial_index(bs_quick *q, bs_partial_index *partia
     if (!q)
         return;
     q->Partial = partial ? partial->Data : nullptr;
+    if (q->Display)
+        q->Display->Partial = q->Partial;
 }
 
 extern "C" int bs_quick_last_exact(const bs_quick *q, int64_t frame) {
@@ -1440,6 +1456,51 @@ extern "C" int bs_quick_get_frame_rgba(bs_quick *q, int64_t n, uint8_t *dst, ptr
         q->Conv.Convert(q->Last, width, height, dst, stride);
         if (pts_out)
             *pts_out = bs_quick::PtsOf(q->Last);
+        return BS_OK;
+    });
+}
+
+extern "C" int bs_quick_get_frame_d3d11(bs_quick *q, int64_t n, bs_display_frame *out,
+                                       char *err, size_t err_len) {
+    return Guard(err, err_len, [&]() -> int {
+        if (!q || !out)
+            throw BestSourceException("null D3D11VA argument");
+        *out = {};
+        if (!q->D3D11 &&
+            av_hwdevice_ctx_create(&q->D3D11, AV_HWDEVICE_TYPE_D3D11VA, nullptr, nullptr, 0) < 0)
+            throw BestSourceHWDecoderException("could not create a D3D11VA preview device");
+        bool Reset = false;
+        ScopedDisplayDecoder Scope(q->D3D11, Reset);
+        if (!q->Display) {
+            auto Display = std::make_unique<bs_quick>();
+            Display->SourcePath = q->SourcePath;
+            Display->TrackArg = q->Track;
+            Display->VP = q->VP;
+            Display->KeyframePreview = true;
+            Display->FirstPTS = q->FirstPTS;
+            Display->Partial = q->Partial;
+            Display->ReopenDecoder();
+            AVFrame *First = Display->Dec->GetNextFrame();
+            if (!First)
+                throw BestSourceHWDecoderException("could not decode the first D3D11VA preview frame");
+            Display->Keep(First, 0, bs_quick::PtsOf(First) == q->FirstPTS);
+            q->DisplayLookaheadBudget = LookaheadBudget(q->D3D11);
+            q->Display = std::move(Display);
+        }
+        auto &Display = *q->Display;
+        const auto Timing = Display.SnapshotPartial(n);
+        if (!Timing.IsExact)
+            return BS_OK;
+        if (!(Display.Last && Display.LastN == n && bs_quick::PtsOf(Display.Last) == Timing.TargetPts) &&
+            !Display.GetExact(n, Timing))
+            return BS_OK;
+        const AVFrame *Frame = Display.Last;
+        if (bs_quick::PtsOf(Frame) != Timing.TargetPts)
+            return BS_OK; // The packet target has no matching decoded frame.
+        if ((Frame->format != AV_PIX_FMT_NV12 && Frame->format != AV_PIX_FMT_P010LE) ||
+            Frame->width != q->Width || Frame->height != q->Height)
+            throw BestSourceHWDecoderException("unexpected D3D11VA preview frame format");
+        WriteDisplayFrame(Frame, q->DisplayLookaheadBudget, out);
         return BS_OK;
     });
 }

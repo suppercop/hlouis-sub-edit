@@ -94,6 +94,27 @@ pub(crate) fn leave_process_background() -> std::io::Result<()> {
     set_process_eco_qos(false)
 }
 
+pub(crate) fn process_affinity() -> std::io::Result<usize> {
+    use windows_sys::Win32::System::Threading::GetProcessAffinityMask;
+    let (mut process, mut system) = (0, 0);
+    // SAFETY: the pseudo-handle is valid and both masks are writable.
+    if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &raw mut process, &raw mut system) }
+        == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(process)
+}
+
+pub(crate) fn set_process_affinity(mask: usize) -> std::io::Result<()> {
+    use windows_sys::Win32::System::Threading::SetProcessAffinityMask;
+    // SAFETY: the pseudo-handle is valid and the mask is a subset of the original mask.
+    if unsafe { SetProcessAffinityMask(GetCurrentProcess(), mask) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub(crate) fn power_source() -> crate::verify_scheduler::PowerSource {
     use crate::verify_scheduler::PowerSource;
     use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};

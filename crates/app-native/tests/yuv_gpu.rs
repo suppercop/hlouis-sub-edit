@@ -156,6 +156,34 @@ fn device() -> (wgpu::Device, wgpu::Queue) {
 }
 
 #[test]
+fn odd_and_single_pixel_dimensions_upload_all_chroma_samples() {
+    let (device, queue) = device();
+    for (width, height) in [(1_u32, 3_u32), (3, 1), (3, 5)] {
+        for depth in [8, 10] {
+            let sample_bytes = if depth == 10 { 2 } else { 1 };
+            let mut texture = VideoTexture::new(&device, width, height, depth);
+            let strides = [width * sample_bytes, width.div_ceil(2) * 2 * sample_bytes];
+            let y = vec![0; (strides[0] * height) as usize];
+            let uv = vec![0; (strides[1] * height.div_ceil(2)) as usize];
+            texture.upload(
+                &device,
+                &queue,
+                [&y, &uv],
+                strides,
+                None,
+                Color {
+                    coefficients: [104_597, 132_201, 25_675, 53_279],
+                    full_range: false,
+                    primaries: 1,
+                    transfer: 1,
+                },
+            );
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        }
+    }
+}
+
+#[test]
 fn gpu_matches_swscale_planes() {
     let (device, queue) = device();
     let dir = tempfile::tempdir().unwrap();

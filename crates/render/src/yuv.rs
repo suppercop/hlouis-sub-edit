@@ -91,7 +91,7 @@ impl VideoTexture {
     #[must_use]
     pub fn new(device: &Device, width: u32, height: u32, depth: u32) -> Self {
         let size = extent(width, height);
-        let chroma_size = extent(width / 2, height / 2);
+        let chroma_size = extent(width.div_ceil(2), height.div_ceil(2));
         let (y_format, uv_format) = if depth == 10 {
             (TextureFormat::R16Uint, TextureFormat::Rg16Uint)
         } else {

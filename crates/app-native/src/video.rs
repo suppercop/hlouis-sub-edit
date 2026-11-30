@@ -51,6 +51,8 @@ pub struct NativeVideo {
     playing: bool,
     last_pct: i64,
     last_ass_error: Option<String>,
+    subtitle_epoch: Option<u64>,
+    playback_snapshot: bool,
 }
 
 struct GpuPreview {
@@ -85,13 +87,13 @@ impl GpuPreview {
             self.texture = Some((texture, id));
         }
         if let Some((texture, _)) = &mut self.texture {
-            let len_y = yuv.stride as usize * frame.height as usize;
+            let len_y = yuv.strides[0] as usize * frame.height as usize;
             let (luma, chroma) = frame.rgba.split_at(len_y);
             texture.upload(
                 &state.device,
                 &state.queue,
                 [luma, chroma],
-                [yuv.stride; 2],
+                yuv.strides,
                 yuv.overlay.as_ref(),
                 yuv.color,
             );
@@ -179,6 +181,8 @@ impl NativeVideo {
             playing: false,
             last_pct: -100,
             last_ass_error: None,
+            subtitle_epoch: None,
+            playback_snapshot: false,
         })
     }
 
@@ -281,7 +285,17 @@ impl VideoProvider for NativeVideo {
         }
     }
     fn set_subtitles(&mut self, ass_text: String) {
-        let _ = self.handle.send(PlayerCmd::LoadAssMemory(ass_text));
+        if self.handle.send(PlayerCmd::LoadAssMemory(ass_text)).is_ok() {
+            self.playback_snapshot = false;
+        }
+    }
+    fn set_subtitles_with_epoch(&mut self, ass_text: String, epoch: u64) {
+        if self.subtitle_epoch.is_none_or(|last| epoch > last)
+            && self.handle.send(PlayerCmd::LoadAssMemory(ass_text)).is_ok()
+        {
+            self.subtitle_epoch = Some(epoch);
+            self.playback_snapshot = false;
+        }
     }
     fn set_playback_subtitles(
         &mut self,
@@ -289,13 +303,34 @@ impl VideoProvider for NativeVideo {
         edit: Option<(usize, &str)>,
         reuse_snapshot: bool,
     ) -> bool {
+        let epoch = self.subtitle_epoch.map_or(0, |last| last.saturating_add(1));
+        self.set_playback_subtitles_with_epoch(script, edit, reuse_snapshot, epoch)
+    }
+    fn set_playback_subtitles_with_epoch(
+        &mut self,
+        script: &ass_core::ScriptFile,
+        edit: Option<(usize, &str)>,
+        reuse_snapshot: bool,
+        epoch: u64,
+    ) -> bool {
+        if self.subtitle_epoch.is_some_and(|last| epoch <= last) {
+            return true;
+        }
         let edit = edit.map(|(index, text)| (index, text.to_owned()));
-        let cmd = if reuse_snapshot {
+        let cmd = if reuse_snapshot && self.playback_snapshot {
             PlayerCmd::EditAssText(edit)
         } else {
             PlayerCmd::LoadAssScript(Box::new(script.clone()), edit)
         };
-        self.handle.send(cmd).is_ok()
+        if self.handle.send(cmd).is_err() {
+            return false;
+        }
+        self.subtitle_epoch = Some(epoch);
+        self.playback_snapshot = true;
+        true
+    }
+    fn last_subtitle_epoch(&self) -> u64 {
+        self.subtitle_epoch.unwrap_or(0)
     }
     fn poll(&mut self, out: &mut Vec<MediaEvent>) {
         let previous_revision = self.revision;
@@ -393,5 +428,36 @@ impl VideoProvider for NativeVideo {
         {
             gpu.upload(frame);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subtitle_updates_share_an_epoch_and_replace_non_script_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut provider = NativeVideo::open(
+            &dir.path().join("missing.mkv"),
+            &egui::Context::default(),
+            String::new(),
+            Arc::default(),
+        )
+        .unwrap();
+        let script = ass_core::parse_ass("[Script Info]\nScriptType: v4.00+\n").value;
+        provider.set_subtitles_with_epoch(String::new(), 4);
+        assert!(provider.set_playback_subtitles_with_epoch(&script, None, true, 4));
+        assert!(provider.set_playback_subtitles_with_epoch(&script, None, true, 2));
+        assert_eq!(provider.last_subtitle_epoch(), 4);
+        assert!(!provider.playback_snapshot);
+
+        assert!(provider.set_playback_subtitles_with_epoch(&script, None, true, 5));
+        provider.set_subtitles_with_epoch(String::new(), 4);
+        assert!(provider.playback_snapshot);
+        assert_eq!(provider.last_subtitle_epoch(), 5);
+        provider.set_subtitles_with_epoch(String::new(), 6);
+        assert!(!provider.playback_snapshot);
+        assert_eq!(provider.last_subtitle_epoch(), 6);
     }
 }

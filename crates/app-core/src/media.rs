@@ -133,6 +133,16 @@ pub trait VideoProvider {
     ) -> bool {
         false
     }
+    /// Supplies playback subtitles with the same monotonic epoch as paused subtitle updates.
+    fn set_playback_subtitles_with_epoch(
+        &mut self,
+        script: &ass_core::ScriptFile,
+        edit: Option<(usize, &str)>,
+        reuse_snapshot: bool,
+        _epoch: u64,
+    ) -> bool {
+        self.set_playback_subtitles(script, edit, reuse_snapshot)
+    }
     /// Returns the latest subtitle epoch applied by this provider (0 if untracked).
     fn last_subtitle_epoch(&self) -> u64 {
         0

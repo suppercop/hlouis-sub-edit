@@ -154,6 +154,8 @@ typedef struct bs_quick_props {
 int bs_quick_open(const char *path_utf8, int track, int threads, bs_quick **out, char *err, size_t err_len);
 void bs_quick_set_partial_index(bs_quick *q, bs_partial_index *partial);
 void bs_quick_close(bs_quick *q);
+/* An empty output means the packet target did not match a decoded frame. */
+int bs_quick_get_frame_d3d11(bs_quick *q, int64_t n, bs_display_frame *out, char *err, size_t err_len);
 void bs_quick_get_props(const bs_quick *q, bs_quick_props *out);
 /* Decodes the frame displayed at frame slot n (CFR estimate) into RGBA8. Sequential n is cheap;
    anything else seeks to the previous keyframe and decodes forward. */

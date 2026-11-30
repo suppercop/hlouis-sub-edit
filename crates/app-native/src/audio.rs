@@ -111,6 +111,13 @@ impl PriorityDecode {
         }
     }
 
+    fn failed(&self, generation: u64) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !state.requests.is_stale(generation) {
+            state.last = None;
+        }
+    }
+
     fn finish(&self) {
         self.state
             .lock()
@@ -419,10 +426,11 @@ fn fill_priority(
                 )),
                 Ok(false) => {}
                 Err(e) => {
+                    audio = None;
+                    priority.failed(generation);
                     decode.send(Msg::Error(format!(
                         "cannot decode audio at block {block}: {e}"
                     )));
-                    audio = None;
                     break;
                 }
             }
@@ -587,12 +595,12 @@ impl NativeAudio {
     }
 
     fn poll_pending_play(&mut self) {
-        let _trace = perf_metrics::frame_trace::span("ui.audio_pending");
         let (Some(pending), Some(loaded), Some(output)) =
             (&self.pending_play, &self.loaded, &self.out)
         else {
             return;
         };
+        let _trace = perf_metrics::frame_trace::span("ui.audio_pending");
         if loaded.cache.try_has_range(pending.start, 1) || Instant::now() >= pending.deadline {
             output.play(pending.start, pending.end);
             self.pending_play = None;
@@ -957,6 +965,37 @@ impl AudioProvider for NativeAudio {
 mod tests {
     use super::*;
     use theme::ThemeSpec;
+
+    #[test]
+    fn failed_priority_decode_allows_retry_without_discarding_newer_requests() {
+        let decode = PriorityDecode::default();
+        let take = || {
+            decode
+                .state
+                .lock()
+                .unwrap()
+                .requests
+                .take_window(100, |_| false)
+        };
+        let original = PriorityRequest::new(12, 0, 1);
+        decode.submit(original);
+        let (failed, _) = take().unwrap();
+        decode.submit(original);
+        assert!(take().is_none());
+        decode.failed(failed);
+        decode.submit(original);
+        let (retry, _) = take().unwrap();
+        assert_ne!(failed, retry);
+
+        let newer = PriorityRequest::new(24, 0, 1);
+        decode.submit(newer);
+        decode.failed(retry);
+        let (latest, window) = take().unwrap();
+        assert_eq!(window.start_block, 24);
+        decode.submit(newer);
+        assert!(take().is_none());
+        assert!(!decode.state.lock().unwrap().requests.is_stale(latest));
+    }
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
     fn tone_block(block: usize, frames: usize, total: usize) -> Box<[i16]> {

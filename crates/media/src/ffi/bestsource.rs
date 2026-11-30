@@ -621,45 +621,64 @@ impl RawBsVideo {
             )
         };
         map_rc(rc, &err)?;
-        let positive = |value| u32::try_from(value).map_err(|_| MediaError::InvalidMetadata);
-        let width = positive(raw.width)?;
-        let height = positive(raw.height)?;
-        let depth = positive(raw.depth)?;
-        let strides = [positive(raw.strides[0])?, positive(raw.strides[1])?];
-        let row_bytes = width
-            .checked_mul(if depth == 10 { 2 } else { 1 })
-            .ok_or(MediaError::InvalidMetadata)?;
-        let plane = |i: usize, rows: u32| {
-            let data = NonNull::new(raw.planes[i].cast_mut()).ok_or(MediaError::InvalidMetadata)?;
-            let stride = strides[i];
-            if rows == 0 || row_bytes == 0 || stride < row_bytes {
-                return Err(MediaError::InvalidMetadata);
-            }
-            let len = u64::from(rows - 1) * u64::from(stride) + u64::from(row_bytes);
-            isize::try_from(len).map_err(|_| MediaError::InvalidMetadata)?;
-            Ok(DisplayPlane {
-                data,
-                stride: stride as usize,
-                row_bytes: row_bytes as usize,
-                rows: rows as usize,
-                borrow: std::marker::PhantomData,
-            })
-        };
-        Ok(crate::bestsource::DisplayFrame {
-            planes: [plane(0, height)?, plane(1, height / 2)?],
-            width,
-            height,
-            depth,
-            matrix: raw.matrix,
-            coefficients: raw.coefficients,
-            full_range: raw.full_range != 0,
-            primaries: raw.primaries,
-            transfer: raw.transfer,
-            pts_ms,
-            lookahead_budget: raw.lookahead_budget,
-        })
+        display_frame(self, &raw, pts_ms)
     }
+}
 
+// Native plane storage belongs to `owner` until its next mutable decode.
+fn display_frame<'a, T>(
+    _owner: &'a T,
+    raw: &sys::bs_display_frame,
+    pts_ms: i64,
+) -> Result<crate::bestsource::DisplayFrame<'a>, MediaError> {
+    let positive = |value| u32::try_from(value).map_err(|_| MediaError::InvalidMetadata);
+    let width = positive(raw.width)?;
+    let height = positive(raw.height)?;
+    let depth = positive(raw.depth)?;
+    let strides = [positive(raw.strides[0])?, positive(raw.strides[1])?];
+    let sample_bytes = if depth == 10 { 2 } else { 1 };
+    let luma_bytes = width
+        .checked_mul(sample_bytes)
+        .ok_or(MediaError::InvalidMetadata)?;
+    let chroma_bytes = width
+        .div_ceil(2)
+        .checked_mul(2 * sample_bytes)
+        .ok_or(MediaError::InvalidMetadata)?;
+    let plane = |i: usize, rows: u32, row_bytes: u32| {
+        let data = NonNull::new(raw.planes[i].cast_mut()).ok_or(MediaError::InvalidMetadata)?;
+        let stride = strides[i];
+        if rows == 0 || row_bytes == 0 || stride < row_bytes {
+            return Err(MediaError::InvalidMetadata);
+        }
+        let len = u64::from(rows - 1) * u64::from(stride) + u64::from(row_bytes);
+        isize::try_from(len).map_err(|_| MediaError::InvalidMetadata)?;
+        Ok(DisplayPlane {
+            data,
+            stride: stride as usize,
+            row_bytes: row_bytes as usize,
+            rows: rows as usize,
+            borrow: std::marker::PhantomData,
+        })
+    };
+    Ok(crate::bestsource::DisplayFrame {
+        planes: [
+            plane(0, height, luma_bytes)?,
+            plane(1, height.div_ceil(2), chroma_bytes)?,
+        ],
+        width,
+        height,
+        depth,
+        matrix: raw.matrix,
+        coefficients: raw.coefficients,
+        full_range: raw.full_range != 0,
+        primaries: raw.primaries,
+        transfer: raw.transfer,
+        pts_ms,
+        lookahead_budget: raw.lookahead_budget,
+    })
+}
+
+impl RawBsVideo {
     pub(crate) fn frame_rgba(
         &mut self,
         n: i64,
@@ -937,6 +956,30 @@ impl Drop for RawBsQuick {
 }
 
 impl RawBsQuick {
+    pub(crate) fn frame_d3d11(
+        &mut self,
+        n: i64,
+        pts_ms: i64,
+    ) -> Result<Option<crate::bestsource::DisplayFrame<'_>>, MediaError> {
+        let mut raw = sys::bs_display_frame::default();
+        let mut err = [0 as c_char; ERR_LEN];
+        // SAFETY: the handle is live and the stack-allocated outputs are writable.
+        let rc = unsafe {
+            sys::bs_quick_get_frame_d3d11(
+                self.handle.as_ptr(),
+                n,
+                &raw mut raw,
+                err.as_mut_ptr(),
+                ERR_LEN,
+            )
+        };
+        map_rc(rc, &err)?;
+        if raw.planes[0].is_null() {
+            return Ok(None);
+        }
+        display_frame(self, &raw, pts_ms).map(Some)
+    }
+
     pub(crate) fn enable_keyframe_preview(&mut self) -> Result<(), MediaError> {
         // SAFETY: this handle is exclusively owned by self.
         let code = unsafe { sys::bs_quick_enable_keyframe_preview(self.handle.as_ptr()) };

@@ -230,6 +230,13 @@ unsafe extern "C" {
     ) -> c_int;
     pub fn bs_quick_set_partial_index(q: *mut bs_quick, partial: *mut bs_partial_index);
     pub fn bs_quick_close(q: *mut bs_quick);
+    pub fn bs_quick_get_frame_d3d11(
+        q: *mut bs_quick,
+        n: i64,
+        out: *mut bs_display_frame,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
     pub fn bs_quick_get_props(q: *const bs_quick, out: *mut bs_quick_props);
     pub fn bs_quick_get_frame_rgba(
         q: *mut bs_quick,

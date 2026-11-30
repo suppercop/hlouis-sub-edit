@@ -69,6 +69,19 @@ fn verify(
     } else {
         policy_threads
     };
+    if u64::from(width) * u64::from(height) > 1_920 * 1_080
+        && logical <= usize::BITS as usize
+        && threads > ACTIVE_CPU_LIMIT.cast_signed()
+    {
+        let mut control = control
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mask = crate::ffi::win::process_affinity().map_err(helper_error)?;
+        if mask.count_ones() > ACTIVE_CPU_LIMIT {
+            control.affinity = Some(mask);
+            control.apply_affinity(control.mode)?;
+        }
+    }
     let partial = send_prefix.then(crate::PartialIndex::new).transpose()?;
     let opts = BestSourceOptions {
         track,
@@ -140,6 +153,39 @@ struct HelperMode {
     mode: VerifyMode,
     activity: Option<Instant>,
     error: Option<MediaError>,
+    affinity: Option<usize>,
+}
+
+const ACTIVE_CPU_LIMIT: u32 = 2;
+
+fn active_cpu_mask(original: usize) -> usize {
+    let mut mask = original;
+    while mask.count_ones() > ACTIVE_CPU_LIMIT {
+        mask &= mask - 1;
+    }
+    mask
+}
+
+#[cfg(test)]
+#[test]
+fn active_affinity_preserves_the_original_cpu_subset() {
+    assert_eq!(active_cpu_mask(0b1010), 0b1010);
+    assert_eq!(active_cpu_mask(0b1010_1101), 0b1010_0000);
+    assert_eq!(active_cpu_mask(0xffff), 0xc000);
+}
+
+impl HelperMode {
+    fn apply_affinity(&self, mode: VerifyMode) -> Result<(), MediaError> {
+        if let Some(original) = self.affinity {
+            let mask = if mode == VerifyMode::Idle {
+                original
+            } else {
+                active_cpu_mask(original)
+            };
+            crate::ffi::win::set_process_affinity(mask).map_err(helper_error)?;
+        }
+        Ok(())
+    }
 }
 
 fn pace_decoder(control: &Mutex<HelperMode>, cancel: &AtomicBool) {
@@ -206,8 +252,10 @@ fn apply_mode_bytes(control: &mut HelperMode, bytes: &[u8]) -> Result<(), MediaE
         (VerifyMode::Idle, VerifyMode::Idle) => {}
         (VerifyMode::Idle, _) => {
             crate::ffi::win::enter_process_background().map_err(helper_error)?;
+            control.apply_affinity(next)?;
         }
         (_, VerifyMode::Idle) => {
+            control.apply_affinity(next)?;
             crate::ffi::win::leave_process_background().map_err(helper_error)?;
         }
         _ => {}

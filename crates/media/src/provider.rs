@@ -92,7 +92,7 @@ pub trait VideoProvider: Send {
         Ok(false)
     }
 
-    /// Indexed D3D11VA display frames, if this provider has a complete software index.
+    /// D3D11VA display frames from a verified index or a trusted packet timeline.
     fn decode_d3d11(
         &mut self,
         _frame_index: usize,

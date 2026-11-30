@@ -83,7 +83,7 @@ pub struct BestSourceProvider {
     cancel: Arc<AtomicBool>,
 }
 
-/// A verified D3D11VA readback in NV12 (8-bit) or P010 (10-bit, high bits).
+/// A D3D11VA readback in NV12 (8-bit) or P010 (10-bit, high bits).
 pub struct DisplayFrame<'a> {
     pub planes: [crate::DisplayPlane<'a>; 2],
     pub width: u32,
