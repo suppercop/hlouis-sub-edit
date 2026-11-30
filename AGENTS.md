@@ -5,8 +5,25 @@ Read it fully before every task. Also read `docs/PLAN.md` and the brief for the 
 
 ## Project
 
-`hlouis-sub-edit` is a subtitle editor in the spirit of Aegisub 3.5.1, rewritten in Rust.
-Scope is fixed in `docs/PLAN.md`. Do not add features that are not in the plan; do not drop features that are.
+`hlouis-sub-edit` is **an upgrade of Aegisub, rebuilt in pure Rust** (owner's definition, 2026-11-30):
+1. **Keep 100% of what Aegisub does well**, behaving exactly like the owner's Aegisub 3.5.1 (timing and karaoke
+   mouse/hotkeys, keyframe and frame/time maths, file round-trips, tool results). Aegisub's behaviour is the
+   reference unless the owner decided otherwise.
+2. **Upgrade what Aegisub already has:** fix its bugs, improve, and optimise it (speed and smoothness are the
+   reason for the rewrite; see the performance rules below).
+3. **Add the owner's own tweaks and new features.** These are in scope when the owner asks for them, even if
+   `docs/PLAN.md` does not list them, and they win over Aegisub's behaviour where they differ.
+Tag every task item `[AEGISUB]` (match Aegisub exactly), `[UPGRADE]` (same feature, fixed/better/faster) or
+`[OWN]` (owner's design). The owner's acceptance tests (`crates/app-core/tests/owner_trial_*.rs`) record decided
+behaviour: never weaken them; if a change conflicts with one, keep the owner's rule and report the conflict.
+Do not drop an Aegisub feature or an owner feature; do not add features nobody asked for.
+
+**Worse than Aegisub, or merely not better, is a bug** (owner, 2026-11-30) - even when it works. Any place where we
+are slower, less smooth, less accurate, less robust, more clicks, less readable or missing an Aegisub capability
+counts as a defect to fix and improve, with the same priority as a crash. For `[AEGISUB]` items the *result* must
+match Aegisub exactly (same times, frames, tags, file bytes), and the *experience* (speed, latency, smoothness,
+memory, robustness) must still be better. Bug hunts and reviews report these "worse/not better than Aegisub"
+findings alongside correctness bugs, with the Aegisub 3.5.1 behaviour or number they compare against.
 
 - Target platform: **Windows 10/11 x64 only.** No Linux/macOS code paths required.
 - UI languages: **English and Vietnamese** (Fluent `.ftl` files). No hard-coded user-visible strings.
