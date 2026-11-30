@@ -187,11 +187,27 @@ pub struct ComputedLayout {
     pub audio_edit_splitter: Option<Rect>,
 }
 
-/// Branchless clamp for finite bounds `lo <= hi`; also neutralizes `NaN` in `v` to `lo`.
+/// Single-instruction SSE `maxss` (returns `lo` if `v` is `NaN` or `v <= lo`).
+#[inline]
+fn fast_max(v: f32, lo: f32) -> f32 {
+    if v > lo { v } else { lo }
+}
+
+/// Single-instruction SSE `minss` (returns `hi` if `v` is `NaN` or `v >= hi`).
+#[inline]
+fn fast_min(v: f32, hi: f32) -> f32 {
+    if v < hi { v } else { hi }
+}
+
+/// Branchless clamp for finite bounds `lo <= hi` using SSE `maxss` + `minss`;
+/// neutralizes `NaN` in `v` to `lo`.
 #[inline]
 fn clamp_fast(v: f32, lo: f32, hi: f32) -> f32 {
-    v.max(lo).min(hi)
+    fast_min(fast_max(v, lo), hi)
 }
+
+/// Upper bound on logical window dimensions accepted on the branch-light fast path.
+const FAST_PATH_MAX_DIM: f32 = 1.0e7;
 
 impl LayoutState {
     /// Builds a [`LayoutState`] for a built-in Aegisub 3.5.1 [`WorkspacePreset`].
@@ -234,11 +250,98 @@ impl LayoutState {
         self.mode = ViewMode::from_panels(show_video, show_audio);
     }
 
+    /// Validates and sanitizes splitter ratios, minimum sizes, and optional overrides once
+    /// when state changes (load, splitter drag, or resize).
+    pub fn sanitize(&mut self) {
+        let def = Self::default();
+        self.top_height_ratio = if self.top_height_ratio.is_finite() {
+            self.top_height_ratio.clamp(0.0, 1.0)
+        } else {
+            def.top_height_ratio
+        };
+        self.video_width_ratio = if self.video_width_ratio.is_finite() {
+            self.video_width_ratio.clamp(0.0, 1.0)
+        } else {
+            def.video_width_ratio
+        };
+        self.audio_height_ratio = if self.audio_height_ratio.is_finite() {
+            self.audio_height_ratio.clamp(0.0, 1.0)
+        } else {
+            def.audio_height_ratio
+        };
+        if let Some(a) = self.video_aspect
+            && (!a.is_finite() || a <= 0.0)
+        {
+            self.video_aspect = None;
+        }
+        if let Some((pw, ph)) = self.preferred_video_size
+            && (!pw.is_finite() || !ph.is_finite() || pw <= 0.0 || ph <= 0.0)
+        {
+            self.preferred_video_size = None;
+        }
+        let clean_min = |v: f32, fallback: f32| {
+            if v.is_finite() { v.max(0.0) } else { fallback }
+        };
+        self.mins.video_w = clean_min(self.mins.video_w, def.mins.video_w);
+        self.mins.video_h = clean_min(self.mins.video_h, def.mins.video_h);
+        self.mins.audio_w = clean_min(self.mins.audio_w, def.mins.audio_w);
+        self.mins.audio_h = clean_min(self.mins.audio_h, def.mins.audio_h);
+        self.mins.edit_h = clean_min(self.mins.edit_h, def.mins.edit_h);
+        self.mins.grid_h = clean_min(self.mins.grid_h, def.mins.grid_h);
+        self.mins.splitter = clean_min(self.mins.splitter, def.mins.splitter);
+    }
+
     /// Computes all panel and splitter rectangles directly in logical points (no extra DPI division).
     #[inline]
     #[must_use]
     pub fn compute_logical(&self, logical_w: f32, logical_h: f32) -> ComputedLayout {
-        self.compute_scaled(logical_w.max(1.0), logical_h.max(1.0))
+        if matches!(self.mode, ViewMode::SubsOnly) {
+            let sp = self.mins.splitter;
+            let min_total_h = self.mins.edit_h + sp + self.mins.grid_h;
+            let non_neg =
+                ((sp.to_bits() | self.mins.edit_h.to_bits() | self.mins.grid_h.to_bits())
+                    & 0x8000_0000)
+                    == 0;
+            if non_neg
+                && logical_w >= 1.0
+                && logical_h >= min_total_h
+                && logical_w <= FAST_PATH_MAX_DIM
+                && logical_h <= FAST_PATH_MAX_DIM
+            {
+                let max_top_h = logical_h - sp - self.mins.grid_h;
+                let top_h = clamp_fast(
+                    logical_h * self.top_height_ratio,
+                    self.mins.edit_h,
+                    max_top_h,
+                );
+                let grid_y = top_h + sp;
+                return ComputedLayout {
+                    video: None,
+                    audio: None,
+                    edit_box: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        w: logical_w,
+                        h: top_h,
+                    },
+                    grid: Rect {
+                        x: 0.0,
+                        y: grid_y,
+                        w: logical_w,
+                        h: logical_h - grid_y,
+                    },
+                    main_h_splitter: Rect {
+                        x: 0.0,
+                        y: top_h,
+                        w: logical_w,
+                        h: sp,
+                    },
+                    top_v_splitter: None,
+                    audio_edit_splitter: None,
+                };
+            }
+        }
+        self.compute_full_fast_or_slow(logical_w, logical_h)
     }
 
     /// Computes all panel and splitter rectangles for a window of `win_w × win_h` physical pixels
@@ -246,15 +349,128 @@ impl LayoutState {
     #[inline]
     #[must_use]
     pub fn compute(&self, win_w: f32, win_h: f32, dpi_scale: f32) -> ComputedLayout {
-        let inv_scale = 1.0 / dpi_scale.max(0.5);
-        let w = (win_w * inv_scale).max(1.0);
-        let h = (win_h * inv_scale).max(1.0);
-        self.compute_scaled(w, h)
+        if dpi_scale >= 0.5 {
+            let inv_scale = 1.0 / dpi_scale;
+            let w = win_w * inv_scale;
+            let h = win_h * inv_scale;
+            return self.compute_full_fast_or_slow(w, h);
+        }
+        self.compute_slow(win_w, win_h, dpi_scale)
     }
 
+    /// Branch-light fast path for standard non-tiny Full-workspace frames, returning
+    /// `ComputedLayout` directly without an `Option` wrapper.
     #[inline]
+    fn compute_full_fast_or_slow(&self, w: f32, h: f32) -> ComputedLayout {
+        let sp = self.mins.splitter;
+        let min_top_h = self.mins.audio_h + sp + self.mins.edit_h;
+        let min_total_h = min_top_h + sp + self.mins.grid_h;
+        let min_total_w = self.mins.video_w + sp + self.mins.audio_w;
+        let mins_non_neg = ((sp.to_bits()
+            | self.mins.grid_h.to_bits()
+            | self.mins.video_w.to_bits()
+            | self.mins.audio_w.to_bits()
+            | self.mins.audio_h.to_bits()
+            | self.mins.edit_h.to_bits())
+            & 0x8000_0000)
+            == 0;
+
+        if matches!(self.mode, ViewMode::Full)
+            && !self.detached_video.detached
+            && self.preferred_video_size.is_none()
+            && mins_non_neg
+            && w >= min_total_w
+            && h >= min_total_h
+            && w <= FAST_PATH_MAX_DIM
+            && h <= FAST_PATH_MAX_DIM
+        {
+            let max_top_h = h - sp - self.mins.grid_h;
+            let top_h = clamp_fast(h * self.top_height_ratio, min_top_h, max_top_h);
+            let grid_y = top_h + sp;
+
+            let max_vid_w = w - sp - self.mins.audio_w;
+            let wanted_w = match self.video_aspect {
+                Some(aspect) if aspect > 0.0 && aspect <= FAST_PATH_MAX_DIM => {
+                    VIDEO_PANEL_CHROME_W + fast_max(top_h - VIDEO_PANEL_CHROME_H, 1.0) * aspect
+                }
+                _ => w * self.video_width_ratio,
+            };
+            let vid_w = clamp_fast(wanted_w, self.mins.video_w, max_vid_w);
+            let rx = vid_w + sp;
+            let rw = w - rx;
+
+            let max_aud_h = top_h - sp - self.mins.edit_h;
+            let aud_h = clamp_fast(
+                top_h * self.audio_height_ratio,
+                self.mins.audio_h,
+                max_aud_h,
+            );
+            let edit_y = aud_h + sp;
+
+            return ComputedLayout {
+                video: Some(Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: vid_w,
+                    h: top_h,
+                }),
+                audio: Some(Rect {
+                    x: rx,
+                    y: 0.0,
+                    w: rw,
+                    h: aud_h,
+                }),
+                edit_box: Rect {
+                    x: rx,
+                    y: edit_y,
+                    w: rw,
+                    h: top_h - edit_y,
+                },
+                grid: Rect {
+                    x: 0.0,
+                    y: grid_y,
+                    w,
+                    h: h - grid_y,
+                },
+                main_h_splitter: Rect {
+                    x: 0.0,
+                    y: top_h,
+                    w,
+                    h: sp,
+                },
+                top_v_splitter: Some(Rect {
+                    x: vid_w,
+                    y: 0.0,
+                    w: sp,
+                    h: top_h,
+                }),
+                audio_edit_splitter: Some(Rect {
+                    x: rx,
+                    y: aud_h,
+                    w: rw,
+                    h: sp,
+                }),
+            };
+        }
+
+        self.compute_scaled_slow(w, h)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn compute_slow(&self, win_w: f32, win_h: f32, dpi_scale: f32) -> ComputedLayout {
+        let inv_scale = 1.0 / fast_max(dpi_scale, 0.5);
+        let w = fast_max(win_w * inv_scale, 1.0);
+        let h = fast_max(win_h * inv_scale, 1.0);
+        self.compute_scaled_slow(w, h)
+    }
+
+    #[cold]
+    #[inline(never)]
     #[allow(clippy::too_many_lines)]
-    fn compute_scaled(&self, w: f32, h: f32) -> ComputedLayout {
+    fn compute_scaled_slow(&self, w: f32, h: f32) -> ComputedLayout {
+        let w = if w.is_finite() { w.max(1.0) } else { 1.0 };
+        let h = if h.is_finite() { h.max(1.0) } else { 1.0 };
         let sp = self.mins.splitter.max(0.0);
         let show_video = self.mode.shows_video() && !self.detached_video.detached;
         let show_audio = self.mode.shows_audio();
@@ -474,8 +690,9 @@ pub struct LayoutStore {
 }
 
 impl LayoutStore {
-    /// Saves `state` for `key`.
-    pub fn save(&mut self, key: MonitorKey, state: LayoutState) {
+    /// Saves `state` for `key`, sanitizing ratios and minimum sizes once at write time.
+    pub fn save(&mut self, key: MonitorKey, mut state: LayoutState) {
+        state.sanitize();
         self.profiles.insert(key, state);
     }
 
@@ -589,6 +806,50 @@ mod tests {
         assert!(det.detached_video.x.is_finite() && det.detached_video.y.is_finite());
         assert!(det.detached_video.w.is_finite() && det.detached_video.h.is_finite());
         assert!(det.detached_video.x >= 10.0 && det.detached_video.y >= 20.0);
+    }
+
+    #[test]
+    fn fast_path_matches_slow_path_and_sanitize_cleans_invalid_state() {
+        for aspect in [None, Some(16.0 / 9.0), Some(4.0 / 3.0)] {
+            let st = LayoutState {
+                video_aspect: aspect,
+                ..LayoutState::default()
+            };
+            let fast = st.compute(2560.0, 1440.0, 1.25);
+            let slow = st.compute_slow(2560.0, 1440.0, 1.25);
+            assert_eq!(fast, slow, "aspect={aspect:?}");
+        }
+
+        let subs = LayoutState::from_preset(WorkspacePreset::SubsOnly);
+        assert_eq!(
+            subs.compute_logical(1920.0, 1080.0),
+            subs.compute_scaled_slow(1920.0, 1080.0)
+        );
+
+        let mut bad = LayoutState {
+            top_height_ratio: f32::NAN,
+            video_width_ratio: 2.5,
+            audio_height_ratio: -0.4,
+            video_aspect: Some(f32::INFINITY),
+            preferred_video_size: Some((-10.0, 100.0)),
+            mins: MinPanelSizes {
+                splitter: -5.0,
+                grid_h: f32::NAN,
+                ..MinPanelSizes::default()
+            },
+            ..LayoutState::default()
+        };
+        bad.sanitize();
+        assert_eq!(
+            bad.top_height_ratio,
+            LayoutState::default().top_height_ratio
+        );
+        assert_eq!(bad.video_width_ratio, 1.0);
+        assert_eq!(bad.audio_height_ratio, 0.0);
+        assert_eq!(bad.video_aspect, None);
+        assert_eq!(bad.preferred_video_size, None);
+        assert_eq!(bad.mins.splitter, 0.0);
+        assert_eq!(bad.mins.grid_h, MinPanelSizes::default().grid_h);
     }
 
     #[test]
