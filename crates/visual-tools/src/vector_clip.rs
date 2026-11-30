@@ -10,7 +10,6 @@
 //! - Freehand draw + Ramer-Douglas-Peucker freehand smoothing
 
 use crate::Vec2;
-use std::fmt::Write as _;
 
 /// Sub-mode for the Vector Clip tool (matches Aegisub `VisualToolVectorClip` toolbar).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -534,20 +533,25 @@ impl VectorClipPath {
             out.push(')');
             return;
         }
+        out.reserve(self.vertices.len().saturating_mul(12).saturating_add(16));
         if self.scale > 1 {
-            let _ = write!(out, "{},", self.scale);
+            push_u32(out, self.scale);
+            out.push(',');
         }
         let mut last_cmd = '\0';
+        let verts = self.vertices.as_slice();
+        let len = verts.len();
         let mut i = 0usize;
-        let len = self.vertices.len();
         while i < len {
-            let v = self.vertices[i];
+            let v = verts[i];
             match v.kind {
                 VectorVertexKind::Move => {
-                    if last_cmd != '\0' {
-                        out.push(' ');
+                    if last_cmd == '\0' {
+                        out.push('m');
+                    } else {
+                        out.push_str(" m");
                     }
-                    let _ = write!(out, "m {} {}", round_i32(v.pos.x), round_i32(v.pos.y));
+                    push_space_xy(out, v.pos);
                     last_cmd = 'm';
                     i += 1;
                 }
@@ -556,26 +560,19 @@ impl VectorClipPath {
                         out.push_str(" l");
                         last_cmd = 'l';
                     }
-                    let _ = write!(out, " {} {}", round_i32(v.pos.x), round_i32(v.pos.y));
+                    push_space_xy(out, v.pos);
                     i += 1;
                 }
                 VectorVertexKind::BezierCtrl1 if i + 2 < len => {
-                    let c2 = self.vertices[i + 1].pos;
-                    let end = self.vertices[i + 2].pos;
+                    let c2 = verts[i + 1].pos;
+                    let end = verts[i + 2].pos;
                     if last_cmd != 'b' {
                         out.push_str(" b");
                         last_cmd = 'b';
                     }
-                    let _ = write!(
-                        out,
-                        " {} {} {} {} {} {}",
-                        round_i32(v.pos.x),
-                        round_i32(v.pos.y),
-                        round_i32(c2.x),
-                        round_i32(c2.y),
-                        round_i32(end.x),
-                        round_i32(end.y),
-                    );
+                    push_space_xy(out, v.pos);
+                    push_space_xy(out, c2);
+                    push_space_xy(out, end);
                     i += 3;
                 }
                 VectorVertexKind::Spline => {
@@ -583,7 +580,7 @@ impl VectorClipPath {
                         out.push_str(" s");
                         last_cmd = 's';
                     }
-                    let _ = write!(out, " {} {}", round_i32(v.pos.x), round_i32(v.pos.y));
+                    push_space_xy(out, v.pos);
                     i += 1;
                 }
                 VectorVertexKind::SplineExtend => {
@@ -591,7 +588,7 @@ impl VectorClipPath {
                         out.push_str(" p");
                         last_cmd = 'p';
                     }
-                    let _ = write!(out, " {} {}", round_i32(v.pos.x), round_i32(v.pos.y));
+                    push_space_xy(out, v.pos);
                     i += 1;
                 }
                 VectorVertexKind::SplineClose => {
@@ -608,9 +605,64 @@ impl VectorClipPath {
     }
 }
 
+const DIGIT_PAIRS: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
 #[inline]
-#[allow(clippy::cast_possible_truncation)]
+fn push_u32(out: &mut String, mut n: u32) {
+    let mut buf = [0u8; 10];
+    let mut pos = buf.len();
+    while n >= 100 {
+        let idx = ((n % 100) as usize) * 2;
+        n /= 100;
+        pos -= 2;
+        buf[pos] = DIGIT_PAIRS[idx];
+        buf[pos + 1] = DIGIT_PAIRS[idx + 1];
+    }
+    if n >= 10 {
+        let idx = (n as usize) * 2;
+        pos -= 2;
+        buf[pos] = DIGIT_PAIRS[idx];
+        buf[pos + 1] = DIGIT_PAIRS[idx + 1];
+    } else {
+        pos -= 1;
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            buf[pos] = b'0' + (n as u8);
+        }
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn push_space_xy(out: &mut String, pos: Vec2) {
+    push_space_i32(out, round_i32(pos.x));
+    push_space_i32(out, round_i32(pos.y));
+}
+
+#[inline]
+fn push_space_i32(out: &mut String, n: i32) {
+    out.push(' ');
+    if n < 0 {
+        out.push('-');
+    }
+    push_u32(out, n.unsigned_abs());
+}
+
+#[inline]
+#[allow(clippy::cast_possible_truncation, clippy::float_cmp)]
 fn round_i32(v: f64) -> i32 {
+    // Fast path for exact integer coordinates (avoids CRT `round()` call on x86_64 MSVC).
+    let t = v as i32;
+    if f64::from(t) == v {
+        return t;
+    }
     v.round() as i32
 }
 
@@ -687,6 +739,180 @@ mod tests {
                 (got.x - want.x).abs() < 1e-6 && (got.y - want.y).abs() < 1e-6,
                 "vertex {i} mismatch: got {got:?}, want {want:?}"
             );
+        }
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn write_tag_into_reference(path: &VectorClipPath, out: &mut String) {
+        use std::fmt::Write as _;
+        out.clear();
+        out.push_str(if path.inverted { r"\iclip(" } else { r"\clip(" });
+        if let Some(ref raw) = path.raw_original {
+            out.push_str(raw);
+            out.push(')');
+            return;
+        }
+        if path.scale > 1 {
+            let _ = write!(out, "{},", path.scale);
+        }
+        let mut last_cmd = '\0';
+        let mut i = 0usize;
+        let len = path.vertices.len();
+        while i < len {
+            let v = path.vertices[i];
+            match v.kind {
+                VectorVertexKind::Move => {
+                    if last_cmd != '\0' {
+                        out.push(' ');
+                    }
+                    let _ = write!(
+                        out,
+                        "m {} {}",
+                        v.pos.x.round() as i32,
+                        v.pos.y.round() as i32
+                    );
+                    last_cmd = 'm';
+                    i += 1;
+                }
+                VectorVertexKind::Line => {
+                    if last_cmd != 'l' {
+                        out.push_str(" l");
+                        last_cmd = 'l';
+                    }
+                    let _ = write!(
+                        out,
+                        " {} {}",
+                        v.pos.x.round() as i32,
+                        v.pos.y.round() as i32
+                    );
+                    i += 1;
+                }
+                VectorVertexKind::BezierCtrl1 if i + 2 < len => {
+                    let c2 = path.vertices[i + 1].pos;
+                    let end = path.vertices[i + 2].pos;
+                    if last_cmd != 'b' {
+                        out.push_str(" b");
+                        last_cmd = 'b';
+                    }
+                    let _ = write!(
+                        out,
+                        " {} {} {} {} {} {}",
+                        v.pos.x.round() as i32,
+                        v.pos.y.round() as i32,
+                        c2.x.round() as i32,
+                        c2.y.round() as i32,
+                        end.x.round() as i32,
+                        end.y.round() as i32,
+                    );
+                    i += 3;
+                }
+                VectorVertexKind::Spline => {
+                    if last_cmd != 's' {
+                        out.push_str(" s");
+                        last_cmd = 's';
+                    }
+                    let _ = write!(
+                        out,
+                        " {} {}",
+                        v.pos.x.round() as i32,
+                        v.pos.y.round() as i32
+                    );
+                    i += 1;
+                }
+                VectorVertexKind::SplineExtend => {
+                    if last_cmd != 'p' {
+                        out.push_str(" p");
+                        last_cmd = 'p';
+                    }
+                    let _ = write!(
+                        out,
+                        " {} {}",
+                        v.pos.x.round() as i32,
+                        v.pos.y.round() as i32
+                    );
+                    i += 1;
+                }
+                VectorVertexKind::SplineClose => {
+                    out.push_str(" c");
+                    last_cmd = 'c';
+                    i += 1;
+                }
+                _ => {
+                    i += 1;
+                }
+            }
+        }
+        out.push(')');
+    }
+
+    #[test]
+    fn write_tag_into_matches_reference_formatter_byte_for_byte() {
+        let coords: &[f64] = &[
+            0.0,
+            -0.0,
+            0.499_999_999_999_999_94,
+            -0.499_999_999_999_999_94,
+            0.5,
+            -0.5,
+            1.5,
+            -1.5,
+            9.9,
+            -9.9,
+            99.4,
+            -100.6,
+            9999.5,
+            -123_456.7,
+            f64::from(i32::MAX),
+            f64::from(i32::MIN),
+            1e15,
+            -1e15,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        for &inverted in &[false, true] {
+            for &scale in &[1u32, 2, 4] {
+                let mut vertices = Vec::new();
+                for (idx, &x) in coords.iter().enumerate() {
+                    let y = coords[(idx * 7 + 3) % coords.len()];
+                    let kind = match idx % 6 {
+                        0 => VectorVertexKind::Move,
+                        2 => VectorVertexKind::Spline,
+                        3 => VectorVertexKind::SplineExtend,
+                        4 => VectorVertexKind::SplineClose,
+                        _ => VectorVertexKind::Line,
+                    };
+                    vertices.push(VectorVertex {
+                        kind,
+                        pos: Vec2::new(x, y),
+                    });
+                }
+                // Also include a cubic bezier triple.
+                vertices.push(VectorVertex {
+                    kind: VectorVertexKind::BezierCtrl1,
+                    pos: Vec2::new(-12.5, 0.5),
+                });
+                vertices.push(VectorVertex {
+                    kind: VectorVertexKind::BezierCtrl2,
+                    pos: Vec2::new(1_000_000.4, -999_999.6),
+                });
+                vertices.push(VectorVertex {
+                    kind: VectorVertexKind::BezierEnd,
+                    pos: Vec2::new(f64::from(i32::MIN), f64::from(i32::MAX)),
+                });
+
+                let path = VectorClipPath {
+                    inverted,
+                    scale,
+                    vertices,
+                    raw_original: None,
+                };
+                let mut got = String::new();
+                let mut want = String::new();
+                path.write_tag_into(&mut got);
+                write_tag_into_reference(&path, &mut want);
+                assert_eq!(got, want, "mismatch for inverted={inverted} scale={scale}");
+            }
         }
     }
 }

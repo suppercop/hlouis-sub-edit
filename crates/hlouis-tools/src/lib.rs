@@ -376,6 +376,34 @@ fn update_drawing_mode(tag_block: &str, drawing_scale: &mut u32) {
     }
 }
 
+/// Returns the UTF-8 byte length of a cleanable space at `bytes[i]`, or `0` if not a space.
+///
+/// Matches [`is_cleanable_space`] byte-for-byte without UTF-8 `char` decoding on non-space bytes:
+/// - ASCII: `' '` (`0x20`), `'\t'` (`0x09`)
+/// - 2-byte: U+00A0 (`C2 A0`)
+/// - 3-byte: U+2000..=U+200B (`E2 80 80..=8B`), U+202F (`E2 80 AF`), U+205F (`E2 81 9F`),
+///   U+3000 (`E3 80 80`)
+#[inline]
+fn cleanable_space_len(bytes: &[u8], i: usize) -> usize {
+    match bytes[i] {
+        b' ' | b'\t' => 1,
+        0xC2 if i + 1 < bytes.len() && bytes[i + 1] == 0xA0 => 2,
+        0xE2 if i + 2 < bytes.len() => {
+            let b1 = bytes[i + 1];
+            let b2 = bytes[i + 2];
+            if (b1 == 0x80 && ((0x80..=0x8B).contains(&b2) || b2 == 0xAF))
+                || (b1 == 0x81 && b2 == 0x9F)
+            {
+                3
+            } else {
+                0
+            }
+        }
+        0xE3 if i + 2 < bytes.len() && bytes[i + 1] == 0x80 && bytes[i + 2] == 0x80 => 3,
+        _ => 0,
+    }
+}
+
 /// Tokenizes `input` into a reusable `tokens` buffer (0 allocations once `tokens` has capacity).
 fn tokenize_line<'a>(input: &'a str, tokens: &mut Vec<Token<'a>>) {
     tokens.clear();
@@ -426,18 +454,16 @@ fn tokenize_line<'a>(input: &'a str, tokens: &mut Vec<Token<'a>>) {
             }
         }
 
-        // Check if current char is a cleanable space.
-        let ch = input[i..].chars().next().unwrap_or('\0');
-        if is_cleanable_space(ch) {
+        let sp_len = cleanable_space_len(bytes, i);
+        if sp_len > 0 {
             let start = i;
-            i += ch.len_utf8();
+            i += sp_len;
             while i < len {
-                let next_ch = input[i..].chars().next().unwrap_or('\0');
-                if is_cleanable_space(next_ch) {
-                    i += next_ch.len_utf8();
-                } else {
+                let n = cleanable_space_len(bytes, i);
+                if n == 0 {
                     break;
                 }
+                i += n;
             }
             tokens.push(Token::Space(&input[start..i]));
             continue;
@@ -445,30 +471,46 @@ fn tokenize_line<'a>(input: &'a str, tokens: &mut Vec<Token<'a>>) {
 
         // Normal visible text run until `{`, `\N`, `\n`, `\h`, or cleanable space.
         let start = i;
-        i += ch.len_utf8();
+        i += 1;
         while i < len {
             let b = bytes[i];
-            if b == b'{' {
+            if b == b'{' || b == b' ' || b == b'\t' {
                 break;
             }
             if b == b'\\' && i + 1 < len && matches!(bytes[i + 1], b'N' | b'n' | b'h') {
                 break;
             }
-            if b < 0x80 {
-                if b == b' ' || b == b'\t' {
-                    break;
-                }
-                i += 1;
-            } else {
-                let next_ch = input[i..].chars().next().unwrap_or('\0');
-                if is_cleanable_space(next_ch) {
-                    break;
-                }
-                i += next_ch.len_utf8();
+            if b >= 0xC2 && cleanable_space_len(bytes, i) > 0 {
+                break;
             }
+            i += 1;
         }
         tokens.push(Token::Text(&input[start..i]));
     }
+}
+
+#[inline]
+const fn swar_has_byte(word: u64, byte: u8) -> bool {
+    let mask = u64::from_ne_bytes([byte; 8]);
+    let x = word ^ mask;
+    (x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080) != 0
+}
+
+#[inline]
+fn has_special_byte_swar(bytes: &[u8]) -> bool {
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let w = u64::from_ne_bytes(chunk);
+        if (w & 0x8080_8080_8080_8080) != 0 || swar_has_byte(w, b'{') || swar_has_byte(w, b'\\') {
+            return true;
+        }
+    }
+    for &b in remainder {
+        if b >= 0x80 || b == b'{' || b == b'\\' {
+            return true;
+        }
+    }
+    false
 }
 
 /// Fast O(N) zero-allocation check: returns `true` only if `input` might need cleaning.
@@ -483,6 +525,25 @@ fn line_might_need_cleaning(input: &str, opts: CleanOptions) -> bool {
     if first == b' ' || first == b'\t' || last == b' ' || last == b'\t' {
         return true;
     }
+    if !opts.collapse_internal_spaces {
+        // SWAR 8-byte scan: clean ASCII lines with no `{`, `\`, or non-ASCII
+        // bytes cannot need cleaning when internal space collapsing is off.
+        if !has_special_byte_swar(bytes) {
+            return false;
+        }
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'{' || b >= 0x80 {
+                return true;
+            }
+            if b == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'N' | b'n') {
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
     let mut prev_space = false;
     let mut i = 0usize;
     while i < bytes.len() {
@@ -494,7 +555,7 @@ fn line_might_need_cleaning(input: &str, opts: CleanOptions) -> bool {
             return true;
         }
         let is_sp = b == b' ' || b == b'\t';
-        if opts.collapse_internal_spaces && is_sp && prev_space {
+        if is_sp && prev_space {
             return true;
         }
         prev_space = is_sp;
@@ -845,5 +906,51 @@ mod tests {
         );
         // Clean unused AssEvent import silence
         let _ = (AssEvent::dialogue(AssTime::ZERO, AssTime::ZERO, ""),);
+    }
+
+    #[test]
+    fn clean_line_fast_path_matches_full_tokenizer_across_ascii_and_unicode_cases() {
+        let cases = [
+            "",
+            "Clean subtitle line without extra spaces",
+            "Clean line with  two  internal spaces",
+            r"Hard\hspace stays intact",
+            r"Literal \ backslash only",
+            "  leading and trailing  ",
+            "\tleading tab\t",
+            r"{\i1}  Xin chào  \N  thế giới  {\i0}",
+            r"Line 1  \N  Line 2",
+            r"Line 1 \n\n Line 2",
+            "\u{00A0}NBSP lead\u{3000}",
+            r"{\p1}  m 0 0 l 10 10  {\p0}  after  ",
+        ];
+        let opt_sets = [
+            CleanOptions::default(),
+            CleanOptions {
+                collapse_internal_spaces: true,
+                ..CleanOptions::default()
+            },
+            CleanOptions {
+                collapse_repeated_newlines: true,
+                collapse_internal_spaces: true,
+                ..CleanOptions::default()
+            },
+        ];
+        for opts in opt_sets {
+            for input in cases {
+                let mut via_fast = String::new();
+                let changed_fast = clean_line_into(input, opts, &mut via_fast);
+                let mut tokens = Vec::new();
+                let mut via_full = String::new();
+                let changed_full = clean_line_with_scratch(input, opts, &mut tokens, &mut via_full);
+                assert_eq!(
+                    changed_fast, changed_full,
+                    "changed mismatch for {input:?} {opts:?}"
+                );
+                if changed_fast {
+                    assert_eq!(via_fast, via_full, "output mismatch for {input:?} {opts:?}");
+                }
+            }
+        }
     }
 }
