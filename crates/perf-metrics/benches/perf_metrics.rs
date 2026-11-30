@@ -1,5 +1,5 @@
 use criterion::{Criterion, criterion_group, criterion_main};
-use perf_metrics::HdrHistogram;
+use perf_metrics::{HdrHistogram, PerfMetrics, RollingWindow};
 use std::hint::black_box;
 
 fn bench_perf_metrics(c: &mut Criterion) {
@@ -22,6 +22,28 @@ fn bench_perf_metrics(c: &mut Criterion) {
             let p95 = h.p95();
             let p99 = h.p99();
             black_box((p50, p95, p99));
+        });
+    });
+
+    // Added benchmarks (fresh state, after existing benches).
+    c.bench_function("perf_metrics_rolling_window_push", |b| {
+        let mut w = RollingWindow::<120>::new();
+        let mut v = 16_000u64;
+        b.iter(|| {
+            v = v.wrapping_add(13) & 0x7FFF;
+            w.push(black_box(v));
+        });
+    });
+
+    c.bench_function("perf_metrics_format_json", |b| {
+        let mut pm = PerfMetrics::default();
+        for i in 1..=1_000u64 {
+            pm.record_frame_us((i * 17) % 16_000, i * 16_000_000);
+        }
+        let mut buf = String::with_capacity(1024);
+        b.iter(|| {
+            pm.format_json(&mut buf);
+            black_box(buf.len());
         });
     });
 }

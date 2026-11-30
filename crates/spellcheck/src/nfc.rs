@@ -14,11 +14,11 @@ pub const fn is_combining_mark(ch: char) -> bool {
 
 /// Normalizes Latin and Vietnamese combining sequences in `input` to NFC.
 ///
-/// Fast path: if `input` contains no combining marks (`U+0300..=U+036F`), borrows `input`
-/// directly with zero heap allocations.
+/// Fast path: if `input` is pure ASCII or contains no combining marks (`U+0300..=U+036F`),
+/// borrows `input` directly with zero heap allocations.
 #[must_use]
 pub fn to_nfc(input: &str) -> Cow<'_, str> {
-    if !input.chars().any(is_combining_mark) {
+    if input.is_ascii() || !input.chars().any(is_combining_mark) {
         return Cow::Borrowed(input);
     }
 

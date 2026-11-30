@@ -68,6 +68,27 @@ fn bench_grid_model(c: &mut Criterion) {
             black_box(grid.selected_count());
         });
     });
+
+    // Additional unbenched hot paths (appended after existing benches with fresh state).
+    let mut fresh_grid = GridModel::new();
+    fresh_grid.load_rows(&rows);
+    c.bench_function("grid_model_click_200k", |b| {
+        let mut r = 0usize;
+        b.iter(|| {
+            r = (r + 17) % 200_000;
+            fresh_grid.click(black_box(r));
+            black_box(fresh_grid.active_row());
+        });
+    });
+
+    let unsorted_rows: Vec<RowTiming> = rows.iter().rev().copied().collect();
+    c.bench_function("grid_model_overlap_rebuild_200k_unsorted", |b| {
+        let mut idx = OverlapIndex::default();
+        b.iter(|| {
+            idx.rebuild(black_box(&unsorted_rows));
+            black_box(idx.len());
+        });
+    });
 }
 
 criterion_group!(benches, bench_grid_model);

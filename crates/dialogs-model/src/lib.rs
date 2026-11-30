@@ -1,5 +1,5 @@
 //! Pure UI-independent state, validation, history, and "remember last used values" persistence
-//! for all Aegisub 3.5.1 tool dialogs.
+//! for all Aegisub 3.5.1 tool dialogs plus the `hlouis-sub-edit` Audio Equalizer dialog.
 //!
 //! Mirrors Aegisub 3.5.1:
 //! - `src/dialog_shift_times.cpp` (incl. shift history list)
@@ -17,6 +17,9 @@
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+mod audio_eq;
+pub use audio_eq::{AUDIO_EQ_FREQUENCIES_HZ, AudioEqDialog, AudioEqPreset};
 
 use ass_tools::{
     AdjacentLinkConfig, AspectRatioMode, FindReplaceOptions, KeyframeSnapConfig, MatchMode,
@@ -50,6 +53,14 @@ pub enum ValidationError {
     EmptyStyleName,
     #[error("search query cannot be empty")]
     EmptyQuery,
+    #[error("equalizer band index must be between 0 and 9")]
+    InvalidEqBandIndex,
+    #[error("equalizer band gain must be a finite dB value in [-12.0, +12.0]")]
+    InvalidEqGain,
+    #[error("equalizer profile name cannot be empty")]
+    EmptyEqProfileName,
+    #[error("equalizer profile not found")]
+    EqProfileNotFound,
 }
 
 /// Serialization error for persisting remembered dialog values.
@@ -577,11 +588,11 @@ impl ResampleDialog {
     /// Returns [`ValidationError::InvalidResolution`].
     #[inline]
     pub const fn validate(&self) -> Result<(), ValidationError> {
-        if self.dest_x == 0 || self.dest_y == 0 || self.dest_x > 16384 || self.dest_y > 16384 {
+        if self.dest_x.wrapping_sub(1) >= 16384 || self.dest_y.wrapping_sub(1) >= 16384 {
             return Err(ValidationError::InvalidResolution);
         }
         if let Some((sx, sy)) = self.source_override
-            && (sx == 0 || sy == 0 || sx > 16384 || sy > 16384)
+            && (sx.wrapping_sub(1) >= 16384 || sy.wrapping_sub(1) >= 16384)
         {
             return Err(ValidationError::InvalidResolution);
         }
@@ -780,11 +791,7 @@ impl PropertiesDialog {
     /// Returns [`ValidationError::InvalidResolution`].
     #[inline]
     pub const fn validate(&self) -> Result<(), ValidationError> {
-        if self.play_res_x == 0
-            || self.play_res_y == 0
-            || self.play_res_x > 16384
-            || self.play_res_y > 16384
-        {
+        if self.play_res_x.wrapping_sub(1) >= 16384 || self.play_res_y.wrapping_sub(1) >= 16384 {
             return Err(ValidationError::InvalidResolution);
         }
         Ok(())
@@ -818,6 +825,7 @@ impl PropertiesDialog {
 
 /// Persisted "remember last used values" container for all tool dialogs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct DialogsState {
     pub shift_times: ShiftTimesDialog,
     pub tpp: TimingPostProcessorDialog,
@@ -828,6 +836,7 @@ pub struct DialogsState {
     pub fonts_check: FontsCheckDialog,
     pub jump_to: JumpToDialog,
     pub properties: PropertiesDialog,
+    pub audio_eq: AudioEqDialog,
 }
 
 impl DialogsState {
@@ -847,7 +856,8 @@ impl DialogsState {
         Ok(serde_json::from_str(json)?)
     }
 
-    /// Synchronizes default TPP flags, adjacent threshold/bias, and keyframe-snap thresholds from [`AppSettings`].
+    /// Synchronizes default TPP flags, adjacent threshold/bias, keyframe-snap thresholds, and
+    /// Audio Equalizer settings from [`AppSettings`].
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn sync_from_settings(&mut self, settings: &AppSettings) {
         self.tpp.enable_lead_in = settings.timing.enable_lead_in;
@@ -860,9 +870,19 @@ impl DialogsState {
         self.tpp.kf_start_after_ms = settings.timing.key_start_after.max(0) as u32;
         self.tpp.kf_end_before_ms = settings.timing.key_end_before.max(0) as u32;
         self.tpp.kf_end_after_ms = settings.timing.key_end_after.max(0) as u32;
+
+        self.audio_eq.enabled = settings.audio_eq_enabled;
+        self.audio_eq
+            .active_preset
+            .clone_from(&settings.audio_eq_active_preset);
+        self.audio_eq.bands_db = settings.audio_eq_bands_db;
+        self.audio_eq
+            .profiles
+            .clone_from(&settings.audio_eq_profiles);
     }
 
-    /// Writes updated TPP flags, adjacent threshold/bias, and keyframe-snap thresholds back to [`AppSettings`].
+    /// Writes updated TPP flags, adjacent threshold/bias, keyframe-snap thresholds, and
+    /// Audio Equalizer settings back to [`AppSettings`].
     pub fn sync_to_settings(&self, settings: &mut AppSettings) {
         settings.timing.enable_lead_in = self.tpp.enable_lead_in;
         settings.timing.enable_lead_out = self.tpp.enable_lead_out;
@@ -874,6 +894,15 @@ impl DialogsState {
         settings.timing.key_start_after = i64::from(self.tpp.kf_start_after_ms);
         settings.timing.key_end_before = i64::from(self.tpp.kf_end_before_ms);
         settings.timing.key_end_after = i64::from(self.tpp.kf_end_after_ms);
+
+        settings.audio_eq_enabled = self.audio_eq.enabled;
+        settings
+            .audio_eq_active_preset
+            .clone_from(&self.audio_eq.active_preset);
+        settings.audio_eq_bands_db = self.audio_eq.bands_db;
+        settings
+            .audio_eq_profiles
+            .clone_from(&self.audio_eq.profiles);
     }
 }
 
@@ -935,10 +964,28 @@ mod tests {
         let props = state.properties.to_script_properties().expect("props");
         assert_eq!(props.play_res_x, 1920);
 
+        // Audio EQ sync & persistence
+        state.audio_eq.set_enabled(true);
+        state
+            .audio_eq
+            .apply_builtin_preset(AudioEqPreset::DialogueClarity);
+        state.audio_eq.save_profile("Voice").expect("save profile");
+        state.sync_to_settings(&mut settings);
+        assert!(settings.audio_eq_enabled);
+        assert_eq!(settings.audio_eq_active_preset, "Voice");
+        assert_eq!(settings.audio_eq_profiles.len(), 1);
+
         // JSON persistence round-trip
         let json = state.save_json().expect("save");
         let loaded = DialogsState::load_json(&json).expect("load");
         assert_eq!(loaded.shift_times.history.len(), 1);
         assert_eq!(loaded.find_replace.search_history, vec!["foo"]);
+        assert!(loaded.audio_eq.enabled);
+        assert_eq!(loaded.audio_eq.active_preset, "Voice");
+
+        // Legacy dialogs JSON without audio_eq still loads cleanly.
+        let legacy = DialogsState::load_json("{}").expect("legacy empty");
+        assert!(!legacy.audio_eq.enabled);
+        assert_eq!(legacy.audio_eq.active_preset, "flat");
     }
 }

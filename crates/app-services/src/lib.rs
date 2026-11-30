@@ -56,6 +56,9 @@ pub struct LogEntry {
 #[derive(Debug, Clone)]
 pub struct LogRingBuffer {
     slots: Vec<LogEntry>,
+    /// Compact 1-byte-per-entry level shadow array so `filter_into` scans 48x less memory
+    /// before touching `slots`.
+    levels: Vec<u8>,
     capacity: usize,
     head: usize,
     len: usize,
@@ -68,6 +71,7 @@ impl LogRingBuffer {
         let cap = capacity.max(1);
         Self {
             slots: Vec::with_capacity(cap),
+            levels: Vec::with_capacity(cap),
             capacity: cap,
             head: 0,
             len: 0,
@@ -88,6 +92,14 @@ impl LogRingBuffer {
         self.len == 0
     }
 
+    /// Clears all stored entries while retaining underlying buffer capacity.
+    pub fn clear(&mut self) {
+        self.slots.clear();
+        self.levels.clear();
+        self.head = 0;
+        self.len = 0;
+    }
+
     #[cold]
     #[inline(never)]
     fn push_growing(
@@ -105,6 +117,7 @@ impl LogRingBuffer {
             source,
             message: msg,
         });
+        self.levels.push(level as u8);
         self.len = self.slots.len();
     }
 
@@ -121,15 +134,21 @@ impl LogRingBuffer {
             self.push_growing(timestamp_ms, level, source, message);
             return;
         }
-        if let Some(slot) = self.slots.get_mut(self.head) {
+        let head = self.head;
+        let next = head + 1;
+        self.head = if next == self.capacity { 0 } else { next };
+        if let Some(slot) = self.slots.get_mut(head) {
             slot.timestamp_ms = timestamp_ms;
-            slot.level = level;
+            if slot.level != level {
+                slot.level = level;
+                if let Some(lvl) = self.levels.get_mut(head) {
+                    *lvl = level as u8;
+                }
+            }
             slot.source = source;
             slot.message.clear();
             slot.message.push_str(message);
         }
-        let next = self.head + 1;
-        self.head = if next == self.capacity { 0 } else { next };
     }
 
     /// Returns the `logical_idx`-th entry from oldest (`0`) to newest (`len() - 1`).
@@ -142,14 +161,43 @@ impl LogRingBuffer {
         let phys = if self.len < self.capacity {
             logical_idx
         } else {
-            (self.head + logical_idx) % self.capacity
+            let sum = self.head + logical_idx;
+            if sum >= self.capacity {
+                sum - self.capacity
+            } else {
+                sum
+            }
         };
         self.slots.get(phys)
     }
 
-    /// Filters entries by minimum [`LogLevel`], optional `source` substring, and optional
-    /// case-insensitive ASCII `query` substring, writing matching logical indices into `out`
-    /// (zero allocation on reuse; < 2 ms over 100,000 entries).
+    /// Iterates over all stored entries in chronological order (oldest to newest).
+    pub fn iter(&self) -> impl Iterator<Item = &LogEntry> {
+        let (first, second) = self.slices();
+        first.iter().chain(second.iter())
+    }
+
+    #[inline]
+    fn slices(&self) -> (&[LogEntry], &[LogEntry]) {
+        if self.len < self.capacity {
+            (&self.slots[..self.len], &[])
+        } else {
+            (&self.slots[self.head..], &self.slots[..self.head])
+        }
+    }
+
+    #[inline]
+    fn level_slices(&self) -> (&[u8], &[u8]) {
+        if self.len < self.capacity {
+            (&self.levels[..self.len], &[])
+        } else {
+            (&self.levels[self.head..], &self.levels[..self.head])
+        }
+    }
+
+    /// Filters entries by minimum [`LogLevel`], optional case-insensitive ASCII `source`
+    /// substring, and optional case-insensitive ASCII `query` substring, writing matching
+    /// logical indices into `out` (zero allocation on reuse for queries <= 128 bytes).
     pub fn filter_into(
         &self,
         min_level: LogLevel,
@@ -158,30 +206,36 @@ impl LogRingBuffer {
         out: &mut Vec<usize>,
     ) {
         out.clear();
-        let q_bytes = query.filter(|q| !q.is_empty()).map(str::as_bytes);
-        let q_lower: Vec<u8> =
-            q_bytes.map_or_default(|b| b.iter().map(u8::to_ascii_lowercase).collect());
+        let min_lvl = min_level as u8;
 
-        for logical_idx in 0..self.len {
-            let phys = if self.len < self.capacity {
-                logical_idx
-            } else {
-                (self.head + logical_idx) % self.capacity
-            };
-            let entry = &self.slots[phys];
-            if entry.level < min_level {
-                continue;
-            }
-            if let Some(src) = source_filter
-                && !src.is_empty()
-                && entry.source != src
-            {
-                continue;
-            }
-            if !q_lower.is_empty() && !contains_ascii_icase(entry.message.as_bytes(), &q_lower) {
-                continue;
-            }
-            out.push(logical_idx);
+        let mut src_stack = [0u8; 64];
+        let mut src_heap = Vec::new();
+        let src_lower: &[u8] = match source_filter.filter(|s| !s.is_empty()) {
+            None => &[],
+            Some(s) => lowercase_ascii_bytes(s.as_bytes(), &mut src_stack, &mut src_heap),
+        };
+
+        let mut q_stack = [0u8; 128];
+        let mut q_heap = Vec::new();
+        let q_lower: &[u8] = match query.filter(|q| !q.is_empty()) {
+            None => &[],
+            Some(q) => lowercase_ascii_bytes(q.as_bytes(), &mut q_stack, &mut q_heap),
+        };
+
+        let (first_lvls, second_lvls) = self.level_slices();
+        let (first_slots, second_slots) = self.slices();
+
+        filter_slice(first_lvls, first_slots, 0, min_lvl, src_lower, q_lower, out);
+        if !second_lvls.is_empty() {
+            filter_slice(
+                second_lvls,
+                second_slots,
+                first_lvls.len(),
+                min_lvl,
+                src_lower,
+                q_lower,
+                out,
+            );
         }
     }
 
@@ -192,19 +246,80 @@ impl LogRingBuffer {
     pub fn export_to_file(&self, path: &Path) -> std::io::Result<()> {
         let file = File::create(path)?;
         let mut writer = BufWriter::new(file);
-        for i in 0..self.len {
-            if let Some(e) = self.get(i) {
-                writeln!(
-                    writer,
-                    "[{:>10} ms] [{}] [{}] {}",
-                    e.timestamp_ms,
-                    e.level.as_str(),
-                    e.source,
-                    e.message
-                )?;
+        for e in self.iter() {
+            write_log_line(&mut writer, e)?;
+        }
+        writer.flush()
+    }
+
+    /// Exports only the entries at the given logical `indices` (e.g. from [`Self::filter_into`])
+    /// to `path`.
+    ///
+    /// # Errors
+    /// Returns [`std::io::Error`] if creating or writing the file fails.
+    pub fn export_filtered_to_file(&self, indices: &[usize], path: &Path) -> std::io::Result<()> {
+        let file = File::create(path)?;
+        let mut writer = BufWriter::new(file);
+        for &idx in indices {
+            if let Some(e) = self.get(idx) {
+                write_log_line(&mut writer, e)?;
             }
         }
         writer.flush()
+    }
+}
+
+fn write_log_line(writer: &mut impl Write, e: &LogEntry) -> std::io::Result<()> {
+    writeln!(
+        writer,
+        "[{:>10} ms] [{}] [{}] {}",
+        e.timestamp_ms,
+        e.level.as_str(),
+        e.source,
+        e.message
+    )
+}
+
+#[inline]
+fn lowercase_ascii_bytes<'a>(input: &[u8], stack: &'a mut [u8], heap: &'a mut Vec<u8>) -> &'a [u8] {
+    if input.len() <= stack.len() {
+        for (dst, &src) in stack.iter_mut().zip(input) {
+            *dst = src.to_ascii_lowercase();
+        }
+        &stack[..input.len()]
+    } else {
+        heap.clear();
+        heap.reserve(input.len());
+        heap.extend(input.iter().map(u8::to_ascii_lowercase));
+        heap.as_slice()
+    }
+}
+
+fn filter_slice(
+    levels: &[u8],
+    slots: &[LogEntry],
+    base_idx: usize,
+    min_lvl: u8,
+    src_lower: &[u8],
+    q_lower: &[u8],
+    out: &mut Vec<usize>,
+) {
+    let has_src = !src_lower.is_empty();
+    let has_q = !q_lower.is_empty();
+    for (i, &lvl) in levels.iter().enumerate() {
+        if lvl < min_lvl {
+            continue;
+        }
+        if has_src || has_q {
+            let entry = &slots[i];
+            if has_src && !contains_ascii_icase(entry.source.as_bytes(), src_lower) {
+                continue;
+            }
+            if has_q && !contains_ascii_icase(entry.message.as_bytes(), q_lower) {
+                continue;
+            }
+        }
+        out.push(base_idx + i);
     }
 }
 
@@ -220,24 +335,25 @@ fn contains_ascii_icase(haystack: &[u8], needle_lower: &[u8]) -> bool {
         return false;
     }
     let first = needle_lower[0];
-    let first_upper = first.to_ascii_uppercase();
+    let rest = &needle_lower[1..];
     let limit = haystack.len() - nlen;
-    let mut i = 0usize;
-    while i <= limit {
-        let b = haystack[i];
-        if b == first || b == first_upper {
-            let mut matched = true;
-            for j in 1..nlen {
-                if haystack[i + j].to_ascii_lowercase() != needle_lower[j] {
-                    matched = false;
-                    break;
-                }
-            }
-            if matched {
+    if first.is_ascii_lowercase() {
+        let mut i = 0usize;
+        while i <= limit {
+            if (haystack[i] | 0x20) == first && haystack[i + 1..i + nlen].eq_ignore_ascii_case(rest)
+            {
                 return true;
             }
+            i += 1;
         }
-        i += 1;
+    } else {
+        let mut i = 0usize;
+        while i <= limit {
+            if haystack[i] == first && haystack[i + 1..i + nlen].eq_ignore_ascii_case(rest) {
+                return true;
+            }
+            i += 1;
+        }
     }
     false
 }
@@ -270,18 +386,16 @@ pub fn build_crash_report(ctx: &CrashContext<'_>, log: &LogRingBuffer, tail_logs
         let _ = writeln!(out, "\n--- Backtrace ---\n{bt}");
     }
     let _ = writeln!(out, "\n--- Recent Log Entries ---");
-    let start = log.len().saturating_sub(tail_logs);
-    for i in start..log.len() {
-        if let Some(e) = log.get(i) {
-            let _ = writeln!(
-                out,
-                "[{:>10} ms] [{}] [{}] {}",
-                e.timestamp_ms,
-                e.level.as_str(),
-                e.source,
-                e.message
-            );
-        }
+    let skip = log.len().saturating_sub(tail_logs);
+    for e in log.iter().skip(skip) {
+        let _ = writeln!(
+            out,
+            "[{:>10} ms] [{}] [{}] {}",
+            e.timestamp_ms,
+            e.level.as_str(),
+            e.source,
+            e.message
+        );
     }
     out
 }
@@ -314,6 +428,13 @@ mod tests {
         let exported = std::fs::read_to_string(&path).expect("read");
         assert!(exported.contains("libass font fallback"));
 
+        let filtered_path = dir.path().join("filtered.log");
+        log.export_filtered_to_file(&hits, &filtered_path)
+            .expect("export filtered");
+        let filtered_txt = std::fs::read_to_string(&filtered_path).expect("read filtered");
+        assert!(filtered_txt.contains("libass font fallback"));
+        assert!(!filtered_txt.contains("decoded block 0"));
+
         let report = build_crash_report(
             &CrashContext {
                 app_version: "0.2.0",
@@ -328,6 +449,27 @@ mod tests {
         );
         assert!(report.contains("hlouis-sub-edit Crash Report"));
         assert!(report.contains("libass font fallback"));
+    }
+
+    #[test]
+    fn filter_source_substring_case_insensitive_and_clear() {
+        let mut log = LogRingBuffer::with_capacity(4);
+        log.push(1, LogLevel::Info, "media-decode", "frame 1");
+        log.push(2, LogLevel::Info, "render-gpu", "upload ok");
+        log.push(3, LogLevel::Warn, "media-audio", "underrun");
+
+        let mut hits = Vec::new();
+        // Regression: source_filter matches case-insensitive substring as documented
+        log.filter_into(LogLevel::Trace, Some("MEDIA"), None, &mut hits);
+        assert_eq!(hits, vec![0, 2]);
+
+        log.clear();
+        assert!(log.is_empty());
+        assert_eq!(log.len(), 0);
+        assert!(log.get(0).is_none());
+        log.push(10, LogLevel::Error, "app", "after clear");
+        assert_eq!(log.len(), 1);
+        assert_eq!(log.get(0).expect("0").message, "after clear");
     }
 
     #[test]
@@ -363,5 +505,46 @@ mod tests {
         state.remind_later(200_000, 3600);
         assert!(!state.should_check(201_000));
         assert!(state.should_check(204_000));
+    }
+
+    #[test]
+    fn semver_build_metadata_prerelease_numeric_and_skip_regressions() {
+        // Regression: build metadata containing '-' must not be misparsed as prerelease
+        let with_build = SemVer::parse("V1.2.3+build-42").expect("build");
+        assert!(!with_build.is_prerelease());
+        assert_eq!(with_build, SemVer::parse("1.2.3").expect("plain"));
+
+        // Regression: build metadata after prerelease must be stripped
+        let pre_build = SemVer::parse("1.2.3-beta.2+sha.abc").expect("pre+build");
+        let pre_plain = SemVer::parse("1.2.3-beta.2").expect("pre");
+        assert_eq!(pre_build, pre_plain);
+
+        // Regression: numeric prerelease identifiers compare numerically (beta.2 < beta.10)
+        let beta2 = SemVer::parse("1.2.3-beta.2").expect("b2");
+        let beta10 = SemVer::parse("1.2.3-beta.10").expect("b10");
+        assert!(beta2 < beta10);
+
+        // Regression: invalid empty prerelease / build / leading '+' rejected
+        assert!(SemVer::parse("1.2.3-").is_err());
+        assert!(SemVer::parse("1.2.3+").is_err());
+        assert!(SemVer::parse("1.+2.3").is_err());
+        assert!(SemVer::parse("1.2.3-alpha..1").is_err());
+
+        // Regression: first check (last_check_epoch_sec == 0) allowed even at small epoch
+        let state = UpdateCheckState::default();
+        assert!(state.should_check(100));
+
+        // Regression: skipping v1.1.0 also suppresses older v1.0.5
+        let json = r#"[
+            {"tag_name": "v1.1.0", "prerelease": false, "draft": false},
+            {"tag_name": "v1.0.5", "prerelease": false, "draft": false}
+        ]"#;
+        let releases = parse_github_releases_json(json).expect("parse");
+        let mut st = UpdateCheckState::default();
+        st.skip_version(SemVer::parse("1.1.0").expect("v"));
+        assert!(
+            st.find_update(&SemVer::parse("1.0.0").expect("c"), &releases)
+                .is_none()
+        );
     }
 }

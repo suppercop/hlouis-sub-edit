@@ -2,16 +2,15 @@
 //!
 //! Collects every `(family, weight, italic)` font actually rendered by active `Dialogue` lines
 //! (honoring styles in use, `\fn`, `\b`, `\i`, `\r`, and `\rStyleName`, while ignoring `Comment`
-//! lines, unused styles, and `\p>0` vector drawings) along with the lines and glyphs per font.
+//! lines, unused styles, and `\p>0` vector drawings) along with the lines and glyphs per font,
+//! plus embedded `[Fonts]` attachment discovery.
 //! Platform font queries (e.g. Windows DirectWrite) implement [`FontProvider`].
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use ass_core::{
-    AssStyle, EscapeKind, EventKind, OverrideItem, ScriptFile, TextBlock, parse_text_blocks,
-};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use ass_core::{AssStyle, EventKind, ScriptFile, Section};
+use std::collections::{BTreeSet, HashMap};
 
 /// Normal OpenType / CSS font weight.
 pub const WEIGHT_NORMAL: u16 = 400;
@@ -32,7 +31,8 @@ impl FontSpec {
     /// Creates a normalized [`FontSpec`].
     #[must_use]
     pub fn new(family: &str, weight: u16, italic: bool) -> Self {
-        let cleaned = family.trim().strip_prefix('@').unwrap_or(family.trim());
+        let trimmed = family.trim();
+        let cleaned = trimmed.strip_prefix('@').unwrap_or(trimmed);
         Self {
             family: cleaned.to_owned(),
             weight,
@@ -48,6 +48,11 @@ impl FontSpec {
             ass_bold_to_weight(style.bold()),
             style.italic() != 0,
         )
+    }
+
+    #[inline]
+    fn matches(&self, family: &str, weight: u16, italic: bool) -> bool {
+        self.weight == weight && self.italic == italic && self.family == family
     }
 }
 
@@ -143,11 +148,99 @@ pub trait FontProvider {
     fn missing_glyphs(&self, spec: &FontSpec, glyphs: &BTreeSet<char>) -> Vec<char>;
 }
 
+/// Collects embedded font attachment filenames declared in `[Fonts]` sections (`fontname: ...`)
+/// of an ASS script (matching Aegisub 3.5.1's embedded attachment handling).
+#[must_use]
+pub fn collect_attached_fonts(script: &ScriptFile) -> Vec<String> {
+    let mut attached = Vec::new();
+    for sec in &script.sections {
+        if let Section::Fonts(raw) = sec {
+            for line in &raw.lines {
+                let trimmed = line.trim();
+                if let Some((prefix, rest)) = trimmed.split_once(':')
+                    && prefix.trim().eq_ignore_ascii_case("fontname")
+                {
+                    let name = rest.trim();
+                    if !name.is_empty() {
+                        attached.push(name.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    attached
+}
+
+/// Returns `true` if `spec`'s family name matches any embedded `[Fonts]` attachment filename
+/// (ignoring case, spaces/hyphens/underscores, and Aegisub's `_0` / `_B` / `_I` suffixes).
+#[must_use]
+pub fn is_font_attached(spec: &FontSpec, attached_files: &[String]) -> bool {
+    let norm_family = normalize_font_key(&spec.family);
+    if norm_family.is_empty() {
+        return false;
+    }
+    attached_files.iter().any(|file| {
+        let stem = file
+            .rsplit_once('.')
+            .map_or(file.as_str(), |(base, _)| base);
+        let norm_file = normalize_font_key(stem);
+        norm_file == norm_family || norm_file.starts_with(&norm_family)
+    })
+}
+
+fn normalize_font_key(s: &str) -> String {
+    s.chars()
+        .filter(|ch| ch.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 /// Collects every font actually used by active `Dialogue` lines in `script`, along with the
 /// logical line indices and distinct glyphs rendered with each font.
 #[must_use]
 pub fn collect_used_fonts(script: &ScriptFile) -> Vec<FontUsage> {
     collect_used_fonts_with_warnings(script).0
+}
+
+struct StyleIndex<'a> {
+    specs: Vec<FontSpec>,
+    exact: HashMap<&'a str, usize>,
+    lower: HashMap<String, usize>,
+    default_spec: FontSpec,
+}
+
+impl<'a> StyleIndex<'a> {
+    fn from_script(script: &'a ScriptFile) -> Self {
+        let mut specs = Vec::new();
+        let mut exact = HashMap::new();
+        let mut lower = HashMap::new();
+        let mut default_spec = FontSpec::new("Arial", WEIGHT_NORMAL, false);
+        if let Some(styles_sec) = script.styles_section() {
+            for (i, st) in styles_sec.styles().enumerate() {
+                let spec = FontSpec::from_style(st);
+                if i == 0 || st.name().eq_ignore_ascii_case("Default") {
+                    default_spec = spec.clone();
+                }
+                let idx = specs.len();
+                specs.push(spec);
+                exact.insert(st.name(), idx);
+                lower.insert(st.name().to_lowercase(), idx);
+            }
+        }
+        Self {
+            specs,
+            exact,
+            lower,
+            default_spec,
+        }
+    }
+
+    fn lookup(&self, name: &str) -> Option<usize> {
+        if let Some(&idx) = self.exact.get(name) {
+            return Some(idx);
+        }
+        self.lower.get(&name.to_lowercase()).copied()
+    }
 }
 
 /// Like [`collect_used_fonts`] but also returns the diagnostics (undefined styles, nothing to check).
@@ -156,25 +249,20 @@ pub fn collect_used_fonts_with_warnings(
     script: &ScriptFile,
 ) -> (Vec<FontUsage>, Vec<FontCheckWarning>) {
     let mut warnings = Vec::new();
-    let mut style_map: HashMap<&str, FontSpec> = HashMap::new();
-    let mut default_spec = FontSpec::new("Arial", WEIGHT_NORMAL, false);
-
-    if let Some(styles_sec) = script.styles_section() {
-        for (i, st) in styles_sec.styles().enumerate() {
-            let spec = FontSpec::from_style(st);
-            if i == 0 || st.name().eq_ignore_ascii_case("Default") {
-                default_spec = spec.clone();
-            }
-            style_map.insert(st.name(), spec);
-        }
-    }
+    let styles = StyleIndex::from_script(script);
 
     let Some(events_sec) = script.events_section() else {
         warnings.push(FontCheckWarning::NoEventsSection);
         return (Vec::new(), warnings);
     };
 
-    let mut usage_map: BTreeMap<FontSpec, FontUsageAccum> = BTreeMap::new();
+    let mut table = UsageTable::new();
+    let mut active_family = String::new();
+
+    // Cache the most recently seen event style string to skip HashMap lookups on consecutive lines.
+    let mut last_ev_style: Option<&str> = None;
+    let mut last_base_idx: Option<usize> = None;
+    let mut last_is_unknown = false;
 
     for (line_idx, ev) in events_sec.events().enumerate() {
         if ev.kind() != EventKind::Dialogue {
@@ -185,66 +273,113 @@ pub fn collect_used_fonts_with_warnings(
             continue;
         }
 
-        let style_name = ev.style().strip_prefix('*').unwrap_or(ev.style());
-        let base_spec = if let Some(spec) = style_map.get(style_name) {
-            spec
+        let raw_style = ev.style();
+        let (base_spec, is_unknown, style_name_for_warn) = if last_ev_style == Some(raw_style) {
+            let spec = last_base_idx.map_or(&styles.default_spec, |i| &styles.specs[i]);
+            (
+                spec,
+                last_is_unknown,
+                raw_style.strip_prefix('*').unwrap_or(raw_style),
+            )
         } else {
-            warnings.push(FontCheckWarning::UnknownStyle {
-                line: line_idx,
-                style: style_name.to_owned(),
-            });
-            &default_spec
+            let style_name = raw_style.strip_prefix('*').unwrap_or(raw_style);
+            let found_idx = styles.lookup(style_name);
+            last_ev_style = Some(raw_style);
+            last_base_idx = found_idx;
+            last_is_unknown = found_idx.is_none();
+            let spec = found_idx.map_or(&styles.default_spec, |i| &styles.specs[i]);
+            (spec, found_idx.is_none(), style_name)
         };
 
-        // Fast path: lines without `{` override blocks use the base style directly.
-        if !text.contains('{') {
-            record_plain_text(text, base_spec, line_idx, &mut usage_map);
-            continue;
+        if is_unknown {
+            warnings.push(FontCheckWarning::UnknownStyle {
+                line: line_idx,
+                style: style_name_for_warn.to_owned(),
+            });
         }
 
-        let mut active_spec = base_spec.clone();
-        let blocks = parse_text_blocks(text);
-        for block in blocks {
-            match block {
-                TextBlock::Override { items, .. } => {
-                    for item in items {
-                        let OverrideItem::Tag(tag) = item else {
-                            continue;
-                        };
-                        apply_font_override(
-                            &mut active_spec,
-                            base_spec,
-                            &style_map,
-                            &tag.name,
-                            &tag.raw_args,
-                        );
-                    }
-                }
-                TextBlock::Plain(s) => {
-                    record_chars(s.chars(), &active_spec, line_idx, &mut usage_map);
-                }
-                TextBlock::Escape(EscapeKind::HardSpace) => {
-                    record_chars(
-                        std::iter::once('\u{00A0}'),
-                        &active_spec,
-                        line_idx,
-                        &mut usage_map,
-                    );
-                }
-                TextBlock::Escape(EscapeKind::HardNewline | EscapeKind::SoftNewline)
-                | TextBlock::Drawing { .. } => {}
-            }
+        if text.as_bytes().contains(&b'{') {
+            scan_override_line(
+                text,
+                base_spec,
+                &styles,
+                line_idx,
+                &mut active_family,
+                &mut table,
+                &mut warnings,
+            );
+        } else {
+            record_plain_segment(
+                text,
+                &base_spec.family,
+                base_spec.weight,
+                base_spec.italic,
+                line_idx,
+                &mut table,
+            );
         }
     }
 
-    if usage_map.is_empty() {
+    if table.is_empty() {
         warnings.push(FontCheckWarning::NoRenderedText);
     }
-    let usages = usage_map
-        .into_iter()
-        .map(|(spec, acc)| acc.into_usage(spec))
-        .collect();
-    (usages, warnings)
+    (table.into_sorted_usages(), warnings)
+}
+
+fn scan_override_line(
+    text: &str,
+    base_spec: &FontSpec,
+    styles: &StyleIndex<'_>,
+    line_idx: usize,
+    active_family: &mut String,
+    table: &mut UsageTable,
+    warnings: &mut Vec<FontCheckWarning>,
+) {
+    active_family.clear();
+    active_family.push_str(&base_spec.family);
+    let mut active_weight = base_spec.weight;
+    let mut active_italic = base_spec.italic;
+    let mut current_style: &FontSpec = base_spec;
+    let mut drawing_level: u32 = 0;
+
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+
+    while pos < len {
+        if bytes[pos] == b'{' {
+            pos += 1;
+            pos = scan_override_block(
+                text,
+                pos,
+                active_family,
+                &mut active_weight,
+                &mut active_italic,
+                &mut current_style,
+                base_spec,
+                styles,
+                &mut drawing_level,
+                line_idx,
+                warnings,
+            );
+        } else {
+            let next_brace = bytes[pos..]
+                .iter()
+                .position(|&b| b == b'{')
+                .map_or(len, |rel| pos + rel);
+            if drawing_level == 0 {
+                record_plain_segment(
+                    &text[pos..next_brace],
+                    active_family,
+                    active_weight,
+                    active_italic,
+                    line_idx,
+                    table,
+                );
+            }
+            pos = next_brace;
+        }
+    }
 }
 
 /// Collects used fonts in `script` and checks availability and glyph coverage against `provider`.
@@ -277,11 +412,24 @@ pub fn check_fonts(script: &ScriptFile, provider: &dyn FontProvider) -> FontChec
     }
 }
 
-#[derive(Default)]
 struct FontUsageAccum {
     lines: Vec<usize>,
     ascii_mask: u128,
+    /// Small direct-mapped cache for recently recorded non-ASCII characters to avoid
+    /// repeated `BTreeSet` traversals on recurring CJK/Vietnamese/Cyrillic glyphs.
+    non_ascii_cache: [char; 16],
     non_ascii: BTreeSet<char>,
+}
+
+impl Default for FontUsageAccum {
+    fn default() -> Self {
+        Self {
+            lines: Vec::new(),
+            ascii_mask: 0,
+            non_ascii_cache: ['\0'; 16],
+            non_ascii: BTreeSet::new(),
+        }
+    }
 }
 
 impl FontUsageAccum {
@@ -293,17 +441,17 @@ impl FontUsageAccum {
     }
 
     #[inline]
-    fn record_char(&mut self, ch: char) {
-        let code = ch as u32;
-        if code < 128 {
-            self.ascii_mask |= 1u128 << code;
-        } else {
-            self.non_ascii.insert(ch);
-        }
+    fn record_ascii_byte(&mut self, b: u8) {
+        self.ascii_mask |= 1u128 << b;
     }
 
-    fn is_empty(&self) -> bool {
-        self.lines.is_empty() && self.ascii_mask == 0 && self.non_ascii.is_empty()
+    #[inline]
+    fn record_non_ascii_char(&mut self, ch: char) {
+        let slot = (ch as usize) & 15;
+        if self.non_ascii_cache[slot] != ch {
+            self.non_ascii_cache[slot] = ch;
+            self.non_ascii.insert(ch);
+        }
     }
 
     fn into_usage(mut self, spec: FontSpec) -> FontUsage {
@@ -324,117 +472,289 @@ impl FontUsageAccum {
     }
 }
 
-fn get_or_insert_usage<'a>(
-    usage_map: &'a mut BTreeMap<FontSpec, FontUsageAccum>,
-    spec: &FontSpec,
-) -> &'a mut FontUsageAccum {
-    if usage_map.contains_key(spec) {
-        usage_map.get_mut(spec).unwrap_or_else(|| unreachable!())
-    } else {
-        usage_map.entry(spec.clone()).or_default()
+/// Compact flat-vector table of `(FontSpec, FontUsageAccum)` with last-hit caching.
+/// Scripts typically use 1–16 distinct fonts, so linear scan in L1 cache beats `BTreeMap`.
+struct UsageTable {
+    entries: Vec<(FontSpec, FontUsageAccum)>,
+    last_idx: usize,
+}
+
+impl UsageTable {
+    fn new() -> Self {
+        Self {
+            entries: Vec::with_capacity(8),
+            last_idx: 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    fn get_or_insert_idx(&mut self, family: &str, weight: u16, italic: bool) -> usize {
+        if let Some((spec, _)) = self.entries.get(self.last_idx)
+            && spec.matches(family, weight, italic)
+        {
+            return self.last_idx;
+        }
+        for (idx, (spec, _)) in self.entries.iter().enumerate() {
+            if spec.matches(family, weight, italic) {
+                self.last_idx = idx;
+                return idx;
+            }
+        }
+        let idx = self.entries.len();
+        self.entries.push((
+            FontSpec {
+                family: family.to_owned(),
+                weight,
+                italic,
+            },
+            FontUsageAccum::default(),
+        ));
+        self.last_idx = idx;
+        idx
+    }
+
+    #[inline]
+    fn get_or_insert(&mut self, family: &str, weight: u16, italic: bool) -> &mut FontUsageAccum {
+        let idx = self.get_or_insert_idx(family, weight, italic);
+        &mut self.entries[idx].1
+    }
+
+    #[inline]
+    fn get_mut_by_idx(&mut self, idx: usize) -> &mut FontUsageAccum {
+        &mut self.entries[idx].1
+    }
+
+    fn into_sorted_usages(mut self) -> Vec<FontUsage> {
+        self.entries.sort_by(|a, b| a.0.cmp(&b.0));
+        self.entries
+            .into_iter()
+            .map(|(spec, acc)| acc.into_usage(spec))
+            .collect()
     }
 }
 
-fn record_plain_text(
-    text: &str,
-    spec: &FontSpec,
+/// Scans a plain text segment (outside `{...}` and with `drawing_level == 0`), honoring `\N`,
+/// `\n`, and `\h` escapes, and only inserting into `table` if at least one visible character
+/// is present.
+fn record_plain_segment(
+    segment: &str,
+    family: &str,
+    weight: u16,
+    italic: bool,
     line_idx: usize,
-    usage_map: &mut BTreeMap<FontSpec, FontUsageAccum>,
+    table: &mut UsageTable,
 ) {
-    let mut chars = text.chars().peekable();
-    let mut any_visible = false;
-    let entry = get_or_insert_usage(usage_map, spec);
+    let bytes = segment.as_bytes();
+    let len = bytes.len();
+    if len == 0 {
+        return;
+    }
 
-    while let Some(ch) = chars.next() {
-        if ch == '\\' {
-            match chars.peek() {
-                Some('N' | 'n') => {
-                    let _ = chars.next();
+    let has_backslash = bytes.contains(&b'\\');
+    if !has_backslash {
+        // Fast path: no escapes; accumulate ASCII bitmask locally before touching `table`.
+        let mut ascii_mask = 0u128;
+        let mut has_non_ascii = false;
+        for &b in bytes {
+            if b < 0x80 {
+                if (0x20..0x7F).contains(&b) {
+                    ascii_mask |= 1u128 << b;
+                }
+            } else {
+                has_non_ascii = true;
+            }
+        }
+        if ascii_mask == 0 && !has_non_ascii {
+            return;
+        }
+        if !has_non_ascii {
+            let acc = table.get_or_insert(family, weight, italic);
+            acc.ascii_mask |= ascii_mask;
+            acc.record_line(line_idx);
+            return;
+        }
+        // Mixed ASCII + UTF-8: verify at least one visible char exists before inserting.
+        let mut any_visible = ascii_mask != 0;
+        if !any_visible {
+            any_visible = segment.chars().any(|ch| !ch.is_control());
+            if !any_visible {
+                return;
+            }
+        }
+        let acc = table.get_or_insert(family, weight, italic);
+        acc.ascii_mask |= ascii_mask;
+        acc.record_line(line_idx);
+        for ch in segment.chars() {
+            if (ch as u32) >= 0x80 && !ch.is_control() {
+                acc.record_non_ascii_char(ch);
+            }
+        }
+        return;
+    }
+
+    // Segment contains at least one `\`; handle `\N`, `\n`, `\h` escapes.
+    let mut acc_idx: Option<usize> = None;
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < len {
+            match bytes[i + 1] {
+                b'N' | b'n' => {
+                    i += 2;
                     continue;
                 }
-                Some('h') => {
-                    let _ = chars.next();
-                    entry.record_char('\u{00A0}');
-                    any_visible = true;
+                b'h' => {
+                    let idx = *acc_idx
+                        .get_or_insert_with(|| table.get_or_insert_idx(family, weight, italic));
+                    let acc = table.get_mut_by_idx(idx);
+                    acc.record_line(line_idx);
+                    acc.record_non_ascii_char('\u{00A0}');
+                    i += 2;
                     continue;
                 }
                 _ => {}
             }
         }
-        if !ch.is_control() {
-            entry.record_char(ch);
-            any_visible = true;
+        if b < 0x80 {
+            if (0x20..0x7F).contains(&b) {
+                let idx =
+                    *acc_idx.get_or_insert_with(|| table.get_or_insert_idx(family, weight, italic));
+                let acc = table.get_mut_by_idx(idx);
+                acc.record_line(line_idx);
+                acc.record_ascii_byte(b);
+            }
+            i += 1;
+        } else if let Some(ch) = segment[i..].chars().next() {
+            if !ch.is_control() {
+                let idx =
+                    *acc_idx.get_or_insert_with(|| table.get_or_insert_idx(family, weight, italic));
+                let acc = table.get_mut_by_idx(idx);
+                acc.record_line(line_idx);
+                acc.record_non_ascii_char(ch);
+            }
+            i += ch.len_utf8();
+        } else {
+            break;
         }
-    }
-
-    if any_visible {
-        entry.record_line(line_idx);
-    } else if entry.is_empty() {
-        usage_map.remove(spec);
     }
 }
 
-fn record_chars(
-    mut chars: impl Iterator<Item = char>,
-    spec: &FontSpec,
+/// Scans an `{...}` override block starting immediately after `{`, applying `\fn`, `\b`, `\i`,
+/// `\r`, and `\p` overrides in-place with zero heap allocations. Returns the byte index after `}`
+/// (or `text.len()` if unclosed).
+#[allow(clippy::too_many_arguments)]
+fn scan_override_block<'s>(
+    text: &str,
+    mut pos: usize,
+    active_family: &mut String,
+    active_weight: &mut u16,
+    active_italic: &mut bool,
+    current_style: &mut &'s FontSpec,
+    base_spec: &'s FontSpec,
+    styles: &'s StyleIndex<'_>,
+    drawing_level: &mut u32,
     line_idx: usize,
-    usage_map: &mut BTreeMap<FontSpec, FontUsageAccum>,
-) {
-    let Some(first) = chars.find(|ch| !ch.is_control()) else {
-        return;
-    };
-    let acc = get_or_insert_usage(usage_map, spec);
-    acc.record_line(line_idx);
-    acc.record_char(first);
-    for ch in chars {
-        if !ch.is_control() {
-            acc.record_char(ch);
-        }
-    }
-}
+    warnings: &mut Vec<FontCheckWarning>,
+) -> usize {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
 
-fn apply_font_override(
-    active: &mut FontSpec,
-    base: &FontSpec,
-    styles: &HashMap<&str, FontSpec>,
-    tag_name: &str,
-    raw_args: &str,
-) {
-    let val = raw_args.trim();
-    match tag_name {
-        "fn" => {
-            if val.is_empty() {
-                active.family.clone_from(&base.family);
-            } else {
-                let cleaned = val.strip_prefix('@').unwrap_or(val);
-                cleaned.clone_into(&mut active.family);
-            }
+    while pos < len {
+        let b = bytes[pos];
+        if b == b'}' {
+            return pos + 1;
         }
-        "b" => {
-            if val.is_empty() {
-                active.weight = base.weight;
-            } else if let Ok(v) = val.parse::<i32>() {
-                active.weight = ass_bold_to_weight(v);
-            }
+        if b != b'\\' {
+            pos += 1;
+            continue;
         }
-        "i" => {
-            if val.is_empty() {
-                active.italic = base.italic;
-            } else if let Ok(v) = val.parse::<i32>() {
-                active.italic = v != 0;
-            }
+        // Start of a tag right after `\`.
+        pos += 1;
+        if pos >= len {
+            return len;
         }
-        "r" => {
-            if val.is_empty() {
-                active.clone_from(base);
-            } else if let Some(target) = styles.get(val) {
-                active.clone_from(target);
-            } else {
-                active.clone_from(base);
+        let tag_start = pos;
+        // Find end of this tag (next `\` or `}`, respecting balanced `(...)`).
+        let mut paren_depth = 0u32;
+        while pos < len {
+            match bytes[pos] {
+                b'(' => paren_depth = paren_depth.saturating_add(1),
+                b')' => paren_depth = paren_depth.saturating_sub(1),
+                b'}' | b'\\' if paren_depth == 0 => break,
+                _ => {}
             }
+            pos += 1;
         }
-        _ => {}
+        let raw_tag = &text[tag_start..pos];
+        if raw_tag.is_empty() {
+            continue;
+        }
+        let tb = raw_tag.as_bytes();
+        match tb[0] {
+            b'f' if tb.len() >= 2 && tb[1] == b'n' => {
+                let val = raw_tag[2..].trim();
+                if val.is_empty() {
+                    active_family.clear();
+                    active_family.push_str(&current_style.family);
+                } else {
+                    let cleaned = val.strip_prefix('@').unwrap_or(val);
+                    active_family.clear();
+                    active_family.push_str(cleaned);
+                }
+            }
+            b'b' if tb.len() == 1 || !tb[1].is_ascii_alphabetic() => {
+                let val = raw_tag[1..].trim();
+                if val.is_empty() {
+                    *active_weight = current_style.weight;
+                } else if let Ok(v) = val.parse::<i32>() {
+                    *active_weight = ass_bold_to_weight(v);
+                }
+            }
+            b'i' if tb.len() == 1 || !tb[1].is_ascii_alphabetic() => {
+                let val = raw_tag[1..].trim();
+                if val.is_empty() {
+                    *active_italic = current_style.italic;
+                } else if let Ok(v) = val.parse::<i32>() {
+                    *active_italic = v != 0;
+                }
+            }
+            b'r' if !raw_tag.starts_with("rnd") => {
+                let val = raw_tag[1..].trim();
+                if val.is_empty() {
+                    *current_style = base_spec;
+                } else {
+                    let clean_name = val.strip_prefix('*').unwrap_or(val);
+                    if let Some(idx) = styles.lookup(clean_name) {
+                        *current_style = &styles.specs[idx];
+                    } else {
+                        warnings.push(FontCheckWarning::UnknownStyle {
+                            line: line_idx,
+                            style: clean_name.to_owned(),
+                        });
+                        *current_style = base_spec;
+                    }
+                }
+                active_family.clear();
+                active_family.push_str(&current_style.family);
+                *active_weight = current_style.weight;
+                *active_italic = current_style.italic;
+            }
+            b'p' if tb.len() == 1 || !tb[1].is_ascii_alphabetic() => {
+                let val = raw_tag[1..].trim();
+                if val.is_empty() {
+                    *drawing_level = 0;
+                } else if let Ok(v) = val.parse::<u32>() {
+                    *drawing_level = v;
+                }
+            }
+            _ => {}
+        }
     }
+    len
 }
 
 const fn ass_bold_to_weight(raw: i32) -> u16 {
@@ -447,6 +767,8 @@ const fn ass_bold_to_weight(raw: i32) -> u16 {
         {
             raw as u16
         }
+    } else if raw > 900 {
+        900
     } else {
         WEIGHT_BOLD
     }
@@ -600,5 +922,83 @@ Dialogue: 0,0:00:00.00,0:00:01.00,Ghost,,0,0,0,,hi
             w,
             FontCheckWarning::UnknownStyle { line: 0, style } if style == "Ghost"
         )));
+    }
+
+    #[test]
+    fn case_insensitive_styles_reset_target_and_high_bold_weight() {
+        let raw = "\
+[Script Info]
+ScriptType: v4.00+
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,48,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,20,1
+Style: SignBold,Noto Sans,60,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,1,0,0,100,100,0,0,1,2,1,2,10,10,20,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:01.00,default,,0,0,0,,A{\\r*signbold}{\\b0}B{\\b}C{\\b950}D{\\rMissing}E
+";
+        let script = parse_ass(raw).value;
+        let (used, warnings) = collect_used_fonts_with_warnings(&script);
+
+        // `default` matches `Default` case-insensitively (no warning for `default`),
+        // while `\\rMissing` emits an UnknownStyle warning.
+        assert_eq!(warnings.len(), 1);
+        assert!(matches!(
+            &warnings[0],
+            FontCheckWarning::UnknownStyle { line: 0, style } if style == "Missing"
+        ));
+
+        // After `\\r*signbold`, `\\b0` gives Noto Sans 400 italic, `\\b` resets to SignBold (700 italic),
+        // and `\\b950` clamps to 900 italic.
+        let noto_reg = FontSpec::new("Noto Sans", WEIGHT_NORMAL, true);
+        let noto_bold = FontSpec::new("Noto Sans", WEIGHT_BOLD, true);
+        let noto_900 = FontSpec::new("Noto Sans", 900, true);
+        assert!(
+            used.iter()
+                .any(|u| u.spec == noto_reg && u.glyphs.contains(&'B'))
+        );
+        assert!(
+            used.iter()
+                .any(|u| u.spec == noto_bold && u.glyphs.contains(&'C'))
+        );
+        assert!(
+            used.iter()
+                .any(|u| u.spec == noto_900 && u.glyphs.contains(&'D'))
+        );
+    }
+
+    #[test]
+    fn collects_and_matches_embedded_fonts_attachments() {
+        let raw = "\
+[Script Info]
+ScriptType: v4.00+
+
+[Fonts]
+fontname: Roboto-Bold_0.ttf
+!!!dummyuuencodeddata!!!
+fontname: SegoeUI.ttf
+!!!moredata!!!
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hi
+";
+        let script = parse_ass(raw).value;
+        let attached = collect_attached_fonts(&script);
+        assert_eq!(attached, vec!["Roboto-Bold_0.ttf", "SegoeUI.ttf"]);
+        assert!(is_font_attached(
+            &FontSpec::new("Roboto", WEIGHT_BOLD, false),
+            &attached
+        ));
+        assert!(is_font_attached(
+            &FontSpec::new("Segoe UI", WEIGHT_NORMAL, false),
+            &attached
+        ));
+        assert!(!is_font_attached(
+            &FontSpec::new("Comic Sans MS", WEIGHT_NORMAL, false),
+            &attached
+        ));
     }
 }

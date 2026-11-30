@@ -2,6 +2,9 @@
 //! English (`en_US`) dictionaries, ASS tag stripping, NFC normalization, per-script language
 //! detection, and non-blocking off-UI-thread background checking with a per-line cache.
 
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 pub mod hunspell;
 pub mod nfc;
 pub mod tokenize;
@@ -97,6 +100,9 @@ pub struct MisspelledSpan {
 /// Returns `true` if `s` contains any Vietnamese-specific letter or diacritic (NFC or NFD).
 #[must_use]
 pub fn has_vietnamese_diacritics(s: &str) -> bool {
+    if s.is_ascii() {
+        return false;
+    }
     let norm = to_nfc(s);
     norm.chars().any(is_vietnamese_specific_char)
 }
@@ -149,6 +155,9 @@ const fn is_vietnamese_specific_char(ch: char) -> bool {
 /// otherwise `"en"`).
 #[must_use]
 pub fn detect_language(ass_text: &str) -> &'static str {
+    if ass_text.is_ascii() {
+        return "en";
+    }
     let tokens = extract_words(ass_text);
     if tokens.iter().any(|t| has_vietnamese_diacritics(t.text)) {
         "vi"
@@ -658,7 +667,14 @@ impl SpellChecker {
         self.script_names.clear();
     }
 
+    #[inline]
     fn is_in_custom_lists(&self, word: &str) -> bool {
+        if self.user_dict.is_empty()
+            && self.script_ignored.is_empty()
+            && self.script_names.is_empty()
+        {
+            return false;
+        }
         let key = to_nfc(word).to_lowercase();
         self.user_dict.contains(&key)
             || self.script_ignored.contains(&key)
@@ -670,8 +686,14 @@ impl SpellChecker {
             return true;
         }
         if word.contains('-') {
-            let parts: Vec<&str> = word.split('-').filter(|p| !p.is_empty()).collect();
-            if !parts.is_empty() && parts.iter().all(|p| dict.check(p)) {
+            let mut has_part = false;
+            for part in word.split('-').filter(|p| !p.is_empty()) {
+                has_part = true;
+                if !dict.check(part) {
+                    return false;
+                }
+            }
+            if has_part {
                 return true;
             }
         }
@@ -681,18 +703,15 @@ impl SpellChecker {
     /// In `Auto` mode, decides whether a capitalised unknown word is a typo (returns `Some(suggestions)`)
     /// or should be skipped as a foreign/proper name (`None`).
     fn classify_auto_capitalized_unknown(
-        &self,
         word: &str,
-        suggest_dict_key: Option<&str>,
+        suggest_dict: Option<&HunspellDict>,
         max_suggestions: usize,
     ) -> Option<Vec<String>> {
         if looks_like_cjk_romanization(word) {
             return None;
         }
         let probe_limit = max_suggestions.max(1);
-        let close = suggest_dict_key
-            .and_then(|k| self.dicts.get(&k.to_ascii_lowercase()))
-            .map_or_default(|d| d.suggest(word, probe_limit));
+        let close = suggest_dict.map_or_default(|d| d.suggest(word, probe_limit));
         if close.is_empty() {
             return None;
         }
@@ -718,16 +737,18 @@ impl SpellChecker {
             return Vec::new();
         }
         let tokens = extract_words(ass_text);
-
-        let line_auto_lang = if *lang == SpellLanguage::Auto {
-            if tokens.iter().any(|t| has_vietnamese_diacritics(t.text)) {
-                "vi"
-            } else {
-                "en"
+        let vi_dict = self.dicts.get("vi").map(Arc::as_ref);
+        let en_dict = self.dicts.get("en").map(Arc::as_ref);
+        let custom_dict = match lang {
+            SpellLanguage::Custom(code) => {
+                self.dicts.get(&code.to_ascii_lowercase()).map(Arc::as_ref)
             }
-        } else {
-            ""
+            _ => None,
         };
+
+        let line_is_vi = *lang == SpellLanguage::Auto
+            && !ass_text.is_ascii()
+            && tokens.iter().any(|t| has_vietnamese_diacritics(t.text));
 
         let mut errors = Vec::new();
         for tok in tokens {
@@ -737,49 +758,40 @@ impl SpellChecker {
             if *lang == SpellLanguage::Vi && is_probable_foreign_name(tok.text) {
                 continue;
             }
-            let (is_ok, suggest_dict_key) = match lang {
+            let (is_ok, suggest_dict) = match lang {
                 SpellLanguage::None => (true, None),
-                SpellLanguage::Vi => match self.dicts.get("vi") {
-                    Some(d) => (Self::check_word_with_dict(d, tok.text), Some("vi")),
+                SpellLanguage::Vi => match vi_dict {
+                    Some(d) => (Self::check_word_with_dict(d, tok.text), Some(d)),
                     None => (true, None),
                 },
-                SpellLanguage::En => match self.dicts.get("en") {
-                    Some(d) => (Self::check_word_with_dict(d, tok.text), Some("en")),
+                SpellLanguage::En => match en_dict {
+                    Some(d) => (Self::check_word_with_dict(d, tok.text), Some(d)),
                     None => (true, None),
                 },
-                SpellLanguage::Custom(code) => {
-                    let key = code.to_ascii_lowercase();
-                    match self.dicts.get(&key) {
-                        Some(d) => (Self::check_word_with_dict(d, tok.text), Some(code.as_str())),
-                        None => (true, None),
-                    }
-                }
+                SpellLanguage::Custom(_) => match custom_dict {
+                    Some(d) => (Self::check_word_with_dict(d, tok.text), Some(d)),
+                    None => (true, None),
+                },
                 SpellLanguage::Auto => {
                     if has_vietnamese_diacritics(tok.text) {
-                        match self.dicts.get("vi") {
-                            Some(d) => (Self::check_word_with_dict(d, tok.text), Some("vi")),
+                        match vi_dict {
+                            Some(d) => (Self::check_word_with_dict(d, tok.text), Some(d)),
                             None => (true, None),
                         }
-                    } else if line_auto_lang == "vi" {
-                        let vi_d = self.dicts.get("vi");
-                        let en_d = self.dicts.get("en");
-                        match (vi_d, en_d) {
+                    } else if line_is_vi {
+                        match (vi_dict, en_dict) {
                             (None, None) => (true, None),
                             (Some(v), Some(e)) => {
                                 let ok = Self::check_word_with_dict(v, tok.text)
                                     || Self::check_word_with_dict(e, tok.text);
-                                (ok, Some("vi"))
+                                (ok, Some(v))
                             }
-                            (Some(v), None) => {
-                                (Self::check_word_with_dict(v, tok.text), Some("vi"))
-                            }
-                            (None, Some(e)) => {
-                                (Self::check_word_with_dict(e, tok.text), Some("en"))
-                            }
+                            (Some(v), None) => (Self::check_word_with_dict(v, tok.text), Some(v)),
+                            (None, Some(e)) => (Self::check_word_with_dict(e, tok.text), Some(e)),
                         }
                     } else {
-                        match self.dicts.get("en") {
-                            Some(d) => (Self::check_word_with_dict(d, tok.text), Some("en")),
+                        match en_dict {
+                            Some(d) => (Self::check_word_with_dict(d, tok.text), Some(d)),
                             None => (true, None),
                         }
                     }
@@ -789,18 +801,16 @@ impl SpellChecker {
             if !is_ok {
                 let suggestions =
                     if *lang == SpellLanguage::Auto && is_probable_foreign_name(tok.text) {
-                        let Some(s) = self.classify_auto_capitalized_unknown(
+                        let Some(s) = Self::classify_auto_capitalized_unknown(
                             tok.text,
-                            suggest_dict_key,
+                            suggest_dict,
                             max_suggestions,
                         ) else {
                             continue;
                         };
                         s
                     } else if max_suggestions > 0 {
-                        suggest_dict_key
-                            .and_then(|k| self.dicts.get(&k.to_ascii_lowercase()))
-                            .map_or_default(|d| d.suggest(tok.text, max_suggestions))
+                        suggest_dict.map_or_default(|d| d.suggest(tok.text, max_suggestions))
                     } else {
                         Vec::new()
                     };
@@ -825,6 +835,7 @@ impl SpellChecker {
         errors: &mut Vec<MisspelledSpan>,
     ) {
         if self.tone_style == ToneStyle::Both
+            || ass_text.is_ascii()
             || !matches!(lang, SpellLanguage::Vi | SpellLanguage::Auto)
             || !self.dicts.contains_key("vi")
         {
@@ -853,22 +864,20 @@ impl SpellChecker {
     /// Returns up to `max_suggestions` spelling suggestions for `word`.
     #[must_use]
     pub fn suggest(&self, word: &str, lang: &SpellLanguage, max_suggestions: usize) -> Vec<String> {
-        let key = match lang {
+        let dict = match lang {
             SpellLanguage::None => return Vec::new(),
-            SpellLanguage::Vi => "vi".to_owned(),
-            SpellLanguage::En => "en".to_owned(),
-            SpellLanguage::Custom(c) => c.to_ascii_lowercase(),
+            SpellLanguage::Vi => self.dicts.get("vi"),
+            SpellLanguage::En => self.dicts.get("en"),
+            SpellLanguage::Custom(c) => self.dicts.get(&c.to_ascii_lowercase()),
             SpellLanguage::Auto => {
                 if has_vietnamese_diacritics(word) {
-                    "vi".to_owned()
+                    self.dicts.get("vi")
                 } else {
-                    "en".to_owned()
+                    self.dicts.get("en")
                 }
             }
         };
-        self.dicts
-            .get(&key)
-            .map_or_default(|d| d.suggest(word, max_suggestions))
+        dict.map_or_default(|d| d.suggest(word, max_suggestions))
     }
 }
 
@@ -1168,9 +1177,7 @@ impl AsyncSpellChecker {
         if let Ok(mut c) = self.checker.write() {
             c.set_script_names(names);
         }
-        self.dict_rev = self.dict_rev.wrapping_add(1);
-        self.cache.clear();
-        self.in_flight.clear();
+        self.invalidate_all();
     }
 
     /// Clears per-script ignored words and invalidates the cache (call on script open/new).
@@ -1451,5 +1458,15 @@ mod tests {
         let p_errs = checker.check_line(r"{\p1}m 0 0{\p}speling", &SpellLanguage::En, 5);
         assert_eq!(p_errs.len(), 1);
         assert_eq!(p_errs[0].word, "speling");
+    }
+
+    #[test]
+    fn regression_hunspell_bom_and_onlyincompound_cross_product() {
+        let aff = "\u{FEFF}ONLYINCOMPOUND c\nPFX U Y 1\nPFX U 0 un .\nSFX S Y 1\nSFX S 0 s .\n";
+        let dic = "\u{FEFF}2\nvalid/US\ncomp/USc\n";
+        let dict = HunspellDict::from_str(aff, dic);
+        assert!(dict.check("unvalids"));
+        assert!(!dict.check("comp"));
+        assert!(!dict.check("uncomps"));
     }
 }

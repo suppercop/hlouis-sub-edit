@@ -10,10 +10,11 @@
 
 pub mod color;
 
+use color::WarmTransform;
 pub use color::{
-    CvdKind, Lab, OkLab, Rgba8, cap_chroma, contrast, delta_e_lab, lab_to_rgba, nudge_contrast,
-    oklab_to_rgba, relative_luminance, rgba_to_lab, rgba_to_oklab, simulate_cvd, srgb_u8_to_linear,
-    warm,
+    CvdKind, Lab, OkLab, Rgba8, cap_chroma, cct_kelvin_for_strength, contrast, delta_e_lab,
+    lab_to_rgba, nudge_contrast, oklab_to_rgba, relative_luminance, rgba_to_lab, rgba_to_oklab,
+    simulate_cvd, srgb_u8_to_linear, warm,
 };
 
 /// Base theme polarity.
@@ -29,6 +30,42 @@ pub enum ThemeSpec {
     Light,
     Dark,
     EyeComfort { base: BaseTheme, strength: u8 },
+}
+
+impl ThemeSpec {
+    /// Returns `true` if the effective base theme is dark.
+    #[must_use]
+    pub const fn is_dark(self) -> bool {
+        matches!(
+            self,
+            Self::Dark
+                | Self::EyeComfort {
+                    base: BaseTheme::Dark,
+                    ..
+                }
+        )
+    }
+
+    /// Returns `true` if Eye Comfort mode is enabled.
+    #[must_use]
+    pub const fn is_eye_comfort(self) -> bool {
+        matches!(self, Self::EyeComfort { .. })
+    }
+
+    /// Returns the clamped Eye Comfort warming strength (`0..=100`), or `0` for standard themes.
+    #[must_use]
+    pub const fn strength(self) -> u8 {
+        match self {
+            Self::Light | Self::Dark => 0,
+            Self::EyeComfort { strength, .. } => {
+                if strength > 100 {
+                    100
+                } else {
+                    strength
+                }
+            }
+        }
+    }
 }
 
 /// Token identifier used by [`is_true_colour_token`] to exempt color-critical surfaces from
@@ -143,6 +180,59 @@ pub struct Palette {
 }
 
 impl Palette {
+    const fn token_colors(&self) -> [Rgba8; 48] {
+        [
+            self.window_bg,
+            self.panel_bg,
+            self.menu_bg,
+            self.toolbar_bg,
+            self.dialog_bg,
+            self.border,
+            self.hover,
+            self.focus_ring,
+            self.text_primary,
+            self.text_secondary,
+            self.text_disabled,
+            self.text_inverse,
+            self.selection_bg,
+            self.selection_text,
+            self.active_line_bg,
+            self.grid_bg,
+            self.grid_zebra_bg,
+            self.grid_comment_bg,
+            self.grid_selected_bg,
+            self.grid_active_bg,
+            self.grid_overlap,
+            self.grid_cps_ok,
+            self.grid_cps_warn,
+            self.grid_cps_error,
+            self.syntax_plain,
+            self.syntax_brace,
+            self.syntax_tag_name,
+            self.syntax_tag_value,
+            self.syntax_karaoke,
+            self.syntax_escape,
+            self.syntax_comment,
+            self.syntax_drawing,
+            self.syntax_error,
+            self.audio_bg,
+            self.audio_waveform,
+            self.audio_waveform_selected,
+            self.audio_selection,
+            self.audio_inactive,
+            self.audio_keyframe,
+            self.audio_line_boundary,
+            self.audio_play_cursor,
+            self.audio_video_marker,
+            self.audio_karaoke_label,
+            self.overlay_handle,
+            self.overlay_cross,
+            self.overlay_clip_outline,
+            self.warning,
+            self.error,
+        ]
+    }
+
     /// Returns all color tokens as a flat array (used for blue-light mean measurement & swatch
     /// printing).
     #[must_use]
@@ -199,15 +289,12 @@ impl Palette {
         ]
     }
 
-    /// Computes mean linear-light blue channel across all palette tokens.
+    /// Computes mean linear-light blue channel across all palette tokens (zero heap allocations).
     #[must_use]
     pub fn mean_linear_blue(&self) -> f64 {
-        let toks = self.all_tokens();
-        let sum: f64 = toks.iter().map(|(_, c)| srgb_u8_to_linear(c.b)).sum();
-        #[allow(clippy::cast_precision_loss)]
-        {
-            sum / (toks.len() as f64)
-        }
+        let toks = self.token_colors();
+        let sum: f64 = toks.iter().map(|c| srgb_u8_to_linear(c.b)).sum();
+        sum / (toks.len() as f64)
     }
 }
 
@@ -232,7 +319,7 @@ pub fn palette(theme: ThemeSpec) -> Palette {
 }
 
 /// Refined classic Aegisub 3.2.2 Light palette (calm off-white, zero pure `#FFFFFF`/`#000000`).
-fn base_light() -> Palette {
+const fn base_light() -> Palette {
     Palette {
         window_bg: Rgba8::rgb(242, 241, 238),
         panel_bg: Rgba8::rgb(246, 245, 242),
@@ -303,7 +390,7 @@ fn base_light() -> Palette {
 }
 
 /// Calm, crisp Dark palette (zero pure `#000000`/`#FFFFFF`, chroma-capped surfaces).
-fn base_dark() -> Palette {
+const fn base_dark() -> Palette {
     Palette {
         window_bg: Rgba8::rgb(28, 30, 34),
         panel_bg: Rgba8::rgb(33, 35, 40),
@@ -373,7 +460,8 @@ fn base_dark() -> Palette {
 }
 
 fn apply_warm_to_palette(p: &mut Palette, strength: u8) {
-    let w = |c: Rgba8| warm(c, strength);
+    let tf = WarmTransform::new(strength);
+    let w = |c: Rgba8| tf.apply(c);
     p.window_bg = w(p.window_bg);
     p.panel_bg = w(p.panel_bg);
     p.menu_bg = w(p.menu_bg);
@@ -394,11 +482,8 @@ fn apply_warm_to_palette(p: &mut Palette, strength: u8) {
     p.grid_comment_bg = w(p.grid_comment_bg);
     p.grid_selected_bg = w(p.grid_selected_bg);
     p.grid_active_bg = w(p.grid_active_bg);
-    p.grid_overlap = w(p.grid_overlap);
-    p.grid_cps_ok = w(p.grid_cps_ok);
-    p.grid_cps_warn = w(p.grid_cps_warn);
-    p.grid_cps_error = w(p.grid_cps_error);
-    p.syntax_plain = w(p.syntax_plain);
+    // Note: `grid_overlap` and `grid_cps_*` are synthesized with CVD-safe Lab coordinates in
+    // `enforce_rules`, so we skip redundant warming here.
     p.syntax_brace = w(p.syntax_brace);
     p.syntax_tag_name = w(p.syntax_tag_name);
     p.syntax_tag_value = w(p.syntax_tag_value);
@@ -539,12 +624,16 @@ fn enforce_rules(mut p: Palette, base: BaseTheme, eye_comfort: bool, strength: u
             },
         ),
     };
+    let status_warm = if eye_comfort && strength > 0 {
+        Some(WarmTransform::new(strength / 2))
+    } else {
+        None
+    };
     let to_status = |lab: Lab| {
         let raw = lab_to_rgba(lab, 255);
-        if eye_comfort && strength > 0 {
-            warm(raw, strength / 2)
-        } else {
-            raw
+        match status_warm {
+            Some(tf) => tf.apply(raw),
+            None => raw,
         }
     };
     p.grid_cps_ok = to_status(ok_lab);
@@ -552,14 +641,16 @@ fn enforce_rules(mut p: Palette, base: BaseTheme, eye_comfort: bool, strength: u
     p.grid_cps_error = to_status(err_lab);
     p.grid_overlap = to_status(over_lab);
 
-    // Ensure all four status colors also pass >= 3.0:1 on `grid_bg` (or keep >= 20 ΔE).
-    // On Light (grid_bg L*~96), L* 52 gives contrast ~4.6:1; on Dark (grid_bg L*~13), L* 46 gives ~3.3:1.
-    // Verify the highest-L* Light rung / lowest-L* Dark rung meets >= 3.0:1:
-    if contrast(p.grid_cps_ok, p.grid_bg) < 3.05 {
-        p.grid_cps_ok = nudge_contrast(p.grid_cps_ok, p.grid_bg, 3.1, 12.0);
-    }
-    if contrast(p.grid_overlap, p.grid_bg) < 3.05 {
-        p.grid_overlap = nudge_contrast(p.grid_overlap, p.grid_bg, 3.1, 12.0);
+    // Ensure all four status colors pass >= 3.05:1 on `grid_bg`.
+    for status in [
+        &mut p.grid_cps_ok,
+        &mut p.grid_cps_warn,
+        &mut p.grid_cps_error,
+        &mut p.grid_overlap,
+    ] {
+        if contrast(*status, p.grid_bg) < 3.05 {
+            *status = nudge_contrast(*status, p.grid_bg, 3.1, 12.0);
+        }
     }
 
     p
@@ -638,6 +729,18 @@ mod tests {
             p.grid_cps_error,
             p.grid_overlap,
         ];
+        for (name, st) in [
+            ("grid_cps_ok", p.grid_cps_ok),
+            ("grid_cps_warn", p.grid_cps_warn),
+            ("grid_cps_error", p.grid_cps_error),
+            ("grid_overlap", p.grid_overlap),
+        ] {
+            let c = contrast(st, p.grid_bg);
+            assert!(
+                c >= 3.0,
+                "{spec:?}: {name} contrast on grid_bg {c:.2} < 3.0"
+            );
+        }
         for i in 0..statuses.len() {
             for j in (i + 1)..statuses.len() {
                 let de_norm = delta_e_lab(statuses[i], statuses[j]);
@@ -659,22 +762,6 @@ mod tests {
     #[test]
     fn all_themes_and_eye_comfort_strengths_pass_every_rule() {
         assert_palette_rules(ThemeSpec::Light, false);
-        let lp = palette(ThemeSpec::Light);
-        let dp = palette(ThemeSpec::Dark);
-        println!(
-            "THEME_STATS|Light|body={:.2}|sec={:.2}|dis={:.2}|sel={:.2}|blue=0.0%",
-            contrast(lp.text_primary, lp.window_bg),
-            contrast(lp.text_secondary, lp.window_bg),
-            contrast(lp.text_disabled, lp.window_bg),
-            contrast(lp.selection_text, lp.selection_bg)
-        );
-        println!(
-            "THEME_STATS|Dark|body={:.2}|sec={:.2}|dis={:.2}|sel={:.2}|blue=0.0%",
-            contrast(dp.text_primary, dp.window_bg),
-            contrast(dp.text_secondary, dp.window_bg),
-            contrast(dp.text_disabled, dp.window_bg),
-            contrast(dp.selection_text, dp.selection_bg)
-        );
         assert_palette_rules(ThemeSpec::Dark, false);
 
         for base in [BaseTheme::Light, BaseTheme::Dark] {
@@ -684,18 +771,9 @@ mod tests {
             });
             let base_blue = base_p.mean_linear_blue();
 
-            for strength in [0u8, 30, 60, 100] {
+            for strength in 0u8..=100 {
                 let spec = ThemeSpec::EyeComfort { base, strength };
                 assert_palette_rules(spec, true);
-                let ep = palette(spec);
-                let red = (1.0 - ep.mean_linear_blue() / base_blue) * 100.0;
-                println!(
-                    "THEME_STATS|EyeComfort({base:?},{strength})|body={:.2}|sec={:.2}|dis={:.2}|sel={:.2}|blue=-{red:.1}%",
-                    contrast(ep.text_primary, ep.window_bg),
-                    contrast(ep.text_secondary, ep.window_bg),
-                    contrast(ep.text_disabled, ep.window_bg),
-                    contrast(ep.selection_text, ep.selection_bg)
-                );
                 if strength == 100 {
                     let warm_blue = palette(spec).mean_linear_blue();
                     assert!(
@@ -722,5 +800,44 @@ mod tests {
         let c = Rgba8::rgb(120, 180, 90);
         let rt = oklab_to_rgba(rgba_to_oklab(c), 255);
         assert!(c.r.abs_diff(rt.r) <= 1 && c.g.abs_diff(rt.g) <= 1 && c.b.abs_diff(rt.b) <= 1);
+    }
+
+    #[test]
+    fn nudge_contrast_fixes_darker_fg_on_dark_bg_and_narrow_band() {
+        // Regression: foreground darker than a dark background must be nudged LIGHTER,
+        // not trapped in [4.0, bg_lab.l].
+        let dark_bg = Rgba8::rgb(30, 32, 36);
+        let darker_fg = Rgba8::rgb(10, 10, 12);
+        let nudged = nudge_contrast(darker_fg, dark_bg, 7.0, 10.0);
+        let ratio = contrast(nudged, dark_bg);
+        assert!(
+            (7.0..=10.0).contains(&ratio),
+            "expected nudged contrast in 7..=10, got {ratio:.2}"
+        );
+
+        // Regression: narrow band width (< 0.7) must not overshoot max_ratio.
+        let light_bg = Rgba8::rgb(242, 241, 238);
+        let low_fg = Rgba8::rgb(150, 150, 150);
+        let narrow = nudge_contrast(low_fg, light_bg, 7.0, 7.4);
+        let narrow_ratio = contrast(narrow, light_bg);
+        assert!(
+            (6.8..=7.6).contains(&narrow_ratio),
+            "expected narrow-band contrast near 7.0..=7.4, got {narrow_ratio:.2}"
+        );
+    }
+
+    #[test]
+    fn linear_to_srgb_lut_matches_exact_powf_across_domain() {
+        for i in 0..=10_000 {
+            let v = f64::from(i) / 10_000.0;
+            let exact_s = if v <= 0.003_130_8 {
+                12.92 * v
+            } else {
+                1.055 * v.powf(1.0 / 2.4) - 0.055
+            };
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let expected = (exact_s.clamp(0.0, 1.0) * 255.0).round() as u8;
+            assert_eq!(color::linear_to_srgb_u8(v), expected, "mismatch at v={v}");
+        }
     }
 }

@@ -74,6 +74,7 @@ members = [
   "crates/ui-dialogs-extra",
     "crates/app-core",
     "crates/app-native",
+    "crates/audio-eq",
 ]
 
 [workspace.package]

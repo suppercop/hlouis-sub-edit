@@ -213,14 +213,25 @@ impl IncrementalTokenizer {
         }
 
         // 5. Shift offsets of untouched trailing tokens and splice `scratch` in place.
-        if delta != 0 {
+        if delta > 0 {
+            let d = delta.cast_unsigned();
             for tok in &mut self.tokens[after_tok..] {
-                tok.start = tok.start.saturating_add_signed(delta);
-                tok.end = tok.end.saturating_add_signed(delta);
+                tok.start += d;
+                tok.end += d;
+            }
+        } else if delta < 0 {
+            let d = delta.unsigned_abs();
+            for tok in &mut self.tokens[after_tok..] {
+                tok.start = tok.start.saturating_sub(d);
+                tok.end = tok.end.saturating_sub(d);
             }
         }
-        self.tokens
-            .splice(first_tok..after_tok, self.scratch.iter().copied());
+        if self.scratch.len() == after_tok - first_tok {
+            self.tokens[first_tok..after_tok].copy_from_slice(&self.scratch);
+        } else {
+            self.tokens
+                .splice(first_tok..after_tok, self.scratch.iter().copied());
+        }
     }
 }
 
@@ -249,7 +260,100 @@ fn is_safe_sync_start(new_text: &str, tok: TokenSpan, delta: isize) -> bool {
     }
 }
 
+/// Safe SWAR (8-byte parallel) single-byte search.
+#[inline]
+fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+    let splat = u64::from_ne_bytes([needle; 8]);
+    let mut offset = 0usize;
+    let (chunks, rem) = haystack.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_ne_bytes(*chunk);
+        let x = word ^ splat;
+        let mask = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+        if mask != 0 {
+            #[cfg(target_endian = "little")]
+            let idx = (mask.trailing_zeros() >> 3) as usize;
+            #[cfg(target_endian = "big")]
+            let idx = (mask.leading_zeros() >> 3) as usize;
+            return Some(offset + idx);
+        }
+        offset += 8;
+    }
+    for (j, &b) in rem.iter().enumerate() {
+        if b == needle {
+            return Some(offset + j);
+        }
+    }
+    None
+}
+
+/// Safe SWAR search for the first occurrence of any of 2 bytes.
+#[inline]
+fn find_byte2(haystack: &[u8], a: u8, b: u8) -> Option<usize> {
+    let sa = u64::from_ne_bytes([a; 8]);
+    let sb = u64::from_ne_bytes([b; 8]);
+    let mut offset = 0usize;
+    let (chunks, rem) = haystack.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_ne_bytes(*chunk);
+        let xa = word ^ sa;
+        let xb = word ^ sb;
+        let ma = xa.wrapping_sub(0x0101_0101_0101_0101) & !xa & 0x8080_8080_8080_8080;
+        let mb = xb.wrapping_sub(0x0101_0101_0101_0101) & !xb & 0x8080_8080_8080_8080;
+        let mask = ma | mb;
+        if mask != 0 {
+            #[cfg(target_endian = "little")]
+            let idx = (mask.trailing_zeros() >> 3) as usize;
+            #[cfg(target_endian = "big")]
+            let idx = (mask.leading_zeros() >> 3) as usize;
+            return Some(offset + idx);
+        }
+        offset += 8;
+    }
+    for (j, &c) in rem.iter().enumerate() {
+        if c == a || c == b {
+            return Some(offset + j);
+        }
+    }
+    None
+}
+
+/// Safe SWAR search for the first occurrence of any of 3 bytes (`{`, `}`, `\`).
+#[inline]
+fn find_byte3(haystack: &[u8], a: u8, b: u8, c: u8) -> Option<usize> {
+    let sa = u64::from_ne_bytes([a; 8]);
+    let sb = u64::from_ne_bytes([b; 8]);
+    let sc = u64::from_ne_bytes([c; 8]);
+    let mut offset = 0usize;
+    let (chunks, rem) = haystack.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_ne_bytes(*chunk);
+        let xa = word ^ sa;
+        let xb = word ^ sb;
+        let xc = word ^ sc;
+        let ma = xa.wrapping_sub(0x0101_0101_0101_0101) & !xa & 0x8080_8080_8080_8080;
+        let mb = xb.wrapping_sub(0x0101_0101_0101_0101) & !xb & 0x8080_8080_8080_8080;
+        let mc = xc.wrapping_sub(0x0101_0101_0101_0101) & !xc & 0x8080_8080_8080_8080;
+        let mask = ma | mb | mc;
+        if mask != 0 {
+            #[cfg(target_endian = "little")]
+            let idx = (mask.trailing_zeros() >> 3) as usize;
+            #[cfg(target_endian = "big")]
+            let idx = (mask.leading_zeros() >> 3) as usize;
+            return Some(offset + idx);
+        }
+        offset += 8;
+    }
+    for (j, &ch) in rem.iter().enumerate() {
+        if ch == a || ch == b || ch == c {
+            return Some(offset + j);
+        }
+    }
+    None
+}
+
 /// Core single-pass zero-alloc ASS dialogue tokenizer. Returns final `in_drawing` state.
+#[allow(clippy::too_many_lines)]
 fn tokenize_slice_with_state(
     slice: &str,
     base_offset: usize,
@@ -265,7 +369,7 @@ fn tokenize_slice_with_state(
 
         if b == b'{' {
             // Find matching `}` (flagging nested `{` or unclosed `{` as Error).
-            if let Some(rel_close) = bytes[pos + 1..].iter().position(|&c| c == b'}') {
+            if let Some(rel_close) = find_byte(&bytes[pos + 1..], b'}') {
                 let close_pos = pos + 1 + rel_close;
                 out.push(TokenSpan {
                     start: base_offset + pos,
@@ -277,6 +381,7 @@ fn tokenize_slice_with_state(
                     &bytes[pos + 1..close_pos],
                     base_offset + pos + 1,
                     &mut in_drawing,
+                    true,
                     out,
                 );
                 out.push(TokenSpan {
@@ -328,18 +433,31 @@ fn tokenize_slice_with_state(
         // Consume a maximal run of plain text (or drawing commands if `in_drawing`).
         let run_start = pos;
         pos += 1;
-        while pos < len {
-            let c = bytes[pos];
-            if c == b'{' || c == b'}' {
-                break;
+        if in_drawing {
+            if let Some(rel) = find_byte2(&bytes[pos..], b'{', b'}') {
+                pos += rel;
+            } else {
+                pos = len;
             }
-            if !in_drawing && c == b'\\' && pos + 1 < len {
-                let next = bytes[pos + 1];
-                if next == b'N' || next == b'n' || next == b'h' {
+        } else {
+            while pos < len {
+                let Some(rel) = find_byte3(&bytes[pos..], b'{', b'}', b'\\') else {
+                    pos = len;
+                    break;
+                };
+                pos += rel;
+                let c = bytes[pos];
+                if c == b'{' || c == b'}' {
                     break;
                 }
+                if pos + 1 < len {
+                    let next = bytes[pos + 1];
+                    if next == b'N' || next == b'n' || next == b'h' {
+                        break;
+                    }
+                }
+                pos += 1;
             }
-            pos += 1;
         }
         out.push(TokenSpan {
             start: base_offset + run_start,
@@ -361,6 +479,7 @@ fn tokenize_override_body(
     body: &[u8],
     base: usize,
     in_drawing: &mut bool,
+    allow_drawing_toggle: bool,
     out: &mut Vec<TokenSpan>,
 ) {
     let len = body.len();
@@ -381,8 +500,10 @@ fn tokenize_override_body(
         if body[pos] != b'\\' {
             // Comment text before next `\` or `{`.
             let start = pos;
-            while pos < len && body[pos] != b'\\' && body[pos] != b'{' {
-                pos += 1;
+            if let Some(rel) = find_byte2(&body[pos..], b'\\', b'{') {
+                pos += rel;
+            } else {
+                pos = len;
             }
             out.push(TokenSpan {
                 start: base + start,
@@ -398,25 +519,45 @@ fn tokenize_override_body(
         let mut scan = pos + 1;
         let mut paren_depth = 0usize;
         while scan < len {
-            let c = body[scan];
-            if c == b'(' {
-                paren_depth += 1;
-            } else if c == b')' && paren_depth > 0 {
-                paren_depth -= 1;
-            } else if paren_depth == 0 && (c == b'\\' || c == b'{') {
-                break;
+            if paren_depth == 0 {
+                let Some(rel) = find_byte3(&body[scan..], b'\\', b'{', b'(') else {
+                    scan = len;
+                    break;
+                };
+                scan += rel;
+                if body[scan] == b'(' {
+                    paren_depth = 1;
+                    scan += 1;
+                } else {
+                    break;
+                }
+            } else {
+                let Some(rel) = find_byte2(&body[scan..], b'(', b')') else {
+                    scan = len;
+                    break;
+                };
+                scan += rel;
+                if body[scan] == b'(' {
+                    paren_depth += 1;
+                } else {
+                    paren_depth -= 1;
+                }
+                scan += 1;
             }
-            scan += 1;
         }
         let tag_end = scan;
         let raw_tag = &body[tag_start + 1..tag_end];
 
         if let Some((name_len, kind, is_p_tag, is_clip_tag)) = match_ass_tag(raw_tag) {
             let name_end = tag_start + 1 + name_len;
-            if is_p_tag {
-                // Parse drawing level digits.
+            if is_p_tag && allow_drawing_toggle {
+                // Parse drawing level digits (skipping optional leading whitespace per libass).
                 let mut val = 0u32;
-                for &d in &body[name_end..tag_end] {
+                let mut k = name_end;
+                while k < tag_end && body[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                for &d in &body[k..tag_end] {
                     if d.is_ascii_digit() {
                         val = val.saturating_mul(10).saturating_add(u32::from(d - b'0'));
                     } else {
@@ -440,7 +581,7 @@ fn tokenize_override_body(
                     // Recursively tokenize tags inside `\t([t1,t2,[accel,]]\tag1\tag2...)`.
                     let inner = &arg_slice[1..arg_slice.len() - 1];
                     let inner_base = base + name_end + 1;
-                    if let Some(first_bs) = inner.iter().position(|&c| c == b'\\') {
+                    if let Some(first_bs) = find_byte(inner, b'\\') {
                         // Emit `(` + timing/accel prefix up to first `\` as TagValue.
                         out.push(TokenSpan {
                             start: base + name_end,
@@ -448,10 +589,13 @@ fn tokenize_override_body(
                             kind: TokenKind::TagValue,
                             drawing_after: *in_drawing,
                         });
+                        // `\p` inside `\t(...)` does not toggle top-level drawing mode.
+                        let mut local_drawing = *in_drawing;
                         tokenize_override_body(
                             &inner[first_bs..],
                             inner_base + first_bs,
-                            in_drawing,
+                            &mut local_drawing,
+                            false,
                             out,
                         );
                         // Closing `)` as TagValue.
@@ -476,7 +620,7 @@ fn tokenize_override_body(
                 {
                     // Emit `(` (plus optional `scale,`) as TagValue, drawing payload as DrawingCommand, `)` as TagValue.
                     let inner = &arg_slice[1..arg_slice.len() - 1];
-                    let draw_rel = inner.iter().position(|&c| c == b',').map_or(0, |c| c + 1);
+                    let draw_rel = find_byte(inner, b',').map_or(0, |c| c + 1);
                     out.push(TokenSpan {
                         start: base + name_end,
                         end: base + name_end + 1 + draw_rel,
@@ -519,49 +663,167 @@ fn tokenize_override_body(
     }
 }
 
-/// Matches a known ASS tag prefix (longest match first, matching libass / Aegisub).
+#[inline]
+const fn boundary_ok(raw: &[u8], tag_len: usize) -> bool {
+    tag_len == raw.len() || !raw[tag_len].is_ascii_alphabetic()
+}
+
+/// Matches a known ASS tag prefix (longest match first, matching libass / Aegisub) using O(1)
+/// first-byte dispatch.
 /// Returns `(name_len_without_backslash, TokenKind, is_drawing_p_tag, is_clip_tag)`.
 #[inline]
+#[allow(clippy::too_many_lines)]
 fn match_ass_tag(raw: &[u8]) -> Option<(usize, TokenKind, bool, bool)> {
-    // Ordered longest-first within each starting letter.
-    const KNOWN_TAGS: &[&[u8]] = &[
-        b"alpha", b"an", b"a", b"blur", b"bord", b"be", b"b", b"clip", b"c", b"fade", b"fad",
-        b"fscx", b"fscy", b"fsp", b"frx", b"fry", b"frz", b"fr", b"fax", b"fay", b"fe", b"fn",
-        b"fs", b"iclip", b"i", b"kf", b"ko", b"kt", b"k", b"K", b"move", b"org", b"pbo", b"pos",
-        b"p", b"q", b"r", b"shad", b"s", b"t", b"u", b"xbord", b"xshad", b"ybord", b"yshad", b"1a",
-        b"2a", b"3a", b"4a", b"1c", b"2c", b"3c", b"4c",
-    ];
-
-    for &tag in KNOWN_TAGS {
-        if raw.starts_with(tag) {
-            // Disambiguate single-letter tags like `\b`, `\i`, `\s`, `\u`, `\p`, `\q`, `\k`, `\c`:
-            // e.g. `\bold` should NOT match `\b` + `old`; next byte must be non-alphabetic
-            // (except `\fn` and `\r` which take arbitrary text names).
-            let rest = &raw[tag.len()..];
-            let takes_text = tag == b"fn" || tag == b"r";
-            if !takes_text && !rest.is_empty() && rest[0].is_ascii_alphabetic() {
-                // Allow hex after `\c` / `\1c`? Those start with `&H`, not ascii alpha.
-                continue;
-            }
-            let is_karaoke =
-                tag == b"k" || tag == b"K" || tag == b"kf" || tag == b"ko" || tag == b"kt";
-            let is_p = tag == b"p";
-            let is_clip = tag == b"clip" || tag == b"iclip";
-            let kind = if is_karaoke {
-                TokenKind::KaraokeTag
+    let &first = raw.first()?;
+    match first {
+        b'a' => {
+            if raw.starts_with(b"alpha") && boundary_ok(raw, 5) {
+                Some((5, TokenKind::TagName, false, false))
+            } else if raw.starts_with(b"an") && boundary_ok(raw, 2) {
+                Some((2, TokenKind::TagName, false, false))
+            } else if boundary_ok(raw, 1) {
+                Some((1, TokenKind::TagName, false, false))
             } else {
-                TokenKind::TagName
-            };
-            return Some((tag.len(), kind, is_p, is_clip));
+                None
+            }
         }
+        b'b' => {
+            if (raw.starts_with(b"blur") || raw.starts_with(b"bord")) && boundary_ok(raw, 4) {
+                Some((4, TokenKind::TagName, false, false))
+            } else if raw.starts_with(b"be") && boundary_ok(raw, 2) {
+                Some((2, TokenKind::TagName, false, false))
+            } else if boundary_ok(raw, 1) {
+                Some((1, TokenKind::TagName, false, false))
+            } else {
+                None
+            }
+        }
+        b'c' => {
+            if raw.starts_with(b"clip") && boundary_ok(raw, 4) {
+                Some((4, TokenKind::TagName, false, true))
+            } else if boundary_ok(raw, 1) {
+                Some((1, TokenKind::TagName, false, false))
+            } else {
+                None
+            }
+        }
+        b'f' => match raw.get(1).copied()? {
+            b'a' => {
+                if raw.starts_with(b"fade") && boundary_ok(raw, 4) {
+                    Some((4, TokenKind::TagName, false, false))
+                } else if (raw.starts_with(b"fad")
+                    || raw.starts_with(b"fax")
+                    || raw.starts_with(b"fay"))
+                    && boundary_ok(raw, 3)
+                {
+                    Some((3, TokenKind::TagName, false, false))
+                } else {
+                    None
+                }
+            }
+            b's' => {
+                if (raw.starts_with(b"fscx") || raw.starts_with(b"fscy")) && boundary_ok(raw, 4) {
+                    Some((4, TokenKind::TagName, false, false))
+                } else if (raw.starts_with(b"fsp") || raw.starts_with(b"fsc"))
+                    && boundary_ok(raw, 3)
+                {
+                    Some((3, TokenKind::TagName, false, false))
+                } else if boundary_ok(raw, 2) {
+                    Some((2, TokenKind::TagName, false, false))
+                } else {
+                    None
+                }
+            }
+            b'r' => {
+                if (raw.starts_with(b"frx") || raw.starts_with(b"fry") || raw.starts_with(b"frz"))
+                    && boundary_ok(raw, 3)
+                {
+                    Some((3, TokenKind::TagName, false, false))
+                } else if boundary_ok(raw, 2) {
+                    Some((2, TokenKind::TagName, false, false))
+                } else {
+                    None
+                }
+            }
+            b'e' => boundary_ok(raw, 2).then_some((2, TokenKind::TagName, false, false)),
+            b'n' => Some((2, TokenKind::TagName, false, false)), // `\fn` takes arbitrary text
+            _ => None,
+        },
+        b'i' => {
+            if raw.starts_with(b"iclip") && boundary_ok(raw, 5) {
+                Some((5, TokenKind::TagName, false, true))
+            } else if boundary_ok(raw, 1) {
+                Some((1, TokenKind::TagName, false, false))
+            } else {
+                None
+            }
+        }
+        b'k' => {
+            if (raw.starts_with(b"kf") || raw.starts_with(b"ko") || raw.starts_with(b"kt"))
+                && boundary_ok(raw, 2)
+            {
+                Some((2, TokenKind::KaraokeTag, false, false))
+            } else if boundary_ok(raw, 1) {
+                Some((1, TokenKind::KaraokeTag, false, false))
+            } else {
+                None
+            }
+        }
+        b'K' => boundary_ok(raw, 1).then_some((1, TokenKind::KaraokeTag, false, false)),
+        b'm' => (raw.starts_with(b"move") && boundary_ok(raw, 4)).then_some((
+            4,
+            TokenKind::TagName,
+            false,
+            false,
+        )),
+        b'o' => (raw.starts_with(b"org") && boundary_ok(raw, 3)).then_some((
+            3,
+            TokenKind::TagName,
+            false,
+            false,
+        )),
+        b'p' => {
+            if (raw.starts_with(b"pos") || raw.starts_with(b"pbo")) && boundary_ok(raw, 3) {
+                Some((3, TokenKind::TagName, false, false))
+            } else if boundary_ok(raw, 1) {
+                Some((1, TokenKind::TagName, true, false))
+            } else {
+                None
+            }
+        }
+        b'q' | b't' | b'u' => boundary_ok(raw, 1).then_some((1, TokenKind::TagName, false, false)),
+        b'r' => Some((1, TokenKind::TagName, false, false)), // `\r` takes arbitrary style name
+        b's' => {
+            if raw.starts_with(b"shad") && boundary_ok(raw, 4) {
+                Some((4, TokenKind::TagName, false, false))
+            } else if boundary_ok(raw, 1) {
+                Some((1, TokenKind::TagName, false, false))
+            } else {
+                None
+            }
+        }
+        b'x' => ((raw.starts_with(b"xbord") || raw.starts_with(b"xshad")) && boundary_ok(raw, 5))
+            .then_some((5, TokenKind::TagName, false, false)),
+        b'y' => ((raw.starts_with(b"ybord") || raw.starts_with(b"yshad")) && boundary_ok(raw, 5))
+            .then_some((5, TokenKind::TagName, false, false)),
+        b'1'..=b'4' => {
+            let second = raw.get(1).copied()?;
+            ((second == b'a' || second == b'c') && boundary_ok(raw, 2)).then_some((
+                2,
+                TokenKind::TagName,
+                false,
+                false,
+            ))
+        }
+        _ => None,
     }
-    None
 }
 
 #[inline]
 fn is_vector_clip_arg(arg: &[u8]) -> bool {
-    // Vector clip contains drawing command letters like `m`, `l`, `b`, `s` inside `(...)`.
-    arg.iter().any(|&c| matches!(c, b'm' | b'M' | b'b' | b'B'))
+    // Vector clip contains drawing command letters like `m`, `l`, `b`, `s`, `n` inside `(...)`.
+    arg.iter()
+        .any(|&c| matches!(c, b'm' | b'M' | b'n' | b'N' | b'b' | b'B'))
 }
 
 /// Grid override-tag display mode (mirrors Aegisub `Subtitle/Grid/Hide Overrides`).
@@ -608,25 +870,65 @@ pub fn format_grid_text_into(raw: &str, cfg: &GridDisplayConfig, out: &mut Strin
 
     match cfg.mode {
         TagDisplayMode::Show => {
-            append_truncated(raw, max_chars, cfg.ellipsis, out);
+            if raw.len() <= max_chars {
+                out.push_str(raw);
+            } else {
+                append_truncated(raw, max_chars, cfg.ellipsis, out);
+            }
         }
         TagDisplayMode::Simplify | TagDisplayMode::Hide => {
             let bytes = raw.as_bytes();
             let len = bytes.len();
+            let simplify = cfg.mode == TagDisplayMode::Simplify;
+            let mut marker_buf = [0u8; 4];
+            let marker_str: &str = if simplify {
+                cfg.simplify_marker.encode_utf8(&mut marker_buf)
+            } else {
+                ""
+            };
+
+            // Fast path: output char count can never exceed `raw.len()` (every char >= 1 byte,
+            // and every `{...}` block is >= 2 bytes -> 0 or 1 char). Skip all truncation / ASCII
+            // checks completely when `len <= max_chars`.
+            if len <= max_chars {
+                let mut pos = 0usize;
+                while pos < len {
+                    let Some(rel_open) = find_byte(&bytes[pos..], b'{') else {
+                        out.push_str(&raw[pos..]);
+                        break;
+                    };
+                    let open_idx = pos + rel_open;
+                    if open_idx > pos {
+                        out.push_str(&raw[pos..open_idx]);
+                    }
+                    if let Some(rel_close) = find_byte(&bytes[open_idx + 1..], b'}') {
+                        if simplify {
+                            out.push_str(marker_str);
+                        }
+                        pos = open_idx + rel_close + 2;
+                    } else {
+                        // Unclosed `{`: emit rest verbatim.
+                        out.push_str(&raw[open_idx..]);
+                        break;
+                    }
+                }
+                return;
+            }
+
             let mut pos = 0usize;
             let mut emitted_chars = 0usize;
             let mut truncated = false;
 
             while pos < len {
                 if bytes[pos] == b'{'
-                    && let Some(rel_close) = bytes[pos + 1..].iter().position(|&c| c == b'}')
+                    && let Some(rel_close) = find_byte(&bytes[pos + 1..], b'}')
                 {
-                    if cfg.mode == TagDisplayMode::Simplify {
+                    if simplify {
                         if emitted_chars >= max_chars {
                             truncated = true;
                             break;
                         }
-                        out.push(cfg.simplify_marker);
+                        out.push_str(marker_str);
                         emitted_chars += 1;
                     }
                     pos += rel_close + 2;
@@ -635,14 +937,11 @@ pub fn format_grid_text_into(raw: &str, cfg: &GridDisplayConfig, out: &mut Strin
 
                 // Find next `{` (or end of string) and copy plain segment with char-limit check.
                 let seg_start = pos;
-                let next_brace = bytes[pos + 1..]
-                    .iter()
-                    .position(|&c| c == b'{')
-                    .map_or(len, |r| pos + 1 + r);
+                let next_brace = find_byte(&bytes[pos + 1..], b'{').map_or(len, |r| pos + 1 + r);
                 let seg = &raw[seg_start..next_brace];
 
-                // Fast ASCII path when `seg` is pure ASCII and fits completely.
-                if seg.is_ascii() && emitted_chars + seg.len() <= max_chars {
+                // Fast path when remaining budget exceeds byte length (cannot truncate).
+                if seg.len() <= max_chars - emitted_chars && seg.is_ascii() {
                     out.push_str(seg);
                     emitted_chars += seg.len();
                     pos = next_brace;
@@ -841,5 +1140,34 @@ mod tests {
         inc.set_text(r"Hello\NWorld");
         inc.re_tokenize_edit("HelloNWorld", 5, 6, 5);
         assert_eq!(inc.tokens(), tokenize("HelloNWorld").as_slice());
+    }
+
+    #[test]
+    fn regression_p_tag_whitespace_t_isolation_and_fsc_tag() {
+        // Leading whitespace before `\p 1` enables drawing mode per libass.
+        let line = r"{\p 1}m 0 0{\p0}Hi";
+        let toks = tokenize(line);
+        assert!(
+            toks.iter()
+                .any(|t| t.kind == TokenKind::DrawingCommand && &line[t.start..t.end] == "m 0 0")
+        );
+
+        // `\p1` inside `\t(...)` must not turn following dialogue text into DrawingCommand.
+        let t_line = r"{\t(0,500,\p1)}Hello";
+        let t_toks = tokenize(t_line);
+        assert!(
+            t_toks
+                .iter()
+                .any(|t| t.kind == TokenKind::PlainText && &t_line[t.start..t.end] == "Hello")
+        );
+
+        // Bare `\fsc` reset tag is recognized as TagName (libass parity).
+        let fsc_line = r"{\fscx120\fsc}Hi";
+        let fsc_toks = tokenize(fsc_line);
+        assert!(
+            fsc_toks
+                .iter()
+                .any(|t| t.kind == TokenKind::TagName && &fsc_line[t.start..t.end] == r"\fsc")
+        );
     }
 }

@@ -32,7 +32,10 @@ fn main() -> ExitCode {
     let estimates = match collect_criterion_estimates(&criterion_dir) {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("perf-report: failed to read criterion estimates: {e}");
+            eprintln!(
+                "perf-report: failed to read criterion estimates from {}: {e}",
+                criterion_dir.display()
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -48,13 +51,38 @@ fn main() -> ExitCode {
             }
         })
         .collect();
-    let ui_summary = bench_ui_file
-        .and_then(|p| fs::read_to_string(p).ok())
-        .map(|raw| parse_bench_ui_output(&raw));
+
+    let ui_summary = match bench_ui_file {
+        Some(p) => match fs::read_to_string(&p) {
+            Ok(raw) => Some(parse_bench_ui_output(&raw)),
+            Err(e) => {
+                eprintln!(
+                    "perf-report: failed to read --bench-ui-log {}: {e}",
+                    p.display()
+                );
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+
+    if rows.is_empty() && ui_summary.is_none() {
+        eprintln!(
+            "perf-report: warning: no Criterion estimates found under {}",
+            criterion_dir.display()
+        );
+    }
 
     let md = render_markdown_report(&rows, ui_summary.as_ref());
-    if let Some(parent) = output_path.parent() {
-        let _ = fs::create_dir_all(parent);
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(e) = fs::create_dir_all(parent)
+    {
+        eprintln!(
+            "perf-report: failed to create output directory {}: {e}",
+            parent.display()
+        );
+        return ExitCode::FAILURE;
     }
     if let Err(e) = fs::write(&output_path, md) {
         eprintln!(

@@ -39,12 +39,17 @@ pub enum RowStatus {
 
 impl RowStatus {
     /// Classifies `measured_us` against `ceiling_us` (0 heap allocations).
+    ///
+    /// Non-finite (`NaN`/`inf`) or negative measurements always classify as [`Self::Fail`].
     #[must_use]
     pub fn classify(measured_us: f64, ceiling_us: Option<f64>) -> Self {
+        if !measured_us.is_finite() || measured_us < 0.0 {
+            return Self::Fail;
+        }
         let Some(ceil) = ceiling_us else {
             return Self::Pass;
         };
-        if measured_us > ceil {
+        if !ceil.is_finite() || ceil <= 0.0 || measured_us > ceil {
             Self::Fail
         } else if measured_us > ceil * 0.85 {
             Self::Warn
@@ -78,14 +83,12 @@ struct CriterionPoint {
 /// and returns median timings in microseconds keyed by benchmark name.
 ///
 /// # Errors
-/// Returns [`PerfReportError`] if reading or parsing fails.
+/// Returns [`PerfReportError`] if `criterion_root` does not exist, cannot be read, or contains
+/// invalid JSON.
 pub fn collect_criterion_estimates(
     criterion_root: &Path,
 ) -> Result<BTreeMap<String, f64>, PerfReportError> {
     let mut out = BTreeMap::new();
-    if !criterion_root.exists() {
-        return Ok(out);
-    }
     walk_criterion(criterion_root, criterion_root, &mut out)?;
     Ok(out)
 }
@@ -135,28 +138,34 @@ pub struct BenchUiSummary {
     pub seek_p95_us: Option<f64>,
 }
 
-/// Parses the text table emitted by `hlouis-ui-demo --bench-ui`.
+/// Parses the text table emitted by `hlouis-ui-demo --bench-ui` with zero heap allocations.
 #[must_use]
 pub fn parse_bench_ui_output(text: &str) -> BenchUiSummary {
     let mut summary = BenchUiSummary::default();
     for line in text.lines() {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() >= 6 {
-            match cols[0] {
-                "frame_time" => {
-                    summary.frame_p50_us = cols[2].parse().ok();
-                    summary.frame_p95_us = cols[3].parse().ok();
-                    summary.frame_p99_us = cols[4].parse().ok();
-                    summary.frame_worst_us = cols[5].parse().ok();
-                }
-                "keystroke_to_present" => {
-                    summary.keystroke_p95_us = cols[3].parse().ok();
-                }
-                "seek_latency" => {
-                    summary.seek_p95_us = cols[3].parse().ok();
-                }
-                _ => {}
+        let mut cols = line.split_whitespace();
+        let Some(name) = cols.next() else {
+            continue;
+        };
+        let _count = cols.next();
+        let Some(c2) = cols.next() else { continue };
+        let Some(c3) = cols.next() else { continue };
+        let Some(c4) = cols.next() else { continue };
+        let Some(c5) = cols.next() else { continue };
+        match name {
+            "frame_time" => {
+                summary.frame_p50_us = c2.parse().ok();
+                summary.frame_p95_us = c3.parse().ok();
+                summary.frame_p99_us = c4.parse().ok();
+                summary.frame_worst_us = c5.parse().ok();
             }
+            "keystroke_to_present" => {
+                summary.keystroke_p95_us = c3.parse().ok();
+            }
+            "seek_latency" => {
+                summary.seek_p95_us = c3.parse().ok();
+            }
+            _ => {}
         }
     }
     summary
@@ -178,67 +187,123 @@ pub fn known_reference(name: &str) -> (Option<f64>, Option<f64>) {
     }
 }
 
-fn fmt_us(v: f64) -> String {
+#[inline]
+fn push_u64(out: &mut String, mut n: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[i..]) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn push_fixed_2(out: &mut String, scaled: u64, suffix: &str) {
+    push_u64(out, scaled / 100);
+    let frac = (scaled % 100) as u8;
+    let frac_bytes = [b'.', b'0' + (frac / 10), b'0' + (frac % 10)];
+    if let Ok(s) = std::str::from_utf8(&frac_bytes) {
+        out.push_str(s);
+    }
+    out.push_str(suffix);
+}
+
+#[inline]
+fn push_fixed_1(out: &mut String, scaled: u64, suffix: &str) {
+    push_u64(out, scaled / 10);
+    let frac = (scaled % 10) as u8;
+    let frac_bytes = [b'.', b'0' + frac];
+    if let Ok(s) = std::str::from_utf8(&frac_bytes) {
+        out.push_str(s);
+    }
+    out.push_str(suffix);
+}
+
+/// Appends a formatted duration (`ns`/`µs`/`ms`/`s`) directly into `out` without intermediate
+/// heap allocations.
+#[inline]
+fn write_us(out: &mut String, v: f64) {
+    if !v.is_finite() || v < 0.0 || v >= 1e15 {
+        let _ = write!(out, "{v:.1} µs");
+        return;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     if v >= 1_000_000.0 {
-        format!("{:.2} s", v / 1_000_000.0)
+        let scaled = (v / 10_000.0).round() as u64;
+        push_fixed_2(out, scaled, " s");
     } else if v >= 1_000.0 {
-        format!("{:.2} ms", v / 1_000.0)
+        let scaled = (v / 10.0).round() as u64;
+        push_fixed_2(out, scaled, " ms");
     } else if v >= 1.0 {
-        format!("{v:.1} µs")
+        let scaled = (v * 10.0).round() as u64;
+        push_fixed_1(out, scaled, " µs");
     } else {
-        format!("{:.1} ns", v * 1_000.0)
+        let scaled = (v * 10_000.0).round() as u64;
+        push_fixed_1(out, scaled, " ns");
     }
 }
 
 /// Renders the complete `docs/perf-report.md` Markdown report.
 #[must_use]
 pub fn render_markdown_report(rows: &[BenchmarkRow], ui: Option<&BenchUiSummary>) -> String {
-    let mut md = String::from(
-        "# HLouis Sub Edit — Performance Report\n\n\
+    let header = "# HLouis Sub Edit — Performance Report\n\n\
          | Benchmark | Measured | Target Ceiling | Aegisub 3.5.1 Ref | Status |\n\
-         |---|---:|---:|---:|---|\n",
-    );
+         |---|---:|---:|---:|---|\n";
+    let cap = header.len() + rows.len() * 88 + if ui.is_some() { 384 } else { 0 };
+    let mut md = String::with_capacity(cap);
+    md.push_str(header);
+
     for r in rows {
         let status = RowStatus::classify(r.measured_us, r.ceiling_us);
-        let ceil = r.ceiling_us.map_or_else(|| "—".to_owned(), fmt_us);
-        let aeg = r.aegisub_us.map_or_else(|| "—".to_owned(), fmt_us);
-        let _ = writeln!(
-            md,
-            "| `{}` | **{}** | {} | {} | {} |",
-            r.name,
-            fmt_us(r.measured_us),
-            ceil,
-            aeg,
-            status.badge()
-        );
+        md.push_str("| `");
+        md.push_str(&r.name);
+        md.push_str("` | **");
+        write_us(&mut md, r.measured_us);
+        md.push_str("** | ");
+        match r.ceiling_us {
+            Some(c) => write_us(&mut md, c),
+            None => md.push('—'),
+        }
+        md.push_str(" | ");
+        match r.aegisub_us {
+            Some(a) => write_us(&mut md, a),
+            None => md.push('—'),
+        }
+        md.push_str(" | ");
+        md.push_str(status.badge());
+        md.push_str(" |\n");
     }
 
     if let Some(u) = ui {
         md.push_str("\n## Interactive UI Benchmark (`hlouis-ui-demo --bench-ui`, 200k lines)\n\n");
         md.push_str("| Metric | Measured | Target Ceiling | Status |\n|---|---:|---:|---|\n");
         if let Some(v) = u.frame_p99_us {
-            let _ = writeln!(
-                md,
-                "| `frame_time` p99 | **{}** | 4.00 ms | {} |",
-                fmt_us(v),
-                RowStatus::classify(v, Some(4_000.0)).badge()
-            );
+            md.push_str("| `frame_time` p99 | **");
+            write_us(&mut md, v);
+            md.push_str("** | 4.00 ms | ");
+            md.push_str(RowStatus::classify(v, Some(4_000.0)).badge());
+            md.push_str(" |\n");
         }
         if let Some(v) = u.keystroke_p95_us {
-            let _ = writeln!(
-                md,
-                "| `keystroke_to_present` p95 | **{}** | 8.00 ms | {} |",
-                fmt_us(v),
-                RowStatus::classify(v, Some(8_000.0)).badge()
-            );
+            md.push_str("| `keystroke_to_present` p95 | **");
+            write_us(&mut md, v);
+            md.push_str("** | 8.00 ms | ");
+            md.push_str(RowStatus::classify(v, Some(8_000.0)).badge());
+            md.push_str(" |\n");
         }
         if let Some(v) = u.seek_p95_us {
-            let _ = writeln!(
-                md,
-                "| `seek_latency` p95 | **{}** | 30.00 ms | {} |",
-                fmt_us(v),
-                RowStatus::classify(v, Some(30_000.0)).badge()
-            );
+            md.push_str("| `seek_latency` p95 | **");
+            write_us(&mut md, v);
+            md.push_str("** | 30.00 ms | ");
+            md.push_str(RowStatus::classify(v, Some(30_000.0)).badge());
+            md.push_str(" |\n");
         }
     }
     md
@@ -278,7 +343,45 @@ mod tests {
         let ui = parse_bench_ui_output(ui_out);
         let md = render_markdown_report(&rows, Some(&ui));
         assert!(md.contains("commands_hotkey_lookup"));
+        assert!(md.contains("10.8 ns"));
         assert!(md.contains("🟢 PASS"));
         assert!(md.contains("frame_time"));
+    }
+
+    #[test]
+    fn classify_rejects_nan_inf_negative_and_missing_dir_errors() {
+        // Regression: NaN / Infinity / negative measurements must fail, never pass silently.
+        assert_eq!(RowStatus::classify(f64::NAN, Some(100.0)), RowStatus::Fail);
+        assert_eq!(RowStatus::classify(f64::NAN, None), RowStatus::Fail);
+        assert_eq!(
+            RowStatus::classify(f64::INFINITY, Some(100.0)),
+            RowStatus::Fail
+        );
+        assert_eq!(RowStatus::classify(-1.0, Some(100.0)), RowStatus::Fail);
+        assert_eq!(RowStatus::classify(90.0, Some(100.0)), RowStatus::Warn);
+        assert_eq!(RowStatus::classify(80.0, Some(100.0)), RowStatus::Pass);
+
+        // Regression: nonexistent criterion root returns an explicit Io error (never-silent).
+        let missing = Path::new("/nonexistent_criterion_dir_hlouis_test");
+        assert!(matches!(
+            collect_criterion_estimates(missing),
+            Err(PerfReportError::Io(_))
+        ));
+    }
+
+    #[test]
+    fn write_us_formats_all_units_accurately() {
+        let mut s = String::new();
+        write_us(&mut s, 0.0108);
+        assert_eq!(s, "10.8 ns");
+        s.clear();
+        write_us(&mut s, 123.4);
+        assert_eq!(s, "123.4 µs");
+        s.clear();
+        write_us(&mut s, 2_000.0);
+        assert_eq!(s, "2.00 ms");
+        s.clear();
+        write_us(&mut s, 1_500_000.0);
+        assert_eq!(s, "1.50 s");
     }
 }

@@ -2,6 +2,7 @@
 
 use perf_metrics::{HdrHistogram, PerfMetrics};
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -9,13 +10,19 @@ struct CountingAlloc;
 
 static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+}
+
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        if COUNTING.try_with(Cell::get).unwrap_or(false) {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
         unsafe { System.alloc(layout) }
     }
 
@@ -34,6 +41,7 @@ fn hot_path_record_and_percentile_zero_alloc() {
     let mut json_buf = String::with_capacity(1024);
 
     let before = allocs();
+    COUNTING.with(|c| c.set(true));
     for i in 1..=2_000u64 {
         pm.keystroke_to_present.begin(i * 10_000_000);
         pm.record_frame_us((i * 37) % 50_000, i * 10_000_000 + 4_000_000);
@@ -44,6 +52,7 @@ fn hot_path_record_and_percentile_zero_alloc() {
     }
     pm.format_text_table(&mut table_buf);
     pm.format_json(&mut json_buf);
+    COUNTING.with(|c| c.set(false));
     let after = allocs();
     assert_ne!(table_buf.len(), 0);
     assert_ne!(json_buf.len(), 0);
