@@ -2,7 +2,7 @@
 //!
 //! Every mutating operation returns an [`ass_core::EditCommand`] (`EditCommand::Batch` or single
 //! command) without cloning the entire event list, so operations plug directly into
-//! [`ass_core::UndoStack`] and execute in linear / O(N log N) time on 20k-line scripts.
+//! [`ass_core::UndoHistory`] and execute in linear / O(N log N) time on 20k-line scripts.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
@@ -10,7 +10,8 @@
 pub mod cps;
 pub mod visual;
 
-use ass_core::{AssEvent, AssTime, EditCommand, EventKind, ScriptFile};
+use ass_core::{AssEvent, AssTime, EditCommand, EventEntry, EventKind, EventsSection, ScriptFile};
+use std::cmp::Ordering;
 use std::fmt::Write as _;
 use thiserror::Error;
 
@@ -112,13 +113,6 @@ impl PasteOverMask {
     }
 }
 
-fn collect_events(script: &ScriptFile) -> Result<Vec<&AssEvent>, EditOpsError> {
-    let sec = script
-        .events_section()
-        .ok_or(EditOpsError::MissingEventsSection)?;
-    Ok(sec.events().collect())
-}
-
 fn normalize_selection(selected: &[usize], count: usize) -> Vec<usize> {
     let mut idxs: Vec<usize> = selected.iter().copied().filter(|&i| i < count).collect();
     idxs.sort_unstable();
@@ -142,7 +136,8 @@ pub fn build_inserted_event(
     after: bool,
     default_duration_ms: i64,
 ) -> AssEvent {
-    let default_cs = u32::try_from((default_duration_ms.max(0) + 5) / 10).unwrap_or(200);
+    let default_cs =
+        u32::try_from(default_duration_ms.max(0).saturating_add(5) / 10).unwrap_or(200);
     let Some(sec) = script.events_section() else {
         return AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(default_cs), "");
     };
@@ -176,8 +171,12 @@ pub fn build_inserted_event(
     };
 
     let mut ev = AssEvent::dialogue(start, end, "");
-    ev.set_style(cur.style().to_owned());
-    ev.set_layer(cur.layer());
+    if !cur.style_eq("Default") {
+        ev.set_style(cur.style().to_owned());
+    }
+    if cur.layer() != 0 {
+        ev.set_layer(cur.layer());
+    }
     ev
 }
 
@@ -230,15 +229,19 @@ pub fn duplicate_selected(
     script: &ScriptFile,
     selected: &[usize],
 ) -> Result<EditCommand, EditOpsError> {
-    let evs = collect_events(script)?;
-    let idxs = normalize_selection(selected, evs.len());
+    let sec = script
+        .events_section()
+        .ok_or(EditOpsError::MissingEventsSection)?;
+    let idxs = normalize_selection(selected, sec.event_count());
     let mut cmds = Vec::with_capacity(idxs.len());
     // Insert from bottom to top so earlier indices remain valid.
     for &idx in idxs.iter().rev() {
-        cmds.push(EditCommand::InsertEvent {
-            index: idx + 1,
-            event: evs[idx].clone_with_new_id(),
-        });
+        if let Some(ev) = sec.get_event(idx) {
+            cmds.push(EditCommand::InsertEvent {
+                index: idx + 1,
+                event: ev.clone_with_new_id(),
+            });
+        }
     }
     Ok(EditCommand::Batch(cmds))
 }
@@ -259,16 +262,12 @@ pub fn delete_selected(
     }
 
     let entries = sec.entries();
-    let fast_all_events = entries
-        .iter()
-        .all(|e| matches!(e, ass_core::EventEntry::Event(_)));
-
-    if fast_all_events {
-        let count = entries.len();
+    let count = sec.event_count();
+    if count == entries.len() {
         if is_strictly_ascending_in_bounds(selected, count) {
             let mut items = Vec::with_capacity(selected.len());
             for &idx in selected {
-                if let ass_core::EventEntry::Event(ref ev) = entries[idx] {
+                if let EventEntry::Event(ref ev) = entries[idx] {
                     items.push((idx, ev.clone()));
                 }
             }
@@ -280,40 +279,35 @@ pub fn delete_selected(
         }
         let mut items = Vec::with_capacity(idxs.len());
         for idx in idxs {
-            if let ass_core::EventEntry::Event(ref ev) = entries[idx] {
+            if let EventEntry::Event(ref ev) = entries[idx] {
                 items.push((idx, ev.clone()));
             }
         }
         return Ok(EditCommand::DeleteEvents(items));
     }
 
-    let evs: Vec<&AssEvent> = sec.events().collect();
-    let idxs = normalize_selection(selected, evs.len());
+    let idxs = normalize_selection(selected, count);
     if idxs.is_empty() {
         return Ok(EditCommand::Batch(Vec::new()));
     }
-    let items: Vec<(usize, AssEvent)> = idxs
-        .into_iter()
-        .map(|idx| (idx, evs[idx].clone()))
-        .collect();
+    let mut items = Vec::with_capacity(idxs.len());
+    for idx in idxs {
+        if let Some(ev) = sec.get_event(idx) {
+            items.push((idx, ev.clone()));
+        }
+    }
     Ok(EditCommand::DeleteEvents(items))
 }
 
 #[inline]
 fn is_strictly_ascending_in_bounds(selected: &[usize], count: usize) -> bool {
-    let mut prev: Option<usize> = None;
-    for &idx in selected {
-        if idx >= count {
-            return false;
-        }
-        if let Some(p) = prev
-            && idx <= p
-        {
-            return false;
-        }
-        prev = Some(idx);
+    if selected.is_empty() {
+        return true;
     }
-    true
+    if selected[selected.len() - 1] >= count {
+        return false;
+    }
+    selected.windows(2).all(|w| w[0] < w[1])
 }
 
 /// Swaps two events by index.
@@ -325,8 +319,10 @@ pub fn swap_lines(
     index_a: usize,
     index_b: usize,
 ) -> Result<EditCommand, EditOpsError> {
-    let evs = collect_events(script)?;
-    let count = evs.len();
+    let sec = script
+        .events_section()
+        .ok_or(EditOpsError::MissingEventsSection)?;
+    let count = sec.event_count();
     if index_a >= count {
         return Err(EditOpsError::IndexOutOfBounds {
             index: index_a,
@@ -342,18 +338,48 @@ pub fn swap_lines(
     if index_a == index_b {
         return Ok(EditCommand::Batch(Vec::new()));
     }
+    let Some(ev_a) = sec.get_event(index_a) else {
+        return Err(EditOpsError::IndexOutOfBounds {
+            index: index_a,
+            count,
+        });
+    };
+    let Some(ev_b) = sec.get_event(index_b) else {
+        return Err(EditOpsError::IndexOutOfBounds {
+            index: index_b,
+            count,
+        });
+    };
     Ok(EditCommand::Batch(vec![
         EditCommand::ModifyEvent {
             index: index_a,
-            before: Box::new(evs[index_a].clone()),
-            after: Box::new(evs[index_b].clone()),
+            before: Box::new(ev_a.clone()),
+            after: Box::new(ev_b.clone()),
         },
         EditCommand::ModifyEvent {
             index: index_b,
-            before: Box::new(evs[index_b].clone()),
-            after: Box::new(evs[index_a].clone()),
+            before: Box::new(ev_b.clone()),
+            after: Box::new(ev_a.clone()),
         },
     ]))
+}
+
+fn emit_range_permutation(sec: &EventsSection, min_i: usize, perm: &[usize]) -> EditCommand {
+    let mut cmds = Vec::new();
+    for (offset, &src_idx) in perm.iter().enumerate() {
+        let dst_idx = min_i + offset;
+        if src_idx != dst_idx
+            && let (Some(before_ev), Some(after_ev)) =
+                (sec.get_event(dst_idx), sec.get_event(src_idx))
+        {
+            cmds.push(EditCommand::ModifyEvent {
+                index: dst_idx,
+                before: Box::new(before_ev.clone()),
+                after: Box::new(after_ev.clone()),
+            });
+        }
+    }
+    EditCommand::Batch(cmds)
 }
 
 /// Moves the selected lines up by one row (preserving relative order; no-op if row 0 is selected).
@@ -364,13 +390,14 @@ pub fn move_selection_up(
     script: &ScriptFile,
     selected: &[usize],
 ) -> Result<EditCommand, EditOpsError> {
-    let evs = collect_events(script)?;
-    let idxs = normalize_selection(selected, evs.len());
+    let sec = script
+        .events_section()
+        .ok_or(EditOpsError::MissingEventsSection)?;
+    let idxs = normalize_selection(selected, sec.event_count());
     if idxs.is_empty() || idxs[0] == 0 {
         return Ok(EditCommand::Batch(Vec::new()));
     }
 
-    // Compute final permutation only for the touched range `[first - 1 ..= last]`.
     let min_i = idxs[0] - 1;
     let max_i = idxs[idxs.len() - 1];
     let span = max_i - min_i + 1;
@@ -385,19 +412,7 @@ pub fn move_selection_up(
             is_sel.swap(pos, pos - 1);
         }
     }
-
-    let mut cmds = Vec::new();
-    for (offset, &src_idx) in perm.iter().enumerate() {
-        let dst_idx = min_i + offset;
-        if src_idx != dst_idx {
-            cmds.push(EditCommand::ModifyEvent {
-                index: dst_idx,
-                before: Box::new(evs[dst_idx].clone()),
-                after: Box::new(evs[src_idx].clone()),
-            });
-        }
-    }
-    Ok(EditCommand::Batch(cmds))
+    Ok(emit_range_permutation(sec, min_i, &perm))
 }
 
 /// Moves the selected lines down by one row (preserving relative order; no-op if last row is
@@ -409,9 +424,12 @@ pub fn move_selection_down(
     script: &ScriptFile,
     selected: &[usize],
 ) -> Result<EditCommand, EditOpsError> {
-    let evs = collect_events(script)?;
-    let idxs = normalize_selection(selected, evs.len());
-    if idxs.is_empty() || idxs[idxs.len() - 1] + 1 >= evs.len() {
+    let sec = script
+        .events_section()
+        .ok_or(EditOpsError::MissingEventsSection)?;
+    let count = sec.event_count();
+    let idxs = normalize_selection(selected, count);
+    if idxs.is_empty() || idxs[idxs.len() - 1] + 1 >= count {
         return Ok(EditCommand::Batch(Vec::new()));
     }
 
@@ -429,19 +447,7 @@ pub fn move_selection_down(
             is_sel.swap(pos, pos + 1);
         }
     }
-
-    let mut cmds = Vec::new();
-    for (offset, &src_idx) in perm.iter().enumerate() {
-        let dst_idx = min_i + offset;
-        if src_idx != dst_idx {
-            cmds.push(EditCommand::ModifyEvent {
-                index: dst_idx,
-                before: Box::new(evs[dst_idx].clone()),
-                after: Box::new(evs[src_idx].clone()),
-            });
-        }
-    }
-    Ok(EditCommand::Batch(cmds))
+    Ok(emit_range_permutation(sec, min_i, &perm))
 }
 
 /// Sets `EventKind::Comment` on all selected lines that are not already comments.
@@ -452,18 +458,26 @@ pub fn comment_selected(
     script: &ScriptFile,
     selected: &[usize],
 ) -> Result<EditCommand, EditOpsError> {
-    set_kind_selected(script, selected, EventKind::Comment)
-}
-
-/// Sets `EventKind::Dialogue` on all selected lines that are currently comments.
-///
-/// # Errors
-/// Returns [`EditOpsError::MissingEventsSection`] if `[Events]` is absent.
-pub fn uncomment_selected(
-    script: &ScriptFile,
-    selected: &[usize],
-) -> Result<EditCommand, EditOpsError> {
-    set_kind_selected(script, selected, EventKind::Dialogue)
+    let sec = script
+        .events_section()
+        .ok_or(EditOpsError::MissingEventsSection)?;
+    let idxs = normalize_selection(selected, sec.event_count());
+    let mut cmds = Vec::new();
+    for idx in idxs {
+        if let Some(ev) = sec.get_event(idx)
+            && ev.kind() != EventKind::Comment
+        {
+            let before = ev.clone();
+            let mut after = before.clone();
+            after.set_kind(EventKind::Comment);
+            cmds.push(EditCommand::ModifyEvent {
+                index: idx,
+                before: Box::new(before),
+                after: Box::new(after),
+            });
+        }
+    }
+    Ok(EditCommand::Batch(cmds))
 }
 
 /// Toggles `Dialogue` <-> `Comment` on all selected lines.
@@ -474,39 +488,20 @@ pub fn toggle_comment_selected(
     script: &ScriptFile,
     selected: &[usize],
 ) -> Result<EditCommand, EditOpsError> {
-    let evs = collect_events(script)?;
-    let idxs = normalize_selection(selected, evs.len());
+    let sec = script
+        .events_section()
+        .ok_or(EditOpsError::MissingEventsSection)?;
+    let idxs = normalize_selection(selected, sec.event_count());
     let mut cmds = Vec::with_capacity(idxs.len());
     for idx in idxs {
-        let before = evs[idx].clone();
-        let mut after = before.clone();
-        let next_kind = match before.kind() {
-            EventKind::Dialogue => EventKind::Comment,
-            EventKind::Comment => EventKind::Dialogue,
-        };
-        after.set_kind(next_kind);
-        cmds.push(EditCommand::ModifyEvent {
-            index: idx,
-            before: Box::new(before),
-            after: Box::new(after),
-        });
-    }
-    Ok(EditCommand::Batch(cmds))
-}
-
-fn set_kind_selected(
-    script: &ScriptFile,
-    selected: &[usize],
-    target: EventKind,
-) -> Result<EditCommand, EditOpsError> {
-    let evs = collect_events(script)?;
-    let idxs = normalize_selection(selected, evs.len());
-    let mut cmds = Vec::new();
-    for idx in idxs {
-        if evs[idx].kind() != target {
-            let before = evs[idx].clone();
+        if let Some(ev) = sec.get_event(idx) {
+            let before = ev.clone();
             let mut after = before.clone();
-            after.set_kind(target);
+            let next_kind = match before.kind() {
+                EventKind::Dialogue => EventKind::Comment,
+                EventKind::Comment => EventKind::Dialogue,
+            };
+            after.set_kind(next_kind);
             cmds.push(EditCommand::ModifyEvent {
                 index: idx,
                 before: Box::new(before),
@@ -530,18 +525,19 @@ pub fn stable_sort(
     descending: bool,
     selection: Option<&[usize]>,
 ) -> Result<EditCommand, EditOpsError> {
-    let evs = collect_events(script)?;
-    let count = evs.len();
+    let sec = script
+        .events_section()
+        .ok_or(EditOpsError::MissingEventsSection)?;
+    let count = sec.event_count();
     if count <= 1 {
         return Ok(EditCommand::Batch(Vec::new()));
     }
 
     match selection {
         None => {
-            let order = compute_sorted_all(&evs, key, descending);
-            if order.iter().enumerate().all(|(dst, &src)| dst == src) {
+            let Some(order) = compute_sorted_all_direct(sec, key, descending) else {
                 return Ok(EditCommand::Batch(Vec::new()));
-            }
+            };
             Ok(EditCommand::PermuteEvents(order))
         }
         Some(sel) => {
@@ -549,10 +545,9 @@ pub fn stable_sort(
             if slots.len() <= 1 {
                 return Ok(EditCommand::Batch(Vec::new()));
             }
-            let sorted = compute_sorted_order(&evs, &slots, key, descending);
-            if slots.iter().zip(sorted.iter()).all(|(&d, &s)| d == s) {
+            let Some(sorted) = compute_sorted_slots(sec, &slots, key, descending) else {
                 return Ok(EditCommand::Batch(Vec::new()));
-            }
+            };
             let mut full_order: Vec<usize> = (0..count).collect();
             for (&dst_idx, &src_idx) in slots.iter().zip(sorted.iter()) {
                 full_order[dst_idx] = src_idx;
@@ -564,8 +559,8 @@ pub fn stable_sort(
 
 /// Zero-clone in-place stable sort directly permuting `EventsSection::entries`.
 ///
-/// Returns the permutation applied to the sorted slots so callers can invert in O(N) without
-/// cloning 20k `AssEvent` rows.
+/// Returns the full permutation applied (or an empty `Vec` if already sorted) so callers can
+/// invert in O(N) without cloning 20k `AssEvent` rows.
 ///
 /// # Errors
 /// Returns [`EditOpsError::MissingEventsSection`] if `[Events]` is absent.
@@ -579,123 +574,238 @@ pub fn stable_sort_in_place(
         .events_section_mut()
         .ok_or(EditOpsError::MissingEventsSection)?;
     let count = sec.event_count();
-    let slots: Vec<usize> = match selection {
-        Some(sel) => normalize_selection(sel, count),
-        None => (0..count).collect(),
-    };
-    if slots.len() <= 1 {
+    if count <= 1 {
         return Ok(Vec::new());
     }
 
-    let sorted = {
-        let evs: Vec<&AssEvent> = sec.events().collect();
-        compute_sorted_order(&evs, &slots, key, descending)
+    let full_order = match selection {
+        None => {
+            let Some(order) = compute_sorted_all_direct(sec, key, descending) else {
+                return Ok(Vec::new());
+            };
+            order
+        }
+        Some(sel) => {
+            let slots = normalize_selection(sel, count);
+            if slots.len() <= 1 {
+                return Ok(Vec::new());
+            }
+            let Some(sorted) = compute_sorted_slots(sec, &slots, key, descending) else {
+                return Ok(Vec::new());
+            };
+            let mut order: Vec<usize> = (0..count).collect();
+            for (&dst_slot, &src_ev) in slots.iter().zip(sorted.iter()) {
+                order[dst_slot] = src_ev;
+            }
+            order
+        }
     };
 
-    let mut full_order: Vec<usize> = (0..count).collect();
-    for (&dst_slot, &src_ev) in slots.iter().zip(sorted.iter()) {
-        full_order[dst_slot] = src_ev;
-    }
     let _ = sec.permute_events(&full_order);
-
-    Ok(sorted)
+    Ok(full_order)
 }
 
-fn compute_sorted_all(evs: &[&AssEvent], key: SortKey, descending: bool) -> Vec<usize> {
+#[inline]
+fn numeric_sort_key(ev: &AssEvent, key: SortKey, descending: bool) -> u32 {
+    let raw = match key {
+        SortKey::Start => ev.start().as_cs(),
+        SortKey::End => ev.end().as_cs(),
+        SortKey::Layer => ev.layer().cast_unsigned() ^ 0x8000_0000,
+        _ => 0,
+    };
+    if descending { !raw } else { raw }
+}
+
+/// Stable LSD radix sort on `(key_u32 << 32) | idx_u32` packed `u64` entries.
+/// Only sorts bytes of `key_u32` that actually vary (typically 2-3 passes for 20k timestamps).
+/// Preserves input order on equal keys, guaranteeing stability for both ascending and descending.
+fn radix_sort_packed_u64(pairs: &mut Vec<u64>, diff_mask: u32) {
+    let n = pairs.len();
+    if n <= 1 || diff_mask == 0 {
+        return;
+    }
+    let mut scratch = vec![0u64; n];
+    let mut src = pairs.as_mut_slice();
+    let mut dst = scratch.as_mut_slice();
+    let mut swapped = false;
+
+    for byte_idx in 0..4u32 {
+        let shift_key = byte_idx * 8;
+        if (diff_mask >> shift_key).trailing_zeros() >= 8 {
+            continue;
+        }
+        let shift = 32 + shift_key;
+        let mut counts = [0usize; 256];
+        for &v in src.iter() {
+            counts[((v >> shift) & 0xFF) as usize] += 1;
+        }
+        let mut sum = 0usize;
+        for c in &mut counts {
+            let cur = *c;
+            *c = sum;
+            sum += cur;
+        }
+        for &v in src.iter() {
+            let bucket = ((v >> shift) & 0xFF) as usize;
+            let pos = counts[bucket];
+            dst[pos] = v;
+            counts[bucket] = pos + 1;
+        }
+        std::mem::swap(&mut src, &mut dst);
+        swapped = !swapped;
+    }
+
+    if swapped {
+        *pairs = scratch;
+    }
+}
+
+#[inline]
+fn cmp_ascii_case_insensitive_bytes(a: &[u8], b: &[u8]) -> Ordering {
+    for (&ca, &cb) in a.iter().zip(b.iter()) {
+        let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+/// Returns `None` if already sorted; otherwise returns the full permutation `order`.
+fn compute_sorted_all_direct(
+    sec: &EventsSection,
+    key: SortKey,
+    descending: bool,
+) -> Option<Vec<usize>> {
+    let count = sec.event_count();
     match key {
         SortKey::Start | SortKey::End | SortKey::Layer => {
-            let mut keyed: Vec<(i64, usize)> = evs
-                .iter()
-                .enumerate()
-                .map(|(idx, ev)| {
-                    let k = match key {
-                        SortKey::Start => i64::from(ev.start().as_cs()),
-                        SortKey::End => i64::from(ev.end().as_cs()),
-                        SortKey::Layer => i64::from(ev.layer()),
-                        _ => 0,
-                    };
-                    (k, idx)
-                })
-                .collect();
-            if descending {
-                keyed.sort_by_key(|a| std::cmp::Reverse(a.0));
-            } else {
-                keyed.sort_by_key(|a| a.0);
+            let mut pairs = Vec::with_capacity(count);
+            let mut is_sorted = true;
+            let mut prev_k = 0u32;
+            let mut first_k = 0u32;
+            let mut diff_mask = 0u32;
+            let mut idx = 0u32;
+            for entry in sec.entries() {
+                let EventEntry::Event(ev) = entry else {
+                    continue;
+                };
+                let k = numeric_sort_key(ev, key, descending);
+                if idx == 0 {
+                    first_k = k;
+                } else {
+                    diff_mask |= k ^ first_k;
+                    if k < prev_k {
+                        is_sorted = false;
+                    }
+                }
+                prev_k = k;
+                pairs.push((u64::from(k) << 32) | u64::from(idx));
+                idx += 1;
             }
-            keyed.into_iter().map(|(_, idx)| idx).collect()
+            if is_sorted {
+                return None;
+            }
+            radix_sort_packed_u64(&mut pairs, diff_mask);
+            Some(
+                pairs
+                    .into_iter()
+                    .map(|p| (p & 0xFFFF_FFFF) as usize)
+                    .collect(),
+            )
         }
         SortKey::Style | SortKey::Actor | SortKey::Effect => {
-            let mut keyed: Vec<(&str, usize)> = evs
-                .iter()
-                .enumerate()
-                .map(|(idx, ev)| {
-                    let k = match key {
-                        SortKey::Style => ev.style(),
-                        SortKey::Actor => ev.name(),
-                        SortKey::Effect => ev.effect(),
-                        _ => "",
-                    };
-                    (k, idx)
-                })
-                .collect();
-            if descending {
-                keyed.sort_by(|a, b| b.0.cmp(a.0));
-            } else {
-                keyed.sort_by(|a, b| a.0.cmp(b.0));
+            let mut keyed: Vec<(&[u8], usize)> = Vec::with_capacity(count);
+            for (idx, ev) in sec.events().enumerate() {
+                let k = match key {
+                    SortKey::Style => ev.style_bytes(),
+                    SortKey::Actor => ev.name_bytes(),
+                    SortKey::Effect => ev.effect_bytes(),
+                    _ => &[],
+                };
+                keyed.push((k, idx));
             }
-            keyed.into_iter().map(|(_, idx)| idx).collect()
+            if descending {
+                keyed.sort_by(|a, b| cmp_ascii_case_insensitive_bytes(b.0, a.0));
+            } else {
+                keyed.sort_by(|a, b| cmp_ascii_case_insensitive_bytes(a.0, b.0));
+            }
+            if keyed.iter().enumerate().all(|(dst, &(_, src))| dst == src) {
+                return None;
+            }
+            Some(keyed.into_iter().map(|(_, idx)| idx).collect())
         }
     }
 }
 
-fn compute_sorted_order(
-    evs: &[&AssEvent],
+/// Returns `None` if `slots` are already sorted; otherwise returns sorted source indices for `slots`.
+fn compute_sorted_slots(
+    sec: &EventsSection,
     slots: &[usize],
     key: SortKey,
     descending: bool,
-) -> Vec<usize> {
+) -> Option<Vec<usize>> {
     match key {
         SortKey::Start | SortKey::End | SortKey::Layer => {
-            let mut keyed: Vec<(i64, usize)> = slots
-                .iter()
-                .map(|&idx| {
-                    let ev = evs[idx];
-                    let k = match key {
-                        SortKey::Start => i64::from(ev.start().as_cs()),
-                        SortKey::End => i64::from(ev.end().as_cs()),
-                        SortKey::Layer => i64::from(ev.layer()),
-                        _ => 0,
-                    };
-                    (k, idx)
-                })
-                .collect();
-            if descending {
-                keyed.sort_by_key(|a| std::cmp::Reverse(a.0));
-            } else {
-                keyed.sort_by_key(|&(k, _)| k);
+            let mut pairs = Vec::with_capacity(slots.len());
+            let mut is_sorted = true;
+            let mut prev_k = 0u32;
+            let mut first_k = 0u32;
+            let mut diff_mask = 0u32;
+            for (pos, &idx) in slots.iter().enumerate() {
+                let Some(ev) = sec.get_event(idx) else {
+                    continue;
+                };
+                let k = numeric_sort_key(ev, key, descending);
+                if pos == 0 {
+                    first_k = k;
+                } else {
+                    diff_mask |= k ^ first_k;
+                    if k < prev_k {
+                        is_sorted = false;
+                    }
+                }
+                prev_k = k;
+                #[allow(clippy::cast_possible_truncation)]
+                pairs.push((u64::from(k) << 32) | (idx as u64));
             }
-            keyed.into_iter().map(|(_, idx)| idx).collect()
+            if is_sorted {
+                return None;
+            }
+            radix_sort_packed_u64(&mut pairs, diff_mask);
+            Some(
+                pairs
+                    .into_iter()
+                    .map(|p| (p & 0xFFFF_FFFF) as usize)
+                    .collect(),
+            )
         }
         SortKey::Style | SortKey::Actor | SortKey::Effect => {
-            let mut keyed: Vec<(&str, usize)> = slots
-                .iter()
-                .map(|&idx| {
-                    let ev = evs[idx];
+            let mut keyed: Vec<(&[u8], usize)> = Vec::with_capacity(slots.len());
+            for &idx in slots {
+                if let Some(ev) = sec.get_event(idx) {
                     let k = match key {
-                        SortKey::Style => ev.style(),
-                        SortKey::Actor => ev.name(),
-                        SortKey::Effect => ev.effect(),
-                        _ => "",
+                        SortKey::Style => ev.style_bytes(),
+                        SortKey::Actor => ev.name_bytes(),
+                        SortKey::Effect => ev.effect_bytes(),
+                        _ => &[],
                     };
-                    (k, idx)
-                })
-                .collect();
-            if descending {
-                keyed.sort_by(|a, b| b.0.cmp(a.0));
-            } else {
-                keyed.sort_by_key(|&(k, _)| k);
+                    keyed.push((k, idx));
+                }
             }
-            keyed.into_iter().map(|(_, idx)| idx).collect()
+            if descending {
+                keyed.sort_by(|a, b| cmp_ascii_case_insensitive_bytes(b.0, a.0));
+            } else {
+                keyed.sort_by(|a, b| cmp_ascii_case_insensitive_bytes(a.0, b.0));
+            }
+            if slots
+                .iter()
+                .zip(keyed.iter())
+                .all(|(&dst, &(_, src))| dst == src)
+            {
+                return None;
+            }
+            Some(keyed.into_iter().map(|(_, idx)| idx).collect())
         }
     }
 }
@@ -706,14 +816,18 @@ fn compute_sorted_order(
 /// # Errors
 /// Returns [`EditOpsError::MissingEventsSection`] if `[Events]` is absent.
 pub fn copy_lines(script: &ScriptFile, selected: &[usize]) -> Result<String, EditOpsError> {
-    let evs = collect_events(script)?;
-    let idxs = normalize_selection(selected, evs.len());
+    let sec = script
+        .events_section()
+        .ok_or(EditOpsError::MissingEventsSection)?;
+    let idxs = normalize_selection(selected, sec.event_count());
     let mut out = String::with_capacity(idxs.len() * 64);
     for (i, &idx) in idxs.iter().enumerate() {
         if i > 0 {
             out.push('\n');
         }
-        format_event_clipboard(evs[idx], &mut out);
+        if let Some(ev) = sec.get_event(idx) {
+            format_event_clipboard(ev, &mut out);
+        }
     }
     Ok(out)
 }
@@ -733,14 +847,16 @@ pub fn cut_lines(
 
 /// Parses clipboard text into [`AssEvent`] rows.
 ///
-/// Lines starting with `Dialogue:` or `Comment:` are parsed as standard 10-field ASS events;
-/// any other non-empty line is imported as a plain-text `Dialogue` (`0:00:00.00 -> 0:00:05.00`),
-/// matching Aegisub's `command/edit.cpp` clipboard paste behaviour.
+/// Lines starting with `Dialogue:` or `Comment:` (case-insensitive, tolerating optional UTF-8 BOM)
+/// are parsed as standard 10-field ASS events; any other non-empty line is imported as a plain-text
+/// `Dialogue` (`0:00:00.00 -> 0:00:05.00`), matching Aegisub's `command/edit.cpp` clipboard paste
+/// behaviour.
 #[must_use]
 pub fn parse_clipboard_lines(clipboard: &str) -> Vec<AssEvent> {
-    let mut out = Vec::new();
-    for raw in clipboard.lines() {
-        let line = raw.trim_end_matches('\r');
+    let est = (clipboard.len() / 64).max(4);
+    let mut out = Vec::with_capacity(est);
+    let body = clipboard.strip_prefix('\u{FEFF}').unwrap_or(clipboard);
+    for line in body.lines() {
         if line.is_empty() {
             continue;
         }
@@ -776,19 +892,31 @@ pub fn paste_lines(
             count,
         });
     }
-    let parsed = parse_clipboard_lines(clipboard);
-    let mut cmds = Vec::with_capacity(parsed.len());
-    for (offset, ev) in parsed.into_iter().enumerate() {
+    let est = (clipboard.len() / 64).max(4);
+    let mut cmds = Vec::with_capacity(est);
+    let body = clipboard.strip_prefix('\u{FEFF}').unwrap_or(clipboard);
+    let mut offset = 0usize;
+    for line in body.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let ev = parse_ass_event_line(line).unwrap_or_else(|| {
+            AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(500), line)
+        });
         cmds.push(EditCommand::InsertEvent {
             index: insert_at + offset,
             event: ev,
         });
+        offset += 1;
     }
     Ok(EditCommand::Batch(cmds))
 }
 
 /// Pastes selected fields (`mask`) from clipboard lines over `target_indices` in order
 /// (mirrors Aegisub `src/dialog_paste_over.cpp`).
+///
+/// When a single row is selected and the clipboard contains multiple lines, Aegisub pastes over
+/// the consecutive rows starting at that index (clamped to `event_count`).
 ///
 /// # Errors
 /// Returns [`EditOpsError::MissingEventsSection`] if `[Events]` is absent.
@@ -798,16 +926,36 @@ pub fn paste_over(
     clipboard: &str,
     mask: PasteOverMask,
 ) -> Result<EditCommand, EditOpsError> {
-    let evs = collect_events(script)?;
-    let targets = normalize_selection(target_indices, evs.len());
+    let sec = script
+        .events_section()
+        .ok_or(EditOpsError::MissingEventsSection)?;
+    if mask == PasteOverMask::none() {
+        return Ok(EditCommand::Batch(Vec::new()));
+    }
+    let count = sec.event_count();
+    let mut targets = normalize_selection(target_indices, count);
+    if targets.is_empty() {
+        return Ok(EditCommand::Batch(Vec::new()));
+    }
     let sources = parse_clipboard_lines(clipboard);
+    if sources.is_empty() {
+        return Ok(EditCommand::Batch(Vec::new()));
+    }
+    if targets.len() == 1 && sources.len() > 1 {
+        let start = targets[0];
+        let end = (start + sources.len()).min(count);
+        targets = (start..end).collect();
+    }
     let pair_count = targets.len().min(sources.len());
     let mut cmds = Vec::with_capacity(pair_count);
 
     for i in 0..pair_count {
         let idx = targets[i];
+        let Some(ev) = sec.get_event(idx) else {
+            continue;
+        };
         let src = &sources[i];
-        let before = evs[idx].clone();
+        let before = ev.clone();
         let mut after = before.clone();
 
         if mask.kind {
@@ -844,11 +992,25 @@ pub fn paste_over(
             after.set_text(src.text());
         }
 
-        cmds.push(EditCommand::ModifyEvent {
-            index: idx,
-            before: Box::new(before),
-            after: Box::new(after),
-        });
+        let changed = before.kind() != after.kind()
+            || before.layer() != after.layer()
+            || before.start() != after.start()
+            || before.end() != after.end()
+            || before.style_bytes() != after.style_bytes()
+            || before.name_bytes() != after.name_bytes()
+            || before.margin_l() != after.margin_l()
+            || before.margin_r() != after.margin_r()
+            || before.margin_v() != after.margin_v()
+            || before.effect_bytes() != after.effect_bytes()
+            || before.text() != after.text();
+
+        if changed {
+            cmds.push(EditCommand::ModifyEvent {
+                index: idx,
+                before: Box::new(before),
+                after: Box::new(after),
+            });
+        }
     }
 
     Ok(EditCommand::Batch(cmds))
@@ -856,54 +1018,128 @@ pub fn paste_over(
 
 fn format_event_clipboard(ev: &AssEvent, out: &mut String) {
     let prefix = match ev.kind() {
-        EventKind::Dialogue => "Dialogue",
-        EventKind::Comment => "Comment",
+        EventKind::Dialogue => "Dialogue: ",
+        EventKind::Comment => "Comment: ",
     };
+    out.push_str(prefix);
+    let _ = write!(out, "{},", ev.layer());
+    ev.start().write_ass(out);
+    out.push(',');
+    ev.end().write_ass(out);
     let _ = write!(
         out,
-        "{prefix}: {},{},{},{},{},{},{},{},{},{}",
-        ev.layer(),
-        ev.start(),
-        ev.end(),
+        ",{},{},{},{},{},{},",
         ev.style(),
         ev.name(),
         ev.margin_l(),
         ev.margin_r(),
         ev.margin_v(),
-        ev.effect(),
-        ev.text()
+        ev.effect()
     );
+    let text = ev.text();
+    if text.bytes().any(|b| b == b'\r' || b == b'\n') {
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                }
+                out.push_str(r"\N");
+            } else if ch == '\n' {
+                out.push_str(r"\N");
+            } else {
+                out.push(ch);
+            }
+        }
+    } else {
+        out.push_str(text);
+    }
+}
+
+#[inline]
+fn parse_small_i32(s: &str) -> i32 {
+    let b = s.as_bytes();
+    if b.len() == 1 && b[0].is_ascii_digit() {
+        return i32::from(b[0] - b'0');
+    }
+    s.trim().parse::<i32>().unwrap_or(0)
+}
+
+#[inline]
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let sb = s.as_bytes();
+    let pb = prefix.as_bytes();
+    if sb.len() >= pb.len() && sb[..pb.len()].eq_ignore_ascii_case(pb) {
+        Some(&s[pb.len()..])
+    } else {
+        None
+    }
 }
 
 fn parse_ass_event_line(line: &str) -> Option<AssEvent> {
-    let (kind, rest) = if let Some(r) = line.strip_prefix("Dialogue:") {
+    let trimmed = line.trim_start();
+    let (kind, rest) = if let Some(r) = trimmed.strip_prefix("Dialogue:") {
+        (EventKind::Dialogue, r.trim_start())
+    } else if let Some(r) = trimmed.strip_prefix("Comment:") {
+        (EventKind::Comment, r.trim_start())
+    } else if let Some(r) = strip_prefix_ci(trimmed, "Dialogue:") {
         (EventKind::Dialogue, r.trim_start())
     } else {
-        let r = line.strip_prefix("Comment:")?;
+        let r = strip_prefix_ci(trimmed, "Comment:")?;
         (EventKind::Comment, r.trim_start())
     };
 
-    let mut parts = rest.splitn(10, ',');
-    let layer = parts.next()?.trim().parse::<i32>().ok()?;
-    let start = AssTime::parse_ass(parts.next()?.trim())?;
-    let end = AssTime::parse_ass(parts.next()?.trim())?;
-    let style = parts.next()?;
-    let name = parts.next()?;
-    let margin_l = parts.next()?.trim().parse::<i32>().unwrap_or(0);
-    let margin_r = parts.next()?.trim().parse::<i32>().unwrap_or(0);
-    let margin_v = parts.next()?.trim().parse::<i32>().unwrap_or(0);
-    let effect = parts.next()?;
-    let text = parts.next()?;
+    let (f_layer, r) = rest.split_once(',')?;
+    let (f_start, r) = r.split_once(',')?;
+    let (f_end, r) = r.split_once(',')?;
+    let (style, r) = r.split_once(',')?;
+    let (name, r) = r.split_once(',')?;
+
+    let start = AssTime::parse_ass(f_start)?;
+    let end = AssTime::parse_ass(f_end)?;
+    let layer = parse_small_i32(f_layer);
+
+    let (margin_l, margin_r, margin_v, effect, text) = if let Some(t) = r.strip_prefix("0,0,0,,") {
+        (0, 0, 0, "", t)
+    } else {
+        let (ml, r) = r.split_once(',')?;
+        let (mr, r) = r.split_once(',')?;
+        let (mv, r) = r.split_once(',')?;
+        let (eff, t) = r.split_once(',')?;
+        (
+            parse_small_i32(ml),
+            parse_small_i32(mr),
+            parse_small_i32(mv),
+            eff,
+            t,
+        )
+    };
 
     let mut ev = AssEvent::dialogue(start, end, text);
-    ev.set_kind(kind);
-    ev.set_layer(layer);
-    ev.set_style(style);
-    ev.set_name(name);
-    ev.set_margin_l(margin_l);
-    ev.set_margin_r(margin_r);
-    ev.set_margin_v(margin_v);
-    ev.set_effect(effect);
+    if kind != EventKind::Dialogue {
+        ev.set_kind(kind);
+    }
+    if layer != 0 {
+        ev.set_layer(layer);
+    }
+    if style != "Default" {
+        ev.set_style(style);
+    }
+    if !name.is_empty() {
+        ev.set_name(name);
+    }
+    if margin_l != 0 {
+        ev.set_margin_l(margin_l);
+    }
+    if margin_r != 0 {
+        ev.set_margin_r(margin_r);
+    }
+    if margin_v != 0 {
+        ev.set_margin_v(margin_v);
+    }
+    if !effect.is_empty() {
+        ev.set_effect(effect);
+    }
     Some(ev)
 }
 
@@ -941,7 +1177,7 @@ Dialogue: 0,0:00:10.00,0:00:12.00,Sign,Cara,0,0,0,,Third line
         let texts2: Vec<&str> = script.events().map(AssEvent::text).collect();
         assert_eq!(texts2, vec!["Second line", "Third line", "First line"]);
 
-        // Comment & uncomment
+        // Comment
         let c_cmd = comment_selected(&script, &[0, 2]).expect("comment");
         c_cmd.apply(&mut script).expect("apply comment");
         assert_eq!(
@@ -975,13 +1211,16 @@ Dialogue: 0,0:00:10.00,0:00:12.00,Sign,Cara,0,0,0,,Third line
         assert_eq!(script.events().count(), 5);
         assert_eq!(script.events().nth(1).expect("1").text(), "Plain line A");
 
-        // Paste-over times only
+        // Paste-over times only: single selected row broadcasts over 2 clipboard lines (Aegisub parity)
         let po_cmd =
             paste_over(&script, &[1], &clip, PasteOverMask::times_only()).expect("paste_over");
         po_cmd.apply(&mut script).expect("apply po");
         let row1 = script.events().nth(1).expect("row1");
+        let row2 = script.events().nth(2).expect("row2");
         assert_eq!(row1.start(), AssTime::from_cs(500));
         assert_eq!(row1.text(), "Plain line A");
+        assert_eq!(row2.start(), AssTime::from_cs(100));
+        assert_eq!(row2.text(), "Plain line B");
     }
 
     #[test]
@@ -1007,6 +1246,16 @@ Dialogue: 0,0:00:10.00,0:00:12.00,Sign,Cara,0,0,0,,Third line
         );
         // Strips ',' '!' '.' -> 18 chars
         assert_eq!(m_no_punct.char_count, 18);
+
+        // Zero-duration line reports 0.0 CPS (Aegisub parity) and bare {\p} resets drawing mode.
+        let zero_dur = AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(100),
+            r"{\p1}m 0 0{\p}Hello",
+        );
+        let mz = event_metrics(&zero_dur, CpsOptions::default());
+        assert_eq!(mz.char_count, 5);
+        assert_eq!(mz.cps, 0.0);
     }
 
     #[test]

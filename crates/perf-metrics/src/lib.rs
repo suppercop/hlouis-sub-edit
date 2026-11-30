@@ -3,7 +3,7 @@
 //! exporters (text table & JSON).
 //!
 //! Performance:
-//! - Histogram `record`: `< 20 ns` (typically ~3 ns), **0 heap allocations**
+//! - Histogram `record`: `< 20 ns` (typically ~2 ns), **0 heap allocations**
 //! - Percentile query (`p50` / `p95` / `p99` / `worst`): `< 1 µs`, **0 heap allocations**
 
 #![forbid(unsafe_code)]
@@ -11,14 +11,16 @@
 
 pub mod frame_trace;
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::path::Path;
 
 const SUB_BUCKET_BITS: u32 = 4; // 16 linear sub-buckets per power-of-2 octave
 const SUB_BUCKETS: usize = 1 << SUB_BUCKET_BITS;
 const OCTAVES: usize = 32;
 const TOTAL_BUCKETS: usize = SUB_BUCKETS * OCTAVES; // 512 buckets = 4 KiB fixed memory
 
-/// Fixed-memory log-linear (HDR-style) latency histogram in microseconds (`0 .. ~4.29e9 µs`).
+/// Fixed-memory log-linear (HDR-style) latency histogram in microseconds (`0 .. ~3.4e10 µs`).
 ///
 /// Exact `1 µs` resolution for `0..31 µs` and `<= 6.25%` relative bucket width across 32 octaves.
 /// Performs **zero heap allocations** for all operations.
@@ -101,10 +103,7 @@ impl HdrHistogram {
         if self.count == 0 {
             return 0.0;
         }
-        #[allow(clippy::cast_precision_loss)]
-        {
-            (self.sum as f64) / (self.count as f64)
-        }
+        (self.sum as f64) / (self.count as f64)
     }
 
     /// Computes percentile `q` in `[0.0, 1.0]` (e.g. `0.50`, `0.95`, `0.99`) in `< 1 µs` with
@@ -114,24 +113,51 @@ impl HdrHistogram {
         if self.count == 0 {
             return 0;
         }
-        let clamped = q.clamp(0.0, 1.0);
-        if clamped >= 1.0 {
+        if q.is_nan() || q <= 0.0 {
+            return self.min_val;
+        }
+        if q >= 1.0 {
             return self.max_val;
         }
-        #[allow(
-            clippy::cast_precision_loss,
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss
-        )]
-        let target = ((self.count as f64) * clamped).ceil().max(1.0) as u64;
-        let mut acc = 0u64;
-        for (i, &c) in self.buckets.iter().enumerate() {
-            acc += c;
-            if acc >= target {
-                return Self::bucket_value(i).min(self.max_val);
-            }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let target = ((self.count as f64) * q).ceil().max(1.0) as u64;
+        if target >= self.count {
+            return self.max_val;
         }
-        self.max_val
+
+        let lo = Self::bucket_index(self.min_val);
+        let hi = Self::bucket_index(self.max_val);
+        if lo == hi {
+            return Self::bucket_value(lo).clamp(self.min_val, self.max_val);
+        }
+
+        // Scan from the high end when target is in the upper half (p50, p95, p99),
+        // skipping empty buckets outside [lo..=hi].
+        if target >= self.count / 2 {
+            let rem = self.count - target;
+            let mut acc = 0u64;
+            let mut i = hi;
+            loop {
+                acc += self.buckets[i];
+                if acc > rem {
+                    return Self::bucket_value(i).clamp(self.min_val, self.max_val);
+                }
+                if i == lo {
+                    break;
+                }
+                i -= 1;
+            }
+            self.min_val
+        } else {
+            let mut acc = 0u64;
+            for (offset, &c) in self.buckets[lo..=hi].iter().enumerate() {
+                acc += c;
+                if acc >= target {
+                    return Self::bucket_value(lo + offset).clamp(self.min_val, self.max_val);
+                }
+            }
+            self.max_val
+        }
     }
 
     #[inline]
@@ -152,24 +178,24 @@ impl HdrHistogram {
         self.percentile(0.99)
     }
 
+    /// Branchless log-linear bucket index, clamped to `0..TOTAL_BUCKETS`.
     #[inline]
-    fn bucket_index(val: u64) -> usize {
-        if val < (SUB_BUCKETS as u64) {
-            #[allow(clippy::cast_possible_truncation)]
-            return val as usize;
+    const fn bucket_index(val: u64) -> usize {
+        // For val < 32, (val | 16).leading_zeros() == 59 => shift == 0 => idx == val.
+        // For val >= 32, shift == msb - 4 >= 1, (val >> shift) is in 16..=31 =>
+        // idx == (shift + 1) * 16 + sub. Values >= 2^35 clamp cleanly to TOTAL_BUCKETS - 1.
+        let shift = 59u32 - (val | (SUB_BUCKETS as u64)).leading_zeros();
+        #[allow(clippy::cast_possible_truncation)]
+        let idx = ((val >> shift) as usize) + ((shift as usize) << SUB_BUCKET_BITS);
+        if idx < TOTAL_BUCKETS {
+            idx
+        } else {
+            TOTAL_BUCKETS - 1
         }
-        let msb = val.ilog2();
-        let octave = (msb - SUB_BUCKET_BITS) as usize;
-        let clamped_octave = octave.min(OCTAVES - 2);
-        #[allow(clippy::cast_possible_truncation)]
-        let shift = clamped_octave as u32;
-        #[allow(clippy::cast_possible_truncation)]
-        let sub = ((val >> shift) & ((SUB_BUCKETS as u64) - 1)) as usize;
-        (clamped_octave + 1) * SUB_BUCKETS + sub
     }
 
     #[inline]
-    fn bucket_value(idx: usize) -> u64 {
+    const fn bucket_value(idx: usize) -> u64 {
         if idx < SUB_BUCKETS {
             return idx as u64;
         }
@@ -243,10 +269,7 @@ impl<const N: usize> RollingWindow<N> {
         if self.filled == 0 {
             return 0.0;
         }
-        #[allow(clippy::cast_precision_loss)]
-        {
-            (self.sum as f64) / (self.filled as f64)
-        }
+        (self.sum as f64) / (self.filled as f64)
     }
 
     #[must_use]
@@ -520,34 +543,187 @@ pub struct ScenarioResult {
     pub passed: bool,
 }
 
-/// Parses a flat JSON object `{ "scenario": ceiling_us, ... }` from `path` if it exists (zero
-/// external deps, never panics).
-#[must_use]
-pub fn load_ceilings_json(path: &std::path::Path) -> std::collections::BTreeMap<String, u64> {
-    let mut map = std::collections::BTreeMap::new();
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return map;
-    };
-    let trimmed = raw.trim().trim_start_matches('{').trim_end_matches('}');
-    for entry in trimmed.split(',') {
-        let Some((k, v)) = entry.split_once(':') else {
-            continue;
-        };
-        let key = k.trim().trim_matches('"').trim();
-        let val_str = v.trim().trim_matches('"').trim();
-        if !key.is_empty()
-            && let Ok(us) = val_str.parse::<u64>()
-        {
-            map.insert(key.to_owned(), us);
+fn skip_ws(b: &[u8], i: &mut usize) {
+    while *i < b.len() && b[*i].is_ascii_whitespace() {
+        *i += 1;
+    }
+}
+
+fn parse_json_string(b: &[u8], i: &mut usize) -> Option<String> {
+    if *i >= b.len() || b[*i] != b'"' {
+        return None;
+    }
+    *i += 1;
+    let start = *i;
+    let mut out = String::new();
+    let mut has_escape = false;
+    while *i < b.len() {
+        match b[*i] {
+            b'"' => {
+                let res = if has_escape {
+                    out
+                } else {
+                    std::str::from_utf8(&b[start..*i]).ok()?.to_owned()
+                };
+                *i += 1;
+                return Some(res);
+            }
+            b'\\' => {
+                if !has_escape {
+                    out.push_str(std::str::from_utf8(&b[start..*i]).ok()?);
+                    has_escape = true;
+                }
+                *i += 1;
+                if *i >= b.len() {
+                    return None;
+                }
+                match b[*i] {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    other => out.push(char::from(other)),
+                }
+                *i += 1;
+            }
+            other => {
+                if has_escape {
+                    out.push(char::from(other));
+                }
+                *i += 1;
+            }
         }
     }
-    map
+    None
+}
+
+fn skip_nested_json_value(b: &[u8], i: &mut usize) {
+    let mut depth = 0usize;
+    let mut in_str = false;
+    while *i < b.len() {
+        let ch = b[*i];
+        if in_str {
+            if ch == b'\\' {
+                *i += 2;
+                continue;
+            }
+            if ch == b'"' {
+                in_str = false;
+            }
+            *i += 1;
+            continue;
+        }
+        match ch {
+            b'"' => {
+                in_str = true;
+                *i += 1;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                *i += 1;
+            }
+            b'}' | b']' => {
+                *i += 1;
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return;
+                }
+            }
+            _ => *i += 1,
+        }
+    }
+}
+
+/// Parses a top-level flat JSON object `{ "scenario": ceiling_us, ... }` without leaking keys
+/// from nested objects (such as `_meta` or `benchmarks`), returning a descriptive error on I/O
+/// or syntax failure.
+///
+/// # Errors
+/// Returns an error string if the file cannot be read or is not a JSON object.
+pub fn try_load_ceilings_json(path: &Path) -> Result<BTreeMap<String, u64>, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read ceilings file {}: {e}", path.display()))?;
+    parse_flat_ceilings_json(&raw)
+}
+
+fn parse_flat_ceilings_json(raw: &str) -> Result<BTreeMap<String, u64>, String> {
+    let b = raw.as_bytes();
+    let mut i = 0usize;
+    skip_ws(b, &mut i);
+    if i >= b.len() || b[i] != b'{' {
+        return Err("expected top-level JSON object `{...}`".to_owned());
+    }
+    i += 1;
+
+    let mut map = BTreeMap::new();
+    loop {
+        skip_ws(b, &mut i);
+        if i >= b.len() {
+            return Err("unterminated JSON object".to_owned());
+        }
+        if b[i] == b'}' {
+            break;
+        }
+        if b[i] == b',' {
+            i += 1;
+            continue;
+        }
+        let Some(key) = parse_json_string(b, &mut i) else {
+            return Err(format!("expected JSON string key at byte {i}"));
+        };
+        skip_ws(b, &mut i);
+        if i >= b.len() || b[i] != b':' {
+            return Err(format!("expected `:` after key `{key}`"));
+        }
+        i += 1;
+        skip_ws(b, &mut i);
+        if i >= b.len() {
+            return Err(format!("missing value for key `{key}`"));
+        }
+        match b[i] {
+            b'{' | b'[' => {
+                // Skip nested objects/arrays cleanly so their inner keys never pollute the map.
+                skip_nested_json_value(b, &mut i);
+            }
+            b'"' => {
+                if let Some(s) = parse_json_string(b, &mut i)
+                    && !key.is_empty()
+                    && let Ok(us) = s.trim().parse::<u64>()
+                {
+                    map.insert(key, us);
+                }
+            }
+            _ => {
+                let start = i;
+                while i < b.len() && !matches!(b[i], b',' | b'}' | b' ' | b'\t' | b'\r' | b'\n') {
+                    i += 1;
+                }
+                if !key.is_empty()
+                    && let Ok(token) = std::str::from_utf8(&b[start..i])
+                    && let Ok(us) = token.parse::<u64>()
+                {
+                    map.insert(key, us);
+                }
+            }
+        }
+    }
+    Ok(map)
+}
+
+/// Parses a flat JSON object `{ "scenario": ceiling_us, ... }` from `path` if it exists (zero
+/// external deps, never panics). Nested objects are skipped without leaking inner keys.
+///
+/// Prefer [`try_load_ceilings_json`] when callers should report missing/corrupt files.
+#[must_use]
+pub fn load_ceilings_json(path: &Path) -> BTreeMap<String, u64> {
+    try_load_ceilings_json(path).unwrap_or_default()
 }
 
 /// Formats benchmark scenario results into an aligned text table for stdout/CI logs.
 #[must_use]
 pub fn format_scenario_table(results: &[ScenarioResult]) -> String {
-    use std::fmt::Write as _;
     let mut out = String::with_capacity(results.len() * 96 + 128);
     let _ = writeln!(
         out,
@@ -562,15 +738,23 @@ pub fn format_scenario_table(results: &[ScenarioResult]) -> String {
         "Status"
     );
     for r in results {
-        let ceil = r
-            .ceiling_p95_us
-            .map_or_else(|| "-".to_owned(), |c| c.to_string());
         let status = if r.passed { "PASS" } else { "FAIL" };
-        let _ = writeln!(
-            out,
-            "{:<20} {:>8} {:>10} {:>10} {:>10} {:>8} {:>12} {:>6}",
-            r.name, r.samples, r.p50_us, r.p95_us, r.worst_us, r.allocations, ceil, status
-        );
+        match r.ceiling_p95_us {
+            Some(c) => {
+                let _ = writeln!(
+                    out,
+                    "{:<20} {:>8} {:>10} {:>10} {:>10} {:>8} {:>12} {:>6}",
+                    r.name, r.samples, r.p50_us, r.p95_us, r.worst_us, r.allocations, c, status
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    out,
+                    "{:<20} {:>8} {:>10} {:>10} {:>10} {:>8} {:>12} {:>6}",
+                    r.name, r.samples, r.p50_us, r.p95_us, r.worst_us, r.allocations, "-", status
+                );
+            }
+        }
     }
     out
 }
@@ -622,5 +806,61 @@ mod tests {
         pm.format_json(&mut json);
         assert!(json.starts_with('{') && json.ends_with('}'));
         assert!(json.contains("\"p99_us\""));
+    }
+
+    #[test]
+    fn histogram_huge_value_clamps_to_top_bucket_and_nan_p0_bounds() {
+        // Regression: values >= 2^35 must clamp to the highest bucket (TOTAL_BUCKETS - 1),
+        // not wrap sub-buckets modulo 16.
+        assert_eq!(HdrHistogram::bucket_index(1u64 << 35), TOTAL_BUCKETS - 1);
+        assert_eq!(HdrHistogram::bucket_index(u64::MAX), TOTAL_BUCKETS - 1);
+        for v in 0..1024u64 {
+            let idx = HdrHistogram::bucket_index(v);
+            assert!(idx < TOTAL_BUCKETS);
+            if v < 32 {
+                assert_eq!(idx, usize::try_from(v).expect("v"));
+            }
+        }
+
+        // Regression: NaN and q=0.0 return min(), and percentiles stay within [min(), worst()].
+        let mut h = HdrHistogram::new();
+        h.record(1087);
+        assert_eq!(h.percentile(f64::NAN), 1087);
+        assert_eq!(h.percentile(0.0), 1087);
+        assert_eq!(h.p50(), 1087);
+        assert_eq!(h.p99(), 1087);
+        assert_eq!(h.percentile(1.0), 1087);
+
+        // Regression: backward scan matches forward scan across all quantiles.
+        let mut h2 = HdrHistogram::new();
+        for i in 1..=10_000u64 {
+            h2.record((i * 17) % 33_000);
+        }
+        let mut prev = 0u64;
+        for step in 0..=100 {
+            let q = f64::from(step) / 100.0;
+            let val = h2.percentile(q);
+            assert!(val >= prev, "non-monotonic at q={q}: {val} < {prev}");
+            assert!(val >= h2.min() && val <= h2.worst());
+            prev = val;
+        }
+    }
+
+    #[test]
+    fn flat_ceilings_json_ignores_nested_objects_and_reports_errors() {
+        let json = r#"{
+            "_meta": { "calibration_runs": 3, "note": "a, b: {c}" },
+            "find_replace_all": 500000,
+            "benchmarks": { "foo": { "ci_max_ns": 999 } },
+            "scrub_audio": 50000
+        }"#;
+        let map = parse_flat_ceilings_json(json).expect("parse");
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get("find_replace_all"), Some(&500_000));
+        assert_eq!(map.get("scrub_audio"), Some(&50_000));
+        assert!(!map.contains_key("calibration_runs"));
+        assert!(!map.contains_key("ci_max_ns"));
+
+        assert!(parse_flat_ceilings_json("not json").is_err());
     }
 }

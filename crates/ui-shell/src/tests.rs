@@ -1,0 +1,640 @@
+use super::*;
+use ass_core::{AssEvent, AssTime};
+use audio_peaks::PeakBucket;
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use theme::BaseTheme;
+use timing_controller::SpeechSegment;
+
+struct ZeroClock;
+impl Clock for ZeroClock {
+    fn now_ns(&self) -> u64 {
+        0
+    }
+}
+
+struct DummyAudio(i64);
+impl AudioColumnProvider for DummyAudio {
+    fn duration_ms(&self) -> i64 {
+        self.0
+    }
+    fn query_columns_into(
+        &self,
+        _start_ms: i64,
+        _end_ms: i64,
+        width_px: usize,
+        out: &mut Vec<PeakBucket>,
+    ) {
+        out.clear();
+        out.resize(
+            width_px,
+            PeakBucket {
+                min: -8_000,
+                max: 8_000,
+                rms: 4_000,
+            },
+        );
+    }
+}
+
+fn rect_overlap_area(a: Rect, b: Rect) -> f32 {
+    let inter = a.intersect(b);
+    if inter.is_positive() {
+        inter.width() * inter.height()
+    } else {
+        0.0
+    }
+}
+
+#[test]
+fn shell_starts_without_media_and_switches_themes() {
+    let mut script = ScriptFile::new_default();
+    script.ensure_events_section_mut().insert_event(
+        0,
+        AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(250), "Hello world"),
+    );
+    let mut shell = AppShell::new(script);
+    assert!(shell.playback.is_none());
+    assert!(shell.audio.video_marker_ms.is_none());
+
+    let builder = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false);
+    let mut harness = builder.build_ui(move |ui| {
+        shell.show(ui, None, None, &ZeroClock);
+        shell.set_theme(ThemeSpec::EyeComfort {
+            base: BaseTheme::Dark,
+            strength: 65,
+        });
+    });
+    harness.run();
+    harness.step();
+}
+
+#[test]
+fn shell_zero_overlapping_panes_and_full_fill_at_100_and_200_dpi_in_all_themes() {
+    let configs: &[(&str, Vec2, f32)] = &[
+        ("100%_dpi_1280x800", Vec2::new(1280.0, 800.0), 1.0),
+        // 2880x1800 physical at 200% DPI = 1440x900 logical points
+        ("200%_dpi_2880x1800", Vec2::new(1440.0, 900.0), 2.0),
+    ];
+    let themes = [
+        ThemeSpec::Light,
+        ThemeSpec::Dark,
+        ThemeSpec::EyeComfort {
+            base: BaseTheme::Dark,
+            strength: 60,
+        },
+    ];
+
+    for &(label, size, ppp) in configs {
+        for spec in themes {
+            let mut script = ScriptFile::new_default();
+            script.ensure_events_section_mut().insert_event(
+                0,
+                AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(250), "Hello world"),
+            );
+            let mut shell = AppShell::new(script);
+            shell.set_theme(spec);
+
+            let captured = std::rc::Rc::new(std::cell::Cell::new(LastPaneRects::default()));
+            let captured_c = captured.clone();
+
+            let mut harness = Harness::builder()
+                .with_size(size)
+                .with_pixels_per_point(ppp)
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    shell.show(ui, None, None, &ZeroClock);
+                    captured_c.set(shell.last_pane_rects);
+                });
+            harness.run();
+
+            let rects = captured.get();
+            let video_r = rects.video.expect("video pane visible");
+            let audio_r = rects.audio.expect("audio pane visible");
+            let edit_r = rects.edit_box.expect("edit_box pane visible");
+            let grid_r = rects.grid.expect("grid pane visible");
+
+            // 1. All 4 panes must be strictly non-overlapping.
+            let panes = [video_r, audio_r, edit_r, grid_r];
+            for i in 0..panes.len() {
+                for j in (i + 1)..panes.len() {
+                    assert_eq!(
+                        rect_overlap_area(panes[i], panes[j]),
+                        0.0,
+                        "{label} {spec:?}: panes {i} and {j} overlap: {:?} vs {:?}",
+                        panes[i],
+                        panes[j]
+                    );
+                }
+            }
+
+            // 2. Must fill >= 96% of workspace width and height at BOTH 100% and 200% DPI!
+            let fill_w_ratio = grid_r.width() / rects.workspace.width().max(1.0);
+            let total_h = (grid_r.bottom() - video_r.top()) / rects.workspace.height().max(1.0);
+            assert!(
+                fill_w_ratio >= 0.96,
+                "{label} {spec:?}: grid width ratio {fill_w_ratio} < 0.96"
+            );
+            assert!(
+                total_h >= 0.96,
+                "{label} {spec:?}: total height ratio {total_h} < 0.96"
+            );
+        }
+    }
+}
+
+#[test]
+fn shell_menu_toolbar_theme_and_locale_interactions_update_state() {
+    let mut script = ScriptFile::new_default();
+    script.ensure_events_section_mut().insert_event(
+        0,
+        AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(250), "Hello world"),
+    );
+    let mut shell = AppShell::new(script);
+
+    // Verify command dispatch for menus, toolbar, dialogs, view modes, theme, locale.
+    shell.execute_command("tool/styles_manager");
+    assert_eq!(shell.dialogs.open, Some(ActiveDialog::StyleManager));
+    shell.execute_command("tool/style_editor");
+    assert_eq!(shell.dialogs.open, Some(ActiveDialog::StyleEditor));
+    shell.execute_command("app/options");
+    assert_eq!(shell.dialogs.open, Some(ActiveDialog::Preferences));
+    shell.execute_command("subtitle/open/video");
+    assert_eq!(shell.dialogs.open, Some(ActiveDialog::MkvImport));
+    shell.execute_command("automation/kara_templater");
+    assert_eq!(shell.dialogs.open, Some(ActiveDialog::KaraokeTemplater));
+    shell.execute_command("automation/template_doctor");
+    assert_eq!(shell.dialogs.open, Some(ActiveDialog::TemplateDoctor));
+    shell.execute_command("app/display/subs");
+    assert_eq!(shell.layout_state.mode, ViewMode::SubsOnly);
+    shell.execute_command("app/display/full");
+    assert_eq!(shell.layout_state.mode, ViewMode::Full);
+
+    // Verify live theme + locale switching via toolbar clicks in kittest.
+    shell.dialogs.open = None;
+    let state_check = std::rc::Rc::new(std::cell::Cell::new((ThemeSpec::Dark, Locale::En)));
+    let state_c = state_check.clone();
+
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(1280.0, 800.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            shell.show(ui, None, None, &ZeroClock);
+            state_c.set((shell.theme.spec(), shell.catalog.locale()));
+        });
+    harness.run();
+
+    // Verify Light/VI are NOT in the toolbar (they live in View menu & Preferences).
+    assert!(harness.query_by_label("Light").is_none());
+    assert!(harness.query_by_label("VI").is_none());
+
+    // Open View menu and verify menu is interactive.
+    harness.get_by_label("View").click();
+    harness.run();
+    assert!(harness.query_by_label("Theme").is_some());
+    assert!(harness.query_by_label("Language").is_some());
+
+    let (spec, loc) = state_check.get();
+    assert_eq!(spec, ThemeSpec::Dark);
+    assert_eq!(loc, Locale::En);
+}
+
+struct TinyVideo(Vec<u8>);
+impl VideoFrameSupplier for TinyVideo {
+    fn total_frames(&self) -> u32 {
+        1_000
+    }
+    fn is_keyframe(&self, frame: u32) -> bool {
+        frame == 0
+    }
+    fn frame_revision(&self, _frame: u32) -> u64 {
+        1
+    }
+    fn frame_rgba(&self, _frame: u32) -> Option<ui_video::RgbaFrameRef<'_>> {
+        Some(ui_video::RgbaFrameRef {
+            width: 16,
+            height: 9,
+            rgba: &self.0,
+        })
+    }
+}
+
+/// Fit mode must show the picture at the stream's display aspect (SAR applied, never
+/// stretched or cropped) and the panel must size itself to it so no letterbox bars remain.
+#[test]
+fn video_panel_fits_display_aspect_without_bars_for_square_and_anamorphic() {
+    // (storage w, h, SAR num, SAR den, expected display aspect)
+    let cases: [(u32, u32, u32, u32, f32); 3] = [
+        (1920, 1080, 1, 1, 16.0 / 9.0),
+        (720, 480, 32, 27, 720.0 * 32.0 / (480.0 * 27.0)),
+        (720, 480, 8, 9, 4.0 / 3.0),
+    ];
+    for (w, h, sn, sd, dar) in cases {
+        for (size, ppp) in [
+            (Vec2::new(1280.0, 800.0), 1.0),
+            (Vec2::new(1920.0, 1000.0), 1.0),
+            (Vec2::new(1280.0, 800.0), 1.5),
+        ] {
+            let mut shell = AppShell::new(ScriptFile::new_default());
+            if let Ok(tc) = Timecodes::from_cfr(24_000, 1_001) {
+                shell.attach_video(tc, 1_000, vec![0], w, h);
+            }
+            shell.set_video_sar(sn, sd);
+            let vid = TinyVideo(vec![90u8; 16 * 9 * 4]);
+            let out = std::rc::Rc::new(std::cell::Cell::new((Rect::NOTHING, Rect::NOTHING)));
+            let out_c = out.clone();
+            let mut harness = Harness::builder()
+                .with_size(size)
+                .with_pixels_per_point(ppp)
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    shell.show(ui, Some(&vid), None, &ZeroClock);
+                    out_c.set((shell.video.last_canvas_rect, shell.video.last_video_rect));
+                });
+            harness.run();
+            harness.run();
+            let (canvas, video) = out.get();
+            let label = format!("{w}x{h} SAR {sn}:{sd} win {size:?} ppp {ppp}");
+            assert!(canvas.width() > 100.0, "{label}: canvas missing");
+            let aspect = video.width() / video.height();
+            assert!(
+                (aspect / dar - 1.0).abs() < 0.01,
+                "{label}: picture aspect {aspect} != display aspect {dar} (stretched)"
+            );
+            assert!(
+                video.min.x >= canvas.min.x - 0.5
+                    && video.max.x <= canvas.max.x + 0.5
+                    && video.min.y >= canvas.min.y - 0.5
+                    && video.max.y <= canvas.max.y + 0.5,
+                "{label}: picture cropped: {video:?} outside {canvas:?}"
+            );
+            let bar_x = canvas.width() - video.width();
+            let bar_y = canvas.height() - video.height();
+            assert!(
+                bar_x.min(bar_y) < 1.0,
+                "{label}: Fit must fill one dimension ({bar_x} x {bar_y})"
+            );
+            assert!(
+                bar_x.max(bar_y) < 2.0,
+                "{label}: letterbox bars {bar_x} x {bar_y} px (canvas {canvas:?}, video {video:?})"
+            );
+            let off_x = (video.center().x - canvas.center().x).abs();
+            let off_y = (video.center().y - canvas.center().y).abs();
+            assert!(off_x < 0.5 && off_y < 0.5, "{label}: bars not symmetric");
+        }
+    }
+}
+
+#[test]
+fn shell_active_timing_cache_skips_idle_and_text_amend_and_refreshes_on_change() {
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    sec.insert_event(
+        0,
+        AssEvent::dialogue(AssTime::from_cs(100), AssTime::from_cs(300), "Line 0"),
+    );
+    sec.insert_event(
+        1,
+        AssEvent::dialogue(AssTime::from_cs(400), AssTime::from_cs(600), "Line 1"),
+    );
+    let mut shell = AppShell::new(script);
+    let ctx = egui::Context::default();
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+        ..Default::default()
+    };
+
+    let run_frame = |shell: &mut AppShell, input: egui::RawInput| {
+        let mut out = ctx.run_ui(input, |ui| shell.show(ui, None, None, &ZeroClock));
+        out.textures_delta.clear();
+    };
+
+    // First frame queries event 0 once.
+    run_frame(&mut shell, raw.clone());
+    assert_eq!(shell.active_timing_lookups(), 1);
+    assert_eq!(shell.video.active_line_start_ms, 1_000);
+
+    // Idle frames and same-line text amends do not re-query event 0.
+    for _ in 0..3 {
+        run_frame(&mut shell, raw.clone());
+    }
+    shell
+        .doc
+        .amend_text(0, "typing", "Line 0 edited")
+        .expect("amend text");
+    run_frame(&mut shell, raw.clone());
+    assert_eq!(shell.active_timing_lookups(), 1);
+
+    // Timing change refreshes cache.
+    shell
+        .doc
+        .amend_time(0, false, "timing", AssTime::from_cs(150))
+        .expect("amend time");
+    run_frame(&mut shell, raw.clone());
+    assert_eq!(shell.active_timing_lookups(), 2);
+    assert_eq!(shell.video.active_line_start_ms, 1_500);
+
+    // Undo refreshes cache back to original start time.
+    shell.doc.undo().expect("undo");
+    run_frame(&mut shell, raw.clone());
+    assert_eq!(shell.active_timing_lookups(), 3);
+    assert_eq!(shell.video.active_line_start_ms, 1_000);
+
+    // Switching active line refreshes cache for line 1.
+    shell.doc.set_selection(Some(1), &[1]);
+    run_frame(&mut shell, raw);
+    assert_eq!(shell.active_timing_lookups(), 4);
+    assert_eq!(shell.video.active_line_start_ms, 4_000);
+}
+
+#[test]
+fn shell_window_title_reflects_script_name_and_dirty_state() {
+    let mut script = ScriptFile::new_default();
+    script.ensure_events_section_mut().insert_event(
+        0,
+        AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(200), "Line 0"),
+    );
+    let mut shell = AppShell::new(script);
+    "Demons' Crest - 05.ass".clone_into(&mut shell.script_name);
+
+    assert!(!shell.doc.is_dirty());
+    assert_eq!(
+        shell.window_title(),
+        "Demons' Crest - 05.ass - HLouisSub v0"
+    );
+
+    shell
+        .doc
+        .amend_text(0, "typing", "Line 0 modified")
+        .expect("amend text");
+    assert!(shell.doc.is_dirty());
+    assert_eq!(
+        shell.window_title(),
+        "*Demons' Crest - 05.ass - HLouisSub v0"
+    );
+}
+
+#[test]
+fn karaoke_mode_renders_syllables_boundaries_and_edits_at_100_and_200_dpi() {
+    let mut script = ScriptFile::new_default();
+    let ev = AssEvent::dialogue(
+        AssTime::from_cs(100),
+        AssTime::from_cs(300),
+        r"{\k50}Ni{\k50}ge{\k50}ta{\k50}ku",
+    );
+    script
+        .ensure_events_section_mut()
+        .insert_event(0, ev.clone());
+    let themes = [
+        ThemeSpec::Light,
+        ThemeSpec::Dark,
+        ThemeSpec::EyeComfort {
+            base: theme::BaseTheme::Dark,
+            strength: 65,
+        },
+    ];
+    for spec in themes {
+        for ppp in [1.0_f32, 2.0_f32] {
+            let mut shell = AppShell::new(script.clone());
+            shell.set_theme(spec);
+            shell.attach_audio(
+                10_000,
+                TimelineMarkerIndex::new(vec![1_000, 2_000, 3_000], vec![1_000, 3_000]),
+            );
+            shell.audio.karaoke_mode = true;
+            shell.audio.active_selection.start_ms = 1_000;
+            shell.audio.active_selection.end_ms = 3_000;
+            shell.audio.viewport.scroll_ms = 500.0;
+            shell.audio.viewport.ms_per_px = 5.0;
+            let mut harness = Harness::builder()
+                .with_size(Vec2::new(1024.0, 640.0))
+                .with_pixels_per_point(ppp)
+                .with_accessibility_check(false)
+                .build_ui(|ui| {
+                    shell.show(ui, None, None, &ZeroClock);
+                });
+            harness.run_steps(2);
+        }
+    }
+
+    let mut kara = ui_audio::KaraokeTimingController::from_event(0, &ev);
+    assert_eq!(kara.syllable_count(), 4);
+    kara.begin_drag_boundary(1).expect("begin drag");
+    let moved = kara
+        .update_drag_boundary(1_700, &[], 0, true)
+        .expect("moved");
+    assert_eq!(moved, 1_700);
+    kara.end_drag_boundary();
+    kara.split_at(0, 1).expect("split");
+    assert_eq!(kara.syllable_count(), 5);
+    kara.join_range(0, 1).expect("join");
+    assert_eq!(kara.syllable_count(), 4);
+    let cmd = kara.commit(ev.text()).expect("commit command");
+    let ass_core::EditCommand::ModifyEventText { after, .. } = cmd else {
+        panic!("expected ModifyEventText");
+    };
+    assert!(after.contains(r"\k70"), "expected retimed \\k70 in {after}");
+}
+
+#[test]
+fn keyframe_load_error_sets_pending_error_and_status_message() {
+    let mut shell = AppShell::new(ScriptFile::new_default());
+    let missing = std::env::temp_dir().join("hlouis_nonexistent_keyframes_test_999.txt");
+    let _ = fs::remove_file(&missing);
+
+    let err = shell
+        .open_keyframes_from_path(&missing)
+        .expect_err("missing keyframe file must fail");
+    assert_ne!(err, "");
+    assert_eq!(shell.pending_error.as_deref(), Some(err.as_str()));
+    assert_eq!(shell.status_message, err);
+
+    // Invalid content also sets pending_error and status_message.
+    let bad = std::env::temp_dir().join("hlouis_bad_keyframes_test_999.txt");
+    fs::write(&bad, "not a valid keyframe format at all").expect("write bad file");
+    let parse_err = shell
+        .open_keyframes_from_path(&bad)
+        .expect_err("invalid keyframe file must fail");
+    let _ = fs::remove_file(&bad);
+    assert_eq!(shell.pending_error.as_deref(), Some(parse_err.as_str()));
+    assert_eq!(shell.status_message, parse_err);
+}
+
+#[test]
+fn empty_keyframe_save_returns_err_without_writing_file() {
+    let mut shell = AppShell::new(ScriptFile::new_default());
+    shell.headless_no_rfd = true;
+    let out = std::env::temp_dir().join("hlouis_empty_keyframes_save_test.txt");
+    let _ = fs::remove_file(&out);
+
+    let err = shell
+        .save_keyframes_to_path(&out)
+        .expect_err("saving empty keyframes must fail");
+    assert!(err.contains("no keyframes"));
+    assert!(
+        !out.exists(),
+        "must not write a 0-keyframe file to {}",
+        out.display()
+    );
+
+    shell.execute_command("video/keyframes/save");
+    assert_eq!(shell.pending_error.as_deref(), Some("no keyframes loaded"));
+    assert_eq!(shell.status_message, "no keyframes loaded");
+}
+
+#[test]
+fn save_timecodes_writes_over_200k_frames_without_cap() {
+    let mut shell = AppShell::new(ScriptFile::new_default());
+    let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr timecodes");
+    shell.attach_video(tc, 200_050, vec![0], 1280, 720);
+    // Explicitly zero video_details.frame_count so save_timecodes_to_path falls back to loaded_video_frames.
+    shell.video_details.frame_count = 0;
+
+    let out = std::env::temp_dir().join("hlouis_over_200k_timecodes_test.txt");
+    let _ = fs::remove_file(&out);
+
+    let written = shell
+        .save_timecodes_to_path(&out)
+        .expect("save >200k timecodes");
+    assert_eq!(written, 200_050);
+
+    let raw = fs::read_to_string(&out).expect("read saved timecodes");
+    let _ = fs::remove_file(&out);
+    let data_lines = raw
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .count();
+    assert_eq!(data_lines, 200_050);
+}
+
+#[test]
+fn paused_scrub_commits_immediately_and_updates_audio_video_marker() {
+    let mut shell = AppShell::new(ScriptFile::new_default());
+    let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+    let expected_ms = tc.frame_to_time_ms(120, keyframes::TimeType::Exact).max(0);
+    shell.attach_video(tc, 1_000, vec![0, 24, 48, 120], 16, 9);
+    let vid = TinyVideo(vec![64u8; 16 * 9 * 4]);
+
+    // Queue a pending scrub while paused (mirroring user dragging the video seek bar).
+    let pb = shell.playback.as_mut().expect("playback attached");
+    assert!(!pb.is_playing());
+    pb.scrub_to_frame(120);
+
+    let ctx = egui::Context::default();
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| {
+        shell.show(ui, Some(&vid), None, &ZeroClock);
+    });
+    out.textures_delta.clear();
+
+    let pb = shell.playback.as_ref().expect("playback");
+    assert_eq!(pb.current_frame(), 120);
+    assert_eq!(shell.audio.video_marker_ms, Some(expected_ms));
+}
+
+#[test]
+fn dialogue_timing_controller_and_snap_index_wired_through_shell_show() {
+    let mut script = ScriptFile::new_default();
+    script.ensure_events_section_mut().insert_event(
+        0,
+        AssEvent::dialogue(AssTime::from_cs(150), AssTime::from_cs(350), "Hello"),
+    );
+    let mut shell = AppShell::new(script);
+    let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+    let kf24_start = tc.frame_to_time_ms(24, keyframes::TimeType::Start);
+    let kf48_end = tc.frame_to_time_ms(48, keyframes::TimeType::End);
+    shell.attach_video(tc, 1_000, vec![0, 24, 48], 16, 9);
+    shell.attach_audio(
+        60_000,
+        TimelineMarkerIndex::new(vec![0, kf24_start], vec![1_500, 3_500]),
+    );
+    let vid = TinyVideo(vec![64u8; 16 * 9 * 4]);
+    let aud = DummyAudio(60_000);
+
+    let ctx = egui::Context::default();
+    let raw = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+        ..Default::default()
+    };
+    let mut out = ctx.run_ui(raw, |ui| {
+        shell.show(ui, Some(&vid), Some(&aud), &ZeroClock);
+    });
+    out.textures_delta.clear();
+
+    assert_eq!(shell.dialogue_timing.selection_ms().start_ms, 1_500);
+    assert_eq!(shell.dialogue_timing.selection_ms().end_ms, 3_500);
+    assert!(shell.dialogue_timing.video_marker().is_some());
+    assert_eq!(
+        shell.snap_index.nearest_keyframe_start(kf24_start + 5, 50),
+        Some(kf24_start)
+    );
+    assert_eq!(
+        shell.snap_index.nearest_keyframe_end(kf48_end - 5, 50),
+        Some(kf48_end)
+    );
+}
+
+#[test]
+fn quick_timing_jump_to_next_speech_moves_viewport_playhead_and_preselects_uncommitted() {
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    sec.insert_event(
+        0,
+        AssEvent::dialogue(AssTime::from_cs(100), AssTime::from_cs(300), "Line 1"),
+    );
+    sec.insert_event(
+        1,
+        AssEvent::dialogue(AssTime::ZERO, AssTime::ZERO, "Line 2 untimed"),
+    );
+    let mut shell = AppShell::new(script);
+    let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+    shell.attach_video(tc, 2_400, vec![0, 240], 16, 9);
+    shell.attach_audio(
+        60_000,
+        TimelineMarkerIndex::new(vec![0], vec![1_000, 3_000]),
+    );
+    shell.audio.viewport.width_px = 600.0;
+    shell.audio.viewport.ms_per_px = 10.0;
+    shell.audio.viewport.scroll_ms = 0.0;
+    shell.audio.vad_segments = vec![
+        SpeechSegment {
+            start_ms: 1_050,
+            end_ms: 2_800,
+        },
+        SpeechSegment {
+            start_ms: 10_050,
+            end_ms: 11_800,
+        },
+    ];
+    shell.doc.set_selection(Some(1), &[1]);
+
+    assert!(shell.quick_timing_jump_to_next_speech());
+
+    // Selection is pre-selected on dialogue_timing & audio, but NOT committed to doc yet.
+    let sel = shell.dialogue_timing.selection_ms();
+    assert_eq!(shell.audio.active_selection, sel);
+    assert!(sel.start_ms >= 9_800 && sel.start_ms <= 10_100);
+    assert!(sel.end_ms > 11_800 && sel.end_ms <= 12_200);
+    assert!(shell.dialogue_timing.is_dirty());
+    assert!(!shell.doc.is_dirty());
+
+    // Playhead moved to selection start and viewport centered around selection midpoint.
+    assert_eq!(shell.audio.play_cursor_ms, Some(sel.start_ms));
+    let vis = shell.audio.viewport.visible_range_ms();
+    let mid = i64::midpoint(sel.start_ms, sel.end_ms);
+    assert!(
+        vis.start_ms <= mid && mid <= vis.end_ms,
+        "viewport {vis:?} should contain midpoint {mid}"
+    );
+
+    // Reverting restores the active line's committed 0..0 range.
+    shell.dialogue_timing.revert();
+    assert!(!shell.dialogue_timing.is_dirty());
+    assert_eq!(shell.dialogue_timing.selection_ms().start_ms, 0);
+    assert_eq!(shell.dialogue_timing.selection_ms().end_ms, 0);
+}

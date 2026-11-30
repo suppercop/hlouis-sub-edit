@@ -14,24 +14,23 @@ pub struct WordToken<'a> {
     pub text: &'a str,
 }
 
-/// Returns the byte ranges of plain dialogue text: everything outside `{...}` override blocks,
-/// vector drawing runs (`\p1`..`\p0`), and `\N` / `\n` / `\h` escapes.
-#[must_use]
-pub(crate) fn plain_segments(ass_text: &str) -> Vec<(usize, usize)> {
+/// Calls `f(start, end)` for every byte range of plain dialogue text: everything outside `{...}`
+/// override blocks, vector drawing runs (`\p1`..`\p0`), and `\N` / `\n` / `\h` escapes.
+/// Zero heap allocations.
+pub(crate) fn for_each_plain_segment(ass_text: &str, mut f: impl FnMut(usize, usize)) {
     let bytes = ass_text.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut drawing_level: u32 = 0;
-
-    let mut segments: Vec<(usize, usize)> = Vec::new();
     let mut seg_start: Option<usize> = None;
 
     while i < len {
-        if bytes[i] == b'{' {
+        let b = bytes[i];
+        if b == b'{' {
             if let Some(s) = seg_start.take()
                 && s < i
             {
-                segments.push((s, i));
+                f(s, i);
             }
             let block_start = i + 1;
             let mut j = block_start;
@@ -47,11 +46,11 @@ pub(crate) fn plain_segments(ass_text: &str) -> Vec<(usize, usize)> {
             i += 1;
             continue;
         }
-        if bytes[i] == b'\\' && i + 1 < len && matches!(bytes[i + 1], b'N' | b'n' | b'h') {
+        if b == b'\\' && i + 1 < len && matches!(bytes[i + 1], b'N' | b'n' | b'h') {
             if let Some(s) = seg_start.take()
                 && s < i
             {
-                segments.push((s, i));
+                f(s, i);
             }
             i += 2;
             continue;
@@ -59,39 +58,47 @@ pub(crate) fn plain_segments(ass_text: &str) -> Vec<(usize, usize)> {
         if seg_start.is_none() {
             seg_start = Some(i);
         }
-        let ch_len = ass_text[i..].chars().next().map_or(1, char::len_utf8);
-        i += ch_len;
+        // `{` and `\` are ASCII (< 0x80) and cannot appear inside multi-byte UTF-8 sequences.
+        i += 1;
     }
     if let Some(s) = seg_start
         && s < len
     {
-        segments.push((s, len));
+        f(s, len);
     }
-    segments
+}
+
+/// Calls `f(chunk_abs_start, chunk)` for each whitespace-delimited non-empty slice in `seg`.
+#[inline]
+pub(crate) fn for_each_ws_chunk<'a>(seg: &'a str, seg_s: usize, mut f: impl FnMut(usize, &'a str)) {
+    let mut chunk_start: Option<usize> = None;
+    for (rel, ch) in seg.char_indices() {
+        if ch.is_whitespace() {
+            if let Some(s) = chunk_start.take() {
+                f(seg_s + s, &seg[s..rel]);
+            }
+        } else if chunk_start.is_none() {
+            chunk_start = Some(rel);
+        }
+    }
+    if let Some(s) = chunk_start {
+        f(seg_s + s, &seg[s..]);
+    }
 }
 
 /// Extracts all spell-checkable words from `ass_text`, skipping ASS tags, drawings, escapes,
 /// URLs, numbers, and short ALL-CAPS tokens.
 #[must_use]
 pub fn extract_words(ass_text: &str) -> Vec<WordToken<'_>> {
-    let mut tokens = Vec::new();
-    let plain_segments = plain_segments(ass_text);
-
-    for (seg_s, seg_e) in plain_segments {
+    let mut tokens = Vec::with_capacity(ass_text.len() / 8 + 4);
+    for_each_plain_segment(ass_text, |seg_s, seg_e| {
         let seg = &ass_text[seg_s..seg_e];
-        let mut pos = 0usize;
-        for chunk in seg.split_whitespace() {
-            if let Some(rel) = seg[pos..].find(chunk) {
-                let chunk_abs = seg_s + pos + rel;
-                pos += rel + chunk.len();
-                if is_url_or_email(chunk) {
-                    continue;
-                }
+        for_each_ws_chunk(seg, seg_s, |chunk_abs, chunk| {
+            if !is_url_or_email(chunk) {
                 extract_words_from_chunk(ass_text, chunk_abs, chunk, &mut tokens);
             }
-        }
-    }
-
+        });
+    });
     tokens
 }
 
@@ -129,12 +136,18 @@ fn update_drawing_level(block: &str, level: &mut u32) {
     }
 }
 
+#[inline]
+fn starts_with_ignore_ascii_case(haystack: &[u8], prefix: &[u8]) -> bool {
+    haystack.len() >= prefix.len() && haystack[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+#[inline]
 pub(crate) fn is_url_or_email(chunk: &str) -> bool {
-    let lower = chunk.to_ascii_lowercase();
-    if lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("ftp://")
-        || lower.starts_with("www.")
+    let b = chunk.as_bytes();
+    if starts_with_ignore_ascii_case(b, b"http://")
+        || starts_with_ignore_ascii_case(b, b"https://")
+        || starts_with_ignore_ascii_case(b, b"ftp://")
+        || starts_with_ignore_ascii_case(b, b"www.")
     {
         return true;
     }
@@ -147,6 +160,7 @@ pub(crate) fn is_url_or_email(chunk: &str) -> bool {
     false
 }
 
+#[inline]
 fn is_word_char(ch: char) -> bool {
     ch.is_alphabetic()
         || ch.is_numeric()
@@ -216,17 +230,25 @@ fn push_cleaned_token<'a>(
 }
 
 fn should_ignore_word(word: &str) -> bool {
-    if word.chars().any(char::is_numeric) {
+    let mut has_alpha = false;
+    let mut all_ascii_upper = true;
+    let mut char_count = 0usize;
+    for ch in word.chars() {
+        if ch.is_numeric() || is_cjk_char(ch) {
+            return true;
+        }
+        if ch.is_alphabetic() {
+            has_alpha = true;
+        }
+        if !ch.is_ascii_uppercase() {
+            all_ascii_upper = false;
+        }
+        char_count += 1;
+    }
+    if !has_alpha {
         return true;
     }
-    if !word.chars().any(char::is_alphabetic) {
-        return true;
-    }
-    if word.chars().any(is_cjk_char) {
-        return true;
-    }
-    let char_count = word.chars().count();
-    (2..=5).contains(&char_count) && word.chars().all(|c| c.is_ascii_uppercase())
+    all_ascii_upper && (2..=5).contains(&char_count)
 }
 
 #[inline]

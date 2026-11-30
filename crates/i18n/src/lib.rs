@@ -1,13 +1,55 @@
 //! Fluent localization loader and English/Vietnamese message bundles.
 
+#![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use fluent::{FluentArgs, FluentBundle, FluentResource, FluentValue};
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use thiserror::Error;
 use unic_langid::LanguageIdentifier;
 
 const EN_FTL: &str = include_str!("../locales/en/main.ftl");
 const VI_FTL: &str = include_str!("../locales/vi/main.ftl");
+
+#[derive(Default)]
+struct FastStrHasher {
+    hash: u64,
+}
+
+impl FastStrHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    const fn mix(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FastStrHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.mix(u64::from_ne_bytes(*chunk));
+        }
+        for &b in rem {
+            self.mix(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+}
+
+type PlainMap = HashMap<&'static str, &'static str, BuildHasherDefault<FastStrHasher>>;
 
 /// Supported UI languages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -27,14 +69,19 @@ impl Locale {
         }
     }
 
-    /// Parses a language code (`"en"` or `"vi"`).
+    /// Parses a language code (`"en"`, `"en_US"`, `"en-US"`, `"vi"`, `"vi_VN"`, `"vi-VN"`).
     #[must_use]
     pub fn from_code(code: &str) -> Option<Self> {
-        match code {
-            "en" => Some(Self::En),
-            "vi" => Some(Self::Vi),
-            _ => None,
+        let b = code.trim().as_bytes();
+        if b.len() >= 2 && (b.len() == 2 || b[2] == b'-' || b[2] == b'_') {
+            if b[0].eq_ignore_ascii_case(&b'e') && b[1].eq_ignore_ascii_case(&b'n') {
+                return Some(Self::En);
+            }
+            if b[0].eq_ignore_ascii_case(&b'v') && b[1].eq_ignore_ascii_case(&b'i') {
+                return Some(Self::Vi);
+            }
         }
+        None
     }
 }
 
@@ -54,6 +101,8 @@ pub struct I18n {
     locale: Locale,
     en_bundle: FluentBundle<FluentResource>,
     vi_bundle: FluentBundle<FluentResource>,
+    en_plain: PlainMap,
+    vi_plain: PlainMap,
 }
 
 impl I18n {
@@ -64,10 +113,14 @@ impl I18n {
     pub fn new(locale: Locale) -> Result<Self, I18nError> {
         let en_bundle = build_bundle("en", EN_FTL)?;
         let vi_bundle = build_bundle("vi", VI_FTL)?;
+        let en_plain = build_plain_cache(EN_FTL);
+        let vi_plain = build_plain_cache(VI_FTL);
         Ok(Self {
             locale,
             en_bundle,
             vi_bundle,
+            en_plain,
+            vi_plain,
         })
     }
 
@@ -82,9 +135,30 @@ impl I18n {
         self.locale = locale;
     }
 
+    /// Zero-allocation lookup for plain (non-parameterized) messages.
+    /// Returns `None` if the key does not exist or contains Fluent placeables.
+    #[inline]
+    #[must_use]
+    pub fn tr_plain(&self, key: &str) -> Option<&'static str> {
+        let primary = match self.locale {
+            Locale::En => &self.en_plain,
+            Locale::Vi => &self.vi_plain,
+        };
+        if let Some(&text) = primary.get(key) {
+            return Some(text);
+        }
+        if self.locale != Locale::En {
+            return self.en_plain.get(key).copied();
+        }
+        None
+    }
+
     /// Looks up a plain message by key, falling back to English, then to the key string.
     #[must_use]
     pub fn tr(&self, key: &str) -> String {
+        if let Some(plain) = self.tr_plain(key) {
+            return plain.to_owned();
+        }
         self.tr_with_args(key, None)
     }
 
@@ -113,6 +187,24 @@ impl I18n {
         }
         key.to_owned()
     }
+}
+
+fn build_plain_cache(source: &'static str) -> PlainMap {
+    let mut map = HashMap::with_capacity_and_hasher(128, BuildHasherDefault::default());
+    for raw_line in source.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            let val = v.trim();
+            if !key.is_empty() && !val.is_empty() && !val.as_bytes().contains(&b'{') {
+                map.insert(key, val);
+            }
+        }
+    }
+    map
 }
 
 fn build_bundle(
@@ -200,6 +292,7 @@ mod tests {
     fn runtime_switch_and_args_formatting() {
         let mut i18n = I18n::new(Locale::En).expect("init i18n");
         assert_eq!(i18n.tr("theme-light"), "Light");
+        assert_eq!(i18n.tr_plain("theme-light"), Some("Light"));
         let en_idx = i18n.tr_args("status-indexing", &[("percent", FluentValue::from(42))]);
         assert!(
             en_idx.contains("42%"),
@@ -213,6 +306,10 @@ mod tests {
             vi_idx.contains("75%"),
             "unexpected formatted string: {vi_idx}"
         );
+
+        assert_eq!(Locale::from_code("en_US"), Some(Locale::En));
+        assert_eq!(Locale::from_code("vi-VN"), Some(Locale::Vi));
+        assert_eq!(Locale::from_code("fr"), None);
     }
 
     #[cfg(debug_assertions)]

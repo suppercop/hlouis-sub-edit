@@ -222,6 +222,17 @@ pub fn show_preferences_dialog(
                                 .range(1..=1000),
                         );
                     });
+                    ui.checkbox(
+                        &mut settings.video.scene_detection,
+                        "Background scene detection (auto-detect keyframes)",
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("Video frame cache (MiB):");
+                        ui.add(
+                            egui::DragValue::new(&mut settings.video.frame_cache_max_mb)
+                                .range(32..=4096),
+                        );
+                    });
                 }
                 PrefsPage::InterfaceColours => {
                     ui.heading(

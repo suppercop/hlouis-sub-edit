@@ -267,6 +267,8 @@ fn parse_override_block_depth(
             let args = parse_tag_args_depth(name, raw_args, depth);
             if let TagArgs::DrawingMode(lvl) = args {
                 *drawing_level = lvl;
+            } else if name == "r" {
+                *drawing_level = 0;
             }
             items.push(OverrideItem::Tag(OverrideTag {
                 name: name.to_owned(),
@@ -320,18 +322,34 @@ pub fn scan_override_block<'a>(
         i = after_name;
 
         let arg_start = i;
-        let mut paren_depth: u32 = 0;
-        while i < len && bytes[i] != b'}' {
-            let b = bytes[i];
-            if b == b'(' {
-                paren_depth = paren_depth.saturating_add(1);
-                i += 1;
-            } else if b == b')' {
-                paren_depth = paren_depth.saturating_sub(1);
-                i += 1;
-            } else if b == b'\\' && paren_depth == 0 {
-                break;
-            } else {
+        if tag_name == "t" {
+            // Only `\t(...)` may contain nested `\` override tags inside parentheses.
+            let mut paren_depth: u32 = 0;
+            let mut saw_open_paren = false;
+            while i < len && bytes[i] != b'}' {
+                let b = bytes[i];
+                if b == b'(' {
+                    paren_depth = paren_depth.saturating_add(1);
+                    saw_open_paren = true;
+                    i += 1;
+                } else if b == b')' {
+                    if paren_depth > 0 {
+                        paren_depth -= 1;
+                        i += 1;
+                        if saw_open_paren && paren_depth == 0 {
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                } else if b == b'\\' && paren_depth == 0 {
+                    break;
+                } else {
+                    i = advance_char(text, i);
+                }
+            }
+        } else {
+            while i < len && bytes[i] != b'}' && bytes[i] != b'\\' {
                 i = advance_char(text, i);
             }
         }
@@ -454,8 +472,17 @@ fn parse_tag_args_depth(name: &str, raw_args: &str, depth: usize) -> TagArgs {
             }
         }
         "p" => {
-            if let Ok(lvl) = raw_args.trim().parse::<u32>() {
-                return TagArgs::DrawingMode(lvl);
+            let trimmed = raw_args.trim();
+            if trimmed.is_empty() {
+                return TagArgs::DrawingMode(0);
+            }
+            if let Ok(lvl) = trimmed.parse::<i64>() {
+                let clamped = if lvl <= 0 {
+                    0
+                } else {
+                    u32::try_from(lvl).unwrap_or(u32::MAX)
+                };
+                return TagArgs::DrawingMode(clamped);
             }
         }
         _ => {}
@@ -465,66 +492,88 @@ fn parse_tag_args_depth(name: &str, raw_args: &str, depth: usize) -> TagArgs {
 
 fn parse_clip_args(inverted: bool, raw_args: &str) -> Option<TagArgs> {
     let inner = strip_outer_parens(raw_args)?;
-    if let Some(nums) = parse_f64_csv(inner)
-        && nums.len() == 4
-    {
-        return Some(TagArgs::ClipRect {
-            inverted,
-            x1: nums[0],
-            y1: nums[1],
-            x2: nums[2],
-            y2: nums[3],
-        });
+    let trimmed = inner.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    if let Some((scale_str, cmds)) = inner.split_once(',')
+    if let Some(nums) = parse_f64_csv(trimmed) {
+        if nums.len() == 4 {
+            return Some(TagArgs::ClipRect {
+                inverted,
+                x1: nums[0],
+                y1: nums[1],
+                x2: nums[2],
+                y2: nums[3],
+            });
+        }
+        // Pure numeric list with != 4 elements is malformed, not vector drawing commands.
+        return None;
+    }
+    if let Some((scale_str, cmds)) = trimmed.split_once(',')
         && let Ok(scale) = scale_str.trim().parse::<u32>()
     {
+        let cmds_trimmed = cmds.trim();
+        if scale == 0 || cmds_trimmed.is_empty() {
+            return None;
+        }
         return Some(TagArgs::ClipVector {
             inverted,
             scale,
-            commands: cmds.trim().to_owned(),
+            commands: cmds_trimmed.to_owned(),
         });
     }
     Some(TagArgs::ClipVector {
         inverted,
         scale: 1,
-        commands: inner.trim().to_owned(),
+        commands: trimmed.to_owned(),
     })
 }
 
 fn parse_transform_args(inner: &str, rec_depth: usize) -> TagArgs {
-    let mut parts = Vec::new();
+    let mut comma_positions = [0usize; 3];
+    let mut comma_count = 0usize;
     let mut depth: u32 = 0;
-    let mut start = 0usize;
     for (idx, b) in inner.bytes().enumerate() {
         match b {
             b'(' => depth = depth.saturating_add(1),
             b')' => depth = depth.saturating_sub(1),
-            b',' if depth == 0 => {
-                parts.push(&inner[start..idx]);
-                start = idx + 1;
+            b',' if depth == 0 && comma_count < 3 => {
+                comma_positions[comma_count] = idx;
+                comma_count += 1;
             }
             _ => {}
         }
     }
-    parts.push(&inner[start..]);
 
-    let (t1, t2, accel, tags_str) = match parts.as_slice() {
-        [tags] => (None, None, None, *tags),
-        [acc, tags] => (None, None, acc.trim().parse::<f64>().ok(), *tags),
-        [a, b, tags] => (
-            a.trim().parse::<i64>().ok(),
-            b.trim().parse::<i64>().ok(),
-            None,
-            *tags,
-        ),
-        [a, b, acc, tags, ..] => (
-            a.trim().parse::<i64>().ok(),
-            b.trim().parse::<i64>().ok(),
-            acc.trim().parse::<f64>().ok(),
-            *tags,
-        ),
-        [] => (None, None, None, ""),
+    let parse_finite = |s: &str| s.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+
+    let (t1, t2, accel, tags_str) = match comma_count {
+        0 => (None, None, None, inner),
+        1 => {
+            let c0 = comma_positions[0];
+            (None, None, parse_finite(&inner[..c0]), &inner[c0 + 1..])
+        }
+        2 => {
+            let c0 = comma_positions[0];
+            let c1 = comma_positions[1];
+            (
+                inner[..c0].trim().parse::<i64>().ok(),
+                inner[c0 + 1..c1].trim().parse::<i64>().ok(),
+                None,
+                &inner[c1 + 1..],
+            )
+        }
+        _ => {
+            let c0 = comma_positions[0];
+            let c1 = comma_positions[1];
+            let c2 = comma_positions[2];
+            (
+                inner[..c0].trim().parse::<i64>().ok(),
+                inner[c0 + 1..c1].trim().parse::<i64>().ok(),
+                parse_finite(&inner[c1 + 1..c2]),
+                &inner[c2 + 1..],
+            )
+        }
     };
 
     let mut dummy_level = 0u32;
@@ -538,8 +587,20 @@ fn parse_transform_args(inner: &str, rec_depth: usize) -> TagArgs {
 }
 
 fn strip_outer_parens(s: &str) -> Option<&str> {
-    let trimmed = s.trim();
-    trimmed.strip_prefix('(')?.strip_suffix(')')
+    let trimmed = s.trim_start();
+    let after_open = trimmed.strip_prefix('(')?;
+    let mut depth = 1u32;
+    for (idx, b) in after_open.bytes().enumerate() {
+        if b == b'(' {
+            depth = depth.saturating_add(1);
+        } else if b == b')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(&after_open[..idx]);
+            }
+        }
+    }
+    None
 }
 
 fn parse_f64_csv(inner: &str) -> Option<Vec<f64>> {
@@ -585,10 +646,16 @@ fn match_tag_name(bytes: &[u8], start: usize) -> (&str, usize) {
     (slice, end)
 }
 
+#[inline]
 fn advance_char(text: &str, byte_idx: usize) -> usize {
-    text.get(byte_idx..)
-        .and_then(|s| s.chars().next())
-        .map_or(text.len(), |ch| byte_idx + ch.len_utf8())
+    let b = text.as_bytes()[byte_idx];
+    if b < 0x80 {
+        byte_idx + 1
+    } else {
+        text.get(byte_idx..)
+            .and_then(|s| s.chars().next())
+            .map_or(text.len(), |ch| byte_idx + ch.len_utf8())
+    }
 }
 
 #[cfg(test)]
@@ -661,6 +728,59 @@ mod tests {
         assert!(matches!(
             blocks.last(),
             Some(TextBlock::Override { closed: false, .. })
+        ));
+    }
+
+    #[test]
+    fn unbalanced_paren_in_fn_does_not_swallow_following_tags_and_bare_p_resets_drawing() {
+        let line = r"{\fnArial (Bold\fs40\pos(10,20) trailing}{\p1}m 0 0{\p}Visible{\p1}m 1 1{\r}AlsoVisible";
+        let blocks = parse_text_blocks(line);
+        assert_eq!(serialize_text_blocks(&blocks), line);
+        let TextBlock::Override { items, .. } = &blocks[0] else {
+            panic!("expected override");
+        };
+        assert_eq!(items.len(), 3);
+        assert!(matches!(
+            &items[1],
+            OverrideItem::Tag(OverrideTag { name, raw_args, .. }) if name == "fs" && raw_args == "40"
+        ));
+        assert!(matches!(
+            &items[2],
+            OverrideItem::Tag(OverrideTag {
+                name,
+                args: TagArgs::Point { x, y },
+                ..
+            }) if name == "pos" && (*x - 10.0).abs() < 1e-6 && (*y - 20.0).abs() < 1e-6
+        ));
+        assert!(
+            blocks
+                .iter()
+                .any(|b| matches!(b, TextBlock::Plain(s) if s == "Visible"))
+        );
+        assert!(
+            blocks
+                .iter()
+                .any(|b| matches!(b, TextBlock::Plain(s) if s == "AlsoVisible"))
+        );
+    }
+
+    #[test]
+    fn malformed_clip_and_transform_commas_are_handled() {
+        assert!(matches!(parse_tag_args("clip", "()"), TagArgs::Raw(_)));
+        assert!(matches!(
+            parse_tag_args("clip", "(0, m 0 0)"),
+            TagArgs::Raw(_)
+        ));
+        assert!(matches!(parse_tag_args("clip", "(1,2,3)"), TagArgs::Raw(_)));
+        let TagArgs::Transform { accel, items, .. } =
+            parse_tag_args("t", r"(0,500,NaN,\fnArial, Bold)")
+        else {
+            panic!("expected transform");
+        };
+        assert!(accel.is_none());
+        assert!(matches!(
+            &items[0],
+            OverrideItem::Tag(OverrideTag { name, raw_args, .. }) if name == "fn" && raw_args == "Arial, Bold"
         ));
     }
 }

@@ -74,6 +74,27 @@ fn bench_syntax_highlight(c: &mut Criterion) {
             black_box(total);
         });
     });
+
+    // Additional unbenched hot path: Hide mode with truncation on 200 rows (fresh state).
+    let hide_cfg = GridDisplayConfig {
+        mode: TagDisplayMode::Hide,
+        max_chars: Some(32),
+        ..GridDisplayConfig::default()
+    };
+    let mut hide_out = String::with_capacity(64);
+    c.bench_function(
+        "syntax_highlight_grid_display_hide_truncated_200_rows",
+        |b| {
+            b.iter(|| {
+                let mut total = 0usize;
+                for row in &rows {
+                    format_grid_text_into(black_box(row), &hide_cfg, &mut hide_out);
+                    total += hide_out.len();
+                }
+                black_box(total);
+            });
+        },
+    );
 }
 
 criterion_group!(benches, bench_syntax_highlight);

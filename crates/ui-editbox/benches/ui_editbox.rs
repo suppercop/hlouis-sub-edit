@@ -3,7 +3,9 @@ use egui::FontId;
 use std::hint::black_box;
 use syntax_highlight::IncrementalTokenizer;
 use theme::ThemeSpec;
-use ui_editbox::build_highlighted_layout_job;
+use ui_editbox::{
+    SpellErrorInfo, build_highlighted_layout_job, build_highlighted_layout_job_with_spell,
+};
 
 fn bench_ui_editbox(c: &mut Criterion) {
     let unit = r"{\pos(960,540)\t(0,250,\fscx120\fscy120\blur2)\c&H00FFFF&}Typeset ";
@@ -43,6 +45,42 @@ fn bench_ui_editbox(c: &mut Criterion) {
             let job = build_highlighted_layout_job(&heavy_line, tok.tokens(), &pal, &font, 640.0);
             let galley = ctx.fonts_mut(|f| f.layout_job(job));
             black_box(galley.rows.len());
+        });
+    });
+
+    // Fresh state for spell-error layout benchmark.
+    let mut spell_line = String::with_capacity(2_200);
+    while spell_line.len() < 2_000 {
+        spell_line.push_str(unit);
+    }
+    let mut spell_tok = IncrementalTokenizer::new();
+    spell_tok.set_text(&spell_line);
+    let mut spell_errors = Vec::new();
+    let mut search_from = 0usize;
+    while let Some(rel) = spell_line[search_from..].find("Typeset") {
+        let start = search_from + rel;
+        let end = start + "Typeset".len();
+        spell_errors.push(SpellErrorInfo {
+            start,
+            end,
+            word: "Typeset".to_owned(),
+            suggestions: Vec::new(),
+            soft: spell_errors.len() % 3 == 0,
+        });
+        search_from = end;
+    }
+
+    c.bench_function("ui_editbox_layout_job_with_spell_2000_char", |b| {
+        b.iter(|| {
+            let job = build_highlighted_layout_job_with_spell(
+                black_box(&spell_line),
+                spell_tok.tokens(),
+                black_box(&spell_errors),
+                &pal,
+                &font,
+                640.0,
+            );
+            black_box(job.sections.len());
         });
     });
 }

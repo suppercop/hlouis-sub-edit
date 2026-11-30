@@ -2,7 +2,10 @@
 //! and caller-thread snapshot hand-off (< 1 ms).
 
 use ass_core::{AssEvent, AssTime, EventEntry, ScriptFile, serialize_ass_bytes};
-use autosave::{AutosaveConfig, AutosaveWorker, write_autosave_now};
+use autosave::{
+    AutosaveConfig, AutosaveWorker, create_autobackup, discover_recoveries, write_atomic,
+    write_autosave_now,
+};
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::hint::black_box;
 use std::sync::Arc;
@@ -63,6 +66,56 @@ fn bench_autosave(c: &mut Criterion) {
     });
     drop(worker);
     let _ = std::fs::remove_dir_all(&base);
+
+    // Additional benchmarks for unbenched hot paths (with fresh isolated state).
+    let extra_base = std::env::temp_dir().join(format!(
+        "hlouis_autosave_bench_extra_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&extra_base);
+    std::fs::create_dir_all(&extra_base).expect("mkdir extra");
+
+    let atomic_target = extra_base.join("atomic_20k.ass");
+    c.bench_function("write_atomic_20k_with_fsync", |b| {
+        b.iter(|| {
+            write_atomic(&atomic_target, black_box(shared_bytes.as_slice())).expect("write_atomic");
+        });
+    });
+
+    let small_dir = extra_base.join("small_prune");
+    let small_payload = b"[Script Info]\nTitle: Small\n";
+    c.bench_function("write_autosave_small_with_prune", |b| {
+        b.iter(|| {
+            let p = write_autosave_now(&small_dir, "small", black_box(small_payload), 10, None)
+                .expect("small autosave");
+            black_box(p)
+        });
+    });
+
+    let rec_dir = extra_base.join("discover_20");
+    for i in 0..20 {
+        let p = write_autosave_now(&rec_dir, "ep01", format!("v{i}").as_bytes(), 25, None)
+            .expect("seed");
+        black_box(p);
+    }
+    c.bench_function("discover_recoveries_20_files", |b| {
+        b.iter(|| {
+            let rep = discover_recoveries(&rec_dir, "ep01", None).expect("discover");
+            black_box(rep)
+        });
+    });
+
+    let backup_src = extra_base.join("ep_bak.ass");
+    let backup_dir = extra_base.join("autoback");
+    write_atomic(&backup_src, shared_bytes.as_slice()).expect("seed backup src");
+    c.bench_function("create_autobackup_20k", |b| {
+        b.iter(|| {
+            let p = create_autobackup(&backup_src, &backup_dir).expect("autobackup");
+            black_box(p)
+        });
+    });
+
+    let _ = std::fs::remove_dir_all(&extra_base);
 }
 
 criterion_group!(benches, bench_autosave);

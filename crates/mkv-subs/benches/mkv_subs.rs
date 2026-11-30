@@ -1,11 +1,16 @@
-//! Criterion benchmark on a generated skip-heavy 40-track MKV (37 SRT tracks + large video blocks)
-//! to verify zero-allocation block skipping throughput against the 1.5 GB < 3 s budget.
+//! Criterion benchmarks for `mkv-subs`:
+//! - Skip-heavy 40-track MKV (37 SRT tracks + large video/audio blocks)
+//! - ASS extraction with `CodecPrivate` + `ReadOrder` sorting + header stripping
+//! - Zlib-compressed subtitle decompression
+//! - `list_tracks` on 64 subtitle tracks
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
 use mkv_subs::ebml::id;
-use mkv_subs::extract_tracks;
+use mkv_subs::{extract_tracks, list_tracks};
 use std::hint::black_box;
-use std::io::Cursor;
+use std::io::{Cursor, Write};
 
 fn encode_id(element_id: u32, out: &mut Vec<u8>) {
     if element_id <= 0xFF {
@@ -128,6 +133,76 @@ fn generate_skip_heavy_mkv() -> Vec<u8> {
     file
 }
 
+fn generate_ass_and_zlib_mkv() -> Vec<u8> {
+    let ass_hdr = b"[Script Info]\nScriptType: v4.00+\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,48,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,10,10,20,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n";
+
+    let mut tracks_body = Vec::new();
+    // Track 1: ASS
+    let mut te1 = elem_uint(id::TRACK_NUMBER, 1);
+    te1.extend(elem_uint(id::TRACK_TYPE, 17));
+    te1.extend(elem_str(id::CODEC_ID, "S_TEXT/ASS"));
+    te1.extend(elem(id::CODEC_PRIVATE, ass_hdr));
+    tracks_body.extend(elem(id::TRACK_ENTRY, &te1));
+
+    // Track 2: Zlib-compressed SRT
+    let mut te2 = elem_uint(id::TRACK_NUMBER, 2);
+    te2.extend(elem_uint(id::TRACK_TYPE, 17));
+    te2.extend(elem_str(id::CODEC_ID, "S_TEXT/UTF8"));
+    let comp = elem(
+        id::CONTENT_COMPRESSION,
+        &elem_uint(id::CONTENT_COMP_ALGO, 0),
+    );
+    te2.extend(elem(
+        id::CONTENT_ENCODINGS,
+        &elem(id::CONTENT_ENCODING, &comp),
+    ));
+    tracks_body.extend(elem(id::TRACK_ENTRY, &te2));
+
+    let mut c_body = elem_uint(id::CLUSTER_TIMESTAMP, 0);
+    for i in 0..1_000i16 {
+        let ass_line = format!("{},0,Default,,0,0,0,,Dialogue line {i}", 1000 - i);
+        let mut bg1 = elem(
+            id::BLOCK,
+            &build_block_payload(1, i * 10, ass_line.as_bytes()),
+        );
+        bg1.extend(elem_uint(id::BLOCK_DURATION, 500));
+        c_body.extend(elem(id::BLOCK_GROUP, &bg1));
+
+        let srt_line = format!("Zlib subtitle line {i} with some extra text");
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(srt_line.as_bytes()).expect("zlib write");
+        let compressed = enc.finish().expect("zlib finish");
+        let mut bg2 = elem(id::BLOCK, &build_block_payload(2, i * 10, &compressed));
+        bg2.extend(elem_uint(id::BLOCK_DURATION, 500));
+        c_body.extend(elem(id::BLOCK_GROUP, &bg2));
+    }
+
+    let mut seg_body = elem(id::INFO, &elem_uint(id::TIMESTAMP_SCALE, 1_000_000));
+    seg_body.extend(elem(id::TRACKS, &tracks_body));
+    seg_body.extend(elem(id::CLUSTER, &c_body));
+
+    let mut file = elem(id::EBML, &elem_str(0x4282, "matroska"));
+    file.extend(elem(id::SEGMENT, &seg_body));
+    file
+}
+
+fn generate_64_tracks_header_mkv() -> Vec<u8> {
+    let mut tracks_body = Vec::new();
+    for n in 1..=64u64 {
+        let mut te = elem_uint(id::TRACK_NUMBER, n);
+        te.extend(elem_uint(id::TRACK_TYPE, 17));
+        te.extend(elem_str(id::LANGUAGE, "vie"));
+        te.extend(elem_str(id::NAME, &format!("Track {n}")));
+        te.extend(elem_str(id::CODEC_ID, "S_TEXT/UTF8"));
+        tracks_body.extend(elem(id::TRACK_ENTRY, &te));
+    }
+    let mut seg_body = elem(id::INFO, &elem_uint(id::TIMESTAMP_SCALE, 1_000_000));
+    seg_body.extend(elem(id::TRACKS, &tracks_body));
+    let mut file = elem(id::EBML, &elem_str(0x4282, "matroska"));
+    file.extend(elem(id::SEGMENT, &seg_body));
+    file
+}
+
 fn bench_mkv_subs(c: &mut Criterion) {
     let mkv = generate_skip_heavy_mkv();
     let all_37_subs: Vec<u64> = (4..=40).collect();
@@ -146,6 +221,38 @@ fn bench_mkv_subs(c: &mut Criterion) {
         });
     });
     group.finish();
+
+    let ass_zlib_mkv = generate_ass_and_zlib_mkv();
+    c.bench_function("mkv_extract_1000_ass_events", |b| {
+        b.iter(|| {
+            let res = extract_tracks(
+                Cursor::new(black_box(ass_zlib_mkv.as_slice())),
+                &[1],
+                None,
+                |_, _| {},
+            );
+            black_box(res).expect("extract ass")
+        });
+    });
+    c.bench_function("mkv_extract_1000_zlib_srt_events", |b| {
+        b.iter(|| {
+            let res = extract_tracks(
+                Cursor::new(black_box(ass_zlib_mkv.as_slice())),
+                &[2],
+                None,
+                |_, _| {},
+            );
+            black_box(res).expect("extract zlib")
+        });
+    });
+
+    let tracks_64_mkv = generate_64_tracks_header_mkv();
+    c.bench_function("mkv_list_tracks_64", |b| {
+        b.iter(|| {
+            let res = list_tracks(Cursor::new(black_box(tracks_64_mkv.as_slice())));
+            black_box(res).expect("list_tracks")
+        });
+    });
 }
 
 criterion_group!(benches, bench_mkv_subs);

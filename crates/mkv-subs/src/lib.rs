@@ -7,15 +7,14 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod ebml;
-pub mod extract;
-pub mod tracks;
+mod extract;
+mod tracks;
 
 use thiserror::Error;
 
 pub use extract::{ExtractedTrack, extract_tracks, preview_track};
 pub use tracks::{
-    CompressionAlgo, ContentEncodingInfo, MkvMetadata, SubtitleCodec, TrackInfo, TrackType,
-    list_tracks,
+    CompressionAlgo, ContentEncodingInfo, SubtitleCodec, TrackInfo, TrackType, list_tracks,
 };
 
 /// Errors returned by `mkv-subs`.

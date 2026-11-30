@@ -5,9 +5,9 @@
 //!
 //! Performs:
 //! - ASS override tag & brace/paren validation (missing/doubled `\`, numeric comma typos,
-//!   argument counts, empty `{}`, empty `\t()`, unknown tag suggestions).
-//! - Template language validation (`$var` suggestions, unbalanced `!expr!`, Effect modifier typos
-//!   and conflicting modifiers).
+//!   argument counts, empty `{}`, empty `\t()`, unknown tag suggestions, tags inside `\t(...)`).
+//! - Template language validation (`$var` suggestions, unbalanced `!expr!`, Effect modifier typos,
+//!   `loop`/`repeat` argument validation, and conflicting modifiers).
 //! - Real Lua 5.1 / `LuaJIT` syntax checking via `full_moon` (detects `!=`, `&&`, `||`, missing
 //!   `end`/`then`/`do`, top-level `local` misuse in `code` lines, unknown global calls).
 //! - Safe, unambiguous, idempotent auto-fixes (`fix_all_safe`) returned as ONE undoable
@@ -17,7 +17,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use ass_core::{AssEvent, EditCommand, EventKind, ScriptFile};
-use karaskel::classify_template_line;
+use karaskel::{TemplateKind, classify_template_effect};
 use std::collections::HashSet;
 
 /// Diagnostic severity level.
@@ -81,7 +81,7 @@ pub struct FixResult {
 }
 
 // ===========================================================================
-// Canonical Aegisub / kara-templater tables
+// Canonical Aegisub / kara-templater tables (sorted for binary_search)
 // ===========================================================================
 
 const KNOWN_ASS_TAGS: &[&str] = &[
@@ -91,118 +91,141 @@ const KNOWN_ASS_TAGS: &[&str] = &[
     "pos", "move", "org", "fad", "fade", "t", "clip", "iclip", "p", "pbo",
 ];
 
+/// Sorted ASCII-lowercase template/code/mixin modifiers for O(log N) `binary_search`.
 const KNOWN_TEMPLATE_MODS: &[&str] = &[
-    "once", "line", "syl", "char", "furi", "pre-line", "all", "keeptags", "multi", "noblank",
-    "notext", "loop", "repeat", "fx", "fxgroup", "nobase", "notime",
+    "all",
+    "char",
+    "furi",
+    "fx",
+    "fxgroup",
+    "keeptags",
+    "line",
+    "loop",
+    "multi",
+    "nobase",
+    "noblank",
+    "nokeepbreak",
+    "notext",
+    "notime",
+    "once",
+    "pre-line",
+    "repeat",
+    "syl",
 ];
 
+/// Sorted ASCII-lowercase inline `$var` names for O(log N) `binary_search`.
 const KNOWN_INLINE_VARS: &[&str] = &[
-    "lstart",
-    "lend",
-    "ldur",
-    "lmid",
-    "lwidth",
-    "lheight",
-    "lleft",
-    "lcenter",
-    "lright",
-    "ltop",
-    "lmiddle",
-    "lbottom",
-    "lx",
-    "ly",
-    "li",
-    "ln",
-    "layer",
-    "lstyle",
-    "style",
     "actor",
-    "effect",
-    "start",
-    "end",
-    "dur",
-    "mid",
-    "width",
-    "height",
-    "left",
-    "center",
-    "right",
-    "top",
-    "middle",
+    "ascent",
     "bottom",
-    "x",
-    "y",
-    "sstart",
-    "send",
-    "sdur",
-    "smid",
-    "swidth",
-    "sheight",
-    "sleft",
-    "scenter",
-    "sright",
-    "stop",
-    "smiddle",
-    "sbottom",
-    "sx",
-    "sy",
-    "si",
-    "sn",
-    "kdur",
-    "skdur",
-    "syl_start",
-    "syl_end",
-    "syl_dur",
-    "syl_mid",
-    "syl_i",
-    "syl_n",
-    "ci",
-    "cn",
-    "cstart",
-    "cend",
+    "cbottom",
+    "ccenter",
     "cdur",
+    "cend",
+    "center",
+    "char_text",
+    "cheight",
+    "ci",
+    "cleft",
     "cmid",
+    "cmiddle",
+    "cn",
+    "cright",
+    "cstart",
+    "ctop",
+    "cwidth",
     "cx",
     "cy",
-    "cleft",
-    "ccenter",
-    "cright",
-    "ctop",
-    "cmiddle",
-    "cbottom",
-    "cwidth",
-    "cheight",
-    "fi",
-    "fn",
-    "fstart",
-    "fend",
+    "descent",
+    "dur",
+    "effect",
+    "end",
+    "extlead",
+    "fbottom",
+    "fcenter",
     "fdur",
+    "fend",
+    "fi",
+    "fleft",
     "fmid",
+    "fmiddle",
+    "fn",
+    "fright",
+    "fstart",
+    "ftop",
+    "furi_text",
+    "fwidth",
     "fx",
     "fy",
-    "fleft",
-    "fcenter",
-    "fright",
-    "ftop",
-    "fmiddle",
-    "fbottom",
-    "fwidth",
-    "fheight",
-    "ascent",
-    "descent",
-    "extlead",
-    "xres",
-    "yres",
+    "height",
+    "j",
+    "kdur",
+    "layer",
+    "lbottom",
+    "lcenter",
+    "ldur",
+    "left",
+    "lend",
+    "lheight",
+    "li",
+    "lleft",
+    "lmid",
+    "lmiddle",
+    "ln",
+    "loop",
+    "lright",
+    "lstart",
+    "lstyle",
+    "ltop",
+    "lwidth",
+    "lx",
+    "ly",
+    "margin_l",
+    "margin_r",
+    "margin_v",
+    "maxj",
+    "maxloop",
     "meta_res_x",
     "meta_res_y",
-    "loop",
-    "maxloop",
-    "j",
-    "maxj",
-    "text",
+    "mid",
+    "middle",
+    "resx",
+    "resy",
+    "right",
+    "sbottom",
+    "scenter",
+    "sdur",
+    "send",
+    "sheight",
+    "si",
+    "skdur",
+    "sleft",
+    "smid",
+    "smiddle",
+    "sn",
+    "sright",
+    "sstart",
+    "start",
+    "stop",
+    "style",
+    "swidth",
+    "sx",
+    "sy",
+    "syl_dur",
+    "syl_end",
+    "syl_i",
+    "syl_mid",
+    "syl_n",
+    "syl_start",
     "syl_text",
-    "char_text",
-    "furi_text",
+    "syln",
+    "text",
+    "top",
+    "width",
+    "x",
+    "xres",
+    "y",
+    "yres",
 ];
 
 const KNOWN_LUA_GLOBALS: &[&str] = &[
@@ -246,6 +269,7 @@ const KNOWN_LUA_GLOBALS: &[&str] = &[
     "relayer",
     "restyle",
     "maxloop",
+    "loopctl",
     "remember",
     "recall",
     "set_temp",
@@ -282,15 +306,7 @@ const KNOWN_LUA_GLOBALS: &[&str] = &[
 #[inline]
 #[must_use]
 pub fn is_template_or_code_line(event: &AssEvent) -> bool {
-    if event.kind() != EventKind::Comment {
-        return false;
-    }
-    let Some(first) = event.effect().split_whitespace().next() else {
-        return false;
-    };
-    first.eq_ignore_ascii_case("template")
-        || first.eq_ignore_ascii_case("code")
-        || first.eq_ignore_ascii_case("mixin")
+    event.kind() == EventKind::Comment && classify_template_effect(event.effect()).is_some()
 }
 
 /// Lints an entire [`ScriptFile`] (all template/code/mixin lines and karaoke `\k` lines).
@@ -307,24 +323,43 @@ pub fn lint_script_into(script: &ScriptFile, out: &mut Vec<Diagnostic>) {
     let Some(ev_sec) = script.events_section() else {
         return;
     };
-    // Collect user-defined globals from `code` lines so calls to them are not flagged.
+
+    // Pass 1: Collect user-defined globals/functions from `code` lines and batch-parse all
+    // `code` lines in one `full_moon::parse` call (only falling back per-line on syntax error).
     let mut user_defined: HashSet<&str> = HashSet::new();
-    for ev in ev_sec.events() {
-        if ev.kind() == EventKind::Comment {
-            let eff = ev.effect().trim_start();
-            if eff
-                .as_bytes()
-                .get(..4)
-                .is_some_and(|b| b.eq_ignore_ascii_case(b"code"))
-            {
-                collect_defined_functions(ev.text(), &mut user_defined);
-            }
+    let mut code_lines: Vec<(usize, &str)> = Vec::new();
+    let mut batch_lua = String::new();
+
+    for (idx, ev) in ev_sec.events().enumerate() {
+        if ev.kind() == EventKind::Comment
+            && let Some((TemplateKind::Code, _, _)) = classify_template_effect(ev.effect())
+        {
+            let text = ev.text();
+            collect_defined_functions(text, &mut user_defined);
+            code_lines.push((idx, text));
+            batch_lua.push_str(text);
+            batch_lua.push('\n');
         }
     }
 
+    let batch_lua_ok = if code_lines.is_empty() {
+        true
+    } else {
+        full_moon::parse(&batch_lua).is_ok()
+    };
+
+    // Pass 2: Lint template/code/mixin lines and karaoke lines.
     for (idx, ev) in ev_sec.events().enumerate() {
-        if is_template_or_code_line(ev) {
-            lint_template_event(idx, ev, &user_defined, out);
+        if ev.kind() == EventKind::Comment
+            && let Some((kind, _, _)) = classify_template_effect(ev.effect())
+        {
+            let is_code = kind == TemplateKind::Code;
+            lint_effect_modifiers(idx, ev.effect(), is_code, out);
+            if is_code {
+                lint_lua_code(idx, ev.text(), 0, false, batch_lua_ok, &user_defined, out);
+            } else {
+                lint_template_text(idx, ev.text(), &user_defined, out);
+            }
         } else if ev.kind() == EventKind::Dialogue && has_karaoke_tag(ev.text()) {
             lint_karaoke_line(idx, ev.text(), out);
         }
@@ -345,12 +380,29 @@ pub fn fix_all_safe(script: &ScriptFile) -> FixResult {
         };
     };
 
+    // Pre-check before cloning `ScriptFile` so scripts with 0 safe fixes do zero clones.
+    let initial_diags = lint_script(script);
+    if !initial_diags
+        .iter()
+        .any(|d| d.fix.as_ref().is_some_and(|f| f.is_safe))
+    {
+        return FixResult {
+            command: EditCommand::Batch(Vec::new()),
+            fixed_lines: 0,
+            applied_fixes: 0,
+            diffs: Vec::new(),
+        };
+    }
+
     let mut working = script.clone();
     let mut touched: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
     let mut applied_fixes = 0usize;
+    let mut diags = initial_diags;
 
-    for _pass in 0..3 {
-        let diags = lint_script(&working);
+    for pass in 0..3 {
+        if pass > 0 {
+            lint_script_into(&working, &mut diags);
+        }
         let mut by_line: std::collections::BTreeMap<usize, Vec<&SuggestedFix>> =
             std::collections::BTreeMap::new();
         for d in &diags {
@@ -450,7 +502,7 @@ fn apply_non_overlapping(
     let mut count = 0usize;
     for f in relevant {
         if f.start < cursor {
-            continue; // skip overlapping fix
+            continue;
         }
         out.push_str(&src[cursor..f.start]);
         out.push_str(&f.replacement);
@@ -461,31 +513,21 @@ fn apply_non_overlapping(
     (out, count)
 }
 
+#[inline]
+fn ascii_lower_stack<'a>(s: &str, buf: &'a mut [u8; 32]) -> Option<&'a str> {
+    let bytes = s.as_bytes();
+    if bytes.len() > 32 {
+        return None;
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        buf[i] = b.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&buf[..bytes.len()]).ok()
+}
+
 // ===========================================================================
 // Per-line linters
 // ===========================================================================
-
-fn lint_template_event(
-    line_index: usize,
-    event: &AssEvent,
-    user_defined: &HashSet<&str>,
-    out: &mut Vec<Diagnostic>,
-) {
-    let _classified = classify_template_line(line_index, event);
-    let effect = event.effect();
-    let is_code = effect
-        .split_whitespace()
-        .next()
-        .is_some_and(|w| w.eq_ignore_ascii_case("code"));
-
-    lint_effect_modifiers(line_index, effect, is_code, out);
-
-    if is_code {
-        lint_lua_code(line_index, event.text(), 0, false, user_defined, out);
-    } else {
-        lint_template_text(line_index, event.text(), user_defined, out);
-    }
-}
 
 #[allow(clippy::too_many_lines)]
 fn lint_effect_modifiers(
@@ -498,11 +540,13 @@ fn lint_effect_modifiers(
     let len = bytes.len();
     let mut i = 0usize;
     let mut token_idx = 0usize;
-    let mut skip_next_arg = false;
+    let mut expect_arg_kind: u8 = 0; // 0 = none, 1 = numeric (loop/repeat), 2 = string (fx/fxgroup)
+    let mut expect_arg_col = 0usize;
+    let mut expect_arg_tok = "";
     let mut seen_once = false;
     let mut seen_syl = false;
     let mut seen_notext = false;
-    let mut seen_char = false;
+    let mut lower_buf = [0u8; 32];
 
     while i < len {
         while i < len && bytes[i].is_ascii_whitespace() {
@@ -520,33 +564,68 @@ fn lint_effect_modifiers(
         if token_idx == 1 {
             continue; // "template" | "code" | "mixin"
         }
-        if skip_next_arg {
-            skip_next_arg = false;
+        if expect_arg_kind != 0 {
+            if expect_arg_kind == 1 && tok.parse::<u32>().is_err() {
+                out.push(Diagnostic {
+                    line_index,
+                    column: start + 1,
+                    severity: Severity::Error,
+                    code: "E_INVALID_MOD_ARG",
+                    target: DiagnosticTarget::Effect,
+                    message_en: format!(
+                        "Modifier `{expect_arg_tok}` requires a non-negative integer, found `{tok}`."
+                    ),
+                    message_vi: format!(
+                        "Tham số `{expect_arg_tok}` yêu cầu số nguyên không âm, nhận được `{tok}`."
+                    ),
+                    fix: None,
+                });
+            }
+            expect_arg_kind = 0;
             continue;
-        }
-        let lower = tok.to_ascii_lowercase();
-        if matches!(lower.as_str(), "loop" | "repeat" | "fx" | "fxgroup") {
-            skip_next_arg = true;
-            continue;
-        }
-        if lower == "once" {
-            seen_once = true;
-        } else if lower == "syl" {
-            seen_syl = true;
-        } else if lower == "notext" {
-            seen_notext = true;
-        } else if lower == "char" {
-            seen_char = true;
         }
 
-        if !KNOWN_TEMPLATE_MODS.contains(&lower.as_str()) {
-            let suggestion = closest_match(&lower, KNOWN_TEMPLATE_MODS, 2);
+        let lower_opt = ascii_lower_stack(tok, &mut lower_buf);
+        let is_known = match lower_opt {
+            Some(l) => {
+                match l {
+                    "loop" | "repeat" => {
+                        expect_arg_kind = 1;
+                        expect_arg_col = start + 1;
+                        expect_arg_tok = tok;
+                        continue;
+                    }
+                    "fx" | "fxgroup" => {
+                        expect_arg_kind = 2;
+                        expect_arg_col = start + 1;
+                        expect_arg_tok = tok;
+                        continue;
+                    }
+                    "once" => seen_once = true,
+                    "syl" => seen_syl = true,
+                    "notext" => seen_notext = true,
+                    _ => {}
+                }
+                KNOWN_TEMPLATE_MODS.binary_search(&l).is_ok()
+            }
+            None => false,
+        };
+
+        if !is_known {
+            let owned_lower;
+            let query = if let Some(l) = lower_opt {
+                l
+            } else {
+                owned_lower = tok.to_ascii_lowercase();
+                owned_lower.as_str()
+            };
+            let suggestion = closest_match(query, KNOWN_TEMPLATE_MODS, 2);
             let fix = suggestion.map(|best| SuggestedFix {
                 target: DiagnosticTarget::Effect,
                 start,
                 end: i,
                 replacement: best.to_owned(),
-                is_safe: true,
+                is_safe: false,
             });
             let sug_txt =
                 suggestion.map_or_else(String::new, |s| format!(" (did you mean `{s}`?)"));
@@ -562,6 +641,19 @@ fn lint_effect_modifiers(
                 fix,
             });
         }
+    }
+
+    if expect_arg_kind == 1 {
+        out.push(Diagnostic {
+            line_index,
+            column: expect_arg_col,
+            severity: Severity::Error,
+            code: "E_INVALID_MOD_ARG",
+            target: DiagnosticTarget::Effect,
+            message_en: format!("Modifier `{expect_arg_tok}` is missing its integer argument."),
+            message_vi: format!("Tham số `{expect_arg_tok}` bị thiếu giá trị số nguyên."),
+            fix: None,
+        });
     }
 
     if seen_once && seen_syl {
@@ -588,22 +680,66 @@ fn lint_effect_modifiers(
             fix: None,
         });
     }
-    if seen_notext && seen_char {
-        out.push(Diagnostic {
-            line_index,
-            column: 1,
-            severity: Severity::Warning,
-            code: "W_CONFLICT_MODS",
-            target: DiagnosticTarget::Effect,
-            message_en: "Conflicting modifiers: `notext` with `char` discards character text."
-                .to_owned(),
-            message_vi: "Xung đột tham số: `notext` kết hợp `char` sẽ bỏ nội dung ký tự."
-                .to_owned(),
-            fix: None,
-        });
+}
+
+/// Advances `i` past a Lua string literal starting at `bytes[i]` (`'`, `"`, or `[[...]]`).
+/// Returns the new index after the closing delimiter, or `bytes.len()` if unclosed.
+#[inline]
+fn skip_lua_string(bytes: &[u8], mut i: usize) -> usize {
+    let len = bytes.len();
+    if i >= len {
+        return i;
+    }
+    match bytes[i] {
+        b'\'' | b'"' => {
+            let q = bytes[i];
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(len);
+                    continue;
+                }
+                if bytes[i] == q {
+                    return i + 1;
+                }
+                i += 1;
+            }
+            len
+        }
+        b'[' if i + 1 < len && (bytes[i + 1] == b'[' || bytes[i + 1] == b'=') => {
+            let mut eqs = 0usize;
+            let mut j = i + 1;
+            while j < len && bytes[j] == b'=' {
+                eqs += 1;
+                j += 1;
+            }
+            if j < len && bytes[j] == b'[' {
+                i = j + 1;
+                while i < len {
+                    if bytes[i] == b']' {
+                        let mut k = i + 1;
+                        let mut close_eqs = 0usize;
+                        while k < len && bytes[k] == b'=' && close_eqs < eqs {
+                            close_eqs += 1;
+                            k += 1;
+                        }
+                        if close_eqs == eqs && k < len && bytes[k] == b']' {
+                            return k + 1;
+                        }
+                    }
+                    i += 1;
+                }
+                len
+            } else {
+                i + 1
+            }
+        }
+        _ => i + 1,
     }
 }
 
+/// Fused single-pass scanner for `{...}` override blocks, `!expr!` inline Lua expressions,
+/// and `$var` inline variables.
 #[allow(clippy::too_many_lines)]
 fn lint_template_text(
     line_index: usize,
@@ -614,17 +750,58 @@ fn lint_template_text(
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
-
-    // 1. Check balanced `{` `}` and lint each override block.
     let mut open_brace: Option<usize> = None;
-    let mut in_bang = false;
+    let mut bang_start: Option<usize> = None;
+    let mut var_buf = [0u8; 32];
+
     while i < len {
+        if let Some(b_start) = bang_start {
+            // Inside `!expr!`: respect Lua string literals so `!` inside quotes doesn't close it.
+            match bytes[i] {
+                b'!' => {
+                    let expr = &text[b_start + 1..i];
+                    if expr.trim().is_empty() {
+                        out.push(Diagnostic {
+                            line_index,
+                            column: b_start + 1,
+                            severity: Severity::Warning,
+                            code: "W_EMPTY_INLINE_LUA",
+                            target: DiagnosticTarget::Text,
+                            message_en: "Empty `!!` inline Lua expression.".to_owned(),
+                            message_vi: "Biểu thức Lua nội tuyến `!!` rỗng.".to_owned(),
+                            fix: None,
+                        });
+                    } else {
+                        lint_lua_code(
+                            line_index,
+                            expr,
+                            b_start + 1,
+                            true,
+                            false,
+                            user_defined,
+                            out,
+                        );
+                    }
+                    bang_start = None;
+                    i += 1;
+                }
+                b'\'' | b'"' => {
+                    i = skip_lua_string(bytes, i);
+                }
+                b'[' if i + 1 < len && (bytes[i + 1] == b'[' || bytes[i + 1] == b'=') => {
+                    i = skip_lua_string(bytes, i);
+                }
+                _ => i += 1,
+            }
+            continue;
+        }
+
         match bytes[i] {
             b'!' => {
-                in_bang = !in_bang;
+                bang_start = Some(i);
                 i += 1;
             }
-            b'{' if !in_bang => {
+            b'{' => {
                 if let Some(prev) = open_brace {
                     out.push(Diagnostic {
                         line_index,
@@ -646,7 +823,7 @@ fn lint_template_text(
                 open_brace = Some(i);
                 i += 1;
             }
-            b'}' if !in_bang => {
+            b'}' => {
                 if let Some(start) = open_brace.take() {
                     let inner = &text[start + 1..i];
                     if inner.trim().is_empty() {
@@ -661,7 +838,7 @@ fn lint_template_text(
                             fix: None,
                         });
                     } else {
-                        lint_override_block(line_index, inner, start + 1, out);
+                        lint_override_block(line_index, inner, start + 1, 0, out);
                     }
                 } else {
                     out.push(Diagnostic {
@@ -677,9 +854,60 @@ fn lint_template_text(
                 }
                 i += 1;
             }
+            b'$' => {
+                let var_start = i + 1;
+                let mut var_end = var_start;
+                while var_end < len
+                    && (bytes[var_end].is_ascii_alphanumeric() || bytes[var_end] == b'_')
+                {
+                    var_end += 1;
+                }
+                if var_end > var_start {
+                    let name = &text[var_start..var_end];
+                    let lower_opt = ascii_lower_stack(name, &mut var_buf);
+                    let is_known =
+                        lower_opt.is_some_and(|l| KNOWN_INLINE_VARS.binary_search(&l).is_ok());
+                    if !is_known {
+                        let owned_lower;
+                        let query = if let Some(l) = lower_opt {
+                            l
+                        } else {
+                            owned_lower = name.to_ascii_lowercase();
+                            owned_lower.as_str()
+                        };
+                        let suggestion = closest_match(query, KNOWN_INLINE_VARS, 2);
+                        let sug_en = suggestion
+                            .map_or_else(String::new, |s| format!(" (did you mean `${s}`?)"));
+                        let sug_vi =
+                            suggestion.map_or_else(String::new, |s| format!(" (ý bạn là `${s}`?)"));
+                        out.push(Diagnostic {
+                            line_index,
+                            column: i + 1,
+                            severity: Severity::Warning,
+                            code: "W_UNKNOWN_VAR",
+                            target: DiagnosticTarget::Text,
+                            message_en: format!(
+                                "Unknown template inline variable `${name}`{sug_en}"
+                            ),
+                            message_vi: format!("Biến template không xác định `${name}`{sug_vi}"),
+                            fix: suggestion.map(|s| SuggestedFix {
+                                target: DiagnosticTarget::Text,
+                                start: var_start,
+                                end: var_end,
+                                replacement: s.to_owned(),
+                                is_safe: false,
+                            }),
+                        });
+                    }
+                    i = var_end;
+                } else {
+                    i += 1;
+                }
+            }
             _ => i += 1,
         }
     }
+
     if let Some(start) = open_brace {
         out.push(Diagnostic {
             line_index,
@@ -689,7 +917,7 @@ fn lint_template_text(
             target: DiagnosticTarget::Text,
             message_en: "Unclosed `{` override block at end of line.".to_owned(),
             message_vi: "Thiếu dấu đóng `}` ở cuối dòng.".to_owned(),
-            fix: (!in_bang).then(|| SuggestedFix {
+            fix: bang_start.is_none().then(|| SuggestedFix {
                 target: DiagnosticTarget::Text,
                 start: len,
                 end: len,
@@ -697,32 +925,6 @@ fn lint_template_text(
                 is_safe: true,
             }),
         });
-    }
-
-    // 2. Check `!expr!` inline Lua expressions (balance + real Lua 5.1 parse).
-    let mut bang_start: Option<usize> = None;
-    for (pos, &b) in bytes.iter().enumerate() {
-        if b == b'!' {
-            if let Some(start) = bang_start.take() {
-                let expr = &text[start + 1..pos];
-                if expr.trim().is_empty() {
-                    out.push(Diagnostic {
-                        line_index,
-                        column: start + 1,
-                        severity: Severity::Warning,
-                        code: "W_EMPTY_INLINE_LUA",
-                        target: DiagnosticTarget::Text,
-                        message_en: "Empty `!!` inline Lua expression.".to_owned(),
-                        message_vi: "Biểu thức Lua nội tuyến `!!` rỗng.".to_owned(),
-                        fix: None,
-                    });
-                } else {
-                    lint_lua_code(line_index, expr, start + 1, true, user_defined, out);
-                }
-            } else {
-                bang_start = Some(pos);
-            }
-        }
     }
     if let Some(start) = bang_start {
         out.push(Diagnostic {
@@ -736,56 +938,6 @@ fn lint_template_text(
             fix: None,
         });
     }
-
-    // 3. Check `$var` inline variables outside `!expr!`.
-    let mut in_expr = false;
-    let mut p = 0usize;
-    while p < len {
-        if bytes[p] == b'!' {
-            in_expr = !in_expr;
-            p += 1;
-            continue;
-        }
-        if !in_expr && bytes[p] == b'$' {
-            let var_start = p + 1;
-            let mut var_end = var_start;
-            while var_end < len
-                && (bytes[var_end].is_ascii_alphanumeric() || bytes[var_end] == b'_')
-            {
-                var_end += 1;
-            }
-            if var_end > var_start {
-                let name = &text[var_start..var_end];
-                let lower = name.to_ascii_lowercase();
-                if !KNOWN_INLINE_VARS.contains(&lower.as_str()) {
-                    let suggestion = closest_match(&lower, KNOWN_INLINE_VARS, 2);
-                    let sug_en =
-                        suggestion.map_or_else(String::new, |s| format!(" (did you mean `${s}`?)"));
-                    let sug_vi =
-                        suggestion.map_or_else(String::new, |s| format!(" (ý bạn là `${s}`?)"));
-                    out.push(Diagnostic {
-                        line_index,
-                        column: p + 1,
-                        severity: Severity::Warning,
-                        code: "W_UNKNOWN_VAR",
-                        target: DiagnosticTarget::Text,
-                        message_en: format!("Unknown template inline variable `${name}`{sug_en}"),
-                        message_vi: format!("Biến template không xác định `${name}`{sug_vi}"),
-                        fix: suggestion.map(|s| SuggestedFix {
-                            target: DiagnosticTarget::Text,
-                            start: var_start,
-                            end: var_end,
-                            replacement: s.to_owned(),
-                            is_safe: false,
-                        }),
-                    });
-                }
-                p = var_end;
-                continue;
-            }
-        }
-        p += 1;
-    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -793,84 +945,250 @@ fn lint_override_block(
     line_index: usize,
     inner: &str,
     base_offset: usize,
+    depth: u8,
     out: &mut Vec<Diagnostic>,
 ) {
     let bytes = inner.as_bytes();
     let len = bytes.len();
 
     // Check missing backslash directly after `{` (e.g. `{fs20}` or `{blur2}`).
-    let trimmed_start = bytes
-        .iter()
-        .position(|b| !b.is_ascii_whitespace())
-        .unwrap_or(len);
-    if trimmed_start < len && bytes[trimmed_start] != b'\\' && bytes[trimmed_start] != b'!' {
-        let rest = &inner[trimmed_start..];
-        if let Some(tag_name) = match_known_tag_prefix(rest) {
-            let after_tag = &rest[tag_name.len()..];
-            if after_tag.starts_with(|c: char| {
-                c.is_ascii_digit() || c == '(' || c == '-' || c == '&' || c == '$' || c == '!'
-            }) {
-                out.push(Diagnostic {
-                    line_index,
-                    column: base_offset + trimmed_start + 1,
-                    severity: Severity::Error,
-                    code: "E_MISSING_BACKSLASH",
-                    target: DiagnosticTarget::Text,
-                    message_en: format!("Missing `\\` before tag `{tag_name}`."),
-                    message_vi: format!("Thiếu dấu `\\` trước thẻ `{tag_name}`."),
-                    fix: Some(SuggestedFix {
+    // Skip single-letter ambiguous tags (`a`, `k`, `K`, etc.) so ASS comments like `{a1}` or
+    // `{k1}` are never corrupted by `fix_all_safe`.
+    if depth == 0 {
+        let trimmed_start = bytes
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .unwrap_or(len);
+        if trimmed_start < len && bytes[trimmed_start] != b'\\' && bytes[trimmed_start] != b'!' {
+            let rest = &inner[trimmed_start..];
+            if let Some(tag_name) = match_known_tag_prefix(rest)
+                && tag_name.len() >= 2
+            {
+                let after_tag = &rest[tag_name.len()..];
+                if after_tag.starts_with(|c: char| {
+                    c.is_ascii_digit() || c == '(' || c == '-' || c == '&' || c == '$' || c == '!'
+                }) {
+                    out.push(Diagnostic {
+                        line_index,
+                        column: base_offset + trimmed_start + 1,
+                        severity: Severity::Error,
+                        code: "E_MISSING_BACKSLASH",
                         target: DiagnosticTarget::Text,
-                        start: base_offset + trimmed_start,
-                        end: base_offset + trimmed_start,
-                        replacement: "\\".to_owned(),
-                        is_safe: true,
-                    }),
-                });
+                        message_en: format!("Missing `\\` before tag `{tag_name}`."),
+                        message_vi: format!("Thiếu dấu `\\` trước thẻ `{tag_name}`."),
+                        fix: Some(SuggestedFix {
+                            target: DiagnosticTarget::Text,
+                            start: base_offset + trimmed_start,
+                            end: base_offset + trimmed_start,
+                            replacement: "\\".to_owned(),
+                            is_safe: true,
+                        }),
+                    });
+                }
             }
         }
     }
 
-    // Check paren balance inside the override block (ignoring `!expr!`).
+    // Fused single pass for paren balance + `\` tag walking (respecting `!expr!` strings).
     let mut paren_depth = 0i32;
     let mut last_open_paren = 0usize;
+    let mut i = 0usize;
     let mut in_bang = false;
-    for (idx, &b) in bytes.iter().enumerate() {
-        if b == b'!' {
-            in_bang = !in_bang;
-            continue;
-        }
+
+    while i < len {
+        let b = bytes[i];
         if in_bang {
+            if b == b'!' {
+                in_bang = false;
+                i += 1;
+            } else if b == b'\''
+                || b == b'"'
+                || (b == b'[' && i + 1 < len && (bytes[i + 1] == b'[' || bytes[i + 1] == b'='))
+            {
+                i = skip_lua_string(bytes, i);
+            } else {
+                i += 1;
+            }
             continue;
         }
-        if b == b'(' {
-            if paren_depth == 0 {
-                last_open_paren = idx;
+        match b {
+            b'!' => {
+                in_bang = true;
+                i += 1;
             }
-            paren_depth += 1;
-        } else if b == b')' {
-            if paren_depth == 0 {
-                out.push(Diagnostic {
-                    line_index,
-                    column: base_offset + idx + 1,
-                    severity: Severity::Error,
-                    code: "E_UNBALANCED_PAREN",
-                    target: DiagnosticTarget::Text,
-                    message_en: "Stray closing `)` inside override block.".to_owned(),
-                    message_vi: "Dư dấu đóng `)` trong khối thẻ override.".to_owned(),
-                    fix: None,
-                });
-            } else {
-                paren_depth -= 1;
+            b'(' => {
+                if paren_depth == 0 {
+                    last_open_paren = i;
+                }
+                paren_depth += 1;
+                i += 1;
             }
+            b')' => {
+                if paren_depth == 0 {
+                    out.push(Diagnostic {
+                        line_index,
+                        column: base_offset + i + 1,
+                        severity: Severity::Error,
+                        code: "E_UNBALANCED_PAREN",
+                        target: DiagnosticTarget::Text,
+                        message_en: "Stray closing `)` inside override block.".to_owned(),
+                        message_vi: "Dư dấu đóng `)` trong khối thẻ override.".to_owned(),
+                        fix: None,
+                    });
+                } else {
+                    paren_depth -= 1;
+                }
+                i += 1;
+            }
+            b'\\' => {
+                if i + 1 < len && bytes[i + 1] == b'\\' {
+                    out.push(Diagnostic {
+                        line_index,
+                        column: base_offset + i + 1,
+                        severity: Severity::Error,
+                        code: "E_DOUBLE_BACKSLASH",
+                        target: DiagnosticTarget::Text,
+                        message_en: "Doubled backslash `\\\\` before override tag.".to_owned(),
+                        message_vi: "Dư dấu gạch chéo ngược kép `\\\\` trước thẻ.".to_owned(),
+                        fix: Some(SuggestedFix {
+                            target: DiagnosticTarget::Text,
+                            start: base_offset + i,
+                            end: base_offset + i + 2,
+                            replacement: "\\".to_owned(),
+                            is_safe: true,
+                        }),
+                    });
+                    i += 2;
+                    continue;
+                }
+                let tag_start = i + 1;
+                let rest = &inner[tag_start..];
+                if let Some(tag) = match_known_tag_prefix(rest) {
+                    let arg_start = tag_start + tag.len();
+                    let arg_end = find_tag_arg_end(inner, arg_start);
+                    let arg = &inner[arg_start..arg_end];
+                    // Update paren_depth for any parens inside `arg` before jumping to `arg_end`.
+                    let mut k = arg_start;
+                    let mut arg_bang = false;
+                    while k < arg_end {
+                        if arg_bang {
+                            if bytes[k] == b'!' {
+                                arg_bang = false;
+                            } else if bytes[k] == b'\'' || bytes[k] == b'"' {
+                                k = skip_lua_string(bytes, k);
+                                continue;
+                            }
+                            k += 1;
+                            continue;
+                        }
+                        match bytes[k] {
+                            b'!' => arg_bang = true,
+                            b'(' => {
+                                if paren_depth == 0 {
+                                    last_open_paren = k;
+                                }
+                                paren_depth += 1;
+                            }
+                            b')' => {
+                                if paren_depth == 0 {
+                                    out.push(Diagnostic {
+                                        line_index,
+                                        column: base_offset + k + 1,
+                                        severity: Severity::Error,
+                                        code: "E_UNBALANCED_PAREN",
+                                        target: DiagnosticTarget::Text,
+                                        message_en: "Stray closing `)` inside override block."
+                                            .to_owned(),
+                                        message_vi: "Dư dấu đóng `)` trong khối thẻ override."
+                                            .to_owned(),
+                                        fix: None,
+                                    });
+                                } else {
+                                    paren_depth -= 1;
+                                }
+                            }
+                            _ => {}
+                        }
+                        k += 1;
+                    }
+                    lint_known_tag_args(line_index, tag, arg, base_offset + arg_start, depth, out);
+                    i = arg_end;
+                } else {
+                    let mut end = tag_start;
+                    while end < len && bytes[end].is_ascii_alphabetic() {
+                        end += 1;
+                    }
+                    if end > tag_start {
+                        let unknown = &inner[tag_start..end];
+                        let suggestion = closest_match(unknown, KNOWN_ASS_TAGS, 2);
+                        let sug_en = suggestion
+                            .map_or_else(String::new, |s| format!(" (did you mean `\\{s}`?)"));
+                        let sug_vi = suggestion
+                            .map_or_else(String::new, |s| format!(" (ý bạn là `\\{s}`?)"));
+                        out.push(Diagnostic {
+                            line_index,
+                            column: base_offset + i + 1,
+                            severity: Severity::Warning,
+                            code: "W_UNKNOWN_TAG",
+                            target: DiagnosticTarget::Text,
+                            message_en: format!("Unknown ASS tag `\\{unknown}`{sug_en}"),
+                            message_vi: format!("Thẻ ASS không xác định `\\{unknown}`{sug_vi}"),
+                            fix: suggestion.map(|s| SuggestedFix {
+                                target: DiagnosticTarget::Text,
+                                start: base_offset + tag_start,
+                                end: base_offset + end,
+                                replacement: s.to_owned(),
+                                is_safe: false,
+                            }),
+                        });
+                        i = end;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            _ => i += 1,
         }
     }
+
     if paren_depth > 0 {
-        let safe_fix = (paren_depth == 1).then(|| SuggestedFix {
-            target: DiagnosticTarget::Text,
-            start: base_offset + len,
-            end: base_offset + len,
-            replacement: ")".to_owned(),
-            is_safe: true,
+        let safe_fix = (paren_depth == 1).then(|| {
+            // Place `)` right before the next `\` after `last_open_paren` (outside `!expr!`)
+            // so `{\pos(100,200\blur2}` becomes `{\pos(100,200)\blur2}` instead of swallowing `\blur2`.
+            let mut insert_pos = len;
+            let mut scan = last_open_paren + 1;
+            let mut scan_bang = false;
+            while scan < len {
+                if scan_bang {
+                    if bytes[scan] == b'!' {
+                        scan_bang = false;
+                    } else if bytes[scan] == b'\'' || bytes[scan] == b'"' {
+                        scan = skip_lua_string(bytes, scan);
+                        continue;
+                    }
+                    scan += 1;
+                    continue;
+                }
+                if bytes[scan] == b'!' {
+                    scan_bang = true;
+                } else if bytes[scan] == b'\\' {
+                    insert_pos = scan;
+                    while insert_pos > last_open_paren + 1
+                        && bytes[insert_pos - 1].is_ascii_whitespace()
+                    {
+                        insert_pos -= 1;
+                    }
+                    break;
+                }
+                scan += 1;
+            }
+            SuggestedFix {
+                target: DiagnosticTarget::Text,
+                start: base_offset + insert_pos,
+                end: base_offset + insert_pos,
+                replacement: ")".to_owned(),
+                is_safe: true,
+            }
         });
         out.push(Diagnostic {
             line_index,
@@ -883,84 +1201,6 @@ fn lint_override_block(
             fix: safe_fix,
         });
     }
-
-    // Walk backslash-prefixed tags outside `!expr!`.
-    let mut i = 0usize;
-    let mut in_expr = false;
-    while i < len {
-        if bytes[i] == b'!' {
-            in_expr = !in_expr;
-            i += 1;
-            continue;
-        }
-        if in_expr || bytes[i] != b'\\' {
-            i += 1;
-            continue;
-        }
-        // Doubled backslash `\\`
-        if i + 1 < len && bytes[i + 1] == b'\\' {
-            out.push(Diagnostic {
-                line_index,
-                column: base_offset + i + 1,
-                severity: Severity::Error,
-                code: "E_DOUBLE_BACKSLASH",
-                target: DiagnosticTarget::Text,
-                message_en: "Doubled backslash `\\\\` before override tag.".to_owned(),
-                message_vi: "Dư dấu gạch chéo ngược kép `\\\\` trước thẻ.".to_owned(),
-                fix: Some(SuggestedFix {
-                    target: DiagnosticTarget::Text,
-                    start: base_offset + i,
-                    end: base_offset + i + 2,
-                    replacement: "\\".to_owned(),
-                    is_safe: true,
-                }),
-            });
-            i += 2;
-            continue;
-        }
-        let tag_start = i + 1;
-        let rest = &inner[tag_start..];
-        if let Some(tag) = match_known_tag_prefix(rest) {
-            let arg_start = tag_start + tag.len();
-            let arg_end = find_tag_arg_end(inner, arg_start);
-            let arg = &inner[arg_start..arg_end];
-            lint_known_tag_args(line_index, tag, arg, base_offset + arg_start, out);
-            i = arg_end;
-        } else {
-            // Read identifier letters for unknown tag diagnostic.
-            let mut end = tag_start;
-            while end < len && bytes[end].is_ascii_alphabetic() {
-                end += 1;
-            }
-            if end > tag_start {
-                let unknown = &inner[tag_start..end];
-                let suggestion = closest_match(unknown, KNOWN_ASS_TAGS, 2);
-                let sug_en =
-                    suggestion.map_or_else(String::new, |s| format!(" (did you mean `\\{s}`?)"));
-                let sug_vi =
-                    suggestion.map_or_else(String::new, |s| format!(" (ý bạn là `\\{s}`?)"));
-                out.push(Diagnostic {
-                    line_index,
-                    column: base_offset + i + 1,
-                    severity: Severity::Warning,
-                    code: "W_UNKNOWN_TAG",
-                    target: DiagnosticTarget::Text,
-                    message_en: format!("Unknown ASS tag `\\{unknown}`{sug_en}"),
-                    message_vi: format!("Thẻ ASS không xác định `\\{unknown}`{sug_vi}"),
-                    fix: suggestion.map(|s| SuggestedFix {
-                        target: DiagnosticTarget::Text,
-                        start: base_offset + tag_start,
-                        end: base_offset + end,
-                        replacement: s.to_owned(),
-                        is_safe: false,
-                    }),
-                });
-                i = end;
-            } else {
-                i += 1;
-            }
-        }
-    }
 }
 
 fn find_tag_arg_end(inner: &str, start: usize) -> usize {
@@ -970,11 +1210,21 @@ fn find_tag_arg_end(inner: &str, start: usize) -> usize {
     let mut paren = 0i32;
     let mut in_bang = false;
     while i < len {
+        if in_bang {
+            if bytes[i] == b'!' {
+                in_bang = false;
+            } else if bytes[i] == b'\'' || bytes[i] == b'"' {
+                i = skip_lua_string(bytes, i);
+                continue;
+            }
+            i += 1;
+            continue;
+        }
         match bytes[i] {
-            b'!' => in_bang = !in_bang,
-            b'(' if !in_bang => paren += 1,
-            b')' if !in_bang => paren = (paren - 1).max(0),
-            b'\\' if !in_bang && paren == 0 => break,
+            b'!' => in_bang = true,
+            b'(' => paren += 1,
+            b')' => paren = (paren - 1).max(0),
+            b'\\' if paren == 0 => break,
             _ => {}
         }
         i += 1;
@@ -988,9 +1238,9 @@ fn lint_known_tag_args(
     tag: &str,
     arg: &str,
     arg_offset: usize,
+    depth: u8,
     out: &mut Vec<Diagnostic>,
 ) {
-    // 1. Comma instead of dot in single numeric tag args (e.g. `\fs20,5`, `\blur1,5`).
     if matches!(
         tag,
         "fs" | "fscx"
@@ -1057,7 +1307,6 @@ fn lint_known_tag_args(
         return;
     }
 
-    // 2. Parenthesized multi-arg tags: \pos, \org, \move, \fad, \fade, \t, \clip, \iclip.
     if !matches!(
         tag,
         "pos" | "org" | "move" | "fad" | "fade" | "t" | "clip" | "iclip"
@@ -1066,15 +1315,18 @@ fn lint_known_tag_args(
     }
     let trimmed = arg.trim();
     if !(trimmed.starts_with('(') && trimmed.ends_with(')')) {
-        return; // Unbalanced parens already reported above
+        return;
     }
+    let lead_ws = arg.len() - arg.trim_start().len();
     let inner = &trimmed[1..trimmed.len() - 1];
-    let parts = split_top_level_commas(inner);
+    let inner_offset = arg_offset + lead_ws + 1;
+    let parts_enum = split_top_level_commas(inner);
+    let parts = parts_enum.as_slice();
 
     match tag {
         "pos" | "org" | "fad" => {
             if parts.len() == 2 {
-                check_numeric_tuple(line_index, tag, &parts, arg_offset, out);
+                check_numeric_tuple(line_index, tag, parts, arg_offset, out);
             } else {
                 out.push(Diagnostic {
                     line_index,
@@ -1107,12 +1359,12 @@ fn lint_known_tag_args(
                     fix: None,
                 });
             } else {
-                check_numeric_tuple(line_index, tag, &parts, arg_offset, out);
+                check_numeric_tuple(line_index, tag, parts, arg_offset, out);
             }
         }
         "fade" => {
             if parts.len() == 7 {
-                check_numeric_tuple(line_index, tag, &parts, arg_offset, out);
+                check_numeric_tuple(line_index, tag, parts, arg_offset, out);
             } else {
                 out.push(Diagnostic {
                     line_index,
@@ -1127,7 +1379,36 @@ fn lint_known_tag_args(
             }
         }
         "t" => {
-            if parts.is_empty() || parts.len() > 4 {
+            if let Some(bs_pos) = inner.find('\\') {
+                let prefix = &inner[..bs_pos];
+                let prefix_commas = prefix.bytes().filter(|&b| b == b',').count();
+                if prefix_commas > 3 {
+                    out.push(Diagnostic {
+                        line_index,
+                        column: arg_offset + 1,
+                        severity: Severity::Error,
+                        code: "E_TAG_ARG_COUNT",
+                        target: DiagnosticTarget::Text,
+                        message_en: format!(
+                            "`\\t` expects 1 to 4 arguments, found {}.",
+                            prefix_commas + 1
+                        ),
+                        message_vi: format!(
+                            "`\\t` cần từ 1 đến 4 tham số, hiện có {}.",
+                            prefix_commas + 1
+                        ),
+                        fix: None,
+                    });
+                } else if depth < 2 {
+                    lint_override_block(
+                        line_index,
+                        &inner[bs_pos..],
+                        inner_offset + bs_pos,
+                        depth + 1,
+                        out,
+                    );
+                }
+            } else if parts.is_empty() || parts.len() > 4 {
                 out.push(Diagnostic {
                     line_index,
                     column: arg_offset + 1,
@@ -1138,8 +1419,7 @@ fn lint_known_tag_args(
                     message_vi: format!("`\\t` cần từ 1 đến 4 tham số, hiện có {}.", parts.len()),
                     fix: None,
                 });
-            } else if let Some(last) = parts.last()
-                && !last.contains('\\')
+            } else if let Some(&last) = parts.last()
                 && !last.contains('!')
                 && !last.contains('$')
             {
@@ -1157,9 +1437,8 @@ fn lint_known_tag_args(
             }
         }
         "clip" | "iclip" => {
-            // Valid: 4 numbers (rect clip), 1 vector drawing, or (scale, vector drawing) = 2 args.
             if parts.len() == 4 {
-                check_numeric_tuple(line_index, tag, &parts, arg_offset, out);
+                check_numeric_tuple(line_index, tag, parts, arg_offset, out);
             } else if parts.len() != 1 && parts.len() != 2 {
                 out.push(Diagnostic {
                     line_index,
@@ -1193,7 +1472,7 @@ fn check_numeric_tuple(
     for p in parts {
         let t = p.trim();
         if t.contains('$') || t.contains('!') {
-            continue; // dynamic template expression
+            continue;
         }
         if t.parse::<f64>().is_err() {
             out.push(Diagnostic {
@@ -1210,33 +1489,93 @@ fn check_numeric_tuple(
     }
 }
 
-fn split_top_level_commas(s: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
+enum SmallParts<'a> {
+    Stack([&'a str; 8], usize),
+    Heap(Vec<&'a str>),
+}
+
+impl<'a> SmallParts<'a> {
+    #[inline]
+    fn as_slice(&self) -> &[&'a str] {
+        match self {
+            Self::Stack(arr, len) => &arr[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+fn split_top_level_commas(s: &str) -> SmallParts<'_> {
+    fn push_part<'a>(
+        part: &'a str,
+        stack: &mut [&'a str; 8],
+        stack_len: &mut usize,
+        heap: &mut Option<Vec<&'a str>>,
+    ) {
+        if let Some(v) = heap {
+            v.push(part);
+        } else if *stack_len < 8 {
+            stack[*stack_len] = part;
+            *stack_len += 1;
+        } else {
+            let mut v = Vec::with_capacity(12);
+            v.extend_from_slice(stack);
+            v.push(part);
+            *heap = Some(v);
+        }
+    }
+
+    let mut stack = [""; 8];
+    let mut stack_len = 0usize;
+    let mut heap: Option<Vec<&str>> = None;
     let bytes = s.as_bytes();
     let mut start = 0usize;
     let mut paren = 0i32;
     let mut in_bang = false;
+
     for (i, &b) in bytes.iter().enumerate() {
         match b {
             b'!' => in_bang = !in_bang,
             b'(' if !in_bang => paren += 1,
             b')' if !in_bang => paren = (paren - 1).max(0),
             b',' if !in_bang && paren == 0 => {
-                parts.push(&s[start..i]);
+                push_part(&s[start..i], &mut stack, &mut stack_len, &mut heap);
                 start = i + 1;
             }
             _ => {}
         }
     }
-    if !s.is_empty() || !parts.is_empty() {
-        parts.push(&s[start..]);
+    if !s.is_empty() || stack_len > 0 || heap.is_some() {
+        push_part(&s[start..], &mut stack, &mut stack_len, &mut heap);
     }
-    parts
+    match heap {
+        Some(v) => SmallParts::Heap(v),
+        None => SmallParts::Stack(stack, stack_len),
+    }
 }
 
 // ===========================================================================
 // Lua 5.1 / `LuaJIT` syntax & semantic checker (via `full_moon`)
 // ===========================================================================
+
+/// Advances past a Lua comment (`--...` or `--[[...]]`) starting at `bytes[i] == b'-'`.
+#[inline]
+fn skip_lua_comment(bytes: &[u8], i: usize) -> usize {
+    let len = bytes.len();
+    if i + 1 >= len || bytes[i] != b'-' || bytes[i + 1] != b'-' {
+        return i + 1;
+    }
+    if i + 2 < len && bytes[i + 2] == b'[' {
+        let after = skip_lua_string(bytes, i + 2);
+        if after > i + 3 {
+            return after;
+        }
+    }
+    let mut k = i + 2;
+    while k < len && bytes[k] != b'\n' {
+        k += 1;
+    }
+    k
+}
 
 #[allow(clippy::too_many_lines)]
 fn lint_lua_code(
@@ -1244,30 +1583,40 @@ fn lint_lua_code(
     code: &str,
     base_offset: usize,
     is_inline_expr: bool,
+    skip_full_moon: bool,
     user_defined: &HashSet<&str>,
     out: &mut Vec<Diagnostic>,
 ) {
-    // 1. Detect C-style operators (`!=`, `&&`, `||`) outside string literals -> safe auto-fix!
-    let mut found_c_op = false;
+    // 1. Detect C-style operators (`!=`, `&&`, `||`) outside string literals & comments,
+    //    plus top-level `local` (including mid-line `; local x = 1`) in `code` lines.
     let bytes = code.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
-    let mut in_quote: u8 = 0;
+    let mut block_depth = 0usize;
+    let mut at_stmt_start = true;
+
     while i < len {
         let b = bytes[i];
-        if in_quote != 0 {
-            if b == b'\\' && i + 1 < len {
-                i += 2;
-                continue;
-            }
-            if b == in_quote {
-                in_quote = 0;
-            }
+        if b == b'\'' || b == b'"' {
+            i = skip_lua_string(bytes, i);
+            at_stmt_start = false;
+            continue;
+        }
+        if b == b'[' && i + 1 < len && (bytes[i + 1] == b'[' || bytes[i + 1] == b'=') {
+            i = skip_lua_string(bytes, i);
+            at_stmt_start = false;
+            continue;
+        }
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i = skip_lua_comment(bytes, i);
+            continue;
+        }
+        if b == b';' || b == b'\n' {
+            at_stmt_start = true;
             i += 1;
             continue;
         }
-        if b == b'"' || b == b'\'' {
-            in_quote = b;
+        if b.is_ascii_whitespace() {
             i += 1;
             continue;
         }
@@ -1295,7 +1644,6 @@ fn lint_lua_code(
                 _ => ("", "", "", ""),
             };
             if !code_id.is_empty() {
-                found_c_op = true;
                 out.push(Diagnostic {
                     line_index,
                     column: base_offset + i + 1,
@@ -1312,44 +1660,61 @@ fn lint_lua_code(
                         is_safe: true,
                     }),
                 });
+                at_stmt_start = false;
                 i += 2;
                 continue;
             }
         }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let ident = &code[start..i];
+            if !is_inline_expr && block_depth == 0 && at_stmt_start && ident == "local" {
+                out.push(Diagnostic {
+                    line_index,
+                    column: base_offset + start + 1,
+                    severity: Severity::Warning,
+                    code: "W_LUA_TOP_LOCAL",
+                    target: DiagnosticTarget::Text,
+                    message_en: "`local` at top level of a `code` line is not visible to `template` lines.".to_owned(),
+                    message_vi: "Khai báo `local` ở đầu dòng `code` sẽ không dùng được trong các dòng `template`.".to_owned(),
+                    fix: None,
+                });
+            }
+            if matches!(ident, "function" | "if" | "do" | "for" | "while") {
+                block_depth += 1;
+            } else if ident == "end" {
+                block_depth = block_depth.saturating_sub(1);
+            }
+            at_stmt_start = false;
+            continue;
+        }
+        at_stmt_start = false;
         i += 1;
     }
 
-    // 2. Detect top-level `local` in `code` lines (not visible to `template` lines).
-    if !is_inline_expr {
-        let trimmed = code.trim_start();
-        if trimmed.starts_with("local ") || trimmed.starts_with("local\t") {
-            let col = code.len() - trimmed.len() + 1;
-            out.push(Diagnostic {
-                line_index,
-                column: base_offset + col,
-                severity: Severity::Warning,
-                code: "W_LUA_TOP_LOCAL",
-                target: DiagnosticTarget::Text,
-                message_en: "`local` at top level of a `code` line is not visible to `template` lines.".to_owned(),
-                message_vi: "Khai báo `local` ở đầu dòng `code` sẽ không dùng được trong các dòng `template`.".to_owned(),
-                fix: None,
-            });
-        }
-    }
-
-    // 3. Real Lua 5.1 syntax parse with `full_moon`.
-    if !found_c_op {
-        let wrapped = if is_inline_expr {
-            format!("return ({code})")
+    // 2. Real Lua 5.1 syntax parse with `full_moon` (never hidden when `found_c_op` is true).
+    if !skip_full_moon {
+        let parse_res = if is_inline_expr {
+            let wrapped = format!("return ({code})");
+            full_moon::parse(&wrapped).err()
         } else {
-            code.to_owned()
+            full_moon::parse(code).err()
         };
-        if let Err(errors) = full_moon::parse(&wrapped) {
+        if let Some(errors) = parse_res {
+            let prefix_len = if is_inline_expr { 8 } else { 0 };
             for err in errors.iter().take(2) {
                 let err_msg = err.to_string();
+                let raw_col = match err {
+                    full_moon::Error::AstError(ae) => ae.token().start_position().character(),
+                    full_moon::Error::TokenizerError(te) => te.position().character(),
+                };
+                let adj_col = raw_col.saturating_sub(prefix_len).max(1);
                 out.push(Diagnostic {
                     line_index,
-                    column: base_offset + 1,
+                    column: base_offset + adj_col,
                     severity: Severity::Error,
                     code: "E_LUA_SYNTAX",
                     target: DiagnosticTarget::Text,
@@ -1361,38 +1726,63 @@ fn lint_lua_code(
         }
     }
 
-    // 4. Flag calls to unknown global functions not in Lua 5.1 / kara-templater / user code.
+    // 3. Flag calls to unknown global functions not in Lua 5.1 / kara-templater / user code.
     check_unknown_lua_calls(line_index, code, base_offset, user_defined, out);
 }
 
 fn collect_defined_functions<'a>(code: &'a str, out: &mut HashSet<&'a str>) {
-    let mut rest = code;
-    while let Some(pos) = rest.find("function ") {
-        let after = rest[pos + 9..].trim_start();
-        let end = after
-            .bytes()
-            .position(|b| !(b.is_ascii_alphanumeric() || b == b'_'))
-            .unwrap_or(after.len());
-        if end > 0 {
-            out.insert(&after[..end]);
+    let bytes = code.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'\''
+            || b == b'"'
+            || (b == b'[' && i + 1 < len && (bytes[i + 1] == b'[' || bytes[i + 1] == b'='))
+        {
+            i = skip_lua_string(bytes, i);
+            continue;
         }
-        rest = &after[end..];
-    }
-    // Also detect simple global assignments `name = function(` or `name = ...`.
-    for stmt in code.split(';') {
-        let t = stmt.trim();
-        if let Some((lhs, _)) = t.split_once('=') {
-            let name = lhs.trim();
-            if !name.is_empty()
-                && !name.starts_with("local ")
-                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            {
-                out.insert(name);
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i = skip_lua_comment(bytes, i);
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
             }
+            let ident = &code[start..i];
+            if ident == "function" {
+                let mut k = i;
+                while k < len && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < len && (bytes[k].is_ascii_alphabetic() || bytes[k] == b'_') {
+                    let fn_start = k;
+                    while k < len && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_') {
+                        k += 1;
+                    }
+                    out.insert(&code[fn_start..k]);
+                    i = k;
+                }
+            } else {
+                // Check `ident = ...` (global or local closure assignment).
+                let mut k = i;
+                while k < len && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < len && bytes[k] == b'=' && (k + 1 >= len || bytes[k + 1] != b'=') {
+                    out.insert(ident);
+                }
+            }
+            continue;
         }
+        i += 1;
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn check_unknown_lua_calls(
     line_index: usize,
     code: &str,
@@ -1403,23 +1793,31 @@ fn check_unknown_lua_calls(
     let bytes = code.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
-    let mut in_quote: u8 = 0;
+    let mut local_names: Vec<&str> = Vec::new();
+    let mut after_local = false;
+    let mut in_params = false;
 
     while i < len {
         let b = bytes[i];
-        if in_quote != 0 {
-            if b == b'\\' && i + 1 < len {
-                i += 2;
-                continue;
-            }
-            if b == in_quote {
-                in_quote = 0;
-            }
+        if b == b'\''
+            || b == b'"'
+            || (b == b'[' && i + 1 < len && (bytes[i + 1] == b'[' || bytes[i + 1] == b'='))
+        {
+            i = skip_lua_string(bytes, i);
+            after_local = false;
+            continue;
+        }
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i = skip_lua_comment(bytes, i);
+            continue;
+        }
+        if b == b')' && in_params {
+            in_params = false;
             i += 1;
             continue;
         }
-        if b == b'"' || b == b'\'' {
-            in_quote = b;
+        if b == b';' || b == b'\n' || b == b'=' {
+            after_local = false;
             i += 1;
             continue;
         }
@@ -1429,15 +1827,44 @@ fn check_unknown_lua_calls(
                 i += 1;
             }
             let ident = &code[start..i];
-            // Skip member accesses `.foo(` or `:foo(` and `function foo(`.
+            if ident == "local" {
+                after_local = true;
+                continue;
+            }
+            if ident == "function" {
+                after_local = false;
+                // Skip optional function name and enter parameter list if `(` follows.
+                let mut k = i;
+                while k < len && bytes[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+                if k < len && (bytes[k].is_ascii_alphabetic() || bytes[k] == b'_') {
+                    let fn_start = k;
+                    while k < len && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_') {
+                        k += 1;
+                    }
+                    local_names.push(&code[fn_start..k]);
+                    while k < len && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                }
+                if k < len && bytes[k] == b'(' {
+                    in_params = true;
+                    i = k + 1;
+                }
+                continue;
+            }
+            if in_params || after_local {
+                local_names.push(ident);
+                continue;
+            }
+
+            // Skip member accesses `.foo(` or `:foo(`.
             let prev_non_ws = bytes[..start]
                 .iter()
                 .rposition(|c| !c.is_ascii_whitespace())
                 .map(|p| bytes[p]);
             if matches!(prev_non_ws, Some(b'.' | b':')) {
-                continue;
-            }
-            if code[..start].trim_end().ends_with("function") {
                 continue;
             }
             let next_non_ws = bytes[i..]
@@ -1451,6 +1878,7 @@ fn check_unknown_lua_calls(
                 )
                 && !KNOWN_LUA_GLOBALS.contains(&ident)
                 && !user_defined.contains(ident)
+                && !local_names.contains(&ident)
             {
                 let suggestion = closest_match(ident, KNOWN_LUA_GLOBALS, 2);
                 let sug_en =
@@ -1546,25 +1974,52 @@ fn lint_karaoke_line(line_index: usize, text: &str, out: &mut Vec<Diagnostic>) {
 }
 
 // ===========================================================================
-// Helpers: tag prefix matcher & bounded Levenshtein closest match
+// Helpers: first-byte dispatch tag matcher & bounded Levenshtein closest match
 // ===========================================================================
 
+#[inline]
 fn match_known_tag_prefix(s: &str) -> Option<&'static str> {
-    let mut best: Option<&'static str> = None;
-    for &tag in KNOWN_ASS_TAGS {
+    let first = *s.as_bytes().first()?;
+    let candidates: &[&'static str] = match first {
+        b'1' => &["1a", "1c"],
+        b'2' => &["2a", "2c"],
+        b'3' => &["3a", "3c"],
+        b'4' => &["4a", "4c"],
+        b'a' => &["alpha", "an", "a"],
+        b'b' => &["bord", "blur", "be", "b"],
+        b'c' => &["clip", "c"],
+        b'f' => &[
+            "fade", "fad", "fscx", "fscy", "fsp", "frx", "fry", "frz", "fr", "fax", "fay", "fn",
+            "fs", "fe",
+        ],
+        b'i' => &["iclip", "i"],
+        b'k' => &["kf", "ko", "kt", "k"],
+        b'K' => &["K"],
+        b'm' => &["move"],
+        b'o' => &["org"],
+        b'p' => &["pbo", "pos", "p"],
+        b'q' => &["q"],
+        b'r' => &["r"],
+        b's' => &["shad", "s"],
+        b't' => &["t"],
+        b'u' => &["u"],
+        b'x' => &["xbord", "xshad"],
+        b'y' => &["ybord", "yshad"],
+        _ => return None,
+    };
+
+    for &tag in candidates {
         if s.starts_with(tag) {
+            if tag == "fn" || tag == "r" {
+                return Some(tag);
+            }
             let next = s.as_bytes().get(tag.len()).copied();
-            // Ensure we don't match `\b` as prefix of `\blur` or `\f` as prefix of `\fad`.
-            let boundary_ok = match next {
-                None => true,
-                Some(b) => !b.is_ascii_alphabetic(),
-            };
-            if boundary_ok && best.is_none_or(|b| tag.len() > b.len()) {
-                best = Some(tag);
+            if next.is_none_or(|b| !b.is_ascii_alphabetic()) {
+                return Some(tag);
             }
         }
     }
-    best
+    None
 }
 
 /// Returns the unique closest match in `candidates` within Levenshtein distance `<= max_dist`.
@@ -1665,7 +2120,6 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     fn corpus_of_44_broken_templates_diagnostics_safe_fixes_and_idempotence() {
         let broken: &[(&str, &str, &str, &str)] = &[
-            // (kind, effect, text, expected_diag_code)
             (
                 "Comment",
                 "template syl",
@@ -1810,12 +2264,6 @@ mod tests {
             ("Comment", "code once notext", "x = 1", "W_CONFLICT_MODS"),
             (
                 "Comment",
-                "template char notext",
-                r"{\blur2}",
-                "W_CONFLICT_MODS",
-            ),
-            (
-                "Comment",
                 "code syl",
                 "if x != 0 then y = 1 end",
                 "E_LUA_C_NEQ",
@@ -1877,7 +2325,6 @@ mod tests {
             );
         }
 
-        // Apply safe fixes once, then verify idempotence (second fix_all_safe produces 0 fixes)
         let first = fix_all_safe(&script);
         assert!(
             first.fixed_lines >= 14,
@@ -1886,7 +2333,6 @@ mod tests {
         );
         first.command.apply(&mut script).expect("apply safe fixes");
 
-        // Non-template Dialogue karaoke line must NOT be touched by fix_all_safe
         let last_idx = broken.len() - 1;
         assert_eq!(
             script
@@ -1904,5 +2350,82 @@ mod tests {
             "fix_all_safe must be idempotent, second pass changed: {:?}",
             second.diffs
         );
+    }
+
+    #[test]
+    fn parity_fixes_fn_r_char_notext_lua_comments_paren_fix_and_loop_arg() {
+        // Valid cases that must produce 0 diagnostics:
+        // - \fnArial and \rDefault
+        // - template char notext
+        // - $resx, $resy, $margin_l
+        // - !expr! with "!" inside string literal
+        // - Lua -- comment with !=, [[ != ]], function\tmyfn, local closure & param call
+        let clean = script_from_events(&[
+            (
+                "Comment",
+                "code once",
+                "function\tmyfn(cb) return cb() end -- x != 1\nlocal s = [[a != b]]",
+            ),
+            (
+                "Comment",
+                "template char notext",
+                r#"{\fnArial\rDefault\pos($resx,$resy)\bord$margin_l}!"hi!"!"#,
+            ),
+            (
+                "Comment",
+                "template syl",
+                r"!myfn(function() return 1 end)!",
+            ),
+        ]);
+        let clean_diags = lint_script(&clean);
+        assert!(
+            clean_diags.is_empty(),
+            "expected 0 diagnostics, got: {clean_diags:#?}"
+        );
+
+        // Broken cases:
+        // - E_UNBALANCED_PAREN safe fix before `\blur2`
+        // - E_INVALID_MOD_ARG on `loop abc`
+        // - W_LUA_TOP_LOCAL on `x = 1; local y = 2`
+        // - E_COMMA_DECIMAL inside `\t(0,500,\blur1,5)`
+        // - ASS comment `{a1}` not flagged as E_MISSING_BACKSLASH
+        let mut dirty = script_from_events(&[
+            ("Comment", "template syl", r"{\pos(100,200\blur2}"),
+            ("Comment", "template syl loop abc", r"{\blur2}"),
+            ("Comment", "code syl", "x = 1; local y = 2"),
+            ("Comment", "template syl", r"{\t(0,500,\blur1,5)}"),
+            ("Comment", "template syl", r"{a1}{\blur2}"),
+        ]);
+        let diags = lint_script(&dirty);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.line_index == 0 && d.code == "E_UNBALANCED_PAREN")
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.line_index == 1 && d.code == "E_INVALID_MOD_ARG")
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.line_index == 2 && d.code == "W_LUA_TOP_LOCAL")
+        );
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.line_index == 3 && d.code == "E_COMMA_DECIMAL")
+        );
+        assert!(
+            !diags
+                .iter()
+                .any(|d| d.line_index == 4 && d.code == "E_MISSING_BACKSLASH")
+        );
+
+        let fixed = fix_all_safe(&dirty);
+        fixed.command.apply(&mut dirty).unwrap();
+        let after0 = dirty.events_section().unwrap().get_event(0).unwrap().text();
+        assert_eq!(after0, r"{\pos(100,200)\blur2}");
     }
 }

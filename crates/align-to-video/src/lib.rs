@@ -1,8 +1,9 @@
 //! Aegisub 3.5.1 "Align subtitle to video" flood-fill region detector (`src/dialog_align.cpp` /
 //! region bounding-box alignment to `\an1..=9` `\pos(x,y)`).
 //!
-//! Uses a fast scanline flood-fill over a 1-bit-per-pixel bitset (259 KB for 1080p, L2-resident)
-//! so 300×200 regions on 1080p RGBA frames finish well under 1 ms.
+//! Uses a Heckbert scanline span-stack flood fill over a 1-bit-per-pixel bitset with dirty-bbox
+//! clearing and bulk 64-bit word marking so 300×200 regions on 1080p RGBA frames finish well under
+//! 1 ms.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
@@ -32,6 +33,9 @@ pub enum AlignError {
         width: usize,
         height: usize,
     },
+    /// Seed pixel does not match `target_rgb` within tolerance.
+    #[error("seed pixel ({x}, {y}) does not match target colour")]
+    SeedMismatch { x: usize, y: usize },
     /// Invalid ASS alignment `\an` (expected `1..=9`).
     #[error("invalid alignment {0} (expected 1..=9)")]
     InvalidAlignment(u8),
@@ -105,7 +109,9 @@ pub struct AlignResult {
 #[derive(Debug, Default, Clone)]
 pub struct AlignScratch {
     visited_bits: Vec<u64>,
-    stack: Vec<(usize, usize)>,
+    stack: Vec<(usize, usize, usize, isize)>,
+    dirty_bbox: Option<(usize, usize, usize, usize)>,
+    dirty_width: usize,
 }
 
 impl AlignScratch {
@@ -120,7 +126,8 @@ impl AlignScratch {
 /// `\pos` in video and script coordinates.
 ///
 /// # Errors
-/// Returns [`AlignError`] if frame dimensions, stride, buffer size, seed, or alignment are invalid.
+/// Returns [`AlignError`] if frame dimensions, stride, buffer size, seed, or alignment are invalid,
+/// or if the seed pixel does not match `options.target_rgb`.
 #[allow(clippy::too_many_arguments)]
 pub fn align_to_video(
     rgba: &[u8],
@@ -148,6 +155,12 @@ pub fn align_to_video(
         options.max_pixels,
         scratch,
     )?;
+    if bbox.pixel_count == 0 {
+        return Err(AlignError::SeedMismatch {
+            x: seed_x,
+            y: seed_y,
+        });
+    }
 
     #[allow(clippy::cast_precision_loss)]
     let (x0, y0, x1, y1) = (
@@ -193,8 +206,8 @@ pub fn align_to_video(
     })
 }
 
-/// Strips existing `\pos(...)`, `\move(...)`, and optionally `\an<digits>` tags from an ASS
-/// override block body (the text between `{` and `}`).
+/// Strips existing `\pos(...)`, `\move(...)`, and optionally `\an<digits>` / `\a<digits>` tags
+/// from an ASS override block body (the text between `{` and `}`).
 fn strip_position_tags_from_block(block: &str, strip_an: bool) -> String {
     let bytes = block.as_bytes();
     let mut out = String::with_capacity(block.len());
@@ -222,12 +235,30 @@ fn strip_position_tags_from_block(block: &str, strip_an: bool) -> String {
             }
             i += 1;
         }
+        // If parens are unbalanced at end-of-block, fall back to stopping at the next `\`.
+        if parens > 0 {
+            let mut j = tag_start + 1;
+            while j < bytes.len() && bytes[j] != b'\\' {
+                j += 1;
+            }
+            i = j;
+        }
+
         let raw = &block[tag_start + 1..i];
-        let is_pos_or_move = raw.starts_with("pos(") || raw.starts_with("move(");
+        let is_pos_or_move = raw.find('(').is_some_and(|p| {
+            let name = raw[..p].trim();
+            name == "pos" || name == "move"
+        });
+        let trimmed = raw.trim();
         let is_an = strip_an
-            && raw
-                .strip_prefix("an")
-                .is_some_and(|rest| rest.is_empty() || rest.as_bytes()[0].is_ascii_digit());
+            && (trimmed.strip_prefix("an").is_some_and(|rest| {
+                let r = rest.trim_start();
+                r.is_empty() || r.as_bytes()[0].is_ascii_digit()
+            }) || trimmed.strip_prefix('a').is_some_and(|rest| {
+                let r = rest.trim_start();
+                r.is_empty() || r.as_bytes()[0].is_ascii_digit()
+            }));
+
         if !is_pos_or_move && !is_an {
             out.push_str(&block[tag_start..i]);
         }
@@ -236,7 +267,8 @@ fn strip_position_tags_from_block(block: &str, strip_an: bool) -> String {
 }
 
 /// Builds an atomic [`EditCommand::ModifyEventText`] applying `\pos(x,y)` (and `\an` if requested)
-/// to `event`, replacing any existing `\pos`, `\move`, or `\an` tags in the leading override block.
+/// to `event`, replacing any existing `\pos`, `\move`, `\an`, or `\a` tags across all override
+/// blocks. Returns `None` if `result.script_pos` is non-finite or the text would not change.
 #[must_use]
 pub fn build_align_edit_command(
     line_index: usize,
@@ -244,47 +276,68 @@ pub fn build_align_edit_command(
     result: AlignResult,
     set_an_tag: Option<u8>,
 ) -> Option<EditCommand> {
+    if !result.script_pos.0.is_finite() || !result.script_pos.1.is_finite() {
+        return None;
+    }
     let valid_an = set_an_tag.filter(|an| (1..=9).contains(an));
     let mut tag = String::with_capacity(32);
     if let Some(an) = valid_an {
         let _ = write!(tag, "\\an{an}");
     }
-    let sx = if result.script_pos.0.is_finite() {
-        if result.script_pos.0 == 0.0 {
-            0.0
-        } else {
-            result.script_pos.0
-        }
-    } else {
+    let sx = if result.script_pos.0 == 0.0 {
         0.0
+    } else {
+        result.script_pos.0
     };
-    let sy = if result.script_pos.1.is_finite() {
-        if result.script_pos.1 == 0.0 {
-            0.0
-        } else {
-            result.script_pos.1
-        }
-    } else {
+    let sy = if result.script_pos.1 == 0.0 {
         0.0
+    } else {
+        result.script_pos.1
     };
     let _ = write!(tag, "\\pos({sx},{sy})");
 
     let text = event.text();
-    let after = if let Some(rest) = text.strip_prefix('{') {
-        if let Some(close) = rest.find('}') {
-            let cleaned = strip_position_tags_from_block(&rest[..close], valid_an.is_some());
-            let mut out = String::with_capacity(text.len() + tag.len());
-            out.push('{');
-            out.push_str(&cleaned);
-            out.push_str(&tag);
-            out.push_str(&rest[close..]);
-            out
+    let strip_an = valid_an.is_some();
+    let mut after = String::with_capacity(text.len() + tag.len() + 2);
+    let mut placed_tag = false;
+    let mut rest = text;
+
+    if let Some(after_open) = text.strip_prefix('{')
+        && let Some(close) = after_open.find('}')
+    {
+        let cleaned = strip_position_tags_from_block(&after_open[..close], strip_an);
+        after.push('{');
+        after.push_str(&cleaned);
+        after.push_str(&tag);
+        after.push('}');
+        placed_tag = true;
+        rest = &after_open[close + 1..];
+    }
+
+    if !placed_tag {
+        after.push('{');
+        after.push_str(&tag);
+        after.push('}');
+    }
+
+    while let Some(open) = rest.find('{') {
+        after.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('}') {
+            let cleaned = strip_position_tags_from_block(&after_open[..close], strip_an);
+            if !cleaned.is_empty() {
+                after.push('{');
+                after.push_str(&cleaned);
+                after.push('}');
+            }
+            rest = &after_open[close + 1..];
         } else {
-            format!("{{{tag}}}{text}")
+            after.push_str(&rest[open..]);
+            rest = "";
+            break;
         }
-    } else {
-        format!("{{{tag}}}{text}")
-    };
+    }
+    after.push_str(rest);
 
     if after == text {
         return None;
@@ -296,7 +349,75 @@ pub fn build_align_edit_command(
     })
 }
 
-/// Fast scanline flood-fill over an RGBA8 frame using a reusable 1-bit-per-pixel bitset.
+trait PixelMatcher {
+    fn matches(&self, px: [u8; 4]) -> bool;
+}
+
+struct MaxChannelMatcher {
+    lo: [u8; 3],
+    span: [u8; 3],
+}
+
+impl MaxChannelMatcher {
+    #[inline]
+    fn new(target: [u8; 3], tol: u8) -> Self {
+        let lo = [
+            target[0].saturating_sub(tol),
+            target[1].saturating_sub(tol),
+            target[2].saturating_sub(tol),
+        ];
+        let hi = [
+            target[0].saturating_add(tol),
+            target[1].saturating_add(tol),
+            target[2].saturating_add(tol),
+        ];
+        Self {
+            lo,
+            span: [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]],
+        }
+    }
+}
+
+impl PixelMatcher for MaxChannelMatcher {
+    #[inline]
+    fn matches(&self, px: [u8; 4]) -> bool {
+        px[0].wrapping_sub(self.lo[0]) <= self.span[0]
+            && px[1].wrapping_sub(self.lo[1]) <= self.span[1]
+            && px[2].wrapping_sub(self.lo[2]) <= self.span[2]
+    }
+}
+
+struct ManhattanMatcher {
+    target: [i32; 3],
+    tol_man: i32,
+}
+
+impl PixelMatcher for ManhattanMatcher {
+    #[inline]
+    fn matches(&self, px: [u8; 4]) -> bool {
+        let dr = (i32::from(px[0]) - self.target[0]).abs();
+        let dg = (i32::from(px[1]) - self.target[1]).abs();
+        let db = (i32::from(px[2]) - self.target[2]).abs();
+        dr + dg + db <= self.tol_man
+    }
+}
+
+struct EuclideanMatcher {
+    target: [i32; 3],
+    tol_euc_sq: i32,
+}
+
+impl PixelMatcher for EuclideanMatcher {
+    #[inline]
+    fn matches(&self, px: [u8; 4]) -> bool {
+        let dr = i32::from(px[0]) - self.target[0];
+        let dg = i32::from(px[1]) - self.target[1];
+        let db = i32::from(px[2]) - self.target[2];
+        dr * dr + dg * dg + db * db <= self.tol_euc_sq
+    }
+}
+
+/// Fast Heckbert scanline flood-fill over an RGBA8 frame using a reusable 1-bit-per-pixel bitset.
 ///
 /// # Errors
 /// Returns [`AlignError`] if frame geometry, buffer length, or seed coordinates are invalid.
@@ -345,153 +466,237 @@ pub fn flood_fill_region(
 
     let seed_off = seed_y * stride_bytes + seed_x * 4;
     let target = target_rgb.unwrap_or([rgba[seed_off], rgba[seed_off + 1], rgba[seed_off + 2]]);
-    let tol = i32::from(tolerance);
-    let tol_man = tol * 3;
-    let tol_euc_sq = tol * tol * 3;
 
     let words = total_px.div_ceil(64);
     if scratch.visited_bits.len() < words {
+        if scratch.dirty_bbox.take().is_some() {
+            scratch.visited_bits.fill(0);
+        }
         scratch.visited_bits.resize(words, 0);
-    } else {
-        scratch.visited_bits[..words].fill(0);
+    } else if let Some((d_min_x, d_min_y, d_max_x, d_max_y)) = scratch.dirty_bbox.take() {
+        let prev_w = scratch.dirty_width;
+        for y in d_min_y..=d_max_y {
+            let bit_row = y * prev_w;
+            let w0 = (bit_row + d_min_x) >> 6;
+            let w1 = (bit_row + d_max_x) >> 6;
+            scratch.visited_bits[w0..=w1].fill(0);
+        }
     }
+    scratch.dirty_width = width;
     scratch.stack.clear();
 
-    if !pixel_matches(rgba, seed_off, target, tol, tol_man, tol_euc_sq, metric) {
-        return Ok(RegionBBox {
-            min_x: seed_x,
-            min_y: seed_y,
-            max_x: seed_x,
-            max_y: seed_y,
-            pixel_count: 0,
-        });
-    }
-
-    let mut min_x = seed_x;
-    let mut max_x = seed_x;
-    let mut min_y = seed_y;
-    let mut max_y = seed_y;
-    let mut count = 0usize;
     let cap = if max_pixels == 0 {
         usize::MAX
     } else {
         max_pixels
     };
 
-    scratch.stack.push((seed_x, seed_y));
+    Ok(match metric {
+        ColorMetric::MaxChannel => flood_fill_inner(
+            rgba,
+            width,
+            height,
+            stride_bytes,
+            row_bytes,
+            seed_x,
+            seed_y,
+            cap,
+            &MaxChannelMatcher::new(target, tolerance),
+            scratch,
+        ),
+        ColorMetric::Manhattan => flood_fill_inner(
+            rgba,
+            width,
+            height,
+            stride_bytes,
+            row_bytes,
+            seed_x,
+            seed_y,
+            cap,
+            &ManhattanMatcher {
+                target: [
+                    i32::from(target[0]),
+                    i32::from(target[1]),
+                    i32::from(target[2]),
+                ],
+                tol_man: i32::from(tolerance) * 3,
+            },
+            scratch,
+        ),
+        ColorMetric::Euclidean => {
+            let tol = i32::from(tolerance);
+            flood_fill_inner(
+                rgba,
+                width,
+                height,
+                stride_bytes,
+                row_bytes,
+                seed_x,
+                seed_y,
+                cap,
+                &EuclideanMatcher {
+                    target: [
+                        i32::from(target[0]),
+                        i32::from(target[1]),
+                        i32::from(target[2]),
+                    ],
+                    tol_euc_sq: tol * tol * 3,
+                },
+                scratch,
+            )
+        }
+    })
+}
 
-    while let Some((sx, y)) = scratch.stack.pop() {
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn flood_fill_inner<M: PixelMatcher>(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    stride_bytes: usize,
+    row_bytes: usize,
+    seed_x: usize,
+    seed_y: usize,
+    cap: usize,
+    matcher: &M,
+    scratch: &mut AlignScratch,
+) -> RegionBBox {
+    let seed_row_base = seed_y * stride_bytes;
+    let seed_row = rgba[seed_row_base..seed_row_base + row_bytes]
+        .as_chunks::<4>()
+        .0;
+    if !matcher.matches(seed_row[seed_x]) {
+        return RegionBBox {
+            min_x: 0,
+            min_y: 0,
+            max_x: 0,
+            max_y: 0,
+            pixel_count: 0,
+        };
+    }
+
+    let mut count = 1usize;
+    let mut lx = seed_x;
+    while lx > 0 && count < cap && matcher.matches(seed_row[lx - 1]) {
+        lx -= 1;
+        count += 1;
+    }
+    let mut rx_excl = seed_x + 1;
+    while rx_excl < width && count < cap && matcher.matches(seed_row[rx_excl]) {
+        rx_excl += 1;
+        count += 1;
+    }
+    let rx = rx_excl - 1;
+    let seed_bit_row = seed_y * width;
+    mark_visited_range(
+        &mut scratch.visited_bits,
+        seed_bit_row + lx,
+        seed_bit_row + rx_excl,
+    );
+
+    let mut min_x = lx;
+    let mut max_x = rx;
+    let mut min_y = seed_y;
+    let mut max_y = seed_y;
+
+    if count < cap {
+        if seed_y > 0 {
+            scratch.stack.push((lx, rx, seed_y - 1, -1));
+        }
+        if seed_y + 1 < height {
+            scratch.stack.push((lx, rx, seed_y + 1, 1));
+        }
+    }
+
+    while let Some((x1, x2, y, dy)) = scratch.stack.pop() {
         if count >= cap {
             break;
         }
         let row_base = y * stride_bytes;
+        let row_px = rgba[row_base..row_base + row_bytes].as_chunks::<4>().0;
         let bit_row = y * width;
 
-        // Expand left along scanline
-        let mut lx = sx;
-        while lx > 0
-            && !is_visited(&scratch.visited_bits, bit_row + lx - 1)
-            && pixel_matches(
-                rgba,
-                row_base + (lx - 1) * 4,
-                target,
-                tol,
-                tol_man,
-                tol_euc_sq,
-                metric,
-            )
-        {
-            lx -= 1;
-        }
+        let mut x = x1;
+        while x <= x2 && count < cap {
+            if is_visited(&scratch.visited_bits, bit_row + x) || !matcher.matches(row_px[x]) {
+                x += 1;
+                continue;
+            }
 
-        // Expand right along scanline
-        let mut rx = sx;
-        while rx < width
-            && !is_visited(&scratch.visited_bits, bit_row + rx)
-            && pixel_matches(
-                rgba,
-                row_base + rx * 4,
-                target,
-                tol,
-                tol_man,
-                tol_euc_sq,
-                metric,
-            )
-        {
-            mark_visited(&mut scratch.visited_bits, bit_row + rx);
+            let mut run_l = x;
             count += 1;
-            rx += 1;
-        }
+            if x == x1 {
+                while run_l > 0
+                    && count < cap
+                    && !is_visited(&scratch.visited_bits, bit_row + run_l - 1)
+                    && matcher.matches(row_px[run_l - 1])
+                {
+                    run_l -= 1;
+                    count += 1;
+                }
+            }
 
-        // Also mark [lx..sx)
-        for x in lx..sx {
-            if !is_visited(&scratch.visited_bits, bit_row + x) {
-                mark_visited(&mut scratch.visited_bits, bit_row + x);
+            let mut run_r_excl = x + 1;
+            while run_r_excl < width
+                && count < cap
+                && !is_visited(&scratch.visited_bits, bit_row + run_r_excl)
+                && matcher.matches(row_px[run_r_excl])
+            {
+                run_r_excl += 1;
                 count += 1;
             }
-        }
+            let run_r = run_r_excl - 1;
 
-        if rx <= lx {
-            continue;
-        }
-        let span_max_x = rx - 1;
-        if lx < min_x {
-            min_x = lx;
-        }
-        if span_max_x > max_x {
-            max_x = span_max_x;
-        }
-        if y < min_y {
-            min_y = y;
-        }
-        if y > max_y {
-            max_y = y;
-        }
+            mark_visited_range(
+                &mut scratch.visited_bits,
+                bit_row + run_l,
+                bit_row + run_r_excl,
+            );
 
-        // Enqueue contiguous matching runs on `y - 1` and `y + 1`.
-        if y > 0 {
-            enqueue_neighbor_runs(
-                rgba,
-                width,
-                stride_bytes,
-                y - 1,
-                lx,
-                rx,
-                target,
-                tol,
-                tol_man,
-                tol_euc_sq,
-                metric,
-                &scratch.visited_bits,
-                &mut scratch.stack,
-            );
-        }
-        if y + 1 < height {
-            enqueue_neighbor_runs(
-                rgba,
-                width,
-                stride_bytes,
-                y + 1,
-                lx,
-                rx,
-                target,
-                tol,
-                tol_man,
-                tol_euc_sq,
-                metric,
-                &scratch.visited_bits,
-                &mut scratch.stack,
-            );
+            if run_l < min_x {
+                min_x = run_l;
+            }
+            if run_r > max_x {
+                max_x = run_r;
+            }
+            if y < min_y {
+                min_y = y;
+            }
+            if y > max_y {
+                max_y = y;
+            }
+
+            if count < cap {
+                if let Some(ny) = y.checked_add_signed(dy)
+                    && ny < height
+                {
+                    scratch.stack.push((run_l, run_r, ny, dy));
+                }
+                if let Some(py) = y.checked_add_signed(-dy)
+                    && py < height
+                {
+                    if run_l < x1 {
+                        scratch.stack.push((run_l, x1 - 1, py, -dy));
+                    }
+                    if run_r > x2 {
+                        scratch.stack.push((x2 + 1, run_r, py, -dy));
+                    }
+                }
+            }
+
+            x = run_r_excl + 1;
         }
     }
 
-    Ok(RegionBBox {
+    scratch.dirty_bbox = Some((min_x, min_y, max_x, max_y));
+
+    RegionBBox {
         min_x,
         min_y,
         max_x,
         max_y,
         pixel_count: count,
-    })
+    }
 }
 
 #[inline]
@@ -500,66 +705,17 @@ fn is_visited(bits: &[u64], idx: usize) -> bool {
 }
 
 #[inline]
-fn mark_visited(bits: &mut [u64], idx: usize) {
-    bits[idx >> 6] |= 1u64 << (idx & 63);
-}
-
-#[inline]
-fn pixel_matches(
-    rgba: &[u8],
-    off: usize,
-    target: [u8; 3],
-    tol: i32,
-    tol_man: i32,
-    tol_euc_sq: i32,
-    metric: ColorMetric,
-) -> bool {
-    let dr = (i32::from(rgba[off]) - i32::from(target[0])).abs();
-    let dg = (i32::from(rgba[off + 1]) - i32::from(target[1])).abs();
-    let db = (i32::from(rgba[off + 2]) - i32::from(target[2])).abs();
-    match metric {
-        ColorMetric::MaxChannel => dr <= tol && dg <= tol && db <= tol,
-        ColorMetric::Manhattan => dr + dg + db <= tol_man,
-        ColorMetric::Euclidean => dr * dr + dg * dg + db * db <= tol_euc_sq,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn enqueue_neighbor_runs(
-    rgba: &[u8],
-    width: usize,
-    stride_bytes: usize,
-    ny: usize,
-    lx: usize,
-    rx: usize,
-    target: [u8; 3],
-    tol: i32,
-    tol_man: i32,
-    tol_euc_sq: i32,
-    metric: ColorMetric,
-    visited: &[u64],
-    stack: &mut Vec<(usize, usize)>,
-) {
-    let row_base = ny * stride_bytes;
-    let bit_row = ny * width;
-    let mut in_run = false;
-    for x in lx..rx {
-        let matches = !is_visited(visited, bit_row + x)
-            && pixel_matches(
-                rgba,
-                row_base + x * 4,
-                target,
-                tol,
-                tol_man,
-                tol_euc_sq,
-                metric,
-            );
-        if matches && !in_run {
-            stack.push((x, ny));
-            in_run = true;
-        } else if !matches {
-            in_run = false;
-        }
+fn mark_visited_range(bits: &mut [u64], start_idx: usize, end_idx_excl: usize) {
+    let first_word = start_idx >> 6;
+    let last_word = (end_idx_excl - 1) >> 6;
+    let start_mask = !0u64 << (start_idx & 63);
+    let end_mask = !0u64 >> ((64 - (end_idx_excl & 63)) & 63);
+    if first_word == last_word {
+        bits[first_word] |= start_mask & end_mask;
+    } else {
+        bits[first_word] |= start_mask;
+        bits[first_word + 1..last_word].fill(!0u64);
+        bits[last_word] |= end_mask;
     }
 }
 
@@ -617,17 +773,142 @@ mod tests {
             EditCommand::ModifyEventText { after, .. } if after == r"{\an5\pos(768,432)}Sign"
         ));
 
-        // Re-aligning a line that already has \an and \pos replaces them instead of duplicating.
+        // Re-aligning a line that already has \an and \pos replaces them across all blocks.
         let ev2 = AssEvent::dialogue(
             AssTime::from_cs(0),
             AssTime::from_cs(100),
-            r"{\b1\an2\pos(100,200)}Sign",
+            r"{\b1\an2\pos(100,200)}Si{\a3\move (1,2,3,4)}gn{\pos(10,20",
         );
         let cmd2 = build_align_edit_command(0, &ev2, res, Some(5)).expect("cmd2");
         assert!(matches!(
             cmd2,
-            EditCommand::ModifyEventText { after, .. } if after == r"{\b1\an5\pos(768,432)}Sign"
+            EditCommand::ModifyEventText { after, .. } if after == r"{\b1\an5\pos(768,432)}Sign{\pos(10,20"
         ));
+    }
+
+    #[test]
+    fn scratch_growth_clears_stale_bits_and_max_pixels_is_strict() {
+        let mut scratch = AlignScratch::new();
+        let small = vec![200u8; 16 * 16 * 4];
+        let r1 = flood_fill_region(
+            &small,
+            16,
+            16,
+            64,
+            8,
+            8,
+            None,
+            5,
+            ColorMetric::MaxChannel,
+            0,
+            &mut scratch,
+        )
+        .expect("small");
+        assert_eq!(r1.pixel_count, 256);
+
+        // Grow to a larger frame: must not inherit stale visited_bits from 16x16.
+        let large = vec![200u8; 64 * 64 * 4];
+        let r2 = flood_fill_region(
+            &large,
+            64,
+            64,
+            256,
+            32,
+            32,
+            None,
+            5,
+            ColorMetric::MaxChannel,
+            0,
+            &mut scratch,
+        )
+        .expect("large");
+        assert_eq!(r2.pixel_count, 64 * 64);
+
+        // Strict max_pixels cap inside scanline expansion
+        let capped = flood_fill_region(
+            &large,
+            64,
+            64,
+            256,
+            32,
+            32,
+            None,
+            5,
+            ColorMetric::MaxChannel,
+            25,
+            &mut scratch,
+        )
+        .expect("capped");
+        assert_eq!(capped.pixel_count, 25);
+    }
+
+    #[test]
+    fn concave_u_shape_flood_fill_and_seed_mismatch_error() {
+        let w = 20usize;
+        let h = 20usize;
+        let mut rgba = vec![0u8; w * h * 4];
+        // Draw a U-shape: left arm x=2..5, y=2..16; right arm x=12..15, y=2..16; bottom x=2..15, y=13..16
+        for y in 2..16 {
+            for x in 2..15 {
+                let in_left = x < 5;
+                let in_right = x >= 12;
+                let in_bottom = y >= 13;
+                if in_left || in_right || in_bottom {
+                    let off = (y * w + x) * 4;
+                    rgba[off] = 250;
+                    rgba[off + 1] = 250;
+                    rgba[off + 2] = 250;
+                    rgba[off + 3] = 255;
+                }
+            }
+        }
+
+        let mut scratch = AlignScratch::new();
+        let bbox = flood_fill_region(
+            &rgba,
+            w,
+            h,
+            w * 4,
+            3,
+            3,
+            None,
+            5,
+            ColorMetric::MaxChannel,
+            0,
+            &mut scratch,
+        )
+        .expect("u-shape");
+        assert_eq!(bbox.min_x, 2);
+        assert_eq!(bbox.max_x, 14);
+        assert_eq!(bbox.min_y, 2);
+        assert_eq!(bbox.max_y, 15);
+
+        // Target colour mismatch returns SeedMismatch error in align_to_video
+        let err = align_to_video(
+            &rgba,
+            w,
+            h,
+            w * 4,
+            3,
+            3,
+            AlignOptions {
+                target_rgb: Some([10, 10, 10]),
+                tolerance: 5,
+                ..AlignOptions::default()
+            },
+            &mut scratch,
+        )
+        .expect_err("seed mismatch");
+        assert_eq!(err, AlignError::SeedMismatch { x: 3, y: 3 });
+
+        // Reject non-finite script_pos in build_align_edit_command
+        let ev = AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(100), "Test");
+        let bad_res = AlignResult {
+            bbox,
+            video_pos: (10.0, 10.0),
+            script_pos: (f64::NAN, 100.0),
+        };
+        assert!(build_align_edit_command(0, &ev, bad_res, Some(5)).is_none());
     }
 
     #[test]

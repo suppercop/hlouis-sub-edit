@@ -64,6 +64,17 @@ fn bench_document(c: &mut Criterion) {
             black_box(id);
         });
     });
+
+    c.bench_function("document_amend_time_and_flush", |b| {
+        let mut doc = DocumentController::new(script.clone());
+        let mut t = 10u32;
+        b.iter(|| {
+            t = (t + 5) % 190;
+            let _ = doc.amend_time(0, false, "timing", AssTime::from_cs(black_box(t)));
+            let _ = doc.flush_amend();
+            let _ = doc.undo();
+        });
+    });
 }
 
 criterion_group!(benches, bench_document);

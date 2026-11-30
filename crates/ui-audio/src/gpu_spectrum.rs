@@ -354,12 +354,28 @@ impl CallbackTrait for SpectrumGpuCallback {
         if vp.width_px <= 0 || vp.height_px <= 0 {
             return;
         }
+        let target_w = info.screen_size_px[0] as f32;
+        let target_h = info.screen_size_px[1] as f32;
+        let vp_left = (vp.left_px as f32).clamp(0.0, target_w);
+        let vp_top = (vp.top_px as f32).clamp(0.0, target_h);
+        let vp_right = ((vp.left_px + vp.width_px) as f32).clamp(vp_left, target_w);
+        let vp_bottom = ((vp.top_px + vp.height_px) as f32).clamp(vp_top, target_h);
+        let vp_w = vp_right - vp_left;
+        let vp_h = vp_bottom - vp_top;
+        if vp_w < 1.0 || vp_h < 1.0 {
+            return;
+        }
         render_pass.set_pipeline(&res.pipeline);
         for d in &res.prepared {
-            let x0 = vp.left_px as f32 + d.x0_frac * vp.width_px as f32;
-            let x1 = vp.left_px as f32 + d.x1_frac * vp.width_px as f32;
-            let w = (x1 - x0).max(1.0);
-            render_pass.set_viewport(x0, vp.top_px as f32, w, vp.height_px as f32, 0.0, 1.0);
+            let raw_x0 = vp.left_px as f32 + d.x0_frac.clamp(0.0, 1.0) * vp.width_px as f32;
+            let raw_x1 = vp.left_px as f32 + d.x1_frac.clamp(0.0, 1.0) * vp.width_px as f32;
+            let x0 = raw_x0.clamp(vp_left, vp_right);
+            let x1 = raw_x1.clamp(x0, vp_right);
+            let w = (x1 - x0).min(vp_right - x0);
+            if w < 1.0 {
+                continue;
+            }
+            render_pass.set_viewport(x0, vp_top, w, vp_h, 0.0, 1.0);
             render_pass.set_bind_group(0, &d.bind_group, &[]);
             let _ = &d.uniform_buf;
             render_pass.draw(0..6, 0..1);

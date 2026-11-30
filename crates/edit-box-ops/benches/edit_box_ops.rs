@@ -1,5 +1,7 @@
 use criterion::{Criterion, criterion_group, criterion_main};
-use edit_box_ops::{TextSelection, insert_hard_newline, set_alignment, set_color, toggle_bold};
+use edit_box_ops::{
+    TextSelection, effective_state_at, insert_hard_newline, set_alignment, set_color, toggle_bold,
+};
 use std::hint::black_box;
 
 fn build_2000_char_line() -> String {
@@ -53,6 +55,15 @@ fn bench_edit_box_ops(c: &mut Criterion) {
         b.iter(|| {
             let res = insert_hard_newline(black_box(&line), sel);
             black_box(res);
+        });
+    });
+
+    // Additional unbenched hot paths (appended after existing benches with fresh state).
+    let fresh_line = build_2000_char_line();
+    c.bench_function("edit_box_ops_effective_state_at_2000_char", |b| {
+        b.iter(|| {
+            let st = effective_state_at(black_box(&fresh_line), "Default", &[], fresh_line.len());
+            black_box(st);
         });
     });
 }

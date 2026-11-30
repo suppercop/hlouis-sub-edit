@@ -39,6 +39,12 @@ impl Vec2 {
     }
 }
 
+#[inline]
+fn round_2dec(v: f64) -> f64 {
+    let r = (v * 100.0).round() / 100.0;
+    if r.is_finite() && r != 0.0 { r } else { 0.0 }
+}
+
 /// Active Aegisub visual tool selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VisualToolKind {
@@ -77,25 +83,120 @@ impl CoordTransform {
     #[inline]
     #[must_use]
     pub fn script_to_screen(&self, p: Vec2) -> Vec2 {
-        let vx = p.x * (self.video_w / self.play_res_x.max(1.0));
-        let vy = p.y * (self.video_h / self.play_res_y.max(1.0));
-        Vec2::new(
-            self.viewport_offset.x + vx * self.zoom,
-            self.viewport_offset.y + vy * self.zoom,
-        )
+        let z = self.zoom.max(1e-6);
+        let sx =
+            self.viewport_offset.x + p.x * (self.video_w.max(1.0) * z / self.play_res_x.max(1.0));
+        let sy =
+            self.viewport_offset.y + p.y * (self.video_h.max(1.0) * z / self.play_res_y.max(1.0));
+        if (sx + sy).is_finite() {
+            Vec2::new(sx, sy)
+        } else {
+            self.script_to_screen_sanitized(p)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn script_to_screen_sanitized(&self, p: Vec2) -> Vec2 {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            return Vec2::new(0.0, 0.0);
+        }
+        let vw = if self.video_w.is_finite() {
+            self.video_w.max(1.0)
+        } else {
+            1.0
+        };
+        let vh = if self.video_h.is_finite() {
+            self.video_h.max(1.0)
+        } else {
+            1.0
+        };
+        let rx = if self.play_res_x.is_finite() {
+            self.play_res_x.max(1.0)
+        } else {
+            1.0
+        };
+        let ry = if self.play_res_y.is_finite() {
+            self.play_res_y.max(1.0)
+        } else {
+            1.0
+        };
+        let z = if self.zoom.is_finite() {
+            self.zoom.max(1e-6)
+        } else {
+            1.0
+        };
+        let ox = if self.viewport_offset.x.is_finite() {
+            self.viewport_offset.x
+        } else {
+            0.0
+        };
+        let oy = if self.viewport_offset.y.is_finite() {
+            self.viewport_offset.y
+        } else {
+            0.0
+        };
+        Vec2::new(ox + p.x * (vw * z / rx), oy + p.y * (vh * z / ry))
     }
 
     /// Converts a screen pixel coordinate to script coordinates.
     #[inline]
     #[must_use]
     pub fn screen_to_script(&self, p: Vec2) -> Vec2 {
-        let inv_z = 1.0 / self.zoom.max(1e-6);
-        let vx = (p.x - self.viewport_offset.x) * inv_z;
-        let vy = (p.y - self.viewport_offset.y) * inv_z;
-        Vec2::new(
-            vx * (self.play_res_x.max(1.0) / self.video_w.max(1.0)),
-            vy * (self.play_res_y.max(1.0) / self.video_h.max(1.0)),
-        )
+        let z = self.zoom.max(1e-6);
+        let sx = (p.x - self.viewport_offset.x)
+            * (self.play_res_x.max(1.0) / (self.video_w.max(1.0) * z));
+        let sy = (p.y - self.viewport_offset.y)
+            * (self.play_res_y.max(1.0) / (self.video_h.max(1.0) * z));
+        if (sx + sy).is_finite() {
+            Vec2::new(sx, sy)
+        } else {
+            self.screen_to_script_sanitized(p)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn screen_to_script_sanitized(&self, p: Vec2) -> Vec2 {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            return Vec2::new(0.0, 0.0);
+        }
+        let z = if self.zoom.is_finite() {
+            self.zoom.max(1e-6)
+        } else {
+            1.0
+        };
+        let vw = if self.video_w.is_finite() {
+            self.video_w.max(1.0)
+        } else {
+            1.0
+        };
+        let vh = if self.video_h.is_finite() {
+            self.video_h.max(1.0)
+        } else {
+            1.0
+        };
+        let rx = if self.play_res_x.is_finite() {
+            self.play_res_x.max(1.0)
+        } else {
+            1.0
+        };
+        let ry = if self.play_res_y.is_finite() {
+            self.play_res_y.max(1.0)
+        } else {
+            1.0
+        };
+        let ox = if self.viewport_offset.x.is_finite() {
+            self.viewport_offset.x
+        } else {
+            0.0
+        };
+        let oy = if self.viewport_offset.y.is_finite() {
+            self.viewport_offset.y
+        } else {
+            0.0
+        };
+        Vec2::new((p.x - ox) * (rx / (vw * z)), (p.y - oy) * (ry / (vh * z)))
     }
 
     /// Converts a screen pixel coordinate to video pixels (for Cross tool readout).
@@ -103,10 +204,38 @@ impl CoordTransform {
     #[must_use]
     pub fn screen_to_video(&self, p: Vec2) -> Vec2 {
         let inv_z = 1.0 / self.zoom.max(1e-6);
-        Vec2::new(
-            (p.x - self.viewport_offset.x) * inv_z,
-            (p.y - self.viewport_offset.y) * inv_z,
-        )
+        let vx = (p.x - self.viewport_offset.x) * inv_z;
+        let vy = (p.y - self.viewport_offset.y) * inv_z;
+        if (vx + vy).is_finite() {
+            Vec2::new(vx, vy)
+        } else {
+            self.screen_to_video_sanitized(p)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn screen_to_video_sanitized(&self, p: Vec2) -> Vec2 {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            return Vec2::new(0.0, 0.0);
+        }
+        let inv_z = 1.0
+            / if self.zoom.is_finite() {
+                self.zoom.max(1e-6)
+            } else {
+                1.0
+            };
+        let ox = if self.viewport_offset.x.is_finite() {
+            self.viewport_offset.x
+        } else {
+            0.0
+        };
+        let oy = if self.viewport_offset.y.is_finite() {
+            self.viewport_offset.y
+        } else {
+            0.0
+        };
+        Vec2::new((p.x - ox) * inv_z, (p.y - oy) * inv_z)
     }
 }
 
@@ -185,6 +314,9 @@ pub struct RectClip {
 impl RectClip {
     /// Updates one corner (`0=TL, 1=TR, 2=BR, 3=BL`) during drag.
     pub fn drag_corner(&mut self, corner: u8, pos: Vec2) {
+        if !pos.x.is_finite() || !pos.y.is_finite() {
+            return;
+        }
         match corner {
             0 => {
                 self.x1 = pos.x;
@@ -210,16 +342,13 @@ impl RectClip {
     #[must_use]
     pub fn to_tag(&self) -> String {
         let prefix = if self.inverted { r"\iclip" } else { r"\clip" };
-        let (ax, bx) = if self.x1 <= self.x2 {
-            (self.x1, self.x2)
-        } else {
-            (self.x2, self.x1)
-        };
-        let (ay, by) = if self.y1 <= self.y2 {
-            (self.y1, self.y2)
-        } else {
-            (self.y2, self.y1)
-        };
+        let finite_or_zero = |v: f64| if v.is_finite() { v } else { 0.0 };
+        let x1 = finite_or_zero(self.x1);
+        let x2 = finite_or_zero(self.x2);
+        let y1 = finite_or_zero(self.y1);
+        let y2 = finite_or_zero(self.y2);
+        let (ax, bx) = if x1 <= x2 { (x1, x2) } else { (x2, x1) };
+        let (ay, by) = if y1 <= y2 { (y1, y2) } else { (y2, y1) };
         #[allow(clippy::cast_possible_truncation)]
         {
             format!(
@@ -240,6 +369,9 @@ impl RectClip {
 pub fn constrained_delta(start: Vec2, current: Vec2, mods: Modifiers) -> Vec2 {
     let dx = current.x - start.x;
     let dy = current.y - start.y;
+    if !dx.is_finite() || !dy.is_finite() {
+        return Vec2::new(0.0, 0.0);
+    }
     if mods.shift {
         if dx.abs() >= dy.abs() {
             Vec2::new(dx, 0.0)
@@ -272,8 +404,7 @@ pub fn compute_frz_deg(origin: Vec2, pointer: Vec2, mods: Modifiers) -> f64 {
     } else {
         raw
     };
-    let rounded = (deg * 100.0).round() / 100.0;
-    if rounded == 0.0 { 0.0 } else { rounded }
+    round_2dec(deg)
 }
 
 /// Computes `(\frx, \fry)` rotation degrees from drag delta around `origin` (Shift locks dominant
@@ -287,21 +418,29 @@ pub fn compute_frxy_deg(
     pointer: Vec2,
     mods: Modifiers,
 ) -> (f64, f64) {
+    let base_x = if start_rot_x.is_finite() {
+        round_2dec(start_rot_x)
+    } else {
+        0.0
+    };
+    let base_y = if start_rot_y.is_finite() {
+        round_2dec(start_rot_y)
+    } else {
+        0.0
+    };
+    if !drag_start.x.is_finite()
+        || !drag_start.y.is_finite()
+        || !pointer.x.is_finite()
+        || !pointer.y.is_finite()
+    {
+        return (base_x, base_y);
+    }
     let delta = constrained_delta(drag_start, pointer, mods);
     let scale = if mods.ctrl { 0.1 } else { 0.5 };
-    let rot_x = ((start_rot_x - delta.y * scale) * 100.0).round() / 100.0;
-    let rot_y = ((start_rot_y + delta.x * scale) * 100.0).round() / 100.0;
-    let frx = if !rot_x.is_finite() || rot_x == 0.0 {
-        0.0
-    } else {
-        rot_x
-    };
-    let fry = if !rot_y.is_finite() || rot_y == 0.0 {
-        0.0
-    } else {
-        rot_y
-    };
-    (frx, fry)
+    (
+        round_2dec(base_x - delta.y * scale),
+        round_2dec(base_y + delta.x * scale),
+    )
 }
 
 /// Computes `(\fscx, \fscy)` percentage scales from drag delta (Shift locks uniform aspect ratio,
@@ -315,20 +454,42 @@ pub fn compute_scale_pct(
     pointer: Vec2,
     mods: Modifiers,
 ) -> (f64, f64) {
+    let ix = if initial_x.is_finite() {
+        initial_x.max(0.0)
+    } else {
+        100.0
+    };
+    let iy = if initial_y.is_finite() {
+        initial_y.max(0.0)
+    } else {
+        100.0
+    };
+    if !drag_start.x.is_finite()
+        || !drag_start.y.is_finite()
+        || !pointer.x.is_finite()
+        || !pointer.y.is_finite()
+    {
+        return (round_2dec(ix), round_2dec(iy));
+    }
     let dx = pointer.x - drag_start.x;
     let dy = drag_start.y - pointer.y;
-    let sx = (initial_x + dx * 0.5).max(0.0);
-    let sy = if mods.shift && initial_x > 1e-6 {
-        (initial_y * (sx / initial_x)).max(0.0)
+    let (sx, sy) = if mods.shift {
+        if dx.abs() >= dy.abs() && ix > 1e-6 {
+            let sx = (ix + dx * 0.5).max(0.0);
+            let sy = (iy * (sx / ix)).max(0.0);
+            (sx, sy)
+        } else if iy > 1e-6 {
+            let sy = (iy + dy * 0.5).max(0.0);
+            let sx = (ix * (sy / iy)).max(0.0);
+            (sx, sy)
+        } else {
+            let d = if dx.abs() >= dy.abs() { dx } else { dy };
+            ((ix + d * 0.5).max(0.0), (iy + d * 0.5).max(0.0))
+        }
     } else {
-        (initial_y + dy * 0.5).max(0.0)
+        ((ix + dx * 0.5).max(0.0), (iy + dy * 0.5).max(0.0))
     };
-    let rx = (sx * 100.0).round() / 100.0;
-    let ry = (sy * 100.0).round() / 100.0;
-    (
-        if rx.is_finite() && rx != 0.0 { rx } else { 0.0 },
-        if ry.is_finite() && ry != 0.0 { ry } else { 0.0 },
-    )
+    (round_2dec(sx), round_2dec(sy))
 }
 
 /// Hit-tests `features` in screen space within `radius_px`.
@@ -340,6 +501,13 @@ pub fn hit_test_features(
     screen_pointer: Vec2,
     radius_px: f64,
 ) -> Option<usize> {
+    if !radius_px.is_finite()
+        || radius_px < 0.0
+        || !screen_pointer.x.is_finite()
+        || !screen_pointer.y.is_finite()
+    {
+        return None;
+    }
     let mut best_d2 = radius_px * radius_px;
     let mut best_idx = None;
     for (i, feat) in features.iter().enumerate() {
@@ -361,7 +529,7 @@ pub fn upsert_leading_tag(text: &str, tag_name: &str, tag_with_value: &str) -> S
         && let Some(close) = rest.find('}')
     {
         let body = &rest[..close];
-        if let Some((s, e)) = find_tag_span(body, tag_name) {
+        if let Some((s, e)) = find_last_tag_span(body, tag_name) {
             let mut out = String::with_capacity(text.len() + tag_with_value.len());
             out.push('{');
             out.push_str(&body[..s]);
@@ -395,18 +563,8 @@ pub fn build_multi_line_drag_command(
     let mut cmds = Vec::with_capacity(selected_events.len());
     let mut tag_buf = String::with_capacity(32);
     for &(line_idx, ev, initial_pos) in selected_events {
-        let pos_x = ((initial_pos.x + delta.x) * 100.0).round() / 100.0;
-        let pos_y = ((initial_pos.y + delta.y) * 100.0).round() / 100.0;
-        let nx = if pos_x.is_finite() && pos_x != 0.0 {
-            pos_x
-        } else {
-            0.0
-        };
-        let ny = if pos_y.is_finite() && pos_y != 0.0 {
-            pos_y
-        } else {
-            0.0
-        };
+        let nx = round_2dec(initial_pos.x + delta.x);
+        let ny = round_2dec(initial_pos.y + delta.y);
         tag_buf.clear();
         let _ = write!(tag_buf, "\\pos({nx},{ny})");
         let after = upsert_leading_tag(ev.text(), "pos", &tag_buf);
@@ -434,43 +592,11 @@ pub struct MoveTag {
 /// `VisualToolDrag::OnRefresh` in `src/visual_tool_drag.cpp`).
 #[must_use]
 pub fn parse_move_tag(text: &str) -> Option<MoveTag> {
-    let bytes = text.as_bytes();
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        let rel_open = bytes[pos..].iter().position(|&b| b == b'{')?;
-        let b_start = pos + rel_open + 1;
-        let rel_close = bytes[b_start..].iter().position(|&b| b == b'}')?;
-        let body = &text[b_start..b_start + rel_close];
-        if let Some((s, e)) = find_tag_span(body, "move") {
-            let tag = &body[s + 1..e];
-            if let Some(inner) = tag.strip_prefix("move(").and_then(|r| r.strip_suffix(')')) {
-                let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-                if parts.len() == 4 || parts.len() == 6 {
-                    let x1 = parts[0].parse::<f64>().ok()?;
-                    let y1 = parts[1].parse::<f64>().ok()?;
-                    let x2 = parts[2].parse::<f64>().ok()?;
-                    let y2 = parts[3].parse::<f64>().ok()?;
-                    let (t1, t2) = if parts.len() == 6 {
-                        (parts[4].parse::<i64>().ok(), parts[5].parse::<i64>().ok())
-                    } else {
-                        (None, None)
-                    };
-                    return Some(MoveTag {
-                        p1: Vec2::new(x1, y1),
-                        p2: Vec2::new(x2, y2),
-                        t1,
-                        t2,
-                    });
-                }
-            }
-        }
-        pos = b_start + rel_close + 1;
-    }
-    None
+    parse_move_tag_with_span(text).map(|(_, _, mv)| mv)
 }
 
 /// Updates a line's `\move` tag during drag (Shift = drag second point `p2`, otherwise drag
-/// `p1` or both by `delta`, matching Aegisub `VisualToolDrag::UpdateDrag`).
+/// `p1` by `delta`, matching Aegisub `VisualToolDrag::UpdateDrag`).
 #[must_use]
 pub fn drag_move_tag(
     line_index: usize,
@@ -479,16 +605,12 @@ pub fn drag_move_tag(
     mods: Modifiers,
 ) -> Option<EditCommand> {
     let (abs_start, abs_end, mut mv) = parse_move_tag_with_span(event.text())?;
-    let canon = |v: f64| {
-        let r = (v * 100.0).round() / 100.0;
-        if r.is_finite() && r != 0.0 { r } else { 0.0 }
-    };
     if mods.shift {
-        mv.p2.x = canon(mv.p2.x + delta.x);
-        mv.p2.y = canon(mv.p2.y + delta.y);
+        mv.p2.x = round_2dec(mv.p2.x + delta.x);
+        mv.p2.y = round_2dec(mv.p2.y + delta.y);
     } else {
-        mv.p1.x = canon(mv.p1.x + delta.x);
-        mv.p1.y = canon(mv.p1.y + delta.y);
+        mv.p1.x = round_2dec(mv.p1.x + delta.x);
+        mv.p1.y = round_2dec(mv.p1.y + delta.y);
     }
     let mut tag = String::with_capacity(48);
     if let (Some(t1), Some(t2)) = (mv.t1, mv.t2) {
@@ -532,12 +654,15 @@ fn parse_move_tag_with_span(text: &str) -> Option<(usize, usize, MoveTag)> {
             if let Some(inner) = tag.strip_prefix("move(").and_then(|r| r.strip_suffix(')')) {
                 let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
                 if parts.len() == 4 || parts.len() == 6 {
-                    let x1 = parts[0].parse::<f64>().ok()?;
-                    let y1 = parts[1].parse::<f64>().ok()?;
-                    let x2 = parts[2].parse::<f64>().ok()?;
-                    let y2 = parts[3].parse::<f64>().ok()?;
+                    let x1 = parts[0].parse::<f64>().ok().filter(|v| v.is_finite())?;
+                    let y1 = parts[1].parse::<f64>().ok().filter(|v| v.is_finite())?;
+                    let x2 = parts[2].parse::<f64>().ok().filter(|v| v.is_finite())?;
+                    let y2 = parts[3].parse::<f64>().ok().filter(|v| v.is_finite())?;
                     let (t1, t2) = if parts.len() == 6 {
-                        (parts[4].parse::<i64>().ok(), parts[5].parse::<i64>().ok())
+                        (
+                            Some(parts[4].parse::<i64>().ok()?),
+                            Some(parts[5].parse::<i64>().ok()?),
+                        )
                     } else {
                         (None, None)
                     };
@@ -559,19 +684,32 @@ fn parse_move_tag_with_span(text: &str) -> Option<(usize, usize, MoveTag)> {
     None
 }
 
-fn find_tag_span(body: &str, name: &str) -> Option<(usize, usize)> {
+fn find_last_tag_span(body: &str, name: &str) -> Option<(usize, usize)> {
     let aliases: &[&str] = match name {
         "clip" | "iclip" => &["clip", "iclip"],
         "frz" | "fr" => &["frz", "fr"],
         "pos" | "move" => &["pos", "move"],
-        other => return find_exact_tag_span(body, other),
+        other => return find_last_exact_tag_span(body, other),
     };
+    let mut best: Option<(usize, usize)> = None;
     for &alias in aliases {
-        if let Some(span) = find_exact_tag_span(body, alias) {
-            return Some(span);
+        if let Some(span) = find_last_exact_tag_span(body, alias)
+            && best.is_none_or(|(bs, _)| span.0 > bs)
+        {
+            best = Some(span);
         }
     }
-    None
+    best
+}
+
+fn find_last_exact_tag_span(body: &str, name: &str) -> Option<(usize, usize)> {
+    let mut offset = 0usize;
+    let mut last = None;
+    while let Some((s, e)) = find_exact_tag_span(&body[offset..], name) {
+        last = Some((offset + s, offset + e));
+        offset += e;
+    }
+    last
 }
 
 fn find_exact_tag_span(body: &str, name: &str) -> Option<(usize, usize)> {
@@ -587,21 +725,37 @@ fn find_exact_tag_span(body: &str, name: &str) -> Option<(usize, usize)> {
         let start = i;
         let mut j = i + 1;
         let mut parens = 0usize;
+        let mut first_slash_in_unclosed = None;
         while j < len {
             let c = bytes[j];
             if c == b'(' {
                 parens += 1;
             } else if c == b')' && parens > 0 {
                 parens -= 1;
-            } else if parens == 0 && c == b'\\' {
-                break;
+                if parens == 0 {
+                    first_slash_in_unclosed = None;
+                }
+            } else if c == b'\\' {
+                if parens == 0 {
+                    break;
+                }
+                if first_slash_in_unclosed.is_none() {
+                    first_slash_in_unclosed = Some(j);
+                }
             }
             j += 1;
+        }
+        if parens > 0
+            && let Some(slash_pos) = first_slash_in_unclosed
+        {
+            j = slash_pos;
         }
         let raw = &bytes[start + 1..j];
         if raw.starts_with(target) {
             let rest = &raw[target.len()..];
-            if rest.is_empty() || !rest[0].is_ascii_alphabetic() {
+            let matches_tag =
+                rest.is_empty() || !rest[0].is_ascii_alphabetic() || matches!(name, "r" | "fn");
+            if matches_tag {
                 return Some((start, j));
             }
         }
@@ -655,6 +809,19 @@ mod tests {
             },
         );
         assert_eq!((sx, sy), (120.0, 60.0));
+
+        // Vertical Shift-drag also drives uniform scale.
+        let (scale_w, scale_h) = compute_scale_pct(
+            100.0,
+            50.0,
+            Vec2::new(0.0, 50.0),
+            Vec2::new(0.0, 0.0),
+            Modifiers {
+                shift: true,
+                ..Modifiers::default()
+            },
+        );
+        assert_eq!((scale_w, scale_h), (150.0, 75.0));
 
         let mut rc = RectClip {
             x1: 10.0,
@@ -714,6 +881,13 @@ mod tests {
         assert_eq!(mv.p2, Vec2::new(100.0, 200.0));
         assert_eq!((mv.t1, mv.t2), (Some(0), Some(500)));
 
+        // \pos before \move in same block still parses \move.
+        let mv2 = parse_move_tag(r"{\pos(0,0)\move(10,20,30,40)}Hi").expect("move after pos");
+        assert_eq!(mv2.p1, Vec2::new(10.0, 20.0));
+
+        // Non-finite \move rejected.
+        assert!(parse_move_tag(r"{\move(NaN,20,30,40)}Hi").is_none());
+
         let cmd = drag_move_tag(
             0,
             &ev,
@@ -728,6 +902,22 @@ mod tests {
             cmd,
             EditCommand::ModifyEventText { after, .. } if after == r"{\move(10,20,125,190,0,500)}Hi"
         ));
+    }
+
+    #[test]
+    fn upsert_handles_duplicates_r_tag_and_unclosed_parens() {
+        assert_eq!(
+            upsert_leading_tag(r"{\frz10\frz20}Hi", "frz", r"\frz30"),
+            r"{\frz10\frz30}Hi"
+        );
+        assert_eq!(
+            upsert_leading_tag(r"{\rDefault\pos(1,2)}Hi", "r", r"\rAlt"),
+            r"{\rAlt\pos(1,2)}Hi"
+        );
+        assert_eq!(
+            upsert_leading_tag(r"{\t(0,100,\fscx120\pos(1,2)}Hi", "pos", r"\pos(5,6)"),
+            r"{\t(0,100,\fscx120\pos(5,6)}Hi"
+        );
     }
 
     #[test]

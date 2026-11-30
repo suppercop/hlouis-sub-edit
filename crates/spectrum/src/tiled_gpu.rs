@@ -5,12 +5,13 @@
 
 use crate::{
     ColorLut, RealtimeSpectrumRenderer, SPECTRUM_MAX_DBFS, SPECTRUM_MIN_DBFS, SPECTRUM_MIN_HZ,
-    SpectrumFreqScale,
+    SpectrumFreqScale, compute_speech_likelihood, fast_log10, map_freq_scale_norm,
+    speech_band_adjustment,
 };
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use rustfft::num_complex::Complex;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use theme::Rgba8;
 
@@ -52,7 +53,7 @@ pub struct SpectrumShaderUniforms {
     pub u_start: f32,
     /// Horizontal `u` span covered by this tile quad (`(0.0, 1.0]`).
     pub u_span: f32,
-    /// Vertical zoom boost in dB (`(v_zoom - 1.0) * 10.0`).
+    /// Vertical zoom boost in dB (`20 * log10(v_zoom)`).
     pub boost_db: f32,
     /// Calibrated ambient noise floor in dBFS.
     pub floor_db: f32,
@@ -70,14 +71,13 @@ pub struct SpectrumShaderUniforms {
     pub sp_hi_norm: f32,
     /// Lower frequency bound for Log axis (`SPECTRUM_MIN_HZ`).
     pub min_hz: f32,
-    /// Padding for 16-byte WGSL uniform alignment.
+    /// Optional upper frequency cutoff ratio (`cutoff_hz / Nyquist`, `0.0` = full Nyquist).
     pub pad: f32,
 }
 
 impl SpectrumShaderUniforms {
     /// Builds uniforms from viewport display settings (zero FFT recomputation on any change).
     #[must_use]
-    #[allow(clippy::cast_precision_loss)]
     pub fn from_params(
         u_start: f32,
         u_span: f32,
@@ -92,7 +92,7 @@ impl SpectrumShaderUniforms {
         Self {
             u_start,
             u_span,
-            boost_db: (v_zoom - 1.0) * 10.0,
+            boost_db: 20.0 * v_zoom.max(0.05).log10(),
             floor_db,
             inv_span_db: 1.0 / (ceil_db - floor_db).max(1.0),
             gamma: 1.05,
@@ -103,6 +103,19 @@ impl SpectrumShaderUniforms {
             min_hz: SPECTRUM_MIN_HZ.min(nyquist * 0.5),
             pad: 0.0,
         }
+    }
+
+    /// Applies an optional upper frequency cutoff in Hz (`0.0` = full Nyquist).
+    #[must_use]
+    pub fn with_cutoff_hz(mut self, cutoff_hz: f32) -> Self {
+        let full_nyquist = (self.sample_rate * 0.5).max(SPECTRUM_MIN_HZ * 2.0);
+        self.pad = if cutoff_hz.is_finite() && cutoff_hz > 0.0 {
+            let eff = cutoff_hz.clamp(SPECTRUM_MIN_HZ * 2.0, full_nyquist);
+            (eff / full_nyquist).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self
     }
 
     /// Serializes the 48-byte uniform buffer in little-endian WGSL std140 layout.
@@ -145,7 +158,7 @@ struct SpectrumUniforms {
     sp_lo_norm: f32,
     sp_hi_norm: f32,
     min_hz: f32,
-    _pad: f32,
+    cutoff_ratio: f32,
 };
 
 @group(0) @binding(0) var<uniform> u: SpectrumUniforms;
@@ -185,25 +198,30 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let frac = clamp(1.0 - in.uv.y, 0.0, 1.0);
-    let nyquist = max(u.sample_rate * 0.5, u.min_hz * 2.0);
-    var v_bin: f32 = frac;
+    let full_nyquist = max(u.sample_rate * 0.5, u.min_hz * 2.0);
+    let cutoff_scale = select(1.0, clamp(u.cutoff_ratio, 0.01, 1.0), u.cutoff_ratio > 0.0);
+    let eff_nyquist = max(full_nyquist * cutoff_scale, u.min_hz * 2.0);
+    var eff_norm: f32 = frac;
     if (u.freq_scale == 1u) {
-        let ratio = nyquist / max(u.min_hz, 1.0);
+        let ratio = eff_nyquist / max(u.min_hz, 1.0);
         let hz = u.min_hz * pow(ratio, frac);
-        v_bin = clamp(hz / nyquist, 0.0, 1.0);
+        eff_norm = clamp(hz / eff_nyquist, 0.0, 1.0);
     } else if (u.freq_scale == 2u) {
-        let mel_max = 2595.0 * (log(1.0 + nyquist / 700.0) / log(10.0));
+        let mel_max = 2595.0 * (log(1.0 + eff_nyquist / 700.0) / log(10.0));
         let mel = frac * mel_max;
         let hz = 700.0 * (pow(10.0, mel / 2595.0) - 1.0);
-        v_bin = clamp(hz / nyquist, 0.0, 1.0);
+        eff_norm = clamp(hz / eff_nyquist, 0.0, 1.0);
     }
+    let v_bin = clamp(eff_norm * (eff_nyquist / full_nyquist), 0.0, 1.0);
     let tex_u = clamp(u.u_start + in.uv.x * u.u_span, 0.0, 1.0);
     let rg = textureSample(tile_tex, tex_sampler, vec2<f32>(tex_u, v_bin));
     let db = mix(-90.0, -4.0, rg.r);
     let speech_l = rg.g;
     let col_speech_db = -9.0 + speech_l * 13.0;
-    let in_speech = (v_bin >= u.sp_lo_norm) && (v_bin < u.sp_hi_norm);
-    let band_adj = select(min(col_speech_db, -3.0), col_speech_db, in_speech);
+    let lo_w = smoothstep(u.sp_lo_norm - 0.004, u.sp_lo_norm + 0.004, v_bin);
+    let hi_w = 1.0 - smoothstep(u.sp_hi_norm - 0.015, u.sp_hi_norm + 0.015, v_bin);
+    let speech_w = lo_w * hi_w;
+    let band_adj = mix(min(col_speech_db, -3.0), col_speech_db, speech_w);
     let lin = clamp((db + u.boost_db + band_adj - u.floor_db) * u.inv_span_db, 0.0, 1.0);
     let g = clamp(pow(lin, u.gamma), 0.0, 1.0);
     return textureSample(lut_tex, tex_sampler, vec2<f32>(g, 0.5));
@@ -216,6 +234,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 fn sample_rg8_bilinear(tile: &GpuSpectrumTile, u: f32, v: f32) -> (f32, f32) {
     let w = tile.cols.max(1);
     let h = tile.bins.max(1);
+    if tile.rg8.len() < w.saturating_mul(h).saturating_mul(2) {
+        return (0.0, 0.0);
+    }
     let fx = (u.clamp(0.0, 1.0) * (w as f32) - 0.5).clamp(0.0, (w - 1) as f32);
     let fy = (v.clamp(0.0, 1.0) * (h as f32) - 0.5).clamp(0.0, (h - 1) as f32);
     let x0 = fx.floor() as usize;
@@ -256,34 +277,35 @@ pub fn eval_spectrum_pixel_cpu(
     u: &SpectrumShaderUniforms,
 ) -> Rgba8 {
     let frac = (1.0 - uv_y).clamp(0.0, 1.0);
-    let nyquist = (u.sample_rate * 0.5).max(u.min_hz * 2.0);
-    let v_bin = match u.freq_scale {
-        1 => {
-            let ratio = nyquist / u.min_hz.max(1.0);
-            let hz = u.min_hz * ratio.powf(frac);
-            (hz / nyquist).clamp(0.0, 1.0)
-        }
-        2 => {
-            let mel_max = 2595.0_f32 * (1.0 + nyquist / 700.0).log10();
-            let mel = frac * mel_max;
-            let hz = 700.0_f32 * (10.0_f32.powf(mel / 2595.0) - 1.0);
-            (hz / nyquist).clamp(0.0, 1.0)
-        }
-        _ => frac,
+    let full_nyquist = (u.sample_rate * 0.5).max(u.min_hz * 2.0);
+    let cutoff_scale = if u.pad > 0.0 {
+        u.pad.clamp(0.01, 1.0)
+    } else {
+        1.0
     };
+    let eff_nyquist = (full_nyquist * cutoff_scale).max(u.min_hz * 2.0);
+    let f_min = u.min_hz.max(1.0);
+    let ratio = eff_nyquist / f_min;
+    let mel_max = 2595.0_f32 * (1.0 + eff_nyquist / 700.0).log10();
+    let eff_norm = map_freq_scale_norm(
+        frac,
+        eff_nyquist,
+        f_min,
+        ratio,
+        mel_max,
+        SpectrumFreqScale::from_u8(u.freq_scale as u8),
+    );
+    let v_bin = (eff_norm * (eff_nyquist / full_nyquist)).clamp(0.0, 1.0);
+
     let tex_u = (u.u_start + uv_x * u.u_span).clamp(0.0, 1.0);
     let (db_norm, speech_l) = sample_rg8_bilinear(tile, tex_u, v_bin);
     let db = SPECTRUM_MIN_DBFS + (SPECTRUM_MAX_DBFS - SPECTRUM_MIN_DBFS) * db_norm;
     let col_speech_db = -9.0 + speech_l * 13.0;
-    let in_speech = v_bin >= u.sp_lo_norm && v_bin < u.sp_hi_norm;
-    let band_adj = if in_speech {
-        col_speech_db
-    } else {
-        col_speech_db.min(-3.0)
-    };
+    let band_adj = speech_band_adjustment(col_speech_db, v_bin, u.sp_lo_norm, u.sp_hi_norm);
     let lin = ((db + u.boost_db + band_adj - u.floor_db) * u.inv_span_db).clamp(0.0, 1.0);
     let g = lin.powf(u.gamma).clamp(0.0, 1.0);
-    let pos = g * 255.0;
+    // Match GPU 256x1 textureSample half-texel linear interpolation (`g * 256.0 - 0.5`).
+    let pos = (g * 256.0 - 0.5).clamp(0.0, 255.0);
     let i0 = (pos.floor() as usize).min(255);
     let i1 = (i0 + 1).min(255);
     let t = pos - i0 as f32;
@@ -298,7 +320,6 @@ pub fn eval_spectrum_pixel_cpu(
 
 /// Computes the power-of-two zoom bucket (`0..=12`) for `(ms_per_px, sample_rate)`.
 #[must_use]
-#[allow(clippy::cast_precision_loss)]
 pub fn zoom_bucket_for(ms_per_px: f64, sample_rate: u32) -> u8 {
     let spp = (ms_per_px.max(0.01) * f64::from(sample_rate.max(1))) / 1_000.0;
     let ratio = (spp / GPU_BASE_HOP_SAMPLES as f64).max(1.0);
@@ -314,6 +335,49 @@ pub const fn hop_samples_for_bucket(zoom_bucket: u8) -> usize {
     GPU_BASE_HOP_SAMPLES << (b as usize)
 }
 
+/// Loads one window centered at `center_sample` into `dst` (with left-zero-padding) and returns
+/// `true` if `fft_buf` real part was populated.
+#[inline]
+fn load_windowed_real<F>(
+    renderer: &mut RealtimeSpectrumRenderer,
+    center_sample: usize,
+    read_samples: &mut F,
+    write_imag: bool,
+) where
+    F: FnMut(usize, usize, &mut Vec<i16>),
+{
+    let n = renderer.fft_size;
+    let half = n / 2;
+    let left_pad = half.saturating_sub(center_sample);
+    let s0 = center_sample.saturating_sub(half);
+    let read_len = n - left_pad;
+    read_samples(s0, read_len, &mut renderer.sample_scratch);
+    let avail = renderer.sample_scratch.len().min(read_len);
+    let inv_i16 = 1.0 / 32_768.0f32;
+
+    if write_imag {
+        for c in renderer.fft_buf.iter_mut().take(left_pad) {
+            c.im = 0.0;
+        }
+        for i in 0..avail {
+            let idx = left_pad + i;
+            renderer.fft_buf[idx].im =
+                f32::from(renderer.sample_scratch[i]) * inv_i16 * renderer.window[idx];
+        }
+        for c in renderer.fft_buf.iter_mut().take(n).skip(left_pad + avail) {
+            c.im = 0.0;
+        }
+    } else {
+        renderer.fft_buf[..left_pad].fill(Complex::new(0.0, 0.0));
+        for i in 0..avail {
+            let idx = left_pad + i;
+            let v = f32::from(renderer.sample_scratch[i]) * inv_i16 * renderer.window[idx];
+            renderer.fft_buf[idx] = Complex::new(v, 0.0);
+        }
+        renderer.fft_buf[left_pad + avail..n].fill(Complex::new(0.0, 0.0));
+    }
+}
+
 /// Computes one `256 × 256` `Rg8Unorm` tile (`R = norm_db`, `G = speech_likelihood`) using a
 /// reusable [`RealtimeSpectrumRenderer`].
 #[must_use]
@@ -327,87 +391,158 @@ pub fn compute_gpu_tile_with<F>(
 where
     F: FnMut(usize, usize, &mut Vec<i16>),
 {
+    compute_gpu_tile_inner(
+        renderer,
+        key,
+        revision,
+        sample_rate,
+        &mut read_samples,
+        None,
+    )
+    .unwrap_or_else(|| GpuSpectrumTile {
+        key,
+        revision,
+        cols: GPU_TILE_COLS,
+        bins: renderer.bins.min(GPU_TILE_BINS),
+        rg8: Vec::new(),
+    })
+}
+
+fn compute_gpu_tile_inner<F>(
+    renderer: &mut RealtimeSpectrumRenderer,
+    key: GpuTileKey,
+    revision: u64,
+    sample_rate: u32,
+    read_samples: &mut F,
+    cancel: Option<(&AtomicU64, u64)>,
+) -> Option<GpuSpectrumTile>
+where
+    F: FnMut(usize, usize, &mut Vec<i16>),
+{
     let cols = GPU_TILE_COLS;
     let bins = renderer.bins.min(GPU_TILE_BINS);
+    let n = renderer.fft_size;
     let hop = hop_samples_for_bucket(key.zoom_bucket);
     let base_col = (key.tile_idx as usize).saturating_mul(cols);
     let mut rg8 = vec![0u8; cols * bins * 2];
 
-    let hz_per_bin = (sample_rate.max(1) as f32) / (renderer.fft_size as f32).max(1.0);
+    let hz_per_bin = (sample_rate.max(1) as f32) / (n as f32).max(1.0);
     let sp_lo = ((300.0 / hz_per_bin).floor() as usize).clamp(1, bins.saturating_sub(1));
     let sp_hi = ((3_400.0 / hz_per_bin).ceil() as usize).clamp(sp_lo + 1, bins);
     let hi_lo = ((4_500.0 / hz_per_bin).floor() as usize).clamp(sp_hi, bins);
     let inv_db_range = 1.0 / (SPECTRUM_MAX_DBFS - SPECTRUM_MIN_DBFS).max(1.0);
-    renderer.prev_bin_db.fill(SPECTRUM_MIN_DBFS);
+    let norm = 4.0 / (n as f32);
+    let norm_sq = norm * norm;
+    let quarter_norm_sq = norm_sq * 0.25;
 
-    for x in 0..cols {
-        let center_s = (base_col + x).saturating_mul(hop);
-        renderer.compute_column_db(center_s, &mut read_samples);
-
-        renderer.speech_sort_scratch.clear();
-        let mut flux_sum = 0.0_f32;
-        let mut sp_max = SPECTRUM_MIN_DBFS;
-        for b in sp_lo..sp_hi {
-            let db = renderer.bin_db[b];
-            renderer.speech_sort_scratch.push(db);
-            if db > sp_max {
-                sp_max = db;
-            }
-            flux_sum += (db - renderer.prev_bin_db[b]).abs();
-        }
-        let sp_n = renderer.speech_sort_scratch.len().max(1);
-        let sp_med = if sp_n >= 4 {
-            let (_, med, _) = renderer
-                .speech_sort_scratch
-                .select_nth_unstable_by(sp_n / 2, f32::total_cmp);
-            *med
-        } else {
-            sp_max
-        };
-        let mut hi_sum = 0.0_f32;
-        let hi_n = bins.saturating_sub(hi_lo);
-        for &db in &renderer.bin_db[hi_lo..bins] {
-            hi_sum += db;
-        }
-        let hi_mean = if hi_n > 0 {
-            hi_sum / hi_n as f32
-        } else {
-            SPECTRUM_MIN_DBFS
-        };
-        let harmonicity = ((sp_max - sp_med - 7.0) / 12.0).clamp(0.0, 1.0);
-        let band_focus = ((sp_max - hi_mean - 4.0) / 14.0).clamp(0.0, 1.0);
-        let flux_score = if x > 0 {
-            ((flux_sum / sp_n as f32 - 1.5) / 8.0).clamp(0.0, 1.0)
-        } else {
-            0.5
-        };
-        let speech_l = (0.55 * harmonicity + 0.30 * band_focus + 0.15 * flux_score).clamp(0.0, 1.0);
-        let speech_u8 = (speech_l * 255.0).round().clamp(0.0, 255.0) as u8;
+    // Seed prev_bin_db from base_col - 1 so tile boundaries have zero flux seam.
+    if base_col > 0 {
+        let prev_center = (base_col - 1).saturating_mul(hop);
+        renderer.compute_column_db(prev_center, read_samples);
         renderer.prev_bin_db.copy_from_slice(&renderer.bin_db);
+    } else {
+        renderer.prev_bin_db.fill(SPECTRUM_MIN_DBFS);
+    }
 
-        for (b, &db) in renderer.bin_db.iter().enumerate().take(bins) {
-            let norm = ((db - SPECTRUM_MIN_DBFS) * inv_db_range).clamp(0.0, 1.0);
-            let idx = (b * cols + x) * 2;
-            rg8[idx] = (norm * 255.0).round().clamp(0.0, 255.0) as u8;
-            rg8[idx + 1] = speech_u8;
+    let mut bin_db_second = vec![SPECTRUM_MIN_DBFS; bins];
+    let pairs = cols / 2;
+
+    for p in 0..pairs {
+        if let Some((epoch_atomic, job_epoch)) = cancel
+            && p.trailing_zeros() >= 3
+            && epoch_atomic.load(Ordering::Relaxed) != job_epoch
+        {
+            return None;
+        }
+        let x0 = p * 2;
+        let x1 = x0 + 1;
+        let c0 = (base_col + x0).saturating_mul(hop);
+        let c1 = (base_col + x1).saturating_mul(hop);
+        load_windowed_real(renderer, c0, read_samples, false);
+        load_windowed_real(renderer, c1, read_samples, true);
+        renderer
+            .fft
+            .process_with_scratch(&mut renderer.fft_buf, &mut renderer.fft_scratch);
+
+        // Unpack bin 0 (DC) and 1..bins using conjugate symmetry.
+        let z0 = renderer.fft_buf[0];
+        renderer.bin_db[0] = 10.0 * fast_log10(z0.re * z0.re * norm_sq);
+        bin_db_second[0] = 10.0 * fast_log10(z0.im * z0.im * norm_sq);
+        for b in 1..bins {
+            let a = renderer.fft_buf[b];
+            let b_sym = renderer.fft_buf[n - b];
+            let re0 = a.re + b_sym.re;
+            let im0 = a.im - b_sym.im;
+            let re1 = a.re - b_sym.re;
+            let im1 = a.im + b_sym.im;
+            renderer.bin_db[b] = 10.0 * fast_log10((re0 * re0 + im0 * im0) * quarter_norm_sq);
+            bin_db_second[b] = 10.0 * fast_log10((re1 * re1 + im1 * im1) * quarter_norm_sq);
+        }
+
+        // Score & store column x0.
+        let speech_l0 = compute_speech_likelihood(
+            &renderer.bin_db[..bins],
+            &renderer.prev_bin_db[..bins],
+            &mut renderer.speech_sort_scratch,
+            sp_lo,
+            sp_hi,
+            hi_lo,
+            base_col + x0 > 0,
+        );
+        let speech_u8_0 = (speech_l0 * 255.0).round().clamp(0.0, 255.0) as u8;
+        renderer.prev_bin_db[..bins].copy_from_slice(&renderer.bin_db[..bins]);
+
+        // Score & store column x1.
+        let speech_l1 = compute_speech_likelihood(
+            &bin_db_second[..bins],
+            &renderer.prev_bin_db[..bins],
+            &mut renderer.speech_sort_scratch,
+            sp_lo,
+            sp_hi,
+            hi_lo,
+            true,
+        );
+        let speech_u8_1 = (speech_l1 * 255.0).round().clamp(0.0, 255.0) as u8;
+        renderer.prev_bin_db[..bins].copy_from_slice(&bin_db_second[..bins]);
+
+        for b in 0..bins {
+            let norm0 = ((renderer.bin_db[b] - SPECTRUM_MIN_DBFS) * inv_db_range).clamp(0.0, 1.0);
+            let norm1 = ((bin_db_second[b] - SPECTRUM_MIN_DBFS) * inv_db_range).clamp(0.0, 1.0);
+            let idx = (b * cols + x0) * 2;
+            rg8[idx] = (norm0 * 255.0).round().clamp(0.0, 255.0) as u8;
+            rg8[idx + 1] = speech_u8_0;
+            rg8[idx + 2] = (norm1 * 255.0).round().clamp(0.0, 255.0) as u8;
+            rg8[idx + 3] = speech_u8_1;
         }
     }
 
-    GpuSpectrumTile {
+    Some(GpuSpectrumTile {
         key,
         revision,
         cols,
         bins,
         rg8,
-    }
+    })
 }
 
-/// Bounded LRU cache of computed GPU spectrogram tiles (`max_tiles` default 64 ~= 8 MiB).
+const LRU_NONE: usize = usize::MAX;
+
+struct LruNode {
+    key: GpuTileKey,
+    tile: Arc<GpuSpectrumTile>,
+    prev: usize,
+    next: usize,
+}
+
+/// Bounded O(1) LRU cache of computed GPU spectrogram tiles (`max_tiles` default 64 ~= 8 MiB).
 pub struct TiledSpectrumLru {
     max_tiles: usize,
-    tick: u64,
     next_rev: u64,
-    tiles: HashMap<GpuTileKey, (u64, Arc<GpuSpectrumTile>)>,
+    index: HashMap<GpuTileKey, usize>,
+    nodes: Vec<Option<LruNode>>,
+    free_slots: Vec<usize>,
+    head: usize,
+    tail: usize,
     pub fft_tiles_computed: u64,
     pub cache_hits: u64,
 }
@@ -422,11 +557,15 @@ impl TiledSpectrumLru {
     /// Creates an LRU tile cache holding at most `max_tiles` tiles.
     #[must_use]
     pub fn new(max_tiles: usize) -> Self {
+        let cap = max_tiles.max(4);
         Self {
-            max_tiles: max_tiles.max(4),
-            tick: 0,
+            max_tiles: cap,
             next_rev: 1,
-            tiles: HashMap::with_capacity(max_tiles.min(128)),
+            index: HashMap::with_capacity(cap.min(128)),
+            nodes: Vec::with_capacity(cap.min(128)),
+            free_slots: Vec::new(),
+            head: LRU_NONE,
+            tail: LRU_NONE,
             fft_tiles_computed: 0,
             cache_hits: 0,
         }
@@ -434,38 +573,73 @@ impl TiledSpectrumLru {
 
     /// Clears all cached tiles (call when a new audio stream is opened).
     pub fn clear(&mut self) {
-        self.tiles.clear();
+        self.index.clear();
+        self.nodes.clear();
+        self.free_slots.clear();
+        self.head = LRU_NONE;
+        self.tail = LRU_NONE;
     }
 
     /// Number of tiles currently cached.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.tiles.len()
+        self.index.len()
     }
 
     /// Returns `true` when the cache is empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.tiles.is_empty()
+        self.index.is_empty()
     }
 
-    /// Looks up `key`, bumping its LRU recency tick on hit.
-    pub fn get(&mut self, key: GpuTileKey) -> Option<Arc<GpuSpectrumTile>> {
-        self.tick = self.tick.wrapping_add(1);
-        let t = self.tick;
-        if let Some((last_used, tile)) = self.tiles.get_mut(&key) {
-            *last_used = t;
-            self.cache_hits = self.cache_hits.wrapping_add(1);
-            Some(Arc::clone(tile))
-        } else {
-            None
+    fn unlink(&mut self, slot: usize) {
+        let (prev, next) = match self.nodes[slot].as_ref() {
+            Some(n) => (n.prev, n.next),
+            None => return,
+        };
+        if prev == LRU_NONE {
+            self.head = next;
+        } else if let Some(p) = self.nodes[prev].as_mut() {
+            p.next = next;
         }
+        if next == LRU_NONE {
+            self.tail = prev;
+        } else if let Some(nx) = self.nodes[next].as_mut() {
+            nx.prev = prev;
+        }
+    }
+
+    fn push_front(&mut self, slot: usize) {
+        let old_head = self.head;
+        if let Some(n) = self.nodes[slot].as_mut() {
+            n.prev = LRU_NONE;
+            n.next = old_head;
+        }
+        if old_head != LRU_NONE
+            && let Some(h) = self.nodes[old_head].as_mut()
+        {
+            h.prev = slot;
+        }
+        self.head = slot;
+        if self.tail == LRU_NONE {
+            self.tail = slot;
+        }
+    }
+
+    /// Looks up `key`, bumping its O(1) LRU recency on hit.
+    pub fn get(&mut self, key: GpuTileKey) -> Option<Arc<GpuSpectrumTile>> {
+        let slot = *self.index.get(&key)?;
+        if slot != self.head {
+            self.unlink(slot);
+            self.push_front(slot);
+        }
+        self.cache_hits = self.cache_hits.wrapping_add(1);
+        self.nodes[slot].as_ref().map(|n| Arc::clone(&n.tile))
     }
 
     /// Looks up `key`, or falls back to any cached tile from another zoom bucket covering the
     /// same time range, returning `(tile, sub_u0, sub_u_span)` so callers can scale immediately
     /// without ever showing an empty or half-drawn audio view.
-    #[allow(clippy::cast_precision_loss)]
     pub fn get_with_fallback(
         &mut self,
         key: GpuTileKey,
@@ -491,39 +665,69 @@ impl TiledSpectrumLru {
                 return Some((tile, sub_u0, sub_span));
             }
         }
-        // Fall back to one level finer if available.
+        // Fall back to one level finer if available (covers first half at 1:1 scale).
         if key.zoom_bucket > 0 {
             let fine_key = GpuTileKey {
                 zoom_bucket: key.zoom_bucket - 1,
                 tile_idx: key.tile_idx.saturating_mul(2),
             };
             if let Some(tile) = self.get(fine_key) {
-                return Some((tile, 0.0, 1.0));
+                return Some((tile, 0.0, 2.0));
             }
         }
         None
     }
 
-    /// Inserts a freshly computed tile, evicting the least-recently-used entry if full.
+    /// Inserts a freshly computed tile in O(1), evicting the least-recently-used entry if full.
     pub fn insert(&mut self, mut tile: GpuSpectrumTile) -> Arc<GpuSpectrumTile> {
-        self.tick = self.tick.wrapping_add(1);
         self.next_rev = self.next_rev.wrapping_add(1);
         tile.revision = self.next_rev;
         let key = tile.key;
-        if self.tiles.len() >= self.max_tiles
-            && !self.tiles.contains_key(&key)
-            && let Some(victim) = self
-                .tiles
-                .iter()
-                .min_by_key(|(_, (used, _))| *used)
-                .map(|(k, _)| *k)
-        {
-            self.tiles.remove(&victim);
-        }
         let arc = Arc::new(tile);
-        self.tiles.insert(key, (self.tick, Arc::clone(&arc)));
+
+        if let Some(&slot) = self.index.get(&key) {
+            if let Some(node) = self.nodes[slot].as_mut() {
+                node.tile = Arc::clone(&arc);
+            }
+            if slot != self.head {
+                self.unlink(slot);
+                self.push_front(slot);
+            }
+            self.fft_tiles_computed = self.fft_tiles_computed.wrapping_add(1);
+            return arc;
+        }
+
+        if self.index.len() >= self.max_tiles && self.tail != LRU_NONE {
+            let victim_slot = self.tail;
+            self.unlink(victim_slot);
+            if let Some(victim) = self.nodes[victim_slot].take() {
+                self.index.remove(&victim.key);
+            }
+            self.free_slots.push(victim_slot);
+        }
+
+        let slot = if let Some(free) = self.free_slots.pop() {
+            free
+        } else {
+            self.nodes.push(None);
+            self.nodes.len() - 1
+        };
+        self.nodes[slot] = Some(LruNode {
+            key,
+            tile: Arc::clone(&arc),
+            prev: LRU_NONE,
+            next: LRU_NONE,
+        });
+        self.push_front(slot);
+        self.index.insert(key, slot);
         self.fft_tiles_computed = self.fft_tiles_computed.wrapping_add(1);
         arc
+    }
+
+    /// Read-only presence check without mutating LRU order or hit telemetry.
+    #[must_use]
+    pub fn contains(&self, key: GpuTileKey) -> bool {
+        self.index.contains_key(&key)
     }
 }
 
@@ -537,15 +741,22 @@ struct TileJob {
     reader: TilePcmReader,
 }
 
+struct WorkerState {
+    hi_queue: VecDeque<TileJob>,
+    bg_queue: VecDeque<TileJob>,
+    results: VecDeque<(u64, GpuSpectrumTile)>,
+    closed: bool,
+}
+
 /// Off-thread spectrogram tile worker with high-priority (visible/neighbor) and low-priority
 /// (whole-file background precompute) queues plus epoch-based cancellation.
 pub struct AsyncSpectrumTileWorker {
     epoch: Arc<AtomicU64>,
-    tx: Option<Sender<TileJob>>,
-    bg_tx: Option<Sender<TileJob>>,
-    rx: Option<Receiver<(u64, GpuSpectrumTile)>>,
-    in_flight: HashSet<GpuTileKey>,
+    shared: Arc<(Mutex<WorkerState>, Condvar)>,
+    hi_in_flight: HashSet<GpuTileKey>,
+    bg_in_flight: HashSet<GpuTileKey>,
     handle: Option<JoinHandle<()>>,
+    spawn_failed: bool,
 }
 
 impl Default for AsyncSpectrumTileWorker {
@@ -560,95 +771,130 @@ impl AsyncSpectrumTileWorker {
     pub fn new() -> Self {
         Self {
             epoch: Arc::new(AtomicU64::new(1)),
-            tx: None,
-            bg_tx: None,
-            rx: None,
-            in_flight: HashSet::new(),
+            shared: Arc::new((
+                Mutex::new(WorkerState {
+                    hi_queue: VecDeque::new(),
+                    bg_queue: VecDeque::new(),
+                    results: VecDeque::new(),
+                    closed: false,
+                }),
+                Condvar::new(),
+            )),
+            hi_in_flight: HashSet::new(),
+            bg_in_flight: HashSet::new(),
             handle: None,
+            spawn_failed: false,
         }
     }
 
-    fn ensure_started(&mut self) {
-        if self.tx.is_some() {
-            return;
+    fn ensure_started(&mut self) -> bool {
+        if self.handle.is_some() {
+            return true;
+        }
+        if self.spawn_failed {
+            return false;
         }
         let worker_epoch = Arc::clone(&self.epoch);
-        let (tx, hi_rx) = mpsc::channel::<TileJob>();
-        let (bg_tx, bg_rx) = mpsc::channel::<TileJob>();
-        let (res_tx, rx) = mpsc::channel::<(u64, GpuSpectrumTile)>();
-        self.handle = thread::Builder::new()
+        let shared = Arc::clone(&self.shared);
+        if let Ok(h) = thread::Builder::new()
             .name("hlouis-spectrum-tile-worker".to_owned())
             .spawn(move || {
                 let mut renderer = RealtimeSpectrumRenderer::new(GPU_TILE_BINS * 2);
+                let (lock, cvar) = &*shared;
                 loop {
-                    let job = match hi_rx.try_recv() {
-                        Ok(j) => j,
-                        Err(mpsc::TryRecvError::Disconnected) => break,
-                        Err(mpsc::TryRecvError::Empty) => match bg_rx.try_recv() {
-                            Ok(j) => j,
-                            Err(mpsc::TryRecvError::Disconnected) => break,
-                            Err(mpsc::TryRecvError::Empty) => {
-                                // Block briefly on high-priority channel so new visible/neighbor
-                                // requests wake immediately while still picking up background jobs.
-                                match hi_rx.recv_timeout(std::time::Duration::from_millis(8)) {
-                                    Ok(j) => j,
-                                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                                }
+                    let job = {
+                        let mut st = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        loop {
+                            if st.closed {
+                                return;
                             }
-                        },
+                            if let Some(j) = st.hi_queue.pop_front() {
+                                break j;
+                            }
+                            if let Some(j) = st.bg_queue.pop_front() {
+                                break j;
+                            }
+                            st = cvar
+                                .wait(st)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
                     };
                     if job.epoch != worker_epoch.load(Ordering::Relaxed) {
                         continue;
                     }
-                    let tile = compute_gpu_tile_with(
+                    let Some(tile) = compute_gpu_tile_inner(
                         &mut renderer,
                         job.key,
                         job.epoch,
                         job.sample_rate,
-                        |s0, count, buf| (job.reader)(s0, count, buf),
-                    );
+                        &mut |s0, count, buf| (job.reader)(s0, count, buf),
+                        Some((&worker_epoch, job.epoch)),
+                    ) else {
+                        continue;
+                    };
                     if job.epoch != worker_epoch.load(Ordering::Relaxed) {
                         continue;
                     }
-                    if res_tx.send((job.epoch, tile)).is_err() {
-                        break;
+                    let mut st = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !st.closed {
+                        st.results.push_back((job.epoch, tile));
                     }
                 }
             })
-            .ok();
-        self.tx = Some(tx);
-        self.bg_tx = Some(bg_tx);
-        self.rx = Some(rx);
+        {
+            self.handle = Some(h);
+            true
+        } else {
+            self.spawn_failed = true;
+            false
+        }
     }
 
     /// Bumps the cancellation epoch so all queued/in-flight stale tile jobs are dropped.
     pub fn cancel_pending(&mut self) -> u64 {
-        self.in_flight.clear();
-        self.epoch.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+        self.hi_in_flight.clear();
+        self.bg_in_flight.clear();
+        let next_ep = self.epoch.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let (lock, _) = &*self.shared;
+        if let Ok(mut st) = lock.lock() {
+            st.hi_queue.clear();
+            st.bg_queue.clear();
+        }
+        next_ep
     }
 
     /// Number of tiles currently queued or being computed.
     #[must_use]
     pub fn pending_count(&self) -> usize {
-        self.in_flight.len()
+        self.hi_in_flight.len() + self.bg_in_flight.len()
     }
 
-    /// Queues a high-priority tile (visible viewport or neighboring line) if not already in flight.
+    /// Queues a high-priority tile (visible viewport or neighboring line) if not already in flight
+    /// at high priority.
     pub fn request_tile(&mut self, key: GpuTileKey, sample_rate: u32, reader: TilePcmReader) {
-        self.ensure_started();
-        if !self.in_flight.insert(key) {
+        if !self.ensure_started() {
             return;
         }
-        let ep = self.epoch.load(Ordering::Relaxed);
-        if let Some(ref tx) = self.tx {
-            let _ = tx.send(TileJob {
-                epoch: ep,
-                key,
-                sample_rate,
-                reader,
-            });
+        if !self.hi_in_flight.insert(key) {
+            return;
         }
+        self.bg_in_flight.remove(&key);
+        let ep = self.epoch.load(Ordering::Relaxed);
+        let (lock, cvar) = &*self.shared;
+        let mut st = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.hi_queue.push_back(TileJob {
+            epoch: ep,
+            key,
+            sample_rate,
+            reader,
+        });
+        cvar.notify_one();
     }
 
     /// Queues a low-priority background precompute tile for the whole file if not already in flight.
@@ -658,31 +904,44 @@ impl AsyncSpectrumTileWorker {
         sample_rate: u32,
         reader: TilePcmReader,
     ) {
-        self.ensure_started();
-        if !self.in_flight.insert(key) {
+        if !self.ensure_started() {
+            return;
+        }
+        if self.hi_in_flight.contains(&key) || !self.bg_in_flight.insert(key) {
             return;
         }
         let ep = self.epoch.load(Ordering::Relaxed);
-        if let Some(ref tx) = self.bg_tx {
-            let _ = tx.send(TileJob {
-                epoch: ep,
-                key,
-                sample_rate,
-                reader,
-            });
-        }
+        let (lock, cvar) = &*self.shared;
+        let mut st = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.bg_queue.push_back(TileJob {
+            epoch: ep,
+            key,
+            sample_rate,
+            reader,
+        });
+        cvar.notify_one();
     }
 
     /// Drains any completed tiles matching the current epoch into `lru` (O(ready), non-blocking).
     pub fn poll_ready(&mut self, lru: &mut TiledSpectrumLru) -> usize {
-        let Some(ref rx) = self.rx else {
-            return 0;
-        };
         let cur = self.epoch.load(Ordering::Relaxed);
+        let (lock, _) = &*self.shared;
+        let mut drained = Vec::new();
+        {
+            let mut st = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while let Some(item) = st.results.pop_front() {
+                drained.push(item);
+            }
+        }
         let mut added = 0usize;
-        while let Ok((ep, tile)) = rx.try_recv() {
-            self.in_flight.remove(&tile.key);
+        for (ep, tile) in drained {
             if ep == cur {
+                self.hi_in_flight.remove(&tile.key);
+                self.bg_in_flight.remove(&tile.key);
                 lru.insert(tile);
                 added += 1;
             }
@@ -694,7 +953,16 @@ impl AsyncSpectrumTileWorker {
 impl Drop for AsyncSpectrumTileWorker {
     fn drop(&mut self) {
         self.epoch.fetch_add(1, Ordering::Relaxed);
-        self.tx.take();
+        let (lock, cvar) = &*self.shared;
+        {
+            let mut st = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.closed = true;
+            st.hi_queue.clear();
+            st.bg_queue.clear();
+        }
+        cvar.notify_all();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -722,7 +990,7 @@ mod tests {
 
     #[test]
     fn lru_get_with_fallback_scales_coarser_bucket_tile() {
-        let mut lru = TiledSpectrumLru::new(16);
+        let mut lru = TiledSpectrumLru::new(4);
         let coarse_key = GpuTileKey {
             zoom_bucket: 3,
             tile_idx: 0,
@@ -742,6 +1010,22 @@ mod tests {
         assert_eq!(fb_tile.key, coarse_key);
         assert!((sub_u0 - 0.5).abs() < 1e-6);
         assert!((sub_span - 0.5).abs() < 1e-6);
+
+        // Verify O(1) LRU eviction keeps capacity bounded.
+        for i in 1..10u32 {
+            let k = GpuTileKey {
+                zoom_bucket: 1,
+                tile_idx: i,
+            };
+            lru.insert(GpuSpectrumTile {
+                key: k,
+                revision: 0,
+                cols: 4,
+                bins: 4,
+                rg8: vec![0; 32],
+            });
+        }
+        assert_eq!(lru.len(), 4);
     }
 
     #[test]
@@ -771,11 +1055,12 @@ mod tests {
         }
         worker.cancel_pending();
 
-        // Request fresh tile in current epoch and wait up to 2 s.
+        // Request background tile, then promote same key to high-priority without inversion.
         let key = GpuTileKey {
             zoom_bucket: 2,
             tile_idx: 0,
         };
+        worker.request_background_tile(key, sr, Arc::clone(&reader));
         worker.request_tile(key, sr, Arc::clone(&reader));
         let deadline = Instant::now() + Duration::from_secs(2);
         while lru.get(key).is_none() && Instant::now() < deadline {
@@ -784,7 +1069,6 @@ mod tests {
         }
         assert!(lru.get(key).is_some(), "fresh tile must complete");
 
-        // Changing palette, contrast, and frequency scale recomputes ZERO FFTs!
         let ffts_before = lru.fft_tiles_computed;
         let tile = lru.get(key).expect("cached");
         let dark_lut = ColorLut::build(
@@ -844,8 +1128,6 @@ mod tests {
             },
         );
 
-        // Simulate WGSL 1D LUT texture linear sampling (`textureSample(lut_tex, sampler, vec2(g, 0.5))`)
-        // vs CPU `eval_spectrum_pixel_cpu` across a 32x32 test image on all scales & themes.
         for theme_spec in [ThemeSpec::Dark, ThemeSpec::Light] {
             let lut = ColorLut::build(SpectrumColorScheme::Perceptual, &theme::palette(theme_spec));
             for scale in [
@@ -862,7 +1144,6 @@ mod tests {
                         let uv_y = (y as f32 + 0.5) / 32.0;
                         let cpu_px = eval_spectrum_pixel_cpu(&tile, &lut, uv_x, uv_y, &u);
 
-                        // Independent WGSL-exact f32 pipeline with linear LUT interpolation:
                         let frac = (1.0 - uv_y).clamp(0.0, 1.0);
                         let nyquist = (u.sample_rate * 0.5).max(u.min_hz * 2.0);
                         let v_bin = match u.freq_scale {
@@ -882,15 +1163,12 @@ mod tests {
                         );
                         let db = -90.0 + 86.0 * r;
                         let col_speech = -9.0 + g_ch * 13.0;
-                        let adj = if v_bin >= u.sp_lo_norm && v_bin < u.sp_hi_norm {
-                            col_speech
-                        } else {
-                            col_speech.min(-3.0)
-                        };
+                        let adj =
+                            speech_band_adjustment(col_speech, v_bin, u.sp_lo_norm, u.sp_hi_norm);
                         let lin =
                             ((db + u.boost_db + adj - u.floor_db) * u.inv_span_db).clamp(0.0, 1.0);
                         let g = lin.powf(u.gamma).clamp(0.0, 1.0);
-                        let lut_pos = g * 255.0;
+                        let lut_pos = (g * 256.0 - 0.5).clamp(0.0, 255.0);
                         let i0 = (lut_pos.floor() as usize).min(255);
                         let i1 = (i0 + 1).min(255);
                         let t = lut_pos - i0 as f32;

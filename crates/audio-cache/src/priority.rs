@@ -18,6 +18,7 @@ pub struct PriorityRequest {
 
 impl PriorityRequest {
     /// Creates a request around `center_block`.
+    #[inline]
     #[must_use]
     pub const fn new(center_block: usize, radius_before: usize, radius_after: usize) -> Self {
         Self {
@@ -37,18 +38,21 @@ pub struct BlockWindow {
 
 impl BlockWindow {
     /// Number of blocks in this window.
+    #[inline]
     #[must_use]
     pub const fn len(self) -> usize {
         self.end_block_exclusive.saturating_sub(self.start_block)
     }
 
     /// Whether the window contains no blocks.
+    #[inline]
     #[must_use]
     pub const fn is_empty(self) -> bool {
         self.end_block_exclusive <= self.start_block
     }
 
     /// Iterator over block indices in this window.
+    #[inline]
     #[must_use]
     pub const fn range(self) -> std::ops::Range<usize> {
         self.start_block..self.end_block_exclusive
@@ -64,6 +68,7 @@ pub struct PriorityCoalescer {
 
 impl PriorityCoalescer {
     /// Creates an empty coalescer.
+    #[inline]
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -73,18 +78,21 @@ impl PriorityCoalescer {
     }
 
     /// Latest submitted generation number.
+    #[inline]
     #[must_use]
     pub const fn generation(&self) -> u64 {
         self.generation
     }
 
     /// Whether an unconsumed request is waiting.
+    #[inline]
     #[must_use]
     pub const fn has_pending(&self) -> bool {
         self.pending.is_some()
     }
 
     /// Submits a new priority request, superseding any unconsumed older request.
+    #[inline]
     pub fn submit(&mut self, request: PriorityRequest) -> u64 {
         self.generation = self.generation.wrapping_add(1);
         self.pending = Some(request);
@@ -92,6 +100,7 @@ impl PriorityCoalescer {
     }
 
     /// Returns `true` if a newer request has superseded `generation`.
+    #[inline]
     #[must_use]
     pub const fn is_stale(&self, generation: u64) -> bool {
         self.generation != generation
@@ -102,6 +111,7 @@ impl PriorityCoalescer {
     ///
     /// Returns `None` if nothing is pending or every block in the clamped window
     /// is already cached.
+    #[inline]
     pub fn take_window(
         &mut self,
         total_blocks: usize,
@@ -113,8 +123,8 @@ impl PriorityCoalescer {
         }
         let center = req.center_block.min(total_blocks - 1);
         let mut start = center.saturating_sub(req.radius_before);
-        let mut end = center
-            .saturating_add(1)
+        // `center <= total_blocks - 1 < usize::MAX`, so `center + 1` cannot overflow.
+        let mut end = (center + 1)
             .saturating_add(req.radius_after)
             .min(total_blocks);
 
@@ -170,17 +180,29 @@ impl Default for PlayStartWaitPolicy {
     }
 }
 
+#[inline]
+fn frame_to_block_index(frame: u64, block_frames: usize) -> usize {
+    let bf = block_frames.max(1);
+    let idx = if bf.is_power_of_two() {
+        frame >> bf.trailing_zeros()
+    } else {
+        frame / u64::try_from(bf).unwrap_or(1)
+    };
+    usize::try_from(idx).unwrap_or(usize::MAX)
+}
+
 impl PlayStartWaitPolicy {
     /// Builds a [`PriorityRequest`] centered on the block containing `start_frame`.
+    #[inline]
     #[must_use]
     pub fn request_for_frame(&self, start_frame: u64, block_frames: usize) -> PriorityRequest {
-        let bf = u64::try_from(block_frames.max(1)).unwrap_or(1);
-        let block = usize::try_from(start_frame / bf).unwrap_or(usize::MAX);
+        let block = frame_to_block_index(start_frame, block_frames);
         PriorityRequest::new(block, self.radius_before, self.radius_after)
     }
 
     /// Decides whether playback at `start_frame` can start immediately or should wait
     /// briefly for a priority seek-decode of the starting block.
+    #[inline]
     #[must_use]
     pub fn decide(
         &self,
@@ -192,8 +214,7 @@ impl PlayStartWaitPolicy {
         if total_frames == 0 || start_frame >= total_frames || block_frames == 0 {
             return PlayStartDecision::OutOfRange;
         }
-        let bf = u64::try_from(block_frames).unwrap_or(1);
-        let block = usize::try_from(start_frame / bf).unwrap_or(usize::MAX);
+        let block = frame_to_block_index(start_frame, block_frames);
         if has_block(block) {
             PlayStartDecision::PlayNow
         } else {
@@ -242,10 +263,35 @@ mod tests {
     }
 
     #[test]
+    fn coalescer_handles_zero_blocks_and_saturating_radii() {
+        let mut c = PriorityCoalescer::new();
+        c.submit(PriorityRequest::new(5, 1, 1));
+        assert_eq!(c.take_window(0, |_| false), None);
+        assert!(!c.has_pending());
+
+        c.submit(PriorityRequest::new(usize::MAX, usize::MAX, usize::MAX));
+        let (_, win) = c.take_window(10, |_| false).expect("clamped window");
+        assert_eq!(
+            win,
+            BlockWindow {
+                start_block: 0,
+                end_block_exclusive: 10,
+            }
+        );
+        assert_eq!(win.len(), 10);
+        assert!(!win.is_empty());
+        assert_eq!(win.range(), 0..10);
+    }
+
+    #[test]
     fn play_start_wait_policy_decides_play_wait_or_out_of_range() {
         let policy = PlayStartWaitPolicy::default();
         assert_eq!(
             policy.decide(100, 100, 65_536, |_| true),
+            PlayStartDecision::OutOfRange
+        );
+        assert_eq!(
+            policy.decide(0, 100, 0, |_| true),
             PlayStartDecision::OutOfRange
         );
         assert_eq!(
@@ -259,6 +305,11 @@ mod tests {
                 request: PriorityRequest::new(2, 1, 3),
                 max_wait: Duration::from_millis(50),
             }
+        );
+        // Non-power-of-two block size.
+        assert_eq!(
+            policy.request_for_frame(250, 100),
+            PriorityRequest::new(2, 1, 3)
         );
     }
 }

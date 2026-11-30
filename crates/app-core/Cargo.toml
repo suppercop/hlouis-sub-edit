@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 aegisub-config = { path = "../aegisub-config" }
+align-to-video = { path = "../align-to-video" }
 ass-core = { path = "../ass-core" }
 ass-tools = { path = "../ass-tools" }
 audio-peaks = { path = "../audio-peaks" }
@@ -18,6 +19,7 @@ commands = { path = "../commands" }
 dialogs-model = { path = "../dialogs-model" }
 document = { path = "../document" }
 edit-ops = { path = "../edit-ops" }
+frame-cache = { path = "../frame-cache" }
 frame-tools = { path = "../frame-tools" }
 eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
 egui = { workspace = true, features = ["default_fonts"] }
@@ -35,6 +37,9 @@ mkv-subs = { path = "../mkv-subs" }
 perf-metrics = { path = "../perf-metrics" }
 playback = { path = "../playback" }
 png = "0.18"
+project = { path = "../project" }
+scene-detect = { path = "../scene-detect" }
+script-props = { path = "../script-props" }
 settings = { path = "../settings" }
 spellcheck = { path = "../spellcheck" }
 template-doctor = { path = "../template-doctor" }
@@ -55,7 +60,6 @@ ui-video = { path = "../ui-video" }
 
 [dev-dependencies]
 golden-tools = { path = "../golden-tools" }
-script-props = { path = "../script-props" }
 style-editor = { path = "../style-editor" }
 styles-catalog = { path = "../styles-catalog" }
 tempfile = "3"

@@ -1,0 +1,579 @@
+//! Top-level menu bar with cached locale labels and pre-shaped galleys to avoid per-frame
+//! catalog lookups and text shaping.
+
+use crate::{AppShell, VideoSplit};
+use egui::{Galley, TextStyle, Ui, Vec2, WidgetText};
+use i18n_catalog::{Catalog, Locale};
+use settings::ThemeMode;
+use std::sync::Arc;
+use theme::{BaseTheme, ThemeSpec};
+
+const MENU_KEYS: [(&str, &str); 9] = [
+    ("menu-file", "File"),
+    ("menu-edit", "Edit"),
+    ("menu-subtitle", "Subtitle"),
+    ("menu-timing", "Timing"),
+    ("menu-video", "Video"),
+    ("menu-audio", "Audio"),
+    ("menu-automation", "Automation"),
+    ("menu-view", "View"),
+    ("menu-help", "Help"),
+];
+
+pub(crate) struct CachedMenuLabels {
+    locale: Locale,
+    labels: [String; 9],
+    galley_epoch: ui_theme::GalleyEpoch,
+    galley_key: Option<(Locale, u64, u32, u64)>,
+    galleys: [Option<Arc<Galley>>; 9],
+}
+
+impl CachedMenuLabels {
+    pub(crate) fn from_catalog(catalog: &Catalog) -> Self {
+        Self {
+            locale: catalog.locale(),
+            labels: std::array::from_fn(|i| {
+                let (key, fallback) = MENU_KEYS[i];
+                catalog.get(key).unwrap_or(fallback).to_owned()
+            }),
+            galley_epoch: ui_theme::GalleyEpoch::default(),
+            galley_key: None,
+            galleys: std::array::from_fn(|_| None),
+        }
+    }
+
+    pub(crate) fn sync(&mut self, catalog: &Catalog) {
+        if self.locale != catalog.locale() {
+            self.locale = catalog.locale();
+            for (i, &(key, fallback)) in MENU_KEYS.iter().enumerate() {
+                catalog
+                    .get(key)
+                    .unwrap_or(fallback)
+                    .clone_into(&mut self.labels[i]);
+            }
+            self.galley_key = None;
+        }
+    }
+
+    fn ensure_galleys(&mut self, ui: &Ui, theme_rev: u64) {
+        let epoch = self.galley_epoch.sync(ui.ctx());
+        let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+        let key = (self.locale, theme_rev, ppp_bits, epoch);
+        if self.galley_key == Some(key) {
+            return;
+        }
+        let font_id = TextStyle::Button.resolve(ui.style());
+        let color = ui.visuals().widgets.inactive.text_color();
+        ui.fonts_mut(|f| {
+            for (i, lbl) in self.labels.iter().enumerate() {
+                self.galleys[i] = Some(f.layout_no_wrap(lbl.clone(), font_id.clone(), color));
+            }
+        });
+        self.galley_key = Some(key);
+    }
+
+    #[inline]
+    fn title(&self, idx: usize) -> WidgetText {
+        if let Some(ref g) = self.galleys[idx] {
+            WidgetText::from(Arc::clone(g))
+        } else {
+            WidgetText::from(self.labels[idx].as_str())
+        }
+    }
+}
+
+impl AppShell {
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn show_menu_bar(&mut self, ui: &mut Ui, theme_rev: u64) {
+        self.cached_menu_labels.sync(&self.catalog);
+        self.cached_menu_labels.ensure_galleys(ui, theme_rev);
+        let is_vi = self.catalog.locale() == Locale::Vi;
+
+        // Match Aegisub 3.5.1 menu bar horizontal spacing between top-level menu titles.
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
+        egui::MenuBar::new().ui(ui, |ui| {
+            let mut cmd_to_run: Option<&'static str> = None;
+
+            ui.menu_button(self.cached_menu_labels.title(0), |ui| {
+                if ui.button("New Subtitles").clicked() {
+                    cmd_to_run = Some("subtitle/new");
+                    ui.close();
+                }
+                if ui.button("Open Subtitles...").clicked() {
+                    cmd_to_run = Some("subtitle/open");
+                    ui.close();
+                }
+                if ui.button("Open Subtitles from Video...").clicked() {
+                    cmd_to_run = Some("subtitle/open/video");
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Save Subtitles").clicked() {
+                    cmd_to_run = Some("subtitle/save");
+                    ui.close();
+                }
+                if ui.button("Properties...").clicked() {
+                    cmd_to_run = Some("subtitle/properties");
+                    ui.close();
+                }
+                if ui.button("Attachment Manager...").clicked() {
+                    cmd_to_run = Some("subtitle/attachment");
+                    ui.close();
+                }
+                if ui.button("Export Subtitles...").clicked() {
+                    cmd_to_run = Some("subtitle/export");
+                    ui.close();
+                }
+            });
+            ui.menu_button(self.cached_menu_labels.title(1), |ui| {
+                if ui.button("Undo").clicked() {
+                    cmd_to_run = Some("edit/undo");
+                    ui.close();
+                }
+                if ui.button("Redo").clicked() {
+                    cmd_to_run = Some("edit/redo");
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Paste Lines Over...").clicked() {
+                    cmd_to_run = Some("edit/line/paste/over");
+                    ui.close();
+                }
+                ui.menu_button("Join Lines", |ui| {
+                    if ui.button("Concatenate").clicked() {
+                        cmd_to_run = Some("edit/line/join/concatenate");
+                        ui.close();
+                    }
+                    if ui.button("Keep First").clicked() {
+                        cmd_to_run = Some("edit/line/join/keep_first");
+                        ui.close();
+                    }
+                    if ui.button("As Karaoke").clicked() {
+                        cmd_to_run = Some("edit/line/join/as_karaoke");
+                        ui.close();
+                    }
+                });
+                ui.menu_button("Split Line", |ui| {
+                    if ui.button("At Cursor (Estimate Times)").clicked() {
+                        cmd_to_run = Some("edit/line/split/estimate");
+                        ui.close();
+                    }
+                    if ui.button("By \\N Line Break").clicked() {
+                        cmd_to_run = Some("edit/line/split/by_newline");
+                        ui.close();
+                    }
+                    if ui.button("By Karaoke").clicked() {
+                        cmd_to_run = Some("edit/line/split/by_karaoke");
+                        ui.close();
+                    }
+                });
+                ui.separator();
+                if ui.button("Find and Replace...").clicked() {
+                    cmd_to_run = Some("edit/find_replace");
+                    ui.close();
+                }
+                ui.separator();
+                ui.checkbox(&mut self.settings.spellcheck.enabled, "Spell Check");
+                if ui.button("Normalize tone marks").clicked() {
+                    cmd_to_run = Some("edit/normalize_tone_marks");
+                    ui.close();
+                }
+                if ui.button("Normalize tone marks (selected lines)").clicked() {
+                    cmd_to_run = Some("edit/normalize_tone_marks_selection");
+                    ui.close();
+                }
+            });
+            ui.menu_button(self.cached_menu_labels.title(2), |ui| {
+                if ui.button("Styles Manager...").clicked() {
+                    cmd_to_run = Some("tool/styles_manager");
+                    ui.close();
+                }
+                if ui.button("Style Editor...").clicked() {
+                    cmd_to_run = Some("tool/style_editor");
+                    ui.close();
+                }
+                if ui.button("Resample Resolution...").clicked() {
+                    cmd_to_run = Some("tool/resample");
+                    ui.close();
+                }
+                if ui.button("Select Lines...").clicked() {
+                    cmd_to_run = Some("tool/line/select");
+                    ui.close();
+                }
+                if ui.button("Sort Lines...").clicked() {
+                    cmd_to_run = Some("subtitle/sort/dialog");
+                    ui.close();
+                }
+                if ui.button("Fonts Check...").clicked() {
+                    cmd_to_run = Some("tool/fonts_collector");
+                    ui.close();
+                }
+                ui.separator();
+                ui.menu_button("HLouis", |ui| {
+                    if ui.button("Select Lines by Style (Quick)").clicked() {
+                        cmd_to_run = Some("hlouis/select_by_style");
+                        ui.close();
+                    }
+                    if ui.button("Select Lines by Style...").clicked() {
+                        cmd_to_run = Some("hlouis/select_by_style_dialog");
+                        ui.close();
+                    }
+                    if ui.button("Clean Whitespace & Line Breaks...").clicked() {
+                        cmd_to_run = Some("hlouis/clean_whitespace");
+                        ui.close();
+                    }
+                });
+            });
+            ui.menu_button(self.cached_menu_labels.title(3), |ui| {
+                if ui.button("Shift Times...").clicked() {
+                    cmd_to_run = Some("time/shift");
+                    ui.close();
+                }
+                if ui.button("Timing Post-Processor...").clicked() {
+                    cmd_to_run = Some("tool/timing_processor");
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Jump to Next Speech").clicked() {
+                    cmd_to_run = Some("timing/jump_to_next_speech");
+                    ui.close();
+                }
+            });
+            ui.menu_button(self.cached_menu_labels.title(4), |ui| {
+                if ui.button("Open Video...").clicked() {
+                    cmd_to_run = Some("video/open");
+                    ui.close();
+                }
+                if ui.button("Close Video").clicked() {
+                    cmd_to_run = Some("video/close");
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Jump To...").clicked() {
+                    cmd_to_run = Some("video/jump");
+                    ui.close();
+                }
+                if ui.button("Video Details...").clicked() {
+                    cmd_to_run = Some("video/details");
+                    ui.close();
+                }
+                if ui.button("Check YCbCr Matrix...").clicked() {
+                    cmd_to_run = Some("video/ycbcr_check");
+                    ui.close();
+                }
+                let detach_lbl = if self.layout_state.detached_video.detached {
+                    "Re-attach Video"
+                } else {
+                    "Detach Video"
+                };
+                if ui.button(detach_lbl).clicked() {
+                    cmd_to_run = Some("video/detach");
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Open Keyframes...").clicked() {
+                    cmd_to_run = Some("video/keyframes/open");
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        !self.loaded_keyframes.is_empty(),
+                        egui::Button::new("Save Keyframes..."),
+                    )
+                    .clicked()
+                {
+                    cmd_to_run = Some("video/keyframes/save");
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        !self.loaded_keyframes.is_empty() || self.keyframes_path.is_some(),
+                        egui::Button::new("Close Keyframes"),
+                    )
+                    .clicked()
+                {
+                    cmd_to_run = Some("video/keyframes/close");
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Open Timecodes...").clicked() {
+                    cmd_to_run = Some("video/timecodes/open");
+                    ui.close();
+                }
+                if ui.button("Save Timecodes...").clicked() {
+                    cmd_to_run = Some("video/timecodes/save");
+                    ui.close();
+                }
+                if ui.button("Close Timecodes").clicked() {
+                    cmd_to_run = Some("video/timecodes/close");
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Zoom Fit").clicked() {
+                    self.video.zoom_mode = ui_video::ZoomMode::Fit;
+                    self.video_split = VideoSplit::Auto;
+                    ui.close();
+                }
+                for (tenths, label) in [
+                    (250u16, "25%"),
+                    (375, "37.5%"),
+                    (500, "50%"),
+                    (750, "75%"),
+                    (1000, "100%"),
+                    (1500, "150%"),
+                    (2000, "200%"),
+                ] {
+                    if ui.button(format!("Zoom {label}")).clicked() {
+                        self.video.zoom_tenths = tenths;
+                        self.video.zoom_mode = ui_video::ZoomMode::Fixed;
+                        self.video_split = VideoSplit::Auto;
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                let mut sd_enabled = self.settings.video.scene_detection;
+                if ui
+                    .checkbox(&mut sd_enabled, "Background Scene Detection")
+                    .changed()
+                {
+                    cmd_to_run = Some("video/scene_detection/toggle");
+                    ui.close();
+                }
+                if ui.button("Align Subtitle to Video").clicked() {
+                    cmd_to_run = Some("video/align");
+                    ui.close();
+                }
+            });
+            ui.menu_button(self.cached_menu_labels.title(5), |ui| {
+                if ui.button("Open Audio...").clicked() {
+                    cmd_to_run = Some("audio/open");
+                    ui.close();
+                }
+                if ui.button("Close Audio").clicked() {
+                    cmd_to_run = Some("audio/close");
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Waveform Mode").clicked() {
+                    self.audio.spectrum_mode = false;
+                    ui.close();
+                }
+                if ui.button("Spectrum Mode").clicked() {
+                    self.audio.spectrum_mode = true;
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Toggle Karaoke Mode").clicked() {
+                    self.audio.karaoke_mode = !self.audio.karaoke_mode;
+                    ui.close();
+                }
+                ui.separator();
+                ui.menu_button(
+                    self.catalog
+                        .get("menu-playback-speed")
+                        .unwrap_or("Playback Speed"),
+                    |ui| {
+                        if ui
+                            .button(
+                                self.catalog
+                                    .get("menu-playback-speed-up")
+                                    .unwrap_or("Speed Up"),
+                            )
+                            .clicked()
+                        {
+                            cmd_to_run = Some("playback/speed_up");
+                            ui.close();
+                        }
+                        if ui
+                            .button(
+                                self.catalog
+                                    .get("menu-playback-speed-down")
+                                    .unwrap_or("Speed Down"),
+                            )
+                            .clicked()
+                        {
+                            cmd_to_run = Some("playback/speed_down");
+                            ui.close();
+                        }
+                        if ui
+                            .button(
+                                self.catalog
+                                    .get("menu-playback-speed-reset")
+                                    .unwrap_or("Reset Speed (1.0x)"),
+                            )
+                            .clicked()
+                        {
+                            cmd_to_run = Some("playback/speed_reset");
+                            ui.close();
+                        }
+                    },
+                );
+                if ui
+                    .button(
+                        self.catalog
+                            .get("menu-audio-equalizer")
+                            .unwrap_or("Audio Equalizer..."),
+                    )
+                    .clicked()
+                {
+                    cmd_to_run = Some("audio/equalizer");
+                    ui.close();
+                }
+            });
+            ui.menu_button(self.cached_menu_labels.title(6), |ui| {
+                if ui.button("Apply Karaoke Template...").clicked() {
+                    cmd_to_run = Some("automation/kara_templater");
+                    ui.close();
+                }
+                if ui.button("Template Doctor...").clicked() {
+                    cmd_to_run = Some("automation/template_doctor");
+                    ui.close();
+                }
+            });
+            let mut next_theme: Option<ThemeSpec> = None;
+            let mut next_locale: Option<Locale> = None;
+            ui.menu_button(self.cached_menu_labels.title(7), |ui| {
+                if ui.button("Full View").clicked() {
+                    cmd_to_run = Some("app/display/full");
+                    ui.close();
+                }
+                if ui.button("Video & Subs").clicked() {
+                    cmd_to_run = Some("app/display/standard");
+                    ui.close();
+                }
+                if ui.button("Audio & Subs").clicked() {
+                    cmd_to_run = Some("app/display/audio_subs");
+                    ui.close();
+                }
+                if ui.button("Subs Only").clicked() {
+                    cmd_to_run = Some("app/display/subs");
+                    ui.close();
+                }
+                ui.menu_button("Layout Presets", |ui| {
+                    let names: Vec<(String, bool)> = self
+                        .layout_presets
+                        .presets
+                        .iter()
+                        .map(|p| (p.name.clone(), p.builtin))
+                        .collect();
+                    for (name, builtin) in names {
+                        ui.horizontal(|ui| {
+                            let active = self.layout_presets.active_preset == name;
+                            if ui.selectable_label(active, &name).clicked() {
+                                let _ = self
+                                    .layout_presets
+                                    .apply_preset(&name, &mut self.layout_state);
+                                ui.close();
+                            }
+                            if !builtin && ui.small_button("Delete").clicked() {
+                                let _ = self.layout_presets.delete_preset(&name);
+                            }
+                        });
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.layout_presets.new_preset_name)
+                                .hint_text("Preset name...")
+                                .desired_width(110.0),
+                        );
+                        if ui.button("Save").clicked() {
+                            let n = self.layout_presets.new_preset_name.clone();
+                            if self.layout_presets.save_preset(&n, self.layout_state) {
+                                self.layout_presets.new_preset_name.clear();
+                            }
+                        }
+                    });
+                    if ui.button("Reset Classic 3.2.2").clicked() {
+                        cmd_to_run = Some("app/layout/reset");
+                        ui.close();
+                    }
+                });
+                ui.separator();
+                ui.menu_button(if is_vi { "Giao diện" } else { "Theme" }, |ui| {
+                    if ui.button("Light").clicked() {
+                        self.settings.appearance.theme_mode = ThemeMode::Light;
+                        next_theme = Some(ThemeSpec::Light);
+                        ui.close();
+                    }
+                    if ui.button("Dark").clicked() {
+                        self.settings.appearance.theme_mode = ThemeMode::Dark;
+                        next_theme = Some(ThemeSpec::Dark);
+                        ui.close();
+                    }
+                    if ui.button("Eye Comfort Light").clicked() {
+                        self.settings.appearance.theme_mode = ThemeMode::EyeComfortLight;
+                        next_theme = Some(ThemeSpec::EyeComfort {
+                            base: BaseTheme::Light,
+                            strength: self.settings.appearance.eye_comfort_strength,
+                        });
+                        ui.close();
+                    }
+                    if ui.button("Eye Comfort Dark").clicked() {
+                        self.settings.appearance.theme_mode = ThemeMode::EyeComfortDark;
+                        next_theme = Some(ThemeSpec::EyeComfort {
+                            base: BaseTheme::Dark,
+                            strength: self.settings.appearance.eye_comfort_strength,
+                        });
+                        ui.close();
+                    }
+                    ui.separator();
+                    let mut strength = self.settings.appearance.eye_comfort_strength;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut strength, 0..=100)
+                                .text("Eye Comfort")
+                                .suffix("%"),
+                        )
+                        .changed()
+                    {
+                        self.settings.appearance.eye_comfort_strength = strength;
+                        if let ThemeSpec::EyeComfort { base, .. } = self.theme.spec() {
+                            next_theme = Some(ThemeSpec::EyeComfort { base, strength });
+                        }
+                    }
+                });
+                ui.menu_button(if is_vi { "Ngôn ngữ" } else { "Language" }, |ui| {
+                    if ui.button("English").clicked() {
+                        next_locale = Some(Locale::En);
+                        ui.close();
+                    }
+                    if ui.button("Tiếng Việt").clicked() {
+                        next_locale = Some(Locale::Vi);
+                        ui.close();
+                    }
+                });
+                ui.separator();
+                if ui.button("Hotkeys...").clicked() {
+                    cmd_to_run = Some("app/hotkeys");
+                    ui.close();
+                }
+                if ui.button("Preferences...").clicked() {
+                    cmd_to_run = Some("app/options");
+                    ui.close();
+                }
+            });
+            ui.menu_button(self.cached_menu_labels.title(8), |ui| {
+                if ui.button("Event Log").clicked() {
+                    cmd_to_run = Some("app/log");
+                    ui.close();
+                }
+                if ui.button("About").clicked() {
+                    cmd_to_run = Some("app/about");
+                    ui.close();
+                }
+            });
+
+            if let Some(spec) = next_theme {
+                self.set_theme(spec);
+            }
+            if let Some(loc) = next_locale {
+                self.set_locale(loc);
+            }
+            if let Some(cmd) = cmd_to_run {
+                self.execute_command(cmd);
+            }
+        });
+    }
+}

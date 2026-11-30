@@ -41,13 +41,6 @@ pub struct RectF {
 }
 
 impl RectF {
-    /// Width clamped to `>= 0.0`.
-    #[inline]
-    #[must_use]
-    pub fn width(self) -> f32 {
-        (self.x1 - self.x0).max(0.0)
-    }
-
     /// Returns `true` if `(x, y)` lies inside `[x0, x1] × [y0, y1]`.
     #[inline]
     #[must_use]
@@ -133,16 +126,50 @@ impl AudioViewport {
         }
     }
 
+    #[inline]
+    fn safe_width_px(&self) -> f64 {
+        if self.width_px.is_finite() {
+            f64::from(self.width_px.max(0.0))
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    fn safe_ms_per_px(&self) -> f64 {
+        if self.ms_per_px.is_finite() && self.ms_per_px > 0.0 {
+            self.ms_per_px.max(1e-6)
+        } else {
+            10.0
+        }
+    }
+
+    #[inline]
+    fn safe_scroll_ms(&self) -> f64 {
+        if self.scroll_ms.is_finite() {
+            self.scroll_ms
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::cast_precision_loss)]
+    fn max_scroll_ms(&self) -> f64 {
+        let total = (self.total_duration_ms.max(0)) as f64;
+        (total - self.safe_width_px() * self.safe_ms_per_px()).max(0.0)
+    }
+
     /// Visible time range `[start_ms, end_ms]` in milliseconds.
     #[inline]
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub fn visible_range_ms(&self) -> TimeRangeMs {
-        let start = self.scroll_ms.floor() as i64;
-        let span = (f64::from(self.width_px.max(0.0)) * self.ms_per_px).ceil() as i64;
+        let start = self.safe_scroll_ms().floor() as i64;
+        let span = (self.safe_width_px() * self.safe_ms_per_px()).ceil() as i64;
         TimeRangeMs {
             start_ms: start,
-            end_ms: start.saturating_add(span),
+            end_ms: start.saturating_add(span.max(0)),
         }
     }
 
@@ -151,7 +178,7 @@ impl AudioViewport {
     #[must_use]
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     pub fn ms_to_x(&self, time_ms: i64) -> f32 {
-        (((time_ms as f64) - self.scroll_ms) / self.ms_per_px) as f32
+        (((time_ms as f64) - self.safe_scroll_ms()) / self.safe_ms_per_px()) as f32
     }
 
     /// Converts a widget-local X pixel coordinate to milliseconds.
@@ -159,25 +186,32 @@ impl AudioViewport {
     #[must_use]
     #[allow(clippy::cast_possible_truncation)]
     pub fn x_to_ms(&self, x: f32) -> i64 {
-        (self.scroll_ms + f64::from(x) * self.ms_per_px).round() as i64
+        let xf = if x.is_finite() { f64::from(x) } else { 0.0 };
+        (self.safe_scroll_ms() + xf * self.safe_ms_per_px()).round() as i64
     }
 
     /// Sets horizontal zoom by index into [`AEGISUB_ZOOM_LEVELS_MS_PER_PX`], keeping `anchor_x`
     /// anchored to the same timestamp.
     pub fn set_zoom_level(&mut self, level_idx: usize, anchor_x: f32) {
         let idx = level_idx.min(AEGISUB_ZOOM_LEVELS_MS_PER_PX.len() - 1);
-        let anchor_ms = self.scroll_ms + f64::from(anchor_x) * self.ms_per_px;
+        let ax = if anchor_x.is_finite() {
+            f64::from(anchor_x)
+        } else {
+            0.0
+        };
+        let anchor_ms = self.safe_scroll_ms() + ax * self.safe_ms_per_px();
         self.ms_per_px = AEGISUB_ZOOM_LEVELS_MS_PER_PX[idx];
-        self.scroll_ms = (anchor_ms - f64::from(anchor_x) * self.ms_per_px).max(0.0);
+        let max_scroll = self.max_scroll_ms();
+        self.scroll_ms = (anchor_ms - ax * self.ms_per_px).clamp(0.0, max_scroll);
         self.target_scroll_ms = self.scroll_ms;
     }
 
     /// Sets smooth scroll target (clamped to valid audio range).
-    #[allow(clippy::cast_precision_loss)]
     pub fn scroll_to_ms(&mut self, target_ms: f64, immediate: bool) {
-        let max_scroll = ((self.total_duration_ms as f64)
-            - f64::from(self.width_px.max(0.0)) * self.ms_per_px)
-            .max(0.0);
+        if !target_ms.is_finite() {
+            return;
+        }
+        let max_scroll = self.max_scroll_ms();
         let clamped = target_ms.clamp(0.0, max_scroll);
         self.target_scroll_ms = clamped;
         if immediate {
@@ -187,6 +221,16 @@ impl AudioViewport {
 
     /// Advances smooth scroll interpolation by `dt_sec`. Returns `true` if still animating.
     pub fn step_smooth_scroll(&mut self, dt_sec: f64) -> bool {
+        if !self.target_scroll_ms.is_finite() {
+            self.target_scroll_ms = 0.0;
+        }
+        if !self.scroll_ms.is_finite() {
+            self.scroll_ms = self.target_scroll_ms;
+            return false;
+        }
+        if !dt_sec.is_finite() {
+            return false;
+        }
         let diff = self.target_scroll_ms - self.scroll_ms;
         if diff.abs() < 0.25 {
             self.scroll_ms = self.target_scroll_ms;
@@ -201,9 +245,10 @@ impl AudioViewport {
     /// margin (matching Aegisub `AudioDisplay::UpdatePosition`).
     #[allow(clippy::cast_precision_loss)]
     pub fn auto_scroll_for_play_cursor(&mut self, play_ms: i64) {
-        let vis_span = f64::from(self.width_px.max(0.0)) * self.ms_per_px;
+        let vis_span = self.safe_width_px() * self.safe_ms_per_px();
+        let scroll = self.safe_scroll_ms();
         let play_f = play_ms as f64;
-        if play_f < self.scroll_ms || play_f > self.scroll_ms + vis_span * 0.85 {
+        if play_f < scroll || play_f > scroll + vis_span * 0.85 {
             self.scroll_to_ms(play_f - vis_span * 0.15, false);
         }
     }
@@ -212,10 +257,16 @@ impl AudioViewport {
     /// margin if it falls outside the visible viewport.
     #[allow(clippy::cast_precision_loss)]
     pub fn auto_scroll_for_selection(&mut self, sel: TimeRangeMs) {
-        let vis_span = f64::from(self.width_px.max(0.0)) * self.ms_per_px;
+        let vis_span = self.safe_width_px() * self.safe_ms_per_px();
+        let scroll = self.safe_scroll_ms();
         let s = sel.start_ms as f64;
         let e = sel.end_ms as f64;
-        if s < self.scroll_ms || e > self.scroll_ms + vis_span {
+        let fits_or_start_vis = if e - s > vis_span {
+            s >= scroll && s <= scroll + vis_span * 0.85
+        } else {
+            s >= scroll && e <= scroll + vis_span
+        };
+        if !fits_or_start_vis {
             self.scroll_to_ms(s - vis_span * 0.15, false);
         }
     }
@@ -256,19 +307,21 @@ impl TimelineMarkerIndex {
         snap_keyframes: bool,
         snap_lines: bool,
     ) -> Option<(i64, bool)> {
-        if threshold_ms <= 0 {
+        let Ok(thresh) = u64::try_from(threshold_ms) else {
+            return None;
+        };
+        if thresh == 0 {
             return None;
         }
-        let mut best: Option<(i64, i64, bool)> = None;
+        let mut best: Option<(u64, i64, bool)> = None;
         if snap_keyframes
-            && let Some((dist, val)) =
-                nearest_sorted_ms(&self.keyframes_ms, target_ms, threshold_ms)
+            && let Some((dist, val)) = nearest_sorted_ms(&self.keyframes_ms, target_ms, thresh)
         {
             best = Some((dist, val, true));
         }
         if snap_lines
             && let Some((dist, val)) =
-                nearest_sorted_ms(&self.line_boundaries_ms, target_ms, threshold_ms)
+                nearest_sorted_ms(&self.line_boundaries_ms, target_ms, thresh)
             && best.is_none_or(|(bd, _, _)| dist < bd)
         {
             best = Some((dist, val, false));
@@ -278,22 +331,22 @@ impl TimelineMarkerIndex {
 }
 
 #[inline]
-fn nearest_sorted_ms(sorted: &[i64], target_ms: i64, threshold_ms: i64) -> Option<(i64, i64)> {
+fn nearest_sorted_ms(sorted: &[i64], target_ms: i64, threshold: u64) -> Option<(u64, i64)> {
     if sorted.is_empty() {
         return None;
     }
     let pos = sorted.partition_point(|&t| t < target_ms);
-    let mut best: Option<(i64, i64)> = None;
+    let mut best: Option<(u64, i64)> = None;
     if let Some(&right) = sorted.get(pos) {
-        let d = (right - target_ms).abs();
-        if d <= threshold_ms {
+        let d = right.abs_diff(target_ms);
+        if d <= threshold {
             best = Some((d, right));
         }
     }
     if pos > 0 {
         let left = sorted[pos - 1];
-        let d = (target_ms - left).abs();
-        if d <= threshold_ms && best.is_none_or(|(bd, _)| d < bd) {
+        let d = target_ms.abs_diff(left);
+        if d <= threshold && best.is_none_or(|(bd, _)| d < bd) {
             best = Some((d, left));
         }
     }
@@ -312,39 +365,54 @@ pub struct RulerTickSpec {
 /// Computes adaptive minor / medium / major ruler tick intervals for `ms_per_px`.
 ///
 /// At typical timing zoom (`<= 16.67 ms/px`, e.g. 10 s across 800..2000 px), this yields
-/// 0.10 s minor ticks, 0.50 s medium ticks, and 1.00 s major labeled ticks.
+/// 0.10 s minor ticks, 0.50 s medium ticks, and 1.00 s major labeled ticks; at extreme zoom-in
+/// (`<= 1.67 ms/px`) it refines down to 10 ms / 50 ms / 100 ms, and scales up cleanly at
+/// multi-minute zoom-out.
 #[must_use]
 pub fn compute_ruler_ticks(ms_per_px: f64) -> RulerTickSpec {
-    let scale = ms_per_px.max(0.05);
-    if 100.0 / scale >= 6.0 {
-        RulerTickSpec {
-            minor_ms: 100,
-            medium_ms: 500,
-            major_ms: 1_000,
-        }
-    } else if 500.0 / scale >= 6.0 {
-        let major_ms = if 1_000.0 / scale >= 44.0 {
-            1_000
-        } else {
-            5_000
-        };
-        RulerTickSpec {
-            minor_ms: 500,
-            medium_ms: 1_000,
-            major_ms,
-        }
-    } else if 1_000.0 / scale >= 6.0 {
-        RulerTickSpec {
-            minor_ms: 1_000,
-            medium_ms: 5_000,
-            major_ms: 10_000,
-        }
+    const LADDER: &[(i64, i64, i64)] = &[
+        (100, 500, 1_000),
+        (500, 1_000, 5_000),
+        (1_000, 5_000, 10_000),
+        (5_000, 10_000, 30_000),
+        (10_000, 30_000, 60_000),
+        (30_000, 60_000, 300_000),
+        (60_000, 300_000, 600_000),
+        (300_000, 600_000, 1_800_000),
+    ];
+    let scale = if ms_per_px.is_finite() && ms_per_px > 0.0 {
+        ms_per_px.max(0.05)
     } else {
-        RulerTickSpec {
-            minor_ms: 5_000,
-            medium_ms: 10_000,
-            major_ms: 30_000,
+        10.0
+    };
+    if scale <= 1.5 {
+        return RulerTickSpec {
+            minor_ms: 10,
+            medium_ms: 50,
+            major_ms: 100,
+        };
+    }
+    if scale <= 3.0 {
+        return RulerTickSpec {
+            minor_ms: 50,
+            medium_ms: 100,
+            major_ms: 500,
+        };
+    }
+    for &(minor_ms, medium_ms, major_ms) in LADDER {
+        #[allow(clippy::cast_precision_loss)]
+        if (minor_ms as f64) / scale >= 6.0 && (major_ms as f64) / scale >= 44.0 {
+            return RulerTickSpec {
+                minor_ms,
+                medium_ms,
+                major_ms,
+            };
         }
+    }
+    RulerTickSpec {
+        minor_ms: 600_000,
+        medium_ms: 1_800_000,
+        major_ms: 3_600_000,
     }
 }
 
@@ -413,8 +481,30 @@ impl AudioFrameLayout {
         selection: TimeRangeMs,
         karaoke_boundaries_ms: &[i64],
     ) -> HitTarget {
-        // 1. Karaoke syllable labels (if inside top karaoke strip)
-        if y <= viewport.karaoke_strip_height_px {
+        let width_px = if viewport.width_px.is_finite() {
+            viewport.width_px.max(0.0)
+        } else {
+            0.0
+        };
+        let height_px = if viewport.height_px.is_finite() {
+            viewport.height_px.max(0.0)
+        } else {
+            0.0
+        };
+        if !x.is_finite() || !y.is_finite() || x < 0.0 || x > width_px || y < 0.0 || y > height_px {
+            return HitTarget::Timeline;
+        }
+        let radius = if hit_radius_px.is_finite() {
+            hit_radius_px.max(0.0)
+        } else {
+            0.0
+        };
+
+        // 1. Karaoke syllable labels (only when karaoke strip is non-empty)
+        if viewport.karaoke_strip_height_px.is_finite()
+            && viewport.karaoke_strip_height_px > 0.0
+            && y <= viewport.karaoke_strip_height_px
+        {
             for lbl in &self.karaoke_labels {
                 if lbl.visible && lbl.rect.contains(x, y) {
                     return HitTarget::SyllableLabel(lbl.index);
@@ -422,28 +512,36 @@ impl AudioFrameLayout {
             }
         }
 
-        // 2. Active start/end markers
+        // 2. Active start/end markers (closest wins; StartMarker wins exact ties)
         let sx = viewport.ms_to_x(selection.start_ms);
         let ex = viewport.ms_to_x(selection.end_ms);
-        if (x - sx).abs() <= hit_radius_px {
+        let ds = (x - sx).abs();
+        let de = (x - ex).abs();
+        if ds <= radius && ds <= de {
             return HitTarget::StartMarker;
         }
-        if (x - ex).abs() <= hit_radius_px {
+        if de <= radius {
             return HitTarget::EndMarker;
         }
 
-        // 3. Internal karaoke boundaries
+        // 3. Internal karaoke boundaries (closest within radius wins)
         if karaoke_boundaries_ms.len() > 2 {
+            let mut best_d = radius;
+            let mut best_idx = None;
             for (b_idx, &t_ms) in karaoke_boundaries_ms
                 .iter()
                 .enumerate()
                 .take(karaoke_boundaries_ms.len() - 1)
                 .skip(1)
             {
-                let bx = viewport.ms_to_x(t_ms);
-                if (x - bx).abs() <= hit_radius_px {
-                    return HitTarget::SyllableBoundary(b_idx);
+                let dist = (x - viewport.ms_to_x(t_ms)).abs();
+                if dist <= best_d {
+                    best_d = dist;
+                    best_idx = Some(b_idx);
                 }
+            }
+            if let Some(idx) = best_idx {
+                return HitTarget::SyllableBoundary(idx);
             }
         }
 
@@ -456,31 +554,70 @@ impl AudioFrameLayout {
     }
 }
 
+#[inline]
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+fn ms_to_x_fast(time_ms: i64, scroll_ms: f64, inv_ms_per_px: f64) -> f32 {
+    (((time_ms as f64) - scroll_ms) * inv_ms_per_px) as f32
+}
+
+#[inline]
+fn normalized_clamped_span(x0: f32, x1: f32, max_w: f32) -> (f32, f32) {
+    let a = x0.clamp(0.0, max_w);
+    let b = x1.clamp(0.0, max_w);
+    if a <= b { (a, b) } else { (b, a) }
+}
+
 /// Computes all visible markers, highlight spans, video frame-duration area, and karaoke syllable
 /// label rectangles for one audio-display frame into `out` (zero heap allocations on reuse).
 ///
 /// Uses O(log N) binary search over `input.markers` so 20,000 lines and 3,000 keyframes take only
 /// a few microseconds per frame.
+#[allow(clippy::too_many_lines)]
 pub fn build_frame_layout(
     input: &AudioFrameInput<'_>,
     pyramid: Option<&WaveformPyramid>,
     out: &mut AudioFrameLayout,
 ) {
     let vp = input.viewport;
+    let max_w = if vp.width_px.is_finite() {
+        vp.width_px.max(0.0)
+    } else {
+        0.0
+    };
+    let max_h = if vp.height_px.is_finite() {
+        vp.height_px.max(0.0)
+    } else {
+        0.0
+    };
+    let kara_h = if vp.karaoke_strip_height_px.is_finite() {
+        vp.karaoke_strip_height_px.clamp(0.0, max_h)
+    } else {
+        0.0
+    };
+    let scroll_ms = vp.safe_scroll_ms();
+    let inv_ms_per_px = 1.0 / vp.safe_ms_per_px();
     let vis = vp.visible_range_ms();
     out.visible_range = vis;
     out.spans.clear();
     out.markers.clear();
     out.karaoke_labels.clear();
 
-    let body_y0 = vp.karaoke_strip_height_px;
-    let body_y1 = vp.height_px;
+    let body_y0 = kara_h;
+    let body_y1 = max_h;
 
     // 1. Inactive line highlight spans (clamped to visible range)
     for &sp in input.inactive_spans {
-        if sp.end_ms >= vis.start_ms && sp.start_ms <= vis.end_ms {
-            let x0 = vp.ms_to_x(sp.start_ms).clamp(0.0, vp.width_px);
-            let x1 = vp.ms_to_x(sp.end_ms).clamp(0.0, vp.width_px);
+        let (s_ms, e_ms) = if sp.start_ms <= sp.end_ms {
+            (sp.start_ms, sp.end_ms)
+        } else {
+            (sp.end_ms, sp.start_ms)
+        };
+        if e_ms >= vis.start_ms && s_ms <= vis.end_ms {
+            let (x0, x1) = normalized_clamped_span(
+                ms_to_x_fast(s_ms, scroll_ms, inv_ms_per_px),
+                ms_to_x_fast(e_ms, scroll_ms, inv_ms_per_px),
+                max_w,
+            );
             out.spans.push(SpanRect {
                 rect: RectF {
                     x0,
@@ -494,15 +631,21 @@ pub fn build_frame_layout(
     }
 
     // 2. Active selection span + start/end markers
-    let sel_x0 = vp.ms_to_x(input.selection.start_ms);
-    let sel_x1 = vp.ms_to_x(input.selection.end_ms);
+    let sel_x0 = ms_to_x_fast(input.selection.start_ms, scroll_ms, inv_ms_per_px);
+    let sel_x1 = ms_to_x_fast(input.selection.end_ms, scroll_ms, inv_ms_per_px);
+    let (norm_x0, norm_x1) = normalized_clamped_span(sel_x0, sel_x1, max_w);
     out.selection_rect = RectF {
-        x0: sel_x0.clamp(0.0, vp.width_px),
+        x0: norm_x0,
         y0: body_y0,
-        x1: sel_x1.clamp(0.0, vp.width_px),
+        x1: norm_x1,
         y1: body_y1,
     };
-    if input.selection.end_ms >= vis.start_ms && input.selection.start_ms <= vis.end_ms {
+    let (sel_lo, sel_hi) = if input.selection.start_ms <= input.selection.end_ms {
+        (input.selection.start_ms, input.selection.end_ms)
+    } else {
+        (input.selection.end_ms, input.selection.start_ms)
+    };
+    if sel_hi >= vis.start_ms && sel_lo <= vis.end_ms {
         out.spans.push(SpanRect {
             rect: out.selection_rect,
             role: ColorRole::SelectionFill,
@@ -524,24 +667,35 @@ pub fn build_frame_layout(
     }
 
     if let Some(vm) = input.video_marker {
-        push_video_marker(vm, vis, &vp, body_y0, body_y1, out);
+        push_video_marker(
+            vm,
+            vis,
+            scroll_ms,
+            inv_ms_per_px,
+            max_w,
+            body_y0,
+            body_y1,
+            out,
+        );
     }
 
     push_visible_markers(
         &input.markers.keyframes_ms,
         vis,
-        &vp,
+        scroll_ms,
+        inv_ms_per_px,
         ColorRole::KeyframeLine,
         &mut out.markers,
     );
     push_visible_markers(
         &input.markers.line_boundaries_ms,
         vis,
-        &vp,
+        scroll_ms,
+        inv_ms_per_px,
         ColorRole::LineBoundary,
         &mut out.markers,
     );
-    push_karaoke_layout(input, vis, &vp, out);
+    push_karaoke_layout(input, vis, scroll_ms, inv_ms_per_px, max_w, kara_h, out);
 
     // 7. Play cursor
     if let Some(play_ms) = input
@@ -549,7 +703,7 @@ pub fn build_frame_layout(
         .filter(|&ms| ms >= vis.start_ms && ms <= vis.end_ms)
     {
         out.markers.push(MarkerLine {
-            x: vp.ms_to_x(play_ms),
+            x: ms_to_x_fast(play_ms, scroll_ms, inv_ms_per_px),
             time_ms: play_ms,
             role: ColorRole::PlayCursor,
         });
@@ -558,25 +712,37 @@ pub fn build_frame_layout(
     // 8. Optional waveform peak query via `audio-peaks`
     if let Some(pyr) = pyramid {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let num_cols = vp.width_px.max(0.0).round() as usize;
-        let sr = u64::from(pyr.sample_rate());
-        let f0 = u64::try_from(vis.start_ms.max(0)).unwrap_or(0) * sr / 1000;
-        let f1 = u64::try_from(vis.end_ms.max(0)).unwrap_or(0) * sr / 1000;
+        let num_cols = max_w.round() as usize;
+        let sr = u128::from(pyr.sample_rate());
+        let ms_to_frame = |ms: i64| -> u64 {
+            let f = u128::from(u64::try_from(ms.max(0)).unwrap_or(0)) * sr / 1000;
+            u64::try_from(f).unwrap_or(u64::MAX)
+        };
+        let f0 = ms_to_frame(vis.start_ms);
+        let f1 = ms_to_frame(vis.end_ms);
         pyr.query_columns(f0, f1, num_cols, &mut out.waveform_columns);
+    } else {
+        out.waveform_columns.clear();
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_video_marker(
     vm: VideoPositionMarker,
     vis: TimeRangeMs,
-    vp: &AudioViewport,
+    scroll_ms: f64,
+    inv_ms_per_px: f64,
+    max_w: f32,
     body_y0: f32,
     body_y1: f32,
     out: &mut AudioFrameLayout,
 ) {
     if vm.frame_end_ms >= vis.start_ms && vm.frame_start_ms <= vis.end_ms {
-        let fx0 = vp.ms_to_x(vm.frame_start_ms).clamp(0.0, vp.width_px);
-        let fx1 = vp.ms_to_x(vm.frame_end_ms).clamp(0.0, vp.width_px);
+        let (fx0, fx1) = normalized_clamped_span(
+            ms_to_x_fast(vm.frame_start_ms, scroll_ms, inv_ms_per_px),
+            ms_to_x_fast(vm.frame_end_ms, scroll_ms, inv_ms_per_px),
+            max_w,
+        );
         out.spans.push(SpanRect {
             rect: RectF {
                 x0: fx0,
@@ -589,7 +755,7 @@ fn push_video_marker(
     }
     if vm.position_ms >= vis.start_ms && vm.position_ms <= vis.end_ms {
         out.markers.push(MarkerLine {
-            x: vp.ms_to_x(vm.position_ms),
+            x: ms_to_x_fast(vm.position_ms, scroll_ms, inv_ms_per_px),
             time_ms: vm.position_ms,
             role: ColorRole::VideoCursor,
         });
@@ -599,46 +765,50 @@ fn push_video_marker(
 fn push_visible_markers(
     sorted_ms: &[i64],
     vis: TimeRangeMs,
-    vp: &AudioViewport,
+    scroll_ms: f64,
+    inv_ms_per_px: f64,
     role: ColorRole,
     out: &mut Vec<MarkerLine>,
 ) {
     let lo = sorted_ms.partition_point(|&t| t < vis.start_ms);
-    for &t in &sorted_ms[lo..] {
-        if t > vis.end_ms {
-            break;
-        }
-        out.push(MarkerLine {
-            x: vp.ms_to_x(t),
-            time_ms: t,
-            role,
-        });
-    }
+    let hi = lo + sorted_ms[lo..].partition_point(|&t| t <= vis.end_ms);
+    out.extend(sorted_ms[lo..hi].iter().map(|&t| MarkerLine {
+        x: ms_to_x_fast(t, scroll_ms, inv_ms_per_px),
+        time_ms: t,
+        role,
+    }));
 }
 
 fn push_karaoke_layout(
     input: &AudioFrameInput<'_>,
     vis: TimeRangeMs,
-    vp: &AudioViewport,
+    scroll_ms: f64,
+    inv_ms_per_px: f64,
+    max_w: f32,
+    kara_h: f32,
     out: &mut AudioFrameLayout,
 ) {
     if input.karaoke_boundaries_ms.len() < 2 {
         return;
     }
     let syl_count = input.karaoke_boundaries_ms.len() - 1;
+    let strip_visible = kara_h > 0.0;
     for i in 0..syl_count {
         let s_ms = input.karaoke_boundaries_ms[i];
         let e_ms = input.karaoke_boundaries_ms[i + 1];
         if i > 0 && s_ms >= vis.start_ms && s_ms <= vis.end_ms {
             out.markers.push(MarkerLine {
-                x: vp.ms_to_x(s_ms),
+                x: ms_to_x_fast(s_ms, scroll_ms, inv_ms_per_px),
                 time_ms: s_ms,
                 role: ColorRole::KaraokeBoundary,
             });
         }
-        if e_ms >= vis.start_ms && s_ms <= vis.end_ms {
-            let x0 = vp.ms_to_x(s_ms).clamp(0.0, vp.width_px);
-            let x1 = vp.ms_to_x(e_ms).clamp(0.0, vp.width_px);
+        if strip_visible && e_ms >= vis.start_ms && s_ms <= vis.end_ms {
+            let (x0, x1) = normalized_clamped_span(
+                ms_to_x_fast(s_ms, scroll_ms, inv_ms_per_px),
+                ms_to_x_fast(e_ms, scroll_ms, inv_ms_per_px),
+                max_w,
+            );
             let role = if input.active_karaoke_syllable == Some(i) {
                 ColorRole::KaraokeLabelActiveBg
             } else {
@@ -650,7 +820,7 @@ fn push_karaoke_layout(
                     x0,
                     y0: 0.0,
                     x1,
-                    y1: vp.karaoke_strip_height_px,
+                    y1: kara_h,
                 },
                 role,
                 visible: true,
@@ -729,22 +899,91 @@ mod tests {
     #[test]
     #[allow(clippy::cast_precision_loss)]
     fn ruler_ticks_adapt_to_zoom_and_never_exceed_density() {
+        let ultra_fine = compute_ruler_ticks(0.5);
+        assert_eq!(ultra_fine.minor_ms, 10);
+        assert!(ultra_fine.minor_ms as f64 / 0.5 >= 6.0);
+
         let fine = compute_ruler_ticks(5.0);
         assert_eq!(fine.minor_ms, 100);
         assert_eq!(fine.medium_ms, 500);
         assert_eq!(fine.major_ms, 1_000);
         assert!(fine.minor_ms as f64 / 5.0 >= 6.0);
 
-        let mid = compute_ruler_ticks(25.0);
-        assert_eq!(mid.minor_ms, 500);
-        assert!(mid.minor_ms as f64 / 25.0 >= 6.0);
+        let mid = compute_ruler_ticks(20.0);
+        assert_ne!(mid.medium_ms, mid.major_ms);
+        assert!(mid.minor_ms as f64 / 20.0 >= 6.0);
+
+        let mid2 = compute_ruler_ticks(25.0);
+        assert_eq!(mid2.minor_ms, 500);
+        assert!(mid2.minor_ms as f64 / 25.0 >= 6.0);
 
         let coarse = compute_ruler_ticks(120.0);
         assert!(coarse.minor_ms as f64 / 120.0 >= 6.0);
+
+        let extreme = compute_ruler_ticks(2_000.0);
+        assert!(extreme.minor_ms as f64 / 2_000.0 >= 6.0);
 
         let idx = TimelineMarkerIndex::new(vec![1_000, 3_000], vec![1_010, 2_500]);
         assert_eq!(idx.snap_target(1_005, 20, true, true), Some((1_000, true)));
         assert_eq!(idx.snap_target(2_515, 20, true, true), Some((2_500, false)));
         assert_eq!(idx.snap_target(2_515, 20, true, false), None);
+    }
+
+    #[test]
+    fn edge_cases_negative_nan_overflow_and_closest_hit_test() {
+        let mut vp = AudioViewport::new(-10.0, f32::NAN, 10_000);
+        vp.ms_per_px = 0.0;
+        vp.scroll_to_ms(f64::NAN, false);
+        assert!(!vp.step_smooth_scroll(f64::NAN));
+        let mut layout = AudioFrameLayout::with_capacity(10);
+        layout.waveform_columns.push(PeakBucket::default());
+        let markers = TimelineMarkerIndex::default();
+        let input = AudioFrameInput {
+            viewport: vp,
+            selection: TimeRangeMs {
+                start_ms: 500,
+                end_ms: 520,
+            },
+            play_cursor_ms: None,
+            video_marker: None,
+            inactive_spans: &[],
+            karaoke_boundaries_ms: &[500, 520],
+            active_karaoke_syllable: None,
+            markers: &markers,
+        };
+        build_frame_layout(&input, None, &mut layout);
+        assert_eq!(layout.waveform_columns.len(), 0);
+
+        // Closest-distance tie-breaking between StartMarker and EndMarker.
+        let vp2 = AudioViewport::new(1000.0, 100.0, 10_000);
+        let sel2 = TimeRangeMs {
+            start_ms: 1000,
+            end_ms: 1050, // x=100 and x=105 at 10ms/px
+        };
+        let input2 = AudioFrameInput {
+            viewport: vp2,
+            selection: sel2,
+            play_cursor_ms: None,
+            video_marker: None,
+            inactive_spans: &[],
+            karaoke_boundaries_ms: &[1000, 1050],
+            active_karaoke_syllable: None,
+            markers: &markers,
+        };
+        build_frame_layout(&input2, None, &mut layout);
+        assert_eq!(layout.karaoke_labels.len(), 0);
+        assert_eq!(
+            layout.hit_test(104.0, 50.0, 6.0, &vp2, sel2, &[1000, 1050]),
+            HitTarget::EndMarker
+        );
+        // Outside viewport returns Timeline.
+        assert_eq!(
+            layout.hit_test(100.0, -5.0, 6.0, &vp2, sel2, &[1000, 1050]),
+            HitTarget::Timeline
+        );
+
+        // Extreme negative target_ms must not overflow in nearest_sorted_ms.
+        let idx = TimelineMarkerIndex::new(vec![i64::MAX], vec![]);
+        assert_eq!(idx.snap_target(i64::MIN, 10, true, false), None);
     }
 }

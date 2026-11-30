@@ -106,4 +106,164 @@ mod tests {
         };
         assert_eq!(remap_playhead_by_pts(0, &verified, &tc), 0);
     }
+
+    #[test]
+    fn slow_framerate_huge_timestamp_does_not_hang_and_matches_closed_form() {
+        let very_slow = Timecodes::from_cfr(1, 10_000_000_000_000_000).expect("very slow");
+        assert_eq!(very_slow.time_ms_to_frame(i64::MAX, TimeType::Exact), 0);
+        assert_eq!(very_slow.time_ms_to_frame(i64::MAX, TimeType::Start), 1);
+        assert_eq!(very_slow.time_ms_to_frame(i64::MAX, TimeType::End), 0);
+
+        // Sweep CFR closed-form inverse across common & edge rates against exact forward check.
+        for (num, den) in [(24_000, 1_001), (25, 1), (30_000, 1_001), (60, 1), (1, 2)] {
+            let tc = Timecodes::from_cfr(num, den).expect("cfr");
+            for ms in 0..=2_500i64 {
+                let frame_exact = tc.time_ms_to_frame(ms, TimeType::Exact);
+                assert!(tc.frame_to_time_ms(frame_exact, TimeType::Exact) <= ms);
+                assert!(tc.frame_to_time_ms(frame_exact + 1, TimeType::Exact) > ms);
+
+                let frame_start = tc.time_ms_to_frame(ms, TimeType::Start);
+                assert!(tc.frame_to_time_ms(frame_start, TimeType::Exact) >= ms);
+                if frame_start > 0 {
+                    assert!(tc.frame_to_time_ms(frame_start - 1, TimeType::Exact) < ms);
+                }
+
+                let frame_end = tc.time_ms_to_frame(ms, TimeType::End);
+                if ms == 0 {
+                    assert_eq!(frame_end, 0);
+                } else {
+                    assert!(tc.frame_to_time_ms(frame_end, TimeType::Exact) < ms);
+                    assert!(tc.frame_to_time_ms(frame_end + 1, TimeType::Exact) >= ms);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn negative_vfr_timestamps_and_bucketed_lookup_match_exact() {
+        let vfr_neg = Timecodes::from_vfr_ms(vec![-100, -50, 0, 42]).expect("neg vfr");
+        assert_eq!(vfr_neg.time_ms_to_frame(-120, TimeType::Exact), 0);
+        assert_eq!(vfr_neg.time_ms_to_frame(-75, TimeType::Exact), 0);
+        assert_eq!(vfr_neg.time_ms_to_frame(-50, TimeType::Exact), 1);
+        assert_eq!(vfr_neg.time_ms_to_frame(-75, TimeType::Start), 1);
+        assert_eq!(vfr_neg.time_ms_to_frame(-50, TimeType::End), 0);
+
+        // Large VFR table (> VFR_BUCKET_THRESHOLD) exercises bucket + interpolation probe.
+        let pts: Vec<i64> = (0..2_000i64).map(|i| -500 + i * 42 + (i % 5)).collect();
+        let big = Timecodes::from_vfr_ms(pts.clone()).expect("big vfr");
+        for &t in &[-600, -500, -450, 0, 10_000, 42_000, 83_500, 90_000] {
+            let ex = big.time_ms_to_frame(t, TimeType::Exact);
+            let st = big.time_ms_to_frame(t, TimeType::Start);
+            let en = big.time_ms_to_frame(t, TimeType::End);
+            if t <= pts[1999] {
+                let reframe_exact = pts.partition_point(|&p| p <= t).saturating_sub(1);
+                let reframe_start = pts.partition_point(|&p| p < t).min(1999);
+                let reframe_end = pts.partition_point(|&p| p < t).saturating_sub(1);
+                assert_eq!(ex as usize, reframe_exact);
+                assert_eq!(st as usize, reframe_start);
+                assert_eq!(en as usize, reframe_end);
+            }
+        }
+    }
+
+    #[test]
+    fn write_v2_cfr_subms_precision_and_v1_assume_and_fps_validation() {
+        let cfr = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let v2 = cfr.write_v2(3);
+        let lines: Vec<&str> = v2.lines().collect();
+        assert_eq!(lines[0], "# timecode format v2");
+        assert_eq!(lines[1], "0.000000");
+        assert_eq!(lines[2], "41.708333");
+        assert_eq!(lines[3], "83.416667");
+
+        // Case-insensitive Assume with tab separator.
+        let tc = parse_timecodes(
+            "# timecode format v1
+ASSUME	23.976
+",
+        )
+        .expect("assume tab");
+        assert_eq!(tc, cfr);
+
+        // Reject non-finite / subnormal fps in parse_v1 and sanitize in write_aegisub_keyframes.
+        assert!(
+            parse_timecodes(
+                "# timecode format v1
+Assume NaN
+"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_timecodes(
+                "# timecode format v1
+Assume inf
+"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_timecodes(
+                "# timecode format v1
+Assume 1e-320
+"
+            )
+            .is_err()
+        );
+        assert!(write_aegisub_keyframes(&[0, 24], Some(f64::NAN)).contains(
+            "fps 0
+"
+        ));
+        assert!(write_aegisub_keyframes(&[0, 24], Some(1e-320)).contains(
+            "fps 0
+"
+        ));
+    }
+
+    #[test]
+    fn keyframe_io_never_silently_ignores_malformed_lines() {
+        assert!(
+            parse_keyframes(
+                "# XviD 2pass stat file
+i 2 0 0
+badline
+"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_keyframes(
+                "0 I -1
+24 X -1
+"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_keyframes(
+                "# keyframe format v1
+fps bad
+0
+"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_keyframes(
+                "# keyframe format v1
+fps 24
+0 trailing
+"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_keyframes(
+                "in:0 out:0 type:I
+malformed line
+"
+            )
+            .is_err()
+        );
+    }
 }

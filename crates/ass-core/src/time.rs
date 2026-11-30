@@ -1,7 +1,20 @@
 //! Centisecond-precision subtitle timestamp type (`H:MM:SS.cc`) without floating-point drift.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::str::FromStr;
+
+/// Precomputed two-digit ASCII lookup table (`"00"`, `"01"`, ..., `"99"`).
+const TWO_DIGITS: &[u8; 200] = b"\
+00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
 
 /// Subtitle timestamp stored as integer centiseconds (`1/100` second), matching Aegisub's internal
 /// ASS precision (`0:00:00.00` to `9:59:59.99`, and extended hours up to `u32::MAX` centiseconds).
@@ -108,14 +121,15 @@ impl AssTime {
     }
 
     /// Decomposes into `(hours, minutes, seconds, centiseconds)`.
+    #[inline]
     #[must_use]
     pub const fn to_hms_cs(self) -> (u32, u32, u32, u32) {
         let total_sec = self.0 / 100;
-        let cs = self.0 % 100;
-        let sec = total_sec % 60;
+        let cs = self.0 - total_sec * 100;
         let total_min = total_sec / 60;
-        let min = total_min % 60;
+        let sec = total_sec - total_min * 60;
         let hours = total_min / 60;
+        let min = total_min - hours * 60;
         (hours, min, sec, cs)
     }
 
@@ -126,6 +140,32 @@ impl AssTime {
         Self::parse_ass_canonical(input).map(|(t, _)| t)
     }
 
+    /// Ultra-fast parser for a 10-byte canonical `H:MM:SS.cc` slice (returns `(time, is_canonical)`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn parse_ass_10_bytes(b: &[u8]) -> Option<(Self, bool)> {
+        if b.len() != 10 || b[1] != b':' || b[4] != b':' || b[7] != b'.' {
+            return None;
+        }
+        let h = b[0].wrapping_sub(b'0');
+        let m0 = b[2].wrapping_sub(b'0');
+        let m1 = b[3].wrapping_sub(b'0');
+        let s0 = b[5].wrapping_sub(b'0');
+        let s1 = b[6].wrapping_sub(b'0');
+        let c0 = b[8].wrapping_sub(b'0');
+        let c1 = b[9].wrapping_sub(b'0');
+        if (h | m0 | m1 | s0 | s1 | c0 | c1) > 9
+            && (h > 9 || m0 > 9 || m1 > 9 || s0 > 9 || s1 > 9 || c0 > 9 || c1 > 9)
+        {
+            return None;
+        }
+        let m = u32::from(m0) * 10 + u32::from(m1);
+        let sec = u32::from(s0) * 10 + u32::from(s1);
+        let cs = u32::from(c0) * 10 + u32::from(c1);
+        let total = u32::from(h) * 360_000 + m * 6_000 + sec * 100 + cs;
+        Some((Self(total), m < 60 && sec < 60))
+    }
+
     /// Parses an ASS timestamp and reports whether `input` was already canonical `H:MM:SS.cc`
     /// without needing expensive recomposition checks in the parser hot path.
     #[must_use]
@@ -133,23 +173,9 @@ impl AssTime {
         let b_raw = input.as_bytes();
         // Ultra-fast path for canonical unpadded `H:MM:SS.cc` (no trim needed).
         if b_raw.len() == 10
-            && b_raw[1] == b':'
-            && b_raw[4] == b':'
-            && b_raw[7] == b'.'
-            && b_raw[0].is_ascii_digit()
-            && b_raw[2].is_ascii_digit()
-            && b_raw[3].is_ascii_digit()
-            && b_raw[5].is_ascii_digit()
-            && b_raw[6].is_ascii_digit()
-            && b_raw[8].is_ascii_digit()
-            && b_raw[9].is_ascii_digit()
+            && let Some(res) = Self::parse_ass_10_bytes(b_raw)
         {
-            let h = u32::from(b_raw[0] - b'0');
-            let m = u32::from(b_raw[2] - b'0') * 10 + u32::from(b_raw[3] - b'0');
-            let sec = u32::from(b_raw[5] - b'0') * 10 + u32::from(b_raw[6] - b'0');
-            let cs = u32::from(b_raw[8] - b'0') * 10 + u32::from(b_raw[9] - b'0');
-            let t = Self::from_hms_cs(h, m, sec, cs);
-            return Some((t, m < 60 && sec < 60));
+            return Some(res);
         }
 
         let s = input.trim();
@@ -238,29 +264,42 @@ impl AssTime {
         out
     }
 
+    /// Writes canonical 10-byte `H:MM:SS.cc` into `dst` when `hours < 10`, returning `true`.
+    #[inline]
+    pub(crate) fn write_ass_10_bytes(self, dst: &mut [u8]) -> bool {
+        if self.0 >= 3_600_000 || dst.len() < 10 {
+            return false;
+        }
+        let (h, m, s, cs) = self.to_hms_cs();
+        let mi = (m as usize) * 2;
+        let si = (s as usize) * 2;
+        let ci = (cs as usize) * 2;
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            dst[0] = b'0' + (h as u8);
+        }
+        dst[1] = b':';
+        dst[2] = TWO_DIGITS[mi];
+        dst[3] = TWO_DIGITS[mi + 1];
+        dst[4] = b':';
+        dst[5] = TWO_DIGITS[si];
+        dst[6] = TWO_DIGITS[si + 1];
+        dst[7] = b'.';
+        dst[8] = TWO_DIGITS[ci];
+        dst[9] = TWO_DIGITS[ci + 1];
+        true
+    }
+
     /// Appends canonical ASS timestamp `H:MM:SS.cc` into `out` without intermediate allocations.
     #[inline]
     pub fn write_ass(self, out: &mut String) {
-        let (h, m, s, cs) = self.to_hms_cs();
-        if h < 10 {
-            #[allow(clippy::cast_possible_truncation)]
-            let buf = [
-                b'0' + (h as u8),
-                b':',
-                b'0' + ((m / 10) as u8),
-                b'0' + ((m % 10) as u8),
-                b':',
-                b'0' + ((s / 10) as u8),
-                b'0' + ((s % 10) as u8),
-                b'.',
-                b'0' + ((cs / 10) as u8),
-                b'0' + ((cs % 10) as u8),
-            ];
+        let mut buf = [0u8; 10];
+        if self.write_ass_10_bytes(&mut buf) {
             if let Ok(ascii) = std::str::from_utf8(&buf) {
                 out.push_str(ascii);
             }
         } else {
-            use std::fmt::Write as _;
+            let (h, m, s, cs) = self.to_hms_cs();
             let _ = write!(out, "{h}:{m:02}:{s:02}.{cs:02}");
         }
     }

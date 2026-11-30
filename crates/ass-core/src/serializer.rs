@@ -3,8 +3,8 @@
 //! untouched sections, and verbatim `[Fonts]`/`[Graphics]`/unknown sections.
 
 use crate::model::{
-    AssEvent, AssStyle, EventEntry, EventsSection, KeyValueEntry, KeyValueSection, RawSection,
-    ScriptFile, Section, StyleEntry, StylesSection,
+    AssEvent, AssStyle, CLEAN_CSV_FIELDS, CLEAN_TEXT_NO_CRLF, EventEntry, EventKind, EventsSection,
+    KeyValueEntry, KeyValueSection, RawSection, ScriptFile, Section, StyleEntry, StylesSection,
 };
 use std::fmt::Write as _;
 
@@ -121,6 +121,19 @@ impl NewlineWriter<'_> {
     }
 }
 
+#[inline]
+fn write_sanitized_single_line(out: &mut String, s: &str) {
+    if !has_crlf(s.as_bytes()) {
+        out.push_str(s);
+        return;
+    }
+    for ch in s.chars() {
+        if !matches!(ch, '\r' | '\n') {
+            out.push(ch);
+        }
+    }
+}
+
 fn write_kv_section(out: &mut String, sec: &KeyValueSection, nl: &mut NewlineWriter<'_>) {
     nl.start_line(out);
     out.push_str(&sec.header);
@@ -133,9 +146,9 @@ fn write_kv_section(out: &mut String, sec: &KeyValueSection, nl: &mut NewlineWri
                 separator,
                 value,
             } => {
-                out.push_str(key);
+                write_sanitized_single_line(out, key);
                 out.push_str(separator);
-                out.push_str(value);
+                write_sanitized_single_line(out, value);
             }
             KeyValueEntry::Comment(line) | KeyValueEntry::Raw(line) => out.push_str(line),
             KeyValueEntry::Blank => {}
@@ -152,14 +165,101 @@ fn write_raw_section(out: &mut String, sec: &RawSection, nl: &mut NewlineWriter<
     }
 }
 
+#[derive(Clone, Copy)]
+enum StyleCol {
+    Name,
+    Fontname,
+    Fontsize,
+    PrimaryColour,
+    SecondaryColour,
+    OutlineColour,
+    BackColour,
+    Bold,
+    Italic,
+    Underline,
+    StrikeOut,
+    ScaleX,
+    ScaleY,
+    Spacing,
+    Angle,
+    BorderStyle,
+    Outline,
+    Shadow,
+    Alignment,
+    MarginL,
+    MarginR,
+    MarginV,
+    Encoding,
+    Unknown,
+}
+
+fn map_style_format(format: &[String]) -> Vec<StyleCol> {
+    format
+        .iter()
+        .map(|col| {
+            if col.eq_ignore_ascii_case("name") {
+                StyleCol::Name
+            } else if col.eq_ignore_ascii_case("fontname") {
+                StyleCol::Fontname
+            } else if col.eq_ignore_ascii_case("fontsize") {
+                StyleCol::Fontsize
+            } else if col.eq_ignore_ascii_case("primarycolour") {
+                StyleCol::PrimaryColour
+            } else if col.eq_ignore_ascii_case("secondarycolour") {
+                StyleCol::SecondaryColour
+            } else if col.eq_ignore_ascii_case("outlinecolour") {
+                StyleCol::OutlineColour
+            } else if col.eq_ignore_ascii_case("backcolour") {
+                StyleCol::BackColour
+            } else if col.eq_ignore_ascii_case("bold") {
+                StyleCol::Bold
+            } else if col.eq_ignore_ascii_case("italic") {
+                StyleCol::Italic
+            } else if col.eq_ignore_ascii_case("underline") {
+                StyleCol::Underline
+            } else if col.eq_ignore_ascii_case("strikeout") {
+                StyleCol::StrikeOut
+            } else if col.eq_ignore_ascii_case("scalex") {
+                StyleCol::ScaleX
+            } else if col.eq_ignore_ascii_case("scaley") {
+                StyleCol::ScaleY
+            } else if col.eq_ignore_ascii_case("spacing") {
+                StyleCol::Spacing
+            } else if col.eq_ignore_ascii_case("angle") {
+                StyleCol::Angle
+            } else if col.eq_ignore_ascii_case("borderstyle") {
+                StyleCol::BorderStyle
+            } else if col.eq_ignore_ascii_case("outline") {
+                StyleCol::Outline
+            } else if col.eq_ignore_ascii_case("shadow") {
+                StyleCol::Shadow
+            } else if col.eq_ignore_ascii_case("alignment") {
+                StyleCol::Alignment
+            } else if col.eq_ignore_ascii_case("marginl") {
+                StyleCol::MarginL
+            } else if col.eq_ignore_ascii_case("marginr") {
+                StyleCol::MarginR
+            } else if col.eq_ignore_ascii_case("marginv") {
+                StyleCol::MarginV
+            } else if col.eq_ignore_ascii_case("encoding") {
+                StyleCol::Encoding
+            } else {
+                StyleCol::Unknown
+            }
+        })
+        .collect()
+}
+
 fn write_styles_section(out: &mut String, sec: &StylesSection, nl: &mut NewlineWriter<'_>) {
     nl.start_line(out);
     out.push_str(&sec.header);
 
+    let mapped_cols = map_style_format(&sec.format);
+
     for entry in &sec.pre_format_entries {
         nl.start_line(out);
         match entry {
-            StyleEntry::Style(style) => write_style_line(out, style, &sec.format),
+            StyleEntry::Style(style) => write_style_line(out, style, &mapped_cols),
             StyleEntry::Comment(line) | StyleEntry::Raw(line) => out.push_str(line),
             StyleEntry::Blank => {}
         }
@@ -182,68 +282,48 @@ fn write_styles_section(out: &mut String, sec: &StylesSection, nl: &mut NewlineW
     for entry in &sec.entries {
         nl.start_line(out);
         match entry {
-            StyleEntry::Style(style) => write_style_line(out, style, &sec.format),
+            StyleEntry::Style(style) => write_style_line(out, style, &mapped_cols),
             StyleEntry::Comment(line) | StyleEntry::Raw(line) => out.push_str(line),
             StyleEntry::Blank => {}
         }
     }
 }
 
-fn write_style_line(out: &mut String, style: &AssStyle, format: &[String]) {
+fn write_style_line(out: &mut String, style: &AssStyle, cols: &[StyleCol]) {
     if let Some(raw) = &style.raw_line {
         out.push_str(raw);
         return;
     }
     out.push_str("Style: ");
-    for (i, col) in format.iter().enumerate() {
+    for (i, &col) in cols.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        match col.to_ascii_lowercase().as_str() {
-            "name" => out.push_str(&style.name),
-            "fontname" => out.push_str(&style.fontname),
-            "fontsize" => write_ass_number(out, style.fontsize),
-            "primarycolour" => out.push_str(&style.primary_colour),
-            "secondarycolour" => out.push_str(&style.secondary_colour),
-            "outlinecolour" => out.push_str(&style.outline_colour),
-            "backcolour" => out.push_str(&style.back_colour),
-            "bold" => {
-                let _ = write!(out, "{}", style.bold);
-            }
-            "italic" => {
-                let _ = write!(out, "{}", style.italic);
-            }
-            "underline" => {
-                let _ = write!(out, "{}", style.underline);
-            }
-            "strikeout" => {
-                let _ = write!(out, "{}", style.strike_out);
-            }
-            "scalex" => write_ass_number(out, style.scale_x),
-            "scaley" => write_ass_number(out, style.scale_y),
-            "spacing" => write_ass_number(out, style.spacing),
-            "angle" => write_ass_number(out, style.angle),
-            "borderstyle" => {
-                let _ = write!(out, "{}", style.border_style);
-            }
-            "outline" => write_ass_number(out, style.outline),
-            "shadow" => write_ass_number(out, style.shadow),
-            "alignment" => {
-                let _ = write!(out, "{}", style.alignment);
-            }
-            "marginl" => {
-                let _ = write!(out, "{}", style.margin_l);
-            }
-            "marginr" => {
-                let _ = write!(out, "{}", style.margin_r);
-            }
-            "marginv" => {
-                let _ = write!(out, "{}", style.margin_v);
-            }
-            "encoding" => {
-                let _ = write!(out, "{}", style.encoding);
-            }
-            _ => {}
+        match col {
+            StyleCol::Name => write_sanitized_csv_field(out, &style.name),
+            StyleCol::Fontname => write_sanitized_csv_field(out, &style.fontname),
+            StyleCol::Fontsize => write_ass_number(out, style.fontsize),
+            StyleCol::PrimaryColour => write_sanitized_csv_field(out, &style.primary_colour),
+            StyleCol::SecondaryColour => write_sanitized_csv_field(out, &style.secondary_colour),
+            StyleCol::OutlineColour => write_sanitized_csv_field(out, &style.outline_colour),
+            StyleCol::BackColour => write_sanitized_csv_field(out, &style.back_colour),
+            StyleCol::Bold => write_i32_ascii(out, style.bold),
+            StyleCol::Italic => write_i32_ascii(out, style.italic),
+            StyleCol::Underline => write_i32_ascii(out, style.underline),
+            StyleCol::StrikeOut => write_i32_ascii(out, style.strike_out),
+            StyleCol::ScaleX => write_ass_number(out, style.scale_x),
+            StyleCol::ScaleY => write_ass_number(out, style.scale_y),
+            StyleCol::Spacing => write_ass_number(out, style.spacing),
+            StyleCol::Angle => write_ass_number(out, style.angle),
+            StyleCol::BorderStyle => write_i32_ascii(out, style.border_style),
+            StyleCol::Outline => write_ass_number(out, style.outline),
+            StyleCol::Shadow => write_ass_number(out, style.shadow),
+            StyleCol::Alignment => write_i32_ascii(out, style.alignment),
+            StyleCol::MarginL => write_i32_ascii(out, style.margin_l),
+            StyleCol::MarginR => write_i32_ascii(out, style.margin_r),
+            StyleCol::MarginV => write_i32_ascii(out, style.margin_v),
+            StyleCol::Encoding => write_i32_ascii(out, style.encoding),
+            StyleCol::Unknown => {}
         }
     }
 }
@@ -262,11 +342,62 @@ fn write_ass_number(out: &mut String, val: f64) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum EventCol {
+    Layer,
+    Start,
+    End,
+    Style,
+    Name,
+    MarginL,
+    MarginR,
+    MarginV,
+    Effect,
+    Text,
+    Unknown,
+}
+
+fn map_event_format(format: &[String]) -> Vec<EventCol> {
+    format
+        .iter()
+        .map(|col| {
+            if col.eq_ignore_ascii_case("layer") {
+                EventCol::Layer
+            } else if col.eq_ignore_ascii_case("start") {
+                EventCol::Start
+            } else if col.eq_ignore_ascii_case("end") {
+                EventCol::End
+            } else if col.eq_ignore_ascii_case("style") {
+                EventCol::Style
+            } else if col.eq_ignore_ascii_case("name") || col.eq_ignore_ascii_case("actor") {
+                EventCol::Name
+            } else if col.eq_ignore_ascii_case("marginl") {
+                EventCol::MarginL
+            } else if col.eq_ignore_ascii_case("marginr") {
+                EventCol::MarginR
+            } else if col.eq_ignore_ascii_case("marginv") {
+                EventCol::MarginV
+            } else if col.eq_ignore_ascii_case("effect") {
+                EventCol::Effect
+            } else if col.eq_ignore_ascii_case("text") {
+                EventCol::Text
+            } else {
+                EventCol::Unknown
+            }
+        })
+        .collect()
+}
+
 fn write_events_section(out: &mut String, sec: &EventsSection, nl: &mut NewlineWriter<'_>) {
     nl.start_line(out);
     out.push_str(&sec.header);
 
     let is_standard_order = is_default_event_format(&sec.format);
+    let custom_cols = if is_standard_order {
+        Vec::new()
+    } else {
+        map_event_format(&sec.format)
+    };
 
     for entry in sec.pre_format_entries() {
         nl.start_line(out);
@@ -277,7 +408,7 @@ fn write_events_section(out: &mut String, sec: &EventsSection, nl: &mut NewlineW
                 } else if is_standard_order {
                     write_standard_event(out, ev);
                 } else {
-                    write_custom_event(out, ev, &sec.format);
+                    write_custom_event(out, ev, &custom_cols);
                 }
             }
             EventEntry::Comment(line) | EventEntry::Raw(line) => out.push_str(line),
@@ -301,27 +432,35 @@ fn write_events_section(out: &mut String, sec: &EventsSection, nl: &mut NewlineW
 
     if nl.per_line.is_none() && nl.line_idx > 0 {
         let default_nl = nl.default.as_str();
+        let is_crlf = matches!(nl.default, crate::model::LineEnding::CrLf);
         let mut last_clean_style = "";
         let mut last_clean_name = "";
         for entry in sec.entries() {
-            out.push_str(default_nl);
             match entry {
                 EventEntry::Event(ev) => {
                     if let Some(raw) = &ev.raw_line {
+                        out.push_str(default_nl);
                         out.push_str(raw);
                     } else if is_standard_order {
-                        write_standard_event_cached(
+                        write_standard_event_with_nl(
                             out,
                             ev,
+                            is_crlf,
                             &mut last_clean_style,
                             &mut last_clean_name,
                         );
                     } else {
-                        write_custom_event(out, ev, &sec.format);
+                        out.push_str(default_nl);
+                        write_custom_event(out, ev, &custom_cols);
                     }
                 }
-                EventEntry::Comment(line) | EventEntry::Raw(line) => out.push_str(line),
-                EventEntry::Blank => {}
+                EventEntry::Comment(line) | EventEntry::Raw(line) => {
+                    out.push_str(default_nl);
+                    out.push_str(line);
+                }
+                EventEntry::Blank => {
+                    out.push_str(default_nl);
+                }
             }
         }
         nl.line_idx += sec.entries().len();
@@ -335,7 +474,7 @@ fn write_events_section(out: &mut String, sec: &EventsSection, nl: &mut NewlineW
                     } else if is_standard_order {
                         write_standard_event(out, ev);
                     } else {
-                        write_custom_event(out, ev, &sec.format);
+                        write_custom_event(out, ev, &custom_cols);
                     }
                 }
                 EventEntry::Comment(line) | EventEntry::Raw(line) => out.push_str(line),
@@ -411,9 +550,6 @@ fn has_csv_forbidden(bytes: &[u8]) -> bool {
 
 #[inline]
 fn has_crlf(bytes: &[u8]) -> bool {
-    // Fast single-mask check for any byte <= 0x0D (which includes `\n`=0x0A and `\r`=0x0D,
-    // and excludes all printable ASCII >= 0x20 and all UTF-8 multibyte bytes >= 0x80).
-    // False positives on other control bytes (e.g. `\t`) fall through to the exact char loop.
     let (chunks, remainder) = bytes.as_chunks::<8>();
     let mut acc = 0u64;
     for chunk in chunks {
@@ -494,10 +630,113 @@ fn write_sanitized_csv_field_cached<'a>(out: &mut String, s: &'a str, last_clean
 fn write_standard_event(out: &mut String, ev: &AssEvent) {
     let mut s = "";
     let mut n = "";
-    write_standard_event_cached(out, ev, &mut s, &mut n);
+    write_standard_event_body(out, ev, &mut s, &mut n);
 }
 
-fn write_standard_event_cached<'a>(
+#[inline]
+fn write_standard_event_with_nl<'a>(
+    out: &mut String,
+    ev: &'a AssEvent,
+    is_crlf: bool,
+    last_clean_style: &mut &'a str,
+    last_clean_name: &mut &'a str,
+) {
+    // Fast single-buffer write for `\r\nDialogue: 0,H:MM:SS.cc,H:MM:SS.cc,<style>,<name>,0,0,0,,`
+    // reducing 8+ `out.push_str` calls to just 2 (prefix + text).
+    if ev.layer == 0 && ev.start.as_cs() < 3_600_000 && ev.end.as_cs() < 3_600_000 {
+        let csv_clean = (ev.clean_flags & CLEAN_CSV_FIELDS) != 0;
+        let zero_margins_empty_eff =
+            ev.margin_l == 0 && ev.margin_r == 0 && ev.margin_v == 0 && ev.effect.is_empty();
+        if csv_clean
+            && zero_margins_empty_eff
+            && let (
+                crate::model::SmallStr::Inline { len: sl, buf: sb },
+                crate::model::SmallStr::Inline {
+                    len: nl_len,
+                    buf: nb,
+                },
+            ) = (&ev.style, &ev.name)
+        {
+            let sl = usize::from(*sl);
+            let nl_len = usize::from(*nl_len);
+            // Max bytes: 2 (CRLF) + 12 (Dialogue: 0,) + 10 + 1 + 10 + 1 + 22 + 1 + 22 + 8 (,0,0,0,,) = 89 <= 96
+            let mut buf = [0u8; 96];
+            let mut pos = if is_crlf {
+                buf[0] = b'\r';
+                buf[1] = b'\n';
+                2
+            } else {
+                buf[0] = b'\n';
+                1
+            };
+            let prefix: &[u8] = match ev.kind {
+                EventKind::Dialogue => b"Dialogue: 0,",
+                EventKind::Comment => b"Comment: 0,",
+            };
+            buf[pos..pos + prefix.len()].copy_from_slice(prefix);
+            pos += prefix.len();
+            let _ = ev.start.write_ass_10_bytes(&mut buf[pos..pos + 10]);
+            pos += 10;
+            buf[pos] = b',';
+            pos += 1;
+            let _ = ev.end.write_ass_10_bytes(&mut buf[pos..pos + 10]);
+            pos += 10;
+            buf[pos] = b',';
+            pos += 1;
+            buf[pos..pos + sl].copy_from_slice(&sb[..sl]);
+            pos += sl;
+            buf[pos] = b',';
+            pos += 1;
+            buf[pos..pos + nl_len].copy_from_slice(&nb[..nl_len]);
+            pos += nl_len;
+            buf[pos..pos + 8].copy_from_slice(b",0,0,0,,");
+            pos += 8;
+            if let Ok(full_prefix) = std::str::from_utf8(&buf[..pos]) {
+                out.push_str(full_prefix);
+            }
+            if (ev.clean_flags & CLEAN_TEXT_NO_CRLF) != 0 {
+                out.push_str(&ev.text);
+            } else {
+                write_sanitized_event_text(out, &ev.text);
+            }
+            return;
+        }
+
+        let mut buf = [0u8; 36];
+        let mut pos = if is_crlf {
+            buf[0] = b'\r';
+            buf[1] = b'\n';
+            2
+        } else {
+            buf[0] = b'\n';
+            1
+        };
+        let prefix: &[u8] = match ev.kind {
+            EventKind::Dialogue => b"Dialogue: 0,",
+            EventKind::Comment => b"Comment: 0,",
+        };
+        buf[pos..pos + prefix.len()].copy_from_slice(prefix);
+        pos += prefix.len();
+        let _ = ev.start.write_ass_10_bytes(&mut buf[pos..pos + 10]);
+        pos += 10;
+        buf[pos] = b',';
+        pos += 1;
+        let _ = ev.end.write_ass_10_bytes(&mut buf[pos..pos + 10]);
+        pos += 10;
+        buf[pos] = b',';
+        pos += 1;
+        if let Ok(header_str) = std::str::from_utf8(&buf[..pos]) {
+            out.push_str(header_str);
+        }
+        write_standard_event_tail(out, ev, last_clean_style, last_clean_name);
+        return;
+    }
+
+    out.push_str(if is_crlf { "\r\n" } else { "\n" });
+    write_standard_event_body(out, ev, last_clean_style, last_clean_name);
+}
+
+fn write_standard_event_body<'a>(
     out: &mut String,
     ev: &'a AssEvent,
     last_clean_style: &mut &'a str,
@@ -505,13 +744,13 @@ fn write_standard_event_cached<'a>(
 ) {
     if ev.layer == 0 {
         match ev.kind {
-            crate::model::EventKind::Dialogue => out.push_str("Dialogue: 0,"),
-            crate::model::EventKind::Comment => out.push_str("Comment: 0,"),
+            EventKind::Dialogue => out.push_str("Dialogue: 0,"),
+            EventKind::Comment => out.push_str("Comment: 0,"),
         }
     } else {
         match ev.kind {
-            crate::model::EventKind::Dialogue => out.push_str("Dialogue: "),
-            crate::model::EventKind::Comment => out.push_str("Comment: "),
+            EventKind::Dialogue => out.push_str("Dialogue: "),
+            EventKind::Comment => out.push_str("Comment: "),
         }
         write_i32_ascii(out, ev.layer);
         out.push(',');
@@ -520,9 +759,28 @@ fn write_standard_event_cached<'a>(
     out.push(',');
     ev.end.write_ass(out);
     out.push(',');
-    write_sanitized_csv_field_cached(out, &ev.style, last_clean_style);
-    out.push(',');
-    write_sanitized_csv_field_cached(out, &ev.name, last_clean_name);
+    write_standard_event_tail(out, ev, last_clean_style, last_clean_name);
+}
+
+#[inline]
+fn write_standard_event_tail<'a>(
+    out: &mut String,
+    ev: &'a AssEvent,
+    last_clean_style: &mut &'a str,
+    last_clean_name: &mut &'a str,
+) {
+    let csv_clean = (ev.clean_flags & CLEAN_CSV_FIELDS) != 0;
+    let style_s = ev.style.as_str();
+    let name_s = ev.name.as_str();
+    if csv_clean {
+        out.push_str(style_s);
+        out.push(',');
+        out.push_str(name_s);
+    } else {
+        write_sanitized_csv_field_cached(out, style_s, last_clean_style);
+        out.push(',');
+        write_sanitized_csv_field_cached(out, name_s, last_clean_name);
+    }
     if ev.margin_l == 0 && ev.margin_r == 0 && ev.margin_v == 0 && ev.effect.is_empty() {
         out.push_str(",0,0,0,,");
     } else {
@@ -533,39 +791,64 @@ fn write_standard_event_cached<'a>(
         out.push(',');
         write_i32_ascii(out, ev.margin_v);
         out.push(',');
-        write_sanitized_csv_field(out, &ev.effect);
+        if csv_clean {
+            out.push_str(ev.effect.as_str());
+        } else {
+            write_sanitized_csv_field(out, ev.effect.as_str());
+        }
         out.push(',');
     }
-    write_sanitized_event_text(out, &ev.text);
+    if (ev.clean_flags & CLEAN_TEXT_NO_CRLF) != 0 {
+        out.push_str(&ev.text);
+    } else {
+        write_sanitized_event_text(out, &ev.text);
+    }
 }
 
-fn write_custom_event(out: &mut String, ev: &AssEvent, format: &[String]) {
+fn write_custom_event(out: &mut String, ev: &AssEvent, cols: &[EventCol]) {
     out.push_str(ev.kind.as_str());
     out.push_str(": ");
-    for (i, col) in format.iter().enumerate() {
+    let csv_clean = (ev.clean_flags & CLEAN_CSV_FIELDS) != 0;
+    for (i, &col) in cols.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        match col.to_ascii_lowercase().as_str() {
-            "layer" => {
-                let _ = write!(out, "{}", ev.layer);
+        match col {
+            EventCol::Layer => write_i32_ascii(out, ev.layer),
+            EventCol::Start => ev.start.write_ass(out),
+            EventCol::End => ev.end.write_ass(out),
+            EventCol::Style => {
+                if csv_clean {
+                    out.push_str(ev.style.as_str());
+                } else {
+                    write_sanitized_csv_field(out, ev.style.as_str());
+                }
             }
-            "start" => ev.start.write_ass(out),
-            "end" => ev.end.write_ass(out),
-            "style" => write_sanitized_csv_field(out, &ev.style),
-            "name" | "actor" => write_sanitized_csv_field(out, &ev.name),
-            "marginl" => {
-                let _ = write!(out, "{}", ev.margin_l);
+            EventCol::Name => {
+                if csv_clean {
+                    out.push_str(ev.name.as_str());
+                } else {
+                    write_sanitized_csv_field(out, ev.name.as_str());
+                }
             }
-            "marginr" => {
-                let _ = write!(out, "{}", ev.margin_r);
+            EventCol::MarginL => write_i32_ascii(out, ev.margin_l),
+            EventCol::MarginR => write_i32_ascii(out, ev.margin_r),
+            EventCol::MarginV => write_i32_ascii(out, ev.margin_v),
+            EventCol::Effect => {
+                if csv_clean {
+                    out.push_str(ev.effect.as_str());
+                } else {
+                    write_sanitized_csv_field(out, ev.effect.as_str());
+                }
             }
-            "marginv" => {
-                let _ = write!(out, "{}", ev.margin_v);
+            EventCol::Text => {
+                if (ev.clean_flags & CLEAN_TEXT_NO_CRLF) != 0 {
+                    out.push_str(&ev.text);
+                } else {
+                    write_sanitized_event_text(out, &ev.text);
+                }
             }
-            "effect" => write_sanitized_csv_field(out, &ev.effect),
-            "text" => write_sanitized_event_text(out, &ev.text),
-            _ => {}
+            EventCol::Unknown => {}
         }
     }
 }

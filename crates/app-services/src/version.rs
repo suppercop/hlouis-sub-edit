@@ -35,30 +35,100 @@ pub struct SemVer {
     pub pre: Option<String>,
 }
 
+fn parse_strict_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+fn is_valid_prerelease(pre: &str) -> bool {
+    !pre.is_empty()
+        && pre
+            .split('.')
+            .all(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+}
+
+fn cmp_numeric_str(a: &str, b: &str) -> Ordering {
+    let a_trim = a.trim_start_matches('0');
+    let b_trim = b.trim_start_matches('0');
+    a_trim
+        .len()
+        .cmp(&b_trim.len())
+        .then_with(|| a_trim.cmp(b_trim))
+}
+
+fn cmp_prerelease(a: &str, b: &str) -> Ordering {
+    let mut ai = a.split('.');
+    let mut bi = b.split('.');
+    loop {
+        match (ai.next(), bi.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) => {
+                let x_num = x.bytes().all(|c| c.is_ascii_digit());
+                let y_num = y.bytes().all(|c| c.is_ascii_digit());
+                let ord = match (x_num, y_num) {
+                    (true, true) => cmp_numeric_str(x, y),
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (false, false) => x.cmp(y),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
 impl SemVer {
-    /// Parses `"v1.2.3"` or `"1.2.3-beta.1"`.
+    /// Parses `"v1.2.3"` or `"1.2.3-beta.1+build.42"` per `SemVer` 2.0.0.
     ///
     /// # Errors
     /// Returns [`VersionError::InvalidSemVer`] if the string is not a valid semver triple.
     pub fn parse(raw: &str) -> Result<Self, VersionError> {
-        let s = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
-        let (core, pre) = match s.split_once('-') {
-            Some((c, p)) => (c, Some(p.to_owned())),
-            None => (s, None),
+        let trimmed = raw.trim();
+        let s = trimmed
+            .strip_prefix('v')
+            .or_else(|| trimmed.strip_prefix('V'))
+            .unwrap_or(trimmed);
+
+        // Strip build metadata (+...) first per SemVer 2.0.0 §10 so '-' inside build
+        // metadata is never misread as a pre-release separator.
+        let without_build = match s.split_once('+') {
+            Some((before, build)) => {
+                if build.is_empty() {
+                    return Err(VersionError::InvalidSemVer(raw.to_owned()));
+                }
+                before
+            }
+            None => s,
         };
-        let core_no_build = core.split_once('+').map_or(core, |(c, _)| c);
-        let mut parts = core_no_build.split('.');
+
+        let (core, pre) = match without_build.split_once('-') {
+            Some((c, p)) => {
+                if !is_valid_prerelease(p) {
+                    return Err(VersionError::InvalidSemVer(raw.to_owned()));
+                }
+                (c, Some(p.to_owned()))
+            }
+            None => (without_build, None),
+        };
+
+        let mut parts = core.split('.');
         let major = parts
             .next()
-            .and_then(|p| p.parse::<u64>().ok())
+            .and_then(parse_strict_u64)
             .ok_or_else(|| VersionError::InvalidSemVer(raw.to_owned()))?;
         let minor = parts
             .next()
-            .and_then(|p| p.parse::<u64>().ok())
+            .and_then(parse_strict_u64)
             .ok_or_else(|| VersionError::InvalidSemVer(raw.to_owned()))?;
         let patch = parts
             .next()
-            .and_then(|p| p.parse::<u64>().ok())
+            .and_then(parse_strict_u64)
             .ok_or_else(|| VersionError::InvalidSemVer(raw.to_owned()))?;
         if parts.next().is_some() {
             return Err(VersionError::InvalidSemVer(raw.to_owned()));
@@ -98,7 +168,7 @@ impl Ord for SemVer {
                 (None, None) => Ordering::Equal,
                 (None, Some(_)) => Ordering::Greater, // release > prerelease
                 (Some(_), None) => Ordering::Less,
-                (Some(a), Some(b)) => a.cmp(b),
+                (Some(a), Some(b)) => cmp_prerelease(a, b),
             })
     }
 }
@@ -140,14 +210,14 @@ pub fn parse_github_releases_with_skipped(
     json: &str,
 ) -> Result<(Vec<ReleaseInfo>, Vec<String>), VersionError> {
     let val: Value = serde_json::from_str(json)?;
-    let items: Vec<&Value> = match &val {
-        Value::Array(arr) => arr.iter().collect(),
-        Value::Object(_) => vec![&val],
+    let items: &[Value] = match &val {
+        Value::Array(arr) => arr.as_slice(),
+        Value::Object(_) => std::slice::from_ref(&val),
         _ => return Err(VersionError::UnexpectedShape),
     };
     let mut out = Vec::with_capacity(items.len());
     let mut skipped = Vec::new();
-    for (i, item) in items.into_iter().enumerate() {
+    for (i, item) in items.iter().enumerate() {
         let Some(tag) = item.get("tag_name").and_then(Value::as_str) else {
             skipped.push(format!("release #{} has no tag_name", i + 1));
             continue;
@@ -218,8 +288,9 @@ impl UpdateCheckState {
     #[must_use]
     pub const fn should_check(&self, now_epoch_sec: u64) -> bool {
         now_epoch_sec >= self.remind_after_epoch_sec
-            && now_epoch_sec.saturating_sub(self.last_check_epoch_sec)
-                >= self.min_check_interval_sec
+            && (self.last_check_epoch_sec == 0
+                || now_epoch_sec.saturating_sub(self.last_check_epoch_sec)
+                    >= self.min_check_interval_sec)
     }
 
     /// Defers prompts by `delay_sec` ("Remind me later").
@@ -233,7 +304,7 @@ impl UpdateCheckState {
     }
 
     /// Picks the newest eligible update strictly greater than `current` matching `self.channel`
-    /// and not skipped.
+    /// and strictly newer than any skipped version.
     #[must_use]
     pub fn find_update<'a>(
         &self,
@@ -245,7 +316,7 @@ impl UpdateCheckState {
             .filter(|r| !r.draft)
             .filter(|r| self.channel == ReleaseChannel::PreRelease || !r.prerelease)
             .filter(|r| &r.version > current)
-            .filter(|r| self.skipped_version.as_ref() != Some(&r.version))
+            .filter(|r| self.skipped_version.as_ref().is_none_or(|s| &r.version > s))
             .max_by(|a, b| a.version.cmp(&b.version))
     }
 }

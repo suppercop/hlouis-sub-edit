@@ -1,0 +1,907 @@
+//! Real-time 10-band graphic equalizer for playback audio output only.
+//!
+//! # Scope: Playback Output Only
+//!
+//! This crate processes **monitoring / playback output audio only** (intended to be invoked from
+//! `audio-out` via [`AudioEqProcessor`]). All offline and analysis pipelines — waveform peaks
+//! (`audio-peaks`), spectrogram (`spectrum`), VAD, and scene/audio detection (`scene-detect`) —
+//! **must continue to read the original unmodified audio** so timing visuals and detectors are
+//! never skewed by user monitoring EQ settings.
+//!
+//! # Design Highlights
+//! - **Default OFF** (`enabled = false`).
+//! - **Exact bit-identical bypass:** When disabled OR enabled with all 10 bands at `0.0 dB` (once
+//!   any smoothing ramp finishes), [`GraphicEq::process`] returns immediately without modifying
+//!   any sample (`sample.to_bits()` identical).
+//! - **10 ISO octave bands:** `31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000 Hz`.
+//! - **RBJ Audio EQ Cookbook biquads:** Low-shelf at 31 Hz, 1-octave peaking EQ for 62..8000 Hz,
+//!   and high-shelf at 16000 Hz, with Nyquist guards for low sample rates.
+//! - **Automatic headroom + soft-knee limiter:** Applies `pre_gain_db = -max_positive_band_gain_db`
+//!   (`<= 0.0 dB`) followed by a C1-continuous soft-knee `tanh` limiter ensuring `|sample| <= 1.0`.
+//! - **Click-free parameter smoothing:** Gain and coefficient transitions ramp smoothly over ~20 ms.
+//! - **Real-time safe:** Zero heap allocations in [`AudioEqProcessor::process`] for up to
+//!   [`DEFAULT_MAX_CHANNELS`] (8) channels after construction / [`GraphicEq::prepare`].
+
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+use std::f64::consts::{FRAC_1_SQRT_2, PI};
+
+/// Number of graphic equalizer bands.
+pub const BAND_COUNT: usize = 10;
+
+/// Standard 10-band ISO octave centre frequencies in Hz.
+pub const BAND_FREQUENCIES_HZ: [f64; BAND_COUNT] = [
+    31.0, 62.0, 125.0, 250.0, 500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0, 16_000.0,
+];
+
+/// Minimum allowed per-band gain in dB.
+pub const MIN_GAIN_DB: f32 = -12.0;
+
+/// Maximum allowed per-band gain in dB.
+pub const MAX_GAIN_DB: f32 = 12.0;
+
+/// Default parameter smoothing time in milliseconds.
+pub const SMOOTHING_MS: f64 = 20.0;
+
+/// Default pre-allocated channel capacity (covers mono, stereo, 5.1, and 7.1 surround with zero
+/// allocations in `process()`).
+pub const DEFAULT_MAX_CHANNELS: usize = 8;
+
+/// Peaking EQ quality factor for 1-octave ISO graphic EQ bands (`Q ≈ sqrt(2)`).
+const PEAKING_Q: f64 = std::f64::consts::SQRT_2;
+
+/// Low-shelf corner multiplier so the 31 Hz Butterworth shelf (`S = 1.0`) reaches full target
+/// gain within ±0.5 dB at 31 Hz without resonant overshoot.
+const LOW_SHELF_CORNER_MULT: f64 = 2.25;
+
+/// High-shelf corner divisor so the 16 kHz Butterworth shelf (`S = 1.0`) reaches full target
+/// gain within ±0.5 dB at 16 kHz at 44.1/48 kHz sample rates.
+const HIGH_SHELF_CORNER_DIV: f64 = 1.55;
+
+/// Hook trait for `audio-out` (e.g. WASAPI real-time callback) to apply playback EQ in place.
+///
+/// Implementations must be allocation-free and real-time safe inside [`Self::process`] after
+/// initialization / preparation.
+pub trait AudioEqProcessor: Send {
+    /// Processes interleaved `f32` `samples` in place for `channels` and `sample_rate` Hz.
+    fn process(&mut self, samples: &mut [f32], channels: usize, sample_rate: u32);
+}
+
+/// Curated 10-band graphic EQ presets (all gains strictly within `[-12.0, +12.0]` dB).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EqPreset {
+    /// All bands at `0.0 dB` (exact bit-identical bypass when settled).
+    Flat,
+    /// Action / dramatic: punchy sub-bass & impact, slight mid scoop, crisp high-frequency detail.
+    ActionDramatic,
+    /// Drama / romance: warm lower mids, intimate vocal presence, smooth gentle highs.
+    DramaRomance,
+    /// Chill / soft: fatigue-free listening with gentle warmth and rolled-off upper-mid/treble.
+    ChillSoft,
+    /// Dialogue clarity: reduces low rumble & background music bed while boosting 1–4 kHz
+    /// vocal intelligibility and consonant clarity — tailored for subtitle timing.
+    DialogueClarity,
+}
+
+impl EqPreset {
+    /// All available presets in display order.
+    pub const ALL: [Self; 5] = [
+        Self::Flat,
+        Self::DialogueClarity,
+        Self::ActionDramatic,
+        Self::DramaRomance,
+        Self::ChillSoft,
+    ];
+
+    /// Returns the 10-band gain values in dB (`[31, 62, 125, 250, 500, 1k, 2k, 4k, 8k, 16k] Hz`).
+    #[must_use]
+    pub const fn gains_db(self) -> [f32; BAND_COUNT] {
+        match self {
+            Self::Flat => [0.0; BAND_COUNT],
+            Self::ActionDramatic => [4.5, 4.0, 2.0, 0.0, -1.5, -1.0, 1.5, 3.0, 3.5, 2.5],
+            Self::DramaRomance => [1.0, 1.5, 2.0, 2.0, 1.0, 1.5, 2.0, 1.0, -0.5, -1.0],
+            Self::ChillSoft => [1.5, 2.0, 1.5, 0.5, 0.0, -0.5, -1.5, -2.5, -3.5, -4.0],
+            Self::DialogueClarity => [-6.0, -5.0, -3.5, -2.0, -0.5, 2.5, 4.5, 4.0, -1.0, -3.0],
+        }
+    }
+
+    /// Human-readable preset name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Flat => "Flat",
+            Self::ActionDramatic => "Action / Dramatic",
+            Self::DramaRomance => "Drama / Romance",
+            Self::ChillSoft => "Chill / Soft",
+            Self::DialogueClarity => "Dialogue Clarity",
+        }
+    }
+}
+
+/// Normalized Direct Form II Transposed biquad coefficients (`a0 = 1.0`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BiquadCoeffs {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+}
+
+impl BiquadCoeffs {
+    const UNITY: Self = Self {
+        b0: 1.0,
+        b1: 0.0,
+        b2: 0.0,
+        a1: 0.0,
+        a2: 0.0,
+    };
+
+    const ZERO: Self = Self {
+        b0: 0.0,
+        b1: 0.0,
+        b2: 0.0,
+        a1: 0.0,
+        a2: 0.0,
+    };
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn add_assign(&mut self, step: Self) {
+        self.b0 += step.b0;
+        self.b1 += step.b1;
+        self.b2 += step.b2;
+        self.a1 += step.a1;
+        self.a2 += step.a2;
+    }
+
+    #[inline]
+    fn step_toward(from: Self, to: Self, inv_steps: f32) -> Self {
+        Self {
+            b0: (to.b0 - from.b0) * inv_steps,
+            b1: (to.b1 - from.b1) * inv_steps,
+            b2: (to.b2 - from.b2) * inv_steps,
+            a1: (to.a1 - from.a1) * inv_steps,
+            a2: (to.a2 - from.a2) * inv_steps,
+        }
+    }
+}
+
+/// Per-channel Direct Form II Transposed delay state.
+#[derive(Debug, Clone, Copy, Default)]
+struct BiquadState {
+    z1: f32,
+    z2: f32,
+}
+
+/// Computes RBJ Audio EQ Cookbook coefficients for band `band_idx` at `sample_rate` Hz and
+/// `gain_db` dB, with Nyquist safety guards.
+#[allow(clippy::cast_possible_truncation)]
+fn design_band_coeffs(band_idx: usize, sample_rate: u32, gain_db: f32) -> BiquadCoeffs {
+    if gain_db.abs() < 1e-6 || sample_rate == 0 {
+        return BiquadCoeffs::UNITY;
+    }
+
+    let fs = f64::from(sample_rate);
+    let nyquist = 0.5 * fs;
+    let f_center = BAND_FREQUENCIES_HZ[band_idx];
+
+    // Guard Nyquist cleanly: if centre frequency is at/above 98% of Nyquist, bypass this band.
+    if f_center >= 0.49 * fs {
+        return BiquadCoeffs::UNITY;
+    }
+
+    let a = 10.0_f64.powf(f64::from(gain_db) / 40.0);
+
+    let (b0, b1, b2, a0, a1, a2) = if band_idx == 0 {
+        // RBJ Low-Shelf (S = 1.0 maximally flat Butterworth slope)
+        let fc = (f_center * LOW_SHELF_CORNER_MULT).min(0.45 * fs);
+        let w0 = 2.0 * PI * fc / fs;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 * FRAC_1_SQRT_2;
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+
+        let b0 = a * ((a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha);
+        let b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cos_w0);
+        let b2 = a * ((a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha);
+        let a0 = (a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
+        let a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cos_w0);
+        let a2 = (a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha;
+        (b0, b1, b2, a0, a1, a2)
+    } else if band_idx == BAND_COUNT - 1 {
+        // RBJ High-Shelf (S = 1.0 maximally flat Butterworth slope)
+        let fc = (f_center / HIGH_SHELF_CORNER_DIV).min(nyquist * 0.90);
+        let w0 = 2.0 * PI * fc / fs;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 * FRAC_1_SQRT_2;
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+
+        let b0 = a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha);
+        let b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0);
+        let b2 = a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha);
+        let a0 = (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha;
+        let a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cos_w0);
+        let a2 = (a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha;
+        (b0, b1, b2, a0, a1, a2)
+    } else {
+        // RBJ Peaking EQ
+        let w0 = 2.0 * PI * f_center / fs;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / (2.0 * PEAKING_Q);
+
+        let b0 = 1.0 + alpha * a;
+        let b1 = -2.0 * cos_w0;
+        let b2 = 1.0 - alpha * a;
+        let a0 = 1.0 + alpha / a;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha / a;
+        (b0, b1, b2, a0, a1, a2)
+    };
+
+    if !a0.is_finite() || a0.abs() < 1e-12 {
+        return BiquadCoeffs::UNITY;
+    }
+
+    let inv_a0 = 1.0 / a0;
+    BiquadCoeffs {
+        b0: (b0 * inv_a0) as f32,
+        b1: (b1 * inv_a0) as f32,
+        b2: (b2 * inv_a0) as f32,
+        a1: (a1 * inv_a0) as f32,
+        a2: (a2 * inv_a0) as f32,
+    }
+}
+
+/// Computes automatic headroom pre-gain in dB: `-max_positive_band_gain_db` (always `<= 0.0`).
+#[inline]
+#[must_use]
+pub fn compute_pre_gain_db(gains_db: &[f32; BAND_COUNT]) -> f32 {
+    let mut max_pos = 0.0f32;
+    for &g in gains_db {
+        if g > max_pos {
+            max_pos = g;
+        }
+    }
+    -max_pos
+}
+
+#[inline]
+fn db_to_linear(db: f32) -> f32 {
+    10.0_f32.powf(db / 20.0)
+}
+
+#[inline]
+fn clamp_gain_db(gain_db: f32) -> f32 {
+    if gain_db.is_finite() {
+        gain_db.clamp(MIN_GAIN_DB, MAX_GAIN_DB)
+    } else {
+        0.0
+    }
+}
+
+/// C1-continuous soft-knee limiter guaranteeing `|y| <= 1.0` for all finite inputs while leaving
+/// signals with `|x| <= 0.9` completely linear and uncolored.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn soft_limit(x: f32) -> f32 {
+    const KNEE: f32 = 0.9;
+    const HEADROOM: f32 = 1.0 - KNEE;
+    const INV_HEADROOM: f32 = 1.0 / HEADROOM;
+    let ax = x.abs();
+    if ax <= KNEE {
+        x
+    } else {
+        let excess = (ax - KNEE) * INV_HEADROOM;
+        let limited = (KNEE + HEADROOM * excess.tanh()).min(1.0);
+        if x.is_sign_negative() {
+            -limited
+        } else {
+            limited
+        }
+    }
+}
+
+/// Real-time 10-band graphic equalizer for playback output.
+#[derive(Debug, Clone)]
+pub struct GraphicEq {
+    enabled: bool,
+    auto_headroom: bool,
+    sample_rate: u32,
+    max_channels: usize,
+
+    target_gains_db: [f32; BAND_COUNT],
+    cur_coeffs: [BiquadCoeffs; BAND_COUNT],
+    target_coeffs: [BiquadCoeffs; BAND_COUNT],
+    step_coeffs: [BiquadCoeffs; BAND_COUNT],
+    active_band: [bool; BAND_COUNT],
+
+    cur_pre_gain_lin: f32,
+    target_pre_gain_lin: f32,
+    step_pre_gain_lin: f32,
+
+    ramp_remaining: usize,
+    all_target_zero: bool,
+
+    // Flat state array: `[band * max_channels + ch]` for cache-friendly access, 0 allocs in process.
+    states: Vec<BiquadState>,
+}
+
+impl Default for GraphicEq {
+    fn default() -> Self {
+        Self::new(48_000, DEFAULT_MAX_CHANNELS)
+    }
+}
+
+impl GraphicEq {
+    /// Creates a new 10-band graphic EQ, **disabled by default** (`enabled = false`), with all
+    /// bands flat at `0.0 dB` and pre-allocated state for `max_channels.max(DEFAULT_MAX_CHANNELS)`
+    /// channels.
+    #[must_use]
+    pub fn new(sample_rate: u32, max_channels: usize) -> Self {
+        let sr = sample_rate.max(1);
+        let ch = max_channels.max(DEFAULT_MAX_CHANNELS);
+        Self {
+            enabled: false,
+            auto_headroom: true,
+            sample_rate: sr,
+            max_channels: ch,
+            target_gains_db: [0.0; BAND_COUNT],
+            cur_coeffs: [BiquadCoeffs::UNITY; BAND_COUNT],
+            target_coeffs: [BiquadCoeffs::UNITY; BAND_COUNT],
+            step_coeffs: [BiquadCoeffs::ZERO; BAND_COUNT],
+            active_band: [false; BAND_COUNT],
+            cur_pre_gain_lin: 1.0,
+            target_pre_gain_lin: 1.0,
+            step_pre_gain_lin: 0.0,
+            ramp_remaining: 0,
+            all_target_zero: true,
+            states: vec![BiquadState::default(); BAND_COUNT * ch],
+        }
+    }
+
+    /// Pre-allocates filter states for `channels` and updates coefficients for `sample_rate` Hz
+    /// on the control thread so subsequent [`AudioEqProcessor::process`] calls are 100%
+    /// allocation-free.
+    pub fn prepare(&mut self, sample_rate: u32, channels: usize) {
+        let sr = sample_rate.max(1);
+        if channels > self.max_channels {
+            self.max_channels = channels;
+            self.states
+                .resize(BAND_COUNT * self.max_channels, BiquadState::default());
+        }
+        if sr != self.sample_rate {
+            self.sample_rate = sr;
+            self.recompute_immediate();
+        }
+    }
+
+    /// Returns whether EQ processing is enabled (`false` by default).
+    #[inline]
+    #[must_use]
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Enables or disables EQ processing. When disabled, [`AudioEqProcessor::process`] is an exact
+    /// bit-identical bypass.
+    pub fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled != enabled {
+            self.enabled = enabled;
+            if !enabled {
+                self.reset_states();
+            }
+        }
+    }
+
+    /// Returns whether automatic headroom (`pre_gain_db = -max_positive_band_gain_db`) is active.
+    #[inline]
+    #[must_use]
+    pub const fn auto_headroom(&self) -> bool {
+        self.auto_headroom
+    }
+
+    /// Enables or disables automatic headroom pre-gain (enabled by default).
+    pub fn set_auto_headroom(&mut self, enabled: bool) {
+        if self.auto_headroom != enabled {
+            self.auto_headroom = enabled;
+            self.schedule_ramp();
+        }
+    }
+
+    /// Returns the current target automatic headroom pre-gain in dB (`<= 0.0`).
+    #[must_use]
+    pub fn pre_gain_db(&self) -> f32 {
+        if self.auto_headroom {
+            compute_pre_gain_db(&self.target_gains_db)
+        } else {
+            0.0
+        }
+    }
+
+    /// Returns the configured sample rate in Hz.
+    #[inline]
+    #[must_use]
+    pub const fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Returns the target per-band gains in dB.
+    #[inline]
+    #[must_use]
+    pub const fn band_gains_db(&self) -> &[f32; BAND_COUNT] {
+        &self.target_gains_db
+    }
+
+    /// Sets the target gain in dB for `band` (`0..10`), clamped to `[MIN_GAIN_DB, MAX_GAIN_DB]`,
+    /// smoothly ramped over ~20 ms.
+    pub fn set_band_gain_db(&mut self, band: usize, gain_db: f32) {
+        if band >= BAND_COUNT {
+            return;
+        }
+        let clamped = clamp_gain_db(gain_db);
+        if clamped.to_bits() == self.target_gains_db[band].to_bits() {
+            return;
+        }
+        self.target_gains_db[band] = clamped;
+        self.schedule_ramp();
+    }
+
+    /// Sets all 10 band gains in dB, clamped to `[MIN_GAIN_DB, MAX_GAIN_DB]`, smoothly ramped
+    /// over ~20 ms.
+    pub fn set_all_gains_db(&mut self, gains_db: [f32; BAND_COUNT]) {
+        let mut changed = false;
+        for (slot, &raw) in self.target_gains_db.iter_mut().zip(gains_db.iter()) {
+            let clamped = clamp_gain_db(raw);
+            if clamped.to_bits() != slot.to_bits() {
+                *slot = clamped;
+                changed = true;
+            }
+        }
+        if changed {
+            self.schedule_ramp();
+        }
+    }
+
+    /// Applies one of the built-in [`EqPreset`] curves with ~20 ms parameter smoothing.
+    pub fn apply_preset(&mut self, preset: EqPreset) {
+        self.set_all_gains_db(preset.gains_db());
+    }
+
+    /// Snaps all pending parameter smoothing ramps immediately to their target coefficients
+    /// (useful after seek/stop or in steady-state measurements).
+    pub fn snap_smoothing(&mut self) {
+        self.recompute_immediate();
+    }
+
+    /// Clears all per-channel biquad delay lines (call on seek or transport stop).
+    pub fn reset_states(&mut self) {
+        self.states.fill(BiquadState::default());
+    }
+
+    /// Returns `true` when [`AudioEqProcessor::process`] will execute an exact bit-identical
+    /// bypass (disabled, or enabled with all 10 bands settled at `0.0 dB`).
+    #[inline]
+    #[must_use]
+    pub const fn is_bit_identical_bypass(&self) -> bool {
+        !self.enabled || (self.all_target_zero && self.ramp_remaining == 0)
+    }
+
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn smoothing_frames(&self) -> usize {
+        ((f64::from(self.sample_rate) * SMOOTHING_MS / 1_000.0).round() as usize).max(1)
+    }
+
+    fn schedule_ramp(&mut self) {
+        self.all_target_zero = self.target_gains_db.iter().all(|&g| g.abs() < 1e-6);
+        let ramp_frames = self.smoothing_frames();
+        let inv_steps = 1.0 / (ramp_frames as f32);
+
+        for band in 0..BAND_COUNT {
+            let target = design_band_coeffs(band, self.sample_rate, self.target_gains_db[band]);
+            self.target_coeffs[band] = target;
+            self.step_coeffs[band] =
+                BiquadCoeffs::step_toward(self.cur_coeffs[band], target, inv_steps);
+            self.active_band[band] = self.target_gains_db[band].abs() >= 1e-6
+                || self.cur_coeffs[band] != BiquadCoeffs::UNITY;
+        }
+
+        self.target_pre_gain_lin = db_to_linear(self.pre_gain_db());
+        self.step_pre_gain_lin = (self.target_pre_gain_lin - self.cur_pre_gain_lin) * inv_steps;
+        self.ramp_remaining = ramp_frames;
+    }
+
+    fn recompute_immediate(&mut self) {
+        self.all_target_zero = self.target_gains_db.iter().all(|&g| g.abs() < 1e-6);
+        for band in 0..BAND_COUNT {
+            let c = design_band_coeffs(band, self.sample_rate, self.target_gains_db[band]);
+            self.cur_coeffs[band] = c;
+            self.target_coeffs[band] = c;
+            self.step_coeffs[band] = BiquadCoeffs::ZERO;
+            self.active_band[band] = self.target_gains_db[band].abs() >= 1e-6;
+        }
+        let pg = db_to_linear(self.pre_gain_db());
+        self.cur_pre_gain_lin = pg;
+        self.target_pre_gain_lin = pg;
+        self.step_pre_gain_lin = 0.0;
+        self.ramp_remaining = 0;
+        if self.all_target_zero {
+            self.reset_states();
+        }
+    }
+
+    /// Steady-state zero-ramp stereo fast path: band-outer, frame-inner so biquad coefficients
+    /// and L/R states stay in registers for the entire block.
+    #[inline]
+    fn process_steady_stereo(&mut self, samples: &mut [f32], frames: usize) {
+        let pre_gain = self.cur_pre_gain_lin;
+        let max_ch = self.max_channels;
+        let len = frames * 2;
+        let buf = &mut samples[..len];
+
+        if (pre_gain - 1.0).abs() > 1e-7 {
+            for s in buf.iter_mut() {
+                *s *= pre_gain;
+            }
+        }
+
+        for band in 0..BAND_COUNT {
+            if !self.active_band[band] {
+                continue;
+            }
+            let c = self.cur_coeffs[band];
+            let base = band * max_ch;
+            let mut z1_l = self.states[base].z1;
+            let mut z2_l = self.states[base].z2;
+            let mut z1_r = self.states[base + 1].z1;
+            let mut z2_r = self.states[base + 1].z2;
+
+            for frame in buf.as_chunks_mut::<2>().0 {
+                let xl = frame[0];
+                let yl = c.b0 * xl + z1_l;
+                z1_l = c.b1 * xl - c.a1 * yl + z2_l;
+                z2_l = c.b2 * xl - c.a2 * yl;
+                frame[0] = yl;
+
+                let xr = frame[1];
+                let yr = c.b0 * xr + z1_r;
+                z1_r = c.b1 * xr - c.a1 * yr + z2_r;
+                z2_r = c.b2 * xr - c.a2 * yr;
+                frame[1] = yr;
+            }
+
+            self.states[base].z1 = z1_l;
+            self.states[base].z2 = z2_l;
+            self.states[base + 1].z1 = z1_r;
+            self.states[base + 1].z2 = z2_r;
+        }
+
+        for s in buf.iter_mut() {
+            *s = soft_limit(*s);
+        }
+    }
+
+    /// Steady-state arbitrary-channel-count path.
+    fn process_steady_generic(&mut self, samples: &mut [f32], channels: usize, frames: usize) {
+        let pre_gain = self.cur_pre_gain_lin;
+        let max_ch = self.max_channels;
+        let len = frames * channels;
+        let buf = &mut samples[..len];
+
+        if (pre_gain - 1.0).abs() > 1e-7 {
+            for s in buf.iter_mut() {
+                *s *= pre_gain;
+            }
+        }
+
+        for band in 0..BAND_COUNT {
+            if !self.active_band[band] {
+                continue;
+            }
+            let c = self.cur_coeffs[band];
+            let base = band * max_ch;
+            for frame in buf.chunks_exact_mut(channels) {
+                for (ch, sample) in frame.iter_mut().enumerate() {
+                    let st = &mut self.states[base + ch];
+                    let x = *sample;
+                    let y = c.b0 * x + st.z1;
+                    st.z1 = c.b1 * x - c.a1 * y + st.z2;
+                    st.z2 = c.b2 * x - c.a2 * y;
+                    *sample = y;
+                }
+            }
+        }
+
+        for s in buf.iter_mut() {
+            *s = soft_limit(*s);
+        }
+    }
+
+    /// Per-frame smoothed transition path (~20 ms ramp, zero clicks or step discontinuities).
+    fn process_ramping(&mut self, samples: &mut [f32], channels: usize, frames: usize) {
+        let max_ch = self.max_channels;
+        let len = frames * channels;
+        let buf = &mut samples[..len];
+
+        for frame in buf.chunks_exact_mut(channels) {
+            if self.ramp_remaining > 0 {
+                self.ramp_remaining -= 1;
+                if self.ramp_remaining == 0 {
+                    self.cur_coeffs = self.target_coeffs;
+                    self.cur_pre_gain_lin = self.target_pre_gain_lin;
+                    for band in 0..BAND_COUNT {
+                        self.active_band[band] = self.target_gains_db[band].abs() >= 1e-6;
+                    }
+                } else {
+                    self.cur_pre_gain_lin += self.step_pre_gain_lin;
+                    for band in 0..BAND_COUNT {
+                        if self.active_band[band] {
+                            self.cur_coeffs[band].add_assign(self.step_coeffs[band]);
+                        }
+                    }
+                }
+            }
+
+            let pg = self.cur_pre_gain_lin;
+            for (ch, sample) in frame.iter_mut().enumerate() {
+                let mut x = *sample * pg;
+                for band in 0..BAND_COUNT {
+                    if !self.active_band[band] {
+                        continue;
+                    }
+                    let c = self.cur_coeffs[band];
+                    let st = &mut self.states[band * max_ch + ch];
+                    let y = c.b0 * x + st.z1;
+                    st.z1 = c.b1 * x - c.a1 * y + st.z2;
+                    st.z2 = c.b2 * x - c.a2 * y;
+                    x = y;
+                }
+                *sample = soft_limit(x);
+            }
+        }
+
+        if self.ramp_remaining == 0 && self.all_target_zero {
+            self.reset_states();
+        }
+    }
+}
+
+impl AudioEqProcessor for GraphicEq {
+    fn process(&mut self, samples: &mut [f32], channels: usize, sample_rate: u32) {
+        if channels == 0 || sample_rate == 0 || samples.len() < channels {
+            return;
+        }
+
+        // Exact bit-identical bypass when disabled or settled at all-0.0 dB.
+        if self.is_bit_identical_bypass() {
+            return;
+        }
+
+        if sample_rate != self.sample_rate {
+            self.sample_rate = sample_rate;
+            self.recompute_immediate();
+            if self.is_bit_identical_bypass() {
+                return;
+            }
+        }
+
+        // Clamp channels to pre-allocated capacity to guarantee zero heap allocations in process().
+        let eff_channels = channels.min(self.max_channels);
+        let frames = samples.len() / channels;
+        if eff_channels != channels {
+            // Fallback only if caller exceeds pre-allocated max_channels without calling prepare().
+            self.prepare(sample_rate, channels);
+        }
+
+        if self.ramp_remaining > 0 {
+            self.process_ramping(samples, channels, frames);
+        } else if channels == 2 {
+            self.process_steady_stereo(samples, frames);
+        } else {
+            self.process_steady_generic(samples, channels, frames);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn measure_rms(samples: &[f32]) -> f64 {
+        let sum_sq: f64 = samples.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+        (sum_sq / (samples.len().max(1) as f64)).sqrt()
+    }
+
+    #[test]
+    fn default_off_and_bit_identical_bypass_disabled_and_flat() {
+        let mut eq = GraphicEq::new(48_000, 2);
+        assert!(!eq.is_enabled());
+        assert!(eq.is_bit_identical_bypass());
+
+        let original: Vec<f32> = (0..960)
+            .map(|i| ((i as f32) * 0.041_7).sin() * 0.95 + 0.03 * ((i as f32) * 0.37).cos())
+            .collect();
+
+        // 1. Disabled -> exact bit-identical bypass.
+        let mut buf = original.clone();
+        eq.process(&mut buf, 2, 48_000);
+        for (a, b) in original.iter().zip(buf.iter()) {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "disabled EQ must be bit-identical"
+            );
+        }
+
+        // 2. Enabled with all 0.0 dB -> exact bit-identical bypass.
+        eq.set_enabled(true);
+        assert!(eq.is_bit_identical_bypass());
+        let mut buf2 = original.clone();
+        eq.process(&mut buf2, 2, 48_000);
+        for (a, b) in original.iter().zip(buf2.iter()) {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "enabled all-0 dB EQ must be bit-identical"
+            );
+        }
+
+        // 3. Enabled -> boosted -> returned to Flat -> after 20 ms ramp, exact bit-identical again.
+        eq.set_band_gain_db(5, 6.0);
+        eq.snap_smoothing();
+        assert!(!eq.is_bit_identical_bypass());
+        eq.apply_preset(EqPreset::Flat);
+        let mut settle = vec![0.0f32; 2_400 * 2]; // 50 ms > 20 ms ramp
+        eq.process(&mut settle, 2, 48_000);
+        assert!(eq.is_bit_identical_bypass());
+        let mut buf3 = original.clone();
+        eq.process(&mut buf3, 2, 48_000);
+        for (a, b) in original.iter().zip(buf3.iter()) {
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "settled Flat EQ must return to exact bit-identical bypass"
+            );
+        }
+    }
+
+    #[test]
+    fn frequency_response_each_of_10_bands_within_half_db() {
+        let sr = 48_000u32;
+        let amp = 0.25f32; // well below soft-limiter knee (0.9)
+        let test_gains = [6.0f32, -6.0f32];
+
+        for &target_db in &test_gains {
+            for (band, &freq_hz) in BAND_FREQUENCIES_HZ.iter().enumerate() {
+                let mut eq = GraphicEq::new(sr, 2);
+                eq.set_enabled(true);
+                eq.set_auto_headroom(false);
+                eq.set_band_gain_db(band, target_db);
+                eq.snap_smoothing();
+
+                // Generate enough cycles for steady-state RMS (at least 0.5 s so 31 Hz has ~15 cycles).
+                let total_frames = sr as usize; // 1.0 s
+                let mut buf = Vec::with_capacity(total_frames * 2);
+                for n in 0..total_frames {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let v = (2.0 * PI * freq_hz * (n as f64) / f64::from(sr)).sin() as f32 * amp;
+                    buf.push(v);
+                    buf.push(v);
+                }
+
+                let in_rms = measure_rms(&buf[total_frames..]); // second half
+                eq.process(&mut buf, 2, sr);
+                let out_rms = measure_rms(&buf[total_frames..]); // second half (steady state)
+                let measured_db = 20.0 * (out_rms / in_rms).log10();
+                let err_db = (measured_db - f64::from(target_db)).abs();
+                assert!(
+                    err_db <= 0.5,
+                    "band {band} ({freq_hz} Hz) target {target_db:+.1} dB measured {measured_db:+.2} dB (err {err_db:.2} dB > 0.5 dB)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn all_presets_within_safe_gain_limits_and_dialogue_clarity_shape() {
+        for preset in EqPreset::ALL {
+            let gains = preset.gains_db();
+            assert_ne!(preset.name(), "");
+            for (i, &g) in gains.iter().enumerate() {
+                assert!(
+                    (MIN_GAIN_DB..=MAX_GAIN_DB).contains(&g),
+                    "preset {} band {i} gain {g} dB out of [{MIN_GAIN_DB}, {MAX_GAIN_DB}]",
+                    preset.name()
+                );
+            }
+            let pre = compute_pre_gain_db(&gains);
+            assert!(pre <= 0.0, "pre_gain_db must be <= 0.0");
+        }
+
+        // DialogueClarity must cut lows (31-250 Hz) and boost voice presence (1-4 kHz).
+        let dlg = EqPreset::DialogueClarity.gains_db();
+        assert!(dlg[0] < 0.0 && dlg[1] < 0.0 && dlg[2] < 0.0);
+        assert!(dlg[5] > 0.0 && dlg[6] > 0.0 && dlg[7] > 0.0);
+    }
+
+    #[test]
+    fn no_clipping_under_hot_input_and_high_boosts() {
+        let sr = 48_000u32;
+        let mut eq = GraphicEq::new(sr, 2);
+        eq.set_enabled(true);
+        eq.set_all_gains_db([12.0; BAND_COUNT]);
+        eq.snap_smoothing();
+        assert!((eq.pre_gain_db() - (-12.0)).abs() < 1e-5);
+
+        // Even with auto-headroom disabled and +12 dB on all bands + hot 0.99 input, limiter holds |s| <= 1.0.
+        eq.set_auto_headroom(false);
+        eq.snap_smoothing();
+        let mut buf: Vec<f32> = (0..4_800 * 2)
+            .map(|i| {
+                let t = (i / 2) as f32 / (sr as f32);
+                ((2.0 * std::f32::consts::PI * 250.0 * t).sin()
+                    + (2.0 * std::f32::consts::PI * 1_000.0 * t).sin()
+                    + (2.0 * std::f32::consts::PI * 4_000.0 * t).sin())
+                    * 0.99
+            })
+            .collect();
+        eq.process(&mut buf, 2, sr);
+        for (idx, &s) in buf.iter().enumerate() {
+            assert!(s.is_finite(), "non-finite sample at {idx}");
+            assert!(s.abs() <= 1.0, "sample {idx} clipped at {s}");
+        }
+    }
+
+    #[test]
+    fn parameter_smoothing_has_no_step_discontinuity_over_20ms() {
+        let sr = 48_000u32;
+        let mut eq = GraphicEq::new(sr, 1);
+        eq.set_enabled(true);
+        eq.set_auto_headroom(false);
+
+        // Feed a smooth 1 kHz sine wave across a sudden 0 dB -> +12 dB step on the 1 kHz band.
+        let block_frames = 1_920usize; // 40 ms (20 ms ramp + 20 ms steady)
+        let mut buf: Vec<f32> = (0..block_frames)
+            .map(|n| {
+                #[allow(clippy::cast_possible_truncation)]
+                let v = (2.0 * PI * 1_000.0 * (n as f64) / f64::from(sr)).sin() as f32 * 0.2;
+                v
+            })
+            .collect();
+
+        // Trigger the 0 -> +12 dB change right at frame 0 of this block.
+        eq.set_band_gain_db(5, 12.0);
+        eq.process(&mut buf, 1, sr);
+
+        // Max sample-to-sample derivative for a 1 kHz sine at 48 kHz with amplitude ~0.8 is
+        // 0.8 * 2*pi*1000/48000 ≈ 0.105. A step click would cause a jump > 0.35.
+        let mut max_diff = 0.0f32;
+        for w in buf.windows(2) {
+            max_diff = max_diff.max((w[1] - w[0]).abs());
+        }
+        assert!(
+            max_diff < 0.20,
+            "detected step discontinuity during 20 ms parameter smoothing: max_diff={max_diff:.4}"
+        );
+    }
+
+    #[test]
+    fn low_sample_rate_nyquist_guard_and_multi_channel_safety() {
+        // 8 kHz sample rate: bands 4000, 8000, 16000 Hz hit Nyquist guard cleanly without NaN/Inf.
+        let mut eq = GraphicEq::new(8_000, 6);
+        eq.set_enabled(true);
+        eq.apply_preset(EqPreset::ActionDramatic);
+        eq.snap_smoothing();
+
+        let mut buf: Vec<f32> = (0..480 * 6)
+            .map(|i| ((i as f32) * 0.13).sin() * 0.5)
+            .collect();
+        eq.process(&mut buf, 6, 8_000);
+        for &s in &buf {
+            assert!(s.is_finite() && s.abs() <= 1.0);
+        }
+    }
+}

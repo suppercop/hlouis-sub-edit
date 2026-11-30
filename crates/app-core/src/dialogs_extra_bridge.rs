@@ -6,11 +6,35 @@ use crate::{AppError, EditorApp, parse_srt_to_script};
 use ass_core::parse_ass;
 use document::{CommitType, DiskStamp, DocumentController};
 use edit_ops::{PasteOverMask, paste_over};
+use script_props::{ScriptProperties, YCbCrMatrix, YCbCrMismatchDecision, check_ycbcr_mismatch};
 use std::fs;
 use std::io::Read as _;
 use std::path::Path;
 use ui_dialogs::ActiveDialog;
 use ui_dialogs_extra::{ChooseEncodingState, FontAvailability, VideoDetailsInfo, inspect_charset};
+
+/// Evaluates YCbCr Matrix mismatch for the currently open script and video using the single
+/// authoritative implementation in [`script_props::check_ycbcr_mismatch`].
+#[must_use]
+pub fn check_ycbcr_mismatch_for_current_video(app: &EditorApp) -> YCbCrMismatchDecision {
+    let props = ScriptProperties::from_script(app.shell.doc.script());
+    check_ycbcr_mismatch(&props, app.shell.video_details.ycbcr_matrix)
+}
+
+/// Applies a new `YCbCr Matrix` value to `[Script Info]` via [`script_props::ScriptProperties`]
+/// as an atomic undoable commit.
+pub fn apply_ycbcr_matrix(app: &mut EditorApp, matrix: YCbCrMatrix) -> Result<(), AppError> {
+    let mut props = ScriptProperties::from_script(app.shell.doc.script());
+    props.ycbcr_matrix = Some(matrix);
+    let edit = props
+        .build_edit(app.shell.doc.script())
+        .map_err(|e| AppError::Edit(e.to_string()))?;
+    if let Some(cmd) = edit.to_command() {
+        app.commit_and_sync("update YCbCr Matrix", cmd, CommitType::SCRIPT_INFO)?;
+    }
+    app.shell.status_message = format!("Set YCbCr Matrix to {}", matrix.as_str());
+    Ok(())
+}
 
 /// Populates `app.shell.video_details` from the currently attached `VideoProvider`.
 pub fn sync_video_details_from_provider(app: &mut EditorApp) {

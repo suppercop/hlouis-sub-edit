@@ -9,8 +9,15 @@ fluent.workspace = true
 thiserror.workspace = true
 unic-langid.workspace = true
 
+[dev-dependencies]
+criterion.workspace = true
+
 [lib]
 bench = false
+
+[[bench]]
+name = "i18n"
+harness = false
 
 [lints]
 workspace = true

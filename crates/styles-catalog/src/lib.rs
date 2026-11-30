@@ -7,8 +7,11 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use ass_core::{AssStyle, EditCommand, ScriptFile};
+use std::borrow::Cow;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::hash::{BuildHasher, Hasher};
 use std::path::Path;
 use thiserror::Error;
 
@@ -41,6 +44,121 @@ pub enum ConflictPolicy {
     Skip,
 }
 
+/// Fast non-cryptographic FNV-1a hasher for internal style-name maps/sets.
+#[derive(Default, Clone, Copy)]
+struct FnvBuildHasher;
+
+struct FnvHasher(u64);
+
+impl BuildHasher for FnvBuildHasher {
+    type Hasher = FnvHasher;
+    #[inline]
+    fn build_hasher(&self) -> FnvHasher {
+        FnvHasher(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Hasher for FnvHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 ^= u64::from(i);
+        self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+    }
+}
+
+/// Strips leading `*` markers (Aegisub/libass convention) with a fast-path check.
+#[inline]
+fn strip_star(s: &str) -> &str {
+    if s.as_bytes().first() == Some(&b'*') {
+        s.trim_start_matches('*')
+    } else {
+        s
+    }
+}
+
+#[inline]
+fn strip_star_bytes(mut b: &[u8]) -> &[u8] {
+    while let Some((&b'*', rest)) = b.split_first() {
+        b = rest;
+    }
+    b
+}
+
+/// Zero-validation byte-slice key for case-insensitive, `*`-stripped style-name sets.
+#[derive(Clone, Copy)]
+struct StyleBytesKey<'a>(&'a [u8]);
+
+impl<'a> StyleBytesKey<'a> {
+    #[inline]
+    fn new(bytes: &'a [u8]) -> Self {
+        Self(strip_star_bytes(bytes))
+    }
+}
+
+impl PartialEq for StyleBytesKey<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len() && self.0.eq_ignore_ascii_case(other.0)
+    }
+}
+
+impl Eq for StyleBytesKey<'_> {}
+
+impl std::hash::Hash for StyleBytesKey<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        for &b in self.0 {
+            state.write_u8(b.to_ascii_lowercase());
+        }
+    }
+}
+
+/// Case-insensitive, `*`-stripped borrowed/owned key for style name lookup.
+#[derive(Clone)]
+struct StyleKey<'a>(Cow<'a, str>);
+
+impl<'a> StyleKey<'a> {
+    #[inline]
+    fn borrowed(name: &'a str) -> Self {
+        Self(Cow::Borrowed(strip_star(name)))
+    }
+    #[inline]
+    fn owned(name: String) -> Self {
+        Self(Cow::Owned(name))
+    }
+}
+
+impl PartialEq for StyleKey<'_> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        strip_star(&self.0).eq_ignore_ascii_case(strip_star(&other.0))
+    }
+}
+
+impl Eq for StyleKey<'_> {}
+
+impl std::hash::Hash for StyleKey<'_> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        for b in strip_star(&self.0).bytes() {
+            state.write_u8(b.to_ascii_lowercase());
+        }
+    }
+}
+
 /// An in-memory Aegisub style catalog (corresponds to one `<name>.sty` file).
 #[derive(Debug, Clone)]
 pub struct StyleCatalog {
@@ -71,17 +189,16 @@ impl StyleCatalog {
             let t = line.trim();
             t.eq_ignore_ascii_case("[V4+ Styles]") || t.eq_ignore_ascii_case("[V4 Styles]")
         });
-        let normalized = if has_section_header {
-            body.to_owned()
+        let parsed = if has_section_header {
+            ass_core::parse_ass(body).value
         } else {
             let mut buf = String::with_capacity(body.len() + 256);
             buf.push_str(
                 "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n",
             );
             buf.push_str(body);
-            buf
+            ass_core::parse_ass(&buf).value
         };
-        let parsed = ass_core::parse_ass(&normalized).value;
         let styles = parsed.styles().cloned().collect();
         Self {
             name: name.into(),
@@ -94,18 +211,15 @@ impl StyleCatalog {
     pub fn serialize_sty(&self) -> String {
         let mut script = ScriptFile::new_default();
         let sec = script.ensure_styles_section_mut();
-        // Clear the default style before inserting catalog styles.
         while sec.style_count() > 0 {
             sec.remove_style(0);
         }
         for (i, st) in self.styles.iter().enumerate() {
             sec.insert_style(i, st.clone());
         }
-        // Keep only `[V4+ Styles]` so serializing never depends on substring-searching `[Events]`.
         script
             .sections
             .retain(|s| matches!(s, ass_core::Section::Styles(_)));
-        // Emit only the `[V4+ Styles]` section.
         let mut out = ass_core::serialize_ass(&script);
         if !out.ends_with('\n') {
             out.push('\n');
@@ -121,43 +235,50 @@ impl StyleCatalog {
         style_names: Option<&[&str]>,
         policy: ConflictPolicy,
     ) -> usize {
-        let filter: Option<HashSet<&str>> =
-            style_names.map(|names| names.iter().copied().collect());
-        let mut existing: HashMap<String, usize> = self
-            .styles
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (s.name().to_owned(), i))
-            .collect();
+        let filter: Option<HashSet<StyleKey<'_>, FnvBuildHasher>> = style_names.map(|names| {
+            let mut set = HashSet::with_capacity_and_hasher(names.len(), FnvBuildHasher);
+            for &n in names {
+                set.insert(StyleKey::borrowed(n));
+            }
+            set
+        });
+
+        let mut existing: HashMap<StyleKey<'_>, usize, FnvBuildHasher> =
+            HashMap::with_capacity_and_hasher(self.styles.len() + 8, FnvBuildHasher);
+        for (i, s) in self.styles.iter().enumerate() {
+            existing.insert(StyleKey::owned(s.name().to_owned()), i);
+        }
         let mut changed = 0usize;
 
         for st in script.styles() {
+            let key = StyleKey::borrowed(st.name());
             if let Some(ref f) = filter
-                && !f.contains(st.name())
+                && !f.contains(&key)
             {
                 continue;
             }
-            if let Some(&idx) = existing.get(st.name()) {
+            if let Some(&idx) = existing.get(&key) {
                 match policy {
                     ConflictPolicy::Overwrite => {
                         self.styles[idx] = st.clone();
                         changed += 1;
                     }
                     ConflictPolicy::RenameWithSuffix => {
-                        let new_name =
-                            unique_suffix_name(st.name(), |cand| existing.contains_key(cand));
+                        let new_name = unique_suffix_name(st.name(), |cand| {
+                            existing.contains_key(&StyleKey::borrowed(cand))
+                        });
                         let mut cloned = st.clone();
                         cloned.set_name(new_name.clone());
                         let new_idx = self.styles.len();
                         self.styles.push(cloned);
-                        existing.insert(new_name, new_idx);
+                        existing.insert(StyleKey::owned(new_name), new_idx);
                         changed += 1;
                     }
                     ConflictPolicy::Skip => {}
                 }
             } else {
                 let new_idx = self.styles.len();
-                existing.insert(st.name().to_owned(), new_idx);
+                existing.insert(StyleKey::owned(st.name().to_owned()), new_idx);
                 self.styles.push(st.clone());
                 changed += 1;
             }
@@ -177,8 +298,14 @@ pub fn list_catalogs(catalog_dir: &Path) -> Result<Vec<String>, StylesCatalogErr
     let mut names = Vec::new();
     for entry in fs::read_dir(catalog_dir)? {
         let entry = entry?;
+        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            continue;
+        }
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("sty")
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("sty"))
             && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
         {
             names.push(stem.to_owned());
@@ -188,22 +315,30 @@ pub fn list_catalogs(catalog_dir: &Path) -> Result<Vec<String>, StylesCatalogErr
     Ok(names)
 }
 
-/// Loads `<name>.sty` from `catalog_dir`.
-///
-/// # Errors
-/// Returns [`StylesCatalogError::Io`] if the file cannot be read.
 fn validate_catalog_name(name: &str) -> Result<(), StylesCatalogError> {
-    if name.is_empty()
-        || name.contains('/')
-        || name.contains('\\')
+    if name.trim().is_empty()
+        || name == "."
+        || name == ".."
         || name.contains("..")
-        || name.contains('\0')
+        || name.ends_with('.')
+        || name.ends_with(' ')
+        || name.chars().any(|c| {
+            matches!(
+                c,
+                '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+            )
+        })
     {
         return Err(StylesCatalogError::InvalidTargetName(name.to_owned()));
     }
     Ok(())
 }
 
+/// Loads `<name>.sty` from `catalog_dir`.
+///
+/// # Errors
+/// Returns [`StylesCatalogError::InvalidTargetName`] if `name` is invalid, or
+/// [`StylesCatalogError::Io`] if the file cannot be read.
 pub fn load_catalog(catalog_dir: &Path, name: &str) -> Result<StyleCatalog, StylesCatalogError> {
     validate_catalog_name(name)?;
     let path = catalog_dir.join(format!("{name}.sty"));
@@ -216,7 +351,8 @@ pub fn load_catalog(catalog_dir: &Path, name: &str) -> Result<StyleCatalog, Styl
 /// needed).
 ///
 /// # Errors
-/// Returns [`StylesCatalogError::Io`] if directory creation or writing fails.
+/// Returns [`StylesCatalogError::InvalidTargetName`] if `catalog.name` is invalid, or
+/// [`StylesCatalogError::Io`] if directory creation or writing fails.
 pub fn save_catalog(catalog_dir: &Path, catalog: &StyleCatalog) -> Result<(), StylesCatalogError> {
     use std::io::Write;
     static CAT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -264,49 +400,72 @@ pub fn import_styles(
     let sec = target
         .styles_section()
         .ok_or(StylesCatalogError::MissingStylesSection)?;
-    let existing_styles: Vec<&AssStyle> = sec.styles().collect();
-    let mut index_by_name: HashMap<String, usize> = HashMap::with_capacity(existing_styles.len());
-    for (i, st) in existing_styles.iter().enumerate() {
-        index_by_name.insert(st.name().to_owned(), i);
+    let existing_count = sec.style_count();
+
+    let mut index_by_name: HashMap<StyleKey<'_>, usize, FnvBuildHasher> =
+        HashMap::with_capacity_and_hasher(existing_count + incoming.len(), FnvBuildHasher);
+    let mut latest_styles: Vec<&AssStyle> = if policy == ConflictPolicy::Overwrite {
+        Vec::with_capacity(existing_count + incoming.len())
+    } else {
+        Vec::new()
+    };
+
+    for (i, st) in sec.styles().enumerate() {
+        index_by_name.insert(StyleKey::borrowed(st.name()), i);
+        if policy == ConflictPolicy::Overwrite {
+            latest_styles.push(st);
+        }
     }
 
-    let mut next_insert_idx = existing_styles.len();
+    let mut next_insert_idx = existing_count;
     let mut cmds = Vec::with_capacity(incoming.len());
 
     for st in incoming {
-        if let Some(&existing_idx) = index_by_name.get(st.name()) {
-            match policy {
-                ConflictPolicy::Overwrite => {
-                    let before = existing_styles
-                        .get(existing_idx)
-                        .map_or_else(|| st.clone(), |s| (*s).clone());
-                    cmds.push(EditCommand::ModifyStyle {
-                        index: existing_idx,
-                        before: Box::new(before),
-                        after: Box::new(st.clone()),
-                    });
+        let key = StyleKey::borrowed(st.name());
+        match index_by_name.entry(key) {
+            Entry::Vacant(vacant) => {
+                vacant.insert(next_insert_idx);
+                if policy == ConflictPolicy::Overwrite {
+                    latest_styles.push(st);
                 }
-                ConflictPolicy::RenameWithSuffix => {
-                    let new_name =
-                        unique_suffix_name(st.name(), |cand| index_by_name.contains_key(cand));
-                    let mut renamed = st.clone();
-                    renamed.set_name(new_name.clone());
-                    index_by_name.insert(new_name, next_insert_idx);
-                    cmds.push(EditCommand::InsertStyle {
-                        index: next_insert_idx,
-                        style: Box::new(renamed),
-                    });
-                    next_insert_idx += 1;
-                }
-                ConflictPolicy::Skip => {}
+                cmds.push(EditCommand::InsertStyle {
+                    index: next_insert_idx,
+                    style: Box::new(st.clone()),
+                });
+                next_insert_idx += 1;
             }
-        } else {
-            index_by_name.insert(st.name().to_owned(), next_insert_idx);
-            cmds.push(EditCommand::InsertStyle {
-                index: next_insert_idx,
-                style: Box::new(st.clone()),
-            });
-            next_insert_idx += 1;
+            Entry::Occupied(occupied) => {
+                let existing_idx = *occupied.get();
+                match policy {
+                    ConflictPolicy::Overwrite => {
+                        let before = latest_styles
+                            .get(existing_idx)
+                            .map_or_else(|| st.clone(), |s| (*s).clone());
+                        if let Some(slot) = latest_styles.get_mut(existing_idx) {
+                            *slot = st;
+                        }
+                        cmds.push(EditCommand::ModifyStyle {
+                            index: existing_idx,
+                            before: Box::new(before),
+                            after: Box::new(st.clone()),
+                        });
+                    }
+                    ConflictPolicy::RenameWithSuffix => {
+                        let new_name = unique_suffix_name(st.name(), |cand| {
+                            index_by_name.contains_key(&StyleKey::borrowed(cand))
+                        });
+                        let mut renamed = st.clone();
+                        renamed.set_name(new_name.clone());
+                        index_by_name.insert(StyleKey::owned(new_name), next_insert_idx);
+                        cmds.push(EditCommand::InsertStyle {
+                            index: next_insert_idx,
+                            style: Box::new(renamed),
+                        });
+                        next_insert_idx += 1;
+                    }
+                    ConflictPolicy::Skip => {}
+                }
+            }
         }
     }
 
@@ -322,10 +481,41 @@ pub fn import_styles_from_ass_file(
     ass_path: &Path,
     policy: ConflictPolicy,
 ) -> Result<EditCommand, StylesCatalogError> {
-    let raw = fs::read_to_string(ass_path)?;
-    let source = ass_core::parse_ass(&raw).value;
+    let bytes = fs::read(ass_path)?;
+    let source = ass_core::parse_ass_bytes(&bytes).0.value;
     let styles: Vec<AssStyle> = source.styles().cloned().collect();
     import_styles(target, &styles, policy)
+}
+
+/// Appends [`EditCommand::ModifyEvent`] commands to `cmds` for every event in `script` whose
+/// `Style` field or `\rOldName` override tag references `old_name`, replacing it with `new_name`.
+pub fn propagate_style_rename_events(
+    script: &ScriptFile,
+    old_name: &str,
+    new_name: &str,
+    cmds: &mut Vec<EditCommand>,
+) {
+    let old_trimmed = strip_star(old_name);
+    let Some(ev_sec) = script.events_section() else {
+        return;
+    };
+    let est = (ev_sec.event_count() / 16).min(1024);
+    if cmds.capacity() < cmds.len() + est {
+        cmds.reserve(est);
+    }
+    for (idx, ev) in ev_sec.events().enumerate() {
+        let style_matches = ev.style_matches_ignore_ascii_case(old_trimmed);
+        let replaced_text = replace_r_tag_style(ev.text(), old_trimmed, new_name);
+        if style_matches || replaced_text.is_some() {
+            let before = ev.clone();
+            let after = ev.clone_with_edits(style_matches.then_some(new_name), replaced_text);
+            cmds.push(EditCommand::ModifyEvent {
+                index: idx,
+                before: Box::new(before),
+                after: Box::new(after),
+            });
+        }
+    }
 }
 
 /// Renames `old_name` to `new_name` in `[V4+ Styles]` and, when `propagate_to_events` is `true`,
@@ -343,37 +533,37 @@ pub fn rename_style(
     new_name: &str,
     propagate_to_events: bool,
 ) -> Result<EditCommand, StylesCatalogError> {
-    if new_name.is_empty()
+    let new_trimmed = strip_star(new_name);
+    if new_name.trim().is_empty()
+        || new_trimmed.trim().is_empty()
         || new_name
             .chars()
-            .any(|c| matches!(c, ',' | '\r' | '\n' | '\\' | '}'))
+            .any(|c| matches!(c, ',' | '\r' | '\n' | '\\' | '}' | '\0'))
     {
         return Err(StylesCatalogError::InvalidTargetName(new_name.to_owned()));
     }
-    let old_trimmed = old_name.trim_start_matches('*');
-    let new_trimmed = new_name.trim_start_matches('*');
+    let old_trimmed = strip_star(old_name);
     let styles_sec = script
         .styles_section()
         .ok_or(StylesCatalogError::MissingStylesSection)?;
-    let styles: Vec<&AssStyle> = styles_sec.styles().collect();
 
-    let mut target_idx = None;
-    for (i, st) in styles.iter().enumerate() {
-        let st_trimmed = st.name().trim_start_matches('*');
-        if st_trimmed.eq_ignore_ascii_case(old_trimmed) && target_idx.is_none() {
-            target_idx = Some(i);
+    let mut target: Option<(usize, &AssStyle)> = None;
+    for (i, st) in styles_sec.styles().enumerate() {
+        let st_trimmed = strip_star(st.name());
+        if st_trimmed.eq_ignore_ascii_case(old_trimmed) && target.is_none() {
+            target = Some((i, st));
         } else if st_trimmed.eq_ignore_ascii_case(new_trimmed) {
             return Err(StylesCatalogError::InvalidTargetName(new_name.to_owned()));
         }
     }
-    let style_idx =
-        target_idx.ok_or_else(|| StylesCatalogError::StyleNotFound(old_name.to_owned()))?;
+    let (style_idx, target_style) =
+        target.ok_or_else(|| StylesCatalogError::StyleNotFound(old_name.to_owned()))?;
     if old_name == new_name {
         return Ok(EditCommand::Batch(Vec::new()));
     }
 
-    let mut cmds = Vec::new();
-    let before_style = styles[style_idx].clone();
+    let mut cmds = Vec::with_capacity(if propagate_to_events { 1024 } else { 1 });
+    let before_style = target_style.clone();
     let mut after_style = before_style.clone();
     after_style.set_name(new_name);
     cmds.push(EditCommand::ModifyStyle {
@@ -382,101 +572,84 @@ pub fn rename_style(
         after: Box::new(after_style),
     });
 
-    if propagate_to_events && let Some(ev_sec) = script.events_section() {
-        for (idx, ev) in ev_sec.events().enumerate() {
-            let style_matches = ev
-                .style()
-                .trim_start_matches('*')
-                .eq_ignore_ascii_case(old_trimmed);
-            let replaced_text = replace_r_tag_style(ev.text(), old_trimmed, new_name);
-            if style_matches || replaced_text.is_some() {
-                let before = ev.clone();
-                let mut after = before.clone();
-                if style_matches {
-                    after.set_style(new_name);
-                }
-                if let Some(new_text) = replaced_text {
-                    after.set_text(new_text);
-                }
-                cmds.push(EditCommand::ModifyEvent {
-                    index: idx,
-                    before: Box::new(before),
-                    after: Box::new(after),
-                });
-            }
-        }
+    if propagate_to_events {
+        propagate_style_rename_events(script, old_name, new_name, &mut cmds);
     }
 
     Ok(EditCommand::Batch(cmds))
+}
+
+/// Returns `true` if `text` contains any `\r<style>` override tag matching `target_name`
+/// (case-insensitive, ignoring leading `*`).
+#[must_use]
+pub fn event_text_uses_r_style(text: &str, target_name: &str) -> bool {
+    let target_trimmed = strip_star(target_name);
+    let mut found = false;
+    visit_r_tag_spans(text, |start, end| {
+        if strip_star(&text[start..end]).eq_ignore_ascii_case(target_trimmed) {
+            found = true;
+            return false;
+        }
+        true
+    });
+    found
 }
 
 /// Returns the names of all styles defined in `[V4+ Styles]` that are not referenced by any
 /// event's `Style` field or `\rStyleName` override tag.
 #[must_use]
 pub fn find_unused_styles(script: &ScriptFile) -> Vec<String> {
-    let mut used: HashSet<StyleKeyRef<'_>> = HashSet::new();
-    let mut r_styles = Vec::new();
+    let mut used: HashSet<StyleBytesKey<'_>, FnvBuildHasher> = HashSet::with_hasher(FnvBuildHasher);
     for ev in script.events() {
-        used.insert(StyleKeyRef(ev.style().trim_start_matches('*')));
-        r_styles.clear();
-        collect_r_tag_styles_vec(ev.text(), &mut r_styles);
-        for name in &r_styles {
-            used.insert(StyleKeyRef(name.trim_start_matches('*')));
-        }
+        used.insert(StyleBytesKey::new(ev.style_bytes()));
+        visit_r_tag_spans(ev.text(), |start, end| {
+            used.insert(StyleBytesKey::new(&ev.text().as_bytes()[start..end]));
+            true
+        });
     }
     script
         .styles()
-        .filter(|st| !used.contains(&StyleKeyRef(st.name().trim_start_matches('*'))))
+        .filter(|st| !used.contains(&StyleBytesKey::new(st.name().as_bytes())))
         .map(|st| st.name().to_owned())
         .collect()
 }
 
 /// Returns `(event_index, missing_style_name)` for every event whose `Style` field or `\rStyle`
-/// override references a style not present in `[V4+ Styles]`.
+/// override references a style not present in `[V4+ Styles]`. Duplicate missing references within
+/// the same event are deduplicated.
 #[must_use]
 pub fn find_missing_style_events(script: &ScriptFile) -> Vec<(usize, String)> {
-    let defined: HashSet<StyleKeyRef<'_>> = script
-        .styles()
-        .map(|s| StyleKeyRef(s.name().trim_start_matches('*')))
-        .collect();
+    let mut defined: HashSet<StyleBytesKey<'_>, FnvBuildHasher> =
+        HashSet::with_hasher(FnvBuildHasher);
+    for s in script.styles() {
+        defined.insert(StyleBytesKey::new(s.name().as_bytes()));
+    }
     let mut missing = Vec::new();
-    let mut r_styles = Vec::new();
+    let mut seen_in_event: Vec<&[u8]> = Vec::new();
 
     for (idx, ev) in script.events().enumerate() {
-        if !defined.contains(&StyleKeyRef(ev.style().trim_start_matches('*'))) {
+        seen_in_event.clear();
+        let ev_style_bytes = ev.style_bytes();
+        if !defined.contains(&StyleBytesKey::new(ev_style_bytes)) {
             missing.push((idx, ev.style().to_owned()));
+            seen_in_event.push(strip_star_bytes(ev_style_bytes));
         }
-        r_styles.clear();
-        collect_r_tag_styles_vec(ev.text(), &mut r_styles);
-        for name in &r_styles {
-            if !name.is_empty() && !defined.contains(&StyleKeyRef(name.trim_start_matches('*'))) {
-                missing.push((idx, (*name).to_owned()));
+        visit_r_tag_spans(ev.text(), |start, end| {
+            let name = &ev.text()[start..end];
+            let trimmed = strip_star_bytes(name.as_bytes());
+            if !trimmed.is_empty()
+                && !defined.contains(&StyleBytesKey::new(trimmed))
+                && !seen_in_event
+                    .iter()
+                    .any(|prev| prev.len() == trimmed.len() && prev.eq_ignore_ascii_case(trimmed))
+            {
+                missing.push((idx, name.to_owned()));
+                seen_in_event.push(trimmed);
             }
-        }
+            true
+        });
     }
     missing
-}
-
-#[derive(Clone, Copy)]
-struct StyleKeyRef<'a>(&'a str);
-
-impl PartialEq for StyleKeyRef<'_> {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.0.eq_ignore_ascii_case(other.0)
-    }
-}
-
-impl Eq for StyleKeyRef<'_> {}
-
-impl std::hash::Hash for StyleKeyRef<'_> {
-    #[inline]
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        for b in self.0.bytes() {
-            state.write_u8(b.to_ascii_lowercase());
-        }
-        state.write_u8(0xff);
-    }
 }
 
 fn unique_suffix_name<F>(base: &str, mut exists: F) -> String
@@ -493,96 +666,103 @@ where
     }
 }
 
-/// Zero-allocation fast path: returns `None` when `text` contains no `\r<old_name>` inside `{...}`.
-/// Only allocates a new `String` when at least one `\r<old_name>` is actually replaced.
-fn replace_r_tag_style(text: &str, old_trimmed: &str, new_name: &str) -> Option<String> {
+/// Visits every non-empty `\r<style>` name span `(name_start, name_end)` inside `{...}` blocks.
+///
+/// Tracks `\t(...)` nesting depth so `)` terminates `\r<name>` inside `\t(...)` (e.g.
+/// `{\t(\rSign)}`) while allowing parentheses inside style names outside `\t` (e.g.
+/// `{\rDefault (1)}`). Returning `false` from `visit` stops scanning early.
+#[inline]
+fn visit_r_tag_spans<F>(text: &str, mut visit: F)
+where
+    F: FnMut(usize, usize) -> bool,
+{
     let bytes = text.as_bytes();
-    // Ultra-fast rejection: if there is no `{`, no override tags exist.
+    // Ultra-fast SIMD-friendly rejection when no override block exists.
     if !bytes.contains(&b'{') {
-        return None;
+        return;
     }
     let len = bytes.len();
     let mut pos = 0usize;
-    let mut out: Option<String> = None;
-    let mut last_copied = 0usize;
 
     while pos < len {
         let Some(rel_open) = bytes[pos..].iter().position(|&b| b == b'{') else {
-            break;
+            return;
         };
         let block_start = pos + rel_open + 1;
         let Some(rel_close) = bytes[block_start..].iter().position(|&b| b == b'}') else {
-            break;
+            return;
         };
         let block_end = block_start + rel_close;
 
-        // Scan inside `{...}` for `\r<old_name>` bounded by `\`, `)`, `}`, or block_end.
         let mut i = block_start;
-        while i + 2 <= block_end {
-            if bytes[i] == b'\\' && bytes[i + 1] == b'r' {
-                let name_start = i + 2;
-                let mut name_end = name_start;
-                while name_end < block_end && bytes[name_end] != b'\\' && bytes[name_end] != b')' {
-                    name_end += 1;
+        let mut t_depth = 0u32;
+        while i < block_end {
+            let b = bytes[i];
+            if b == b'\\' {
+                if i + 1 < block_end {
+                    let next = bytes[i + 1];
+                    if next == b'r' {
+                        let name_start = i + 2;
+                        let mut name_end = name_start;
+                        while name_end < block_end {
+                            let nb = bytes[name_end];
+                            if nb == b'\\' || (t_depth > 0 && nb == b')') {
+                                break;
+                            }
+                            name_end += 1;
+                        }
+                        if name_end > name_start && !visit(name_start, name_end) {
+                            return;
+                        }
+                        i = name_end;
+                        continue;
+                    } else if next == b't' {
+                        let mut j = i + 2;
+                        while j < block_end && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if j < block_end && bytes[j] == b'(' {
+                            t_depth = t_depth.saturating_add(1);
+                            i = j + 1;
+                            continue;
+                        }
+                    }
                 }
-                if name_end > name_start
-                    && text[name_start..name_end]
-                        .trim_start_matches('*')
-                        .eq_ignore_ascii_case(old_trimmed)
-                {
-                    let buf = out.get_or_insert_with(|| String::with_capacity(text.len() + 16));
-                    buf.push_str(&text[last_copied..name_start]);
-                    buf.push_str(new_name);
-                    last_copied = name_end;
-                }
-                i = name_end;
+                i += 1;
+            } else if b == b')' && t_depth > 0 {
+                t_depth -= 1;
+                i += 1;
             } else {
                 i += 1;
             }
         }
         pos = block_end + 1;
     }
+}
+
+/// Zero-allocation fast path: returns `None` when `text` contains no `\r<old_name>` inside `{...}`.
+/// Only allocates a new `String` when at least one `\r<old_name>` is actually replaced.
+#[inline]
+fn replace_r_tag_style(text: &str, old_trimmed: &str, new_name: &str) -> Option<String> {
+    let mut out: Option<String> = None;
+    let mut last_copied = 0usize;
+
+    visit_r_tag_spans(text, |name_start, name_end| {
+        if strip_star(&text[name_start..name_end]).eq_ignore_ascii_case(old_trimmed) {
+            let extra = new_name.len().saturating_sub(old_trimmed.len());
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len() + extra));
+            buf.push_str(&text[last_copied..name_start]);
+            buf.push_str(new_name);
+            last_copied = name_end;
+        }
+        true
+    });
 
     if let Some(mut buf) = out {
         buf.push_str(&text[last_copied..]);
         Some(buf)
     } else {
         None
-    }
-}
-
-fn collect_r_tag_styles_vec<'a>(text: &'a str, out: &mut Vec<&'a str>) {
-    let bytes = text.as_bytes();
-    if !bytes.contains(&b'{') {
-        return;
-    }
-    let mut pos = 0usize;
-    while pos < bytes.len() {
-        let Some(rel_open) = bytes[pos..].iter().position(|&b| b == b'{') else {
-            break;
-        };
-        let block_start = pos + rel_open + 1;
-        let Some(rel_close) = bytes[block_start..].iter().position(|&b| b == b'}') else {
-            break;
-        };
-        let block_end = block_start + rel_close;
-        let mut i = block_start;
-        while i + 2 <= block_end {
-            if bytes[i] == b'\\' && bytes[i + 1] == b'r' {
-                let name_start = i + 2;
-                let mut name_end = name_start;
-                while name_end < block_end && bytes[name_end] != b'\\' && bytes[name_end] != b')' {
-                    name_end += 1;
-                }
-                if name_end > name_start {
-                    out.push(&text[name_start..name_end]);
-                }
-                i = name_end;
-            } else {
-                i += 1;
-            }
-        }
-        pos = block_end + 1;
     }
 }
 
@@ -651,5 +831,58 @@ Dialogue: 0,0:00:04.00,0:00:06.00,GhostStyle,,0,0,0,,Missing style here
         assert!(!script.styles().any(|s| s.name() == "Sign"));
         let ev0 = script.events().next().expect("ev0");
         assert_eq!(ev0.text(), r"Hello {\rSignTop\b1}world{\rDefault}");
+    }
+
+    #[test]
+    fn r_tag_handles_parenthesized_style_names_and_t_blocks() {
+        let raw = "\
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default (1),Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+Style: Sign,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:03.00,Sign,,0,0,0,,{\\rDefault (1)}A{\\t(\\rSign)}B
+";
+        let mut script = ass_core::parse_ass(raw).value;
+        assert_eq!(find_unused_styles(&script), Vec::<String>::new());
+        assert!(event_text_uses_r_style(
+            script.events().next().expect("ev").text(),
+            "Default (1)"
+        ));
+
+        let cmd = rename_style(&script, "Default (1)", "MainStyle", true).expect("rename");
+        cmd.apply(&mut script).expect("apply");
+        assert_eq!(
+            script.events().next().expect("ev").text(),
+            r"{\rMainStyle}A{\t(\rSign)}B"
+        );
+    }
+
+    #[test]
+    fn catalog_name_validation_and_missing_style_dedup() {
+        let dir = tempdir().expect("tmp");
+        for bad in ["", ".", "..", "a:b", "a*b", "foo."] {
+            assert!(
+                load_catalog(dir.path(), bad).is_err(),
+                "expected err for {bad:?}"
+            );
+        }
+        let raw = "\
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:03.00,Ghost,,0,0,0,,{\\rGhost}a{\\rghost}b
+";
+        let script = ass_core::parse_ass(raw).value;
+        assert_eq!(
+            find_missing_style_events(&script),
+            vec![(0, "Ghost".to_owned())]
+        );
+        assert!(rename_style(&script, "Default", "***", true).is_err());
     }
 }

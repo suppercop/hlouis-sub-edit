@@ -4,6 +4,7 @@ use keyframes::{
     KeyframeFormat, TimeType, Timecodes, parse_keyframes, parse_timecodes, write_aegisub_keyframes,
     write_plain_keyframes,
 };
+use std::fmt::Write as _;
 use std::path::Path;
 
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
@@ -95,4 +96,126 @@ fn vfr_v2_extrapolates_past_end_with_average_frame_duration() {
     // A single listed frame has no average: keep the 24000/1001 fallback.
     let one = keyframes::parse_timecodes("# timecode format v2\n0\n").expect("v2");
     assert_eq!(one.frame_to_time_ms(1, TimeType::Exact), 42);
+}
+
+/// Reference Aegisub 3.5.1 `libaegisub/vfr.cpp` frame/time parity table across standard CFR rates
+/// (23.976, 24, 25, 29.97) and a multi-segment VFR v2 file (exercising the bucketed f64 probe).
+#[test]
+fn aegisub_351_cfr_and_vfr_v2_parity_table() {
+    // (num, den, frame, exact_ms, start_ms, end_ms)
+    let cfr_table: &[(u64, u64, u32, i64, i64, i64)] = &[
+        // 23.976 fps (24000/1001)
+        (24_000, 1_001, 0, 0, 0, 21),
+        (24_000, 1_001, 1, 42, 21, 62),
+        (24_000, 1_001, 2, 83, 62, 104),
+        (24_000, 1_001, 24, 1_001, 980, 1_022),
+        (24_000, 1_001, 1_389, 57_933, 57_912, 57_954),
+        (24_000, 1_001, 35_608, 1_485_150, 1_485_129, 1_485_171),
+        // 24 fps (24/1)
+        (24, 1, 0, 0, 0, 21),
+        (24, 1, 1, 42, 21, 62),
+        (24, 1, 2, 83, 62, 104),
+        (24, 1, 24, 1_000, 979, 1_021),
+        (24, 1, 23_999, 999_958, 999_937, 999_979),
+        // 25 fps (25/1)
+        (25, 1, 0, 0, 0, 20),
+        (25, 1, 1, 40, 20, 60),
+        (25, 1, 2, 80, 60, 100),
+        (25, 1, 25, 1_000, 980, 1_020),
+        (25, 1, 24_999, 999_960, 999_940, 999_980),
+        // 29.97 fps (30000/1001)
+        (30_000, 1_001, 0, 0, 0, 16),
+        (30_000, 1_001, 1, 33, 16, 50),
+        (30_000, 1_001, 2, 67, 50, 83),
+        (30_000, 1_001, 30, 1_001, 984, 1_017),
+        (30_000, 1_001, 29_999, 1_000_967, 1_000_950, 1_000_983),
+    ];
+
+    for &(num, den, f, exact_ms, start_ms, end_ms) in cfr_table {
+        let tc = Timecodes::from_cfr(num, den).expect("cfr");
+        assert_eq!(
+            tc.frame_to_time_ms(f, TimeType::Exact),
+            exact_ms,
+            "{num}/{den} f={f} Exact"
+        );
+        assert_eq!(
+            tc.frame_to_time_ms(f, TimeType::Start),
+            start_ms,
+            "{num}/{den} f={f} Start"
+        );
+        assert_eq!(
+            tc.frame_to_time_ms(f, TimeType::End),
+            end_ms,
+            "{num}/{den} f={f} End"
+        );
+
+        // Exact boundary probes: exact_ms -> f, exact_ms - 1 -> f - 1 (for f > 0).
+        assert_eq!(tc.time_ms_to_frame(exact_ms, TimeType::Exact), f);
+        if f > 0 {
+            assert_eq!(tc.time_ms_to_frame(exact_ms - 1, TimeType::Exact), f - 1);
+            // Start at exact_ms stays on f; Start at exact_ms + 1 advances to f + 1.
+            assert_eq!(tc.time_ms_to_frame(exact_ms, TimeType::Start), f);
+            assert_eq!(tc.time_ms_to_frame(exact_ms + 1, TimeType::Start), f + 1);
+            // End at exact_ms lands on f - 1 (last frame strictly before exact_ms).
+            assert_eq!(tc.time_ms_to_frame(exact_ms, TimeType::End), f - 1);
+        }
+
+        // Centisecond Start/End round-trip parity (Aegisub subtitle boundary rule).
+        let start_cs = tc.frame_to_time_cs(f, TimeType::Start);
+        let end_cs = tc.frame_to_time_cs(f, TimeType::End);
+        assert_eq!(tc.time_cs_to_frame(start_cs, TimeType::Start), f);
+        assert_eq!(tc.time_cs_to_frame(end_cs, TimeType::End), f);
+    }
+
+    // VFR v2 file with 200 frames (> VFR_BUCKET_THRESHOLD=64):
+    // frames 0..100 at 24000/1001, frames 100..200 at 30000/1001.
+    let mut v2 = String::from("# timecode format v2\n");
+    let mut expected_pts = Vec::with_capacity(200);
+    for f in 0..100i64 {
+        let ms = (f * 1_001 + 12) / 24;
+        expected_pts.push(ms);
+        let _ = writeln!(v2, "{ms}.000000");
+    }
+    let base_100 = (100 * 1_001 + 12) / 24; // 4171 ms
+    for f in 0..100i64 {
+        let ms = base_100 + (f * 1_001 + 15) / 30;
+        expected_pts.push(ms);
+        let _ = writeln!(v2, "{ms}.000000");
+    }
+    let vfr = parse_timecodes(&v2).expect("parse vfr v2");
+
+    // Check first frame, segment boundary (99, 100, 101), last frame (199), and ms boundaries.
+    for &f in &[0u32, 1, 24, 99, 100, 101, 150, 199] {
+        let pts = expected_pts[f as usize];
+        assert_eq!(vfr.frame_to_time_ms(f, TimeType::Exact), pts);
+        assert_eq!(vfr.time_ms_to_frame(pts, TimeType::Exact), f);
+        if f > 0 {
+            let prev = expected_pts[f as usize - 1];
+            assert_eq!(
+                vfr.frame_to_time_ms(f, TimeType::Start),
+                i64::midpoint(prev, pts)
+            );
+            assert_eq!(vfr.time_ms_to_frame(pts - 1, TimeType::Exact), f - 1);
+            assert_eq!(vfr.time_ms_to_frame(pts, TimeType::Start), f);
+            assert_eq!(vfr.time_ms_to_frame(pts, TimeType::End), f - 1);
+        }
+        if (f as usize) + 1 < expected_pts.len() {
+            let next = expected_pts[f as usize + 1];
+            assert_eq!(
+                vfr.frame_to_time_ms(f, TimeType::End),
+                i64::midpoint(pts, next)
+            );
+        }
+        let s_cs = vfr.frame_to_time_cs(f, TimeType::Start);
+        let e_cs = vfr.frame_to_time_cs(f, TimeType::End);
+        assert_eq!(vfr.time_cs_to_frame(s_cs, TimeType::Start), f);
+        assert_eq!(vfr.time_cs_to_frame(e_cs, TimeType::End), f);
+    }
+    // Extrapolation past last frame (199): average frame duration over 0..199.
+    let last_pts = *expected_pts.last().expect("last");
+    assert!(vfr.frame_to_time_ms(200, TimeType::Exact) > last_pts);
+    assert_eq!(
+        vfr.time_ms_to_frame(vfr.frame_to_time_ms(200, TimeType::Exact), TimeType::Exact),
+        200
+    );
 }

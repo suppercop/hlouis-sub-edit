@@ -1,6 +1,8 @@
 //! Color-space math (sRGB <-> Linear RGB <-> XYZ <-> CIELAB / `OKLab`), WCAG 2.1 contrast,
 //! Bradford chromatic adaptation (D65 -> warm CCT), and Viénot 1999 CVD simulation.
 
+use std::sync::LazyLock;
+
 /// 8-bit sRGB RGBA color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Rgba8 {
@@ -62,10 +64,7 @@ pub enum CvdKind {
     Protanopia,
 }
 
-#[inline]
-#[must_use]
-pub fn srgb_u8_to_linear(c: u8) -> f64 {
-    let v = f64::from(c) / 255.0;
+fn srgb_f64_to_linear(v: f64) -> f64 {
     if v <= 0.04045 {
         v / 12.92
     } else {
@@ -73,73 +72,152 @@ pub fn srgb_u8_to_linear(c: u8) -> f64 {
     }
 }
 
+struct SrgbLuts {
+    to_linear: [f64; 256],
+    /// Midpoint linear thresholds: `v < thresholds[i]` maps to `<= i`.
+    thresholds: [f64; 256],
+    /// Coarse lower-bound table indexed by `(c * 1023.0) as usize`.
+    coarse: [u8; 1024],
+}
+
+static SRGB_LUTS: LazyLock<SrgbLuts> = LazyLock::new(|| {
+    let mut to_linear = [0.0f64; 256];
+    let mut thresholds = [0.0f64; 256];
+    for i in 0..256usize {
+        to_linear[i] = srgb_f64_to_linear(i as f64 / 255.0);
+        thresholds[i] = if i < 255 {
+            srgb_f64_to_linear((i as f64 + 0.5) / 255.0)
+        } else {
+            2.0
+        };
+    }
+
+    let mut coarse = [0u8; 1024];
+    let mut idx = 0usize;
+    for (k, slot) in coarse.iter_mut().enumerate() {
+        let v = k as f64 / 1023.0;
+        while idx < 255 && v >= thresholds[idx] {
+            idx += 1;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            *slot = idx as u8;
+        }
+    }
+    SrgbLuts {
+        to_linear,
+        thresholds,
+        coarse,
+    }
+});
+
+impl SrgbLuts {
+    #[inline]
+    fn u8_to_linear(&self, c: u8) -> f64 {
+        self.to_linear[usize::from(c)]
+    }
+
+    #[inline]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn linear_to_u8(&self, v: f64) -> u8 {
+        if v <= 0.0 || v.is_nan() {
+            return 0;
+        }
+        if v >= 1.0 {
+            return 255;
+        }
+        let bucket = (v * 1023.0) as usize;
+        let mut idx = usize::from(self.coarse[bucket.min(1023)]);
+        while idx < 255 && v >= self.thresholds[idx] {
+            idx += 1;
+        }
+        idx as u8
+    }
+}
+
 #[inline]
 #[must_use]
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub fn srgb_u8_to_linear(c: u8) -> f64 {
+    SRGB_LUTS.u8_to_linear(c)
+}
+
+#[inline]
+#[must_use]
 pub fn linear_to_srgb_u8(v: f64) -> u8 {
-    let c = v.clamp(0.0, 1.0);
-    let s = if c <= 0.003_130_8 {
-        12.92 * c
-    } else {
-        1.055 * c.powf(1.0 / 2.4) - 0.055
-    };
-    (s.clamp(0.0, 1.0) * 255.0).round() as u8
+    SRGB_LUTS.linear_to_u8(v)
+}
+
+#[inline]
+fn relative_luminance_with_lut(c: Rgba8, luts: &SrgbLuts) -> f64 {
+    0.2126 * luts.u8_to_linear(c.r)
+        + 0.7152 * luts.u8_to_linear(c.g)
+        + 0.0722 * luts.u8_to_linear(c.b)
 }
 
 /// Relative luminance per WCAG 2.1 (`0.0..=1.0`).
 #[inline]
 #[must_use]
 pub fn relative_luminance(c: Rgba8) -> f64 {
-    0.2126 * srgb_u8_to_linear(c.r)
-        + 0.7152 * srgb_u8_to_linear(c.g)
-        + 0.0722 * srgb_u8_to_linear(c.b)
+    relative_luminance_with_lut(c, &SRGB_LUTS)
+}
+
+#[inline]
+fn contrast_from_luminance(la: f64, lb: f64) -> f64 {
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
 }
 
 /// WCAG 2.1 contrast ratio (`1.0..=21.0`).
 #[inline]
 #[must_use]
 pub fn contrast(a: Rgba8, b: Rgba8) -> f64 {
-    let la = relative_luminance(a);
-    let lb = relative_luminance(b);
-    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
-    (hi + 0.05) / (lo + 0.05)
+    let luts = &*SRGB_LUTS;
+    contrast_from_luminance(
+        relative_luminance_with_lut(a, luts),
+        relative_luminance_with_lut(b, luts),
+    )
 }
+
+const RGB_TO_XYZ: [[f64; 3]; 3] = [
+    [0.412_456_4, 0.357_576_1, 0.180_437_5],
+    [0.212_672_9, 0.715_152_2, 0.072_175_0],
+    [0.019_333_9, 0.119_192_0, 0.950_304_1],
+];
+
+const XYZ_TO_RGB: [[f64; 3]; 3] = [
+    [3.240_454_2, -1.537_138_5, -0.498_531_4],
+    [-0.969_266_0, 1.876_010_8, 0.041_556_0],
+    [0.055_643_4, -0.204_025_9, 1.057_225_2],
+];
 
 /// Linear sRGB to CIE XYZ (D65).
 #[inline]
 fn linear_rgb_to_xyz(r: f64, g: f64, b: f64) -> [f64; 3] {
-    [
-        0.412_456_4 * r + 0.357_576_1 * g + 0.180_437_5 * b,
-        0.212_672_9 * r + 0.715_152_2 * g + 0.072_175_0 * b,
-        0.019_333_9 * r + 0.119_192_0 * g + 0.950_304_1 * b,
-    ]
+    mul_mat3(&RGB_TO_XYZ, [r, g, b])
 }
 
 /// CIE XYZ (D65) to Linear sRGB.
 #[inline]
 fn xyz_to_linear_rgb(xyz: [f64; 3]) -> [f64; 3] {
-    [
-        3.240_454_2 * xyz[0] - 1.537_138_5 * xyz[1] - 0.498_531_4 * xyz[2],
-        -0.969_266_0 * xyz[0] + 1.876_010_8 * xyz[1] + 0.041_556_0 * xyz[2],
-        0.055_643_4 * xyz[0] - 0.204_025_9 * xyz[1] + 1.057_225_2 * xyz[2],
-    ]
+    mul_mat3(&XYZ_TO_RGB, xyz)
 }
 
 const D65_XYZ: [f64; 3] = [0.950_47, 1.000_00, 1.088_83];
+const LAB_EPSILON: f64 = 216.0 / 24_389.0;
+const LAB_KAPPA_DIV_116: f64 = 841.0 / 108.0;
 
-/// Converts sRGB [`Rgba8`] to CIELAB (D65).
-#[must_use]
-pub fn rgba_to_lab(c: Rgba8) -> Lab {
+#[inline]
+fn rgba_to_lab_with_lut(c: Rgba8, luts: &SrgbLuts) -> Lab {
     let xyz = linear_rgb_to_xyz(
-        srgb_u8_to_linear(c.r),
-        srgb_u8_to_linear(c.g),
-        srgb_u8_to_linear(c.b),
+        luts.u8_to_linear(c.r),
+        luts.u8_to_linear(c.g),
+        luts.u8_to_linear(c.b),
     );
     let f = |t: f64| {
-        if t > 0.008_856 {
+        if t > LAB_EPSILON {
             t.cbrt()
         } else {
-            7.787 * t + 16.0 / 116.0
+            LAB_KAPPA_DIV_116 * t + 16.0 / 116.0
         }
     };
     let fx = f(xyz[0] / D65_XYZ[0]);
@@ -152,18 +230,23 @@ pub fn rgba_to_lab(c: Rgba8) -> Lab {
     }
 }
 
-/// Converts CIELAB (D65) to sRGB [`Rgba8`] with alpha `alpha`.
+/// Converts sRGB [`Rgba8`] to CIELAB (D65).
 #[must_use]
-pub fn lab_to_rgba(lab: Lab, alpha: u8) -> Rgba8 {
+pub fn rgba_to_lab(c: Rgba8) -> Lab {
+    rgba_to_lab_with_lut(c, &SRGB_LUTS)
+}
+
+#[inline]
+fn lab_to_rgba_with_lut(lab: Lab, alpha: u8, luts: &SrgbLuts) -> Rgba8 {
     let fy = (lab.l + 16.0) / 116.0;
     let fx = lab.a / 500.0 + fy;
     let fz = fy - lab.b / 200.0;
     let inv = |t: f64| {
         let t3 = t * t * t;
-        if t3 > 0.008_856 {
+        if t3 > LAB_EPSILON {
             t3
         } else {
-            (t - 16.0 / 116.0) / 7.787
+            (t - 16.0 / 116.0) / LAB_KAPPA_DIV_116
         }
     };
     let xyz = [
@@ -173,19 +256,26 @@ pub fn lab_to_rgba(lab: Lab, alpha: u8) -> Rgba8 {
     ];
     let rgb = xyz_to_linear_rgb(xyz);
     Rgba8::rgba(
-        linear_to_srgb_u8(rgb[0]),
-        linear_to_srgb_u8(rgb[1]),
-        linear_to_srgb_u8(rgb[2]),
+        luts.linear_to_u8(rgb[0]),
+        luts.linear_to_u8(rgb[1]),
+        luts.linear_to_u8(rgb[2]),
         alpha,
     )
+}
+
+/// Converts CIELAB (D65) to sRGB [`Rgba8`] with alpha `alpha`.
+#[must_use]
+pub fn lab_to_rgba(lab: Lab, alpha: u8) -> Rgba8 {
+    lab_to_rgba_with_lut(lab, alpha, &SRGB_LUTS)
 }
 
 /// CIE76 `ΔE` distance in CIELAB.
 #[inline]
 #[must_use]
 pub fn delta_e_lab(a: Rgba8, b: Rgba8) -> f64 {
-    let la = rgba_to_lab(a);
-    let lb = rgba_to_lab(b);
+    let luts = &*SRGB_LUTS;
+    let la = rgba_to_lab_with_lut(a, luts);
+    let lb = rgba_to_lab_with_lut(b, luts);
     let dl = la.l - lb.l;
     let da = la.a - lb.a;
     let db = la.b - lb.b;
@@ -196,9 +286,10 @@ pub fn delta_e_lab(a: Rgba8, b: Rgba8) -> f64 {
 #[must_use]
 #[allow(clippy::many_single_char_names)]
 pub fn rgba_to_oklab(c: Rgba8) -> OkLab {
-    let r = srgb_u8_to_linear(c.r);
-    let g = srgb_u8_to_linear(c.g);
-    let b = srgb_u8_to_linear(c.b);
+    let luts = &*SRGB_LUTS;
+    let r = luts.u8_to_linear(c.r);
+    let g = luts.u8_to_linear(c.g);
+    let b = luts.u8_to_linear(c.b);
     let l = (0.412_221_470_8 * r + 0.536_332_536_3 * g + 0.051_445_992_9 * b).cbrt();
     let m = (0.211_903_498_2 * r + 0.680_699_545_1 * g + 0.107_396_956_6 * b).cbrt();
     let s = (0.088_302_461_9 * r + 0.281_718_837_6 * g + 0.629_978_700_5 * b).cbrt();
@@ -213,6 +304,7 @@ pub fn rgba_to_oklab(c: Rgba8) -> OkLab {
 #[must_use]
 #[allow(clippy::many_single_char_names)]
 pub fn oklab_to_rgba(ok: OkLab, alpha: u8) -> Rgba8 {
+    let luts = &*SRGB_LUTS;
     let l_ = ok.l + 0.396_337_777_4 * ok.a + 0.215_803_757_3 * ok.b;
     let m_ = ok.l - 0.105_561_345_8 * ok.a - 0.063_854_172_8 * ok.b;
     let s_ = ok.l - 0.089_484_177_5 * ok.a - 1.291_485_548_0 * ok.b;
@@ -223,9 +315,9 @@ pub fn oklab_to_rgba(ok: OkLab, alpha: u8) -> Rgba8 {
     let g = -1.268_438_004_6 * l + 2.609_757_401_1 * m - 0.341_319_396_5 * s;
     let b = -0.004_196_086_3 * l - 0.703_418_614_7 * m + 1.707_614_701_0 * s;
     Rgba8::rgba(
-        linear_to_srgb_u8(r),
-        linear_to_srgb_u8(g),
-        linear_to_srgb_u8(b),
+        luts.linear_to_u8(r),
+        luts.linear_to_u8(g),
+        luts.linear_to_u8(b),
         alpha,
     )
 }
@@ -233,9 +325,10 @@ pub fn oklab_to_rgba(ok: OkLab, alpha: u8) -> Rgba8 {
 /// Simulates deuteranopia or protanopia using Viénot 1999 linear-sRGB matrices.
 #[must_use]
 pub fn simulate_cvd(c: Rgba8, kind: CvdKind) -> Rgba8 {
-    let r = srgb_u8_to_linear(c.r);
-    let g = srgb_u8_to_linear(c.g);
-    let b = srgb_u8_to_linear(c.b);
+    let luts = &*SRGB_LUTS;
+    let r = luts.u8_to_linear(c.r);
+    let g = luts.u8_to_linear(c.g);
+    let b = luts.u8_to_linear(c.b);
     let (nr, ng, nb) = match kind {
         CvdKind::Deuteranopia => (
             0.292_75 * r + 0.707_25 * g,
@@ -249,30 +342,49 @@ pub fn simulate_cvd(c: Rgba8, kind: CvdKind) -> Rgba8 {
         ),
     };
     Rgba8::rgba(
-        linear_to_srgb_u8(nr),
-        linear_to_srgb_u8(ng),
-        linear_to_srgb_u8(nb),
+        luts.linear_to_u8(nr),
+        luts.linear_to_u8(ng),
+        luts.linear_to_u8(nb),
         c.a,
     )
+}
+
+/// Maps Eye Comfort `strength` (`0..=100`) to its target correlated color temperature in Kelvin
+/// (`0 -> 6504 K`, `60 -> 4500 K`, `100 -> 3400 K`).
+#[inline]
+#[must_use]
+pub fn cct_kelvin_for_strength(strength: u8) -> f64 {
+    let s = f64::from(strength.min(100)) / 100.0;
+    if s <= 0.6 {
+        6504.0 - (6504.0 - 4500.0) * (s / 0.6)
+    } else {
+        4500.0 - (4500.0 - 3400.0) * ((s - 0.6) / 0.4)
+    }
 }
 
 /// Computes CIE XYZ white point for a Planckian blackbody at temperature `kelvin` (`2000..=10000 K`).
 fn cct_to_xyz(kelvin: f64) -> [f64; 3] {
     let t = kelvin.clamp(2000.0, 10_000.0);
+    let inv_t = 1.0 / t;
+    let inv_t2 = inv_t * inv_t;
+    let inv_t3 = inv_t2 * inv_t;
     // Kang et al. (2002) Planckian locus approximation
     let x = if t <= 4000.0 {
-        -0.266_123_9e9 / (t * t * t) - 0.234_358_9e6 / (t * t) + 0.877_695_6e3 / t + 0.179_910
+        -0.266_123_9e9 * inv_t3 - 0.234_358_9e6 * inv_t2 + 0.877_695_6e3 * inv_t + 0.179_910
     } else {
-        -3.025_846_9e9 / (t * t * t) + 2.107_037_9e6 / (t * t) + 0.222_634_7e3 / t + 0.240_390
+        -3.025_846_9e9 * inv_t3 + 2.107_037_9e6 * inv_t2 + 0.222_634_7e3 * inv_t + 0.240_390
     };
+    let x2 = x * x;
+    let x3 = x2 * x;
     let y = if t <= 2222.0 {
-        -1.106_381_4 * x * x * x - 1.348_110_20 * x * x + 2.185_558_32 * x - 0.202_196_83
+        -1.106_381_4 * x3 - 1.348_110_20 * x2 + 2.185_558_32 * x - 0.202_196_83
     } else if t <= 4000.0 {
-        -0.954_947_6 * x * x * x - 1.374_185_93 * x * x + 2.091_370_15 * x - 0.167_488_67
+        -0.954_947_6 * x3 - 1.374_185_93 * x2 + 2.091_370_15 * x - 0.167_488_67
     } else {
-        3.081_758_0 * x * x * x - 5.873_386_70 * x * x + 3.751_129_97 * x - 0.370_014_83
+        3.081_758_0 * x3 - 5.873_386_70 * x2 + 3.751_129_97 * x - 0.370_014_83
     };
-    [x / y, 1.0, (1.0 - x - y) / y]
+    let inv_y = 1.0 / y;
+    [x * inv_y, 1.0, (1.0 - x - y) * inv_y]
 }
 
 /// Bradford cone-response matrix (`M_BFD`) and its inverse.
@@ -296,67 +408,126 @@ fn mul_mat3(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
     ]
 }
 
+#[inline]
+fn mat3_mul(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let mut out = [[0.0; 3]; 3];
+    for r in 0..3 {
+        for c in 0..3 {
+            out[r][c] = a[r][0] * b[0][c] + a[r][1] * b[1][c] + a[r][2] * b[2][c];
+        }
+    }
+    out
+}
+
+/// Precomputed linear-RGB Bradford chromatic-adaptation matrix for a given Eye Comfort strength.
+/// Computing this once and reusing it across a full palette avoids redundant matrix builds.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WarmTransform {
+    mat: [[f64; 3]; 3],
+    blue_scale: f64,
+    identity: bool,
+}
+
+impl WarmTransform {
+    pub(crate) fn new(strength: u8) -> Self {
+        let clamped = strength.min(100);
+        if clamped == 0 {
+            return Self {
+                mat: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                blue_scale: 1.0,
+                identity: true,
+            };
+        }
+        let s = f64::from(clamped) / 100.0;
+        let cct = cct_kelvin_for_strength(clamped);
+        let dst_white = cct_to_xyz(cct);
+        let src_lms = mul_mat3(&BFD_M, D65_XYZ);
+        let dst_lms = mul_mat3(&BFD_M, dst_white);
+        let scale = [
+            dst_lms[0] / src_lms[0],
+            dst_lms[1] / src_lms[1],
+            dst_lms[2] / src_lms[2],
+        ];
+        // Compose: XYZ_TO_RGB * BFD_INV * diag(scale) * BFD_M * RGB_TO_XYZ
+        let scaled_bfd = [
+            [
+                scale[0] * BFD_M[0][0],
+                scale[0] * BFD_M[0][1],
+                scale[0] * BFD_M[0][2],
+            ],
+            [
+                scale[1] * BFD_M[1][0],
+                scale[1] * BFD_M[1][1],
+                scale[1] * BFD_M[1][2],
+            ],
+            [
+                scale[2] * BFD_M[2][0],
+                scale[2] * BFD_M[2][1],
+                scale[2] * BFD_M[2][2],
+            ],
+        ];
+        let xyz_adapt = mat3_mul(&BFD_INV, &scaled_bfd);
+        let mat = mat3_mul(&XYZ_TO_RGB, &mat3_mul(&xyz_adapt, &RGB_TO_XYZ));
+        Self {
+            mat,
+            blue_scale: 1.0 - 0.25 * s * s,
+            identity: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn apply(&self, color: Rgba8) -> Rgba8 {
+        if self.identity {
+            return color;
+        }
+        let luts = &*SRGB_LUTS;
+        let mut rgb = mul_mat3(
+            &self.mat,
+            [
+                luts.u8_to_linear(color.r),
+                luts.u8_to_linear(color.g),
+                luts.u8_to_linear(color.b),
+            ],
+        );
+        // Subtle gamut-preserving normalization + small luminance-range compression
+        let max_c = rgb[0].max(rgb[1]).max(rgb[2]);
+        if max_c > 1.0 {
+            let inv = 1.0 / max_c;
+            rgb[0] *= inv;
+            rgb[1] *= inv;
+            rgb[2] *= inv;
+        }
+        // Extra linear-blue attenuation ramping smoothly up to 25% at strength 100
+        rgb[2] *= self.blue_scale;
+
+        Rgba8::rgba(
+            luts.linear_to_u8(rgb[0]),
+            luts.linear_to_u8(rgb[1]),
+            luts.linear_to_u8(rgb[2]),
+            color.a,
+        )
+    }
+}
+
 /// Applies Bradford chromatic adaptation in linear light from D65 (`6504 K`) to a warm white point
 /// determined by `strength` (`0..=100`: `0 -> 6504 K`, `60 -> 4500 K`, `100 -> 3400 K`), plus
 /// gentle linear-blue attenuation at high strengths to guarantee `<= 50%` linear blue at `100`.
 #[must_use]
 pub fn warm(color: Rgba8, strength: u8) -> Rgba8 {
-    let s = f64::from(strength.min(100)) / 100.0;
-    if s <= 0.0 {
-        return color;
-    }
-    // Piecewise-smooth CCT curve: 0 -> 6504 K, 0.6 -> 4500 K, 1.0 -> 3400 K
-    let cct = if s <= 0.6 {
-        6504.0 - (6504.0 - 4500.0) * (s / 0.6)
-    } else {
-        4500.0 - (4500.0 - 3400.0) * ((s - 0.6) / 0.4)
-    };
-    let dst_white = cct_to_xyz(cct);
-    let src_lms = mul_mat3(&BFD_M, D65_XYZ);
-    let dst_lms = mul_mat3(&BFD_M, dst_white);
-
-    let r = srgb_u8_to_linear(color.r);
-    let g = srgb_u8_to_linear(color.g);
-    let b = srgb_u8_to_linear(color.b);
-    let xyz = linear_rgb_to_xyz(r, g, b);
-    let lms = mul_mat3(&BFD_M, xyz);
-    let adapted_lms = [
-        lms[0] * (dst_lms[0] / src_lms[0]),
-        lms[1] * (dst_lms[1] / src_lms[1]),
-        lms[2] * (dst_lms[2] / src_lms[2]),
-    ];
-    let adapted_xyz = mul_mat3(&BFD_INV, adapted_lms);
-    let mut rgb = xyz_to_linear_rgb(adapted_xyz);
-
-    // Subtle gamut-preserving normalization + small luminance-range compression
-    let max_c = rgb[0].max(rgb[1]).max(rgb[2]);
-    if max_c > 1.0 {
-        let inv = 1.0 / max_c;
-        rgb[0] *= inv;
-        rgb[1] *= inv;
-        rgb[2] *= inv;
-    }
-    // Extra linear-blue attenuation ramping smoothly up to 25% at strength 100
-    rgb[2] *= 1.0 - 0.25 * s * s;
-
-    Rgba8::rgba(
-        linear_to_srgb_u8(rgb[0]),
-        linear_to_srgb_u8(rgb[1]),
-        linear_to_srgb_u8(rgb[2]),
-        color.a,
-    )
+    WarmTransform::new(strength).apply(color)
 }
 
 /// Caps CIELAB chroma `C*` of `color` to `max_chroma` while preserving `L*` and hue.
 #[must_use]
 pub fn cap_chroma(color: Rgba8, max_chroma: f64) -> Rgba8 {
-    let mut lab = rgba_to_lab(color);
+    let luts = &*SRGB_LUTS;
+    let mut lab = rgba_to_lab_with_lut(color, luts);
     let c = lab.chroma();
     if c > max_chroma && c > 1e-6 {
         let scale = max_chroma / c;
         lab.a *= scale;
         lab.b *= scale;
-        return lab_to_rgba(lab, color.a);
+        return lab_to_rgba_with_lut(lab, color.a, luts);
     }
     color
 }
@@ -365,13 +536,28 @@ pub fn cap_chroma(color: Rgba8, max_chroma: f64) -> Rgba8 {
 /// `[min_ratio, max_ratio]`.
 #[must_use]
 pub fn nudge_contrast(fg: Rgba8, bg: Rgba8, min_ratio: f64, max_ratio: f64) -> Rgba8 {
-    let cur = contrast(fg, bg);
-    if cur >= min_ratio && cur <= max_ratio {
+    let (min_r, max_r) = if min_ratio <= max_ratio {
+        (min_ratio, max_ratio)
+    } else {
+        (max_ratio, min_ratio)
+    };
+    let luts = &*SRGB_LUTS;
+    let bg_lum = relative_luminance_with_lut(bg, luts);
+    let cur = contrast_from_luminance(relative_luminance_with_lut(fg, luts), bg_lum);
+    if cur >= min_r && cur <= max_r {
         return fg;
     }
-    let bg_lab = rgba_to_lab(bg);
-    let fg_lab = rgba_to_lab(fg);
-    let darker_fg = fg_lab.l < bg_lab.l || bg_lab.l >= 50.0;
+    let bg_lab = rgba_to_lab_with_lut(bg, luts);
+    let fg_lab = rgba_to_lab_with_lut(fg, luts);
+
+    // When increasing contrast, search the side of `bg` with the larger luminance headroom
+    // (`bg_lab.l >= 50` -> darker fg, `bg_lab.l < 50` -> lighter fg). When decreasing contrast,
+    // keep the foreground's existing polarity relative to `bg`.
+    let darker_fg = if cur < min_r {
+        bg_lab.l >= 50.0
+    } else {
+        fg_lab.l < bg_lab.l
+    };
 
     // Binary search L* toward the target contrast band.
     let (mut lo, mut hi) = if darker_fg {
@@ -380,10 +566,11 @@ pub fn nudge_contrast(fg: Rgba8, bg: Rgba8, min_ratio: f64, max_ratio: f64) -> R
         (bg_lab.l.max(4.0), 96.0_f64)
     };
 
-    let target = if cur < min_ratio {
-        min_ratio + 0.35
+    let mid_band = f64::midpoint(min_r, max_r);
+    let target = if cur < min_r {
+        (min_r + 0.35).min(mid_band)
     } else {
-        max_ratio - 0.35
+        (max_r - 0.35).max(mid_band)
     };
 
     let mut best = fg;
@@ -391,19 +578,23 @@ pub fn nudge_contrast(fg: Rgba8, bg: Rgba8, min_ratio: f64, max_ratio: f64) -> R
 
     for _ in 0..14 {
         let mid = f64::midpoint(lo, hi);
-        let cand = lab_to_rgba(
+        let cand = lab_to_rgba_with_lut(
             Lab {
                 l: mid,
                 a: fg_lab.a,
                 b: fg_lab.b,
             },
             fg.a,
+            luts,
         );
-        let r = contrast(cand, bg);
+        let r = contrast_from_luminance(relative_luminance_with_lut(cand, luts), bg_lum);
         let err = (r - target).abs();
         if err < best_err {
             best_err = err;
             best = cand;
+            if err < 0.02 {
+                break;
+            }
         }
         if darker_fg {
             // Lower L* => higher contrast
@@ -419,6 +610,9 @@ pub fn nudge_contrast(fg: Rgba8, bg: Rgba8, min_ratio: f64, max_ratio: f64) -> R
             } else {
                 hi = mid;
             }
+        }
+        if hi - lo < 0.05 {
+            break;
         }
     }
     best

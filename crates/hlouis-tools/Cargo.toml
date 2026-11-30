@@ -2,14 +2,13 @@
 name = "hlouis-tools"
 version = "0.1.0"
 edition.workspace = true
-license = "MIT OR Apache-2.0"
+license.workspace = true
 
 [lints]
 workspace = true
 
 [dependencies]
 ass-core = { path = "../ass-core" }
-ass-tools = { path = "../ass-tools" }
 
 [dev-dependencies]
 criterion.workspace = true

@@ -2,7 +2,7 @@ use ass_core::{AssStyle, ScriptFile};
 use criterion::{Criterion, criterion_group, criterion_main};
 use std::fmt::Write as _;
 use std::hint::black_box;
-use styles_catalog::{ConflictPolicy, import_styles, rename_style};
+use styles_catalog::{ConflictPolicy, find_unused_styles, import_styles, rename_style};
 
 fn build_20k_script_for_rename() -> ScriptFile {
     let mut raw = String::with_capacity(20_000 * 80);
@@ -60,6 +60,13 @@ fn bench_styles_catalog(c: &mut Criterion) {
             )
             .expect("import");
             black_box(cmd);
+        });
+    });
+
+    c.bench_function("styles_catalog_find_unused_20k", |b| {
+        b.iter(|| {
+            let unused = find_unused_styles(black_box(&script));
+            black_box(unused);
         });
     });
 }

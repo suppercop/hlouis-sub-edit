@@ -1,4 +1,4 @@
-//! Core ASS/SRT subtitle data model, lossless parser/serializer, override-tag parser,
+//! Core ASS/SSA/SRT subtitle data model, lossless parser/serializer, override-tag parser,
 //! charset detection, and command-based undo/redo history.
 //!
 //! This crate has zero GUI or native FFI dependencies.
@@ -7,6 +7,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod charset;
+mod event_fast;
 pub mod extradata;
 pub mod history;
 pub mod model;

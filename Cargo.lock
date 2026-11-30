@@ -137,6 +137,7 @@ name = "aegisub-config"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
 ]
@@ -267,6 +268,7 @@ name = "app-core"
 version = "0.1.0"
 dependencies = [
  "aegisub-config",
+ "align-to-video",
  "ass-core",
  "ass-tools",
  "audio-peaks",
@@ -279,6 +281,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_kittest",
+ "frame-cache",
  "frame-tools",
  "golden-tools",
  "hlouis-tools",
@@ -294,6 +297,8 @@ dependencies = [
  "perf-metrics",
  "playback",
  "png",
+ "project",
+ "scene-detect",
  "script-props",
  "settings",
  "spellcheck",
@@ -614,6 +619,13 @@ name = "audio-codec-algorithms"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1254ebf6529f3763c491acfb5ab6e960809e3c75a38584cc664f8c5667fb7107"
+
+[[package]]
+name = "audio-eq"
+version = "0.1.0"
+dependencies = [
+ "criterion",
+]
 
 [[package]]
 name = "audio-out"
@@ -2357,7 +2369,6 @@ name = "hlouis-tools"
 version = "0.1.0"
 dependencies = [
  "ass-core",
- "ass-tools",
  "criterion",
 ]
 
@@ -2371,6 +2382,7 @@ checksum = "62adaabb884c94955b19907d60019f4e145d091c75345379e70d1ee696f7854f"
 name = "i18n"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "fluent",
  "thiserror 2.0.21",
  "unic-langid",
@@ -3861,7 +3873,6 @@ version = "0.1.0"
 dependencies = [
  "criterion",
  "keyframes",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4695,6 +4706,9 @@ dependencies = [
 [[package]]
 name = "spellcheck"
 version = "0.1.0"
+dependencies = [
+ "criterion",
+]
 
 [[package]]
 name = "spirv"
@@ -5112,6 +5126,7 @@ dependencies = [
 name = "ui-audio"
 version = "0.1.0"
 dependencies = [
+ "ass-core",
  "audio-peaks",
  "audio-view",
  "criterion",
@@ -5120,6 +5135,7 @@ dependencies = [
  "egui_kittest",
  "i18n-catalog",
  "karaoke-timing",
+ "keyframes",
  "perf-metrics",
  "spectrum",
  "theme",
@@ -5246,8 +5262,6 @@ dependencies = [
  "i18n-catalog",
  "keyframes",
  "layout",
- "mkv-import",
- "mkv-subs",
  "perf-metrics",
  "playback",
  "rfd",
@@ -5256,6 +5270,7 @@ dependencies = [
  "spellcheck",
  "template-doctor",
  "theme",
+ "timing-controller",
  "ui-audio",
  "ui-dialogs",
  "ui-dialogs-extra",
@@ -5496,7 +5511,6 @@ version = "0.1.0"
 dependencies = [
  "ass-core",
  "criterion",
- "thiserror 2.0.21",
 ]
 
 [[package]]
