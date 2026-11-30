@@ -477,7 +477,7 @@ fn parse_event_line(
     // Only allocate a backup raw_line when the line has non-canonical formatting (e.g. "0000"
     // margins, "00:00:01.00" timestamps, missing space after ":", or unknown columns).
     if !is_canonical {
-        event.raw_line = Some(raw_line.to_owned());
+        event.raw_line = Some(raw_line.into());
     }
 
     sec.push_event_parsed(event);

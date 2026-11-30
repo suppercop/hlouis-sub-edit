@@ -1025,22 +1025,39 @@ impl GridModel {
         let count = (viewport_height / rh).ceil() as usize + 1;
         let end = first.saturating_add(count).min(n);
 
-        for vis_idx in first.min(n)..end {
-            let Some(row) = self.logical_row_at_visible(vis_idx) else {
-                continue;
-            };
+        let has_sel = self.selected_count > 0;
+        let active = self.active_row;
+
+        if let Some(map) = &self.visible_map {
+            out.extend(map[first.min(n)..end].iter().map(|&row| {
+                let rt = self.overlap.row_timing(row);
+                let on_frame = video_time_cs
+                    .is_some_and(|vt| !rt.is_comment && vt >= rt.start_cs && vt < rt.end_cs);
+                RowFlags {
+                    row_index: row,
+                    is_comment: rt.is_comment,
+                    is_selected: has_sel && self.is_selected(row),
+                    is_active: active == Some(row),
+                    is_overlapping: self.overlap.is_overlapping(row),
+                    is_visible_on_video_frame: on_frame,
+                }
+            }));
+            return;
+        }
+
+        out.extend((first.min(n)..end).map(|row| {
             let rt = self.overlap.row_timing(row);
             let on_frame = video_time_cs
                 .is_some_and(|vt| !rt.is_comment && vt >= rt.start_cs && vt < rt.end_cs);
-            out.push(RowFlags {
+            RowFlags {
                 row_index: row,
                 is_comment: rt.is_comment,
-                is_selected: self.is_selected(row),
-                is_active: self.active_row == Some(row),
+                is_selected: has_sel && self.is_selected(row),
+                is_active: active == Some(row),
                 is_overlapping: self.overlap.is_overlapping(row),
                 is_visible_on_video_frame: on_frame,
-            });
-        }
+            }
+        }));
     }
 
     /// Adjusts `scroll_y` minimally so `active_row` is fully visible inside `viewport_height`.

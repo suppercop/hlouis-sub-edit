@@ -223,6 +223,8 @@ pub struct AudioPanelState {
     ruler_ticks: Vec<(f32, Arc<Galley>)>,
     ruler_sec_galleys: Vec<Option<Arc<Galley>>>,
     ruler_sec_key: (Color32, u64),
+    freq_scale_galleys: [Option<Arc<Galley>>; 3],
+    freq_scale_galley_key: (Color32, u64),
 }
 
 impl Default for AudioPanelState {
@@ -454,6 +456,8 @@ impl AudioPanelState {
             ruler_ticks: Vec::with_capacity(32),
             ruler_sec_galleys: vec![None; 60],
             ruler_sec_key: (Color32::TRANSPARENT, 0),
+            freq_scale_galleys: std::array::from_fn(|_| None),
+            freq_scale_galley_key: (Color32::TRANSPARENT, 0),
         }
     }
 
@@ -1043,7 +1047,7 @@ fn paint_triangle_icon(
     half_h: f32,
     color: Color32,
 ) {
-    const STEPS: usize = 4;
+    const STEPS: usize = 3;
     let dx = (x_tip - x_base) / (STEPS as f32);
     for i in 0..STEPS {
         let t0 = (i as f32) / (STEPS as f32);
@@ -1071,15 +1075,14 @@ fn audio_tool_button(
 ) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(19.0), Sense::click());
     let p = ui.painter();
-    let bg = if active {
-        Color32::from_rgb(198, 224, 250)
-    } else if resp.hovered() {
-        rgba(pal.hover)
-    } else {
-        rgba(pal.toolbar_bg)
-    };
-    p.rect_filled(rect, 2.0, bg);
-    if active || resp.hovered() {
+    let hovered = resp.hovered();
+    if active || hovered {
+        let bg = if active {
+            Color32::from_rgb(198, 224, 250)
+        } else {
+            rgba(pal.hover)
+        };
+        p.rect_filled(rect, 2.0, bg);
         p.rect_stroke(
             rect,
             2.0,
@@ -2216,6 +2219,21 @@ pub fn show_audio_panel(
 
             // Pass 3: active selection start/end boundary lines + crisp corner notches (no Vec alloc).
             let edge_w = (2.0 / ppp.max(0.5)).max(1.5);
+            let is_on_kf = |ms: i64| -> bool {
+                let kfs = &markers.keyframes_ms;
+                if kfs.is_empty() {
+                    return false;
+                }
+                let pos = kfs.partition_point(|&k| k < ms);
+                let d_right = kfs.get(pos).map_or(i64::MAX, |&k| (k - ms).abs());
+                let d_left = pos
+                    .checked_sub(1)
+                    .and_then(|i| kfs.get(i))
+                    .map_or(i64::MAX, |&k| (k - ms).abs());
+                d_right.min(d_left) <= 15
+            };
+            let start_on_kf = is_on_kf(state.active_selection.start_ms);
+            let end_on_kf = is_on_kf(state.active_selection.end_ms);
             for m in &state.frame_layout.markers {
                 if !matches!(
                     m.role,
@@ -2226,22 +2244,9 @@ pub fn show_audio_panel(
                     continue;
                 }
                 let sx = snap_px(rect.left() + m.x, ppp);
-                let is_on_kf = |ms: i64| -> bool {
-                    let kfs = &markers.keyframes_ms;
-                    if kfs.is_empty() {
-                        return false;
-                    }
-                    let pos = kfs.partition_point(|&k| k < ms);
-                    let d_right = kfs.get(pos).map_or(i64::MAX, |&k| (k - ms).abs());
-                    let d_left = pos
-                        .checked_sub(1)
-                        .and_then(|i| kfs.get(i))
-                        .map_or(i64::MAX, |&k| (k - ms).abs());
-                    d_right.min(d_left) <= 15
-                };
                 let snapped_to_kf = match m.role {
-                    ColorRole::SelectionStartMarker => is_on_kf(state.active_selection.start_ms),
-                    ColorRole::SelectionEndMarker => is_on_kf(state.active_selection.end_ms),
+                    ColorRole::SelectionStartMarker => start_on_kf,
+                    ColorRole::SelectionEndMarker => end_on_kf,
                     _ => false,
                 };
                 let col = if snapped_to_kf {
@@ -3098,13 +3103,50 @@ pub fn show_audio_panel(
         ) {
             state.spectrum_mode = !state.spectrum_mode;
         }
-        if state.spectrum_mode
-            && ui
-                .small_button(state.spectrum_freq_scale.short_label())
+        if state.spectrum_mode {
+            let (frect, fresp) = ui.allocate_exact_size(Vec2::new(26.0, 19.0), Sense::click());
+            let fp = ui.painter();
+            if fresp.hovered() {
+                fp.rect_filled(frect, 2.0, rgba(palette.hover));
+                fp.rect_stroke(
+                    frect,
+                    2.0,
+                    Stroke::new(1.0, rgba(palette.border)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            let fg = rgba(palette.text_primary);
+            let fgen = state.galley_epoch.sync(ui.ctx());
+            if state.freq_scale_galley_key != (fg, fgen) {
+                state.freq_scale_galleys = std::array::from_fn(|_| None);
+                state.freq_scale_galley_key = (fg, fgen);
+            }
+            let fidx = match state.spectrum_freq_scale {
+                SpectrumFreqScale::Linear => 0,
+                SpectrumFreqScale::Log => 1,
+                SpectrumFreqScale::Mel => 2,
+            };
+            let galley = if let Some(ref existing) = state.freq_scale_galleys[fidx] {
+                Arc::clone(existing)
+            } else {
+                let built = ui.fonts_mut(|f| {
+                    f.layout_no_wrap(
+                        state.spectrum_freq_scale.short_label().to_owned(),
+                        FontId::proportional(10.0),
+                        fg,
+                    )
+                });
+                state.freq_scale_galleys[fidx] = Some(Arc::clone(&built));
+                built
+            };
+            let gpos = frect.center() - galley.size() * 0.5;
+            fp.galley(gpos, galley, fg);
+            if fresp
                 .on_hover_text("Spectrum frequency mapping (Linear / Log / Mel)")
                 .clicked()
-        {
-            state.spectrum_freq_scale = state.spectrum_freq_scale.next();
+            {
+                state.spectrum_freq_scale = state.spectrum_freq_scale.next();
+            }
         }
         if audio_tool_button(
             ui,

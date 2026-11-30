@@ -1330,7 +1330,7 @@ pub struct AssEvent {
     pub(crate) margin_v: i32,
     pub(crate) effect: String,
     pub(crate) text: String,
-    pub(crate) raw_line: Option<String>,
+    pub(crate) raw_line: Option<Box<str>>,
 }
 
 impl PartialEq for AssEvent {

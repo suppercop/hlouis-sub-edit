@@ -489,7 +489,7 @@ fn event_heap_bytes(ev: &AssEvent) -> usize {
         + ev.name.capacity()
         + ev.effect.capacity()
         + ev.text.capacity()
-        + ev.raw_line.as_ref().map_or(0, String::capacity)
+        + ev.raw_line.as_ref().map_or(0, |s| s.len())
 }
 
 fn style_heap_bytes(st: &AssStyle) -> usize {

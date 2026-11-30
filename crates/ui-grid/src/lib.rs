@@ -60,6 +60,7 @@ struct CachedGridRowGalleys {
     text_col: Color32,
     font_bits: u32,
     generation: u64,
+    warm: bool,
     cols: [Option<Arc<Galley>>; 12],
 }
 
@@ -73,6 +74,7 @@ impl Default for CachedGridRowGalleys {
             text_col: Color32::TRANSPARENT,
             font_bits: 0,
             generation: 0,
+            warm: false,
             cols: std::array::from_fn(|_| None),
         }
     }
@@ -1548,10 +1550,12 @@ pub fn show_subtitle_grid(
                 cache_slot.text_col = layout_col;
                 cache_slot.font_bits = font_bits;
                 cache_slot.generation = generation;
+                cache_slot.warm = false;
                 for c in &mut cache_slot.cols {
                     *c = None;
                 }
             } else {
+                cache_slot.warm = true;
                 if cache_slot.cps_rev != row.cps_rev {
                     cache_slot.cps_rev = row.cps_rev;
                     cache_slot.cols[SubtitleGridState::column_index(GridColumn::Cps)] = None;
@@ -1645,7 +1649,8 @@ pub fn show_subtitle_grid(
                     continue;
                 }
 
-                if cache_slot.cols[col_idx].is_none()
+                if !cache_slot.warm
+                    && cache_slot.cols[col_idx].is_none()
                     && matches!(
                         col,
                         GridColumn::LineNumber

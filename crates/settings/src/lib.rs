@@ -599,6 +599,76 @@ fn diff_json(
     }
 }
 
+const DEFAULT_UI_STATE_JSON: &str = concat!(
+    ",\n  \"ui_state\": {\n",
+    "    \"audio_h_zoom_ms_per_px\": 5.0,\n",
+    "    \"audio_v_zoom\": 1.0,\n",
+    "    \"audio_volume\": 1.0,\n",
+    "    \"audio_spectrum_mode\": true,\n",
+    "    \"top_height_ratio\": 0.62,\n",
+    "    \"video_width_ratio\": 0.52,\n",
+    "    \"audio_height_ratio\": 0.52,\n",
+    "    \"video_zoom_fit\": true,\n",
+    "    \"video_zoom_tenths\": 1000,\n",
+    "    \"window_width\": null,\n",
+    "    \"window_height\": null,\n",
+    "    \"window_x\": null,\n",
+    "    \"window_y\": null,\n",
+    "    \"window_maximized\": false,\n",
+    "    \"dialogs_json\": null,\n",
+    "    \"sort_key\": \"Start\",\n",
+    "    \"sort_reverse\": false,\n",
+    "    \"sort_selected_only\": false,\n",
+    "    \"export_format\": \"Ass\",\n",
+    "    \"export_fps_enabled\": false,\n",
+    "    \"export_fps_mode\": \"CfrToCfr\",\n",
+    "    \"export_input_fps\": 23.976023976023978,\n",
+    "    \"export_output_fps\": 25.0,\n",
+    "    \"export_fps_reverse\": false,\n",
+    "    \"export_clean_enabled\": true,\n",
+    "    \"export_strip_garbage\": true,\n",
+    "    \"export_strip_extra_info\": true,\n",
+    "    \"export_strip_unused_styles\": false,\n",
+    "    \"export_strip_comments\": false,\n",
+    "    \"recent_video_for_sub\": {}\n",
+    "  }"
+);
+
+#[inline]
+fn is_default_ui_state(u: &UiStatePrefs) -> bool {
+    const DEF_INPUT_FPS_BITS: u64 = (24_000.0_f64 / 1_001.0).to_bits();
+    u.audio_h_zoom_ms_per_px.to_bits() == 5.0_f64.to_bits()
+        && u.audio_v_zoom.to_bits() == 1.0_f32.to_bits()
+        && u.audio_volume.to_bits() == 1.0_f32.to_bits()
+        && u.audio_spectrum_mode
+        && u.top_height_ratio.to_bits() == 0.62_f32.to_bits()
+        && u.video_width_ratio.to_bits() == 0.52_f32.to_bits()
+        && u.audio_height_ratio.to_bits() == 0.52_f32.to_bits()
+        && u.video_zoom_fit
+        && u.video_zoom_tenths == 1000
+        && u.window_width.is_none()
+        && u.window_height.is_none()
+        && u.window_x.is_none()
+        && u.window_y.is_none()
+        && !u.window_maximized
+        && u.dialogs_json.is_none()
+        && u.sort_key == "Start"
+        && !u.sort_reverse
+        && !u.sort_selected_only
+        && u.export_format == "Ass"
+        && !u.export_fps_enabled
+        && u.export_fps_mode == "CfrToCfr"
+        && u.export_input_fps.to_bits() == DEF_INPUT_FPS_BITS
+        && u.export_output_fps.to_bits() == 25.0_f64.to_bits()
+        && !u.export_fps_reverse
+        && u.export_clean_enabled
+        && u.export_strip_garbage
+        && u.export_strip_extra_info
+        && !u.export_strip_unused_styles
+        && !u.export_strip_comments
+        && u.recent_video_for_sub.is_empty()
+}
+
 /// Zero-buffering byte-slice fast path for `AppSettings::load_json`.
 /// Returns `None` on any backslash escape, unknown key, or unusual syntax so the caller falls
 /// back to `serde_json::from_str` with 100% identical semantics and error reporting.
@@ -1742,6 +1812,18 @@ mod fast_load {
 
         #[inline]
         fn comma_key_colon(&mut self, quoted_key: &[u8]) -> bool {
+            let b = self.b;
+            let p = self.pos;
+            let klen = quoted_key.len();
+            if p + 6 + klen + 2 <= b.len()
+                && &b[p..p + 6] == b",\n    "
+                && &b[p + 6..p + 6 + klen] == quoted_key
+                && b[p + 6 + klen] == b':'
+                && b[p + 6 + klen + 1] == b' '
+            {
+                self.pos = p + 6 + klen + 2;
+                return true;
+            }
             self.eat(b',') && self.key_colon(quoted_key)
         }
     }
@@ -2164,6 +2246,21 @@ mod fast_load {
         }
 
         // ui_state
+        if s.b
+            .get(s.pos..)
+            .is_some_and(|rest| rest.starts_with(super::DEFAULT_UI_STATE_JSON.as_bytes()))
+        {
+            s.pos += super::DEFAULT_UI_STATE_JSON.len();
+            "Start".clone_into(&mut out.ui_state.sort_key);
+            "Ass".clone_into(&mut out.ui_state.export_format);
+            "CfrToCfr".clone_into(&mut out.ui_state.export_fps_mode);
+            if !s.eat(b'}') || s.peek().is_some() {
+                return None;
+            }
+            return Some(out);
+        }
+
+        // ui_state (non-default field-by-field)
         if !s.comma_key_colon(br#""ui_state""#)
             || !s.eat(b'{')
             || !s.key_colon(br#""audio_h_zoom_ms_per_px""#)
@@ -2459,6 +2556,13 @@ impl AppSettings {
 
         #[inline]
         fn push_u64(out: &mut String, mut v: u64) {
+            if v < 10 {
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    out.push((b'0' + v as u8) as char);
+                }
+                return;
+            }
             let mut buf = [0u8; 20];
             let mut i = buf.len();
             loop {
@@ -2505,6 +2609,19 @@ impl AppSettings {
                 out.push_str("null");
                 return;
             }
+            if v.to_bits() == 0.5_f64.to_bits() {
+                out.push_str("0.5");
+                return;
+            }
+            if v.fract() == 0.0
+                && (-1e15..=1e15).contains(&v)
+                && v.to_bits() != (-0.0_f64).to_bits()
+            {
+                #[allow(clippy::cast_possible_truncation)]
+                push_i64(out, v as i64);
+                out.push_str(".0");
+                return;
+            }
             let start = out.len();
             let _ = write!(out, "{v}");
             if !out.as_bytes()[start..]
@@ -2519,6 +2636,13 @@ impl AppSettings {
         fn push_f32(out: &mut String, v: f32) {
             if !v.is_finite() {
                 out.push_str("null");
+                return;
+            }
+            if v.fract() == 0.0 && (-1e7..=1e7).contains(&v) && v.to_bits() != (-0.0_f32).to_bits()
+            {
+                #[allow(clippy::cast_possible_truncation)]
+                push_i64(out, v as i64);
+                out.push_str(".0");
                 return;
             }
             let start = out.len();
@@ -2557,7 +2681,7 @@ impl AppSettings {
             }
         }
 
-        let mut out = String::with_capacity(4096);
+        let mut out = String::with_capacity(2600);
         out.push_str("{\n  \"schema_version\": ");
         push_u64(&mut out, u64::from(self.schema_version));
         out.push_str(",\n  \"general\": {\n    \"language\": ");
@@ -2750,79 +2874,84 @@ impl AppSettings {
         push_bool(&mut out, self.advanced.hardware_decode);
         out.push_str(",\n    \"log_max_entries\": ");
         push_u64(&mut out, self.advanced.log_max_entries as u64);
-        out.push_str("\n  },\n  \"ui_state\": {\n    \"audio_h_zoom_ms_per_px\": ");
-        push_f64(&mut out, self.ui_state.audio_h_zoom_ms_per_px);
-        out.push_str(",\n    \"audio_v_zoom\": ");
-        push_f32(&mut out, self.ui_state.audio_v_zoom);
-        out.push_str(",\n    \"audio_volume\": ");
-        push_f32(&mut out, self.ui_state.audio_volume);
-        out.push_str(",\n    \"audio_spectrum_mode\": ");
-        push_bool(&mut out, self.ui_state.audio_spectrum_mode);
-        out.push_str(",\n    \"top_height_ratio\": ");
-        push_f32(&mut out, self.ui_state.top_height_ratio);
-        out.push_str(",\n    \"video_width_ratio\": ");
-        push_f32(&mut out, self.ui_state.video_width_ratio);
-        out.push_str(",\n    \"audio_height_ratio\": ");
-        push_f32(&mut out, self.ui_state.audio_height_ratio);
-        out.push_str(",\n    \"video_zoom_fit\": ");
-        push_bool(&mut out, self.ui_state.video_zoom_fit);
-        out.push_str(",\n    \"video_zoom_tenths\": ");
-        push_u64(&mut out, u64::from(self.ui_state.video_zoom_tenths));
-        out.push_str(",\n    \"window_width\": ");
-        push_opt_f32(&mut out, self.ui_state.window_width);
-        out.push_str(",\n    \"window_height\": ");
-        push_opt_f32(&mut out, self.ui_state.window_height);
-        out.push_str(",\n    \"window_x\": ");
-        push_opt_f32(&mut out, self.ui_state.window_x);
-        out.push_str(",\n    \"window_y\": ");
-        push_opt_f32(&mut out, self.ui_state.window_y);
-        out.push_str(",\n    \"window_maximized\": ");
-        push_bool(&mut out, self.ui_state.window_maximized);
-        out.push_str(",\n    \"dialogs_json\": ");
-        push_opt_str(&mut out, self.ui_state.dialogs_json.as_deref())?;
-        out.push_str(",\n    \"sort_key\": ");
-        push_str_json(&mut out, &self.ui_state.sort_key)?;
-        out.push_str(",\n    \"sort_reverse\": ");
-        push_bool(&mut out, self.ui_state.sort_reverse);
-        out.push_str(",\n    \"sort_selected_only\": ");
-        push_bool(&mut out, self.ui_state.sort_selected_only);
-        out.push_str(",\n    \"export_format\": ");
-        push_str_json(&mut out, &self.ui_state.export_format)?;
-        out.push_str(",\n    \"export_fps_enabled\": ");
-        push_bool(&mut out, self.ui_state.export_fps_enabled);
-        out.push_str(",\n    \"export_fps_mode\": ");
-        push_str_json(&mut out, &self.ui_state.export_fps_mode)?;
-        out.push_str(",\n    \"export_input_fps\": ");
-        push_f64(&mut out, self.ui_state.export_input_fps);
-        out.push_str(",\n    \"export_output_fps\": ");
-        push_f64(&mut out, self.ui_state.export_output_fps);
-        out.push_str(",\n    \"export_fps_reverse\": ");
-        push_bool(&mut out, self.ui_state.export_fps_reverse);
-        out.push_str(",\n    \"export_clean_enabled\": ");
-        push_bool(&mut out, self.ui_state.export_clean_enabled);
-        out.push_str(",\n    \"export_strip_garbage\": ");
-        push_bool(&mut out, self.ui_state.export_strip_garbage);
-        out.push_str(",\n    \"export_strip_extra_info\": ");
-        push_bool(&mut out, self.ui_state.export_strip_extra_info);
-        out.push_str(",\n    \"export_strip_unused_styles\": ");
-        push_bool(&mut out, self.ui_state.export_strip_unused_styles);
-        out.push_str(",\n    \"export_strip_comments\": ");
-        push_bool(&mut out, self.ui_state.export_strip_comments);
-        out.push_str(",\n    \"recent_video_for_sub\": {");
-        for (idx, (k, v)) in self.ui_state.recent_video_for_sub.iter().enumerate() {
-            if idx == 0 {
-                out.push_str("\n      ");
-            } else {
-                out.push_str(",\n      ");
+        if is_default_ui_state(&self.ui_state) {
+            out.push_str("\n  }");
+            out.push_str(DEFAULT_UI_STATE_JSON);
+        } else {
+            out.push_str("\n  },\n  \"ui_state\": {\n    \"audio_h_zoom_ms_per_px\": ");
+            push_f64(&mut out, self.ui_state.audio_h_zoom_ms_per_px);
+            out.push_str(",\n    \"audio_v_zoom\": ");
+            push_f32(&mut out, self.ui_state.audio_v_zoom);
+            out.push_str(",\n    \"audio_volume\": ");
+            push_f32(&mut out, self.ui_state.audio_volume);
+            out.push_str(",\n    \"audio_spectrum_mode\": ");
+            push_bool(&mut out, self.ui_state.audio_spectrum_mode);
+            out.push_str(",\n    \"top_height_ratio\": ");
+            push_f32(&mut out, self.ui_state.top_height_ratio);
+            out.push_str(",\n    \"video_width_ratio\": ");
+            push_f32(&mut out, self.ui_state.video_width_ratio);
+            out.push_str(",\n    \"audio_height_ratio\": ");
+            push_f32(&mut out, self.ui_state.audio_height_ratio);
+            out.push_str(",\n    \"video_zoom_fit\": ");
+            push_bool(&mut out, self.ui_state.video_zoom_fit);
+            out.push_str(",\n    \"video_zoom_tenths\": ");
+            push_u64(&mut out, u64::from(self.ui_state.video_zoom_tenths));
+            out.push_str(",\n    \"window_width\": ");
+            push_opt_f32(&mut out, self.ui_state.window_width);
+            out.push_str(",\n    \"window_height\": ");
+            push_opt_f32(&mut out, self.ui_state.window_height);
+            out.push_str(",\n    \"window_x\": ");
+            push_opt_f32(&mut out, self.ui_state.window_x);
+            out.push_str(",\n    \"window_y\": ");
+            push_opt_f32(&mut out, self.ui_state.window_y);
+            out.push_str(",\n    \"window_maximized\": ");
+            push_bool(&mut out, self.ui_state.window_maximized);
+            out.push_str(",\n    \"dialogs_json\": ");
+            push_opt_str(&mut out, self.ui_state.dialogs_json.as_deref())?;
+            out.push_str(",\n    \"sort_key\": ");
+            push_str_json(&mut out, &self.ui_state.sort_key)?;
+            out.push_str(",\n    \"sort_reverse\": ");
+            push_bool(&mut out, self.ui_state.sort_reverse);
+            out.push_str(",\n    \"sort_selected_only\": ");
+            push_bool(&mut out, self.ui_state.sort_selected_only);
+            out.push_str(",\n    \"export_format\": ");
+            push_str_json(&mut out, &self.ui_state.export_format)?;
+            out.push_str(",\n    \"export_fps_enabled\": ");
+            push_bool(&mut out, self.ui_state.export_fps_enabled);
+            out.push_str(",\n    \"export_fps_mode\": ");
+            push_str_json(&mut out, &self.ui_state.export_fps_mode)?;
+            out.push_str(",\n    \"export_input_fps\": ");
+            push_f64(&mut out, self.ui_state.export_input_fps);
+            out.push_str(",\n    \"export_output_fps\": ");
+            push_f64(&mut out, self.ui_state.export_output_fps);
+            out.push_str(",\n    \"export_fps_reverse\": ");
+            push_bool(&mut out, self.ui_state.export_fps_reverse);
+            out.push_str(",\n    \"export_clean_enabled\": ");
+            push_bool(&mut out, self.ui_state.export_clean_enabled);
+            out.push_str(",\n    \"export_strip_garbage\": ");
+            push_bool(&mut out, self.ui_state.export_strip_garbage);
+            out.push_str(",\n    \"export_strip_extra_info\": ");
+            push_bool(&mut out, self.ui_state.export_strip_extra_info);
+            out.push_str(",\n    \"export_strip_unused_styles\": ");
+            push_bool(&mut out, self.ui_state.export_strip_unused_styles);
+            out.push_str(",\n    \"export_strip_comments\": ");
+            push_bool(&mut out, self.ui_state.export_strip_comments);
+            out.push_str(",\n    \"recent_video_for_sub\": {");
+            for (idx, (k, v)) in self.ui_state.recent_video_for_sub.iter().enumerate() {
+                if idx == 0 {
+                    out.push_str("\n      ");
+                } else {
+                    out.push_str(",\n      ");
+                }
+                push_str_json(&mut out, k)?;
+                out.push_str(": ");
+                push_str_json(&mut out, v)?;
             }
-            push_str_json(&mut out, k)?;
-            out.push_str(": ");
-            push_str_json(&mut out, v)?;
+            if !self.ui_state.recent_video_for_sub.is_empty() {
+                out.push_str("\n    ");
+            }
+            out.push_str("}\n  }");
         }
-        if !self.ui_state.recent_video_for_sub.is_empty() {
-            out.push_str("\n    ");
-        }
-        out.push_str("}\n  }");
 
         for (k, v) in &self.unknown {
             out.push_str(",\n  ");
