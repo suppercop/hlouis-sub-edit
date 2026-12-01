@@ -273,10 +273,10 @@ fn font_files_in(dir: &Path, out: &mut Vec<PathBuf>) {
     out.extend(files);
 }
 
-fn load_collection(
-    cell: &OnceCell<Option<(ffi::Collection, usize)>>,
+fn load_collection<'a>(
+    cell: &'a OnceCell<Option<(ffi::Collection, usize)>>,
     paths: &[PathBuf],
-) -> Option<&ffi::Collection> {
+) -> Option<&'a ffi::Collection> {
     cell.get_or_init(|| {
         if paths.is_empty() {
             return None;

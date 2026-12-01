@@ -439,6 +439,7 @@ where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
     let channels = u64::from(config.channels.max(1));
+    let ch_usize = usize::from(config.channels.max(1));
     // Pre-sized for 200 ms of 8-channel audio; avoids heap allocation in the real-time callback.
     let mut scratch = vec![0.0f32; 48_000 / 5 * 8];
     device
@@ -451,7 +452,7 @@ where
                 let lat = latency_ns(info);
                 while offset < data.len() {
                     let chunk = (data.len() - offset).min(scratch.len());
-                    let aligned = chunk - (chunk % usize::from(config.channels.max(1)));
+                    let aligned = chunk - (chunk % ch_usize);
                     let n = if aligned > 0 { aligned } else { chunk };
                     let buf = &mut scratch[..n];
                     engine.render(&shared, buf, now, lat);

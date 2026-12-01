@@ -109,7 +109,7 @@ impl Magnifier {
     }
 }
 
-/// Reusable GDI screen sampler that avoids per-poll DC/DIBSection creation and buffer churn
+/// Reusable GDI screen sampler that avoids per-poll DC/`DIBSection` creation and buffer churn
 /// during 60 Hz eyedropper dragging.
 pub struct ScreenSampler {
     capture: ffi::ReusableCapture,
@@ -140,14 +140,14 @@ impl ScreenSampler {
         }
     }
 
-    /// Refreshes cached monitor rectangles (call on WM_DISPLAYCHANGE or start of pick session).
+    /// Refreshes cached monitor rectangles (call on `WM_DISPLAYCHANGE` or start of pick session).
     pub fn refresh_monitors(&mut self) {
         let _dpi = ffi::PhysicalPixels::enter();
         self.monitors = ffi::monitor_rects();
     }
 
     /// Samples a `(2 * radius + 1)²` block centred on `center` into `out_pixels`, reusing the
-    /// underlying GDI DC, DIBSection, and caller `Vec` with zero per-poll allocations.
+    /// underlying GDI DC, `DIBSection`, and caller `Vec` with zero per-poll allocations.
     pub fn magnifier_into(
         &mut self,
         center: Point,
@@ -293,10 +293,10 @@ fn decode_into(bgra: &[u8], rect: Rect, monitors: &[Rect], out: &mut Vec<Option<
     let base_x = i64::from(rect.x);
     let base_y = i64::from(rect.y);
     for (i, px) in chunks.iter().enumerate() {
-        let col = (i % w) as i64;
-        let row = (i / w) as i64;
-        let px_x = base_x + col;
-        let px_y = base_y + row;
+        let col = i64::try_from(i % w).unwrap_or(i64::MAX);
+        let row = i64::try_from(i / w).unwrap_or(i64::MAX);
+        let px_x = base_x.saturating_add(col);
+        let px_y = base_y.saturating_add(row);
         let inside = i32::try_from(px_x)
             .ok()
             .zip(i32::try_from(px_y).ok())
