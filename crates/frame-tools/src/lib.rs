@@ -77,21 +77,34 @@ pub fn transform_framerate_in_place(
         .events_section_mut()
         .ok_or(FrameToolsError::MissingEventsSection)?;
     let mut changed = 0usize;
+    let fast_pair = input.fast_cfr().zip(output.fast_cfr());
 
-    for ev in sec.events_mut() {
+    sec.events_mut().for_each(|ev| {
         let old_start = ev.start();
         let old_end = ev.end();
-        let (new_start, new_end) = map_event_times(old_start, old_end, input, output);
+        let (new_start, new_end) = if let Some((in_fc, out_fc)) = fast_pair
+            && let Some((ns, ne)) =
+                in_fc.map_pair_cs_fast(out_fc, old_start.as_cs(), old_end.as_cs())
+        {
+            (AssTime::from_cs(ns), AssTime::from_cs(ne))
+        } else {
+            map_event_times(old_start, old_end, input, output)
+        };
 
-        let new_text = transform_text_time_tags(
-            ev.text(),
-            old_start.as_ms().cast_signed(),
-            old_end.as_ms().cast_signed(),
-            new_start.as_ms().cast_signed(),
-            new_end.as_ms().cast_signed(),
-            input,
-            output,
-        );
+        let text = ev.text();
+        let new_text = if text.as_bytes().contains(&b'{') {
+            transform_text_time_tags(
+                text,
+                old_start.as_ms().cast_signed(),
+                old_end.as_ms().cast_signed(),
+                new_start.as_ms().cast_signed(),
+                new_end.as_ms().cast_signed(),
+                input,
+                output,
+            )
+        } else {
+            None
+        };
 
         if new_start != old_start || new_end != old_end || new_text.is_some() {
             ev.set_start(new_start);
@@ -101,7 +114,7 @@ pub fn transform_framerate_in_place(
             }
             changed += 1;
         }
-    }
+    });
 
     Ok(changed)
 }
@@ -118,22 +131,35 @@ pub fn transform_framerate(
     let sec = script
         .events_section()
         .ok_or(FrameToolsError::MissingEventsSection)?;
-    let mut cmds = Vec::new();
+    let mut cmds = Vec::with_capacity(sec.event_count());
+    let fast_pair = input.fast_cfr().zip(output.fast_cfr());
 
-    for (idx, ev) in sec.events().enumerate() {
+    sec.events().enumerate().for_each(|(idx, ev)| {
         let old_start = ev.start();
         let old_end = ev.end();
-        let (new_start, new_end) = map_event_times(old_start, old_end, input, output);
+        let (new_start, new_end) = if let Some((in_fc, out_fc)) = fast_pair
+            && let Some((ns, ne)) =
+                in_fc.map_pair_cs_fast(out_fc, old_start.as_cs(), old_end.as_cs())
+        {
+            (AssTime::from_cs(ns), AssTime::from_cs(ne))
+        } else {
+            map_event_times(old_start, old_end, input, output)
+        };
 
-        let new_text = transform_text_time_tags(
-            ev.text(),
-            old_start.as_ms().cast_signed(),
-            old_end.as_ms().cast_signed(),
-            new_start.as_ms().cast_signed(),
-            new_end.as_ms().cast_signed(),
-            input,
-            output,
-        );
+        let text = ev.text();
+        let new_text = if text.as_bytes().contains(&b'{') {
+            transform_text_time_tags(
+                text,
+                old_start.as_ms().cast_signed(),
+                old_end.as_ms().cast_signed(),
+                new_start.as_ms().cast_signed(),
+                new_end.as_ms().cast_signed(),
+                input,
+                output,
+            )
+        } else {
+            None
+        };
 
         if new_start != old_start || new_end != old_end || new_text.is_some() {
             let before = ev.clone();
@@ -149,7 +175,7 @@ pub fn transform_framerate(
                 after: Box::new(after),
             });
         }
-    }
+    });
 
     Ok(EditCommand::Batch(cmds))
 }
@@ -185,17 +211,15 @@ pub fn snap_to_video_frames_in_place(
             }
         }
     } else if let Some(fc) = timecodes.fast_cfr() {
-        for ev in sec.events_mut() {
+        let limit = fc.max_unclamped_cs();
+        sec.events_mut().for_each(|ev| {
             let old_s = ev.start();
             let old_e = ev.end();
-            let (new_s, new_e) = if old_s.as_cs() <= 100_000_000 && old_e.as_cs() <= 100_000_000 {
-                let ns = AssTime::from_cs(fc.snap_start_cs(old_s.as_cs()));
-                if old_e <= old_s || old_e.as_cs() == 0 {
-                    (ns, ns)
-                } else {
-                    let ne = AssTime::from_cs(fc.snap_end_cs(old_e.as_cs())).max(ns);
-                    (ns, ne)
-                }
+            let s_cs = old_s.as_cs();
+            let e_cs = old_e.as_cs();
+            let (new_s, new_e) = if s_cs <= limit && e_cs <= limit {
+                let (ns, ne) = fc.snap_pair_cs_unclamped(s_cs, e_cs);
+                (AssTime::from_cs(ns), AssTime::from_cs(ne))
             } else {
                 snap_event_times(old_s, old_e, timecodes)
             };
@@ -204,13 +228,13 @@ pub fn snap_to_video_frames_in_place(
                 ev.set_end(new_e);
                 changed += 1;
             }
-        }
+        });
     } else {
-        for ev in sec.events_mut() {
+        sec.events_mut().for_each(|ev| {
             if snap_one_event(ev, timecodes) {
                 changed += 1;
             }
-        }
+        });
     }
 
     Ok(changed)
@@ -228,28 +252,54 @@ pub fn snap_to_video_frames(
     let sec = script
         .events_section()
         .ok_or(FrameToolsError::MissingEventsSection)?;
-    let evs: Vec<&AssEvent> = sec.events().collect();
-    let indices: Vec<usize> = match selection {
-        Some(sel) => {
-            let mut v: Vec<usize> = sel.iter().copied().filter(|&i| i < evs.len()).collect();
-            v.sort_unstable();
-            v.dedup();
-            v
-        }
-        None => (0..evs.len()).collect(),
-    };
-
-    let mut cmds = Vec::new();
-    for idx in indices {
-        let ev = evs[idx];
-        let mut after = ev.clone();
-        if snap_one_event(&mut after, timecodes) {
+    let fast_cfr = timecodes.fast_cfr();
+    let push_if_changed = |cmds: &mut Vec<EditCommand>, idx: usize, ev: &AssEvent| {
+        let old_s = ev.start();
+        let old_e = ev.end();
+        let (new_s, new_e) = if let Some(fc) = fast_cfr {
+            let limit = fc.max_unclamped_cs();
+            let s_cs = old_s.as_cs();
+            let e_cs = old_e.as_cs();
+            if s_cs <= limit && e_cs <= limit {
+                let (ns, ne) = fc.snap_pair_cs_unclamped(s_cs, e_cs);
+                (AssTime::from_cs(ns), AssTime::from_cs(ne))
+            } else {
+                snap_event_times(old_s, old_e, timecodes)
+            }
+        } else {
+            snap_event_times(old_s, old_e, timecodes)
+        };
+        if new_s != old_s || new_e != old_e {
+            let before = ev.clone();
+            let mut after = before.clone();
+            after.set_start(new_s);
+            after.set_end(new_e);
             cmds.push(EditCommand::ModifyEvent {
                 index: idx,
-                before: Box::new(ev.clone()),
+                before: Box::new(before),
                 after: Box::new(after),
             });
         }
+    };
+
+    let mut cmds;
+    if let Some(sel) = selection {
+        let mut sorted: Vec<usize> = sel.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        cmds = Vec::with_capacity(sorted.len());
+        let mut sel_cursor = 0usize;
+        sec.events().enumerate().for_each(|(idx, ev)| {
+            if sel_cursor < sorted.len() && sorted[sel_cursor] == idx {
+                push_if_changed(&mut cmds, idx, ev);
+                sel_cursor += 1;
+            }
+        });
+    } else {
+        cmds = Vec::with_capacity(sec.event_count());
+        sec.events().enumerate().for_each(|(idx, ev)| {
+            push_if_changed(&mut cmds, idx, ev);
+        });
     }
     Ok(EditCommand::Batch(cmds))
 }
@@ -281,59 +331,85 @@ pub fn make_times_continuous(
     let sec = script
         .events_section()
         .ok_or(FrameToolsError::MissingEventsSection)?;
-    let evs: Vec<&AssEvent> = sec.events().collect();
-    let mut idxs: Vec<usize> = selected
-        .iter()
-        .copied()
-        .filter(|&i| i < evs.len())
-        .collect();
-    idxs.sort_unstable();
-    idxs.dedup();
+    let total = sec.event_count();
+    if selected.len() < 2 || total < 2 {
+        return Ok(EditCommand::Batch(Vec::new()));
+    }
+    let mut strictly_increasing_in_bounds = selected[0] < total;
+    if strictly_increasing_in_bounds {
+        for w in selected.windows(2) {
+            if w[0] >= w[1] || w[1] >= total {
+                strictly_increasing_in_bounds = false;
+                break;
+            }
+        }
+    }
+    let owned_idxs;
+    let idxs: &[usize] = if strictly_increasing_in_bounds {
+        selected
+    } else {
+        let mut v: Vec<usize> = selected.iter().copied().filter(|&i| i < total).collect();
+        v.sort_unstable();
+        v.dedup();
+        owned_idxs = v;
+        &owned_idxs
+    };
     if idxs.len() < 2 {
         return Ok(EditCommand::Batch(Vec::new()));
     }
 
-    let mut cmds = Vec::new();
+    let mut cmds = Vec::with_capacity(idxs.len() - 1);
+    let mut sel_cursor = 0usize;
     match mode {
         ContinuousMode::ChangeStart => {
-            let mut prev_end = evs[idxs[0]].end();
-            for &idx in &idxs[1..] {
-                let cur = evs[idx];
-                let new_start = prev_end;
-                let new_end = cur.end().max(new_start);
-                if cur.start() != new_start || cur.end() != new_end {
-                    let before = cur.clone();
-                    let mut after = before.clone();
-                    after.set_start(new_start);
-                    after.set_end(new_end);
-                    cmds.push(EditCommand::ModifyEvent {
-                        index: idx,
-                        before: Box::new(before),
-                        after: Box::new(after),
-                    });
+            let mut prev_end: Option<AssTime> = None;
+            sec.events().enumerate().for_each(|(idx, cur)| {
+                if sel_cursor < idxs.len() && idxs[sel_cursor] == idx {
+                    sel_cursor += 1;
+                    if let Some(pe) = prev_end {
+                        let new_start = pe;
+                        let new_end = cur.end().max(new_start);
+                        if cur.start() != new_start || cur.end() != new_end {
+                            let before = cur.clone();
+                            let mut after = before.clone();
+                            after.set_start(new_start);
+                            after.set_end(new_end);
+                            cmds.push(EditCommand::ModifyEvent {
+                                index: idx,
+                                before: Box::new(before),
+                                after: Box::new(after),
+                            });
+                        }
+                        prev_end = Some(new_end);
+                    } else {
+                        prev_end = Some(cur.end());
+                    }
                 }
-                prev_end = new_end;
-            }
+            });
         }
         ContinuousMode::ChangeEnd => {
-            for w in idxs.windows(2) {
-                let idx = w[0];
-                let next_idx = w[1];
-                let cur = evs[idx];
-                let new_end = evs[next_idx].start();
-                let new_start = cur.start().min(new_end);
-                if cur.start() != new_start || cur.end() != new_end {
-                    let before = cur.clone();
-                    let mut after = before.clone();
-                    after.set_start(new_start);
-                    after.set_end(new_end);
-                    cmds.push(EditCommand::ModifyEvent {
-                        index: idx,
-                        before: Box::new(before),
-                        after: Box::new(after),
-                    });
+            let mut prev: Option<(usize, &AssEvent)> = None;
+            sec.events().enumerate().for_each(|(idx, cur)| {
+                if sel_cursor < idxs.len() && idxs[sel_cursor] == idx {
+                    sel_cursor += 1;
+                    if let Some((prev_idx, prev_ev)) = prev {
+                        let new_end = cur.start();
+                        let new_start = prev_ev.start().min(new_end);
+                        if prev_ev.start() != new_start || prev_ev.end() != new_end {
+                            let before = prev_ev.clone();
+                            let mut after = before.clone();
+                            after.set_start(new_start);
+                            after.set_end(new_end);
+                            cmds.push(EditCommand::ModifyEvent {
+                                index: prev_idx,
+                                before: Box::new(before),
+                                after: Box::new(after),
+                            });
+                        }
+                    }
+                    prev = Some((idx, cur));
                 }
-            }
+            });
         }
     }
     Ok(EditCommand::Batch(cmds))

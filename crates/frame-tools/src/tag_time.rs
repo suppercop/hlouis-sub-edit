@@ -56,6 +56,11 @@ impl<const N: usize> fmt::Write for StackBuf<N> {
 #[allow(clippy::cast_possible_truncation)]
 #[must_use]
 pub fn convert_time_ms(t_ms: i64, input: &Timecodes, output: &Timecodes) -> i64 {
+    if let (Some(in_fc), Some(out_fc)) = (input.fast_cfr(), output.fast_cfr())
+        && let Some(converted) = in_fc.convert_time_ms_fast(out_fc, t_ms)
+    {
+        return converted;
+    }
     let f = input.time_ms_to_frame(t_ms, TimeType::Exact);
     let in_f0 = input.frame_to_time_ms(f, TimeType::Exact);
     let in_f1 = input.frame_to_time_ms(f.saturating_add(1), TimeType::Exact);

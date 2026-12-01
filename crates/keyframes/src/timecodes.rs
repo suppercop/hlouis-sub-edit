@@ -98,6 +98,7 @@ pub struct CfrFast {
     half_num: u64,
     num_div: Option<FastDiv>,
     den1000_div: FastDiv,
+    max_unclamped_cs: u32,
 }
 
 impl CfrFast {
@@ -116,13 +117,30 @@ impl CfrFast {
             return None;
         };
         let num_div = FastDiv::new(num);
+        let limit = ((u32::MAX as u128) * (den_1000 as u128)) / (10 * (num as u128));
+        let max_unclamped_cs = if limit >= 100_000_000 {
+            100_000_000u32
+        } else {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                limit as u32
+            }
+        };
         Some(Self {
             num,
             den_1000,
             half_num: num / 2,
             num_div,
             den1000_div,
+            max_unclamped_cs,
         })
+    }
+
+    /// Largest centisecond timestamp (`<= 100_000_000`) whose snapped frame index fits in `u32`.
+    #[inline]
+    #[must_use]
+    pub const fn max_unclamped_cs(self) -> u32 {
+        self.max_unclamped_cs
     }
 
     #[inline]
@@ -180,8 +198,7 @@ impl CfrFast {
             Some(d) => (d.div(prev_num), d.div(cur_num)),
             None => (prev_num, cur_num),
         };
-        let ms = u64::midpoint(prev, cur);
-        u32::try_from((ms + 5) / 10).unwrap_or(u32::MAX)
+        u32::try_from((prev + cur + 10) / 20).unwrap_or(u32::MAX)
     }
 
     #[inline(always)]
@@ -202,8 +219,123 @@ impl CfrFast {
             Some(d) => (d.div(cur_num), d.div(next_num)),
             None => (cur_num, next_num),
         };
-        let ms = u64::midpoint(cur, next);
-        u32::try_from((ms + 5) / 10).unwrap_or(u32::MAX)
+        u32::try_from((cur + next + 10) / 20).unwrap_or(u32::MAX)
+    }
+
+    /// Snaps a `(start_cs, end_cs)` pair when both are `<= self.max_unclamped_cs()`.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    #[must_use]
+    pub fn snap_pair_cs_unclamped(self, start_cs: u32, end_cs: u32) -> (u32, u32) {
+        let s_millis = u64::from(start_cs) * 10;
+        let f_start = if s_millis == 0 {
+            0
+        } else {
+            self.den1000_div
+                .div(s_millis * self.num - self.half_num + self.den_1000 - 1)
+        };
+        let ns = if f_start == 0 {
+            0
+        } else {
+            let prev_num = (f_start - 1) * self.den_1000 + self.half_num;
+            let cur_num = prev_num + self.den_1000;
+            let (prev, cur) = match self.num_div {
+                Some(d) => (d.div(prev_num), d.div(cur_num)),
+                None => (prev_num, cur_num),
+            };
+            u32::try_from((prev + cur + 10) / 20).unwrap_or(u32::MAX)
+        };
+        if end_cs <= start_cs {
+            return (ns, ns);
+        }
+        let e_millis = u64::from(end_cs) * 10;
+        let f_end = self
+            .den1000_div
+            .div(e_millis * self.num - 1 - self.half_num);
+        let cur_num = f_end * self.den_1000 + self.half_num;
+        let next_num = cur_num + self.den_1000;
+        let (cur, next) = match self.num_div {
+            Some(d) => (d.div(cur_num), d.div(next_num)),
+            None => (cur_num, next_num),
+        };
+        let ne = u32::try_from((cur + next + 10) / 20).unwrap_or(u32::MAX);
+        (ns, ne.max(ns))
+    }
+
+    /// Maps a `(start_cs, end_cs)` pair from `self` to `dst` without enum dispatch when within
+    /// fast-path bounds; returns `None` to fall back to the general `Timecodes` path.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    #[must_use]
+    pub fn map_pair_cs_fast(self, dst: Self, start_cs: u32, end_cs: u32) -> Option<(u32, u32)> {
+        if start_cs > self.max_unclamped_cs || end_cs > self.max_unclamped_cs {
+            return None;
+        }
+        let s_millis = u64::from(start_cs) * 10;
+        let f_start = if s_millis == 0 {
+            0
+        } else {
+            self.den1000_div
+                .div(s_millis * self.num - self.half_num + self.den_1000 - 1)
+        };
+        if f_start > Self::MAX_FRAME {
+            return None;
+        }
+        let ns = if f_start == 0 {
+            0
+        } else {
+            let prev_num = (f_start - 1) * dst.den_1000 + dst.half_num;
+            let cur_num = prev_num + dst.den_1000;
+            let (prev, cur) = match dst.num_div {
+                Some(d) => (d.div(prev_num), d.div(cur_num)),
+                None => (prev_num, cur_num),
+            };
+            u32::try_from((prev + cur + 10) / 20).unwrap_or(u32::MAX)
+        };
+        if end_cs <= start_cs {
+            return Some((ns, ns));
+        }
+        let e_millis = u64::from(end_cs) * 10;
+        let f_end = self
+            .den1000_div
+            .div(e_millis * self.num - 1 - self.half_num);
+        if f_end >= Self::MAX_FRAME {
+            return None;
+        }
+        let cur_num = f_end * dst.den_1000 + dst.half_num;
+        let next_num = cur_num + dst.den_1000;
+        let (cur, next) = match dst.num_div {
+            Some(d) => (d.div(cur_num), d.div(next_num)),
+            None => (cur_num, next_num),
+        };
+        let ne = u32::try_from((cur + next + 10) / 20).unwrap_or(u32::MAX);
+        Some((ns, ne.max(ns)))
+    }
+
+    /// Fast CFR-to-CFR sub-frame timestamp conversion for `t_ms` in `0..=MAX_MS`.
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    #[must_use]
+    pub fn convert_time_ms_fast(self, dst: Self, t_ms: i64) -> Option<i64> {
+        if t_ms < 0 {
+            return None;
+        }
+        let ms = t_ms.cast_unsigned();
+        if ms > Self::MAX_MS {
+            return None;
+        }
+        let expr = (ms + 1) * self.num - 1 - self.half_num;
+        let f = self.den1000_div.div(expr);
+        if f >= Self::MAX_FRAME {
+            return None;
+        }
+        let in_f0 = self.exact_ms(f);
+        let in_f1 = self.exact_ms(f + 1);
+        let out_f0 = dst.exact_ms(f);
+        let out_f1 = dst.exact_ms(f + 1);
+        let in_dur = in_f1.saturating_sub(in_f0).max(1);
+        let frac = (t_ms.saturating_sub(in_f0) as f64) / (in_dur as f64);
+        Some(out_f0.saturating_add((frac * (out_f1.saturating_sub(out_f0) as f64)).round() as i64))
     }
 }
 
