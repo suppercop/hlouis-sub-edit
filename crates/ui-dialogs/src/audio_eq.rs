@@ -3,7 +3,7 @@
 
 use crate::DialogAction;
 use dialogs_model::{AUDIO_EQ_FREQUENCIES_HZ, AudioEqDialog, AudioEqPreset, ValidationError};
-use egui::{Align2, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, Ui, Vec2};
+use egui::{Align2, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use i18n_catalog::Catalog;
 use settings::{AUDIO_EQ_MAX_DB, AUDIO_EQ_MIN_DB, AppSettings};
 use std::f64::consts::{FRAC_1_SQRT_2, PI, SQRT_2};
@@ -368,10 +368,10 @@ fn draw_response_curve(
     } else {
         rgba(palette.text_disabled)
     };
-    painter.add(Shape::line(
-        state.curve_points.clone(),
-        Stroke::new(if eq.enabled { 2.0 } else { 1.25 }, curve_col),
-    ));
+    let curve_stroke = Stroke::new(if eq.enabled { 2.0 } else { 1.25 }, curve_col);
+    for seg in state.curve_points.windows(2) {
+        painter.line_segment([seg[0], seg[1]], curve_stroke);
+    }
 
     // Band control dots along the 10 ISO octave center frequencies
     for (i, &hz) in AUDIO_EQ_FREQUENCIES_HZ.iter().enumerate() {

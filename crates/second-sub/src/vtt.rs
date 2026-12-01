@@ -8,13 +8,23 @@ use mkv_import::srt_text_to_ass_into;
 use std::fmt::Write as _;
 
 /// Parses a `WebVTT` timestamp (`HH:MM:SS.mmm` or `MM:SS.mmm`) into [`AssTime`].
+///
+/// Strict, checked, and zero-allocation: rejects extra `:` components, trailing junk after
+/// fractional digits, invalid minutes/seconds (`>= 60`), and overflowing hour counts.
 fn parse_vtt_time(raw: &str) -> Option<AssTime> {
     let s = raw.trim();
     let (hms, frac) = s.split_once('.').or_else(|| s.split_once(','))?;
+    if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+
     let mut parts = hms.split(':');
     let first = parts.next()?.parse::<u64>().ok()?;
     let second = parts.next()?.parse::<u64>().ok()?;
     let (h, m, sec) = if let Some(third_s) = parts.next() {
+        if parts.next().is_some() {
+            return None;
+        }
         let third = third_s.parse::<u64>().ok()?;
         (first, second, third)
     } else {
@@ -23,17 +33,31 @@ fn parse_vtt_time(raw: &str) -> Option<AssTime> {
     if m >= 60 || sec >= 60 {
         return None;
     }
-    let frac_digits: String = frac.chars().take_while(char::is_ascii_digit).collect();
-    if frac_digits.is_empty() {
-        return None;
-    }
-    let ms: u64 = match frac_digits.len() {
-        1 => frac_digits.parse::<u64>().ok()? * 100,
-        2 => frac_digits.parse::<u64>().ok()? * 10,
-        _ => frac_digits[..3].parse::<u64>().ok()?,
+
+    let ms: u64 = match frac.len() {
+        1 => frac.parse::<u64>().ok()? * 100,
+        2 => frac.parse::<u64>().ok()? * 10,
+        _ => frac[..3].parse::<u64>().ok()?,
     };
-    let total_ms = ((h * 3600 + m * 60 + sec) * 1000) + ms;
+    let total_sec = h.checked_mul(3600)?.checked_add(m * 60)?.checked_add(sec)?;
+    let total_ms = total_sec.checked_mul(1000)?.checked_add(ms)?;
     Some(AssTime::from_ms_rounded(total_ms))
+}
+
+/// Returns `true` when `trimmed` starts a `WebVTT` non-cue block (`NOTE`, `STYLE`, or `REGION`),
+/// without falsely matching cue identifiers that merely begin with those letters (e.g. `NOTE1`,
+/// `STYLE_OP`, `REGION_2`).
+fn is_vtt_non_cue_block(trimmed: &str, next_line: Option<&str>) -> bool {
+    let is_note =
+        trimmed == "NOTE" || trimmed.starts_with("NOTE ") || trimmed.starts_with("NOTE\t");
+    if is_note {
+        return true;
+    }
+    if (trimmed == "STYLE" || trimmed == "REGION") && !next_line.is_some_and(|n| n.contains("-->"))
+    {
+        return true;
+    }
+    false
 }
 
 /// Parses a `WebVTT` document from UTF-8 text into a [`ScriptFile`] with default styles and
@@ -68,10 +92,8 @@ pub fn parse_vtt(input: &str) -> (ScriptFile, Vec<String>) {
             i += 1;
             continue;
         }
-        if trimmed.starts_with("NOTE")
-            || trimmed.starts_with("STYLE")
-            || trimmed.starts_with("REGION")
-        {
+        let next_line = lines.get(i + 1).copied();
+        if is_vtt_non_cue_block(trimmed, next_line) {
             i += 1;
             while i < lines.len() && !lines[i].trim().is_empty() {
                 i += 1;
@@ -81,7 +103,7 @@ pub fn parse_vtt(input: &str) -> (ScriptFile, Vec<String>) {
 
         let timing_line = if trimmed.contains("-->") {
             trimmed
-        } else if i + 1 < lines.len() && lines[i + 1].contains("-->") {
+        } else if next_line.is_some_and(|n| n.contains("-->")) {
             i += 1;
             lines[i].trim()
         } else {
@@ -92,12 +114,18 @@ pub fn parse_vtt(input: &str) -> (ScriptFile, Vec<String>) {
         let Some((lhs, rhs_full)) = timing_line.split_once("-->") else {
             warnings.push(format!("line {}: malformed WebVTT timing line", i + 1));
             i += 1;
+            while i < lines.len() && !lines[i].trim().is_empty() {
+                i += 1;
+            }
             continue;
         };
         let rhs = rhs_full.split_whitespace().next().unwrap_or("");
         let (Some(start), Some(end)) = (parse_vtt_time(lhs), parse_vtt_time(rhs)) else {
             warnings.push(format!("line {}: invalid WebVTT timestamp", i + 1));
             i += 1;
+            while i < lines.len() && !lines[i].trim().is_empty() {
+                i += 1;
+            }
             continue;
         };
 
@@ -113,11 +141,7 @@ pub fn parse_vtt(input: &str) -> (ScriptFile, Vec<String>) {
 
         ass_buf.clear();
         srt_text_to_ass_into(&raw_cue, &mut ass_buf);
-        let idx = sec.event_count();
-        sec.insert_event(
-            idx,
-            AssEvent::dialogue(start, end.max(start), ass_buf.clone()),
-        );
+        sec.push_event(AssEvent::dialogue(start, end.max(start), ass_buf.clone()));
     }
 
     (script, warnings)
@@ -139,6 +163,72 @@ fn format_vtt_time(t: AssTime, out: &mut String) {
     let _ = write!(out, "{h:02}:{m:02}:{s:02}.{ms:03}");
 }
 
+/// Streams ASS cue text into `out` as valid `WebVTT` cue payload lines:
+/// converts `\N` / `\n` to single `\n` breaks and collapses consecutive or leading/trailing
+/// empty lines so an empty line never splits a cue in two.
+fn write_vtt_cue_text(text: &str, out: &mut String) {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut emitted_any_line = false;
+    let mut pending_newline = false;
+    let mut cur_line_has_non_ws = false;
+    let mut cur_line_start = out.len();
+
+    while i < bytes.len() {
+        let is_ass_break =
+            bytes[i] == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'N' | b'n');
+        let is_raw_break = bytes[i] == b'\n' || bytes[i] == b'\r';
+
+        if is_ass_break || is_raw_break {
+            if cur_line_has_non_ws {
+                emitted_any_line = true;
+                pending_newline = true;
+            } else {
+                // Drop empty/whitespace-only line so we never emit `\n\n` inside a cue.
+                out.truncate(cur_line_start);
+            }
+            cur_line_has_non_ws = false;
+            let is_crlf = bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n';
+            i += if is_ass_break || is_crlf { 2 } else { 1 };
+            cur_line_start = out.len();
+            continue;
+        }
+
+        // Advance one full UTF-8 char.
+        let ch = text[i..].chars().next().unwrap_or(' ');
+        if pending_newline && !cur_line_has_non_ws && out.len() == cur_line_start {
+            // Defer inserting '\n' until we know this line has non-whitespace content.
+            if ch.is_whitespace() {
+                // Preserve leading spaces on a line only if non-whitespace follows.
+                if emitted_any_line {
+                    out.push('\n');
+                    pending_newline = false;
+                    cur_line_start = out.len() - 1;
+                }
+                out.push(ch);
+            } else {
+                if emitted_any_line {
+                    out.push('\n');
+                }
+                pending_newline = false;
+                cur_line_start = out.len();
+                cur_line_has_non_ws = true;
+                out.push(ch);
+            }
+        } else {
+            if !ch.is_whitespace() {
+                cur_line_has_non_ws = true;
+            }
+            out.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+
+    if !cur_line_has_non_ws {
+        out.truncate(cur_line_start);
+    }
+}
+
 /// Serializes `script` as a `WebVTT` (`.vtt`) string.
 #[must_use]
 pub fn write_vtt(script: &ScriptFile) -> String {
@@ -151,9 +241,83 @@ pub fn write_vtt(script: &ScriptFile) -> String {
         out.push_str(" --> ");
         format_vtt_time(ev.end(), &mut out);
         out.push('\n');
-        let plain = ev.text().replace(r"\N", "\n").replace(r"\n", "\n");
-        out.push_str(&plain);
+        write_vtt_cue_text(ev.text(), &mut out);
         out.push_str("\n\n");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_vtt_time_rejects_overflow_extra_colons_and_junk() {
+        // Huge hours would previously overflow u64 in debug/release.
+        assert_eq!(parse_vtt_time("9999999999999999:00:00.000"), None);
+        assert_eq!(parse_vtt_time("18446744073709551615:00:00.000"), None);
+        // Extra ':' parts must be rejected.
+        assert_eq!(parse_vtt_time("01:02:03:04.500"), None);
+        // Trailing junk after fractional digits must be rejected.
+        assert_eq!(parse_vtt_time("00:00:01.200abc"), None);
+        assert_eq!(parse_vtt_time("00:00:01."), None);
+        // Valid timestamps still work.
+        assert_eq!(
+            parse_vtt_time("01:02:03.456"),
+            Some(AssTime::from_ms_rounded(3_723_456))
+        );
+        assert_eq!(
+            parse_vtt_time("02:03.5"),
+            Some(AssTime::from_ms_rounded(123_500))
+        );
+    }
+
+    #[test]
+    fn parse_vtt_preserves_cue_ids_starting_with_note_style_region() {
+        let vtt = "WEBVTT\n\n\
+            NOTE this is a real comment\nstill comment\n\n\
+            STYLE\n::cue { color: yellow; }\n\n\
+            REGION\nid:r1\n\n\
+            NOTE1\n00:00:01.000 --> 00:00:02.000\nFirst cue\n\n\
+            STYLE_OP\n00:00:03.000 --> 00:00:04.000\nSecond cue\n\n\
+            REGION_2\n00:00:05.000 --> 00:00:06.000\nThird cue\n";
+        let (script, warnings) = parse_vtt(vtt);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        let texts: Vec<&str> = script.events().map(AssEvent::text).collect();
+        assert_eq!(texts, vec!["First cue", "Second cue", "Third cue"]);
+    }
+
+    #[test]
+    fn write_vtt_guards_empty_lines_from_double_hard_newlines() {
+        let mut script = ScriptFile::new_default();
+        script
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(300),
+                r"Line 1\N\NLine 2\N".to_owned(),
+            ));
+        let vtt = write_vtt(&script);
+        let (reparsed, warnings) = parse_vtt(&vtt);
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        assert_eq!(reparsed.events().count(), 1);
+        assert_eq!(
+            reparsed.events().next().expect("ev").text(),
+            r"Line 1\NLine 2"
+        );
+    }
+
+    #[test]
+    fn parse_vtt_skips_body_of_malformed_timing_cue() {
+        let vtt = "WEBVTT\n\n\
+            9999999999999999:00:00.000 --> 00:00:02.000\n\
+            00:00:01.000 --> 00:00:02.000\n\
+            Should not become a cue\n\n\
+            00:00:03.000 --> 00:00:04.000\n\
+            Valid cue\n";
+        let (script, warnings) = parse_vtt(vtt);
+        assert_eq!(warnings.len(), 1);
+        let texts: Vec<&str> = script.events().map(AssEvent::text).collect();
+        assert_eq!(texts, vec!["Valid cue"]);
+    }
 }

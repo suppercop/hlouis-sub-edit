@@ -3,6 +3,7 @@
 use ass_core::{AssEvent, AssTime, ScriptFile};
 use hlouis_tools::{CleanOptions, clean_line_into, quick_select_by_style_into};
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::hint::black_box;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -13,13 +14,17 @@ static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
+// SAFETY: Delegates directly to the system global allocator after incrementing an atomic counter.
+#[allow(unsafe_code)]
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: Forwarding `layout` directly to `System::alloc` satisfies `GlobalAlloc`.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: Forwarding `ptr` and `layout` directly to `System::dealloc` satisfies `GlobalAlloc`.
         unsafe { System.dealloc(ptr, layout) }
     }
 }
@@ -70,37 +75,65 @@ fn hot_path_zero_alloc() {
     );
 }
 
-fn measure_min_ns(mut f: impl FnMut()) -> u128 {
-    f();
-    (0..5)
-        .map(|_| {
-            let t = Instant::now();
-            f();
-            t.elapsed().as_nanos().max(1)
-        })
-        .min()
-        .unwrap_or(1)
-}
-
 fn scaling_n_vs_2n() {
     let s1 = make_script(20_000);
     let s2 = make_script(40_000);
     let empty = std::collections::BTreeSet::new();
 
-    let mut r1_changed = 0;
-    let d1 = measure_min_ns(|| {
-        r1_changed =
-            hlouis_tools::clean_whitespace(&s1, &empty, CleanOptions::default()).changed_count;
-    });
-
-    let mut r2_changed = 0;
-    let d2 = measure_min_ns(|| {
-        r2_changed =
-            hlouis_tools::clean_whitespace(&s2, &empty, CleanOptions::default()).changed_count;
-    });
-
+    // Warm up.
+    let r1_changed = black_box(
+        hlouis_tools::clean_whitespace(&s1, &empty, CleanOptions::default()).changed_count,
+    );
+    let r2_changed = black_box(
+        hlouis_tools::clean_whitespace(&s2, &empty, CleanOptions::default()).changed_count,
+    );
     assert_eq!(r1_changed * 2, r2_changed);
-    assert!(d2 <= d1 * 4, "expected O(n) scaling: n={d1}ns, 2n={d2}ns");
+
+    // CPU-independent allocation linearity check.
+    let a1_before = allocs();
+    black_box(hlouis_tools::clean_whitespace(
+        &s1,
+        &empty,
+        CleanOptions::default(),
+    ));
+    let a1 = allocs().saturating_sub(a1_before);
+    let a2_before = allocs();
+    black_box(hlouis_tools::clean_whitespace(
+        &s2,
+        &empty,
+        CleanOptions::default(),
+    ));
+    let a2 = allocs().saturating_sub(a2_before);
+    assert!(
+        a1 > 0 && a2 * 4 <= a1 * 9,
+        "expected linear allocation scaling: n={a1} allocs, 2n={a2} allocs"
+    );
+
+    // Interleaved 9-round minimum timing check.
+    let mut min_d1 = u128::MAX;
+    let mut min_d2 = u128::MAX;
+    for _ in 0..9 {
+        let t1 = Instant::now();
+        black_box(hlouis_tools::clean_whitespace(
+            &s1,
+            &empty,
+            CleanOptions::default(),
+        ));
+        min_d1 = min_d1.min(t1.elapsed().as_nanos().max(1));
+
+        let t2 = Instant::now();
+        black_box(hlouis_tools::clean_whitespace(
+            &s2,
+            &empty,
+            CleanOptions::default(),
+        ));
+        min_d2 = min_d2.min(t2.elapsed().as_nanos().max(1));
+    }
+
+    assert!(
+        min_d2 <= min_d1 * 4,
+        "expected O(n) scaling: n={min_d1}ns, 2n={min_d2}ns"
+    );
 }
 
 #[test]

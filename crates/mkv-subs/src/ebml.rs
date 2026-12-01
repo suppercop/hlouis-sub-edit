@@ -177,14 +177,21 @@ impl<R: Read + Seek> EbmlReader<R> {
         if count == 0 {
             return Ok(());
         }
+        let target = self.pos.checked_add(count).ok_or_else(|| {
+            MkvError::MalformedEbml(format!("EBML skip overflow by {count} bytes"))
+        })?;
+        if target > self.len {
+            return Err(MkvError::MalformedEbml(format!(
+                "EBML skip of {count} bytes at offset {} exceeds stream length {}",
+                self.pos, self.len
+            )));
+        }
         if let Ok(delta) = i64::try_from(count) {
             self.inner.seek_relative(delta)?;
-            self.pos = self.pos.saturating_add(count);
         } else {
-            let target = self.pos.saturating_add(count);
             self.inner.seek(SeekFrom::Start(target))?;
-            self.pos = target;
         }
+        self.pos = target;
         Ok(())
     }
 
@@ -428,5 +435,41 @@ impl<R: Read + Seek> EbmlReader<R> {
         }
         String::from_utf8(bytes)
             .map_err(|e| MkvError::MalformedEbml(format!("invalid UTF-8 in EBML string: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn skip_past_eof_returns_malformed_ebml_error() {
+        let mut reader = EbmlReader::new(Cursor::new(vec![0u8; 16])).expect("new");
+        let err = reader.skip(17).expect_err("skip past EOF must fail");
+        assert!(matches!(err, MkvError::MalformedEbml(_)));
+        assert_eq!(reader.pos(), 0);
+        reader.skip(16).expect("exact EOF skip is valid");
+        assert_eq!(reader.pos(), 16);
+    }
+
+    #[test]
+    fn read_vint_fast_and_slow_paths_match_across_4kib_boundary() {
+        // Place a 4-byte VINT (0x10 0x12 0x34 0x56 => value 0x0012_3456) straddling the 4096-byte
+        // BufReader boundary and compare against the fast path (avail >= 8).
+        let vint = [0x10u8, 0x12, 0x34, 0x56];
+        let mut fast_buf = vec![0u8; 16];
+        fast_buf[..4].copy_from_slice(&vint);
+        let mut fast_reader = EbmlReader::new(Cursor::new(fast_buf)).expect("fast");
+        let fast_val = fast_reader.read_vint_uint().expect("fast vint");
+
+        for offset in 4090..=4096usize {
+            let mut buf = vec![0u8; offset + 8];
+            buf[offset..offset + 4].copy_from_slice(&vint);
+            let mut reader = EbmlReader::new(Cursor::new(buf)).expect("slow");
+            reader.read_bytes(offset as u64).expect("advance");
+            let val = reader.read_vint_uint().expect("boundary vint");
+            assert_eq!(val, fast_val, "mismatch at offset {offset}");
+        }
     }
 }

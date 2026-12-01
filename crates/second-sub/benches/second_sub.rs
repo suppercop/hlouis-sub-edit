@@ -1,5 +1,5 @@
 use ass_core::{AssEvent, AssTime, ScriptFile};
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use second_sub::{LineClassIndex, MatchGroup, SecondSubController, SecondSubFormat};
 use std::hint::black_box;
 
@@ -118,5 +118,19 @@ fn bench_second_sub(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_second_sub);
+fn bench_second_sub_no_clone(c: &mut Criterion) {
+    let script_200k = make_200k_script();
+    c.bench_function("second_sub_open_200k_no_clone", |b| {
+        b.iter_batched(
+            || script_200k.clone(),
+            |script| {
+                let ctrl = SecondSubController::from_script(script, None, SecondSubFormat::Ass);
+                black_box(ctrl.index.len());
+            },
+            BatchSize::LargeInput,
+        );
+    });
+}
+
+criterion_group!(benches, bench_second_sub, bench_second_sub_no_clone);
 criterion_main!(benches);

@@ -501,7 +501,18 @@ fn merge_extracted(mut tracks: Vec<ExtractedTrack>) -> ScriptFile {
         *merged.ensure_script_info_mut() = info.clone();
     }
 
-    let mut ev_idx = 0usize;
+    let total_events: usize = tracks
+        .iter()
+        .map(|ext| {
+            ext.script
+                .events_section()
+                .map_or(0, ass_core::EventsSection::event_count)
+        })
+        .sum();
+    merged
+        .ensure_events_section_mut()
+        .reserve_entries(total_events);
+
     let mut style_idx = merged
         .styles_section()
         .map_or(0, ass_core::StylesSection::style_count);
@@ -551,8 +562,7 @@ fn merge_extracted(mut tracks: Vec<ExtractedTrack>) -> ScriptFile {
             let mut cloned = ev.clone();
             let mapped_style = style_rename_map.get(ev.style()).unwrap_or(&fallback_style);
             cloned.set_style(mapped_style.clone());
-            ev_sec.insert_event(ev_idx, cloned);
-            ev_idx += 1;
+            ev_sec.push_event(cloned);
         }
     }
     merged
@@ -723,6 +733,7 @@ struct FontStack<'a> {
     cur: FontState<'a>,
     stack: [FontState<'a>; MAX_FONT_STACK],
     depth: usize,
+    overflow_depth: usize,
 }
 
 impl<'a> FontStack<'a> {
@@ -736,6 +747,7 @@ impl<'a> FontStack<'a> {
             cur: empty,
             stack: [empty; MAX_FONT_STACK],
             depth: 0,
+            overflow_depth: 0,
         }
     }
 
@@ -743,6 +755,8 @@ impl<'a> FontStack<'a> {
         if self.depth < MAX_FONT_STACK {
             self.stack[self.depth] = self.cur;
             self.depth += 1;
+        } else {
+            self.overflow_depth = self.overflow_depth.saturating_add(1);
         }
         let parsed = parse_font_attrs(attrs);
         let start_len = out.len();
@@ -768,6 +782,10 @@ impl<'a> FontStack<'a> {
     }
 
     fn close_font(&mut self, out: &mut String) {
+        if self.overflow_depth > 0 {
+            self.overflow_depth -= 1;
+            return;
+        }
         if self.depth == 0 {
             return;
         }
@@ -833,6 +851,7 @@ fn srt_text_to_ass_append_mode(input: &str, strip_webvtt: bool, out: &mut String
 
     let mut style_stack: Option<StyleStack> = None;
     let mut font_stack: Option<FontStack<'_>> = None;
+    let mut no_more_gt = false;
     let mut i = first;
 
     while i < len {
@@ -850,18 +869,22 @@ fn srt_text_to_ass_append_mode(input: &str, strip_webvtt: bool, out: &mut String
                 i += 1;
             }
             b'<' => {
-                if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'>') {
-                    let tag = &input[i + 1..i + 1 + rel_end];
-                    let trimmed = tag.trim();
-                    let styles = style_stack.get_or_insert_with(StyleStack::default);
-                    if emit_html_tag_as_ass(trimmed, styles, &mut font_stack, out) {
-                        i += rel_end + 2;
-                        continue;
-                    }
-                    // Strip known `WebVTT` cue tags (`<c...>`, `</c>`, `<v ...>`, `</v>`, `<00:..>`).
-                    if strip_webvtt && is_webvtt_tag(trimmed) {
-                        i += rel_end + 2;
-                        continue;
+                if !no_more_gt {
+                    if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'>') {
+                        let tag = &input[i + 1..i + 1 + rel_end];
+                        let trimmed = tag.trim();
+                        let styles = style_stack.get_or_insert_with(StyleStack::default);
+                        if emit_html_tag_as_ass(trimmed, styles, &mut font_stack, out) {
+                            i += rel_end + 2;
+                            continue;
+                        }
+                        // Strip known `WebVTT` cue tags (`<c...>`, `</c>`, `<v ...>`, `</v>`, `<ruby>`, `<00:..>`).
+                        if strip_webvtt && is_webvtt_tag(trimmed) {
+                            i += rel_end + 2;
+                            continue;
+                        }
+                    } else {
+                        no_more_gt = true;
                     }
                 }
                 out.push('<');
@@ -977,6 +1000,14 @@ fn emit_html_tag_as_ass<'a>(
             return true;
         }
         _ => {}
+    }
+    // Handle `<br />` (whitespace between `br` and `/`).
+    if b.len() > 3 && b[..2].eq_ignore_ascii_case(b"br") {
+        let rest = tag[2..].trim();
+        if rest == "/" {
+            out.push_str(r"\N");
+            return true;
+        }
     }
     if b.len() >= 4
         && b[..4].eq_ignore_ascii_case(b"font")
@@ -1096,7 +1127,8 @@ fn parse_font_attrs(mut s: &str) -> FontState<'_> {
 
 fn parse_font_size(val: &str) -> Option<u32> {
     let mut v = val.trim();
-    if v.len() >= 2 && v[v.len() - 2..].eq_ignore_ascii_case("px") {
+    let vb = v.as_bytes();
+    if vb.len() >= 2 && vb[vb.len() - 2..].eq_ignore_ascii_case(b"px") {
         v = v[..v.len() - 2].trim_end();
     }
     if v.starts_with('+') || v.starts_with('-') {
@@ -1220,12 +1252,21 @@ fn is_webvtt_tag(tag: &str) -> bool {
     if b[0].is_ascii_digit() && tag.contains(':') {
         return true;
     }
-    tag.starts_with("c.")
+    tag == "c"
+        || tag.starts_with("c.")
         || tag == "/c"
         || tag.starts_with("v ")
+        || tag.starts_with("v.")
         || tag == "/v"
         || tag.starts_with("lang ")
+        || tag.starts_with("lang.")
         || tag == "/lang"
+        || tag == "ruby"
+        || tag.starts_with("ruby.")
+        || tag == "/ruby"
+        || tag == "rt"
+        || tag.starts_with("rt.")
+        || tag == "/rt"
 }
 
 enum EntityValue {
@@ -1321,5 +1362,61 @@ mod tests {
         let cursor = std::io::Cursor::new(Vec::<u8>::new());
         let err = import_tracks(cursor, &[], MultiTrackMode::MergeSeparateStyles).unwrap_err();
         assert!(matches!(err, ImportError::NoTracksSelected));
+    }
+
+    #[test]
+    fn parse_font_size_handles_non_ascii_utf8_without_panic() {
+        assert_eq!(parse_font_size("日本語"), None);
+        assert_eq!(parse_font_size("€"), None);
+        assert_eq!(parse_font_size("24px"), Some(24));
+        assert_eq!(parse_font_size("24PX"), Some(24));
+        let mut out = String::new();
+        srt_text_to_ass_into(r#"<font size="日本語">Safe</font>"#, &mut out);
+        assert_eq!(out, "Safe");
+    }
+
+    #[test]
+    fn font_stack_overflow_preserves_outer_close_and_br_space_and_webvtt_tags() {
+        // 18 nested <font> tags (> MAX_FONT_STACK = 16) must close cleanly.
+        let mut nested = String::from(r##"<font color="#FF0000">"##);
+        for _ in 0..17 {
+            nested.push_str(r#"<font size="20">"#);
+        }
+        nested.push('X');
+        for _ in 0..18 {
+            nested.push_str("</font>");
+        }
+        let mut out = String::new();
+        srt_text_to_ass_into(&nested, &mut out);
+        assert!(out.starts_with(r"{\c&H0000FF&}"));
+        assert!(out.ends_with(r"{\c&}") || out.ends_with(r"{\c&\fs}"));
+
+        // <br /> with space and WebVTT ruby/voice-class/bare-c tags.
+        srt_text_to_ass_into(
+            "A<br />B <c>hi</c> <v.loud Alice>yo</v> <ruby>漢字<rt>かんじ</rt></ruby>",
+            &mut out,
+        );
+        assert_eq!(out, r"A\NB hi yo 漢字かんじ");
+    }
+
+    #[test]
+    fn find_next_special_swar_matches_scalar_across_alignments_and_utf8() {
+        let samples = [
+            "plain ascii text with no specials at all 0123456789",
+            "Tiếng Việt có dấu và <tag> sau nhiều byte UTF-8",
+            "日本語テスト &amp; {i}italic{/i}\r\nnext",
+            "<<<<<unclosed",
+        ];
+        for s in samples {
+            let bytes = s.as_bytes();
+            for start in 0..=bytes.len() {
+                let swar = find_next_special(bytes, start);
+                let mut scalar = start;
+                while scalar < bytes.len() && !SPECIAL_BYTE_LUT[usize::from(bytes[scalar])] {
+                    scalar += 1;
+                }
+                assert_eq!(swar, scalar, "mismatch at start={start} on {s:?}");
+            }
+        }
     }
 }

@@ -263,10 +263,10 @@ pub fn preview_track<R: Read + Seek>(
     }
 
     // Fall back to sequential cluster scan if Cues were absent or yielded fewer than `limit`.
+    let total_len = ebml.len();
     if !table.all_reached(limit) {
         let scan_start = meta.first_cluster_pos.unwrap_or(meta.segment_data_start);
         let skip_ref = (!visited_clusters.is_empty()).then_some(&visited_clusters);
-        let total_len = ebml.len();
         scan_segment_clusters(
             &mut ebml,
             scan_start,
@@ -276,6 +276,25 @@ pub fn preview_track<R: Read + Seek>(
             &mut table,
             Some(limit),
             skip_ref,
+            cancel,
+            &mut |_, _| {},
+        )?;
+    }
+
+    for seg in &meta.extra_segments {
+        if table.all_reached(limit) {
+            break;
+        }
+        let seg_start = seg.first_cluster_pos.unwrap_or(seg.data_start);
+        scan_segment_clusters(
+            &mut ebml,
+            seg_start,
+            seg.end,
+            seg.timestamp_scale_ns,
+            total_len,
+            &mut table,
+            Some(limit),
+            None,
             cancel,
             &mut |_, _| {},
         )?;
@@ -422,23 +441,23 @@ fn parse_block_group<R: Read + Seek>(
             reader.seek_to(hdr.header_pos)?;
             break;
         }
-        let elem_end = hdr.end_pos().map_or(bg_end, |e| e.min(bg_end));
+        let Some(sz) = hdr.size else {
+            return Err(MkvError::MalformedEbml(format!(
+                "unknown-size child element 0x{:X} inside BlockGroup at offset {}",
+                hdr.id, hdr.header_pos
+            )));
+        };
+        let elem_end = hdr.data_pos.saturating_add(sz).min(bg_end);
         match hdr.id {
             id::BLOCK => {
-                if let Some(sz) = hdr.size {
-                    pending = read_block_in_place(reader, sz, table)?;
-                }
+                pending = read_block_in_place(reader, sz, table)?;
             }
             id::BLOCK_DURATION => {
-                if let Some(sz) = hdr.size {
-                    block_duration_ticks = Some(reader.read_uint(sz)?);
-                }
+                block_duration_ticks = Some(reader.read_uint(sz)?);
             }
             _ => {}
         }
-        if hdr.size.is_some() {
-            reader.seek_to(elem_end)?;
-        }
+        reader.seek_to(elem_end)?;
     }
 
     if let Some(blk) = pending {
@@ -572,10 +591,11 @@ fn push_block_payload(
     let per_frame_dur = duration_ns
         .map(|d| d / frame_count.max(1))
         .or(default_dur_ns);
+    let frame_step = default_dur_ns.or(per_frame_dur);
 
     for (idx, frame) in frames.into_iter().enumerate() {
         let decoded = apply_content_encodings(track_num, frame, encodings)?;
-        let frame_start = match default_dur_ns {
+        let frame_start = match frame_step {
             Some(step) if idx > 0 => start_ns.saturating_add(step.saturating_mul(idx as u128)),
             _ => start_ns,
         };
@@ -782,6 +802,29 @@ fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|c| c.load(Ordering::Relaxed))
 }
 
+/// Fills missing `duration_ns` entries using the next strictly greater packet `start_ns`
+/// in chronological order (handling out-of-order ASS blocks and equal-timestamp packets),
+/// falling back to `FALLBACK_LAST_DURATION_CS` when no later packet exists.
+fn fill_missing_durations(raw_list: &mut [RawSubPacket]) {
+    if !raw_list.iter().any(|p| p.duration_ns.is_none()) {
+        return;
+    }
+    let mut sorted_starts: Vec<u128> = raw_list.iter().map(|p| p.start_ns).collect();
+    sorted_starts.sort_unstable();
+    let fallback_ns = u128::from(FALLBACK_LAST_DURATION_CS) * 10_000_000;
+
+    for pkt in raw_list.iter_mut() {
+        if pkt.duration_ns.is_none() {
+            let next_pos = sorted_starts.partition_point(|&t| t <= pkt.start_ns);
+            if let Some(&next_start) = sorted_starts.get(next_pos) {
+                pkt.duration_ns = Some(next_start - pkt.start_ns);
+            } else {
+                pkt.duration_ns = Some(fallback_ns);
+            }
+        }
+    }
+}
+
 fn build_extracted_scripts(
     mut table: TrackPacketTable,
 ) -> Result<HashMap<u64, ExtractedTrack>, MkvError> {
@@ -807,18 +850,7 @@ fn build_extracted_scripts(
             });
         }
 
-        // Fill missing durations from the next packet's start time (or fallback for the last packet).
-        let len = raw_list.len();
-        for i in 0..len {
-            if raw_list[i].duration_ns.is_none() {
-                if i + 1 < len && raw_list[i + 1].start_ns > raw_list[i].start_ns {
-                    raw_list[i].duration_ns = Some(raw_list[i + 1].start_ns - raw_list[i].start_ns);
-                } else {
-                    raw_list[i].duration_ns =
-                        Some(u128::from(FALLBACK_LAST_DURATION_CS) * 10_000_000);
-                }
-            }
-        }
+        fill_missing_durations(&mut raw_list);
 
         let mut warnings = Vec::new();
         if global_trunc > 0 || trunc > 0 {
@@ -925,15 +957,35 @@ fn build_ass_script(
         let trimmed = line
             .trim_start_matches('\u{FEFF}')
             .trim_end_matches(['\r', '\n', '\0']);
-        let fields: Vec<&str> = trimmed.splitn(9, ',').collect();
+        let mut fields = trimmed.splitn(9, ',');
 
         let start = ns_to_ass_time(pkt.start_ns);
         let end = ns_to_ass_time(pkt.start_ns.saturating_add(pkt.duration_ns.unwrap_or(0)));
 
-        let (read_order, ev) = if fields.len() >= 9 {
+        let (read_order, ev) = if let (
+            Some(f0),
+            Some(f1),
+            Some(f2),
+            Some(f3),
+            Some(f4),
+            Some(f5),
+            Some(f6),
+            Some(f7),
+            Some(f8),
+        ) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) {
             let mut numeric_ok = true;
             let layer = if is_ssa {
-                let f1 = fields[1].trim();
+                let f1 = f1.trim();
                 if let Some(marked) = f1
                     .strip_prefix("Marked=")
                     .or_else(|| f1.strip_prefix("marked="))
@@ -949,7 +1001,7 @@ fn build_ass_script(
                     })
                 }
             } else {
-                fields[1].trim().parse::<i32>().unwrap_or_else(|_| {
+                f1.trim().parse::<i32>().unwrap_or_else(|_| {
                     numeric_ok = false;
                     0
                 })
@@ -960,10 +1012,10 @@ fn build_ass_script(
                     0
                 })
             };
-            let margin_l = num(fields[4]);
-            let margin_r = num(fields[5]);
-            let margin_v = num(fields[6]);
-            let ro = fields[0].trim().parse::<i64>().unwrap_or_else(|_| {
+            let margin_l = num(f4);
+            let margin_r = num(f5);
+            let margin_v = num(f6);
+            let ro = f0.trim().parse::<i64>().unwrap_or_else(|_| {
                 numeric_ok = false;
                 i64::try_from(seq).unwrap_or(0)
             });
@@ -971,17 +1023,19 @@ fn build_ass_script(
                 bad_numbers += 1;
                 first_bad.get_or_insert(seq);
             }
-            let text = fields[8]
-                .replace("\r\n", r"\N")
-                .replace(['\r', '\n'], r"\N");
+            let text = if f8.bytes().any(|b| b == b'\r' || b == b'\n') {
+                f8.replace("\r\n", r"\N").replace(['\r', '\n'], r"\N")
+            } else {
+                f8.to_owned()
+            };
             let mut ev = AssEvent::dialogue(start, end, text);
             ev.set_layer(layer);
-            ev.set_style(fields[2]);
-            ev.set_name(fields[3]);
+            ev.set_style(f2);
+            ev.set_name(f3);
             ev.set_margin_l(margin_l);
             ev.set_margin_r(margin_r);
             ev.set_margin_v(margin_v);
-            ev.set_effect(fields[7]);
+            ev.set_effect(f7);
             (ro, ev)
         } else {
             malformed += 1;
@@ -1038,6 +1092,11 @@ fn build_text_script(packets: Vec<RawSubPacket>, warnings: &mut Vec<String>) -> 
             }
         };
 
+        if s.starts_with('\u{FEFF}') {
+            let trimmed_len = s.trim_start_matches('\u{FEFF}').len();
+            let prefix_len = s.len() - trimmed_len;
+            s.drain(..prefix_len);
+        }
         while s.ends_with(['\r', '\n', '\0']) {
             s.pop();
         }
@@ -1137,5 +1196,42 @@ mod tests {
         let script = build_text_script(packets, &mut warnings);
         assert_eq!(script.events().count(), 1);
         assert_eq!(warnings, vec!["2 empty subtitle block(s) were skipped"]);
+    }
+
+    #[test]
+    fn text_blocks_strip_leading_utf8_bom() {
+        let packets = vec![
+            pkt(0, "\u{FEFF}<i>Hello</i>".as_bytes()),
+            pkt(1000, "\u{FEFF}".as_bytes()),
+        ];
+        let mut warnings = Vec::new();
+        let script = build_text_script(packets, &mut warnings);
+        assert_eq!(script.events().count(), 1);
+        assert_eq!(script.events().next().expect("ev").text(), "<i>Hello</i>");
+        assert_eq!(warnings, vec!["1 empty subtitle block(s) were skipped"]);
+    }
+
+    #[test]
+    fn missing_duration_fill_handles_out_of_order_packets() {
+        let mut packets = vec![
+            RawSubPacket {
+                start_ns: 2_000_000_000,
+                duration_ns: None,
+                payload: b"later".to_vec(),
+            },
+            RawSubPacket {
+                start_ns: 1_000_000_000,
+                duration_ns: None,
+                payload: b"earlier".to_vec(),
+            },
+            RawSubPacket {
+                start_ns: 2_500_000_000,
+                duration_ns: Some(500_000_000),
+                payload: b"third".to_vec(),
+            },
+        ];
+        fill_missing_durations(&mut packets);
+        assert_eq!(packets[0].duration_ns, Some(500_000_000));
+        assert_eq!(packets[1].duration_ns, Some(1_000_000_000));
     }
 }

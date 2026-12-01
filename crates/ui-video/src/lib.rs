@@ -67,8 +67,14 @@ fn prepare_frame_image(
         return Some(std::sync::Arc::clone(image));
     }
     let raw = supplier.frame_rgba(frame)?;
+    let w = usize::try_from(raw.width).ok()?;
+    let h = usize::try_from(raw.height).ok()?;
+    let expected_len = w.checked_mul(h)?.checked_mul(4)?;
+    if w == 0 || h == 0 || raw.rgba.len() != expected_len {
+        return None;
+    }
     Some(std::sync::Arc::new(ColorImage::from_rgba_unmultiplied(
-        [raw.width as usize, raw.height as usize],
+        [w, h],
         raw.rgba,
     )))
 }
@@ -187,6 +193,20 @@ impl VideoPanelState {
     #[must_use]
     pub fn is_approximate(&self) -> bool {
         self.frame_accuracy == FrameAccuracy::Approximate
+    }
+
+    /// Switches the active visual tool, finalizing any in-progress overlay drag with a
+    /// [`VisualOverlayEvent::DragEnd`] for the previous tool so undo transactions never dangle.
+    pub fn set_active_tool(&mut self, tool: ActiveVisualTool) {
+        if self.active_tool == tool {
+            return;
+        }
+        let prev = self.active_tool;
+        self.active_tool = tool;
+        if self.overlay.is_dragging() || self.dragging_vertex.is_some() {
+            self.overlay.end_active_drag(prev);
+            self.dragging_vertex = None;
+        }
     }
 
     /// Creates a video panel state initialized for a `video_w × video_h` stream.
@@ -702,7 +722,8 @@ pub fn show_video_panel(
     let mut action: Option<VideoPanelAction> = None;
     let ppp = ui.ctx().pixels_per_point();
     let frame = pb.current_frame();
-    let total = supplier.total_frames().max(1);
+    let raw_total = supplier.total_frames();
+    let total = raw_total.max(1);
 
     let _ = overlay::handle_visual_tool_hotkeys(ui, state);
     let extra_vclip_h = if matches!(
@@ -777,7 +798,7 @@ pub fn show_video_panel(
                     ppp,
                     tip,
                 ) {
-                    state.active_tool = tool;
+                    state.set_active_tool(tool);
                 }
             }
             {
@@ -824,7 +845,7 @@ pub fn show_video_panel(
                     .on_hover_text("Perspective quad (\\frx/\\fry/\\frz/\\fax/\\fscx/\\fscy/\\org)")
                     .clicked()
                 {
-                    state.active_tool = ActiveVisualTool::Perspective;
+                    state.set_active_tool(ActiveVisualTool::Perspective);
                 }
             }
             if visual_atlas_button(
@@ -1022,12 +1043,14 @@ pub fn show_video_panel(
         Stroke::new(1.0, rgba(palette.text_primary)),
         egui::StrokeKind::Inside,
     );
-    if (seek_resp.clicked() || seek_resp.dragged())
+    let max_valid_frame = raw_total.saturating_sub(1);
+    if raw_total > 0
+        && (seek_resp.clicked() || seek_resp.dragged())
         && let Some(pos) = seek_resp.interact_pointer_pos()
     {
         let frac = ((pos.x - track_rect.left()) / track_rect.width().max(1.0)).clamp(0.0, 1.0);
         #[allow(clippy::cast_sign_loss)]
-        let target = (frac * (max_f as f32)).round() as u32;
+        let target = ((frac * (max_valid_frame as f32)).round() as u32).min(max_valid_frame);
         pb.scrub_to_frame(target);
         action = Some(VideoPanelAction::SeekFrame(target));
     }
@@ -1628,5 +1651,170 @@ mod tests {
                 VideoPanelAction::SetSecondSubVideo(false),
             ]
         );
+    }
+
+    struct BadRgbaSupplier {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        total: u32,
+    }
+    impl VideoFrameSupplier for BadRgbaSupplier {
+        fn total_frames(&self) -> u32 {
+            self.total
+        }
+        fn is_keyframe(&self, _frame: u32) -> bool {
+            true
+        }
+        fn frame_revision(&self, _frame: u32) -> u64 {
+            1
+        }
+        fn frame_rgba(&self, _frame: u32) -> Option<RgbaFrameRef<'_>> {
+            Some(RgbaFrameRef {
+                width: self.width,
+                height: self.height,
+                rgba: &self.rgba,
+            })
+        }
+    }
+
+    #[test]
+    fn prepare_frame_image_rejects_mismatched_rgba_len_without_panicking() {
+        let short = BadRgbaSupplier {
+            width: 64,
+            height: 36,
+            rgba: vec![0u8; 10],
+            total: 1,
+        };
+        assert!(prepare_frame_image(&short, 0).is_none());
+
+        let zero_dim = BadRgbaSupplier {
+            width: 0,
+            height: 36,
+            rgba: Vec::new(),
+            total: 1,
+        };
+        assert!(prepare_frame_image(&zero_dim, 0).is_none());
+
+        let valid = BadRgbaSupplier {
+            width: 4,
+            height: 2,
+            rgba: vec![255u8; 4 * 2 * 4],
+            total: 1,
+        };
+        assert!(prepare_frame_image(&valid, 0).is_some());
+    }
+
+    #[test]
+    fn one_frame_video_seek_clamps_to_zero_without_oob() {
+        let mut state = VideoPanelState::new(320, 180);
+        let sup = BadRgbaSupplier {
+            width: 4,
+            height: 2,
+            rgba: vec![0u8; 4 * 2 * 4],
+            total: 1,
+        };
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut pb = PlaybackController::new(tc, 1, vec![0], PlaybackConfig::default());
+        let pal = theme::palette(ThemeSpec::Light);
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 360.0));
+
+        // Frame 1: lay out seek bar and locate its approximate Y position near bottom.
+        let mut out1 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+                });
+            },
+        );
+        out1.textures_delta.clear();
+
+        // Click on the right side of the seek bar (below canvas_rect).
+        let click_pos = Pos2::new(
+            screen.right() - 20.0,
+            state.last_canvas_rect.bottom() + 10.0,
+        );
+        let mut seen_seek: Option<u32> = None;
+        for pressed in [true, false] {
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            input.events.push(egui::Event::PointerMoved(click_pos));
+            input.events.push(egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    if let Some(VideoPanelAction::SeekFrame(f)) =
+                        show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat)
+                    {
+                        seen_seek = Some(f);
+                    }
+                });
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(pb.current_frame(), 0);
+        if let Some(f) = seen_seek {
+            assert_eq!(f, 0, "1-frame video seek must clamp to 0, got {f}");
+        }
+    }
+
+    #[test]
+    fn visual_hotkeys_ignore_focused_text_field_and_tool_switch_emits_drag_end() {
+        let mut state = VideoPanelState::new(1280, 720);
+        state.active_tool = ActiveVisualTool::Drag;
+        state.overlay.set_drag_active_for_test(true);
+
+        // Switching tool mid-drag must emit DragEnd for the previous tool and clear drag_active.
+        state.set_active_tool(ActiveVisualTool::RotateZ);
+        assert_eq!(state.active_tool, ActiveVisualTool::RotateZ);
+        assert!(!state.overlay.is_dragging());
+        assert_eq!(
+            state.overlay.pending_events,
+            vec![VisualOverlayEvent::DragEnd {
+                tool: ActiveVisualTool::Drag
+            }]
+        );
+
+        // Focused text field must suppress single-letter visual tool hotkeys.
+        let ctx = egui::Context::default();
+        let mut text_buf = String::from("hello");
+        let text_id = egui::Id::unique("focused_text_field");
+        let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let resp = ui.add(egui::TextEdit::singleline(&mut text_buf).id(text_id));
+            resp.request_focus();
+        });
+        out1.textures_delta.clear();
+
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::Key {
+            key: egui::Key::F,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let mut hotkey_fired = false;
+        let mut out2 = ctx.run_ui(input, |ui| {
+            let _ = ui.add(egui::TextEdit::singleline(&mut text_buf).id(text_id));
+            hotkey_fired = overlay::handle_visual_tool_hotkeys(ui, &mut state);
+        });
+        out2.textures_delta.clear();
+        assert!(
+            !hotkey_fired,
+            "hotkey must not fire while text field is focused"
+        );
+        assert_eq!(state.active_tool, ActiveVisualTool::RotateZ);
     }
 }

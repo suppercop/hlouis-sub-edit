@@ -1,5 +1,5 @@
 use ass_core::{AssEvent, AssTime};
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use karaoke_timing::KaraokeTimingController;
 use std::fmt::Write as _;
 use std::hint::black_box;
@@ -61,5 +61,25 @@ fn bench_karaoke_timing(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_karaoke_timing);
+fn bench_karaoke_timing_no_clone(c: &mut Criterion) {
+    let ev = build_200_syllable_event();
+    let ctrl = KaraokeTimingController::from_event(0, &ev);
+
+    c.bench_function(
+        "karaoke_timing_split_and_join_200_syllables_no_clone",
+        |b| {
+            b.iter_batched(
+                || ctrl.clone(),
+                |mut c| {
+                    let _ = c.split_at(100, 1);
+                    let _ = c.join_range(100, 101);
+                    black_box(c.syllable_count());
+                },
+                BatchSize::SmallInput,
+            );
+        },
+    );
+}
+
+criterion_group!(benches, bench_karaoke_timing, bench_karaoke_timing_no_clone);
 criterion_main!(benches);

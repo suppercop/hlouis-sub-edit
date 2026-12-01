@@ -196,7 +196,14 @@ impl SpectrumGpuResources {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         tile: &GpuSpectrumTile,
-    ) -> &wgpu::TextureView {
+    ) -> Option<&wgpu::TextureView> {
+        let required_bytes = tile
+            .cols
+            .checked_mul(tile.bins)
+            .and_then(|n| n.checked_mul(2))?;
+        if tile.cols == 0 || tile.bins == 0 || tile.rg8.len() < required_bytes {
+            return None;
+        }
         let needs_upload = self
             .tile_textures
             .get(&tile.key)
@@ -205,10 +212,12 @@ impl SpectrumGpuResources {
             if self.tile_textures.len() >= 64 {
                 self.tile_textures.clear();
             }
-            #[allow(clippy::cast_possible_truncation)]
-            let w = tile.cols.max(1) as u32;
-            #[allow(clippy::cast_possible_truncation)]
-            let h = tile.bins.max(1) as u32;
+            let Ok(w) = u32::try_from(tile.cols) else {
+                return None;
+            };
+            let Ok(h) = u32::try_from(tile.bins) else {
+                return None;
+            };
             let tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("hlouis_spectrum_tile"),
                 size: wgpu::Extent3d {
@@ -230,7 +239,7 @@ impl SpectrumGpuResources {
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                &tile.rg8,
+                &tile.rg8[..required_bytes],
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(w * 2),
@@ -252,7 +261,7 @@ impl SpectrumGpuResources {
                 },
             );
         }
-        &self.tile_textures[&tile.key].view
+        self.tile_textures.get(&tile.key).map(|c| &c.view)
     }
 }
 
@@ -299,6 +308,15 @@ impl CallbackTrait for SpectrumGpuCallback {
 
         res.prepared.clear();
         for d in &self.draws {
+            if !d.x0_frac.is_finite() || !d.x1_frac.is_finite() {
+                continue;
+            }
+            if res.ensure_tile(device, queue, &d.tile).is_none() {
+                continue;
+            }
+            let Some(tile_view) = res.tile_textures.get(&d.tile.key).map(|c| &c.view) else {
+                continue;
+            };
             let uniform_bytes = d.uniforms.to_le_bytes();
             let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("hlouis_spectrum_uniforms"),
@@ -307,8 +325,6 @@ impl CallbackTrait for SpectrumGpuCallback {
                 mapped_at_creation: false,
             });
             queue.write_buffer(&uniform_buf, 0, &uniform_bytes);
-            let _ = res.ensure_tile(device, queue, &d.tile);
-            let tile_view = &res.tile_textures[&d.tile.key].view;
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("hlouis_spectrum_bg"),
                 layout: &res.bind_group_layout,
@@ -367,12 +383,15 @@ impl CallbackTrait for SpectrumGpuCallback {
         }
         render_pass.set_pipeline(&res.pipeline);
         for d in &res.prepared {
+            if !d.x0_frac.is_finite() || !d.x1_frac.is_finite() {
+                continue;
+            }
             let raw_x0 = vp.left_px as f32 + d.x0_frac.clamp(0.0, 1.0) * vp.width_px as f32;
             let raw_x1 = vp.left_px as f32 + d.x1_frac.clamp(0.0, 1.0) * vp.width_px as f32;
             let x0 = raw_x0.clamp(vp_left, vp_right);
             let x1 = raw_x1.clamp(x0, vp_right);
             let w = (x1 - x0).min(vp_right - x0);
-            if w < 1.0 {
+            if !w.is_finite() || w < 1.0 {
                 continue;
             }
             render_pass.set_viewport(x0, vp_top, w, vp_h, 0.0, 1.0);
