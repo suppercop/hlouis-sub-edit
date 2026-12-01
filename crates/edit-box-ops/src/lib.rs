@@ -668,6 +668,28 @@ pub fn set_alpha(
     Ok(set_tag(text, selection, tag, val))
 }
 
+/// SWAR check for whether `slice` contains `\\an` (conservative duplicate-tag guard).
+#[inline]
+fn has_an_tag(slice: &[u8]) -> bool {
+    let len = slice.len();
+    if len < 3 {
+        return false;
+    }
+    let mut pos = 0usize;
+    let limit = len - 2;
+    while pos < limit {
+        let Some(rel) = find_byte(&slice[pos..limit], b'\\') else {
+            return false;
+        };
+        let idx = pos + rel;
+        if slice[idx + 1] == b'a' && slice[idx + 2] == b'n' {
+            return true;
+        }
+        pos = idx + 1;
+    }
+    false
+}
+
 /// Sets line alignment `\an1..=9` in the leading override block (matching libass/Aegisub, where
 /// `\an` is line-global and always placed in the first block at byte 0).
 ///
@@ -698,17 +720,32 @@ pub fn set_alignment(
 
     let bytes = text.as_bytes();
     let (new_text, delta, insert_pos) = if bytes.first() == Some(&b'{')
-        && let Some(rel_close) = bytes[1..].iter().position(|&b| b == b'}')
+        && let Some(rel_close) = find_byte(&bytes[1..], b'}')
     {
         let close_idx = 1 + rel_close;
+        // Fast path: leading block already starts with the exact `\an<N>` followed by `\` or `}`,
+        // and no duplicate `\an` appears later in the block.
+        if close_idx >= 5
+            && &bytes[1..5] == tag_bytes
+            && (close_idx == 5 || bytes[5] == b'\\')
+            && !has_an_tag(&bytes[5..close_idx])
+        {
+            return Ok(TextEditResult {
+                text: text.to_owned(),
+                selection: sel,
+            });
+        }
         // Single pass over the leading override block to locate any existing `\an` tag(s).
         let mut first_span: Option<(usize, usize)> = None;
         let mut has_duplicate = false;
         let mut i = 1usize;
         while i < close_idx {
             if bytes[i] != b'\\' {
-                i += 1;
-                continue;
+                if let Some(rel) = find_byte(&bytes[i..close_idx], b'\\') {
+                    i += rel;
+                } else {
+                    break;
+                }
             }
             let start = i;
             let mut j = i + 1;
@@ -728,7 +765,7 @@ pub fn set_alignment(
             if raw.starts_with(b"an") && (raw.len() == 2 || !raw[2].is_ascii_alphabetic()) {
                 if first_span.is_none() {
                     first_span = Some((start, j));
-                    if !bytes[j..close_idx].windows(3).any(|w| w == b"\\an") {
+                    if !has_an_tag(&bytes[j..close_idx]) {
                         break;
                     }
                 } else {
@@ -753,16 +790,18 @@ pub fn set_alignment(
             (out, d, 1usize)
         } else if let Some((s, e)) = first_span {
             if &bytes[s..e] == tag_bytes {
-                (text.to_owned(), 0isize, 1usize)
-            } else {
-                let old_len = e - s;
-                let mut out = String::with_capacity(text.len() - old_len + 4);
-                out.push_str(&text[..s]);
-                out.push_str(tag_str);
-                out.push_str(&text[e..]);
-                let d = 4isize - old_len.cast_signed();
-                (out, d, s)
+                return Ok(TextEditResult {
+                    text: text.to_owned(),
+                    selection: sel,
+                });
             }
+            let old_len = e - s;
+            let mut out = String::with_capacity(text.len() - old_len + 4);
+            out.push_str(&text[..s]);
+            out.push_str(tag_str);
+            out.push_str(&text[e..]);
+            let d = 4isize - old_len.cast_signed();
+            (out, d, s)
         } else {
             let mut out = String::with_capacity(text.len() + 4);
             out.push_str(&text[..close_idx]);
@@ -953,6 +992,7 @@ pub fn active_line_metrics(event: &AssEvent, options: CpsOptions) -> LineMetrics
 }
 
 /// Safe SWAR (8-byte parallel) byte search.
+#[inline]
 fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
     let splat = u64::from_ne_bytes([needle; 8]);
     let mut offset = 0usize;
@@ -978,21 +1018,13 @@ fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
     None
 }
 
-/// Single-pass SWAR pre-check: returns `true` if `slice` contains any `\` immediately followed by
-/// `r` or by `tag_byte` (not followed by an ASCII letter). If `false`, no override block inside
-/// `slice` can possibly modify the boolean state of `tag_byte`.
+/// Single-pass 16-byte SWAR pre-check: returns `true` if `slice` contains any `\` immediately
+/// followed by `r` or by `tag_byte` (not followed by an ASCII letter). If `false`, no override
+/// block inside `slice` can possibly modify the boolean state of `tag_byte`.
+#[inline]
 fn has_relevant_binary_tag(slice: &[u8], tag_byte: u8) -> bool {
-    let len = slice.len();
-    if len < 2 {
-        return false;
-    }
-    let splat = u64::from_ne_bytes([b'\\'; 8]);
-    let (chunks, rem) = slice[..len - 1].as_chunks::<8>();
-    let mut offset = 0usize;
-    for chunk in chunks {
-        let word = u64::from_ne_bytes(*chunk);
-        let x = word ^ splat;
-        let mut mask = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+    #[inline]
+    fn check_mask(slice: &[u8], len: usize, offset: usize, mut mask: u64, tag_byte: u8) -> bool {
         while mask != 0 {
             #[cfg(target_endian = "little")]
             let idx = {
@@ -1014,9 +1046,39 @@ fn has_relevant_binary_tag(slice: &[u8], tag_byte: u8) -> bool {
                 return true;
             }
         }
-        offset += 8;
+        false
     }
-    for (j, &b) in rem.iter().enumerate() {
+
+    let len = slice.len();
+    if len < 2 {
+        return false;
+    }
+    let splat = u64::from_ne_bytes([b'\\'; 8]);
+    let scan = &slice[..len - 1];
+    let (chunks16, rem16) = scan.as_chunks::<16>();
+    let mut offset = 0usize;
+    for chunk in chunks16 {
+        let w0 = u64::from_ne_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let w1 = u64::from_ne_bytes([
+            chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
+        ]);
+        let x0 = w0 ^ splat;
+        let x1 = w1 ^ splat;
+        let m0 = x0.wrapping_sub(0x0101_0101_0101_0101) & !x0 & 0x8080_8080_8080_8080;
+        let m1 = x1.wrapping_sub(0x0101_0101_0101_0101) & !x1 & 0x8080_8080_8080_8080;
+        if (m0 | m1) != 0 {
+            if m0 != 0 && check_mask(slice, len, offset, m0, tag_byte) {
+                return true;
+            }
+            if m1 != 0 && check_mask(slice, len, offset + 8, m1, tag_byte) {
+                return true;
+            }
+        }
+        offset += 16;
+    }
+    for (j, &b) in rem16.iter().enumerate() {
         if b == b'\\' {
             let bs = offset + j;
             let next = slice[bs + 1];

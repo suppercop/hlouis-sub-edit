@@ -77,10 +77,13 @@ pub struct MatchedFace {
     pub file: Option<(PathBuf, u32)>,
 }
 
-/// Glyph coverage of one font: a bitmap for the BMP plus sorted, coalesced inclusive ranges above it.
+/// Glyph coverage of one font: a bitmap for the BMP (pre-OR'd with ignorable BMP glyphs so hot
+/// missing-glyph scans need only a single bit test) plus sorted, coalesced inclusive astral ranges.
 #[derive(Debug)]
 struct Coverage {
+    #[cfg(test)]
     bmp: Box<[u64; 1024]>,
+    effective_bmp: Box<[u64; 1024]>,
     astral: Vec<(u32, u32)>,
 }
 
@@ -100,16 +103,40 @@ fn fill_bmp_range(bmp: &mut [u64; 1024], first: u32, last: u32) {
     }
 }
 
+/// Pre-computed BMP bitmap of all characters for which [`is_ignorable_glyph`] is `true`.
+/// Every Unicode `White_Space` and explicit formatting codepoint in `is_ignorable_glyph` lies in
+/// the BMP (`<= U+FFFF`), so OR-ing this table into `effective_bmp` eliminates per-glyph
+/// `char::is_whitespace()` lookups from the missing-glyph hot loop.
+fn ignorable_bmp() -> &'static [u64; 1024] {
+    static TABLE: OnceLock<[u64; 1024]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut bits = [0u64; 1024];
+        for cp in 0u32..=0xFFFF {
+            if let Some(ch) = char::from_u32(cp)
+                && is_ignorable_glyph(ch)
+            {
+                bits[(cp >> 6) as usize] |= 1u64 << (cp & 63);
+            }
+        }
+        bits
+    })
+}
+
 impl Coverage {
     fn from_ranges(ranges: &[(u32, u32)]) -> Self {
+        #[cfg(test)]
         let mut bmp = Box::new([0u64; 1024]);
+        let mut effective_bmp = Box::new(*ignorable_bmp());
         let mut astral = Vec::new();
         for &(first, last) in ranges {
             if first > last {
                 continue;
             }
             if first <= 0xFFFF {
-                fill_bmp_range(&mut bmp, first, last.min(0xFFFF));
+                let bmp_last = last.min(0xFFFF);
+                #[cfg(test)]
+                fill_bmp_range(&mut bmp, first, bmp_last);
+                fill_bmp_range(&mut effective_bmp, first, bmp_last);
             }
             if last > 0xFFFF {
                 astral.push((first.max(0x1_0000), last));
@@ -133,7 +160,12 @@ impl Coverage {
             }
             astral.truncate(write + 1);
         }
-        Self { bmp, astral }
+        Self {
+            #[cfg(test)]
+            bmp,
+            effective_bmp,
+            astral,
+        }
     }
 
     #[inline]
@@ -215,6 +247,53 @@ struct Resolved {
     file: Option<(String, u32)>,
     /// `None` if the cmap could not be read; glyphs are then probed with `HasCharacter`.
     coverage: Option<Arc<Coverage>>,
+}
+
+/// Scans `glyphs` against a resolved face's cached coverage bitmap (or falls back to
+/// `HasCharacter` if the cmap was unavailable).
+#[inline]
+fn missing_glyphs_for_resolved(r: &Resolved, glyphs: &BTreeSet<char>) -> Vec<char> {
+    let Some(cov) = r.coverage.as_deref() else {
+        return glyphs
+            .iter()
+            .copied()
+            .filter(|&ch| !is_ignorable_glyph(ch) && !r.font.has_character(ch))
+            .collect();
+    };
+    let bmp = &*cov.effective_bmp;
+    let astral = &cov.astral;
+    let mut missing = Vec::new();
+    let has_astral = glyphs.last().is_some_and(|&ch| u32::from(ch) > 0xFFFF);
+    if has_astral {
+        for &ch in glyphs.range(..='\u{FFFF}') {
+            let c = u32::from(ch);
+            if (bmp[(c >> 6) as usize] & (1u64 << (c & 63))) == 0 {
+                missing.push(ch);
+            }
+        }
+        if astral.is_empty() {
+            missing.extend(glyphs.range('\u{10000}'..).copied());
+        } else {
+            let mut astral_idx = 0usize;
+            for &ch in glyphs.range('\u{10000}'..) {
+                let c = u32::from(ch);
+                while astral_idx < astral.len() && astral[astral_idx].1 < c {
+                    astral_idx += 1;
+                }
+                if !(astral_idx < astral.len() && astral[astral_idx].0 <= c) {
+                    missing.push(ch);
+                }
+            }
+        }
+    } else {
+        for &ch in glyphs {
+            let c = u32::from(ch);
+            if (bmp[(c >> 6) as usize] & (1u64 << (c & 63))) == 0 {
+                missing.push(ch);
+            }
+        }
+    }
+    missing
 }
 
 /// [`FontProvider`] backed by DirectWrite.
@@ -447,6 +526,9 @@ fn find_in(c: &ffi::Collection, family: &str, weight: u16, slant: Slant) -> Opti
 
 impl FontProvider for DWriteFontProvider {
     fn has_font(&self, spec: &FontSpec) -> bool {
+        if let Some(entry) = self.resolved.borrow().get(spec) {
+            return entry.is_some();
+        }
         self.ensure_resolved(spec);
         self.resolved
             .borrow()
@@ -455,37 +537,21 @@ impl FontProvider for DWriteFontProvider {
     }
 
     fn missing_glyphs(&self, spec: &FontSpec, glyphs: &BTreeSet<char>) -> Vec<char> {
+        if glyphs.is_empty() {
+            return Vec::new();
+        }
+        if let Some(entry) = self.resolved.borrow().get(spec) {
+            return match entry {
+                Some(r) => missing_glyphs_for_resolved(r, glyphs),
+                None => glyphs.iter().copied().collect(),
+            };
+        }
         self.ensure_resolved(spec);
         let map = self.resolved.borrow();
-        let Some(Some(r)) = map.get(spec) else {
-            return glyphs.iter().copied().collect();
-        };
-        let Some(cov) = r.coverage.as_deref() else {
-            return glyphs
-                .iter()
-                .copied()
-                .filter(|&ch| !is_ignorable_glyph(ch) && !r.font.has_character(ch))
-                .collect();
-        };
-        let bmp = &*cov.bmp;
-        let astral = &cov.astral;
-        let mut astral_idx = 0usize;
-        let mut missing = Vec::new();
-        for &ch in glyphs {
-            let c = u32::from(ch);
-            let covered = if c <= 0xFFFF {
-                (bmp[(c >> 6) as usize] & (1u64 << (c & 63))) != 0
-            } else {
-                while astral_idx < astral.len() && astral[astral_idx].1 < c {
-                    astral_idx += 1;
-                }
-                astral_idx < astral.len() && astral[astral_idx].0 <= c
-            };
-            if !covered && !is_ignorable_glyph(ch) {
-                missing.push(ch);
-            }
+        match map.get(spec) {
+            Some(Some(r)) => missing_glyphs_for_resolved(r, glyphs),
+            _ => glyphs.iter().copied().collect(),
         }
-        missing
     }
 }
 
@@ -530,6 +596,15 @@ mod tests {
         assert!(is_ignorable_glyph('\u{00AD}')); // soft hyphen
         assert!(is_ignorable_glyph('\u{FE0F}')); // variation selector
         assert!(!is_ignorable_glyph('A'));
+    }
+
+    #[test]
+    fn no_astral_codepoints_are_ignorable() {
+        for cp in 0x1_0000u32..=0x10_FFFF {
+            if let Some(ch) = char::from_u32(cp) {
+                assert!(!is_ignorable_glyph(ch), "astral U+{cp:X} was ignorable");
+            }
+        }
     }
 
     #[test]

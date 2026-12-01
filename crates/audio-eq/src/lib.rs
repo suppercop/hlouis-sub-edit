@@ -321,9 +321,18 @@ fn soft_limit(x: f32) -> f32 {
     }
 }
 
+/// Cached single-byte processing state for zero-overhead flat/disabled bypass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BypassMode {
+    Bypass,
+    Active,
+}
+
 /// Real-time 10-band graphic equalizer for playback output.
 #[derive(Debug, Clone)]
 pub struct GraphicEq {
+    /// Cached `!enabled || (all_target_zero && ramp_remaining == 0)` for a single-branch bypass.
+    mode: BypassMode,
     enabled: bool,
     auto_headroom: bool,
     sample_rate: u32,
@@ -361,6 +370,7 @@ impl GraphicEq {
         let sr = sample_rate.max(1);
         let ch = max_channels.max(DEFAULT_MAX_CHANNELS);
         Self {
+            mode: BypassMode::Bypass,
             enabled: false,
             auto_headroom: true,
             sample_rate: sr,
@@ -377,6 +387,15 @@ impl GraphicEq {
             all_target_zero: true,
             states: vec![BiquadState::default(); BAND_COUNT * ch],
         }
+    }
+
+    #[inline]
+    const fn sync_bypass(&mut self) {
+        self.mode = if !self.enabled || (self.all_target_zero && self.ramp_remaining == 0) {
+            BypassMode::Bypass
+        } else {
+            BypassMode::Active
+        };
     }
 
     /// Pre-allocates filter states for `channels` and updates coefficients for `sample_rate` Hz
@@ -421,6 +440,7 @@ impl GraphicEq {
             } else if !self.all_target_zero {
                 self.schedule_ramp();
             }
+            self.sync_bypass();
         }
     }
 
@@ -514,7 +534,7 @@ impl GraphicEq {
     #[inline]
     #[must_use]
     pub const fn is_bit_identical_bypass(&self) -> bool {
-        !self.enabled || (self.all_target_zero && self.ramp_remaining == 0)
+        matches!(self.mode, BypassMode::Bypass)
     }
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -539,6 +559,7 @@ impl GraphicEq {
         self.target_pre_gain_lin = db_to_linear(self.pre_gain_db());
         self.step_pre_gain_lin = (self.target_pre_gain_lin - self.cur_pre_gain_lin) * inv_steps;
         self.ramp_remaining = ramp_frames;
+        self.sync_bypass();
     }
 
     fn recompute_immediate(&mut self) {
@@ -558,6 +579,7 @@ impl GraphicEq {
         if self.all_target_zero {
             self.reset_states();
         }
+        self.sync_bypass();
     }
 
     /// Steady-state zero-ramp stereo fast path: fuses pairs of active bands per memory pass
@@ -803,6 +825,7 @@ impl GraphicEq {
                     for band in 0..BAND_COUNT {
                         self.active_band[band] = self.target_coeffs[band] != BiquadCoeffs::UNITY;
                     }
+                    self.sync_bypass();
                 } else {
                     self.cur_pre_gain_lin += self.step_pre_gain_lin;
                     for band in 0..BAND_COUNT {
@@ -835,23 +858,17 @@ impl GraphicEq {
             self.reset_states();
         }
     }
-}
 
-impl AudioEqProcessor for GraphicEq {
-    fn process(&mut self, samples: &mut [f32], channels: usize, sample_rate: u32) {
+    #[inline(never)]
+    fn process_active(&mut self, samples: &mut [f32], channels: usize, sample_rate: u32) {
         if channels == 0 || sample_rate == 0 || samples.len() < channels {
-            return;
-        }
-
-        // Exact bit-identical bypass when disabled or settled at all-0.0 dB.
-        if self.is_bit_identical_bypass() {
             return;
         }
 
         if sample_rate != self.sample_rate {
             self.sample_rate = sample_rate;
             self.recompute_immediate();
-            if self.is_bit_identical_bypass() {
+            if matches!(self.mode, BypassMode::Bypass) {
                 return;
             }
         }
@@ -871,6 +888,16 @@ impl AudioEqProcessor for GraphicEq {
         } else {
             self.process_steady_generic(samples, channels, frames);
         }
+    }
+}
+
+impl AudioEqProcessor for GraphicEq {
+    #[inline]
+    fn process(&mut self, samples: &mut [f32], channels: usize, sample_rate: u32) {
+        if matches!(self.mode, BypassMode::Bypass) {
+            return;
+        }
+        self.process_active(samples, channels, sample_rate);
     }
 }
 

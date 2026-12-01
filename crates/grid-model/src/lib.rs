@@ -148,6 +148,8 @@ pub struct OverlapIndex {
     prefix_max_end: Vec<u32>,
     overlaps: Vec<u8>,
     scratch_affected: Vec<(usize, usize)>,
+    /// `true` iff every active (`!is_comment && end_cs > start_cs`) row has non-decreasing `start_cs`.
+    active_starts_sorted: bool,
 }
 
 impl OverlapIndex {
@@ -200,6 +202,7 @@ impl OverlapIndex {
                 }
             }
         }
+        self.active_starts_sorted = sorted;
 
         if !sorted {
             self.sorted_starts.sort_unstable();
@@ -312,8 +315,10 @@ impl OverlapIndex {
                 let target = if p > op { p - 1 } else { p };
                 if target > op {
                     self.sorted_starts[op..=target].rotate_left(1);
+                    self.active_starts_sorted = false;
                 } else if target < op {
                     self.sorted_starts[target..=op].rotate_right(1);
+                    self.active_starts_sorted = false;
                 }
                 self.sorted_starts[target] = new_packed;
                 Some(target)
@@ -327,6 +332,7 @@ impl OverlapIndex {
                 let pos = self.sorted_starts.partition_point(|&x| x < new_packed);
                 self.sorted_starts.insert(pos, new_packed);
                 self.prefix_max_end.insert(pos, 0);
+                self.active_starts_sorted = false;
                 Some(pos)
             }
             (None, false) => None,
@@ -596,6 +602,7 @@ impl GridModel {
     /// Switches the active line filter (`All` / `Dialogue` / `Karaoke`) in O(1) when no folds or
     /// quick-filter are active, keeping the active line visible (or snapping to the nearest
     /// visible row).
+    #[inline]
     pub fn set_line_filter(&mut self, filter: LineFilter) {
         if self.line_filter == filter {
             return;
@@ -609,6 +616,76 @@ impl GridModel {
     }
 
     fn ensure_active_row_visible(&mut self) {
+        if !self.has_visible_subset {
+            if self.active_row.is_none() && self.row_count() > 0 {
+                self.click(0);
+            }
+            return;
+        }
+        // Fast path when only `line_filter` is active (no folds or quick-filter mask):
+        // O(1) class check + bounded outward scan around `active_row` before any binary search.
+        if self.visible_map.is_none()
+            && self.line_filter != LineFilter::All
+            && self.line_class.len() == self.row_count()
+        {
+            let lf = self.line_filter;
+            let Some(vis) = self.line_class.rows_for_filter(lf) else {
+                return;
+            };
+            if vis.is_empty() {
+                self.clear_selection();
+                self.active_row = None;
+                self.anchor_row = None;
+                return;
+            }
+            if let Some(active) = self.active_row {
+                let classes = self.line_class.classes();
+                if active < classes.len() && classes[active].matches_filter(lf) {
+                    if self.selected_count > 1 {
+                        self.prune_hidden_selections();
+                    }
+                    return;
+                }
+                // Check `active - d` before `active + d` for d = 1..=16, preserving exact
+                // `active - prev <= next - active` tie-breaking with L1 locality.
+                let n = classes.len();
+                for d in 1..=16usize {
+                    if active >= d && classes[active - d].matches_filter(lf) {
+                        self.click(active - d);
+                        return;
+                    }
+                    if active + d < n && classes[active + d].matches_filter(lf) {
+                        self.click(active + d);
+                        return;
+                    }
+                }
+                let pos = vis.partition_point(|&r| r < active);
+                let nearest = if pos == 0 {
+                    vis[0]
+                } else if pos >= vis.len() {
+                    vis[vis.len() - 1]
+                } else {
+                    let prev = vis[pos - 1];
+                    let next = vis[pos];
+                    if active - prev <= next - active {
+                        prev
+                    } else {
+                        next
+                    }
+                };
+                self.click(nearest);
+            } else {
+                let first = vis[0];
+                self.click(first);
+            }
+            return;
+        }
+        self.ensure_active_row_visible_slow();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn ensure_active_row_visible_slow(&mut self) {
         let Some(vis) = self.visible_slice() else {
             if self.active_row.is_none() && self.row_count() > 0 {
                 self.click(0);
@@ -623,28 +700,29 @@ impl GridModel {
         }
 
         if let Some(active) = self.active_row {
-            let active_visible = vis.binary_search(&active).is_ok();
-            if active_visible {
-                if self.selected_count > 1 {
-                    self.prune_hidden_selections();
+            match vis.binary_search(&active) {
+                Ok(_) => {
+                    if self.selected_count > 1 {
+                        self.prune_hidden_selections();
+                    }
                 }
-                return;
+                Err(pos) => {
+                    let nearest = if pos == 0 {
+                        vis[0]
+                    } else if pos >= vis.len() {
+                        vis[vis.len() - 1]
+                    } else {
+                        let prev = vis[pos - 1];
+                        let next = vis[pos];
+                        if active - prev <= next - active {
+                            prev
+                        } else {
+                            next
+                        }
+                    };
+                    self.click(nearest);
+                }
             }
-            let pos = vis.partition_point(|&r| r < active);
-            let nearest = if pos == 0 {
-                vis[0]
-            } else if pos >= vis.len() {
-                vis[vis.len() - 1]
-            } else {
-                let prev = vis[pos - 1];
-                let next = vis[pos];
-                if active - prev <= next - active {
-                    prev
-                } else {
-                    next
-                }
-            };
-            self.click(nearest);
         } else {
             let first = vis[0];
             self.click(first);
@@ -1412,12 +1490,153 @@ impl GridModel {
         video_time_cs: Option<u32>,
         out: &mut Vec<RowFlags>,
     ) {
-        out.clear();
-        let n = self.visible_row_count();
-        let rh = font.row_height().max(1.0);
-        if n == 0 || !viewport_height.is_finite() || viewport_height <= 0.0 {
+        if self.has_visible_subset {
+            self.visible_rows_filtered(viewport_height, font, video_time_cs, out);
             return;
         }
+        let n = self.row_count();
+        if n == 0 || !(viewport_height > 0.0 && viewport_height < f32::INFINITY) {
+            out.clear();
+            return;
+        }
+        let rh = font.row_height().max(1.0);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let first = (self.scroll_y.max(0.0) / rh).floor() as usize;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let count = (viewport_height / rh).ceil() as usize + 1;
+        let start = first.min(n);
+        let end = first.saturating_add(count).min(n);
+        if start >= end {
+            out.clear();
+            return;
+        }
+
+        let len = end - start;
+        if out.len() != len {
+            out.resize(len, RowFlags::default());
+        }
+        let dst = &mut out[..len];
+        let rows = &self.overlap.rows[start..end];
+        let overlaps = &self.overlap.overlaps[start..end];
+
+        if let Some(vt) = video_time_cs {
+            if self.overlap.active_starts_sorted {
+                let mut i = 0usize;
+                while i < len {
+                    let rt = rows[i];
+                    if !rt.is_comment && rt.end_cs > rt.start_cs {
+                        if rt.start_cs > vt {
+                            break;
+                        }
+                        dst[i] = RowFlags {
+                            row_index: start + i,
+                            is_comment: false,
+                            is_selected: false,
+                            is_active: false,
+                            is_overlapping: overlaps[i] != 0,
+                            is_visible_on_video_frame: vt < rt.end_cs,
+                        };
+                    } else {
+                        dst[i] = RowFlags {
+                            row_index: start + i,
+                            is_comment: rt.is_comment,
+                            is_selected: false,
+                            is_active: false,
+                            is_overlapping: overlaps[i] != 0,
+                            is_visible_on_video_frame: false,
+                        };
+                    }
+                    i += 1;
+                }
+                while i < len {
+                    dst[i] = RowFlags {
+                        row_index: start + i,
+                        is_comment: rows[i].is_comment,
+                        is_selected: false,
+                        is_active: false,
+                        is_overlapping: overlaps[i] != 0,
+                        is_visible_on_video_frame: false,
+                    };
+                    i += 1;
+                }
+            } else {
+                for i in 0..len {
+                    let rt = rows[i];
+                    dst[i] = RowFlags {
+                        row_index: start + i,
+                        is_comment: rt.is_comment,
+                        is_selected: false,
+                        is_active: false,
+                        is_overlapping: overlaps[i] != 0,
+                        is_visible_on_video_frame: !rt.is_comment
+                            && vt >= rt.start_cs
+                            && vt < rt.end_cs,
+                    };
+                }
+            }
+        } else {
+            for i in 0..len {
+                dst[i] = RowFlags {
+                    row_index: start + i,
+                    is_comment: rows[i].is_comment,
+                    is_selected: false,
+                    is_active: false,
+                    is_overlapping: overlaps[i] != 0,
+                    is_visible_on_video_frame: false,
+                };
+            }
+        }
+
+        let active_idx = self.active_row.unwrap_or(usize::MAX);
+        if self.selected_count == 0 {
+            if active_idx >= start && active_idx < end {
+                dst[active_idx - start].is_active = true;
+            }
+        } else if self.selected_count == 1
+            && active_idx != usize::MAX
+            && self.is_selected(active_idx)
+        {
+            if active_idx >= start && active_idx < end {
+                let slot = &mut dst[active_idx - start];
+                slot.is_active = true;
+                slot.is_selected = true;
+            }
+        } else {
+            self.patch_multi_selection(start, active_idx, dst);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn patch_multi_selection(&self, start: usize, active_idx: usize, dst: &mut [RowFlags]) {
+        let sel_bits = &self.selected_bits;
+        for (offset, slot) in dst.iter_mut().enumerate() {
+            let row = start + offset;
+            slot.is_selected = (sel_bits[row >> 6] & (1u64 << (row & 63))) != 0;
+        }
+        if active_idx >= start && active_idx - start < dst.len() {
+            dst[active_idx - start].is_active = true;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn visible_rows_filtered(
+        &self,
+        viewport_height: f32,
+        font: &dyn FontMetrics,
+        video_time_cs: Option<u32>,
+        out: &mut Vec<RowFlags>,
+    ) {
+        out.clear();
+        let Some(map) = self.visible_slice_filtered() else {
+            return;
+        };
+        let n = map.len();
+        if n == 0 || !(viewport_height > 0.0 && viewport_height < f32::INFINITY) {
+            return;
+        }
+        let rh = font.row_height().max(1.0);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let first = (self.scroll_y.max(0.0) / rh).floor() as usize;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -1427,138 +1646,21 @@ impl GridModel {
         if start >= end {
             return;
         }
-
         let has_sel = self.selected_count > 0;
         let active_idx = self.active_row.unwrap_or(usize::MAX);
-
-        if let Some(map) = self.visible_slice() {
-            out.extend(map[start..end].iter().map(|&row| {
-                let rt = self.overlap.row_timing(row);
-                let on_frame = video_time_cs
-                    .is_some_and(|vt| !rt.is_comment && vt >= rt.start_cs && vt < rt.end_cs);
-                RowFlags {
-                    row_index: row,
-                    is_comment: rt.is_comment,
-                    is_selected: has_sel && self.is_selected(row),
-                    is_active: row == active_idx,
-                    is_overlapping: self.overlap.is_overlapping(row),
-                    is_visible_on_video_frame: on_frame,
-                }
-            }));
-            return;
-        }
-
-        let rows = &self.overlap.rows[start..end];
-        let overlaps = &self.overlap.overlaps[start..end];
-        let single_active_sel =
-            self.selected_count == 1 && active_idx != usize::MAX && self.is_selected(active_idx);
-
-        if let Some(vt) = video_time_cs {
-            if !has_sel {
-                out.extend(rows.iter().zip(overlaps.iter()).enumerate().map(
-                    |(offset, (&rt, &ov))| {
-                        let row = start + offset;
-                        RowFlags {
-                            row_index: row,
-                            is_comment: rt.is_comment,
-                            is_selected: false,
-                            is_active: row == active_idx,
-                            is_overlapping: ov != 0,
-                            is_visible_on_video_frame: !rt.is_comment
-                                && vt >= rt.start_cs
-                                && vt < rt.end_cs,
-                        }
-                    },
-                ));
-            } else if single_active_sel {
-                out.extend(rows.iter().zip(overlaps.iter()).enumerate().map(
-                    |(offset, (&rt, &ov))| {
-                        let row = start + offset;
-                        let is_act = row == active_idx;
-                        RowFlags {
-                            row_index: row,
-                            is_comment: rt.is_comment,
-                            is_selected: is_act,
-                            is_active: is_act,
-                            is_overlapping: ov != 0,
-                            is_visible_on_video_frame: !rt.is_comment
-                                && vt >= rt.start_cs
-                                && vt < rt.end_cs,
-                        }
-                    },
-                ));
-            } else {
-                let sel_bits = &self.selected_bits;
-                out.extend(rows.iter().zip(overlaps.iter()).enumerate().map(
-                    |(offset, (&rt, &ov))| {
-                        let row = start + offset;
-                        RowFlags {
-                            row_index: row,
-                            is_comment: rt.is_comment,
-                            is_selected: (sel_bits[row >> 6] & (1u64 << (row & 63))) != 0,
-                            is_active: row == active_idx,
-                            is_overlapping: ov != 0,
-                            is_visible_on_video_frame: !rt.is_comment
-                                && vt >= rt.start_cs
-                                && vt < rt.end_cs,
-                        }
-                    },
-                ));
+        out.extend(map[start..end].iter().map(|&row| {
+            let rt = self.overlap.row_timing(row);
+            let on_frame = video_time_cs
+                .is_some_and(|vt| !rt.is_comment && vt >= rt.start_cs && vt < rt.end_cs);
+            RowFlags {
+                row_index: row,
+                is_comment: rt.is_comment,
+                is_selected: has_sel && self.is_selected(row),
+                is_active: row == active_idx,
+                is_overlapping: self.overlap.is_overlapping(row),
+                is_visible_on_video_frame: on_frame,
             }
-        } else if !has_sel {
-            out.extend(
-                rows.iter()
-                    .zip(overlaps.iter())
-                    .enumerate()
-                    .map(|(offset, (&rt, &ov))| {
-                        let row = start + offset;
-                        RowFlags {
-                            row_index: row,
-                            is_comment: rt.is_comment,
-                            is_selected: false,
-                            is_active: row == active_idx,
-                            is_overlapping: ov != 0,
-                            is_visible_on_video_frame: false,
-                        }
-                    }),
-            );
-        } else if single_active_sel {
-            out.extend(
-                rows.iter()
-                    .zip(overlaps.iter())
-                    .enumerate()
-                    .map(|(offset, (&rt, &ov))| {
-                        let row = start + offset;
-                        let is_act = row == active_idx;
-                        RowFlags {
-                            row_index: row,
-                            is_comment: rt.is_comment,
-                            is_selected: is_act,
-                            is_active: is_act,
-                            is_overlapping: ov != 0,
-                            is_visible_on_video_frame: false,
-                        }
-                    }),
-            );
-        } else {
-            let sel_bits = &self.selected_bits;
-            out.extend(
-                rows.iter()
-                    .zip(overlaps.iter())
-                    .enumerate()
-                    .map(|(offset, (&rt, &ov))| {
-                        let row = start + offset;
-                        RowFlags {
-                            row_index: row,
-                            is_comment: rt.is_comment,
-                            is_selected: (sel_bits[row >> 6] & (1u64 << (row & 63))) != 0,
-                            is_active: row == active_idx,
-                            is_overlapping: ov != 0,
-                            is_visible_on_video_frame: false,
-                        }
-                    }),
-            );
-        }
+        }));
     }
 
     /// Adjusts `scroll_y` minimally so `active_row` is fully visible inside `viewport_height`.
