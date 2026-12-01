@@ -1,7 +1,7 @@
 //! ASS line syntax highlighter producing `egui::text::LayoutJob` using theme colors.
 
 use crate::theme::ThemePalette;
-use egui::text::{LayoutJob, LayoutSection, TextFormat};
+use egui::text::{ByteIndex, LayoutJob, LayoutSection, TextFormat};
 use egui::{Color32, FontId};
 
 /// Token categories highlighted in the ASS edit box.
@@ -102,7 +102,7 @@ pub fn build_layout_job_with_scratch(
     if text.is_empty() {
         job.sections.push(LayoutSection {
             leading_space: 0.0,
-            byte_range: 0..0,
+            byte_range: ByteIndex(0)..ByteIndex(0),
             format: TextFormat {
                 font_id: font_id.clone(),
                 color: palette.syn_text,
@@ -117,7 +117,7 @@ pub fn build_layout_job_with_scratch(
         if span.start <= span.end && span.end <= len {
             job.sections.push(LayoutSection {
                 leading_space: 0.0,
-                byte_range: span.start..span.end,
+                byte_range: ByteIndex(span.start)..ByteIndex(span.end),
                 format: TextFormat {
                     font_id: font_id.clone(),
                     color: span.kind.color(palette),

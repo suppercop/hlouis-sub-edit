@@ -7,6 +7,24 @@ use hlouis_sub_edit::theme::ThemePalette;
 use std::hint::black_box;
 use std::time::Duration;
 
+/// One frame of input: pointer over the grid plus a vertical wheel scroll of `dy` points.
+fn wheel_input(dy: f32) -> egui::RawInput {
+    egui::RawInput {
+        screen_rect: Some(Rect::from_min_max(Pos2::ZERO, Pos2::new(1200.0, 420.0))),
+        events: vec![
+            egui::Event::PointerMoved(Pos2::new(400.0, 200.0)),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: Vec2::new(0.0, dy),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        ..Default::default()
+    }
+}
+
 fn bench_grid_and_syntax(c: &mut Criterion) {
     let mut group = c.benchmark_group("app_hot_paths");
     group
@@ -51,20 +69,7 @@ fn bench_grid_and_syntax(c: &mut Criterion) {
             } else {
                 44.0
             };
-            let raw = egui::RawInput {
-                screen_rect: Some(Rect::from_min_max(Pos2::ZERO, Pos2::new(1200.0, 420.0))),
-                events: vec![
-                    egui::Event::PointerMoved(Pos2::new(400.0, 200.0)),
-                    egui::Event::MouseWheel {
-                        unit: egui::MouseWheelUnit::Point,
-                        delta: Vec2::new(0.0, dy),
-                        phase: egui::TouchPhase::Move,
-                        source: egui::MouseWheelSource::Unknown,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
-                ..Default::default()
-            };
+            let raw = wheel_input(dy);
             let mut out = ctx.run_ui(raw, |ui| {
                 hlouis_sub_edit::render_grid_table(ui, &mut grid_scroll, &palette, headers);
             });
@@ -84,20 +89,7 @@ fn bench_grid_and_syntax(c: &mut Criterion) {
             } else {
                 160.0
             };
-            let raw = egui::RawInput {
-                screen_rect: Some(Rect::from_min_max(Pos2::ZERO, Pos2::new(1200.0, 420.0))),
-                events: vec![
-                    egui::Event::PointerMoved(Pos2::new(400.0, 200.0)),
-                    egui::Event::MouseWheel {
-                        unit: egui::MouseWheelUnit::Point,
-                        delta: Vec2::new(0.0, dy),
-                        phase: egui::TouchPhase::Move,
-                        source: egui::MouseWheelSource::Unknown,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
-                ..Default::default()
-            };
+            let raw = wheel_input(dy);
             let mut out = ctx.run_ui(raw, |ui| {
                 hlouis_sub_edit::render_grid_table(ui, &mut grid_scroll, &palette, headers);
             });

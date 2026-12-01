@@ -1800,6 +1800,15 @@ fn emit_requested_frame(
     emit_frame(state, target, playback, evt_tx, queued_frames, ctx);
 }
 
+impl VideoPlayerHandle {
+    pub(crate) fn attach_scene_consumer(
+        &self,
+        consumer: Box<dyn media::SceneFrameConsumer>,
+    ) -> bool {
+        self.activity.scene_tap().attach(consumer)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2269,14 +2278,5 @@ mod tests {
                 PlayerCmd::SeekFrame(13)
             ]
         ));
-    }
-}
-
-impl VideoPlayerHandle {
-    pub(crate) fn attach_scene_consumer(
-        &self,
-        consumer: Box<dyn media::SceneFrameConsumer>,
-    ) -> bool {
-        self.activity.scene_tap().attach(consumer)
     }
 }

@@ -462,7 +462,7 @@ impl GridState {
             let mut num_buf = InlineAscii::<16>::new();
             push_usize_inline(&mut num_buf, number);
             let num_str = num_buf.as_str();
-            let mut text = String::with_capacity(template.len() + 4 + num_str.len());
+            let mut text = String::with_capacity(template.len() + 12);
             text.push_str(template);
             text.push_str(" [#");
             text.push_str(num_str);

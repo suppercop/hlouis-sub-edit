@@ -112,7 +112,10 @@ impl EditorShell {
 
         let eq_enabled = self.app.shell.settings.audio_eq_enabled;
         let eq_bands = self.app.shell.settings.audio_eq_bands_db;
-        if eq_enabled != self.last_synced_eq_enabled || eq_bands != self.last_synced_eq_bands {
+        // Bitwise compare (like volume above): exact change detection, NaN-safe.
+        if eq_enabled != self.last_synced_eq_enabled
+            || eq_bands.map(f32::to_bits) != self.last_synced_eq_bands.map(f32::to_bits)
+        {
             self.last_synced_eq_enabled = eq_enabled;
             self.last_synced_eq_bands = eq_bands;
             self.audio_ctrl.set_eq(eq_enabled, eq_bands);
@@ -281,7 +284,7 @@ fn main() -> anyhow::Result<()> {
             .as_ref()
             .map_or(os_is_dark, |s| match s.appearance.theme_mode {
                 settings::ThemeMode::Dark | settings::ThemeMode::EyeComfortDark => true,
-                settings::ThemeMode::Light | settings::ThemeMode::EyeComfort => false,
+                settings::ThemeMode::Light | settings::ThemeMode::EyeComfortLight => false,
                 settings::ThemeMode::System => os_is_dark,
             });
 

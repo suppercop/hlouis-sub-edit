@@ -24,13 +24,11 @@ fn main() -> ExitCode {
             continue;
         }
         if let Some(val) = arg.strip_prefix("--max=") {
-            match val.parse() {
-                Ok(v) => max = v,
-                Err(_) => {
-                    eprintln!("error: --max needs a number");
-                    return ExitCode::from(2);
-                }
-            }
+            let Ok(v) = val.parse() else {
+                eprintln!("error: --max needs a number");
+                return ExitCode::from(2);
+            };
+            max = v;
             continue;
         }
         if arg == "--max" {
@@ -42,13 +40,11 @@ fn main() -> ExitCode {
             continue;
         }
         if let Some(val) = arg.strip_prefix("--track=") {
-            match val.parse() {
-                Ok(v) => track = Some(v),
-                Err(_) => {
-                    eprintln!("error: --track needs a track number");
-                    return ExitCode::from(2);
-                }
-            }
+            let Ok(v) = val.parse() else {
+                eprintln!("error: --track needs a track number");
+                return ExitCode::from(2);
+            };
+            track = Some(v);
             continue;
         }
         if arg == "--track" {

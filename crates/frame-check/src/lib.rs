@@ -206,6 +206,43 @@ fn serialize_empty_events_header(script: &ScriptFile) -> String {
     header
 }
 
+/// Byte size of a `width` x `height` RGBA canvas; errors on zero or overflowing dimensions.
+fn rgba_canvas_bytes(width: u32, height: u32) -> Result<usize, FrameCheckError> {
+    usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|px| px.checked_mul(4))
+        .filter(|&n| n > 0)
+        .ok_or(FrameCheckError::InvalidDimensions(width, height))
+}
+
+/// Dialogue events of `script` with their index among all events.
+fn dialogue_events(script: &ScriptFile) -> Vec<(usize, &AssEvent)> {
+    script
+        .events()
+        .enumerate()
+        .filter(|(_, e)| e.kind() == EventKind::Dialogue)
+        .collect()
+}
+
+/// Appends `ev` to `buf` as a single `Dialogue:` line.
+fn write_dialogue_line(buf: &mut String, ev: &AssEvent) {
+    let _ = writeln!(
+        buf,
+        "Dialogue: {},{},{},{},{},{},{},{},{},{}",
+        ev.layer(),
+        ev.start().to_ass_string(),
+        ev.end().to_ass_string(),
+        ev.style(),
+        ev.name(),
+        ev.margin_l(),
+        ev.margin_r(),
+        ev.margin_v(),
+        ev.effect(),
+        ev.text(),
+    );
+}
+
 /// Runs the self-check against the frame timestamps `pts_ms` of a `width`x`height` video.
 pub fn check_script(
     script: &ScriptFile,
@@ -217,18 +254,8 @@ pub fn check_script(
     if pts_ms.is_empty() {
         return Err(FrameCheckError::NoFrames);
     }
-    let canvas_bytes = usize::try_from(width)
-        .ok()
-        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
-        .and_then(|px| px.checked_mul(4))
-        .filter(|&n| n > 0)
-        .ok_or(FrameCheckError::InvalidDimensions(width, height))?;
-
-    let events: Vec<(usize, &AssEvent)> = script
-        .events()
-        .enumerate()
-        .filter(|(_, e)| e.kind() == EventKind::Dialogue)
-        .collect();
+    let canvas_bytes = rgba_canvas_bytes(width, height)?;
+    let events = dialogue_events(script);
     if events.is_empty() {
         return Err(FrameCheckError::NoEvents);
     }
@@ -279,20 +306,7 @@ pub fn check_script(
         result.last_frame = Some(last);
 
         ass_buf.truncate(header_len);
-        let _ = writeln!(
-            ass_buf,
-            "Dialogue: {},{},{},{},{},{},{},{},{},{}",
-            ev.layer(),
-            ev.start().to_ass_string(),
-            ev.end().to_ass_string(),
-            ev.style(),
-            ev.actor(),
-            ev.margin_l(),
-            ev.margin_r(),
-            ev.margin_v(),
-            ev.effect(),
-            ev.text(),
-        );
+        write_dialogue_line(&mut ass_buf, ev);
         renderer.load_ass_memory(&ass_buf)?;
         let mut present = |frame: u32| -> Result<bool, FrameCheckError> {
             let t = pts_ms[frame as usize];

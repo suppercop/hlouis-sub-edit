@@ -203,6 +203,17 @@ fn palette_signature(p: &ThemePalette) -> u64 {
     h
 }
 
+/// Grid CPS cell colour: critical at >= 25, warning at >= 18, else normal.
+fn cps_color(cps: f32, palette: &ThemePalette) -> egui::Color32 {
+    if cps >= 25.0 {
+        palette.cps_critical
+    } else if cps >= 18.0 {
+        palette.cps_warning
+    } else {
+        palette.cps_normal
+    }
+}
+
 fn render_grid_row_inner(
     row: &mut TableRow<'_, '_>,
     line: &grid::SubtitleLine,
@@ -215,13 +226,7 @@ fn render_grid_row_inner(
     let idx = row.index();
     row.set_selected(vis.is_selected);
 
-    let cps_color = if line.cps >= 25.0 {
-        palette.cps_critical
-    } else if line.cps >= 18.0 {
-        palette.cps_warning
-    } else {
-        palette.cps_normal
-    };
+    let cps_color = cps_color(line.cps, palette);
 
     let cols: [(&str, CellStyle); 6] = [
         (

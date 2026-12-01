@@ -391,8 +391,11 @@ mod ffi {
                 continue;
             }
             if OPAQUE_SRC && cov_u64 == u64::MAX {
+                // `storeu` does not require alignment; libass bitmaps have arbitrary stride/position.
+                #[allow(clippy::cast_ptr_alignment)]
+                let dst_ptr = dc.as_mut_ptr().cast::<__m256i>();
                 // SAFETY: `dc` is `[ [u8; 4]; 8 ]` = 32 contiguous writable bytes.
-                unsafe { _mm256_storeu_si256(dc.as_mut_ptr().cast::<__m256i>(), opaque_v) };
+                unsafe { _mm256_storeu_si256(dst_ptr, opaque_v) };
                 continue;
             }
             let cov_vec = _mm_cvtsi64_si128(cov_u64 as i64);
@@ -408,6 +411,8 @@ mod ffi {
                 continue;
             }
 
+            // `loadu`/`storeu` do not require alignment; libass bitmaps have arbitrary stride/position.
+            #[allow(clippy::cast_ptr_alignment)]
             let dst_ptr = dc.as_mut_ptr().cast::<__m256i>();
             // SAFETY: `dc` is 32 contiguous readable and writable bytes.
             let dst_raw = unsafe { _mm256_loadu_si256(dst_ptr) };
