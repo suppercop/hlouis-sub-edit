@@ -18,7 +18,6 @@ use crate::karaoke::parse_karaoke_syllables;
 use crate::{ToolsError, skip_override_block_tracking_drawing};
 use ass_core::{AssEvent, AssTime, EditCommand, EventEntry, KaraokeKind, ScriptFile};
 use std::collections::BTreeSet;
-use std::fmt::Write as _;
 
 /// Strategy for [`join_lines`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +43,41 @@ pub enum SplitMode {
     PreserveTimes(usize),
     /// Split at a timestamp `t` (when `start < t < end`), duplicating text across `start..t` and `t..end`.
     AtTime(AssTime),
+}
+
+#[inline]
+fn push_k_tag(out: &mut String, mut cs: u32) {
+    let mut buf = [0u8; 16];
+    buf[0] = b'{';
+    buf[1] = b'\\';
+    buf[2] = b'k';
+    if cs < 10 {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            buf[3] = b'0' + cs as u8;
+        }
+        buf[4] = b'}';
+        if let Ok(s) = std::str::from_utf8(&buf[..5]) {
+            out.push_str(s);
+        }
+        return;
+    }
+    let mut tmp = [0u8; 10];
+    let mut tpos = tmp.len();
+    while cs > 0 {
+        tpos -= 1;
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            tmp[tpos] = b'0' + (cs % 10) as u8;
+        }
+        cs /= 10;
+    }
+    let dlen = tmp.len() - tpos;
+    buf[3..3 + dlen].copy_from_slice(&tmp[tpos..]);
+    buf[3 + dlen] = b'}';
+    if let Ok(s) = std::str::from_utf8(&buf[..4 + dlen]) {
+        out.push_str(s);
+    }
 }
 
 /// Joins the selected logical event indices into a single event at the lowest selected index,
@@ -148,31 +182,56 @@ pub fn join_lines(
             out
         }
         JoinMode::AsKaraoke => {
-            // Sort chronologically (tie-broken by original index) so out-of-order lines
-            // do not produce bogus leading gaps or zeroed durations.
-            let mut ordered: Vec<(usize, &AssEvent)> = Vec::with_capacity(selected.len());
-            ordered.push((first_idx, first));
+            // Fast path: check if the selected lines are already in chronological order.
+            let mut already_sorted = true;
+            let mut prev_key = (first.start(), first.end());
             for cmd in cmds[1..].iter().rev() {
-                if let EditCommand::DeleteEvent { index, event } = cmd {
-                    ordered.push((*index, event));
+                if let EditCommand::DeleteEvent { event, .. } = cmd {
+                    let k = (event.start(), event.end());
+                    if k < prev_key {
+                        already_sorted = false;
+                        break;
+                    }
+                    prev_key = k;
                 }
             }
-            ordered.sort_by_key(|&(idx, ev)| (ev.start(), ev.end(), idx));
 
-            let mut out = String::with_capacity(total_text_len + selected.len() * 8);
+            let mut out = String::with_capacity(total_text_len + selected.len() * 10);
             let mut prev_end = min_start;
-            for (_, ev) in ordered {
-                if ev.start() > prev_end {
+            let push_ev = |out: &mut String, prev_end: &mut AssTime, ev: &AssEvent| {
+                if ev.start() > *prev_end {
                     let gap = ev.start().as_cs().saturating_sub(prev_end.as_cs());
                     if gap > 0 {
-                        let _ = write!(out, "{{\\k{gap}}}");
+                        push_k_tag(out, gap);
                     }
-                    prev_end = ev.start();
+                    *prev_end = ev.start();
                 }
-                let eff_start = prev_end;
-                let dur = ev.end().as_cs().saturating_sub(eff_start.as_cs());
-                let _ = write!(out, "{{\\k{dur}}}{}", ev.text());
-                prev_end = prev_end.max(ev.end());
+                let dur = ev.end().as_cs().saturating_sub(prev_end.as_cs());
+                push_k_tag(out, dur);
+                out.push_str(ev.text());
+                if ev.end() > *prev_end {
+                    *prev_end = ev.end();
+                }
+            };
+            if already_sorted {
+                push_ev(&mut out, &mut prev_end, first);
+                for cmd in cmds[1..].iter().rev() {
+                    if let EditCommand::DeleteEvent { event, .. } = cmd {
+                        push_ev(&mut out, &mut prev_end, event);
+                    }
+                }
+            } else {
+                let mut ordered: Vec<(usize, &AssEvent)> = Vec::with_capacity(selected.len());
+                ordered.push((first_idx, first));
+                for cmd in cmds[1..].iter().rev() {
+                    if let EditCommand::DeleteEvent { index, event } = cmd {
+                        ordered.push((*index, event));
+                    }
+                }
+                ordered.sort_by_key(|&(idx, ev)| (ev.start(), ev.end(), idx));
+                for (_, ev) in ordered {
+                    push_ev(&mut out, &mut prev_end, ev);
+                }
             }
             out
         }
@@ -215,24 +274,27 @@ pub fn split_line(
     }
 
     let mut cmds = Vec::with_capacity(pieces.len());
-    let mut first_after = ev.clone();
-    first_after.set_start(pieces[0].0);
-    first_after.set_end(pieces[0].1);
-    first_after.set_text(pieces[0].2.clone());
+    let mut iter = pieces.into_iter();
+    if let Some((start0, end0, text0)) = iter.next() {
+        let mut first_after = ev.clone();
+        first_after.set_start(start0);
+        first_after.set_end(end0);
+        first_after.set_text(text0);
 
-    cmds.push(EditCommand::ModifyEvent {
-        index,
-        before: Box::new(ev.clone()),
-        after: Box::new(first_after),
-    });
+        cmds.push(EditCommand::ModifyEvent {
+            index,
+            before: Box::new(ev.clone()),
+            after: Box::new(first_after),
+        });
+    }
 
-    for (offset, (start, end, text)) in pieces.into_iter().enumerate().skip(1) {
+    for (offset, (start, end, text)) in iter.enumerate() {
         let mut next_ev = ev.clone();
         next_ev.set_start(start);
         next_ev.set_end(end);
         next_ev.set_text(text);
         cmds.push(EditCommand::InsertEvent {
-            index: index + offset,
+            index: index + offset + 1,
             event: next_ev,
         });
     }
@@ -306,13 +368,26 @@ fn split_at_time(ev: &AssEvent, time: AssTime) -> Vec<(AssTime, AssTime, String)
 
 fn split_by_hard_newline(ev: &AssEvent) -> Vec<(AssTime, AssTime, String)> {
     let text = ev.text();
-    if !text.contains(r"\N") {
+    let Some(first_nl) = text.find(r"\N") else {
         return Vec::new();
-    }
+    };
 
     let bytes = text.as_bytes();
     let len = bytes.len();
-    let mut texts: Vec<String> = Vec::new();
+    if !bytes.contains(&b'{') {
+        let mut texts = Vec::with_capacity(4);
+        texts.push(text[..first_nl].to_owned());
+        let mut seg_start = first_nl + 2;
+        while let Some(rel) = text[seg_start..].find(r"\N") {
+            let nl_pos = seg_start + rel;
+            texts.push(text[seg_start..nl_pos].to_owned());
+            seg_start = nl_pos + 2;
+        }
+        texts.push(text[seg_start..].to_owned());
+        return distribute_times_proportionally(ev.start(), ev.end(), texts);
+    }
+
+    let mut texts: Vec<String> = Vec::with_capacity(4);
     let mut seg = String::new();
     let mut drawing_level = 0u32;
     let mut i = 0usize;
@@ -361,13 +436,18 @@ fn split_by_karaoke(ev: &AssEvent) -> Vec<(AssTime, AssTime, String)> {
             leading_tags = syl.tags;
             continue;
         }
-        let mut text = String::with_capacity(leading_tags.len() + syl.tags.len() + syl.text.len());
-        if !leading_tags.is_empty() {
-            text.push_str(&leading_tags);
-            leading_tags.clear();
-        }
-        text.push_str(&syl.tags);
-        text.push_str(&syl.text);
+        let text = if leading_tags.is_empty() && syl.tags.is_empty() {
+            syl.text
+        } else {
+            let mut t = String::with_capacity(leading_tags.len() + syl.tags.len() + syl.text.len());
+            if !leading_tags.is_empty() {
+                t.push_str(&leading_tags);
+                leading_tags.clear();
+            }
+            t.push_str(&syl.tags);
+            t.push_str(&syl.text);
+            t
+        };
         items.push((syl.kind, syl.duration_cs, text));
     }
 
@@ -377,32 +457,35 @@ fn split_by_karaoke(ev: &AssEvent) -> Vec<(AssTime, AssTime, String)> {
 
     let mut out = Vec::with_capacity(items.len());
     let mut cursor = ev.start();
-    for i in 0..items.len() {
-        let (kind, dur_cs, ref text) = items[i];
+    let len = items.len();
+    for i in 0..len {
+        let kind = items[i].0;
+        let dur_cs = items[i].1;
+        let text = std::mem::take(&mut items[i].2);
         if kind == Some(KaraokeKind::Kt) {
             let s = ev.start().saturating_add_cs(dur_cs).min(ev.end());
             if let Some(&(next_kind, next_dur, _)) = items.get(i + 1) {
                 if next_kind == Some(KaraokeKind::Kt) {
                     let e = ev.start().saturating_add_cs(next_dur).min(ev.end()).max(s);
-                    out.push((s, e, text.clone()));
+                    out.push((s, e, text));
                     cursor = e;
                 } else if text.is_empty() {
                     // `\kt<N>` before `\k<M>` only repositions the cursor to `ev.start() + N`.
                     cursor = s;
                 } else {
                     // `\kt<N>` has zero intrinsic duration before a `\k` tag; do not double-count `next_dur`.
-                    out.push((s, s, text.clone()));
+                    out.push((s, s, text));
                     cursor = s;
                 }
             } else {
                 let e = ev.end().max(s);
-                out.push((s, e, text.clone()));
+                out.push((s, e, text));
                 cursor = e;
             }
         } else {
             let s = cursor;
             let e = s.saturating_add_cs(dur_cs).min(ev.end());
-            out.push((s, e, text.clone()));
+            out.push((s, e, text));
             cursor = e;
         }
     }
@@ -415,10 +498,23 @@ fn distribute_times_proportionally(
     texts: Vec<String>,
 ) -> Vec<(AssTime, AssTime, String)> {
     let total_cs = end.as_cs().saturating_sub(start.as_cs());
-    let weights: Vec<u64> = texts.iter().map(|t| visible_chars_len(t) as u64).collect();
+    let count = texts.len();
+    let mut stack_weights = [0u64; 16];
+    let mut heap_weights: Vec<u64> = Vec::new();
+    let weights: &[u64] = if count <= stack_weights.len() {
+        for (slot, t) in stack_weights.iter_mut().zip(texts.iter()) {
+            *slot = visible_chars_len(t) as u64;
+        }
+        &stack_weights[..count]
+    } else {
+        heap_weights.reserve_exact(count);
+        for t in &texts {
+            heap_weights.push(visible_chars_len(t) as u64);
+        }
+        &heap_weights
+    };
     let total_weight: u64 = weights.iter().sum();
 
-    let count = texts.len();
     let mut out = Vec::with_capacity(count);
     let mut cursor = start;
     let mut acc_weight = 0u64;
@@ -447,6 +543,9 @@ fn distribute_times_proportionally(
 fn visible_chars_len(text: &str) -> usize {
     let bytes = text.as_bytes();
     let len = bytes.len();
+    if !bytes.iter().any(|&b| b == b'{' || b == b'\\' || b >= 0x80) {
+        return len;
+    }
     let mut count = 0usize;
     let mut drawing_level = 0u32;
     let mut i = 0usize;
