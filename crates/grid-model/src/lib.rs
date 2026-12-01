@@ -454,23 +454,24 @@ impl OverlapIndex {
 
 /// Subtitle grid view model with bitset multi-selection, scroll geometry, incremental overlap
 /// tracking, and O(1) Dialogue/Karaoke line filtering.
+#[repr(C)]
 #[derive(Debug, Default, Clone)]
 pub struct GridModel {
-    pub columns: ColumnVisibility,
-    pub scroll_y: f32,
+    /// Cached fast-path flag: `true` only when `!has_visible_subset && n > 0 && selected_count == n && active_row.is_some()`.
+    all_rows_selected: bool,
+    /// Cached fast-path flag: `true` iff `visible_map.is_some()` or an active `line_filter` applies.
+    has_visible_subset: bool,
+    line_filter: LineFilter,
+    selected_count: usize,
     active_row: Option<usize>,
     anchor_row: Option<usize>,
     selected_bits: Vec<u64>,
-    selected_count: usize,
-    /// Cached fast-path flag: `true` iff `visible_map.is_some()` or an active `line_filter` applies.
-    has_visible_subset: bool,
-    /// Cached fast-path flag: `true` only when `!has_visible_subset && n > 0 && selected_count == n && active_row.is_some()`.
-    all_rows_selected: bool,
     overlap: OverlapIndex,
+    pub scroll_y: f32,
+    pub columns: ColumnVisibility,
     folds: Vec<FoldRange>,
     filter_mask: Option<Vec<u8>>,
     visible_map: Option<Vec<usize>>,
-    line_filter: LineFilter,
     line_class: LineClassIndex,
 }
 
@@ -1317,8 +1318,8 @@ impl GridModel {
             let row_w = row >> 6;
             let bits = self.selected_bits.as_mut_slice();
             if prev_w.max(row_w) < bits.len() {
-                bits[prev_w] &= !(1u64 << (prev & 63));
-                bits[row_w] |= 1u64 << (row & 63);
+                bits[prev_w] = 0;
+                bits[row_w] = 1u64 << (row & 63);
                 self.active_row = Some(row);
                 self.anchor_row = Some(row);
                 return;
