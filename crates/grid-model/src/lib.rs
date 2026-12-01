@@ -425,6 +425,10 @@ pub struct GridModel {
     anchor_row: Option<usize>,
     selected_bits: Vec<u64>,
     selected_count: usize,
+    /// Cached fast-path flag: `true` iff `visible_map.is_some()` or an active `line_filter` applies.
+    has_visible_subset: bool,
+    /// Cached fast-path flag: `true` only when `!has_visible_subset && n > 0 && selected_count == n && active_row.is_some()`.
+    all_rows_selected: bool,
     overlap: OverlapIndex,
     folds: Vec<FoldRange>,
     filter_mask: Option<Vec<u8>>,
@@ -448,6 +452,7 @@ impl GridModel {
         self.selected_bits.clear();
         self.selected_bits.resize(words, 0);
         self.selected_count = 0;
+        self.all_rows_selected = false;
         if n > 0 {
             self.set_bit(0, true);
             self.active_row = Some(0);
@@ -467,6 +472,7 @@ impl GridModel {
             self.line_filter = LineFilter::All;
         }
         self.rebuild_visible_map();
+        self.sync_visible_subset_flag();
     }
 
     /// Syncs timings together with a pre-built [`LineClassIndex`], preserving `line_filter`.
@@ -595,6 +601,7 @@ impl GridModel {
         if self.visible_map.is_some() {
             self.rebuild_visible_map();
         }
+        self.sync_visible_subset_flag();
         self.ensure_active_row_visible();
     }
 
@@ -662,6 +669,7 @@ impl GridModel {
                 self.selected_bits[wi] &= !cleared;
             }
         }
+        self.all_rows_selected = false;
     }
 
     /// Returns the active sorted visible-row index slice, or `None` when all `0..row_count()` rows
@@ -669,12 +677,29 @@ impl GridModel {
     #[inline]
     #[must_use]
     pub fn visible_slice(&self) -> Option<&[usize]> {
+        if !self.has_visible_subset {
+            return None;
+        }
+        self.visible_slice_filtered()
+    }
+
+    #[cold]
+    fn visible_slice_filtered(&self) -> Option<&[usize]> {
         if let Some(ref map) = self.visible_map {
             Some(map.as_slice())
         } else if self.line_filter != LineFilter::All && self.line_class.len() == self.row_count() {
             self.line_class.rows_for_filter(self.line_filter)
         } else {
             None
+        }
+    }
+
+    #[inline]
+    fn sync_visible_subset_flag(&mut self) {
+        self.has_visible_subset = self.visible_map.is_some()
+            || (self.line_filter != LineFilter::All && self.line_class.len() == self.row_count());
+        if self.has_visible_subset {
+            self.all_rows_selected = false;
         }
     }
 
@@ -1046,6 +1071,7 @@ impl GridModel {
         let has_collapsed = self.folds.iter().any(|f| f.collapsed);
         if !has_collapsed && self.filter_mask.is_none() {
             self.visible_map = None;
+            self.sync_visible_subset_flag();
             return;
         }
         let n = self.row_count();
@@ -1085,6 +1111,7 @@ impl GridModel {
             vis.push(row);
         }
         self.visible_map = Some(vis);
+        self.sync_visible_subset_flag();
     }
 
     /// Currently active (focused) row.
@@ -1150,10 +1177,31 @@ impl GridModel {
     }
 
     /// Plain click: selects only `row` and sets both active & anchor.
+    #[inline]
     pub fn click(&mut self, row: usize) {
         if row >= self.row_count() {
             return;
         }
+        if self.selected_count == 1
+            && let Some(prev) = self.active_row
+        {
+            let prev_w = prev >> 6;
+            let row_w = row >> 6;
+            let bits = self.selected_bits.as_mut_slice();
+            if prev_w.max(row_w) < bits.len() {
+                bits[prev_w] &= !(1u64 << (prev & 63));
+                bits[row_w] |= 1u64 << (row & 63);
+                self.active_row = Some(row);
+                self.anchor_row = Some(row);
+                return;
+            }
+        }
+        self.click_slow(row);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn click_slow(&mut self, row: usize) {
         self.clear_selection();
         self.set_bit(row, true);
         self.active_row = Some(row);
@@ -1224,11 +1272,49 @@ impl GridModel {
     }
 
     /// Selects all visible rows in O(N/64) (~1 µs for 200,000 rows), or O(V) when filtered.
+    #[inline]
     pub fn select_all(&mut self) {
+        if self.all_rows_selected {
+            return;
+        }
+        self.select_all_slow();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn select_all_slow(&mut self) {
         let n = self.row_count();
         if n == 0 {
             return;
         }
+        if self.has_visible_subset {
+            self.select_all_filtered();
+            return;
+        }
+        if self.selected_count == n {
+            if self.active_row.is_none() {
+                self.active_row = Some(0);
+            }
+            self.all_rows_selected = true;
+            return;
+        }
+        let full_words = n / 64;
+        self.selected_bits[..full_words].fill(u64::MAX);
+        let rem = n % 64;
+        if rem > 0 {
+            self.selected_bits[full_words] = (1u64 << rem) - 1;
+        }
+        self.selected_count = n;
+        if self.active_row.is_none() {
+            self.active_row = Some(0);
+        }
+        self.all_rows_selected = true;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn select_all_filtered(&mut self) {
+        let n = self.row_count();
         let vis_opt = if let Some(ref map) = self.visible_map {
             Some(map.as_slice())
         } else if self.line_filter != LineFilter::All && self.line_class.len() == n {
@@ -1244,23 +1330,6 @@ impl GridModel {
             self.selected_count = vis.len();
             if self.active_row.is_none() {
                 self.active_row = vis.first().copied();
-            }
-        } else {
-            if self.selected_count == n {
-                if self.active_row.is_none() {
-                    self.active_row = self.logical_row_at_visible(0);
-                }
-                return;
-            }
-            let full_words = n / 64;
-            self.selected_bits[..full_words].fill(u64::MAX);
-            let rem = n % 64;
-            if rem > 0 {
-                self.selected_bits[full_words] = (1u64 << rem) - 1;
-            }
-            self.selected_count = n;
-            if self.active_row.is_none() {
-                self.active_row = self.logical_row_at_visible(0);
             }
         }
     }
@@ -1594,6 +1663,7 @@ impl GridModel {
         } else if !val && had {
             *word &= !mask;
             self.selected_count -= 1;
+            self.all_rows_selected = false;
         }
     }
 
@@ -1601,6 +1671,7 @@ impl GridModel {
         if self.selected_count == 0 {
             return;
         }
+        self.all_rows_selected = false;
         if self.selected_count == 1
             && let Some(r) = self.active_row
             && self.is_selected(r)
