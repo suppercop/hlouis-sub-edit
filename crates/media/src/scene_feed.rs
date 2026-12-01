@@ -481,8 +481,10 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    type RecordedFrames = Arc<Mutex<Vec<(u32, usize, usize, u8)>>>;
+
     struct CountingConsumer {
-        frames: Arc<Mutex<Vec<(u32, usize, usize, u8)>>>,
+        frames: RecordedFrames,
         finished: Arc<AtomicBool>,
         stop_after: Option<u32>,
     }

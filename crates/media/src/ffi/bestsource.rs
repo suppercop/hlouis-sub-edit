@@ -57,8 +57,10 @@ unsafe extern "C" fn progress_trampoline(
     c_int::from(panicked || state.cancel.load(Ordering::Relaxed))
 }
 
+pub(crate) type SceneFrameCallback<'a> = &'a mut dyn FnMut(u32, &[u8], usize, usize) -> bool;
+
 struct SceneCallbackState<'a> {
-    on_frame: &'a mut dyn FnMut(u32, &[u8], usize, usize) -> bool,
+    on_frame: SceneFrameCallback<'a>,
 }
 
 // SAFETY: called synchronously by `bs_video_open_with_partial_and_scene` on the calling thread
@@ -574,7 +576,7 @@ impl RawBsVideo {
         partial: Option<&PartialIndex>,
         cancel: &AtomicBool,
         on_progress: &mut dyn FnMut(i64, i64),
-        on_scene_frame: &mut dyn FnMut(u32, &[u8], usize, usize) -> bool,
+        on_scene_frame: SceneFrameCallback<'_>,
     ) -> Result<Self, MediaError> {
         let path = c_path(args.path)?;
         let cache = args.cache_path.map(c_path).transpose()?;
