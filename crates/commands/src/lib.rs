@@ -749,6 +749,11 @@ const DEFAULT_HOTKEYS: &[(HotkeyContext, KeyChord, &str)] = &[
         KeyChord::from_code(KeyChord::ALT | KeyChord::SHIFT, b'3' as u16),
         "subtitle/second/use_main_timing",
     ),
+    (
+        HotkeyContext::Default,
+        KeyChord::from_code(KeyChord::CTRL | KeyChord::ALT, b'K' as u16),
+        "view/filter/cycle",
+    ),
 ];
 
 #[inline]

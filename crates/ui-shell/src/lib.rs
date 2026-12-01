@@ -11,6 +11,7 @@
 
 mod dialogs_dispatch;
 pub mod layout_presets;
+mod line_filter_ui;
 mod menus;
 #[cfg(test)]
 mod tests;
@@ -204,6 +205,7 @@ pub struct AppShell {
     active_timing_lookups: u64,
     toolbar_strip: ToolbarStripCache,
     pub second_sub_ui: SecondSubShellUi,
+    cached_filter_status: line_filter_ui::CachedFilterStatus,
 }
 
 impl AppShell {
@@ -302,6 +304,7 @@ impl AppShell {
             active_timing_lookups: 0,
             toolbar_strip: ToolbarStripCache::default(),
             second_sub_ui: SecondSubShellUi::default(),
+            cached_filter_status: line_filter_ui::CachedFilterStatus::default(),
         }
     }
 
@@ -929,6 +932,10 @@ impl AppShell {
             "app/display/standard" => self.layout_state.mode = ViewMode::VideoAndSubs,
             "app/display/audio_subs" => self.layout_state.mode = ViewMode::AudioAndSubs,
             "app/display/subs" => self.layout_state.mode = ViewMode::SubsOnly,
+            "view/filter/all" => self.set_line_filter(ui_grid::LineFilter::All),
+            "view/filter/dialogue" => self.set_line_filter(ui_grid::LineFilter::Dialogue),
+            "view/filter/karaoke" => self.set_line_filter(ui_grid::LineFilter::Karaoke),
+            "view/filter/cycle" => self.cycle_line_filter(),
             "subtitle/select/all" => {
                 self.grid.model.select_all();
                 let sel = self.grid.model.selected_indices();
@@ -1303,9 +1310,19 @@ impl AppShell {
         Panel::bottom("hlouis_statusbar")
             .exact_size(19.0)
             .show(ui, |ui| {
-                if !self.status_message.is_empty() {
+                let has_filter = self.grid.model.line_filter() != ui_grid::LineFilter::All;
+                let has_status = !self.status_message.is_empty();
+                if has_filter || has_status {
                     ui.horizontal(|ui| {
-                        ui.small(&self.status_message);
+                        if let Some(ftxt) = self.filter_status_text() {
+                            ui.small(ftxt);
+                            if has_status {
+                                ui.separator();
+                            }
+                        }
+                        if has_status {
+                            ui.small(&self.status_message);
+                        }
                     });
                 }
             });
@@ -1607,6 +1624,9 @@ impl AppShell {
                                 if let Some(act_row) = self.grid.model.active_row() {
                                     self.doc.set_selection(Some(act_row), &[act_row]);
                                 }
+                            }
+                            GridAction::SetStyleClassOverride { row, mode } => {
+                                self.set_style_class_override_for_row(row, mode);
                             }
                         }
                     }

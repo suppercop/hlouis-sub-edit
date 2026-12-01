@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 ass-core = { path = "../ass-core" }
+line-class = { path = "../line-class" }
 
 [dev-dependencies]
 criterion.workspace = true

@@ -286,3 +286,15 @@ dlg-eq-err-duplicate-name = A profile with that name already exists.
 dlg-eq-err-invalid-gain = Band gain must be a finite value between -12 and +12 dB.
 dlg-eq-no-profiles = No saved user profiles
 log-clear = Clear
+
+# Grid line filter (All / Dialogue / Karaoke)
+menu-view-line-filter = Line Filter
+menu-view-line-filter-all = All Lines
+menu-view-line-filter-dialogue = Dialogue Only
+menu-view-line-filter-karaoke = Karaoke Only
+grid-ctx-style-class = This style is
+grid-ctx-style-class-auto = Auto
+grid-ctx-style-class-dialogue = Dialogue
+grid-ctx-style-class-karaoke = Karaoke
+status-filtering-dialogue = Filtering: Dialogue ({ $shown }/{ $total } lines)
+status-filtering-karaoke = Filtering: Karaoke ({ $shown }/{ $total } lines)

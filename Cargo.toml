@@ -76,6 +76,7 @@ members = [
     "crates/app-native",
     "crates/audio-eq",
     "crates/second-sub",
+    "crates/line-class",
 ]
 
 [workspace.package]

@@ -471,6 +471,8 @@ pub struct UiStatePrefs {
     pub export_strip_comments: bool,
     /// Map of subtitle file path -> last opened video file path (capped at 64 entries).
     pub recent_video_for_sub: std::collections::BTreeMap<String, String>,
+    /// Map of subtitle file path -> last grid line filter (`"all"` / `"dialogue"` / `"karaoke"`).
+    pub recent_line_filter_for_sub: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for UiStatePrefs {
@@ -506,6 +508,7 @@ impl Default for UiStatePrefs {
             export_strip_unused_styles: false,
             export_strip_comments: false,
             recent_video_for_sub: std::collections::BTreeMap::new(),
+            recent_line_filter_for_sub: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -737,7 +740,8 @@ pub(crate) const DEFAULT_UI_STATE_JSON: &str = concat!(
     "    \"export_strip_extra_info\": true,\n",
     "    \"export_strip_unused_styles\": false,\n",
     "    \"export_strip_comments\": false,\n",
-    "    \"recent_video_for_sub\": {}\n",
+    "    \"recent_video_for_sub\": {},\n",
+    "    \"recent_line_filter_for_sub\": {}\n",
     "  }"
 );
 
@@ -908,7 +912,8 @@ pub(crate) const DEFAULT_SETTINGS_JSON: &str = concat!(
     "    \"export_strip_extra_info\": true,\n",
     "    \"export_strip_unused_styles\": false,\n",
     "    \"export_strip_comments\": false,\n",
-    "    \"recent_video_for_sub\": {}\n",
+    "    \"recent_video_for_sub\": {},\n",
+    "    \"recent_line_filter_for_sub\": {}\n",
     "  },\n",
     "  \"playback_speed\": 1.0,\n",
     "  \"audio_eq_enabled\": false,\n",
@@ -962,6 +967,7 @@ fn is_default_ui_state(u: &UiStatePrefs) -> bool {
         && !u.export_strip_unused_styles
         && !u.export_strip_comments
         && u.recent_video_for_sub.is_empty()
+        && u.recent_line_filter_for_sub.is_empty()
 }
 
 #[inline]
@@ -1507,6 +1513,20 @@ impl AppSettings {
                 push_str_json(&mut out, v)?;
             }
             if !self.ui_state.recent_video_for_sub.is_empty() {
+                out.push_str("\n    ");
+            }
+            out.push_str("},\n    \"recent_line_filter_for_sub\": {");
+            for (idx, (k, v)) in self.ui_state.recent_line_filter_for_sub.iter().enumerate() {
+                if idx == 0 {
+                    out.push_str("\n      ");
+                } else {
+                    out.push_str(",\n      ");
+                }
+                push_str_json(&mut out, k)?;
+                out.push_str(": ");
+                push_str_json(&mut out, v)?;
+            }
+            if !self.ui_state.recent_line_filter_for_sub.is_empty() {
                 out.push_str("\n    ");
             }
             out.push_str("}\n  }");

@@ -95,6 +95,29 @@ impl<const CAP: usize> InlineAscii<CAP> {
         // Invariant: constructors and push helpers only admit ASCII bytes into `buf[..len]`.
         std::str::from_utf8(&self.buf[..n]).unwrap_or("")
     }
+
+    /// Increments an ASCII decimal representation in place (`"0"` -> `"1"`, `"9"` -> `"10"`).
+    #[inline]
+    fn increment_decimal(&mut self) {
+        let len = usize::from(self.len).min(CAP);
+        let mut i = len;
+        while i > 0 {
+            i -= 1;
+            if self.buf[i] < b'9' {
+                self.buf[i] += 1;
+                return;
+            }
+            self.buf[i] = b'0';
+        }
+        if len < CAP {
+            self.buf[0] = b'1';
+            self.buf[len] = b'0';
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                self.len = (len + 1) as u8;
+            }
+        }
+    }
 }
 
 impl<const CAP: usize> Deref for InlineAscii<CAP> {
@@ -444,40 +467,88 @@ impl GridState {
             ),
         ];
 
+        // Guarantees >= 4 bytes spare capacity on every row (even 6-digit row numbers) so the
+        // first keystroke (ASCII or 4-byte UTF-8) never reallocates while keeping strings tight.
+        const KEYSTROKE_SLACK: usize = 4;
+        const DURS: [u32; 3] = [90, 140, 240];
+
         let style_arcs: [Arc<str>; 6] = std::array::from_fn(|i| Arc::from(SAMPLES[i].0));
         let sample_vis: [usize; 6] = std::array::from_fn(|i| visible_char_count(SAMPLES[i].1));
+        let prefixes: [String; 6] = std::array::from_fn(|i| {
+            let t = SAMPLES[i].1;
+            let mut s = String::with_capacity(t.len() + 3);
+            s.push_str(t);
+            s.push_str(" [#");
+            s
+        });
+        let cps_table: [[[(f32, InlineAscii<16>); 11]; 3]; 6] = std::array::from_fn(|si| {
+            std::array::from_fn(|di| {
+                let dur_sec = (DURS[di] as f32) / 100.0;
+                std::array::from_fn(|digits| {
+                    let vis = sample_vis[si] + 4 + digits;
+                    let cps = (vis as f32) / dur_sec;
+                    let mut cps_str = InlineAscii::new();
+                    format_tenths_inline(&mut cps_str, cps);
+                    (cps, cps_str)
+                })
+            })
+        });
+
         let mut lines = Vec::with_capacity(count);
+        let mut clock = IncAssClock::zero();
+        let mut num_buf = InlineAscii::<16>::new();
+        num_buf.push_ascii(b'0');
+        let mut sample_idx = 0usize;
+        let mut mod7 = 0usize;
+        let mut start_cs = 0u32;
+
         for idx in 0..count {
-            let start_cs = u32::try_from(idx * 250).unwrap_or(u32::MAX);
             // Vary durations so CPS spans normal, warning (>18), and critical (>25).
-            let dur_cs = match idx % 7 {
-                0 => 90,
-                3 => 140,
-                _ => 240,
+            let dur_bucket = match mod7 {
+                0 => 0,
+                3 => 1,
+                _ => 2,
             };
+            let dur_cs = DURS[dur_bucket];
             let end_cs = start_cs.saturating_add(dur_cs);
-            let sample_idx = idx % SAMPLES.len();
-            let template = SAMPLES[sample_idx].1;
-            let number = idx + 1;
-            let mut num_buf = InlineAscii::<16>::new();
-            push_usize_inline(&mut num_buf, number);
+
+            num_buf.increment_decimal();
             let num_str = num_buf.as_str();
-            let mut text = String::with_capacity(template.len() + 12);
-            text.push_str(template);
-            text.push_str(" [#");
+            let num_len = num_str.len();
+            let prefix = prefixes[sample_idx].as_str();
+            let mut text = String::with_capacity(prefix.len() + num_len + 1 + KEYSTROKE_SLACK);
+            text.push_str(prefix);
             text.push_str(num_str);
             text.push(']');
 
-            let visible_chars = sample_vis[sample_idx] + 4 + num_str.len();
-            lines.push(SubtitleLine::new_with_known_visible_chars(
-                number,
-                num_buf,
+            let (cps, cps_str) = cps_table[sample_idx][dur_bucket][num_len.min(10)];
+            let start_str = clock.format_now();
+            let end_str = clock.format_with_offset(dur_cs);
+
+            lines.push(SubtitleLine {
+                number: idx + 1,
+                number_str: num_buf,
                 start_cs,
                 end_cs,
-                Arc::clone(&style_arcs[sample_idx]),
+                start_str,
+                end_str,
+                cps,
+                cps_str,
+                style: Arc::clone(&style_arcs[sample_idx]),
                 text,
-                visible_chars,
-            ));
+                version: 1,
+            });
+
+            start_cs = start_cs.saturating_add(250);
+            clock.add_250_cs();
+            sample_idx += 1;
+            if sample_idx == SAMPLES.len() {
+                sample_idx = 0;
+            }
+            mod7 += 1;
+            if mod7 == 7 {
+                mod7 = 0;
+            }
         }
 
         Self::from_lines(lines)
@@ -681,6 +752,121 @@ fn format_tenths_inline<const CAP: usize>(out: &mut InlineAscii<CAP>, val: f32) 
     let frac = (abs % 10) as u8;
     push_usize_inline(out, whole as usize);
     out.push_known_ascii_slice(&[b'.', b'0' + frac]);
+}
+
+/// Incremental `H:MM:SS.CC` clock with cached hour prefix (eliminates integer divisions per row
+/// inside [`GridState::generate`]).
+#[derive(Clone, Copy)]
+struct IncAssClock {
+    hh: u32,
+    mm: u8,
+    ss: u8,
+    cc: u8,
+    hh_buf: InlineAscii<16>,
+}
+
+impl IncAssClock {
+    fn zero() -> Self {
+        let mut hh_buf = InlineAscii::new();
+        hh_buf.push_ascii(b'0');
+        Self {
+            hh: 0,
+            mm: 0,
+            ss: 0,
+            cc: 0,
+            hh_buf,
+        }
+    }
+
+    #[inline]
+    fn add_250_cs(&mut self) {
+        let mut cc = self.cc + 50;
+        let mut carry_s = 2u8;
+        if cc >= 100 {
+            cc -= 100;
+            carry_s = 3;
+        }
+        self.cc = cc;
+        let mut ss = self.ss + carry_s;
+        if ss < 60 {
+            self.ss = ss;
+            return;
+        }
+        ss -= 60;
+        self.ss = ss;
+        let mm = self.mm + 1;
+        if mm < 60 {
+            self.mm = mm;
+            return;
+        }
+        self.mm = 0;
+        self.hh = self.hh.saturating_add(1);
+        self.hh_buf.clear();
+        push_usize_inline(&mut self.hh_buf, self.hh as usize);
+    }
+
+    #[inline]
+    fn format_now(self) -> InlineAscii<16> {
+        let mut out = self.hh_buf;
+        let mm2 = usize::from(self.mm) * 2;
+        let ss2 = usize::from(self.ss) * 2;
+        let cc2 = usize::from(self.cc) * 2;
+        let tail = [
+            b':',
+            TWO_DIGITS[mm2],
+            TWO_DIGITS[mm2 + 1],
+            b':',
+            TWO_DIGITS[ss2],
+            TWO_DIGITS[ss2 + 1],
+            b'.',
+            TWO_DIGITS[cc2],
+            TWO_DIGITS[cc2 + 1],
+        ];
+        out.push_known_ascii_slice(&tail);
+        out
+    }
+
+    #[inline]
+    fn format_with_offset(self, delta_cs: u32) -> InlineAscii<16> {
+        let total_cc = u32::from(self.cc) + delta_cs;
+        let (cc, carry_s) = if total_cc < 100 {
+            (total_cc as usize, 0u8)
+        } else if total_cc < 200 {
+            ((total_cc - 100) as usize, 1u8)
+        } else if total_cc < 300 {
+            ((total_cc - 200) as usize, 2u8)
+        } else {
+            ((total_cc - 300) as usize, 3u8)
+        };
+        let mut ss = usize::from(self.ss + carry_s);
+        let mut mm = usize::from(self.mm);
+        let mut out = self.hh_buf;
+        if ss >= 60 {
+            ss -= 60;
+            mm += 1;
+            if mm >= 60 {
+                mm -= 60;
+                out.clear();
+                push_usize_inline(&mut out, self.hh.saturating_add(1) as usize);
+            }
+        }
+        let mm2 = mm * 2;
+        let ss2 = ss * 2;
+        let cc2 = cc * 2;
+        let tail = [
+            b':',
+            TWO_DIGITS[mm2],
+            TWO_DIGITS[mm2 + 1],
+            b':',
+            TWO_DIGITS[ss2],
+            TWO_DIGITS[ss2 + 1],
+            b'.',
+            TWO_DIGITS[cc2],
+            TWO_DIGITS[cc2 + 1],
+        ];
+        out.push_known_ascii_slice(&tail);
+        out
+    }
 }
 
 #[cfg(test)]

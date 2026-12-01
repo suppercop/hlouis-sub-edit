@@ -1273,4 +1273,29 @@ pub const COMMANDS: &[CommandMeta] = &[
         "cmd-subtitle-second-toggle-video-target-help",
         "hlouis/second_sub",
     ),
+    // Grid line filter (All / Dialogue / Karaoke)
+    cmd(
+        "view/filter/all",
+        "cmd-view-filter-all",
+        "cmd-view-filter-all-help",
+        "hlouis/line_filter",
+    ),
+    cmd(
+        "view/filter/dialogue",
+        "cmd-view-filter-dialogue",
+        "cmd-view-filter-dialogue-help",
+        "hlouis/line_filter",
+    ),
+    cmd(
+        "view/filter/karaoke",
+        "cmd-view-filter-karaoke",
+        "cmd-view-filter-karaoke-help",
+        "hlouis/line_filter",
+    ),
+    cmd(
+        "view/filter/cycle",
+        "cmd-view-filter-cycle",
+        "cmd-view-filter-cycle-help",
+        "hlouis/line_filter",
+    ),
 ];

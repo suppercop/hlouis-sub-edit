@@ -1,5 +1,5 @@
 use criterion::{Criterion, criterion_group, criterion_main};
-use grid_model::{FontMetrics, GridModel, OverlapIndex, RowFlags, RowTiming};
+use grid_model::{FontMetrics, GridModel, LineFilter, OverlapIndex, RowFlags, RowTiming};
 use std::hint::black_box;
 
 struct FixedFont;
@@ -21,6 +21,27 @@ fn build_200k_rows() -> Vec<RowTiming> {
             }
         })
         .collect()
+}
+
+fn build_200k_mixed_script() -> ass_core::ScriptFile {
+    let mut script = ass_core::ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    for i in 0..200_000u32 {
+        let s = ass_core::AssTime::from_cs(i * 5);
+        let e = ass_core::AssTime::from_cs(i * 5 + 40);
+        let mut ev = if i % 10 == 0 {
+            let mut k = ass_core::AssEvent::dialogue(s, e, r"{\k30}Ka{\kf40}ra".to_owned());
+            k.set_style("OP-Romaji".to_owned());
+            k
+        } else {
+            ass_core::AssEvent::dialogue(s, e, r"{\an8}Dialogue line".to_owned())
+        };
+        if i == 0 {
+            ev.set_effect("template line".to_owned());
+        }
+        sec.push_event(ev);
+    }
+    script
 }
 
 fn bench_grid_model(c: &mut Criterion) {
@@ -87,6 +108,25 @@ fn bench_grid_model(c: &mut Criterion) {
         b.iter(|| {
             idx.rebuild(black_box(&unsorted_rows));
             black_box(idx.len());
+        });
+    });
+
+    // New bench appended after existing ones with fresh state: O(1) filter switch on 200k lines.
+    let mixed_script = build_200k_mixed_script();
+    let mut filter_grid = GridModel::new();
+    filter_grid.load_script(&mixed_script);
+    filter_grid.click(100_000);
+    c.bench_function("filter_switch_200k", |b| {
+        let mut step = 0usize;
+        b.iter(|| {
+            step = step.wrapping_add(1);
+            let next = match step % 3 {
+                0 => LineFilter::All,
+                1 => LineFilter::Dialogue,
+                _ => LineFilter::Karaoke,
+            };
+            filter_grid.set_line_filter(black_box(next));
+            black_box(filter_grid.visible_row_count());
         });
     });
 }
