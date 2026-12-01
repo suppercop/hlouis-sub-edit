@@ -807,7 +807,9 @@ impl VectorClipPath {
         let len = verts.len();
         let mut i = 0usize;
         while i < len {
-            if blen > 192 {
+            // Worst-case single iteration is a cubic Bezier with 6 `i32::MIN` coords:
+            // `" b"` (2) + 6 * `" -2147483648"` (72) + trailing `')'` (1) = 75 bytes <= 80.
+            if blen > 176 {
                 flush_buf(out, &buf[..blen]);
                 blen = 0;
             }
@@ -1028,7 +1030,6 @@ fn nearest_on_cubic_bezier(p: Vec2, p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2) -> (
     let mut best_d2 = f64::INFINITY;
     let mut best_t = 0.5;
     for s in 0..=STEPS {
-        #[allow(clippy::cast_precision_loss)]
         let t = (s as f64) / (STEPS as f64);
         let (_, _, pt, _, _) = split_cubic_bezier(p0, p1, p2, p3, t);
         let d2 = p.dist_sq(pt);
@@ -1400,6 +1401,49 @@ mod tests {
                 write_tag_into_reference(&path, &mut want);
                 assert_eq!(got, want, "mismatch for inverted={inverted} scale={scale}");
             }
+        }
+    }
+
+    #[test]
+    fn write_tag_into_extreme_bezier_near_flush_boundary_does_not_overflow_buf() {
+        // Fill the internal 256-byte buffer to various lengths around 176..=196 before emitting
+        // a 74-byte cubic Bezier of all `i32::MIN` coordinates.
+        for pad_lines in 1..=64usize {
+            let mut vertices = Vec::with_capacity(pad_lines + 4);
+            vertices.push(VectorVertex {
+                kind: VectorVertexKind::Move,
+                pos: Vec2::new(0.0, 0.0),
+            });
+            for _ in 0..pad_lines {
+                vertices.push(VectorVertex {
+                    kind: VectorVertexKind::Line,
+                    pos: Vec2::new(1.0, 2.0),
+                });
+            }
+            let min_pt = Vec2::new(f64::from(i32::MIN), f64::from(i32::MIN));
+            vertices.push(VectorVertex {
+                kind: VectorVertexKind::BezierCtrl1,
+                pos: min_pt,
+            });
+            vertices.push(VectorVertex {
+                kind: VectorVertexKind::BezierCtrl2,
+                pos: min_pt,
+            });
+            vertices.push(VectorVertex {
+                kind: VectorVertexKind::BezierEnd,
+                pos: min_pt,
+            });
+            let path = VectorClipPath {
+                inverted: false,
+                scale: 1,
+                vertices,
+                raw_original: None,
+            };
+            let mut got = String::new();
+            let mut want = String::new();
+            path.write_tag_into(&mut got);
+            write_tag_into_reference(&path, &mut want);
+            assert_eq!(got, want, "pad_lines={pad_lines}");
         }
     }
 }

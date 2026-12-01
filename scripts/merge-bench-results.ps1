@@ -10,12 +10,23 @@ param(
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
+function Get-OptionalProperty {
+    param($Obj, [string]$Name)
+    if ($null -eq $Obj) { return $null }
+    $prop = $Obj.PSObject.Properties[$Name]
+    if ($null -eq $prop) { return $null }
+    return $prop.Value
+}
+
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 $allRows = @()
 $mediansMap = @{}
 $crateTimesMap = @{}
-$shardDirs = @(Get-ChildItem -Path $ShardsRoot -Directory | Sort-Object Name)
+$shardDirs = @()
+if (Test-Path $ShardsRoot) {
+    $shardDirs = @(Get-ChildItem -Path $ShardsRoot -Directory | Sort-Object Name)
+}
 
 foreach ($sd in $shardDirs) {
     $resPath = Join-Path $sd.FullName "bench-results/results.json"
@@ -28,8 +39,10 @@ foreach ($sd in $shardDirs) {
     $medPath = Join-Path $sd.FullName "bench-results/medians.json"
     if (Test-Path $medPath) {
         $mObj = Get-Content -Raw $medPath | ConvertFrom-Json
-        foreach ($prop in $mObj.PSObject.Properties) {
-            $mediansMap[$prop.Name] = [double]$prop.Value
+        if ($null -ne $mObj) {
+            foreach ($prop in $mObj.PSObject.Properties) {
+                $mediansMap[$prop.Name] = [double]$prop.Value
+            }
         }
     }
     $timesPath = Join-Path $sd.FullName "bench-results/crate-times.json"
@@ -38,8 +51,10 @@ foreach ($sd in $shardDirs) {
     }
     if (Test-Path $timesPath) {
         $tObj = Get-Content -Raw $timesPath | ConvertFrom-Json
-        foreach ($prop in $tObj.PSObject.Properties) {
-            $crateTimesMap[$prop.Name] = [double]$prop.Value
+        if ($null -ne $tObj) {
+            foreach ($prop in $tObj.PSObject.Properties) {
+                $crateTimesMap[$prop.Name] = [double]$prop.Value
+            }
         }
     }
 }
@@ -96,14 +111,14 @@ if (-not [string]::IsNullOrWhiteSpace($MergedMainCacheDir)) {
 
         $mcBin = Join-Path $mcDir "bin"
         if (Test-Path $mcBin) {
-            foreach ($f in Get-ChildItem -Path $mcBin -File) {
+            foreach ($f in @(Get-ChildItem -Path $mcBin -File)) {
                 Copy-Item -Force $f.FullName (Join-Path $dstBin $f.Name)
             }
         }
         $mcCrit = Join-Path $mcDir "criterion"
         if (Test-Path $mcCrit) {
             $mcCritRoot = (Resolve-Path $mcCrit).Path
-            foreach ($f in Get-ChildItem -Path $mcCrit -Recurse -File) {
+            foreach ($f in @(Get-ChildItem -Path $mcCrit -Recurse -File)) {
                 $rel = $f.FullName.Substring($mcCritRoot.Length).TrimStart('\', '/')
                 $dst = Join-Path $dstCrit $rel
                 $dp = Split-Path -Parent $dst
@@ -116,8 +131,9 @@ if (-not [string]::IsNullOrWhiteSpace($MergedMainCacheDir)) {
         $mcMan = Join-Path $mcDir "manifest.json"
         if (Test-Path $mcMan) {
             $manObj = Get-Content -Raw $mcMan | ConvertFrom-Json
-            if ($null -ne $manObj.benchmarks) {
-                foreach ($prop in $manObj.benchmarks.PSObject.Properties) {
+            $manBenches = Get-OptionalProperty $manObj "benchmarks"
+            if ($null -ne $manBenches) {
+                foreach ($prop in $manBenches.PSObject.Properties) {
                     $mergedBenchmarks[$prop.Name] = $prop.Value
                 }
             }

@@ -299,3 +299,10 @@ grid-ctx-style-class-karaoke = Karaoke
 status-filtering-dialogue = Filtering: Dialogue ({ $shown }/{ $total } lines)
 status-filtering-karaoke = Filtering: Karaoke ({ $shown }/{ $total } lines)
 grid-col-second = Second
+
+update-current-version = Current version: { $version }
+update-not-checked = No update check performed yet.
+update-error = Unable to check updates: { $error }
+update-up-to-date = You are running the latest version.
+update-available = New version available: { $version }
+update-open-release = Open GitHub Release

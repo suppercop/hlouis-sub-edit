@@ -74,9 +74,14 @@ jobs:
       - name: Run libFuzzer for ${{ inputs.minutes_per_target || '5' }} minute(s)
         id: fuzz_run
         continue-on-error: true
+        env:
+          MINUTES_INPUT: ${{ inputs.minutes_per_target || '5' }}
         run: |
-          MINUTES="${{ inputs.minutes_per_target || '5' }}"
-          SECONDS_LIMIT=$(( MINUTES * 60 ))
+          if ! [[ "${MINUTES_INPUT}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid minutes_per_target '${MINUTES_INPUT}' (must be a positive integer)"
+            exit 1
+          fi
+          SECONDS_LIMIT=$(( MINUTES_INPUT * 60 ))
           cargo +nightly fuzz run \
             --fuzz-dir fuzz \
             --features libfuzzer \
@@ -101,6 +106,7 @@ jobs:
           TITLE="[fuzz] Crash in ${{ matrix.target }}"
           EXISTING=$(gh issue list --state open --search "\"${TITLE}\" in:title" --json number --jq 'length')
           if [ "${EXISTING}" = "0" ]; then
+            gh label create fuzz --description "Fuzzer crash" --color d73a4a --force >/dev/null 2>&1 || true
             BODY=$(printf 'Nightly fuzzing found a crash in `%s`.\n\nWorkflow run: %s/%s/actions/runs/%s\n\nDownload the `fuzz-crash-%s-%s` artifact to reproduce locally with:\n```bash\ncargo +nightly fuzz run --fuzz-dir fuzz --features libfuzzer %s <crash-file>\n```\n' \
               "${{ matrix.target }}" \
               "${{ github.server_url }}" \

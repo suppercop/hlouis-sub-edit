@@ -15,7 +15,10 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+Set-StrictMode -Version Latest
+
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
+$prevWriteCorpus = $env:HLOUIS_WRITE_CORPUS
 Push-Location $RepoRoot
 
 try {
@@ -26,6 +29,10 @@ try {
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         Write-Host "All 11 parser smoke fuzzers passed with 0 panics." -ForegroundColor Green
         exit 0
+    }
+
+    if ($Seconds -le 0) {
+        throw "Seconds must be a positive integer (got $Seconds)"
     }
 
     $Targets = @(
@@ -42,6 +49,9 @@ try {
         "fuzz_template_doctor"
     )
     if ($Target -ne "all") {
+        if (-not ($Targets -contains $Target)) {
+            throw "Unknown fuzz target '$Target'. Valid targets: $($Targets -join ', ')"
+        }
         $Targets = @($Target)
     }
 
@@ -57,4 +67,9 @@ try {
 }
 finally {
     Pop-Location
+    if ($null -eq $prevWriteCorpus) {
+        Remove-Item Env:HLOUIS_WRITE_CORPUS -ErrorAction SilentlyContinue
+    } else {
+        $env:HLOUIS_WRITE_CORPUS = $prevWriteCorpus
+    }
 }

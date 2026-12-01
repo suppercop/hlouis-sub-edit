@@ -105,11 +105,24 @@ pub fn extract_words(ass_text: &str) -> Vec<WordToken<'_>> {
 fn update_drawing_level(block: &str, level: &mut u32) {
     let bytes = block.as_bytes();
     let mut i = 0usize;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'\\' && bytes[i + 1] == b'p' {
+    let mut paren_depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'(' {
+            paren_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        // `\p` inside `\t(...)` does not toggle top-level drawing mode per libass.
+        if paren_depth == 0 && b == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'p' {
             let next = bytes.get(i + 2).copied();
             // Skip other `\p*` tags such as `\pos`, `\pbo`, `\pax`, etc.
-            if !next.is_some_and(|b| b.is_ascii_alphabetic()) {
+            if !next.is_some_and(|c| c.is_ascii_alphabetic()) {
                 let mut k = i + 2;
                 while k < bytes.len() && bytes[k].is_ascii_whitespace() {
                     k += 1;

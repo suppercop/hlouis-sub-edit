@@ -162,7 +162,6 @@ pub fn align_to_video(
         });
     }
 
-    #[allow(clippy::cast_precision_loss)]
     let (x0, y0, x1, y1) = (
         bbox.min_x as f64,
         bbox.min_y as f64,
@@ -181,22 +180,18 @@ pub fn align_to_video(
         _ => y1,
     };
 
-    #[allow(clippy::cast_precision_loss)]
     let res_x = if options.play_res_x.is_finite() && options.play_res_x > 0.0 {
         options.play_res_x
     } else {
         width as f64
     };
-    #[allow(clippy::cast_precision_loss)]
     let res_y = if options.play_res_y.is_finite() && options.play_res_y > 0.0 {
         options.play_res_y
     } else {
         height as f64
     };
 
-    #[allow(clippy::cast_precision_loss)]
     let sx = ((vx * res_x / (width as f64)) * 100.0).round() / 100.0;
-    #[allow(clippy::cast_precision_loss)]
     let sy = ((vy * res_y / (height as f64)) * 100.0).round() / 100.0;
 
     Ok(AlignResult {
@@ -417,6 +412,48 @@ impl PixelMatcher for EuclideanMatcher {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn dispatch_flood_fill<M: PixelMatcher>(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    stride_bytes: usize,
+    row_bytes: usize,
+    seed_x: usize,
+    seed_y: usize,
+    max_pixels: usize,
+    matcher: &M,
+    scratch: &mut AlignScratch,
+) -> RegionBBox {
+    if max_pixels == 0 {
+        flood_fill_inner::<M, false>(
+            rgba,
+            width,
+            height,
+            stride_bytes,
+            row_bytes,
+            seed_x,
+            seed_y,
+            usize::MAX,
+            matcher,
+            scratch,
+        )
+    } else {
+        flood_fill_inner::<M, true>(
+            rgba,
+            width,
+            height,
+            stride_bytes,
+            row_bytes,
+            seed_x,
+            seed_y,
+            max_pixels,
+            matcher,
+            scratch,
+        )
+    }
+}
+
 /// Fast Heckbert scanline flood-fill over an RGBA8 frame using a reusable 1-bit-per-pixel bitset.
 ///
 /// # Errors
@@ -485,14 +522,8 @@ pub fn flood_fill_region(
     scratch.dirty_width = width;
     scratch.stack.clear();
 
-    let cap = if max_pixels == 0 {
-        usize::MAX
-    } else {
-        max_pixels
-    };
-
     Ok(match metric {
-        ColorMetric::MaxChannel => flood_fill_inner(
+        ColorMetric::MaxChannel => dispatch_flood_fill(
             rgba,
             width,
             height,
@@ -500,11 +531,11 @@ pub fn flood_fill_region(
             row_bytes,
             seed_x,
             seed_y,
-            cap,
+            max_pixels,
             &MaxChannelMatcher::new(target, tolerance),
             scratch,
         ),
-        ColorMetric::Manhattan => flood_fill_inner(
+        ColorMetric::Manhattan => dispatch_flood_fill(
             rgba,
             width,
             height,
@@ -512,7 +543,7 @@ pub fn flood_fill_region(
             row_bytes,
             seed_x,
             seed_y,
-            cap,
+            max_pixels,
             &ManhattanMatcher {
                 target: [
                     i32::from(target[0]),
@@ -525,7 +556,7 @@ pub fn flood_fill_region(
         ),
         ColorMetric::Euclidean => {
             let tol = i32::from(tolerance);
-            flood_fill_inner(
+            dispatch_flood_fill(
                 rgba,
                 width,
                 height,
@@ -533,7 +564,7 @@ pub fn flood_fill_region(
                 row_bytes,
                 seed_x,
                 seed_y,
-                cap,
+                max_pixels,
                 &EuclideanMatcher {
                     target: [
                         i32::from(target[0]),
@@ -549,7 +580,7 @@ pub fn flood_fill_region(
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn flood_fill_inner<M: PixelMatcher>(
+fn flood_fill_inner<M: PixelMatcher, const CAPPED: bool>(
     rgba: &[u8],
     width: usize,
     height: usize,
@@ -577,14 +608,21 @@ fn flood_fill_inner<M: PixelMatcher>(
 
     let mut count = 1usize;
     let mut lx = seed_x;
-    while lx > 0 && count < cap && matcher.matches(seed_row[lx - 1]) {
+    while lx > 0 && (!CAPPED || count < cap) && matcher.matches(seed_row[lx - 1]) {
         lx -= 1;
-        count += 1;
+        if CAPPED {
+            count += 1;
+        }
     }
     let mut rx_excl = seed_x + 1;
-    while rx_excl < width && count < cap && matcher.matches(seed_row[rx_excl]) {
+    while rx_excl < width && (!CAPPED || count < cap) && matcher.matches(seed_row[rx_excl]) {
         rx_excl += 1;
-        count += 1;
+        if CAPPED {
+            count += 1;
+        }
+    }
+    if !CAPPED {
+        count = rx_excl - lx;
     }
     let rx = rx_excl - 1;
     let seed_bit_row = seed_y * width;
@@ -599,7 +637,7 @@ fn flood_fill_inner<M: PixelMatcher>(
     let mut min_y = seed_y;
     let mut max_y = seed_y;
 
-    if count < cap {
+    if !CAPPED || count < cap {
         if seed_y > 0 {
             scratch.stack.push((lx, rx, seed_y - 1, -1));
         }
@@ -609,7 +647,7 @@ fn flood_fill_inner<M: PixelMatcher>(
     }
 
     while let Some((x1, x2, y, dy)) = scratch.stack.pop() {
-        if count >= cap {
+        if CAPPED && count >= cap {
             break;
         }
         let row_base = y * stride_bytes;
@@ -617,33 +655,42 @@ fn flood_fill_inner<M: PixelMatcher>(
         let bit_row = y * width;
 
         let mut x = x1;
-        while x <= x2 && count < cap {
+        while x <= x2 && (!CAPPED || count < cap) {
             if is_visited(&scratch.visited_bits, bit_row + x) || !matcher.matches(row_px[x]) {
                 x += 1;
                 continue;
             }
 
             let mut run_l = x;
-            count += 1;
+            if CAPPED {
+                count += 1;
+            }
             if x == x1 {
                 while run_l > 0
-                    && count < cap
+                    && (!CAPPED || count < cap)
                     && !is_visited(&scratch.visited_bits, bit_row + run_l - 1)
                     && matcher.matches(row_px[run_l - 1])
                 {
                     run_l -= 1;
-                    count += 1;
+                    if CAPPED {
+                        count += 1;
+                    }
                 }
             }
 
             let mut run_r_excl = x + 1;
             while run_r_excl < width
-                && count < cap
+                && (!CAPPED || count < cap)
                 && !is_visited(&scratch.visited_bits, bit_row + run_r_excl)
                 && matcher.matches(row_px[run_r_excl])
             {
                 run_r_excl += 1;
-                count += 1;
+                if CAPPED {
+                    count += 1;
+                }
+            }
+            if !CAPPED {
+                count += run_r_excl - run_l;
             }
             let run_r = run_r_excl - 1;
 
@@ -666,7 +713,7 @@ fn flood_fill_inner<M: PixelMatcher>(
                 max_y = y;
             }
 
-            if count < cap {
+            if !CAPPED || count < cap {
                 if let Some(ny) = y.checked_add_signed(dy)
                     && ny < height
                 {
@@ -723,6 +770,135 @@ fn mark_visited_range(bits: &mut [u64], start_idx: usize, end_idx_excl: usize) {
 mod tests {
     use super::*;
     use ass_core::AssTime;
+    use std::collections::VecDeque;
+
+    fn bfs_flood_fill_reference(
+        rgba: &[u8],
+        width: usize,
+        height: usize,
+        stride_bytes: usize,
+        seed: (usize, usize),
+        tolerance: u8,
+        metric: ColorMetric,
+    ) -> RegionBBox {
+        let (seed_x, seed_y) = seed;
+        let seed_off = seed_y * stride_bytes + seed_x * 4;
+        let target = [rgba[seed_off], rgba[seed_off + 1], rgba[seed_off + 2]];
+        let matches = |x: usize, y: usize| -> bool {
+            let off = y * stride_bytes + x * 4;
+            let dr = (i32::from(rgba[off]) - i32::from(target[0])).abs();
+            let dg = (i32::from(rgba[off + 1]) - i32::from(target[1])).abs();
+            let db = (i32::from(rgba[off + 2]) - i32::from(target[2])).abs();
+            match metric {
+                ColorMetric::MaxChannel => dr.max(dg).max(db) <= i32::from(tolerance),
+                ColorMetric::Manhattan => dr + dg + db <= i32::from(tolerance) * 3,
+                ColorMetric::Euclidean => {
+                    let t = i32::from(tolerance);
+                    dr * dr + dg * dg + db * db <= t * t * 3
+                }
+            }
+        };
+        let mut vis = vec![false; width * height];
+        let mut q = VecDeque::new();
+        vis[seed_y * width + seed_x] = true;
+        q.push_back((seed_x, seed_y));
+        let mut min_x = seed_x;
+        let mut max_x = seed_x;
+        let mut min_y = seed_y;
+        let mut max_y = seed_y;
+        let mut count = 0usize;
+        while let Some((x, y)) = q.pop_front() {
+            count += 1;
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+            for (dx, dy) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                if let (Some(nx), Some(ny)) = (x.checked_add_signed(dx), y.checked_add_signed(dy))
+                    && nx < width
+                    && ny < height
+                    && !vis[ny * width + nx]
+                    && matches(nx, ny)
+                {
+                    vis[ny * width + nx] = true;
+                    q.push_back((nx, ny));
+                }
+            }
+        }
+        RegionBBox {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+            pixel_count: count,
+        }
+    }
+
+    #[test]
+    fn flood_fill_matches_bfs_reference_across_metrics_spiral_and_padded_stride() {
+        let w = 67usize;
+        let h = 53usize;
+        let stride = w * 4 + 28; // padded stride
+        let mut rgba = vec![10u8; h * stride];
+        // Build a concave comb/spiral pattern with slight per-pixel colour variation.
+        for y in 0..h {
+            for x in 0..w {
+                let is_fg = (y == 3 && (4..60).contains(&x))
+                    || (y == 48 && (4..60).contains(&x))
+                    || ((3..=48).contains(&y) && (x % 6 == 4 || x % 6 == 5))
+                    || (y == 25 && (10..55).contains(&x));
+                if is_fg {
+                    let off = y * stride + x * 4;
+                    #[allow(clippy::cast_possible_truncation)]
+                    let jitter = ((x * 7 + y * 11) % 15) as u8;
+                    rgba[off] = 200 + jitter;
+                    rgba[off + 1] = 205u8.saturating_sub(jitter / 2);
+                    rgba[off + 2] = 202 + (jitter % 5);
+                    rgba[off + 3] = 255;
+                }
+            }
+        }
+
+        let mut scratch = AlignScratch::new();
+        for metric in [
+            ColorMetric::MaxChannel,
+            ColorMetric::Manhattan,
+            ColorMetric::Euclidean,
+        ] {
+            let got =
+                flood_fill_region(&rgba, w, h, stride, 4, 3, None, 12, metric, 0, &mut scratch)
+                    .expect("flood_fill");
+            let want = bfs_flood_fill_reference(&rgba, w, h, stride, (4, 3), 12, metric);
+            assert_eq!(got, want, "BFS mismatch for {metric:?}");
+        }
+
+        // 1x1 frame edge case
+        let one = [120u8, 130, 140, 255];
+        let r1 = flood_fill_region(
+            &one,
+            1,
+            1,
+            4,
+            0,
+            0,
+            None,
+            0,
+            ColorMetric::MaxChannel,
+            0,
+            &mut scratch,
+        )
+        .expect("1x1");
+        assert_eq!(
+            r1,
+            RegionBBox {
+                min_x: 0,
+                min_y: 0,
+                max_x: 0,
+                max_y: 0,
+                pixel_count: 1,
+            }
+        );
+    }
 
     #[test]
     fn flood_fills_sign_region_and_aligns_pos_for_an() {

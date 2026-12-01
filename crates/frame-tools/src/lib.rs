@@ -386,151 +386,182 @@ pub fn recombine_lines(
     // Sort by start time (then end time, then original index) to match Aegisub's sort order.
     idxs.sort_by_key(|&i| (evs[i].start(), evs[i].end(), i));
 
-    let mut work: Vec<WorkItem> = idxs
+    let mut work: Vec<Option<WorkItem>> = idxs
         .iter()
-        .map(|&i| WorkItem {
-            origin: WorkOrigin::Existing(i),
-            ev: evs[i].clone(),
+        .map(|&i| {
+            Some(WorkItem {
+                origin: WorkOrigin::Existing(i),
+                ev: evs[i].clone(),
+            })
         })
         .collect();
+    let mut next_work: Vec<Option<WorkItem>> = Vec::with_capacity(work.len());
     let mut deleted: Vec<(usize, AssEvent)> = Vec::new();
 
-    // Fixed-point multi-pass recombination (bounded to prevent pathological loops).
-    for _pass in 0..work.len() {
+    // Fixed-point multi-pass recombination (O(N) per pass via double-buffering, bounded passes).
+    let max_passes = work.len();
+    for _pass in 0..max_passes {
         let mut changed = false;
+        next_work.clear();
+        let len = work.len();
         let mut i = 0usize;
-        while i + 1 < work.len() {
+        while i < len {
+            let Some(mut cur) = work[i].take() else {
+                i += 1;
+                continue;
+            };
+
             // 1. Accumulate any chain of 2+ identical touching/overlapping lines (even if
             // another non-matching line shares the same start timestamp).
             let mut j = i + 1;
-            while j < work.len() {
-                if work[j].ev.start() > work[i].ev.end() {
+            let mut next_live: Option<usize> = None;
+            while j < len {
+                let Some(ref cand) = work[j] else {
+                    j += 1;
+                    continue;
+                };
+                if cand.ev.start() > cur.ev.end() {
+                    if next_live.is_none() {
+                        next_live = Some(j);
+                    }
                     break;
                 }
-                let can_merge = {
-                    let a = &work[i].ev;
-                    let b = &work[j].ev;
-                    same_meta(a, b) && a.text() == b.text() && b.end() >= a.start()
-                };
+                let can_merge = same_meta(&cur.ev, &cand.ev)
+                    && cur.ev.text() == cand.ev.text()
+                    && cand.ev.end() >= cur.ev.start();
                 if can_merge {
-                    let b_start = work[j].ev.start();
-                    let b_end = work[j].ev.end();
-                    let a_start = work[i].ev.start().min(b_start);
-                    let a_end = work[i].ev.end().max(b_end);
-                    work[i].ev.set_start(a_start);
-                    work[i].ev.set_end(a_end);
-                    let removed = work.remove(j);
-                    if let WorkOrigin::Existing(orig_idx) = removed.origin {
-                        deleted.push((orig_idx, evs[orig_idx].clone()));
+                    if let Some(removed) = work[j].take() {
+                        let a_start = cur.ev.start().min(removed.ev.start());
+                        let a_end = cur.ev.end().max(removed.ev.end());
+                        cur.ev.set_start(a_start);
+                        cur.ev.set_end(a_end);
+                        if let WorkOrigin::Existing(orig_idx) = removed.origin {
+                            deleted.push((orig_idx, evs[orig_idx].clone()));
+                        }
+                        changed = true;
                     }
-                    changed = true;
-                } else {
-                    j += 1;
+                } else if next_live.is_none() {
+                    next_live = Some(j);
                 }
-            }
-            if i + 1 >= work.len() {
-                break;
+                j += 1;
             }
 
-            // 2. Check two-line split overlaps between `work[i]` and `work[i + 1]`.
-            let overlaps = {
-                let a = &work[i].ev;
-                let b = &work[i + 1].ev;
-                !a.text().is_empty()
-                    && !b.text().is_empty()
-                    && same_meta(a, b)
-                    && b.start() <= a.end()
-                    && b.end() >= a.start()
+            // Locate the immediate next live item after `i` if not already found in loop 1.
+            let k = if let Some(idx) = next_live {
+                Some(idx)
+            } else {
+                let mut scan = j;
+                let mut found = None;
+                while scan < len {
+                    if work[scan].is_some() {
+                        found = Some(scan);
+                        break;
+                    }
+                    scan += 1;
+                }
+                found
             };
-            if overlaps {
-                let a_text = work[i].ev.text().to_owned();
-                let b_text = work[i + 1].ev.text().to_owned();
-                let a_start = work[i].ev.start();
-                let a_end = work[i].ev.end();
-                let b_start = work[i + 1].ev.start();
-                let b_end = work[i + 1].ev.end();
-                let comb_start = a_start.min(b_start);
-                let comb_end = a_end.max(b_end);
 
-                // Case 2a: `A` + `A\NB` -> extend `A` to `comb_start..comb_end`, trim `b` to `B`.
-                if let Some(rest) = b_text.strip_prefix(a_text.as_str())
-                    && let Some(b_only) = rest.strip_prefix(r"\N")
-                    && !b_only.is_empty()
-                {
-                    work[i].ev.set_start(comb_start);
-                    work[i].ev.set_end(comb_end);
-                    work[i + 1].ev.set_text(b_only);
-                    changed = true;
-                    i += 1;
-                    continue;
-                }
-                // Case 2b: `A` + `B\NA` -> extend `A` to `comb_start..comb_end`, trim `b` to `B`.
-                if let Some(rest) = b_text.strip_suffix(a_text.as_str())
-                    && let Some(b_only) = rest.strip_suffix(r"\N")
-                    && !b_only.is_empty()
-                {
-                    work[i].ev.set_start(comb_start);
-                    work[i].ev.set_end(comb_end);
-                    work[i + 1].ev.set_text(b_only);
-                    changed = true;
-                    i += 1;
-                    continue;
-                }
-                // Case 2c: `A\NB` + `B` -> trim `a` to `A`, extend `b` to `comb_start..comb_end`.
-                if let Some(rest) = a_text.strip_suffix(b_text.as_str())
-                    && let Some(a_only) = rest.strip_suffix(r"\N")
-                    && !a_only.is_empty()
-                {
-                    work[i].ev.set_text(a_only);
-                    work[i + 1].ev.set_start(comb_start);
-                    work[i + 1].ev.set_end(comb_end);
-                    changed = true;
-                    i += 1;
-                    continue;
-                }
-                // Case 2d: `A\NB` + `A` -> trim `a` to `B`, extend `b` to `comb_start..comb_end`.
-                if let Some(rest) = a_text.strip_prefix(b_text.as_str())
-                    && let Some(a_only) = rest.strip_prefix(r"\N")
-                    && !a_only.is_empty()
-                {
-                    work[i].ev.set_text(a_only);
-                    work[i + 1].ev.set_start(comb_start);
-                    work[i + 1].ev.set_end(comb_end);
-                    changed = true;
-                    i += 1;
-                    continue;
-                }
-                // Case 2e: `A\NB` + `B\NC` -> `A` (a.start..a.end), `B` (comb_start..comb_end), `C` (b.start..b.end).
-                if let Some((a_first, a_second)) = a_text.split_once(r"\N")
-                    && let Some((b_first, b_second)) = b_text.split_once(r"\N")
-                    && a_second == b_first
-                    && !a_first.is_empty()
-                    && !a_second.is_empty()
-                    && !b_second.is_empty()
-                {
-                    let mut mid_ev = work[i].ev.clone();
-                    mid_ev.set_start(comb_start);
-                    mid_ev.set_end(comb_end);
-                    mid_ev.set_text(a_second);
-                    work[i].ev.set_text(a_first);
-                    work[i + 1].ev.set_text(b_second);
-                    let insert_anchor = match work[i + 1].origin {
-                        WorkOrigin::Existing(idx) | WorkOrigin::Inserted(idx) => idx,
-                    };
-                    work.insert(
-                        i + 1,
-                        WorkItem {
+            // 2. Check two-line split overlaps between `cur` and `work[k]`.
+            if let Some(k_idx) = k
+                && let Some(ref mut nxt) = work[k_idx]
+            {
+                let overlaps = !cur.ev.text().is_empty()
+                    && !nxt.ev.text().is_empty()
+                    && same_meta(&cur.ev, &nxt.ev)
+                    && nxt.ev.start() <= cur.ev.end()
+                    && nxt.ev.end() >= cur.ev.start();
+                if overlaps {
+                    let a_text = cur.ev.text().to_owned();
+                    let b_text = nxt.ev.text().to_owned();
+                    let comb_start = cur.ev.start().min(nxt.ev.start());
+                    let comb_end = cur.ev.end().max(nxt.ev.end());
+
+                    // Case 2a: `A` + `A\NB` -> extend `A` to `comb_start..comb_end`, trim `b` to `B`.
+                    if let Some(rest) = b_text.strip_prefix(a_text.as_str())
+                        && let Some(b_only) = rest.strip_prefix(r"\N")
+                        && !b_only.is_empty()
+                    {
+                        cur.ev.set_start(comb_start);
+                        cur.ev.set_end(comb_end);
+                        nxt.ev.set_text(b_only);
+                        next_work.push(Some(cur));
+                        changed = true;
+                        i = k_idx;
+                        continue;
+                    }
+                    // Case 2b: `A` + `B\NA` -> extend `A` to `comb_start..comb_end`, trim `b` to `B`.
+                    if let Some(rest) = b_text.strip_suffix(a_text.as_str())
+                        && let Some(b_only) = rest.strip_suffix(r"\N")
+                        && !b_only.is_empty()
+                    {
+                        cur.ev.set_start(comb_start);
+                        cur.ev.set_end(comb_end);
+                        nxt.ev.set_text(b_only);
+                        next_work.push(Some(cur));
+                        changed = true;
+                        i = k_idx;
+                        continue;
+                    }
+                    // Case 2c: `A\NB` + `B` -> trim `a` to `A`, extend `b` to `comb_start..comb_end`.
+                    if let Some(rest) = a_text.strip_suffix(b_text.as_str())
+                        && let Some(a_only) = rest.strip_suffix(r"\N")
+                        && !a_only.is_empty()
+                    {
+                        cur.ev.set_text(a_only);
+                        nxt.ev.set_start(comb_start);
+                        nxt.ev.set_end(comb_end);
+                        next_work.push(Some(cur));
+                        changed = true;
+                        i = k_idx;
+                        continue;
+                    }
+                    // Case 2d: `A\NB` + `A` -> trim `a` to `B`, extend `b` to `comb_start..comb_end`.
+                    if let Some(rest) = a_text.strip_prefix(b_text.as_str())
+                        && let Some(a_only) = rest.strip_prefix(r"\N")
+                        && !a_only.is_empty()
+                    {
+                        cur.ev.set_text(a_only);
+                        nxt.ev.set_start(comb_start);
+                        nxt.ev.set_end(comb_end);
+                        next_work.push(Some(cur));
+                        changed = true;
+                        i = k_idx;
+                        continue;
+                    }
+                    // Case 2e: `A\NB` + `B\NC` -> `A` (a.start..a.end), `B` (comb_start..comb_end), `C` (b.start..b.end).
+                    if let Some((a_first, a_second)) = a_text.split_once(r"\N")
+                        && let Some((b_first, b_second)) = b_text.split_once(r"\N")
+                        && a_second == b_first
+                        && !a_first.is_empty()
+                        && !a_second.is_empty()
+                        && !b_second.is_empty()
+                    {
+                        let mut mid_ev = cur.ev.clone();
+                        mid_ev.set_start(comb_start);
+                        mid_ev.set_end(comb_end);
+                        mid_ev.set_text(a_second);
+                        cur.ev.set_text(a_first);
+                        nxt.ev.set_text(b_second);
+                        let insert_anchor = match nxt.origin {
+                            WorkOrigin::Existing(idx) | WorkOrigin::Inserted(idx) => idx,
+                        };
+                        next_work.push(Some(cur));
+                        next_work.push(Some(WorkItem {
                             origin: WorkOrigin::Inserted(insert_anchor),
                             ev: mid_ev,
-                        },
-                    );
-                    changed = true;
-                    i += 2;
-                    continue;
+                        }));
+                        changed = true;
+                        i = k_idx;
+                        continue;
+                    }
                 }
             }
-            i += 1;
+
+            next_work.push(Some(cur));
+            i = k.unwrap_or(len);
         }
+        std::mem::swap(&mut work, &mut next_work);
         if !changed {
             break;
         }
@@ -539,7 +570,7 @@ pub fn recombine_lines(
     let mut mods = Vec::new();
     let mut structural: Vec<Structural> = Vec::with_capacity(deleted.len() + work.len());
 
-    for item in work {
+    for item in work.into_iter().flatten() {
         match item.origin {
             WorkOrigin::Existing(idx) => {
                 if item.ev != *evs[idx] {
@@ -559,12 +590,12 @@ pub fn recombine_lines(
         structural.push(Structural::Delete(idx, ev));
     }
 
-    // Apply inserts and deletes in descending index order after modifications so indices remain valid.
-    structural.sort_by_key(|s| {
-        let idx = match s {
-            Structural::Insert(i, _) | Structural::Delete(i, _) => *i,
-        };
-        std::cmp::Reverse(idx)
+    // Apply inserts and deletes in descending index order after modifications so indices remain
+    // valid. When a Delete and an Insert target the same index, run Delete before Insert so the
+    // Delete removes the original event rather than the newly inserted one.
+    structural.sort_by_key(|s| match s {
+        Structural::Delete(i, _) => (std::cmp::Reverse(*i), 0u8),
+        Structural::Insert(i, _) => (std::cmp::Reverse(*i), 1u8),
     });
     for op in structural {
         match op {
@@ -634,6 +665,20 @@ mod tests {
                 &tc24,
                 &tc24,
             ),
+            None
+        );
+
+        // Long (> 160-byte) unchanged \fade and \move must also return None (no false dirtying).
+        let long_num = "0".repeat(80);
+        let long_fade = format!("{{\\fade({long_num},{long_num},{long_num},100,200,300,400)}}Hi");
+        assert_eq!(
+            transform_text_time_tags(&long_fade, 1000, 2000, 1000, 2000, &tc24, &tc24),
+            None
+        );
+        let long_move =
+            format!("{{\\move({long_num},{long_num},{long_num},{long_num},100,200)}}Hi");
+        assert_eq!(
+            transform_text_time_tags(&long_move, 1000, 2000, 1000, 2000, &tc24, &tc24),
             None
         );
 
@@ -713,6 +758,28 @@ mod tests {
     }
 
     #[test]
+    fn recombine_same_index_insert_and_delete_preserves_inserted_and_undoes_cleanly() {
+        // Pass 1 splits A\NB (idx 1, 0..2s) + B\NB (idx 0, 2..4s) -> [Existing(1): A,
+        // Inserted(0): B (0..4s), Existing(0): B (2..4s)].
+        // Pass 2 merges Existing(0): B into Inserted(0): B -> emits BOTH Delete(0) and Insert(0).
+        // Delete(0) must run before Insert(0) so B is preserved and revert restores the original.
+        let mut script = ass_core::parse_ass(
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:02.00,0:00:04.00,Default,,0,0,0,,B\\NB\nDialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,A\\NB\n",
+        )
+        .value;
+        let orig_texts: Vec<String> = script.events().map(|e| e.text().to_owned()).collect();
+        let cmd = recombine_lines(&script, &[0, 1]).expect("recombine");
+        cmd.apply(&mut script).expect("apply");
+        let after_texts: Vec<&str> = script.events().map(AssEvent::text).collect();
+        assert_eq!(after_texts, vec!["B", "A"]);
+
+        // Undo must restore the exact original script.
+        cmd.revert(&mut script).expect("revert");
+        let reverted_texts: Vec<String> = script.events().map(|e| e.text().to_owned()).collect();
+        assert_eq!(reverted_texts, orig_texts);
+    }
+
+    #[test]
     fn recombine_respects_margins_multipass_and_2c_bounds() {
         // Different margins must not merge; A + A\NB + B must recombine in 2 passes; empty text ignored.
         let mut script = ass_core::parse_ass(
@@ -763,6 +830,32 @@ mod tests {
                 let s = AssTime::from_cs(cs);
                 let e = AssTime::from_cs(cs + 45);
                 assert_eq!(snap_event_times(s, e, &tc), map_event_times(s, e, &tc, &tc));
+            }
+        }
+    }
+
+    #[test]
+    fn snap_in_place_matches_undoable_across_cfr_vfr_and_selections() {
+        let base = ass_core::parse_ass(
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,,Zero\nDialogue: 0,0:00:01.01,0:00:02.02,Default,,0,0,0,,One\nDialogue: 0,0:00:03.33,0:00:04.44,Default,,0,0,0,,Two\n",
+        )
+        .value;
+        let cfr = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let vfr = Timecodes::from_vfr_ms((0..200i64).map(|i| i * 41).collect()).expect("vfr");
+        for tc in [&cfr, &vfr] {
+            for sel in [None, Some(&[2usize, 0, 2, 99][..])] {
+                let mut a = base.clone();
+                let mut b = base.clone();
+                snap_to_video_frames_in_place(&mut a, sel, tc).expect("in_place");
+                snap_to_video_frames(&b, sel, tc)
+                    .expect("undoable")
+                    .apply(&mut b)
+                    .expect("apply");
+                let times_a: Vec<(AssTime, AssTime)> =
+                    a.events().map(|e| (e.start(), e.end())).collect();
+                let times_b: Vec<(AssTime, AssTime)> =
+                    b.events().map(|e| (e.start(), e.end())).collect();
+                assert_eq!(times_a, times_b);
             }
         }
     }

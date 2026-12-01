@@ -104,19 +104,45 @@ impl EffectiveStyleState {
     /// Initializes state from an [`AssStyle`] (or Aegisub defaults if `None`).
     #[must_use]
     pub fn from_style(style: Option<&AssStyle>) -> Self {
+        BorrowedStyleState::from_style(style).into_owned()
+    }
+}
+
+/// Zero-allocation borrowed mirror of [`EffectiveStyleState`] used during scanning so we only
+/// parse the final `\fs` and allocate the 5 `String`s once at the end.
+#[allow(clippy::struct_excessive_bools)]
+struct BorrowedStyleState<'a> {
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strikeout: bool,
+    font_name: &'a str,
+    font_size: f64,
+    pending_font_size: Option<&'a str>,
+    alignment: u8,
+    primary_color: &'a str,
+    secondary_color: &'a str,
+    outline_color: &'a str,
+    back_color: &'a str,
+}
+
+impl<'a> BorrowedStyleState<'a> {
+    #[inline]
+    fn from_style(style: Option<&'a AssStyle>) -> Self {
         if let Some(st) = style {
             Self {
                 bold: st.bold() != 0,
                 italic: st.italic() != 0,
                 underline: st.underline() != 0,
                 strikeout: st.strike_out() != 0,
-                font_name: st.fontname().to_owned(),
+                font_name: st.fontname(),
                 font_size: st.fontsize(),
+                pending_font_size: None,
                 alignment: u8::try_from(st.alignment().clamp(1, 9)).unwrap_or(2),
-                primary_color: st.primary_colour().to_owned(),
-                secondary_color: st.secondary_colour().to_owned(),
-                outline_color: st.outline_colour().to_owned(),
-                back_color: st.back_colour().to_owned(),
+                primary_color: st.primary_colour(),
+                secondary_color: st.secondary_colour(),
+                outline_color: st.outline_colour(),
+                back_color: st.back_colour(),
             }
         } else {
             Self {
@@ -124,16 +150,67 @@ impl EffectiveStyleState {
                 italic: false,
                 underline: false,
                 strikeout: false,
-                font_name: "Arial".to_owned(),
+                font_name: "Arial",
                 font_size: 48.0,
+                pending_font_size: None,
                 alignment: 2,
-                primary_color: "&H00FFFFFF".to_owned(),
-                secondary_color: "&H000000FF".to_owned(),
-                outline_color: "&H00000000".to_owned(),
-                back_color: "&H00000000".to_owned(),
+                primary_color: "&H00FFFFFF",
+                secondary_color: "&H000000FF",
+                outline_color: "&H00000000",
+                back_color: "&H00000000",
             }
         }
     }
+
+    #[inline]
+    fn into_owned(mut self) -> EffectiveStyleState {
+        if let Some(fs_str) = self.pending_font_size
+            && let Ok(v) = fs_str.parse::<f64>()
+        {
+            self.font_size = v;
+        }
+        EffectiveStyleState {
+            bold: self.bold,
+            italic: self.italic,
+            underline: self.underline,
+            strikeout: self.strikeout,
+            font_name: self.font_name.to_owned(),
+            font_size: self.font_size,
+            alignment: self.alignment,
+            primary_color: self.primary_color.to_owned(),
+            secondary_color: self.secondary_color.to_owned(),
+            outline_color: self.outline_color.to_owned(),
+            back_color: self.back_color.to_owned(),
+        }
+    }
+}
+
+/// Returns `true` if `s` is a non-empty simple ASCII decimal (`[+-]?[0-9]+(\.[0-9]+)?`) guaranteed
+/// to parse via `str::parse::<f64>()`.
+#[inline]
+fn is_simple_ascii_decimal(s: &str) -> bool {
+    let mut b = s.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    if b[0] == b'+' || b[0] == b'-' {
+        b = &b[1..];
+        if b.is_empty() {
+            return false;
+        }
+    }
+    let mut has_digit = false;
+    let mut has_dot = false;
+    for &c in b {
+        if c.is_ascii_digit() {
+            has_digit = true;
+        } else if c == b'.' && !has_dot {
+            has_dot = true;
+        } else {
+            return false;
+        }
+    }
+    has_digit
 }
 
 /// Computes the effective style state at `byte_pos`, resolving both bare `\r` (back to
@@ -150,7 +227,7 @@ pub fn effective_state_at(
         .iter()
         .find(|s| s.name().eq_ignore_ascii_case(active_style_name));
     let mut cur_style = base_style;
-    let mut state = EffectiveStyleState::from_style(base_style);
+    let mut state = BorrowedStyleState::from_style(base_style);
     let limit = snap_char_boundary(text, byte_pos.min(text.len()));
     let bytes = text.as_bytes();
     let mut pos = 0usize;
@@ -175,16 +252,16 @@ pub fn effective_state_at(
         pos = block_end + 1;
     }
 
-    state
+    state.into_owned()
 }
 
 #[allow(clippy::too_many_lines)]
 fn apply_override_block_to_state<'a>(
-    block: &str,
+    block: &'a str,
     base_style: Option<&'a AssStyle>,
     cur_style: &mut Option<&'a AssStyle>,
     styles: &'a [AssStyle],
-    state: &mut EffectiveStyleState,
+    state: &mut BorrowedStyleState<'a>,
 ) {
     let bytes = block.as_bytes();
     let len = bytes.len();
@@ -213,99 +290,95 @@ fn apply_override_block_to_state<'a>(
         }
         let tag = &block[tag_start..j];
         if let Some(rest) = tag.strip_prefix("an") {
-            if let Ok(v) = rest.trim().parse::<u8>()
+            let trimmed = rest.trim();
+            let tb = trimmed.as_bytes();
+            if tb.len() == 1 && (b'1'..=b'9').contains(&tb[0]) {
+                state.alignment = tb[0] - b'0';
+            } else if let Ok(v) = trimmed.parse::<u8>()
                 && (1..=9).contains(&v)
             {
                 state.alignment = v;
             }
         } else if let Some(rest) = tag.strip_prefix("fn") {
-            if rest.is_empty() {
-                cur_style
-                    .map_or("Arial", AssStyle::fontname)
-                    .clone_into(&mut state.font_name);
+            state.font_name = if rest.is_empty() {
+                cur_style.map_or("Arial", AssStyle::fontname)
             } else {
-                rest.clone_into(&mut state.font_name);
-            }
+                rest
+            };
         } else if let Some(rest) = tag.strip_prefix("fs") {
             if rest.is_empty() {
                 state.font_size = cur_style.map_or(48.0, AssStyle::fontsize);
-            } else if !rest.starts_with('c')
-                && !rest.starts_with('p')
-                && let Ok(v) = rest.trim().parse::<f64>()
-            {
-                state.font_size = v;
+                state.pending_font_size = None;
+            } else if !rest.starts_with('c') && !rest.starts_with('p') {
+                let trimmed = rest.trim();
+                if is_simple_ascii_decimal(trimmed) {
+                    state.pending_font_size = Some(trimmed);
+                } else if let Ok(v) = trimmed.parse::<f64>() {
+                    state.font_size = v;
+                    state.pending_font_size = None;
+                }
             }
         } else if let Some(rest) = tag.strip_prefix("1c") {
-            if rest.is_empty() {
-                cur_style
-                    .map_or("&H00FFFFFF", AssStyle::primary_colour)
-                    .clone_into(&mut state.primary_color);
+            state.primary_color = if rest.is_empty() {
+                cur_style.map_or("&H00FFFFFF", AssStyle::primary_colour)
             } else {
-                rest.clone_into(&mut state.primary_color);
-            }
+                rest
+            };
         } else if let Some(rest) = tag.strip_prefix("2c") {
-            if rest.is_empty() {
-                cur_style
-                    .map_or("&H000000FF", AssStyle::secondary_colour)
-                    .clone_into(&mut state.secondary_color);
+            state.secondary_color = if rest.is_empty() {
+                cur_style.map_or("&H000000FF", AssStyle::secondary_colour)
             } else {
-                rest.clone_into(&mut state.secondary_color);
-            }
+                rest
+            };
         } else if let Some(rest) = tag.strip_prefix("3c") {
-            if rest.is_empty() {
-                cur_style
-                    .map_or("&H00000000", AssStyle::outline_colour)
-                    .clone_into(&mut state.outline_color);
+            state.outline_color = if rest.is_empty() {
+                cur_style.map_or("&H00000000", AssStyle::outline_colour)
             } else {
-                rest.clone_into(&mut state.outline_color);
-            }
+                rest
+            };
         } else if let Some(rest) = tag.strip_prefix("4c") {
-            if rest.is_empty() {
-                cur_style
-                    .map_or("&H00000000", AssStyle::back_colour)
-                    .clone_into(&mut state.back_color);
+            state.back_color = if rest.is_empty() {
+                cur_style.map_or("&H00000000", AssStyle::back_colour)
             } else {
-                rest.clone_into(&mut state.back_color);
-            }
+                rest
+            };
         } else if let Some(rest) = tag.strip_prefix('c') {
             if rest.is_empty() {
-                cur_style
-                    .map_or("&H00FFFFFF", AssStyle::primary_colour)
-                    .clone_into(&mut state.primary_color);
+                state.primary_color = cur_style.map_or("&H00FFFFFF", AssStyle::primary_colour);
             } else if rest.starts_with('&') {
-                rest.clone_into(&mut state.primary_color);
+                state.primary_color = rest;
             }
         } else if let Some(rest) = tag.strip_prefix('b') {
             if rest.is_empty() {
                 state.bold = cur_style.is_some_and(|s| s.bold() != 0);
-            } else if rest.as_bytes()[0].is_ascii_digit()
-                && let Ok(v) = rest.trim().parse::<i32>()
+            } else if matches!(rest.as_bytes()[0], b'0'..=b'9' | b'-' | b'+')
+                && let Some(nz) = parse_ascii_i32_nonzero_checked(rest.as_bytes())
             {
-                state.bold = v != 0;
+                state.bold = nz;
             }
         } else if let Some(rest) = tag.strip_prefix('i') {
             if rest.is_empty() {
                 state.italic = cur_style.is_some_and(|s| s.italic() != 0);
-            } else if rest.as_bytes()[0].is_ascii_digit()
-                && let Ok(v) = rest.trim().parse::<i32>()
+            } else if matches!(rest.as_bytes()[0], b'0'..=b'9' | b'-' | b'+')
+                && let Some(nz) = parse_ascii_i32_nonzero_checked(rest.as_bytes())
             {
-                state.italic = v != 0;
+                state.italic = nz;
             }
         } else if let Some(rest) = tag.strip_prefix('u') {
             if rest.is_empty() {
                 state.underline = cur_style.is_some_and(|s| s.underline() != 0);
-            } else if rest.as_bytes()[0].is_ascii_digit()
-                && let Ok(v) = rest.trim().parse::<i32>()
+            } else if matches!(rest.as_bytes()[0], b'0'..=b'9' | b'-' | b'+')
+                && let Some(nz) = parse_ascii_i32_nonzero_checked(rest.as_bytes())
             {
-                state.underline = v != 0;
+                state.underline = nz;
             }
         } else if let Some(rest) = tag.strip_prefix('s') {
             if rest.is_empty() {
                 state.strikeout = cur_style.is_some_and(|s| s.strike_out() != 0);
-            } else if rest.as_bytes()[0].is_ascii_digit()
-                && let Ok(v) = rest.trim().parse::<i32>()
+            } else if matches!(rest.as_bytes()[0], b'0'..=b'9' | b'-' | b'+')
+                && let Some(nz) = parse_ascii_i32_nonzero_checked(rest.as_bytes())
             {
-                state.strikeout = v != 0;
+                state.strikeout = nz;
             }
         } else if let Some(rest) = tag.strip_prefix('r') {
             let target = if rest.is_empty() {
@@ -317,7 +390,7 @@ fn apply_override_block_to_state<'a>(
                     .or(base_style)
             };
             *cur_style = target;
-            *state = EffectiveStyleState::from_style(target);
+            *state = BorrowedStyleState::from_style(target);
         }
         i = j;
     }
@@ -474,6 +547,7 @@ pub fn set_color(
     let bytes = text.as_bytes();
     let pos = sel.start;
     let wrapped_buf = build_ass_color_wrapped(ch_digit, r, g, b);
+    // Infallible: `build_ass_color_wrapped` writes pure ASCII hex bytes and delimiters.
     let wrapped_str = std::str::from_utf8(&wrapped_buf).unwrap_or(r"{\1c&H000000&}");
     let tag_str = &wrapped_str[1..13];
     let val_str = &wrapped_str[4..13];
@@ -589,6 +663,7 @@ pub fn set_alpha(
         HEX[(alpha & 0x0F) as usize],
         b'&',
     ];
+    // Infallible: `buf` contains only ASCII hex digits and `&`/`H`.
     let val = std::str::from_utf8(&buf).unwrap_or("&H00&");
     Ok(set_tag(text, selection, tag, val))
 }
@@ -988,10 +1063,10 @@ impl BoundaryEdit {
     }
 }
 
-/// Parses an ASCII integer (optional leading/trailing spaces and optional sign) from a byte slice
-/// without allocating. Returns `None` if empty or non-numeric.
+/// Parses an ASCII `i32` (optional leading/trailing spaces and optional sign) from a byte slice
+/// without allocating. Returns `None` if empty, non-numeric, or out of `i32` range.
 #[inline]
-fn parse_ascii_i32_nonzero(mut bytes: &[u8]) -> Option<bool> {
+fn parse_ascii_i32_nonzero_checked(mut bytes: &[u8]) -> Option<bool> {
     while let Some(&first) = bytes.first() {
         if first.is_ascii_whitespace() {
             bytes = &bytes[1..];
@@ -1009,11 +1084,18 @@ fn parse_ascii_i32_nonzero(mut bytes: &[u8]) -> Option<bool> {
     if bytes.is_empty() {
         return None;
     }
+    let raw = bytes;
     if bytes[0] == b'-' || bytes[0] == b'+' {
         bytes = &bytes[1..];
         if bytes.is_empty() {
             return None;
         }
+    }
+    if bytes.len() > 9 {
+        return std::str::from_utf8(raw)
+            .ok()
+            .and_then(|s| s.parse::<i32>().ok())
+            .map(|v| v != 0);
     }
     let mut nonzero = false;
     for &b in bytes {
@@ -1027,15 +1109,18 @@ fn parse_ascii_i32_nonzero(mut bytes: &[u8]) -> Option<bool> {
     Some(nonzero)
 }
 
-/// Applies only `\r` (and optionally `\<tag_byte>`) from a single override block to a boolean flag.
+/// Applies only `\r` (and optionally `\<tag_byte>`) from a single override block to a boolean flag
+/// while tracking `cur_base_flag` (the style's flag after the latest `\r` / `\rStyleName`).
 /// Zero allocations, single pass over `block`.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn apply_block_binary_flag(
     block: &str,
     tag_byte: u8,
     base_flag: bool,
     styles: &[AssStyle],
     base_flag_of: fn(&AssStyle) -> bool,
+    cur_base_flag: &mut bool,
     flag: &mut bool,
     ignore_target_tag: bool,
 ) {
@@ -1074,36 +1159,40 @@ fn apply_block_binary_flag(
         if !ignore_target_tag && first == tag_byte {
             let rest = &bytes[tag_start + 1..j];
             if rest.is_empty() {
-                *flag = base_flag;
-            } else if rest[0].is_ascii_digit()
-                && let Some(nz) = parse_ascii_i32_nonzero(rest)
+                *flag = *cur_base_flag;
+            } else if matches!(rest[0], b'0'..=b'9' | b'-' | b'+')
+                && let Some(nz) = parse_ascii_i32_nonzero_checked(rest)
             {
                 *flag = nz;
             }
         } else if first == b'r' {
             let rest = &block[tag_start + 1..j];
-            if rest.is_empty() {
-                *flag = base_flag;
+            let reset_val = if rest.is_empty() {
+                base_flag
             } else {
-                *flag = styles
+                styles
                     .iter()
                     .find(|s| s.name().eq_ignore_ascii_case(rest))
-                    .map_or(base_flag, base_flag_of);
-            }
+                    .map_or(base_flag, base_flag_of)
+            };
+            *cur_base_flag = reset_val;
+            *flag = reset_val;
         }
         i = j;
     }
 }
 
 /// Simultaneously computes `flag_with` (applying `\<tag_byte>` and `\r`) and `flag_without`
-/// (applying only `\r`) across a single override block in one pass.
+/// (applying only `\r`) across a single override block in one pass, tracking `cur_base_flag`.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn apply_block_binary_dual(
     block: &str,
     tag_byte: u8,
     base_flag: bool,
     styles: &[AssStyle],
     base_flag_of: fn(&AssStyle) -> bool,
+    cur_base_flag: &mut bool,
     flag_with: &mut bool,
     flag_without: &mut bool,
 ) {
@@ -1142,9 +1231,9 @@ fn apply_block_binary_dual(
         if first == tag_byte {
             let rest = &bytes[tag_start + 1..j];
             if rest.is_empty() {
-                *flag_with = *flag_without;
-            } else if rest[0].is_ascii_digit()
-                && let Some(nz) = parse_ascii_i32_nonzero(rest)
+                *flag_with = *cur_base_flag;
+            } else if matches!(rest[0], b'0'..=b'9' | b'-' | b'+')
+                && let Some(nz) = parse_ascii_i32_nonzero_checked(rest)
             {
                 *flag_with = nz;
             }
@@ -1158,6 +1247,7 @@ fn apply_block_binary_dual(
                     .find(|s| s.name().eq_ignore_ascii_case(rest))
                     .map_or(base_flag, base_flag_of)
             };
+            *cur_base_flag = reset_val;
             *flag_with = reset_val;
             *flag_without = reset_val;
         }
@@ -1183,10 +1273,11 @@ fn toggle_binary_tag(
     let start_block = find_enclosing_or_adjacent_block(bytes, sel.start);
     let eff_pos = start_block.map_or(sel.start, |(_, close_idx)| close_idx + 1);
 
-    // Single pass from 0..eff_pos to compute `currently_on` and `state_without_start`.
+    // Single pass from 0..eff_pos to compute `currently_on`, `state_without_start`, and `cur_base_flag`.
     // Fast SWAR pre-check skips all block parsing when no `\<tag_byte>` or `\r` exists.
     let mut currently_on = base_flag;
     let mut state_without_start = base_flag;
+    let mut cur_base_flag = base_flag;
     if has_relevant_binary_tag(&bytes[..eff_pos], tag_byte) {
         let mut flag = base_flag;
         let mut pos = 0usize;
@@ -1211,6 +1302,7 @@ fn toggle_binary_tag(
                     base_flag,
                     styles,
                     base_flag_of,
+                    &mut cur_base_flag,
                     &mut flag_with,
                     &mut flag_without,
                 );
@@ -1226,6 +1318,7 @@ fn toggle_binary_tag(
                 base_flag,
                 styles,
                 base_flag_of,
+                &mut cur_base_flag,
                 &mut flag,
                 false,
             );
@@ -1311,12 +1404,14 @@ fn toggle_binary_tag(
 
     let end_scan_limit = end_block.map_or(after_sel_pos, |(_, c)| (c + 1).max(after_sel_pos));
     let mut orig_flag = currently_on;
+    let mut orig_base = cur_base_flag;
     let mut state_without_end = target_on;
 
     if eff_pos < end_scan_limit
         && has_relevant_binary_tag(&bytes[eff_pos..end_scan_limit], tag_byte)
     {
         let mut post_flag = target_on;
+        let mut post_base = cur_base_flag;
         let mut handled_end_block = false;
         let mut scan_pos = eff_pos;
 
@@ -1340,17 +1435,20 @@ fn toggle_binary_tag(
                         base_flag,
                         styles,
                         base_flag_of,
+                        &mut orig_base,
                         &mut orig_flag,
                         false,
                     );
                 }
                 state_without_end = post_flag;
+                let mut end_base = post_base;
                 apply_block_binary_flag(
                     &text[block_start..block_end],
                     tag_byte,
                     base_flag,
                     styles,
                     base_flag_of,
+                    &mut end_base,
                     &mut state_without_end,
                     true,
                 );
@@ -1366,6 +1464,7 @@ fn toggle_binary_tag(
                     base_flag,
                     styles,
                     base_flag_of,
+                    &mut orig_base,
                     &mut orig_flag,
                     false,
                 );
@@ -1378,6 +1477,7 @@ fn toggle_binary_tag(
                     base_flag,
                     styles,
                     base_flag_of,
+                    &mut post_base,
                     &mut post_flag,
                     false,
                 );
@@ -1444,6 +1544,7 @@ fn emit_boundary_edit(out: &mut String, text: &str, tag_byte: u8, edit: Boundary
         BoundaryEdit::ModifyBlock { open, close, val } => {
             let block = &text[open + 1..close];
             let tag_buf = [tag_byte];
+            // Infallible: `tag_byte` is always ASCII (`b`, `i`, `u`, `s`) and `val` is `0`/`1`.
             let tag_name = std::str::from_utf8(&tag_buf).unwrap_or("b");
             let val_buf = [val.unwrap_or(b'0')];
             let val_str = val.map(|_| std::str::from_utf8(&val_buf).unwrap_or("0"));

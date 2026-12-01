@@ -53,7 +53,7 @@ impl<const N: usize> fmt::Write for StackBuf<N> {
 /// Transforms an absolute timestamp in ms from `input` timecodes to `output` timecodes,
 /// preserving sub-frame fractional position (matches Aegisub `ConvertTime`).
 #[inline]
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+#[allow(clippy::cast_possible_truncation)]
 #[must_use]
 pub fn convert_time_ms(t_ms: i64, input: &Timecodes, output: &Timecodes) -> i64 {
     let f = input.time_ms_to_frame(t_ms, TimeType::Exact);
@@ -296,43 +296,28 @@ fn rewrite_single_tag(
                     .saturating_sub(new_s)
                     .max(0)
             };
+            let nt1 = map(t1);
+            let nt2 = map(t2);
+            let nt3 = map(t3);
+            let nt4 = map(t4);
             let tag_end = tag_start + 1 + "fade(".len() + close_rel + 1;
             let mut sb = StackBuf::<160>::new();
             if write!(
                 sb,
-                "\\fade({},{},{},{},{},{},{})",
-                parts[0],
-                parts[1],
-                parts[2],
-                map(t1),
-                map(t2),
-                map(t3),
-                map(t4)
+                "\\fade({},{},{},{nt1},{nt2},{nt3},{nt4})",
+                parts[0], parts[1], parts[2]
             )
             .is_ok()
             {
                 emit_stack_if_changed(text, tag_start, tag_end, sb.as_str(), out, last_copied);
             } else {
-                let buf = out.get_or_insert_with(|| String::with_capacity(text.len() + 16));
-                let before_len = buf.len();
-                buf.push_str(&text[*last_copied..tag_start]);
-                let wrote_start = buf.len();
+                let mut fallback = String::with_capacity(tag_end - tag_start + 16);
                 let _ = write!(
-                    buf,
-                    "\\fade({},{},{},{},{},{},{})",
-                    parts[0],
-                    parts[1],
-                    parts[2],
-                    map(t1),
-                    map(t2),
-                    map(t3),
-                    map(t4)
+                    fallback,
+                    "\\fade({},{},{},{nt1},{nt2},{nt3},{nt4})",
+                    parts[0], parts[1], parts[2]
                 );
-                if buf[wrote_start..] == text[tag_start..tag_end] {
-                    buf.truncate(before_len);
-                } else {
-                    *last_copied = tag_end;
-                }
+                emit_stack_if_changed(text, tag_start, tag_end, &fallback, out, last_copied);
             }
             return;
         }
@@ -376,20 +361,13 @@ fn rewrite_single_tag(
             {
                 emit_stack_if_changed(text, tag_start, tag_end, sb.as_str(), out, last_copied);
             } else {
-                let buf = out.get_or_insert_with(|| String::with_capacity(text.len() + 16));
-                let before_len = buf.len();
-                buf.push_str(&text[*last_copied..tag_start]);
-                let wrote_start = buf.len();
+                let mut fallback = String::with_capacity(tag_end - tag_start + 16);
                 let _ = write!(
-                    buf,
+                    fallback,
                     "\\move({},{},{},{},{nt1},{nt2})",
                     parts[0], parts[1], parts[2], parts[3]
                 );
-                if buf[wrote_start..] == text[tag_start..tag_end] {
-                    buf.truncate(before_len);
-                } else {
-                    *last_copied = tag_end;
-                }
+                emit_stack_if_changed(text, tag_start, tag_end, &fallback, out, last_copied);
             }
             return;
         }

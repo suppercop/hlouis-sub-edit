@@ -203,6 +203,13 @@ fn encode_key_name(name: &str) -> Option<u16> {
         "right" => Some(268),
         "up" => Some(269),
         "down" => Some(270),
+        "plus" => Some(u16::from(b'+')),
+        "minus" => Some(u16::from(b'-')),
+        "equal" | "equals" => Some(u16::from(b'=')),
+        "comma" => Some(u16::from(b',')),
+        "period" => Some(u16::from(b'.')),
+        "slash" => Some(u16::from(b'/')),
+        "backslash" => Some(u16::from(b'\\')),
         "f1" => Some(281),
         "f2" => Some(282),
         "f3" => Some(283),
@@ -896,6 +903,23 @@ impl CommandRegistry {
                 }
             }
         }
+        // Also apply any Aegisub commands that were not in `aegisub_config::CommandId`
+        // but ARE registered in this crate's full 120+ command catalog.
+        let catalog = commands_by_id();
+        for entry in &hotkeys.unmapped {
+            if !catalog.contains_key(entry.aegisub_name.as_str()) {
+                continue;
+            }
+            let Some(ctx) = HotkeyContext::from_aegisub_name(&entry.context) else {
+                continue;
+            };
+            for combo in &entry.combos {
+                if let Some(chord) = KeyChord::from_aegisub(&combo.modifiers, &combo.key) {
+                    self.bind(ctx, chord, &entry.aegisub_name);
+                    applied += 1;
+                }
+            }
+        }
         applied
     }
 
@@ -1311,13 +1335,19 @@ mod tests {
                 "audio/commit": [{"modifiers": [], "key": "KP_Enter"}],
                 "audio/prev": [{"modifiers": ["Ctrl"], "key": "KP_4"}]
             },
+            "Video": {
+                "video/frame/next/keyframe": [{"modifiers": ["Alt"], "key": "Plus"}]
+            },
             "Styling Assistant": {
                 "edit/undo": [{"modifiers": ["Ctrl"], "key": "Z"}]
             }
         }"#;
         let mut reg = CommandRegistry::new_default();
         let count = reg.import_aegisub_hotkey_json(json).expect("import");
-        assert!(count >= 2);
+        assert!(
+            count >= 4,
+            "expected catalog commands to import too, got {count}"
+        );
 
         let kp5 = KeyChord::from_parts(0, "KP_5").expect("KP_5");
         assert_eq!(kp5.display_en(), "Numpad 5");
@@ -1325,6 +1355,14 @@ mod tests {
         assert_eq!(
             reg.lookup(HotkeyContext::Audio, kp5),
             Some("audio/play/selection")
+        );
+
+        // Regression: registered Aegisub commands outside `aegisub_config::CommandId`
+        // (and named punctuation keys like `Plus`) must import into the registry.
+        let alt_plus = KeyChord::from_parts(KeyChord::ALT, "+").expect("Alt++");
+        assert_eq!(
+            reg.lookup(HotkeyContext::Video, alt_plus),
+            Some("video/frame/next/keyframe")
         );
 
         let ctrl_z = KeyChord::from_parts(KeyChord::CTRL, "Z").expect("Ctrl+Z");

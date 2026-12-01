@@ -121,11 +121,11 @@ fn partition_point_near(slice: &[u64], hint: usize, key: u64) -> usize {
     let mut lo = hint.min(len);
     if lo < len && slice[lo] < key {
         let mut step = 1usize;
-        while lo + step < len && slice[lo + step] < key {
+        while lo.saturating_add(step) < len && slice[lo + step] < key {
             lo += step;
             step <<= 1;
         }
-        let hi = (lo + step).min(len);
+        let hi = lo.saturating_add(step).min(len);
         lo + slice[lo..hi].partition_point(|&x| x < key)
     } else {
         let mut hi = lo;
@@ -941,14 +941,26 @@ impl GridModel {
         let Some(idx) = target else {
             return false;
         };
-        let start = self.folds[idx].start;
         self.folds[idx].collapsed = !self.folds[idx].collapsed;
         self.rebuild_visible_map();
-        if self.folds[idx].collapsed
-            && let Some(active) = self.active_row
-            && self.visible_index_of(active).is_none()
-        {
-            self.click(start);
+        if self.folds[idx].collapsed {
+            if let Some(active) = self.active_row
+                && self.visible_index_of(active).is_none()
+            {
+                let target = self
+                    .outermost_collapsed_header(active)
+                    .filter(|&h| self.visible_index_of(h).is_some())
+                    .or_else(|| self.logical_row_at_visible(0));
+                if let Some(r) = target {
+                    self.click(r);
+                } else {
+                    self.clear_selection();
+                    self.active_row = None;
+                    self.anchor_row = None;
+                }
+            }
+        } else if self.active_row.is_none() {
+            self.ensure_active_row_visible();
         }
         true
     }
@@ -977,6 +989,9 @@ impl GridModel {
         };
         self.folds.remove(idx);
         self.rebuild_visible_map();
+        if self.active_row.is_none() {
+            self.ensure_active_row_visible();
+        }
         true
     }
 
@@ -991,6 +1006,9 @@ impl GridModel {
         }
         if changed {
             self.rebuild_visible_map();
+            if self.active_row.is_none() {
+                self.ensure_active_row_visible();
+            }
         }
         changed
     }
@@ -1029,17 +1047,17 @@ impl GridModel {
     pub fn set_filter_mask(&mut self, mask: Option<Vec<u8>>) {
         self.filter_mask = mask.filter(|m| m.len() == self.row_count());
         self.rebuild_visible_map();
-        if self.filter_mask.is_some() {
-            let n = self.row_count();
-            for r in 0..n {
-                if self.filter_mask.as_ref().is_some_and(|m| m[r] == 0) && self.is_selected(r) {
-                    self.set_bit(r, false);
-                }
-            }
+        if self.has_visible_subset && self.selected_count > 0 {
+            self.prune_hidden_selections();
         }
         let active_hidden = self
             .active_row
             .is_some_and(|active| self.visible_index_of(active).is_none());
+        if active_hidden {
+            // Active row's bit was pruned above; clear `active_row` so `click` never assumes
+            // `active_row` is the sole selected bit.
+            self.active_row = None;
+        }
         if active_hidden || (self.active_row.is_none() && self.visible_row_count() > 0) {
             if let Some(first) = self.logical_row_at_visible(0) {
                 self.click(first);
@@ -1060,6 +1078,7 @@ impl GridModel {
         if self.filter_mask.is_some() {
             self.filter_mask = None;
             self.rebuild_visible_map();
+            self.ensure_active_row_visible();
         }
     }
 
@@ -1258,6 +1277,9 @@ impl GridModel {
         if row >= self.row_count() {
             return;
         }
+        if self.has_visible_subset && self.visible_index_of(row).is_none() {
+            return;
+        }
         if self.is_selected(row) {
             if self.selected_count <= 1 {
                 self.active_row = Some(row);
@@ -1393,7 +1415,7 @@ impl GridModel {
         out.clear();
         let n = self.visible_row_count();
         let rh = font.row_height().max(1.0);
-        if n == 0 || viewport_height <= 0.0 {
+        if n == 0 || !viewport_height.is_finite() || viewport_height <= 0.0 {
             return;
         }
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]

@@ -283,25 +283,41 @@ fn clamp_gain_db(gain_db: f32) -> f32 {
     }
 }
 
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn sanitize_sample(x: f32) -> f32 {
+    if x.is_finite() { x } else { 0.0 }
+}
+
+#[cold]
+#[inline(never)]
+fn soft_limit_knee(x: f32) -> f32 {
+    const KNEE: f32 = 0.9;
+    const HEADROOM: f32 = 1.0 - KNEE;
+    const INV_HEADROOM: f32 = 1.0 / HEADROOM;
+    if !x.is_finite() {
+        return if x.is_nan() { 0.0 } else { x.signum() };
+    }
+    let ax = x.abs();
+    let excess = (ax - KNEE) * INV_HEADROOM;
+    let limited = (KNEE + HEADROOM * excess.tanh()).min(1.0);
+    if x.is_sign_negative() {
+        -limited
+    } else {
+        limited
+    }
+}
+
 /// C1-continuous soft-knee limiter guaranteeing `|y| <= 1.0` for all finite inputs while leaving
-/// signals with `|x| <= 0.9` completely linear and uncolored.
+/// signals with `|x| <= 0.9` completely linear and uncolored. Non-finite `NaN` maps to `0.0`.
 #[inline(always)]
 #[allow(clippy::inline_always)]
 fn soft_limit(x: f32) -> f32 {
     const KNEE: f32 = 0.9;
-    const HEADROOM: f32 = 1.0 - KNEE;
-    const INV_HEADROOM: f32 = 1.0 / HEADROOM;
-    let ax = x.abs();
-    if ax <= KNEE {
+    if x.abs() <= KNEE {
         x
     } else {
-        let excess = (ax - KNEE) * INV_HEADROOM;
-        let limited = (KNEE + HEADROOM * excess.tanh()).min(1.0);
-        if x.is_sign_negative() {
-            -limited
-        } else {
-            limited
-        }
+        soft_limit_knee(x)
     }
 }
 
@@ -372,6 +388,9 @@ impl GraphicEq {
             self.max_channels = channels;
             self.states
                 .resize(BAND_COUNT * self.max_channels, BiquadState::default());
+            // Row stride `max_channels` changed; clear delay lines so bands never read stale
+            // state from a different band's old stride.
+            self.reset_states();
         }
         if sr != self.sample_rate {
             self.sample_rate = sr;
@@ -387,12 +406,20 @@ impl GraphicEq {
     }
 
     /// Enables or disables EQ processing. When disabled, [`AudioEqProcessor::process`] is an exact
-    /// bit-identical bypass.
+    /// bit-identical bypass. Re-enabling with non-zero gains ramps smoothly from unity over ~20 ms
+    /// to avoid clicks.
     pub fn set_enabled(&mut self, enabled: bool) {
         if self.enabled != enabled {
             self.enabled = enabled;
             if !enabled {
                 self.reset_states();
+                self.cur_coeffs = [BiquadCoeffs::UNITY; BAND_COUNT];
+                self.step_coeffs = [BiquadCoeffs::ZERO; BAND_COUNT];
+                self.cur_pre_gain_lin = 1.0;
+                self.step_pre_gain_lin = 0.0;
+                self.ramp_remaining = 0;
+            } else if !self.all_target_zero {
+                self.schedule_ramp();
             }
         }
     }
@@ -505,8 +532,8 @@ impl GraphicEq {
             self.target_coeffs[band] = target;
             self.step_coeffs[band] =
                 BiquadCoeffs::step_toward(self.cur_coeffs[band], target, inv_steps);
-            self.active_band[band] = self.target_gains_db[band].abs() >= 1e-6
-                || self.cur_coeffs[band] != BiquadCoeffs::UNITY;
+            self.active_band[band] =
+                target != BiquadCoeffs::UNITY || self.cur_coeffs[band] != BiquadCoeffs::UNITY;
         }
 
         self.target_pre_gain_lin = db_to_linear(self.pre_gain_db());
@@ -521,7 +548,7 @@ impl GraphicEq {
             self.cur_coeffs[band] = c;
             self.target_coeffs[band] = c;
             self.step_coeffs[band] = BiquadCoeffs::ZERO;
-            self.active_band[band] = self.target_gains_db[band].abs() >= 1e-6;
+            self.active_band[band] = c != BiquadCoeffs::UNITY;
         }
         let pg = db_to_linear(self.pre_gain_db());
         self.cur_pre_gain_lin = pg;
@@ -533,54 +560,192 @@ impl GraphicEq {
         }
     }
 
-    /// Steady-state zero-ramp stereo fast path: band-outer, frame-inner so biquad coefficients
-    /// and L/R states stay in registers for the entire block.
+    /// Steady-state zero-ramp stereo fast path: fuses pairs of active bands per memory pass
+    /// (with pre-gain + non-finite sanitization folded into the first pass and soft-limiting
+    /// folded into the final pass) so coefficients and L/R states stay in registers with half
+    /// the memory traffic.
     #[inline]
+    #[allow(clippy::too_many_lines)]
     fn process_steady_stereo(&mut self, samples: &mut [f32], frames: usize) {
         let pre_gain = self.cur_pre_gain_lin;
+        let apply_pre = (pre_gain - 1.0).abs() > 1e-7;
         let max_ch = self.max_channels;
         let len = frames * 2;
         let buf = &mut samples[..len];
 
-        if (pre_gain - 1.0).abs() > 1e-7 {
+        let mut active = [0usize; BAND_COUNT];
+        let mut n_active = 0usize;
+        for (band, &is_active) in self.active_band.iter().enumerate() {
+            if is_active {
+                active[n_active] = band;
+                n_active += 1;
+            }
+        }
+
+        if n_active == 0 {
             for s in buf.iter_mut() {
-                *s *= pre_gain;
+                let x = sanitize_sample(*s);
+                *s = soft_limit(if apply_pre { x * pre_gain } else { x });
             }
+            return;
         }
 
-        for band in 0..BAND_COUNT {
-            if !self.active_band[band] {
-                continue;
+        let mut idx = 0usize;
+        while idx < n_active {
+            let is_first = idx == 0;
+            if idx + 1 < n_active {
+                let is_last = idx + 2 == n_active;
+                let b0 = active[idx];
+                let b1 = active[idx + 1];
+                let c0 = self.cur_coeffs[b0];
+                let c1 = self.cur_coeffs[b1];
+                let base0 = b0 * max_ch;
+                let base1 = b1 * max_ch;
+                let mut left0 = self.states[base0];
+                let mut right0 = self.states[base0 + 1];
+                let mut left1 = self.states[base1];
+                let mut right1 = self.states[base1 + 1];
+
+                match (is_first, is_last) {
+                    (true, true) => {
+                        for frame in buf.as_chunks_mut::<2>().0 {
+                            let xl = sanitize_sample(frame[0]) * pre_gain;
+                            let xr = sanitize_sample(frame[1]) * pre_gain;
+                            let y0l = c0.b0 * xl + left0.z1;
+                            left0.z1 = c0.b1 * xl - c0.a1 * y0l + left0.z2;
+                            left0.z2 = c0.b2 * xl - c0.a2 * y0l;
+                            let y1l = c1.b0 * y0l + left1.z1;
+                            left1.z1 = c1.b1 * y0l - c1.a1 * y1l + left1.z2;
+                            left1.z2 = c1.b2 * y0l - c1.a2 * y1l;
+                            frame[0] = soft_limit(y1l);
+
+                            let y0r = c0.b0 * xr + right0.z1;
+                            right0.z1 = c0.b1 * xr - c0.a1 * y0r + right0.z2;
+                            right0.z2 = c0.b2 * xr - c0.a2 * y0r;
+                            let y1r = c1.b0 * y0r + right1.z1;
+                            right1.z1 = c1.b1 * y0r - c1.a1 * y1r + right1.z2;
+                            right1.z2 = c1.b2 * y0r - c1.a2 * y1r;
+                            frame[1] = soft_limit(y1r);
+                        }
+                    }
+                    (true, false) => {
+                        for frame in buf.as_chunks_mut::<2>().0 {
+                            let xl = sanitize_sample(frame[0]) * pre_gain;
+                            let xr = sanitize_sample(frame[1]) * pre_gain;
+                            let y0l = c0.b0 * xl + left0.z1;
+                            left0.z1 = c0.b1 * xl - c0.a1 * y0l + left0.z2;
+                            left0.z2 = c0.b2 * xl - c0.a2 * y0l;
+                            let y1l = c1.b0 * y0l + left1.z1;
+                            left1.z1 = c1.b1 * y0l - c1.a1 * y1l + left1.z2;
+                            left1.z2 = c1.b2 * y0l - c1.a2 * y1l;
+                            frame[0] = y1l;
+
+                            let y0r = c0.b0 * xr + right0.z1;
+                            right0.z1 = c0.b1 * xr - c0.a1 * y0r + right0.z2;
+                            right0.z2 = c0.b2 * xr - c0.a2 * y0r;
+                            let y1r = c1.b0 * y0r + right1.z1;
+                            right1.z1 = c1.b1 * y0r - c1.a1 * y1r + right1.z2;
+                            right1.z2 = c1.b2 * y0r - c1.a2 * y1r;
+                            frame[1] = y1r;
+                        }
+                    }
+                    (false, true) => {
+                        for frame in buf.as_chunks_mut::<2>().0 {
+                            let xl = frame[0];
+                            let y0l = c0.b0 * xl + left0.z1;
+                            left0.z1 = c0.b1 * xl - c0.a1 * y0l + left0.z2;
+                            left0.z2 = c0.b2 * xl - c0.a2 * y0l;
+                            let y1l = c1.b0 * y0l + left1.z1;
+                            left1.z1 = c1.b1 * y0l - c1.a1 * y1l + left1.z2;
+                            left1.z2 = c1.b2 * y0l - c1.a2 * y1l;
+                            frame[0] = soft_limit(y1l);
+
+                            let xr = frame[1];
+                            let y0r = c0.b0 * xr + right0.z1;
+                            right0.z1 = c0.b1 * xr - c0.a1 * y0r + right0.z2;
+                            right0.z2 = c0.b2 * xr - c0.a2 * y0r;
+                            let y1r = c1.b0 * y0r + right1.z1;
+                            right1.z1 = c1.b1 * y0r - c1.a1 * y1r + right1.z2;
+                            right1.z2 = c1.b2 * y0r - c1.a2 * y1r;
+                            frame[1] = soft_limit(y1r);
+                        }
+                    }
+                    (false, false) => {
+                        for frame in buf.as_chunks_mut::<2>().0 {
+                            let xl = frame[0];
+                            let y0l = c0.b0 * xl + left0.z1;
+                            left0.z1 = c0.b1 * xl - c0.a1 * y0l + left0.z2;
+                            left0.z2 = c0.b2 * xl - c0.a2 * y0l;
+                            let y1l = c1.b0 * y0l + left1.z1;
+                            left1.z1 = c1.b1 * y0l - c1.a1 * y1l + left1.z2;
+                            left1.z2 = c1.b2 * y0l - c1.a2 * y1l;
+                            frame[0] = y1l;
+
+                            let xr = frame[1];
+                            let y0r = c0.b0 * xr + right0.z1;
+                            right0.z1 = c0.b1 * xr - c0.a1 * y0r + right0.z2;
+                            right0.z2 = c0.b2 * xr - c0.a2 * y0r;
+                            let y1r = c1.b0 * y0r + right1.z1;
+                            right1.z1 = c1.b1 * y0r - c1.a1 * y1r + right1.z2;
+                            right1.z2 = c1.b2 * y0r - c1.a2 * y1r;
+                            frame[1] = y1r;
+                        }
+                    }
+                }
+
+                self.states[base0].z1 = sanitize_sample(left0.z1);
+                self.states[base0].z2 = sanitize_sample(left0.z2);
+                self.states[base0 + 1].z1 = sanitize_sample(right0.z1);
+                self.states[base0 + 1].z2 = sanitize_sample(right0.z2);
+                self.states[base1].z1 = sanitize_sample(left1.z1);
+                self.states[base1].z2 = sanitize_sample(left1.z2);
+                self.states[base1 + 1].z1 = sanitize_sample(right1.z1);
+                self.states[base1 + 1].z2 = sanitize_sample(right1.z2);
+                idx += 2;
+            } else {
+                // Odd trailing active band (always the last pass).
+                let band = active[idx];
+                let c = self.cur_coeffs[band];
+                let base = band * max_ch;
+                let mut left = self.states[base];
+                let mut right = self.states[base + 1];
+
+                if is_first {
+                    for frame in buf.as_chunks_mut::<2>().0 {
+                        let xl = sanitize_sample(frame[0]) * pre_gain;
+                        let yl = c.b0 * xl + left.z1;
+                        left.z1 = c.b1 * xl - c.a1 * yl + left.z2;
+                        left.z2 = c.b2 * xl - c.a2 * yl;
+                        frame[0] = soft_limit(yl);
+
+                        let xr = sanitize_sample(frame[1]) * pre_gain;
+                        let yr = c.b0 * xr + right.z1;
+                        right.z1 = c.b1 * xr - c.a1 * yr + right.z2;
+                        right.z2 = c.b2 * xr - c.a2 * yr;
+                        frame[1] = soft_limit(yr);
+                    }
+                } else {
+                    for frame in buf.as_chunks_mut::<2>().0 {
+                        let xl = frame[0];
+                        let yl = c.b0 * xl + left.z1;
+                        left.z1 = c.b1 * xl - c.a1 * yl + left.z2;
+                        left.z2 = c.b2 * xl - c.a2 * yl;
+                        frame[0] = soft_limit(yl);
+
+                        let xr = frame[1];
+                        let yr = c.b0 * xr + right.z1;
+                        right.z1 = c.b1 * xr - c.a1 * yr + right.z2;
+                        right.z2 = c.b2 * xr - c.a2 * yr;
+                        frame[1] = soft_limit(yr);
+                    }
+                }
+
+                self.states[base].z1 = sanitize_sample(left.z1);
+                self.states[base].z2 = sanitize_sample(left.z2);
+                self.states[base + 1].z1 = sanitize_sample(right.z1);
+                self.states[base + 1].z2 = sanitize_sample(right.z2);
+                idx += 1;
             }
-            let c = self.cur_coeffs[band];
-            let base = band * max_ch;
-            let mut z1_l = self.states[base].z1;
-            let mut z2_l = self.states[base].z2;
-            let mut z1_r = self.states[base + 1].z1;
-            let mut z2_r = self.states[base + 1].z2;
-
-            for frame in buf.as_chunks_mut::<2>().0 {
-                let xl = frame[0];
-                let yl = c.b0 * xl + z1_l;
-                z1_l = c.b1 * xl - c.a1 * yl + z2_l;
-                z2_l = c.b2 * xl - c.a2 * yl;
-                frame[0] = yl;
-
-                let xr = frame[1];
-                let yr = c.b0 * xr + z1_r;
-                z1_r = c.b1 * xr - c.a1 * yr + z2_r;
-                z2_r = c.b2 * xr - c.a2 * yr;
-                frame[1] = yr;
-            }
-
-            self.states[base].z1 = z1_l;
-            self.states[base].z2 = z2_l;
-            self.states[base + 1].z1 = z1_r;
-            self.states[base + 1].z2 = z2_r;
-        }
-
-        for s in buf.iter_mut() {
-            *s = soft_limit(*s);
         }
     }
 
@@ -591,10 +756,8 @@ impl GraphicEq {
         let len = frames * channels;
         let buf = &mut samples[..len];
 
-        if (pre_gain - 1.0).abs() > 1e-7 {
-            for s in buf.iter_mut() {
-                *s *= pre_gain;
-            }
+        for s in buf.iter_mut() {
+            *s = sanitize_sample(*s) * pre_gain;
         }
 
         for band in 0..BAND_COUNT {
@@ -612,6 +775,11 @@ impl GraphicEq {
                     st.z2 = c.b2 * x - c.a2 * y;
                     *sample = y;
                 }
+            }
+            for ch in 0..channels {
+                let st = &mut self.states[base + ch];
+                st.z1 = sanitize_sample(st.z1);
+                st.z2 = sanitize_sample(st.z2);
             }
         }
 
@@ -633,7 +801,7 @@ impl GraphicEq {
                     self.cur_coeffs = self.target_coeffs;
                     self.cur_pre_gain_lin = self.target_pre_gain_lin;
                     for band in 0..BAND_COUNT {
-                        self.active_band[band] = self.target_gains_db[band].abs() >= 1e-6;
+                        self.active_band[band] = self.target_coeffs[band] != BiquadCoeffs::UNITY;
                     }
                 } else {
                     self.cur_pre_gain_lin += self.step_pre_gain_lin;
@@ -647,7 +815,7 @@ impl GraphicEq {
 
             let pg = self.cur_pre_gain_lin;
             for (ch, sample) in frame.iter_mut().enumerate() {
-                let mut x = *sample * pg;
+                let mut x = sanitize_sample(*sample) * pg;
                 for band in 0..BAND_COUNT {
                     if !self.active_band[band] {
                         continue;
@@ -902,6 +1070,118 @@ mod tests {
         eq.process(&mut buf, 6, 8_000);
         for &s in &buf {
             assert!(s.is_finite() && s.abs() <= 1.0);
+        }
+    }
+
+    #[test]
+    fn nan_and_inf_input_do_not_poison_biquad_states_or_rail_output() {
+        let sr = 48_000u32;
+        let mut eq = GraphicEq::new(sr, 2);
+        eq.set_enabled(true);
+        eq.apply_preset(EqPreset::DialogueClarity);
+        eq.snap_smoothing();
+
+        assert_eq!(soft_limit(f32::NAN).to_bits(), 0.0f32.to_bits());
+
+        let mut buf = vec![0.0f32; 256 * 2];
+        buf[0] = f32::NAN;
+        buf[1] = f32::INFINITY;
+        buf[2] = f32::NEG_INFINITY;
+        eq.process(&mut buf, 2, sr);
+        for &s in &buf {
+            assert!(s.is_finite() && s.abs() <= 1.0, "bad sample {s}");
+        }
+        // Subsequent silent block must stay near 0 (not stuck at +1.0 from poisoned z1/z2).
+        let mut silent = vec![0.0f32; 256 * 2];
+        eq.process(&mut silent, 2, sr);
+        for &s in &silent {
+            assert!(s.abs() < 1e-6, "poisoned delay state leaked {s}");
+        }
+    }
+
+    #[test]
+    fn toggle_enabled_with_active_preset_ramps_smoothly_without_click() {
+        let sr = 48_000u32;
+        let mut eq = GraphicEq::new(sr, 1);
+        eq.set_enabled(true);
+        eq.set_auto_headroom(false);
+        eq.set_band_gain_db(5, 12.0);
+        eq.snap_smoothing();
+
+        // Disable then re-enable with +12 dB still configured.
+        eq.set_enabled(false);
+        assert!(eq.is_bit_identical_bypass());
+        eq.set_enabled(true);
+
+        let mut buf: Vec<f32> = (0..1_920)
+            .map(|n| {
+                #[allow(clippy::cast_possible_truncation)]
+                let v = (2.0 * PI * 1_000.0 * f64::from(n) / f64::from(sr)).sin() as f32 * 0.2;
+                v
+            })
+            .collect();
+        eq.process(&mut buf, 1, sr);
+        let mut max_diff = 0.0f32;
+        for w in buf.windows(2) {
+            max_diff = max_diff.max((w[1] - w[0]).abs());
+        }
+        assert!(
+            max_diff < 0.20,
+            "re-enabling EQ caused step click: max_diff={max_diff:.4}"
+        );
+    }
+
+    #[test]
+    fn prepare_growing_channels_resets_strided_states_cleanly() {
+        let mut eq = GraphicEq::new(48_000, DEFAULT_MAX_CHANNELS);
+        eq.set_enabled(true);
+        eq.apply_preset(EqPreset::ActionDramatic);
+        eq.snap_smoothing();
+        let mut buf8 = vec![0.5f32; 64 * 8];
+        eq.process(&mut buf8, 8, 48_000);
+
+        // Grow beyond DEFAULT_MAX_CHANNELS: stride changes so states must be zeroed.
+        eq.prepare(48_000, 12);
+        let mut silent12 = vec![0.0f32; 32 * 12];
+        eq.process(&mut silent12, 12, 48_000);
+        assert!(
+            silent12.iter().all(|&s| s == 0.0),
+            "stale states leaked across resized channel stride"
+        );
+    }
+
+    #[test]
+    fn steady_stereo_fast_path_matches_generic_path_exactly() {
+        let sr = 48_000u32;
+        let test_configs: [[f32; BAND_COUNT]; 3] = [
+            EqPreset::DialogueClarity.gains_db(),
+            [3.0, 2.0, -1.5, -2.0, 1.0, 2.5, 4.0, 3.0, -1.0, -2.5],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0, 0.0], // odd (1) active band
+        ];
+        let input: Vec<f32> = (0..480 * 2)
+            .map(|i| ((i as f32) * 0.037).sin() * 0.6 + ((i as f32) * 0.19).cos() * 0.2)
+            .collect();
+
+        for gains in test_configs {
+            let mut eq_fast = GraphicEq::new(sr, 2);
+            eq_fast.set_enabled(true);
+            eq_fast.set_all_gains_db(gains);
+            eq_fast.snap_smoothing();
+
+            let mut eq_gen = eq_fast.clone();
+
+            let mut out_fast = input.clone();
+            let mut out_gen = input.clone();
+            eq_fast.process_steady_stereo(&mut out_fast, 480);
+            eq_gen.process_steady_generic(&mut out_gen, 2, 480);
+
+            for (i, (&a, &b)) in out_fast.iter().zip(out_gen.iter()).enumerate() {
+                assert_eq!(
+                    a.to_bits(),
+                    b.to_bits(),
+                    "stereo fast path diverged from generic at sample {i}: {a} vs {b}"
+                );
+            }
         }
     }
 }

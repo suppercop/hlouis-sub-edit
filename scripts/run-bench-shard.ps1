@@ -15,6 +15,14 @@ param(
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 
+function Get-OptionalProperty {
+    param($Obj, [string]$Name)
+    if ($null -eq $Obj) { return $null }
+    $prop = $Obj.PSObject.Properties[$Name]
+    if ($null -eq $prop) { return $null }
+    return $prop.Value
+}
+
 $repoRoot = (Get-Location).Path
 $pkgArgList = @($PkgArgs -split '\s+' | Where-Object { $_ -ne '' })
 if ($pkgArgList.Count -eq 0) {
@@ -53,7 +61,7 @@ function Build-BenchManifest {
         if (-not [string]::IsNullOrWhiteSpace($TargetDirOverride)) {
             $env:CARGO_TARGET_DIR = $TargetDirOverride
         }
-        $lines = & cargo bench @CargoPkgArgs --bench '*' --no-run --message-format=json
+        $lines = @(& cargo bench @CargoPkgArgs --bench '*' --no-run --message-format=json)
         if ($LASTEXITCODE -ne 0) {
             throw "cargo bench --no-run failed with exit code $LASTEXITCODE"
         }
@@ -72,21 +80,23 @@ function Build-BenchManifest {
         if ([string]::IsNullOrWhiteSpace($line) -or -not $line.StartsWith("{")) { continue }
         $msg = $null
         try { $msg = $line | ConvertFrom-Json } catch { continue }
-        if ($msg.reason -ne "compiler-artifact") { continue }
-        if ($null -eq $msg.executable -or [string]::IsNullOrWhiteSpace($msg.executable)) { continue }
-        $kinds = @($msg.target.kind)
+        if ((Get-OptionalProperty $msg "reason") -ne "compiler-artifact") { continue }
+        $exeVal = Get-OptionalProperty $msg "executable"
+        if ($null -eq $exeVal -or [string]::IsNullOrWhiteSpace([string]$exeVal)) { continue }
+        $targetObj = Get-OptionalProperty $msg "target"
+        $kinds = @(Get-OptionalProperty $targetObj "kind")
         if (-not ($kinds -contains "bench")) { continue }
 
-        $crateName = Get-CrateNameFromPackageId -PackageId ([string]$msg.package_id) -ManifestPath ([string]$msg.manifest_path)
-        $targetName = [string]$msg.target.name
-        $exePath = [string]$msg.executable
+        $crateName = Get-CrateNameFromPackageId -PackageId ([string](Get-OptionalProperty $msg "package_id")) -ManifestPath ([string](Get-OptionalProperty $msg "manifest_path"))
+        $targetName = [string](Get-OptionalProperty $targetObj "name")
+        $exePath = [string]$exeVal
         $executables += [PSCustomObject]@{
             crate  = $crateName
             target = $targetName
             exe    = $exePath
         }
 
-        $listOut = & $exePath --bench --list 2>$null
+        $listOut = @(& $exePath --bench --list 2>$null)
         if ($LASTEXITCODE -eq 0) {
             foreach ($entry in $listOut) {
                 if ($entry -match '^(.+):\s+benchmark\s*$') {
@@ -134,11 +144,63 @@ function Invoke-BenchExe {
     }
 }
 
+function Invoke-CargoBenchExact {
+    param(
+        [string]$Crate,
+        [string]$Target,
+        [string]$Baseline,
+        [string]$CriterionHome,
+        [string]$ExactId
+    )
+    $prevHome = $env:CRITERION_HOME
+    $env:CRITERION_HOME = $CriterionHome
+    try {
+        & cargo bench -p $Crate --bench $Target -- --save-baseline $Baseline --exact $ExactId
+        if ($LASTEXITCODE -ne 0) {
+            throw "cargo bench -p $Crate --bench $Target (baseline=$Baseline, exact='$ExactId') failed with exit code $LASTEXITCODE"
+        }
+    } finally {
+        if ($null -eq $prevHome) {
+            Remove-Item Env:CRITERION_HOME -ErrorAction SilentlyContinue
+        } else {
+            $env:CRITERION_HOME = $prevHome
+        }
+    }
+}
+
+function Invoke-ShardBenches {
+    param(
+        [object[]]$Executables,
+        [string]$Baseline,
+        [string]$Label,
+        [string]$CriterionHome,
+        [string]$CrateTimesOutPath
+    )
+    $crateTimesSec = @{}
+    foreach ($item in $Executables) {
+        Write-Host "Running $Label bench: $($item.crate) :: $($item.target)"
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        Invoke-BenchExe -ExePath $item.exe -Baseline $Baseline -CriterionHome $CriterionHome
+        $sw.Stop()
+        if (-not $crateTimesSec.ContainsKey($item.crate)) {
+            $crateTimesSec[$item.crate] = 0.0
+        }
+        $crateTimesSec[$item.crate] = [double]$crateTimesSec[$item.crate] + $sw.Elapsed.TotalSeconds
+    }
+
+    $orderedCrateTimes = [ordered]@{}
+    foreach ($k in ($crateTimesSec.Keys | Sort-Object)) {
+        $orderedCrateTimes[$k] = [Math]::Round([double]$crateTimesSec[$k], 3)
+    }
+    $orderedCrateTimes | ConvertTo-Json -Depth 3 | Set-Content -Path $CrateTimesOutPath -Encoding UTF8
+    return $orderedCrateTimes
+}
+
 function Copy-CriterionWithoutReports {
     param([string]$SrcDir, [string]$DstDir)
     if (-not (Test-Path $SrcDir)) { return }
     $srcRoot = (Resolve-Path $SrcDir).Path
-    foreach ($f in Get-ChildItem -Path $SrcDir -Recurse -File) {
+    foreach ($f in @(Get-ChildItem -Path $SrcDir -Recurse -File)) {
         $rel = $f.FullName.Substring($srcRoot.Length).TrimStart('\', '/')
         if ($rel -match '(^|[\\/])report([\\/]|$)') { continue }
         $dst = Join-Path $DstDir $rel
@@ -161,27 +223,17 @@ $baseManifestMap = @{}
 $baseBinStash = $null
 
 try {
-    $crateTimesSec = @{}
     if ($IsMain) {
-        foreach ($item in $curManifest.executables) {
-            Write-Host "Running main bench: $($item.crate) :: $($item.target)"
-            $sw = [System.Diagnostics.Stopwatch]::StartNew()
-            Invoke-BenchExe -ExePath $item.exe -Baseline "main" -CriterionHome $criterionDir
-            $sw.Stop()
-            if (-not $crateTimesSec.ContainsKey($item.crate)) {
-                $crateTimesSec[$item.crate] = 0.0
-            }
-            $crateTimesSec[$item.crate] = [double]$crateTimesSec[$item.crate] + $sw.Elapsed.TotalSeconds
-        }
-
-        $orderedCrateTimes = [ordered]@{}
-        foreach ($k in ($crateTimesSec.Keys | Sort-Object)) {
-            $orderedCrateTimes[$k] = [Math]::Round([double]$crateTimesSec[$k], 3)
-        }
-        $orderedCrateTimes | ConvertTo-Json -Depth 3 | Set-Content -Path (Join-Path $OutDir "crate-times.json") -Encoding UTF8
+        $orderedCrateTimes = Invoke-ShardBenches `
+            -Executables $curManifest.executables `
+            -Baseline "main" `
+            -Label "main" `
+            -CriterionHome $criterionDir `
+            -CrateTimesOutPath (Join-Path $OutDir "crate-times.json")
 
         $failedPath = Join-Path $OutDir "failed.json"
         for ($attempt = 1; $attempt -le 2; $attempt++) {
+            if (Test-Path $failedPath) { Remove-Item -Force $failedPath }
             try {
                 & (Join-Path $repoRoot "scripts/compare-benches.ps1") `
                     -CriterionDir $criterionDir `
@@ -196,18 +248,19 @@ try {
                 break
             } catch {
                 if ($attempt -eq 1 -and (Test-Path $failedPath)) {
-                    $failed = @(Get-Content -Raw $failedPath | ConvertFrom-Json)
+                    $failed = @((Get-Content -Raw $failedPath | ConvertFrom-Json) | Where-Object { $null -ne $_ })
                     if ($failed.Count -gt 0) {
                         Write-Host "::warning::Shard $ShardId ceiling breach on $($failed.Count) bench(es); retrying ONLY breached benches..."
                         foreach ($fb in $failed) {
-                            $exe = [string]$fb.exe
-                            $id = [string]$fb.id
+                            $exe = [string](Get-OptionalProperty $fb "exe")
+                            $id = [string](Get-OptionalProperty $fb "id")
+                            $crate = [string](Get-OptionalProperty $fb "crate")
+                            $target = [string](Get-OptionalProperty $fb "target")
                             if (-not [string]::IsNullOrWhiteSpace($exe) -and (Test-Path $exe)) {
                                 Write-Host "Retrying main bench '$id' via $exe"
                                 Invoke-BenchExe -ExePath $exe -Baseline "main" -CriterionHome $criterionDir -ExactId $id
-                            } elseif (-not [string]::IsNullOrWhiteSpace($fb.crate) -and -not [string]::IsNullOrWhiteSpace($fb.target)) {
-                                & cargo bench -p $fb.crate --bench $fb.target -- --save-baseline main --exact $id
-                                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                            } elseif (-not [string]::IsNullOrWhiteSpace($crate) -and -not [string]::IsNullOrWhiteSpace($target)) {
+                                Invoke-CargoBenchExact -Crate $crate -Target $target -Baseline "main" -CriterionHome $criterionDir -ExactId $id
                             } else {
                                 throw
                             }
@@ -251,20 +304,26 @@ try {
         }
     } else {
         # PR mode: restore cached main baseline + bench exes if available, else fall back to base worktree.
-        $cacheManifestPath = if (-not [string]::IsNullOrWhiteSpace($BaseCacheDir)) { Join-Path $BaseCacheDir "manifest.json" } else { "" }
-        $cacheCriterionDir = if (-not [string]::IsNullOrWhiteSpace($BaseCacheDir)) { Join-Path $BaseCacheDir "criterion" } else { "" }
+        $resolvedBaseCacheDir = if (-not [string]::IsNullOrWhiteSpace($BaseCacheDir) -and (Test-Path $BaseCacheDir)) {
+            (Resolve-Path $BaseCacheDir).Path
+        } else {
+            ""
+        }
+        $cacheManifestPath = if ($resolvedBaseCacheDir) { Join-Path $resolvedBaseCacheDir "manifest.json" } else { "" }
+        $cacheCriterionDir = if ($resolvedBaseCacheDir) { Join-Path $resolvedBaseCacheDir "criterion" } else { "" }
 
-        if (-not [string]::IsNullOrWhiteSpace($BaseCacheDir) -and (Test-Path $cacheManifestPath) -and (Test-Path $cacheCriterionDir)) {
-            Write-Host "Shard ${ShardId}: HIT main bench cache at '$BaseCacheDir' (skipping base worktree build & run)."
+        if ($resolvedBaseCacheDir -and (Test-Path $cacheManifestPath) -and (Test-Path $cacheCriterionDir)) {
+            Write-Host "Shard ${ShardId}: HIT main bench cache at '$resolvedBaseCacheDir' (skipping base worktree build & run)."
             Copy-CriterionWithoutReports -SrcDir $cacheCriterionDir -DstDir $criterionDir
             $cachedManifest = Get-Content -Raw $cacheManifestPath | ConvertFrom-Json
-            if ($null -ne $cachedManifest.benchmarks) {
-                foreach ($prop in $cachedManifest.benchmarks.PSObject.Properties) {
-                    $relExe = [string]$prop.Value.exe
-                    $absExe = Join-Path $BaseCacheDir $relExe
+            $cachedBenches = Get-OptionalProperty $cachedManifest "benchmarks"
+            if ($null -ne $cachedBenches) {
+                foreach ($prop in $cachedBenches.PSObject.Properties) {
+                    $relExe = [string](Get-OptionalProperty $prop.Value "exe")
+                    $absExe = Join-Path $resolvedBaseCacheDir $relExe
                     $baseManifestMap[$prop.Name] = [PSCustomObject]@{
-                        crate  = [string]$prop.Value.crate
-                        target = [string]$prop.Value.target
+                        crate  = [string](Get-OptionalProperty $prop.Value "crate")
+                        target = [string](Get-OptionalProperty $prop.Value "target")
                         exe    = $absExe
                     }
                 }
@@ -291,7 +350,9 @@ try {
             $nativeJunction = $null
             try {
                 git worktree add --detach $baseWorktree $resolvedBase
-                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                if ($LASTEXITCODE -ne 0) {
+                    throw "git worktree add --detach '$baseWorktree' '$resolvedBase' failed with exit code $LASTEXITCODE"
+                }
 
                 $srcNative = Join-Path $repoRoot ".native"
                 if (Test-Path $srcNative) {
@@ -307,11 +368,14 @@ try {
                     $basePkgArgs = @("--workspace")
                 } else {
                     $baseBenchPkgs = New-Object System.Collections.Generic.HashSet[string]
-                    foreach ($toml in Get-ChildItem -Path (Join-Path $baseWorktree "crates") -Filter "Cargo.toml" -Depth 1) {
-                        $rawToml = Get-Content -Raw $toml.FullName
-                        if ($rawToml -notmatch '\[\[bench\]\]') { continue }
-                        if ($rawToml -match '(?m)^\s*name\s*=\s*"([^"]+)"') {
-                            [void]$baseBenchPkgs.Add($Matches[1])
+                    $baseCratesDir = Join-Path $baseWorktree "crates"
+                    if (Test-Path $baseCratesDir) {
+                        foreach ($toml in @(Get-ChildItem -Path $baseCratesDir -Filter "Cargo.toml" -Depth 1)) {
+                            $rawToml = Get-Content -Raw $toml.FullName
+                            if ($rawToml -notmatch '\[\[bench\]\]') { continue }
+                            if ($rawToml -match '(?m)^\s*name\s*=\s*"([^"]+)"') {
+                                [void]$baseBenchPkgs.Add($Matches[1])
+                            }
                         }
                     }
                     for ($i = 0; $i -lt $pkgArgList.Count; $i++) {
@@ -364,26 +428,17 @@ try {
         }
 
         # Run PR benches.
-        foreach ($item in $curManifest.executables) {
-            Write-Host "Running PR bench: $($item.crate) :: $($item.target)"
-            $sw = [System.Diagnostics.Stopwatch]::StartNew()
-            Invoke-BenchExe -ExePath $item.exe -Baseline "pr" -CriterionHome $criterionDir
-            $sw.Stop()
-            if (-not $crateTimesSec.ContainsKey($item.crate)) {
-                $crateTimesSec[$item.crate] = 0.0
-            }
-            $crateTimesSec[$item.crate] = [double]$crateTimesSec[$item.crate] + $sw.Elapsed.TotalSeconds
-        }
-
-        $orderedCrateTimes = [ordered]@{}
-        foreach ($k in ($crateTimesSec.Keys | Sort-Object)) {
-            $orderedCrateTimes[$k] = [Math]::Round([double]$crateTimesSec[$k], 3)
-        }
-        $orderedCrateTimes | ConvertTo-Json -Depth 3 | Set-Content -Path (Join-Path $OutDir "crate-times.json") -Encoding UTF8
+        [void](Invoke-ShardBenches `
+            -Executables $curManifest.executables `
+            -Baseline "pr" `
+            -Label "PR" `
+            -CriterionHome $criterionDir `
+            -CrateTimesOutPath (Join-Path $OutDir "crate-times.json"))
 
         # Compare and retry ONLY breached benches on both base & PR exes on this exact runner.
         $failedPath = Join-Path $OutDir "failed.json"
         for ($attempt = 1; $attempt -le 2; $attempt++) {
+            if (Test-Path $failedPath) { Remove-Item -Force $failedPath }
             try {
                 & (Join-Path $repoRoot "scripts/compare-benches.ps1") `
                     -CriterionDir $criterionDir `
@@ -399,27 +454,35 @@ try {
                 break
             } catch {
                 if ($attempt -eq 1 -and (Test-Path $failedPath)) {
-                    $failed = @(Get-Content -Raw $failedPath | ConvertFrom-Json)
+                    $failed = @((Get-Content -Raw $failedPath | ConvertFrom-Json) | Where-Object { $null -ne $_ })
                     if ($failed.Count -gt 0) {
                         Write-Host "::warning::Shard $ShardId breach on $($failed.Count) bench(es); re-measuring ONLY those benches on both base and PR binaries on this runner..."
                         foreach ($fb in $failed) {
-                            $id = [string]$fb.id
-                            # Re-measure base on the exact same runner if base exe exists.
+                            $id = [string](Get-OptionalProperty $fb "id")
+                            $relName = [string](Get-OptionalProperty $fb "relName")
+                            $baseEntry = $null
                             if ($baseManifestMap.ContainsKey($id)) {
-                                $baseExe = [string]$baseManifestMap[$id].exe
+                                $baseEntry = $baseManifestMap[$id]
+                            } elseif (-not [string]::IsNullOrWhiteSpace($relName) -and $baseManifestMap.ContainsKey($relName)) {
+                                $baseEntry = $baseManifestMap[$relName]
+                            }
+                            # Re-measure base on the exact same runner if base exe exists.
+                            if ($null -ne $baseEntry) {
+                                $baseExe = [string]$baseEntry.exe
                                 if (-not [string]::IsNullOrWhiteSpace($baseExe) -and (Test-Path $baseExe)) {
                                     Write-Host "Retrying base bench '$id' via $baseExe"
                                     Invoke-BenchExe -ExePath $baseExe -Baseline "main" -CriterionHome $criterionDir -ExactId $id
                                 }
                             }
                             # Re-measure PR right after base on the exact same runner.
-                            $prExe = [string]$fb.exe
+                            $prExe = [string](Get-OptionalProperty $fb "exe")
+                            $crate = [string](Get-OptionalProperty $fb "crate")
+                            $target = [string](Get-OptionalProperty $fb "target")
                             if (-not [string]::IsNullOrWhiteSpace($prExe) -and (Test-Path $prExe)) {
                                 Write-Host "Retrying PR bench '$id' via $prExe"
                                 Invoke-BenchExe -ExePath $prExe -Baseline "pr" -CriterionHome $criterionDir -ExactId $id
-                            } elseif (-not [string]::IsNullOrWhiteSpace($fb.crate) -and -not [string]::IsNullOrWhiteSpace($fb.target)) {
-                                & cargo bench -p $fb.crate --bench $fb.target -- --save-baseline pr --exact $id
-                                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                            } elseif (-not [string]::IsNullOrWhiteSpace($crate) -and -not [string]::IsNullOrWhiteSpace($target)) {
+                                Invoke-CargoBenchExact -Crate $crate -Target $target -Baseline "pr" -CriterionHome $criterionDir -ExactId $id
                             } else {
                                 throw
                             }

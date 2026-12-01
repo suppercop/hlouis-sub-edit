@@ -180,6 +180,9 @@ pub fn compute_quick_timing_next_speech(
     let prev = prev_end_ms.max(0);
     let next_bound = next_line_start_ms.map(|t| t.max(0));
 
+    if audio_duration_ms > 0 && prev >= audio_duration_ms {
+        return None;
+    }
     if let Some(nb) = next_bound
         && nb <= prev
     {
@@ -191,6 +194,9 @@ pub fn compute_quick_timing_next_speech(
     let idx = segments.partition_point(|s| s.end_ms <= threshold);
     let seg = *segments.get(idx)?;
 
+    if audio_duration_ms > 0 && seg.start_ms >= audio_duration_ms {
+        return None;
+    }
     if let Some(nb) = next_bound
         && seg.start_ms >= nb
     {
@@ -218,7 +224,7 @@ pub fn compute_quick_timing_next_speech(
     }
 
     // Rules (1) & (3): Compute END.
-    let (mut end_ms, mut end_kf, end_continuous) = compute_end_boundary(
+    let (mut end_ms, mut end_kf, mut end_continuous) = compute_end_boundary(
         seg,
         segments.get(idx + 1).copied(),
         start_ms,
@@ -232,6 +238,7 @@ pub fn compute_quick_timing_next_speech(
     // Clamp to audio duration (preserving 100 ms tick if not keyframe-snapped).
     if audio_duration_ms > 0 && end_ms > audio_duration_ms {
         end_kf = false;
+        end_continuous = false;
         let floored = floor_tick(audio_duration_ms, tick_ms);
         end_ms = if floored >= start_ms {
             floored
@@ -544,6 +551,46 @@ mod tests {
                 Some(400),
                 &snap,
                 5_000,
+                QuickTimingConfig::default()
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn quick_timing_clamping_to_duration_clears_continuous_and_rejects_past_eof() {
+        let segs = [
+            SpeechSegment {
+                start_ms: 1_230,
+                end_ms: 2_430,
+            },
+            SpeechSegment {
+                start_ms: 2_740,
+                end_ms: 3_500,
+            },
+        ];
+        let snap = SnapIndex::default();
+        // Duration ends at 2_600 ms (< next speech start 2_700 ms): end is clamped, not continuous.
+        let res = compute_quick_timing_next_speech(
+            &segs,
+            0,
+            None,
+            &snap,
+            2_600,
+            QuickTimingConfig::default(),
+        )
+        .expect("result");
+        assert_eq!(res.range.end_ms, 2_600);
+        assert!(!res.end_continuous);
+
+        // prev_end >= audio_duration_ms returns None.
+        assert!(
+            compute_quick_timing_next_speech(
+                &segs,
+                2_600,
+                None,
+                &snap,
+                2_600,
                 QuickTimingConfig::default()
             )
             .is_none()

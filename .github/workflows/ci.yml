@@ -81,6 +81,7 @@ jobs:
         id: plan
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $isMain = ("${{ github.ref }}" -eq "refs/heads/main") -or ("${{ github.event_name }}" -eq "workflow_dispatch")
           $baseRef = "${{ github.event.pull_request.base.ref }}"
           if ([string]::IsNullOrWhiteSpace($baseRef)) { $baseRef = "main" }
@@ -95,6 +96,13 @@ jobs:
                   $baseSha = "${{ github.event.pull_request.base.sha }}"
               }
               $matrixJson = ./scripts/select-bench-crates.ps1 -BaseRef $baseRef -ShardCount 4 -TimesPath $timesPath
+          }
+          if ($LASTEXITCODE -ne 0) {
+              throw "select-bench-crates.ps1 failed with exit code $LASTEXITCODE"
+          }
+          $matrixJson = ($matrixJson | Select-Object -Last 1)
+          if ([string]::IsNullOrWhiteSpace($matrixJson)) {
+              throw "select-bench-crates.ps1 produced empty matrix JSON"
           }
 
           Write-Host "is_main=$isMain base_ref=$baseRef base_sha=$baseSha"
@@ -157,7 +165,7 @@ jobs:
           retention-days: 1
 
   bench:
-    if: ${{ always() && !(github.event_name == 'workflow_dispatch' && inputs.calibrate_ceilings) && needs.bench-plan.result == 'success' }}
+    if: ${{ !cancelled() && !(github.event_name == 'workflow_dispatch' && inputs.calibrate_ceilings) && needs.bench-plan.result == 'success' }}
     needs: [bench-plan, bench-shard]
     runs-on: ubuntu-latest
     steps:
@@ -174,7 +182,7 @@ jobs:
               ShardsRoot = "dist/shards"
               OutDir     = "dist/bench-results"
           }
-          if ("${{ needs.bench-plan.outputs.is_main }}" -eq "true" -and "${{ needs.bench-shard.result }}" -eq "success") {
+          if ("${{ needs.bench-plan.outputs.is_main }}" -eq "true" -and "${{ github.ref }}" -eq "refs/heads/main" -and "${{ needs.bench-shard.result }}" -eq "success") {
               $mergeArgs["MergedMainCacheDir"] = ".bench-main-cache"
               $mergeArgs["MergedCrateTimesOutPath"] = ".bench-crate-times/crate-times.json"
           }
@@ -186,14 +194,14 @@ jobs:
           name: bench-results-windows-x64
           path: dist/bench-results/
       - name: Save main bench baseline and executables to cache
-        if: ${{ needs.bench-plan.outputs.is_main == 'true' && needs.bench-shard.result == 'success' }}
+        if: ${{ needs.bench-plan.outputs.is_main == 'true' && github.ref == 'refs/heads/main' && needs.bench-shard.result == 'success' }}
         uses: actions/cache/save@v4
         with:
           path: .bench-main-cache
           key: bench-main-v1-windows-x64-${{ github.sha }}
           enableCrossOsArchive: true
       - name: Save main crate bench runtimes to cache
-        if: ${{ needs.bench-plan.outputs.is_main == 'true' && needs.bench-shard.result == 'success' }}
+        if: ${{ needs.bench-plan.outputs.is_main == 'true' && github.ref == 'refs/heads/main' && needs.bench-shard.result == 'success' }}
         uses: actions/cache/save@v4
         with:
           path: .bench-crate-times
@@ -221,6 +229,9 @@ jobs:
       - name: Run full workspace Criterion benches (calibration run ${{ matrix.run }})
         shell: pwsh
         run: |
+          if (Test-Path target/criterion) {
+              Remove-Item -Recurse -Force target/criterion
+          }
           cargo bench --workspace --bench '*' -- --save-baseline cal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./scripts/compare-benches.ps1 `

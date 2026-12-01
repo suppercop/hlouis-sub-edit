@@ -579,7 +579,7 @@ impl WaveformPyramid {
                 #[allow(clippy::cast_possible_truncation)]
                 let b0 = (c0 >> bucket_shift) as usize;
                 #[allow(clippy::cast_possible_truncation)]
-                let b1 = ((c1 - 1) >> bucket_shift) as usize + 1;
+                let b1 = ((c1.max(c0 + 1) - 1) >> bucket_shift) as usize + 1;
                 out.push(if b1 <= b0 + 1 {
                     buckets[b0]
                 } else if b1 == stored_len && last_stored_frames != full_bucket_frames {
@@ -935,5 +935,35 @@ mod tests {
             "expected weighted RMS near 9995, got {}",
             cols[0].rms
         );
+    }
+
+    #[test]
+    fn query_columns_zoomed_in_at_origin_does_not_underflow_and_matches_slow_path() {
+        let mut pyr = WaveformPyramid::new(48_000, 1).expect("pyr");
+        let pcm: Vec<i16> = (0..2_048)
+            .map(|i| if i < 256 { 8_000 } else { -4_000 })
+            .collect();
+        pyr.push_interleaved_i16(&pcm);
+        pyr.finish();
+
+        // span (100) < num_columns (2000) starting at frame 0 used to underflow `c1 - 1` on the fast path.
+        let mut fast_cols = Vec::new();
+        pyr.query_columns(0, 100, 2_000, &mut fast_cols);
+        assert_eq!(fast_cols.len(), 2_000);
+        assert!(fast_cols.iter().all(|b| b.max == 8_000 && b.rms == 8_000));
+
+        // Compare fast path against slow path (triggered by pushing 1 extra unflushed partial frame
+        // beyond the queried window, which does not change buckets in [0, 1024)).
+        let mut slow_pyr = pyr.clone();
+        slow_pyr.push_interleaved_i16(&[0i16; 1]);
+        let mut slow_cols = Vec::new();
+        for (start, end, px) in [(0, 100, 500), (0, 512, 1_000), (128, 1_024, 300)] {
+            pyr.query_columns(start, end, px, &mut fast_cols);
+            slow_pyr.query_columns(start, end, px, &mut slow_cols);
+            assert_eq!(
+                fast_cols, slow_cols,
+                "fast vs slow mismatch for {start}..{end} px={px}"
+            );
+        }
     }
 }

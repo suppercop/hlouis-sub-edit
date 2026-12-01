@@ -554,25 +554,25 @@ fn parse_json_string(b: &[u8], i: &mut usize) -> Option<String> {
         return None;
     }
     *i += 1;
-    let start = *i;
+    let mut seg_start = *i;
     let mut out = String::new();
     let mut has_escape = false;
     while *i < b.len() {
         match b[*i] {
             b'"' => {
+                let tail = std::str::from_utf8(&b[seg_start..*i]).ok()?;
                 let res = if has_escape {
+                    out.push_str(tail);
                     out
                 } else {
-                    std::str::from_utf8(&b[start..*i]).ok()?.to_owned()
+                    tail.to_owned()
                 };
                 *i += 1;
                 return Some(res);
             }
             b'\\' => {
-                if !has_escape {
-                    out.push_str(std::str::from_utf8(&b[start..*i]).ok()?);
-                    has_escape = true;
-                }
+                out.push_str(std::str::from_utf8(&b[seg_start..*i]).ok()?);
+                has_escape = true;
                 *i += 1;
                 if *i >= b.len() {
                     return None;
@@ -587,11 +587,9 @@ fn parse_json_string(b: &[u8], i: &mut usize) -> Option<String> {
                     other => out.push(char::from(other)),
                 }
                 *i += 1;
+                seg_start = *i;
             }
-            other => {
-                if has_escape {
-                    out.push(char::from(other));
-                }
+            _ => {
                 *i += 1;
             }
         }
@@ -852,12 +850,15 @@ mod tests {
             "_meta": { "calibration_runs": 3, "note": "a, b: {c}" },
             "find_replace_all": 500000,
             "benchmarks": { "foo": { "ci_max_ns": 999 } },
-            "scrub_audio": 50000
+            "scrub_audio": 50000,
+            "path\\Tiếng Việt": 12345
         }"#;
         let map = parse_flat_ceilings_json(json).expect("parse");
-        assert_eq!(map.len(), 2);
+        assert_eq!(map.len(), 3);
         assert_eq!(map.get("find_replace_all"), Some(&500_000));
         assert_eq!(map.get("scrub_audio"), Some(&50_000));
+        // Regression: UTF-8 characters following an escape sequence must not be corrupted.
+        assert_eq!(map.get("path\\Tiếng Việt"), Some(&12_345));
         assert!(!map.contains_key("calibration_runs"));
         assert!(!map.contains_key("ci_max_ns"));
 

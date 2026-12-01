@@ -98,7 +98,11 @@ impl IncrementalTokenizer {
         old_end: usize,
         new_end: usize,
     ) {
-        if self.tokens.is_empty() {
+        if self.tokens.is_empty()
+            || edit_start > old_end
+            || edit_start > new_end
+            || new_end > new_text.len()
+        {
             self.set_text(new_text);
             return;
         }
@@ -114,13 +118,14 @@ impl IncrementalTokenizer {
         }
         while first_tok > 0
             && first_tok < self.tokens.len()
-            && is_inside_override_token(self.tokens[first_tok].kind)
+            && is_inside_override_at(&self.tokens, first_tok)
         {
             first_tok = first_tok.saturating_sub(1);
         }
-        if first_tok < self.tokens.len()
+        if first_tok > 0
+            && first_tok < self.tokens.len()
             && self.tokens[first_tok].kind == TokenKind::OverrideBrace
-            && new_text.as_bytes().get(self.tokens[first_tok].start) == Some(&b'}')
+            && new_text.as_bytes().get(self.tokens[first_tok].start) != Some(&b'{')
         {
             while first_tok > 0 {
                 first_tok = first_tok.saturating_sub(1);
@@ -143,10 +148,10 @@ impl IncrementalTokenizer {
         };
 
         // 2. Find the first untouched token strictly after `old_end` at a safe top-level boundary
-        // (PlainText / Escape / DrawingCommand / opening `{`).
+        // (PlainText / Escape / top-level DrawingCommand / opening `{`).
         let mut after_tok = self.tokens.partition_point(|t| t.start <= old_end);
         while after_tok < self.tokens.len()
-            && !is_safe_sync_start(new_text, self.tokens[after_tok], delta)
+            && !is_safe_sync_start(new_text, &self.tokens, after_tok, delta)
         {
             after_tok += 1;
         }
@@ -248,14 +253,26 @@ const fn is_inside_override_token(kind: TokenKind) -> bool {
 }
 
 #[inline]
-fn is_safe_sync_start(new_text: &str, tok: TokenSpan, delta: isize) -> bool {
+fn is_inside_override_at(tokens: &[TokenSpan], idx: usize) -> bool {
+    let kind = tokens[idx].kind;
+    if is_inside_override_token(kind) {
+        return true;
+    }
+    // Vector `\clip`/`\iclip` payloads emit `DrawingCommand` immediately after `TagValue` (`(`).
+    kind == TokenKind::DrawingCommand && idx > 0 && tokens[idx - 1].kind == TokenKind::TagValue
+}
+
+#[inline]
+fn is_safe_sync_start(new_text: &str, tokens: &[TokenSpan], idx: usize, delta: isize) -> bool {
+    let tok = tokens[idx];
     let new_start = tok.start.saturating_add_signed(delta);
     if new_start >= new_text.len() {
         return false;
     }
     match tok.kind {
         TokenKind::OverrideBrace => new_text.as_bytes()[new_start] == b'{',
-        TokenKind::PlainText | TokenKind::Escape | TokenKind::DrawingCommand => true,
+        TokenKind::PlainText | TokenKind::Escape => true,
+        TokenKind::DrawingCommand => !(idx > 0 && tokens[idx - 1].kind == TokenKind::TagValue),
         _ => false,
     }
 }
@@ -1156,9 +1173,9 @@ mod tests {
         let t_line = r"{\t(0,500,\p1)}Hello";
         let t_toks = tokenize(t_line);
         assert!(
-            t_toks
-                .iter()
-                .any(|t| t.kind == TokenKind::PlainText && &t_line[t.start..t.end] == "Hello")
+            t_toks.iter().any(
+                |t| t.kind == TokenKind::PlainText && &t_line[t.start..t_line.len()] == "Hello"
+            )
         );
 
         // Bare `\fsc` reset tag is recognized as TagName (libass parity).

@@ -16,6 +16,13 @@ const VFR_BUCKETS: usize = 2048;
 /// Minimum VFR frame count before building the coarse bucket table.
 const VFR_BUCKET_THRESHOLD: usize = 64;
 
+const DIGIT_PAIRS: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
 #[doc(hidden)]
 #[derive(Debug, Clone)]
 pub struct VfrBuckets {
@@ -162,7 +169,8 @@ impl CfrFast {
         }
         let frame = self
             .den1000_div
-            .div(millis * self.num - self.half_num + self.den_1000 - 1);
+            .div(millis * self.num - self.half_num + self.den_1000 - 1)
+            .min(u64::from(u32::MAX));
         if frame == 0 {
             return 0;
         }
@@ -184,7 +192,9 @@ impl CfrFast {
         let frame = if millis == 0 {
             0
         } else {
-            self.den1000_div.div(millis * self.num - 1 - self.half_num)
+            self.den1000_div
+                .div(millis * self.num - 1 - self.half_num)
+                .min(u64::from(u32::MAX))
         };
         let cur_num = frame * self.den_1000 + self.half_num;
         let next_num = cur_num + self.den_1000;
@@ -428,6 +438,7 @@ impl Timecodes {
 
     /// Serializes as mkvmerge timecode v2 (`# timecode format v2`, one ms value per frame).
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn write_v2(&self, frame_count: usize) -> String {
         let count = match self {
             Self::Cfr { .. } => frame_count,
@@ -439,20 +450,58 @@ impl Timecodes {
                 }
             }
         };
-        let mut out = String::with_capacity(24 + count * 12);
+        let mut out = String::with_capacity(24 + count * 16);
         out.push_str("# timecode format v2\n");
+        let mut buf = [0u8; 4096];
+        let mut blen = 0usize;
+
         match self {
-            Self::Cfr { num, den, .. } => {
-                for i in 0..count {
-                    let f = u64::try_from(i).unwrap_or(u64::MAX);
-                    let total_ns = u128::from(f)
-                        .saturating_mul(u128::from(*den))
-                        .saturating_mul(1_000_000_000)
-                        .saturating_add(u128::from(*num) / 2)
-                        / u128::from(*num);
-                    let whole_ms = total_ns / 1_000_000;
-                    let frac_ns = total_ns % 1_000_000;
-                    let _ = writeln!(out, "{whole_ms}.{frac_ns:06}");
+            Self::Cfr { num, den, fast } => {
+                let fast_ok = fast.filter(|_| {
+                    u64::try_from(count.saturating_sub(1))
+                        .ok()
+                        .and_then(|max_f| max_f.checked_mul(*den))
+                        .and_then(|v| v.checked_mul(1_000_000_000))
+                        .and_then(|v| v.checked_add(*num / 2))
+                        .is_some_and(|v| v <= (1u64 << 63))
+                });
+                if let Some(fc) = fast_ok {
+                    let step_ns = *den * 1_000_000_000;
+                    let mut numer = fc.half_num;
+                    for _ in 0..count {
+                        if blen > buf.len() - 48 {
+                            flush_ascii(&mut out, &buf[..blen]);
+                            blen = 0;
+                        }
+                        let total_ns = match fc.num_div {
+                            Some(d) => d.div(numer),
+                            None => numer,
+                        };
+                        let whole_ms = total_ns / 1_000_000;
+                        #[allow(clippy::cast_possible_truncation)]
+                        let frac_ns = (total_ns % 1_000_000) as u32;
+                        blen = push_u64_frac6_ln(&mut buf, blen, whole_ms, frac_ns);
+                        numer += step_ns;
+                    }
+                } else {
+                    let den_ns = u128::from(*den).saturating_mul(1_000_000_000);
+                    let half_num = u128::from(*num) / 2;
+                    let num128 = u128::from(*num);
+                    for i in 0..count {
+                        if blen > buf.len() - 64 {
+                            flush_ascii(&mut out, &buf[..blen]);
+                            blen = 0;
+                        }
+                        let f = u64::try_from(i).unwrap_or(u64::MAX);
+                        let total_ns = u128::from(f)
+                            .saturating_mul(den_ns)
+                            .saturating_add(half_num)
+                            / num128;
+                        let whole_ms = total_ns / 1_000_000;
+                        #[allow(clippy::cast_possible_truncation)]
+                        let frac_ns = (total_ns % 1_000_000) as u32;
+                        blen = push_u128_frac6_ln(&mut buf, blen, whole_ms, frac_ns);
+                    }
                 }
             }
             Self::Vfr {
@@ -462,25 +511,46 @@ impl Timecodes {
                 ..
             } => {
                 let last_idx = timestamps_ms.len() - 1;
-                let base_ms = timestamps_ms[last_idx];
+                let origin_ns = i128::from(timestamps_ms[last_idx]) * 1_000_000;
+                let den_ns = u128::from(*default_den).saturating_mul(1_000_000_000);
+                let half_num = u128::from(*default_num) / 2;
+                let num128 = u128::from(*default_num);
                 for i in 0..count {
+                    if blen > buf.len() - 64 {
+                        flush_ascii(&mut out, &buf[..blen]);
+                        blen = 0;
+                    }
                     if let Some(&t) = timestamps_ms.get(i) {
-                        let _ = writeln!(out, "{t}.000000");
+                        if t < 0 {
+                            buf[blen] = b'-';
+                            blen += 1;
+                        }
+                        blen = push_u64_buf(&mut buf, blen, t.unsigned_abs());
+                        buf[blen..blen + 8].copy_from_slice(b".000000\n");
+                        blen += 8;
                     } else {
                         let extra = u64::try_from(i - last_idx).unwrap_or(u64::MAX);
                         let extra_ns = u128::from(extra)
-                            .saturating_mul(u128::from(*default_den))
-                            .saturating_mul(1_000_000_000)
-                            .saturating_add(u128::from(*default_num) / 2)
-                            / u128::from(*default_num);
-                        let whole_ms = i128::from(base_ms).saturating_add(
-                            i128::try_from(extra_ns / 1_000_000).unwrap_or(i128::MAX),
-                        );
-                        let frac_ns = extra_ns % 1_000_000;
-                        let _ = writeln!(out, "{whole_ms}.{frac_ns:06}");
+                            .saturating_mul(den_ns)
+                            .saturating_add(half_num)
+                            / num128;
+                        let total_ns =
+                            origin_ns.saturating_add(i128::try_from(extra_ns).unwrap_or(i128::MAX));
+                        if total_ns < 0 {
+                            buf[blen] = b'-';
+                            blen += 1;
+                        }
+                        let abs_ns = total_ns.unsigned_abs();
+                        let whole_ms = abs_ns / 1_000_000;
+                        #[allow(clippy::cast_possible_truncation)]
+                        let frac_ns = (abs_ns % 1_000_000) as u32;
+                        blen = push_u128_frac6_ln(&mut buf, blen, whole_ms, frac_ns);
                     }
                 }
             }
+        }
+        if blen > 0 {
+            flush_ascii(&mut out, &buf[..blen]);
         }
         out
     }
@@ -568,6 +638,101 @@ impl Timecodes {
     }
 }
 
+#[inline]
+fn flush_ascii(out: &mut String, bytes: &[u8]) {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+fn push_u64_buf(buf: &mut [u8], blen: usize, mut n: u64) -> usize {
+    if n < 10 {
+        buf[blen] = b'0' + (n as u8);
+        return blen + 1;
+    }
+    let mut tmp = [0u8; 20];
+    let mut pos = tmp.len();
+    while n >= 100 {
+        let idx = ((n % 100) as usize) * 2;
+        n /= 100;
+        pos -= 2;
+        tmp[pos] = DIGIT_PAIRS[idx];
+        tmp[pos + 1] = DIGIT_PAIRS[idx + 1];
+    }
+    if n >= 10 {
+        let idx = (n as usize) * 2;
+        pos -= 2;
+        tmp[pos] = DIGIT_PAIRS[idx];
+        tmp[pos + 1] = DIGIT_PAIRS[idx + 1];
+    } else {
+        pos -= 1;
+        tmp[pos] = b'0' + (n as u8);
+    }
+    let count = tmp.len() - pos;
+    buf[blen..blen + count].copy_from_slice(&tmp[pos..]);
+    blen + count
+}
+
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+fn push_u128_buf(buf: &mut [u8], blen: usize, mut n: u128) -> usize {
+    if let Ok(small) = u64::try_from(n) {
+        return push_u64_buf(buf, blen, small);
+    }
+    let mut tmp = [0u8; 39];
+    let mut pos = tmp.len();
+    while n >= 100 {
+        let idx = ((n % 100) as usize) * 2;
+        n /= 100;
+        pos -= 2;
+        tmp[pos] = DIGIT_PAIRS[idx];
+        tmp[pos + 1] = DIGIT_PAIRS[idx + 1];
+    }
+    if n >= 10 {
+        let idx = (n as usize) * 2;
+        pos -= 2;
+        tmp[pos] = DIGIT_PAIRS[idx];
+        tmp[pos + 1] = DIGIT_PAIRS[idx + 1];
+    } else {
+        pos -= 1;
+        tmp[pos] = b'0' + (n as u8);
+    }
+    let count = tmp.len() - pos;
+    buf[blen..blen + count].copy_from_slice(&tmp[pos..]);
+    blen + count
+}
+
+#[inline]
+fn push_frac6_ln(buf: &mut [u8], blen: usize, frac: u32) -> usize {
+    let p0 = ((frac / 10_000) as usize) * 2;
+    let rem = frac % 10_000;
+    let p1 = ((rem / 100) as usize) * 2;
+    let p2 = ((rem % 100) as usize) * 2;
+    buf[blen] = b'.';
+    buf[blen + 1] = DIGIT_PAIRS[p0];
+    buf[blen + 2] = DIGIT_PAIRS[p0 + 1];
+    buf[blen + 3] = DIGIT_PAIRS[p1];
+    buf[blen + 4] = DIGIT_PAIRS[p1 + 1];
+    buf[blen + 5] = DIGIT_PAIRS[p2];
+    buf[blen + 6] = DIGIT_PAIRS[p2 + 1];
+    buf[blen + 7] = b'\n';
+    blen + 8
+}
+
+#[inline]
+fn push_u64_frac6_ln(buf: &mut [u8], blen: usize, whole: u64, frac: u32) -> usize {
+    let blen = push_u64_buf(buf, blen, whole);
+    push_frac6_ln(buf, blen, frac)
+}
+
+#[inline]
+fn push_u128_frac6_ln(buf: &mut [u8], blen: usize, whole: u128, frac: u32) -> usize {
+    let blen = push_u128_buf(buf, blen, whole);
+    push_frac6_ln(buf, blen, frac)
+}
+
 fn validate_vfr_timestamps(timestamps_ms: &[i64]) -> Result<(), KeyframeError> {
     if timestamps_ms.is_empty() {
         return Err(KeyframeError::InvalidTimecodes(
@@ -607,7 +772,6 @@ fn build_vfr_buckets(timestamps_ms: &[i64]) -> Option<VfrBuckets> {
         offsets.push(u32::try_from(idx).unwrap_or(u32::MAX));
     }
     offsets.push(u32::try_from(n).unwrap_or(u32::MAX));
-    #[allow(clippy::cast_precision_loss)]
     let inv_span = (VFR_BUCKETS as f64) / (span as f64);
     Some(VfrBuckets {
         offsets: offsets.into_boxed_slice(),
@@ -689,6 +853,11 @@ fn parse_v1<'a>(lines: impl Iterator<Item = &'a str>) -> Result<Timecodes, Keyfr
                 .ok_or_else(|| {
                     KeyframeError::InvalidTimecodes(format!("invalid v1 fps in `{line}`"))
                 })?;
+            if parts.next().is_some() {
+                return Err(KeyframeError::InvalidTimecodes(format!(
+                    "unexpected trailing fields in v1 range `{line}`"
+                )));
+            }
             if end < start {
                 return Err(KeyframeError::InvalidTimecodes(format!(
                     "v1 range end {end} < start {start}"
@@ -731,6 +900,11 @@ fn parse_v1<'a>(lines: impl Iterator<Item = &'a str>) -> Result<Timecodes, Keyfr
     let mut range_idx = 0usize;
 
     for frame in 0..=max_frame {
+        if !cur_ms.is_finite() || cur_ms.abs() > MAX_V2_MS {
+            return Err(KeyframeError::InvalidTimecodes(
+                "v1 expanded timestamp out of range".to_owned(),
+            ));
+        }
         #[allow(clippy::cast_possible_truncation)]
         timestamps_ms.push(cur_ms.round() as i64);
         while range_idx < ranges.len() && ranges[range_idx].1 < frame {
@@ -745,6 +919,11 @@ fn parse_v1<'a>(lines: impl Iterator<Item = &'a str>) -> Result<Timecodes, Keyfr
             base_fps
         };
         cur_ms += 1000.0 / fps;
+    }
+    if !cur_ms.is_finite() || cur_ms.abs() > MAX_V2_MS {
+        return Err(KeyframeError::InvalidTimecodes(
+            "v1 expanded timestamp out of range".to_owned(),
+        ));
     }
     #[allow(clippy::cast_possible_truncation)]
     timestamps_ms.push(cur_ms.round() as i64);
@@ -836,11 +1015,7 @@ fn cfr_time_ms_to_frame(
 }
 
 #[inline]
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn vfr_time_ms_to_frame(
     time_ms: i64,
     timestamps_ms: &[i64],
@@ -914,4 +1089,118 @@ fn fps_to_rational(fps: f64) -> (u64, u64) {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let scaled = (fps * 1_000.0).round().max(1.0) as u64;
     (scaled, 1_000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cfr_fast_matches_u128_reference_across_rates_and_extremes() {
+        let rates = [
+            (1, 1),
+            (2, 1),
+            (3, 1),
+            (24_000, 1_001),
+            (25, 1),
+            (30_000, 1_001),
+            (60, 1),
+            (64, 1),
+            (CfrFast::MAX_NUM, 1),
+            (1, CfrFast::MAX_DEN),
+            (CfrFast::MAX_NUM, CfrFast::MAX_DEN),
+        ];
+        for (num, den) in rates {
+            let fast = CfrFast::try_new(num, den).expect("fast");
+            for &frame in &[0u64, 1, 2, 24, 1_000, 200_000, CfrFast::MAX_FRAME] {
+                assert_eq!(
+                    fast.exact_ms(frame),
+                    cfr_frame_to_ms_u128(frame, num, den),
+                    "exact_ms mismatch for {num}/{den} frame={frame}"
+                );
+            }
+            for &ms in &[0u64, 1, 2, 41, 42, 1_000, 1_001, 500_000, CfrFast::MAX_MS] {
+                for kind in [TimeType::Exact, TimeType::Start, TimeType::End] {
+                    assert_eq!(
+                        fast.time_ms_to_frame(ms, kind),
+                        cfr_time_ms_to_frame_u128(ms, num, den, kind),
+                        "time_ms_to_frame mismatch for {num}/{den} ms={ms} {kind:?}"
+                    );
+                }
+            }
+            // Extreme framerate where frame > u32::MAX must clamp identically to plain path.
+            let tc_plain = Timecodes::Cfr {
+                num,
+                den,
+                fast: None,
+            };
+            let tc_fast = Timecodes::from_cfr(num, den).expect("cfr");
+            for &cs in &[0u32, 1, 42, 1_000, 50_000_000, 100_000_000] {
+                assert_eq!(
+                    tc_fast.snap_start_cs(cs),
+                    tc_plain.snap_start_cs(cs),
+                    "snap_start_cs mismatch for {num}/{den} cs={cs}"
+                );
+                assert_eq!(
+                    tc_fast.snap_end_cs(cs),
+                    tc_plain.snap_end_cs(cs),
+                    "snap_end_cs mismatch for {num}/{den} cs={cs}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn write_v2_matches_reference_and_formats_negative_vfr_extrapolation() {
+        // Negative VFR extrapolation: base = -100 ms, default = 24000/1001 (~41.708333 ms/f).
+        let neg_vfr = Timecodes::from_vfr_ms(vec![-100]).expect("neg vfr");
+        let v2 = neg_vfr.write_v2(4);
+        let lines: Vec<&str> = v2.lines().collect();
+        assert_eq!(lines[0], "# timecode format v2");
+        assert_eq!(lines[1], "-100.000000");
+        assert_eq!(lines[2], "-58.291667");
+        assert_eq!(lines[3], "-16.583333");
+        assert_eq!(lines[4], "25.125000");
+
+        // Byte-for-byte equivalence against u128 + writeln! reference for CFR fast & slow paths.
+        for (num, den) in [(24_000, 1_001), (24, 1), (1, 1), (100_000_000, 1)] {
+            let tc = Timecodes::from_cfr(num, den).expect("cfr");
+            let got = tc.write_v2(128);
+            let mut want = String::from("# timecode format v2\n");
+            for i in 0..128u64 {
+                let total_ns =
+                    u128::from(i) * u128::from(den) * 1_000_000_000 + (u128::from(num) / 2);
+                let total_ns = total_ns / u128::from(num);
+                let _ = writeln!(want, "{}.{:06}", total_ns / 1_000_000, total_ns % 1_000_000);
+            }
+            assert_eq!(got, want, "write_v2 mismatch for {num}/{den}");
+        }
+    }
+
+    #[test]
+    fn parse_v1_rejects_extra_fields_and_overflowing_timestamps() {
+        assert!(parse_timecodes("# timecode format v1\nAssume 23.976\n0,10,24,extra\n").is_err());
+        assert!(parse_timecodes("# timecode format v1\nAssume 1e-18\n0,10,1e-18\n").is_err());
+    }
+
+    #[test]
+    fn bucketed_vfr_lookup_matches_unbucketed_with_duplicates() {
+        let mut pts = Vec::with_capacity(200);
+        for i in 0..200i64 {
+            // Deliberately create runs of duplicate timestamps across bucket boundaries.
+            pts.push(-200 + (i / 4) * 50);
+        }
+        let tc = Timecodes::from_vfr_ms(pts.clone()).expect("vfr");
+        let last_idx = pts.len() - 1;
+        for t in -250..=2_500i64 {
+            if t <= pts[last_idx] {
+                let ref_exact = pts.partition_point(|&p| p <= t).saturating_sub(1);
+                let ref_start = pts.partition_point(|&p| p < t).min(last_idx);
+                let ref_end = pts.partition_point(|&p| p < t).saturating_sub(1);
+                assert_eq!(tc.time_ms_to_frame(t, TimeType::Exact) as usize, ref_exact);
+                assert_eq!(tc.time_ms_to_frame(t, TimeType::Start) as usize, ref_start);
+                assert_eq!(tc.time_ms_to_frame(t, TimeType::End) as usize, ref_end);
+            }
+        }
+    }
 }

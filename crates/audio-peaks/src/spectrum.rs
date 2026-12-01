@@ -811,4 +811,44 @@ mod tests {
         spec.sample_log_column(0, 20.0, &mut out_20);
         assert_eq!(out_nan, out_20);
     }
+
+    #[test]
+    fn push_interleaved_i16_direct_fast_path_matches_small_chunk_carry_path() {
+        let sr = 48_000u32;
+        let frames = 5_000usize;
+        for ch in [1u16, 2, 6] {
+            let ch_us = usize::from(ch);
+            let mut pcm = Vec::with_capacity(frames * ch_us);
+            for i in 0..frames {
+                #[allow(clippy::cast_possible_truncation)]
+                let v = ((TAU * 1_200.0 * (i as f32) / (sr as f32)).sin() * 18_000.0) as i16;
+                for c in 0..ch_us {
+                    pcm.push(v.saturating_add(i16::try_from(c).unwrap_or(0) * 200));
+                }
+            }
+
+            // Fast path: seed 700 carry frames (< fft_size) then push remaining >= 2*fft_size.
+            let mut fast = SpectrumBuilder::new(SpectrumConfig::new(sr, ch)).expect("fast");
+            fast.push_interleaved_i16(&pcm[..700 * ch_us]);
+            fast.push_interleaved_i16(&pcm[700 * ch_us..]);
+
+            // Plain carry path: push small 333-frame chunks (< 2*fft_size).
+            let mut plain = SpectrumBuilder::new(SpectrumConfig::new(sr, ch)).expect("plain");
+            for chunk in pcm.chunks(333 * ch_us) {
+                plain.push_interleaved_i16(chunk);
+            }
+
+            assert_eq!(fast.num_columns(), plain.num_columns(), "ch={ch}");
+            for col in 0..fast.num_columns() {
+                let a = fast.column(col).expect("fast col");
+                let b = plain.column(col).expect("plain col");
+                for (bin, (&va, &vb)) in a.iter().zip(b.iter()).enumerate() {
+                    assert!(
+                        va.abs_diff(vb) <= 1,
+                        "ch={ch} col={col} bin={bin} diverged: fast={va} vs plain={vb}"
+                    );
+                }
+            }
+        }
+    }
 }

@@ -11,7 +11,7 @@ $ErrorActionPreference = "Stop"
 # Build map of crates/<dir> -> @{ Name; Weight } (only for crates defining [[bench]]).
 $crateMap = @{}
 $weightByPkg = @{}
-foreach ($toml in Get-ChildItem -Path "crates" -Filter "Cargo.toml" -Depth 1) {
+foreach ($toml in @(Get-ChildItem -Path "crates" -Filter "Cargo.toml" -Depth 1)) {
     $raw = Get-Content -Raw $toml.FullName
     if ($raw -notmatch '\[\[bench\]\]') {
         continue
@@ -25,7 +25,7 @@ foreach ($toml in Get-ChildItem -Path "crates" -Filter "Cargo.toml" -Depth 1) {
         $weight = 0
         $benchDir = Join-Path $toml.Directory.FullName "benches"
         if (Test-Path $benchDir) {
-            foreach ($bf in Get-ChildItem -Path $benchDir -Filter "*.rs" -File) {
+            foreach ($bf in @(Get-ChildItem -Path $benchDir -Filter "*.rs" -File)) {
                 $btxt = Get-Content -Raw $bf.FullName
                 $weight += ([regex]::Matches($btxt, '\b(bench_function|bench_with_input)\s*\(')).Count
             }
@@ -33,6 +33,10 @@ foreach ($toml in Get-ChildItem -Path "crates" -Filter "Cargo.toml" -Depth 1) {
         if ($weight -lt 1) { $weight = 1 }
         $weightByPkg[$pkgName] = $weight
     }
+}
+
+if ($crateMap.Count -eq 0) {
+    throw "No workspace crates with [[bench]] found under 'crates/'"
 }
 
 if ($All -and $ShardCount -le 0) {
@@ -55,12 +59,18 @@ if ($All) {
     $diffTarget = "origin/$BaseRef...HEAD"
     $null = git rev-parse --verify "origin/$BaseRef" 2>$null
     if ($LASTEXITCODE -eq 0) {
-        $changedFiles = @(git diff --name-only $diffTarget)
+        $diffOut = @(git diff --name-only $diffTarget 2>$null)
+        if ($LASTEXITCODE -eq 0) {
+            $changedFiles = $diffOut
+        } else {
+            $changedFiles = @(git diff --name-only "HEAD~1..HEAD" 2>$null)
+        }
     } else {
         $changedFiles = @(git diff --name-only "HEAD~1..HEAD" 2>$null)
     }
 
     foreach ($file in $changedFiles) {
+        if ([string]::IsNullOrWhiteSpace($file)) { continue }
         $norm = $file.Replace('\', '/')
         foreach ($prefix in $crateMap.Keys) {
             if ($norm.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -116,7 +126,7 @@ if (-not [string]::IsNullOrWhiteSpace($resolvedTimesPath) -and (Test-Path $resol
         if ($null -ne $parsedTimes) {
             foreach ($prop in $parsedTimes.PSObject.Properties) {
                 $sec = 0.0
-                if ([double]::TryParse([string]$prop.Value, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$sec) -and $sec -gt 0.0) {
+                if ($null -ne $prop.Value -and [double]::TryParse([string]$prop.Value, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$sec) -and $sec -gt 0.0) {
                     $measuredSecByPkg[$prop.Name] = $sec
                 }
             }
@@ -155,7 +165,7 @@ for ($i = 0; $i -lt $effectiveShards; $i++) {
     }
 }
 
-$ordered = $selected | ForEach-Object {
+$ordered = @($selected | ForEach-Object {
     $benchCount = if ($weightByPkg.ContainsKey($_)) { [int]$weightByPkg[$_] } else { 1 }
     $w = if ($useMeasuredTimes) {
         if ($measuredSecByPkg.ContainsKey($_)) {
@@ -170,7 +180,7 @@ $ordered = $selected | ForEach-Object {
         name   = $_
         weight = $w
     }
-} | Sort-Object @{ Expression = { -[double]$_.weight } }, @{ Expression = { $_.name } }
+} | Sort-Object @{ Expression = { -[double]$_.weight } }, @{ Expression = { $_.name } })
 
 foreach ($item in $ordered) {
     $best = $bins[0]

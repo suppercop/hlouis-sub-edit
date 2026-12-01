@@ -171,6 +171,23 @@ impl ReusableCapture {
         self.byte_len = 0;
     }
 
+    /// Releases all cached GDI handles (bitmap, memory DC, screen DC) so the next capture
+    /// acquires a fresh screen DC (e.g. after `WM_DISPLAYCHANGE` or monitor hotplug).
+    pub fn reset(&mut self) {
+        self.release_bitmap();
+        // SAFETY: handles were obtained in `ensure` and are nulled immediately after release.
+        unsafe {
+            if !self.mem.0.is_null() {
+                let _ = DeleteDC(self.mem);
+                self.mem = HDC::default();
+            }
+            if !self.screen.0.is_null() {
+                ReleaseDC(None::<HWND>, self.screen);
+                self.screen = HDC::default();
+            }
+        }
+    }
+
     fn ensure(&mut self, width: i32, height: i32) -> Result<(), &'static str> {
         let w = usize::try_from(width).map_err(|_| "negative width")?;
         let h = usize::try_from(height).map_err(|_| "negative height")?;
@@ -271,16 +288,7 @@ impl ReusableCapture {
 
 impl Drop for ReusableCapture {
     fn drop(&mut self) {
-        self.release_bitmap();
-        // SAFETY: handles were obtained in `ensure` and are released once here.
-        unsafe {
-            if !self.mem.0.is_null() {
-                let _ = DeleteDC(self.mem);
-            }
-            if !self.screen.0.is_null() {
-                ReleaseDC(None::<HWND>, self.screen);
-            }
-        }
+        self.reset();
     }
 }
 

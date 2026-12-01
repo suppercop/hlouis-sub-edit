@@ -89,10 +89,15 @@ impl SpectrumShaderUniforms {
     ) -> Self {
         let sr = sample_rate.max(1) as f32;
         let nyquist = (sr * 0.5).max(SPECTRUM_MIN_HZ * 2.0);
+        let clean_vzoom = if v_zoom.is_finite() {
+            v_zoom.clamp(0.05, 100.0)
+        } else {
+            1.0
+        };
         Self {
             u_start,
             u_span,
-            boost_db: 20.0 * v_zoom.max(0.05).log10(),
+            boost_db: 20.0 * clean_vzoom.log10(),
             floor_db,
             inv_span_db: 1.0 / (ceil_db - floor_db).max(1.0),
             gamma: 1.05,
@@ -860,10 +865,12 @@ impl AsyncSpectrumTileWorker {
         self.bg_in_flight.clear();
         let next_ep = self.epoch.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         let (lock, _) = &*self.shared;
-        if let Ok(mut st) = lock.lock() {
-            st.hi_queue.clear();
-            st.bg_queue.clear();
-        }
+        let mut st = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.hi_queue.clear();
+        st.bg_queue.clear();
+        st.results.clear();
         next_ep
     }
 
@@ -1190,6 +1197,68 @@ mod tests {
                 assert!(
                     max_diff <= 1,
                     "CPU vs WGSL delta exceeded 1/255: max_diff={max_diff} ({theme_spec:?}, {scale:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn packed_two_in_one_gpu_tile_matches_single_column_fft_and_uniforms_sanitize_inf() {
+        let u_inf = SpectrumShaderUniforms::from_params(
+            0.0,
+            1.0,
+            f32::INFINITY,
+            -72.0,
+            -12.0,
+            SpectrumFreqScale::Linear,
+            48_000,
+        );
+        assert!(u_inf.boost_db.is_finite());
+        let u_nan = SpectrumShaderUniforms::from_params(
+            0.0,
+            1.0,
+            f32::NAN,
+            -72.0,
+            -12.0,
+            SpectrumFreqScale::Linear,
+            48_000,
+        );
+        assert_eq!(u_nan.boost_db, 0.0);
+
+        let sr = 48_000u32;
+        let pcm = sine_pcm(sr, 1);
+        let key = GpuTileKey {
+            zoom_bucket: 1,
+            tile_idx: 0,
+        };
+        let mut renderer = RealtimeSpectrumRenderer::new(GPU_TILE_BINS * 2);
+        let tile = compute_gpu_tile_with(&mut renderer, key, 1, sr, |s0, count, buf| {
+            buf.clear();
+            let s1 = (s0 + count).min(pcm.len());
+            if s0 < s1 {
+                buf.extend_from_slice(&pcm[s0..s1]);
+            }
+        });
+
+        let hop = hop_samples_for_bucket(key.zoom_bucket);
+        let inv_db_range = 1.0 / (SPECTRUM_MAX_DBFS - SPECTRUM_MIN_DBFS);
+        let mut ref_renderer = RealtimeSpectrumRenderer::new(GPU_TILE_BINS * 2);
+        for col in [0usize, 1, 2, 3, 17, 18, 254, 255] {
+            ref_renderer.compute_column_db(col * hop, &mut |s0, count, buf| {
+                buf.clear();
+                let s1 = (s0 + count).min(pcm.len());
+                if s0 < s1 {
+                    buf.extend_from_slice(&pcm[s0..s1]);
+                }
+            });
+            for bin in 0..tile.bins {
+                let norm =
+                    ((ref_renderer.bin_db[bin] - SPECTRUM_MIN_DBFS) * inv_db_range).clamp(0.0, 1.0);
+                let ref_r = (norm * 255.0).round().clamp(0.0, 255.0) as u8;
+                let packed_r = tile.rg8[(bin * tile.cols + col) * 2];
+                assert!(
+                    packed_r.abs_diff(ref_r) <= 1,
+                    "2-in-1 packed FFT diverged at col={col} bin={bin}: packed={packed_r} ref={ref_r}"
                 );
             }
         }

@@ -841,6 +841,15 @@ pub struct DialogsState {
     pub audio_eq: AudioEqDialog,
 }
 
+#[inline]
+fn saturate_i64_to_u32(v: i64) -> u32 {
+    if v <= 0 {
+        0
+    } else {
+        u32::try_from(v).unwrap_or(u32::MAX)
+    }
+}
+
 impl DialogsState {
     /// Serializes all remembered dialog values to JSON.
     ///
@@ -860,18 +869,21 @@ impl DialogsState {
 
     /// Synchronizes default TPP flags, adjacent threshold/bias, keyframe-snap thresholds, and
     /// Audio Equalizer settings from [`AppSettings`].
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     pub fn sync_from_settings(&mut self, settings: &AppSettings) {
         self.tpp.enable_lead_in = settings.timing.enable_lead_in;
         self.tpp.enable_lead_out = settings.timing.enable_lead_out;
         self.tpp.enable_adjacent = settings.timing.enable_adjacent;
         self.tpp.enable_keyframes = settings.timing.enable_keyframe;
-        self.tpp.adjacent_threshold_ms = settings.timing.adjacent_threshold_ms.max(0) as u32;
-        self.tpp.adjacent_bias = settings.timing.adjacent_bias.clamp(0.0, 1.0);
-        self.tpp.kf_start_before_ms = settings.timing.key_start_before.max(0) as u32;
-        self.tpp.kf_start_after_ms = settings.timing.key_start_after.max(0) as u32;
-        self.tpp.kf_end_before_ms = settings.timing.key_end_before.max(0) as u32;
-        self.tpp.kf_end_after_ms = settings.timing.key_end_after.max(0) as u32;
+        self.tpp.adjacent_threshold_ms = saturate_i64_to_u32(settings.timing.adjacent_threshold_ms);
+        self.tpp.adjacent_bias = if settings.timing.adjacent_bias.is_finite() {
+            settings.timing.adjacent_bias.clamp(0.0, 1.0)
+        } else {
+            TimingPostProcessorDialog::default().adjacent_bias
+        };
+        self.tpp.kf_start_before_ms = saturate_i64_to_u32(settings.timing.key_start_before);
+        self.tpp.kf_start_after_ms = saturate_i64_to_u32(settings.timing.key_start_after);
+        self.tpp.kf_end_before_ms = saturate_i64_to_u32(settings.timing.key_end_before);
+        self.tpp.kf_end_after_ms = saturate_i64_to_u32(settings.timing.key_end_after);
 
         self.audio_eq.enabled = settings.audio_eq_enabled;
         self.audio_eq
@@ -989,5 +1001,22 @@ mod tests {
         let legacy = DialogsState::load_json("{}").expect("legacy empty");
         assert!(!legacy.audio_eq.enabled);
         assert_eq!(legacy.audio_eq.active_preset, "flat");
+    }
+
+    #[test]
+    fn sync_from_settings_guards_nan_bias_and_saturates_huge_thresholds() {
+        let mut state = DialogsState::default();
+        let mut settings = AppSettings::default();
+        settings.timing.adjacent_bias = f64::NAN;
+        settings.timing.adjacent_threshold_ms = i64::MAX;
+        settings.timing.key_start_before = -50;
+        settings.timing.key_end_after = i64::from(u32::MAX) + 999;
+
+        state.sync_from_settings(&settings);
+        assert!(state.tpp.adjacent_bias.is_finite());
+        assert!(state.tpp.validate().is_ok());
+        assert_eq!(state.tpp.adjacent_threshold_ms, u32::MAX);
+        assert_eq!(state.tpp.kf_start_before_ms, 0);
+        assert_eq!(state.tpp.kf_end_after_ms, u32::MAX);
     }
 }

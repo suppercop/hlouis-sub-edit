@@ -2,6 +2,7 @@
 
 use dialogs_model::{DialogsState, StyleManagerAction};
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -9,13 +10,19 @@ struct CountingAlloc;
 
 static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+}
+
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        if COUNTING.try_with(Cell::get).unwrap_or(false) {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
         unsafe { System.alloc(layout) }
     }
 
@@ -34,6 +41,7 @@ fn hot_path_field_updates_and_validation_zero_alloc() {
     state.jump_to.total_frames = 50_000;
 
     let before = allocs();
+    COUNTING.with(|c| c.set(true));
     for i in 1..=500u32 {
         assert!(state.shift_times.set_time_cs(i * 10).is_ok());
         assert!(state.tpp.set_adjacent_bias(0.5).is_ok());
@@ -45,6 +53,7 @@ fn hot_path_field_updates_and_validation_zero_alloc() {
         assert!(state.jump_to.set_frame(i).is_ok());
         assert!(state.properties.validate().is_ok());
     }
+    COUNTING.with(|c| c.set(false));
     let after = allocs();
     assert_eq!(
         after - before,

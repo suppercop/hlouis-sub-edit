@@ -183,6 +183,8 @@ struct GitHubReleaseDto {
     published_at: Option<String>,
     #[serde(default)]
     draft: bool,
+    #[serde(default)]
+    prerelease: bool,
 }
 
 /// Checks for updates against [`RELEASES_API_URL`] only when `opt_in_enabled` is `true`.
@@ -201,7 +203,7 @@ pub fn check_for_updates(
     let raw = transport.fetch_latest_json(RELEASES_API_URL, timeout)?;
     let dto: GitHubReleaseDto =
         serde_json::from_str(&raw).map_err(|e| UpdateError::InvalidPayload(e.to_string()))?;
-    if dto.draft {
+    if dto.draft || dto.prerelease {
         return Ok(UpdateStatus::UpToDate { current });
     }
     let latest_ver = SemVer::parse(&dto.tag_name)
@@ -247,6 +249,8 @@ pub fn show_update_dialog(
             .get("update-opt-in")
             .unwrap_or("Enable optional update checks (GitHub Releases)"),
     );
+    let mut buf = String::with_capacity(96);
+    let cur_str = current.to_string();
     ui.horizontal(|ui| {
         if ui
             .add_enabled(
@@ -260,31 +264,54 @@ pub fn show_update_dialog(
                     .map_err(|e| e.to_string()),
             );
         }
-        ui.label(format!("Current version: {current}"));
+        if catalog.format_into("update-current-version", &[("version", &cur_str)], &mut buf) {
+            ui.label(&buf);
+        } else {
+            ui.label(format!("Current version: {cur_str}"));
+        }
     });
 
     ui.separator();
     match &state.status {
         None => {
-            ui.label("No update check performed yet.");
+            ui.label(
+                catalog
+                    .get("update-not-checked")
+                    .unwrap_or("No update check performed yet."),
+            );
         }
         Some(Err(err)) => {
-            ui.label(format!("Unable to check updates: {err}"));
+            if catalog.format_into("update-error", &[("error", err)], &mut buf) {
+                ui.label(&buf);
+            } else {
+                ui.label(format!("Unable to check updates: {err}"));
+            }
         }
         Some(Ok(UpdateStatus::UpToDate { .. })) => {
-            ui.label("You are running the latest version.");
+            ui.label(
+                catalog
+                    .get("update-up-to-date")
+                    .unwrap_or("You are running the latest version."),
+            );
         }
         Some(Ok(UpdateStatus::UpdateAvailable { latest, .. })) => {
-            if latest.name.is_empty() || latest.name == latest.tag_name {
-                ui.strong(format!("New version available: {}", latest.tag_name));
+            let ver_label = if latest.name.is_empty() || latest.name == latest.tag_name {
+                latest.tag_name.clone()
             } else {
-                ui.strong(format!(
-                    "New version available: {} ({})",
-                    latest.name, latest.tag_name
-                ));
+                format!("{} ({})", latest.name, latest.tag_name)
+            };
+            if catalog.format_into("update-available", &[("version", &ver_label)], &mut buf) {
+                ui.strong(&buf);
+            } else {
+                ui.strong(format!("New version available: {ver_label}"));
             }
             if latest.html_url.starts_with("https://") || latest.html_url.starts_with("http://") {
-                ui.hyperlink_to("Open GitHub Release", &latest.html_url);
+                ui.hyperlink_to(
+                    catalog
+                        .get("update-open-release")
+                        .unwrap_or("Open GitHub Release"),
+                    &latest.html_url,
+                );
             }
             ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
                 ui.label(&latest.body);
@@ -340,7 +367,7 @@ mod tests {
         // Offline safe
         assert!(check_for_updates(cur, true, DEFAULT_TIMEOUT, &OfflineTransport).is_err());
 
-        // Render egui release-notes viewer
+        // Render egui release-notes viewer in EN locale.
         let mut state = UpdateDialogState {
             opt_in: true,
             status: Some(Ok(status)),
@@ -351,6 +378,15 @@ mod tests {
             show_update_dialog(ui, &mut state, cur, &mock, &cat);
         });
         harness.run();
+
+        // Verify VI catalog covers all update dialog keys.
+        let vi = Catalog::for_locale(Locale::Vi);
+        let mut buf = String::new();
+        assert!(vi.format_into("update-current-version", &[("version", "0.2.0")], &mut buf));
+        assert!(buf.contains("0.2.0"));
+        assert!(vi.format_into("update-available", &[("version", "v0.3.0")], &mut buf));
+        assert!(buf.contains("v0.3.0"));
+        assert!(vi.get("update-open-release").is_some());
     }
 
     #[test]
@@ -389,12 +425,19 @@ mod tests {
         let st = check_for_updates(cur, true, DEFAULT_TIMEOUT, &null_fields).expect("ok");
         assert!(matches!(st, UpdateStatus::UpdateAvailable { .. }));
 
-        // Regression: draft releases must not be offered as updates.
+        // Regression: draft and prerelease entries must not be offered as stable updates.
         let draft_rel = MockTransport {
             response: Ok(r#"{"tag_name":"v9.9.9","draft":true}"#.to_owned()),
         };
         assert_eq!(
             check_for_updates(cur, true, DEFAULT_TIMEOUT, &draft_rel).expect("ok"),
+            UpdateStatus::UpToDate { current: cur }
+        );
+        let pre_rel = MockTransport {
+            response: Ok(r#"{"tag_name":"v9.9.9-rc.1","prerelease":true}"#.to_owned()),
+        };
+        assert_eq!(
+            check_for_updates(cur, true, DEFAULT_TIMEOUT, &pre_rel).expect("ok"),
             UpdateStatus::UpToDate { current: cur }
         );
     }

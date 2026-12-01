@@ -140,6 +140,8 @@ pub fn build_second_sub_overlay(
 
 /// Hit-tests pointer coordinates `(x, y)` against the Second Subtitle top-strip grab handles.
 ///
+/// When both handles overlap, the closest handle center wins (with `SecondSubStartHandle` winning
+/// exact ties, matching [`AudioFrameLayout::hit_test`]).
 /// Returns `None` when `karaoke_mode` is `true`, `overlay` is `None`, or `(x, y)` lies outside
 /// both top-strip handle rectangles (preserving main timing clicks everywhere else).
 #[must_use]
@@ -153,12 +155,19 @@ pub fn hit_test_second_sub_handles(
         return None;
     }
     let ov = overlay?;
-    if ov.start_handle.contains(x, y) {
-        Some(HitTarget::SecondSubStartHandle)
-    } else if ov.end_handle.contains(x, y) {
-        Some(HitTarget::SecondSubEndHandle)
-    } else {
-        None
+    let hit_start = ov.start_handle.contains(x, y);
+    let hit_end = ov.end_handle.contains(x, y);
+    match (hit_start, hit_end) {
+        (true, true) => {
+            if (x - ov.start_x).abs() <= (x - ov.end_x).abs() {
+                Some(HitTarget::SecondSubStartHandle)
+            } else {
+                Some(HitTarget::SecondSubEndHandle)
+            }
+        }
+        (true, false) => Some(HitTarget::SecondSubStartHandle),
+        (false, true) => Some(HitTarget::SecondSubEndHandle),
+        (false, false) => None,
     }
 }
 
@@ -1121,6 +1130,25 @@ mod tests {
         assert_eq!(
             hit_test_second_sub_handles(350.0, 6.0, Some(&ov), true),
             None
+        );
+
+        // (d) Overlapping handles on short second-sub lines pick the closest handle center.
+        let short_range = TimeRangeMs {
+            start_ms: 1_000, // x = 100.0
+            end_ms: 1_050,   // x = 105.0 (handles overlap on [99.0, 106.0])
+        };
+        let short_ov = build_second_sub_overlay(&vp, Some(short_range), false).expect("short");
+        assert_eq!(
+            hit_test_second_sub_handles(104.5, 6.0, Some(&short_ov), false),
+            Some(HitTarget::SecondSubEndHandle)
+        );
+        assert_eq!(
+            hit_test_second_sub_handles(100.5, 6.0, Some(&short_ov), false),
+            Some(HitTarget::SecondSubStartHandle)
+        );
+        assert_eq!(
+            hit_test_second_sub_handles(102.5, 6.0, Some(&short_ov), false),
+            Some(HitTarget::SecondSubStartHandle)
         );
     }
 }

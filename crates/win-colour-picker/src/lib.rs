@@ -66,6 +66,27 @@ impl Rect {
         let ry = self.y as i64;
         px >= rx && py >= ry && px < rx + self.width as i64 && py < ry + self.height as i64
     }
+
+    /// `true` if every pixel in `other` has an `i32`-representable coordinate and lies inside `self`.
+    #[must_use]
+    pub const fn contains_rect(&self, other: Self) -> bool {
+        if self.width <= 0 || self.height <= 0 || other.width <= 0 || other.height <= 0 {
+            return false;
+        }
+        let ox = other.x as i64;
+        let oy = other.y as i64;
+        let o_right = ox + other.width as i64;
+        let o_bottom = oy + other.height as i64;
+        if o_right - 1 > i32::MAX as i64 || o_bottom - 1 > i32::MAX as i64 {
+            return false;
+        }
+        let rx = self.x as i64;
+        let ry = self.y as i64;
+        ox >= rx
+            && oy >= ry
+            && o_right <= rx + self.width as i64
+            && o_bottom <= ry + self.height as i64
+    }
 }
 
 /// Square block of pixels centred on [`Magnifier::center`].
@@ -140,9 +161,11 @@ impl ScreenSampler {
         }
     }
 
-    /// Refreshes cached monitor rectangles (call on `WM_DISPLAYCHANGE` or start of pick session).
+    /// Refreshes cached monitor rectangles and resets the cached screen DC (call on
+    /// `WM_DISPLAYCHANGE` or start of pick session).
     pub fn refresh_monitors(&mut self) {
         let _dpi = ffi::PhysicalPixels::enter();
+        self.capture.reset();
         self.monitors = ffi::monitor_rects();
     }
 
@@ -290,22 +313,39 @@ fn decode_into(bgra: &[u8], rect: Rect, monitors: &[Rect], out: &mut Vec<Option<
     let chunks = bgra.as_chunks::<4>().0;
     out.clear();
     out.reserve(chunks.len());
+    // Fast path: when the entire capture rect lies within a single monitor, skip per-pixel
+    // coordinate arithmetic and monitor hit-testing.
+    if rect.width > 0
+        && rect.height > 0
+        && chunks.len() == w.saturating_mul(usize::try_from(rect.height).unwrap_or(0))
+        && monitors.iter().any(|m| m.contains_rect(rect))
+    {
+        out.extend(chunks.iter().map(|px| {
+            Some(Rgb {
+                r: px[2],
+                g: px[1],
+                b: px[0],
+            })
+        }));
+        return;
+    }
     let base_x = i64::from(rect.x);
     let base_y = i64::from(rect.y);
-    for (i, px) in chunks.iter().enumerate() {
-        let col = i64::try_from(i % w).unwrap_or(i64::MAX);
-        let row = i64::try_from(i / w).unwrap_or(i64::MAX);
-        let px_x = base_x.saturating_add(col);
-        let px_y = base_y.saturating_add(row);
-        let inside = i32::try_from(px_x)
-            .ok()
-            .zip(i32::try_from(px_y).ok())
-            .is_some_and(|(x, y)| monitors.iter().any(|m| m.contains(Point { x, y })));
-        out.push(inside.then_some(Rgb {
-            r: px[2],
-            g: px[1],
-            b: px[0],
-        }));
+    for (row_idx, row_px) in chunks.chunks(w).enumerate() {
+        let py = base_y.saturating_add(i64::try_from(row_idx).unwrap_or(i64::MAX));
+        let y_i32 = i32::try_from(py).ok();
+        for (col_idx, px) in row_px.iter().enumerate() {
+            let px_x = base_x.saturating_add(i64::try_from(col_idx).unwrap_or(i64::MAX));
+            let inside = i32::try_from(px_x)
+                .ok()
+                .zip(y_i32)
+                .is_some_and(|(x, y)| monitors.iter().any(|m| m.contains(Point { x, y })));
+            out.push(inside.then_some(Rgb {
+                r: px[2],
+                g: px[1],
+                b: px[0],
+            }));
+        }
     }
 }
 

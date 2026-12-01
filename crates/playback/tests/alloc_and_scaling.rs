@@ -4,12 +4,14 @@ use keyframes::Timecodes;
 use playback::{AudioTimeStretcher, Clock, PlaybackConfig, PlaybackController, WsolaTimeStretcher};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 struct CountingAlloc;
 
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    // Count allocations on the test thread only so libtest harness threads never cause flaky failures.
+    static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+}
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
@@ -17,7 +19,7 @@ static GLOBAL: CountingAlloc = CountingAlloc;
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        let _ = ALLOC_COUNT.try_with(|c| c.set(c.get().saturating_add(1)));
         unsafe { System.alloc(layout) }
     }
 
@@ -27,7 +29,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
 }
 
 fn allocs() -> usize {
-    ALLOC_COUNT.load(Ordering::Relaxed)
+    ALLOC_COUNT.with(Cell::get)
 }
 
 struct MockClock(Cell<u64>);

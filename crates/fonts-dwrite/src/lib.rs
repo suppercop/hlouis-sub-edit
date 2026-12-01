@@ -354,7 +354,7 @@ impl DWriteFontProvider {
         custom_n + user_n
     }
 
-    /// Sorted, deduplicated list of available font family names (custom dirs + system set).
+    /// Sorted, deduplicated list of available font family names (custom dirs + system + user set).
     #[must_use]
     pub fn family_names(&self) -> Vec<String> {
         let mut names = Vec::new();
@@ -364,13 +364,14 @@ impl DWriteFontProvider {
         if let Some(c) = self.system.as_ref() {
             names.extend(c.family_names());
         }
-        names.sort_unstable_by(|a, b| {
-            a.to_lowercase()
-                .cmp(&b.to_lowercase())
-                .then_with(|| a.cmp(b))
-        });
-        names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-        names
+        if let Some(c) = self.user() {
+            names.extend(c.family_names());
+        }
+        let mut keyed: Vec<(String, String)> =
+            names.into_iter().map(|s| (s.to_lowercase(), s)).collect();
+        keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        keyed.dedup_by(|a, b| a.0 == b.0);
+        keyed.into_iter().map(|(_, s)| s).collect()
     }
 
     /// The face `spec` resolves to, or `None` if no font has that family name.

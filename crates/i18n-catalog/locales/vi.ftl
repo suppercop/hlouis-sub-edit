@@ -299,3 +299,10 @@ grid-ctx-style-class-karaoke = Karaoke
 status-filtering-dialogue = Đang lọc: Lời thoại ({ $shown }/{ $total } dòng)
 status-filtering-karaoke = Đang lọc: Karaoke ({ $shown }/{ $total } dòng)
 grid-col-second = Phụ đề 2
+
+update-current-version = Phiên bản hiện tại: { $version }
+update-not-checked = Chưa thực hiện kiểm tra cập nhật.
+update-error = Không thể kiểm tra cập nhật: { $error }
+update-up-to-date = Bạn đang sử dụng phiên bản mới nhất.
+update-available = Có phiên bản mới: { $version }
+update-open-release = Mở trang phát hành GitHub

@@ -1,0 +1,896 @@
+//! Fast zero-copy byte-slice parsers for Aegisub colors, `config.json`, and `hotkey.json`.
+//!
+//! Any backslash escape, malformed JSON, or non-object root returns `None` so callers fall back
+//! to `serde_json` with 100% identical semantics and error reporting.
+
+use crate::{
+    AudioSettings, AutosaveSettings, GridColors, HotkeySettings, ImportedSettings, KeyCombo,
+    MappedHotkey, RgbaColor, TimingSettings, UnmappedHotkey, VideoSettings, map_aegisub_command,
+};
+
+enum Parsed<T> {
+    Value(T),
+    Mismatch,
+}
+
+#[inline]
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[inline]
+const fn hex_byte(hi: u8, lo: u8) -> Option<u8> {
+    let Some(h) = hex_nibble(hi) else {
+        return None;
+    };
+    let Some(l) = hex_nibble(lo) else {
+        return None;
+    };
+    Some((h << 4) | l)
+}
+
+#[inline]
+fn skip_ascii_ws(bytes: &[u8], idx: &mut usize) {
+    while *idx < bytes.len() && bytes[*idx].is_ascii_whitespace() {
+        *idx += 1;
+    }
+}
+
+#[inline]
+fn parse_ascii_u8(bytes: &[u8], idx: &mut usize) -> Option<u8> {
+    skip_ascii_ws(bytes, idx);
+    let start = *idx;
+    let mut val = 0u16;
+    while *idx < bytes.len() {
+        let d = bytes[*idx].wrapping_sub(b'0');
+        if d > 9 {
+            break;
+        }
+        val = val * 10 + u16::from(d);
+        if val > 255 {
+            return None;
+        }
+        *idx += 1;
+    }
+    if *idx == start {
+        return None;
+    }
+    skip_ascii_ws(bytes, idx);
+    #[allow(clippy::cast_possible_truncation)]
+    Some(val as u8)
+}
+
+#[inline]
+fn parse_rgb_func(bytes: &[u8]) -> Option<RgbaColor> {
+    let len = bytes.len();
+    if bytes.starts_with(b"rgba(") {
+        let inner = &bytes[5..len - 1];
+        let mut idx = 0usize;
+        let red = parse_ascii_u8(inner, &mut idx)?;
+        if idx >= inner.len() || inner[idx] != b',' {
+            return None;
+        }
+        idx += 1;
+        let green = parse_ascii_u8(inner, &mut idx)?;
+        if idx >= inner.len() || inner[idx] != b',' {
+            return None;
+        }
+        idx += 1;
+        let blue = parse_ascii_u8(inner, &mut idx)?;
+        if idx >= inner.len() || inner[idx] != b',' {
+            return None;
+        }
+        idx += 1;
+        skip_ascii_ws(inner, &mut idx);
+        let mut end = inner.len();
+        while end > idx && inner[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        let a_bytes = &inner[idx..end];
+        if a_bytes.is_empty() || a_bytes.contains(&b',') {
+            return None;
+        }
+        let alpha = parse_alpha_component(a_bytes)?;
+        return Some(RgbaColor {
+            r: red,
+            g: green,
+            b: blue,
+            a: alpha,
+        });
+    }
+    if bytes.starts_with(b"rgb(") {
+        let inner = &bytes[4..len - 1];
+        let mut idx = 0usize;
+        let red = parse_ascii_u8(inner, &mut idx)?;
+        if idx >= inner.len() || inner[idx] != b',' {
+            return None;
+        }
+        idx += 1;
+        let green = parse_ascii_u8(inner, &mut idx)?;
+        if idx >= inner.len() || inner[idx] != b',' {
+            return None;
+        }
+        idx += 1;
+        let blue = parse_ascii_u8(inner, &mut idx)?;
+        if idx != inner.len() {
+            return None;
+        }
+        return Some(RgbaColor::rgb(red, green, blue));
+    }
+    None
+}
+
+/// Fast byte-level parser for Aegisub color strings (`rgb(...)`, `rgba(...)`, `#RRGGBB[AA]`,
+/// `&H[AA]BBGGRR&`).
+#[must_use]
+pub(crate) fn parse_aegisub_color(raw: &str) -> Option<RgbaColor> {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    let len = bytes.len();
+    if len < 7 {
+        return None;
+    }
+
+    match bytes[0] {
+        b'#' => {
+            if len == 7 {
+                return Some(RgbaColor::rgb(
+                    hex_byte(bytes[1], bytes[2])?,
+                    hex_byte(bytes[3], bytes[4])?,
+                    hex_byte(bytes[5], bytes[6])?,
+                ));
+            }
+            if len == 9 {
+                return Some(RgbaColor {
+                    r: hex_byte(bytes[1], bytes[2])?,
+                    g: hex_byte(bytes[3], bytes[4])?,
+                    b: hex_byte(bytes[5], bytes[6])?,
+                    a: hex_byte(bytes[7], bytes[8])?,
+                });
+            }
+            None
+        }
+        b'&' if matches!(bytes[1], b'H' | b'h') => {
+            let hex_end = if bytes[len - 1] == b'&' { len - 1 } else { len };
+            let hex = &bytes[2..hex_end];
+            if hex.len() == 6 {
+                return Some(RgbaColor::rgb(
+                    hex_byte(hex[4], hex[5])?,
+                    hex_byte(hex[2], hex[3])?,
+                    hex_byte(hex[0], hex[1])?,
+                ));
+            }
+            if hex.len() == 8 {
+                let ass_a = hex_byte(hex[0], hex[1])?;
+                return Some(RgbaColor {
+                    r: hex_byte(hex[6], hex[7])?,
+                    g: hex_byte(hex[4], hex[5])?,
+                    b: hex_byte(hex[2], hex[3])?,
+                    a: 255 - ass_a,
+                });
+            }
+            None
+        }
+        b'r' if bytes[len - 1] == b')' => parse_rgb_func(bytes),
+        _ => None,
+    }
+}
+
+#[inline]
+fn parse_alpha_component(a_bytes: &[u8]) -> Option<u8> {
+    let mut int_val = 0u16;
+    let mut all_digits = true;
+    for &ch in a_bytes {
+        let d = ch.wrapping_sub(b'0');
+        if d > 9 {
+            all_digits = false;
+            break;
+        }
+        int_val = int_val * 10 + u16::from(d);
+        if int_val > 255 {
+            all_digits = false;
+            break;
+        }
+    }
+    if all_digits {
+        #[allow(clippy::cast_possible_truncation)]
+        return Some(int_val as u8);
+    }
+
+    if a_bytes.len() >= 3
+        && a_bytes.len() <= 8
+        && a_bytes[1] == b'.'
+        && matches!(a_bytes[0], b'0' | b'1')
+    {
+        let mut frac_int = u32::from(a_bytes[0] - b'0');
+        let mut scale = 1u32;
+        let mut ok = true;
+        for &ch in &a_bytes[2..] {
+            let d = ch.wrapping_sub(b'0');
+            if d > 9 {
+                ok = false;
+                break;
+            }
+            frac_int = frac_int * 10 + u32::from(d);
+            scale *= 10;
+        }
+        if ok {
+            let frac = (frac_int as f32) / (scale as f32);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            return Some((frac.clamp(0.0, 1.0) * 255.0).round() as u8);
+        }
+    }
+
+    let a_str = std::str::from_utf8(a_bytes).ok()?;
+    let frac = a_str.parse::<f32>().ok()?;
+    if !frac.is_finite() {
+        return None;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    Some((frac.clamp(0.0, 1.0) * 255.0).round() as u8)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-copy JSON byte scanner
+// ---------------------------------------------------------------------------
+
+struct JsonScanner<'a> {
+    src: &'a str,
+    b: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonScanner<'a> {
+    #[inline]
+    const fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            b: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    #[inline]
+    fn skip_ws(&mut self) {
+        let b = self.b;
+        let mut p = self.pos;
+        while p < b.len() && matches!(b[p], b' ' | b'\n' | b'\r' | b'\t') {
+            p += 1;
+        }
+        self.pos = p;
+    }
+
+    #[inline]
+    fn eat(&mut self, ch: u8) -> bool {
+        self.skip_ws();
+        if self.pos < self.b.len() && self.b[self.pos] == ch {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_ws();
+        self.b.get(self.pos).copied()
+    }
+
+    #[inline]
+    fn at_end(&mut self) -> bool {
+        self.skip_ws();
+        self.pos == self.b.len()
+    }
+
+    #[inline]
+    fn str_slice(&mut self) -> Option<&'a str> {
+        self.skip_ws();
+        let b = self.b;
+        let mut p = self.pos;
+        if p >= b.len() || b[p] != b'"' {
+            return None;
+        }
+        p += 1;
+        let start = p;
+        while p < b.len() {
+            let c = b[p];
+            if c == b'"' {
+                self.pos = p + 1;
+                return Some(&self.src[start..p]);
+            }
+            if c == b'\\' || c < 0x20 {
+                return None;
+            }
+            p += 1;
+        }
+        None
+    }
+
+    fn skip_value(&mut self) -> Option<()> {
+        let ch = self.peek()?;
+        match ch {
+            b'"' => {
+                let _ = self.str_slice()?;
+                Some(())
+            }
+            b'{' => {
+                self.pos += 1;
+                if self.eat(b'}') {
+                    return Some(());
+                }
+                loop {
+                    let _ = self.str_slice()?;
+                    if !self.eat(b':') {
+                        return None;
+                    }
+                    self.skip_value()?;
+                    if self.eat(b',') {
+                        continue;
+                    }
+                    return self.eat(b'}').then_some(());
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                if self.eat(b']') {
+                    return Some(());
+                }
+                loop {
+                    self.skip_value()?;
+                    if self.eat(b',') {
+                        continue;
+                    }
+                    return self.eat(b']').then_some(());
+                }
+            }
+            b't' => self.eat_lit(b"true"),
+            b'f' => self.eat_lit(b"false"),
+            b'n' => self.eat_lit(b"null"),
+            b'-' | b'0'..=b'9' => {
+                let _ = self.number_slice()?;
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn eat_lit(&mut self, lit: &[u8]) -> Option<()> {
+        let rest = self.b.get(self.pos..)?;
+        if rest.len() >= lit.len() && &rest[..lit.len()] == lit {
+            self.pos += lit.len();
+            Some(())
+        } else {
+            None
+        }
+    }
+
+    fn number_slice(&mut self) -> Option<&'a str> {
+        self.skip_ws();
+        let b = self.b;
+        let start = self.pos;
+        let mut p = start;
+        if p < b.len() && b[p] == b'-' {
+            p += 1;
+        }
+        if p >= b.len() {
+            return None;
+        }
+        match b[p] {
+            b'0' => {
+                p += 1;
+                if p < b.len() && b[p].is_ascii_digit() {
+                    return None;
+                }
+            }
+            b'1'..=b'9' => {
+                p += 1;
+                while p < b.len() && b[p].is_ascii_digit() {
+                    p += 1;
+                }
+            }
+            _ => return None,
+        }
+        if p < b.len() && b[p] == b'.' {
+            p += 1;
+            if p >= b.len() || !b[p].is_ascii_digit() {
+                return None;
+            }
+            while p < b.len() && b[p].is_ascii_digit() {
+                p += 1;
+            }
+        }
+        if p < b.len() && matches!(b[p], b'e' | b'E') {
+            p += 1;
+            if p < b.len() && matches!(b[p], b'+' | b'-') {
+                p += 1;
+            }
+            if p >= b.len() || !b[p].is_ascii_digit() {
+                return None;
+            }
+            while p < b.len() && b[p].is_ascii_digit() {
+                p += 1;
+            }
+        }
+        self.pos = p;
+        Some(&self.src[start..p])
+    }
+
+    #[inline]
+    fn tolerant_str(&mut self) -> Option<Parsed<&'a str>> {
+        if self.peek()? == b'"' {
+            Some(Parsed::Value(self.str_slice()?))
+        } else {
+            self.skip_value()?;
+            Some(Parsed::Mismatch)
+        }
+    }
+
+    #[inline]
+    fn tolerant_bool(&mut self) -> Option<Parsed<bool>> {
+        match self.peek()? {
+            b't' => {
+                self.eat_lit(b"true")?;
+                Some(Parsed::Value(true))
+            }
+            b'f' => {
+                self.eat_lit(b"false")?;
+                Some(Parsed::Value(false))
+            }
+            _ => {
+                self.skip_value()?;
+                Some(Parsed::Mismatch)
+            }
+        }
+    }
+
+    #[inline]
+    fn tolerant_i64(&mut self) -> Option<Parsed<i64>> {
+        match self.peek()? {
+            b'-' | b'0'..=b'9' => {
+                let s = self.number_slice()?;
+                if s.as_bytes()
+                    .iter()
+                    .any(|&c| matches!(c, b'.' | b'e' | b'E'))
+                {
+                    Some(Parsed::Mismatch)
+                } else {
+                    Some(s.parse::<i64>().map_or(Parsed::Mismatch, Parsed::Value))
+                }
+            }
+            _ => {
+                self.skip_value()?;
+                Some(Parsed::Mismatch)
+            }
+        }
+    }
+
+    #[inline]
+    fn tolerant_u64(&mut self) -> Option<Parsed<u64>> {
+        match self.peek()? {
+            b'-' | b'0'..=b'9' => {
+                let s = self.number_slice()?;
+                if s.as_bytes()
+                    .iter()
+                    .any(|&c| matches!(c, b'-' | b'.' | b'e' | b'E'))
+                {
+                    Some(Parsed::Mismatch)
+                } else {
+                    Some(s.parse::<u64>().map_or(Parsed::Mismatch, Parsed::Value))
+                }
+            }
+            _ => {
+                self.skip_value()?;
+                Some(Parsed::Mismatch)
+            }
+        }
+    }
+
+    #[inline]
+    fn tolerant_f64(&mut self) -> Option<Parsed<f64>> {
+        match self.peek()? {
+            b'-' | b'0'..=b'9' => {
+                let s = self.number_slice()?;
+                let v = s.parse::<f64>().ok()?;
+                if !v.is_finite() {
+                    return None;
+                }
+                Some(Parsed::Value(v))
+            }
+            _ => {
+                self.skip_value()?;
+                Some(Parsed::Mismatch)
+            }
+        }
+    }
+
+    #[inline]
+    fn set_str(&mut self, target: &mut String) -> Option<()> {
+        if let Parsed::Value(v) = self.tolerant_str()? {
+            v.clone_into(target);
+        }
+        Some(())
+    }
+
+    #[inline]
+    fn set_bool(&mut self, target: &mut bool) -> Option<()> {
+        if let Parsed::Value(v) = self.tolerant_bool()? {
+            *target = v;
+        }
+        Some(())
+    }
+
+    #[inline]
+    fn set_i64(&mut self, target: &mut i64) -> Option<()> {
+        if let Parsed::Value(v) = self.tolerant_i64()? {
+            *target = v;
+        }
+        Some(())
+    }
+
+    #[inline]
+    fn set_u64(&mut self, target: &mut u64) -> Option<()> {
+        if let Parsed::Value(v) = self.tolerant_u64()? {
+            *target = v;
+        }
+        Some(())
+    }
+
+    #[inline]
+    fn set_u32(&mut self, target: &mut u32) -> Option<()> {
+        if let Parsed::Value(v) = self.tolerant_u64()?
+            && let Ok(v32) = u32::try_from(v)
+        {
+            *target = v32;
+        }
+        Some(())
+    }
+
+    #[inline]
+    fn set_color(&mut self, target: &mut RgbaColor) -> Option<()> {
+        if let Parsed::Value(v) = self.tolerant_str()?
+            && let Some(c) = parse_aegisub_color(v)
+        {
+            *target = c;
+        }
+        Some(())
+    }
+
+    #[inline]
+    fn visit_tolerant_object(
+        &mut self,
+        mut on_entry: impl FnMut(&mut Self, &'a str) -> Option<()>,
+    ) -> Option<()> {
+        if self.peek()? != b'{' {
+            return self.skip_value();
+        }
+        self.pos += 1;
+        if self.eat(b'}') {
+            return Some(());
+        }
+        loop {
+            let key = self.str_slice()?;
+            if !self.eat(b':') {
+                return None;
+            }
+            on_entry(self, key)?;
+            if self.eat(b',') {
+                continue;
+            }
+            return self.eat(b'}').then_some(());
+        }
+    }
+}
+
+fn parse_app_section(s: &mut JsonScanner<'_>, out: &mut ImportedSettings) -> Option<()> {
+    s.visit_tolerant_object(|s, k| match k {
+        "Language" => s.set_str(&mut out.layout.language),
+        "Show Toolbar" => s.set_bool(&mut out.layout.show_toolbar),
+        "Show Video" => s.set_bool(&mut out.layout.show_video),
+        "Show Audio" => s.set_bool(&mut out.layout.show_audio),
+        "Auto" => s.visit_tolerant_object(|s, k| match k {
+            "Save" => s.set_bool(&mut out.autosave.enabled),
+            "Save Every Seconds" => s.set_u64(&mut out.autosave.interval_seconds),
+            "Save on Every Change" => s.set_bool(&mut out.autosave.on_every_change),
+            "Backup" => s.set_bool(&mut out.autosave.backup_enabled),
+            _ => s.skip_value(),
+        }),
+        _ => s.skip_value(),
+    })
+}
+
+fn parse_audio_section(s: &mut JsonScanner<'_>, out: &mut AudioSettings) -> Option<()> {
+    s.visit_tolerant_object(|s, k| match k {
+        "Provider" => s.set_str(&mut out.provider),
+        "Spectrum" => s.set_bool(&mut out.spectrum),
+        "Spectrum Quality" => s.set_i64(&mut out.spectrum_quality),
+        "Spectrum Cutoff" => s.set_i64(&mut out.spectrum_cutoff),
+        "Medusa Timing Hotkeys" => s.set_bool(&mut out.medusa_hotkeys),
+        "Auto" => s.visit_tolerant_object(|s, k| match k {
+            "Focus" => s.set_bool(&mut out.auto_focus),
+            "Commit" => s.set_bool(&mut out.auto_commit),
+            _ => s.skip_value(),
+        }),
+        "Lead" => s.visit_tolerant_object(|s, k| match k {
+            "IN" => s.set_i64(&mut out.lead_in_ms),
+            "OUT" => s.set_i64(&mut out.lead_out_ms),
+            _ => s.skip_value(),
+        }),
+        _ => s.skip_value(),
+    })
+}
+
+fn parse_colour_section(s: &mut JsonScanner<'_>, out: &mut GridColors) -> Option<()> {
+    s.visit_tolerant_object(|s, k| match k {
+        "Subtitle Grid" => s.visit_tolerant_object(|s, k| match k {
+            "Background" => s.visit_tolerant_object(|s, k| match k {
+                "Background" => s.set_color(&mut out.background),
+                "Selection" => s.set_color(&mut out.selection),
+                "Comment" => s.set_color(&mut out.comment),
+                "Selected Comment" => s.set_color(&mut out.selected_comment),
+                "Inframe" => s.set_color(&mut out.inframe),
+                _ => s.skip_value(),
+            }),
+            "Standard" => s.set_color(&mut out.standard_text),
+            "Collision" => s.set_color(&mut out.collision_text),
+            "Header" => s.set_color(&mut out.header),
+            "Active Border" => s.set_color(&mut out.active_border),
+            _ => s.skip_value(),
+        }),
+        _ => s.skip_value(),
+    })
+}
+
+fn parse_path_section(s: &mut JsonScanner<'_>, out: &mut AutosaveSettings) -> Option<()> {
+    s.visit_tolerant_object(|s, k| match k {
+        "Auto" => s.visit_tolerant_object(|s, k| match k {
+            "Save" => s.set_str(&mut out.autosave_dir),
+            "Backup" => s.set_str(&mut out.autobackup_dir),
+            _ => s.skip_value(),
+        }),
+        _ => s.skip_value(),
+    })
+}
+
+fn parse_subtitle_section(s: &mut JsonScanner<'_>, out: &mut ImportedSettings) -> Option<()> {
+    s.visit_tolerant_object(|s, k| match k {
+        "Edit Box" => s.visit_tolerant_object(|s, k| match k {
+            "Font Face" => s.set_str(&mut out.layout.edit_box_font_face),
+            "Font Size" => s.set_u32(&mut out.layout.edit_box_font_size),
+            _ => s.skip_value(),
+        }),
+        "Grid" => s.visit_tolerant_object(|s, k| match k {
+            "Font Face" => s.set_str(&mut out.grid.font_face),
+            "Font Size" => s.set_u32(&mut out.grid.font_size),
+            "Hide Overrides" => s.set_i64(&mut out.grid.hide_overrides_mode),
+            "Column" => s.visit_tolerant_object(|s, k| match k {
+                "Layer" => s.set_bool(&mut out.grid.columns.layer),
+                "Start" => s.set_bool(&mut out.grid.columns.start),
+                "End" => s.set_bool(&mut out.grid.columns.end),
+                "Style" => s.set_bool(&mut out.grid.columns.style),
+                "Actor" => s.set_bool(&mut out.grid.columns.actor),
+                "Effect" => s.set_bool(&mut out.grid.columns.effect),
+                "MarginL" => s.set_bool(&mut out.grid.columns.margin_l),
+                "MarginR" => s.set_bool(&mut out.grid.columns.margin_r),
+                "MarginV" => s.set_bool(&mut out.grid.columns.margin_v),
+                "CPS" => s.set_bool(&mut out.grid.columns.cps),
+                _ => s.skip_value(),
+            }),
+            _ => s.skip_value(),
+        }),
+        "Provider" => s.set_str(&mut out.video.subtitle_provider),
+        _ => s.skip_value(),
+    })
+}
+
+fn parse_tool_section(s: &mut JsonScanner<'_>, out: &mut TimingSettings) -> Option<()> {
+    s.visit_tolerant_object(|s, k| match k {
+        "Timing Post Processor" => s.visit_tolerant_object(|s, k| match k {
+            "Enable" => s.visit_tolerant_object(|s, k| match k {
+                "Lead" => s.visit_tolerant_object(|s, k| match k {
+                    "IN" => s.set_bool(&mut out.enable_lead_in),
+                    "OUT" => s.set_bool(&mut out.enable_lead_out),
+                    _ => s.skip_value(),
+                }),
+                "Adjacent" => s.set_bool(&mut out.enable_adjacent),
+                "Keyframe" => s.set_bool(&mut out.enable_keyframe),
+                _ => s.skip_value(),
+            }),
+            "Threshold" => s.visit_tolerant_object(|s, k| match k {
+                "Adjacent" => s.set_i64(&mut out.adjacent_threshold_ms),
+                "Key Start Before" => s.set_i64(&mut out.key_start_before),
+                "Key Start After" => s.set_i64(&mut out.key_start_after),
+                "Key End Before" => s.set_i64(&mut out.key_end_before),
+                "Key End After" => s.set_i64(&mut out.key_end_after),
+                _ => s.skip_value(),
+            }),
+            "Adjacent Bias" => {
+                if let Parsed::Value(v) = s.tolerant_f64()? {
+                    out.adjacent_bias = v;
+                }
+                Some(())
+            }
+            _ => s.skip_value(),
+        }),
+        _ => s.skip_value(),
+    })
+}
+
+fn parse_video_section(s: &mut JsonScanner<'_>, out: &mut VideoSettings) -> Option<()> {
+    s.visit_tolerant_object(|s, k| match k {
+        "Provider" => s.set_str(&mut out.provider),
+        "Default Zoom" => s.set_i64(&mut out.default_zoom),
+        "Check Script Res" => s.set_i64(&mut out.check_script_res),
+        "Slider" => s.visit_tolerant_object(|s, k| match k {
+            "Fast Jump Step" => s.set_i64(&mut out.fast_jump_step),
+            _ => s.skip_value(),
+        }),
+        _ => s.skip_value(),
+    })
+}
+
+/// Fast zero-copy parser for `config.json`. Returns `None` to fall back to `serde_json`.
+pub(crate) fn try_parse_config(raw: &str) -> Option<ImportedSettings> {
+    let mut s = JsonScanner::new(raw);
+    if !s.eat(b'{') {
+        return None;
+    }
+    let mut out = ImportedSettings::default();
+    if s.eat(b'}') {
+        return s.at_end().then_some(out);
+    }
+    loop {
+        let key = s.str_slice()?;
+        if !s.eat(b':') {
+            return None;
+        }
+        match key {
+            "App" => parse_app_section(&mut s, &mut out)?,
+            "Audio" => parse_audio_section(&mut s, &mut out.audio)?,
+            "Colour" => parse_colour_section(&mut s, &mut out.colors)?,
+            "Path" => parse_path_section(&mut s, &mut out.autosave)?,
+            "Subtitle" => parse_subtitle_section(&mut s, &mut out)?,
+            "Timing" => s.visit_tolerant_object(|s, k| match k {
+                "Default Duration" => s.set_i64(&mut out.timing.default_duration_ms),
+                _ => s.skip_value(),
+            })?,
+            "Tool" => parse_tool_section(&mut s, &mut out.timing)?,
+            "Video" => parse_video_section(&mut s, &mut out.video)?,
+            _ => {
+                out.unknown_top_level_keys.push(key.to_owned());
+                s.skip_value()?;
+            }
+        }
+        if s.eat(b',') {
+            continue;
+        }
+        if !s.eat(b'}') {
+            return None;
+        }
+        return s.at_end().then_some(out);
+    }
+}
+
+/// Fast zero-copy parser for `hotkey.json`. Returns `None` to fall back to `serde_json`.
+pub(crate) fn try_parse_hotkey(raw: &str) -> Option<HotkeySettings> {
+    let mut s = JsonScanner::new(raw);
+    if !s.eat(b'{') {
+        return None;
+    }
+    let mut out = HotkeySettings::default();
+    if s.eat(b'}') {
+        return s.at_end().then_some(out);
+    }
+    loop {
+        let ctx_name = s.str_slice()?;
+        if !s.eat(b':') {
+            return None;
+        }
+        let mut mapped_list = Vec::new();
+        s.visit_tolerant_object(|s, cmd_name| {
+            let combos = parse_combos(s)?;
+            if let Some(command) = map_aegisub_command(cmd_name) {
+                mapped_list.push(MappedHotkey {
+                    command,
+                    aegisub_name: cmd_name.to_owned(),
+                    combos,
+                });
+            } else {
+                out.unmapped.push(UnmappedHotkey {
+                    context: ctx_name.to_owned(),
+                    aegisub_name: cmd_name.to_owned(),
+                    combos,
+                });
+            }
+            Some(())
+        })?;
+        if !mapped_list.is_empty() {
+            out.by_context.insert(ctx_name.to_owned(), mapped_list);
+        }
+        if s.eat(b',') {
+            continue;
+        }
+        if !s.eat(b'}') {
+            return None;
+        }
+        return s.at_end().then_some(out);
+    }
+}
+
+fn parse_combos(s: &mut JsonScanner<'_>) -> Option<Vec<KeyCombo>> {
+    if s.peek()? != b'[' {
+        s.skip_value()?;
+        return Some(Vec::new());
+    }
+    s.pos += 1;
+    let mut out = Vec::with_capacity(1);
+    if s.eat(b']') {
+        return Some(out);
+    }
+    loop {
+        if let Parsed::Value(combo) = parse_single_combo(s)? {
+            out.push(combo);
+        }
+        if s.eat(b',') {
+            continue;
+        }
+        return s.eat(b']').then_some(out);
+    }
+}
+
+fn parse_single_combo(s: &mut JsonScanner<'_>) -> Option<Parsed<KeyCombo>> {
+    if s.peek()? != b'{' {
+        s.skip_value()?;
+        return Some(Parsed::Mismatch);
+    }
+    let mut key: Option<&str> = None;
+    let mut modifiers: Vec<String> = Vec::new();
+    s.visit_tolerant_object(|s, k| match k {
+        "key" => {
+            if let Parsed::Value(v) = s.tolerant_str()?
+                && !v.trim().is_empty()
+            {
+                key = Some(v);
+            }
+            Some(())
+        }
+        "modifiers" => {
+            modifiers = parse_modifiers(s)?;
+            Some(())
+        }
+        _ => s.skip_value(),
+    })?;
+    Some(key.map_or(Parsed::Mismatch, |k| {
+        Parsed::Value(KeyCombo {
+            modifiers,
+            key: k.to_owned(),
+        })
+    }))
+}
+
+fn parse_modifiers(s: &mut JsonScanner<'_>) -> Option<Vec<String>> {
+    if s.peek()? != b'[' {
+        s.skip_value()?;
+        return Some(Vec::new());
+    }
+    s.pos += 1;
+    let mut out = Vec::new();
+    if s.eat(b']') {
+        return Some(out);
+    }
+    loop {
+        if let Parsed::Value(v) = s.tolerant_str()? {
+            out.push(v.to_owned());
+        }
+        if s.eat(b',') {
+            continue;
+        }
+        return s.eat(b']').then_some(out);
+    }
+}

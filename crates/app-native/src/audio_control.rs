@@ -99,7 +99,11 @@ impl NativeAudioControl {
 
     /// Updates the 10-band graphic EQ state (only bumps the version when changed).
     pub fn set_eq(&self, enabled: bool, bands_db: [f32; BAND_COUNT]) {
-        let next = EqSnapshot { enabled, bands_db };
+        let clean = bands_db.map(|g| if g.is_finite() { g } else { 0.0 });
+        let next = EqSnapshot {
+            enabled,
+            bands_db: clean,
+        };
         let mut guard = self.inner.eq.lock().unwrap_or_else(PoisonError::into_inner);
         if *guard != next {
             *guard = next;

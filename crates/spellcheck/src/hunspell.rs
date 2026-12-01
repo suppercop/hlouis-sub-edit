@@ -169,11 +169,15 @@ impl HunspellDict {
             }
         }
 
-        let mut lines = dic.lines();
-        let cap = lines
-            .next()
-            .and_then(|l| l.trim().parse::<usize>().ok())
-            .unwrap_or(1024);
+        let mut lines = dic.lines().peekable();
+        let cap = if let Some(&first) = lines.peek()
+            && let Ok(n) = first.trim().parse::<usize>()
+        {
+            lines.next();
+            n
+        } else {
+            1024
+        };
         let mut stems = HashMap::with_capacity(cap);
         for raw_line in lines {
             let line = raw_line.trim();
@@ -303,23 +307,15 @@ impl HunspellDict {
         if self.suffixes.is_empty() && self.prefixes.is_empty() {
             return false;
         }
-        let mut stem_buf = String::with_capacity(word.len() + 8);
+        let mut stem_buf = String::new();
         let mut base_buf = String::new();
 
         if let Some(&last_b) = word.as_bytes().last() {
             let bucket = &self.suffixes_by_last_byte[usize::from(last_b)];
             for &idx in bucket.iter().chain(self.empty_add_suffixes.iter()) {
                 let sfx = &self.suffixes[idx];
-                if strip_suffix_rule_into(word, sfx, &mut stem_buf) {
-                    if self.is_valid_stem(&stem_buf, Some(sfx.flag)) {
-                        return true;
-                    }
-                    if sfx.cross_product
-                        && !self.prefixes.is_empty()
-                        && self.check_cross_prefixes(&stem_buf, sfx.flag, &mut base_buf)
-                    {
-                        return true;
-                    }
+                if self.check_suffix_rule(word, sfx, &mut stem_buf, &mut base_buf) {
+                    return true;
                 }
             }
         }
@@ -327,14 +323,75 @@ impl HunspellDict {
             let bucket = &self.prefixes_by_first_byte[usize::from(first_b)];
             for &idx in bucket.iter().chain(self.empty_add_prefixes.iter()) {
                 let pfx = &self.prefixes[idx];
-                if strip_prefix_rule_into(word, pfx, &mut stem_buf)
-                    && self.is_valid_stem(&stem_buf, Some(pfx.flag))
-                {
+                if self.check_prefix_rule(word, pfx, &mut stem_buf) {
                     return true;
                 }
             }
         }
         false
+    }
+
+    #[inline]
+    fn check_suffix_rule(
+        &self,
+        word: &str,
+        sfx: &AffixRule,
+        stem_buf: &mut String,
+        base_buf: &mut String,
+    ) -> bool {
+        let Some(base) = word.strip_suffix(sfx.add.as_str()) else {
+            return false;
+        };
+        let total = base.len() + sfx.strip.len();
+        if total <= 64 {
+            let mut stack = [0u8; 64];
+            stack[..base.len()].copy_from_slice(base.as_bytes());
+            stack[base.len()..total].copy_from_slice(sfx.strip.as_bytes());
+            if let Ok(stem) = std::str::from_utf8(&stack[..total]) {
+                if !matches_suffix_cond(stem, &sfx.cond) {
+                    return false;
+                }
+                if self.is_valid_stem(stem, Some(sfx.flag)) {
+                    return true;
+                }
+                return sfx.cross_product
+                    && !self.prefixes.is_empty()
+                    && self.check_cross_prefixes(stem, sfx.flag, base_buf);
+            }
+        }
+        stem_buf.clear();
+        stem_buf.push_str(base);
+        stem_buf.push_str(&sfx.strip);
+        if !matches_suffix_cond(stem_buf, &sfx.cond) {
+            return false;
+        }
+        if self.is_valid_stem(stem_buf, Some(sfx.flag)) {
+            return true;
+        }
+        sfx.cross_product
+            && !self.prefixes.is_empty()
+            && self.check_cross_prefixes(stem_buf, sfx.flag, base_buf)
+    }
+
+    #[inline]
+    fn check_prefix_rule(&self, word: &str, pfx: &AffixRule, stem_buf: &mut String) -> bool {
+        let Some(base) = word.strip_prefix(pfx.add.as_str()) else {
+            return false;
+        };
+        let total = pfx.strip.len() + base.len();
+        if total <= 64 {
+            let mut stack = [0u8; 64];
+            stack[..pfx.strip.len()].copy_from_slice(pfx.strip.as_bytes());
+            stack[pfx.strip.len()..total].copy_from_slice(base.as_bytes());
+            if let Ok(stem) = std::str::from_utf8(&stack[..total]) {
+                return matches_prefix_cond(stem, &pfx.cond)
+                    && self.is_valid_stem(stem, Some(pfx.flag));
+            }
+        }
+        stem_buf.clear();
+        stem_buf.push_str(&pfx.strip);
+        stem_buf.push_str(base);
+        matches_prefix_cond(stem_buf, &pfx.cond) && self.is_valid_stem(stem_buf, Some(pfx.flag))
     }
 
     fn check_cross_prefixes(&self, stem: &str, sfx_flag: char, base_buf: &mut String) -> bool {
@@ -347,7 +404,32 @@ impl HunspellDict {
             if !pfx.cross_product {
                 continue;
             }
-            if strip_prefix_rule_into(stem, pfx, base_buf)
+            let Some(base) = stem.strip_prefix(pfx.add.as_str()) else {
+                continue;
+            };
+            let total = pfx.strip.len() + base.len();
+            if total <= 64 {
+                let mut stack = [0u8; 64];
+                stack[..pfx.strip.len()].copy_from_slice(pfx.strip.as_bytes());
+                stack[pfx.strip.len()..total].copy_from_slice(base.as_bytes());
+                if let Ok(cand) = std::str::from_utf8(&stack[..total]) {
+                    if matches_prefix_cond(cand, &pfx.cond)
+                        && let Some(flags) = self.stems.get(cand)
+                        && self
+                            .onlyincompound_flag
+                            .is_none_or(|oic| !flags.contains(oic))
+                        && flags.contains(sfx_flag)
+                        && flags.contains(pfx.flag)
+                    {
+                        return true;
+                    }
+                    continue;
+                }
+            }
+            base_buf.clear();
+            base_buf.push_str(&pfx.strip);
+            base_buf.push_str(base);
+            if matches_prefix_cond(base_buf, &pfx.cond)
                 && let Some(flags) = self.stems.get(base_buf.as_str())
                 && self
                     .onlyincompound_flag
@@ -501,10 +583,20 @@ impl HunspellDict {
             let mut sc: Vec<char> = Vec::with_capacity(32);
             let mut prev: Vec<usize> = Vec::with_capacity(32);
             let mut curr: Vec<usize> = Vec::with_capacity(32);
+            let min_bytes = target_len.saturating_sub(2);
+            let max_bytes = target_len.saturating_add(2).saturating_mul(4);
             for stem in self.stems.keys() {
                 if let Some(f) = first
                     && !stem.starts_with(f)
                 {
+                    continue;
+                }
+                let blen = stem.len();
+                if stem.is_ascii() {
+                    if blen.abs_diff(target_len) > 2 {
+                        continue;
+                    }
+                } else if blen < min_bytes || blen > max_bytes {
                     continue;
                 }
                 sc.clear();
@@ -512,8 +604,7 @@ impl HunspellDict {
                 if sc.len().abs_diff(target_len) > 2 {
                     continue;
                 }
-                let d = levenshtein_reuse(&chars, &sc, &mut prev, &mut curr);
-                if d <= 2 {
+                if let Some(d) = levenshtein_reuse_max2(&chars, &sc, &mut prev, &mut curr) {
                     scored.push((d, stem.as_str()));
                 }
             }
@@ -614,28 +705,6 @@ fn matches_prefix_cond(stem: &str, cond: &[CondAtom]) -> bool {
     true
 }
 
-#[inline]
-fn strip_suffix_rule_into(word: &str, rule: &AffixRule, out: &mut String) -> bool {
-    let Some(base) = word.strip_suffix(rule.add.as_str()) else {
-        return false;
-    };
-    out.clear();
-    out.push_str(base);
-    out.push_str(&rule.strip);
-    matches_suffix_cond(out, &rule.cond)
-}
-
-#[inline]
-fn strip_prefix_rule_into(word: &str, rule: &AffixRule, out: &mut String) -> bool {
-    let Some(base) = word.strip_prefix(rule.add.as_str()) else {
-        return false;
-    };
-    out.clear();
-    out.push_str(&rule.strip);
-    out.push_str(base);
-    matches_prefix_cond(out, &rule.cond)
-}
-
 fn is_all_upper(s: &str) -> bool {
     let mut has_alpha = false;
     for ch in s.chars() {
@@ -669,23 +738,33 @@ fn to_title_case(s: &str) -> String {
     out
 }
 
-fn levenshtein_reuse(
+/// Levenshtein edit distance with early exit when the distance strictly exceeds 2.
+fn levenshtein_reuse_max2(
     a: &[char],
     b: &[char],
     prev: &mut Vec<usize>,
     curr: &mut Vec<usize>,
-) -> usize {
+) -> Option<usize> {
     let blen = b.len();
     prev.clear();
     prev.extend(0..=blen);
     curr.resize(blen + 1, 0);
     for (i, &ca) in a.iter().enumerate() {
         curr[0] = i + 1;
+        let mut row_min = curr[0];
         for (j, &cb) in b.iter().enumerate() {
             let cost = usize::from(ca != cb);
-            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+            let v = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+            curr[j + 1] = v;
+            if v < row_min {
+                row_min = v;
+            }
+        }
+        if row_min > 2 {
+            return None;
         }
         std::mem::swap(prev, curr);
     }
-    prev[blen]
+    let d = prev[blen];
+    (d <= 2).then_some(d)
 }
