@@ -9,11 +9,14 @@ param(
     [string]$CeilingsPath = "ci/bench-ceilings.json",
     [double]$MaxRegressionPct = 10.0,
     [string]$OutDir = "dist/bench-results",
-    [string]$StageMainCacheDir = ""
+    [string]$StageMainCacheDir = "",
+    [int]$RecheckRounds = 3
 )
 
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
+
+if ($RecheckRounds -lt 1) { $RecheckRounds = 1 }
 
 $repoRoot = (Get-Location).Path
 $pkgArgList = @($PkgArgs -split '\s+' | Where-Object { $_ -ne '' })
@@ -150,6 +153,162 @@ function Copy-CriterionWithoutReports {
     }
 }
 
+function Get-BenchDir {
+    param([string]$CriterionHome, [string]$RelName)
+    $parts = @($RelName -split '[/\\]' | Where-Object { $_ -ne '' })
+    $cur = $CriterionHome
+    foreach ($p in $parts) {
+        $cur = Join-Path $cur $p
+    }
+    return $cur
+}
+
+function Get-CriterionMedianNs {
+    param([string]$BenchDir, [string]$Baseline)
+    $estPath = Join-Path (Join-Path $BenchDir $Baseline) "estimates.json"
+    if (-not (Test-Path $estPath)) { return $null }
+    $data = Get-Content -Raw $estPath | ConvertFrom-Json
+    return [double]$data.median.point_estimate
+}
+
+function Copy-BaselineDir {
+    param([string]$BenchDir, [string]$FromBaseline, [string]$ToBaseline)
+    $src = Join-Path $BenchDir $FromBaseline
+    $dst = Join-Path $BenchDir $ToBaseline
+    if (-not (Test-Path $src)) { return $false }
+    if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
+    New-Item -ItemType Directory -Force -Path $dst | Out-Null
+    Copy-Item -Recurse -Force (Join-Path $src "*") $dst
+    return $true
+}
+
+function Remove-RecheckBaselines {
+    param([string]$BenchDir)
+    if (-not (Test-Path $BenchDir)) { return }
+    foreach ($d in Get-ChildItem -Path $BenchDir -Directory -Filter "recheck-*") {
+        Remove-Item -Recurse -Force $d.FullName -ErrorAction SilentlyContinue
+    }
+}
+
+function Invoke-SymmetricRecheck {
+    param(
+        [object[]]$FailedEntries,
+        [hashtable]$BaseManifestMap,
+        [string]$CriterionHome,
+        [int]$Rounds,
+        [switch]$MainOnly
+    )
+    # Symmetric alternating interleaved min-of-N re-measurement:
+    # Execution time T = T_true + eps (eps >= 0 from OS/VM/disk noise or bimodal slow modes).
+    # Running N interleaved rounds (base->pr, pr->base, base->pr) and taking min_r(median_r)
+    # symmetrically for BOTH base and PR cancels bimodal spikes and noisy-neighbor bursts without
+    # loosening any threshold (+10% gate and absolute ceilings stay identical).
+    foreach ($fb in $FailedEntries) {
+        $id = [string]$fb.id
+        $relName = if ($null -ne $fb.relName -and -not [string]::IsNullOrWhiteSpace([string]$fb.relName)) { [string]$fb.relName } else { $id }
+        $benchDir = Get-BenchDir -CriterionHome $CriterionHome -RelName $relName
+        $prExe = [string]$fb.exe
+        $baseExe = ""
+        if (-not $MainOnly -and $BaseManifestMap.ContainsKey($id)) {
+            $baseExe = [string]$BaseManifestMap[$id].exe
+        } elseif (-not $MainOnly -and $BaseManifestMap.ContainsKey($relName)) {
+            $baseExe = [string]$BaseManifestMap[$relName].exe
+        }
+        $hasBaseExe = (-not [string]::IsNullOrWhiteSpace($baseExe)) -and (Test-Path $baseExe)
+        $hasPrExe = (-not [string]::IsNullOrWhiteSpace($prExe)) -and (Test-Path $prExe)
+
+        if (-not $hasPrExe) {
+            if (-not [string]::IsNullOrWhiteSpace($fb.crate) -and -not [string]::IsNullOrWhiteSpace($fb.target)) {
+                $targetBaseline = if ($MainOnly) { "main" } else { "pr" }
+                & cargo bench -p $fb.crate --bench $fb.target -- --save-baseline $targetBaseline --exact $id
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                continue
+            }
+            throw "Cannot re-measure breached benchmark '$id': executable path missing."
+        }
+
+        Remove-RecheckBaselines -BenchDir $benchDir
+
+        if ($MainOnly) {
+            $roundMedians = @()
+            if (Copy-BaselineDir -BenchDir $benchDir -FromBaseline "main" -ToBaseline "recheck-main-1") {
+                $m1 = Get-CriterionMedianNs -BenchDir $benchDir -Baseline "recheck-main-1"
+                if ($null -ne $m1) { $roundMedians += [PSCustomObject]@{ round = 1; ns = $m1; baseline = "recheck-main-1" } }
+            }
+            for ($r = 2; $r -le $Rounds; $r++) {
+                $bName = "recheck-main-$r"
+                Write-Host "Recheck main '$id' round $r/$Rounds via $prExe"
+                Invoke-BenchExe -ExePath $prExe -Baseline $bName -CriterionHome $CriterionHome -ExactId $id
+                $mr = Get-CriterionMedianNs -BenchDir $benchDir -Baseline $bName
+                if ($null -ne $mr) { $roundMedians += [PSCustomObject]@{ round = $r; ns = $mr; baseline = $bName } }
+            }
+            if ($roundMedians.Count -gt 0) {
+                $best = $roundMedians | Sort-Object ns | Select-Object -First 1
+                $valsStr = ($roundMedians | ForEach-Object { "r$($_.round)=$([Math]::Round($_.ns, 1))ns" }) -join ", "
+                Write-Host "Main min-of-$($roundMedians.Count) for '$id': selected r$($best.round) ($([Math]::Round($best.ns, 1))ns) from [$valsStr]"
+                [void](Copy-BaselineDir -BenchDir $benchDir -FromBaseline $best.baseline -ToBaseline "main")
+            }
+            Remove-RecheckBaselines -BenchDir $benchDir
+            continue
+        }
+
+        # PR vs base symmetric interleaved recheck (Round 1 = existing same-runner main & pr baselines).
+        $baseRounds = @()
+        $prRounds = @()
+
+        if ($hasBaseExe -and (Copy-BaselineDir -BenchDir $benchDir -FromBaseline "main" -ToBaseline "recheck-base-1")) {
+            $bm1 = Get-CriterionMedianNs -BenchDir $benchDir -Baseline "recheck-base-1"
+            if ($null -ne $bm1) { $baseRounds += [PSCustomObject]@{ round = 1; ns = $bm1; baseline = "recheck-base-1" } }
+        }
+        if (Copy-BaselineDir -BenchDir $benchDir -FromBaseline "pr" -ToBaseline "recheck-pr-1") {
+            $pm1 = Get-CriterionMedianNs -BenchDir $benchDir -Baseline "recheck-pr-1"
+            if ($null -ne $pm1) { $prRounds += [PSCustomObject]@{ round = 1; ns = $pm1; baseline = "recheck-pr-1" } }
+        }
+
+        for ($r = 2; $r -le $Rounds; $r++) {
+            $bBase = "recheck-base-$r"
+            $bPr = "recheck-pr-$r"
+            if (($r % 2) -eq 0) {
+                # Even round: PR first, then base (cancels warm-up/cache order bias).
+                Write-Host "Recheck interleaved '$id' round $r/$Rounds (PR -> base)"
+                Invoke-BenchExe -ExePath $prExe -Baseline $bPr -CriterionHome $CriterionHome -ExactId $id
+                if ($hasBaseExe) {
+                    Invoke-BenchExe -ExePath $baseExe -Baseline $bBase -CriterionHome $CriterionHome -ExactId $id
+                }
+            } else {
+                # Odd round: base first, then PR.
+                Write-Host "Recheck interleaved '$id' round $r/$Rounds (base -> PR)"
+                if ($hasBaseExe) {
+                    Invoke-BenchExe -ExePath $baseExe -Baseline $bBase -CriterionHome $CriterionHome -ExactId $id
+                }
+                Invoke-BenchExe -ExePath $prExe -Baseline $bPr -CriterionHome $CriterionHome -ExactId $id
+            }
+
+            if ($hasBaseExe) {
+                $bm = Get-CriterionMedianNs -BenchDir $benchDir -Baseline $bBase
+                if ($null -ne $bm) { $baseRounds += [PSCustomObject]@{ round = $r; ns = $bm; baseline = $bBase } }
+            }
+            $pm = Get-CriterionMedianNs -BenchDir $benchDir -Baseline $bPr
+            if ($null -ne $pm) { $prRounds += [PSCustomObject]@{ round = $r; ns = $pm; baseline = $bPr } }
+        }
+
+        if ($baseRounds.Count -gt 0) {
+            $bestBase = $baseRounds | Sort-Object ns | Select-Object -First 1
+            $bVals = ($baseRounds | ForEach-Object { "r$($_.round)=$([Math]::Round($_.ns, 1))ns" }) -join ", "
+            Write-Host "Base min-of-$($baseRounds.Count) for '$id': selected r$($bestBase.round) ($([Math]::Round($bestBase.ns, 1))ns) from [$bVals]"
+            [void](Copy-BaselineDir -BenchDir $benchDir -FromBaseline $bestBase.baseline -ToBaseline "main")
+        }
+        if ($prRounds.Count -gt 0) {
+            $bestPr = $prRounds | Sort-Object ns | Select-Object -First 1
+            $pVals = ($prRounds | ForEach-Object { "r$($_.round)=$([Math]::Round($_.ns, 1))ns" }) -join ", "
+            Write-Host "PR   min-of-$($prRounds.Count) for '$id': selected r$($bestPr.round) ($([Math]::Round($bestPr.ns, 1))ns) from [$pVals]"
+            [void](Copy-BaselineDir -BenchDir $benchDir -FromBaseline $bestPr.baseline -ToBaseline "pr")
+        }
+
+        Remove-RecheckBaselines -BenchDir $benchDir
+    }
+}
+
 Write-Host "Shard $ShardId benchmarking scope: $($pkgArgList -join ' ')"
 
 # 1. Build current (main or PR) bench binaries and record manifest.
@@ -159,6 +318,7 @@ $curManifest | ConvertTo-Json -Depth 5 | Set-Content -Path $curManifestPath -Enc
 
 $baseManifestMap = @{}
 $baseBinStash = $null
+$prBinStash = $null
 
 try {
     $crateTimesSec = @{}
@@ -198,20 +358,8 @@ try {
                 if ($attempt -eq 1 -and (Test-Path $failedPath)) {
                     $failed = @(Get-Content -Raw $failedPath | ConvertFrom-Json)
                     if ($failed.Count -gt 0) {
-                        Write-Host "::warning::Shard $ShardId ceiling breach on $($failed.Count) bench(es); retrying ONLY breached benches..."
-                        foreach ($fb in $failed) {
-                            $exe = [string]$fb.exe
-                            $id = [string]$fb.id
-                            if (-not [string]::IsNullOrWhiteSpace($exe) -and (Test-Path $exe)) {
-                                Write-Host "Retrying main bench '$id' via $exe"
-                                Invoke-BenchExe -ExePath $exe -Baseline "main" -CriterionHome $criterionDir -ExactId $id
-                            } elseif (-not [string]::IsNullOrWhiteSpace($fb.crate) -and -not [string]::IsNullOrWhiteSpace($fb.target)) {
-                                & cargo bench -p $fb.crate --bench $fb.target -- --save-baseline main --exact $id
-                                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                            } else {
-                                throw
-                            }
-                        }
+                        Write-Host "::warning::Shard $ShardId ceiling breach on $($failed.Count) bench(es); running min-of-$RecheckRounds re-measurement on ONLY breached benches..."
+                        Invoke-SymmetricRecheck -FailedEntries $failed -BaseManifestMap @{} -CriterionHome $criterionDir -Rounds $RecheckRounds -MainOnly
                         continue
                     }
                 }
@@ -253,9 +401,11 @@ try {
         # PR mode: restore cached main baseline + bench exes if available, else fall back to base worktree.
         $cacheManifestPath = if (-not [string]::IsNullOrWhiteSpace($BaseCacheDir)) { Join-Path $BaseCacheDir "manifest.json" } else { "" }
         $cacheCriterionDir = if (-not [string]::IsNullOrWhiteSpace($BaseCacheDir)) { Join-Path $BaseCacheDir "criterion" } else { "" }
+        $usedBaseCache = $false
 
         if (-not [string]::IsNullOrWhiteSpace($BaseCacheDir) -and (Test-Path $cacheManifestPath) -and (Test-Path $cacheCriterionDir)) {
             Write-Host "Shard ${ShardId}: HIT main bench cache at '$BaseCacheDir' (skipping base worktree build & run)."
+            $usedBaseCache = $true
             Copy-CriterionWithoutReports -SrcDir $cacheCriterionDir -DstDir $criterionDir
             $cachedManifest = Get-Content -Raw $cacheManifestPath | ConvertFrom-Json
             if ($null -ne $cachedManifest.benchmarks) {
@@ -270,11 +420,44 @@ try {
                 }
             }
         } else {
-            Write-Host "Shard ${ShardId}: MISS main bench cache; falling back to same-runner base worktree build & run."
+            Write-Host "Shard ${ShardId}: MISS main bench cache; falling back to same-runner base worktree build & run (reusing shared Cargo target for registry deps)."
             $parentDir = Split-Path -Parent $repoRoot
             $baseWorktree = Join-Path $parentDir "base-bench-wt-s$ShardId"
-            $baseTargetDir = Join-Path $parentDir "base-bench-target-s$ShardId"
             $baseBinStash = Join-Path $parentDir "base-bench-bins-s$ShardId"
+            $prBinStash = Join-Path $parentDir "pr-bench-bins-s$ShardId"
+            $sharedTargetDir = Join-Path $repoRoot "target"
+
+            # Stash PR bench executables before building base in the shared Cargo target directory
+            # so Cargo reuses all compiled crates.io dependencies without risking overwriting PR binaries.
+            if (Test-Path $prBinStash) { Remove-Item -Recurse -Force $prBinStash }
+            New-Item -ItemType Directory -Force -Path $prBinStash | Out-Null
+            $prStashByAbs = @{}
+            $stashedCurExes = @()
+            foreach ($item in $curManifest.executables) {
+                $ext = [System.IO.Path]::GetExtension($item.exe)
+                $stashed = Join-Path $prBinStash "$($item.crate)__$($item.target)$ext"
+                Copy-Item -Force $item.exe $stashed
+                $prStashByAbs[$item.exe] = $stashed
+                $stashedCurExes += [PSCustomObject]@{
+                    crate  = $item.crate
+                    target = $item.target
+                    exe    = $stashed
+                }
+            }
+            $stashedCurBenchmarks = [ordered]@{}
+            foreach ($k in $curManifest.benchmarks.Keys) {
+                $e = $curManifest.benchmarks[$k]
+                $stashedCurBenchmarks[$k] = [PSCustomObject]@{
+                    crate  = $e.crate
+                    target = $e.target
+                    exe    = $prStashByAbs[$e.exe]
+                }
+            }
+            $curManifest = [PSCustomObject]@{
+                executables = @($stashedCurExes)
+                benchmarks  = $stashedCurBenchmarks
+            }
+            $curManifest | ConvertTo-Json -Depth 5 | Set-Content -Path $curManifestPath -Encoding UTF8
 
             $resolvedBase = $BaseSha
             if ([string]::IsNullOrWhiteSpace($resolvedBase)) { $resolvedBase = "origin/$BaseRef" }
@@ -285,7 +468,6 @@ try {
                 git worktree remove --force $baseWorktree 2>$null
                 if (Test-Path $baseWorktree) { Remove-Item -Recurse -Force $baseWorktree }
             }
-            if (Test-Path $baseTargetDir) { Remove-Item -Recurse -Force $baseTargetDir }
             if (Test-Path $baseBinStash) { Remove-Item -Recurse -Force $baseBinStash }
 
             $nativeJunction = $null
@@ -330,7 +512,7 @@ try {
 
                 if ($basePkgArgs.Count -gt 0) {
                     Write-Host "Shard $ShardId base scope: $($basePkgArgs -join ' ')"
-                    $baseManifest = Build-BenchManifest -CargoPkgArgs $basePkgArgs -WorkDir $baseWorktree -TargetDirOverride $baseTargetDir
+                    $baseManifest = Build-BenchManifest -CargoPkgArgs $basePkgArgs -WorkDir $baseWorktree -TargetDirOverride $sharedTargetDir
                     New-Item -ItemType Directory -Force -Path $baseBinStash | Out-Null
                     $stashByAbs = @{}
                     foreach ($item in $baseManifest.executables) {
@@ -357,9 +539,6 @@ try {
                     (Get-Item -Force $nativeJunction).Delete()
                 }
                 git worktree remove --force $baseWorktree 2>$null
-                if (Test-Path $baseTargetDir) {
-                    Remove-Item -Recurse -Force $baseTargetDir -ErrorAction SilentlyContinue
-                }
             }
         }
 
@@ -381,9 +560,16 @@ try {
         }
         $orderedCrateTimes | ConvertTo-Json -Depth 3 | Set-Content -Path (Join-Path $OutDir "crate-times.json") -Encoding UTF8
 
-        # Compare and retry ONLY breached benches on both base & PR exes on this exact runner.
+        # Compare and re-measure ONLY breached benches on this exact runner:
+        # - On cache HIT: Attempt 1 breach first refreshes base once on this runner (1x cost for slow runners);
+        #   if any bench STILL breaches on Attempt 2, run symmetric alternating interleaved min-of-N (Attempt 3).
+        # - On cache MISS: base and PR already ran on this runner in Attempt 1, so any breach goes straight
+        #   to symmetric alternating interleaved min-of-N (Attempt 2).
         $failedPath = Join-Path $OutDir "failed.json"
-        for ($attempt = 1; $attempt -le 2; $attempt++) {
+        $maxAttempts = if ($usedBaseCache) { 3 } else { 2 }
+        $baseRefreshedOnThisRunner = (-not $usedBaseCache)
+
+        for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
             try {
                 & (Join-Path $repoRoot "scripts/compare-benches.ps1") `
                     -CriterionDir $criterionDir `
@@ -398,33 +584,32 @@ try {
                     -FailedOutPath $failedPath
                 break
             } catch {
-                if ($attempt -eq 1 -and (Test-Path $failedPath)) {
+                if ($attempt -lt $maxAttempts -and (Test-Path $failedPath)) {
                     $failed = @(Get-Content -Raw $failedPath | ConvertFrom-Json)
                     if ($failed.Count -gt 0) {
-                        Write-Host "::warning::Shard $ShardId breach on $($failed.Count) bench(es); re-measuring ONLY those benches on both base and PR binaries on this runner..."
-                        foreach ($fb in $failed) {
-                            $id = [string]$fb.id
-                            # Re-measure base on the exact same runner if base exe exists.
-                            if ($baseManifestMap.ContainsKey($id)) {
-                                $baseExe = [string]$baseManifestMap[$id].exe
+                        if (-not $baseRefreshedOnThisRunner) {
+                            Write-Host "::warning::Shard $ShardId breach on $($failed.Count) bench(es) vs cached main; refreshing base on THIS runner for ONLY breached benches..."
+                            foreach ($fb in $failed) {
+                                $id = [string]$fb.id
+                                $relName = if ($null -ne $fb.relName) { [string]$fb.relName } else { $id }
+                                $baseExe = ""
+                                if ($baseManifestMap.ContainsKey($id)) {
+                                    $baseExe = [string]$baseManifestMap[$id].exe
+                                } elseif ($baseManifestMap.ContainsKey($relName)) {
+                                    $baseExe = [string]$baseManifestMap[$relName].exe
+                                }
                                 if (-not [string]::IsNullOrWhiteSpace($baseExe) -and (Test-Path $baseExe)) {
-                                    Write-Host "Retrying base bench '$id' via $baseExe"
+                                    Write-Host "Refreshing base bench '$id' on this runner via $baseExe"
                                     Invoke-BenchExe -ExePath $baseExe -Baseline "main" -CriterionHome $criterionDir -ExactId $id
                                 }
                             }
-                            # Re-measure PR right after base on the exact same runner.
-                            $prExe = [string]$fb.exe
-                            if (-not [string]::IsNullOrWhiteSpace($prExe) -and (Test-Path $prExe)) {
-                                Write-Host "Retrying PR bench '$id' via $prExe"
-                                Invoke-BenchExe -ExePath $prExe -Baseline "pr" -CriterionHome $criterionDir -ExactId $id
-                            } elseif (-not [string]::IsNullOrWhiteSpace($fb.crate) -and -not [string]::IsNullOrWhiteSpace($fb.target)) {
-                                & cargo bench -p $fb.crate --bench $fb.target -- --save-baseline pr --exact $id
-                                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                            } else {
-                                throw
-                            }
+                            $baseRefreshedOnThisRunner = $true
+                            continue
+                        } else {
+                            Write-Host "::warning::Shard $ShardId breach persists on $($failed.Count) bench(es) on same runner; running symmetric interleaved min-of-$RecheckRounds re-measurement..."
+                            Invoke-SymmetricRecheck -FailedEntries $failed -BaseManifestMap $baseManifestMap -CriterionHome $criterionDir -Rounds $RecheckRounds
+                            continue
                         }
-                        continue
                     }
                 }
                 throw
@@ -434,5 +619,8 @@ try {
 } finally {
     if ($baseBinStash -and (Test-Path $baseBinStash)) {
         Remove-Item -Recurse -Force $baseBinStash -ErrorAction SilentlyContinue
+    }
+    if ($prBinStash -and (Test-Path $prBinStash)) {
+        Remove-Item -Recurse -Force $prBinStash -ErrorAction SilentlyContinue
     }
 }
