@@ -5,8 +5,7 @@
 #![allow(
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
-    clippy::cast_possible_truncation,
-    clippy::unreadable_literal
+    clippy::cast_possible_truncation
 )]
 
 use ass_core::parse_ass;
@@ -44,7 +43,7 @@ fn script_for(tc: &Timecodes, ranges: &[(u32, u32)]) -> String {
         let en = ass_core::AssTime::from_cs(tc.frame_to_time_cs(b, TimeType::End));
         let _ = writeln!(
             s,
-            "Dialogue: 0,{},{},Default,,0,0,0,,SIGN {a}-{b}\n",
+            "Dialogue: 0,{},{},Default,,0,0,0,,SIGN {a}-{b}",
             st.to_ass_string(),
             en.to_ass_string()
         );
@@ -128,6 +127,19 @@ fn degenerate_inputs_are_errors_not_empty_success() {
     ));
 }
 
+#[test]
+fn events_before_nonzero_first_pts_are_zero_frames() {
+    let pts = vec![100, 142, 183, 225];
+    let tc = timecodes_from_pts(&pts).unwrap();
+    let mut s = HEADER.to_owned();
+    s.push_str("Dialogue: 0,0:00:00.00,0:00:00.05,Default,,0,0,0,,EARLY\n");
+    s.push_str("Dialogue: 0,0:00:00.00,0:00:00.10,Default,,0,0,0,,AT_START\n");
+    let script = parse_ass(&s).value;
+    let report = check_script(&script, &pts, &tc, 64, 48).unwrap();
+    assert!(report.is_clean(), "{}", report.summary(20));
+    assert_eq!(report.count(|v| *v == Verdict::ZeroFrames), 2);
+}
+
 // ---------- minimal in-process Matroska muxer (raw BGR24 video) ----------
 
 fn vint(v: u64) -> Vec<u8> {
@@ -202,7 +214,7 @@ fn build_mkv(pts: &[i64], w: u32, h: u32) -> Vec<u8> {
         ]
         .concat(),
     );
-    let info = elem(0x1549_A966, &uint(0x2AD7B1, 1_000_000));
+    let info = elem(0x1549_A966, &uint(0x2A_D7B1, 1_000_000));
     let tracks = elem(0x1654_AE6B, &track);
     let frame = vec![0x40u8; (w * h * 3) as usize];
     let mut clusters = Vec::new();

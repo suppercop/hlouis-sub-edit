@@ -21,6 +21,5 @@ styles-catalog = { path = "../styles-catalog" }
 
 [dev-dependencies]
 egui_kittest = "0.37.0"
-tempfile = "3"
 theme = { path = "../theme" }
 ui-theme = { path = "../ui-theme" }

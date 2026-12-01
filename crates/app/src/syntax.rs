@@ -1,7 +1,7 @@
 //! ASS line syntax highlighter producing `egui::text::LayoutJob` using theme colors.
 
 use crate::theme::ThemePalette;
-use egui::text::{LayoutJob, TextFormat};
+use egui::text::{LayoutJob, LayoutSection, TextFormat};
 use egui::{Color32, FontId};
 
 /// Token categories highlighted in the ASS edit box.
@@ -67,7 +67,7 @@ pub fn tokenize_ass_line_into(text: &str, spans: &mut Vec<HighlightSpan>) {
             if drawing_level > 0 {
                 scan_drawing_segment(text, i, next_brace, spans);
             } else {
-                scan_dialogue_segment(text, i, next_brace, spans);
+                scan_dialogue_segment(bytes, i, next_brace, spans);
             }
             i = next_brace;
         }
@@ -92,30 +92,39 @@ pub fn build_layout_job_with_scratch(
     scratch: &mut Vec<HighlightSpan>,
 ) -> LayoutJob {
     tokenize_ass_line_into(text, scratch);
-    let mut job = LayoutJob::default();
+    let mut job = LayoutJob {
+        text: text.to_owned(),
+        sections: Vec::with_capacity(scratch.len().max(1)),
+        ..LayoutJob::default()
+    };
     job.wrap.max_width = wrap_width;
 
-    for span in scratch.iter() {
-        if let Some(slice) = text.get(span.start..span.end) {
-            let format = TextFormat {
-                font_id: font_id.clone(),
-                color: span.kind.color(palette),
-                ..Default::default()
-            };
-            job.append(slice, 0.0, format);
-        }
-    }
-
     if text.is_empty() {
-        job.append(
-            "",
-            0.0,
-            TextFormat {
+        job.sections.push(LayoutSection {
+            leading_space: 0.0,
+            byte_range: 0..0,
+            format: TextFormat {
                 font_id: font_id.clone(),
                 color: palette.syn_text,
                 ..Default::default()
             },
-        );
+        });
+        return job;
+    }
+
+    let len = text.len();
+    for span in scratch.iter() {
+        if span.start <= span.end && span.end <= len {
+            job.sections.push(LayoutSection {
+                leading_space: 0.0,
+                byte_range: span.start..span.end,
+                format: TextFormat {
+                    font_id: font_id.clone(),
+                    color: span.kind.color(palette),
+                    ..Default::default()
+                },
+            });
+        }
     }
 
     job
@@ -129,10 +138,11 @@ pub fn build_layout_job(
     wrap_width: f32,
     palette: &ThemePalette,
 ) -> LayoutJob {
-    let mut scratch = Vec::with_capacity(16);
+    let mut scratch = Vec::with_capacity(32);
     build_layout_job_with_scratch(text, font_id, wrap_width, palette, &mut scratch)
 }
 
+#[inline]
 fn push_span(spans: &mut Vec<HighlightSpan>, start: usize, end: usize, kind: TokenKind) {
     if start >= end {
         return;
@@ -147,6 +157,7 @@ fn push_span(spans: &mut Vec<HighlightSpan>, start: usize, end: usize, kind: Tok
     spans.push(HighlightSpan { start, end, kind });
 }
 
+#[inline]
 fn find_byte(bytes: &[u8], start: usize, needle: u8) -> Option<usize> {
     bytes[start..]
         .iter()
@@ -166,8 +177,9 @@ fn scan_override_block(
     while i < len && bytes[i] != b'}' {
         if bytes[i] != b'\\' {
             let start = i;
+            // All delimiters (`}`, `\`) are ASCII (< 0x80), so byte-wise scanning is UTF-8 safe.
             while i < len && bytes[i] != b'}' && bytes[i] != b'\\' {
-                i = advance_char(text, i);
+                i += 1;
             }
             push_span(spans, start, i, TokenKind::Comment);
             continue;
@@ -214,7 +226,9 @@ fn scan_override_block(
                 i = nested_after;
                 pending_val_start = i;
             } else {
-                i = advance_char(text, i);
+                // Non-delimiter bytes (including UTF-8 continuation bytes >= 0x80) cannot match
+                // ASCII delimiters `{`, `}`, `(`, `)`, `\`.
+                i += 1;
             }
         }
         push_span(spans, pending_val_start, i, TokenKind::Value);
@@ -228,18 +242,20 @@ fn scan_override_block(
     i
 }
 
-fn scan_dialogue_segment(text: &str, mut i: usize, end: usize, spans: &mut Vec<HighlightSpan>) {
-    let bytes = text.as_bytes();
+fn scan_dialogue_segment(bytes: &[u8], mut i: usize, end: usize, spans: &mut Vec<HighlightSpan>) {
     let mut text_start = i;
-
     while i < end {
-        if bytes[i] == b'\\' && i + 1 < end && matches!(bytes[i + 1], b'N' | b'n' | b'h') {
-            push_span(spans, text_start, i, TokenKind::Text);
-            push_span(spans, i, i + 2, TokenKind::Escape);
-            i += 2;
+        let Some(rel) = bytes[i..end].iter().position(|&b| b == b'\\') else {
+            break;
+        };
+        let bs = i + rel;
+        if bs + 1 < end && matches!(bytes[bs + 1], b'N' | b'n' | b'h') {
+            push_span(spans, text_start, bs, TokenKind::Text);
+            push_span(spans, bs, bs + 2, TokenKind::Escape);
+            i = bs + 2;
             text_start = i;
         } else {
-            i = advance_char(text, i);
+            i = bs + 1;
         }
     }
     push_span(spans, text_start, end, TokenKind::Text);
@@ -275,18 +291,38 @@ fn scan_drawing_segment(text: &str, mut i: usize, end: usize, spans: &mut Vec<Hi
     }
 }
 
+#[inline]
 fn match_tag_name(bytes: &[u8], start: usize) -> (&str, usize) {
-    const KNOWN_TAGS: &[&str] = &[
-        "1img", "2img", "3img", "4img", "1vc", "2vc", "3vc", "4vc", "1va", "2va", "3va", "4va",
-        "1c", "2c", "3c", "4c", "1a", "2a", "3a", "4a", "xbord", "ybord", "xshad", "yshad",
-        "alpha", "fscx", "fscy", "iclip", "clip", "move", "fade", "blur", "bord", "shad", "fsvp",
-        "fsc", "fsp", "frx", "fry", "frz", "fax", "fay", "pbo", "pos", "org", "fad", "frs", "rnd",
-        "fn", "fs", "fe", "fr", "kf", "ko", "kt", "be", "an", "a", "b", "i", "u", "s", "c", "k",
-        "K", "p", "q", "r", "t",
-    ];
-
     let rest = &bytes[start..];
-    for &tag in KNOWN_TAGS {
+    let candidates: &[&str] = match rest.first().copied() {
+        Some(b'1') => &["1img", "1vc", "1va", "1c", "1a"],
+        Some(b'2') => &["2img", "2vc", "2va", "2c", "2a"],
+        Some(b'3') => &["3img", "3vc", "3va", "3c", "3a"],
+        Some(b'4') => &["4img", "4vc", "4va", "4c", "4a"],
+        Some(b'a') => &["alpha", "an", "a"],
+        Some(b'b') => &["blur", "bord", "be", "b"],
+        Some(b'c') => &["clip", "c"],
+        Some(b'f') => &[
+            "fscx", "fscy", "fade", "fsvp", "fsc", "fsp", "frx", "fry", "frz", "fax", "fay", "fad",
+            "frs", "fn", "fs", "fe", "fr",
+        ],
+        Some(b'i') => &["iclip", "i"],
+        Some(b'k') => &["kf", "ko", "kt", "k"],
+        Some(b'K') => &["K"],
+        Some(b'm') => &["move"],
+        Some(b'o') => &["org"],
+        Some(b'p') => &["pbo", "pos", "p"],
+        Some(b'q') => &["q"],
+        Some(b'r') => &["rnd", "r"],
+        Some(b's') => &["shad", "s"],
+        Some(b't') => &["t"],
+        Some(b'u') => &["u"],
+        Some(b'x') => &["xbord", "xshad"],
+        Some(b'y') => &["ybord", "yshad"],
+        _ => &[],
+    };
+
+    for &tag in candidates {
         let tb = tag.as_bytes();
         if rest.starts_with(tb) {
             return (tag, start + tb.len());
@@ -302,6 +338,7 @@ fn match_tag_name(bytes: &[u8], start: usize) -> (&str, usize) {
     (slice, end)
 }
 
+#[inline]
 fn is_karaoke_tag(tag_name: &str) -> bool {
     matches!(tag_name, "k" | "K" | "kf" | "ko" | "kt")
 }

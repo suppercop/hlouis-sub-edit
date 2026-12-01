@@ -26,22 +26,22 @@ impl FontProvider for NativeFontProvider {
         fonts::FontProvider::has_font(&self.inner, &FontSpec::new(family, 400, false))
     }
     fn available_fonts(&self) -> Vec<String> {
-        Vec::new()
+        self.inner.family_names()
     }
+}
+
+struct CachedRenderer {
+    text: String,
+    width: u32,
+    height: u32,
+    renderer: AssSubRenderer,
 }
 
 /// Synchronous libass compositor (same engine the video worker uses), caching the parsed track
-/// until the script text changes.
+/// until the script text or target frame dimensions change.
+#[derive(Default)]
 pub struct LibassRenderer {
-    inner: RefCell<Option<(String, AssSubRenderer)>>,
-}
-
-impl Default for LibassRenderer {
-    fn default() -> Self {
-        Self {
-            inner: RefCell::new(None),
-        }
-    }
+    inner: RefCell<Option<CachedRenderer>>,
 }
 
 impl SubtitleRenderer for LibassRenderer {
@@ -55,18 +55,27 @@ impl SubtitleRenderer for LibassRenderer {
     ) -> Vec<SubtitleBBox> {
         let text = serialize_ass(script);
         let mut slot = self.inner.borrow_mut();
-        let stale = slot.as_ref().is_none_or(|(t, _)| *t != text);
+        let stale = slot
+            .as_ref()
+            .is_none_or(|c| c.text != text || c.width != width || c.height != height);
         if stale {
-            let Ok(mut r) = AssSubRenderer::new(width, height) else {
+            let Ok(mut renderer) = AssSubRenderer::new(width, height) else {
                 return Vec::new();
             };
-            if r.load_ass_memory(&text).is_err() {
+            if renderer.load_ass_memory(&text).is_err() {
                 return Vec::new();
             }
-            *slot = Some((text, r));
+            *slot = Some(CachedRenderer {
+                text,
+                width,
+                height,
+                renderer,
+            });
         }
-        if let Some((_, r)) = slot.as_mut() {
-            let _ = r.render_and_blend_rgba(time_ms, frame_rgba, width, height);
+        if let Some(cached) = slot.as_mut() {
+            let _ = cached
+                .renderer
+                .render_and_blend_rgba(time_ms, frame_rgba, width, height);
         }
         Vec::new()
     }

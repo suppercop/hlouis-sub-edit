@@ -1,17 +1,19 @@
 //! DirectWrite implementation of [`fonts::FontProvider`] (Windows).
 //!
-//! Fonts come from the system font set (which includes per-user installed fonts on Windows 10
-//! 1809+), every font file in `%LOCALAPPDATA%\Microsoft\Windows\Fonts` and any extra folders
-//! (e.g. the script's attached-fonts folder). A family is looked up first as a DirectWrite
-//! (weight/stretch/style) family; names DirectWrite does not group that way (GDI family names
-//! such as `Segoe UI Semibold`, full names, PostScript names — what `VSFilter` / libass accept)
-//! are looked up in the font set's name properties and turned into a small collection. Either
-//! way the face is chosen by `IDWriteFontFamily::GetFirstMatchingFont` (normal stretch, the
-//! requested weight, italic or normal style).
+//! Fonts come from any extra folders (e.g. the script's attached-fonts folder, searched first so
+//! attached fonts take priority over system fonts), the system font set (which includes per-user
+//! installed fonts on Windows 10 1809+), and `%LOCALAPPDATA%\Microsoft\Windows\Fonts` as a lazy
+//! fallback. A family is looked up first as a DirectWrite (weight/stretch/style) family; names
+//! DirectWrite does not group that way (GDI family names such as `Segoe UI Semibold`, full names,
+//! PostScript names — what `VSFilter` / libass accept) are looked up in the font set's name
+//! properties and turned into a small collection. Either way the face is chosen by
+//! `IDWriteFontFamily::GetFirstMatchingFont` (normal stretch, the requested weight, italic or
+//! normal style).
 //!
 //! Glyph coverage is read once per font file from its `cmap`
-//! (`IDWriteFontFace1::GetUnicodeRanges`) and cached for the lifetime of the process as a BMP
-//! bitmap plus ranges, so repeated checks are a bit test per glyph.
+//! (`IDWriteFontFace1::GetUnicodeRanges`) and cached process-wide (keyed by path, face index,
+//! file size, and modification time) as a BMP bitmap plus coalesced astral ranges, so repeated
+//! checks are a single bit test per glyph.
 //!
 //! The provider holds COM pointers and is therefore `!Send`: create it on the worker thread that
 //! runs the font check (construction takes a few milliseconds; coverage data is shared
@@ -31,7 +33,11 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 use thiserror::Error;
+
+/// Maximum number of entries in the process-wide cmap coverage cache.
+const MAX_COVERAGE_CACHE_ENTRIES: usize = 2048;
 
 /// Errors creating a [`DWriteFontProvider`].
 #[derive(Debug, Error)]
@@ -48,7 +54,8 @@ pub struct FontSources {
     pub system: bool,
     /// Include every font file in `%LOCALAPPDATA%\Microsoft\Windows\Fonts`.
     pub user_fonts: bool,
-    /// Extra folders whose font files (`.ttf`, `.otf`, `.ttc`, `.otc`) are loaded (not recursive).
+    /// Extra folders whose font files (`.ttf`, `.otf`, `.ttc`, `.otc`) are loaded (not recursive)
+    /// and searched before the system font set.
     pub dirs: Vec<PathBuf>,
 }
 
@@ -70,11 +77,27 @@ pub struct MatchedFace {
     pub file: Option<(PathBuf, u32)>,
 }
 
-/// Glyph coverage of one font: a bitmap for the BMP plus sorted inclusive ranges above it.
+/// Glyph coverage of one font: a bitmap for the BMP plus sorted, coalesced inclusive ranges above it.
 #[derive(Debug)]
 struct Coverage {
     bmp: Box<[u64; 1024]>,
     astral: Vec<(u32, u32)>,
+}
+
+/// Fills inclusive bit range `[first, last]` (both `<= 0xFFFF`) in `bmp` using whole-word stores.
+#[inline]
+fn fill_bmp_range(bmp: &mut [u64; 1024], first: u32, last: u32) {
+    let w0 = (first >> 6) as usize;
+    let w1 = (last >> 6) as usize;
+    let lo_mask = !0u64 << (first & 63);
+    let hi_mask = !0u64 >> (63 - (last & 63));
+    if w0 == w1 {
+        bmp[w0] |= lo_mask & hi_mask;
+    } else {
+        bmp[w0] |= lo_mask;
+        bmp[w0 + 1..w1].fill(!0u64);
+        bmp[w1] |= hi_mask;
+    }
 }
 
 impl Coverage {
@@ -82,46 +105,104 @@ impl Coverage {
         let mut bmp = Box::new([0u64; 1024]);
         let mut astral = Vec::new();
         for &(first, last) in ranges {
-            for c in first..=last.min(0xFFFF) {
-                bmp[(c >> 6) as usize] |= 1 << (c & 63);
+            if first > last {
+                continue;
+            }
+            if first <= 0xFFFF {
+                fill_bmp_range(&mut bmp, first, last.min(0xFFFF));
             }
             if last > 0xFFFF {
                 astral.push((first.max(0x1_0000), last));
             }
         }
-        astral.sort_unstable();
+        if astral.len() > 1 {
+            astral.sort_unstable();
+            // Coalesce overlapping or adjacent intervals so binary search & two-pointer scan
+            // are always exact.
+            let mut write = 0usize;
+            for read in 1..astral.len() {
+                let (lo, hi) = astral[read];
+                if lo <= astral[write].1.saturating_add(1) {
+                    if hi > astral[write].1 {
+                        astral[write].1 = hi;
+                    }
+                } else {
+                    write += 1;
+                    astral[write] = (lo, hi);
+                }
+            }
+            astral.truncate(write + 1);
+        }
         Self { bmp, astral }
     }
 
+    #[inline]
+    #[cfg(test)]
     fn contains(&self, ch: char) -> bool {
         let c = u32::from(ch);
         if c <= 0xFFFF {
-            return self.bmp[(c >> 6) as usize] & (1 << (c & 63)) != 0;
+            return self.bmp[(c >> 6) as usize] & (1u64 << (c & 63)) != 0;
         }
         let i = self.astral.partition_point(|&(first, _)| first <= c);
         i > 0 && self.astral[i - 1].1 >= c
     }
 }
 
-type CoverageKey = (String, u32);
+/// Returns `true` for whitespace and invisible formatting/control characters that should not be
+/// reported as missing glyphs (matching Aegisub / VSFilter / libass expectations).
+#[inline]
+fn is_ignorable_glyph(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '\u{00AD}' // soft hyphen
+            | '\u{200B}'..='\u{200F}' // ZWSP, ZWNJ, ZWJ, LRM, RLM
+            | '\u{202A}'..='\u{202E}' // bidi embeddings/overrides
+            | '\u{2060}'..='\u{2069}' // word joiner, bidi isolates
+            | '\u{FE00}'..='\u{FE0F}' // variation selectors
+            | '\u{FEFF}' // BOM / ZWNBSP
+        )
+}
 
-/// Process-wide cmap coverage cache keyed by (lower-cased file path, face index).
+/// Cache key: `(lower-cased path, face_index, file_len, mtime_secs)`.
+type CoverageKey = (String, u32, u64, u64);
+
+fn make_coverage_key(path: &str, face_index: u32) -> CoverageKey {
+    let (len, mtime) = std::fs::metadata(path).map_or((0, 0), |m| {
+        let secs = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_secs());
+        (m.len(), secs)
+    });
+    (path.to_lowercase(), face_index, len, mtime)
+}
+
+/// Process-wide cmap coverage cache keyed by `(lower-cased file path, face index, len, mtime)`.
 fn coverage_cache() -> &'static Mutex<HashMap<CoverageKey, Arc<Coverage>>> {
     static CACHE: OnceLock<Mutex<HashMap<CoverageKey, Arc<Coverage>>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn coverage_for(font: &ffi::Font, key: Option<&CoverageKey>) -> Option<Arc<Coverage>> {
+fn coverage_for(
+    face: &windows::Win32::Graphics::DirectWrite::IDWriteFontFace,
+    key: Option<&CoverageKey>,
+) -> Option<Arc<Coverage>> {
     if let Some(key) = key
         && let Ok(cache) = coverage_cache().lock()
         && let Some(c) = cache.get(key)
     {
         return Some(Arc::clone(c));
     }
-    let cov = Arc::new(Coverage::from_ranges(&font.unicode_ranges()?));
+    let ranges = ffi::Font::unicode_ranges_for_face(face)?;
+    let cov = Arc::new(Coverage::from_ranges(&ranges));
     if let Some(key) = key
         && let Ok(mut cache) = coverage_cache().lock()
     {
+        if cache.len() >= MAX_COVERAGE_CACHE_ENTRIES {
+            cache.clear();
+        }
         cache.insert(key.clone(), Arc::clone(&cov));
     }
     Some(cov)
@@ -136,22 +217,16 @@ struct Resolved {
     coverage: Option<Arc<Coverage>>,
 }
 
-impl Resolved {
-    fn covers(&self, ch: char) -> bool {
-        self.coverage
-            .as_ref()
-            .map_or_else(|| self.font.has_character(ch), |c| c.contains(ch))
-    }
-}
-
 /// [`FontProvider`] backed by DirectWrite.
 pub struct DWriteFontProvider {
+    /// Custom/attached font folders (`FontSources::dirs`), searched *before* `system`.
+    custom_paths: Vec<PathBuf>,
+    custom: OnceCell<Option<(ffi::Collection, usize)>>,
     system: Option<ffi::Collection>,
-    /// Font files from the user font folder and extra folders, loaded on the first lookup the
-    /// system collection cannot answer (parsing ~100 files costs a few hundred ms, and on
-    /// Windows 10 1809+ user-installed fonts are normally in the system set already).
-    extra_paths: Vec<PathBuf>,
-    extra: OnceCell<Option<(ffi::Collection, usize)>>,
+    /// Font files from `%LOCALAPPDATA%\Microsoft\Windows\Fonts`, loaded lazily on the first
+    /// lookup that neither `custom` nor `system` can answer.
+    user_paths: Vec<PathBuf>,
+    user: OnceCell<Option<(ffi::Collection, usize)>>,
     resolved: RefCell<HashMap<FontSpec, Option<Rc<Resolved>>>>,
 }
 
@@ -159,7 +234,8 @@ impl std::fmt::Debug for DWriteFontProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DWriteFontProvider")
             .field("system", &self.system.is_some())
-            .field("extra_paths", &self.extra_paths.len())
+            .field("custom_paths", &self.custom_paths.len())
+            .field("user_paths", &self.user_paths.len())
             .field("resolved", &self.resolved.borrow().len())
             .finish_non_exhaustive()
     }
@@ -197,6 +273,21 @@ fn font_files_in(dir: &Path, out: &mut Vec<PathBuf>) {
     out.extend(files);
 }
 
+fn load_collection(
+    cell: &OnceCell<Option<(ffi::Collection, usize)>>,
+    paths: &[PathBuf],
+) -> Option<&ffi::Collection> {
+    cell.get_or_init(|| {
+        if paths.is_empty() {
+            return None;
+        }
+        let refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        ffi::Collection::from_files(&refs).ok()
+    })
+    .as_ref()
+    .map(|(c, _)| c)
+}
+
 impl DWriteFontProvider {
     /// System + user-installed fonts.
     ///
@@ -211,14 +302,15 @@ impl DWriteFontProvider {
     /// # Errors
     /// Fails if DirectWrite cannot create the font collection.
     pub fn with_sources(sources: &FontSources) -> Result<Self, FontsDwriteError> {
-        let mut files = Vec::new();
+        let mut custom_paths = Vec::new();
+        for dir in &sources.dirs {
+            font_files_in(dir, &mut custom_paths);
+        }
+        let mut user_paths = Vec::new();
         if sources.user_fonts
             && let Some(dir) = user_fonts_dir()
         {
-            font_files_in(&dir, &mut files);
-        }
-        for dir in &sources.dirs {
-            font_files_in(dir, &mut files);
+            font_files_in(&dir, &mut user_paths);
         }
         let system = if sources.system {
             Some(ffi::Collection::system()?)
@@ -226,35 +318,59 @@ impl DWriteFontProvider {
             None
         };
         Ok(Self {
+            custom_paths,
+            custom: OnceCell::new(),
             system,
-            extra_paths: files,
-            extra: OnceCell::new(),
+            user_paths,
+            user: OnceCell::new(),
             resolved: RefCell::new(HashMap::new()),
         })
     }
 
-    fn extra(&self) -> Option<&ffi::Collection> {
-        self.extra
-            .get_or_init(|| {
-                if self.extra_paths.is_empty() {
-                    return None;
-                }
-                let refs: Vec<&Path> = self.extra_paths.iter().map(PathBuf::as_path).collect();
-                ffi::Collection::from_files(&refs).ok()
-            })
-            .as_ref()
-            .map(|(c, _)| c)
+    fn custom(&self) -> Option<&ffi::Collection> {
+        load_collection(&self.custom, &self.custom_paths)
+    }
+
+    fn user(&self) -> Option<&ffi::Collection> {
+        load_collection(&self.user, &self.user_paths)
     }
 
     /// Number of font files accepted from the user font folder and extra folders (loads them
     /// if that has not happened yet).
     #[must_use]
     pub fn extra_file_count(&self) -> usize {
-        let _ = self.extra();
-        self.extra
+        let _ = self.custom();
+        let _ = self.user();
+        let custom_n = self
+            .custom
             .get()
             .and_then(Option::as_ref)
-            .map_or(0, |(_, n)| *n)
+            .map_or(0, |(_, n)| *n);
+        let user_n = self
+            .user
+            .get()
+            .and_then(Option::as_ref)
+            .map_or(0, |(_, n)| *n);
+        custom_n + user_n
+    }
+
+    /// Sorted, deduplicated list of available font family names (custom dirs + system set).
+    #[must_use]
+    pub fn family_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        if let Some(c) = self.custom() {
+            names.extend(c.family_names());
+        }
+        if let Some(c) = self.system.as_ref() {
+            names.extend(c.family_names());
+        }
+        names.sort_unstable_by(|a, b| {
+            a.to_lowercase()
+                .cmp(&b.to_lowercase())
+                .then_with(|| a.cmp(b))
+        });
+        names.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        names
     }
 
     /// The face `spec` resolves to, or `None` if no font has that family name.
@@ -267,15 +383,17 @@ impl DWriteFontProvider {
         })
     }
 
-    fn resolve(&self, spec: &FontSpec) -> Option<Rc<Resolved>> {
-        if let Some(hit) = self.resolved.borrow().get(spec) {
-            return hit.clone();
+    fn ensure_resolved(&self, spec: &FontSpec) {
+        if self.resolved.borrow().contains_key(spec) {
+            return;
         }
         let resolved = self.resolve_uncached(spec).map(Rc::new);
-        self.resolved
-            .borrow_mut()
-            .insert(spec.clone(), resolved.clone());
-        resolved
+        self.resolved.borrow_mut().insert(spec.clone(), resolved);
+    }
+
+    fn resolve(&self, spec: &FontSpec) -> Option<Rc<Resolved>> {
+        self.ensure_resolved(spec);
+        self.resolved.borrow().get(spec).and_then(Clone::clone)
     }
 
     fn resolve_uncached(&self, spec: &FontSpec) -> Option<Resolved> {
@@ -289,14 +407,24 @@ impl DWriteFontProvider {
             Slant::Normal
         };
         let font = self
-            .system
-            .as_ref()
+            .custom()
             .and_then(|c| find_in(c, family, spec.weight, slant))
-            .or_else(|| find_in(self.extra()?, family, spec.weight, slant))?;
+            .or_else(|| {
+                self.system
+                    .as_ref()
+                    .and_then(|c| find_in(c, family, spec.weight, slant))
+            })
+            .or_else(|| find_in(self.user()?, family, spec.weight, slant))?;
         let attrs = font.attrs();
-        let file = font.file_key();
-        let key = file.as_ref().map(|(path, idx)| (path.to_lowercase(), *idx));
-        let coverage = coverage_for(&font, key.as_ref());
+        let (file, coverage) = if let Some((file, face)) = font.file_key_and_face() {
+            let key = file
+                .as_ref()
+                .map(|(path, idx)| make_coverage_key(path, *idx));
+            let coverage = coverage_for(&face, key.as_ref());
+            (file, coverage)
+        } else {
+            (None, None)
+        };
         Some(Resolved {
             font,
             attrs,
@@ -318,18 +446,45 @@ fn find_in(c: &ffi::Collection, family: &str, weight: u16, slant: Slant) -> Opti
 
 impl FontProvider for DWriteFontProvider {
     fn has_font(&self, spec: &FontSpec) -> bool {
-        self.resolve(spec).is_some()
+        self.ensure_resolved(spec);
+        self.resolved
+            .borrow()
+            .get(spec)
+            .is_some_and(Option::is_some)
     }
 
     fn missing_glyphs(&self, spec: &FontSpec, glyphs: &BTreeSet<char>) -> Vec<char> {
-        let Some(r) = self.resolve(spec) else {
+        self.ensure_resolved(spec);
+        let map = self.resolved.borrow();
+        let Some(Some(r)) = map.get(spec) else {
             return glyphs.iter().copied().collect();
         };
-        glyphs
-            .iter()
-            .copied()
-            .filter(|&ch| !ch.is_whitespace() && !r.covers(ch))
-            .collect()
+        let Some(cov) = r.coverage.as_deref() else {
+            return glyphs
+                .iter()
+                .copied()
+                .filter(|&ch| !is_ignorable_glyph(ch) && !r.font.has_character(ch))
+                .collect();
+        };
+        let bmp = &*cov.bmp;
+        let astral = &cov.astral;
+        let mut astral_idx = 0usize;
+        let mut missing = Vec::new();
+        for &ch in glyphs {
+            let c = u32::from(ch);
+            let covered = if c <= 0xFFFF {
+                (bmp[(c >> 6) as usize] & (1u64 << (c & 63))) != 0
+            } else {
+                while astral_idx < astral.len() && astral[astral_idx].1 < c {
+                    astral_idx += 1;
+                }
+                astral_idx < astral.len() && astral[astral_idx].0 <= c
+            };
+            if !covered && !is_ignorable_glyph(ch) {
+                missing.push(ch);
+            }
+        }
+        missing
     }
 }
 
@@ -350,6 +505,30 @@ mod tests {
         assert!(!c.contains('\u{7F}') && !c.contains('Ā') && !c.contains('漢'));
         assert!(c.contains('\u{FFFD}') && c.contains('\u{10005}') && c.contains('😀'));
         assert!(!c.contains('\u{10011}') && !c.contains('\u{1F650}'));
+    }
+
+    #[test]
+    fn coverage_coalesces_overlapping_astral_and_skips_inverted() {
+        let c = Coverage::from_ranges(&[
+            (0x1_0000, 0x1_0100),
+            (0x1_0010, 0x1_0020),
+            (0x1_0101, 0x1_0120),
+            (0x50, 0x20), // inverted: ignored
+        ]);
+        assert_eq!(c.astral, vec![(0x1_0000, 0x1_0120)]);
+        assert!(c.contains('\u{10050}'));
+        assert!(c.contains('\u{10110}'));
+        assert!(!c.contains('A'));
+    }
+
+    #[test]
+    fn ignorable_glyphs_cover_whitespace_and_format_chars() {
+        assert!(is_ignorable_glyph(' '));
+        assert!(is_ignorable_glyph('\u{200D}')); // ZWJ
+        assert!(is_ignorable_glyph('\u{200C}')); // ZWNJ
+        assert!(is_ignorable_glyph('\u{00AD}')); // soft hyphen
+        assert!(is_ignorable_glyph('\u{FE0F}')); // variation selector
+        assert!(!is_ignorable_glyph('A'));
     }
 
     #[test]

@@ -116,6 +116,15 @@ fn bench_grid_and_syntax(c: &mut Criterion) {
         });
     });
 
+    // New bench appended after existing ones with fresh state.
+    let mut scratch = Vec::with_capacity(64);
+    group.bench_function("syntax_tokenize_into", |b| {
+        b.iter(|| {
+            syntax::tokenize_ass_line_into(black_box(sample_line), &mut scratch);
+            black_box(scratch.len());
+        });
+    });
+
     group.finish();
 }
 

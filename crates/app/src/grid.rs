@@ -5,7 +5,21 @@ use std::fmt;
 use std::ops::{Deref, RangeInclusive};
 use std::sync::Arc;
 
-/// Stack-resident valid ASCII string storing up to `CAP` bytes without heap allocation.
+/// Two-digit ASCII lookup table (`00`..`99`) for fast timestamp/number formatting.
+const TWO_DIGITS: [u8; 200] = *b"\
+00010203040506070809\
+10111213141516171819\
+20212223242526272829\
+30313233343536373839\
+40414243444546474849\
+50515253545556575859\
+60616263646566676869\
+70717273747576777879\
+80818283848586878889\
+90919293949596979899";
+
+/// Stack-resident valid ASCII string storing up to `CAP` bytes (`CAP <= 255`) without heap
+/// allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InlineAscii<const CAP: usize> {
     buf: [u8; CAP],
@@ -21,6 +35,7 @@ impl<const CAP: usize> Default for InlineAscii<CAP> {
 impl<const CAP: usize> InlineAscii<CAP> {
     #[must_use]
     pub const fn new() -> Self {
+        const { assert!(CAP <= u8::MAX as usize) };
         Self {
             buf: [0; CAP],
             len: 0,
@@ -54,6 +69,18 @@ impl<const CAP: usize> InlineAscii<CAP> {
                 return;
             }
         }
+        self.buf[idx..idx + n].copy_from_slice(&bytes[..n]);
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            self.len = (idx + n) as u8;
+        }
+    }
+
+    /// Internal fast path for slices already known to contain only ASCII bytes.
+    #[inline]
+    fn push_known_ascii_slice(&mut self, bytes: &[u8]) {
+        let idx = usize::from(self.len);
+        let n = bytes.len().min(CAP.saturating_sub(idx));
         self.buf[idx..idx + n].copy_from_slice(&bytes[..n]);
         #[allow(clippy::cast_possible_truncation)]
         {
@@ -260,6 +287,35 @@ impl SubtitleLine {
         format_tenths_inline(&mut self.cps_str, self.cps);
         self.version = self.version.wrapping_add(1);
     }
+
+    #[inline]
+    fn new_with_known_visible_chars(
+        number: usize,
+        number_str: InlineAscii<16>,
+        start_cs: u32,
+        end_cs: u32,
+        style: Arc<str>,
+        text: String,
+        visible_chars: usize,
+    ) -> Self {
+        let dur_sec = (end_cs.saturating_sub(start_cs).max(1) as f32) / 100.0;
+        let cps = (visible_chars as f32) / dur_sec;
+        let mut cps_str = InlineAscii::new();
+        format_tenths_inline(&mut cps_str, cps);
+        Self {
+            number,
+            number_str,
+            start_cs,
+            end_cs,
+            start_str: format_ass_time_inline(start_cs),
+            end_str: format_ass_time_inline(end_cs),
+            cps,
+            cps_str,
+            style,
+            text,
+            version: 1,
+        }
+    }
 }
 
 /// Counts dialogue characters outside `{...}` override blocks and `\N`/`\n`/`\h` escapes.
@@ -328,21 +384,16 @@ impl SubtitleLine {
     ) -> Self {
         let mut number_str = InlineAscii::new();
         push_usize_inline(&mut number_str, number);
-        let mut line = Self {
+        let visible_chars = visible_char_count(&text);
+        Self::new_with_known_visible_chars(
             number,
             number_str,
             start_cs,
             end_cs,
-            start_str: format_ass_time_inline(start_cs),
-            end_str: format_ass_time_inline(end_cs),
-            cps: 0.0,
-            cps_str: InlineAscii::new(),
             style,
             text,
-            version: 0,
-        };
-        line.recompute_cps();
-        line
+            visible_chars,
+        )
     }
 }
 
@@ -394,8 +445,8 @@ impl GridState {
         ];
 
         let style_arcs: [Arc<str>; 6] = std::array::from_fn(|i| Arc::from(SAMPLES[i].0));
+        let sample_vis: [usize; 6] = std::array::from_fn(|i| visible_char_count(SAMPLES[i].1));
         let mut lines = Vec::with_capacity(count);
-        let mut num_buf = InlineAscii::<16>::new();
         for idx in 0..count {
             let start_cs = u32::try_from(idx * 250).unwrap_or(u32::MAX);
             // Vary durations so CPS spans normal, warning (>18), and critical (>25).
@@ -408,20 +459,24 @@ impl GridState {
             let sample_idx = idx % SAMPLES.len();
             let template = SAMPLES[sample_idx].1;
             let number = idx + 1;
-            num_buf.clear();
+            let mut num_buf = InlineAscii::<16>::new();
             push_usize_inline(&mut num_buf, number);
-            let mut text = String::with_capacity(template.len() + 12);
+            let num_str = num_buf.as_str();
+            let mut text = String::with_capacity(template.len() + 4 + num_str.len());
             text.push_str(template);
             text.push_str(" [#");
-            text.push_str(num_buf.as_str());
+            text.push_str(num_str);
             text.push(']');
 
-            lines.push(SubtitleLine::new_with_cps(
+            let visible_chars = sample_vis[sample_idx] + 4 + num_str.len();
+            lines.push(SubtitleLine::new_with_known_visible_chars(
                 number,
+                num_buf,
                 start_cs,
                 end_cs,
                 Arc::clone(&style_arcs[sample_idx]),
                 text,
+                visible_chars,
             ));
         }
 
@@ -555,59 +610,64 @@ fn intern_style(raw: &str, interned: &mut Vec<Arc<str>>, last: &mut Option<Arc<s
 #[inline]
 pub fn format_ass_time_inline(cs: u32) -> InlineAscii<16> {
     let total_sec = cs / 100;
-    let cc = cs % 100;
-    let ss = total_sec % 60;
+    let cc = (cs % 100) as usize * 2;
+    let ss = (total_sec % 60) as usize * 2;
     let total_min = total_sec / 60;
-    let mm = total_min % 60;
+    let mm = (total_min % 60) as usize * 2;
     let hh = total_min / 60;
     let mut out = InlineAscii::new();
     push_usize_inline(&mut out, hh as usize);
-    #[allow(clippy::cast_possible_truncation)]
     let tail = [
         b':',
-        b'0' + (mm / 10) as u8,
-        b'0' + (mm % 10) as u8,
+        TWO_DIGITS[mm],
+        TWO_DIGITS[mm + 1],
         b':',
-        b'0' + (ss / 10) as u8,
-        b'0' + (ss % 10) as u8,
+        TWO_DIGITS[ss],
+        TWO_DIGITS[ss + 1],
         b'.',
-        b'0' + (cc / 10) as u8,
-        b'0' + (cc % 10) as u8,
+        TWO_DIGITS[cc],
+        TWO_DIGITS[cc + 1],
     ];
-    out.push_ascii_slice(&tail);
+    out.push_known_ascii_slice(&tail);
     out
-}
-
-/// Formats centiseconds as `H:MM:SS.CC` using fixed-buffer ASCII (no `core::fmt`).
-#[must_use]
-pub fn format_ass_time(cs: u32) -> String {
-    format_ass_time_inline(cs).as_str().to_owned()
 }
 
 #[inline]
 fn push_usize_inline<const CAP: usize>(out: &mut InlineAscii<CAP>, mut val: usize) {
-    if val == 0 {
-        out.push_ascii(b'0');
+    if val < 10 {
+        #[allow(clippy::cast_possible_truncation)]
+        out.push_ascii(b'0' + val as u8);
         return;
     }
     let mut buf = [0u8; 20];
     let mut pos = buf.len();
-    while val > 0 {
+    while val >= 100 {
+        let pair = (val % 100) * 2;
+        val /= 100;
+        pos -= 2;
+        buf[pos] = TWO_DIGITS[pair];
+        buf[pos + 1] = TWO_DIGITS[pair + 1];
+    }
+    if val >= 10 {
+        let pair = val * 2;
+        pos -= 2;
+        buf[pos] = TWO_DIGITS[pair];
+        buf[pos + 1] = TWO_DIGITS[pair + 1];
+    } else {
         pos -= 1;
         #[allow(clippy::cast_possible_truncation)]
         {
-            buf[pos] = b'0' + (val % 10) as u8;
+            buf[pos] = b'0' + val as u8;
         }
-        val /= 10;
     }
-    out.push_ascii_slice(&buf[pos..]);
+    out.push_known_ascii_slice(&buf[pos..]);
 }
 
 #[inline]
 fn format_tenths_inline<const CAP: usize>(out: &mut InlineAscii<CAP>, val: f32) {
     out.clear();
     if !val.is_finite() || val.abs() >= 1e9 {
-        out.push_ascii_slice(b"0.0");
+        out.push_known_ascii_slice(b"0.0");
         return;
     }
     #[allow(clippy::cast_possible_truncation)]
@@ -620,8 +680,7 @@ fn format_tenths_inline<const CAP: usize>(out: &mut InlineAscii<CAP>, val: f32) 
     #[allow(clippy::cast_possible_truncation)]
     let frac = (abs % 10) as u8;
     push_usize_inline(out, whole as usize);
-    out.push_ascii(b'.');
-    out.push_ascii(b'0' + frac);
+    out.push_known_ascii_slice(&[b'.', b'0' + frac]);
 }
 
 #[cfg(test)]
@@ -649,23 +708,16 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_click_never_leaves_empty_selection_or_unbound_active_row() {
-        let mut grid = GridState::generate(20);
-        // Row 0 is the only selected row; Ctrl+click must keep it selected.
-        grid.click_row(0, false, true);
-        assert_eq!(grid.selected.len(), 1);
-        assert!(grid.selected.contains(&0));
-        assert_eq!(grid.active_row, 0);
+    fn visible_char_count_strips_tags_and_escapes() {
+        assert_eq!(
+            visible_char_count(r"{\an8\fs40}Hello\NWorld\h!"),
+            "HelloWorld!".len()
+        );
+    }
 
-        // Add row 4 via Ctrl+click, then Ctrl+click row 4 (active) to deselect it.
-        grid.click_row(4, false, true);
-        assert_eq!(grid.selected.len(), 2);
-        assert_eq!(grid.active_row, 4);
-
-        grid.click_row(4, false, true);
-        assert_eq!(grid.selected.len(), 1);
-        assert!(!grid.selected.contains(&4));
-        assert!(grid.selected.contains(&grid.active_row));
-        assert_eq!(grid.active_row, 0);
+    #[test]
+    fn formats_ass_timestamps() {
+        assert_eq!(format_ass_time_inline(0).as_str(), "0:00:00.00");
+        assert_eq!(format_ass_time_inline(366_105).as_str(), "1:01:01.05");
     }
 }

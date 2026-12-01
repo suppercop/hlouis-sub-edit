@@ -23,8 +23,8 @@ jobs:
   fuzz:
     name: Fuzz (${{ matrix.target }})
     runs-on: ubuntu-latest
-    fail-fast: false
     strategy:
+      fail-fast: false
       matrix:
         target:
           - fuzz_ass_core
@@ -66,8 +66,6 @@ jobs:
           fi
 
       - name: Generate seed corpus from test fixtures
-        env:
-          HLOUIS_WRITE_CORPUS: "1"
         run: |
           cargo +nightly check --manifest-path fuzz/Cargo.toml
           mkdir -p "fuzz/corpus/${{ matrix.target }}"
@@ -103,10 +101,18 @@ jobs:
           TITLE="[fuzz] Crash in ${{ matrix.target }}"
           EXISTING=$(gh issue list --state open --search "\"${TITLE}\" in:title" --json number --jq 'length')
           if [ "${EXISTING}" = "0" ]; then
+            BODY=$(printf 'Nightly fuzzing found a crash in `%s`.\n\nWorkflow run: %s/%s/actions/runs/%s\n\nDownload the `fuzz-crash-%s-%s` artifact to reproduce locally with:\n```bash\ncargo +nightly fuzz run --fuzz-dir fuzz --features libfuzzer %s <crash-file>\n```\n' \
+              "${{ matrix.target }}" \
+              "${{ github.server_url }}" \
+              "${{ github.repository }}" \
+              "${{ github.run_id }}" \
+              "${{ matrix.target }}" \
+              "${{ github.run_id }}" \
+              "${{ matrix.target }}")
             gh issue create \
               --title "${TITLE}" \
               --label "bug,fuzz" \
-              --body "Nightly fuzzing found a crash in \`${{ matrix.target }}\`.\n\nWorkflow run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}\n\nDownload the \`fuzz-crash-${{ matrix.target }}-${{ github.run_id }}\` artifact to reproduce locally with:\n\`\`\`bash\ncargo +nightly fuzz run --fuzz-dir fuzz --features libfuzzer ${{ matrix.target }} <crash-file>\n\`\`\`"
+              --body "${BODY}"
           fi
 
       - name: Fail job if fuzzer crashed

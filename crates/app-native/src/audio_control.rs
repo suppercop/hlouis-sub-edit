@@ -1,0 +1,117 @@
+//! Shared control bridge for playback speed, 10-band graphic EQ, and volume between the app
+//! shell (`crates/app`) and the active [`crate::NativeAudio`] / [`audio_out::AudioOutput`] stream.
+
+use audio_eq::BAND_COUNT;
+use playback::{DEFAULT_PLAYBACK_SPEED, snap_playback_speed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct EqSnapshot {
+    pub enabled: bool,
+    pub bands_db: [f32; BAND_COUNT],
+}
+
+impl Default for EqSnapshot {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bands_db: [0.0; BAND_COUNT],
+        }
+    }
+}
+
+struct Inner {
+    speed_bits: AtomicU64,
+    volume_bits: AtomicU32,
+    eq_version: AtomicU64,
+    eq: Mutex<EqSnapshot>,
+}
+
+/// Thread-safe handle shared between [`crate::NativeFactory`], [`crate::NativeAudio`], and the
+/// application shell so live changes to playback speed, equalizer settings, and volume take
+/// effect immediately on the WASAPI output stream.
+#[derive(Clone)]
+pub struct NativeAudioControl {
+    inner: Arc<Inner>,
+}
+
+impl Default for NativeAudioControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for NativeAudioControl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeAudioControl")
+            .field("speed", &self.playback_speed())
+            .field("volume", &self.volume())
+            .finish_non_exhaustive()
+    }
+}
+
+impl NativeAudioControl {
+    /// Creates a control handle initialized to `1.0x` speed, unity volume, and EQ off.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                speed_bits: AtomicU64::new(DEFAULT_PLAYBACK_SPEED.to_bits()),
+                volume_bits: AtomicU32::new(1.0f32.to_bits()),
+                eq_version: AtomicU64::new(0),
+                eq: Mutex::new(EqSnapshot::default()),
+            }),
+        }
+    }
+
+    /// Sets the target playback speed multiplier (snapped to `0.5..=2.0`).
+    pub fn set_playback_speed(&self, speed: f64) {
+        let snapped = snap_playback_speed(speed);
+        self.inner
+            .speed_bits
+            .store(snapped.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Current snapped playback speed multiplier.
+    #[must_use]
+    pub fn playback_speed(&self) -> f64 {
+        f64::from_bits(self.inner.speed_bits.load(Ordering::Relaxed))
+    }
+
+    /// Sets linear playback volume (`0.0..=4.0`).
+    pub fn set_volume(&self, volume: f32) {
+        let clamped = if volume.is_finite() {
+            volume.clamp(0.0, 4.0)
+        } else {
+            1.0
+        };
+        self.inner
+            .volume_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Current linear playback volume.
+    #[must_use]
+    pub fn volume(&self) -> f32 {
+        f32::from_bits(self.inner.volume_bits.load(Ordering::Relaxed))
+    }
+
+    /// Updates the 10-band graphic EQ state (only bumps the version when changed).
+    pub fn set_eq(&self, enabled: bool, bands_db: [f32; BAND_COUNT]) {
+        let next = EqSnapshot { enabled, bands_db };
+        let mut guard = self.inner.eq.lock().unwrap_or_else(PoisonError::into_inner);
+        if *guard != next {
+            *guard = next;
+            self.inner.eq_version.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn eq_version(&self) -> u64 {
+        self.inner.eq_version.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn eq_snapshot(&self) -> EqSnapshot {
+        *self.inner.eq.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}

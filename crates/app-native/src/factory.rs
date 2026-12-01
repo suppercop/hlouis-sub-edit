@@ -1,6 +1,7 @@
 //! Factory + file dialogs wiring the native providers into `app_core::EditorApp`.
 
 use crate::audio::NativeAudio;
+use crate::audio_control::NativeAudioControl;
 use crate::video::{AudioGate, NativeVideo};
 use app_core::media::{AudioProvider, FileDialogs, MediaFactory, PickKind, VideoProvider};
 use std::path::{Path, PathBuf};
@@ -11,6 +12,7 @@ use std::sync::Arc;
 pub struct NativeFactory {
     index_preferences: Option<(bool, u64)>,
     gpu: Option<egui_wgpu::RenderState>,
+    audio_control: NativeAudioControl,
 }
 
 impl NativeFactory {
@@ -20,7 +22,10 @@ impl NativeFactory {
         Self::default()
     }
 
-    pub(crate) fn with_gpu(gpu: Option<egui_wgpu::RenderState>) -> Self {
+    pub(crate) fn with_gpu_and_control(
+        gpu: Option<egui_wgpu::RenderState>,
+        audio_control: NativeAudioControl,
+    ) -> Self {
         let gpu = gpu.filter(|state| {
             state
                 .adapter
@@ -30,6 +35,7 @@ impl NativeFactory {
         });
         Self {
             gpu,
+            audio_control,
             ..Self::default()
         }
     }
@@ -64,7 +70,11 @@ impl MediaFactory for NativeFactory {
         path: &Path,
         ctx: &egui::Context,
     ) -> Result<Box<dyn AudioProvider>, String> {
-        Ok(Box::new(NativeAudio::stream(path, ctx)?))
+        Ok(Box::new(NativeAudio::stream_with_control(
+            path,
+            ctx,
+            self.audio_control.clone(),
+        )?))
     }
 }
 
@@ -82,13 +92,15 @@ impl FileDialogs for NativeFileDialogs {
             PickKind::Video => d.set_title("Open video").add_filter(
                 "Video",
                 &[
-                    "mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "vob", "wmv",
+                    "mkv", "mp4", "m4v", "avi", "mov", "webm", "ts", "m2ts", "vob", "wmv", "flv",
+                    "mpg", "mpeg", "ogv",
                 ],
             ),
             PickKind::Audio => d.set_title("Open audio").add_filter(
                 "Audio / video",
                 &[
-                    "wav", "flac", "mp3", "aac", "m4a", "ogg", "opus", "mka", "mkv", "mp4",
+                    "wav", "flac", "mp3", "aac", "m4a", "ogg", "opus", "mka", "ac3", "eac3", "dts",
+                    "aiff", "mkv", "mp4",
                 ],
             ),
             PickKind::Mkv => d
