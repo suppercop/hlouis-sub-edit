@@ -108,6 +108,7 @@ pub enum VideoPanelAction {
     SeekKeyframe(bool),
     VisualOverlayEdited,
     ShowVisualHelp,
+    SetSecondSubVideo(bool),
 }
 
 /// How the video is scaled inside the panel.
@@ -126,6 +127,7 @@ pub enum FrameAccuracy {
 }
 
 /// Persistent UI state for the video panel + visual tool overlay.
+#[allow(clippy::struct_excessive_bools)]
 pub struct VideoPanelState {
     pub display: VideoDisplayState,
     pub active_tool: ActiveVisualTool,
@@ -169,6 +171,10 @@ pub struct VideoPanelState {
     last_readout_key: Option<(i64, u32, i64, i64, bool)>,
     /// Playback speed multiplier synced from settings (`1.0` = normal speed, badge hidden).
     pub playback_speed: f64,
+    /// Whether the Mode B quick-switch (`Main` / `2nd`) is shown in the playback toolbar.
+    pub second_sub_switch_visible: bool,
+    /// When `true`, the video preview shows the second subtitle instead of the main subtitle.
+    pub show_second_sub_on_video: bool,
 }
 
 impl Default for VideoPanelState {
@@ -244,6 +250,8 @@ impl VideoPanelState {
             speed_tip_buf: String::with_capacity(32),
             last_readout_key: None,
             playback_speed: 1.0,
+            second_sub_switch_visible: false,
+            show_second_sub_on_video: false,
         }
     }
 
@@ -1077,10 +1085,15 @@ pub fn show_video_panel(
 
         let show_speed = format_playback_speed_into(state.playback_speed, &mut state.speed_buf);
         let speed_w = if show_speed { 38.0 } else { 0.0 };
+        let second_sub_w = if state.second_sub_switch_visible {
+            40.0
+        } else {
+            0.0
+        };
 
-        // Time box and offset box stretch to share the remaining row width; speed & zoom stay at right.
+        // Time box and offset box stretch to share the remaining row width; speed, 2nd-sub & zoom stay at right.
         let zoom_w = 58.0;
-        let boxes_w = (ui.available_width() - zoom_w - speed_w - 14.0).max(96.0);
+        let boxes_w = (ui.available_width() - zoom_w - speed_w - second_sub_w - 14.0).max(96.0);
         let time_w = (boxes_w * 0.52).max(48.0);
         let offset_w = (boxes_w - time_w).max(48.0);
 
@@ -1184,6 +1197,39 @@ pub fn show_video_panel(
                     let _ = write!(state.speed_tip_buf, "Playback speed: {}", state.speed_buf);
                 }
                 let _ = badge_resp.on_hover_text(state.speed_tip_buf.as_str());
+            }
+        }
+
+        if state.second_sub_switch_visible {
+            let active = state.show_second_sub_on_video;
+            let label = if active { "2nd" } else { "Main" };
+            let bg = if active {
+                rgba(palette.selection_bg)
+            } else {
+                rgba(palette.toolbar_bg)
+            };
+            let border_col = if active {
+                rgba(palette.focus_ring)
+            } else {
+                rgba(palette.border)
+            };
+            let text_col = if active {
+                rgba(palette.selection_text)
+            } else {
+                rgba(palette.text_primary)
+            };
+            let btn = egui::Button::new(RichText::new(label).size(10.5).color(text_col))
+                .fill(bg)
+                .stroke(Stroke::new(1.0, border_col))
+                .min_size(Vec2::new(second_sub_w - 4.0, 18.0));
+            if ui
+                .add(btn)
+                .on_hover_text("Switch video subtitle preview (Main / 2nd)")
+                .clicked()
+            {
+                let next = !state.show_second_sub_on_video;
+                state.show_second_sub_on_video = next;
+                action = Some(VideoPanelAction::SetSecondSubVideo(next));
             }
         }
 
@@ -1498,5 +1544,89 @@ mod tests {
         );
         out.textures_delta.clear();
         assert!(out.shapes.len() >= 2);
+    }
+
+    #[test]
+    fn second_sub_video_switch_hidden_when_disabled_and_toggles_when_visible() {
+        use egui_kittest::kittest::Queryable as _;
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let pal = theme::palette(ThemeSpec::Light);
+        let cat = Catalog::for_locale(Locale::En);
+
+        // 1. Hidden when second_sub_switch_visible == false.
+        let mut state_off = VideoPanelState::new(1280, 720);
+        assert!(!state_off.second_sub_switch_visible);
+        assert!(!state_off.show_second_sub_on_video);
+        let sup_off = DummySupplier::new();
+        let mut pb_off =
+            PlaybackController::new(tc.clone(), 240, vec![0], PlaybackConfig::default());
+        let pal_off = pal.clone();
+        let cat_off = cat.clone();
+        let mut harness_off = Harness::builder()
+            .with_size(Vec2::new(640.0, 360.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let _ = show_video_panel(
+                    ui,
+                    &mut state_off,
+                    &sup_off,
+                    &mut pb_off,
+                    &ZeroClock,
+                    &pal_off,
+                    &cat_off,
+                );
+            });
+        harness_off.run();
+        assert!(harness_off.query_by_label("Main").is_none());
+        assert!(harness_off.query_by_label("2nd").is_none());
+
+        // 2. Visible and toggles cleanly when second_sub_switch_visible == true.
+        let mut state_on = VideoPanelState::new(1280, 720);
+        state_on.second_sub_switch_visible = true;
+        let sup_on = DummySupplier::new();
+        let mut pb_on = PlaybackController::new(tc, 240, vec![0], PlaybackConfig::default());
+        let actions: Rc<RefCell<Vec<VideoPanelAction>>> = Rc::new(RefCell::new(Vec::new()));
+        let actions_ui = actions.clone();
+        let show_flag = Rc::new(Cell::new(false));
+        let show_flag_ui = show_flag.clone();
+        let mut harness_on = Harness::builder()
+            .with_size(Vec2::new(640.0, 360.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if let Some(act) = show_video_panel(
+                    ui,
+                    &mut state_on,
+                    &sup_on,
+                    &mut pb_on,
+                    &ZeroClock,
+                    &pal,
+                    &cat,
+                ) {
+                    actions_ui.borrow_mut().push(act);
+                }
+                show_flag_ui.set(state_on.show_second_sub_on_video);
+            });
+        harness_on.run();
+        assert!(!show_flag.get());
+        harness_on.get_by_label("Main").click();
+        harness_on.run();
+        assert!(show_flag.get());
+        assert_eq!(
+            *actions.borrow(),
+            vec![VideoPanelAction::SetSecondSubVideo(true)]
+        );
+        harness_on.get_by_label("2nd").click();
+        harness_on.run();
+        assert!(!show_flag.get());
+        assert_eq!(
+            *actions.borrow(),
+            vec![
+                VideoPanelAction::SetSecondSubVideo(true),
+                VideoPanelAction::SetSecondSubVideo(false),
+            ]
+        );
     }
 }

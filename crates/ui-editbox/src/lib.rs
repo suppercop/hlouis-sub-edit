@@ -3101,3 +3101,6 @@ Dialogue: 0,0:00:00.00,0:00:02.00,Sign,,0,0,0,,Test
         assert_eq!(doc.active_line(), Some(1));
     }
 }
+
+mod second_sub_panel;
+pub use second_sub_panel::{SecondSubPanelAction, SecondSubPanelState, show_second_sub_panel};

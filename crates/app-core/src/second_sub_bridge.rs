@@ -1,0 +1,665 @@
+//! Bridge wiring `second-sub` into [`crate::EditorApp`] for both Mode A (Reference only) and
+//! Mode B (Editable), including per-main-file settings persistence, MKV track import, isolated
+//! undo/redo, close/exit unsaved prompts, autosave/recovery, video switch, waveform markers,
+//! Style Manager Main/Second + copy-style, and Karaoke mode / `KaraTemplater` guards.
+
+use crate::{AppError, EditorApp};
+use ass_core::{AssStyle, EditCommand};
+use autosave::discover_recoveries;
+use document::CommitType;
+use second_sub::{EditTarget, SecondSubController, SecondSubFormat, SecondSubMode, VideoSubTarget};
+use std::path::{Path, PathBuf};
+use ui_editbox::SecondSubPanelAction;
+
+const SETTINGS_KEY: &str = "second_sub_per_file";
+
+#[derive(Debug, Clone, Default)]
+struct PerFileSecondSubPrefs {
+    path: Option<String>,
+    mkv_path: Option<String>,
+    mkv_track: Option<u64>,
+    editable: bool,
+    show_column: bool,
+}
+
+fn normalized_main_key(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn read_per_file_prefs(app: &EditorApp, main_path: &Path) -> Option<PerFileSecondSubPrefs> {
+    let key = normalized_main_key(main_path);
+    let obj = app.shell.settings.unknown.get(SETTINGS_KEY)?.as_object()?;
+    let entry = obj.get(&key)?.as_object()?;
+    Some(PerFileSecondSubPrefs {
+        path: entry
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
+        mkv_path: entry
+            .get("mkv_path")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
+        mkv_track: entry.get("mkv_track").and_then(serde_json::Value::as_u64),
+        editable: entry
+            .get("editable")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        show_column: entry
+            .get("show_column")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
+pub(crate) fn save_per_file_prefs(app: &mut EditorApp) {
+    let Some(main_path) = app.current_path.as_ref() else {
+        return;
+    };
+    let key = normalized_main_key(main_path);
+    let entry = app
+        .shell
+        .settings
+        .unknown
+        .entry(SETTINGS_KEY.to_owned())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    let Some(map) = entry.as_object_mut() else {
+        return;
+    };
+
+    if let Some(ref sec) = app.second_sub {
+        let mut rec = serde_json::Map::new();
+        if let Some(ref p) = sec.path {
+            rec.insert(
+                "path".to_owned(),
+                serde_json::Value::String(p.to_string_lossy().into_owned()),
+            );
+        }
+        if let Some((ref mkv_p, track)) = sec.mkv_source {
+            rec.insert(
+                "mkv_path".to_owned(),
+                serde_json::Value::String(mkv_p.to_string_lossy().into_owned()),
+            );
+            rec.insert("mkv_track".to_owned(), serde_json::Value::from(track));
+        }
+        rec.insert(
+            "editable".to_owned(),
+            serde_json::Value::Bool(sec.mode == SecondSubMode::Editable),
+        );
+        rec.insert(
+            "show_column".to_owned(),
+            serde_json::Value::Bool(app.shell.grid.is_column_shown(ui_grid::GridColumn::Second)),
+        );
+        map.insert(key, serde_json::Value::Object(rec));
+    } else {
+        map.remove(&key);
+    }
+}
+
+/// Restores remembered second-subtitle settings for `main_path` (if any exist on disk).
+pub(crate) fn restore_per_file_prefs(app: &mut EditorApp, main_path: &Path) {
+    let Some(prefs) = read_per_file_prefs(app, main_path) else {
+        return;
+    };
+    let opened = if let Some(ref p) = prefs.path {
+        let pb = PathBuf::from(p);
+        if pb.exists() {
+            app.open_second_subtitle(&pb).is_ok()
+        } else {
+            false
+        }
+    } else if let (Some(mkv_p), Some(track)) = (prefs.mkv_path.as_ref(), prefs.mkv_track) {
+        let pb = PathBuf::from(mkv_p);
+        if pb.exists() {
+            app.open_second_subtitle_from_mkv(&pb, track).is_ok()
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if opened {
+        let mode = if prefs.editable {
+            SecondSubMode::Editable
+        } else {
+            SecondSubMode::ReferenceOnly
+        };
+        app.set_second_subtitle_mode(mode);
+        app.set_second_subtitle_column_visible(prefs.show_column);
+    }
+}
+
+/// Returns `true` when video subtitle rendering should display the second subtitle instead of main.
+#[inline]
+#[must_use]
+pub(crate) fn video_target_is_second(app: &EditorApp) -> bool {
+    app.second_sub.as_ref().is_some_and(|sec| {
+        sec.mode == SecondSubMode::Editable && sec.video_target == VideoSubTarget::Second
+    })
+}
+
+/// Returns `true` when the edit box / undo stack currently targets the second subtitle.
+#[inline]
+#[must_use]
+pub(crate) fn edit_target_is_second(app: &EditorApp) -> bool {
+    app.second_sub.as_ref().is_some_and(|sec| {
+        sec.mode == SecondSubMode::Editable && sec.edit_target == EditTarget::Second
+    })
+}
+
+/// Synchronizes UI toggles, waveform dashed markers, video switch, and Style Manager availability
+/// before `shell.show_with_providers_and_second_sub`. Zero allocations on steady-state frames.
+pub(crate) fn sync_pre_show(app: &mut EditorApp) {
+    let karaoke_on = app.shell.audio.karaoke_mode || app.shell.karaoke.is_some();
+
+    let Some(ref mut sec) = app.second_sub else {
+        app.shell.audio.second_sub_range_ms = None;
+        app.shell.video.second_sub_switch_visible = false;
+        app.shell.video.show_second_sub_on_video = false;
+        app.shell.style_manager.second_sub_available = false;
+        app.shell.style_manager.target_second_sub = false;
+        return;
+    };
+
+    // Karaoke mode works ONLY on the main subtitle; force edit target to Main and hide markers.
+    if karaoke_on && sec.edit_target == EditTarget::Second {
+        sec.set_edit_target(EditTarget::Main);
+    }
+
+    let editable = sec.mode == SecondSubMode::Editable;
+    app.shell.video.second_sub_switch_visible = editable;
+    app.shell.video.show_second_sub_on_video =
+        editable && sec.video_target == VideoSubTarget::Second;
+    app.shell.style_manager.second_sub_available = editable;
+    if !editable {
+        app.shell.style_manager.target_second_sub = false;
+    }
+
+    // Mode B waveform markers (hidden in Mode A and hidden when karaoke mode is on).
+    if editable && !karaoke_on {
+        sec.sync_index();
+        let active_main = app.shell.doc.active_line();
+        let matched_range = active_main.and_then(|row| {
+            let main_ev = app.shell.doc.script().events_section()?.get_event(row)?;
+            let hit = sec.best_match_for_main_event(row, main_ev)?;
+            Some((i64::from(hit.start_cs) * 10, i64::from(hit.end_cs) * 10))
+        });
+        // Keep active drag preview if user is currently dragging a second-sub handle.
+        if app.shell.audio.second_sub_range_ms.is_none() || matched_range.is_some() {
+            app.shell.audio.second_sub_range_ms = matched_range;
+        }
+    } else {
+        app.shell.audio.second_sub_range_ms = None;
+    }
+}
+
+/// Processes any panel, video-switch, waveform-drag, or Style Manager actions emitted this frame.
+pub(crate) fn process_post_show(app: &mut EditorApp) {
+    // 1. Edit-box second-subtitle panel buttons / Main-Second switch.
+    let panel_act = std::mem::replace(
+        &mut app.shell.second_sub_ui.pending_panel_action,
+        SecondSubPanelAction::None,
+    );
+    match panel_act {
+        SecondSubPanelAction::None => {}
+        SecondSubPanelAction::CopyText => {
+            if let Err(e) = app.second_sub_copy_text() {
+                app.notify_error(e.to_string());
+            }
+        }
+        SecondSubPanelAction::UseSecondTiming => {
+            if let Err(e) = app.second_sub_use_second_timing() {
+                app.notify_error(e.to_string());
+            }
+        }
+        SecondSubPanelAction::UseMainTiming => {
+            if let Err(e) = app.second_sub_use_main_timing() {
+                app.notify_error(e.to_string());
+            }
+        }
+        SecondSubPanelAction::SetEditTarget(target) => {
+            app.set_second_subtitle_edit_target(target);
+        }
+    }
+
+    // 2. Video Main / Second subtitle toggle.
+    if let Some(ui_video::VideoPanelAction::SetSecondSubVideo(show_second)) =
+        app.shell.last_video_action
+    {
+        app.shell.last_video_action = None;
+        let target = if show_second {
+            VideoSubTarget::Second
+        } else {
+            VideoSubTarget::Main
+        };
+        app.set_second_subtitle_video_target(target);
+    }
+
+    // 3. Waveform top-strip grab handle drag commit (Mode B only, never in karaoke mode).
+    if let Some(ui_audio::AudioPanelAction::SecondSubTiming {
+        start_ms,
+        end_ms,
+        commit,
+    }) = app.shell.last_audio_action
+    {
+        app.shell.last_audio_action = None;
+        if commit
+            && let Some(row) = app.shell.doc.active_line()
+            && let Some(main_ev) = app
+                .shell
+                .doc
+                .script()
+                .events_section()
+                .and_then(|s| s.get_event(row))
+            && let Some(ref mut sec) = app.second_sub
+            && let Some(hit) = sec.best_match_for_main_event(row, main_ev)
+        {
+            if let Err(e) = sec.commit_row_timing_ms(hit.second_row, start_ms, end_ms) {
+                app.notify_error(e.to_string());
+            } else if video_target_is_second(app) {
+                app.transport.invalidate();
+            }
+        }
+    }
+
+    // 4. Style Manager commit targeting the second subtitle.
+    if let Some((desc, cmd)) = app.shell.second_sub_ui.pending_second_style_edit.take()
+        && let Some(ref mut sec) = app.second_sub
+    {
+        if let Err(e) = sec.commit_edit(cmd, CommitType::STYLES, &desc) {
+            app.notify_error(e.to_string());
+        } else if video_target_is_second(app) {
+            app.transport.invalidate();
+        }
+    }
+
+    // 5. Style Manager "Copy style to the other subtitle".
+    if let Some((style, to_second)) = app.shell.second_sub_ui.pending_copy_style.take()
+        && let Err(e) = app.copy_style_between_subtitles(style, to_second)
+    {
+        app.notify_error(e.to_string());
+    }
+}
+
+/// Dispatches `subtitle/second/*` commands. Returns `Ok(true)` if handled.
+pub(crate) fn try_run_second_sub_command(
+    app: &mut EditorApp,
+    cmd_id: &str,
+) -> Result<bool, AppError> {
+    match cmd_id {
+        "subtitle/second/open" => {
+            if let Some(ref mut dialogs) = app.file_dialogs {
+                if let Some(path) = dialogs.pick_file(crate::media::PickKind::Subtitles) {
+                    app.open_second_subtitle(&path)?;
+                }
+            } else {
+                app.notify_status("Open Second Subtitle requires a file dialog or path");
+            }
+            Ok(true)
+        }
+        "subtitle/second/open_video" => {
+            if let Some(ref mkv_path) = app.mkv_source_path.clone() {
+                app.open_second_subtitle_from_mkv(mkv_path, 1)?;
+            } else if let Some(ref mut dialogs) = app.file_dialogs {
+                if let Some(path) = dialogs.pick_file(crate::media::PickKind::Video) {
+                    app.open_second_subtitle_from_mkv(&path, 1)?;
+                }
+            } else {
+                app.notify_status("Open Second Subtitle from MKV requires a file path");
+            }
+            Ok(true)
+        }
+        "subtitle/second/mode_reference" => {
+            app.set_second_subtitle_mode(SecondSubMode::ReferenceOnly);
+            Ok(true)
+        }
+        "subtitle/second/mode_editable" => {
+            app.set_second_subtitle_mode(SecondSubMode::Editable);
+            Ok(true)
+        }
+        "subtitle/second/save" => {
+            app.save_second_subtitle()?;
+            Ok(true)
+        }
+        "subtitle/second/close" => {
+            let _ = app.request_close_second_subtitle();
+            Ok(true)
+        }
+        "subtitle/second/copy_text" => {
+            app.second_sub_copy_text()?;
+            Ok(true)
+        }
+        "subtitle/second/use_second_timing" => {
+            app.second_sub_use_second_timing()?;
+            Ok(true)
+        }
+        "subtitle/second/use_main_timing" => {
+            app.second_sub_use_main_timing()?;
+            Ok(true)
+        }
+        "subtitle/second/toggle_column" => {
+            let cur = app.shell.grid.is_column_shown(ui_grid::GridColumn::Second);
+            app.set_second_subtitle_column_visible(!cur);
+            Ok(true)
+        }
+        "subtitle/second/toggle_edit_target" => {
+            let next = if edit_target_is_second(app) {
+                EditTarget::Main
+            } else {
+                EditTarget::Second
+            };
+            app.set_second_subtitle_edit_target(next);
+            Ok(true)
+        }
+        "subtitle/second/toggle_video_target" => {
+            let next = if video_target_is_second(app) {
+                VideoSubTarget::Main
+            } else {
+                VideoSubTarget::Second
+            };
+            app.set_second_subtitle_video_target(next);
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Polls autosave for the second subtitle (Mode B only) using a dedicated `.second` stem.
+pub(crate) fn poll_second_sub_autosave(app: &mut EditorApp) -> Result<Option<PathBuf>, AppError> {
+    let Some(ref mut sec) = app.second_sub else {
+        return Ok(None);
+    };
+    if !sec.has_unsaved_changes() {
+        return Ok(None);
+    }
+    let cid = sec.doc.commit_id();
+    if sec.autosave_enqueued_commit == Some(cid) {
+        return Ok(None);
+    }
+    let base_stem = sec
+        .path
+        .as_deref()
+        .and_then(Path::file_stem)
+        .and_then(|s| s.to_str())
+        .unwrap_or("second_sub");
+    let stem = format!("{base_stem}.second");
+    let bytes = ass_core::serialize_ass_bytes(sec.doc.script());
+    let dest = autosave::write_autosave_now(
+        &app.autosave_cfg.autosave_dir,
+        &stem,
+        &bytes,
+        app.autosave_cfg.max_keep,
+        None,
+    )
+    .map_err(|e| AppError::Autosave(e.to_string()))?;
+    sec.autosave_enqueued_commit = Some(cid);
+    Ok(Some(dest))
+}
+
+/// Discovers crash-recovery candidates for the second subtitle as well.
+pub(crate) fn discover_second_sub_recoveries(app: &EditorApp) -> Vec<autosave::RecoveryCandidate> {
+    let base_stem = app
+        .second_sub
+        .as_ref()
+        .and_then(|s| s.path.as_deref())
+        .and_then(Path::file_stem)
+        .and_then(|s| s.to_str())
+        .unwrap_or("second_sub");
+    let stem = format!("{base_stem}.second");
+    let sec_path = app.second_sub.as_ref().and_then(|s| s.path.as_deref());
+    discover_recoveries(&app.autosave_cfg.autosave_dir, &stem, sec_path)
+        .map_or_default(|r| r.candidates)
+}
+
+impl EditorApp {
+    /// Opens a second subtitle from an `.ass`, `.ssa`, `.srt`, or `.vtt` file (Mode A default).
+    pub fn open_second_subtitle(&mut self, path: &Path) -> Result<(), AppError> {
+        let ctrl =
+            SecondSubController::open_path(path).map_err(|e| AppError::Document(e.to_string()))?;
+        self.second_sub = Some(ctrl);
+        self.second_sub_close_prompt_open = false;
+        self.shell.second_sub_ui.panel_state.cache.clear();
+        save_per_file_prefs(self);
+        self.notify_status(format!("Opened second subtitle: {}", path.display()));
+        Ok(())
+    }
+
+    /// Opens a second subtitle from an in-memory [`ass_core::ScriptFile`] (Mode A default).
+    pub fn open_second_subtitle_script(
+        &mut self,
+        script: ass_core::ScriptFile,
+        path: Option<PathBuf>,
+        format: SecondSubFormat,
+    ) {
+        self.second_sub = Some(SecondSubController::from_script(script, path, format));
+        self.second_sub_close_prompt_open = false;
+        self.shell.second_sub_ui.panel_state.cache.clear();
+        save_per_file_prefs(self);
+    }
+
+    /// Opens a subtitle track from an MKV container into the second subtitle (reuses `mkv-import`).
+    pub fn open_second_subtitle_from_mkv(
+        &mut self,
+        mkv_path: &Path,
+        track_number: u64,
+    ) -> Result<(), AppError> {
+        let ctrl = SecondSubController::open_mkv_track(mkv_path, track_number)
+            .map_err(|e| AppError::Mkv(e.to_string()))?;
+        self.second_sub = Some(ctrl);
+        self.second_sub_close_prompt_open = false;
+        self.shell.second_sub_ui.panel_state.cache.clear();
+        save_per_file_prefs(self);
+        self.notify_status(format!(
+            "Opened second subtitle from MKV track {track_number}"
+        ));
+        Ok(())
+    }
+
+    /// Switches the open second subtitle between Mode A (`ReferenceOnly`) and Mode B (`Editable`).
+    pub fn set_second_subtitle_mode(&mut self, mode: SecondSubMode) {
+        let was_video_second = video_target_is_second(self);
+        if let Some(ref mut sec) = self.second_sub {
+            sec.set_mode(mode);
+            if was_video_second && mode == SecondSubMode::ReferenceOnly {
+                self.transport.invalidate();
+            }
+            save_per_file_prefs(self);
+        }
+    }
+
+    /// Switches which subtitle the edit box and undo/redo target (Mode B only).
+    pub fn set_second_subtitle_edit_target(&mut self, target: EditTarget) {
+        if let Some(ref mut sec) = self.second_sub {
+            // Karaoke mode works only on the main subtitle.
+            let karaoke_on = self.shell.audio.karaoke_mode || self.shell.karaoke.is_some();
+            if karaoke_on && target == EditTarget::Second {
+                sec.set_edit_target(EditTarget::Main);
+                self.notify_status("Karaoke mode works only on the main subtitle");
+                return;
+            }
+            sec.set_edit_target(target);
+            if target == EditTarget::Second
+                && let Some(row) = self.shell.doc.active_line()
+                && let Some(main_ev) = self
+                    .shell
+                    .doc
+                    .script()
+                    .events_section()
+                    .and_then(|s| s.get_event(row))
+                && let Some(hit) = sec.best_match_for_main_event(row, main_ev)
+            {
+                sec.doc
+                    .set_selection(Some(hit.second_row), &[hit.second_row]);
+            }
+        }
+    }
+
+    /// Switches which subtitle script renders onto the video preview (Mode B only; one at a time).
+    pub fn set_second_subtitle_video_target(&mut self, target: VideoSubTarget) {
+        if let Some(ref mut sec) = self.second_sub {
+            sec.set_video_target(target);
+            self.transport.invalidate();
+        }
+    }
+
+    /// Toggles the grid "Second" column visibility and persists per-main-file preference.
+    pub fn set_second_subtitle_column_visible(&mut self, visible: bool) {
+        self.shell.grid.model.columns.second = visible;
+        if let Some(ref mut sec) = self.second_sub {
+            sec.show_grid_column = visible;
+        }
+        save_per_file_prefs(self);
+    }
+
+    /// Button 1 (`Alt+Shift+1`): copies matched second-subtitle text into the active main line
+    /// (one undo step in the MAIN undo stack).
+    pub fn second_sub_copy_text(&mut self) -> Result<bool, AppError> {
+        let Some(row) = self.shell.doc.active_line() else {
+            return Ok(false);
+        };
+        let Some(ref mut sec) = self.second_sub else {
+            return Ok(false);
+        };
+        sec.sync_index();
+        let Some(cmd) = sec.build_copy_text_to_main_cmd(self.shell.doc.script(), row, None) else {
+            return Ok(false);
+        };
+        self.commit_and_sync("Copy text from second subtitle", cmd, CommitType::TEXT)?;
+        Ok(true)
+    }
+
+    /// Button 2 (`Alt+Shift+2`): applies matched second-subtitle timing to the active main line
+    /// (one undo step in MAIN; scales `\k` tags proportionally in centiseconds if present).
+    pub fn second_sub_use_second_timing(&mut self) -> Result<bool, AppError> {
+        let Some(row) = self.shell.doc.active_line() else {
+            return Ok(false);
+        };
+        let Some(ref mut sec) = self.second_sub else {
+            return Ok(false);
+        };
+        sec.sync_index();
+        let Some(cmd) =
+            sec.build_use_second_timing_for_main_cmd(self.shell.doc.script(), row, None)
+        else {
+            return Ok(false);
+        };
+        self.commit_and_sync(
+            "Use second subtitle timing",
+            cmd,
+            CommitType::TIMES.union(CommitType::TEXT),
+        )?;
+        Ok(true)
+    }
+
+    /// Button 3 (`Alt+Shift+3`, Mode B only): applies active main line timing to the matched
+    /// second-subtitle line (one undo step in SECOND; scales `\k` tags proportionally if present).
+    pub fn second_sub_use_main_timing(&mut self) -> Result<bool, AppError> {
+        let Some(row) = self.shell.doc.active_line() else {
+            return Ok(false);
+        };
+        let Some(ref mut sec) = self.second_sub else {
+            return Ok(false);
+        };
+        let res = sec
+            .apply_main_timing_to_second(self.shell.doc.script(), row, None)
+            .map_err(|e| AppError::Edit(e.to_string()))?;
+        if res.is_some() && video_target_is_second(self) {
+            self.transport.invalidate();
+        }
+        Ok(res.is_some())
+    }
+
+    /// Saves the second subtitle to its current path (Mode B only).
+    pub fn save_second_subtitle(&mut self) -> Result<PathBuf, AppError> {
+        let Some(ref mut sec) = self.second_sub else {
+            return Err(AppError::Document("no second subtitle is open".to_owned()));
+        };
+        let dest = sec.save().map_err(|e| AppError::Document(e.to_string()))?;
+        self.notify_status(format!("Saved second subtitle: {}", dest.display()));
+        Ok(dest)
+    }
+
+    /// Saves the second subtitle to `dest` (Mode B only).
+    pub fn save_second_subtitle_as(&mut self, dest: &Path) -> Result<(), AppError> {
+        let Some(ref mut sec) = self.second_sub else {
+            return Err(AppError::Document("no second subtitle is open".to_owned()));
+        };
+        sec.save_as(dest)
+            .map_err(|e| AppError::Document(e.to_string()))?;
+        save_per_file_prefs(self);
+        self.notify_status(format!("Saved second subtitle: {}", dest.display()));
+        Ok(())
+    }
+
+    /// Closes the second subtitle; returns `false` and opens `second_sub_close_prompt_open` if
+    /// it has unsaved changes in Mode B.
+    pub fn request_close_second_subtitle(&mut self) -> bool {
+        if self
+            .second_sub
+            .as_ref()
+            .is_some_and(SecondSubController::has_unsaved_changes)
+        {
+            self.second_sub_close_prompt_open = true;
+            return false;
+        }
+        self.force_close_second_subtitle();
+        true
+    }
+
+    /// Closes the second subtitle unconditionally (used after Save or Discard in the close prompt).
+    pub fn force_close_second_subtitle(&mut self) {
+        let was_video_second = video_target_is_second(self);
+        self.second_sub = None;
+        self.second_sub_close_prompt_open = false;
+        self.shell.second_sub_ui.panel_state.cache.clear();
+        self.shell.audio.second_sub_range_ms = None;
+        self.shell.video.second_sub_switch_visible = false;
+        self.shell.video.show_second_sub_on_video = false;
+        self.shell.style_manager.second_sub_available = false;
+        self.shell.style_manager.target_second_sub = false;
+        if was_video_second {
+            self.transport.invalidate();
+        }
+        save_per_file_prefs(self);
+    }
+
+    /// Copies `style` to the other subtitle (`to_second == true` -> Main to Second; `false` ->
+    /// Second to Main) as one atomic undo step on the destination subtitle's undo stack.
+    pub fn copy_style_between_subtitles(
+        &mut self,
+        style: AssStyle,
+        to_second: bool,
+    ) -> Result<(), AppError> {
+        let style_name = style.name().to_owned();
+        if to_second {
+            let Some(ref mut sec) = self.second_sub else {
+                return Err(AppError::Document("no second subtitle is open".to_owned()));
+            };
+            let idx = sec
+                .doc
+                .script()
+                .styles_section()
+                .map_or(0, ass_core::StylesSection::style_count);
+            let cmd = EditCommand::InsertStyle {
+                index: idx,
+                style: Box::new(style),
+            };
+            sec.commit_edit(cmd, CommitType::STYLES, "Copy style from main subtitle")
+                .map_err(|e| AppError::Edit(e.to_string()))?;
+            self.notify_status(format!("Copied style '{style_name}' to second subtitle"));
+        } else {
+            let idx = self
+                .shell
+                .doc
+                .script()
+                .styles_section()
+                .map_or(0, ass_core::StylesSection::style_count);
+            let cmd = EditCommand::InsertStyle {
+                index: idx,
+                style: Box::new(style),
+            };
+            self.commit_and_sync("Copy style from second subtitle", cmd, CommitType::STYLES)?;
+            self.notify_status(format!("Copied style '{style_name}' to main subtitle"));
+        }
+        Ok(())
+    }
+}

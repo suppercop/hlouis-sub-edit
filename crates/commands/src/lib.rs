@@ -733,6 +733,22 @@ const DEFAULT_HOTKEYS: &[(HotkeyContext, KeyChord, &str)] = &[
         KeyChord::from_code(KeyChord::CTRL | KeyChord::ALT, b'J' as u16),
         "timing/jump_to_next_speech",
     ),
+    // [OWN] Second subtitle shortcuts (append-only)
+    (
+        HotkeyContext::Default,
+        KeyChord::from_code(KeyChord::ALT | KeyChord::SHIFT, b'1' as u16),
+        "subtitle/second/copy_text",
+    ),
+    (
+        HotkeyContext::Default,
+        KeyChord::from_code(KeyChord::ALT | KeyChord::SHIFT, b'2' as u16),
+        "subtitle/second/use_second_timing",
+    ),
+    (
+        HotkeyContext::Default,
+        KeyChord::from_code(KeyChord::ALT | KeyChord::SHIFT, b'3' as u16),
+        "subtitle/second/use_main_timing",
+    ),
     (
         HotkeyContext::Default,
         KeyChord::from_code(KeyChord::CTRL | KeyChord::ALT, b'K' as u16),

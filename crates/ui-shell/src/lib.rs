@@ -53,8 +53,10 @@ use ui_dialogs_extra::{
     resolve_split_byte_offset, show_attachments_manager, show_choose_encoding, show_export_dialog,
     show_fonts_check, show_paste_over, show_sort_dialog, show_video_details, show_ycbcr_mismatch,
 };
-use ui_editbox::{EditBoxState, show_edit_box};
-use ui_grid::{GridAction, SubtitleGridState, show_subtitle_grid};
+use ui_editbox::{
+    EditBoxState, SecondSubPanelAction, SecondSubPanelState, show_edit_box, show_second_sub_panel,
+};
+use ui_grid::{GridAction, SubtitleGridState, show_subtitle_grid_with_second_sub};
 use ui_mkv_import::{MkvImportAction, MkvImportDialogState, show_mkv_import_dialog};
 use ui_preferences::{
     PreferencesDialogState, PrefsDialogAction, PrefsPage, show_preferences_dialog,
@@ -95,6 +97,17 @@ pub enum VideoSplit {
     Auto,
     /// The user dragged the splitter.
     Manual,
+}
+
+/// Append-only UI bridge state for the optional second subtitle.
+#[derive(Default)]
+pub struct SecondSubShellUi {
+    pub open: bool,
+    pub editable: bool,
+    pub panel_state: SecondSubPanelState,
+    pub pending_panel_action: SecondSubPanelAction,
+    pub pending_copy_style: Option<(ass_core::AssStyle, bool)>,
+    pub pending_second_style_edit: Option<(String, ass_core::EditCommand)>,
 }
 
 #[inline]
@@ -191,6 +204,7 @@ pub struct AppShell {
     cached_active_timing: Option<(u64, usize, i64, i64)>,
     active_timing_lookups: u64,
     toolbar_strip: ToolbarStripCache,
+    pub second_sub_ui: SecondSubShellUi,
     cached_filter_status: line_filter_ui::CachedFilterStatus,
 }
 
@@ -289,6 +303,7 @@ impl AppShell {
             cached_active_timing: None,
             active_timing_lookups: 0,
             toolbar_strip: ToolbarStripCache::default(),
+            second_sub_ui: SecondSubShellUi::default(),
             cached_filter_status: line_filter_ui::CachedFilterStatus::default(),
         }
     }
@@ -1048,10 +1063,37 @@ impl AppShell {
         font_provider: Option<&dyn FontAvailability>,
         clock: &dyn Clock,
     ) {
+        self.show_with_providers_and_second_sub(
+            ui,
+            video_supplier,
+            audio_provider,
+            style_preview,
+            font_provider,
+            None,
+            clock,
+        );
+    }
+
+    /// Renders the full shell with optional providers and an optional open second subtitle.
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    pub fn show_with_providers_and_second_sub(
+        &mut self,
+        ui: &mut Ui,
+        video_supplier: Option<&dyn VideoFrameSupplier>,
+        audio_provider: Option<&dyn AudioColumnProvider>,
+        style_preview: Option<&dyn StylePreviewTarget>,
+        font_provider: Option<&dyn FontAvailability>,
+        mut second_sub: Option<&mut second_sub::SecondSubController>,
+        clock: &dyn Clock,
+    ) {
         if !self.fonts_installed {
             self.theme.install_fonts(ui.ctx());
             self.fonts_installed = true;
         }
+        self.second_sub_ui.open = second_sub.is_some();
+        self.second_sub_ui.editable = second_sub
+            .as_ref()
+            .is_some_and(|s| s.mode == second_sub::SecondSubMode::Editable);
         let pal_rev = self.theme.revision();
         if self.last_theme_rev != pal_rev {
             self.theme.apply_style(ui.ctx());
@@ -1473,7 +1515,38 @@ impl AppShell {
                     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(er));
                     child.set_clip_rect(er);
                     let edit_tc = self.playback.as_ref().map(PlaybackController::timecodes);
-                    if show_edit_box(
+                    if let Some(ref sec) = second_sub {
+                        let panel_act = show_second_sub_panel(
+                            &mut child,
+                            self.doc.script(),
+                            self.doc.active_line(),
+                            self.doc.commit_id(),
+                            sec,
+                            &mut self.second_sub_ui.panel_state,
+                            &pal,
+                        );
+                        if panel_act != SecondSubPanelAction::None {
+                            self.second_sub_ui.pending_panel_action = panel_act;
+                        }
+                    }
+                    let edit_second = second_sub.as_ref().is_some_and(|sec| {
+                        sec.mode == second_sub::SecondSubMode::Editable
+                            && sec.edit_target == second_sub::EditTarget::Second
+                    });
+                    if edit_second {
+                        if let Some(ref mut sec) = second_sub
+                            && show_edit_box(
+                                &mut child,
+                                &mut sec.doc,
+                                &mut self.editbox,
+                                edit_tc,
+                                &pal,
+                                &self.catalog,
+                            )
+                        {
+                            sec.sync_index();
+                        }
+                    } else if show_edit_box(
                         &mut child,
                         &mut self.doc,
                         &mut self.editbox,
@@ -1519,11 +1592,12 @@ impl AppShell {
                             .ok()
                             .map(|ms| ass_core::AssTime::from_ms_rounded(ms).as_cs())
                     });
-                    if let Some(act) = show_subtitle_grid(
+                    if let Some(act) = show_subtitle_grid_with_second_sub(
                         &mut child,
                         self.doc.script(),
                         &mut self.grid,
                         vid_cs,
+                        second_sub.as_deref(),
                         &pal,
                         &self.catalog,
                     ) {
@@ -1794,10 +1868,19 @@ impl AppShell {
                             show_mkv_import_dialog(ui, &mut self.mkv_dialog, &self.catalog);
                     }
                     ActiveDialog::StyleManager => {
+                        let style_script = if self.style_manager.second_sub_available
+                            && self.style_manager.target_second_sub
+                        {
+                            second_sub
+                                .as_deref()
+                                .map_or_else(|| self.doc.script(), |s| s.doc.script())
+                        } else {
+                            self.doc.script()
+                        };
                         style_mgr_action = show_styles_manager(
                             ui,
                             &mut self.style_manager,
-                            self.doc.script(),
+                            style_script,
                             &self.catalog,
                         );
                     }
@@ -1914,7 +1997,17 @@ impl AppShell {
             if let Some(act) = dialog_action {
                 self.handle_dialog_action(&act);
             }
-            self.handle_style_manager_action(style_mgr_action);
+            if self.style_manager.second_sub_available
+                && self.style_manager.target_second_sub
+                && let StyleManagerUiAction::CommitScriptEdit {
+                    description,
+                    command,
+                } = style_mgr_action
+            {
+                self.second_sub_ui.pending_second_style_edit = Some((description, command));
+            } else {
+                self.handle_style_manager_action(style_mgr_action);
+            }
             self.handle_style_editor_action(style_ed_action);
             self.handle_extra_dialog_actions(
                 att_action,

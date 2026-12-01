@@ -1200,6 +1200,79 @@ pub const COMMANDS: &[CommandMeta] = &[
         "cmd-timing-jump-to-next-speech-help",
         "hlouis/quick_timing",
     ),
+    // [OWN] Second subtitle additions (append-only)
+    cmd(
+        "subtitle/second/open",
+        "cmd-subtitle-second-open",
+        "cmd-subtitle-second-open-help",
+        "hlouis/second_sub",
+    ),
+    cmd(
+        "subtitle/second/open_video",
+        "cmd-subtitle-second-open-video",
+        "cmd-subtitle-second-open-video-help",
+        "hlouis/second_sub",
+    ),
+    cmd(
+        "subtitle/second/mode_reference",
+        "cmd-subtitle-second-mode-reference",
+        "cmd-subtitle-second-mode-reference-help",
+        "hlouis/second_sub",
+    ),
+    cmd(
+        "subtitle/second/mode_editable",
+        "cmd-subtitle-second-mode-editable",
+        "cmd-subtitle-second-mode-editable-help",
+        "hlouis/second_sub",
+    ),
+    cmd(
+        "subtitle/second/save",
+        "cmd-subtitle-second-save",
+        "cmd-subtitle-second-save-help",
+        "hlouis/second_sub",
+    ),
+    cmd(
+        "subtitle/second/close",
+        "cmd-subtitle-second-close",
+        "cmd-subtitle-second-close-help",
+        "hlouis/second_sub",
+    ),
+    cmd(
+        "subtitle/second/copy_text",
+        "cmd-subtitle-second-copy-text",
+        "cmd-subtitle-second-copy-text-help",
+        "hlouis/second_sub",
+    ),
+    cmd(
+        "subtitle/second/use_second_timing",
+        "cmd-subtitle-second-use-second-timing",
+        "cmd-subtitle-second-use-second-timing-help",
+        "hlouis/second_sub",
+    ),
+    cmd(
+        "subtitle/second/use_main_timing",
+        "cmd-subtitle-second-use-main-timing",
+        "cmd-subtitle-second-use-main-timing-help",
+        "hlouis/second_sub",
+    ),
+    cmd(
+        "subtitle/second/toggle_column",
+        "cmd-subtitle-second-toggle-column",
+        "cmd-subtitle-second-toggle-column-help",
+        "hlouis/second_sub",
+    ),
+    cmd(
+        "subtitle/second/toggle_edit_target",
+        "cmd-subtitle-second-toggle-edit-target",
+        "cmd-subtitle-second-toggle-edit-target-help",
+        "hlouis/second_sub",
+    ),
+    cmd(
+        "subtitle/second/toggle_video_target",
+        "cmd-subtitle-second-toggle-video-target",
+        "cmd-subtitle-second-toggle-video-target-help",
+        "hlouis/second_sub",
+    ),
     // Grid line filter (All / Dialogue / Karaoke)
     cmd(
         "view/filter/all",

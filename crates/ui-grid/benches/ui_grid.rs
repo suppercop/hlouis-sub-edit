@@ -150,5 +150,68 @@ fn bench_ui_grid(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_ui_grid);
+fn bench_ui_grid_second_column(c: &mut Criterion) {
+    let script = make_200k_script();
+    let second_script = make_200k_script();
+    let second_sub = second_sub::SecondSubController::from_script(
+        second_script,
+        None,
+        second_sub::SecondSubFormat::Ass,
+    );
+    let mut sec_state = SubtitleGridState::default();
+    sec_state.sync_from_script(&script);
+    sec_state.model.columns.second = true;
+    sec_state.model.click(100_000);
+    sec_state.scroll_to_active();
+
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let raw_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::Vec2::new(1280.0, 420.0),
+        )),
+        ..Default::default()
+    };
+
+    let _ = ctx.run_ui(raw_input.clone(), |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            let _ = ui_grid::show_subtitle_grid_with_second_sub(
+                ui,
+                &script,
+                &mut sec_state,
+                Some(500_000),
+                Some(&second_sub),
+                &pal,
+                &cat,
+            );
+        });
+    });
+
+    c.bench_function("grid_200k_scroll_frame_with_second_column", |b| {
+        b.iter(|| {
+            let out = ctx.run_ui(raw_input.clone(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let act = ui_grid::show_subtitle_grid_with_second_sub(
+                        ui,
+                        &script,
+                        &mut sec_state,
+                        Some(500_000),
+                        Some(&second_sub),
+                        &pal,
+                        &cat,
+                    );
+                    let _ = black_box(act);
+                });
+            });
+            black_box(out.shapes.len());
+        });
+    });
+}
+
+criterion_group!(benches, bench_ui_grid, bench_ui_grid_second_column);
 criterion_main!(benches);

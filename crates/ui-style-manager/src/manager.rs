@@ -31,6 +31,8 @@ pub enum StyleManagerUiAction {
         index: usize,
         style: AssStyle,
     },
+    /// Copy a script style to the other subtitle (`to_second == true` copies Main -> Second).
+    CopyStyleToOther { style: AssStyle, to_second: bool },
     /// Close the Styles Manager window.
     Close,
 }
@@ -77,6 +79,10 @@ pub struct StyleManagerState {
     pub headless_import_fallback: bool,
     /// Last status or error feedback shown in the dialog footer.
     pub status_message: Option<String>,
+    /// Whether a second subtitle is open and available as a target.
+    pub second_sub_available: bool,
+    /// When `true` (and `second_sub_available` is `true`), the Current Script pane targets the second subtitle.
+    pub target_second_sub: bool,
 }
 
 impl Default for StyleManagerState {
@@ -116,6 +122,8 @@ impl StyleManagerState {
             import_panel: ScriptImportPanel::default(),
             headless_import_fallback: false,
             status_message: None,
+            second_sub_available: false,
+            target_second_sub: false,
         }
     }
 
@@ -478,6 +486,10 @@ pub fn show_styles_manager(
 ) -> StyleManagerUiAction {
     let mut action = StyleManagerUiAction::None;
 
+    if !state.second_sub_available {
+        state.target_second_sub = false;
+    }
+
     // 1. Catalog selector & Conflict policy bar
     ui.horizontal_wrapped(|ui| {
         ui.label("Catalog:");
@@ -828,7 +840,34 @@ pub fn show_styles_manager(
 
         // Right column: Current Script
         cols[1].group(|ui| {
-            ui.label(RichText::new(format!("Current Script ({})", script_styles.len())).strong());
+            if state.second_sub_available {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Current Script ({})", script_styles.len())).strong(),
+                    );
+                    ui.separator();
+                    if ui
+                        .selectable_label(!state.target_second_sub, "Main")
+                        .clicked()
+                        && state.target_second_sub
+                    {
+                        state.target_second_sub = false;
+                        state.selected_script = None;
+                    }
+                    if ui
+                        .selectable_label(state.target_second_sub, "Second")
+                        .clicked()
+                        && !state.target_second_sub
+                    {
+                        state.target_second_sub = true;
+                        state.selected_script = None;
+                    }
+                });
+            } else {
+                ui.label(
+                    RichText::new(format!("Current Script ({})", script_styles.len())).strong(),
+                );
+            }
             ScrollArea::vertical()
                 .id_salt("hlouis_style_mgr_script_scroll")
                 .max_height(210.0)
@@ -957,6 +996,25 @@ pub fn show_styles_manager(
                         }
                         Err(err) => state.status_message = Some(err.to_string()),
                     }
+                }
+                if state.second_sub_available
+                    && ui
+                        .add_enabled(
+                            has_script_sel,
+                            egui::Button::new("Copy style to the other subtitle"),
+                        )
+                        .clicked()
+                    && let Some(i) = state.selected_script
+                    && let Some(st) = script_styles.get(i)
+                {
+                    let to_second = !state.target_second_sub;
+                    let dest = if to_second { "second" } else { "main" };
+                    state.status_message =
+                        Some(format!("Copied '{}' to {dest} subtitle.", st.name()));
+                    action = StyleManagerUiAction::CopyStyleToOther {
+                        style: (*st).clone(),
+                        to_second,
+                    };
                 }
             });
 

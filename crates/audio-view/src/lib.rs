@@ -29,6 +29,8 @@ pub enum ColorRole {
     KaraokeLabelActiveBg,
     WaveformPeak,
     WaveformRms,
+    SecondSubMarker,
+    SecondSubHandle,
 }
 
 /// Axis-aligned floating-point rectangle in audio-widget local pixels.
@@ -82,6 +84,82 @@ pub enum HitTarget {
     SyllableLabel(usize),
     SelectionBody,
     Timeline,
+    SecondSubStartHandle,
+    SecondSubEndHandle,
+}
+
+/// Width in logical pixels of each Second Subtitle top-strip grab handle.
+pub const SECOND_SUB_HANDLE_WIDTH_PX: f32 = 12.0;
+/// Height in logical pixels of each Second Subtitle top-strip grab handle (`y0 = 0.0..12.0`).
+pub const SECOND_SUB_HANDLE_HEIGHT_PX: f32 = 12.0;
+
+/// Geometry for the optional Second Subtitle overlay (vertical marker X coordinates and top-strip
+/// grab handle rectangles) in audio-widget local pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SecondSubOverlay {
+    pub start_x: f32,
+    pub end_x: f32,
+    pub start_handle: RectF,
+    pub end_handle: RectF,
+}
+
+/// Builds the Second Subtitle marker X coordinates and top-strip grab handle rectangles for the
+/// current viewport.
+///
+/// Returns `None` when `karaoke_mode` is `true` or `range_ms` is `None`.
+#[must_use]
+pub fn build_second_sub_overlay(
+    viewport: &AudioViewport,
+    range_ms: Option<TimeRangeMs>,
+    karaoke_mode: bool,
+) -> Option<SecondSubOverlay> {
+    if karaoke_mode {
+        return None;
+    }
+    let r = range_ms?;
+    let start_x = viewport.ms_to_x(r.start_ms);
+    let end_x = viewport.ms_to_x(r.end_ms);
+    let half_w = SECOND_SUB_HANDLE_WIDTH_PX * 0.5;
+    Some(SecondSubOverlay {
+        start_x,
+        end_x,
+        start_handle: RectF {
+            x0: start_x - half_w,
+            y0: 0.0,
+            x1: start_x + half_w,
+            y1: SECOND_SUB_HANDLE_HEIGHT_PX,
+        },
+        end_handle: RectF {
+            x0: end_x - half_w,
+            y0: 0.0,
+            x1: end_x + half_w,
+            y1: SECOND_SUB_HANDLE_HEIGHT_PX,
+        },
+    })
+}
+
+/// Hit-tests pointer coordinates `(x, y)` against the Second Subtitle top-strip grab handles.
+///
+/// Returns `None` when `karaoke_mode` is `true`, `overlay` is `None`, or `(x, y)` lies outside
+/// both top-strip handle rectangles (preserving main timing clicks everywhere else).
+#[must_use]
+pub fn hit_test_second_sub_handles(
+    x: f32,
+    y: f32,
+    overlay: Option<&SecondSubOverlay>,
+    karaoke_mode: bool,
+) -> Option<HitTarget> {
+    if karaoke_mode || !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let ov = overlay?;
+    if ov.start_handle.contains(x, y) {
+        Some(HitTarget::SecondSubStartHandle)
+    } else if ov.end_handle.contains(x, y) {
+        Some(HitTarget::SecondSubEndHandle)
+    } else {
+        None
+    }
 }
 
 /// Aegisub-like horizontal zoom levels (`ms_per_pixel`, from zoomed-in to zoomed-out).
@@ -985,5 +1063,64 @@ mod tests {
         // Extreme negative target_ms must not overflow in nearest_sorted_ms.
         let idx = TimelineMarkerIndex::new(vec![i64::MAX], vec![]);
         assert_eq!(idx.snap_target(i64::MIN, 10, true, false), None);
+    }
+
+    #[test]
+    fn second_sub_overlay_and_handle_hit_test() {
+        let vp = AudioViewport::new(1000.0, 200.0, 60_000); // 10 ms/px, scroll 0
+        let range = TimeRangeMs {
+            start_ms: 1_500, // x = 150.0
+            end_ms: 3_500,   // x = 350.0
+        };
+
+        // None range returns None overlay.
+        assert_eq!(build_second_sub_overlay(&vp, None, false), None);
+
+        let ov = build_second_sub_overlay(&vp, Some(range), false)
+            .expect("overlay should be built when not in karaoke mode");
+        assert!((ov.start_x - 150.0).abs() < 1e-4);
+        assert!((ov.end_x - 350.0).abs() < 1e-4);
+        assert_eq!(ov.start_handle.y0, 0.0);
+        assert_eq!(ov.start_handle.y1, SECOND_SUB_HANDLE_HEIGHT_PX);
+
+        // (a) Handles hit inside top strip.
+        assert_eq!(
+            hit_test_second_sub_handles(150.0, 6.0, Some(&ov), false),
+            Some(HitTarget::SecondSubStartHandle)
+        );
+        assert_eq!(
+            hit_test_second_sub_handles(350.0, 6.0, Some(&ov), false),
+            Some(HitTarget::SecondSubEndHandle)
+        );
+
+        // (b) Clicks outside top strip or away from handles return None.
+        assert_eq!(
+            hit_test_second_sub_handles(150.0, 20.0, Some(&ov), false),
+            None
+        );
+        assert_eq!(
+            hit_test_second_sub_handles(350.0, 100.0, Some(&ov), false),
+            None
+        );
+        assert_eq!(
+            hit_test_second_sub_handles(250.0, 6.0, Some(&ov), false),
+            None
+        );
+        assert_eq!(hit_test_second_sub_handles(150.0, 6.0, None, false), None);
+        assert_eq!(
+            hit_test_second_sub_handles(f32::NAN, 6.0, Some(&ov), false),
+            None
+        );
+
+        // (c) karaoke_mode = true hides overlay and disables handle hits.
+        assert_eq!(build_second_sub_overlay(&vp, Some(range), true), None);
+        assert_eq!(
+            hit_test_second_sub_handles(150.0, 6.0, Some(&ov), true),
+            None
+        );
+        assert_eq!(
+            hit_test_second_sub_handles(350.0, 6.0, Some(&ov), true),
+            None
+        );
     }
 }

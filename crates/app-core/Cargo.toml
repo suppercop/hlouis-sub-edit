@@ -39,6 +39,8 @@ png = "0.18"
 project = { path = "../project" }
 scene-detect = { path = "../scene-detect" }
 script-props = { path = "../script-props" }
+second-sub = { path = "../second-sub" }
+serde_json = "1"
 settings = { path = "../settings" }
 spellcheck = { path = "../spellcheck" }
 template-doctor = { path = "../template-doctor" }

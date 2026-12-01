@@ -75,6 +75,7 @@ members = [
     "crates/app-core",
     "crates/app-native",
     "crates/audio-eq",
+    "crates/second-sub",
     "crates/line-class",
 ]
 

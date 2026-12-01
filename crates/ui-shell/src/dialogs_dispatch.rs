@@ -59,6 +59,9 @@ impl AppShell {
             StyleManagerUiAction::Close => {
                 self.dialogs.open = None;
             }
+            StyleManagerUiAction::CopyStyleToOther { style, to_second } => {
+                self.second_sub_ui.pending_copy_style = Some((style, to_second));
+            }
         }
     }
 

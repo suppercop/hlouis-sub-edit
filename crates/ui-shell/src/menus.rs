@@ -224,6 +224,50 @@ impl AppShell {
                         ui.close();
                     }
                 });
+                ui.separator();
+                ui.menu_button("Second subtitle", |ui| {
+                    if ui.button("Open...").clicked() {
+                        cmd_to_run = Some("subtitle/second/open");
+                        ui.close();
+                    }
+                    if ui.button("Open from Video (MKV)...").clicked() {
+                        cmd_to_run = Some("subtitle/second/open_video");
+                        ui.close();
+                    }
+                    ui.menu_button("Mode", |ui| {
+                        if ui
+                            .selectable_label(!self.second_sub_ui.editable, "Reference only")
+                            .clicked()
+                        {
+                            cmd_to_run = Some("subtitle/second/mode_reference");
+                            ui.close();
+                        }
+                        if ui
+                            .selectable_label(self.second_sub_ui.editable, "Editable")
+                            .clicked()
+                        {
+                            cmd_to_run = Some("subtitle/second/mode_editable");
+                            ui.close();
+                        }
+                    });
+                    if ui
+                        .add_enabled(
+                            self.second_sub_ui.open && self.second_sub_ui.editable,
+                            egui::Button::new("Save second subtitle"),
+                        )
+                        .clicked()
+                    {
+                        cmd_to_run = Some("subtitle/second/save");
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(self.second_sub_ui.open, egui::Button::new("Close"))
+                        .clicked()
+                    {
+                        cmd_to_run = Some("subtitle/second/close");
+                        ui.close();
+                    }
+                });
             });
             ui.menu_button(self.cached_menu_labels.title(3), |ui| {
                 if ui.button("Shift Times...").clicked() {
