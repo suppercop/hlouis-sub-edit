@@ -440,8 +440,10 @@ pub fn rebuild_karaoke_line_into(syllables: &[KaraokeSyllable], out: &mut String
         rebuild_karaoke_with_buf::<64>(syllables, out);
     } else if syllables.len() <= 8 {
         rebuild_karaoke_with_buf::<128>(syllables, out);
-    } else {
+    } else if syllables.len() <= 32 {
         rebuild_karaoke_with_buf::<512>(syllables, out);
+    } else {
+        rebuild_karaoke_with_buf::<2048>(syllables, out);
     }
 }
 

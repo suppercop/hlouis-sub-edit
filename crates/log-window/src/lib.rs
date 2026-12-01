@@ -367,25 +367,33 @@ impl<S: Subscriber> Layer<S> for TracingRingLayer {
 }
 
 /// Matches a personal directory prefix at byte offset `i` in `bytes`, returning its byte length.
-/// Recognizes `<drive>:\Users\`, `<drive>:/Users/` (case-insensitive), `/home/`, and `/Users/`.
 #[inline]
-fn personal_path_prefix_len(bytes: &[u8], i: usize) -> Option<usize> {
-    let rem = &bytes[i..];
-    // Windows: `[A-Za-z]:\Users\` or `[A-Za-z]:/Users/` (9 bytes)
-    if rem.len() >= 9
-        && rem[0].is_ascii_alphabetic()
-        && rem[1] == b':'
-        && (rem[2] == b'\\' || rem[2] == b'/')
-        && rem[3..8].eq_ignore_ascii_case(b"users")
-        && (rem[8] == b'\\' || rem[8] == b'/')
-    {
-        return Some(9);
+const fn has_byte_swar(w: u64, byte: u8) -> u64 {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    let x = w ^ u64::from_ne_bytes([byte; 8]);
+    x.wrapping_sub(LO) & !x
+}
+
+/// Finds the next `\` or `/` byte at or after `from` using 8-byte SWAR.
+#[inline]
+fn find_next_slash(bytes: &[u8], from: usize) -> Option<usize> {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let mut i = from;
+    let tail = &bytes[from..];
+    let (chunks, rem) = tail.as_chunks::<8>();
+    for &chunk in chunks {
+        let w = u64::from_ne_bytes(chunk);
+        let hit = (has_byte_swar(w, b'/') | has_byte_swar(w, b'\\')) & HI;
+        if hit != 0 {
+            return Some(i + (hit.to_le().trailing_zeros() as usize >> 3));
+        }
+        i += 8;
     }
-    if rem.starts_with(b"/home/") {
-        return Some(6);
-    }
-    if rem.starts_with(b"/Users/") {
-        return Some(7);
+    for &b in rem {
+        if b == b'/' || b == b'\\' {
+            return Some(i);
+        }
+        i += 1;
     }
     None
 }
@@ -394,21 +402,26 @@ fn personal_path_prefix_len(bytes: &[u8], i: usize) -> Option<usize> {
 /// Supports Windows usernames containing spaces (e.g. `C:\Users\John Doe\subs\ep01.ass`) when
 /// terminated by a path separator before any delimiter or another path prefix.
 #[inline]
-fn username_segment_end(after: &str, is_windows: bool) -> usize {
-    let basic_end = after
-        .find(['\\', '/', ' ', '"', '\'', ',', ';', '\n', '\r'])
-        .unwrap_or(after.len());
-    if !is_windows || after.as_bytes().get(basic_end) != Some(&b' ') {
+fn username_segment_end(bytes: &[u8], is_windows: bool) -> usize {
+    let len = bytes.len();
+    let mut basic_end = 0usize;
+    while basic_end < len {
+        if matches!(
+            bytes[basic_end],
+            b'\\' | b'/' | b' ' | b'"' | b'\'' | b',' | b';' | b'\n' | b'\r'
+        ) {
+            break;
+        }
+        basic_end += 1;
+    }
+    if !is_windows || basic_end >= len || bytes[basic_end] != b' ' {
         return basic_end;
     }
-    let bytes = after.as_bytes();
-    let mut k = basic_end;
-    while k < bytes.len() {
+    let mut k = basic_end + 1;
+    while k < len {
         match bytes[k] {
             b'\\' | b'/' => {
-                // Only treat spaces as part of the username if the separator is not preceded by
-                // whitespace (which would indicate a separate path token like ` /home/...`).
-                if k > 0 && bytes[k - 1] != b' ' {
+                if bytes[k - 1] != b' ' {
                     return k;
                 }
                 return basic_end;
@@ -426,21 +439,43 @@ fn username_segment_end(after: &str, is_windows: bool) -> usize {
 #[must_use]
 pub fn redact_personal_paths(input: &str) -> String {
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
     let mut last_copy = 0usize;
     let mut i = 0usize;
 
-    while i < bytes.len() {
-        if let Some(prefix_len) = personal_path_prefix_len(bytes, i) {
-            out.push_str(&input[last_copy..i]);
+    while let Some(slash) = find_next_slash(bytes, i) {
+        // Windows: `[A-Za-z]:\Users\` or `[A-Za-z]:/Users/` (9 bytes, slash at offset +2).
+        if slash >= last_copy + 2
+            && slash + 7 <= len
+            && bytes[slash - 1] == b':'
+            && bytes[slash - 2].is_ascii_alphabetic()
+            && bytes[slash + 1..slash + 6].eq_ignore_ascii_case(b"users")
+            && (bytes[slash + 6] == b'\\' || bytes[slash + 6] == b'/')
+        {
+            let m_start = slash - 2;
+            out.push_str(&input[last_copy..m_start]);
             out.push_str("<REDACTED_USER>");
-            let after_start = i + prefix_len;
-            let after = &input[after_start..];
-            let end_rel = username_segment_end(after, prefix_len == 9);
+            let after_start = slash + 7;
+            let end_rel = username_segment_end(&bytes[after_start..], true);
+            i = after_start + end_rel;
+            last_copy = i;
+        } else if bytes[slash] == b'/' && bytes[slash..].starts_with(b"/home/") {
+            out.push_str(&input[last_copy..slash]);
+            out.push_str("<REDACTED_USER>");
+            let after_start = slash + 6;
+            let end_rel = username_segment_end(&bytes[after_start..], false);
+            i = after_start + end_rel;
+            last_copy = i;
+        } else if bytes[slash] == b'/' && bytes[slash..].starts_with(b"/Users/") {
+            out.push_str(&input[last_copy..slash]);
+            out.push_str("<REDACTED_USER>");
+            let after_start = slash + 7;
+            let end_rel = username_segment_end(&bytes[after_start..], false);
             i = after_start + end_rel;
             last_copy = i;
         } else {
-            i += 1;
+            i = slash + 1;
         }
     }
     out.push_str(&input[last_copy..]);

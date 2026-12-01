@@ -282,11 +282,12 @@ impl KaraokeTimingController {
                 "cannot split syllable {index} at char offset {char_offset}"
             )));
         };
-        let prev_ch = syl.text[..byte_offset].chars().next_back();
         let bytes = syl.text.as_bytes();
         if (bytes[byte_offset - 1] == b'\\' && matches!(bytes[byte_offset], b'N' | b'n' | b'h'))
             || is_combining_mark(next_ch)
-            || prev_ch == Some('\u{200D}')
+            || (byte_offset >= 3
+                && bytes[byte_offset - 1] == 0x8D
+                && bytes[byte_offset - 3..byte_offset] == [0xE2, 0x80, 0x8D])
         {
             return Err(KaraokeTimingError::Tools(format!(
                 "cannot split syllable {index} inside escape or combining grapheme at char offset {char_offset}"
@@ -387,7 +388,12 @@ impl KaraokeTimingController {
     /// changed.
     #[must_use]
     pub fn commit(&mut self, original_text: &str) -> Option<EditCommand> {
-        let mut new_text = String::with_capacity(original_text.len().saturating_add(16));
+        let mut new_text = String::with_capacity(
+            original_text
+                .len()
+                .saturating_add(16)
+                .max(self.syllables.len().saturating_mul(12)),
+        );
         rebuild_karaoke_line_into(&self.syllables, &mut new_text);
         self.dirty = false;
         if new_text == original_text {
@@ -432,6 +438,9 @@ impl KaraokeTimingController {
 
 #[inline]
 const fn is_combining_mark(ch: char) -> bool {
+    if ch.is_ascii() {
+        return false;
+    }
     matches!(
         ch,
         '\u{0300}'..='\u{036F}'
