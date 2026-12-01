@@ -129,6 +129,17 @@ fn bench_grid_model(c: &mut Criterion) {
             black_box(filter_grid.visible_row_count());
         });
     });
+
+    // New bench appended after existing ones with fresh state: real 200k-row bitset select_all.
+    let mut select_fresh_grid = GridModel::new();
+    select_fresh_grid.load_rows(&rows);
+    c.bench_function("grid_model_select_all_200k_fresh", |b| {
+        b.iter(|| {
+            select_fresh_grid.click(black_box(0));
+            select_fresh_grid.select_all();
+            black_box(select_fresh_grid.selected_count());
+        });
+    });
 }
 
 criterion_group!(benches, bench_grid_model);
