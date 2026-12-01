@@ -28,8 +28,6 @@ pub const VIDEO_EXTENSIONS: &[&str] = &[
 pub const AUDIO_EXTENSIONS: &[&str] = &[
     "wav", "flac", "mp3", "aac", "m4a", "ogg", "opus", "wma", "mka", "ac3", "dts", "eac3",
 ];
-/// File extensions opened as subtitles.
-pub const SUBTITLE_EXTENSIONS: &[&str] = &["ass", "ssa", "srt"];
 
 /// Minimum interval between foreground-activity notifications to the background verifier (100 ms).
 const ACTIVITY_DEBOUNCE_NS: u64 = 100_000_000;
@@ -118,6 +116,9 @@ impl EditorApp {
         let msg = msg.into();
         self.shell.status_message.clone_from(&msg);
         self.shell.dialogs.log_lines.push(format!("ERROR {msg}"));
+        if self.shell.dialogs.log_lines.len() > 2_000 {
+            self.shell.dialogs.log_lines.drain(..1_000);
+        }
         self.notice = Some(msg);
     }
 
@@ -254,7 +255,7 @@ impl EditorApp {
     /// `frame_cs` (including any un-flushed edit-box text on the active line).
     #[must_use]
     pub fn render_ass_snippet_for_time_cs(&self, frame_cs: u32) -> String {
-        let doc = &self.shell.doc;
+        let doc = self.active_video_doc();
         let script = doc.script();
         let total_events = script
             .events_section()
@@ -282,7 +283,7 @@ impl EditorApp {
                     let mut transitive_extra = 0usize;
                     for &(s, e, ev_idx) in indexed[..hi].iter().rev() {
                         if let Some(ms) = min_start {
-                            let direct = frame_cs <= e;
+                            let direct = frame_cs < e;
                             if direct {
                                 hits.push(ev_idx);
                                 if s < ms {
@@ -295,7 +296,7 @@ impl EditorApp {
                                     min_start = Some(s);
                                 }
                             }
-                        } else if frame_cs <= e {
+                        } else if frame_cs < e {
                             hits.push(ev_idx);
                             min_start = Some(s);
                         }
@@ -445,7 +446,13 @@ impl EditorApp {
         } else {
             self.keyframe_ms.clone()
         };
-        let mut bounds = Vec::new();
+        let ev_count = self
+            .shell
+            .doc
+            .script()
+            .events_section()
+            .map_or(0, ass_core::EventsSection::event_count);
+        let mut bounds = Vec::with_capacity(ev_count.saturating_mul(2));
         for ev in self.shell.doc.script().events() {
             bounds.push(i64::from(ev.start().as_cs()) * 10);
             bounds.push(i64::from(ev.end().as_cs()) * 10);
@@ -725,7 +732,7 @@ impl EditorApp {
     pub fn play_range(&mut self, start_ms: i64, end_ms: i64, clock: &dyn Clock) {
         self.shell.audio.user_scrolled_during_playback = false;
         let start_ms = start_ms.max(0);
-        let end_ms = end_ms.max(start_ms + 1);
+        let end_ms = end_ms.max(start_ms.saturating_add(1));
         if let Some(pb) = self.shell.playback.as_mut() {
             pb.play_range(start_ms, end_ms, false, clock);
         }
@@ -828,6 +835,7 @@ impl EditorApp {
 
     fn stop_audio_only(&mut self) {
         self.transport.pending_audio = None;
+        self.transport.audio_only_end_ms = None;
         if let Some(a) = self.audio.as_mut() {
             a.stop();
         }
@@ -835,13 +843,18 @@ impl EditorApp {
         self.shell.audio.play_cursor_ms = None;
     }
 
-    pub(crate) fn select_line(&mut self, idx: usize) {
+    /// Selects row `idx` (ignored when out of range) in both the document and the grid model.
+    pub fn select_line(&mut self, idx: usize) {
         let count = self.shell.grid.model.row_count();
         if idx < count {
             self.shell.doc.set_selection(Some(idx), &[idx]);
+            self.shell.grid.model.set_selection(Some(idx), &[idx]);
+            self.shell.grid.scroll_to_active();
         }
     }
 
+    // One dispatch match over every audio-panel action; splitting it would scatter the routing.
+    #[allow(clippy::too_many_lines)]
     fn handle_audio_action(&mut self, act: AudioPanelAction, clock: &dyn Clock) {
         match act {
             AudioPanelAction::Play(kind) => {
@@ -865,40 +878,50 @@ impl EditorApp {
                 let prev_end_ms = self.shell.audio.active_selection.end_ms.max(0);
                 if let Err(e) = self.execute_command("audio/commit") {
                     self.notify_error(format!("Commit failed: {e}"));
+                    return;
                 }
-                let next_idx = cur + 1;
-                self.select_line(next_idx);
-                self.apply_smart_timing_to_untimed_line(next_idx, prev_end_ms);
+                if let Some(next_idx) = self.shell.grid.model.next_visible_row(cur) {
+                    self.select_line(next_idx);
+                    self.apply_smart_timing_to_untimed_line(next_idx, prev_end_ms);
+                }
             }
             AudioPanelAction::PrevLine => {
                 let cur = self.shell.doc.active_line().unwrap_or(0);
-                self.select_line(cur.saturating_sub(1));
+                if let Some(prev_idx) = self.shell.grid.model.prev_visible_row(cur) {
+                    self.select_line(prev_idx);
+                }
             }
             AudioPanelAction::NextLine => {
                 let cur = self.shell.doc.active_line().unwrap_or(0);
-                self.select_line(cur + 1);
+                if let Some(next_idx) = self.shell.grid.model.next_visible_row(cur) {
+                    self.select_line(next_idx);
+                }
             }
             AudioPanelAction::AddLeadIn | AudioPanelAction::AddLeadOut => {
-                let lead = if act == AudioPanelAction::AddLeadIn {
-                    -300
-                } else {
-                    300
-                };
-                let sel = &mut self.shell.audio.active_selection;
-                if lead < 0 {
-                    sel.start_ms = (sel.start_ms + lead).max(0);
+                self.shell.dialogue_timing.config.lead_in_ms = self.shell.settings.audio.lead_in_ms;
+                self.shell.dialogue_timing.config.lead_out_ms =
+                    self.shell.settings.audio.lead_out_ms;
+                let cur = self.shell.audio.active_selection;
+                self.shell
+                    .dialogue_timing
+                    .set_uncommitted_selection(cur.start_ms, cur.end_ms);
+                if act == AudioPanelAction::AddLeadIn {
+                    self.shell.dialogue_timing.add_lead_in();
                     self.shell.audio.start_snapped_keyframe_ms = None;
                 } else {
-                    sel.end_ms += lead;
+                    self.shell.dialogue_timing.add_lead_out();
                     self.shell.audio.end_snapped_keyframe_ms = None;
                 }
+                self.shell.audio.active_selection = self.shell.dialogue_timing.selection_ms();
             }
             AudioPanelAction::OpenTimingOptions => {
                 self.shell.dialogs.open = Some(ui_dialogs::ActiveDialog::Preferences);
             }
             AudioPanelAction::SelectionChanged(_) => {
-                if self.shell.audio.auto_commit {
-                    let _ = self.execute_command("audio/commit");
+                if self.shell.audio.auto_commit
+                    && let Err(e) = self.execute_command("audio/commit")
+                {
+                    self.notify_error(format!("Commit failed: {e}"));
                 }
             }
             AudioPanelAction::PlayRange(r) => {
@@ -1025,6 +1048,7 @@ impl EditorApp {
                 self.pending_reconcile = None;
                 self.video_path = None;
                 self.keyframe_ms.clear();
+                self.transport.invalidate();
                 self.rebuild_markers();
             }
             "audio/close" => {
@@ -1074,7 +1098,6 @@ impl EditorApp {
                 let sel = self.shell.audio.active_selection;
                 let vp = &mut self.shell.audio.viewport;
                 let width_ms = f64::from(vp.width_px) * vp.ms_per_px;
-                #[allow(clippy::cast_precision_loss)]
                 let centre = (sel.start_ms + sel.end_ms) as f64 / 2.0;
                 vp.scroll_ms = (centre - width_ms / 2.0).max(0.0);
                 vp.target_scroll_ms = vp.scroll_ms;
@@ -1281,9 +1304,7 @@ impl EditorApp {
                 // margin when the line is longer than the view.
                 let vp = &mut self.shell.audio.viewport;
                 let width_ms = f64::from(vp.width_px) * vp.ms_per_px;
-                #[allow(clippy::cast_precision_loss)]
                 let line_ms = (e - s).max(0) as f64;
-                #[allow(clippy::cast_precision_loss)]
                 let target_scroll = if line_ms <= width_ms {
                     let centre = (s + e) as f64 / 2.0;
                     (centre - width_ms / 2.0).max(0.0)
@@ -1345,11 +1366,18 @@ impl EditorApp {
 
         let script = self.shell.doc.script();
         // Build cached header prefix containing all non-Events sections ([Script Info],
-        // [V4+ Styles], [Fonts], [Graphics]).
+        // [V4+ Styles], [Fonts], [Graphics]) plus the `[Events]` header and `Format:` line.
         let mut sections = Vec::with_capacity(script.sections.len());
+        let mut events_header: Option<(String, Option<String>, Vec<String>, bool)> = None;
         for sec in &script.sections {
             match sec {
                 ass_core::Section::Events(ev_sec) => {
+                    events_header = Some((
+                        ev_sec.header.clone(),
+                        ev_sec.raw_format_line.clone(),
+                        ev_sec.format.clone(),
+                        ev_sec.should_emit_format_if_missing(),
+                    ));
                     self.transport
                         .snippet_time_index
                         .reserve(ev_sec.event_count());
@@ -1370,10 +1398,31 @@ impl EditorApp {
             line_ending: script.line_ending,
             line_endings: None,
             has_bom: script.has_bom,
-            trailing_newline: true,
+            trailing_newline: false,
             sections,
         };
-        self.transport.snippet_header_prefix = serialize_ass(&hdr_script);
+        let mut prefix = serialize_ass(&hdr_script);
+        let nl = script.line_ending.as_str();
+        if let Some((header, raw_fmt, format, emit_fmt)) = events_header {
+            if !prefix.is_empty() && (!script.has_bom || prefix != "\u{FEFF}") {
+                prefix.push_str(nl);
+            }
+            prefix.push_str(&header);
+            if let Some(raw_f) = raw_fmt {
+                prefix.push_str(nl);
+                prefix.push_str(&raw_f);
+            } else if emit_fmt && !format.is_empty() {
+                prefix.push_str(nl);
+                prefix.push_str("Format: ");
+                for (i, col) in format.iter().enumerate() {
+                    if i > 0 {
+                        prefix.push_str(", ");
+                    }
+                    prefix.push_str(col);
+                }
+            }
+        }
+        self.transport.snippet_header_prefix = prefix;
 
         self.transport
             .snippet_time_index
@@ -1390,9 +1439,10 @@ impl EditorApp {
         }
     }
 
-    /// O(log N + k) per-frame snippet builder using the cached header and sorted time index.
+    /// O(log N + k) per-frame snippet builder using the cached header, sorted time index, and
+    /// direct single-event serialization (zero intermediate `EventsSection` or `AssEvent` clones).
     /// Returns `(ass_text, is_full_script)`.
-    fn build_fast_snippet_for_time_cs(&mut self, frame_cs: u32) -> (String, bool) {
+    pub(crate) fn build_fast_snippet_for_time_cs(&mut self, frame_cs: u32) -> (String, bool) {
         let total_events = self
             .shell
             .doc
@@ -1415,12 +1465,12 @@ impl EditorApp {
             i -= 1;
             let (s, e, ev_idx) = idx_slice[i];
             if let Some(ms) = min_start {
-                if max_ends[i] < frame_cs
+                if max_ends[i] <= frame_cs
                     && (max_ends[i] <= ms || transitive_extra >= MAX_TRANSITIVE_COLLISION_EXTRA)
                 {
                     break;
                 }
-                let direct = frame_cs <= e;
+                let direct = frame_cs < e;
                 if direct {
                     hits.push(ev_idx);
                     if s < ms {
@@ -1434,10 +1484,10 @@ impl EditorApp {
                     }
                 }
             } else {
-                if max_ends[i] < frame_cs {
+                if max_ends[i] <= frame_cs {
                     break;
                 }
-                if frame_cs <= e {
+                if frame_cs < e {
                     hits.push(ev_idx);
                     min_start = Some(s);
                 }
@@ -1447,33 +1497,29 @@ impl EditorApp {
 
         let doc = &self.shell.doc;
         let script = doc.script();
-        let mut out =
-            String::with_capacity(self.transport.snippet_header_prefix.len() + hits.len() * 128);
+        let nl = script.line_ending.as_str();
+        let mut out = String::with_capacity(
+            self.transport.snippet_header_prefix.len() + hits.len().saturating_mul(128) + 2,
+        );
         out.push_str(&self.transport.snippet_header_prefix);
         if let Some(ev_sec) = script.events_section() {
-            let mut filtered = ass_core::EventsSection::new(ev_sec.header.clone());
-            filtered.format.clone_from(&ev_sec.format);
             for ev_idx in hits {
                 if let Some(ev) = ev_sec.get_event(ev_idx) {
-                    if let Some(eff) = doc.effective_event_text(ev_idx)
-                        && ev.text() != eff
-                    {
-                        let mut patched = ev.clone();
-                        patched.set_text(eff.to_owned());
-                        filtered.push_event(patched);
-                    } else {
-                        filtered.push_event(ev.clone());
-                    }
+                    out.push_str(nl);
+                    let text_override = doc
+                        .effective_event_text(ev_idx)
+                        .filter(|&eff| eff != ev.text());
+                    ass_core::serializer::write_event_line_into(
+                        &mut out,
+                        ev,
+                        text_override,
+                        &ev_sec.format,
+                    );
                 }
             }
-            let ev_only = ass_core::ScriptFile {
-                line_ending: script.line_ending,
-                line_endings: None,
-                has_bom: false,
-                trailing_newline: script.trailing_newline,
-                sections: vec![ass_core::Section::Events(filtered)],
-            };
-            out.push_str(&serialize_ass(&ev_only));
+        }
+        if script.trailing_newline && !out.is_empty() {
+            out.push_str(nl);
         }
         (out, false)
     }
@@ -1643,6 +1689,7 @@ impl EditorApp {
         let mut mono = Vec::with_capacity(cap);
         let mut chunk = Vec::with_capacity(65_536);
         let mut offset = 0usize;
+        let mut phase = 0usize;
         while offset < total_samples && mono.len() < max_out {
             let take = (total_samples - offset).min(65_536);
             audio.read_mono_i16(offset, take, &mut chunk);
@@ -1653,13 +1700,17 @@ impl EditorApp {
                 let rem = max_out - mono.len();
                 let n = chunk.len().min(rem);
                 mono.extend_from_slice(&chunk[..n]);
-            } else {
-                for &s in chunk.iter().step_by(stride) {
+            } else if phase < chunk.len() {
+                for &s in chunk[phase..].iter().step_by(stride) {
                     if mono.len() >= max_out {
                         break;
                     }
                     mono.push(s);
                 }
+                let rem = (chunk.len() - phase) % stride;
+                phase = if rem == 0 { 0 } else { stride - rem };
+            } else {
+                phase -= chunk.len();
             }
             offset += chunk.len();
         }
@@ -2138,6 +2189,21 @@ mod debounce_tests {
             )),
             "new_script() did not push fresh subtitles to video provider"
         );
+    }
+
+    #[test]
+    fn fast_snippet_matches_plain_snippet_and_respects_half_open_end() {
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(200));
+        let _ = app.shell.doc.amend_text(1, "typing", "Amended line one");
+        for t_cs in [0u32, 5, 100, 180, 500, 999] {
+            let plain = app.render_ass_snippet_for_time_cs(t_cs);
+            let (fast, is_full) = app.build_fast_snippet_for_time_cs(t_cs);
+            assert!(!is_full);
+            assert_eq!(
+                fast, plain,
+                "fast snippet differed from plain snippet at {t_cs} cs"
+            );
+        }
     }
 
     #[test]

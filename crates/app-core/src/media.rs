@@ -528,12 +528,22 @@ impl WavAudioProvider {
         let mut mono = Vec::new();
         match spec.sample_format {
             hound::SampleFormat::Int => {
-                let shift = spec.bits_per_sample.saturating_sub(16);
+                if spec.bits_per_sample == 0 || spec.bits_per_sample > 32 {
+                    return Err(format!(
+                        "unsupported WAV integer bit depth: {}",
+                        spec.bits_per_sample
+                    ));
+                }
                 let mut acc = 0i64;
                 let mut cnt = 0usize;
                 for s in reader.samples::<i32>() {
                     let v = s.map_err(|e| format!("WAV sample error: {e}"))?;
-                    acc += i64::from(v >> shift);
+                    let scaled = if spec.bits_per_sample > 16 {
+                        i64::from(v) >> (spec.bits_per_sample - 16)
+                    } else {
+                        i64::from(v) << (16 - spec.bits_per_sample)
+                    };
+                    acc = acc.saturating_add(scaled);
                     cnt += 1;
                     if cnt == ch {
                         #[allow(clippy::cast_possible_truncation)]
@@ -581,9 +591,10 @@ impl WavAudioProvider {
     )]
     pub fn synthetic(duration_ms: i64, sample_rate: u32) -> Self {
         let sr = sample_rate.max(1);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let len = ((duration_ms.max(100) as u64 * u64::from(sr)) / 1_000) as usize;
-        let capped = len.min(sr as usize * 30);
+        let cap_u64 = u64::from(sr).saturating_mul(30);
+        let dur_u64 = u64::try_from(duration_ms.max(100)).unwrap_or(100);
+        let len_u64 = dur_u64.saturating_mul(u64::from(sr)) / 1_000;
+        let capped = usize::try_from(len_u64.min(cap_u64)).unwrap_or(usize::MAX);
         let mut mono = Vec::with_capacity(capped);
         let mut rng: u32 = 0x5EED_C0DE;
         let mut lp_noise: f32 = 0.0;
@@ -668,7 +679,6 @@ impl WavAudioProvider {
                 * (0.75 + 0.25 * (tau * 0.25 * t).sin());
 
             let mixed = (floor + speech + kick + hat + pad).clamp(-0.98, 0.98);
-            #[allow(clippy::cast_possible_truncation)]
             let v = (mixed * 32_767.0) as i16;
             mono.push(v);
         }
@@ -702,14 +712,16 @@ impl AudioProvider for WavAudioProvider {
         let sr = i64::from(self.sample_rate.max(1));
         #[allow(clippy::cast_possible_wrap)]
         let samples = self.mono_samples.len() as i64;
-        (samples * 1_000) / sr
+        samples.saturating_mul(1_000) / sr
     }
     fn read_mono_i16(&self, start_sample: usize, count: usize, out: &mut Vec<i16>) {
         out.clear();
         if start_sample >= self.mono_samples.len() {
             return;
         }
-        let end = (start_sample + count).min(self.mono_samples.len());
+        let end = start_sample
+            .saturating_add(count)
+            .min(self.mono_samples.len());
         out.extend_from_slice(&self.mono_samples[start_sample..end]);
     }
     fn query_peaks_into(
@@ -736,14 +748,14 @@ impl AudioProvider for WavAudioProvider {
             return;
         }
         let sr = f64::from(self.sample_rate);
-        let span_ms = (end_ms - start_ms).max(1) as f64;
+        let span_ms = end_ms.saturating_sub(start_ms).max(1) as f64;
         for col in 0..width_px {
             let t0 = start_ms as f64 + (col as f64 / width_px as f64) * span_ms;
             let t1 = start_ms as f64 + ((col + 1) as f64 / width_px as f64) * span_ms;
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let s0 = ((t0.max(0.0) * sr) / 1_000.0) as usize;
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let s1 = (((t1.max(0.0) * sr) / 1_000.0) as usize).max(s0 + 1);
+            let s1 = (((t1.max(0.0) * sr) / 1_000.0) as usize).max(s0.saturating_add(1));
             if s0 >= n {
                 out.push(PeakBucket {
                     min: 0,
@@ -789,18 +801,6 @@ impl AudioColumnProvider for AudioColumnAdapter<'_> {
     ) {
         self.0.query_peaks_into(start_ms, end_ms, width_px, out);
     }
-    fn sample_rate(&self) -> u32 {
-        self.0.sample_rate()
-    }
-    fn background_spectrum(&self) -> Option<&ui_audio::TilePcmReader> {
-        self.0.background_spectrum()
-    }
-    fn request_spectrum_audio(&self, center_ms: i64) {
-        self.0.request_spectrum_audio(center_ms);
-    }
-    fn read_mono_i16(&self, start_sample: usize, count: usize, out: &mut Vec<i16>) {
-        self.0.read_mono_i16(start_sample, count, out);
-    }
     fn render_spectrum_into(
         &self,
         start_ms: i64,
@@ -813,10 +813,19 @@ impl AudioColumnProvider for AudioColumnAdapter<'_> {
         self.0
             .render_spectrum_into(start_ms, end_ms, width_px, height_px, palette, out)
     }
+    fn sample_rate(&self) -> u32 {
+        self.0.sample_rate()
+    }
+    fn background_spectrum(&self) -> Option<&ui_audio::TilePcmReader> {
+        self.0.background_spectrum()
+    }
+    fn request_spectrum_audio(&self, center_ms: i64) {
+        self.0.request_spectrum_audio(center_ms);
+    }
 }
 
-/// Fallback [`SubtitleRenderer`] drawing translucent bounding boxes over active lines when
-/// `libass` is not linked (pure Rust, zero unsafe).
+/// Pure-Rust fallback subtitle renderer that composites translucent bottom-centered text bars
+/// for every active Dialogue event at `time_ms`.
 #[derive(Debug, Default)]
 pub struct PlainTextBoxRenderer;
 
@@ -847,9 +856,9 @@ impl SubtitleRenderer for PlainTextBoxRenderer {
             }
             if ev.start().as_cs() <= t_cs && t_cs < ev.end().as_cs() {
                 let bh = (height / 10).max(12);
-                let bw = ((width * 3) / 4).max(40);
+                let bw = (width.saturating_mul(3) / 4).max(40);
                 let bx = (width.saturating_sub(bw)) / 2;
-                let by = height.saturating_sub((stack + 1) * (bh + 4));
+                let by = height.saturating_sub((stack + 1).saturating_mul(bh.saturating_add(4)));
                 boxes.push(SubtitleBBox {
                     x: bx,
                     y: by,
@@ -858,15 +867,14 @@ impl SubtitleRenderer for PlainTextBoxRenderer {
                     line_index: idx,
                 });
                 let fg_rgb = resolve_style_primary_rgb(script, ev.style());
+                let y_end = by.saturating_add(bh).min(height);
+                let x_end = bx.saturating_add(bw).min(width);
                 // Blend translucent dark bar with border into RGBA buffer.
-                for y in by..(by + bh).min(height) {
-                    for x in bx..(bx + bw).min(width) {
+                for y in by..y_end {
+                    for x in bx..x_end {
                         let off = ((y as usize) * (width as usize) + (x as usize)) * 4;
                         if off + 3 < frame_rgba.len() {
-                            let is_edge = y == by
-                                || y + 1 == (by + bh).min(height)
-                                || x == bx
-                                || x + 1 == (bx + bw).min(width);
+                            let is_edge = y == by || y + 1 == y_end || x == bx || x + 1 == x_end;
                             if is_edge {
                                 frame_rgba[off] = 18;
                                 frame_rgba[off + 1] = 20;
@@ -924,7 +932,8 @@ impl FontProvider for BasicFontProvider {
 fn render_dummy_frame(width: u32, height: u32, frame: u32) -> Vec<u8> {
     let w = width as usize;
     let h = height as usize;
-    let mut buf = vec![0u8; w * h * 4];
+    let total = w.checked_mul(h).and_then(|n| n.checked_mul(4)).unwrap_or(0);
+    let mut buf = vec![0u8; total];
     #[allow(clippy::cast_possible_truncation)]
     let r_bg = 28u8.wrapping_add(((frame / 12) % 24) as u8);
     for px in buf.as_chunks_mut::<4>().0 {
@@ -987,7 +996,7 @@ fn resolve_style_primary_rgb(script: &ScriptFile, style_name: &str) -> [u8; 3] {
     [245, 245, 250]
 }
 
-#[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+#[allow(clippy::too_many_arguments)]
 fn draw_preview_text_5x7(
     buf: &mut [u8],
     fw: u32,
@@ -1107,6 +1116,33 @@ const fn bitmap_5x7(ch: char) -> [u8; 7] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wav_8bit_scaling_and_saturating_reads() {
+        let mut cursor = Cursor::new(Vec::new());
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 8_000,
+            bits_per_sample: 8,
+            sample_format: hound::SampleFormat::Int,
+        };
+        {
+            let mut writer = hound::WavWriter::new(&mut cursor, spec).expect("writer");
+            writer.write_sample(127i8).expect("s0");
+            writer.write_sample(-128i8).expect("s1");
+            writer.finalize().expect("fin");
+        }
+        let wav = WavAudioProvider::from_wav_bytes(&cursor.into_inner()).expect("decode 8-bit");
+        let mut out = Vec::new();
+        wav.read_mono_i16(0, usize::MAX, &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0], 127 << 8);
+        assert_eq!(out[1], i16::MIN);
+
+        let mut peaks = Vec::new();
+        wav.query_peaks_into(i64::MIN, i64::MAX, 4, &mut peaks);
+        assert_eq!(peaks.len(), 4);
+    }
 
     #[test]
     fn plain_text_box_renderer_active_boundaries_match_libass_half_open_rule() {

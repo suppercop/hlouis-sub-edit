@@ -14,6 +14,9 @@ use ui_video::{
     ActiveVisualTool, OverlayMoveTarget, VectorClipMode, VectorClipPath, VisualOverlayEvent,
 };
 
+type FastOverlayKey = (Option<usize>, u64, u32, u64, u64, u64);
+type SyncedOverlayKey = (Option<usize>, u64, u64, u32, u64, u64, u64);
+
 /// Persistent drag/amend session + O(1) per-frame caches stored inside [`EditorApp`] so:
 /// - idle frames and typing frames on 200k-line scripts perform **zero** `EventsSection::get_event`
 ///   scans and **zero** heap allocations;
@@ -25,15 +28,16 @@ pub struct VisualDragSession {
     multi_committed: bool,
     tag_scratch: String,
     text_scratch: String,
+    persp_scratch: String,
     /// Cached `ScriptCoords` keyed by `(non_text_rev, video_w_bits, video_h_bits, aspect_bits)`.
     cached_coords: Option<(u64, u64, u64, u64, ScriptCoords)>,
     /// Cached active `AssEvent` metadata keyed by `(active_idx, non_text_rev)` so text-only
     /// revisions and single-line drags never scan `EventsSection::get_event`.
     cached_active_event: Option<(usize, u64, AssEvent)>,
-    /// Fast-path key `(active, doc_revision, video_frame, aspect_bits)` for idle frames.
-    last_fast_key: Option<(Option<usize>, u64, u32, u64)>,
-    /// Semantic overlay sync key `(active, non_text_rev, override_hash, video_frame, aspect_bits)`.
-    last_synced_key: Option<(Option<usize>, u64, u64, u32, u64)>,
+    /// Fast-path key `(active, doc_revision, video_frame, aspect_bits, play_res_x_bits, play_res_y_bits)` for idle frames.
+    last_fast_key: Option<FastOverlayKey>,
+    /// Semantic overlay sync key `(active, non_text_rev, override_hash, video_frame, aspect_bits, play_res_x_bits, play_res_y_bits)`.
+    last_synced_key: Option<SyncedOverlayKey>,
     /// Tracks whether `revision()` advanced via `amend_text` since `cached_active_event` was loaded.
     cached_rev_at_load: u64,
 }
@@ -46,12 +50,31 @@ impl Default for VisualDragSession {
             multi_committed: false,
             tag_scratch: String::with_capacity(128),
             text_scratch: String::with_capacity(8192),
+            persp_scratch: String::with_capacity(256),
             cached_coords: None,
             cached_active_event: None,
             last_fast_key: None,
             last_synced_key: None,
             cached_rev_at_load: 0,
         }
+    }
+}
+
+impl VisualDragSession {
+    /// Invalidates all cached `PlayRes`/event/overlay state and aborts any in-progress drag
+    /// session (must be called whenever the active script is replaced).
+    pub fn invalidate(&mut self) {
+        self.active_drag = false;
+        self.multi_committed = false;
+        self.baselines.clear();
+        self.cached_coords = None;
+        self.cached_active_event = None;
+        self.last_fast_key = None;
+        self.last_synced_key = None;
+        self.cached_rev_at_load = 0;
+        self.tag_scratch.clear();
+        self.text_scratch.clear();
+        self.persp_scratch.clear();
     }
 }
 
@@ -130,18 +153,6 @@ pub fn current_script_coords_cached(app: &mut EditorApp) -> ScriptCoords {
     coords
 }
 
-/// Computes the current [`ScriptCoords`] from the script's `PlayResX`/`PlayResY` and video
-/// display aspect ratio (handling both `PlayRes` mismatch and anamorphic DAR).
-#[must_use]
-pub fn current_script_coords(app: &EditorApp) -> ScriptCoords {
-    ScriptCoords::from_script(
-        app.shell.doc.script(),
-        app.shell.video.display.video_w,
-        app.shell.video.display.video_h,
-        app.shell.video.display.effective_aspect(),
-    )
-}
-
 /// Cheap FNV-1a 64-bit hash over all `{...}` override blocks in `text` (`O(line_len)`, 0 alloc).
 #[inline]
 fn hash_override_blocks(text: &str) -> u64 {
@@ -190,8 +201,8 @@ fn ensure_cached_active_event(app: &mut EditorApp, idx: usize, non_text_rev: u64
 /// Syncs active line visual tags (evaluated frame-accurately at the current video frame) into
 /// `app.shell.video` before `AppShell::show_with_providers`.
 ///
-/// Keyed on `(active_line, non_text_revision, hash_override_blocks(active_text), video_frame, aspect)`
-/// with a fast-path check on `(active_line, revision, video_frame, aspect)` so typing outside
+/// Keyed on `(active_line, non_text_revision, hash_override_blocks(active_text), video_frame, aspect, play_res)`
+/// with a fast-path check on `(active_line, revision, video_frame, aspect, play_res)` so typing outside
 /// override blocks on a 200k-line script does **zero** `EventsSection::get_event` scans,
 /// **zero** tag parsing, and **zero** heap allocations.
 #[allow(clippy::too_many_lines)]
@@ -212,9 +223,17 @@ pub fn sync_video_overlay_from_doc(app: &mut EditorApp) {
         .as_ref()
         .map_or((0, 0), |pb| (pb.current_frame(), pb.current_time_ms()));
     let aspect_bits = coords.display_aspect.to_bits();
+    let play_res_bits = (coords.play_res_x.to_bits(), coords.play_res_y.to_bits());
 
     // O(1) idle-frame fast path: nothing changed since last sync.
-    let fast_key = (active, rev, frame, aspect_bits);
+    let fast_key = (
+        active,
+        rev,
+        frame,
+        aspect_bits,
+        play_res_bits.0,
+        play_res_bits.1,
+    );
     if app.visual_drag.last_fast_key == Some(fast_key) {
         return;
     }
@@ -259,6 +278,8 @@ pub fn sync_video_overlay_from_doc(app: &mut EditorApp) {
         active_text_hash,
         frame,
         aspect_bits,
+        play_res_bits.0,
+        play_res_bits.1,
     );
     app.visual_drag.last_fast_key = Some(fast_key);
     if app.visual_drag.last_synced_key == Some(sync_key) {
@@ -540,7 +561,9 @@ fn collect_target_baselines(app: &EditorApp, out: &mut Vec<(usize, String)>) -> 
 }
 
 fn begin_drag_session(app: &mut EditorApp) {
-    let _ = app.shell.doc.flush_amend();
+    if let Err(err) = app.shell.doc.flush_amend() {
+        app.notify_error(format!("Visual edit flush failed: {err}"));
+    }
     let non_text_rev = app.shell.doc.non_text_revision();
     if let Some(active) = app.shell.doc.active_line() {
         let _ = ensure_cached_active_event(app, active, non_text_rev);
@@ -556,8 +579,10 @@ fn end_drag_session(app: &mut EditorApp) {
     if !app.visual_drag.active_drag {
         return;
     }
-    if app.visual_drag.baselines.len() <= 1 {
-        let _ = app.shell.doc.flush_amend();
+    if app.visual_drag.baselines.len() <= 1
+        && let Err(err) = app.shell.doc.flush_amend()
+    {
+        app.notify_error(format!("Visual edit flush failed: {err}"));
     }
     app.visual_drag.active_drag = false;
     app.visual_drag.multi_committed = false;
@@ -574,7 +599,10 @@ fn commit_discrete_op(
     time_ms: i64,
     op: &VisualEditOp,
 ) {
-    let _ = app.shell.doc.flush_amend();
+    if let Err(err) = app.shell.doc.flush_amend() {
+        app.notify_error(format!("Visual edit flush failed: {err}"));
+        return;
+    }
     let mut baselines = Vec::new();
     let Some(active) = collect_target_baselines(app, &mut baselines) else {
         return;
@@ -587,7 +615,10 @@ fn commit_discrete_op(
         time_ms,
         op,
     ) {
-        let _ = app.commit_and_sync(desc, cmd, CommitType::TEXT);
+        if let Err(err) = app.commit_and_sync(desc, cmd, CommitType::TEXT) {
+            app.notify_error(format!("Visual edit failed: {err}"));
+            return;
+        }
         app.visual_drag.last_fast_key = None;
         app.visual_drag.last_synced_key = None;
     }
@@ -623,10 +654,14 @@ fn apply_live_drag_op(
             &mut app.visual_drag.tag_scratch,
             &mut app.visual_drag.text_scratch,
         );
-        let _ = app
+        if let Err(err) = app
             .shell
             .doc
-            .amend_text(idx, desc, &app.visual_drag.text_scratch);
+            .amend_text(idx, desc, &app.visual_drag.text_scratch)
+        {
+            app.notify_error(format!("Visual edit failed: {err}"));
+            return;
+        }
         app.shell
             .editbox
             .text_buf
@@ -636,7 +671,10 @@ fn apply_live_drag_op(
 
     if app.visual_drag.baselines.len() > 1 {
         if app.visual_drag.multi_committed {
-            let _ = app.shell.doc.undo();
+            if let Err(err) = app.shell.doc.undo() {
+                app.notify_error(format!("Visual edit undo failed: {err}"));
+                return;
+            }
             app.visual_drag.multi_committed = false;
         }
         if let Some(cmd) = build_visual_edit_command(
@@ -646,9 +684,18 @@ fn apply_live_drag_op(
             coords,
             time_ms,
             op,
-        ) && app.shell.doc.commit(desc, cmd, CommitType::TEXT).is_ok()
-        {
-            app.visual_drag.multi_committed = true;
+        ) {
+            match app.shell.doc.commit(desc, cmd, CommitType::TEXT) {
+                Ok(_) => {
+                    app.visual_drag.multi_committed = true;
+                    app.sync_ui_from_doc();
+                }
+                Err(err) => {
+                    app.notify_error(format!("Visual edit failed: {err}"));
+                    app.sync_ui_from_doc();
+                }
+            }
+        } else {
             app.sync_ui_from_doc();
         }
     }
@@ -688,10 +735,18 @@ fn apply_live_vector_clip(
             rel_window,
             &mut app.visual_drag.text_scratch,
         );
-        let _ = app
+        if let Err(err) = app
             .shell
             .doc
-            .amend_text(idx, desc, &app.visual_drag.text_scratch);
+            .amend_text(idx, desc, &app.visual_drag.text_scratch)
+        {
+            app.notify_error(format!("Visual vector clip failed: {err}"));
+            return;
+        }
+        app.shell
+            .editbox
+            .text_buf
+            .clone_from(&app.visual_drag.text_scratch);
         return;
     }
 
@@ -706,33 +761,53 @@ fn apply_live_vector_clip(
 }
 
 fn apply_live_perspective(app: &mut EditorApp, tags: &edit_ops::visual::PerspectiveTags) {
+    if !app.visual_drag.active_drag {
+        begin_drag_session(app);
+    }
     let Some(active) = app.shell.doc.active_line() else {
         return;
     };
-    let base = app
+    let base_idx = app
         .visual_drag
         .baselines
         .iter()
-        .find(|(idx, _)| *idx == active)
-        .map(|(_, s)| s.clone())
-        .or_else(|| {
-            app.shell
-                .doc
-                .effective_event_text(active)
-                .map(str::to_owned)
-        })
-        .unwrap_or_default();
-    let mut scratch = String::with_capacity(base.len() + 128);
-    apply_perspective_tags_into(
-        &base,
-        tags,
-        &mut app.visual_drag.tag_scratch,
-        &mut scratch,
-        &mut app.visual_drag.text_scratch,
-    );
-    let updated = app.visual_drag.text_scratch.clone();
-    let _ = app
-        .shell
-        .doc
-        .amend_text(active, "visual perspective", &updated);
+        .position(|(idx, _)| *idx == active);
+    if let Some(pos) = base_idx {
+        let base_ref = &app.visual_drag.baselines[pos].1;
+        apply_perspective_tags_into(
+            base_ref,
+            tags,
+            &mut app.visual_drag.tag_scratch,
+            &mut app.visual_drag.persp_scratch,
+            &mut app.visual_drag.text_scratch,
+        );
+    } else {
+        let Some(base) = app
+            .shell
+            .doc
+            .effective_event_text(active)
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        apply_perspective_tags_into(
+            &base,
+            tags,
+            &mut app.visual_drag.tag_scratch,
+            &mut app.visual_drag.persp_scratch,
+            &mut app.visual_drag.text_scratch,
+        );
+    }
+    if let Err(err) =
+        app.shell
+            .doc
+            .amend_text(active, "visual perspective", &app.visual_drag.text_scratch)
+    {
+        app.notify_error(format!("Visual perspective failed: {err}"));
+        return;
+    }
+    app.shell
+        .editbox
+        .text_buf
+        .clone_from(&app.visual_drag.text_scratch);
 }

@@ -1,7 +1,8 @@
 //! Fast-path zero-validation byte-level helpers on [`AssEvent`] for hot cross-crate loops
-//! (style counting, quick select, select lines, style sort, rename propagation, diagnostics).
+//! (style counting, quick select, select lines, style sort, rename propagation, diagnostics,
+//! and zero-alloc `&str` field setters).
 
-use crate::model::{AssEvent, SmallStr};
+use crate::model::{AssEvent, CLEAN_CSV_FIELDS, CLEAN_TEXT_NO_CRLF, SmallStr};
 
 #[inline]
 fn small_str_bytes(s: &SmallStr) -> &[u8] {
@@ -34,6 +35,41 @@ fn strip_star_bytes(mut b: &[u8]) -> &[u8] {
 }
 
 impl AssEvent {
+    /// Sets `style` directly from `&str` without allocating an intermediate `String` for short
+    /// inline style names (<= 22 UTF-8 bytes).
+    #[inline]
+    pub fn set_style_str(&mut self, value: &str) {
+        self.style = SmallStr::from_str_slice(value);
+        self.clean_flags &= !CLEAN_CSV_FIELDS;
+        self.raw_line = None;
+    }
+
+    /// Sets `name` (Actor) directly from `&str` without allocating an intermediate `String` for
+    /// short inline names (<= 22 UTF-8 bytes).
+    #[inline]
+    pub fn set_name_str(&mut self, value: &str) {
+        self.name = SmallStr::from_str_slice(value);
+        self.clean_flags &= !CLEAN_CSV_FIELDS;
+        self.raw_line = None;
+    }
+
+    /// Sets `effect` directly from `&str` without allocating an intermediate `String` for short
+    /// inline effects (<= 22 UTF-8 bytes).
+    #[inline]
+    pub fn set_effect_str(&mut self, value: &str) {
+        self.effect = SmallStr::from_str_slice(value);
+        self.clean_flags &= !CLEAN_CSV_FIELDS;
+        self.raw_line = None;
+    }
+
+    /// Sets `text` directly from `&str`, reusing the existing `String` capacity when possible.
+    #[inline]
+    pub fn set_text_str(&mut self, value: &str) {
+        value.clone_into(&mut self.text);
+        self.clean_flags &= !CLEAN_TEXT_NO_CRLF;
+        self.raw_line = None;
+    }
+
     /// Returns the raw UTF-8 bytes of `style` without re-validating UTF-8 on inline `SmallStr`.
     #[inline]
     #[must_use]

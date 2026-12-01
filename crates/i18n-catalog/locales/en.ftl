@@ -306,3 +306,9 @@ update-error = Unable to check updates: { $error }
 update-up-to-date = You are running the latest version.
 update-available = New version available: { $version }
 update-open-release = Open GitHub Release
+# Crash Recovery dialog details
+recovery-no-diff = (No differences from disk)
+recovery-warning-prefix = Warning
+recovery-empty = No recoverable autosaves found.
+recovery-lines-label = lines
+recovery-unknown-time = unknown time

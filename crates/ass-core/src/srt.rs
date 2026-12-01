@@ -225,6 +225,7 @@ fn srt_html_to_ass(input: &str) -> String {
             "/s" => out.push_str(r"{\s0}"),
             "br" | "br/" | "br /" => out.push_str(r"\N"),
             "/font" => {
+                // Match Aegisub: ignore unmatched `</font>` when the font stack is empty.
                 if let Some(popped) = font_stack.pop() {
                     let mut tags = String::new();
                     if popped.color.is_some() {
@@ -254,13 +255,16 @@ fn srt_html_to_ass(input: &str) -> String {
                     if !tags.is_empty() {
                         let _ = write!(out, "{{{tags}}}");
                     }
-                } else {
-                    out.push_str(r"{\c}");
                 }
             }
-            _ if lower.starts_with("font ") || lower == "font" => {
+            _ if lower == "font"
+                || (lower.starts_with("font")
+                    && lower.as_bytes().get(4).is_some_and(u8::is_ascii_whitespace)) =>
+            {
                 let color = extract_font_color_bgr(tag_content);
-                let face = extract_html_attr(tag_content, "face").map(str::to_owned);
+                let face = extract_html_attr(tag_content, "face")
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
                 let size = extract_html_attr(tag_content, "size")
                     .map(str::trim)
                     .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
@@ -292,30 +296,68 @@ fn srt_html_to_ass(input: &str) -> String {
     out
 }
 
+/// Parses HTML attributes from `tag_content` (e.g. `font color="#F00" face="Arial"`), skipping
+/// quoted attribute values so `attr=` inside another attribute's value is never matched.
 fn extract_html_attr<'a>(tag_content: &'a str, attr: &str) -> Option<&'a str> {
-    let lower = tag_content.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let attr_len = attr.len();
-    let mut search_from = 0usize;
-    let idx = loop {
-        let rel = lower[search_from..].find(attr)?;
-        let pos = search_from + rel;
-        let preceded_by_ws = pos == 0 || bytes[pos - 1].is_ascii_whitespace();
-        let followed_by_eq = tag_content[pos + attr_len..].trim_start().starts_with('=');
-        if preceded_by_ws && followed_by_eq {
-            break pos;
-        }
-        search_from = pos + attr_len;
-    };
-    let after = tag_content[idx + attr_len..].trim_start();
-    let after_eq = after.strip_prefix('=')?.trim_start();
-    if let Some(quoted) = after_eq.strip_prefix('"') {
-        quoted.split('"').next()
-    } else if let Some(quoted) = after_eq.strip_prefix('\'') {
-        quoted.split('\'').next()
-    } else {
-        after_eq.split_whitespace().next()
+    let bytes = tag_content.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    // Skip tag name (e.g. "font").
+    while i < len && !bytes[i].is_ascii_whitespace() {
+        i += 1;
     }
+
+    while i < len {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let name_start = i;
+        while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' {
+            i += 1;
+        }
+        let name = &tag_content[name_start..i];
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1; // consume '='
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let val = if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            i += 1;
+            let val_start = i;
+            while i < len && bytes[i] != quote {
+                i += 1;
+            }
+            let v = &tag_content[val_start..i];
+            if i < len {
+                i += 1; // consume closing quote
+            }
+            v
+        } else {
+            let val_start = i;
+            while i < len && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            &tag_content[val_start..i]
+        };
+
+        if name.eq_ignore_ascii_case(attr) {
+            return Some(val);
+        }
+    }
+    None
 }
 
 fn extract_font_color_bgr(tag_content: &str) -> Option<String> {
@@ -544,5 +586,42 @@ mod tests {
         // Empty SRT emits explicit warning.
         let empty = parse_srt("   \n\n");
         assert_eq!(empty.warnings.len(), 1);
+    }
+
+    #[test]
+    fn font_attr_ignores_quoted_matches_handles_tabs_and_unmatched_close_font() {
+        // Quoted attribute containing `color=red` must not shadow the real `color` attribute.
+        let srt = "1\n00:00:01,000 --> 00:00:02,000\n<font face=\"My color=red Font\" color=\"#00FF00\">A</font>\n";
+        let text = parse_srt(srt)
+            .value
+            .events()
+            .next()
+            .unwrap()
+            .text()
+            .to_owned();
+        assert_eq!(text, r"{\c&H00FF00&\fnMy color=red Font}A{\c\fn}");
+
+        // Tab whitespace after `<font` must be recognized.
+        let srt_tab =
+            "1\n00:00:01,000 --> 00:00:02,000\n<font\tcolor=\"#FF0000\" size=\"20\">Tab</font>\n";
+        let text_tab = parse_srt(srt_tab)
+            .value
+            .events()
+            .next()
+            .unwrap()
+            .text()
+            .to_owned();
+        assert_eq!(text_tab, r"{\c&H0000FF&\fs20}Tab{\c\fs}");
+
+        // Unmatched `</font>` must be ignored (matching Aegisub), never emitting `{\c}`.
+        let srt_unmatched = "1\n00:00:01,000 --> 00:00:02,000\nPlain</font> text</font>\n";
+        let text_unmatched = parse_srt(srt_unmatched)
+            .value
+            .events()
+            .next()
+            .unwrap()
+            .text()
+            .to_owned();
+        assert_eq!(text_unmatched, "Plain text");
     }
 }

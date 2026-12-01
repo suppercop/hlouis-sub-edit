@@ -102,8 +102,58 @@ pub struct DisplayFrame<'a> {
 }
 
 #[allow(clippy::cast_possible_truncation)]
-fn duration_ms_to_ns(ms: f64) -> i64 {
-    (ms * 1_000_000.0).round() as i64
+pub(crate) fn duration_ms_to_ns(ms: f64) -> i64 {
+    if !ms.is_finite() || ms <= 0.0 {
+        return 0;
+    }
+    let ns = (ms * 1_000_000.0).round();
+    if !ns.is_finite() || ns <= 0.0 {
+        0
+    } else {
+        ns.min(i64::MAX as f64) as i64
+    }
+}
+
+pub(crate) fn compute_bestsource_duration_ms(
+    first_ms: i64,
+    last_ms: i64,
+    duration: i64,
+    tb_num_ms: i64,
+    tb_den: i64,
+    fps: f64,
+) -> f64 {
+    if duration > 0 && tb_num_ms > 0 && tb_den > 0 {
+        let dur = first_ms as f64 + (duration as f64 * tb_num_ms as f64 / tb_den as f64);
+        if dur.is_finite() && dur > 0.0 {
+            return dur;
+        }
+    }
+    let safe_fps = if fps.is_finite() && fps > 0.0 {
+        fps.max(1.0)
+    } else {
+        23.976
+    };
+    last_ms as f64 + 1000.0 / safe_fps
+}
+
+pub(crate) fn compute_planar_layout(
+    plane_dims: [(u32, u32); 3],
+    bytes_per_sample: usize,
+) -> Result<([usize; 3], [usize; 3]), MediaError> {
+    let mut strides = [0usize; 3];
+    let mut min_lens = [0usize; 3];
+    for i in 0..3 {
+        let (w, h) = plane_dims[i];
+        let stride = (w as usize)
+            .checked_mul(bytes_per_sample)
+            .ok_or(MediaError::InvalidMetadata)?;
+        let min_len = stride
+            .checked_mul(h as usize)
+            .ok_or(MediaError::InvalidMetadata)?;
+        strides[i] = stride;
+        min_lens[i] = min_len;
+    }
+    Ok((strides, min_lens))
 }
 
 impl BestSourceProvider {
@@ -230,11 +280,9 @@ impl BestSourceProvider {
             23.976
         };
         let first = frame_pts_ms.first().copied().unwrap_or(0);
-        let duration_ms = if p.duration > 0 && tb_den > 0 {
-            first as f64 + (p.duration as f64 * tb_num as f64 / tb_den as f64)
-        } else {
-            frame_pts_ms.last().copied().unwrap_or(0) as f64 + 1000.0 / fps.max(1.0)
-        };
+        let last = frame_pts_ms.last().copied().unwrap_or(0);
+        let duration_ms =
+            compute_bestsource_duration_ms(first, last, p.duration, tb_num, tb_den, fps);
         let pts_first = pts[0];
         let planar = planar_format(&p, width, height);
         let time_map_keyframes = keyframes.clone();
@@ -256,7 +304,11 @@ impl BestSourceProvider {
             time_map: keyframes::FrameTimeMap {
                 pts_ns,
                 keyframes: time_map_keyframes,
-                duration_ns: if p.duration > 0 && pts_first != i64::MIN {
+                duration_ns: if p.duration > 0
+                    && p.time_base_num > 0
+                    && p.time_base_den > 0
+                    && pts_first != i64::MIN
+                {
                     crate::timestamp_ns(
                         pts_first.saturating_add(p.duration),
                         p.time_base_num,
@@ -298,11 +350,10 @@ impl BestSourceProvider {
         out: &mut PlanarFrame,
     ) -> Result<(), MediaError> {
         self.check_range(frame_index)?;
-        let mut min_lens = [0usize; 3];
+        let (strides, min_lens) =
+            compute_planar_layout(self.planar.plane_dims, self.planar.bytes_per_sample)?;
+        out.strides = strides;
         for i in 0..3 {
-            let (w, h) = self.planar.plane_dims[i];
-            out.strides[i] = w as usize * self.planar.bytes_per_sample;
-            min_lens[i] = out.strides[i] * h as usize;
             out.planes[i].resize(min_lens[i].max(1), 0);
         }
         let [a, b, c] = &mut out.planes;
@@ -510,4 +561,42 @@ impl AudioProvider for BestSourceAudio {
 /// Media type of every stream in `path` (`0` video, `1` audio, `3` subtitle, ... as in `FFmpeg`).
 pub fn track_types(path: &Path) -> Result<Vec<i32>, MediaError> {
     raw::track_types(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duration_ms_to_ns_handles_non_finite_negative_and_overflow() {
+        assert_eq!(duration_ms_to_ns(f64::NAN), 0);
+        assert_eq!(duration_ms_to_ns(f64::INFINITY), 0);
+        assert_eq!(duration_ms_to_ns(f64::NEG_INFINITY), 0);
+        assert_eq!(duration_ms_to_ns(-5.0), 0);
+        assert_eq!(duration_ms_to_ns(0.0), 0);
+        assert_eq!(duration_ms_to_ns(12.5), 12_500_000);
+        assert_eq!(duration_ms_to_ns(1e30), i64::MAX);
+    }
+
+    #[test]
+    fn bestsource_duration_rejects_non_positive_time_base_num() {
+        // Non-positive time_base_num falls back to last_ms + 1 frame duration.
+        let dur = compute_bestsource_duration_ms(0, 1000, 5000, 0, 1000, 25.0);
+        assert!((dur - 1040.0).abs() < 1e-6);
+        let dur_neg = compute_bestsource_duration_ms(0, 1000, 5000, -1000, 1000, 25.0);
+        assert!((dur_neg - 1040.0).abs() < 1e-6);
+        let dur_ok = compute_bestsource_duration_ms(100, 1000, 5000, 1000, 1000, 25.0);
+        assert!((dur_ok - 5100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn planar_layout_rejects_overflow() {
+        let ok = compute_planar_layout([(1920, 1080), (960, 540), (960, 540)], 2).unwrap();
+        assert_eq!(ok.0, [3840, 1920, 1920]);
+        assert_eq!(ok.1, [3840 * 1080, 1920 * 540, 1920 * 540]);
+        assert!(matches!(
+            compute_planar_layout([(u32::MAX, u32::MAX), (0, 0), (0, 0)], usize::MAX),
+            Err(MediaError::InvalidMetadata)
+        ));
+    }
 }

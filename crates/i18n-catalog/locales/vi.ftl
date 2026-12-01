@@ -306,3 +306,9 @@ update-error = Không thể kiểm tra cập nhật: { $error }
 update-up-to-date = Bạn đang sử dụng phiên bản mới nhất.
 update-available = Có phiên bản mới: { $version }
 update-open-release = Mở trang phát hành GitHub
+# Crash Recovery dialog details
+recovery-no-diff = (Không có khác biệt so với tệp trên đĩa)
+recovery-warning-prefix = Cảnh báo
+recovery-empty = Không tìm thấy tệp tự động lưu nào để khôi phục.
+recovery-lines-label = dòng
+recovery-unknown-time = thời gian không xác định

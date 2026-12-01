@@ -13,9 +13,17 @@ on:
   workflow_dispatch:
     inputs:
       calibrate_ceilings:
-        description: "Run all workspace Criterion benches 3 times to calibrate CI ceilings"
+        description: "Run Criterion benches on several runners to calibrate CI ceilings"
         type: boolean
         default: false
+      calibrate_packages:
+        description: "Cargo package selection for calibration, e.g. '-p autosave' (default: whole workspace)"
+        type: string
+        default: "--workspace"
+      calibrate_runs:
+        description: "Calibration runs as a JSON list, one runner each, e.g. [1,2,3,4,5]"
+        type: string
+        default: "[1,2,3]"
 
 concurrency:
   group: ci-${{ github.event.pull_request.number || github.ref }}
@@ -220,19 +228,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        run: [1, 2, 3]
+        run: ${{ fromJSON(inputs.calibrate_runs || '[1,2,3]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup-rust-native
         with:
           cache-prefix: bench
-      - name: Run full workspace Criterion benches (calibration run ${{ matrix.run }})
+      - name: Run Criterion benches (calibration run ${{ matrix.run }})
         shell: pwsh
+        env:
+          CAL_PACKAGES: ${{ inputs.calibrate_packages || '--workspace' }}
         run: |
           if (Test-Path target/criterion) {
               Remove-Item -Recurse -Force target/criterion
           }
-          cargo bench --workspace --bench '*' -- --save-baseline cal
+          $pkgs = $env:CAL_PACKAGES -split '\s+' | Where-Object { $_ }
+          cargo bench @pkgs --bench '*' -- --save-baseline cal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./scripts/compare-benches.ps1 `
               -CurrentBaseline cal `

@@ -17,10 +17,11 @@ impl EditorApp {
     /// Checks for an existing Aegisub 3.5.1 config directory (using `override_dir` if provided,
     /// otherwise `%APPDATA%\Aegisub` / `~/.aegisub`) and opens the ask-before-importing prompt.
     pub fn check_first_run_aegisub_import(&mut self, override_dir: Option<&Path>) -> bool {
-        let found = override_dir
-            .map(Path::to_path_buf)
-            .filter(|d| d.join("config.json").is_file() || d.join("hotkey.json").is_file())
-            .or_else(detect_aegisub_config_dir);
+        let found = match override_dir {
+            Some(dir) => (dir.join("config.json").is_file() || dir.join("hotkey.json").is_file())
+                .then(|| dir.to_path_buf()),
+            None => detect_aegisub_config_dir(),
+        };
         if let Some(dir) = found {
             self.first_run_import.detected_dir = Some(dir);
             self.first_run_import.prompt_open = true;
@@ -49,6 +50,8 @@ impl EditorApp {
         self.shell.grid.model.columns.layer = self.shell.settings.interface.show_col_layer;
         self.shell.audio.spectrum_mode = self.shell.settings.audio.spectrum;
         self.shell.audio.auto_commit = self.shell.settings.audio.auto_commit;
+        // Ensure debounced UI-state persistence writes the newly imported settings.
+        self.ui_state_persist.mark_dirty_for_persist();
 
         self.first_run_import.prompt_open = false;
         self.first_run_import.last_report = Some(report.clone());
