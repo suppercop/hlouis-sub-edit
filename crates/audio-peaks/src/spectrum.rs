@@ -100,7 +100,7 @@ fn fast_power_db(p: f32) -> f32 {
     (exp as f32 + log2_m) * (10.0 * std::f32::consts::LOG10_2)
 }
 
-/// Incremental Hann-windowed STFT builder producing `u8`-quantized spectrum columns.
+/// Incremental Hann-windowed STFT spectrogram builder producing `u8`-quantized spectrum columns.
 pub struct SpectrumBuilder {
     config: SpectrumConfig,
     bins_per_col: usize,
@@ -207,10 +207,6 @@ impl SpectrumBuilder {
             let bridge_frames = (n - 1).min(frames);
             self.append_i16_to_carry(&samples[..bridge_frames * ch], ch, scale);
             self.process_carry();
-            // `process_carry` left `self.carry.len() < n` starting at some offset in the bridge.
-            // Number of frames already consumed from `samples` = (carry_len + bridge_frames - self.carry.len())?
-            // Simpler: `consumed_total` from `carry + bridge` = `(carry_len + bridge_frames) - self.carry.len()`.
-            // Any frame index >= `consumed_from_samples` in `samples` has not been used as a window start yet.
             let total_fed = carry_len + bridge_frames;
             let consumed_total = total_fed - self.carry.len();
             let consumed_from_samples = consumed_total.saturating_sub(carry_len);
@@ -542,15 +538,21 @@ fn unpack_two_real_cols(
     out0[half] = quantize_power(zn.re * zn.re * norm_sq, min_db, db_scale);
     out1[half] = quantize_power(zn.im * zn.im * norm_sq, min_db, db_scale);
 
-    for k in 1..half {
-        let a = buf[k];
-        let b = buf[n - k];
+    let (head, tail) = buf.split_at(half + 1);
+    let forward = &head[1..half];
+    let backward = &tail[..half - 1];
+    for (((&a, &b), d0), d1) in forward
+        .iter()
+        .zip(backward.iter().rev())
+        .zip(out0[1..half].iter_mut())
+        .zip(out1[1..half].iter_mut())
+    {
         let re0 = a.re + b.re;
         let im0 = a.im - b.im;
         let re1 = a.re - b.re;
         let im1 = a.im + b.im;
-        out0[k] = quantize_power((re0 * re0 + im0 * im0) * quarter_norm_sq, min_db, db_scale);
-        out1[k] = quantize_power((re1 * re1 + im1 * im1) * quarter_norm_sq, min_db, db_scale);
+        *d0 = quantize_power((re0 * re0 + im0 * im0) * quarter_norm_sq, min_db, db_scale);
+        *d1 = quantize_power((re1 * re1 + im1 * im1) * quarter_norm_sq, min_db, db_scale);
     }
 }
 
@@ -576,9 +578,13 @@ fn run_serial_cols(
         let off1 = off0 + hop;
         let s0 = &carry[off0..off0 + n];
         let s1 = &carry[off1..off1 + n];
-        for i in 0..n {
-            let w = hann[i];
-            buf[i] = Complex::new(s0[i] * w, s1[i] * w);
+        for (((dst, &v0), &v1), &w) in buf
+            .iter_mut()
+            .zip(s0.iter())
+            .zip(s1.iter())
+            .zip(hann.iter())
+        {
+            *dst = Complex::new(v0 * w, v1 * w);
         }
         fft.process_with_scratch(buf, scratch);
         let base = p * 2 * bins;
@@ -628,19 +634,29 @@ fn run_direct_i16_cols(
         1 => {
             let s0 = &samples[off0..off0 + n];
             let s1 = &samples[off1..off1 + n];
-            for i in 0..n {
-                let w = hann[i] * scale;
-                buf[i] = Complex::new(f32::from(s0[i]) * w, f32::from(s1[i]) * w);
+            for (((dst, &v0), &v1), &h) in buf
+                .iter_mut()
+                .zip(s0.iter())
+                .zip(s1.iter())
+                .zip(hann.iter())
+            {
+                let w = h * scale;
+                *dst = Complex::new(f32::from(v0) * w, f32::from(v1) * w);
             }
         }
         2 => {
-            let s0 = &samples[off0 * 2..(off0 + n) * 2];
-            let s1 = &samples[off1 * 2..(off1 + n) * 2];
-            for i in 0..n {
-                let w = hann[i] * half_scale;
-                let a = (f32::from(s0[i * 2]) + f32::from(s0[i * 2 + 1])) * w;
-                let b = (f32::from(s1[i * 2]) + f32::from(s1[i * 2 + 1])) * w;
-                buf[i] = Complex::new(a, b);
+            let s0 = samples[off0 * 2..(off0 + n) * 2].as_chunks::<2>().0;
+            let s1 = samples[off1 * 2..(off1 + n) * 2].as_chunks::<2>().0;
+            for (((dst, p0), p1), &h) in buf
+                .iter_mut()
+                .zip(s0.iter())
+                .zip(s1.iter())
+                .zip(hann.iter())
+            {
+                let w = h * half_scale;
+                let a = (f32::from(p0[0]) + f32::from(p0[1])) * w;
+                let b = (f32::from(p1[0]) + f32::from(p1[1])) * w;
+                *dst = Complex::new(a, b);
             }
         }
         _ => {
@@ -672,15 +688,15 @@ fn run_direct_i16_cols(
         match ch {
             1 => {
                 let s = &samples[off..off + n];
-                for i in 0..n {
-                    buf[i] = Complex::new(f32::from(s[i]) * hann[i] * scale, 0.0);
+                for ((dst, &v), &h) in buf.iter_mut().zip(s.iter()).zip(hann.iter()) {
+                    *dst = Complex::new(f32::from(v) * h * scale, 0.0);
                 }
             }
             2 => {
-                let s = &samples[off * 2..(off + n) * 2];
-                for i in 0..n {
-                    let v = (f32::from(s[i * 2]) + f32::from(s[i * 2 + 1])) * half_scale;
-                    buf[i] = Complex::new(v * hann[i], 0.0);
+                let s = samples[off * 2..(off + n) * 2].as_chunks::<2>().0;
+                for ((dst, p), &h) in buf.iter_mut().zip(s.iter()).zip(hann.iter()) {
+                    let v = (f32::from(p[0]) + f32::from(p[1])) * half_scale;
+                    *dst = Complex::new(v * h, 0.0);
                 }
             }
             _ => {

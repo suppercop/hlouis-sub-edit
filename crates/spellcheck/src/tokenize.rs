@@ -17,6 +17,7 @@ pub struct WordToken<'a> {
 /// Calls `f(start, end)` for every byte range of plain dialogue text: everything outside `{...}`
 /// override blocks, vector drawing runs (`\p1`..`\p0`), and `\N` / `\n` / `\h` escapes.
 /// Zero heap allocations.
+#[inline]
 pub(crate) fn for_each_plain_segment(ass_text: &str, mut f: impl FnMut(usize, usize)) {
     let bytes = ass_text.as_bytes();
     let len = bytes.len();
@@ -86,19 +87,25 @@ pub(crate) fn for_each_ws_chunk<'a>(seg: &'a str, seg_s: usize, mut f: impl FnMu
     }
 }
 
+/// Streams all spell-checkable words from `ass_text` into `f` with zero heap allocations.
+#[inline]
+pub(crate) fn for_each_word<'a>(ass_text: &'a str, mut f: impl FnMut(WordToken<'a>)) {
+    for_each_plain_segment(ass_text, |seg_s, seg_e| {
+        let seg = &ass_text[seg_s..seg_e];
+        for_each_ws_chunk(seg, seg_s, |chunk_abs, chunk| {
+            if !is_url_or_email(chunk) {
+                for_each_word_in_chunk(ass_text, chunk_abs, chunk, &mut f);
+            }
+        });
+    });
+}
+
 /// Extracts all spell-checkable words from `ass_text`, skipping ASS tags, drawings, escapes,
 /// URLs, numbers, and short ALL-CAPS tokens.
 #[must_use]
 pub fn extract_words(ass_text: &str) -> Vec<WordToken<'_>> {
     let mut tokens = Vec::with_capacity(ass_text.len() / 8 + 4);
-    for_each_plain_segment(ass_text, |seg_s, seg_e| {
-        let seg = &ass_text[seg_s..seg_e];
-        for_each_ws_chunk(seg, seg_s, |chunk_abs, chunk| {
-            if !is_url_or_email(chunk) {
-                extract_words_from_chunk(ass_text, chunk_abs, chunk, &mut tokens);
-            }
-        });
-    });
+    for_each_word(ass_text, |tok| tokens.push(tok));
     tokens
 }
 
@@ -181,11 +188,12 @@ fn is_word_char(ch: char) -> bool {
         || matches!(ch, '\'' | '\u{2019}' | '-')
 }
 
-fn extract_words_from_chunk<'a>(
+#[inline]
+fn for_each_word_in_chunk<'a>(
     full: &'a str,
     chunk_abs: usize,
     chunk: &'a str,
-    out: &mut Vec<WordToken<'a>>,
+    f: &mut impl FnMut(WordToken<'a>),
 ) {
     let mut start: Option<usize> = None;
     for (rel, ch) in chunk.char_indices() {
@@ -194,19 +202,19 @@ fn extract_words_from_chunk<'a>(
                 start = Some(rel);
             }
         } else if let Some(s) = start.take() {
-            push_cleaned_token(full, chunk_abs + s, chunk_abs + rel, out);
+            emit_cleaned_token(full, chunk_abs + s, chunk_abs + rel, f);
         }
     }
     if let Some(s) = start {
-        push_cleaned_token(full, chunk_abs + s, chunk_abs + chunk.len(), out);
+        emit_cleaned_token(full, chunk_abs + s, chunk_abs + chunk.len(), f);
     }
 }
 
-fn push_cleaned_token<'a>(
+fn emit_cleaned_token<'a>(
     full: &'a str,
     mut start: usize,
     mut end: usize,
-    out: &mut Vec<WordToken<'a>>,
+    f: &mut impl FnMut(WordToken<'a>),
 ) {
     while start < end {
         let Some(ch) = full[start..end].chars().next() else {
@@ -235,7 +243,7 @@ fn push_cleaned_token<'a>(
     if should_ignore_word(word) {
         return;
     }
-    out.push(WordToken {
+    f(WordToken {
         start,
         end,
         text: word,

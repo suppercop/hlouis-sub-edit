@@ -4,8 +4,48 @@ use crate::nfc::to_nfc;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io;
 use std::path::Path;
+
+/// Fast non-cryptographic FxHash-style hasher for read-only dictionary stem lookups.
+#[derive(Default, Clone)]
+struct FastStemHasher(u64);
+
+impl Hasher for FastStemHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        let mut i = 0usize;
+        while i + 8 <= bytes.len() {
+            let chunk = u64::from_le_bytes([
+                bytes[i],
+                bytes[i + 1],
+                bytes[i + 2],
+                bytes[i + 3],
+                bytes[i + 4],
+                bytes[i + 5],
+                bytes[i + 6],
+                bytes[i + 7],
+            ]);
+            h = (h.rotate_left(5) ^ chunk).wrapping_mul(K);
+            i += 8;
+        }
+        while i < bytes.len() {
+            h = (h.rotate_left(5) ^ u64::from(bytes[i])).wrapping_mul(K);
+            i += 1;
+        }
+        self.0 = h;
+    }
+}
+
+type FastStemMap = HashMap<String, String, BuildHasherDefault<FastStemHasher>>;
 
 #[derive(Debug, Clone)]
 enum CondAtom {
@@ -26,7 +66,7 @@ struct AffixRule {
 /// Pure-Rust Hunspell dictionary loaded from `.aff` and `.dic` files or embedded strings.
 #[derive(Debug, Clone)]
 pub struct HunspellDict {
-    stems: HashMap<String, String>,
+    stems: FastStemMap,
     prefixes: Vec<AffixRule>,
     suffixes: Vec<AffixRule>,
     /// Indices into `suffixes` grouped by the last byte of `rule.add` for O(1) dispatch.
@@ -38,6 +78,7 @@ pub struct HunspellDict {
     /// Indices into `prefixes` whose `rule.add` is empty.
     empty_add_prefixes: Vec<usize>,
     iconv: Vec<(String, String)>,
+    iconv_all_non_ascii: bool,
     rep: Vec<(String, String)>,
     try_chars: Vec<char>,
     nosuggest_flag: Option<char>,
@@ -178,7 +219,10 @@ impl HunspellDict {
         } else {
             1024
         };
-        let mut stems = HashMap::with_capacity(cap);
+        let mut stems = FastStemMap::with_capacity_and_hasher(
+            cap,
+            BuildHasherDefault::<FastStemHasher>::default(),
+        );
         for raw_line in lines {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -205,6 +249,8 @@ impl HunspellDict {
                 .or_insert_with(|| flags.to_owned());
         }
 
+        let iconv_all_non_ascii = iconv.iter().all(|(from, _)| !from.is_ascii());
+
         Self {
             stems,
             prefixes,
@@ -214,6 +260,7 @@ impl HunspellDict {
             prefixes_by_first_byte,
             empty_add_prefixes,
             iconv,
+            iconv_all_non_ascii,
             rep,
             try_chars,
             nosuggest_flag,
@@ -239,12 +286,19 @@ impl HunspellDict {
 
     /// Normalizes `word` to NFC and applies `ICONV` rules with zero allocations on the common
     /// already-normalized path.
+    #[inline]
     fn normalize<'a>(&self, word: &'a str) -> Cow<'a, str> {
+        if word.is_ascii() && self.iconv_all_non_ascii {
+            return Cow::Borrowed(word);
+        }
         let mut s = to_nfc(word);
         if self.iconv.is_empty() {
             return s;
         }
         let is_ascii = s.is_ascii();
+        if is_ascii && self.iconv_all_non_ascii {
+            return s;
+        }
         for (from, to) in &self.iconv {
             if is_ascii && !from.is_ascii() {
                 continue;
@@ -266,6 +320,33 @@ impl HunspellDict {
         let norm = self.normalize(word);
         if self.check_exact_case(&norm) {
             return true;
+        }
+        if norm.is_ascii() {
+            let bytes = norm.as_bytes();
+            if !bytes.iter().any(u8::is_ascii_uppercase) {
+                return false;
+            }
+            if bytes.len() <= 64 {
+                let mut buf = [0u8; 64];
+                let n = bytes.len();
+                buf[..n].copy_from_slice(bytes);
+                buf[..n].make_ascii_lowercase();
+                if let Ok(lower) = std::str::from_utf8(&buf[..n])
+                    && self.check_exact_case(lower)
+                {
+                    return true;
+                }
+                if is_all_upper_ascii(bytes) && n > 1 {
+                    buf[0] = buf[0].to_ascii_uppercase();
+                    if let Ok(titled) = std::str::from_utf8(&buf[..n])
+                        && titled != norm.as_ref()
+                        && self.check_exact_case(titled)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
         }
         let has_upper = norm.chars().any(char::is_uppercase);
         if !has_upper {
@@ -342,35 +423,23 @@ impl HunspellDict {
         let Some(base) = word.strip_suffix(sfx.add.as_str()) else {
             return false;
         };
-        let total = base.len() + sfx.strip.len();
-        if total <= 64 {
-            let mut stack = [0u8; 64];
-            stack[..base.len()].copy_from_slice(base.as_bytes());
-            stack[base.len()..total].copy_from_slice(sfx.strip.as_bytes());
-            if let Ok(stem) = std::str::from_utf8(&stack[..total]) {
-                if !matches_suffix_cond(stem, &sfx.cond) {
-                    return false;
-                }
-                if self.is_valid_stem(stem, Some(sfx.flag)) {
-                    return true;
-                }
-                return sfx.cross_product
-                    && !self.prefixes.is_empty()
-                    && self.check_cross_prefixes(stem, sfx.flag, base_buf);
-            }
-        }
-        stem_buf.clear();
-        stem_buf.push_str(base);
-        stem_buf.push_str(&sfx.strip);
-        if !matches_suffix_cond(stem_buf, &sfx.cond) {
+        let stem: &str = if sfx.strip.is_empty() {
+            base
+        } else {
+            stem_buf.clear();
+            stem_buf.push_str(base);
+            stem_buf.push_str(&sfx.strip);
+            stem_buf.as_str()
+        };
+        if !matches_suffix_cond(stem, &sfx.cond) {
             return false;
         }
-        if self.is_valid_stem(stem_buf, Some(sfx.flag)) {
+        if self.is_valid_stem(stem, Some(sfx.flag)) {
             return true;
         }
         sfx.cross_product
             && !self.prefixes.is_empty()
-            && self.check_cross_prefixes(stem_buf, sfx.flag, base_buf)
+            && self.check_cross_prefixes(stem, sfx.flag, base_buf)
     }
 
     #[inline]
@@ -378,20 +447,15 @@ impl HunspellDict {
         let Some(base) = word.strip_prefix(pfx.add.as_str()) else {
             return false;
         };
-        let total = pfx.strip.len() + base.len();
-        if total <= 64 {
-            let mut stack = [0u8; 64];
-            stack[..pfx.strip.len()].copy_from_slice(pfx.strip.as_bytes());
-            stack[pfx.strip.len()..total].copy_from_slice(base.as_bytes());
-            if let Ok(stem) = std::str::from_utf8(&stack[..total]) {
-                return matches_prefix_cond(stem, &pfx.cond)
-                    && self.is_valid_stem(stem, Some(pfx.flag));
-            }
-        }
-        stem_buf.clear();
-        stem_buf.push_str(&pfx.strip);
-        stem_buf.push_str(base);
-        matches_prefix_cond(stem_buf, &pfx.cond) && self.is_valid_stem(stem_buf, Some(pfx.flag))
+        let stem: &str = if pfx.strip.is_empty() {
+            base
+        } else {
+            stem_buf.clear();
+            stem_buf.push_str(&pfx.strip);
+            stem_buf.push_str(base);
+            stem_buf.as_str()
+        };
+        matches_prefix_cond(stem, &pfx.cond) && self.is_valid_stem(stem, Some(pfx.flag))
     }
 
     fn check_cross_prefixes(&self, stem: &str, sfx_flag: char, base_buf: &mut String) -> bool {
@@ -407,30 +471,16 @@ impl HunspellDict {
             let Some(base) = stem.strip_prefix(pfx.add.as_str()) else {
                 continue;
             };
-            let total = pfx.strip.len() + base.len();
-            if total <= 64 {
-                let mut stack = [0u8; 64];
-                stack[..pfx.strip.len()].copy_from_slice(pfx.strip.as_bytes());
-                stack[pfx.strip.len()..total].copy_from_slice(base.as_bytes());
-                if let Ok(cand) = std::str::from_utf8(&stack[..total]) {
-                    if matches_prefix_cond(cand, &pfx.cond)
-                        && let Some(flags) = self.stems.get(cand)
-                        && self
-                            .onlyincompound_flag
-                            .is_none_or(|oic| !flags.contains(oic))
-                        && flags.contains(sfx_flag)
-                        && flags.contains(pfx.flag)
-                    {
-                        return true;
-                    }
-                    continue;
-                }
-            }
-            base_buf.clear();
-            base_buf.push_str(&pfx.strip);
-            base_buf.push_str(base);
-            if matches_prefix_cond(base_buf, &pfx.cond)
-                && let Some(flags) = self.stems.get(base_buf.as_str())
+            let cand: &str = if pfx.strip.is_empty() {
+                base
+            } else {
+                base_buf.clear();
+                base_buf.push_str(&pfx.strip);
+                base_buf.push_str(base);
+                base_buf.as_str()
+            };
+            if matches_prefix_cond(cand, &pfx.cond)
+                && let Some(flags) = self.stems.get(cand)
                 && self
                     .onlyincompound_flag
                     .is_none_or(|oic| !flags.contains(oic))
@@ -703,6 +753,20 @@ fn matches_prefix_cond(stem: &str, cond: &[CondAtom]) -> bool {
         }
     }
     true
+}
+
+#[inline]
+fn is_all_upper_ascii(bytes: &[u8]) -> bool {
+    let mut has_alpha = false;
+    for &b in bytes {
+        if b.is_ascii_alphabetic() {
+            has_alpha = true;
+            if !b.is_ascii_uppercase() {
+                return false;
+            }
+        }
+    }
+    has_alpha
 }
 
 fn is_all_upper(s: &str) -> bool {
