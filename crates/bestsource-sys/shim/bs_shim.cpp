@@ -6,7 +6,6 @@
 #include <cstdio>
 #include <cstdarg>
 #include <cstring>
-#include <cwchar>
 #include <algorithm>
 #include <exception>
 #include <filesystem>
@@ -24,11 +23,9 @@
 #include "tracklist.h"
 #include "version.h"
 #include "videosource.h"
-#include <xxhash.h>
 
 extern "C" {
 #include <libavformat/avformat.h>
-#include <libavutil/cpu.h>
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_d3d11va.h>
@@ -39,8 +36,40 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 
-#include "hash_semiplanar.h"
-#include "scene_downscale.h"
+struct bs_display_budget;
+
+extern "C" {
+uint64_t bs_rust_hash_display_planes(const uint8_t *y_plane, int y_stride, const uint8_t *uv_plane,
+                                     int uv_stride, int width, int height, int is_p010);
+int bs_rust_scene_downscale_and_emit(const uint8_t *y_plane, int width, int height, ptrdiff_t stride,
+                                     int step, int depth, int shift, uint32_t frame_idx,
+                                     bs_scene_frame_cb cb, void *user);
+void bs_rust_interleave_audio(const uint8_t *const *planes, size_t offset, size_t count,
+                              size_t channels, size_t sample_bytes, int is_planar, uint8_t *dst);
+int bs_rust_sws_colorspace(int colorspace, int height);
+int bs_rust_is_sequential_display_frame(int64_t prev_frame, int64_t n);
+int bs_rust_validate_d3d11_frame(int64_t frame_pts, int64_t indexed_pts, int frame_width,
+                                 int frame_height, int indexed_width, int indexed_height,
+                                 int frame_format, int indexed_format);
+bs_display_budget *bs_rust_display_budget_new(void);
+void bs_rust_display_budget_free(bs_display_budget *budget);
+void bs_rust_display_budget_reset(bs_display_budget *budget);
+void bs_rust_display_budget_set_luid(bs_display_budget *budget, int32_t luid_high, uint32_t luid_low);
+int bs_rust_display_budget_should_poll(bs_display_budget *budget);
+void bs_rust_display_budget_record_poll(bs_display_budget *budget, int has_vram_info,
+                                        uint64_t vram_budget, uint64_t vram_usage);
+uint64_t bs_rust_display_budget_query(const bs_display_budget *budget, int width, int height,
+                                      int is_p010);
+}
+
+static_assert(AVCOL_SPC_BT709 == 1 && AVCOL_SPC_FCC == 4 && AVCOL_SPC_BT470BG == 5 &&
+              AVCOL_SPC_SMPTE170M == 6 && AVCOL_SPC_SMPTE240M == 7 &&
+              AVCOL_SPC_BT2020_NCL == 9 && AVCOL_SPC_BT2020_CL == 10);
+static_assert(SWS_CS_ITU709 == 1 && SWS_CS_FCC == 4 && SWS_CS_ITU601 == 5 &&
+              SWS_CS_SMPTE240M == 7 && SWS_CS_BT2020 == 9);
+static_assert(AV_PIX_FMT_YUV420P == 0 && AV_PIX_FMT_YUVJ420P == 12 && AV_PIX_FMT_NV12 == 23 &&
+              AV_PIX_FMT_YUV420P10LE == 62 && AV_PIX_FMT_P010LE == 158);
+static_assert(D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION == 16384);
 
 namespace {
 
@@ -95,25 +124,6 @@ int Guard(char *err, size_t len, F &&Fn) {
     }
 }
 
-int SwsColorspace(const AVFrame *F) {
-    switch (F->colorspace) {
-    case AVCOL_SPC_BT709:
-        return SWS_CS_ITU709;
-    case AVCOL_SPC_FCC:
-        return SWS_CS_FCC;
-    case AVCOL_SPC_BT470BG:
-    case AVCOL_SPC_SMPTE170M:
-        return SWS_CS_ITU601;
-    case AVCOL_SPC_SMPTE240M:
-        return SWS_CS_SMPTE240M;
-    case AVCOL_SPC_BT2020_NCL:
-    case AVCOL_SPC_BT2020_CL:
-        return SWS_CS_BT2020;
-    default:
-        return F->height > 576 ? SWS_CS_ITU709 : SWS_CS_ITU601;
-    }
-}
-
 /* Cached swscale context converting decoded frames to RGBA8 with the frame's own matrix. */
 class RgbaConverter {
     SwsContext *Sws = nullptr;
@@ -126,7 +136,7 @@ public:
     ~RgbaConverter() { sws_freeContext(Sws); }
 
     void Convert(const AVFrame *F, int Width, int Height, uint8_t *Dst, ptrdiff_t Stride) {
-        int NewCs = SwsColorspace(F);
+        int NewCs = bs_rust_sws_colorspace(F->colorspace, F->height);
         int NewRange = F->color_range == AVCOL_RANGE_JPEG ? 1 : 0;
         if (!Sws || W != Width || H != Height || Fmt != F->format || Cs != NewCs || Range != NewRange) {
             sws_freeContext(Sws);
@@ -176,101 +186,26 @@ struct ScopedDisplayDecoder {
     }
 };
 
-// Track D3D decoders on the same adapter with kernel objects. Their handles
-// disappear even if an editor is terminated, and adapters have separate slots.
+// Thin DXGI COM glue; peer slot tracking, polling interval, and budget math live in Rust (`d3d11.rs`).
 class DisplayMemoryBudget {
     template <class T> using ComPtr = Microsoft::WRL::ComPtr<T>;
     ComPtr<IDXGIAdapter3> Adapter3;
-    LUID AdapterId{};
-    HANDLE Slot = nullptr;
-    HANDLE PeerHint = nullptr;
-    unsigned SlotIndex = 0;
-    bool HasAdapterId = false;
-    uint64_t NextPoll = 0;
-    uint64_t Headroom = 0;
-    unsigned Peers = 1;
-    static constexpr unsigned SlotCount = 8;
-
-    void Name(unsigned Index, wchar_t (&Buffer)[80]) const {
-        std::swprintf(Buffer, 80, L"Local\\hlouis-d3d11-%08lx-%08lx-%u",
-                      static_cast<unsigned long>(AdapterId.HighPart), AdapterId.LowPart, Index);
-    }
-
-    static constexpr unsigned PeerHintIndex = SlotCount;
-
-    bool HasSlot(unsigned Index) const {
-        wchar_t Buffer[80];
-        Name(Index, Buffer);
-        if (HANDLE Other = OpenMutexW(SYNCHRONIZE, FALSE, Buffer)) {
-            CloseHandle(Other);
-            return true;
-        }
-        return GetLastError() != ERROR_FILE_NOT_FOUND;
-    }
-
-    void PromoteIfAlone() {
-        if (!Slot || SlotIndex == 0 || HasSlot(0))
-            return;
-        wchar_t Buffer[80];
-        Name(0, Buffer);
-        if (HANDLE Primary = CreateMutexW(nullptr, FALSE, Buffer)) {
-            if (GetLastError() == ERROR_ALREADY_EXISTS) {
-                CloseHandle(Primary);
-            } else {
-                CloseHandle(Slot);
-                Slot = Primary;
-                SlotIndex = 0;
-                if (PeerHint)
-                    CloseHandle(PeerHint);
-                PeerHint = nullptr;
-            }
-        }
-    }
-
-    void Register() {
-        for (unsigned i = 0; i < SlotCount; ++i) {
-            wchar_t Buffer[80];
-            Name(i, Buffer);
-            HANDLE Candidate = CreateMutexW(nullptr, FALSE, Buffer);
-            if (!Candidate)
-                continue;
-            if (GetLastError() != ERROR_ALREADY_EXISTS) {
-                Slot = Candidate;
-                SlotIndex = i;
-                break;
-            }
-            CloseHandle(Candidate);
-        }
-        if ((!Slot || SlotIndex != 0) && !PeerHint) {
-            wchar_t Buffer[80];
-            Name(PeerHintIndex, Buffer);
-            PeerHint = CreateMutexW(nullptr, FALSE, Buffer);
-        } else if (Slot && SlotIndex == 0 && PeerHint) {
-            CloseHandle(PeerHint);
-            PeerHint = nullptr;
-        }
-    }
+    bs_display_budget *Rust = nullptr;
 
 public:
-    DisplayMemoryBudget() = default;
+    DisplayMemoryBudget() : Rust(bs_rust_display_budget_new()) {}
     DisplayMemoryBudget(const DisplayMemoryBudget &) = delete;
     DisplayMemoryBudget &operator=(const DisplayMemoryBudget &) = delete;
     DisplayMemoryBudget(DisplayMemoryBudget &&) = delete;
     DisplayMemoryBudget &operator=(DisplayMemoryBudget &&) = delete;
-    ~DisplayMemoryBudget() { Reset(); }
+    ~DisplayMemoryBudget() {
+        Adapter3.Reset();
+        bs_rust_display_budget_free(Rust);
+    }
 
     void Reset() {
-        if (Slot)
-            CloseHandle(Slot);
-        Slot = nullptr;
-        if (PeerHint)
-            CloseHandle(PeerHint);
-        PeerHint = nullptr;
         Adapter3.Reset();
-        HasAdapterId = false;
-        NextPoll = 0;
-        Headroom = 0;
-        Peers = 1;
+        bs_rust_display_budget_reset(Rust);
     }
 
     void Open(const AVBufferRef *Device) {
@@ -285,48 +220,20 @@ public:
         Adapter.As(&Adapter3);
         DXGI_ADAPTER_DESC Desc{};
         if (SUCCEEDED(Adapter->GetDesc(&Desc))) {
-            AdapterId = Desc.AdapterLuid;
-            HasAdapterId = true;
-            Register();
+            bs_rust_display_budget_set_luid(Rust, static_cast<int32_t>(Desc.AdapterLuid.HighPart),
+                                            static_cast<uint32_t>(Desc.AdapterLuid.LowPart));
         }
     }
 
     uint64_t Query(const AVFrame *Frame) {
-        const uint64_t Now = GetTickCount64();
-        if (Now >= NextPoll) {
-            NextPoll = Now + 500;
+        if (bs_rust_display_budget_should_poll(Rust)) {
             DXGI_QUERY_VIDEO_MEMORY_INFO Memory{};
-            if (Adapter3 &&
-                SUCCEEDED(Adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &Memory)))
-                Headroom = Memory.Budget > Memory.CurrentUsage ? (Memory.Budget - Memory.CurrentUsage) / 8 : 0;
-            if (HasAdapterId) {
-                if (!Slot)
-                    Register();
-                PromoteIfAlone();
-                Peers = Slot ? 1 : SlotCount;
-                if (Slot && (SlotIndex != 0 || HasSlot(PeerHintIndex))) {
-                    for (unsigned i = 0; i < SlotCount; ++i) {
-                        if (i != SlotIndex && HasSlot(i))
-                            ++Peers;
-                    }
-                }
-            }
+            const bool Ok = Adapter3 &&
+                SUCCEEDED(Adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &Memory));
+            bs_rust_display_budget_record_poll(Rust, Ok ? 1 : 0, Memory.Budget, Memory.CurrentUsage);
         }
-        if (Frame->width <= 0 || Frame->height <= 0 ||
-            Frame->width > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
-            Frame->height > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION)
-            return 0;
-        if (Peers == 1)
-            return Headroom;
-        const auto Width = static_cast<uint64_t>(Frame->width);
-        const auto Height = static_cast<uint64_t>(Frame->height);
-        const uint64_t Bytes = (Width * Height + ((Width + 1) / 2) * 2 * ((Height + 1) / 2)) *
-                               (Frame->format == AV_PIX_FMT_P010LE ? 2 : 1);
-        constexpr auto FrameBudget = [](uint64_t FrameBytes, unsigned Count) {
-            return FrameBytes * 4 / Count;
-        };
-        static_assert(FrameBudget(100, 5) == 80 && FrameBudget(100, 8) == 50);
-        return std::min(Headroom / Peers, FrameBudget(Bytes, Peers));
+        return bs_rust_display_budget_query(Rust, Frame->width, Frame->height,
+                                            Frame->format == AV_PIX_FMT_P010LE ? 1 : 0);
     }
 };
 
@@ -407,14 +314,13 @@ bool ConsumeDecoderReset() noexcept {
 }
 
 bool IsSequentialDisplayFrame(int64_t N) noexcept {
-    return g_previous_playback_frame >= 0 && N - 1 == g_previous_playback_frame;
+    return bs_rust_is_sequential_display_frame(g_previous_playback_frame, N) != 0;
 }
 
-uint64_t HashDisplayPlanesAvx2(const AVFrame *Frame);
-
 uint64_t HashD3D11Readback(const AVFrame *F) {
-    static const bool Avx2 = (av_get_cpu_flags() & AV_CPU_FLAG_AVX2) != 0;
-    return Avx2 ? HashDisplayPlanesAvx2(F) : HashDisplayPlanes(F);
+    return bs_rust_hash_display_planes(F->data[0], F->linesize[0], F->data[1], F->linesize[1],
+                                       F->width, F->height,
+                                       F->format == AV_PIX_FMT_P010LE ? 1 : 0);
 }
 
 int ProbeStreamInfo(AVFormatContext *Format) {
@@ -468,23 +374,9 @@ void OnFrameIndexed(int64_t pts, bool keyframe, const AVFrame *frame) noexcept {
             const AVComponentDescriptor &YComp = Desc->comp[0];
             if (YComp.plane != 0 || YComp.offset != 0)
                 return;
-            thread_local std::vector<uint8_t> SceneScratch;
-            int OutW = 0;
-            int OutH = 0;
-            if (YComp.step == 1 && YComp.depth == 8 && frame->linesize[0] >= frame->width) {
-                bs_scene::Downscale4x4U8(frame->data[0], frame->width, frame->height, frame->linesize[0],
-                                         SceneScratch, OutW, OutH);
-            } else if (YComp.step == 2 && YComp.depth >= 8 && YComp.depth <= 16 &&
-                       frame->linesize[0] >= frame->width * 2 && (frame->linesize[0] & 1) == 0) {
-                const int RightShift = (YComp.depth - 8) + YComp.shift;
-                bs_scene::Downscale4x4U16(reinterpret_cast<const uint16_t *>(frame->data[0]),
-                                          frame->width, frame->height, frame->linesize[0] / 2,
-                                          RightShift, SceneScratch, OutW, OutH);
-            } else {
-                return;
-            }
-            if (OutW > 0 && OutH > 0 &&
-                g_scene_cb(g_scene_user, FrameIdx, SceneScratch.data(), OutW, OutH) != 0) {
+            if (bs_rust_scene_downscale_and_emit(frame->data[0], frame->width, frame->height,
+                                                 frame->linesize[0], YComp.step, YComp.depth,
+                                                 YComp.shift, FrameIdx, g_scene_cb, g_scene_user) != 0) {
                 g_scene_cb = nullptr;
                 g_scene_user = nullptr;
             }
@@ -497,83 +389,6 @@ bool ShouldAbortOnCacheMiss() noexcept {
     return g_abort_on_cache_miss;
 }
 } // namespace bs_shim_hooks
-
-// Fixture entry point for the Rust unit test. Check against the original planar
-// byte order as well as comparing the scalar and runtime-dispatched implementations.
-template <typename Sample, int Shift>
-static bool CheckDisplayHash(int Width, int Height, bool Padded) {
-    const int YStride = Width + (Padded ? 7 : 0);
-    const int UVStride = (Width + 1) / 2 * 2 + (Padded ? 9 : 0);
-    std::vector<Sample> Y(static_cast<size_t>(YStride) * Height, 0x5a);
-    std::vector<Sample> UV(static_cast<size_t>(UVStride) * ((Height + 1) / 2), 0xa5);
-    for (int y = 0; y < Height; ++y)
-        for (int x = 0; x < Width; ++x)
-            Y[y * YStride + x] = static_cast<Sample>(((x * 173 + y * 71) << Shift) | ((1 << Shift) - 1));
-    for (int y = 0; y < (Height + 1) / 2; ++y)
-        for (int x = 0; x < (Width + 1) / 2 * 2; ++x)
-            UV[y * UVStride + x] = static_cast<Sample>(((x * 131 + y * 37) << Shift) | ((1 << Shift) - 1));
-
-    AVFrame Frame{};
-    Frame.format = Shift == 0 ? AV_PIX_FMT_NV12 : AV_PIX_FMT_P010LE;
-    Frame.width = Width;
-    Frame.height = Height;
-    Frame.data[0] = reinterpret_cast<uint8_t *>(Y.data());
-    Frame.data[1] = reinterpret_cast<uint8_t *>(UV.data());
-    Frame.linesize[0] = YStride * sizeof(Sample);
-    Frame.linesize[1] = UVStride * sizeof(Sample);
-    std::vector<Sample> Planar;
-    for (int y = 0; y < Height; ++y)
-        for (int x = 0; x < Width; ++x)
-            Planar.push_back(Y[y * YStride + x] >> Shift);
-    for (int plane = 0; plane < 2; ++plane)
-        for (int y = 0; y < Height / 2; ++y)
-            for (int x = 0; x < Width / 2; ++x)
-                Planar.push_back(UV[y * UVStride + 2 * x + plane] >> Shift);
-    const auto Expected = XXH3_64bits(Planar.data(), Planar.size() * sizeof(Sample));
-    return HashDisplayPlanes(&Frame) == Expected && bs_shim_hooks::HashD3D11Readback(&Frame) == Expected;
-}
-
-extern "C" int bs_test_display_hash(int Width, int Height, int Padded) {
-    return CheckDisplayHash<uint8_t, 0>(Width, Height, Padded != 0) &&
-           CheckDisplayHash<uint16_t, 6>(Width, Height, Padded != 0);
-}
-
-extern "C" int bs_test_scene_downscale(int Width, int Height, int Padded) {
-    const int Stride = Width + (Padded ? 13 : 0);
-    std::vector<uint8_t> Plane8(static_cast<size_t>(Stride) * Height, 0x5a);
-    std::vector<uint16_t> Plane10(static_cast<size_t>(Stride) * Height, 0x3ff);
-    for (int y = 0; y < Height; ++y) {
-        for (int x = 0; x < Width; ++x) {
-            const uint8_t v = static_cast<uint8_t>((x * 13 + y * 7) & 0xff);
-            Plane8[static_cast<size_t>(y) * Stride + x] = v;
-            Plane10[static_cast<size_t>(y) * Stride + x] = static_cast<uint16_t>(v << 2);
-        }
-    }
-    std::vector<uint8_t> Out8, Out10;
-    int W8 = 0, H8 = 0, W10 = 0, H10 = 0;
-    bs_scene::Downscale4x4U8(Plane8.data(), Width, Height, Stride, Out8, W8, H8);
-    bs_scene::Downscale4x4U16(Plane10.data(), Width, Height, Stride, 2, Out10, W10, H10);
-    if (W8 != W10 || H8 != H10 || Out8 != Out10)
-        return 0;
-    const bool Small = Width < 8 || Height < 8;
-    for (int dy = 0; dy < H8; ++dy) {
-        for (int dx = 0; dx < W8; ++dx) {
-            const int sy0 = Small ? dy : dy * 4;
-            const int sx0 = Small ? dx : dx * 4;
-            const int sy1 = Small ? dy + 1 : std::min(sy0 + 4, Height);
-            const int sx1 = Small ? dx + 1 : std::min(sx0 + 4, Width);
-            uint32_t sum = 0, cnt = 0;
-            for (int sy = sy0; sy < sy1; ++sy)
-                for (int sx = sx0; sx < sx1; ++sx) {
-                    sum += Plane8[static_cast<size_t>(sy) * Stride + sx];
-                    ++cnt;
-                }
-            if (Out8[static_cast<size_t>(dy) * W8 + dx] != static_cast<uint8_t>((sum + cnt / 2) / cnt))
-                return 0;
-        }
-    }
-    return 1;
-}
 
 struct bs_partial_index {
     std::shared_ptr<PartialIndexData> Data;
@@ -840,7 +655,8 @@ extern "C" int bs_video_get_frame_rgba(bs_video *v, int64_t n, uint8_t *dst, ptr
 
 static void WriteDisplayFrame(const AVFrame *F, uint64_t Budget, bs_display_frame *out) {
     *out = {{F->data[0], F->data[1]}, {F->linesize[0], F->linesize[1]},
-            F->width, F->height, F->format == AV_PIX_FMT_P010LE ? 10 : 8, SwsColorspace(F),
+            F->width, F->height, F->format == AV_PIX_FMT_P010LE ? 10 : 8,
+            bs_rust_sws_colorspace(F->colorspace, F->height),
             F->color_range == AVCOL_RANGE_JPEG, F->color_primaries, F->color_trc, {}, Budget};
     std::copy_n(sws_getCoefficients(out->matrix), 4, out->coefficients);
 }
@@ -869,10 +685,8 @@ extern "C" int bs_video_get_frame_d3d11(bs_video *v, int64_t n, int playback, bs
             throw BestSourceHWDecoderException("D3D11VA failed to decode the requested indexed frame");
         const AVFrame *F = v->DisplayFrame->GetAVFrame();
         const auto &Indexed = v->Src->GetFrameInfo(n);
-        if (F->pts != Indexed.PTS || F->width != Indexed.Width || F->height != Indexed.Height ||
-            (F->format == AV_PIX_FMT_NV12 && Indexed.Format != AV_PIX_FMT_YUV420P &&
-             Indexed.Format != AV_PIX_FMT_YUVJ420P) ||
-            (F->format == AV_PIX_FMT_P010LE && Indexed.Format != AV_PIX_FMT_YUV420P10LE))
+        if (!bs_rust_validate_d3d11_frame(F->pts, Indexed.PTS, F->width, F->height,
+                                          Indexed.Width, Indexed.Height, F->format, Indexed.Format))
             throw BestSourceHWDecoderException("D3D11VA frame timing or format differs from the software index");
         WriteDisplayFrame(F, v->DisplayBudget.Query(F), out);
         v->LastDisplayFrame = n;
@@ -1286,35 +1100,9 @@ extern "C" int bs_stream_audio_read(bs_stream_audio *audio, uint8_t *dst, size_t
             }
             const size_t count = std::min(frames - *written, static_cast<size_t>(f->nb_samples - audio->offset));
             auto *out = dst + *written * stride;
-            if (av_sample_fmt_is_planar(format)) {
-                const size_t base = static_cast<size_t>(audio->offset);
-                if (channels == 2 && bytes == 4) {
-                    const auto *l = reinterpret_cast<const uint32_t *>(f->extended_data[0]) + base;
-                    const auto *r = reinterpret_cast<const uint32_t *>(f->extended_data[1]) + base;
-                    auto *d = reinterpret_cast<uint32_t *>(out);
-                    for (size_t i = 0; i < count; ++i) {
-                        d[i * 2] = l[i];
-                        d[i * 2 + 1] = r[i];
-                    }
-                } else if (channels == 2 && bytes == 2) {
-                    const auto *l = reinterpret_cast<const uint16_t *>(f->extended_data[0]) + base;
-                    const auto *r = reinterpret_cast<const uint16_t *>(f->extended_data[1]) + base;
-                    auto *d = reinterpret_cast<uint16_t *>(out);
-                    for (size_t i = 0; i < count; ++i) {
-                        d[i * 2] = l[i];
-                        d[i * 2 + 1] = r[i];
-                    }
-                } else {
-                    for (size_t i = 0; i < count; ++i) {
-                        for (size_t ch = 0; ch < channels; ++ch)
-                            std::memcpy(out + (i * channels + ch) * bytes,
-                                        f->extended_data[ch] + (base + i) * bytes,
-                                        bytes);
-                    }
-                }
-            } else if (count != 0) {
-                std::memcpy(out, f->extended_data[0] + static_cast<size_t>(audio->offset) * stride, count * stride);
-            }
+            bs_rust_interleave_audio(const_cast<const uint8_t *const *>(f->extended_data),
+                                     static_cast<size_t>(audio->offset), count, channels, bytes,
+                                     av_sample_fmt_is_planar(format) ? 1 : 0, out);
             *written += count;
             audio->offset += static_cast<int>(count);
             if (audio->offset == f->nb_samples && *written < frames) {
