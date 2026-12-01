@@ -13,6 +13,7 @@ pub mod media;
 pub mod owner_defaults;
 pub mod reconcile;
 pub mod scene_detection;
+pub mod second_sub_bridge;
 mod spell_sync;
 pub mod style_manager_bridge;
 pub mod transport;
@@ -154,6 +155,10 @@ pub struct EditorApp {
     pub timing_ctl: timing_controller::DialogueTimingController,
     /// Reusable scratch buffer for zero-allocation "Align subtitle to video" flood fills.
     align_scratch: align_to_video::AlignScratch,
+    /// Optional second subtitle controller (Mode A Reference only / Mode B Editable).
+    pub second_sub: Option<second_sub::SecondSubController>,
+    /// Unsaved-changes confirmation prompt for closing the second subtitle.
+    pub second_sub_close_prompt_open: bool,
 }
 
 impl EditorApp {
@@ -230,6 +235,8 @@ impl EditorApp {
                 synth_dur,
             ),
             align_scratch: align_to_video::AlignScratch::new(),
+            second_sub: None,
+            second_sub_close_prompt_open: false,
         };
         dialogs_extra_bridge::sync_video_details_from_provider(&mut app);
         app.rebuild_markers();
@@ -296,6 +303,8 @@ impl EditorApp {
                 0,
             ),
             align_scratch: align_to_video::AlignScratch::new(),
+            second_sub: None,
+            second_sub_close_prompt_open: false,
         };
         app.init_ui_state_fingerprint();
         app
@@ -338,6 +347,7 @@ impl EditorApp {
         self.close_confirmed = false;
         dialogs_extra_bridge::open_subtitle_with_charset_check(self, path)?;
         self.check_remembered_video_for_subtitle(path);
+        second_sub_bridge::restore_per_file_prefs(self, path);
         Ok(())
     }
 
@@ -635,6 +645,12 @@ impl EditorApp {
             self.shell.last_autosave_ns = now_ns;
         }
 
+        if let Ok(Some(sec_path)) = second_sub_bridge::poll_second_sub_autosave(self)
+            && completed.is_none()
+        {
+            completed = Some(sec_path);
+        }
+
         if let Some(err) = first_err {
             return Err(err);
         }
@@ -670,6 +686,8 @@ impl EditorApp {
             return 0;
         };
         self.recovery_candidates = report.candidates;
+        self.recovery_candidates
+            .extend(second_sub_bridge::discover_second_sub_recoveries(self));
         self.shell.dialogs.recovery_files = self
             .recovery_candidates
             .iter()
@@ -698,7 +716,11 @@ impl EditorApp {
     /// - With Auto Save on and an untitled file: opens Save As (cancel aborts close).
     /// - With Auto Save off: opens the Save / Discard / Cancel prompt.
     pub fn request_close(&mut self) -> bool {
-        if self.close_confirmed || !self.shell.doc.is_dirty() {
+        let second_dirty = self
+            .second_sub
+            .as_ref()
+            .is_some_and(second_sub::SecondSubController::has_unsaved_changes);
+        if self.close_confirmed || (!self.shell.doc.is_dirty() && !second_dirty) {
             self.flush_ui_state_save();
             return true;
         }
@@ -706,6 +728,10 @@ impl EditorApp {
             if let Some(path) = self.current_path.clone() {
                 match self.save_as(&path) {
                     Ok(()) => {
+                        if second_dirty {
+                            self.close_prompt_open = true;
+                            return false;
+                        }
                         self.flush_ui_state_save();
                         self.close_confirmed = true;
                         return true;
@@ -930,6 +956,17 @@ impl EditorApp {
                 let _ = self.save()?;
             }
             "edit/undo" => {
+                if second_sub_bridge::edit_target_is_second(self)
+                    && let Some(ref mut sec) = self.second_sub
+                {
+                    if sec.undo().map_err(|e| AppError::Document(e.to_string()))? {
+                        if second_sub_bridge::video_target_is_second(self) {
+                            self.transport.invalidate();
+                        }
+                        "Undo (second subtitle)".clone_into(&mut self.shell.status_message);
+                    }
+                    return Ok(());
+                }
                 if let Some(desc) = self
                     .shell
                     .doc
@@ -943,6 +980,17 @@ impl EditorApp {
                 }
             }
             "edit/redo" => {
+                if second_sub_bridge::edit_target_is_second(self)
+                    && let Some(ref mut sec) = self.second_sub
+                {
+                    if sec.redo().map_err(|e| AppError::Document(e.to_string()))? {
+                        if second_sub_bridge::video_target_is_second(self) {
+                            self.transport.invalidate();
+                        }
+                        "Redo (second subtitle)".clone_into(&mut self.shell.status_message);
+                    }
+                    return Ok(());
+                }
                 if let Some(desc) = self
                     .shell
                     .doc
@@ -1318,6 +1366,10 @@ impl EditorApp {
                 }
             }
             "automation/kara_templater/apply" => {
+                kara_templater::ensure_main_subtitle_target(
+                    second_sub_bridge::edit_target_is_second(self),
+                )
+                .map_err(|e| AppError::Edit(e.to_string()))?;
                 let mut clone = self.shell.doc.script().clone();
                 let engine = KaraTemplater::new(EngineConfig::default());
                 let metrics = FallbackTextExtents;
@@ -1463,7 +1515,9 @@ impl EditorApp {
                 self.revert_audio_timing_drag();
             }
             _ => {
-                if !visual_tools_bridge::try_run_visual_command(self, cmd_id) {
+                if !second_sub_bridge::try_run_second_sub_command(self, cmd_id)?
+                    && !visual_tools_bridge::try_run_visual_command(self, cmd_id)
+                {
                     self.shell.execute_command(cmd_id);
                 }
             }
@@ -1927,6 +1981,7 @@ impl EditorApp {
         let active_idx = self.shell.doc.active_line().unwrap_or(0);
         self.sync_spellcheck(active_idx, frame_now_ns);
         visual_tools_bridge::sync_video_overlay_from_doc(self);
+        second_sub_bridge::sync_pre_show(self);
         let vid_adapter = VideoSupplierAdapter(self.video.as_ref());
         let aud_adapter = self.audio.as_deref().map(AudioColumnAdapter);
         let aud_ref: Option<&dyn ui_audio::AudioColumnProvider> = aud_adapter
@@ -1935,14 +1990,16 @@ impl EditorApp {
 
         let style_preview = style_manager_bridge::SubtitleRendererPreview(self.renderer.as_ref());
         let font_bridge = dialogs_extra_bridge::FontProviderBridge(self.fonts.as_ref());
-        self.shell.show_with_providers(
+        self.shell.show_with_providers_and_second_sub(
             ui,
             Some(&vid_adapter),
             aud_ref,
             Some(&style_preview),
             Some(&font_bridge),
+            self.second_sub.as_mut(),
             clock,
         );
+        second_sub_bridge::process_post_show(self);
         visual_tools_bridge::process_pending_visual_events(self);
         dialogs_extra_bridge::process_pending_extra_actions(self);
         self.shell.settings.general.save_on_close = self.shell.editbox.auto_save;

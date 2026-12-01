@@ -214,10 +214,20 @@ impl EditorApp {
         }
     }
 
+    fn active_video_doc(&self) -> &document::DocumentController {
+        if crate::second_sub_bridge::video_target_is_second(self)
+            && let Some(ref sec) = self.second_sub
+        {
+            &sec.doc
+        } else {
+            &self.shell.doc
+        }
+    }
+
     /// Serialises the current script (including an un-flushed edit-box amend) for the renderer.
     #[must_use]
     pub fn render_ass_text(&self) -> String {
-        let doc = &self.shell.doc;
+        let doc = self.active_video_doc();
         let script = doc.script();
         if let Some((amended_idx, effective)) = doc.amended_text_line()
             && script
@@ -810,7 +820,9 @@ impl EditorApp {
                     self.start_audio(t, end);
                 }
             }
-            VideoPanelAction::VisualOverlayEdited | VideoPanelAction::ShowVisualHelp => {}
+            VideoPanelAction::VisualOverlayEdited
+            | VideoPanelAction::ShowVisualHelp
+            | VideoPanelAction::SetSecondSubVideo(_) => {}
         }
     }
 
@@ -925,6 +937,7 @@ impl EditorApp {
                 self.shell.audio.start_snapped_keyframe_ms = None;
                 self.shell.audio.end_snapped_keyframe_ms = None;
             }
+            AudioPanelAction::SecondSubTiming { .. } => {}
         }
     }
 
@@ -1466,8 +1479,9 @@ impl EditorApp {
     }
 
     fn push_playback_subtitles_if_needed(&mut self) {
-        let marker_rev = self.shell.doc.non_text_revision();
-        let commit = self.shell.doc.commit_id();
+        let video_doc = self.active_video_doc();
+        let marker_rev = video_doc.non_text_revision();
+        let commit = video_doc.commit_id();
         let frame_cs = self.shell.playback.as_ref().map_or(0, |pb| {
             AssTime::from_ms_rounded(u64::try_from(pb.current_time_ms().max(0)).unwrap_or(0))
                 .as_cs()
@@ -1480,16 +1494,22 @@ impl EditorApp {
             if has_video {
                 self.transport.subtitle_epoch = self.transport.subtitle_epoch.wrapping_add(1);
                 let epoch = self.transport.subtitle_epoch;
-                let doc = &self.shell.doc;
-                let edit = doc.amended_text_line().or_else(|| {
-                    doc.active_line()
-                        .and_then(|index| doc.effective_event_text(index).map(|text| (index, text)))
-                });
-                let reuse = self.transport.playback_script_revision == Some(marker_rev);
-                if self
-                    .video
-                    .set_playback_subtitles_with_epoch(doc.script(), edit, reuse, epoch)
-                {
+                let using_second = crate::second_sub_bridge::video_target_is_second(self);
+                let reuse =
+                    !using_second && self.transport.playback_script_revision == Some(marker_rev);
+                let pushed = if using_second {
+                    false
+                } else {
+                    let doc = &self.shell.doc;
+                    let edit = doc.amended_text_line().or_else(|| {
+                        doc.active_line().and_then(|index| {
+                            doc.effective_event_text(index).map(|text| (index, text))
+                        })
+                    });
+                    self.video
+                        .set_playback_subtitles_with_epoch(doc.script(), edit, reuse, epoch)
+                };
+                if pushed {
                     self.transport.playback_script_revision = Some(marker_rev);
                 } else {
                     self.transport.playback_script_revision = None;
@@ -1522,7 +1542,8 @@ impl EditorApp {
         // - On paused document edits: push a minimal per-frame snippet immediately (no debounce).
         // - On paused frame change after a snippet push: refresh the snippet for the new frame.
         let _ = (ctx, clock);
-        let commit = self.shell.doc.commit_id();
+        let using_second = crate::second_sub_bridge::video_target_is_second(self);
+        let commit = self.active_video_doc().commit_id();
         let playing = self
             .shell
             .playback
@@ -1558,9 +1579,15 @@ impl EditorApp {
             if has_video {
                 self.transport.subtitle_epoch = self.transport.subtitle_epoch.wrapping_add(1);
                 let epoch = self.transport.subtitle_epoch;
-                let (snippet, is_full) = self.build_fast_snippet_for_time_cs(frame_cs);
-                self.video.set_subtitles_with_epoch(snippet, epoch);
-                self.transport.renderer_has_full_script = is_full;
+                if using_second {
+                    let full = self.render_ass_text();
+                    self.video.set_subtitles_with_epoch(full, epoch);
+                    self.transport.renderer_has_full_script = true;
+                } else {
+                    let (snippet, is_full) = self.build_fast_snippet_for_time_cs(frame_cs);
+                    self.video.set_subtitles_with_epoch(snippet, epoch);
+                    self.transport.renderer_has_full_script = is_full;
+                }
             }
         } else if frame_changed {
             self.transport.last_snippet_frame_cs = Some(frame_cs);

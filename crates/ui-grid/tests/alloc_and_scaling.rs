@@ -1,10 +1,14 @@
 //! Zero-allocation CPS/time formatting & scaling tests for `ui-grid`.
 
-use ass_core::{AssEvent, AssTime};
+use ass_core::{AssEvent, AssTime, ScriptFile};
+use i18n_catalog::{Catalog, Locale};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
-use ui_grid::{compute_event_cps, format_ass_time_into};
+use theme::ThemeSpec;
+use ui_grid::{
+    SubtitleGridState, compute_event_cps, format_ass_time_into, show_subtitle_grid_with_second_sub,
+};
 
 struct CountingAlloc;
 
@@ -53,6 +57,106 @@ fn hot_path_zero_alloc() {
     );
 }
 
+fn second_column_cached_steady_state_zero_alloc() {
+    let mut main_script = ScriptFile::new_default();
+    let msec = main_script.ensure_events_section_mut();
+    for i in 0..32u32 {
+        msec.insert_event(
+            i as usize,
+            AssEvent::dialogue(
+                AssTime::from_cs(i * 100),
+                AssTime::from_cs(i * 100 + 80),
+                format!("Main line #{i}"),
+            ),
+        );
+    }
+
+    let mut sec_script = ScriptFile::new_default();
+    let ssec = sec_script.ensure_events_section_mut();
+    // Populate every even row with a matching second-sub event; odd rows stay unmatched ("—").
+    for i in (0..32u32).step_by(2) {
+        ssec.insert_event(
+            (i / 2) as usize,
+            AssEvent::dialogue(
+                AssTime::from_cs(i * 100 + 10),
+                AssTime::from_cs(i * 100 + 70),
+                format!("Second line #{i}"),
+            ),
+        );
+    }
+    let second_sub = second_sub::SecondSubController::from_script(
+        sec_script,
+        None,
+        second_sub::SecondSubFormat::Ass,
+    );
+
+    let mut state = SubtitleGridState::default();
+    state.sync_from_script(&main_script);
+    state.model.columns.second = true;
+
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let raw_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::Vec2::new(1280.0, 420.0),
+        )),
+        ..Default::default()
+    };
+
+    // Warm up so visible rows (matched & unmatched) populate the Second column galley cache.
+    let mut warm_out = ctx.run_ui(raw_input, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            let _ = show_subtitle_grid_with_second_sub(
+                ui,
+                &main_script,
+                &mut state,
+                None,
+                Some(&second_sub),
+                &pal,
+                &cat,
+            );
+        });
+    });
+    warm_out.textures_delta.clear();
+
+    let font_bits = 12.0_f32.to_bits();
+    let generation = state.sync_galley_generation(&ctx);
+    let main_ev0 = main_script
+        .events_section()
+        .and_then(|s| s.get_event(0))
+        .expect("row 0");
+    let main_ev1 = main_script
+        .events_section()
+        .and_then(|s| s.get_event(1))
+        .expect("row 1");
+
+    let before = allocs();
+    for _ in 0..1_000 {
+        // Steady-state cached galley hits for matched (row 0) and unmatched (row 1).
+        let hit0 = state.cached_second_row_galley(0, &second_sub, font_bits, generation);
+        let hit1 = state.cached_second_row_galley(1, &second_sub, font_bits, generation);
+        assert!(matches!(hit0, Some((true, Some(_)))));
+        assert!(matches!(hit1, Some((false, Some(_)))));
+        // Underlying index lookup path must also be zero-allocation.
+        let m0 = second_sub.best_match_text_for_main_event(0, main_ev0);
+        let m1 = second_sub.best_match_text_for_main_event(1, main_ev1);
+        assert!(m0.is_some());
+        assert!(m1.is_none());
+    }
+    let after = allocs();
+    assert_eq!(
+        after - before,
+        0,
+        "Second column steady-state cached lookup/galley path allocated {} times",
+        after - before
+    );
+}
+
 fn measure_min_ns(mut f: impl FnMut()) -> u128 {
     f();
     (0..5)
@@ -88,5 +192,6 @@ fn scaling_n_vs_2n() {
 #[test]
 fn zero_alloc_hot_path_and_scaling() {
     hot_path_zero_alloc();
+    second_column_cached_steady_state_zero_alloc();
     scaling_n_vs_2n();
 }

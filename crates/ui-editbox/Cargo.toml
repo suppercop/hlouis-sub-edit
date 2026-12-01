@@ -14,6 +14,7 @@ edit-box-ops = { path = "../edit-box-ops" }
 egui = { workspace = true, features = ["default_fonts"] }
 i18n-catalog = { path = "../i18n-catalog" }
 keyframes = { path = "../keyframes" }
+second-sub = { path = "../second-sub" }
 syntax-highlight = { path = "../syntax-highlight" }
 theme = { path = "../theme" }
 ui-theme = { path = "../ui-theme" }

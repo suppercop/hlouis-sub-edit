@@ -1,12 +1,15 @@
 //! Zero-allocation CPS/time/token-color helpers & scaling tests for `ui-editbox`.
 
-use ass_core::AssTime;
+use ass_core::{AssEvent, AssTime, ScriptFile};
+use second_sub::{SecondSubController, SecondSubFormat, SecondSubMode};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use syntax_highlight::{TokenKind, tokenize_into};
 use theme::ThemeSpec;
-use ui_editbox::{count_visible_chars_and_cps, format_time_field, token_color};
+use ui_editbox::{
+    SecondSubPanelState, count_visible_chars_and_cps, format_time_field, token_color,
+};
 
 struct CountingAlloc;
 
@@ -55,6 +58,58 @@ fn hot_path_zero_alloc() {
     );
 }
 
+fn second_sub_panel_steady_state_zero_alloc() {
+    let mut main_script = ScriptFile::new_default();
+    let mut second_script = ScriptFile::new_default();
+    {
+        let main_sec = main_script.ensure_events_section_mut();
+        let sec_sec = second_script.ensure_events_section_mut();
+        for i in 0..200u32 {
+            let start = AssTime::from_cs(i * 250);
+            let end = AssTime::from_cs(i * 250 + 220);
+            main_sec.insert_event(
+                i as usize,
+                AssEvent::dialogue(start, end, format!("Main line {i}")),
+            );
+            sec_sec.insert_event(
+                i as usize,
+                AssEvent::dialogue(start, end, format!("Second subtitle line {i}")),
+            );
+        }
+    }
+    let mut second_ctrl =
+        SecondSubController::from_script(second_script, None, SecondSubFormat::Ass);
+    second_ctrl.set_mode(SecondSubMode::Editable);
+    let mut panel_state = SecondSubPanelState::new();
+
+    // Warm up once to populate cache buffers.
+    panel_state
+        .cache
+        .refresh(&main_script, Some(42), 1, &second_ctrl);
+    assert!(panel_state.has_match());
+    assert_eq!(panel_state.rows().len(), 1);
+
+    let before = allocs();
+    for _ in 0..500 {
+        panel_state
+            .cache
+            .refresh(&main_script, Some(42), 1, &second_ctrl);
+        let rows = panel_state.rows();
+        let has_match = panel_state.has_match();
+        let first_len = rows
+            .first()
+            .map_or(0, |r| r.time_range.len() + r.cps_label.len() + r.text.len());
+        let _ = std::hint::black_box((has_match, first_len));
+    }
+    let after = allocs();
+    assert_eq!(
+        after - before,
+        0,
+        "SecondSubPanelCache::refresh + panel state lookup allocated {} times over 500 steady-state iterations",
+        after - before
+    );
+}
+
 fn measure_min_ns(mut f: impl FnMut()) -> u128 {
     f();
     (0..5)
@@ -90,5 +145,6 @@ fn scaling_n_vs_2n() {
 #[test]
 fn zero_alloc_hot_path_and_scaling() {
     hot_path_zero_alloc();
+    second_sub_panel_steady_state_zero_alloc();
     scaling_n_vs_2n();
 }

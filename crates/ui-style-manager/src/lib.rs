@@ -279,4 +279,111 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn second_sub_target_selector_and_copy_style_to_other() {
+        use egui_kittest::kittest::Queryable as _;
+        use std::cell::RefCell;
+
+        let script = sample_script();
+        let catalog = Catalog::for_locale(Locale::En);
+
+        // 1. When second_sub_available == false, target_second_sub is forced false and controls are hidden.
+        let target_after = Rc::new(Cell::new(true));
+        let target_after_c = target_after.clone();
+        let mut hidden_state = StyleManagerState::new_in_memory();
+        hidden_state.second_sub_available = false;
+        hidden_state.target_second_sub = true;
+        let script_c = script.clone();
+        let catalog_c = catalog.clone();
+        let mut hidden_harness = Harness::builder()
+            .with_size(Vec2::new(720.0, 560.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let _ = show_styles_manager(ui, &mut hidden_state, &script_c, &catalog_c);
+                target_after_c.set(hidden_state.target_second_sub);
+            });
+        hidden_harness.run();
+        assert!(!target_after.get());
+        assert!(hidden_harness.query_by_label("Second").is_none());
+        assert!(
+            hidden_harness
+                .query_by_label("Copy style to the other subtitle")
+                .is_none()
+        );
+
+        // 2. When second_sub_available == true, selector toggles target & resets selection,
+        //    and CopyStyleToOther emits with the opposite target.
+        let shared_state = Rc::new(RefCell::new({
+            let mut st = StyleManagerState::new_in_memory();
+            st.second_sub_available = true;
+            st.target_second_sub = false;
+            st.selected_script = Some(0);
+            st
+        }));
+        let actions: Rc<RefCell<Vec<StyleManagerUiAction>>> = Rc::new(RefCell::new(Vec::new()));
+        let state_ui = shared_state.clone();
+        let actions_ui = actions.clone();
+        let script_c2 = script.clone();
+        let catalog_c2 = catalog.clone();
+        let mut harness = Harness::builder()
+            .with_size(Vec2::new(720.0, 560.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let mut st = state_ui.borrow_mut();
+                let act = show_styles_manager(ui, &mut st, &script_c2, &catalog_c2);
+                if !matches!(act, StyleManagerUiAction::None) {
+                    actions_ui.borrow_mut().push(act);
+                }
+            });
+        harness.run();
+
+        // Copy from Main -> Second (to_second = true).
+        harness
+            .get_by_label("Copy style to the other subtitle")
+            .click();
+        harness.run();
+        {
+            let acts = actions.borrow();
+            assert_eq!(acts.len(), 1);
+            match &acts[0] {
+                StyleManagerUiAction::CopyStyleToOther { style, to_second } => {
+                    assert_eq!(style.name(), "Default");
+                    assert!(*to_second);
+                }
+                other => panic!("expected CopyStyleToOther, got {other:?}"),
+            }
+        }
+
+        // Switch target to Second -> target_second_sub becomes true and selected_script resets to None.
+        harness.get_by_label("Second").click();
+        harness.run();
+        assert!(shared_state.borrow().target_second_sub);
+        assert_eq!(shared_state.borrow().selected_script, None);
+
+        // Select style index 1 ("Sign") and copy from Second -> Main (to_second = false).
+        shared_state.borrow_mut().selected_script = Some(1);
+        harness.run();
+        harness
+            .get_by_label("Copy style to the other subtitle")
+            .click();
+        harness.run();
+        {
+            let acts = actions.borrow();
+            assert_eq!(acts.len(), 2);
+            match &acts[1] {
+                StyleManagerUiAction::CopyStyleToOther { style, to_second } => {
+                    assert_eq!(style.name(), "Sign");
+                    assert!(!*to_second);
+                }
+                other => panic!("expected CopyStyleToOther, got {other:?}"),
+            }
+        }
+
+        // Switch back to Main -> target_second_sub becomes false and selected_script resets to None.
+        harness.get_by_label("Main").click();
+        harness.run();
+        assert!(!shared_state.borrow().target_second_sub);
+        assert_eq!(shared_state.borrow().selected_script, None);
+    }
 }

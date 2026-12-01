@@ -1,10 +1,13 @@
+use ass_core::{AssEvent, AssTime, ScriptFile};
 use criterion::{Criterion, criterion_group, criterion_main};
 use egui::FontId;
+use second_sub::{SecondSubController, SecondSubFormat, SecondSubMode};
 use std::hint::black_box;
 use syntax_highlight::IncrementalTokenizer;
 use theme::ThemeSpec;
 use ui_editbox::{
-    SpellErrorInfo, build_highlighted_layout_job, build_highlighted_layout_job_with_spell,
+    SecondSubPanelState, SpellErrorInfo, build_highlighted_layout_job,
+    build_highlighted_layout_job_with_spell, show_second_sub_panel,
 };
 
 fn bench_ui_editbox(c: &mut Criterion) {
@@ -85,5 +88,72 @@ fn bench_ui_editbox(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_ui_editbox);
+fn bench_edit_box_panel_frame(c: &mut Criterion) {
+    let mut main_script = ScriptFile::new_default();
+    let mut second_script = ScriptFile::new_default();
+    {
+        let main_sec = main_script.ensure_events_section_mut();
+        let sec_sec = second_script.ensure_events_section_mut();
+        for i in 0..200u32 {
+            let start = AssTime::from_cs(i * 250);
+            let end = AssTime::from_cs(i * 250 + 220);
+            main_sec.insert_event(
+                i as usize,
+                AssEvent::dialogue(start, end, format!("Main subtitle line {i}")),
+            );
+            sec_sec.insert_event(
+                i as usize,
+                AssEvent::dialogue(
+                    start,
+                    end,
+                    format!("Reference second subtitle line {i} for panel benchmark"),
+                ),
+            );
+        }
+    }
+
+    let mut second_ctrl =
+        SecondSubController::from_script(second_script, None, SecondSubFormat::Ass);
+    second_ctrl.set_mode(SecondSubMode::Editable);
+    let mut panel_state = SecondSubPanelState::new();
+    let pal = theme::palette(ThemeSpec::Dark);
+
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let mut warm = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = show_second_sub_panel(
+            ui,
+            &main_script,
+            Some(42),
+            1,
+            &second_ctrl,
+            &mut panel_state,
+            &pal,
+        );
+    });
+    warm.textures_delta.clear();
+
+    c.bench_function("edit_box_panel_frame", |b| {
+        b.iter(|| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let action = show_second_sub_panel(
+                    ui,
+                    black_box(&main_script),
+                    Some(42),
+                    1,
+                    black_box(&second_ctrl),
+                    &mut panel_state,
+                    &pal,
+                );
+                black_box(action);
+            });
+            out.textures_delta.clear();
+            black_box(out.shapes.len());
+        });
+    });
+}
+
+criterion_group!(benches, bench_ui_editbox, bench_edit_box_panel_frame);
 criterion_main!(benches);

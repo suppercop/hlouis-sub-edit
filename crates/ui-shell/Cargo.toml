@@ -24,6 +24,7 @@ perf-metrics = { path = "../perf-metrics" }
 playback = { path = "../playback" }
 rfd = { workspace = true }
 script-props = { path = "../script-props" }
+second-sub = { path = "../second-sub" }
 settings = { path = "../settings" }
 spellcheck = { path = "../spellcheck" }
 template-doctor = { path = "../template-doctor" }

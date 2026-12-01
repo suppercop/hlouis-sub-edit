@@ -37,6 +37,7 @@ pub enum GridColumn {
     MarginR,
     MarginV,
     Text,
+    Second,
 }
 
 /// Column visibility configuration (defaults hide `Actor` and `Margins` per user preference).
@@ -55,6 +56,7 @@ pub struct ColumnVisibility {
     pub margin_r: bool,
     pub margin_v: bool,
     pub text: bool,
+    pub second: bool,
 }
 
 impl Default for ColumnVisibility {
@@ -72,6 +74,7 @@ impl Default for ColumnVisibility {
             margin_r: false,
             margin_v: false,
             text: true,
+            second: false,
         }
     }
 }

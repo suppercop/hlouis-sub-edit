@@ -75,6 +75,24 @@ pub enum KaraError {
     /// Sandbox initialization error.
     #[error("failed to initialize `LuaJIT` sandbox: {0}")]
     SandboxInit(String),
+
+    /// Karaoke Templater Apply was invoked targeting the second subtitle.
+    #[error(
+        "Karaoke Templater Apply is only available on the main subtitle and is disabled for the second subtitle"
+    )]
+    DisabledForSecondSubtitle,
+}
+
+/// Ensures Karaoke Templater Apply is only run against the main subtitle.
+///
+/// # Errors
+/// Returns [`KaraError::DisabledForSecondSubtitle`] when `is_second_subtitle` is `true`.
+pub const fn ensure_main_subtitle_target(is_second_subtitle: bool) -> Result<(), KaraError> {
+    if is_second_subtitle {
+        Err(KaraError::DisabledForSecondSubtitle)
+    } else {
+        Ok(())
+    }
 }
 
 /// Result of running [`KaraTemplater::apply`].
@@ -794,6 +812,21 @@ impl KaraTemplater {
     #[must_use]
     pub const fn new(config: EngineConfig) -> Self {
         Self { config }
+    }
+
+    /// Guarded variant of [`Self::apply`] that rejects execution on the second subtitle.
+    ///
+    /// # Errors
+    /// Returns [`KaraError::DisabledForSecondSubtitle`] when `is_second_subtitle` is `true`, or
+    /// propagates any error from [`Self::apply`].
+    pub fn apply_checked(
+        &self,
+        script: &mut ScriptFile,
+        is_second_subtitle: bool,
+        extents: &dyn TextExtents,
+    ) -> Result<RunReport, KaraError> {
+        ensure_main_subtitle_target(is_second_subtitle)?;
+        self.apply(script, extents)
     }
 
     /// Runs `template-doctor`, strips old `"fx"` lines, executes all `code`/`template`/`mixin`
@@ -3104,5 +3137,35 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\k50}bit
         let fxs = fx_lines(&script);
         assert_eq!(fxs[0].text(), "0,500,500,250,0.25,1a");
         assert_eq!(fxs[1].text(), "500,800,300,650,0.25,2b");
+    }
+
+    #[test]
+    fn ensure_main_subtitle_target_rejects_second_subtitle() {
+        assert!(ensure_main_subtitle_target(false).is_ok());
+        let err =
+            ensure_main_subtitle_target(true).expect_err("second subtitle target must be rejected");
+        assert!(matches!(err, KaraError::DisabledForSecondSubtitle));
+        assert_eq!(
+            err.to_string(),
+            "Karaoke Templater Apply is only available on the main subtitle and is disabled for the second subtitle"
+        );
+
+        let ass = format!(
+            "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,{{\\b1}}\n\
+             Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+            base_header()
+        );
+        let mut script = parse_ass(&ass).value;
+        let engine = KaraTemplater::new(EngineConfig::default());
+        let checked_err = engine
+            .apply_checked(&mut script, true, &MonoExtents)
+            .expect_err("apply_checked must reject second subtitle");
+        assert!(matches!(checked_err, KaraError::DisabledForSecondSubtitle));
+        assert_eq!(fx_lines(&script), [] as [&AssEvent; 0]);
+        assert!(
+            engine
+                .apply_checked(&mut script, false, &MonoExtents)
+                .is_ok()
+        );
     }
 }

@@ -1179,3 +1179,210 @@ fn spectrum_cutoff_change_triggers_re_render() {
         "changing spectrum_cutoff_hz must miss TextureCacheKey and re-upload"
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn second_sub_dashed_markers_grab_handle_drag_and_karaoke_hide() {
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let markers = TimelineMarkerIndex::default();
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 220.0));
+
+    let mut state = AudioPanelState::new(30_000);
+    state.spectrum_mode = false;
+    state.viewport.ms_per_px = 10.0;
+    state.viewport.scroll_ms = 0.0;
+    state.active_selection = TimeRangeMs {
+        start_ms: 500,
+        end_ms: 1_500,
+    };
+    state.second_sub_range_ms = Some((2_000, 4_000)); // x = 200, x = 400
+
+    let run_frame = |raw: egui::RawInput,
+                     st: &mut AudioPanelState,
+                     mut kara: Option<&mut KaraokeTimingController>|
+     -> (Option<AudioPanelAction>, Vec<egui::epaint::Shape>) {
+        let mut act = None;
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    act = show_audio_panel_with_snap(
+                        ui,
+                        st,
+                        &SineProvider,
+                        &markers,
+                        None,
+                        None,
+                        kara.as_deref_mut(),
+                        &pal,
+                        1,
+                        &cat,
+                    );
+                });
+        });
+        out.textures_delta.clear();
+        let mut shapes = Vec::new();
+        for cs in &out.shapes {
+            flatten(&cs.shape, &mut shapes);
+        }
+        (act, shapes)
+    };
+
+    // Frame 1: dashed vertical lines and top-strip grab handles painted in theme warning colour.
+    let (_, shapes) = run_frame(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        &mut state,
+        None,
+    );
+    let second_col = rgba(pal.warning);
+    let dashed_segs = shapes
+        .iter()
+        .filter(|s| matches!(s, egui::epaint::Shape::LineSegment { stroke, .. } if stroke.color == second_col))
+        .count();
+    assert!(
+        dashed_segs >= 4,
+        "expected multiple dashed vertical segments for second-sub markers, got {dashed_segs}"
+    );
+    let handle_rects = shapes
+        .iter()
+        .filter(|s| matches!(s, egui::epaint::Shape::Rect(r) if r.fill == second_col))
+        .count();
+    assert_eq!(handle_rects, 2, "expected 2 top-strip grab handle tabs");
+
+    // Drag the second-sub start handle (ruler_h = 16.0, so top strip is y = 16..28; center y = 22).
+    let handle_y = 22.0;
+    let start_pos = Pos2::new(200.0, handle_y);
+    let mut down = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    down.events.push(egui::Event::PointerMoved(start_pos));
+    down.events.push(egui::Event::PointerButton {
+        pos: start_pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = run_frame(down, &mut state, None);
+
+    let mut init_mv = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    init_mv
+        .events
+        .push(egui::Event::PointerMoved(Pos2::new(205.0, handle_y)));
+    let _ = run_frame(init_mv, &mut state, None);
+
+    let drag_to = Pos2::new(250.0, handle_y); // 2500 ms
+    let mut mv = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    mv.events.push(egui::Event::PointerMoved(drag_to));
+    let (act_drag, _) = run_frame(mv, &mut state, None);
+    assert_eq!(
+        act_drag,
+        Some(AudioPanelAction::SecondSubTiming {
+            start_ms: 2_500,
+            end_ms: 4_000,
+            commit: false,
+        })
+    );
+    assert_eq!(state.second_sub_range_ms, Some((2_500, 4_000)));
+    assert_eq!(
+        state.active_selection,
+        TimeRangeMs {
+            start_ms: 500,
+            end_ms: 1_500,
+        },
+        "dragging second-sub handle must not modify main selection"
+    );
+
+    // Release emits commit: true.
+    let mut up = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    up.events.push(egui::Event::PointerButton {
+        pos: drag_to,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let (act_up, _) = run_frame(up, &mut state, None);
+    assert_eq!(
+        act_up,
+        Some(AudioPanelAction::SecondSubTiming {
+            start_ms: 2_500,
+            end_ms: 4_000,
+            commit: true,
+        })
+    );
+    assert!(state.second_sub_drag.is_none());
+
+    // Clicking below the top strip (y = 80.0 at x = 250.0) must only affect main timing.
+    let body_click_pos = Pos2::new(250.0, 80.0);
+    let mut body_down = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    body_down
+        .events
+        .push(egui::Event::PointerMoved(body_click_pos));
+    body_down.events.push(egui::Event::PointerButton {
+        pos: body_click_pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let _ = run_frame(body_down, &mut state, None);
+    let mut body_up = egui::RawInput {
+        screen_rect: Some(screen),
+        ..Default::default()
+    };
+    body_up.events.push(egui::Event::PointerButton {
+        pos: body_click_pos,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    let (act_body, _) = run_frame(body_up, &mut state, None);
+    assert!(matches!(
+        act_body,
+        Some(AudioPanelAction::SelectionChanged(_))
+    ));
+    assert_eq!(state.second_sub_range_ms, Some((2_500, 4_000)));
+
+    // Karaoke mode active (karaoke.is_some()) hides second-sub lines & handles and cancels drag.
+    let mut k_ev = AssEvent::default();
+    k_ev.set_start(AssTime::from_ms_rounded(1_000));
+    k_ev.set_end(AssTime::from_ms_rounded(3_000));
+    k_ev.set_text("{\\k100}ka{\\k100}ra");
+    let mut karaoke = KaraokeTimingController::from_event(0, &k_ev);
+    state.second_sub_drag = Some(false);
+    let (_, k_shapes) = run_frame(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        &mut state,
+        Some(&mut karaoke),
+    );
+    assert!(state.second_sub_drag.is_none());
+    assert!(
+        !k_shapes.iter().any(
+            |s| matches!(s, egui::epaint::Shape::LineSegment { stroke, .. } if stroke.color == second_col)
+                || matches!(s, egui::epaint::Shape::Rect(r) if r.fill == second_col)
+        ),
+        "second-sub markers and handles must be hidden when karaoke is active"
+    );
+}

@@ -190,6 +190,73 @@ impl std::fmt::Debug for CachedGridRowGalleys {
     }
 }
 
+/// Cached second-subtitle cell galley for one main row, keyed for 0 heap allocations per frame
+/// in steady state.
+#[derive(Clone)]
+struct CachedSecondRowGalley {
+    row_idx: usize,
+    row_start_cs: u32,
+    row_end_cs: u32,
+    row_is_comment: bool,
+    second_index_rev: u64,
+    second_commit_id: u64,
+    font_bits: u32,
+    generation: u64,
+    matched: bool,
+    galley: Option<Arc<Galley>>,
+}
+
+impl Default for CachedSecondRowGalley {
+    fn default() -> Self {
+        Self {
+            row_idx: usize::MAX,
+            row_start_cs: 0,
+            row_end_cs: 0,
+            row_is_comment: false,
+            second_index_rev: 0,
+            second_commit_id: 0,
+            font_bits: 0,
+            generation: 0,
+            matched: false,
+            galley: None,
+        }
+    }
+}
+
+impl CachedSecondRowGalley {
+    #[inline]
+    fn matches_key(
+        &self,
+        row_idx: usize,
+        row: &CachedRow,
+        second_sub: &second_sub::SecondSubController,
+        font_bits: u32,
+        generation: u64,
+    ) -> bool {
+        self.row_idx == row_idx
+            && self.row_start_cs == row.start_cs
+            && self.row_end_cs == row.end_cs
+            && self.row_is_comment == row.is_comment
+            && self.second_index_rev == second_sub.index.revision()
+            && self.second_commit_id == second_sub.doc.commit_id()
+            && self.font_bits == font_bits
+            && self.generation == generation
+    }
+}
+
+impl std::fmt::Debug for CachedSecondRowGalley {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedSecondRowGalley")
+            .field("row_idx", &self.row_idx)
+            .field("row_start_cs", &self.row_start_cs)
+            .field("row_end_cs", &self.row_end_cs)
+            .field("second_index_rev", &self.second_index_rev)
+            .field("second_commit_id", &self.second_commit_id)
+            .field("matched", &self.matched)
+            .finish_non_exhaustive()
+    }
+}
+
 const SPELL_ERROR_COLOUR: Color32 = Color32::from_rgb(224, 52, 52);
 
 /// Populates horizontal extents `(x0, x1, soft)` of every flagged span inside `galley`
@@ -513,6 +580,9 @@ pub struct SubtitleGridState {
     /// Pre-shaped single-char galleys for `'0'..='9'`, `':'`, `'.'` (0 layout calls on jumps!).
     digit_galleys: [Option<(Arc<Galley>, f32)>; 12],
     digit_galleys_key: (u32, u64),
+    second_header_galley: Option<CachedHeaderGalley>,
+    second_row_galley_cache: Vec<CachedSecondRowGalley>,
+    second_unmatched_galley: Option<(u32, u64, Arc<Galley>)>,
 }
 
 impl Default for SubtitleGridState {
@@ -545,6 +615,7 @@ impl Default for SubtitleGridState {
                 GridColumn::MarginR,
                 GridColumn::MarginV,
                 GridColumn::Text,
+                GridColumn::Second,
             ],
             column_widths: [
                 40.0,  // LineNumber
@@ -584,6 +655,9 @@ impl Default for SubtitleGridState {
             time_galley_cache: vec![CachedTimeGalley::default(); 256],
             digit_galleys: std::array::from_fn(|_| None),
             digit_galleys_key: (0, 0),
+            second_header_galley: None,
+            second_row_galley_cache: Vec::new(),
+            second_unmatched_galley: None,
         }
     }
 }
@@ -867,6 +941,7 @@ impl SubtitleGridState {
             GridColumn::MarginR => 9,
             GridColumn::MarginV => 10,
             GridColumn::Text => 11,
+            GridColumn::Second => 12,
         }
     }
 
@@ -929,6 +1004,7 @@ impl SubtitleGridState {
             GridColumn::MarginR => vis.margin_r,
             GridColumn::MarginV => vis.margin_v,
             GridColumn::Text => vis.text,
+            GridColumn::Second => vis.second,
         }
     }
 
@@ -948,6 +1024,34 @@ impl SubtitleGridState {
             GridColumn::MarginR => "grid-col-margin-r",
             GridColumn::MarginV => "grid-col-margin-v",
             GridColumn::Text => "grid-col-text",
+            GridColumn::Second => "grid-col-second",
+        }
+    }
+
+    /// Returns the current font-atlas generation tracked by this grid state.
+    #[inline]
+    pub fn sync_galley_generation(&mut self, ctx: &egui::Context) -> u64 {
+        self.galley_epoch.sync(ctx)
+    }
+
+    /// Returns `Some((matched, galley))` if the cached second-subtitle cell galley for `row_idx`
+    /// is valid for the current row timing, second-subtitle index/commit revision, font size, and
+    /// atlas generation. Performs **0 heap allocations**.
+    #[inline]
+    #[must_use]
+    pub fn cached_second_row_galley(
+        &self,
+        row_idx: usize,
+        second_sub: &second_sub::SecondSubController,
+        font_bits: u32,
+        generation: u64,
+    ) -> Option<(bool, Option<&Arc<Galley>>)> {
+        let row = self.cached_rows.get(row_idx)?;
+        let slot = self.second_row_galley_cache.get(row_idx & 255)?;
+        if slot.matches_key(row_idx, row, second_sub, font_bits, generation) {
+            Some((slot.matched, slot.galley.as_ref()))
+        } else {
+            None
         }
     }
 }
@@ -1517,12 +1621,26 @@ fn is_light_palette(pal: &Palette) -> bool {
 }
 
 /// Renders the virtualised subtitle grid into `ui`, returning any user-triggered [`GridAction`].
-#[allow(clippy::too_many_lines)]
 pub fn show_subtitle_grid(
     ui: &mut Ui,
     script: &ScriptFile,
     state: &mut SubtitleGridState,
     video_time_cs: Option<u32>,
+    palette: &Palette,
+    catalog: &Catalog,
+) -> Option<GridAction> {
+    show_subtitle_grid_with_second_sub(ui, script, state, video_time_cs, None, palette, catalog)
+}
+
+/// Renders the virtualised subtitle grid into `ui` with an optional second subtitle controller
+/// backing the toggleable [`GridColumn::Second`] column.
+#[allow(clippy::too_many_lines)]
+pub fn show_subtitle_grid_with_second_sub(
+    ui: &mut Ui,
+    script: &ScriptFile,
+    state: &mut SubtitleGridState,
+    video_time_cs: Option<u32>,
+    second_sub: Option<&second_sub::SecondSubController>,
     palette: &Palette,
     catalog: &Catalog,
 ) -> Option<GridAction> {
@@ -1651,23 +1769,67 @@ pub fn show_subtitle_grid(
 
     // Hoist visible column layout once per frame into a stack array.
     let avail_w = ui.available_width().max(100.0);
-    let mut vis_cols: [(GridColumn, usize, f32, f32); 12] =
-        [(GridColumn::LineNumber, 0, 0.0, 0.0); 12];
+    let show_second_col = second_sub.is_some() && state.is_column_shown(GridColumn::Second);
+    let second_sub_active = if show_second_col { second_sub } else { None };
+    if show_second_col && state.second_row_galley_cache.len() < 256 {
+        state
+            .second_row_galley_cache
+            .resize_with(256, CachedSecondRowGalley::default);
+    }
+    let mut vis_cols: [(GridColumn, usize, f32, f32); 13] =
+        [(GridColumn::LineNumber, 0, 0.0, 0.0); 13];
     let mut vis_col_count = 0usize;
     let mut rel_x = 0.0_f32;
-    for &col in &state.column_order {
-        if !state.is_column_shown(col) {
-            continue;
+    if show_second_col {
+        let mut fixed_w = 0.0_f32;
+        let mut has_text = false;
+        for &col in &state.column_order {
+            if !state.is_column_shown(col) {
+                continue;
+            }
+            if col == GridColumn::Text {
+                has_text = true;
+            } else if col != GridColumn::Second {
+                let col_idx = SubtitleGridState::column_index(col);
+                fixed_w += state.column_widths[col_idx];
+            }
         }
-        let col_idx = SubtitleGridState::column_index(col);
-        let col_w = if col == GridColumn::Text {
-            (avail_w - rel_x).max(120.0)
+        let remaining = (avail_w - fixed_w).max(240.0);
+        let (text_w, second_w) = if has_text {
+            let half = (remaining * 0.5).max(120.0);
+            (half, (remaining - half).max(120.0))
         } else {
-            state.column_widths[col_idx]
+            (0.0, remaining.max(120.0))
         };
-        vis_cols[vis_col_count] = (col, col_idx, rel_x, col_w);
-        vis_col_count += 1;
-        rel_x += col_w;
+        for &col in &state.column_order {
+            if !state.is_column_shown(col) {
+                continue;
+            }
+            let col_idx = SubtitleGridState::column_index(col);
+            let col_w = match col {
+                GridColumn::Text => text_w,
+                GridColumn::Second => second_w,
+                _ => state.column_widths[col_idx],
+            };
+            vis_cols[vis_col_count] = (col, col_idx, rel_x, col_w);
+            vis_col_count += 1;
+            rel_x += col_w;
+        }
+    } else {
+        for &col in &state.column_order {
+            if col == GridColumn::Second || !state.is_column_shown(col) {
+                continue;
+            }
+            let col_idx = SubtitleGridState::column_index(col);
+            let col_w = if col == GridColumn::Text {
+                (avail_w - rel_x).max(120.0)
+            } else {
+                state.column_widths[col_idx]
+            };
+            vis_cols[vis_col_count] = (col, col_idx, rel_x, col_w);
+            vis_col_count += 1;
+            rel_x += col_w;
+        }
     }
     let active_cols = &vis_cols[..vis_col_count];
 
@@ -1704,8 +1866,17 @@ pub fn show_subtitle_grid(
         let hx = header_rect.left() + x_rel;
         let label = catalog
             .get(SubtitleGridState::column_header_key(col))
-            .unwrap_or("?");
-        let hgalley = match &mut state.header_galleys[col_idx] {
+            .unwrap_or(if col == GridColumn::Second {
+                "Second"
+            } else {
+                "?"
+            });
+        let header_slot = if col == GridColumn::Second {
+            &mut state.second_header_galley
+        } else {
+            &mut state.header_galleys[col_idx]
+        };
+        let hgalley = match header_slot {
             Some(c)
                 if c.generation == generation
                     && c.font_bits == font_bits
@@ -1789,6 +1960,12 @@ pub fn show_subtitle_grid(
                 &mut state.model.columns.margin_v,
                 catalog.get("grid-col-margin-v").unwrap_or("V"),
             );
+            if second_sub.is_some() {
+                ui.checkbox(
+                    &mut state.model.columns.second,
+                    catalog.get("grid-col-second").unwrap_or("Second"),
+                );
+            }
         });
     }
 
@@ -1846,6 +2023,8 @@ pub fn show_subtitle_grid(
     let soft_col = rgba(palette.warning);
     let overlap_col = rgba(palette.grid_overlap);
     let focus_col = rgba(palette.focus_ring);
+    let second_matched_col = rgba(palette.text_secondary);
+    let second_unmatched_col = rgba(palette.text_disabled);
     let active_stroke = Stroke::new(1.0, Color32::from_rgb(51, 130, 224));
 
     let mut ctx_menu_opened_row: Option<usize> = None;
@@ -1968,6 +2147,19 @@ pub fn show_subtitle_grid(
 
             // Serve shared-cache hits immediately (even on cold rows) without taking `fonts_mut`.
             for &(col, col_idx, _, _) in active_cols {
+                if col == GridColumn::Second {
+                    if let Some(sec) = second_sub_active
+                        && !state
+                            .second_row_galley_cache
+                            .get(row_idx & 255)
+                            .is_some_and(|s| {
+                                s.matches_key(row_idx, row, sec, font_bits, generation)
+                            })
+                    {
+                        needs_shaping = true;
+                    }
+                    continue;
+                }
                 if cache_slot.cols[col_idx].is_some() {
                     continue;
                 }
@@ -2043,6 +2235,72 @@ pub fn show_subtitle_grid(
                         continue;
                     }
                     for &(col, col_idx, _, _) in active_cols {
+                        if col == GridColumn::Second {
+                            if let Some(sec) = second_sub_active {
+                                let sec_index_rev = sec.index.revision();
+                                let sec_commit_id = sec.doc.commit_id();
+                                let sec_slot = &mut state.second_row_galley_cache[row_idx & 255];
+                                if sec_slot.row_idx != row_idx
+                                    || sec_slot.row_start_cs != row.start_cs
+                                    || sec_slot.row_end_cs != row.end_cs
+                                    || sec_slot.row_is_comment != row.is_comment
+                                    || sec_slot.second_index_rev != sec_index_rev
+                                    || sec_slot.second_commit_id != sec_commit_id
+                                    || sec_slot.font_bits != font_bits
+                                    || sec_slot.generation != generation
+                                {
+                                    let matched_text =
+                                        events_sec.and_then(|s| s.get_event(row_idx)).and_then(
+                                            |ev| sec.best_match_text_for_main_event(row_idx, ev),
+                                        );
+                                    let (matched, galley) = if let Some((_, txt)) = matched_text {
+                                        let g = if txt.is_empty() {
+                                            None
+                                        } else {
+                                            Some(f.layout_no_wrap(
+                                                txt.to_owned(),
+                                                font_body.clone(),
+                                                Color32::PLACEHOLDER,
+                                            ))
+                                        };
+                                        (true, g)
+                                    } else {
+                                        let dash = match &mut state.second_unmatched_galley {
+                                            Some((fb, cached_gen, g))
+                                                if *fb == font_bits
+                                                    && *cached_gen == generation =>
+                                            {
+                                                Arc::clone(g)
+                                            }
+                                            slot => {
+                                                let g = f.layout_no_wrap(
+                                                    "—".to_owned(),
+                                                    font_body.clone(),
+                                                    Color32::PLACEHOLDER,
+                                                );
+                                                *slot =
+                                                    Some((font_bits, generation, Arc::clone(&g)));
+                                                g
+                                            }
+                                        };
+                                        (false, Some(dash))
+                                    };
+                                    *sec_slot = CachedSecondRowGalley {
+                                        row_idx,
+                                        row_start_cs: row.start_cs,
+                                        row_end_cs: row.end_cs,
+                                        row_is_comment: row.is_comment,
+                                        second_index_rev: sec_index_rev,
+                                        second_commit_id: sec_commit_id,
+                                        font_bits,
+                                        generation,
+                                        matched,
+                                        galley,
+                                    };
+                                }
+                            }
+                            continue;
+                        }
                         if cache_slot.cols[col_idx].is_some() {
                             continue;
                         }
@@ -2278,6 +2536,7 @@ pub fn show_subtitle_grid(
                                     Color32::PLACEHOLDER,
                                 )
                             }
+                            GridColumn::Second => continue,
                         };
                         cache_slot.cols[col_idx] = Some(built);
                     }
@@ -2356,6 +2615,34 @@ pub fn show_subtitle_grid(
                     Pos2::new(cx, row_rect.top()),
                     Vec2::new(col_w, row_height),
                 );
+
+                if col == GridColumn::Second {
+                    if let Some(sec) = second_sub_active
+                        && let Some((matched, Some(cell_galley))) =
+                            state.cached_second_row_galley(row_idx, sec, font_bits, generation)
+                    {
+                        let gsize = cell_galley.size();
+                        let sec_col = if matched {
+                            second_matched_col
+                        } else {
+                            second_unmatched_col
+                        };
+                        if gsize.x + 4.0 > col_w {
+                            body_painter.with_clip_rect(cell_rect).galley(
+                                Pos2::new(cx + 4.0, cy - gsize.y * 0.5),
+                                Arc::clone(cell_galley),
+                                sec_col,
+                            );
+                        } else {
+                            body_painter.galley(
+                                Pos2::new(cx + 4.0, cy - gsize.y * 0.5),
+                                Arc::clone(cell_galley),
+                                sec_col,
+                            );
+                        }
+                    }
+                    continue;
+                }
 
                 if col == GridColumn::LineNumber {
                     if use_classic_light {
@@ -2510,6 +2797,7 @@ pub fn show_subtitle_grid(
                                 text_col,
                             );
                         }
+                        GridColumn::Second => {}
                     }
                 } else {
                     // Cold numeric/time cell: paint directly via pre-shaped digit galleys.
@@ -3483,5 +3771,124 @@ mod tests {
             &cat,
         );
         assert_eq!(cont_emitted, None);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn second_column_default_off_and_renders_matched_and_unmatched_with_palette_colors() {
+        let mut main_script = ScriptFile::new_default();
+        let msec = main_script.ensure_events_section_mut();
+        msec.insert_event(
+            0,
+            AssEvent::dialogue(AssTime::from_cs(100), AssTime::from_cs(300), "Main line 1"),
+        );
+        msec.insert_event(
+            1,
+            AssEvent::dialogue(AssTime::from_cs(800), AssTime::from_cs(900), "Main line 2"),
+        );
+
+        let mut sec_script = ScriptFile::new_default();
+        let ssec = sec_script.ensure_events_section_mut();
+        ssec.insert_event(
+            0,
+            AssEvent::dialogue(
+                AssTime::from_cs(120),
+                AssTime::from_cs(280),
+                "Second translation 1",
+            ),
+        );
+        let second_sub = second_sub::SecondSubController::from_script(
+            sec_script,
+            None,
+            second_sub::SecondSubFormat::Ass,
+        );
+
+        let mut state = SubtitleGridState::default();
+        state.sync_from_script(&main_script);
+        // Default OFF.
+        assert!(!state.model.columns.second);
+        assert!(!state.is_column_shown(GridColumn::Second));
+
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 220.0));
+
+        // When column is off, second text must not appear.
+        let mut out_off = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = show_subtitle_grid_with_second_sub(
+                        ui,
+                        &main_script,
+                        &mut state,
+                        None,
+                        Some(&second_sub),
+                        &pal,
+                        &cat,
+                    );
+                });
+            },
+        );
+        out_off.textures_delta.clear();
+        assert!(
+            !ui_theme::galley_check::text_galleys(&out_off.shapes)
+                .iter()
+                .any(|g| g.job.text == "Second translation 1"),
+            "Second column must not render when disabled"
+        );
+
+        // Enable Second column: matched row uses text_secondary, unmatched row renders "—" in text_disabled.
+        state.model.columns.second = true;
+        assert!(state.is_column_shown(GridColumn::Second));
+        let mut out_on = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = show_subtitle_grid_with_second_sub(
+                        ui,
+                        &main_script,
+                        &mut state,
+                        None,
+                        Some(&second_sub),
+                        &pal,
+                        &cat,
+                    );
+                });
+            },
+        );
+        out_on.textures_delta.clear();
+        let mut saw_matched = false;
+        let mut saw_unmatched = false;
+        for cs in &out_on.shapes {
+            if let egui::Shape::Text(t) = &cs.shape {
+                if t.galley.job.text == "Second translation 1"
+                    && t.fallback_color == rgba(pal.text_secondary)
+                {
+                    saw_matched = true;
+                } else if t.galley.job.text == "—" && t.fallback_color == rgba(pal.text_disabled)
+                {
+                    saw_unmatched = true;
+                }
+            }
+        }
+        assert!(
+            saw_matched,
+            "expected matched second-sub text in palette.text_secondary"
+        );
+        assert!(
+            saw_unmatched,
+            "expected unmatched '—' in palette.text_disabled"
+        );
     }
 }
