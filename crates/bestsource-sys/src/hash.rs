@@ -27,6 +27,38 @@ thread_local! {
     static HASH_SCRATCH: RefCell<SemiplanarScratch> = const { RefCell::new(SemiplanarScratch::new()) };
 }
 
+fn with_scratch<R>(f: impl FnOnce(&mut SemiplanarScratch) -> R) -> R {
+    HASH_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            f(&mut guard)
+        } else {
+            let mut local = SemiplanarScratch::new();
+            f(&mut local)
+        }
+    })
+}
+
+/// Validates that `rows` rows of `row_bytes` bytes at signed byte stride `stride` will not
+/// overflow `isize` pointer arithmetic.
+#[inline]
+fn valid_strided_plane(stride: isize, row_bytes: usize, rows: usize) -> bool {
+    if row_bytes == 0 || rows == 0 {
+        return false;
+    }
+    let max_offset = isize::MAX.cast_unsigned();
+    if row_bytes > max_offset {
+        return false;
+    }
+    let Some(span) = (rows - 1).checked_mul(stride.unsigned_abs()) else {
+        return false;
+    };
+    span <= max_offset
+        && (stride >= 0 || span <= isize::MIN.unsigned_abs())
+        && row_bytes
+            .checked_mul(rows)
+            .is_some_and(|total| total <= max_offset)
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
@@ -52,9 +84,14 @@ unsafe fn hash_video_planes_avx2(
         if data.is_null() || sample_size <= 0 {
             continue;
         }
-        let plane_w = (width >> if chroma { cw } else { 0 }) as usize;
-        let row_bytes = plane_w.saturating_mul(sample_size as usize);
-        let plane_h = (height >> if chroma { ch } else { 0 }) as usize;
+        let plane_w = width.checked_shr(if chroma { cw } else { 0 }).unwrap_or(0) as usize;
+        let Some(row_bytes) = plane_w.checked_mul(sample_size as usize) else {
+            continue;
+        };
+        let plane_h = height.checked_shr(if chroma { ch } else { 0 }).unwrap_or(0) as usize;
+        if !valid_strided_plane(stride, row_bytes, plane_h) {
+            continue;
+        }
         // SAFETY: Plane `p` has `plane_h` readable rows of `row_bytes` at `stride`; AVX2 is active.
         unsafe {
             state.update_plane_avx2(data, stride, row_bytes, plane_h);
@@ -123,15 +160,24 @@ pub unsafe extern "C" fn bs_rust_hash_video_planes(
         if data.is_null() || sample_size <= 0 {
             continue;
         }
-        let plane_w = ((width as u32) >> if chroma { cw } else { 0 }) as usize;
-        let row_bytes = plane_w.saturating_mul(sample_size as usize);
-        let plane_h = ((height as u32) >> if chroma { ch } else { 0 }) as usize;
-        if row_bytes == 0 || plane_h == 0 {
+        let plane_w = (width as u32)
+            .checked_shr(if chroma { cw } else { 0 })
+            .unwrap_or(0) as usize;
+        let Some(row_bytes) = plane_w.checked_mul(sample_size as usize) else {
+            continue;
+        };
+        let plane_h = (height as u32)
+            .checked_shr(if chroma { ch } else { 0 })
+            .unwrap_or(0) as usize;
+        if !valid_strided_plane(stride, row_bytes, plane_h) {
             continue;
         }
+        let Some(total_bytes) = row_bytes.checked_mul(plane_h) else {
+            continue;
+        };
         if stride > 0 && (stride as usize) == row_bytes {
-            // SAFETY: Contiguous plane with `row_bytes * plane_h` valid readable bytes.
-            let slice = unsafe { std::slice::from_raw_parts(data, row_bytes * plane_h) };
+            // SAFETY: Contiguous plane with `total_bytes` valid readable bytes.
+            let slice = unsafe { std::slice::from_raw_parts(data, total_bytes) };
             state.update(slice);
         } else {
             for y in 0..plane_h {
@@ -160,15 +206,16 @@ pub(crate) unsafe fn hash_nv12_scalar(
     width: usize,
     height: usize,
 ) -> u64 {
-    HASH_SCRATCH.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        let SemiplanarScratch { row, v_plane } = &mut *guard;
+    if y_plane.is_null() || !valid_strided_plane(y_stride, width, height) {
+        return Xxh3State::with_avx2(false).digest();
+    }
+    with_scratch(|SemiplanarScratch { row, v_plane }| {
         let mut state = Xxh3State::with_avx2(false);
         let chroma_w = width / 2;
         let chroma_h = height / 2;
 
         if y_stride > 0 && (y_stride as usize) == width {
-            // SAFETY: Contiguous Y plane of `width * height` bytes.
+            // SAFETY: Contiguous Y plane of `width * height` bytes (validated above).
             let slice = unsafe { std::slice::from_raw_parts(y_plane, width * height) };
             state.update(slice);
         } else {
@@ -181,8 +228,16 @@ pub(crate) unsafe fn hash_nv12_scalar(
             }
         }
 
-        let v_len = chroma_w * chroma_h;
-        if v_len == 0 {
+        let Some(uv_row_bytes) = chroma_w.checked_mul(2) else {
+            return state.digest();
+        };
+        let Some(v_len) = chroma_w.checked_mul(chroma_h) else {
+            return state.digest();
+        };
+        if v_len == 0
+            || uv_plane.is_null()
+            || !valid_strided_plane(uv_stride, uv_row_bytes, chroma_h)
+        {
             return state.digest();
         }
 
@@ -190,11 +245,11 @@ pub(crate) unsafe fn hash_nv12_scalar(
         v_plane.resize(v_len, 0);
 
         for y in 0..chroma_h {
-            // SAFETY: Row `y` of UV plane has `chroma_w * 2` readable bytes.
+            // SAFETY: Row `y` of UV plane has `uv_row_bytes` readable bytes.
             let uv = unsafe {
                 std::slice::from_raw_parts(
                     uv_plane.offset(y.cast_signed() * uv_stride),
-                    chroma_w * 2,
+                    uv_row_bytes,
                 )
             };
             let v_row = &mut v_plane[y * chroma_w..(y + 1) * chroma_w];
@@ -222,18 +277,22 @@ pub(crate) unsafe fn hash_p010_scalar(
     width: usize,
     height: usize,
 ) -> u64 {
-    HASH_SCRATCH.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        let SemiplanarScratch { row, v_plane } = &mut *guard;
+    let Some(y_row_bytes) = width.checked_mul(2) else {
+        return Xxh3State::with_avx2(false).digest();
+    };
+    if y_plane.is_null() || !valid_strided_plane(y_stride, y_row_bytes, height) {
+        return Xxh3State::with_avx2(false).digest();
+    }
+    with_scratch(|SemiplanarScratch { row, v_plane }| {
         let mut state = Xxh3State::with_avx2(false);
         let chroma_w = width / 2;
         let chroma_h = height / 2;
 
-        row.resize(width * 2, 0);
+        row.resize(y_row_bytes, 0);
         for y in 0..height {
-            // SAFETY: Row `y` of Y plane has `width * 2` readable bytes.
+            // SAFETY: Row `y` of Y plane has `y_row_bytes` readable bytes.
             let y_bytes = unsafe {
-                std::slice::from_raw_parts(y_plane.offset(y.cast_signed() * y_stride), width * 2)
+                std::slice::from_raw_parts(y_plane.offset(y.cast_signed() * y_stride), y_row_bytes)
             };
             for x in 0..width {
                 let val = u16::from_le_bytes([y_bytes[2 * x], y_bytes[2 * x + 1]]) >> 6;
@@ -241,24 +300,35 @@ pub(crate) unsafe fn hash_p010_scalar(
                 row[2 * x] = le[0];
                 row[2 * x + 1] = le[1];
             }
-            state.update(&row[..width * 2]);
+            state.update(&row[..y_row_bytes]);
         }
 
-        let v_len = chroma_w * chroma_h * 2;
-        if v_len == 0 {
+        let Some(uv_row_bytes) = chroma_w.checked_mul(4) else {
+            return state.digest();
+        };
+        let Some(v_plane_row_len) = chroma_w.checked_mul(2) else {
+            return state.digest();
+        };
+        let Some(v_len) = v_plane_row_len.checked_mul(chroma_h) else {
+            return state.digest();
+        };
+        if v_len == 0
+            || uv_plane.is_null()
+            || !valid_strided_plane(uv_stride, uv_row_bytes, chroma_h)
+        {
             return state.digest();
         }
 
         v_plane.resize(v_len, 0);
         for y in 0..chroma_h {
-            // SAFETY: Row `y` of UV plane has `chroma_w * 4` readable bytes.
+            // SAFETY: Row `y` of UV plane has `uv_row_bytes` readable bytes.
             let chroma_src = unsafe {
                 std::slice::from_raw_parts(
                     uv_plane.offset(y.cast_signed() * uv_stride),
-                    chroma_w * 4,
+                    uv_row_bytes,
                 )
             };
-            let v_row = &mut v_plane[y * chroma_w * 2..(y + 1) * chroma_w * 2];
+            let v_row = &mut v_plane[y * v_plane_row_len..(y + 1) * v_plane_row_len];
             for x in 0..chroma_w {
                 let u = u16::from_le_bytes([chroma_src[4 * x], chroma_src[4 * x + 1]]) >> 6;
                 let v = u16::from_le_bytes([chroma_src[4 * x + 2], chroma_src[4 * x + 3]]) >> 6;
@@ -269,7 +339,7 @@ pub(crate) unsafe fn hash_p010_scalar(
                 v_row[2 * x] = v_le[0];
                 v_row[2 * x + 1] = v_le[1];
             }
-            state.update(&row[..chroma_w * 2]);
+            state.update(&row[..v_plane_row_len]);
         }
         state.update(&v_plane[..v_len]);
         state.digest()
@@ -298,9 +368,11 @@ unsafe fn hash_nv12_avx2(
         _mm256_permute4x64_epi64, _mm256_set1_epi8, _mm256_shuffle_epi8,
     };
 
-    HASH_SCRATCH.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        let SemiplanarScratch { row, v_plane } = &mut *guard;
+    if y_plane.is_null() || !valid_strided_plane(y_stride, width, height) {
+        return Xxh3State::with_avx2(true).digest();
+    }
+
+    with_scratch(|SemiplanarScratch { row, v_plane }| {
         let mut state = Xxh3State::with_avx2(true);
         let chroma_w = width / 2;
         let chroma_h = height / 2;
@@ -310,8 +382,16 @@ unsafe fn hash_nv12_avx2(
             state.update_plane_avx2(y_plane, y_stride, width, height);
         }
 
-        let v_len = chroma_w * chroma_h;
-        if v_len == 0 {
+        let Some(uv_row_bytes) = chroma_w.checked_mul(2) else {
+            return state.digest();
+        };
+        let Some(v_len) = chroma_w.checked_mul(chroma_h) else {
+            return state.digest();
+        };
+        if v_len == 0
+            || uv_plane.is_null()
+            || !valid_strided_plane(uv_stride, uv_row_bytes, chroma_h)
+        {
             return state.digest();
         }
 
@@ -427,25 +507,41 @@ unsafe fn hash_p010_avx2(
         _mm256_permute4x64_epi64, _mm256_set1_epi8, _mm256_shuffle_epi8, _mm256_srli_epi16,
     };
 
-    HASH_SCRATCH.with(|cell| {
-        let mut guard = cell.borrow_mut();
-        let SemiplanarScratch { row, v_plane } = &mut *guard;
+    let Some(y_row_bytes) = width.checked_mul(2) else {
+        return Xxh3State::with_avx2(true).digest();
+    };
+    if y_plane.is_null() || !valid_strided_plane(y_stride, y_row_bytes, height) {
+        return Xxh3State::with_avx2(true).digest();
+    }
+
+    with_scratch(|SemiplanarScratch { row, v_plane }| {
         let mut state = Xxh3State::with_avx2(true);
         let chroma_w = width / 2;
         let chroma_h = height / 2;
 
-        row.resize(width * 2, 0);
+        row.resize(y_row_bytes, 0);
         for y in 0..height {
-            // SAFETY: Row `y` of Y plane has `width * 2` readable bytes; AVX2 is active.
+            // SAFETY: Row `y` of Y plane has `y_row_bytes` readable bytes; AVX2 is active.
             unsafe {
                 let y_ptr = y_plane.offset(y.cast_signed() * y_stride);
                 shift_p010_y_row_avx2(y_ptr, row.as_mut_ptr(), width);
-                state.update_avx2(&row[..width * 2]);
+                state.update_avx2(&row[..y_row_bytes]);
             }
         }
 
-        let v_len = chroma_w * chroma_h * 2;
-        if v_len == 0 {
+        let Some(uv_row_bytes) = chroma_w.checked_mul(4) else {
+            return state.digest();
+        };
+        let Some(v_plane_row_len) = chroma_w.checked_mul(2) else {
+            return state.digest();
+        };
+        let Some(v_len) = v_plane_row_len.checked_mul(chroma_h) else {
+            return state.digest();
+        };
+        if v_len == 0
+            || uv_plane.is_null()
+            || !valid_strided_plane(uv_stride, uv_row_bytes, chroma_h)
+        {
             return state.digest();
         }
 
@@ -456,10 +552,10 @@ unsafe fn hash_p010_avx2(
         let v_mask = _mm256_add_epi8(u_mask, _mm256_set1_epi8(2));
 
         for y in 0..chroma_h {
-            // SAFETY: Row `y` of UV plane has `chroma_w * 4` readable bytes.
+            // SAFETY: Row `y` of UV plane has `uv_row_bytes` readable bytes.
             let src_uv = unsafe { uv_plane.offset(y.cast_signed() * uv_stride) };
             let dst_u = row.as_mut_ptr();
-            let dst_v = unsafe { v_plane.as_mut_ptr().add(y * chroma_w * 2) };
+            let dst_v = unsafe { v_plane.as_mut_ptr().add(y * v_plane_row_len) };
 
             let mut x = 0usize;
             while x + 8 <= chroma_w {
@@ -497,7 +593,7 @@ unsafe fn hash_p010_avx2(
                 x += 1;
             }
             // SAFETY: AVX2 is active in this function.
-            unsafe { state.update_avx2(&row[..chroma_w * 2]) };
+            unsafe { state.update_avx2(&row[..v_plane_row_len]) };
         }
         // SAFETY: AVX2 is active in this function.
         unsafe { state.update_avx2(&v_plane[..v_len]) };

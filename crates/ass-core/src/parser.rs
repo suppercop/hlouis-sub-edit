@@ -522,10 +522,13 @@ fn parse_event_slow(
     id_batch: &mut EventIdBatch,
 ) -> AssEvent {
     let col_count = sec.format.len().max(1);
+    // Only set `CLEAN_CSV_FIELDS` for the default column order where `Text` is last; on custom
+    // `Format:` lines, `Style`/`Name`/`Effect` could be the last column and hold commas via `splitn`.
+    let clean_flags = CLEAN_TEXT_NO_CRLF | if default_fmt { CLEAN_CSV_FIELDS } else { 0 };
     let mut event = AssEvent {
         stable_id: id_batch.alloc(),
         kind,
-        clean_flags: CLEAN_TEXT_NO_CRLF | CLEAN_CSV_FIELDS,
+        clean_flags,
         layer: 0,
         start: AssTime::ZERO,
         end: AssTime::ZERO,

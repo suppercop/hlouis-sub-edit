@@ -299,3 +299,10 @@ grid-ctx-style-class-karaoke = Karaoke
 status-filtering-dialogue = Filtering: Dialogue ({ $shown }/{ $total } lines)
 status-filtering-karaoke = Filtering: Karaoke ({ $shown }/{ $total } lines)
 grid-col-second = Second
+
+# Crash Recovery dialog details
+recovery-no-diff = (No differences from disk)
+recovery-warning-prefix = Warning
+recovery-empty = No recoverable autosaves found.
+recovery-lines-label = lines
+recovery-unknown-time = unknown time

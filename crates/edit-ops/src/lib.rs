@@ -12,7 +12,6 @@ pub mod visual;
 
 use ass_core::{AssEvent, AssTime, EditCommand, EventEntry, EventKind, EventsSection, ScriptFile};
 use std::cmp::Ordering;
-use std::fmt::Write as _;
 use thiserror::Error;
 
 pub use cps::{CpsOptions, LineMetrics, count_text_metrics, event_metrics};
@@ -172,7 +171,7 @@ pub fn build_inserted_event(
 
     let mut ev = AssEvent::dialogue(start, end, "");
     if !cur.style_eq("Default") {
-        ev.set_style(cur.style().to_owned());
+        ev.set_style_str(cur.style());
     }
     if cur.layer() != 0 {
         ev.set_layer(cur.layer());
@@ -820,7 +819,7 @@ pub fn copy_lines(script: &ScriptFile, selected: &[usize]) -> Result<String, Edi
         .events_section()
         .ok_or(EditOpsError::MissingEventsSection)?;
     let idxs = normalize_selection(selected, sec.event_count());
-    let mut out = String::with_capacity(idxs.len() * 64);
+    let mut out = String::with_capacity(idxs.len() * 88);
     for (i, &idx) in idxs.iter().enumerate() {
         if i > 0 {
             out.push('\n');
@@ -971,10 +970,10 @@ pub fn paste_over(
             after.set_end(src.end());
         }
         if mask.style {
-            after.set_style(src.style());
+            after.set_style_str(src.style());
         }
         if mask.name {
-            after.set_name(src.name());
+            after.set_name_str(src.name());
         }
         if mask.margin_l {
             after.set_margin_l(src.margin_l());
@@ -986,10 +985,10 @@ pub fn paste_over(
             after.set_margin_v(src.margin_v());
         }
         if mask.effect {
-            after.set_effect(src.effect());
+            after.set_effect_str(src.effect());
         }
         if mask.text {
-            after.set_text(src.text());
+            after.set_text_str(src.text());
         }
 
         let changed = before.kind() != after.kind()
@@ -1016,26 +1015,82 @@ pub fn paste_over(
     Ok(EditCommand::Batch(cmds))
 }
 
+#[inline]
+fn write_i32_ascii(out: &mut String, val: i32) {
+    if (0..10).contains(&val) {
+        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+        out.push(char::from(b'0' + (val as u8)));
+        return;
+    }
+    let mut buf = [0u8; 12];
+    let mut pos = buf.len();
+    let neg = val < 0;
+    let mut n = val.unsigned_abs();
+    while n > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[pos..]) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn write_sanitized_csv_field(out: &mut String, s: &str) {
+    if !s.bytes().any(|b| b == b',' || b == b'\r' || b == b'\n') {
+        out.push_str(s);
+        return;
+    }
+    for ch in s.chars() {
+        if !matches!(ch, ',' | '\r' | '\n') {
+            out.push(ch);
+        }
+    }
+}
+
 fn format_event_clipboard(ev: &AssEvent, out: &mut String) {
-    let prefix = match ev.kind() {
-        EventKind::Dialogue => "Dialogue: ",
-        EventKind::Comment => "Comment: ",
-    };
-    out.push_str(prefix);
-    let _ = write!(out, "{},", ev.layer());
+    if ev.layer() == 0 {
+        match ev.kind() {
+            EventKind::Dialogue => out.push_str("Dialogue: 0,"),
+            EventKind::Comment => out.push_str("Comment: 0,"),
+        }
+    } else {
+        match ev.kind() {
+            EventKind::Dialogue => out.push_str("Dialogue: "),
+            EventKind::Comment => out.push_str("Comment: "),
+        }
+        write_i32_ascii(out, ev.layer());
+        out.push(',');
+    }
     ev.start().write_ass(out);
     out.push(',');
     ev.end().write_ass(out);
-    let _ = write!(
-        out,
-        ",{},{},{},{},{},{},",
-        ev.style(),
-        ev.name(),
-        ev.margin_l(),
-        ev.margin_r(),
-        ev.margin_v(),
-        ev.effect()
-    );
+    out.push(',');
+    write_sanitized_csv_field(out, ev.style());
+    out.push(',');
+    write_sanitized_csv_field(out, ev.name());
+    if ev.margin_l() == 0
+        && ev.margin_r() == 0
+        && ev.margin_v() == 0
+        && ev.effect_bytes().is_empty()
+    {
+        out.push_str(",0,0,0,,");
+    } else {
+        out.push(',');
+        write_i32_ascii(out, ev.margin_l());
+        out.push(',');
+        write_i32_ascii(out, ev.margin_r());
+        out.push(',');
+        write_i32_ascii(out, ev.margin_v());
+        out.push(',');
+        write_sanitized_csv_field(out, ev.effect());
+        out.push(',');
+    }
     let text = ev.text();
     if text.bytes().any(|b| b == b'\r' || b == b'\n') {
         let mut chars = text.chars().peekable();
@@ -1123,10 +1178,10 @@ fn parse_ass_event_line(line: &str) -> Option<AssEvent> {
         ev.set_layer(layer);
     }
     if style != "Default" {
-        ev.set_style(style);
+        ev.set_style_str(style);
     }
     if !name.is_empty() {
-        ev.set_name(name);
+        ev.set_name_str(name);
     }
     if margin_l != 0 {
         ev.set_margin_l(margin_l);
@@ -1138,7 +1193,7 @@ fn parse_ass_event_line(line: &str) -> Option<AssEvent> {
         ev.set_margin_v(margin_v);
     }
     if !effect.is_empty() {
-        ev.set_effect(effect);
+        ev.set_effect_str(effect);
     }
     Some(ev)
 }

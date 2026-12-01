@@ -390,6 +390,191 @@ pub struct bs_quick_props {
 )]
 mod tests {
     use super::{audio_interleave, d3d11, hash, scene_downscale, xxh3};
+    use std::os::raw::{c_int, c_void};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn xxh3_reference_vectors_match_scalar_and_avx2() {
+        // Reference vectors verified against `xxhash-rust` (`xxh3_64`, default secret, seed 0)
+        // for byte sequence `((i * 2654435761) >> 24) as u8`.
+        const VECTORS: &[(usize, u64)] = &[
+            (0, 0x2D06_8005_38D3_94C2),
+            (1, 0xC44B_DFF4_074E_ECDB),
+            (3, 0xE140_90F5_54A5_EA90),
+            (4, 0x2E8D_078A_566E_9749),
+            (8, 0xCD1C_7F88_482F_CAEF),
+            (9, 0xBFE4_3DEF_699F_A9E3),
+            (16, 0x81E9_EB86_3446_0BB9),
+            (17, 0x9998_430F_D0A6_55BE),
+            (128, 0x75EC_A5C5_D559_4884),
+            (129, 0xA05D_A42E_7A4E_4667),
+            (240, 0x5EB2_467C_8C9E_3969),
+            (241, 0x2D43_1E98_4C44_1F15),
+            (1024, 0xE99D_EF11_45F1_2936),
+            (4096, 0x9BF6_7F8D_EFF8_76AE),
+        ];
+
+        for &(len, expected) in VECTORS {
+            let data: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(2_654_435_761) >> 24) & 0xFF) as u8)
+                .collect();
+
+            let mut scalar = xxh3::Xxh3State::with_avx2(false);
+            scalar.update(&data);
+            assert_eq!(scalar.digest(), expected, "scalar mismatch at len={len}");
+            assert_eq!(
+                xxh3::xxh3_64bits(&data),
+                expected,
+                "runtime dispatch mismatch at len={len}"
+            );
+
+            #[cfg(target_arch = "x86_64")]
+            if std::is_x86_feature_detected!("avx2") {
+                let mut avx2 = xxh3::Xxh3State::with_avx2(true);
+                // SAFETY: AVX2 availability verified above.
+                unsafe { avx2.update_avx2(&data) };
+                assert_eq!(avx2.digest(), expected, "avx2 mismatch at len={len}");
+            }
+        }
+    }
+
+    #[test]
+    fn validate_d3d11_frame_rejects_unknown_and_mismatched_formats() {
+        const YUV420P: c_int = 0;
+        const YUVJ420P: c_int = 12;
+        const NV12: c_int = 23;
+        const YUV420P10LE: c_int = 62;
+        const P010LE: c_int = 158;
+        const RGBA: c_int = 26;
+
+        assert_eq!(
+            d3d11::bs_rust_validate_d3d11_frame(10, 10, 1920, 1080, 1920, 1080, NV12, YUV420P),
+            1
+        );
+        assert_eq!(
+            d3d11::bs_rust_validate_d3d11_frame(10, 10, 1920, 1080, 1920, 1080, NV12, YUVJ420P),
+            1
+        );
+        assert_eq!(
+            d3d11::bs_rust_validate_d3d11_frame(
+                10,
+                10,
+                1920,
+                1080,
+                1920,
+                1080,
+                P010LE,
+                YUV420P10LE
+            ),
+            1
+        );
+        assert_eq!(
+            d3d11::bs_rust_validate_d3d11_frame(10, 10, 1920, 1080, 1920, 1080, YUV420P, YUV420P),
+            0
+        );
+        assert_eq!(
+            d3d11::bs_rust_validate_d3d11_frame(10, 10, 1920, 1080, 1920, 1080, RGBA, RGBA),
+            0
+        );
+        assert_eq!(
+            d3d11::bs_rust_validate_d3d11_frame(10, 10, 1920, 1080, 1920, 1080, NV12, YUV420P10LE),
+            0
+        );
+        assert_eq!(
+            d3d11::bs_rust_validate_d3d11_frame(10, 10, 0, 1080, 0, 1080, NV12, YUV420P),
+            0
+        );
+    }
+
+    #[test]
+    fn hash_video_planes_guards_extreme_shifts_and_overflow() {
+        let plane = vec![0xABu8; 64];
+        let ptrs = [plane.as_ptr(), plane.as_ptr(), plane.as_ptr()];
+        let strides = [8, 8, 8];
+        let sample_sizes = [1, 1, 1];
+        // SAFETY: Valid 8x8 plane; extreme chroma shifts must safely skip chroma planes.
+        let h = unsafe {
+            hash::bs_rust_hash_video_planes(
+                ptrs.as_ptr(),
+                strides.as_ptr(),
+                sample_sizes.as_ptr(),
+                3,
+                8,
+                8,
+                32,
+                64,
+            )
+        };
+        assert_eq!(h, xxh3::xxh3_64bits(&plane));
+
+        let huge_sizes = [c_int::MAX, c_int::MAX, c_int::MAX];
+        // SAFETY: Overflowing dimensions/sample sizes are rejected before any read.
+        let h2 = unsafe {
+            hash::bs_rust_hash_video_planes(
+                ptrs.as_ptr(),
+                strides.as_ptr(),
+                huge_sizes.as_ptr(),
+                3,
+                c_int::MAX,
+                c_int::MAX,
+                1,
+                1,
+            )
+        };
+        assert_eq!(h2, xxh3::xxh3_64bits(&[]));
+    }
+
+    #[test]
+    fn scene_downscale_callback_is_reentrant_safe() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn reentrant_cb(
+            user: *mut c_void,
+            frame_idx: u32,
+            y_downscaled: *const u8,
+            w: c_int,
+            h: c_int,
+        ) -> c_int {
+            assert!(!y_downscaled.is_null());
+            assert_eq!((w, h), (4, 4));
+            if CALLS.fetch_add(1, Ordering::SeqCst) == 0 {
+                // SAFETY: `user` points to the 16x16 test plane.
+                unsafe {
+                    scene_downscale::bs_rust_scene_downscale_and_emit(
+                        user.cast::<u8>(),
+                        16,
+                        16,
+                        16,
+                        1,
+                        8,
+                        0,
+                        frame_idx + 1,
+                        Some(reentrant_cb),
+                        std::ptr::null_mut(),
+                    );
+                }
+            }
+            0
+        }
+
+        let plane = vec![123u8; 16 * 16];
+        CALLS.store(0, Ordering::SeqCst);
+        // SAFETY: `plane` holds 16x16 bytes.
+        unsafe {
+            scene_downscale::bs_rust_scene_downscale_and_emit(
+                plane.as_ptr(),
+                16,
+                16,
+                16,
+                1,
+                8,
+                0,
+                0,
+                Some(reentrant_cb),
+                plane.as_ptr().cast_mut().cast::<c_void>(),
+            );
+        }
+        assert_eq!(CALLS.load(Ordering::SeqCst), 2);
+    }
 
     #[test]
     fn semiplanar_hash_matches_planar_with_scalar_and_runtime_dispatch() {

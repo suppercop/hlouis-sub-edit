@@ -28,9 +28,6 @@ pub enum StyleEditorError {
     /// Duplicate style name conflict.
     #[error("style name already exists: {0}")]
     DuplicateName(String),
-    /// Underlying `styles-catalog` rename error.
-    #[error("rename propagation error: {0}")]
-    Rename(String),
 }
 
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
@@ -345,11 +342,12 @@ pub fn apply_style_edit(
         return Err(StyleEditorError::DuplicateName(draft.name.clone()));
     }
 
+    let actually_renamed = draft.name != target_style.name();
     let before = target_style.clone();
     let mut after = before.clone();
     draft.write_into(&mut after);
 
-    if !renamed {
+    if !actually_renamed {
         return Ok(EditCommand::ModifyStyle {
             index: style_idx,
             before: Box::new(before),
@@ -561,5 +559,51 @@ mod tests {
         draft.validate_and_clamp().expect("valid");
         assert_eq!(draft.fontname, "Arial");
         assert!((draft.fontsize - 1500.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn delete_plan_and_undo_redo_with_nested_t_and_rnd_tags() {
+        let raw = "\
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+Style: nd5,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1
+Style: Sign,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\rnd5\\t(\\clip(0,0,10,10)\\rSign)}Hi
+";
+        let mut script = ass_core::parse_ass(raw).value;
+        // `\rnd5` must NOT count as using style `nd5`.
+        let nd5_plan = prepare_delete_style(&script, "nd5").expect("nd5");
+        assert_eq!(nd5_plan.in_use_event_count, 0);
+        // `\rSign` after nested `\clip(...)` inside `\t(...)` MUST count as using `Sign`.
+        let sign_plan = prepare_delete_style(&script, "Sign").expect("Sign");
+        assert_eq!(sign_plan.in_use_event_count, 1);
+
+        // Undo/redo round-trip for rename propagation + sort.
+        let mut history = ass_core::UndoHistory::default();
+        let mut draft = StyleDraft::from_style(script.styles().nth(2).expect("Sign"));
+        draft.name = "A_Sign".to_owned();
+        let rename_cmd = apply_style_edit(&script, "Sign", &mut draft, true).expect("rename");
+        history.execute(&mut script, rename_cmd).expect("exec");
+        assert_eq!(
+            script.events().next().expect("ev").text(),
+            r"{\rnd5\t(\clip(0,0,10,10)\rA_Sign)}Hi"
+        );
+        let sort_cmd = sort_styles(&script).expect("sort");
+        history.execute(&mut script, sort_cmd).expect("exec sort");
+        let sorted_names: Vec<&str> = script.styles().map(AssStyle::name).collect();
+        assert_eq!(sorted_names, vec!["A_Sign", "Default", "nd5"]);
+
+        assert!(history.undo(&mut script).expect("undo sort"));
+        assert!(history.undo(&mut script).expect("undo rename"));
+        let restored_names: Vec<&str> = script.styles().map(AssStyle::name).collect();
+        assert_eq!(restored_names, vec!["Default", "nd5", "Sign"]);
+        assert_eq!(
+            script.events().next().expect("ev").text(),
+            r"{\rnd5\t(\clip(0,0,10,10)\rSign)}Hi"
+        );
     }
 }

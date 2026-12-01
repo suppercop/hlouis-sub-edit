@@ -13,15 +13,31 @@ static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
+// SAFETY: Delegates allocations to `std::alloc::System` and counts all allocation paths
+// (`alloc`, `alloc_zeroed`, `realloc`).
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: Forwards `GlobalAlloc::alloc` to `System`.
         unsafe { System.alloc(layout) }
     }
 
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: Forwards `GlobalAlloc::alloc_zeroed` to `System`.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: Forwards `GlobalAlloc::dealloc` to `System`.
         unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: Forwards `GlobalAlloc::realloc` to `System`.
+        unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
 
@@ -98,13 +114,13 @@ fn measure_min_ns<S>(mut setup: impl FnMut() -> S, mut f: impl FnMut(S)) -> u128
 
 fn scaling_n_vs_2n_commits() {
     let e1 = measure_min_ns(
-        || make_doc(500),
+        || make_doc(1000),
         |mut d1| {
-            for i in 0..200 {
+            for i in 0..1000 {
                 d1.commit(
                     "edit",
                     EditCommand::ModifyEventText {
-                        index: i % 500,
+                        index: i % 1000,
                         before: "Initial text".to_owned(),
                         after: "Updated text".to_owned(),
                     },
@@ -116,13 +132,13 @@ fn scaling_n_vs_2n_commits() {
     );
 
     let e2 = measure_min_ns(
-        || make_doc(1000),
+        || make_doc(2000),
         |mut d2| {
-            for i in 0..400 {
+            for i in 0..2000 {
                 d2.commit(
                     "edit",
                     EditCommand::ModifyEventText {
-                        index: i % 1000,
+                        index: i % 2000,
                         before: "Initial text".to_owned(),
                         after: "Updated text".to_owned(),
                     },

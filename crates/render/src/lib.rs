@@ -270,20 +270,25 @@ mod ffi {
                 if node.w > 0 && node.h > 0 && node.stride >= node.w && !node.bitmap.is_null() {
                     let w = node.w.cast_unsigned();
                     let h = node.h.cast_unsigned();
-                    let stride = usize::try_from(node.stride).unwrap_or(0);
-                    let len = stride * (h as usize - 1) + w as usize;
-                    // SAFETY: Per libass `ass.h`, `bitmap` has at least `stride * (h - 1) + w` readable bytes.
-                    let data = unsafe { std::slice::from_raw_parts(node.bitmap, len) };
-                    on_bitmap(AssBitmap {
-                        dst_x: node.dst_x,
-                        dst_y: node.dst_y,
-                        width: w,
-                        height: h,
-                        stride,
-                        color: node.color,
-                        data,
-                    });
-                    bitmap_count += 1;
+                    if let Ok(stride) = usize::try_from(node.stride)
+                        && let Some(len) = stride
+                            .checked_mul(h as usize - 1)
+                            .and_then(|n| n.checked_add(w as usize))
+                        && len <= isize::MAX.cast_unsigned()
+                    {
+                        // SAFETY: Per libass `ass.h`, `bitmap` has at least `stride * (h - 1) + w <= isize::MAX` readable bytes.
+                        let data = unsafe { std::slice::from_raw_parts(node.bitmap, len) };
+                        on_bitmap(AssBitmap {
+                            dst_x: node.dst_x,
+                            dst_y: node.dst_y,
+                            width: w,
+                            height: h,
+                            stride,
+                            color: node.color,
+                            data,
+                        });
+                        bitmap_count += 1;
+                    }
                 }
                 img = node.next;
             }
@@ -345,13 +350,25 @@ mod ffi {
         }
     }
 
-    /// AVX2 8-pixel-at-a-time RGBA alpha blender, bit-for-bit identical to the scalar SWAR path.
+    /// AVX2 8-pixel-at-a-time RGBA alpha blender over all clipped rows, hoisting the
+    /// feature dispatch and constant vector setup out of the row loop.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    pub(crate) unsafe fn blend_row_avx2<const TRANSPARENT: bool, const OPAQUE_SRC: bool>(
-        src_row: &[u8],
-        dst_pixels: &mut [[u8; 4]],
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::too_many_arguments
+    )]
+    pub(crate) unsafe fn blend_rows_avx2<const TRANSPARENT: bool, const OPAQUE_SRC: bool>(
+        bitmap: &AssBitmap<'_>,
+        frame_rgba: &mut [u8],
+        top_clip: i64,
+        bottom_clip: i64,
+        y_start: i64,
+        start_src_x: usize,
+        cols: usize,
+        frame_stride: usize,
+        dst_x_start: usize,
         src_r: u32,
         src_g: u32,
         src_b: u32,
@@ -382,91 +399,112 @@ mod ffi {
             7, 6, 7,
         );
 
-        let (src_chunks, src_rem) = src_row.as_chunks::<8>();
-        let (dst_chunks, dst_rem) = dst_pixels.as_chunks_mut::<8>();
+        for dst_y in top_clip..bottom_clip {
+            let src_y = usize::try_from(dst_y - y_start).unwrap_or(0);
+            let src_row_start = src_y * bitmap.stride + start_src_x;
+            let src_row = &bitmap.data[src_row_start..src_row_start + cols];
 
-        for (sc, dc) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
-            let cov_u64 = u64::from_ne_bytes(*sc);
-            if cov_u64 == 0 {
-                continue;
-            }
-            if OPAQUE_SRC && cov_u64 == u64::MAX {
-                // `storeu` does not require alignment; libass bitmaps have arbitrary stride/position.
+            let dst_row_start = usize::try_from(dst_y).unwrap_or(0) * frame_stride + dst_x_start;
+            let dst_row = &mut frame_rgba[dst_row_start..dst_row_start + cols * 4];
+            let (dst_pixels, _) = dst_row.as_chunks_mut::<4>();
+
+            let (src_chunks, src_rem) = src_row.as_chunks::<8>();
+            let (dst_chunks, dst_rem) = dst_pixels.as_chunks_mut::<8>();
+
+            for (sc, dc) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+                let cov_u64 = u64::from_ne_bytes(*sc);
+                if cov_u64 == 0 {
+                    continue;
+                }
+                if OPAQUE_SRC && cov_u64 == u64::MAX {
+                    // `storeu` does not require alignment; libass bitmaps have arbitrary stride/position.
+                    #[allow(clippy::cast_ptr_alignment)]
+                    let dst_ptr = dc.as_mut_ptr().cast::<__m256i>();
+                    // SAFETY: `dc` is `[ [u8; 4]; 8 ]` = 32 contiguous writable bytes.
+                    unsafe { _mm256_storeu_si256(dst_ptr, opaque_v) };
+                    continue;
+                }
+                let cov_vec = _mm_cvtsi64_si128(cov_u64 as i64);
+                let cov_lanes = _mm_cvtepu8_epi16(cov_vec);
+                let alpha_16 = if OPAQUE_SRC {
+                    cov_lanes
+                } else {
+                    let prod = _mm_mullo_epi16(cov_lanes, _mm256_castsi256_si128(v_src_a));
+                    let t = _mm_add_epi16(prod, _mm256_castsi256_si128(v_128));
+                    _mm_srli_epi16(_mm_add_epi16(t, _mm_srli_epi16(t, 8)), 8)
+                };
+                if !OPAQUE_SRC && _mm_testz_si128(alpha_16, alpha_16) != 0 {
+                    continue;
+                }
+
+                // `loadu`/`storeu` do not require alignment; libass bitmaps have arbitrary stride/position.
                 #[allow(clippy::cast_ptr_alignment)]
                 let dst_ptr = dc.as_mut_ptr().cast::<__m256i>();
-                // SAFETY: `dc` is `[ [u8; 4]; 8 ]` = 32 contiguous writable bytes.
-                unsafe { _mm256_storeu_si256(dst_ptr, opaque_v) };
-                continue;
+                // SAFETY: `dc` is 32 contiguous readable and writable bytes.
+                let dst_vec = unsafe { _mm256_loadu_si256(dst_ptr) };
+
+                let dst_lo = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(dst_vec));
+                let dst_hi = _mm256_cvtepu8_epi16(_mm256_extracti128_si256(dst_vec, 1));
+
+                let a_lo_exp =
+                    _mm256_shuffle_epi8(_mm256_broadcastq_epi64(alpha_16), v_shuffle_alpha);
+                let a_hi_exp = _mm256_shuffle_epi8(
+                    _mm256_broadcastq_epi64(_mm_srli_si128(alpha_16, 8)),
+                    v_shuffle_alpha,
+                );
+
+                let inv_lo = _mm256_sub_epi16(v_255, a_lo_exp);
+                let inv_hi = _mm256_sub_epi16(v_255, a_hi_exp);
+
+                let t_lo = _mm256_add_epi16(
+                    _mm256_add_epi16(
+                        _mm256_mullo_epi16(v_src_rgba, a_lo_exp),
+                        _mm256_mullo_epi16(dst_lo, inv_lo),
+                    ),
+                    v_128,
+                );
+                let res_lo =
+                    _mm256_srli_epi16(_mm256_add_epi16(t_lo, _mm256_srli_epi16(t_lo, 8)), 8);
+
+                let t_hi = _mm256_add_epi16(
+                    _mm256_add_epi16(
+                        _mm256_mullo_epi16(v_src_rgba, a_hi_exp),
+                        _mm256_mullo_epi16(dst_hi, inv_hi),
+                    ),
+                    v_128,
+                );
+                let res_hi =
+                    _mm256_srli_epi16(_mm256_add_epi16(t_hi, _mm256_srli_epi16(t_hi, 8)), 8);
+
+                let packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(res_lo, res_hi), 0xD8);
+                let nz_lo = _mm256_cmpgt_epi16(a_lo_exp, v_zero);
+                let nz_hi = _mm256_cmpgt_epi16(a_hi_exp, v_zero);
+                let nz_mask = _mm256_permute4x64_epi64(_mm256_packs_epi16(nz_lo, nz_hi), 0xD8);
+
+                let blended = if TRANSPARENT {
+                    _mm256_blendv_epi8(dst_vec, packed, nz_mask)
+                } else {
+                    _mm256_blendv_epi8(dst_vec, _mm256_or_si256(packed, v_alpha_mask), nz_mask)
+                };
+                // SAFETY: `dc` is 32 contiguous writable bytes.
+                unsafe { _mm256_storeu_si256(dst_ptr, blended) };
             }
-            let cov_vec = _mm_cvtsi64_si128(cov_u64 as i64);
-            let cov_lanes = _mm_cvtepu8_epi16(cov_vec);
-            let alpha_16 = if OPAQUE_SRC {
-                cov_lanes
-            } else {
-                let prod = _mm_mullo_epi16(cov_lanes, _mm256_castsi256_si128(v_src_a));
-                let t = _mm_add_epi16(prod, _mm256_castsi256_si128(v_128));
-                _mm_srli_epi16(_mm_add_epi16(t, _mm_srli_epi16(t, 8)), 8)
-            };
-            if !OPAQUE_SRC && _mm_testz_si128(alpha_16, alpha_16) != 0 {
-                continue;
-            }
 
-            // `loadu`/`storeu` do not require alignment; libass bitmaps have arbitrary stride/position.
-            #[allow(clippy::cast_ptr_alignment)]
-            let dst_ptr = dc.as_mut_ptr().cast::<__m256i>();
-            // SAFETY: `dc` is 32 contiguous readable and writable bytes.
-            let dst_raw = unsafe { _mm256_loadu_si256(dst_ptr) };
-
-            let dst_lo = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(dst_raw));
-            let dst_hi = _mm256_cvtepu8_epi16(_mm256_extracti128_si256(dst_raw, 1));
-
-            let a_lo_exp = _mm256_shuffle_epi8(_mm256_broadcastq_epi64(alpha_16), v_shuffle_alpha);
-            let a_hi_exp = _mm256_shuffle_epi8(
-                _mm256_broadcastq_epi64(_mm_srli_si128(alpha_16, 8)),
-                v_shuffle_alpha,
-            );
-
-            let inv_lo = _mm256_sub_epi16(v_255, a_lo_exp);
-            let inv_hi = _mm256_sub_epi16(v_255, a_hi_exp);
-
-            let t_lo = _mm256_add_epi16(
-                _mm256_add_epi16(
-                    _mm256_mullo_epi16(v_src_rgba, a_lo_exp),
-                    _mm256_mullo_epi16(dst_lo, inv_lo),
-                ),
-                v_128,
-            );
-            let res_lo = _mm256_srli_epi16(_mm256_add_epi16(t_lo, _mm256_srli_epi16(t_lo, 8)), 8);
-
-            let t_hi = _mm256_add_epi16(
-                _mm256_add_epi16(
-                    _mm256_mullo_epi16(v_src_rgba, a_hi_exp),
-                    _mm256_mullo_epi16(dst_hi, inv_hi),
-                ),
-                v_128,
-            );
-            let res_hi = _mm256_srli_epi16(_mm256_add_epi16(t_hi, _mm256_srli_epi16(t_hi, 8)), 8);
-
-            let packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(res_lo, res_hi), 0xD8);
-            let nz_lo = _mm256_cmpgt_epi16(a_lo_exp, v_zero);
-            let nz_hi = _mm256_cmpgt_epi16(a_hi_exp, v_zero);
-            let nz_mask = _mm256_permute4x64_epi64(_mm256_packs_epi16(nz_lo, nz_hi), 0xD8);
-
-            let blended = if TRANSPARENT {
-                _mm256_blendv_epi8(dst_raw, packed, nz_mask)
-            } else {
-                _mm256_blendv_epi8(dst_raw, _mm256_or_si256(packed, v_alpha_mask), nz_mask)
-            };
-            // SAFETY: `dc` is 32 contiguous writable bytes.
-            unsafe { _mm256_storeu_si256(dst_ptr, blended) };
+            blend_row_tail::<TRANSPARENT, OPAQUE_SRC>(src_rem, dst_rem, src_r, src_g, src_b, src_a);
         }
-
-        blend_row_tail::<TRANSPARENT, OPAQUE_SRC>(src_rem, dst_rem, src_r, src_g, src_b, src_a);
     }
 
-    pub(crate) fn try_blend_row_avx2<const TRANSPARENT: bool, const OPAQUE_SRC: bool>(
-        src_row: &[u8],
-        dst_pixels: &mut [[u8; 4]],
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_blend_rows_avx2<const TRANSPARENT: bool, const OPAQUE_SRC: bool>(
+        bitmap: &AssBitmap<'_>,
+        frame_rgba: &mut [u8],
+        top_clip: i64,
+        bottom_clip: i64,
+        y_start: i64,
+        start_src_x: usize,
+        cols: usize,
+        frame_stride: usize,
+        dst_x_start: usize,
         src_r: u32,
         src_g: u32,
         src_b: u32,
@@ -477,8 +515,20 @@ mod ffi {
             if std::is_x86_feature_detected!("avx2") {
                 // SAFETY: AVX2 availability was verified at runtime above.
                 unsafe {
-                    blend_row_avx2::<TRANSPARENT, OPAQUE_SRC>(
-                        src_row, dst_pixels, src_r, src_g, src_b, src_a,
+                    blend_rows_avx2::<TRANSPARENT, OPAQUE_SRC>(
+                        bitmap,
+                        frame_rgba,
+                        top_clip,
+                        bottom_clip,
+                        y_start,
+                        start_src_x,
+                        cols,
+                        frame_stride,
+                        dst_x_start,
+                        src_r,
+                        src_g,
+                        src_b,
+                        src_a,
                     );
                 }
                 return true;
@@ -566,9 +616,15 @@ impl SubtitleOverlay {
     }
 }
 
+fn checked_rgba_bytes(width: u32, height: u32) -> Option<usize> {
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+}
+
 fn changed_pixels(previous: &SubtitleOverlay, current: &SubtitleOverlay) -> Option<OverlayRect> {
     let rect = current.rect();
-    let stride = rect.width() as usize * 4;
+    let stride = (rect.width() as usize).checked_mul(4)?;
     if stride == 0 || previous.rgba().len() != current.rgba().len() {
         return (rect.x < rect.right && rect.y < rect.bottom).then_some(rect);
     }
@@ -700,7 +756,9 @@ impl AssSubRenderer {
         self.resize(width, height);
         self.overlay_valid = false;
         rgba.clear();
-        let size = width as usize * height as usize * 4;
+        let Some(size) = checked_rgba_bytes(width, height) else {
+            return;
+        };
         self.ctx.render_images(time_ms, |bitmap| {
             if rgba.is_empty() {
                 rgba.resize(size, 0);
@@ -732,6 +790,7 @@ impl AssSubRenderer {
         });
         let previous = self.overlay.take();
         let rect = bounds?;
+        let size = checked_rgba_bytes(rect.width(), rect.height())?;
         let (mut overlay, previous) = match previous.map(Arc::try_unwrap) {
             Some(Ok(buffer)) => (buffer, None),
             Some(Err(shared)) => (SubtitleOverlay::default(), Some(shared)),
@@ -739,9 +798,7 @@ impl AssSubRenderer {
         };
         overlay.rect = rect;
         overlay.rgba.clear();
-        overlay
-            .rgba
-            .resize(rect.width() as usize * rect.height() as usize * 4, 0);
+        overlay.rgba.resize(size, 0);
         let x = i32::try_from(rect.x).unwrap_or(i32::MAX);
         let y = i32::try_from(rect.y).unwrap_or(i32::MAX);
         images.for_each(|mut bitmap| {
@@ -767,9 +824,10 @@ impl AssSubRenderer {
         width: u32,
         height: u32,
     ) -> Result<RenderStats, RenderError> {
-        let expected = (width as usize)
-            .saturating_mul(height as usize)
-            .saturating_mul(4);
+        let expected = checked_rgba_bytes(width, height).ok_or(RenderError::FrameSizeMismatch {
+            expected: usize::MAX,
+            actual: frame_rgba.len(),
+        })?;
         if frame_rgba.len() != expected {
             return Err(RenderError::FrameSizeMismatch {
                 expected,
@@ -792,9 +850,11 @@ pub fn blend_rgba_mask(
     frame_width: u32,
     frame_height: u32,
 ) -> Result<(), RenderError> {
-    let expected = (frame_width as usize)
-        .saturating_mul(frame_height as usize)
-        .saturating_mul(4);
+    let expected =
+        checked_rgba_bytes(frame_width, frame_height).ok_or(RenderError::FrameSizeMismatch {
+            expected: usize::MAX,
+            actual: frame_rgba.len(),
+        })?;
     if frame_rgba.len() != expected {
         return Err(RenderError::FrameSizeMismatch {
             expected,
@@ -804,10 +864,13 @@ pub fn blend_rgba_mask(
     if bitmap.width == 0 || bitmap.height == 0 || bitmap.stride < bitmap.width as usize {
         return Ok(());
     }
-    let needed_mask = bitmap
+    let Some(needed_mask) = bitmap
         .stride
-        .saturating_mul(bitmap.height as usize - 1)
-        .saturating_add(bitmap.width as usize);
+        .checked_mul(bitmap.height as usize - 1)
+        .and_then(|n| n.checked_add(bitmap.width as usize))
+    else {
+        return Ok(());
+    };
     if bitmap.data.len() < needed_mask {
         return Ok(());
     }
@@ -823,9 +886,11 @@ pub fn blend_rgba_mask_overlay(
     frame_width: u32,
     frame_height: u32,
 ) -> Result<(), RenderError> {
-    let expected = (frame_width as usize)
-        .saturating_mul(frame_height as usize)
-        .saturating_mul(4);
+    let expected =
+        checked_rgba_bytes(frame_width, frame_height).ok_or(RenderError::FrameSizeMismatch {
+            expected: usize::MAX,
+            actual: frame_rgba.len(),
+        })?;
     if frame_rgba.len() != expected {
         return Err(RenderError::FrameSizeMismatch {
             expected,
@@ -835,10 +900,13 @@ pub fn blend_rgba_mask_overlay(
     if bitmap.width == 0 || bitmap.height == 0 || bitmap.stride < bitmap.width as usize {
         return Ok(());
     }
-    let needed_mask = bitmap
+    let Some(needed_mask) = bitmap
         .stride
-        .saturating_mul(bitmap.height as usize - 1)
-        .saturating_add(bitmap.width as usize);
+        .checked_mul(bitmap.height as usize - 1)
+        .and_then(|n| n.checked_add(bitmap.width as usize))
+    else {
+        return Ok(());
+    };
     if bitmap.data.len() < needed_mask {
         return Ok(());
     }
@@ -888,10 +956,17 @@ fn blend_bitmap<const TRANSPARENT: bool>(
         return;
     }
 
-    let frame_stride = (frame_width as usize) * 4;
+    let Some(frame_stride) = (frame_width as usize).checked_mul(4) else {
+        return;
+    };
     let start_src_x = usize::try_from(left_clip - x_start).unwrap_or(0);
     let cols = usize::try_from(right_clip - left_clip).unwrap_or(0);
-    let dst_x_start = usize::try_from(left_clip).unwrap_or(0) * 4;
+    let Some(dst_x_start) = usize::try_from(left_clip)
+        .ok()
+        .and_then(|x| x.checked_mul(4))
+    else {
+        return;
+    };
 
     if src_a == 255 {
         blend_rows::<TRANSPARENT, true>(
@@ -960,6 +1035,24 @@ fn blend_rows<const TRANSPARENT: bool, const OPAQUE_SRC: bool>(
     src_b: u32,
     src_a: u32,
 ) {
+    if ffi::try_blend_rows_avx2::<TRANSPARENT, OPAQUE_SRC>(
+        bitmap,
+        frame_rgba,
+        top_clip,
+        bottom_clip,
+        y_start,
+        start_src_x,
+        cols,
+        frame_stride,
+        dst_x_start,
+        src_r,
+        src_g,
+        src_b,
+        src_a,
+    ) {
+        return;
+    }
+
     #[allow(clippy::cast_possible_truncation)]
     let opaque_px = [src_r as u8, src_g as u8, src_b as u8, 255];
     let src_rgb = u64::from(src_r) | (u64::from(src_g) << 16) | (u64::from(src_b) << 32);
@@ -972,12 +1065,6 @@ fn blend_rows<const TRANSPARENT: bool, const OPAQUE_SRC: bool>(
         let dst_row_start = usize::try_from(dst_y).unwrap_or(0) * frame_stride + dst_x_start;
         let dst_row = &mut frame_rgba[dst_row_start..dst_row_start + cols * 4];
         let (dst_pixels, _) = dst_row.as_chunks_mut::<4>();
-
-        if ffi::try_blend_row_avx2::<TRANSPARENT, OPAQUE_SRC>(
-            src_row, dst_pixels, src_r, src_g, src_b, src_a,
-        ) {
-            continue;
-        }
 
         let (src_chunks, src_rem) = src_row.as_chunks::<8>();
         let (dst_chunks, dst_rem) = dst_pixels.as_chunks_mut::<8>();
@@ -1183,6 +1270,28 @@ mod tests {
         for px in frame.as_chunks::<4>().0 {
             assert_eq!(px, &[0, 255, 0, 255]);
         }
+    }
+
+    #[test]
+    fn blend_rgba_mask_rejects_overflowing_frame_dimensions() {
+        let data = [255u8; 4];
+        let bmp = AssBitmap {
+            dst_x: 0,
+            dst_y: 0,
+            width: 2,
+            height: 2,
+            stride: usize::MAX,
+            color: 0xFFFF_FF00,
+            data: &data,
+        };
+        let mut frame = vec![0u8; 16];
+        // Huge bitmap stride does not panic on overflow.
+        blend_rgba_mask(&bmp, &mut frame, 2, 2).expect("overflowing stride skipped");
+        blend_rgba_mask_overlay(&bmp, &mut frame, 2, 2).expect("overflowing stride skipped");
+        assert!(matches!(
+            blend_rgba_mask(&bmp, &mut frame, u32::MAX, u32::MAX),
+            Err(RenderError::FrameSizeMismatch { .. })
+        ));
     }
 
     #[test]

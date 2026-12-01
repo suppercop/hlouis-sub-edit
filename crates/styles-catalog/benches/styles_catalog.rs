@@ -39,6 +39,14 @@ fn build_200_styles() -> Vec<AssStyle> {
     ass_core::parse_ass(&raw).value.styles().cloned().collect()
 }
 
+fn build_20k_script_with_unused_style() -> ScriptFile {
+    let mut script = build_20k_script_for_rename();
+    let mut orphan = AssStyle::default();
+    orphan.set_name("UnusedOrphan");
+    script.ensure_styles_section_mut().insert_style(2, orphan);
+    script
+}
+
 fn bench_styles_catalog(c: &mut Criterion) {
     let script = build_20k_script_for_rename();
     let incoming_200 = build_200_styles();
@@ -66,6 +74,14 @@ fn bench_styles_catalog(c: &mut Criterion) {
     c.bench_function("styles_catalog_find_unused_20k", |b| {
         b.iter(|| {
             let unused = find_unused_styles(black_box(&script));
+            black_box(unused);
+        });
+    });
+
+    let script_with_unused = build_20k_script_with_unused_style();
+    c.bench_function("styles_catalog_find_unused_20k_full_scan", |b| {
+        b.iter(|| {
+            let unused = find_unused_styles(black_box(&script_with_unused));
             black_box(unused);
         });
     });

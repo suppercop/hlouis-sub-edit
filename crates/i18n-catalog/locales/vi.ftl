@@ -299,3 +299,10 @@ grid-ctx-style-class-karaoke = Karaoke
 status-filtering-dialogue = Đang lọc: Lời thoại ({ $shown }/{ $total } dòng)
 status-filtering-karaoke = Đang lọc: Karaoke ({ $shown }/{ $total } dòng)
 grid-col-second = Phụ đề 2
+
+# Crash Recovery dialog details
+recovery-no-diff = (Không có khác biệt so với tệp trên đĩa)
+recovery-warning-prefix = Cảnh báo
+recovery-empty = Không tìm thấy tệp tự động lưu nào để khôi phục.
+recovery-lines-label = dòng
+recovery-unknown-time = thời gian không xác định
