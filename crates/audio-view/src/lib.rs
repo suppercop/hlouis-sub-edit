@@ -368,14 +368,42 @@ pub struct TimelineMarkerIndex {
     pub line_boundaries_ms: Vec<i64>,
 }
 
+/// Sorts and deduplicates `v` in place, using a single read-only pass when `v` is already
+/// strictly ascending (the common case for subtitle timelines and keyframe lists).
+#[inline]
+fn sort_and_dedup_i64(v: &mut Vec<i64>) {
+    let slice = v.as_slice();
+    if slice.len() <= 1 {
+        return;
+    }
+    let mut prev = slice[0];
+    let mut has_dup = false;
+    let mut unsorted = false;
+    for &x in &slice[1..] {
+        if x <= prev {
+            if x < prev {
+                unsorted = true;
+                break;
+            }
+            has_dup = true;
+        }
+        prev = x;
+    }
+    if !unsorted && !has_dup {
+        return;
+    }
+    if unsorted {
+        v.sort_unstable();
+    }
+    v.dedup();
+}
+
 impl TimelineMarkerIndex {
     /// Builds a sorted index from raw keyframe and line-boundary millisecond arrays.
     #[must_use]
     pub fn new(mut keyframes_ms: Vec<i64>, mut line_boundaries_ms: Vec<i64>) -> Self {
-        keyframes_ms.sort_unstable();
-        keyframes_ms.dedup();
-        line_boundaries_ms.sort_unstable();
-        line_boundaries_ms.dedup();
+        sort_and_dedup_i64(&mut keyframes_ms);
+        sort_and_dedup_i64(&mut line_boundaries_ms);
         Self {
             keyframes_ms,
             line_boundaries_ms,
@@ -682,8 +710,16 @@ pub fn build_frame_layout(
         0.0
     };
     let scroll_ms = vp.safe_scroll_ms();
-    let inv_ms_per_px = 1.0 / vp.safe_ms_per_px();
-    let vis = vp.visible_range_ms();
+    let ms_per_px = vp.safe_ms_per_px();
+    let inv_ms_per_px = 1.0 / ms_per_px;
+    #[allow(clippy::cast_possible_truncation)]
+    let vis_start = scroll_ms.floor() as i64;
+    #[allow(clippy::cast_possible_truncation)]
+    let vis_span = (f64::from(max_w) * ms_per_px).ceil() as i64;
+    let vis = TimeRangeMs {
+        start_ms: vis_start,
+        end_ms: vis_start.saturating_add(vis_span.max(0)),
+    };
     out.visible_range = vis;
     out.spans.clear();
     out.markers.clear();
@@ -849,6 +885,7 @@ fn push_video_marker(
     }
 }
 
+#[inline]
 fn push_visible_markers(
     sorted_ms: &[i64],
     vis: TimeRangeMs,
@@ -1014,6 +1051,12 @@ mod tests {
         assert_eq!(idx.snap_target(1_005, 20, true, true), Some((1_000, true)));
         assert_eq!(idx.snap_target(2_515, 20, true, true), Some((2_500, false)));
         assert_eq!(idx.snap_target(2_515, 20, true, false), None);
+
+        // Verify unsorted and duplicate inputs still sort & deduplicate identically.
+        let dup_idx =
+            TimelineMarkerIndex::new(vec![3_000, 1_000, 1_000], vec![2_500, 2_500, 1_010]);
+        assert_eq!(dup_idx.keyframes_ms, vec![1_000, 3_000]);
+        assert_eq!(dup_idx.line_boundaries_ms, vec![1_010, 2_500]);
     }
 
     #[test]

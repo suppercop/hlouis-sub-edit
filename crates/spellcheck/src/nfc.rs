@@ -16,12 +16,20 @@ pub const fn is_combining_mark(ch: char) -> bool {
 ///
 /// Fast path: if `input` is pure ASCII or contains no combining marks (`U+0300..=U+036F`),
 /// borrows `input` directly with zero heap allocations.
+#[inline]
 #[must_use]
 pub fn to_nfc(input: &str) -> Cow<'_, str> {
-    if input.is_ascii() || !input.chars().any(is_combining_mark) {
+    // Every UTF-8 encoding of U+0300..=U+036F starts with lead byte 0xCC or 0xCD.
+    if !input.as_bytes().iter().any(|&b| b == 0xCC || b == 0xCD)
+        || !input.chars().any(is_combining_mark)
+    {
         return Cow::Borrowed(input);
     }
+    to_nfc_slow(input)
+}
 
+#[cold]
+fn to_nfc_slow(input: &str) -> Cow<'_, str> {
     let mut out = String::with_capacity(input.len());
     let chars: Vec<char> = input.chars().collect();
     let mut i = 0usize;

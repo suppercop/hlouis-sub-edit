@@ -72,14 +72,46 @@ pub(crate) fn for_each_plain_segment(ass_text: &str, mut f: impl FnMut(usize, us
 /// Calls `f(chunk_abs_start, chunk)` for each whitespace-delimited non-empty slice in `seg`.
 #[inline]
 pub(crate) fn for_each_ws_chunk<'a>(seg: &'a str, seg_s: usize, mut f: impl FnMut(usize, &'a str)) {
+    let bytes = seg.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
     let mut chunk_start: Option<usize> = None;
-    for (rel, ch) in seg.char_indices() {
-        if ch.is_whitespace() {
-            if let Some(s) = chunk_start.take() {
-                f(seg_s + s, &seg[s..rel]);
+
+    while i < len {
+        let b = bytes[i];
+        if b < 0x80 {
+            if b == b' ' || b.is_ascii_whitespace() || b == 0x0B {
+                if let Some(s) = chunk_start.take() {
+                    f(seg_s + s, &seg[s..i]);
+                }
+            } else if chunk_start.is_none() {
+                chunk_start = Some(i);
             }
-        } else if chunk_start.is_none() {
-            chunk_start = Some(rel);
+            i += 1;
+        } else if (0xC3..=0xC6).contains(&b) {
+            // 2-byte Latin / Vietnamese letters (U+00C0..=U+01BF): never whitespace.
+            if chunk_start.is_none() {
+                chunk_start = Some(i);
+            }
+            i += 2;
+        } else if b == 0xE1 && i + 1 < len && bytes[i + 1] >= 0xB8 {
+            // 3-byte Latin Extended Additional / Vietnamese (U+1E00..=U+1EFF): never whitespace.
+            if chunk_start.is_none() {
+                chunk_start = Some(i);
+            }
+            i += 3;
+        } else {
+            let Some(ch) = seg[i..].chars().next() else {
+                break;
+            };
+            if ch.is_whitespace() {
+                if let Some(s) = chunk_start.take() {
+                    f(seg_s + s, &seg[s..i]);
+                }
+            } else if chunk_start.is_none() {
+                chunk_start = Some(i);
+            }
+            i += ch.len_utf8();
         }
     }
     if let Some(s) = chunk_start {
@@ -111,6 +143,9 @@ pub fn extract_words(ass_text: &str) -> Vec<WordToken<'_>> {
 
 fn update_drawing_level(block: &str, level: &mut u32) {
     let bytes = block.as_bytes();
+    if !bytes.contains(&b'p') {
+        return;
+    }
     let mut i = 0usize;
     let mut paren_depth = 0usize;
     while i < bytes.len() {
@@ -164,20 +199,31 @@ fn starts_with_ignore_ascii_case(haystack: &[u8], prefix: &[u8]) -> bool {
 #[inline]
 pub(crate) fn is_url_or_email(chunk: &str) -> bool {
     let b = chunk.as_bytes();
-    if starts_with_ignore_ascii_case(b, b"http://")
-        || starts_with_ignore_ascii_case(b, b"https://")
-        || starts_with_ignore_ascii_case(b, b"ftp://")
-        || starts_with_ignore_ascii_case(b, b"www.")
+    if b.len() < 4 {
+        return false;
+    }
+    let first = b[0] | 0x20;
+    if (first == b'h'
+        && (starts_with_ignore_ascii_case(b, b"http://")
+            || starts_with_ignore_ascii_case(b, b"https://")))
+        || (first == b'f' && starts_with_ignore_ascii_case(b, b"ftp://"))
+        || (first == b'w' && starts_with_ignore_ascii_case(b, b"www."))
     {
         return true;
     }
-    if let Some((user, dom)) = chunk.split_once('@')
+    if b.contains(&b'@')
+        && let Some((user, dom)) = chunk.split_once('@')
         && !user.is_empty()
         && dom.contains('.')
     {
         return true;
     }
     false
+}
+
+#[inline]
+const fn is_ascii_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'\'' || b == b'-'
 }
 
 #[inline]
@@ -195,43 +241,80 @@ fn for_each_word_in_chunk<'a>(
     chunk: &'a str,
     f: &mut impl FnMut(WordToken<'a>),
 ) {
+    let bytes = chunk.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
     let mut start: Option<usize> = None;
-    for (rel, ch) in chunk.char_indices() {
-        if is_word_char(ch) {
-            if start.is_none() {
-                start = Some(rel);
+
+    while i < len {
+        let b = bytes[i];
+        if b < 0x80 {
+            if is_ascii_word_byte(b) {
+                if start.is_none() {
+                    start = Some(i);
+                }
+            } else if let Some(s) = start.take() {
+                emit_cleaned_token(full, chunk_abs + s, chunk_abs + i, f);
             }
-        } else if let Some(s) = start.take() {
-            emit_cleaned_token(full, chunk_abs + s, chunk_abs + rel, f);
+            i += 1;
+        } else if b == 0xE1 && i + 1 < len && (bytes[i + 1] == 0xBA || bytes[i + 1] == 0xBB) {
+            // U+1E80..=U+1EFF (includes all 3-byte Vietnamese vowels U+1EA0..=U+1EF9): alphabetic.
+            if start.is_none() {
+                start = Some(i);
+            }
+            i += 3;
+        } else if (0xC3..=0xC6).contains(&b)
+            && i + 1 < len
+            && !(b == 0xC3 && (bytes[i + 1] == 0x97 || bytes[i + 1] == 0xB7))
+        {
+            // 2-byte Latin / Vietnamese letters (excluding × U+00D7 and ÷ U+00F7).
+            if start.is_none() {
+                start = Some(i);
+            }
+            i += 2;
+        } else {
+            let Some(ch) = chunk[i..].chars().next() else {
+                break;
+            };
+            if is_word_char(ch) {
+                if start.is_none() {
+                    start = Some(i);
+                }
+            } else if let Some(s) = start.take() {
+                emit_cleaned_token(full, chunk_abs + s, chunk_abs + i, f);
+            }
+            i += ch.len_utf8();
         }
     }
     if let Some(s) = start {
-        emit_cleaned_token(full, chunk_abs + s, chunk_abs + chunk.len(), f);
+        emit_cleaned_token(full, chunk_abs + s, chunk_abs + len, f);
     }
 }
 
+#[inline]
 fn emit_cleaned_token<'a>(
     full: &'a str,
     mut start: usize,
     mut end: usize,
     f: &mut impl FnMut(WordToken<'a>),
 ) {
+    let bytes = full.as_bytes();
     while start < end {
-        let Some(ch) = full[start..end].chars().next() else {
-            break;
-        };
-        if matches!(ch, '\'' | '\u{2019}' | '-') {
-            start += ch.len_utf8();
+        let b = bytes[start];
+        if b == b'\'' || b == b'-' {
+            start += 1;
+        } else if b == 0xE2 && full[start..end].starts_with('\u{2019}') {
+            start += 3;
         } else {
             break;
         }
     }
     while end > start {
-        let Some(ch) = full[start..end].chars().next_back() else {
-            break;
-        };
-        if matches!(ch, '\'' | '\u{2019}' | '-') {
-            end -= ch.len_utf8();
+        let b = bytes[end - 1];
+        if b == b'\'' || b == b'-' {
+            end -= 1;
+        } else if b == 0x99 && full[start..end].ends_with('\u{2019}') {
+            end -= 3;
         } else {
             break;
         }
@@ -250,26 +333,38 @@ fn emit_cleaned_token<'a>(
     });
 }
 
+#[inline]
 fn should_ignore_word(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    if word.is_ascii() {
+        let mut has_alpha = false;
+        let mut all_upper = true;
+        for &b in bytes {
+            if b.is_ascii_digit() {
+                return true;
+            }
+            if b.is_ascii_alphabetic() {
+                has_alpha = true;
+            }
+            if !b.is_ascii_uppercase() {
+                all_upper = false;
+            }
+        }
+        return !has_alpha || (all_upper && (2..=5).contains(&bytes.len()));
+    }
     let mut has_alpha = false;
-    let mut all_ascii_upper = true;
-    let mut char_count = 0usize;
     for ch in word.chars() {
-        if ch.is_numeric() || is_cjk_char(ch) {
+        if (ch as u32) >= 0x3040 && is_cjk_char(ch) {
+            return true;
+        }
+        if ch.is_numeric() {
             return true;
         }
         if ch.is_alphabetic() {
             has_alpha = true;
         }
-        if !ch.is_ascii_uppercase() {
-            all_ascii_upper = false;
-        }
-        char_count += 1;
     }
-    if !has_alpha {
-        return true;
-    }
-    all_ascii_upper && (2..=5).contains(&char_count)
+    !has_alpha
 }
 
 #[inline]

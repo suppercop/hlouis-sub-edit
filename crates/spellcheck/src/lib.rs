@@ -158,12 +158,13 @@ pub fn detect_language(ass_text: &str) -> &'static str {
     if ass_text.is_ascii() {
         return "en";
     }
-    let tokens = extract_words(ass_text);
-    if tokens.iter().any(|t| has_vietnamese_diacritics(t.text)) {
-        "vi"
-    } else {
-        "en"
-    }
+    let mut is_vi = false;
+    tokenize::for_each_word(ass_text, |tok| {
+        if !is_vi && has_vietnamese_diacritics(tok.text) {
+            is_vi = true;
+        }
+    });
+    if is_vi { "vi" } else { "en" }
 }
 
 const fn is_vn_vowel(ch: char) -> bool {
@@ -797,30 +798,39 @@ impl SpellChecker {
         max_suggestions: usize,
         errors: &mut Vec<MisspelledSpan>,
     ) {
-        let tokens = extract_words(ass_text);
         let vi_dict = self.dicts.get("vi").map(Arc::as_ref);
         let en_dict = self.dicts.get("en").map(Arc::as_ref);
-        let line_is_vi = tokens.iter().any(|t| has_vietnamese_diacritics(t.text));
-
-        for tok in tokens {
-            if self.is_in_custom_lists(tok.text) {
-                continue;
+        if vi_dict.is_none() && en_dict.is_none() {
+            return;
+        }
+        let mut line_is_vi = false;
+        tokenize::for_each_plain_segment(ass_text, |s, e| {
+            if !line_is_vi && has_vietnamese_diacritics(&ass_text[s..e]) {
+                line_is_vi = true;
             }
-            let (is_ok, suggest_dict) = if has_vietnamese_diacritics(tok.text) {
-                match vi_dict {
-                    Some(d) => (Self::check_word_with_dict(d, tok.text), Some(d)),
-                    None => (true, None),
-                }
-            } else if line_is_vi {
+        });
+
+        tokenize::for_each_word(ass_text, |tok| {
+            if self.is_in_custom_lists(tok.text) {
+                return;
+            }
+            let (is_ok, suggest_dict) = if line_is_vi {
                 match (vi_dict, en_dict) {
-                    (None, None) => (true, None),
                     (Some(v), Some(e)) => {
                         let ok = Self::check_word_with_dict(v, tok.text)
-                            || Self::check_word_with_dict(e, tok.text);
+                            || (!has_vietnamese_diacritics(tok.text)
+                                && Self::check_word_with_dict(e, tok.text));
                         (ok, Some(v))
                     }
                     (Some(v), None) => (Self::check_word_with_dict(v, tok.text), Some(v)),
-                    (None, Some(e)) => (Self::check_word_with_dict(e, tok.text), Some(e)),
+                    (None, Some(e)) => {
+                        if has_vietnamese_diacritics(tok.text) {
+                            (true, None)
+                        } else {
+                            (Self::check_word_with_dict(e, tok.text), Some(e))
+                        }
+                    }
+                    (None, None) => (true, None),
                 }
             } else {
                 match en_dict {
@@ -836,7 +846,7 @@ impl SpellChecker {
                         suggest_dict,
                         max_suggestions,
                     ) else {
-                        continue;
+                        return;
                     };
                     s
                 } else if max_suggestions > 0 {
@@ -852,7 +862,7 @@ impl SpellChecker {
                     kind: SpanKind::Spelling,
                 });
             }
-        }
+        });
     }
 
     /// Checks a single ASS dialogue line and returns misspelled spans.
