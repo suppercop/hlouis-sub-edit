@@ -62,28 +62,24 @@ pub struct QuickTimingResult {
 
 #[inline]
 const fn floor_tick(ms: i64, tick_ms: i64) -> i64 {
-    ms.div_euclid(tick_ms) * tick_ms
+    if ms >= 0 {
+        if tick_ms == 100 {
+            ms - (ms % 100)
+        } else {
+            ms - (ms % tick_ms)
+        }
+    } else {
+        ms.div_euclid(tick_ms) * tick_ms
+    }
 }
 
 #[inline]
 const fn ceil_tick(ms: i64, tick_ms: i64) -> i64 {
-    (ms.saturating_add(tick_ms - 1)).div_euclid(tick_ms) * tick_ms
+    floor_tick(ms.saturating_add(tick_ms - 1), tick_ms)
 }
 
 #[inline]
-fn compute_start_boundary(
-    speech_start_ms: i64,
-    snap_index: &SnapIndex,
-    cfg: &QuickTimingConfig,
-    tick_ms: i64,
-) -> (i64, bool) {
-    let onset = speech_start_ms.max(0);
-    if cfg.keyframe_snap_start_ms > 0
-        && let Some(kf_ms) = snap_index.nearest_keyframe_start(onset, cfg.keyframe_snap_start_ms)
-        && kf_ms >= 0
-    {
-        return (kf_ms, true);
-    }
+fn compute_start_boundary_tick(onset: i64, cfg: &QuickTimingConfig, tick_ms: i64) -> (i64, bool) {
     if onset == 0 {
         return (0, false);
     }
@@ -96,6 +92,45 @@ fn compute_start_boundary(
     (tick, false)
 }
 
+#[inline]
+fn compute_start_boundary_init(
+    speech_start_ms: i64,
+    snap_index: &SnapIndex,
+    cfg: &QuickTimingConfig,
+    tick_ms: i64,
+    kf_hint: &mut usize,
+) -> (i64, bool) {
+    let onset = speech_start_ms.max(0);
+    if cfg.keyframe_snap_start_ms > 0
+        && let Some(kf_ms) =
+            snap_index.nearest_keyframe_start_init_hint(onset, cfg.keyframe_snap_start_ms, kf_hint)
+        && kf_ms >= 0
+    {
+        return (kf_ms, true);
+    }
+    compute_start_boundary_tick(onset, cfg, tick_ms)
+}
+
+#[inline]
+fn compute_start_boundary_hinted(
+    speech_start_ms: i64,
+    snap_index: &SnapIndex,
+    cfg: &QuickTimingConfig,
+    tick_ms: i64,
+    kf_hint: &mut usize,
+) -> (i64, bool) {
+    let onset = speech_start_ms.max(0);
+    if cfg.keyframe_snap_start_ms > 0
+        && let Some(kf_ms) =
+            snap_index.nearest_keyframe_start_hinted(onset, cfg.keyframe_snap_start_ms, kf_hint)
+        && kf_ms >= 0
+    {
+        return (kf_ms, true);
+    }
+    compute_start_boundary_tick(onset, cfg, tick_ms)
+}
+
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn compute_end_boundary(
     seg: SpeechSegment,
@@ -106,11 +141,12 @@ fn compute_end_boundary(
     audio_duration_ms: i64,
     cfg: &QuickTimingConfig,
     tick_ms: i64,
+    kf_hint: &mut usize,
 ) -> (i64, bool, bool) {
     // Rule (1): Keyframe near speech end wins (provided it does not violate overlap or duration bounds).
     if cfg.keyframe_snap_end_ms > 0
         && let Some(kf_ms) = snap_index
-            .nearest_keyframe_end(seg.end_ms, cfg.keyframe_snap_end_ms)
+            .nearest_keyframe_end_hinted(seg.end_ms, cfg.keyframe_snap_end_ms, kf_hint)
             .filter(|&kf| {
                 kf >= start_ms
                     && next_bound.is_none_or(|nb| kf <= nb)
@@ -124,8 +160,14 @@ fn compute_end_boundary(
     // Rule (3a): Continuous with existing next timed line if gap <= 0.40 s.
     let cont_next_line = next_bound.filter(|&nb| nb >= seg.end_ms && nb - seg.end_ms <= max_gap);
     // Rule (3b): Continuous with next speech segment's computed start if gap <= 0.40 s.
+    let max_start_shift = cfg.keyframe_snap_start_ms.max(0).max(tick_ms);
     let cont_next_speech = next_seg.and_then(|ns_seg| {
-        let (ns, ns_kf) = compute_start_boundary(ns_seg.start_ms, snap_index, cfg, tick_ms);
+        let ns_onset = ns_seg.start_ms.max(0);
+        if ns_onset.saturating_sub(seg.end_ms) > max_gap.saturating_add(max_start_shift) {
+            return None;
+        }
+        let (ns, ns_kf) =
+            compute_start_boundary_hinted(ns_seg.start_ms, snap_index, cfg, tick_ms, kf_hint);
         let within_next_line = next_bound.is_none_or(|nb| ns <= nb);
         if within_next_line && ns >= seg.end_ms && ns - seg.end_ms <= max_gap {
             Some((ns, ns_kf))
@@ -203,9 +245,12 @@ pub fn compute_quick_timing_next_speech(
         return None;
     }
 
+    // Share one locality hint across start / end / next-segment keyframe lookups.
+    let mut kf_hint = 0usize;
+
     // Rules (1) & (2): Compute START, then guard against overlapping previous/next lines.
     let (mut start_ms, mut start_kf) =
-        compute_start_boundary(seg.start_ms, snap_index, &cfg, tick_ms);
+        compute_start_boundary_init(seg.start_ms, snap_index, &cfg, tick_ms, &mut kf_hint);
     if start_ms < prev {
         start_kf = false;
         let aligned = ceil_tick(prev, tick_ms);
@@ -233,6 +278,7 @@ pub fn compute_quick_timing_next_speech(
         audio_duration_ms,
         &cfg,
         tick_ms,
+        &mut kf_hint,
     );
 
     // Clamp to audio duration (preserving 100 ms tick if not keyframe-snapped).

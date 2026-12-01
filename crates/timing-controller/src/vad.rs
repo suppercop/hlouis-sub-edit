@@ -63,21 +63,109 @@ impl Default for VadConfig {
 }
 
 trait PcmSample: Copy {
-    fn to_f32_sanitized(self) -> f32;
+    fn window_scale() -> f32;
+    fn analyze_frame(frame: &[Self], inv_fft_len: f32, inv_zcr_denom: f32) -> (f32, f32);
+    fn pack_windowed(
+        frame: &[Self],
+        win_even: &[f32],
+        win_odd: &[f32],
+        re: &mut [f32],
+        im: &mut [f32],
+    );
 }
 
 impl PcmSample for f32 {
     #[inline]
-    fn to_f32_sanitized(self) -> f32 {
-        if self.is_finite() { self } else { 0.0 }
+    fn window_scale() -> f32 {
+        1.0
+    }
+
+    #[inline]
+    #[allow(clippy::cast_precision_loss)]
+    fn analyze_frame(frame: &[Self], inv_fft_len: f32, inv_zcr_denom: f32) -> (f32, f32) {
+        let mut sum_sq = 0.0f32;
+        let mut crossings = 0u32;
+        let first = if frame[0].is_finite() { frame[0] } else { 0.0 };
+        let mut prev_pos = first >= 0.0;
+        for &raw in frame {
+            let x = if raw.is_finite() { raw } else { 0.0 };
+            sum_sq += x * x;
+            let pos = x >= 0.0;
+            crossings += u32::from(pos != prev_pos);
+            prev_pos = pos;
+        }
+        let mean_sq = (sum_sq * inv_fft_len).max(1e-12);
+        let zcr = crossings as f32 * inv_zcr_denom;
+        (mean_sq, zcr)
+    }
+
+    #[inline]
+    fn pack_windowed(
+        frame: &[Self],
+        win_even: &[f32],
+        win_odd: &[f32],
+        re: &mut [f32],
+        im: &mut [f32],
+    ) {
+        for (((pair, &we), &wo), (r, im_slot)) in frame
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(win_even)
+            .zip(win_odd)
+            .zip(re.iter_mut().zip(im.iter_mut()))
+        {
+            let x0 = if pair[0].is_finite() { pair[0] } else { 0.0 };
+            let x1 = if pair[1].is_finite() { pair[1] } else { 0.0 };
+            *r = x0 * we;
+            *im_slot = x1 * wo;
+        }
     }
 }
 
 impl PcmSample for i16 {
     #[inline]
-    fn to_f32_sanitized(self) -> f32 {
-        const INV_I16: f32 = 1.0 / 32_768.0;
-        f32::from(self) * INV_I16
+    fn window_scale() -> f32 {
+        1.0 / 32_768.0
+    }
+
+    #[inline]
+    #[allow(clippy::cast_precision_loss)]
+    fn analyze_frame(frame: &[Self], inv_fft_len: f32, inv_zcr_denom: f32) -> (f32, f32) {
+        const INV_I16_SQ: f32 = (1.0 / 32_768.0) * (1.0 / 32_768.0);
+        let mut sum_sq = 0i64;
+        for &s in frame {
+            let v = i64::from(s);
+            sum_sq += v * v;
+        }
+        let mut crossings = 0u32;
+        for (&a, &b) in frame[..frame.len() - 1].iter().zip(&frame[1..]) {
+            crossings += u32::from((a ^ b).cast_unsigned() >> 15);
+        }
+        let mean_sq = (sum_sq as f32 * (INV_I16_SQ * inv_fft_len)).max(1e-12);
+        let zcr = crossings as f32 * inv_zcr_denom;
+        (mean_sq, zcr)
+    }
+
+    #[inline]
+    fn pack_windowed(
+        frame: &[Self],
+        win_even: &[f32],
+        win_odd: &[f32],
+        re: &mut [f32],
+        im: &mut [f32],
+    ) {
+        for (((pair, &we), &wo), (r, im_slot)) in frame
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(win_even)
+            .zip(win_odd)
+            .zip(re.iter_mut().zip(im.iter_mut()))
+        {
+            *r = f32::from(pair[0]) * we;
+            *im_slot = f32::from(pair[1]) * wo;
+        }
     }
 }
 
@@ -178,8 +266,36 @@ impl RealFftPlan {
             ic[1] = u_i - v_i;
         }
 
-        let mut tw_offset = 1usize;
-        let mut len = 4usize;
+        // Stage 2 (len = 4, half = 2, w0 = (1, 0), w1 = (0, -1)): zero multiplies.
+        if half_n >= 4 {
+            for (rc, ic) in re
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(im.as_chunks_mut::<4>().0.iter_mut())
+            {
+                let lo0_r = rc[0];
+                let lo0_i = ic[0];
+                let hi0_r = rc[2];
+                let hi0_i = ic[2];
+                rc[0] = lo0_r + hi0_r;
+                rc[2] = lo0_r - hi0_r;
+                ic[0] = lo0_i + hi0_i;
+                ic[2] = lo0_i - hi0_i;
+
+                let lo1_r = rc[1];
+                let lo1_i = ic[1];
+                let tw1_r = ic[3];
+                let tw1_i = -rc[3];
+                rc[1] = lo1_r + tw1_r;
+                rc[3] = lo1_r - tw1_r;
+                ic[1] = lo1_i + tw1_i;
+                ic[3] = lo1_i - tw1_i;
+            }
+        }
+
+        let mut tw_offset = 3usize;
+        let mut len = 8usize;
         while len <= half_n {
             let half = len / 2;
             let tw_re = &self.stage_tw_re[tw_offset..tw_offset + half];
@@ -188,6 +304,10 @@ impl RealFftPlan {
             for (rc, ic) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
                 let (r_lo, r_hi) = rc.split_at_mut(half);
                 let (i_lo, i_hi) = ic.split_at_mut(half);
+                let r_lo = &mut r_lo[..half];
+                let r_hi = &mut r_hi[..half];
+                let i_lo = &mut i_lo[..half];
+                let i_hi = &mut i_hi[..half];
                 for k in 0..half {
                     let wr = tw_re[k];
                     let wi = tw_im[k];
@@ -226,28 +346,37 @@ impl RealFftPlan {
         if count == 0 {
             return 1.0;
         }
+        let z_re = &re[lo..hi];
+        let z_im = &im[lo..hi];
+        let m_lo = half_n + 1 - hi;
+        let m_hi = half_n + 1 - lo;
+        let m_re = &re[m_lo..m_hi];
+        let m_im = &im[m_lo..m_hi];
+        let w_cos = &self.unpack_cos[lo..hi];
+        let w_sin = &self.unpack_sin[lo..hi];
+
         let mut sum = 0.0f32;
         let mut log2_sum = 0.0f32;
-        for k in lo..hi {
-            let mk = half_n - k;
-            let z_r = re[k];
-            let z_i = im[k];
-            let mirror_r = re[mk];
-            let mirror_i = im[mk];
+        for idx in 0..count {
+            let rev = count - 1 - idx;
+            let z_r = z_re[idx];
+            let z_i = z_im[idx];
+            let mirror_r = m_re[rev];
+            let mirror_i = m_im[rev];
 
-            // Even part E[k] = 0.5 * (Z[k] + conj(Z[half_n - k]))
-            // Odd  part O[k] = -0.5i * (Z[k] - conj(Z[half_n - k]))
-            let e_r = f32::midpoint(z_r, mirror_r);
-            let e_i = 0.5 * (z_i - mirror_i);
-            let o_r = f32::midpoint(z_i, mirror_i);
-            let o_i = 0.5 * (mirror_r - z_r);
+            // 2*E[k] = Z[k] + conj(Z[half_n - k]), 2*O[k] = -i * (Z[k] - conj(Z[half_n - k])).
+            // Deferring the 0.5 factor to a single 0.25 power scale saves 3 multiplies per bin.
+            let e2_r = z_r + mirror_r;
+            let e2_i = z_i - mirror_i;
+            let o2_r = z_i + mirror_i;
+            let o2_i = mirror_r - z_r;
 
-            let wr = self.unpack_cos[k];
-            let wi = self.unpack_sin[k];
-            let x_r = e_r + (o_r * wr - o_i * wi);
-            let x_i = e_i + (o_r * wi + o_i * wr);
+            let wr = w_cos[idx];
+            let wi = w_sin[idx];
+            let x2_r = e2_r + (o2_r * wr - o2_i * wi);
+            let x2_i = e2_i + (o2_r * wi + o2_i * wr);
 
-            let p = (x_r * x_r + x_i * x_i).max(1e-18);
+            let p = ((x2_r * x2_r + x2_i * x2_i) * 0.25).max(1e-18);
             sum += p;
             log2_sum += fast_log2_f32(p);
         }
@@ -309,9 +438,16 @@ fn detect_speech_segments_impl<S: PcmSample>(
 
     let num_frames = (samples.len() - fft_len) / hop + 1;
     let half_n = fft_len / 2;
-    let window: Vec<f32> = (0..fft_len)
-        .map(|i| 0.5 * (1.0 - (2.0 * PI * i as f32 / (fft_len - 1) as f32).cos()))
-        .collect();
+    let scale = S::window_scale();
+    let mut win_even = Vec::with_capacity(half_n);
+    let mut win_odd = Vec::with_capacity(half_n);
+    let win_step = 2.0 * PI / (fft_len - 1) as f32;
+    for k in 0..half_n {
+        let i0 = (k * 2) as f32;
+        let i1 = (k * 2 + 1) as f32;
+        win_even.push(0.5 * (1.0 - (win_step * i0).cos()) * scale);
+        win_odd.push(0.5 * (1.0 - (win_step * i1).cos()) * scale);
+    }
 
     // Speech band bin indices: 100 Hz .. 4000 Hz.
     let hz_per_bin = sample_rate as f32 / fft_len as f32;
@@ -331,35 +467,15 @@ fn detect_speech_segments_impl<S: PcmSample>(
         let s0 = f.saturating_mul(hop);
         let frame = &samples[s0..s0 + fft_len];
 
-        let mut sum_sq = 0.0f32;
-        let mut crossings = 0usize;
-        let mut prev_pos = frame[0].to_f32_sanitized() >= 0.0;
-
-        // Pack even samples into `re[k]` and odd samples into `im[k]` for the half-size real FFT.
-        for k in 0..half_n {
-            let idx = k * 2;
-            let x0 = frame[idx].to_f32_sanitized();
-            let x1 = frame[idx + 1].to_f32_sanitized();
-            sum_sq += x0 * x0 + x1 * x1;
-
-            let p0 = x0 >= 0.0;
-            let p1 = x1 >= 0.0;
-            crossings += usize::from(p0 != prev_pos) + usize::from(p1 != p0);
-            prev_pos = p1;
-
-            re[k] = x0 * window[idx];
-            im[k] = x1 * window[idx + 1];
-        }
-
-        let mean_sq = (sum_sq * inv_fft_len).max(1e-12);
+        let (mean_sq, zcr) = S::analyze_frame(frame, inv_fft_len, inv_zcr_denom);
         let db = fast_log2_f32(mean_sq) * DB_PER_LOG2_POWER;
-        let zcr = crossings as f32 * inv_zcr_denom;
 
         // Frames below `min_energy_db` can never pass either speech or loose hangover thresholds,
-        // so skip the FFT and spectral flatness computation on silent frames.
+        // so skip windowing, FFT, and spectral flatness computation on silent frames.
         let flatness = if db < cfg.min_energy_db || zcr > cfg.max_zcr {
             1.0
         } else {
+            S::pack_windowed(frame, &win_even, &win_odd, &mut re, &mut im);
             plan.execute_half(&mut re, &mut im);
             plan.spectral_flatness_from_half(&re, &im, bin_lo, bin_hi)
         };

@@ -200,10 +200,21 @@ impl SnapIndex {
     #[must_use]
     pub fn build(script: &ScriptFile, keyframes_ms: &[i64]) -> Self {
         let mut kf = keyframes_ms.to_vec();
-        if !kf.is_sorted() {
-            kf.sort_unstable();
+        let mut strictly_sorted = true;
+        let mut prev_kf = i64::MIN;
+        for &t in &kf {
+            if t <= prev_kf {
+                strictly_sorted = false;
+                break;
+            }
+            prev_kf = t;
         }
-        kf.dedup();
+        if !strictly_sorted {
+            if !kf.is_sorted() {
+                kf.sort_unstable();
+            }
+            kf.dedup();
+        }
 
         let (bounds, owners) = Self::build_line_boundaries(script);
 
@@ -259,35 +270,32 @@ impl SnapIndex {
         let mut bounds: Vec<i64> = Vec::with_capacity(cap);
         let mut owners: Vec<u32> = Vec::with_capacity(cap);
         let mut last_ms = i64::MIN;
-        let mut raw_fallback: Option<Vec<(i64, u32)>> = None;
+        let mut idx = 0usize;
 
-        for (idx, ev) in sec.events().enumerate() {
+        let status = sec.events().try_for_each(|ev| {
+            let cur_idx = idx;
+            idx += 1;
             if ev.kind() != EventKind::Dialogue {
-                continue;
+                return std::ops::ControlFlow::Continue(());
             }
-            let owner = u32::try_from(idx).unwrap_or(u32::MAX);
+            let owner = u32::try_from(cur_idx).unwrap_or(u32::MAX);
             let s_ms = i64::from(ev.start().as_cs()) * 10;
             let e_ms = i64::from(ev.end().as_cs()) * 10;
 
-            if let Some(raw) = raw_fallback.as_mut() {
-                raw.push((s_ms, owner));
-                raw.push((e_ms, owner));
-                continue;
+            if s_ms > last_ms && e_ms > s_ms {
+                last_ms = e_ms;
+                bounds.push(s_ms);
+                bounds.push(e_ms);
+                owners.push(owner);
+                owners.push(owner);
+                return std::ops::ControlFlow::Continue(());
             }
 
             if s_ms < last_ms || e_ms < s_ms {
-                let mut raw = Vec::with_capacity(cap);
-                for (&ms, &own) in bounds.iter().zip(owners.iter()) {
-                    raw.push((ms, own));
-                }
-                raw.push((s_ms, owner));
-                raw.push((e_ms, owner));
-                raw_fallback = Some(raw);
-                continue;
+                return std::ops::ControlFlow::Break(());
             }
 
-            // Fast path: monotonically non-decreasing boundaries -> dedup in a single pass with
-            // zero intermediate `raw_bounds` allocation.
+            // Monotonically non-decreasing with an equal boundary (`s_ms == last_ms` or `e_ms == s_ms`).
             if s_ms == last_ms && !bounds.is_empty() {
                 if let Some(last_owner) = owners.last_mut()
                     && *last_owner != owner
@@ -310,25 +318,49 @@ impl SnapIndex {
                 bounds.push(e_ms);
                 owners.push(owner);
             }
+            std::ops::ControlFlow::Continue(())
+        });
+        if status.is_break() {
+            return Self::build_line_boundaries_unsorted(script, cap, bounds, owners);
         }
+        (bounds, owners)
+    }
 
-        if let Some(mut raw_bounds) = raw_fallback {
-            raw_bounds.sort_unstable_by_key(|&(ms, _)| ms);
-            bounds.clear();
-            owners.clear();
-            let mut prev = i64::MIN;
-            for (ms, owner) in raw_bounds {
-                if ms == prev && !bounds.is_empty() {
-                    if let Some(last_owner) = owners.last_mut()
-                        && *last_owner != owner
-                    {
-                        *last_owner = u32::MAX;
-                    }
-                } else {
-                    prev = ms;
-                    bounds.push(ms);
-                    owners.push(owner);
+    #[cold]
+    #[inline(never)]
+    fn build_line_boundaries_unsorted(
+        script: &ScriptFile,
+        cap: usize,
+        mut bounds: Vec<i64>,
+        mut owners: Vec<u32>,
+    ) -> (Vec<i64>, Vec<u32>) {
+        let Some(sec) = script.events_section() else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut raw_bounds = Vec::with_capacity(cap);
+        for (idx, ev) in sec.events().enumerate() {
+            if ev.kind() != EventKind::Dialogue {
+                continue;
+            }
+            let owner = u32::try_from(idx).unwrap_or(u32::MAX);
+            raw_bounds.push((i64::from(ev.start().as_cs()) * 10, owner));
+            raw_bounds.push((i64::from(ev.end().as_cs()) * 10, owner));
+        }
+        raw_bounds.sort_unstable_by_key(|&(ms, _)| ms);
+        bounds.clear();
+        owners.clear();
+        let mut prev = i64::MIN;
+        for (ms, owner) in raw_bounds {
+            if ms == prev && !bounds.is_empty() {
+                if let Some(last_owner) = owners.last_mut()
+                    && *last_owner != owner
+                {
+                    *last_owner = u32::MAX;
                 }
+            } else {
+                prev = ms;
+                bounds.push(ms);
+                owners.push(owner);
             }
         }
         (bounds, owners)
@@ -382,6 +414,68 @@ impl SnapIndex {
             &self.keyframe_end_ms
         };
         Self::nearest_in_sorted_max_d(kf_ms, target_ms, threshold_ms.cast_unsigned(), None)
+            .map(|(_, ms)| ms)
+    }
+
+    /// Nearest start-midpoint keyframe timestamp within `threshold_ms`, initializing `hint`.
+    #[inline]
+    pub(crate) fn nearest_keyframe_start_init_hint(
+        &self,
+        target_ms: i64,
+        threshold_ms: i64,
+        hint: &mut usize,
+    ) -> Option<i64> {
+        if threshold_ms < 0 || self.keyframe_start_ms.is_empty() {
+            return None;
+        }
+        let pos = self.keyframe_start_ms.partition_point(|&t| t < target_ms);
+        *hint = pos;
+        Self::pick_nearest_at(
+            &self.keyframe_start_ms,
+            pos,
+            target_ms,
+            threshold_ms.cast_unsigned(),
+        )
+        .map(|(_, ms)| ms)
+    }
+
+    /// Nearest start-midpoint keyframe timestamp within `threshold_ms`, updating `hint`.
+    #[inline]
+    pub(crate) fn nearest_keyframe_start_hinted(
+        &self,
+        target_ms: i64,
+        threshold_ms: i64,
+        hint: &mut usize,
+    ) -> Option<i64> {
+        if threshold_ms < 0 {
+            return None;
+        }
+        Self::nearest_in_sorted_max_d(
+            &self.keyframe_start_ms,
+            target_ms,
+            threshold_ms.cast_unsigned(),
+            Some(hint),
+        )
+        .map(|(_, ms)| ms)
+    }
+
+    /// Nearest end-midpoint keyframe timestamp within `threshold_ms`, updating `hint`.
+    #[inline]
+    pub(crate) fn nearest_keyframe_end_hinted(
+        &self,
+        target_ms: i64,
+        threshold_ms: i64,
+        hint: &mut usize,
+    ) -> Option<i64> {
+        if threshold_ms < 0 {
+            return None;
+        }
+        let kf_ms = if self.keyframe_end_ms.is_empty() {
+            &self.keyframe_start_ms
+        } else {
+            &self.keyframe_end_ms
+        };
+        Self::nearest_in_sorted_max_d(kf_ms, target_ms, threshold_ms.cast_unsigned(), Some(hint))
             .map(|(_, ms)| ms)
     }
 

@@ -174,57 +174,85 @@ impl OverlapIndex {
         self.prefix_max_end.clear();
         self.prefix_max_end.reserve(n);
 
-        let mut sorted = true;
         let mut prev_start = 0u32;
         let mut max_end = 0u32;
         let mut max_end_row = usize::MAX;
+        let mut any_overlap = false;
+        let mut unsorted_at: Option<(usize, u32)> = None;
 
         for (i, r) in rows.iter().enumerate() {
             if !r.is_comment && r.end_cs > r.start_cs {
                 #[allow(clippy::cast_possible_truncation)]
                 let packed = (u64::from(r.start_cs) << 32) | (i as u64);
                 self.sorted_starts.push(packed);
-                if sorted {
-                    if r.start_cs < prev_start {
-                        sorted = false;
-                    } else {
-                        prev_start = r.start_cs;
-                        if max_end_row != usize::MAX && r.start_cs < max_end {
-                            self.overlaps[i] = 1;
-                            self.overlaps[max_end_row] = 1;
-                        }
-                        if r.end_cs > max_end {
-                            max_end = r.end_cs;
-                            max_end_row = i;
-                        }
-                        self.prefix_max_end.push(max_end);
-                    }
+                if r.start_cs < prev_start {
+                    unsorted_at = Some((i, r.start_cs));
+                    break;
                 }
-            }
-        }
-        self.active_starts_sorted = sorted;
-
-        if !sorted {
-            self.sorted_starts.sort_unstable();
-            self.overlaps.fill(0);
-            self.prefix_max_end.clear();
-
-            max_end = 0;
-            max_end_row = usize::MAX;
-            for &packed in &self.sorted_starts {
-                #[allow(clippy::cast_possible_truncation)]
-                let idx = (packed & 0xFFFF_FFFF) as usize;
-                let r = self.rows[idx];
+                prev_start = r.start_cs;
                 if max_end_row != usize::MAX && r.start_cs < max_end {
-                    self.overlaps[idx] = 1;
+                    self.overlaps[i] = 1;
                     self.overlaps[max_end_row] = 1;
+                    any_overlap = true;
                 }
                 if r.end_cs > max_end {
                     max_end = r.end_cs;
-                    max_end_row = idx;
+                    max_end_row = i;
                 }
                 self.prefix_max_end.push(max_end);
             }
+        }
+
+        let Some((break_idx, first_unsorted_start)) = unsorted_at else {
+            self.active_starts_sorted = true;
+            return;
+        };
+
+        self.active_starts_sorted = false;
+        let mut rev_sorted = self.sorted_starts.len() == 2;
+        let mut prev_rev_start = first_unsorted_start;
+
+        for (offset, r) in rows[break_idx + 1..].iter().enumerate() {
+            if !r.is_comment && r.end_cs > r.start_cs {
+                let i = break_idx + 1 + offset;
+                #[allow(clippy::cast_possible_truncation)]
+                let packed = (u64::from(r.start_cs) << 32) | (i as u64);
+                self.sorted_starts.push(packed);
+                if r.start_cs >= prev_rev_start {
+                    rev_sorted = false;
+                }
+                prev_rev_start = r.start_cs;
+            }
+        }
+
+        if rev_sorted {
+            self.sorted_starts.reverse();
+        } else {
+            self.sorted_starts.sort_unstable();
+        }
+        if any_overlap {
+            self.overlaps.fill(0);
+        }
+        self.prefix_max_end.clear();
+
+        let overlaps = self.overlaps.as_mut_slice();
+        let prefix_max_end = &mut self.prefix_max_end;
+        max_end = 0;
+        max_end_row = usize::MAX;
+        for &packed in &self.sorted_starts {
+            #[allow(clippy::cast_possible_truncation)]
+            let idx = (packed & 0xFFFF_FFFF) as usize;
+            let start_cs = (packed >> 32) as u32;
+            let end_cs = rows[idx].end_cs;
+            if max_end_row != usize::MAX && start_cs < max_end {
+                overlaps[idx] = 1;
+                overlaps[max_end_row] = 1;
+            }
+            if end_cs > max_end {
+                max_end = end_cs;
+                max_end_row = idx;
+            }
+            prefix_max_end.push(max_end);
         }
     }
 
