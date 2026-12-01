@@ -67,6 +67,7 @@ if (-not $benchDirs -or $benchDirs.Count -eq 0) {
 $rows = @()
 $regressions = @()
 $ceilingBreaches = @()
+$slowRunnerWarnings = @()
 $failedEntries = @()
 $mediansExport = [ordered]@{}
 $compareMode = ($CurrentBaseline -ne $ReferenceBaseline)
@@ -129,7 +130,15 @@ foreach ($benchDir in $benchDirs) {
         }
         if ($null -ne $effectiveMax) {
             $ciMaxNs = $effectiveMax
-            if ($curMedianNs -gt $ciMaxNs) {
+            # Owner rule 2026-12-01: CI runners differ 2-3x in speed. When the reference (main) build measured
+            # on this same runner is itself over the ceiling, the runner is slower than the calibration runners:
+            # warn instead of failing. The +$MaxRegressionPct% same-runner gate above still catches real slowdowns.
+            $slowRunner = (-not $Strict) -and $compareMode -and ($null -ne $baseMedianNs) -and ($baseMedianNs -gt $ciMaxNs)
+            if ($curMedianNs -gt $ciMaxNs -and $slowRunner) {
+                $statuses += "OVER_CEILING_SLOW_RUNNER"
+                $slowRunnerWarnings += "$relName (main $(Format-DurationNs $baseMedianNs), $CurrentBaseline $(Format-DurationNs $curMedianNs) > $(Format-DurationNs $ciMaxNs))"
+            }
+            elseif ($curMedianNs -gt $ciMaxNs) {
                 $statuses += "OVER_CEILING"
                 if ($FailOnCeiling) {
                     $mode = if ($Strict) { "owner" } else { "CI" }
@@ -204,6 +213,10 @@ if (-not [string]::IsNullOrWhiteSpace($FailedOutPath)) {
 
 if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_STEP_SUMMARY)) {
     Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "`n$md`n" -Encoding UTF8
+}
+
+if ($slowRunnerWarnings.Count -gt 0) {
+    Write-Host "::warning::Slow runner: main itself is over these CI ceilings on this runner (not failing; +$MaxRegressionPct% gate still applies): $($slowRunnerWarnings -join ', ')"
 }
 
 $errors = @()
