@@ -12,9 +12,20 @@ Set-StrictMode -Version Latest
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
+function Get-MedianDouble {
+    param([double[]]$Values)
+    $sorted = @($Values | Sort-Object)
+    $n = $sorted.Count
+    if ($n -eq 0) { return 0.0 }
+    if (($n % 2) -eq 1) {
+        return [double]$sorted[($n - 1) / 2]
+    }
+    return ([double]$sorted[($n / 2) - 1] + [double]$sorted[$n / 2]) / 2.0
+}
+
 $allRows = @()
 $mediansMap = @{}
-$crateTimesMap = @{}
+$crateTimesLists = @{}
 $shardDirs = @(Get-ChildItem -Path $ShardsRoot -Directory | Sort-Object Name)
 
 foreach ($sd in $shardDirs) {
@@ -36,10 +47,16 @@ foreach ($sd in $shardDirs) {
     if (-not (Test-Path $timesPath)) {
         $timesPath = Join-Path $sd.FullName "main-cache/crate-times.json"
     }
+    if (-not (Test-Path $timesPath)) {
+        $timesPath = Join-Path $sd.FullName "crate-times.json"
+    }
     if (Test-Path $timesPath) {
         $tObj = Get-Content -Raw $timesPath | ConvertFrom-Json
         foreach ($prop in $tObj.PSObject.Properties) {
-            $crateTimesMap[$prop.Name] = [double]$prop.Value
+            if (-not $crateTimesLists.ContainsKey($prop.Name)) {
+                $crateTimesLists[$prop.Name] = New-Object System.Collections.Generic.List[double]
+            }
+            [void]$crateTimesLists[$prop.Name].Add([double]$prop.Value)
         }
     }
 }
@@ -50,8 +67,9 @@ foreach ($k in ($mediansMap.Keys | Sort-Object)) {
     $orderedMedians[$k] = $mediansMap[$k]
 }
 $orderedCrateTimes = [ordered]@{}
-foreach ($k in ($crateTimesMap.Keys | Sort-Object)) {
-    $orderedCrateTimes[$k] = [Math]::Round([double]$crateTimesMap[$k], 3)
+foreach ($k in ($crateTimesLists.Keys | Sort-Object)) {
+    $medSec = Get-MedianDouble -Values @($crateTimesLists[$k])
+    $orderedCrateTimes[$k] = [Math]::Round($medSec, 3)
 }
 
 $mdLines = @(
