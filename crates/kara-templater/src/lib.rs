@@ -1011,6 +1011,15 @@ impl KaraTemplater {
         let mut last_globals = (usize::MAX, usize::MAX, usize::MAX, usize::MAX);
         let ln = karaskel_out.lines.len();
         let mut mixins_buf: Vec<&ParsedTemplate> = Vec::new();
+        let need_lua_tables = !code_line.is_empty()
+            || !code_syl.is_empty()
+            || !code_furi.is_empty()
+            || retime_redefined
+            || parsed_templates.iter().any(|pt| {
+                pt.compiled_segments
+                    .iter()
+                    .any(|s| matches!(s, TemplateSegment::Expr { .. }))
+            });
 
         for (li_zero, line) in karaskel_out.lines.iter().enumerate() {
             let li = li_zero + 1;
@@ -1040,7 +1049,9 @@ impl KaraTemplater {
 
             let mut matched_any = false;
             let mut matched_non_nobase = false;
-            set_line_globals(&tables, line, orig_ev, &karaskel_out);
+            if need_lua_tables {
+                set_line_globals(&tables, line, orig_ev, &karaskel_out);
+            }
 
             // Run matching `code line` blocks.
             for &cidx in &code_line {
@@ -1099,7 +1110,9 @@ impl KaraTemplater {
                         if pt.noblank && ch_str.trim().is_empty() {
                             continue;
                         }
-                        set_syl_globals(&tables, line, &char_syl, ch_str, "", &karaskel_out);
+                        if need_lua_tables {
+                            set_syl_globals(&tables, line, &char_syl, ch_str, "", &karaskel_out);
+                        }
                         matched_any = true;
                         if !pt.nobase {
                             matched_non_nobase = true;
@@ -1178,7 +1191,9 @@ impl KaraTemplater {
                 for syl in karaskel_out.line_syllables(line) {
                     let syl_text = karaskel_out.syllable_text(syl);
                     let syl_fx = karaskel_out.syllable_fx(syl);
-                    set_syl_globals(&tables, line, syl, syl_text, syl_fx, &karaskel_out);
+                    if need_lua_tables {
+                        set_syl_globals(&tables, line, syl, syl_text, syl_fx, &karaskel_out);
+                    }
 
                     // Execute matching `code syl` blocks once per syllable.
                     for &cidx in &code_syl {
@@ -1212,14 +1227,16 @@ impl KaraTemplater {
                             char_syl.center = char_cursor_x + cm.width * 0.5;
                             char_syl.right = char_cursor_x + cm.width;
                             char_cursor_x += cm.width;
-                            set_syl_globals(
-                                &tables,
-                                line,
-                                &char_syl,
-                                ch_str,
-                                syl_fx,
-                                &karaskel_out,
-                            );
+                            if need_lua_tables {
+                                set_syl_globals(
+                                    &tables,
+                                    line,
+                                    &char_syl,
+                                    ch_str,
+                                    syl_fx,
+                                    &karaskel_out,
+                                );
+                            }
                             set_loop_globals(&lua, &mut last_globals, 1, 1, cidx + 1, cn);
                             for &cc_idx in &code_char {
                                 let cp = &parsed_templates[cc_idx];
@@ -1233,7 +1250,9 @@ impl KaraTemplater {
                                 }
                             }
                         }
-                        set_syl_globals(&tables, line, syl, syl_text, syl_fx, &karaskel_out);
+                        if need_lua_tables {
+                            set_syl_globals(&tables, line, syl, syl_text, syl_fx, &karaskel_out);
+                        }
                     }
 
                     // Execute matching `code furi` blocks per furigana entry.
@@ -1244,7 +1263,9 @@ impl KaraTemplater {
                         let furis = karaskel_out.syllable_furigana(syl);
                         for furi in furis {
                             let ft = karaskel_out.furigana_text(furi);
-                            set_furi_globals(&tables, line, syl.i, furi, ft);
+                            if need_lua_tables {
+                                set_furi_globals(&tables, line, syl.i, furi, ft);
+                            }
                             for &cf_idx in &code_furi {
                                 let cp = &parsed_templates[cf_idx];
                                 if style_matches(cp, orig_ev.style())
@@ -1257,7 +1278,9 @@ impl KaraTemplater {
                                 }
                             }
                         }
-                        set_syl_globals(&tables, line, syl, syl_text, syl_fx, &karaskel_out);
+                        if need_lua_tables {
+                            set_syl_globals(&tables, line, syl, syl_text, syl_fx, &karaskel_out);
+                        }
                     }
 
                     // Execute matching `template syl` / `char` / `furi` rules for this syllable.
@@ -1295,14 +1318,16 @@ impl KaraTemplater {
                                 if pt.noblank && ch_str.trim().is_empty() {
                                     continue;
                                 }
-                                set_syl_globals(
-                                    &tables,
-                                    line,
-                                    &char_syl,
-                                    ch_str,
-                                    syl_fx,
-                                    &karaskel_out,
-                                );
+                                if need_lua_tables {
+                                    set_syl_globals(
+                                        &tables,
+                                        line,
+                                        &char_syl,
+                                        ch_str,
+                                        syl_fx,
+                                        &karaskel_out,
+                                    );
+                                }
                                 matched_any = true;
                                 if !pt.nobase {
                                     matched_non_nobase = true;
@@ -1334,7 +1359,16 @@ impl KaraTemplater {
                                     &mut generated,
                                 )?;
                             }
-                            set_syl_globals(&tables, line, syl, syl_text, syl_fx, &karaskel_out);
+                            if need_lua_tables {
+                                set_syl_globals(
+                                    &tables,
+                                    line,
+                                    syl,
+                                    syl_text,
+                                    syl_fx,
+                                    &karaskel_out,
+                                );
+                            }
                         } else if pt.is_furi {
                             let furis = karaskel_out.syllable_furigana(syl);
                             let fn_count = furis.len();
@@ -1343,7 +1377,9 @@ impl KaraTemplater {
                                 if pt.noblank && ft.trim().is_empty() {
                                     continue;
                                 }
-                                set_furi_globals(&tables, line, syl.i, furi, ft);
+                                if need_lua_tables {
+                                    set_furi_globals(&tables, line, syl.i, furi, ft);
+                                }
                                 matched_any = true;
                                 if !pt.nobase {
                                     matched_non_nobase = true;
@@ -1375,7 +1411,16 @@ impl KaraTemplater {
                                     &mut generated,
                                 )?;
                             }
-                            set_syl_globals(&tables, line, syl, syl_text, syl_fx, &karaskel_out);
+                            if need_lua_tables {
+                                set_syl_globals(
+                                    &tables,
+                                    line,
+                                    syl,
+                                    syl_text,
+                                    syl_fx,
+                                    &karaskel_out,
+                                );
+                            }
                         } else if pt.is_multi {
                             let hls = karaskel_out.syllable_highlights(syl);
                             if hls.is_empty() {
@@ -1415,14 +1460,16 @@ impl KaraTemplater {
                                     hl_syl.start_time = hl.start_time;
                                     hl_syl.end_time = hl.end_time;
                                     hl_syl.duration = hl.duration;
-                                    set_syl_globals(
-                                        &tables,
-                                        line,
-                                        &hl_syl,
-                                        syl_text,
-                                        syl_fx,
-                                        &karaskel_out,
-                                    );
+                                    if need_lua_tables {
+                                        set_syl_globals(
+                                            &tables,
+                                            line,
+                                            &hl_syl,
+                                            syl_text,
+                                            syl_fx,
+                                            &karaskel_out,
+                                        );
+                                    }
                                     matched_any = true;
                                     if !pt.nobase {
                                         matched_non_nobase = true;
@@ -1454,14 +1501,16 @@ impl KaraTemplater {
                                         &mut generated,
                                     )?;
                                 }
-                                set_syl_globals(
-                                    &tables,
-                                    line,
-                                    syl,
-                                    syl_text,
-                                    syl_fx,
-                                    &karaskel_out,
-                                );
+                                if need_lua_tables {
+                                    set_syl_globals(
+                                        &tables,
+                                        line,
+                                        syl,
+                                        syl_text,
+                                        syl_fx,
+                                        &karaskel_out,
+                                    );
+                                }
                             }
                         } else {
                             matched_any = true;
@@ -1673,7 +1722,19 @@ fn run_template_unit(
             );
         }
 
-        set_loop_globals(lua, last_globals, j, maxj, ci, cn);
+        if retime_redefined
+            || pt
+                .compiled_segments
+                .iter()
+                .any(|s| matches!(s, TemplateSegment::Expr { .. }))
+            || mixins.iter().any(|m| {
+                m.compiled_segments
+                    .iter()
+                    .any(|s| matches!(s, TemplateSegment::Expr { .. }))
+            })
+        {
+            set_loop_globals(lua, last_globals, j, maxj, ci, cn);
+        }
 
         let mut line_tbl_dirty = false;
         out_buf.clear();
@@ -2757,6 +2818,83 @@ fn try_parse_literal_retime(raw: &str) -> Option<(RetimeMode, f64, f64)> {
     };
     Some((mode, s_adj, e_adj))
 }
+fn try_parse_const_int_expr(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(v) = s.parse::<i64>() {
+        return (v.abs() <= (1i64 << 53)).then_some(v);
+    }
+    let b = s.as_bytes();
+    let mut i = usize::from(b[0] == b'-' || b[0] == b'+');
+    let lhs_start = 0;
+    let mut any_lhs = false;
+    while i < b.len() && b[i].is_ascii_digit() {
+        any_lhs = true;
+        i += 1;
+    }
+    if !any_lhs {
+        return None;
+    }
+    let lhs = s[lhs_start..i].parse::<i64>().ok()?;
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= b.len() {
+        return None;
+    }
+    let op = b[i];
+    if !matches!(op, b'+' | b'-' | b'*') {
+        return None;
+    }
+    i += 1;
+    let rhs = s[i..].trim().parse::<i64>().ok()?;
+    let res = match op {
+        b'+' => lhs.checked_add(rhs)?,
+        b'-' => lhs.checked_sub(rhs)?,
+        b'*' => lhs.checked_mul(rhs)?,
+        _ => return None,
+    };
+    (res.abs() <= (1i64 << 53)).then_some(res)
+}
+
+fn try_parse_int_inline_var_expr(raw: &str) -> Option<InlineVar> {
+    let s = raw.trim();
+    let name = s.strip_prefix('$')?;
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    let var = InlineVar::from_str_ci(name)?;
+    matches!(
+        var,
+        InlineVar::Start
+            | InlineVar::End
+            | InlineVar::Dur
+            | InlineVar::Mid
+            | InlineVar::LStart
+            | InlineVar::LEnd
+            | InlineVar::LDur
+            | InlineVar::LMid
+            | InlineVar::SStart
+            | InlineVar::SEnd
+            | InlineVar::SDur
+            | InlineVar::SMid
+            | InlineVar::KDur
+            | InlineVar::Si
+            | InlineVar::Sn
+            | InlineVar::Li
+            | InlineVar::Ln
+            | InlineVar::Ci
+            | InlineVar::Cn
+            | InlineVar::Fi
+            | InlineVar::Fn
+            | InlineVar::J
+            | InlineVar::MaxJ
+            | InlineVar::Layer
+    )
+    .then_some(var)
+}
 
 fn parse_template_segments(
     text: &str,
@@ -2775,6 +2913,18 @@ fn parse_template_segments(
                     segs.push(TemplateSegment::Literal(text[lit_start..i].to_owned()));
                 }
                 let raw = text[i + 1..i + 1 + rel_end].to_owned();
+                if let Some(v) = try_parse_const_int_expr(&raw) {
+                    segs.push(TemplateSegment::Literal(v.to_string()));
+                    i = i + 2 + rel_end;
+                    lit_start = i;
+                    continue;
+                }
+                if let Some(var) = try_parse_int_inline_var_expr(&raw) {
+                    segs.push(TemplateSegment::Var(var));
+                    i = i + 2 + rel_end;
+                    lit_start = i;
+                    continue;
+                }
                 let expr_index = expr_sources.len();
                 expr_sources.push((line_index, raw.clone()));
                 if let Some((mode, s_adj, e_adj)) = try_parse_literal_retime(&raw) {

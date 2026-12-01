@@ -655,12 +655,27 @@ pub fn build_highlighted_layout_job_with_spell(
     let hard_stroke = Stroke::new(1.5, Color32::from_rgb(224, 52, 52));
     let soft_stroke = Stroke::new(1.0, rgba(palette.warning));
     let mut err_idx = 0usize;
+    while err_idx < spell_errors.len() {
+        let err = &spell_errors[err_idx];
+        if err.start >= err.end
+            || err.end > text_len
+            || (!is_ascii && (!text.is_char_boundary(err.start) || !text.is_char_boundary(err.end)))
+        {
+            err_idx += 1;
+        } else {
+            break;
+        }
+    }
 
     let mut append_seg =
         |sections: &mut Vec<LayoutSection>, seg_s: usize, seg_e: usize, col: Color32| {
             if seg_e <= seg_s
                 || (!is_ascii && (!text.is_char_boundary(seg_s) || !text.is_char_boundary(seg_e)))
             {
+                return;
+            }
+            if err_idx >= spell_errors.len() || spell_errors[err_idx].start >= seg_e {
+                push_layout_section(sections, seg_s, seg_e, col, Stroke::NONE, font_id);
                 return;
             }
             let mut pos = seg_s;

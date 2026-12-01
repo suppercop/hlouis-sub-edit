@@ -50,32 +50,18 @@ pub struct QuickSelectReport {
 /// names (`<= 16` bytes), keeping hot event loops free of function-call register clobbers.
 #[inline]
 fn eq_same_len_bytes(ab: &[u8], bb: &[u8]) -> bool {
-    let len = ab.len();
-    if let (Some(ah), Some(bh), Some(at), Some(bt)) = (
-        ab.first_chunk::<8>(),
-        bb.first_chunk::<8>(),
-        ab.last_chunk::<8>(),
-        bb.last_chunk::<8>(),
-    ) {
-        if len <= 16 {
-            return ah == bh && at == bt;
-        }
-        return eq_bytes_long(ab, bb);
-    }
-    if let (Some(ah), Some(bh), Some(at), Some(bt)) = (
-        ab.first_chunk::<4>(),
-        bb.first_chunk::<4>(),
-        ab.last_chunk::<4>(),
-        bb.last_chunk::<4>(),
-    ) {
+    if ab.len() <= 8
+        && let (Some(ah), Some(bh), Some(at), Some(bt)) = (
+            ab.first_chunk::<4>(),
+            bb.first_chunk::<4>(),
+            ab.last_chunk::<4>(),
+            bb.last_chunk::<4>(),
+        )
+    {
         return ah == bh && at == bt;
     }
-    if len == 0 {
-        return true;
-    }
-    ab[0] == bb[0] && ab[len >> 1] == bb[len >> 1] && ab[len - 1] == bb[len - 1]
+    eq_bytes_long(ab, bb)
 }
-
 #[cold]
 #[inline(never)]
 fn eq_bytes_long(a: &[u8], b: &[u8]) -> bool {
@@ -90,28 +76,45 @@ fn collect_matching_style_indices(
     out: &mut Vec<usize>,
 ) {
     out.clear();
+    let entries = events_sec.entries();
     let tb = target_style.as_bytes();
     let tlen = tb.len();
 
     macro_rules! scan_entries {
         ($matches_style:expr) => {{
-            let mut idx = 0usize;
-            if include_comments {
-                for entry in events_sec.entries() {
-                    let EventEntry::Event(ev) = entry else {
-                        continue;
-                    };
-                    if $matches_style(ev.style_bytes()) {
-                        out.push(idx);
+            let all_events = entries.len() == events_sec.event_count();
+            if all_events {
+                let (chunks, rem) = entries.as_chunks::<4>();
+                let mut base = 0usize;
+                for chunk in chunks {
+                    let m0 = matches!(&chunk[0], EventEntry::Event(ev) if (include_comments || ev.kind() == EventKind::Dialogue) && $matches_style(ev.style_bytes()));
+                    let m1 = matches!(&chunk[1], EventEntry::Event(ev) if (include_comments || ev.kind() == EventKind::Dialogue) && $matches_style(ev.style_bytes()));
+                    let m2 = matches!(&chunk[2], EventEntry::Event(ev) if (include_comments || ev.kind() == EventKind::Dialogue) && $matches_style(ev.style_bytes()));
+                    let m3 = matches!(&chunk[3], EventEntry::Event(ev) if (include_comments || ev.kind() == EventKind::Dialogue) && $matches_style(ev.style_bytes()));
+                    if m0 { out.push(base); }
+                    if m1 { out.push(base + 1); }
+                    if m2 { out.push(base + 2); }
+                    if m3 { out.push(base + 3); }
+                    base += 4;
+                }
+                for entry in rem {
+                    if let EventEntry::Event(ev) = entry
+                        && (include_comments || ev.kind() == EventKind::Dialogue)
+                        && $matches_style(ev.style_bytes())
+                    {
+                        out.push(base);
                     }
-                    idx += 1;
+                    base += 1;
                 }
             } else {
-                for entry in events_sec.entries() {
+                let mut idx = 0usize;
+                for entry in entries {
                     let EventEntry::Event(ev) = entry else {
                         continue;
                     };
-                    if ev.kind() == EventKind::Dialogue && $matches_style(ev.style_bytes()) {
+                    if (include_comments || ev.kind() == EventKind::Dialogue)
+                        && $matches_style(ev.style_bytes())
+                    {
                         out.push(idx);
                     }
                     idx += 1;
@@ -119,7 +122,6 @@ fn collect_matching_style_indices(
             }
         }};
     }
-
     if (4..=7).contains(&tlen)
         && let (Some(&head), Some(&tail)) = (tb.first_chunk::<4>(), tb.last_chunk::<4>())
     {
@@ -375,6 +377,12 @@ fn update_drawing_mode(tag_block: &str, drawing_scale: &mut u32) {
     if !tag_block.as_bytes().contains(&b'p') {
         return;
     }
+    update_drawing_mode_slow(tag_block, drawing_scale);
+}
+
+#[cold]
+#[inline(never)]
+fn update_drawing_mode_slow(tag_block: &str, drawing_scale: &mut u32) {
     let start = usize::from(tag_block.starts_with('{'));
     let _ = scan_override_block(tag_block, start, |item| {
         let RawOverrideItem::Tag {
@@ -449,33 +457,78 @@ const fn has_byte_swar(w: u64, byte: u8) -> u64 {
     x.wrapping_sub(LO) & !x
 }
 
-/// 8-byte SWAR detector for bytes that can start `{...}`, `\N`/`\n`, or any cleanable Unicode
-/// whitespace (`0xC2`, `0xE1 0x9A 0x80` via `0x9A`, `0xE2`, `0xE3`, `0xEF`).
+/// 8-byte SWAR detector for `{`, `\`, or any cleanable Unicode whitespace byte
+/// (`0xC2`, `0xE1 0x9A 0x80` via `0x9A`, `0xE2`, `0xE3`, `0xEF`).
 ///
-/// Standard Vietnamese UTF-8 code points (`0xC3`, `0xC4`, `0xC6`, `0xE1 0xBA/0xBB`) contain none
-/// of these bytes, so clean Vietnamese lines take the 8-byte SWAR fast path without falling back
-/// to the scalar loop.
+/// Pure-ASCII chunks (`(w & HI) == 0`) check only `{` and `\` in 2 SWAR ops, while non-ASCII
+/// chunks (including clean Vietnamese UTF-8) check the 5 Unicode whitespace bytes in the same pass
+/// without falling back to the scalar loop.
 #[inline]
 fn has_special_byte_swar(bytes: &[u8]) -> bool {
     const HI: u64 = 0x8080_8080_8080_8080;
     let (chunks, remainder) = bytes.as_chunks::<8>();
+    let mut hit = 0u64;
     for &chunk in chunks {
         let w = u64::from_ne_bytes(chunk);
-        let hit = has_byte_swar(w, b'{')
-            | has_byte_swar(w, b'\\')
-            | has_byte_swar(w, 0xC2)
-            | has_byte_swar(w, 0x9A)
-            | has_byte_swar(w, 0xE2)
-            | has_byte_swar(w, 0xE3)
-            | has_byte_swar(w, 0xEF);
-        if (hit & HI) != 0 {
-            return true;
+        hit |= has_byte_swar(w, b'{') | has_byte_swar(w, b'\\');
+        if (w & HI) != 0 {
+            hit |= has_byte_swar(w, 0xC2)
+                | has_byte_swar(w, 0x9A)
+                | has_byte_swar(w, 0xE2)
+                | has_byte_swar(w, 0xE3)
+                | has_byte_swar(w, 0xEF);
         }
+    }
+    if (hit & HI) != 0 {
+        return true;
     }
     for &b in remainder {
         if matches!(b, b'{' | b'\\' | 0xC2 | 0x9A | 0xE2 | 0xE3 | 0xEF) {
             return true;
         }
+    }
+    false
+}
+
+/// 8-byte SWAR detector for `collapse_internal_spaces == true`: detects `{`, `\`, `\t`,
+/// adjacent `' '` pairs, or any cleanable Unicode whitespace byte.
+#[inline]
+fn has_special_or_double_space_swar(bytes: &[u8]) -> bool {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    let mut hit = 0u64;
+    let mut prev_sp = false;
+    for &chunk in chunks {
+        let w = u64::from_ne_bytes(chunk);
+        let sp = has_byte_swar(w, b' ') & HI;
+        hit |= has_byte_swar(w, b'{')
+            | has_byte_swar(w, b'\\')
+            | has_byte_swar(w, b'\t')
+            | (sp & (sp >> 8));
+        if prev_sp && chunk[0] == b' ' {
+            return true;
+        }
+        prev_sp = chunk[7] == b' ';
+        if (w & HI) != 0 {
+            hit |= has_byte_swar(w, 0xC2)
+                | has_byte_swar(w, 0x9A)
+                | has_byte_swar(w, 0xE2)
+                | has_byte_swar(w, 0xE3)
+                | has_byte_swar(w, 0xEF);
+        }
+    }
+    if (hit & HI) != 0 {
+        return true;
+    }
+    for &b in remainder {
+        if matches!(b, b'{' | b'\\' | b'\t' | 0xC2 | 0x9A | 0xE2 | 0xE3 | 0xEF) {
+            return true;
+        }
+        let is_sp = b == b' ';
+        if is_sp && prev_sp {
+            return true;
+        }
+        prev_sp = is_sp;
     }
     false
 }
@@ -489,7 +542,7 @@ fn line_might_need_cleaning(input: &str, opts: CleanOptions) -> bool {
     }
     let first = bytes[0];
     let last = bytes[bytes.len() - 1];
-    if first == b' ' || first == b'\t' || last == b' ' || last == b'\t' {
+    if first == b' ' || first == b'\t' || first == b'{' || last == b' ' || last == b'\t' {
         return true;
     }
     if !opts.collapse_internal_spaces {
@@ -507,11 +560,17 @@ fn line_might_need_cleaning(input: &str, opts: CleanOptions) -> bool {
             if b == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'N' | b'n') {
                 return true;
             }
-            if matches!(b, 0xC2 | 0xE1 | 0xE2 | 0xE3 | 0xEF) && cleanable_space_len(bytes, i) > 0 {
+            if b >= 0x80
+                && matches!(b, 0xC2 | 0xE1 | 0xE2 | 0xE3 | 0xEF)
+                && cleanable_space_len(bytes, i) > 0
+            {
                 return true;
             }
             i += 1;
         }
+        return false;
+    }
+    if !has_special_or_double_space_swar(bytes) {
         return false;
     }
     let mut prev_space = false;
@@ -524,7 +583,10 @@ fn line_might_need_cleaning(input: &str, opts: CleanOptions) -> bool {
         if b == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'N' | b'n') {
             return true;
         }
-        if matches!(b, 0xC2 | 0xE1 | 0xE2 | 0xE3 | 0xEF) && cleanable_space_len(bytes, i) > 0 {
+        if b >= 0x80
+            && matches!(b, 0xC2 | 0xE1 | 0xE2 | 0xE3 | 0xEF)
+            && cleanable_space_len(bytes, i) > 0
+        {
             return true;
         }
         let is_sp = b == b' ';
@@ -602,34 +664,34 @@ fn clean_line_single_pass(
     while i < len {
         if bytes[i] == b'{' {
             let start = i;
-            let end = bytes[i + 1..]
-                .iter()
-                .position(|&b| b == b'}')
-                .map_or(len, |rel| i + 1 + rel + 1);
+            let mut end = i + 1;
+            while end < len && bytes[end] != b'}' {
+                end += 1;
+            }
+            if end < len {
+                end += 1;
+            }
             let block = &input[start..end];
+            if end == len {
+                if has_content && out.len() > last_content_out_len {
+                    if has_tags_after_last_content {
+                        strip_non_tags_in_tail(out, last_content_out_len, scratch_tags, false);
+                    } else {
+                        out.truncate(last_content_out_len);
+                    }
+                }
+                out.push_str(block);
+                return out.as_str() != input;
+            }
             update_drawing_mode(block, &mut drawing_scale);
             if has_content {
-                if end == len {
-                    pending_nl_count = 0;
-                    pending_nl_first = "";
-                    pending_sp = None;
-                    if out.len() > last_content_out_len {
-                        if has_tags_after_last_content {
-                            strip_non_tags_in_tail(out, last_content_out_len, scratch_tags, false);
-                        } else {
-                            out.truncate(last_content_out_len);
-                        }
-                    }
-                    has_tags_after_last_content = true;
-                } else {
-                    flush_ws_before_content(
-                        out,
-                        &mut pending_nl_count,
-                        &mut pending_nl_first,
-                        &mut pending_sp,
-                    );
-                    has_tags_after_last_content = true;
-                }
+                flush_ws_before_content(
+                    out,
+                    &mut pending_nl_count,
+                    &mut pending_nl_first,
+                    &mut pending_sp,
+                );
+                has_tags_after_last_content = true;
             }
             out.push_str(block);
             i = end;
@@ -706,21 +768,43 @@ fn clean_line_single_pass(
             }
         }
 
-        let sp_len = cleanable_space_len(bytes, i);
-        if sp_len > 0 {
+        if bytes[i] == b' ' || bytes[i] == b'\t' {
             let start = i;
-            i += sp_len;
-            while i < len {
-                let n = cleanable_space_len(bytes, i);
-                if n == 0 {
-                    break;
+            i += 1;
+            while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                i += 1;
+            }
+            if i < len && bytes[i] >= 0x80 {
+                while i < len {
+                    let n = cleanable_space_len(bytes, i);
+                    if n == 0 {
+                        break;
+                    }
+                    i += n;
                 }
-                i += n;
             }
             if has_content && pending_nl_count == 0 && !prev_was_drawing {
                 pending_sp = Some(&input[start..i]);
             }
             continue;
+        }
+        if bytes[i] >= 0x80 {
+            let sp_len = cleanable_space_len(bytes, i);
+            if sp_len > 0 {
+                let start = i;
+                i += sp_len;
+                while i < len {
+                    let n = cleanable_space_len(bytes, i);
+                    if n == 0 {
+                        break;
+                    }
+                    i += n;
+                }
+                if has_content && pending_nl_count == 0 && !prev_was_drawing {
+                    pending_sp = Some(&input[start..i]);
+                }
+                continue;
+            }
         }
 
         // Normal visible text run until `{`, `\N`, `\n`, `\h`, or cleanable space.
@@ -728,24 +812,28 @@ fn clean_line_single_pass(
         i += 1;
         while i < len {
             let b = bytes[i];
-            if b == b' ' {
-                if !opts.collapse_internal_spaces
-                    && i + 1 < len
-                    && !matches!(bytes[i + 1], b' ' | b'\t' | b'{' | b'\\')
-                    && bytes[i + 1] < 0x80
-                {
-                    i += 2;
-                    continue;
+            if b < 0x80 {
+                if b == b' ' {
+                    if !opts.collapse_internal_spaces
+                        && i + 1 < len
+                        && !matches!(bytes[i + 1], b' ' | b'\t' | b'{' | b'\\')
+                        && bytes[i + 1] < 0x80
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    break;
                 }
-                break;
-            }
-            if b == b'{' || b == b'\t' {
-                break;
-            }
-            if b == b'\\' && i + 1 < len && matches!(bytes[i + 1], b'N' | b'n' | b'h') {
-                break;
-            }
-            if matches!(b, 0xC2 | 0xE1 | 0xE2 | 0xE3 | 0xEF) && cleanable_space_len(bytes, i) > 0 {
+                if b == b'{' || b == b'\t' {
+                    break;
+                }
+                if b == b'\\' && i + 1 < len && matches!(bytes[i + 1], b'N' | b'n' | b'h') {
+                    break;
+                }
+            } else if (matches!(b, 0xC2 | 0xE2 | 0xE3 | 0xEF)
+                || (b == 0xE1 && bytes.get(i + 1) == Some(&0x9A)))
+                && cleanable_space_len(bytes, i) > 0
+            {
                 break;
             }
             i += 1;
@@ -869,15 +957,19 @@ pub fn preview_clean(
     selected: &BTreeSet<usize>,
     opts: CleanOptions,
 ) -> CleanPreview {
+    let ev_total = script
+        .events_section()
+        .map_or(0, ass_core::EventsSection::event_count);
     let cap = if opts.selected_only {
         selected.len()
     } else {
-        script
-            .events_section()
-            .map_or(0, |s| s.event_count().min(256))
+        ev_total.min(256)
     };
     let mut diffs = Vec::with_capacity(cap);
     for_each_cleaned_event(script, selected, opts, |idx, before, after| {
+        if !opts.selected_only && diffs.len() == 256 && ev_total > 2048 {
+            diffs.reserve(ev_total / 10);
+        }
         diffs.push(CleanDiff {
             line_index: idx,
             before: before.to_owned(),
@@ -899,16 +991,14 @@ pub fn clean_whitespace(
     selected: &BTreeSet<usize>,
     opts: CleanOptions,
 ) -> CleanReport {
-    let cap = if opts.selected_only {
-        selected.len()
-    } else {
-        script
-            .events_section()
-            .map_or(0, |s| s.event_count().min(256))
-    };
     let ev_total = script
         .events_section()
         .map_or(0, ass_core::EventsSection::event_count);
+    let cap = if opts.selected_only {
+        selected.len()
+    } else {
+        ev_total.min(256)
+    };
     let mut cmds = Vec::with_capacity(cap);
     for_each_cleaned_event(script, selected, opts, |idx, before, after| {
         if !opts.selected_only && cmds.len() == 256 && ev_total > 2048 {
@@ -928,7 +1018,6 @@ pub fn clean_whitespace(
         message_vi: format!("Đã dọn {changed_count} dòng."),
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
