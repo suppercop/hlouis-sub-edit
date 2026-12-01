@@ -298,3 +298,4 @@ grid-ctx-style-class-dialogue = Lời thoại
 grid-ctx-style-class-karaoke = Karaoke
 status-filtering-dialogue = Đang lọc: Lời thoại ({ $shown }/{ $total } dòng)
 status-filtering-karaoke = Đang lọc: Karaoke ({ $shown }/{ $total } dòng)
+grid-col-second = Phụ đề 2

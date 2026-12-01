@@ -298,3 +298,4 @@ grid-ctx-style-class-dialogue = Dialogue
 grid-ctx-style-class-karaoke = Karaoke
 status-filtering-dialogue = Filtering: Dialogue ({ $shown }/{ $total } lines)
 status-filtering-karaoke = Filtering: Karaoke ({ $shown }/{ $total } lines)
+grid-col-second = Second

@@ -298,6 +298,8 @@ dependencies = [
  "project",
  "scene-detect",
  "script-props",
+ "second-sub",
+ "serde_json",
  "settings",
  "spellcheck",
  "style-editor",
@@ -4378,6 +4380,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "second-sub"
+version = "0.1.0"
+dependencies = [
+ "ass-core",
+ "ass-tools",
+ "autosave",
+ "criterion",
+ "document",
+ "edit-ops",
+ "mkv-import",
+ "mkv-subs",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "self_cell"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5137,6 +5155,7 @@ dependencies = [
  "egui_kittest",
  "i18n-catalog",
  "keyframes",
+ "second-sub",
  "syntax-highlight",
  "theme",
  "ui-theme",
@@ -5152,6 +5171,7 @@ dependencies = [
  "egui_kittest",
  "grid-model",
  "i18n-catalog",
+ "second-sub",
  "settings",
  "syntax-highlight",
  "theme",
@@ -5210,6 +5230,7 @@ dependencies = [
  "playback",
  "rfd",
  "script-props",
+ "second-sub",
  "settings",
  "spellcheck",
  "template-doctor",
