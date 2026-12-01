@@ -2,13 +2,15 @@
 //!
 //! [`AudioOutput`] pulls interleaved PCM from a [`PcmSource`] (implemented for
 //! [`audio_cache::AudioCache`]) on the device's real-time callback, converts the sample rate with
-//! `rubato` when the device rate differs, maps channels, applies volume and plays a range
-//! `[start, end)` of source frames. Its playback clock ([`AudioOutput::position`]) reports the
-//! source frame that is audible *now*, compensating for the device latency reported by WASAPI,
-//! so the playback controller can use it as the master clock.
+//! `rubato` when the device rate differs, applies pitch-preserving WSOLA time-stretching when
+//! `playback_speed != 1.0`, maps channels, applies the 10-band graphic EQ when enabled, scales
+//! volume and plays a range `[start, end)` of source frames. Its playback clock
+//! ([`AudioOutput::position`]) reports the source frame that is audible *now*, compensating for
+//! playback speed and the device latency reported by WASAPI, so the playback controller can use
+//! it as the master clock.
 //!
-//! Control calls are lock-free (atomics); the callback never allocates or locks except inside
-//! the source read (`AudioCache` takes a shared read lock).
+//! Control calls are lock-free on the audio thread (atomics/seqlocks); the callback never
+//! allocates or locks except inside the source read (`AudioCache` takes a shared read lock).
 
 #![deny(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
@@ -18,6 +20,7 @@ mod engine;
 mod ffi;
 mod source;
 
+pub use audio_eq::BAND_COUNT as EQ_BAND_COUNT;
 pub use ffi::{cycles_per_second, process_cpu_cycles, process_cpu_time};
 pub use source::PcmSource;
 
@@ -76,7 +79,7 @@ pub struct PlaybackStats {
     pub busy: Duration,
     /// Longest single callback.
     pub max_callback: Duration,
-    /// Output latency reported for the latest callback (callback â†’ audible).
+    /// Output latency reported for the latest callback (callback → audible).
     pub latency: Duration,
 }
 
@@ -219,7 +222,36 @@ impl AudioOutput {
         self.shared.volume()
     }
 
-    /// Source frame audible right now (fractional), latency compensated.
+    /// Sets the playback speed multiplier (snapped to `0.5, 0.75, 1.0, 1.25, 1.5, 2.0`).
+    ///
+    /// At `1.0x`, the WSOLA stretcher is bypassed with zero extra latency.
+    pub fn set_playback_speed(&self, speed: f64) {
+        self.shared.set_playback_speed(speed);
+    }
+
+    /// Current playback speed multiplier.
+    #[must_use]
+    pub fn playback_speed(&self) -> f64 {
+        self.shared.playback_speed()
+    }
+
+    /// Updates the 10-band playback graphic equalizer (monitoring output only; click-free).
+    pub fn set_eq(&self, enabled: bool, bands_db: [f32; EQ_BAND_COUNT]) {
+        self.shared.set_eq(enabled, bands_db);
+    }
+
+    /// Enables or disables automatic EQ headroom pre-gain (default: enabled).
+    pub fn set_eq_auto_headroom(&self, enabled: bool) {
+        self.shared.set_eq_auto_headroom(enabled);
+    }
+
+    /// Current algorithmic stretcher latency in device frames (`0` at `1.0x` bypass).
+    #[must_use]
+    pub fn stretcher_latency_frames(&self) -> u64 {
+        self.shared.snapshot().stretcher_latency_frames
+    }
+
+    /// Source frame audible right now (fractional), latency and speed compensated.
     #[must_use]
     pub fn position_f64(&self) -> f64 {
         let snap = self.shared.snapshot();
@@ -259,12 +291,8 @@ impl AudioOutput {
             return true;
         }
         let (_, end) = self.shared.command_range();
-        snap.playing && self.position() < end.min(snap.start + self.source_frames(snap.target))
-    }
-
-    fn source_frames(&self, device_frames: u64) -> u64 {
-        let num = u128::from(device_frames) * u128::from(self.src_rate);
-        u64::try_from(num / u128::from(self.dev_rate.max(1))).unwrap_or(u64::MAX)
+        let effective_end = end.min(snap.end);
+        snap.playing && self.position_f64() < (effective_end as f64 - 0.5).max(0.0)
     }
 
     fn shared_play_requested(&self) -> bool {
@@ -299,20 +327,11 @@ impl AudioOutput {
             .pause()
             .map_err(|e| AudioOutError::Stream(e.to_string()))
     }
-
-    /// Resumes a [`AudioOutput::suspend`]ed stream.
-    ///
-    /// # Errors
-    /// [`AudioOutError::Stream`] if the device refuses.
-    pub fn resume(&self) -> Result<(), AudioOutError> {
-        self.stream
-            .play()
-            .map_err(|e| AudioOutError::Stream(e.to_string()))
-    }
 }
 
 /// The [`AudioOutput`] render engine without a device: renders into caller buffers (offline
-/// rendering, tests, benchmarks). Same play-range, resampling, channel-mapping and volume path.
+/// rendering, tests, benchmarks). Same play-range, resampling, time-stretching, channel-mapping,
+/// EQ and volume path.
 pub struct OfflineRenderer {
     engine: Engine,
     shared: Shared,
@@ -349,6 +368,21 @@ impl OfflineRenderer {
     /// See [`AudioOutput::set_volume`].
     pub fn set_volume(&self, volume: f32) {
         self.shared.set_volume(volume);
+    }
+
+    /// See [`AudioOutput::set_playback_speed`].
+    pub fn set_playback_speed(&self, speed: f64) {
+        self.shared.set_playback_speed(speed);
+    }
+
+    /// See [`AudioOutput::set_eq`].
+    pub fn set_eq(&self, enabled: bool, bands_db: [f32; EQ_BAND_COUNT]) {
+        self.shared.set_eq(enabled, bands_db);
+    }
+
+    /// See [`AudioOutput::set_eq_auto_headroom`].
+    pub fn set_eq_auto_headroom(&self, enabled: bool) {
+        self.shared.set_eq_auto_headroom(enabled);
     }
 
     /// Renders the next interleaved buffer (silence when stopped or past the range end).
@@ -405,21 +439,27 @@ where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
     let channels = u64::from(config.channels.max(1));
-    // Pre-sized for 200 ms of 8-channel audio; grows (once) only for unusually large periods.
+    let ch_usize = usize::from(config.channels.max(1));
+    // Pre-sized for 200 ms of 8-channel audio; avoids heap allocation in the real-time callback.
     let mut scratch = vec![0.0f32; 48_000 / 5 * 8];
     device
         .build_output_stream(
             *config,
             move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
                 let t0 = Instant::now();
-                if scratch.len() < data.len() {
-                    scratch.resize(data.len(), 0.0);
-                }
-                let buf = &mut scratch[..data.len()];
+                let mut offset = 0usize;
                 let now = shared.now_ns();
-                engine.render(&shared, buf, now, latency_ns(info));
-                for (d, s) in data.iter_mut().zip(buf.iter()) {
-                    *d = <T as cpal::Sample>::from_sample(*s);
+                let lat = latency_ns(info);
+                while offset < data.len() {
+                    let chunk = (data.len() - offset).min(scratch.len());
+                    let aligned = chunk - (chunk % ch_usize);
+                    let n = if aligned > 0 { aligned } else { chunk };
+                    let buf = &mut scratch[..n];
+                    engine.render(&shared, buf, now, lat);
+                    for (d, s) in data[offset..offset + n].iter_mut().zip(buf.iter()) {
+                        *d = <T as cpal::Sample>::from_sample(*s);
+                    }
+                    offset += n;
                 }
                 let busy = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 shared.record_callback(busy, data.len() as u64 / channels);

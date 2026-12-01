@@ -4,7 +4,8 @@
 //! All coordinates are **physical pixels** in virtual-screen space: calls temporarily make the
 //! calling thread per-monitor-DPI-aware (v2), so results are correct at any scaling factor and on
 //! mixed-DPI setups even if the process itself is not DPI aware. No UI here; the colour dialog
-//! draws the magnifier from [`Magnifier`] and polls [`pick_under_cursor`] while picking.
+//! draws the magnifier from [`Magnifier`] and polls [`ScreenSampler`] or [`pick_under_cursor`]
+//! while picking.
 
 #![deny(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
@@ -13,6 +14,9 @@
 mod ffi;
 
 use thiserror::Error;
+
+/// Maximum supported magnifier radius (2049×2049 block).
+const MAX_RADIUS: u32 = 1024;
 
 /// Errors from screen sampling.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -50,10 +54,17 @@ pub struct Rect {
 }
 
 impl Rect {
-    /// `true` if `p` lies inside the rectangle.
+    /// `true` if `p` lies inside the rectangle (overflow-safe across full `i32` range).
     #[must_use]
     pub const fn contains(&self, p: Point) -> bool {
-        p.x >= self.x && p.y >= self.y && p.x < self.x + self.width && p.y < self.y + self.height
+        if self.width <= 0 || self.height <= 0 {
+            return false;
+        }
+        let px = p.x as i64;
+        let py = p.y as i64;
+        let rx = self.x as i64;
+        let ry = self.y as i64;
+        px >= rx && py >= ry && px < rx + self.width as i64 && py < ry + self.height as i64
     }
 }
 
@@ -71,21 +82,23 @@ pub struct Magnifier {
 }
 
 impl Magnifier {
-    /// Side length in pixels (`2 * radius + 1`).
+    /// Side length in pixels (`2 * radius + 1`), saturating on extreme radii.
     #[must_use]
     pub const fn side(&self) -> u32 {
-        2 * self.radius + 1
+        self.radius.saturating_mul(2).saturating_add(1)
     }
 
     /// Pixel at offset (`dx`, `dy`) from the centre, each in `-radius..=radius`.
     #[must_use]
     pub fn at(&self, dx: i32, dy: i32) -> Option<Rgb> {
-        let r = i32::try_from(self.radius).ok()?;
-        if dx.abs() > r || dy.abs() > r {
+        if dx.unsigned_abs() > self.radius || dy.unsigned_abs() > self.radius {
             return None;
         }
-        let side = 2 * r + 1;
-        let idx = usize::try_from((dy + r) * side + (dx + r)).ok()?;
+        let r = i64::from(self.radius);
+        let side = usize::try_from(r * 2 + 1).ok()?;
+        let row = usize::try_from(i64::from(dy) + r).ok()?;
+        let col = usize::try_from(i64::from(dx) + r).ok()?;
+        let idx = row.checked_mul(side)?.checked_add(col)?;
         self.pixels.get(idx).copied().flatten()
     }
 
@@ -93,6 +106,78 @@ impl Magnifier {
     #[must_use]
     pub fn center_colour(&self) -> Option<Rgb> {
         self.at(0, 0)
+    }
+}
+
+/// Reusable GDI screen sampler that avoids per-poll DC/`DIBSection` creation and buffer churn
+/// during 60 Hz eyedropper dragging.
+pub struct ScreenSampler {
+    capture: ffi::ReusableCapture,
+    monitors: Vec<Rect>,
+}
+
+impl Default for ScreenSampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for ScreenSampler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScreenSampler")
+            .field("monitors", &self.monitors.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ScreenSampler {
+    /// Creates a new reusable sampler.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            capture: ffi::ReusableCapture::new(),
+            monitors: Vec::new(),
+        }
+    }
+
+    /// Refreshes cached monitor rectangles (call on `WM_DISPLAYCHANGE` or start of pick session).
+    pub fn refresh_monitors(&mut self) {
+        let _dpi = ffi::PhysicalPixels::enter();
+        self.monitors = ffi::monitor_rects();
+    }
+
+    /// Samples a `(2 * radius + 1)²` block centred on `center` into `out_pixels`, reusing the
+    /// underlying GDI DC, `DIBSection`, and caller `Vec` with zero per-poll allocations.
+    pub fn magnifier_into(
+        &mut self,
+        center: Point,
+        radius: u32,
+        out_pixels: &mut Vec<Option<Rgb>>,
+    ) -> Result<Option<u32>, PickError> {
+        let _dpi = ffi::PhysicalPixels::enter();
+        if self.monitors.is_empty() {
+            self.monitors = ffi::monitor_rects();
+        }
+        let clamped_r = radius.min(MAX_RADIUS);
+        let r = i32::try_from(clamped_r).map_err(|_| PickError::Capture("radius"))?;
+        let side = 2 * r + 1;
+        let rect = Rect {
+            x: center
+                .x
+                .checked_sub(r)
+                .ok_or(PickError::Capture("x overflow"))?,
+            y: center
+                .y
+                .checked_sub(r)
+                .ok_or(PickError::Capture("y overflow"))?,
+            width: side,
+            height: side,
+        };
+        let monitors = &self.monitors;
+        self.capture
+            .capture_with(rect, |bgra| decode_into(bgra, rect, monitors, out_pixels))
+            .map_err(PickError::Capture)?;
+        Ok(ffi::dpi_at(center))
     }
 }
 
@@ -112,30 +197,42 @@ pub fn virtual_screen() -> Rect {
     ffi::virtual_screen()
 }
 
+fn magnifier_at_inner(center: Point, radius: u32) -> Result<Magnifier, PickError> {
+    let monitors = ffi::monitor_rects();
+    let clamped_r = radius.min(MAX_RADIUS);
+    let r = i32::try_from(clamped_r).map_err(|_| PickError::Capture("radius"))?;
+    let side = 2 * r + 1;
+    let rect = Rect {
+        x: center
+            .x
+            .checked_sub(r)
+            .ok_or(PickError::Capture("x overflow"))?,
+        y: center
+            .y
+            .checked_sub(r)
+            .ok_or(PickError::Capture("y overflow"))?,
+        width: side,
+        height: side,
+    };
+    let mut cap = ffi::ReusableCapture::new();
+    let mut pixels = Vec::new();
+    cap.capture_with(rect, |bgra| decode_into(bgra, rect, &monitors, &mut pixels))
+        .map_err(PickError::Capture)?;
+    Ok(Magnifier {
+        center,
+        radius: clamped_r,
+        dpi: ffi::dpi_at(center),
+        pixels,
+    })
+}
+
 /// Magnifier block of `(2 * radius + 1)²` physical pixels centred on `center`.
 ///
 /// # Errors
 /// [`PickError::Capture`] if the screen cannot be read.
 pub fn magnifier_at(center: Point, radius: u32) -> Result<Magnifier, PickError> {
     let _dpi = ffi::PhysicalPixels::enter();
-    let screen = ffi::virtual_screen();
-    let r = i32::try_from(radius.min(1024)).map_err(|_| PickError::Capture("radius"))?;
-    let side = 2 * r + 1;
-    let rect = Rect {
-        x: center.x - r,
-        y: center.y - r,
-        width: side,
-        height: side,
-    };
-    let n = usize::try_from(side * side).map_err(|_| PickError::Capture("size"))?;
-    let mut bgra = vec![0u8; n * 4];
-    ffi::capture_bgra(rect, &mut bgra).map_err(PickError::Capture)?;
-    Ok(Magnifier {
-        center,
-        radius: radius.min(1024),
-        dpi: ffi::dpi_at(center),
-        pixels: decode(&bgra, rect, screen),
-    })
+    magnifier_at_inner(center, radius)
 }
 
 /// Magnifier block centred on the cursor (`radius = 4` gives the 9×9 view).
@@ -145,7 +242,7 @@ pub fn magnifier_at(center: Point, radius: u32) -> Result<Magnifier, PickError> 
 pub fn magnifier_under_cursor(radius: u32) -> Result<Magnifier, PickError> {
     let _dpi = ffi::PhysicalPixels::enter();
     let p = ffi::cursor_pos().map_err(|e| PickError::Cursor(e.message()))?;
-    magnifier_at(p, radius)
+    magnifier_at_inner(p, radius)
 }
 
 /// Colour of the physical pixel at `p` (`None` if `p` is outside every monitor).
@@ -153,38 +250,63 @@ pub fn magnifier_under_cursor(radius: u32) -> Result<Magnifier, PickError> {
 /// # Errors
 /// [`PickError::Capture`] if the screen cannot be read.
 pub fn pixel_at(p: Point) -> Result<Option<Rgb>, PickError> {
-    Ok(magnifier_at(p, 0)?.center_colour())
+    let _dpi = ffi::PhysicalPixels::enter();
+    pixel_at_inner(p)
+}
+
+fn pixel_at_inner(p: Point) -> Result<Option<Rgb>, PickError> {
+    if !ffi::point_on_any_monitor(p) {
+        return Ok(None);
+    }
+    let rect = Rect {
+        x: p.x,
+        y: p.y,
+        width: 1,
+        height: 1,
+    };
+    let mut bgra = [0u8; 4];
+    ffi::capture_bgra(rect, &mut bgra).map_err(PickError::Capture)?;
+    Ok(Some(Rgb {
+        r: bgra[2],
+        g: bgra[1],
+        b: bgra[0],
+    }))
 }
 
 /// The cursor position and the colour of the pixel under it.
 ///
 /// # Errors
-/// See [`cursor_position`] and [`magnifier_at`].
+/// See [`cursor_position`] and [`pixel_at`].
 pub fn pick_under_cursor() -> Result<(Point, Option<Rgb>), PickError> {
-    let m = magnifier_under_cursor(0)?;
-    Ok((m.center, m.center_colour()))
+    let _dpi = ffi::PhysicalPixels::enter();
+    let p = ffi::cursor_pos().map_err(|e| PickError::Cursor(e.message()))?;
+    Ok((p, pixel_at_inner(p)?))
 }
 
-/// Converts top-down BGRA rows of `rect` to RGB, masking pixels outside `screen`.
-fn decode(bgra: &[u8], rect: Rect, screen: Rect) -> Vec<Option<Rgb>> {
+/// Converts top-down BGRA rows of `rect` to RGB into `out`, masking pixels outside every monitor
+/// in `monitors` (including staggered multi-monitor dead zones).
+fn decode_into(bgra: &[u8], rect: Rect, monitors: &[Rect], out: &mut Vec<Option<Rgb>>) {
     let w = usize::try_from(rect.width).unwrap_or(0).max(1);
-    bgra.as_chunks::<4>()
-        .0
-        .iter()
-        .enumerate()
-        .map(|(i, px)| {
-            let (col, row) = (i % w, i / w);
-            let p = Point {
-                x: rect.x + i32::try_from(col).unwrap_or(0),
-                y: rect.y + i32::try_from(row).unwrap_or(0),
-            };
-            screen.contains(p).then_some(Rgb {
-                r: px[2],
-                g: px[1],
-                b: px[0],
-            })
-        })
-        .collect()
+    let chunks = bgra.as_chunks::<4>().0;
+    out.clear();
+    out.reserve(chunks.len());
+    let base_x = i64::from(rect.x);
+    let base_y = i64::from(rect.y);
+    for (i, px) in chunks.iter().enumerate() {
+        let col = i64::try_from(i % w).unwrap_or(i64::MAX);
+        let row = i64::try_from(i / w).unwrap_or(i64::MAX);
+        let px_x = base_x.saturating_add(col);
+        let px_y = base_y.saturating_add(row);
+        let inside = i32::try_from(px_x)
+            .ok()
+            .zip(i32::try_from(px_y).ok())
+            .is_some_and(|(x, y)| monitors.iter().any(|m| m.contains(Point { x, y })));
+        out.push(inside.then_some(Rgb {
+            r: px[2],
+            g: px[1],
+            b: px[0],
+        }));
+    }
 }
 
 #[cfg(test)]
@@ -205,7 +327,8 @@ mod tests {
             width: 100,
             height: 100,
         };
-        let px = decode(&[1, 2, 3, 0, 10, 20, 30, 0], rect, screen);
+        let mut px = Vec::new();
+        decode_into(&[1, 2, 3, 0, 10, 20, 30, 0], rect, &[screen], &mut px);
         assert_eq!(
             px,
             vec![
@@ -220,7 +343,35 @@ mod tests {
     }
 
     #[test]
-    fn magnifier_indexing() {
+    fn decode_masks_staggered_multimonitor_dead_zone() {
+        let monitors = [
+            Rect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            Rect {
+                x: 1920,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            },
+        ];
+        // Row at y = 1200 spanning x = 1919 (dead zone under left monitor) and x = 1920 (right).
+        let rect = Rect {
+            x: 1919,
+            y: 1200,
+            width: 2,
+            height: 1,
+        };
+        let mut px = Vec::new();
+        decode_into(&[0, 0, 0, 0, 5, 6, 7, 0], rect, &monitors, &mut px);
+        assert_eq!(px, vec![None, Some(Rgb { r: 7, g: 6, b: 5 })]);
+    }
+
+    #[test]
+    fn magnifier_indexing_and_overflow_safety() {
         let pixels = (0..81u8).map(|i| Some(Rgb { r: i, g: 0, b: 0 })).collect();
         let m = Magnifier {
             center: Point::default(),
@@ -235,5 +386,16 @@ mod tests {
         assert_eq!(m.at(1, 0).unwrap().r, 41);
         assert_eq!(m.at(0, 1).unwrap().r, 49);
         assert_eq!(m.at(5, 0), None);
+        assert_eq!(m.at(i32::MIN, 0), None);
+        assert_eq!(m.at(0, i32::MIN), None);
+
+        let r = Rect {
+            x: i32::MAX - 5,
+            y: 0,
+            width: 10,
+            height: 10,
+        };
+        assert!(r.contains(Point { x: i32::MAX, y: 5 }));
+        assert!(!r.contains(Point { x: i32::MIN, y: 5 }));
     }
 }

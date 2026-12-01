@@ -1,24 +1,34 @@
-//! Complete suite of Aegisub 3.2.2 / 3.5.1 + `HLouis` + Template Doctor modal dialogs (`egui 0.37`),
-//! wired to [`dialogs_model`], [`settings`], [`commands`], [`mkv_import`], [`hlouis_tools`],
-//! [`template_doctor`], [`i18n_catalog`], and [`theme::Palette`].
+//! Complete suite of Aegisub 3.2.2 / 3.5.1 + `HLouis` + Template Doctor + Audio Equalizer
+//! modal dialogs (`egui 0.37`), wired to [`dialogs_model`], [`settings`], [`commands`],
+//! [`mkv_import`], [`hlouis_tools`], [`template_doctor`], [`i18n_catalog`], and
+//! [`theme::Palette`].
 //!
-//! Includes all 21 dialogs:
+//! Includes all 28 dialog variants:
 //! Shift Times, Timing Post-Processor, Find & Replace, Select Lines, Resample Resolution,
 //! Style Manager (catalog + script lists, copy left/right, new/edit/copy/delete/sort/import),
 //! Style Editor (font, 4 colours + alpha, margins, outline/shadow, 3×3 alignment grid, preview),
 //! Script Properties, Fonts Collector / Check, Jump To, Preferences, Hotkeys Editor (with
 //! conflict highlighting), Open Subtitles from Video (`mkv-import`), Crash Recovery,
 //! Resolution / YCbCr Mismatch, About, Log Window, `HLouis` Select by Style / Clean Whitespace,
-//! Karaoke Templater, and Automation > Template Doctor.
+//! Karaoke Templater, Automation > Template Doctor, Attachment Manager, Choose Encoding,
+//! Paste Lines Over, Sort Lines, Video Details, Export Subtitles, and Audio Equalizer.
 
 #![forbid(unsafe_code)]
 #![allow(clippy::cast_precision_loss)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod audio_eq;
+
+pub use audio_eq::{
+    AudioEqUiState, CURVE_SAMPLES, curve_frequency_hz, evaluate_response_curve,
+    show_audio_eq_dialog,
+};
+
 use commands::CommandRegistry;
 use dialogs_model::{
-    ArModeKind, DialogsState, FontsCheckAction, JumpToMode, ShiftAffectKind, ShiftDirectionKind,
-    ShiftModeKind, ShiftTargetKind, StyleManagerAction,
+    ArModeKind, DialogFieldKind, DialogsState, FontsCheckAction, JumpToMode, SelectActionKind,
+    SelectMatchKind, ShiftAffectKind, ShiftDirectionKind, ShiftModeKind, ShiftTargetKind,
+    StyleManagerAction,
 };
 use egui::{Color32, RichText, ScrollArea, Stroke, Ui, Vec2};
 use hlouis_tools::{CleanOptions, CleanPreview, StyleCountEntry};
@@ -66,6 +76,7 @@ pub enum ActiveDialog {
     SortLines,
     VideoDetails,
     Export,
+    AudioEqualizer,
 }
 
 impl ActiveDialog {
@@ -100,6 +111,7 @@ impl ActiveDialog {
             Self::SortLines => ("dlg-sort-title", "Sort Lines"),
             Self::VideoDetails => ("dlg-video-details-title", "Video Details"),
             Self::Export => ("dlg-export-title", "Export Subtitles"),
+            Self::AudioEqualizer => ("dlg-eq-title", "Audio Equalizer"),
         };
         catalog.get(key).unwrap_or(fallback).to_owned()
     }
@@ -110,6 +122,7 @@ impl ActiveDialog {
         match self {
             Self::StyleManager | Self::Preferences | Self::MkvImport => Vec2::new(768.0, 432.0),
             Self::StyleEditor => Vec2::new(720.0, 405.0),
+            Self::AudioEqualizer => Vec2::new(720.0, 440.0),
             Self::TemplateDoctor
             | Self::Hotkeys
             | Self::LogWindow
@@ -170,6 +183,7 @@ pub enum DialogAction {
     RunKaraokeTemplater,
     TemplateDoctorFixOne(usize),
     TemplateDoctorFixAllSafe,
+    AudioEqChanged,
 }
 
 /// Full editable fields for the Style Editor dialog (mirrors Aegisub `src/dialog_style_editor.cpp`).
@@ -235,10 +249,12 @@ impl Default for StyleEditorDraft {
 
 /// Host-owned state backing all dialogs.
 #[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct DialogHostState {
     pub open: Option<ActiveDialog>,
     pub models: DialogsState,
     pub prefs_page: PrefsPage,
+    pub tpp_show_advanced: bool,
     // Style Manager catalog & script lists
     pub style_catalogs: Vec<String>,
     pub storage_styles: Vec<String>,
@@ -247,10 +263,6 @@ pub struct DialogHostState {
     pub selected_script_style: Option<usize>,
     // Full Style Editor state
     pub style_editor: StyleEditorDraft,
-    pub style_editor_name: String,
-    pub style_editor_font: String,
-    pub style_editor_size: f32,
-    pub style_editor_sample: String,
     // MKV import fallback state
     pub mkv_picker: TrackPickerModel,
     pub mkv_mode: MultiTrackMode,
@@ -272,6 +284,8 @@ pub struct DialogHostState {
     pub kara_run_doctor_first: bool,
     pub kara_last_log: String,
     pub template_diags: Vec<Diagnostic>,
+    // Audio Equalizer UI state & reusable scratch buffers
+    pub audio_eq_ui: AudioEqUiState,
 }
 
 impl Default for DialogHostState {
@@ -283,10 +297,14 @@ impl Default for DialogHostState {
 impl DialogHostState {
     #[must_use]
     pub fn new() -> Self {
+        let mut models = DialogsState::default();
+        models.style_manager.selected_storage_style = Some("Default".to_owned());
+        models.style_manager.selected_script_style = Some("Default".to_owned());
         Self {
             open: None,
-            models: DialogsState::default(),
+            models,
             prefs_page: PrefsPage::General,
+            tpp_show_advanced: false,
             style_catalogs: vec![
                 "Default".to_owned(),
                 "Anime OP/ED".to_owned(),
@@ -308,10 +326,6 @@ impl DialogHostState {
             selected_storage_style: Some(0),
             selected_script_style: Some(0),
             style_editor: StyleEditorDraft::default(),
-            style_editor_name: "Default".to_owned(),
-            style_editor_font: "Arial".to_owned(),
-            style_editor_size: 48.0,
-            style_editor_sample: "The quick brown fox / Tiếng Việt".to_owned(),
             mkv_picker: TrackPickerModel::default(),
             mkv_mode: MultiTrackMode::MergeSeparateStyles,
             recovery_files: Vec::new(),
@@ -331,6 +345,7 @@ impl DialogHostState {
             kara_run_doctor_first: true,
             kara_last_log: "Ready to execute karaoke templates.".to_owned(),
             template_diags: Vec::new(),
+            audio_eq_ui: AudioEqUiState::default(),
         }
     }
 }
@@ -352,6 +367,16 @@ fn color_swatch_row(ui: &mut Ui, label: &str, rgba_arr: &mut [u8; 4], border: Co
                 .prefix("α:")
                 .range(0..=255),
         );
+    });
+}
+
+fn field_kind_radios(ui: &mut Ui, field: &mut DialogFieldKind) {
+    ui.horizontal(|ui| {
+        ui.label("Field:");
+        ui.radio_value(field, DialogFieldKind::Text, "Text");
+        ui.radio_value(field, DialogFieldKind::Style, "Style");
+        ui.radio_value(field, DialogFieldKind::Actor, "Actor");
+        ui.radio_value(field, DialogFieldKind::Effect, "Effect");
     });
 }
 
@@ -398,6 +423,43 @@ pub fn show_active_dialog(
             });
             ui.separator();
             ui.label(format!("History ({} entries)", d.history.len()));
+            if !d.history.is_empty() {
+                let mut restore_idx: Option<usize> = None;
+                ScrollArea::vertical()
+                    .id_salt("shift_times_history_scroll")
+                    .max_height(84.0)
+                    .show(ui, |ui| {
+                        for (idx, entry) in d.history.iter().enumerate() {
+                            let dir = match entry.direction {
+                                ShiftDirectionKind::Forward => "+",
+                                ShiftDirectionKind::Backward => "-",
+                            };
+                            let unit = match entry.mode {
+                                ShiftModeKind::Time => "cs",
+                                ShiftModeKind::Frames => "f",
+                            };
+                            let label = format!(
+                                "{dir}{} {unit} ({})",
+                                entry.amount_cs_or_frames, entry.filename
+                            );
+                            if ui.selectable_label(false, label).clicked() {
+                                restore_idx = Some(idx);
+                            }
+                        }
+                    });
+                if let Some(idx) = restore_idx
+                    && let Some(entry) = d.history.get(idx)
+                {
+                    d.mode = entry.mode;
+                    match entry.mode {
+                        ShiftModeKind::Time => d.time_cs = entry.amount_cs_or_frames,
+                        ShiftModeKind::Frames => d.frames = entry.amount_cs_or_frames,
+                    }
+                    d.direction = entry.direction;
+                    d.target = entry.target;
+                    d.affect = entry.affect;
+                }
+            }
             ui.horizontal(|ui| {
                 if ui.button(catalog.get("btn-ok").unwrap_or("OK")).clicked() {
                     out = Some(DialogAction::ApplyShiftTimes);
@@ -419,13 +481,47 @@ pub fn show_active_dialog(
                 ui.add(egui::DragValue::new(&mut d.lead_out_ms));
             });
             ui.horizontal(|ui| {
-                ui.checkbox(&mut d.enable_adjacent, "Make adjacent continuous");
-                ui.add(egui::DragValue::new(&mut d.adjacent_threshold_ms).suffix(" ms"));
-                ui.add(egui::Slider::new(&mut d.adjacent_bias, 0.0..=1.0).text("Bias"));
+                ui.checkbox(&mut d.enable_adjacent, "Make adjacent continuous (ms)");
+                ui.add(egui::DragValue::new(&mut d.adjacent_threshold_ms));
+                ui.add(egui::Slider::new(&mut d.adjacent_bias, 0.0..=1.0).show_value(false));
             });
-            ui.checkbox(&mut d.enable_keyframes, "Keyframe snapping");
-            ui.checkbox(&mut d.skip_comments, "Skip comment lines");
-            ui.separator();
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut d.enable_keyframes, "Keyframe snapping");
+                ui.checkbox(&mut d.skip_comments, "Skip comment lines");
+                if ui
+                    .selectable_label(host.tpp_show_advanced, "Options…")
+                    .clicked()
+                {
+                    host.tpp_show_advanced = !host.tpp_show_advanced;
+                }
+            });
+            if host.tpp_show_advanced {
+                ui.checkbox(&mut d.prevent_overlap, "Prevent adjacent line overlap");
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut d.kf_start_before_ms)
+                            .prefix("Start before: ")
+                            .suffix(" ms"),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut d.kf_start_after_ms)
+                            .prefix("Start after: ")
+                            .suffix(" ms"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::DragValue::new(&mut d.kf_end_before_ms)
+                            .prefix("End before: ")
+                            .suffix(" ms"),
+                    );
+                    ui.add(
+                        egui::DragValue::new(&mut d.kf_end_after_ms)
+                            .prefix("End after: ")
+                            .suffix(" ms"),
+                    );
+                });
+            }
             ui.horizontal(|ui| {
                 if ui.button(catalog.get("btn-ok").unwrap_or("OK")).clicked() {
                     out = Some(DialogAction::ApplyTpp);
@@ -448,21 +544,41 @@ pub fn show_active_dialog(
                 ui.label("Replace:");
                 ui.text_edit_singleline(&mut d.replacement);
             });
+            field_kind_radios(ui, &mut d.field);
             ui.horizontal(|ui| {
                 ui.checkbox(&mut d.case_sensitive, "Match case");
                 ui.checkbox(&mut d.use_regex, "Regular expression");
                 ui.checkbox(&mut d.skip_tags, "Skip override tags");
                 ui.checkbox(&mut d.selected_only, "Selected lines only");
             });
+            let valid = d.validate().is_ok();
+            if !valid {
+                ui.colored_label(
+                    rgba(palette.text_secondary),
+                    "Enter search text to find or replace.",
+                );
+            }
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button("Find Next").clicked() {
+                if ui
+                    .add_enabled(valid, egui::Button::new("Find Next"))
+                    .clicked()
+                {
+                    d.push_history();
                     out = Some(DialogAction::FindNext);
                 }
-                if ui.button("Replace").clicked() {
+                if ui
+                    .add_enabled(valid, egui::Button::new("Replace"))
+                    .clicked()
+                {
+                    d.push_history();
                     out = Some(DialogAction::ReplaceOne);
                 }
-                if ui.button("Replace All").clicked() {
+                if ui
+                    .add_enabled(valid, egui::Button::new("Replace All"))
+                    .clicked()
+                {
+                    d.push_history();
                     out = Some(DialogAction::ReplaceAll);
                 }
                 if ui
@@ -480,14 +596,38 @@ pub fn show_active_dialog(
                 ui.text_edit_singleline(&mut d.pattern);
             });
             ui.horizontal(|ui| {
+                ui.label("Mode:");
+                ui.radio_value(&mut d.mode, SelectMatchKind::Contains, "Contains");
+                ui.radio_value(&mut d.mode, SelectMatchKind::Exact, "Exact");
+                ui.radio_value(&mut d.mode, SelectMatchKind::Regex, "Regex");
+            });
+            field_kind_radios(ui, &mut d.field);
+            ui.horizontal(|ui| {
+                ui.label("Action:");
+                ui.radio_value(&mut d.action, SelectActionKind::Set, "Set");
+                ui.radio_value(&mut d.action, SelectActionKind::Add, "Add");
+                ui.radio_value(&mut d.action, SelectActionKind::Subtract, "Subtract");
+                ui.radio_value(&mut d.action, SelectActionKind::Intersect, "Intersect");
+            });
+            ui.horizontal(|ui| {
                 ui.checkbox(&mut d.match_dialogue, "Dialogue");
                 ui.checkbox(&mut d.match_comments, "Comments");
                 ui.checkbox(&mut d.case_sensitive, "Case sensitive");
                 ui.checkbox(&mut d.invert, "Invert selection");
             });
+            let valid = d.validate().is_ok();
+            if let Err(err) = d.validate() {
+                ui.colored_label(rgba(palette.error), err.to_string());
+            }
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button(catalog.get("btn-ok").unwrap_or("OK")).clicked() {
+                if ui
+                    .add_enabled(
+                        valid,
+                        egui::Button::new(catalog.get("btn-ok").unwrap_or("OK")),
+                    )
+                    .clicked()
+                {
                     out = Some(DialogAction::ApplySelectLines);
                 }
                 if ui
@@ -511,9 +651,26 @@ pub fn show_active_dialog(
                 ui.radio_value(&mut d.ar_mode, ArModeKind::AddBorders, "Add Borders");
                 ui.radio_value(&mut d.ar_mode, ArModeKind::RemoveBorders, "Remove Borders");
             });
+            ui.horizontal(|ui| {
+                ui.label("Margins:");
+                ui.add(egui::DragValue::new(&mut d.margin_left).prefix("L:"));
+                ui.add(egui::DragValue::new(&mut d.margin_right).prefix("R:"));
+                ui.add(egui::DragValue::new(&mut d.margin_top).prefix("T:"));
+                ui.add(egui::DragValue::new(&mut d.margin_bottom).prefix("B:"));
+            });
+            let valid = d.validate().is_ok();
+            if let Err(err) = d.validate() {
+                ui.colored_label(rgba(palette.error), err.to_string());
+            }
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button(catalog.get("btn-ok").unwrap_or("OK")).clicked() {
+                if ui
+                    .add_enabled(
+                        valid,
+                        egui::Button::new(catalog.get("btn-ok").unwrap_or("OK")),
+                    )
+                    .clicked()
+                {
                     out = Some(DialogAction::ApplyResample);
                 }
                 if ui
@@ -564,11 +721,18 @@ pub fn show_active_dialog(
                                 let sel = host.selected_storage_style == Some(i);
                                 if ui.selectable_label(sel, name).clicked() {
                                     host.selected_storage_style = Some(i);
+                                    host.models.style_manager.selected_storage_style =
+                                        Some(name.clone());
                                 }
                             }
                         });
+                    let has_storage_sel = host
+                        .selected_storage_style
+                        .is_some_and(|i| i < host.storage_styles.len());
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Copy to Script →").clicked()
+                        if ui
+                            .add_enabled(has_storage_sel, egui::Button::new("Copy to Script →"))
+                            .clicked()
                             && let Some(i) = host.selected_storage_style
                             && let Some(name) = host.storage_styles.get(i).cloned()
                         {
@@ -580,29 +744,43 @@ pub fn show_active_dialog(
                         }
                         if ui.button("New").clicked() {
                             let n = format!("Style {}", host.storage_styles.len() + 1);
-                            host.storage_styles.push(n);
+                            host.storage_styles.push(n.clone());
+                            host.selected_storage_style = Some(host.storage_styles.len() - 1);
+                            host.models.style_manager.selected_storage_style = Some(n);
                         }
-                        if ui.button("Edit").clicked() {
-                            if let Some(i) = host.selected_storage_style
-                                && let Some(name) = host.storage_styles.get(i)
-                            {
-                                host.style_editor.name.clone_from(name);
-                                host.style_editor_name.clone_from(name);
-                            }
+                        if ui
+                            .add_enabled(has_storage_sel, egui::Button::new("Edit"))
+                            .clicked()
+                            && let Some(i) = host.selected_storage_style
+                            && let Some(name) = host.storage_styles.get(i)
+                        {
+                            host.style_editor.name.clone_from(name);
                             host.open = Some(ActiveDialog::StyleEditor);
                         }
-                        if ui.button("Copy").clicked()
+                        if ui
+                            .add_enabled(has_storage_sel, egui::Button::new("Copy"))
+                            .clicked()
                             && let Some(i) = host.selected_storage_style
                             && let Some(name) = host.storage_styles.get(i).cloned()
                         {
                             host.storage_styles.push(format!("{name} (copy)"));
                         }
-                        if ui.button("Delete").clicked()
+                        if ui
+                            .add_enabled(has_storage_sel, egui::Button::new("Delete"))
+                            .clicked()
                             && let Some(i) = host.selected_storage_style
                             && i < host.storage_styles.len()
                         {
                             host.storage_styles.remove(i);
-                            host.selected_storage_style = None;
+                            if host.storage_styles.is_empty() {
+                                host.selected_storage_style = None;
+                                host.models.style_manager.selected_storage_style = None;
+                            } else {
+                                let next = i.min(host.storage_styles.len() - 1);
+                                host.selected_storage_style = Some(next);
+                                host.models.style_manager.selected_storage_style =
+                                    host.storage_styles.get(next).cloned();
+                            }
                         }
                         if ui.button("Sort").clicked() {
                             host.storage_styles.sort();
@@ -620,11 +798,18 @@ pub fn show_active_dialog(
                                 let sel = host.selected_script_style == Some(i);
                                 if ui.selectable_label(sel, name).clicked() {
                                     host.selected_script_style = Some(i);
+                                    host.models.style_manager.selected_script_style =
+                                        Some(name.clone());
                                 }
                             }
                         });
+                    let has_script_sel = host
+                        .selected_script_style
+                        .is_some_and(|i| i < host.script_styles.len());
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("← Copy to Storage").clicked()
+                        if ui
+                            .add_enabled(has_script_sel, egui::Button::new("← Copy to Storage"))
+                            .clicked()
                             && let Some(i) = host.selected_script_style
                             && let Some(name) = host.script_styles.get(i).cloned()
                         {
@@ -637,22 +822,30 @@ pub fn show_active_dialog(
                         }
                         if ui.button("New").clicked() {
                             let n = format!("ScriptStyle {}", host.script_styles.len() + 1);
-                            host.script_styles.push(n);
+                            host.script_styles.push(n.clone());
+                            host.selected_script_style = Some(host.script_styles.len() - 1);
+                            host.models.style_manager.selected_script_style = Some(n);
                             out = Some(DialogAction::StyleManager(StyleManagerAction::New));
                         }
-                        if ui.button("Edit").clicked() {
-                            if let Some(i) = host.selected_script_style
-                                && let Some(name) = host.script_styles.get(i)
-                            {
-                                host.style_editor.name.clone_from(name);
-                                host.style_editor_name.clone_from(name);
-                            }
+                        if ui
+                            .add_enabled(has_script_sel, egui::Button::new("Edit"))
+                            .clicked()
+                            && let Some(i) = host.selected_script_style
+                            && let Some(name) = host.script_styles.get(i)
+                        {
+                            host.style_editor.name.clone_from(name);
                             host.open = Some(ActiveDialog::StyleEditor);
                         }
-                        if ui.button("Copy").clicked() {
+                        if ui
+                            .add_enabled(has_script_sel, egui::Button::new("Copy"))
+                            .clicked()
+                        {
                             out = Some(DialogAction::StyleManager(StyleManagerAction::Duplicate));
                         }
-                        if ui.button("Delete").clicked() {
+                        if ui
+                            .add_enabled(has_script_sel, egui::Button::new("Delete"))
+                            .clicked()
+                        {
                             out = Some(DialogAction::StyleManager(StyleManagerAction::Delete));
                         }
                         if ui.button("Sort").clicked() {
@@ -789,18 +982,31 @@ pub fn show_active_dialog(
                     st.primary_color[2],
                 );
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(28, 32, 42))
+                    .fill(rgba(palette.audio_bg))
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
                         ui.colored_label(fg, preview_txt);
                     });
             });
 
+            let name_valid = !st.name.trim().is_empty();
+            if !name_valid {
+                ui.colored_label(rgba(palette.error), "Style name cannot be empty.");
+            }
             ui.horizontal(|ui| {
-                if ui.button(catalog.get("btn-ok").unwrap_or("OK")).clicked() {
+                if ui
+                    .add_enabled(
+                        name_valid,
+                        egui::Button::new(catalog.get("btn-ok").unwrap_or("OK")),
+                    )
+                    .clicked()
+                {
                     out = Some(DialogAction::ApplyStyleEditor);
                 }
-                if ui.button("Apply").clicked() {
+                if ui
+                    .add_enabled(name_valid, egui::Button::new("Apply"))
+                    .clicked()
+                {
                     out = Some(DialogAction::ApplyStyleEditor);
                 }
                 if ui
@@ -823,10 +1029,54 @@ pub fn show_active_dialog(
                 ui.label("×");
                 ui.add(egui::DragValue::new(&mut d.play_res_y).range(1..=16384));
             });
+            ui.horizontal(|ui| {
+                ui.label("Wrap style:");
+                let wrap_label = match d.wrap_style {
+                    1 => "1: End-of-line",
+                    2 => "2: No word wrapping",
+                    3 => "3: Smart (bottom wider)",
+                    _ => "0: Smart (top wider)",
+                };
+                egui::ComboBox::from_id_salt("props_wrap_style")
+                    .selected_text(wrap_label)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut d.wrap_style, 0, "0: Smart (top wider)");
+                        ui.selectable_value(&mut d.wrap_style, 1, "1: End-of-line");
+                        ui.selectable_value(&mut d.wrap_style, 2, "2: No word wrapping");
+                        ui.selectable_value(&mut d.wrap_style, 3, "3: Smart (bottom wider)");
+                    });
+            });
+            ui.horizontal(|ui| {
+                ui.label("YCbCr Matrix:");
+                egui::ComboBox::from_id_salt("props_ycbcr_matrix")
+                    .selected_text(if d.ycbcr_matrix.is_empty() {
+                        "None"
+                    } else {
+                        d.ycbcr_matrix.as_str()
+                    })
+                    .show_ui(ui, |ui| {
+                        for m in [
+                            "None", "TV.601", "PC.601", "TV.709", "PC.709", "TV.240M", "PC.240M",
+                            "TV.FCC", "PC.FCC",
+                        ] {
+                            ui.selectable_value(&mut d.ycbcr_matrix, m.to_owned(), m);
+                        }
+                    });
+            });
             ui.checkbox(&mut d.scaled_border_and_shadow, "Scale Border and Shadow");
+            let valid = d.validate().is_ok();
+            if let Err(err) = d.validate() {
+                ui.colored_label(rgba(palette.error), err.to_string());
+            }
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button(catalog.get("btn-ok").unwrap_or("OK")).clicked() {
+                if ui
+                    .add_enabled(
+                        valid,
+                        egui::Button::new(catalog.get("btn-ok").unwrap_or("OK")),
+                    )
+                    .clicked()
+                {
                     out = Some(DialogAction::ApplyProperties);
                 }
                 if ui
@@ -858,9 +1108,13 @@ pub fn show_active_dialog(
                 ui.label("Destination:");
                 ui.text_edit_singleline(&mut d.destination_dir);
             });
+            let valid = d.validate().is_ok();
+            if let Err(err) = d.validate() {
+                ui.colored_label(rgba(palette.error), err.to_string());
+            }
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button("Start").clicked() {
+                if ui.add_enabled(valid, egui::Button::new("Start")).clicked() {
                     out = Some(DialogAction::RunFontsCheck);
                 }
                 if ui
@@ -879,9 +1133,19 @@ pub fn show_active_dialog(
                 ui.radio_value(&mut d.mode, JumpToMode::Time, "Time (ms)");
                 ui.add(egui::DragValue::new(&mut d.time_ms));
             });
+            let valid = d.validate().is_ok();
+            if let Err(err) = d.validate() {
+                ui.colored_label(rgba(palette.error), err.to_string());
+            }
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button(catalog.get("btn-ok").unwrap_or("OK")).clicked() {
+                if ui
+                    .add_enabled(
+                        valid,
+                        egui::Button::new(catalog.get("btn-ok").unwrap_or("OK")),
+                    )
+                    .clicked()
+                {
                     out = Some(DialogAction::ApplyJumpTo);
                 }
                 if ui
@@ -975,39 +1239,35 @@ pub fn show_active_dialog(
             }
         }
         ActiveDialog::MkvImport => {
-            let rows_snapshot: Vec<(u64, String, String, bool, bool, Option<String>)> = host
-                .mkv_picker
-                .rows()
-                .iter()
-                .map(|r| {
-                    (
-                        r.track_number,
-                        r.codec_id.clone(),
-                        r.language.clone(),
-                        r.selectable,
-                        r.selected,
-                        r.unselectable_reason.clone(),
-                    )
-                })
-                .collect();
+            let mut toggle_track: Option<u64> = None;
             ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                for (num, codec, lang, selectable, mut sel, reason) in rows_snapshot {
+                for row in host.mkv_picker.rows() {
+                    let mut sel = row.selected;
                     ui.horizontal(|ui| {
                         if ui
                             .add_enabled(
-                                selectable,
-                                egui::Checkbox::new(&mut sel, format!("#{num} [{lang}] {codec}")),
+                                row.selectable,
+                                egui::Checkbox::new(
+                                    &mut sel,
+                                    format!(
+                                        "#{} [{}] {}",
+                                        row.track_number, row.language, row.codec_id
+                                    ),
+                                ),
                             )
                             .changed()
                         {
-                            let _ = host.mkv_picker.toggle_select(num);
+                            toggle_track = Some(row.track_number);
                         }
-                        if let Some(r) = reason {
-                            ui.colored_label(rgba(palette.warning), r);
+                        if let Some(ref reason) = row.unselectable_reason {
+                            ui.colored_label(rgba(palette.warning), reason);
                         }
                     });
                 }
             });
+            if let Some(num) = toggle_track {
+                let _ = host.mkv_picker.toggle_select(num);
+            }
             ui.horizontal(|ui| {
                 ui.radio_value(
                     &mut host.mkv_mode,
@@ -1020,8 +1280,12 @@ pub fn show_active_dialog(
                     "Separate scripts",
                 );
             });
+            let has_selection = host.mkv_picker.rows().iter().any(|r| r.selected);
             ui.horizontal(|ui| {
-                if ui.button("Import").clicked() {
+                if ui
+                    .add_enabled(has_selection, egui::Button::new("Import"))
+                    .clicked()
+                {
                     out = Some(DialogAction::ImportMkvTracks {
                         tracks: host.mkv_picker.selected_track_numbers(),
                         mode: host.mkv_mode,
@@ -1190,8 +1454,6 @@ pub fn show_active_dialog(
             ui.separator();
             ui.horizontal(|ui| {
                 if ui.button("Apply Karaoke Template").clicked() {
-                    "Templates applied cleanly (0 errors, fx lines generated)."
-                        .clone_into(&mut host.kara_last_log);
                     out = Some(DialogAction::RunKaraokeTemplater);
                 }
                 if ui
@@ -1254,6 +1516,16 @@ pub fn show_active_dialog(
                 out = Some(DialogAction::Close);
             }
         }
+        ActiveDialog::AudioEqualizer => {
+            out = show_audio_eq_dialog(
+                ui,
+                &mut host.models.audio_eq,
+                &mut host.audio_eq_ui,
+                settings,
+                palette,
+                catalog,
+            );
+        }
     }
 
     if matches!(out, Some(DialogAction::Close)) {
@@ -1266,6 +1538,7 @@ pub fn show_active_dialog(
 mod tests {
     use super::*;
     use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
     use i18n_catalog::Locale;
     use theme::{BaseTheme, ThemeSpec};
 
@@ -1293,6 +1566,7 @@ mod tests {
             ActiveDialog::HlouisCleanWhitespace,
             ActiveDialog::KaraokeTemplater,
             ActiveDialog::TemplateDoctor,
+            ActiveDialog::AudioEqualizer,
         ];
         let themes = [
             ThemeSpec::Light,
@@ -1347,5 +1621,62 @@ mod tests {
                 harness.run();
             }
         }
+    }
+
+    #[test]
+    fn validation_guards_block_invalid_find_select_and_jump_actions() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let cat = Catalog::for_locale(Locale::En);
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cmds = CommandRegistry::new_default();
+        let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+
+        // SelectLines with neither Dialogue nor Comments disabled OK button
+        let state = Rc::new(RefCell::new((
+            DialogHostState::new(),
+            AppSettings::default(),
+            None::<DialogAction>,
+        )));
+        {
+            let mut g = state.borrow_mut();
+            g.0.open = Some(ActiveDialog::SelectLines);
+            g.0.models.select_lines.match_dialogue = false;
+            g.0.models.select_lines.match_comments = false;
+        }
+        let state_ui = Rc::clone(&state);
+        let mut inited = false;
+        let mut harness = Harness::builder()
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                if !inited {
+                    ui.ctx().set_fonts(fonts.clone());
+                    inited = true;
+                }
+                let mut g = state_ui.borrow_mut();
+                let (ref mut h, ref mut s, ref mut last) = *g;
+                *last = show_active_dialog(ui, h, s, &cmds, None, &pal, &cat);
+            });
+        harness.run();
+        harness.get_by_label("OK").click();
+        harness.run();
+        assert_eq!(
+            state.borrow().2,
+            None,
+            "invalid SelectLines must not emit ApplySelectLines"
+        );
+    }
+
+    #[test]
+    fn audio_equalizer_title_is_localized_in_en_and_vi() {
+        let en = Catalog::for_locale(Locale::En);
+        let vi = Catalog::for_locale(Locale::Vi);
+        assert_eq!(ActiveDialog::AudioEqualizer.title(&en), "Audio Equalizer");
+        assert!(
+            ActiveDialog::AudioEqualizer
+                .title(&vi)
+                .contains("Audio Equalizer")
+        );
     }
 }

@@ -244,6 +244,42 @@ impl AudioEqDialog {
         }
         Ok(())
     }
+
+    /// Renames an existing user profile from `old_name` to `new_name`, updating `active_preset`
+    /// if the renamed profile was active.
+    ///
+    /// # Errors
+    /// Returns [`ValidationError::EmptyEqProfileName`] if `new_name` is blank,
+    /// [`ValidationError::EqProfileNotFound`] if `old_name` does not exist, or
+    /// [`ValidationError::DuplicateEqProfileName`] if another profile already has `new_name`.
+    pub fn rename_profile(
+        &mut self,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<(), ValidationError> {
+        let old_trimmed = old_name.trim();
+        let new_trimmed = new_name.trim();
+        if new_trimmed.is_empty() {
+            return Err(ValidationError::EmptyEqProfileName);
+        }
+        let Some(idx) = self.profiles.iter().position(|p| p.name == old_trimmed) else {
+            return Err(ValidationError::EqProfileNotFound);
+        };
+        if new_trimmed != old_trimmed
+            && self
+                .profiles
+                .iter()
+                .enumerate()
+                .any(|(i, p)| i != idx && p.name == new_trimmed)
+        {
+            return Err(ValidationError::DuplicateEqProfileName);
+        }
+        new_trimmed.clone_into(&mut self.profiles[idx].name);
+        if self.active_preset == old_trimmed {
+            new_trimmed.clone_into(&mut self.active_preset);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -350,5 +386,30 @@ mod tests {
         assert!(!eq.delete_profile("Anime Night"));
         assert_eq!(eq.profiles.len(), 0);
         assert_eq!(eq.active_preset, "custom");
+    }
+
+    #[test]
+    fn rename_user_profile_validates_and_updates_active() {
+        let mut eq = AudioEqDialog::default();
+        eq.save_profile("One").expect("save One");
+        eq.save_profile("Two").expect("save Two");
+
+        assert_eq!(
+            eq.rename_profile("Two", "   "),
+            Err(ValidationError::EmptyEqProfileName)
+        );
+        assert_eq!(
+            eq.rename_profile("Missing", "Three"),
+            Err(ValidationError::EqProfileNotFound)
+        );
+        assert_eq!(
+            eq.rename_profile("Two", "One"),
+            Err(ValidationError::DuplicateEqProfileName)
+        );
+
+        eq.rename_profile("Two", "  Late Night  ").expect("rename");
+        assert_eq!(eq.active_preset, "Late Night");
+        assert!(eq.profiles.iter().any(|p| p.name == "Late Night"));
+        assert!(!eq.profiles.iter().any(|p| p.name == "Two"));
     }
 }

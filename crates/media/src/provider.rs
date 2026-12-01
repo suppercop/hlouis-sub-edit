@@ -8,6 +8,7 @@ use crate::ffi::win::{
 };
 use crate::index_store::IndexStore;
 use crate::quick::QuickVideo;
+use crate::scene_feed::{NonBlockingSceneQueue, SceneFrameConsumer, SceneTap};
 use crate::verify;
 use crate::{FfmsVideo, MediaError, VideoInfo};
 use std::path::{Path, PathBuf};
@@ -232,7 +233,7 @@ pub fn open_video(
 /// running smoothly (frame + slice threads are both bounded by this in `FFmpeg`).
 #[must_use]
 pub fn background_decode_threads() -> i32 {
-    let n = std::thread::available_parallelism().map_or(4, std::num::NonZero::get);
+    let n = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
     i32::try_from(n.saturating_sub(2).max(1)).unwrap_or(1)
 }
 
@@ -273,7 +274,7 @@ pub enum FastOpen {
 }
 
 /// Options for [`HybridVideo::open`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HybridOptions {
     pub fast: FastOpen,
     /// Options of the background `BestSource` video open (`threads` 0 = [`background_decode_threads`]).
@@ -292,6 +293,26 @@ pub struct HybridOptions {
     pub cancel: Option<Arc<AtomicBool>>,
     /// Priority of the indexing thread.
     pub priority: ThreadPriority,
+    /// Optional shared tap slot allowing the UI to attach a [`SceneFrameConsumer`] to the
+    /// background verifier pass without blocking.
+    pub scene_tap: Option<Arc<SceneTap>>,
+}
+
+impl std::fmt::Debug for HybridOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HybridOptions")
+            .field("fast", &self.fast)
+            .field("bestsource", &self.bestsource)
+            .field("audio_track", &self.audio_track)
+            .field("index_audio", &self.index_audio)
+            .field("store", &self.store)
+            .field("instant_open", &self.instant_open)
+            .field("activity", &self.activity)
+            .field("cancel", &self.cancel)
+            .field("priority", &self.priority)
+            .field("scene_tap", &self.scene_tap.is_some())
+            .finish()
+    }
 }
 
 impl Default for HybridOptions {
@@ -306,6 +327,7 @@ impl Default for HybridOptions {
             activity: None,
             cancel: None,
             priority: ThreadPriority::BelowNormal,
+            scene_tap: None,
         }
     }
 }
@@ -369,6 +391,11 @@ enum AudioResult {
     Failed(MediaError),
 }
 
+enum CachedOpen {
+    Hit(Box<HybridVideo>),
+    Miss(Option<BestSourceAudio>),
+}
+
 /// Instant open + progressive exact seeking + frame-exact switch:
 ///
 /// 1. Frames come immediately from [`QuickVideo`] (or `FFMS2`) while `BestSource` indexes on
@@ -386,6 +413,7 @@ pub struct HybridVideo {
     verified_frame_numbers_match: bool,
     packet_pending: Option<Receiver<Result<PacketScan, MediaError>>>,
     activity: Arc<crate::verify_scheduler::VerifyActivity>,
+    scene_tap: Arc<SceneTap>,
     video_pending: Option<Receiver<Result<BestSourceProvider, MediaError>>>,
     audio_pending: Option<Receiver<AudioResult>>,
     audio: Option<BestSourceAudio>,
@@ -426,32 +454,25 @@ impl HybridVideo {
             .cancel
             .clone()
             .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-        let mut cached_audio: Option<BestSourceAudio> = None;
+        let scene_tap = opts
+            .scene_tap
+            .clone()
+            .or_else(|| opts.activity.as_ref().map(|a| Arc::clone(a.scene_tap())))
+            .unwrap_or_else(|| Arc::new(SceneTap::new()));
+        scene_tap.reset_for_new_video();
 
-        if let Some(store) = &opts.store
-            && store.has_index(path)
-        {
-            if let Ok(bs) = BestSourceProvider::open_cached_only(path, &bs_opts) {
-                let _ = store.touch(path);
-                return Self::finish_with_cached_video(
-                    path,
-                    opts,
-                    bs,
-                    &audio_opts,
-                    progress,
-                    bg_cancel,
-                );
-            }
-            if !opts.instant_open || opts.index_audio {
-                cached_audio = if opts.instant_open && verify::available() {
-                    // An isolated verifier can replace a bad video index under its writer
-                    // lock. Deleting the cache here could remove a concurrent publication.
-                    BestSourceAudio::open_cached_only(path, &audio_opts).ok()
-                } else {
-                    salvage_cached_audio(store, path, opts.index_audio, &audio_opts)
-                };
-            }
-        }
+        let cached_audio = match Self::try_open_cached_video(
+            path,
+            opts,
+            &bs_opts,
+            &audio_opts,
+            &progress,
+            &bg_cancel,
+            &scene_tap,
+        )? {
+            CachedOpen::Hit(hybrid) => return Ok(*hybrid),
+            CachedOpen::Miss(audio) => audio,
+        };
 
         let partial = PartialIndex::new()?;
         let quick_threads = bs_opts.threads.min(4);
@@ -468,6 +489,7 @@ impl HybridVideo {
         if opts.instant_open {
             active.enable_keyframe_preview()?;
         }
+        scene_tap.mark_verifier_pending();
         let (packet_tx, packet_rx) = mpsc::channel();
         let track = active.selected_track().unwrap_or(bs_opts.track);
         let activity = opts
@@ -478,12 +500,12 @@ impl HybridVideo {
         let (atx, arx) = mpsc::channel();
         let worker = spawn_index_worker(WorkerArgs {
             path: path.to_path_buf(),
-
             bs_opts,
             audio_opts,
             index_audio: opts.index_audio,
             packet: (opts.instant_open && track >= 0).then_some((track, packet_tx)),
             activity: Arc::clone(&activity),
+            scene_tap: Arc::clone(&scene_tap),
             isolate: opts.instant_open && verify::available(),
             skip_audio: cached_audio.is_some(),
             priority: opts.priority,
@@ -501,6 +523,7 @@ impl HybridVideo {
             verified_timeline_matches: false,
             packet_pending: opts.instant_open.then_some(packet_rx),
             activity,
+            scene_tap,
             video_pending: Some(vrx),
             audio_pending: (cached_audio.is_none() && opts.index_audio).then_some(arx),
             audio_status: if cached_audio.is_some() {
@@ -523,6 +546,49 @@ impl HybridVideo {
         })
     }
 
+    fn try_open_cached_video(
+        path: &Path,
+        opts: &HybridOptions,
+        bs_opts: &BestSourceOptions,
+        audio_opts: &BestSourceOptions,
+        progress: &Arc<Shared>,
+        bg_cancel: &Arc<AtomicBool>,
+        scene_tap: &Arc<SceneTap>,
+    ) -> Result<CachedOpen, MediaError> {
+        let Some(store) = &opts.store else {
+            return Ok(CachedOpen::Miss(None));
+        };
+        if !store.has_index(path) {
+            return Ok(CachedOpen::Miss(None));
+        }
+        if let Ok(bs) = BestSourceProvider::open_cached_only(path, bs_opts) {
+            let _ = store.touch(path);
+            scene_tap.mark_verifier_unavailable();
+            let hybrid = Self::finish_with_cached_video(
+                path,
+                opts,
+                bs,
+                audio_opts,
+                Arc::clone(progress),
+                Arc::clone(bg_cancel),
+                Arc::clone(scene_tap),
+            )?;
+            return Ok(CachedOpen::Hit(Box::new(hybrid)));
+        }
+        let cached_audio = if !opts.instant_open || opts.index_audio {
+            if opts.instant_open && verify::available() {
+                // An isolated verifier can replace a bad video index under its writer
+                // lock. Deleting the cache here could remove a concurrent publication.
+                BestSourceAudio::open_cached_only(path, audio_opts).ok()
+            } else {
+                salvage_cached_audio(store, path, opts.index_audio, audio_opts)
+            }
+        } else {
+            None
+        };
+        Ok(CachedOpen::Miss(cached_audio))
+    }
+
     fn finish_with_cached_video(
         path: &Path,
         opts: &HybridOptions,
@@ -530,6 +596,7 @@ impl HybridVideo {
         audio_opts: &BestSourceOptions,
         progress: Arc<Shared>,
         bg_cancel: Arc<AtomicBool>,
+        scene_tap: Arc<SceneTap>,
     ) -> Result<Self, MediaError> {
         let mut audio = None;
         let mut audio_pending = None;
@@ -555,6 +622,7 @@ impl HybridVideo {
                             index_audio: true,
                             packet: None,
                             activity: Arc::new(crate::verify_scheduler::VerifyActivity::default()),
+                            scene_tap: Arc::clone(&scene_tap),
                             isolate: false,
                             skip_audio: false,
                             priority: opts.priority,
@@ -581,6 +649,7 @@ impl HybridVideo {
             verified_timeline_matches: false,
             packet_pending: None,
             activity: Arc::new(crate::verify_scheduler::VerifyActivity::default()),
+            scene_tap,
             video_pending: None,
             audio_pending,
             audio,
@@ -595,6 +664,17 @@ impl HybridVideo {
             fallback_notice: None,
             runtime_fallback_error: None,
         })
+    }
+
+    /// Attaches a [`SceneFrameConsumer`] to piggy-back on the background index verifier's
+    /// sequential decode pass. Returns `false` when the verifier is not running (cached index)
+    /// or has already progressed past frame 0.
+    #[must_use]
+    pub fn attach_scene_consumer(&self, consumer: Box<dyn SceneFrameConsumer>) -> bool {
+        if !self.is_indexing_video() {
+            return false;
+        }
+        self.scene_tap.attach(consumer)
     }
 
     /// Poll the packet-only pass. Risky streams retain the quick preview until verified.
@@ -861,13 +941,14 @@ impl HybridVideo {
         let fallback: Option<(Box<dyn VideoProvider>, String)> = match self.active.kind() {
             ProviderKind::BestSource => {
                 if let Ok(mut ff) = FfmsVideo::open_with_progress(&self.path, &cancel, |_, _| {})
-                    && ff.decode_frame_into(frame_index, out_rgba).is_ok()
+                    && let Ok(pts) = ff.decode_frame_into(frame_index, out_rgba)
                 {
                     let msg = format!("BestSource decode failed ({err}); fell back to FFMS2.");
                     self.active = Box::new(ff);
+                    self.partial = None;
                     self.runtime_fallback_error = Some(err);
                     self.fallback_notice = Some(msg);
-                    return self.active.decode_frame_into(frame_index, out_rgba);
+                    return Ok(pts);
                 }
                 QuickVideo::open(&self.path, self.video_track, 4)
                     .ok()
@@ -992,7 +1073,7 @@ struct WorkerArgs {
     index_audio: bool,
     packet: Option<(i32, mpsc::Sender<Result<PacketScan, MediaError>>)>,
     activity: Arc<crate::verify_scheduler::VerifyActivity>,
-
+    scene_tap: Arc<SceneTap>,
     isolate: bool,
     skip_audio: bool,
     priority: ThreadPriority,
@@ -1060,6 +1141,7 @@ fn run_video_phase(args: &WorkerArgs) -> Option<Result<BestSourceProvider, Media
     }
     args.progress.video.start();
     let on_progress = |cur, tot| args.progress.video.update(cur, tot);
+    let scene = args.scene_tap.take_for_verifier();
     let res = if args.isolate {
         verify::build(
             &args.path,
@@ -1067,11 +1149,25 @@ fn run_video_phase(args: &WorkerArgs) -> Option<Result<BestSourceProvider, Media
             args.partial
                 .as_ref()
                 .map(|partial| (partial, &args.audio_opts)),
+            scene,
             &args.bg_cancel,
             &args.activity,
             || false,
             on_progress,
         )
+    } else if let Some(consumer) = scene
+        && let Ok(mut queue) = NonBlockingSceneQueue::spawn(consumer)
+    {
+        let out = BestSourceProvider::open_with_partial_progress_and_scene(
+            &args.path,
+            &args.bs_opts,
+            args.partial.as_ref(),
+            &args.bg_cancel,
+            on_progress,
+            |frame_idx, plane, w, h| queue.push_downscaled_y8(frame_idx, plane, w, h),
+        );
+        queue.finish(out.is_err());
+        out
     } else {
         BestSourceProvider::open_with_partial_and_progress(
             &args.path,

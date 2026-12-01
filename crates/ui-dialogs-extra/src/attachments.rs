@@ -43,78 +43,98 @@ pub struct AttachmentEntry {
     pub decoded_bytes: usize,
 }
 
+/// Zero-allocation ASCII case-insensitive prefix strip.
+#[inline]
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &s[prefix.len()..])
+}
+
 /// Encodes raw binary bytes using ASS uuencoding (Aegisub `libaegisub/ass/uuencode.cpp`):
 /// 3 bytes -> 4 ASCII characters (`value + 33`), wrapped at 80 characters per line.
 #[must_use]
+#[allow(clippy::cast_possible_truncation)]
 pub fn ass_uuencode(data: &[u8]) -> Vec<String> {
-    let mut encoded = String::with_capacity((data.len() * 4).div_ceil(3));
+    if data.is_empty() {
+        return Vec::new();
+    }
+    let total_chars = (data.len() * 4).div_ceil(3);
+    let mut lines = Vec::with_capacity(total_chars.div_ceil(80));
+    let mut line = String::with_capacity(80);
+    let push_byte = |b: u8, lines: &mut Vec<String>, line: &mut String| {
+        if line.len() == 80 {
+            lines.push(std::mem::replace(line, String::with_capacity(80)));
+        }
+        line.push(char::from(b + 33));
+    };
+
     let (chunks, rem) = data.as_chunks::<3>();
     for c in chunks {
         let v = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
-        encoded.push(char::from(((v >> 18) & 0x3F) as u8 + 33));
-        encoded.push(char::from(((v >> 12) & 0x3F) as u8 + 33));
-        encoded.push(char::from(((v >> 6) & 0x3F) as u8 + 33));
-        encoded.push(char::from((v & 0x3F) as u8 + 33));
+        push_byte(((v >> 18) & 0x3F) as u8, &mut lines, &mut line);
+        push_byte(((v >> 12) & 0x3F) as u8, &mut lines, &mut line);
+        push_byte(((v >> 6) & 0x3F) as u8, &mut lines, &mut line);
+        push_byte((v & 0x3F) as u8, &mut lines, &mut line);
     }
     match rem.len() {
         1 => {
             let v = u32::from(rem[0]) << 16;
-            encoded.push(char::from(((v >> 18) & 0x3F) as u8 + 33));
-            encoded.push(char::from(((v >> 12) & 0x3F) as u8 + 33));
+            push_byte(((v >> 18) & 0x3F) as u8, &mut lines, &mut line);
+            push_byte(((v >> 12) & 0x3F) as u8, &mut lines, &mut line);
         }
         2 => {
             let v = (u32::from(rem[0]) << 16) | (u32::from(rem[1]) << 8);
-            encoded.push(char::from(((v >> 18) & 0x3F) as u8 + 33));
-            encoded.push(char::from(((v >> 12) & 0x3F) as u8 + 33));
-            encoded.push(char::from(((v >> 6) & 0x3F) as u8 + 33));
+            push_byte(((v >> 18) & 0x3F) as u8, &mut lines, &mut line);
+            push_byte(((v >> 12) & 0x3F) as u8, &mut lines, &mut line);
+            push_byte(((v >> 6) & 0x3F) as u8, &mut lines, &mut line);
         }
         _ => {}
     }
-
-    let mut lines = Vec::with_capacity(encoded.len().div_ceil(80));
-    let bytes = encoded.as_bytes();
-    for chunk in bytes.chunks(80) {
-        if let Ok(s) = std::str::from_utf8(chunk) {
-            lines.push(s.to_owned());
-        }
+    if !line.is_empty() {
+        lines.push(line);
     }
     lines
 }
 
-/// Decodes ASS uuencoded lines back into raw binary bytes.
-///
-/// # Errors
-/// Returns an error if any character falls outside the valid ASS uuencode range (`33..=96`).
-pub fn ass_uudecode(lines: &[String]) -> Result<Vec<u8>, String> {
-    let total_chars: usize = lines.iter().map(|l| l.trim().len()).sum();
-    let mut vals = Vec::with_capacity(total_chars);
+#[allow(clippy::cast_possible_truncation)]
+fn ass_uudecode_lines<'a, I>(lines: I, capacity_hint: usize) -> Result<Vec<u8>, String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut out = Vec::with_capacity((capacity_hint * 3) / 4);
+    let mut group = [0u8; 4];
+    let mut g_len = 0usize;
+
     for line in lines {
         for b in line.trim().bytes() {
             if !(33..=96).contains(&b) {
                 return Err(format!("invalid ASS uuencode byte: {b}"));
             }
-            vals.push(b - 33);
+            group[g_len] = b - 33;
+            g_len += 1;
+            if g_len == 4 {
+                let v = (u32::from(group[0]) << 18)
+                    | (u32::from(group[1]) << 12)
+                    | (u32::from(group[2]) << 6)
+                    | u32::from(group[3]);
+                out.push(((v >> 16) & 0xFF) as u8);
+                out.push(((v >> 8) & 0xFF) as u8);
+                out.push((v & 0xFF) as u8);
+                g_len = 0;
+            }
         }
     }
-    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
-    let (chunks, rem) = vals.as_chunks::<4>();
-    for c in chunks {
-        let v = (u32::from(c[0]) << 18)
-            | (u32::from(c[1]) << 12)
-            | (u32::from(c[2]) << 6)
-            | u32::from(c[3]);
-        out.push(((v >> 16) & 0xFF) as u8);
-        out.push(((v >> 8) & 0xFF) as u8);
-        out.push((v & 0xFF) as u8);
-    }
-    match rem.len() {
+    match g_len {
+        1 => return Err("truncated ASS uuencode stream (trailing 1-byte group)".to_owned()),
         2 => {
-            let v = (u32::from(rem[0]) << 18) | (u32::from(rem[1]) << 12);
+            let v = (u32::from(group[0]) << 18) | (u32::from(group[1]) << 12);
             out.push(((v >> 16) & 0xFF) as u8);
         }
         3 => {
-            let v =
-                (u32::from(rem[0]) << 18) | (u32::from(rem[1]) << 12) | (u32::from(rem[2]) << 6);
+            let v = (u32::from(group[0]) << 18)
+                | (u32::from(group[1]) << 12)
+                | (u32::from(group[2]) << 6);
             out.push(((v >> 16) & 0xFF) as u8);
             out.push(((v >> 8) & 0xFF) as u8);
         }
@@ -123,27 +143,37 @@ pub fn ass_uudecode(lines: &[String]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn parse_section_entries(raw: &RawSection, kind: AttachmentKind) -> Vec<(String, Vec<String>)> {
+/// Decodes ASS uuencoded lines back into raw binary bytes in a single pass.
+///
+/// # Errors
+/// Returns an error if any character falls outside the valid ASS uuencode range (`33..=96`)
+/// or if the encoded stream has a truncated trailing 1-character remainder.
+pub fn ass_uudecode(lines: &[String]) -> Result<Vec<u8>, String> {
+    let total_chars: usize = lines.iter().map(|l| l.trim().len()).sum();
+    ass_uudecode_lines(lines.iter().map(String::as_str), total_chars)
+}
+
+/// Parses a `[Fonts]` or `[Graphics]` raw section into `(filename, line_slice)` entries
+/// borrowing directly from `raw.lines` without cloning data lines.
+fn parse_section_slices(raw: &RawSection, kind: AttachmentKind) -> Vec<(&str, Vec<&str>)> {
     let prefix = kind.header_prefix();
-    let mut entries: Vec<(String, Vec<String>)> = Vec::new();
+    let mut entries: Vec<(&str, Vec<&str>)> = Vec::new();
     for line in &raw.lines {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(rest) = trimmed
-            .strip_prefix(prefix)
-            .or_else(|| trimmed.strip_prefix(&prefix.to_ascii_uppercase()))
-        {
-            entries.push((rest.trim().to_owned(), Vec::new()));
+        if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, prefix) {
+            entries.push((rest.trim(), Vec::new()));
         } else if let Some((_, data_lines)) = entries.last_mut() {
-            data_lines.push(trimmed.to_owned());
+            data_lines.push(trimmed);
         }
     }
     entries
 }
 
-/// Lists all embedded `[Fonts]` and `[Graphics]` attachments in `script`.
+/// Lists all embedded `[Fonts]` and `[Graphics]` attachments in `script` without cloning
+/// any uuencoded payload lines.
 #[must_use]
 pub fn list_attachments(script: &ScriptFile) -> Vec<AttachmentEntry> {
     let mut out = Vec::new();
@@ -153,15 +183,31 @@ pub fn list_attachments(script: &ScriptFile) -> Vec<AttachmentEntry> {
             Section::Graphics(r) => (AttachmentKind::Graphic, r),
             _ => continue,
         };
-        for (filename, data_lines) in parse_section_entries(raw, kind) {
-            let encoded_bytes: usize = data_lines.iter().map(String::len).sum();
-            let decoded_bytes = (encoded_bytes * 3) / 4;
-            out.push(AttachmentEntry {
-                kind,
-                filename,
-                encoded_bytes,
-                decoded_bytes,
-            });
+        let prefix = kind.header_prefix();
+        let mut current: Option<AttachmentEntry> = None;
+        for line in &raw.lines {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, prefix) {
+                if let Some(mut entry) = current.take() {
+                    entry.decoded_bytes = (entry.encoded_bytes * 3) / 4;
+                    out.push(entry);
+                }
+                current = Some(AttachmentEntry {
+                    kind,
+                    filename: rest.trim().to_owned(),
+                    encoded_bytes: 0,
+                    decoded_bytes: 0,
+                });
+            } else if let Some(ref mut entry) = current {
+                entry.encoded_bytes += trimmed.len();
+            }
+        }
+        if let Some(mut entry) = current {
+            entry.decoded_bytes = (entry.encoded_bytes * 3) / 4;
+            out.push(entry);
         }
     }
     out
@@ -169,14 +215,19 @@ pub fn list_attachments(script: &ScriptFile) -> Vec<AttachmentEntry> {
 
 /// Attaches raw bytes under `[Fonts]` or `[Graphics]` inside `script`.
 pub fn attach_bytes(script: &mut ScriptFile, kind: AttachmentKind, filename: &str, bytes: &[u8]) {
-    let clean_name = filename.trim();
+    let clean_name: String = filename
+        .trim()
+        .chars()
+        .filter(|&c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect();
     if clean_name.is_empty() {
         return;
     }
     let header_line = format!("{} {clean_name}", kind.header_prefix());
-    let mut new_lines = Vec::new();
+    let encoded = ass_uuencode(bytes);
+    let mut new_lines = Vec::with_capacity(encoded.len() + 1);
     new_lines.push(header_line);
-    new_lines.extend(ass_uuencode(bytes));
+    new_lines.extend(encoded);
 
     for sec in &mut script.sections {
         let target = match (kind, sec) {
@@ -218,9 +269,10 @@ pub fn extract_attachment_bytes(
         else {
             continue;
         };
-        for (name, data_lines) in parse_section_entries(raw, kind) {
+        for (name, data_lines) in parse_section_slices(raw, kind) {
             if name == filename {
-                return ass_uudecode(&data_lines);
+                let total: usize = data_lines.iter().map(|l| l.len()).sum();
+                return ass_uudecode_lines(data_lines, total);
             }
         }
     }
@@ -238,7 +290,15 @@ pub fn delete_attachment(script: &mut ScriptFile, kind: AttachmentKind, filename
         else {
             continue;
         };
-        let mut entries = parse_section_entries(raw, kind);
+        let mut entries: Vec<(String, Vec<String>)> = parse_section_slices(raw, kind)
+            .into_iter()
+            .map(|(n, ls)| {
+                (
+                    n.to_owned(),
+                    ls.into_iter().map(ToOwned::to_owned).collect(),
+                )
+            })
+            .collect();
         if let Some(pos) = entries.iter().position(|(n, _)| n == filename) {
             entries.remove(pos);
             removed = true;
@@ -479,7 +539,10 @@ pub fn show_attachments_manager(
         }
 
         if ui
-            .add_enabled(has_sel, egui::Button::new("Delete"))
+            .add_enabled(
+                has_sel,
+                egui::Button::new(catalog.get("btn-delete").unwrap_or("Delete")),
+            )
             .clicked()
             && let Some(i) = state.selected
             && let Some(entry) = entries.get(i)

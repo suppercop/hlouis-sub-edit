@@ -15,7 +15,10 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteFontFace1, IDWriteFontFile, IDWriteFontSet, IDWriteFontSetBuilder2,
     IDWriteLocalFontFileLoader,
 };
-use windows::core::{BOOL, HSTRING, Interface, PCWSTR, Result};
+use windows::core::{BOOL, HRESULT, HSTRING, Interface, PCWSTR, Result};
+
+/// `HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)` returned by `GetUnicodeRanges(None, &mut count)`.
+const E_NOT_SUFFICIENT_BUFFER: HRESULT = HRESULT(0x8007_007A_u32.cast_signed());
 
 /// Style of a DirectWrite font face.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -107,6 +110,7 @@ impl Collection {
         let set = unsafe { builder.CreateFontSet()? };
         Ok((Self::from_set(factory, set)?, accepted))
     }
+
     fn from_set(factory: IDWriteFactory6, set: IDWriteFontSet) -> Result<Self> {
         // SAFETY: live interfaces; the result is an owned smart pointer.
         let fonts = unsafe {
@@ -127,6 +131,45 @@ impl Collection {
     fn family_count(&self) -> u32 {
         // SAFETY: live interface.
         unsafe { self.fonts.GetFontFamilyCount() }
+    }
+
+    /// Enumerates all WWS family names in this collection (preferring `en-us`, else index 0).
+    pub fn family_names(&self) -> Vec<String> {
+        let count = self.family_count();
+        let mut out = Vec::with_capacity(count as usize);
+        let en_us = HSTRING::from("en-us");
+        let mut buf: Vec<u16> = Vec::new();
+        for i in 0..count {
+            // SAFETY: `self.fonts` is live and `i < count`.
+            let Ok(family) = (unsafe { self.fonts.GetFontFamily(i) }) else {
+                continue;
+            };
+            // SAFETY: `family` is a live interface.
+            let Ok(names) = (unsafe { family.GetFamilyNames() }) else {
+                continue;
+            };
+            let mut idx = 0u32;
+            let mut exists = BOOL(0);
+            // SAFETY: `names` is live; `en_us` outlives the call; out-pointers are valid locals.
+            let idx = if unsafe { names.FindLocaleName(&en_us, &raw mut idx, &raw mut exists) }
+                .is_ok()
+                && exists.as_bool()
+            {
+                idx
+            } else {
+                0
+            };
+            // SAFETY: `names` is live.
+            let Ok(len) = (unsafe { names.GetStringLength(idx) }) else {
+                continue;
+            };
+            buf.resize(len as usize + 1, 0);
+            // SAFETY: `names` is live and `buf` has room for `len + 1` UTF-16 code units.
+            if unsafe { names.GetString(idx, &mut buf) }.is_ok() {
+                out.push(String::from_utf16_lossy(&buf[..len as usize]));
+            }
+        }
+        out
     }
 
     /// Index of the WWS family called `name` (DirectWrite compares case-insensitively across
@@ -178,12 +221,14 @@ impl Collection {
 
     /// `IDWriteFontFamily::GetFirstMatchingFont` for normal stretch.
     pub fn first_matching(&self, family: u32, weight: u16, slant: Slant) -> Option<Font> {
-        // SAFETY: live interfaces; `family` is below the family count.
+        let clamped_weight = weight.clamp(1, 999);
+        // SAFETY: `self.fonts` is a live COM interface; `GetFontFamily` validates `family`
+        // bounds and returns an error if out of range.
         unsafe {
             let fam = self.fonts.GetFontFamily(family).ok()?;
             let font = fam
                 .GetFirstMatchingFont(
-                    DWRITE_FONT_WEIGHT(i32::from(weight)),
+                    DWRITE_FONT_WEIGHT(i32::from(clamped_weight)),
                     DWRITE_FONT_STRETCH(5),
                     slant.to_dwrite(),
                 )
@@ -193,22 +238,71 @@ impl Collection {
     }
 }
 
-/// # Safety
-/// `font` must be a live interface.
-unsafe fn attrs_of(font: &IDWriteFont) -> FaceAttrs {
-    // SAFETY: caller guarantees `font` is live.
+fn file_key_from_face(face: &IDWriteFontFace) -> Option<(String, u32)> {
+    // SAFETY: live interfaces. `GetFiles` is called first with a null array to get the count,
+    // then with an array of exactly that many slots. The reference key returned by
+    // `GetReferenceKey` stays valid while `file` is alive, which spans its use below, and the
+    // path buffer is sized to the reported length + NUL.
     unsafe {
-        FaceAttrs {
-            weight: u16::try_from(font.GetWeight().0).unwrap_or(400),
-            stretch: u8::try_from(font.GetStretch().0).unwrap_or(5),
-            slant: Slant::from_dwrite(font.GetStyle()),
+        let mut count = 0u32;
+        face.GetFiles(&raw mut count, None).ok()?;
+        if count == 0 {
+            return None;
         }
+        let mut files: Vec<Option<IDWriteFontFile>> = vec![None; count as usize];
+        face.GetFiles(&raw mut count, Some(files.as_mut_ptr()))
+            .ok()?;
+        let file = files.into_iter().next().flatten()?;
+        let mut key: *mut core::ffi::c_void = core::ptr::null_mut();
+        let mut key_size = 0u32;
+        file.GetReferenceKey(&raw mut key, &raw mut key_size).ok()?;
+        let loader = file
+            .GetLoader()
+            .ok()?
+            .cast::<IDWriteLocalFontFileLoader>()
+            .ok()?;
+        let len = loader.GetFilePathLengthFromKey(key, key_size).ok()? as usize;
+        let mut buf = vec![0u16; len + 1];
+        loader.GetFilePathFromKey(key, key_size, &mut buf).ok()?;
+        Some((String::from_utf16_lossy(&buf[..len]), face.GetIndex()))
     }
 }
+
+fn unicode_ranges_from_face(face: &IDWriteFontFace) -> Option<Vec<(u32, u32)>> {
+    let face1 = face.cast::<IDWriteFontFace1>().ok()?;
+    // SAFETY: live interface; first call queries the count (expecting `Ok(())` or
+    // `E_NOT_SUFFICIENT_BUFFER`), the second fills a buffer of that exact size.
+    unsafe {
+        let mut count = 0u32;
+        match face1.GetUnicodeRanges(None, &raw mut count) {
+            Ok(()) => {}
+            Err(e) if e.code() == E_NOT_SUFFICIENT_BUFFER => {}
+            Err(_) => return None,
+        }
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        let mut ranges = vec![DWRITE_UNICODE_RANGE::default(); count as usize];
+        face1
+            .GetUnicodeRanges(Some(&mut ranges), &raw mut count)
+            .ok()?;
+        ranges.truncate(count as usize);
+        let mut out: Vec<(u32, u32)> = ranges.iter().map(|r| (r.first, r.last)).collect();
+        out.sort_unstable();
+        Some(out)
+    }
+}
+
 impl Font {
     pub fn attrs(&self) -> FaceAttrs {
         // SAFETY: `self.font` is live for the lifetime of `self`.
-        unsafe { attrs_of(&self.font) }
+        unsafe {
+            FaceAttrs {
+                weight: u16::try_from(self.font.GetWeight().0).unwrap_or(400),
+                stretch: u8::try_from(self.font.GetStretch().0).unwrap_or(5),
+                slant: Slant::from_dwrite(self.font.GetStyle()),
+            }
+        }
     }
 
     /// `IDWriteFont::HasCharacter`.
@@ -222,53 +316,16 @@ impl Font {
         unsafe { self.font.CreateFontFace() }.ok()
     }
 
-    /// Identity of the underlying file (`path`, face index) when the font is a local file.
-    pub fn file_key(&self) -> Option<(String, u32)> {
+    /// Creates the `IDWriteFontFace` once and returns its local file key `(path, face_index)`
+    /// plus a closure/helper to read its Unicode ranges only on a coverage cache miss.
+    pub fn file_key_and_face(&self) -> Option<(Option<(String, u32)>, IDWriteFontFace)> {
         let face = self.face()?;
-        // SAFETY: live interfaces. `GetFiles` is called first with a null array to get the
-        // count, then with an array of exactly that many slots. The reference key returned by
-        // `GetReferenceKey` stays valid while `file` is alive, which spans its use below, and
-        // the path buffer is sized to the reported length + NUL.
-        unsafe {
-            let mut count = 0u32;
-            face.GetFiles(&raw mut count, None).ok()?;
-            if count == 0 {
-                return None;
-            }
-            let mut files: Vec<Option<IDWriteFontFile>> = vec![None; count as usize];
-            face.GetFiles(&raw mut count, Some(files.as_mut_ptr()))
-                .ok()?;
-            let file = files.into_iter().next().flatten()?;
-            let mut key: *mut core::ffi::c_void = core::ptr::null_mut();
-            let mut key_size = 0u32;
-            file.GetReferenceKey(&raw mut key, &raw mut key_size).ok()?;
-            let loader = file
-                .GetLoader()
-                .ok()?
-                .cast::<IDWriteLocalFontFileLoader>()
-                .ok()?;
-            let len = loader.GetFilePathLengthFromKey(key, key_size).ok()? as usize;
-            let mut buf = vec![0u16; len + 1];
-            loader.GetFilePathFromKey(key, key_size, &mut buf).ok()?;
-            Some((String::from_utf16_lossy(&buf[..len]), face.GetIndex()))
-        }
+        let key = file_key_from_face(&face);
+        Some((key, face))
     }
 
-    /// Unicode ranges mapped by the font's `cmap` (sorted, inclusive).
-    pub fn unicode_ranges(&self) -> Option<Vec<(u32, u32)>> {
-        let face = self.face()?.cast::<IDWriteFontFace1>().ok()?;
-        // SAFETY: live interface; first call only queries the count (it reports
-        // E_NOT_SUFFICIENT_BUFFER, which is expected), the second fills a buffer of that size.
-        unsafe {
-            let mut count = 0u32;
-            let _ = face.GetUnicodeRanges(None, &raw mut count);
-            let mut ranges = vec![DWRITE_UNICODE_RANGE::default(); count as usize];
-            face.GetUnicodeRanges(Some(&mut ranges), &raw mut count)
-                .ok()?;
-            ranges.truncate(count as usize);
-            let mut out: Vec<(u32, u32)> = ranges.iter().map(|r| (r.first, r.last)).collect();
-            out.sort_unstable();
-            Some(out)
-        }
+    /// Reads Unicode ranges from an already-created `IDWriteFontFace`.
+    pub fn unicode_ranges_for_face(face: &IDWriteFontFace) -> Option<Vec<(u32, u32)>> {
+        unicode_ranges_from_face(face)
     }
 }

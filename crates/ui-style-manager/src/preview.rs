@@ -152,31 +152,35 @@ pub fn build_preview_script(draft: &StyleDraft, width: u32, height: u32) -> Scri
 }
 
 fn fill_backdrop(rgba: &mut [u8], width: u32, height: u32, backdrop: PreviewBackdrop) {
+    const LIGHT: [u8; 4] = [54, 54, 58, 255];
+    const DARK: [u8; 4] = [38, 38, 42, 255];
+
     let row_w = width as usize;
-    let row_h = height as usize;
+    let row_bytes = row_w.saturating_mul(4);
+    if row_bytes == 0 {
+        return;
+    }
     match backdrop {
         PreviewBackdrop::Checkerboard => {
-            for y in 0..row_h {
-                for x in 0..row_w {
-                    let light = ((x / 8) + (y / 8)).is_multiple_of(2);
-                    let v = if light { 54u8 } else { 38u8 };
-                    let idx = (y * row_w + x) * 4;
-                    if idx + 3 < rgba.len() {
-                        rgba[idx] = v;
-                        rgba[idx + 1] = v;
-                        rgba[idx + 2] = v.saturating_add(4);
-                        rgba[idx + 3] = 255;
-                    }
+            for (y, row) in rgba
+                .chunks_exact_mut(row_bytes)
+                .take(height as usize)
+                .enumerate()
+            {
+                let y_tile = (y >> 3) & 1;
+                let (pixels, _) = row.as_chunks_mut::<4>();
+                for (tile_x, tile) in pixels.chunks_mut(8).enumerate() {
+                    let px = if ((tile_x & 1) ^ y_tile) == 0 {
+                        LIGHT
+                    } else {
+                        DARK
+                    };
+                    tile.fill(px);
                 }
             }
         }
         PreviewBackdrop::Solid([red, green, blue]) => {
-            for px in rgba.as_chunks_mut::<4>().0 {
-                px[0] = red;
-                px[1] = green;
-                px[2] = blue;
-                px[3] = 255;
-            }
+            rgba.as_chunks_mut::<4>().0.fill([red, green, blue, 255]);
         }
     }
 }

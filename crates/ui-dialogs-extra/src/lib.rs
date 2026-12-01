@@ -6,7 +6,6 @@
 //! - Sort Lines dialog (`edit_ops::SortKey`)
 
 #![forbid(unsafe_code)]
-#![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod attachments;
@@ -79,11 +78,30 @@ mod tests {
     #[test]
     fn attachments_uuencode_attach_extract_delete_roundtrip() {
         for len in [0usize, 1, 2, 3, 4, 61, 128, 255] {
-            let payload: Vec<u8> = (0..len).map(|i| ((i * 37) % 256) as u8).collect();
+            let payload: Vec<u8> = (0..len)
+                .map(|i| u8::try_from((i * 37) % 256).expect("byte"))
+                .collect();
             let lines = ass_uuencode(&payload);
             let decoded = ass_uudecode(&lines).expect("uudecode");
             assert_eq!(decoded, payload);
         }
+
+        // Regression: truncated 1-char trailing group must return an error.
+        assert!(ass_uudecode(&["!".to_owned()]).is_err());
+
+        // Regression: mixed-case `Fontname:` headers must be parsed and extracted.
+        let mixed_script = ass_core::parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n[Fonts]\nFontname: MixedCase.ttf\n!!!!\n",
+        )
+        .value;
+        let mixed_entries = list_attachments(&mixed_script);
+        assert_eq!(mixed_entries.len(), 1);
+        assert_eq!(mixed_entries[0].filename, "MixedCase.ttf");
+        assert_eq!(
+            extract_attachment_bytes(&mixed_script, AttachmentKind::Font, "MixedCase.ttf")
+                .expect("extract mixed"),
+            vec![0, 0, 0]
+        );
 
         let mut script = sample_script();
         let font_bytes = b"OTTO\x00\x01font-data-payload-1234567890";
@@ -141,10 +159,24 @@ mod tests {
         let latin = inspect_charset(b"Caf\xe9");
         assert!(!latin.is_certain);
 
-        // VISCII decoding (RFC 1456): 0xF0 = 'đ', 0xAA = 'ế'
-        let (viscii_text, viscii_err) = decode_with_encoding(&[0xF0, 0xAA], "VISCII");
+        // VISCII decoding (RFC 1456): 0xF0 = 'đ', 0xAA = 'ế', 0xB5 = 'ộ', 0xBE = 'ớ', 0xFF = 'Ữ'
+        let (viscii_text, viscii_err) =
+            decode_with_encoding(&[0xF0, 0xAA, 0xB5, 0xBE, 0xFF], "VISCII");
         assert!(!viscii_err);
-        assert_eq!(viscii_text, "đế");
+        assert_eq!(viscii_text, "đếộớỮ");
+
+        // Regression: preview of >4096-byte multi-byte UTF-8 file must not split a character.
+        let mut big_utf8 = String::new();
+        for _ in 0..300 {
+            big_utf8.push_str("Dialogue: Tiếng Việt rất đẹp\n");
+        }
+        assert!(big_utf8.len() > 4096);
+        let st_big = ChooseEncodingState::from_bytes(
+            PathBuf::from("big.ass"),
+            big_utf8.into_bytes(),
+            "UTF-8",
+        );
+        assert!(!st_big.preview_had_errors);
 
         let mut st = ChooseEncodingState::from_bytes(
             PathBuf::from("episode.ass"),
@@ -242,7 +274,7 @@ mod tests {
         assert_eq!(info.duration_label(), "00:16:41.000");
 
         let mut script = ass_core::parse_ass(
-            "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nYCbCr Matrix: TV.601\nCustomHeader: dropme\n\n[Aegisub Project Garbage]\nLast Style Storage: Default\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\nStyle: Unused,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:10.00,0:00:20.00,Default,,0,0,0,,Hello\nComment: 0,0:00:20.00,0:00:25.00,Default,,0,0,0,,Note\n",
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: 1280\nPlayResY: 720\nYCbCr Matrix: TV.601\nCustomHeader: dropme\n\n[Aegisub Project Garbage]\nLast Style Storage: Default\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\nStyle: Unused,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:10.00,0:00:20.00,Default,,0,0,0,,{\\fad(200,400)}Hello\nComment: 0,0:00:20.00,0:00:25.00,Default,,0,0,0,,Note\n",
         )
         .value;
 
@@ -251,6 +283,12 @@ mod tests {
         assert_eq!(mismatch.script_matrix, script_props::YCbCrMatrix::Tv601);
         let cmd = build_set_ycbcr_command(&script, script_props::YCbCrMatrix::Tv709);
         cmd.apply(&mut script).expect("apply ycbcr");
+        assert!(
+            detect_ycbcr_mismatch(&script, script_props::YCbCrMatrix::Tv709, 1920, 1080).is_none()
+        );
+        // Explicit `YCbCr Matrix: None` opts out (delegated to script_props::check_ycbcr_mismatch).
+        let cmd_none = build_set_ycbcr_command(&script, script_props::YCbCrMatrix::None);
+        cmd_none.apply(&mut script).expect("apply ycbcr none");
         assert!(
             detect_ycbcr_mismatch(&script, script_props::YCbCrMatrix::Tv709, 1920, 1080).is_none()
         );
@@ -278,10 +316,13 @@ mod tests {
         assert_eq!(summary.removed_comments, 1);
         assert_eq!(summary.output_events, 1);
         assert_eq!(summary.output_styles, 1);
-        // 25 -> 50 fps halves timestamps: 10.00s -> 5.00s (500 cs), 20.00s -> 10.00s (1000 cs)
+        // 25 -> 50 fps via frame_tools::transform_framerate_in_place:
+        // Frame 250 Start midpoint at 50 fps = 499 cs, Frame 499 End midpoint at 50 fps = 999 cs,
+        // and inline `\fad(200,400)` is also scaled to `\fad(100,200)`!
         let ev = exported.events().next().expect("ev");
-        assert_eq!(ev.start().as_cs(), 500);
-        assert_eq!(ev.end().as_cs(), 1000);
+        assert_eq!(ev.start().as_cs(), 499);
+        assert_eq!(ev.end().as_cs(), 999);
+        assert_eq!(ev.text(), r"{\fad(100,200)}Hello");
         assert!(
             exported
                 .script_info()
@@ -358,12 +399,18 @@ mod tests {
         let pos_inside = resolve_split_byte_offset(tagged, Some(3));
         assert_eq!(&tagged[..pos_inside], r"{\b1\i1}");
 
-        // 3. No cursor (invoked from grid): nearest word boundary to middle, outside `{...}`
+        // 3. No cursor (invoked from grid): nearest word boundary to visible middle, outside `{...}`
         let grid_line = r"{\an8\pos(960,80)}Một hai ba bốn năm";
         let pos_none = resolve_split_byte_offset(grid_line, None);
         assert!(grid_line.is_char_boundary(pos_none));
         assert!(pos_none >= r"{\an8\pos(960,80)}".len());
         assert!(grid_line[pos_none..].starts_with(' '));
+
+        // Regression: long leading override tag must not skew midpoint to the first word.
+        let long_tag =
+            r"{\an8\pos(960,80)\fad(200,200)\c&H00FFFFFF&\3c&H000000&}one two three four";
+        let pos_long = resolve_split_byte_offset(long_tag, None);
+        assert_eq!(&long_tag[pos_long..], " three four");
     }
 
     #[test]
@@ -390,7 +437,7 @@ mod tests {
                 .is_none()
         );
 
-        // VFR (loaded timecodes) -> CFR 25 fps
+        // VFR (loaded timecodes) -> CFR 25 fps via frame_tools::transform_framerate_in_place
         let tc = keyframes::Timecodes::from_cfr(24, 1).expect("cfr 24");
         let vfr_opts = ExportOptions {
             format: ExportFormat::Ass,
@@ -405,6 +452,7 @@ mod tests {
         };
         let (vfr_out, _) = build_exported_script_with_timecodes(&script, &vfr_opts, Some(&tc));
         let ev0 = vfr_out.events().next().expect("ev0");
-        assert_eq!(ev0.start().as_cs(), 96);
+        // Frame 24 Start midpoint at 25 fps = (920 + 960)/2 = 940 ms = 94 cs
+        assert_eq!(ev0.start().as_cs(), 94);
     }
 }

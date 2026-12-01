@@ -42,6 +42,10 @@ pub fn show_sort_dialog(
     catalog: &Catalog,
 ) -> SortDialogAction {
     let mut action = SortDialogAction::None;
+    let can_sort_selected = selected_count >= 2;
+    if !can_sort_selected {
+        state.selected_only = false;
+    }
 
     ui.label(RichText::new("Sort subtitle lines by:").strong());
     ui.columns(2, |cols| {
@@ -57,11 +61,13 @@ pub fn show_sort_dialog(
     ui.checkbox(&mut state.reverse, "Reverse order (descending)");
     ui.horizontal(|ui| {
         ui.radio_value(&mut state.selected_only, false, "All lines");
-        ui.radio_value(
-            &mut state.selected_only,
-            true,
-            format!("Selected lines only ({selected_count})"),
-        );
+        ui.add_enabled_ui(can_sort_selected, |ui| {
+            ui.radio_value(
+                &mut state.selected_only,
+                true,
+                format!("Selected lines only ({selected_count})"),
+            );
+        });
     });
 
     ui.separator();

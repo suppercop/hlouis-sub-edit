@@ -1,9 +1,10 @@
 //! `hlouis-sub-edit`: the real subtitle editor. Opens a video and an `.ass` file (menus, drag
 //! and drop or `hlouis-sub-edit.exe video.mkv subs.ass`) and edits them with libass-rendered
-//! subtitles on the video, audio playback in sync, waveform/spectrum, grid and edit box.
+//! subtitles on the video, audio playback in sync (with pitch-preserving variable speed and
+//! 10-band graphic EQ), waveform/spectrum, grid and edit box.
 
 use app_core::EditorApp;
-use app_native::{InstantClock, native_editor_with_gpu};
+use app_native::{InstantClock, NativeAudioControl, native_editor_with_gpu_and_control};
 use ass_core::ScriptFile;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,8 +12,14 @@ use std::sync::Arc;
 fn settings_file_path() -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA")
         .or_else(|| std::env::var_os("LOCALAPPDATA"))
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)?;
     Some(base.join("hlouis-sub-edit").join("editor-settings.json"))
+}
+
+fn detect_system_is_dark() -> bool {
+    !matches!(dark_light::detect(), Ok(dark_light::Mode::Light))
 }
 
 fn load_startup_settings(app: &mut EditorApp, path: PathBuf) -> bool {
@@ -31,36 +38,104 @@ fn load_startup_settings(app: &mut EditorApp, path: PathBuf) -> bool {
 
 struct EditorShell {
     app: EditorApp,
+    audio_ctrl: NativeAudioControl,
     clock: InstantClock,
     startup: Vec<PathBuf>,
     startup_done: bool,
     last_titlebar_dark: Option<bool>,
     titlebar_sync_frames: u8,
     last_title: String,
+    last_synced_speed_bits: u64,
+    last_synced_volume_bits: u32,
+    last_synced_eq_enabled: bool,
+    last_synced_eq_bands: [f32; 10],
 }
 
 impl EditorShell {
     fn new(files: Vec<PathBuf>, gpu: Option<egui_wgpu::RenderState>) -> Self {
-        let (mut app, problems) = native_editor_with_gpu(ScriptFile::new_default(), gpu);
-        app.new_script();
+        let (mut app, audio_ctrl, problems) =
+            native_editor_with_gpu_and_control(ScriptFile::new_default(), gpu);
+        app.shell.system_is_dark = detect_system_is_dark();
         app.shell.audio.use_gpu_spectrum = true;
         let first_run =
-            settings_file_path().is_none_or(|path| load_startup_settings(&mut app, path));
+            settings_file_path().is_some_and(|path| load_startup_settings(&mut app, path));
         if first_run {
             app.check_first_run_aegisub_import(None);
         }
         for p in problems {
             app.notify_error(p);
         }
-        let _ = app.check_crash_recovery();
+        let speed = playback::snap_playback_speed(app.shell.settings.playback_speed);
+        let volume = app.shell.audio.volume;
+        let eq_enabled = app.shell.settings.audio_eq_enabled;
+        let eq_bands = app.shell.settings.audio_eq_bands_db;
+        audio_ctrl.set_playback_speed(speed);
+        audio_ctrl.set_volume(volume);
+        audio_ctrl.set_eq(eq_enabled, eq_bands);
         Self {
             app,
+            audio_ctrl,
             clock: InstantClock::default(),
             startup: files,
             startup_done: false,
             last_titlebar_dark: None,
             titlebar_sync_frames: 0,
             last_title: String::new(),
+            last_synced_speed_bits: speed.to_bits(),
+            last_synced_volume_bits: volume.to_bits(),
+            last_synced_eq_enabled: eq_enabled,
+            last_synced_eq_bands: eq_bands,
+        }
+    }
+
+    fn sync_audio_and_playback_speed(&mut self) {
+        let speed = playback::snap_playback_speed(self.app.shell.settings.playback_speed);
+        let speed_bits = speed.to_bits();
+        if speed_bits != self.last_synced_speed_bits {
+            self.last_synced_speed_bits = speed_bits;
+            self.audio_ctrl.set_playback_speed(speed);
+        }
+        // Always ensure PlaybackController matches the active speed (also covers newly attached
+        // videos whose PlaybackController starts at 1.0x).
+        if let Some(pb) = self.app.shell.playback.as_mut()
+            && pb.speed().to_bits() != speed_bits
+        {
+            pb.set_speed_at(speed, &self.clock);
+        }
+
+        let volume = self.app.shell.audio.volume;
+        let volume_bits = volume.to_bits();
+        if volume_bits != self.last_synced_volume_bits {
+            self.last_synced_volume_bits = volume_bits;
+            self.audio_ctrl.set_volume(volume);
+        }
+
+        let eq_enabled = self.app.shell.settings.audio_eq_enabled;
+        let eq_bands = self.app.shell.settings.audio_eq_bands_db;
+        // Bitwise compare (like volume above): exact change detection, NaN-safe.
+        if eq_enabled != self.last_synced_eq_enabled
+            || eq_bands.map(f32::to_bits) != self.last_synced_eq_bands.map(f32::to_bits)
+        {
+            self.last_synced_eq_enabled = eq_enabled;
+            self.last_synced_eq_bands = eq_bands;
+            self.audio_ctrl.set_eq(eq_enabled, eq_bands);
+        }
+    }
+
+    fn capture_viewport_geometry(&mut self, ctx: &egui::Context) {
+        let (inner, outer, maximized) = ctx.input(|i| {
+            let vp = i.viewport();
+            (vp.inner_rect, vp.outer_rect, vp.maximized.unwrap_or(false))
+        });
+        if let Some(rect) = inner {
+            let pos = outer.map(|r| (r.min.x, r.min.y));
+            self.app.capture_window_geometry(
+                rect.width(),
+                rect.height(),
+                pos.map(|(x, _)| x),
+                pos.map(|(_, y)| y),
+                maximized,
+            );
         }
     }
 }
@@ -76,11 +151,17 @@ impl eframe::App for EditorShell {
                         .notify_error(format!("Cannot open {}: {e}", p.display()));
                 }
             }
+            let _ = self.app.check_crash_recovery();
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.app.request_close() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
+        self.sync_audio_and_playback_speed();
         self.app.show(ui, &self.clock);
+        // Re-sync immediately so hotkeys or EQ changes made during `show` apply this frame.
+        self.sync_audio_and_playback_speed();
+        self.capture_viewport_geometry(&ctx);
+
         let now = playback::Clock::now_ns(&self.clock);
         if let Err(e) = self.app.poll_autosave(now) {
             self.app.notify_error(format!("Autosave failed: {e}"));
@@ -111,7 +192,7 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = wgpu_options.wgpu_setup {
         if std::env::var_os("WGPU_BACKEND").is_none() {
-            setup.instance_descriptor.backends = wgpu::Backends::DX12;
+            setup.instance_descriptor.backends = wgpu::Backends::DX12 | wgpu::Backends::GL;
         }
         if std::env::var_os("WGPU_POWER_PREF").is_none() {
             setup.power_preference = wgpu::PowerPreference::LowPower;
@@ -140,35 +221,97 @@ fn is_media(p: &Path) -> bool {
     app_core::transport::is_video_path(p) || app_core::transport::is_audio_path(p)
 }
 
+enum CliAction {
+    Run(Vec<PathBuf>),
+    ExitOk,
+}
+
+fn parse_cli_args() -> anyhow::Result<CliAction> {
+    let mut files = Vec::new();
+    let mut literal_only = false;
+    for raw in std::env::args_os().skip(1) {
+        if !literal_only && let Some(s) = raw.to_str() {
+            if s == "--" {
+                literal_only = true;
+                continue;
+            }
+            if s == "-h" || s == "--help" {
+                println!(
+                    "Usage: hlouis-sub-edit [OPTIONS] [FILES...]\n\n\
+                     Opens any combination of video, audio, and subtitle (.ass/.ssa/.srt) files.\n\n\
+                     Options:\n  \
+                       -h, --help     Print this help message\n  \
+                       -V, --version  Print version information"
+                );
+                return Ok(CliAction::ExitOk);
+            }
+            if s == "-V" || s == "--version" {
+                println!("hlouis-sub-edit {}", env!("CARGO_PKG_VERSION"));
+                return Ok(CliAction::ExitOk);
+            }
+            if s.starts_with('-') && s.len() > 1 {
+                anyhow::bail!("unknown option '{s}' (use --help for usage)");
+            }
+        }
+        files.push(PathBuf::from(raw));
+    }
+    // Media first, subtitles last so the video is already opening when the script loads.
+    files.sort_by_key(|p| u8::from(!is_media(p)));
+    Ok(CliAction::Run(files))
+}
+
 fn main() -> anyhow::Result<()> {
     if media::dispatch_verify_helper()? {
         return Ok(());
     }
+    let files = match parse_cli_args()? {
+        CliAction::Run(f) => f,
+        CliAction::ExitOk => return Ok(()),
+    };
     // Treat an unsupported QoS API as a scheduling hint failure. Startup can continue.
     let _ = media::set_current_process_high_qos();
     let _ = media::set_current_thread_eco_qos(false);
-    // Command line: any mix of video / audio / subtitle paths; media first, subtitles last so the
-    // video is already opening when the script loads.
-    let mut files: Vec<PathBuf> = std::env::args_os()
-        .skip(1)
-        .map(PathBuf::from)
-        .filter(|p| !p.to_string_lossy().starts_with("--"))
-        .collect();
-    files.sort_by_key(|p| u8::from(!is_media(p)));
+
     let app_title = EditorApp::app_display_title();
-    let initial_dark = settings_file_path()
+    let os_is_dark = detect_system_is_dark();
+    let loaded_settings = settings_file_path()
         .filter(|p| p.is_file())
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| settings::AppSettings::load_json_with_report(&s).ok())
-        .is_some_and(|(s, _)| matches!(s.appearance.theme_mode, settings::ThemeMode::Dark));
-    let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+        .map(|(s, _)| s);
+    let initial_dark =
+        loaded_settings
+            .as_ref()
+            .map_or(os_is_dark, |s| match s.appearance.theme_mode {
+                settings::ThemeMode::Dark | settings::ThemeMode::EyeComfortDark => true,
+                settings::ThemeMode::Light | settings::ThemeMode::EyeComfortLight => false,
+                settings::ThemeMode::System => os_is_dark,
+            });
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_min_inner_size([840.0, 520.0])
+        .with_drag_and_drop(true)
+        .with_title(app_title.clone());
+    let mut centered = true;
+    if let Some(s) = &loaded_settings {
+        let u = &s.ui_state;
+        let w = u.window_width.unwrap_or(1400.0).max(840.0);
+        let h = u.window_height.unwrap_or(860.0).max(520.0);
+        viewport = viewport.with_inner_size([w, h]);
+        if let (Some(x), Some(y)) = (u.window_x, u.window_y) {
+            viewport = viewport.with_position([x, y]);
+            centered = false;
+        }
+        viewport = viewport.with_maximized(u.window_maximized);
+    } else {
+        viewport = viewport
             .with_inner_size([1400.0, 860.0])
-            .with_min_inner_size([840.0, 520.0])
-            .with_drag_and_drop(true)
-            .with_maximized(true)
-            .with_title(app_title.clone()),
-        centered: true,
+            .with_maximized(true);
+    }
+
+    let native_options = eframe::NativeOptions {
+        viewport,
+        centered,
         renderer: eframe::Renderer::Wgpu,
         wgpu_options: wgpu_options(),
         ..Default::default()

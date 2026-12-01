@@ -2,36 +2,39 @@
 //! [`visual_tools`], [`playback`], [`theme::Palette`], and [`i18n_catalog`].
 //!
 //! Mirrors Aegisub 3.2.2 / 3.5.1 `src/video_display.cpp` & `src/video_box.cpp`:
-//! - Left column: 8 coloured 16×16 visual tool icons (Standard, Drag, Rotate Z, Rotate X/Y,
-//!   Scale, Rect Clip, Vector Clip, plus `?` Help at the bottom) with pressed frame on selection.
+//! - Left column: 9 coloured 16×16 visual tool icons (Standard, Drag, Rotate Z, Rotate X/Y,
+//!   Scale, Rect Clip, Vector Clip, Perspective, plus `?` Help at the bottom) with pressed frame
+//!   on selection.
 //! - True-colour video frame filling the panel cleanly without oversized black margins.
-//! - Dense seek bar with black keyframe tick marks and a crisp small slider thumb.
+//! - Dense seek bar with keyframe tick marks and a crisp small slider thumb.
 //! - Classic Aegisub playback row: Play, Play line (`[▶]`), Pause/Stop, `AUTO` scroll toggle,
-//!   time/frame box (`0:05:13.897 - 7526`), offset box (`+3607ms; -23ms`), and Zoom combo
-//!   (`37.5%`, `50%`, `75%`, `100%`, `150%`, `200%`).
+//!   time/frame box (`0:05:13.897 - 7526`), offset box (`+3607ms; -23ms`), optional playback-speed
+//!   badge when `speed != 1.0`, and Zoom combo (`Fit`, `12.5%`..`400%`).
 
 #![forbid(unsafe_code)]
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use egui::{
-    Color32, ColorImage, FontId, Pos2, Rect, RichText, Sense, Stroke, TextureHandle, TextureId,
-    TextureOptions, Ui, Vec2,
+    Color32, ColorImage, FontId, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, TextureHandle,
+    TextureId, TextureOptions, Ui, Vec2,
 };
 use i18n_catalog::Catalog;
 use playback::{Clock, PlaybackController};
 use std::fmt::Write as _;
-use theme::Palette;
+use theme::{Palette, Rgba8};
 use ui_theme::icon_atlas::{IconAtlasBuilder, slot_uv};
 use ui_theme::{rgba, snap_px};
 pub use video_geometry::AspectRatioMode;
-use video_geometry::VideoDisplayState;
+use video_geometry::{Rotation, VideoDisplayState};
 pub mod overlay;
 
 pub use overlay::{
     OverlayMoveTarget, VisualOverlayEvent, VisualOverlayState, drag_vector_clip_vertex_step,
 };
 pub use visual_tools::vector_clip::{VectorClipMode, VectorClipPath};
+
+const ZOOM_PRESETS_TENTHS: &[u16] = &[125, 250, 375, 500, 750, 1000, 1500, 2000, 3000, 4000];
 
 /// Active visual typesetting tool (matches Aegisub's left video toolbar).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -130,19 +133,16 @@ pub struct VideoPanelState {
     pub vclip_path: VectorClipPath,
     pub rect_clip: [f64; 4],
     pub drag_pos: [f64; 2],
-    pub rotate_z_deg: f64,
-    pub rotate_xy_deg: [f64; 2],
-    pub scale_pct: [f64; 2],
     pub perspective_quad: [[f64; 2]; 4],
     pub perspective_ref_half: [f64; 2],
     pub dragging_vertex: Option<usize>,
     pub show_overscan: bool,
     pub auto_scroll_video: bool,
     pub show_visual_help: bool,
-    /// When `true`, scales video proportionally to fill the panel canvas; when `false`, uses
-    /// [`Self::zoom_tenths`] directly.
+    /// When `ZoomMode::Fit`, scales video proportionally to fill the panel canvas; when
+    /// `ZoomMode::Fixed`, uses [`Self::zoom_tenths`] directly.
     pub zoom_mode: ZoomMode,
-    /// Zoom percentage × 10 (e.g. `375` = `37.5%`, `500` = `50%`, `1000` = `100%`).
+    /// Zoom percentage × 10 (e.g. `125` = `12.5%`, `375` = `37.5%`, `500` = `50%`, `1000` = `100%`).
     pub zoom_tenths: u16,
     /// Preview is displaying an approximate frame while its source is being indexed or sought.
     pub frame_accuracy: FrameAccuracy,
@@ -159,14 +159,16 @@ pub struct VideoPanelState {
     texture: Option<TextureHandle>,
     uploaded_key: Option<(u32, u64)>,
     texture_uploads: u64,
-    // Reusable scratch buffer for drawing 500+ vector clip segments without allocating.
     // Cached 13-slot icon atlas (0 per-frame allocations / tessellation).
     icon_atlas: Option<TextureHandle>,
-    icon_atlas_key: Option<(u32, bool)>,
-    poly_scratch: Vec<Pos2>,
+    icon_atlas_key: Option<(u32, Rgba8, Rgba8, Rgba8)>,
     frame_time_buf: String,
     offset_buf: String,
+    speed_buf: String,
+    speed_tip_buf: String,
     last_readout_key: Option<(i64, u32, i64, i64, bool)>,
+    /// Playback speed multiplier synced from settings (`1.0` = normal speed, badge hidden).
+    pub playback_speed: f64,
 }
 
 impl Default for VideoPanelState {
@@ -196,9 +198,6 @@ impl VideoPanelState {
             vclip_path: VectorClipPath::default(),
             rect_clip: [160.0, 120.0, 1760.0, 960.0],
             drag_pos: [960.0, 540.0],
-            rotate_z_deg: 0.0,
-            rotate_xy_deg: [0.0, 0.0],
-            scale_pct: [100.0, 100.0],
             perspective_quad: [
                 [
                     f64::from(video_w.max(1)) * 0.35,
@@ -239,10 +238,12 @@ impl VideoPanelState {
             texture_uploads: 0,
             icon_atlas: None,
             icon_atlas_key: None,
-            poly_scratch: Vec::with_capacity(1024),
             frame_time_buf: String::with_capacity(32),
             offset_buf: String::with_capacity(32),
+            speed_buf: String::with_capacity(12),
+            speed_tip_buf: String::with_capacity(32),
             last_readout_key: None,
+            playback_speed: 1.0,
         }
     }
 
@@ -252,10 +253,11 @@ impl VideoPanelState {
         let (n, d) = if num == 0 || den == 0 {
             (1.0, 1.0)
         } else {
-            (num as f32, den as f32)
+            (f64::from(num), f64::from(den))
         };
+        self.display = self.display.with_sar(n, d);
         self.display_aspect =
-            (self.display.video_w.max(1.0) as f32 * n) / (self.display.video_h.max(1.0) as f32 * d);
+            ((self.display.video_w.max(1.0) * n) / (self.display.video_h.max(1.0) * d)) as f32;
     }
 
     #[inline]
@@ -298,38 +300,20 @@ const SLOT_PAUSE: usize = 10;
 const SLOT_AUTO_ON: usize = 11;
 const SLOT_AUTO_OFF: usize = 12;
 
-fn is_light_palette(pal: &Palette) -> bool {
-    u16::from(pal.grid_bg.r) + u16::from(pal.grid_bg.g) + u16::from(pal.grid_bg.b) > 384
+#[inline]
+pub(crate) fn with_alpha(c: Color32, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
 
-fn paint_visual_tool_icons(atlas: &mut IconAtlasBuilder, is_light: bool) {
-    let blue = if is_light {
-        Color32::from_rgb(38, 114, 206)
-    } else {
-        Color32::from_rgb(104, 168, 236)
-    };
-    let blue_soft = Color32::from_rgba_unmultiplied(blue.r(), blue.g(), blue.b(), 72);
-    let red = if is_light {
-        Color32::from_rgb(206, 68, 68)
-    } else {
-        Color32::from_rgb(228, 112, 112)
-    };
-    let green = if is_light {
-        Color32::from_rgb(42, 156, 88)
-    } else {
-        Color32::from_rgb(98, 196, 134)
-    };
-    let amber = if is_light {
-        Color32::from_rgb(206, 132, 32)
-    } else {
-        Color32::from_rgb(228, 168, 78)
-    };
-    let purple = if is_light {
-        Color32::from_rgb(138, 76, 194)
-    } else {
-        Color32::from_rgb(176, 130, 224)
-    };
-    let purple_soft = Color32::from_rgba_unmultiplied(purple.r(), purple.g(), purple.b(), 64);
+fn paint_visual_tool_icons(atlas: &mut IconAtlasBuilder, pal: &Palette) {
+    let blue = rgba(pal.focus_ring);
+    let blue_soft = with_alpha(blue, 72);
+    let red = rgba(pal.error);
+    let green = rgba(pal.grid_cps_ok);
+    let amber = rgba(pal.warning);
+    let purple = rgba(pal.audio_keyframe);
+    let purple_soft = with_alpha(purple, 64);
+    let inverse = rgba(pal.text_inverse);
 
     // 0: Standard pointer (Cross)
     {
@@ -396,34 +380,17 @@ fn paint_visual_tool_icons(atlas: &mut IconAtlasBuilder, is_light: bool) {
     {
         let mut s = atlas.slot(7);
         s.fill_circle(8.0, 8.0, 6.4, blue);
-        let white = Color32::WHITE;
-        s.arc(8.0, 6.1, 2.2, 2.0, -2.7, 0.9, 1.6, white);
-        s.line(9.2, 7.6, 8.0, 9.2, 1.6, white);
-        s.fill_circle(8.0, 11.7, 1.1, white);
+        s.arc(8.0, 6.1, 2.2, 2.0, -2.7, 0.9, 1.6, inverse);
+        s.line(9.2, 7.6, 8.0, 9.2, 1.6, inverse);
+        s.fill_circle(8.0, 11.7, 1.1, inverse);
     }
 }
 
-fn paint_playback_icons(atlas: &mut IconAtlasBuilder, is_light: bool) {
-    let fg = if is_light {
-        Color32::from_rgb(38, 42, 50)
-    } else {
-        Color32::from_rgb(218, 224, 232)
-    };
-    let muted = if is_light {
-        Color32::from_rgb(112, 118, 128)
-    } else {
-        Color32::from_rgb(142, 148, 160)
-    };
-    let red = if is_light {
-        Color32::from_rgb(196, 56, 56)
-    } else {
-        Color32::from_rgb(226, 108, 108)
-    };
-    let blue = if is_light {
-        Color32::from_rgb(38, 114, 206)
-    } else {
-        Color32::from_rgb(104, 168, 236)
-    };
+fn paint_playback_icons(atlas: &mut IconAtlasBuilder, pal: &Palette) {
+    let fg = rgba(pal.text_primary);
+    let muted = rgba(pal.text_disabled);
+    let red = rgba(pal.error);
+    let blue = rgba(pal.focus_ring);
 
     // 8: Play
     {
@@ -460,9 +427,14 @@ fn ensure_visual_icon_atlas(
     ctx: &egui::Context,
     state: &mut VideoPanelState,
     ppp: f32,
-    is_light: bool,
+    pal: &Palette,
 ) -> TextureId {
-    let key = (ppp.to_bits(), is_light);
+    let key = (
+        ppp.to_bits(),
+        pal.toolbar_bg,
+        pal.text_primary,
+        pal.focus_ring,
+    );
     if state.icon_atlas_key == Some(key)
         && let Some(ref tex) = state.icon_atlas
     {
@@ -472,8 +444,8 @@ fn ensure_visual_icon_atlas(
     #[allow(clippy::cast_sign_loss)]
     let slot_px = (16.0 * ppp.max(1.0)).round().clamp(16.0, 48.0) as usize;
     let mut atlas = IconAtlasBuilder::new(VISUAL_ICON_SLOTS, slot_px);
-    paint_visual_tool_icons(&mut atlas, is_light);
-    paint_playback_icons(&mut atlas, is_light);
+    paint_visual_tool_icons(&mut atlas, pal);
+    paint_playback_icons(&mut atlas, pal);
 
     let img = atlas.into_color_image();
     if let Some(ref mut tex) = state.icon_atlas {
@@ -500,13 +472,8 @@ fn visual_atlas_button(
 ) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
     let p = ui.painter();
-    let is_light = is_light_palette(pal);
     let bg = if selected {
-        if is_light {
-            Color32::from_rgb(206, 228, 250)
-        } else {
-            rgba(pal.selection_bg)
-        }
+        rgba(pal.selection_bg)
     } else if resp.hovered() {
         rgba(pal.hover)
     } else {
@@ -553,12 +520,7 @@ fn playback_atlas_button(
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(19.0, 18.0), Sense::click());
     let p = ui.painter();
     if active {
-        let tint = if is_light_palette(pal) {
-            Color32::from_rgb(208, 228, 248)
-        } else {
-            rgba(pal.selection_bg)
-        };
-        p.rect_filled(rect, 2.0, tint);
+        p.rect_filled(rect, 2.0, rgba(pal.selection_bg));
         p.rect_stroke(
             rect,
             2.0,
@@ -582,8 +544,56 @@ fn playback_atlas_button(
     resp.on_hover_text(tooltip).clicked()
 }
 
-/// Paints the active visual tool overlay onto `painter` inside `video_rect` (0 allocations in
-/// steady state; `< 0.3 ms` even for a 500-point vector clip).
+/// Paints the video texture into `video_rect`, applying rotation and horizontal/vertical flip
+/// when active on `display`.
+fn paint_video_texture(
+    painter: &egui::Painter,
+    id: TextureId,
+    video_rect: Rect,
+    display: &VideoDisplayState,
+) {
+    if matches!(display.rotation, Rotation::Deg0) && !display.flip_h && !display.flip_v {
+        painter.image(
+            id,
+            video_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+        return;
+    }
+
+    // Screen corners [TL, TR, BR, BL] -> normalized screen UVs.
+    let screen_corners = [
+        (video_rect.left_top(), 0.0_f32, 0.0_f32),
+        (video_rect.right_top(), 1.0_f32, 0.0_f32),
+        (video_rect.right_bottom(), 1.0_f32, 1.0_f32),
+        (video_rect.left_bottom(), 0.0_f32, 1.0_f32),
+    ];
+    let mut mesh = Mesh::with_texture(id);
+    for (pos, mut u, mut v) in screen_corners {
+        if display.flip_h {
+            u = 1.0 - u;
+        }
+        if display.flip_v {
+            v = 1.0 - v;
+        }
+        let (vu, vv) = match display.rotation {
+            Rotation::Deg0 => (u, v),
+            Rotation::Deg90 => (v, 1.0 - u),
+            Rotation::Deg180 => (1.0 - u, 1.0 - v),
+            Rotation::Deg270 => (1.0 - v, u),
+        };
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos,
+            uv: Pos2::new(vu, vv),
+            color: Color32::WHITE,
+        });
+    }
+    mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Paints the active visual tool overlay onto `painter` inside `video_rect`.
 pub fn paint_visual_overlay(
     painter: &egui::Painter,
     video_rect: Rect,
@@ -598,6 +608,7 @@ pub fn paint_visual_overlay(
 
 fn zoom_label_static(tenths: u16) -> Option<&'static str> {
     match tenths {
+        125 => Some("12.5%"),
         250 => Some("25%"),
         375 => Some("37.5%"),
         500 => Some("50%"),
@@ -605,6 +616,8 @@ fn zoom_label_static(tenths: u16) -> Option<&'static str> {
         1000 => Some("100%"),
         1500 => Some("150%"),
         2000 => Some("200%"),
+        3000 => Some("300%"),
+        4000 => Some("400%"),
         _ => None,
     }
 }
@@ -620,13 +633,55 @@ fn format_zoom_tenths(tenths: u16) -> std::borrow::Cow<'static, str> {
     }
 }
 
+/// Formats a playback speed multiplier cleanly without unnecessary trailing zeros (e.g. `1.5` ->
+/// `"1.5x"`, `0.75` -> `"0.75x"`, `2.0` -> `"2x"`). Returns `false` when speed is invalid or
+/// effectively `1.0`.
+#[must_use]
+pub fn format_playback_speed_into(speed: f64, buf: &mut String) -> bool {
+    buf.clear();
+    if !speed.is_finite() || speed <= 0.0 || (speed - 1.0).abs() <= 1e-3 {
+        return false;
+    }
+    let hundredths = (speed * 100.0).round() as i64;
+    if hundredths <= 0 || hundredths == 100 {
+        return false;
+    }
+    let whole = hundredths / 100;
+    let frac = (hundredths % 100).unsigned_abs();
+    if frac == 0 {
+        let _ = write!(buf, "{whole}x");
+    } else if frac.is_multiple_of(10) {
+        let _ = write!(buf, "{whole}.{}x", frac / 10);
+    } else {
+        let _ = write!(buf, "{whole}.{frac:02}x");
+    }
+    true
+}
+
+fn step_zoom_preset(current: u16, zoom_in: bool) -> u16 {
+    if zoom_in {
+        ZOOM_PRESETS_TENTHS
+            .iter()
+            .copied()
+            .find(|&z| z > current)
+            .unwrap_or(*ZOOM_PRESETS_TENTHS.last().unwrap_or(&4000))
+    } else {
+        ZOOM_PRESETS_TENTHS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&z| z < current)
+            .unwrap_or(ZOOM_PRESETS_TENTHS[0])
+    }
+}
+
 /// Renders the complete Aegisub 3.5.1 video panel:
-/// - 8 coloured visual tool icons on the left (7 tools + `?` help) with pressed frame
-/// - Full-fill true-colour video canvas (minimal letterboxing)
-/// - Dense seek bar with black keyframe tick marks and crisp small slider thumb
+/// - 9 visual tool icons on the left (8 tools + `?` help) with pressed frame
+/// - Full-fill true-colour video canvas (minimal letterboxing, rotation/flip aware)
+/// - Dense seek bar with keyframe tick marks and crisp small slider thumb
 /// - Classic Aegisub playback row: Play, Play line (`[▶]`), Pause/Stop, `AUTO`, time-frame box,
-///   offset box, and Zoom combo.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+///   offset box, optional playback-speed indicator when `speed != 1.0`, and Zoom combo.
+#[allow(clippy::too_many_lines)]
 pub fn show_video_panel(
     ui: &mut Ui,
     state: &mut VideoPanelState,
@@ -654,30 +709,57 @@ pub fn show_video_panel(
     let canvas_h = (ui.available_height() - bottom_bars_h).max(72.0);
     let canvas_w = (ui.available_width() - 28.0).max(120.0);
 
-    let is_light = is_light_palette(palette);
-    let atlas_id = ensure_visual_icon_atlas(ui.ctx(), state, ppp, is_light);
+    let atlas_id = ensure_visual_icon_atlas(ui.ctx(), state, ppp, palette);
 
     ui.horizontal(|ui| {
-        // Left vertical visual tool toolbar: 8 cached duotone entries (7 tools + `?` help).
+        // Left vertical visual tool toolbar: 8 tools + `?` help.
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            for (slot, tool, tip) in [
-                (0usize, ActiveVisualTool::Cross, "Standard mode"),
-                (1, ActiveVisualTool::Drag, "Drag subtitles (\\pos)"),
-                (2, ActiveVisualTool::RotateZ, "Rotate on Z axis (\\frz)"),
+            for (slot, tool, key, fallback) in [
+                (
+                    0usize,
+                    ActiveVisualTool::Cross,
+                    "tb-vis-standard",
+                    "Standard mode",
+                ),
+                (
+                    1,
+                    ActiveVisualTool::Drag,
+                    "tb-vis-drag",
+                    "Drag subtitles (\\pos)",
+                ),
+                (
+                    2,
+                    ActiveVisualTool::RotateZ,
+                    "tb-vis-rotate-z",
+                    "Rotate on Z axis (\\frz)",
+                ),
                 (
                     3,
                     ActiveVisualTool::RotateXY,
+                    "tb-vis-rotate-xy",
                     "Rotate on X/Y axes (\\frx/\\fry)",
                 ),
                 (
                     4,
                     ActiveVisualTool::Scale,
+                    "tb-vis-scale",
                     "Scale subtitles (\\fscx/\\fscy)",
                 ),
-                (5, ActiveVisualTool::RectClip, "Rectangular clip (\\clip)"),
-                (6, ActiveVisualTool::VectorClip, "Vector clip (\\clip)"),
+                (
+                    5,
+                    ActiveVisualTool::RectClip,
+                    "tb-vis-clip",
+                    "Rectangular clip (\\clip)",
+                ),
+                (
+                    6,
+                    ActiveVisualTool::VectorClip,
+                    "tb-vis-vector-clip",
+                    "Vector clip (\\clip)",
+                ),
             ] {
+                let tip = catalog.get(key).unwrap_or(fallback);
                 if visual_atlas_button(
                     ui,
                     atlas_id,
@@ -695,21 +777,28 @@ pub fn show_video_panel(
                 let (pr, presp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
                 let pp = ui.painter();
                 let bg = if active {
-                    rgba(palette.grid_active_bg)
+                    rgba(palette.selection_bg)
                 } else if presp.hovered() {
-                    rgba(palette.grid_selected_bg)
+                    rgba(palette.hover)
                 } else {
                     rgba(palette.toolbar_bg)
                 };
-                pp.rect_filled(pr, 2.0, bg);
-                pp.rect_stroke(
-                    pr,
-                    2.0,
-                    Stroke::new(1.0, rgba(palette.border)),
-                    egui::StrokeKind::Inside,
-                );
+                pp.rect_filled(pr, 2.5, bg);
+                if active || presp.hovered() {
+                    let bd_col = if active {
+                        rgba(palette.focus_ring)
+                    } else {
+                        rgba(palette.border)
+                    };
+                    pp.rect_stroke(
+                        pr,
+                        2.5,
+                        Stroke::new(if active { 1.3 } else { 1.0 }, bd_col),
+                        egui::StrokeKind::Inside,
+                    );
+                }
                 let fg = if active {
-                    Color32::WHITE
+                    rgba(palette.selection_text)
                 } else {
                     rgba(palette.text_primary)
                 };
@@ -749,7 +838,16 @@ pub fn show_video_panel(
             ui.allocate_exact_size(Vec2::new(canvas_w, canvas_h), Sense::click_and_drag());
         let vw = state.display.video_w.max(1.0) as f32;
         let vh = state.display.video_h.max(1.0) as f32;
-        let video_aspect = if state.display_aspect.is_finite() && state.display_aspect > 0.0 {
+        let video_aspect = if state.display.aspect_mode != AspectRatioMode::Default
+            || state.display.rotation != Rotation::Deg0
+        {
+            let eff = state.display.effective_aspect() as f32;
+            if eff.is_finite() && eff > 0.0 {
+                eff
+            } else {
+                vw / vh
+            }
+        } else if state.display_aspect.is_finite() && state.display_aspect > 0.0 {
             state.display_aspect
         } else {
             vw / vh
@@ -762,12 +860,41 @@ pub fn show_video_panel(
                 (rect.width(), rect.width() / video_aspect)
             }
         } else {
-            let scale = (f32::from(state.zoom_tenths.max(250)) / 1000.0).max(0.25);
-            (vh * scale * video_aspect, vh * scale)
+            let scale = (f32::from(state.zoom_tenths.max(125)) / 1000.0).max(0.125);
+            let base_h = match state.display.rotation {
+                Rotation::Deg0 | Rotation::Deg180 => vh,
+                Rotation::Deg90 | Rotation::Deg270 => vw,
+            };
+            (base_h * scale * video_aspect, base_h * scale)
         };
         let video_rect = Rect::from_center_size(rect.center(), Vec2::new(draw_w, draw_h));
         state.last_canvas_rect = rect;
         state.last_video_rect = video_rect;
+
+        // Mouse wheel on hovered video canvas: Ctrl+wheel zooms, plain wheel steps frames.
+        if resp.hovered() {
+            let (scroll_y, ctrl) = ui.ctx().input(|i| {
+                (
+                    i.smooth_scroll_delta.y,
+                    i.modifiers.ctrl || i.modifiers.command,
+                )
+            });
+            if scroll_y.abs() > 0.5 {
+                if ctrl {
+                    state.zoom_tenths = step_zoom_preset(state.zoom_tenths, scroll_y > 0.0);
+                    state.zoom_mode = ZoomMode::Fixed;
+                } else if total > 1 {
+                    let delta = if scroll_y > 0.0 { -1i32 } else { 1i32 };
+                    let target = if delta < 0 {
+                        frame.saturating_sub(delta.unsigned_abs())
+                    } else {
+                        frame.saturating_add(delta.unsigned_abs()).min(total - 1)
+                    };
+                    pb.scrub_to_frame(target);
+                    action = Some(VideoPanelAction::StepFrame(delta));
+                }
+            }
+        }
 
         // Upload RGBA frame texture ONLY when `(frame, revision)` changes.
         let rev = supplier.frame_revision(frame);
@@ -795,14 +922,9 @@ pub fn show_video_panel(
         }
 
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, Color32::from_rgb(18, 20, 26));
+        painter.rect_filled(rect, 0.0, rgba(palette.audio_bg));
         if let Some(id) = native.or_else(|| state.texture.as_ref().map(egui::TextureHandle::id)) {
-            painter.image(
-                id,
-                video_rect,
-                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                Color32::WHITE,
-            );
+            paint_video_texture(&painter, id, video_rect, &state.display);
         }
 
         if let Some(ov_act) = overlay::handle_video_canvas_interaction(ui, &resp, video_rect, state)
@@ -814,9 +936,9 @@ pub fn show_video_panel(
     });
 
     // Sub-toolbar for Drag / RectClip / VectorClip modes.
-    overlay::show_tool_sub_toolbar(ui, state);
+    overlay::show_tool_sub_toolbar(ui, state, catalog);
 
-    // Row 1 below video: light track + dense black keyframe ticks + dark grey vertical handle.
+    // Row 1 below video: seek track + keyframe ticks + vertical handle thumb.
     let seek_w = (ui.available_width() - 4.0).max(80.0);
     let (seek_rect, seek_resp) =
         ui.allocate_exact_size(Vec2::new(seek_w, 16.0), Sense::click_and_drag());
@@ -825,12 +947,7 @@ pub fn show_video_panel(
         Pos2::new(seek_rect.left() + 2.0, seek_rect.center().y - 3.5),
         Pos2::new(seek_rect.right() - 2.0, seek_rect.center().y + 3.5),
     );
-    let track_fill = if is_light {
-        Color32::from_rgb(242, 242, 244)
-    } else {
-        rgba(palette.grid_bg)
-    };
-    sp.rect_filled(track_rect, 0.5, track_fill);
+    sp.rect_filled(track_rect, 0.5, rgba(palette.grid_bg));
     sp.rect_stroke(
         track_rect,
         0.5,
@@ -838,14 +955,11 @@ pub fn show_video_panel(
         egui::StrokeKind::Inside,
     );
 
-    // Draw purple keyframe tick marks across the seek track (external loaded keyframes take
+    // Draw keyframe tick marks across the seek track (external loaded keyframes take
     // precedence via `pb.keyframes()`, falling back to `supplier.keyframes()`).
     let max_f = total.saturating_sub(1).max(1);
-    let tick_col = if is_light {
-        Color32::from_rgb(176, 48, 214)
-    } else {
-        Color32::from_rgb(208, 108, 245)
-    };
+    let tick_col = rgba(palette.audio_keyframe);
+    let tick_stroke = Stroke::new(1.0 / ppp.max(0.5), tick_col);
     let pb_kfs = pb.keyframes();
     let kfs_slice: Option<&[u32]> = if pb_kfs.is_empty() {
         supplier.keyframes()
@@ -863,7 +977,7 @@ pub fn show_video_panel(
                         Pos2::new(tx, track_rect.top() + 1.0),
                         Pos2::new(tx, track_rect.bottom() - 1.0),
                     ],
-                    Stroke::new(1.0 / ppp.max(0.5), tick_col),
+                    tick_stroke,
                 );
             }
         }
@@ -879,35 +993,25 @@ pub fn show_video_panel(
                         Pos2::new(tx, track_rect.top() + 1.0),
                         Pos2::new(tx, track_rect.bottom() - 1.0),
                     ],
-                    Stroke::new(1.0 / ppp.max(0.5), tick_col),
+                    tick_stroke,
                 );
             }
             kf_f = kf_f.saturating_add(kf_stride);
         }
     }
 
-    // Small dark grey vertical handle thumb (matching Aegisub).
+    // Small vertical handle thumb (matching Aegisub).
     let cur_frac = (frame as f32 / max_f as f32).clamp(0.0, 1.0);
     let thumb_x = snap_px(track_rect.left() + cur_frac * track_rect.width(), ppp);
     let thumb_r = Rect::from_center_size(
         Pos2::new(thumb_x, seek_rect.center().y),
         Vec2::new(6.0, 14.0),
     );
-    let thumb_fill = if is_light {
-        Color32::from_rgb(86, 90, 98)
-    } else {
-        Color32::from_rgb(138, 144, 156)
-    };
-    let thumb_bd = if is_light {
-        Color32::from_rgb(44, 48, 54)
-    } else {
-        Color32::from_rgb(76, 82, 92)
-    };
-    sp.rect_filled(thumb_r, 1.0, thumb_fill);
+    sp.rect_filled(thumb_r, 1.0, rgba(palette.text_secondary));
     sp.rect_stroke(
         thumb_r,
         1.0,
-        Stroke::new(1.0, thumb_bd),
+        Stroke::new(1.0, rgba(palette.text_primary)),
         egui::StrokeKind::Inside,
     );
     if (seek_resp.clicked() || seek_resp.dragged())
@@ -921,7 +1025,7 @@ pub fn show_video_panel(
     }
 
     // Row 2 below seek bar (Aegisub exact order):
-    // Plain Play | Play line | Pause icons | AUTO icon toggle | stretched time & offset | zoom.
+    // Play | Play line | Pause | AUTO | stretched time & offset | optional speed badge | zoom.
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
 
@@ -971,9 +1075,12 @@ pub fn show_video_panel(
             state.auto_scroll_video = !state.auto_scroll_video;
         }
 
-        // Time box and offset box stretch to share the remaining row width; zoom stays at right.
+        let show_speed = format_playback_speed_into(state.playback_speed, &mut state.speed_buf);
+        let speed_w = if show_speed { 38.0 } else { 0.0 };
+
+        // Time box and offset box stretch to share the remaining row width; speed & zoom stay at right.
         let zoom_w = 58.0;
-        let boxes_w = (ui.available_width() - zoom_w - 14.0).max(96.0);
+        let boxes_w = (ui.available_width() - zoom_w - speed_w - 14.0).max(96.0);
         let time_w = (boxes_w * 0.52).max(48.0);
         let offset_w = (boxes_w - time_w).max(48.0);
 
@@ -1047,6 +1154,39 @@ pub fn show_video_panel(
         )
         .on_hover_text("Offset from active line start / end");
 
+        if show_speed {
+            let (badge_rect, badge_resp) =
+                ui.allocate_exact_size(Vec2::new(speed_w - 2.0, 18.0), Sense::hover());
+            let bp = ui.painter();
+            let warn = rgba(palette.warning);
+            bp.rect_filled(badge_rect, 2.5, with_alpha(warn, 36));
+            bp.rect_stroke(
+                badge_rect,
+                2.5,
+                Stroke::new(1.0, warn),
+                egui::StrokeKind::Inside,
+            );
+            bp.text(
+                badge_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                &state.speed_buf,
+                FontId::proportional(10.5),
+                rgba(palette.text_primary),
+            );
+            if badge_resp.hovered() {
+                let speed_num = state.speed_buf.trim_end_matches('x');
+                if !catalog.format_into(
+                    "status-playback-speed",
+                    &[("speed", speed_num)],
+                    &mut state.speed_tip_buf,
+                ) {
+                    state.speed_tip_buf.clear();
+                    let _ = write!(state.speed_tip_buf, "Playback speed: {}", state.speed_buf);
+                }
+                let _ = badge_resp.on_hover_text(state.speed_tip_buf.as_str());
+            }
+        }
+
         let zoom_text = if state.zoom_mode == ZoomMode::Fit {
             std::borrow::Cow::Borrowed("Fit")
         } else {
@@ -1062,7 +1202,7 @@ pub fn show_video_panel(
                 {
                     state.zoom_mode = ZoomMode::Fit;
                 }
-                for z in [250u16, 375, 500, 750, 1000, 1500, 2000] {
+                for &z in ZOOM_PRESETS_TENTHS {
                     if ui
                         .selectable_label(
                             state.zoom_mode == ZoomMode::Fixed && state.zoom_tenths == z,
@@ -1124,12 +1264,12 @@ fn parse_hms_ms(s: &str) -> Option<i64> {
     let h: i64 = parts.next()?.trim().parse().ok()?;
     let m: i64 = parts.next()?.trim().parse().ok()?;
     let sec_part = parts.next()?.trim();
-    if parts.next().is_some() {
+    if parts.next().is_some() || h < 0 || !(0..60).contains(&m) {
         return None;
     }
     let (sec_str, frac_str) = sec_part.split_once('.').unwrap_or((sec_part, "0"));
     let sec: i64 = sec_str.parse().ok()?;
-    if !frac_str.is_ascii() {
+    if !(0..60).contains(&sec) || !frac_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let frac_ms: i64 = match frac_str.len() {
@@ -1153,6 +1293,7 @@ mod tests {
     use keyframes::Timecodes;
     use playback::PlaybackConfig;
     use theme::ThemeSpec;
+    use visual_tools::Vec2 as V2;
 
     struct DummySupplier {
         rgba: Vec<u8>,
@@ -1218,7 +1359,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_video_seek_input_handles_tilde_non_ascii_and_overflow() {
+    fn parse_video_seek_input_handles_tilde_non_ascii_negative_and_overflow() {
         let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
         let pb = PlaybackController::new(tc, 240, vec![0], PlaybackConfig::default());
         assert_eq!(
@@ -1227,9 +1368,135 @@ mod tests {
         );
         assert_eq!(parse_video_seek_input("0:00:01.éé", 0, &pb, 240), None);
         assert_eq!(parse_video_seek_input("0:00:01.aé", 0, &pb, 240), None);
+        assert_eq!(parse_video_seek_input("-1:00:00.000", 0, &pb, 240), None);
+        assert_eq!(parse_video_seek_input("0:-5:00.000", 0, &pb, 240), None);
+        assert_eq!(parse_video_seek_input("0:00:01.-5", 0, &pb, 240), None);
+        assert_eq!(parse_video_seek_input("0:65:00.000", 0, &pb, 240), None);
         assert_eq!(
             parse_video_seek_input("9999999999999999:00:00.000", 0, &pb, 240),
             None
         );
+    }
+
+    #[test]
+    fn rotated_and_flipped_overlay_coords_roundtrip_and_drag() {
+        let mut state = VideoPanelState::new(1920, 1080);
+        let vr = Rect::from_min_size(Pos2::new(40.0, 20.0), Vec2::new(360.0, 640.0));
+        for rot in [
+            Rotation::Deg0,
+            Rotation::Deg90,
+            Rotation::Deg180,
+            Rotation::Deg270,
+        ] {
+            for flip_h in [false, true] {
+                for flip_v in [false, true] {
+                    state.display.rotation = rot;
+                    state.display.flip_h = flip_h;
+                    state.display.flip_v = flip_v;
+                    let scr = state.overlay.script_to_screen_transformed(
+                        &state.display,
+                        vr,
+                        480.0,
+                        270.0,
+                    );
+                    let back = state
+                        .overlay
+                        .screen_to_script_transformed(&state.display, vr, scr);
+                    assert!(
+                        (back.x - 480.0).abs() < 1e-3 && (back.y - 270.0).abs() < 1e-3,
+                        "roundtrip failed for {rot:?} fh={flip_h} fv={flip_v}: {back:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vector_clip_coord_scale_maps_drag_and_paint_accurately() {
+        let mut state = VideoPanelState::new(1920, 1080);
+        state.active_tool = ActiveVisualTool::VectorClip;
+        // scale = 3 -> coord_scale = 2^(3-1) = 4.0; clip (400, 400) == script (100, 100).
+        state.vclip_path = VectorClipPath::parse("3, m 400 400 l 800 400 l 800 800", false);
+        assert!((state.vclip_path.coord_scale() - 4.0).abs() < 1e-9);
+
+        let vr = Rect::from_min_size(Pos2::new(0.0, 0.0), Vec2::new(960.0, 540.0));
+        // Drag vertex 0 to screen center (480, 270) == script (960, 540) == clip (3840, 2160).
+        state.dragging_vertex = Some(0);
+        assert!(drag_vector_clip_vertex_step(
+            &mut state,
+            vr,
+            Pos2::new(480.0, 270.0)
+        ));
+        let moved = state.vclip_path.vertices[0].pos;
+        assert!((moved.x - 3840.0).abs() < 1e-3);
+        assert!((moved.y - 2160.0).abs() < 1e-3);
+        let back_script = state.vclip_path.clip_to_script(moved);
+        assert!((back_script.x - 960.0).abs() < 1e-3);
+        assert!((back_script.y - 540.0).abs() < 1e-3);
+        assert!(state.overlay.vclip_tag_scratch.starts_with(r"\clip(3,"));
+    }
+
+    #[test]
+    fn playback_speed_formatting_and_toolbar_badge() {
+        let mut buf = String::new();
+        assert!(!format_playback_speed_into(1.0, &mut buf));
+        assert!(!format_playback_speed_into(f64::NAN, &mut buf));
+        assert!(!format_playback_speed_into(0.0, &mut buf));
+
+        assert!(format_playback_speed_into(1.5, &mut buf));
+        assert_eq!(buf, "1.5x");
+        assert!(format_playback_speed_into(0.75, &mut buf));
+        assert_eq!(buf, "0.75x");
+        assert!(format_playback_speed_into(2.0, &mut buf));
+        assert_eq!(buf, "2x");
+        assert!(format_playback_speed_into(0.5, &mut buf));
+        assert_eq!(buf, "0.5x");
+
+        // Verify toolbar renders cleanly with non-1.0 playback speed and overscan enabled.
+        let mut state = VideoPanelState::new(1280, 720);
+        state.playback_speed = 1.5;
+        state.show_overscan = true;
+        state.display.rotation = Rotation::Deg90;
+        let sup = DummySupplier::new();
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut pb = PlaybackController::new(tc, 240, vec![0, 24, 48], PlaybackConfig::default());
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let mut harness = Harness::builder()
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            });
+        harness.run();
+    }
+
+    #[test]
+    fn set_sar_syncs_display_effective_aspect_and_bezier_overlay_paints() {
+        let mut state = VideoPanelState::new(720, 480);
+        state.set_sar(32, 27);
+        let expected = (720.0 * 32.0) / (480.0 * 27.0);
+        assert!((state.display.effective_aspect() - expected).abs() < 1e-6);
+        assert!((f64::from(state.display_aspect) - expected).abs() < 1e-5);
+
+        state.active_tool = ActiveVisualTool::VectorClip;
+        state.vclip_path.append_line(V2::new(100.0, 100.0));
+        state.vclip_path.append_bicubic(V2::new(500.0, 300.0));
+        let pal = theme::palette(ThemeSpec::Dark);
+        let ctx = egui::Context::default();
+        let vr = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 360.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(vr),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let painter = ui.painter_at(vr);
+                    paint_visual_overlay(&painter, vr, 720.0, 480.0, &mut state, &pal, 1.0);
+                });
+            },
+        );
+        out.textures_delta.clear();
+        assert!(out.shapes.len() >= 2);
     }
 }

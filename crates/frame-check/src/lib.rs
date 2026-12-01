@@ -6,6 +6,7 @@
 //! check whether the event's bitmap is present. Any disagreement is reported, so the classic
 //! "signs disappear ~40 ms early in players" problem can never happen silently.
 
+#![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use ass_core::{AssEvent, EventKind, ScriptFile, serialize_ass};
@@ -22,6 +23,8 @@ pub enum FrameCheckError {
     NoFrames,
     #[error("the script has no dialogue events to check")]
     NoEvents,
+    #[error("invalid video dimensions: {0}x{1}")]
+    InvalidDimensions(u32, u32),
     #[error("invalid frame timestamps: {0}")]
     Timecodes(#[from] keyframes::KeyframeError),
     #[error("subtitle rendering failed: {0}")]
@@ -122,43 +125,59 @@ impl FrameCheckReport {
     /// `true` when every verifiable event matched.
     #[must_use]
     pub fn is_clean(&self) -> bool {
-        self.mismatches().is_empty()
+        !self
+            .results
+            .iter()
+            .any(|r| matches!(r.verdict, Verdict::Mismatch(_)))
     }
 
     /// Multi-line human-readable summary (mismatches first, then counts).
     #[must_use]
     pub fn summary(&self, max_lines: usize) -> String {
         let mut out = String::new();
-        let mism = self.mismatches();
-        for r in mism.iter().take(max_lines) {
-            if let Verdict::Mismatch(list) = &r.verdict {
-                let reasons: Vec<String> = list.iter().map(ToString::to_string).collect();
-                let _ = writeln!(
-                    out,
-                    "MISMATCH event #{} [{}..{} cs] frames {}..{}: {} | {}",
-                    r.index + 1,
-                    r.start_cs,
-                    r.end_cs,
-                    r.first_frame,
-                    r.last_frame.map_or("-".to_owned(), |l| l.to_string()),
-                    reasons.join("; "),
-                    r.text_preview
-                );
+        let mut ok_n = 0usize;
+        let mut mism_n = 0usize;
+        let mut zero_n = 0usize;
+        let mut beyond_n = 0usize;
+        let mut nobitmap_n = 0usize;
+
+        for r in &self.results {
+            match &r.verdict {
+                Verdict::Ok => ok_n += 1,
+                Verdict::ZeroFrames => zero_n += 1,
+                Verdict::BeyondVideo => beyond_n += 1,
+                Verdict::NoBitmap => nobitmap_n += 1,
+                Verdict::Mismatch(list) => {
+                    if mism_n < max_lines {
+                        let _ = write!(
+                            out,
+                            "MISMATCH event #{} [{}..{} cs] frames {}..{}: ",
+                            r.index + 1,
+                            r.start_cs,
+                            r.end_cs,
+                            r.first_frame,
+                            r.last_frame.map_or("-".to_owned(), |l| l.to_string()),
+                        );
+                        for (i, m) in list.iter().enumerate() {
+                            if i > 0 {
+                                out.push_str("; ");
+                            }
+                            let _ = write!(out, "{m}");
+                        }
+                        let _ = writeln!(out, " | {}", r.text_preview);
+                    }
+                    mism_n += 1;
+                }
             }
         }
-        if mism.len() > max_lines {
-            let _ = writeln!(out, "... and {} more mismatches", mism.len() - max_lines);
+        if mism_n > max_lines {
+            let _ = writeln!(out, "... and {} more mismatches", mism_n - max_lines);
         }
         let _ = writeln!(
             out,
-            "checked {} events over {} frames: {} ok, {} MISMATCH, {} shorter than one frame, {} beyond video end, {} without bitmap (unverifiable)",
+            "checked {} events over {} frames: {ok_n} ok, {mism_n} MISMATCH, {zero_n} shorter than one frame, {beyond_n} beyond video end, {nobitmap_n} without bitmap (unverifiable)",
             self.results.len(),
             self.frames,
-            self.count(|v| *v == Verdict::Ok),
-            mism.len(),
-            self.count(|v| *v == Verdict::ZeroFrames),
-            self.count(|v| *v == Verdict::BeyondVideo),
-            self.count(|v| *v == Verdict::NoBitmap),
         );
         out
     }
@@ -173,6 +192,57 @@ pub fn timecodes_from_pts(pts_ms: &[i64]) -> Result<Timecodes, FrameCheckError> 
     Ok(Timecodes::from_vfr_ms(pts_ms.to_vec())?)
 }
 
+/// Pre-serializes the static script header (all sections with `[Events]` cleared) so per-event
+/// isolation only appends a single `Dialogue:` line instead of re-serializing the whole script.
+fn serialize_empty_events_header(script: &ScriptFile) -> String {
+    let mut base = script.clone();
+    if let Some(sec) = base.events_section_mut() {
+        sec.clear();
+    }
+    let mut header = serialize_ass(&base);
+    if !header.ends_with('\n') {
+        header.push('\n');
+    }
+    header
+}
+
+/// Byte size of a `width` x `height` RGBA canvas; errors on zero or overflowing dimensions.
+fn rgba_canvas_bytes(width: u32, height: u32) -> Result<usize, FrameCheckError> {
+    usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|px| px.checked_mul(4))
+        .filter(|&n| n > 0)
+        .ok_or(FrameCheckError::InvalidDimensions(width, height))
+}
+
+/// Dialogue events of `script` with their index among all events.
+fn dialogue_events(script: &ScriptFile) -> Vec<(usize, &AssEvent)> {
+    script
+        .events()
+        .enumerate()
+        .filter(|(_, e)| e.kind() == EventKind::Dialogue)
+        .collect()
+}
+
+/// Appends `ev` to `buf` as a single `Dialogue:` line.
+fn write_dialogue_line(buf: &mut String, ev: &AssEvent) {
+    let _ = writeln!(
+        buf,
+        "Dialogue: {},{},{},{},{},{},{},{},{},{}",
+        ev.layer(),
+        ev.start().to_ass_string(),
+        ev.end().to_ass_string(),
+        ev.style(),
+        ev.name(),
+        ev.margin_l(),
+        ev.margin_r(),
+        ev.margin_v(),
+        ev.effect(),
+        ev.text(),
+    );
+}
+
 /// Runs the self-check against the frame timestamps `pts_ms` of a `width`x`height` video.
 pub fn check_script(
     script: &ScriptFile,
@@ -184,20 +254,19 @@ pub fn check_script(
     if pts_ms.is_empty() {
         return Err(FrameCheckError::NoFrames);
     }
-    let events: Vec<(usize, &AssEvent)> = script
-        .events()
-        .enumerate()
-        .filter(|(_, e)| e.kind() == EventKind::Dialogue)
-        .collect();
+    let canvas_bytes = rgba_canvas_bytes(width, height)?;
+    let events = dialogue_events(script);
     if events.is_empty() {
         return Err(FrameCheckError::NoEvents);
     }
 
-    let mut base = script.clone();
+    let mut ass_buf = serialize_empty_events_header(script);
+    let header_len = ass_buf.len();
     let mut renderer = AssSubRenderer::new(width, height)?;
-    let mut canvas = vec![0u8; width as usize * height as usize * 4];
+    let mut canvas = vec![0u8; canvas_bytes];
     let nframes = pts_ms.len();
     let last_index = u32::try_from(nframes - 1).unwrap_or(u32::MAX);
+    let first_pts_ms = pts_ms[0];
     let mut results = Vec::with_capacity(events.len());
 
     for (index, ev) in events {
@@ -218,10 +287,17 @@ pub fn check_script(
             results.push(result);
             continue;
         }
+        // An event ending at or before the first frame's PTS spans zero frames (Timecodes::End
+        // clamps times <= pts_ms[0] to frame 0).
+        if end_cs <= start_cs || i64::from(end_cs) * 10 <= first_pts_ms {
+            result.verdict = Verdict::ZeroFrames;
+            results.push(result);
+            continue;
+        }
         // `End` gives the last frame strictly before the end time; an event that ends before the
         // next frame boundary after its start spans no frame at all.
         let last = timecodes.time_cs_to_frame(end_cs, TimeType::End);
-        if end_cs <= start_cs || last < first {
+        if last < first {
             result.verdict = Verdict::ZeroFrames;
             results.push(result);
             continue;
@@ -229,24 +305,36 @@ pub fn check_script(
         let last = last.min(last_index);
         result.last_frame = Some(last);
 
-        if let Some(sec) = base.events_section_mut() {
-            sec.clear();
-            sec.push_event(ev.clone());
-        }
-        renderer.load_ass_memory(&serialize_ass(&base))?;
+        ass_buf.truncate(header_len);
+        write_dialogue_line(&mut ass_buf, ev);
+        renderer.load_ass_memory(&ass_buf)?;
         let mut present = |frame: u32| -> Result<bool, FrameCheckError> {
             let t = pts_ms[frame as usize];
+            if t < 0 {
+                // ASS timestamps are non-negative; avoid render clamping negative PTS to 0 ms.
+                return Ok(false);
+            }
             let stats = renderer.render_and_blend_rgba(t, &mut canvas, width, height)?;
             Ok(stats.bitmap_count > 0)
         };
 
         let on_first = present(first)?;
-        let on_last = present(last)?;
-        let on_mid = present(first + (last - first) / 2)?;
-        if !on_first && !on_last && !on_mid {
-            result.verdict = Verdict::NoBitmap;
-            results.push(result);
-            continue;
+        let on_last = if last == first {
+            on_first
+        } else {
+            present(last)?
+        };
+        if !on_first && !on_last {
+            let on_mid = if last > first + 1 {
+                present(first + (last - first) / 2)?
+            } else {
+                false
+            };
+            if !on_mid {
+                result.verdict = Verdict::NoBitmap;
+                results.push(result);
+                continue;
+            }
         }
         let mut bad = Vec::new();
         if !on_first {
@@ -272,28 +360,32 @@ pub fn check_script(
     })
 }
 
+fn check_script_with_video(
+    video: &std::path::Path,
+    script: &ScriptFile,
+) -> Result<FrameCheckReport, FrameCheckError> {
+    if !script.events().any(|e| e.kind() == EventKind::Dialogue) {
+        return Err(FrameCheckError::NoEvents);
+    }
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let vid = media::FfmsVideo::open_with_progress(video, &cancel, |_, _| {})?;
+    let info = vid.info();
+    let tc = timecodes_from_pts(&info.frame_pts_ms)?;
+    check_script(script, &info.frame_pts_ms, &tc, info.width, info.height)
+}
+
 /// Opens `video` with FFMS2, parses `ass_path` and runs [`check_script`] using the video's real
 /// frame timestamps and dimensions.
 pub fn check_files(
     video: &std::path::Path,
     ass_path: &std::path::Path,
 ) -> Result<FrameCheckReport, FrameCheckError> {
-    let cancel = std::sync::atomic::AtomicBool::new(false);
-    let vid = media::FfmsVideo::open_with_progress(video, &cancel, |_, _| {})?;
-    let info = vid.info();
     let bytes = std::fs::read(ass_path).map_err(|source| FrameCheckError::Io {
         path: ass_path.display().to_string(),
         source,
     })?;
     let (outcome, _) = ass_core::parse_ass_bytes(&bytes);
-    let tc = timecodes_from_pts(&info.frame_pts_ms)?;
-    check_script(
-        &outcome.value,
-        &info.frame_pts_ms,
-        &tc,
-        info.width,
-        info.height,
-    )
+    check_script_with_video(video, &outcome.value)
 }
 
 /// Like [`check_files`] but takes the script from a subtitle track of a Matroska file
@@ -335,10 +427,5 @@ pub fn check_embedded_track(
         .remove(&chosen.number)
         .ok_or_else(|| FrameCheckError::NoSubtitleTrack("extraction returned no track".to_owned()))?
         .script;
-
-    let cancel = std::sync::atomic::AtomicBool::new(false);
-    let vid = media::FfmsVideo::open_with_progress(video, &cancel, |_, _| {})?;
-    let info = vid.info();
-    let tc = timecodes_from_pts(&info.frame_pts_ms)?;
-    check_script(&script, &info.frame_pts_ms, &tc, info.width, info.height)
+    check_script_with_video(video, &script)
 }

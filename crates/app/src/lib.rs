@@ -45,69 +45,11 @@ struct SharedTextEntry {
 }
 
 /// Direct-mapped ring cache of shaped cell galleys for recently visible grid rows
-/// plus a shared string-level cache for repeated values (`Style`, `CPS`).
+/// plus a shared string-level cache for repeated values (`CPS`, `Style`).
 #[derive(Clone, Default)]
 pub struct RowGalleyCache {
     slots: Vec<Option<CachedRowGalleys>>,
     shared: Vec<Option<SharedTextEntry>>,
-}
-
-impl RowGalleyCache {
-    #[inline]
-    fn row_slot_mut(
-        &mut self,
-        row_idx: usize,
-        version: u64,
-        palette_sig: u64,
-        dpi_bits: u32,
-    ) -> &mut CachedRowCols {
-        if self.slots.is_empty() {
-            self.slots.resize(ROW_CACHE_SLOTS, None);
-        }
-        let slot = &mut self.slots[row_idx & (ROW_CACHE_SLOTS - 1)];
-        let matches = slot.as_ref().is_some_and(|e| {
-            e.row_idx == row_idx
-                && e.version == version
-                && e.palette_sig == palette_sig
-                && e.dpi_bits == dpi_bits
-        });
-        if !matches {
-            *slot = Some(CachedRowGalleys {
-                row_idx,
-                version,
-                palette_sig,
-                dpi_bits,
-                cols: [None, None, None, None, None, None],
-            });
-        }
-        match slot {
-            Some(entry) => &mut entry.cols,
-            None => unreachable!(),
-        }
-    }
-
-    #[inline]
-    fn lookup_shared(&self, key: SharedCellKey, text: &str) -> Option<Arc<egui::Galley>> {
-        if self.shared.is_empty() {
-            return None;
-        }
-        let h = hash_shared_key(key.col_idx, key.width_key, text);
-        let slot = self.shared[h & (SHARED_TEXT_SLOTS - 1)].as_ref()?;
-        (slot.key == key && slot.text == text).then(|| Arc::clone(&slot.galley))
-    }
-
-    #[inline]
-    fn insert_shared(&mut self, key: SharedCellKey, text: &str, galley: Arc<egui::Galley>) {
-        if self.shared.is_empty() {
-            self.shared.resize(SHARED_TEXT_SLOTS, None);
-        }
-        let h = hash_shared_key(key.col_idx, key.width_key, text);
-        self.shared[h & (SHARED_TEXT_SLOTS - 1)] = Some(SharedTextEntry {
-            key,
-            text: text.to_owned(),
-            galley,
-        });
-    }
 }
 
 #[inline]
@@ -143,21 +85,23 @@ struct RowVisualState {
 struct CellPaintSpec<'a> {
     col_idx: usize,
     text: &'a str,
-    line_version: u64,
     style: CellStyle,
     vis: RowVisualState,
     palette: &'a ThemePalette,
-    meta: Option<&'a RowPaintMeta>,
+    meta: &'a RowPaintMeta,
 }
 
 fn paint_cell_text(
     row: &mut TableRow<'_, '_>,
     spec: &CellPaintSpec<'_>,
-    mut cache: Option<&mut RowGalleyCache>,
+    row_cols: &mut CachedRowCols,
+    shared: &mut Vec<Option<SharedTextEntry>>,
 ) {
     let idx = row.index();
     let style = spec.style;
     let vis = spec.vis;
+    let m = spec.meta;
+    let use_shared = matches!(spec.col_idx, 3 | 4);
     row.col(|ui| {
         paint_row_bg(ui, vis.is_selected, vis.is_active, idx, spec.palette);
         let rect = ui.max_rect();
@@ -170,8 +114,49 @@ fn paint_cell_text(
             0
         };
 
-        let cached_galley = if let (Some(c), Some(m)) = (cache.as_deref_mut(), spec.meta) {
-            if matches!(spec.col_idx, 1..=4) {
+        let cached_galley = if use_shared {
+            let key = SharedCellKey {
+                col_idx: spec.col_idx,
+                width_key,
+                palette_sig: m.palette_sig,
+                dpi_bits: m.dpi_bits,
+                color: style.color,
+            };
+            if shared.is_empty() {
+                None
+            } else {
+                let h = hash_shared_key(key.col_idx, key.width_key, spec.text);
+                shared[h & (SHARED_TEXT_SLOTS - 1)]
+                    .as_ref()
+                    .filter(|slot| slot.key == key && slot.text == spec.text)
+                    .map(|slot| Arc::clone(&slot.galley))
+            }
+        } else {
+            row_cols[spec.col_idx]
+                .as_ref()
+                .filter(|(w, _)| *w == width_key)
+                .map(|(_, g)| Arc::clone(g))
+        };
+
+        let galley = if let Some(hit) = cached_galley {
+            hit
+        } else {
+            let font_id = if style.monospace {
+                m.mono_font.clone()
+            } else {
+                m.body_font.clone()
+            };
+            let built = if style.truncate {
+                let mut job = egui::text::LayoutJob::single_section(
+                    spec.text.to_owned(),
+                    egui::TextFormat::simple(font_id, style.color),
+                );
+                job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width().max(1.0));
+                ui.fonts_mut(|f| f.layout_job(job))
+            } else {
+                ui.fonts_mut(|f| f.layout_no_wrap(spec.text.to_owned(), font_id, style.color))
+            };
+            if use_shared {
                 let key = SharedCellKey {
                     col_idx: spec.col_idx,
                     width_key,
@@ -179,68 +164,17 @@ fn paint_cell_text(
                     dpi_bits: m.dpi_bits,
                     color: style.color,
                 };
-                c.lookup_shared(key, spec.text)
+                if shared.is_empty() {
+                    shared.resize(SHARED_TEXT_SLOTS, None);
+                }
+                let h = hash_shared_key(key.col_idx, key.width_key, spec.text);
+                shared[h & (SHARED_TEXT_SLOTS - 1)] = Some(SharedTextEntry {
+                    key,
+                    text: spec.text.to_owned(),
+                    galley: Arc::clone(&built),
+                });
             } else {
-                let cols = c.row_slot_mut(idx, spec.line_version, m.palette_sig, m.dpi_bits);
-                cols[spec.col_idx]
-                    .as_ref()
-                    .filter(|(w, _)| *w == width_key)
-                    .map(|(_, g)| Arc::clone(g))
-            }
-        } else {
-            None
-        };
-
-        let galley = if let Some(hit) = cached_galley {
-            hit
-        } else {
-            let built = if let Some(m) = spec.meta {
-                let font_id = if style.monospace {
-                    m.mono_font.clone()
-                } else {
-                    m.body_font.clone()
-                };
-                if style.truncate {
-                    let mut job = egui::text::LayoutJob::single_section(
-                        spec.text.to_owned(),
-                        egui::TextFormat::simple(font_id, style.color),
-                    );
-                    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width().max(1.0));
-                    ui.fonts_mut(|f| f.layout_job(job))
-                } else {
-                    ui.fonts_mut(|f| f.layout_no_wrap(spec.text.to_owned(), font_id, style.color))
-                }
-            } else {
-                let mut rich = egui::RichText::new(spec.text).color(style.color);
-                if style.monospace {
-                    rich = rich.monospace();
-                }
-                let (wrap_mode, max_w) = if style.truncate {
-                    (egui::TextWrapMode::Truncate, rect.width().max(1.0))
-                } else {
-                    (egui::TextWrapMode::Extend, f32::INFINITY)
-                };
-                egui::WidgetText::from(rich).into_galley(
-                    ui,
-                    Some(wrap_mode),
-                    max_w,
-                    egui::TextStyle::Body,
-                )
-            };
-            if let (Some(c), Some(m)) = (cache, spec.meta) {
-                if matches!(spec.col_idx, 1..=4) {
-                    let key = SharedCellKey {
-                        col_idx: spec.col_idx,
-                        width_key,
-                        palette_sig: m.palette_sig,
-                        dpi_bits: m.dpi_bits,
-                        color: style.color,
-                    };
-                    c.insert_shared(key, spec.text, Arc::clone(&built));
-                } else {
-                    let cols = c.row_slot_mut(idx, spec.line_version, m.palette_sig, m.dpi_bits);
-                    cols[spec.col_idx] = Some((width_key, Arc::clone(&built)));
-                }
+                row_cols[spec.col_idx] = Some((width_key, Arc::clone(&built)));
             }
             built
         };
@@ -269,27 +203,15 @@ fn palette_signature(p: &ThemePalette) -> u64 {
     h
 }
 
-/// Paints a single virtualized subtitle grid row and captures click/selection events.
-pub fn render_grid_row(
-    row: &mut TableRow<'_, '_>,
-    line: &grid::SubtitleLine,
-    is_selected: bool,
-    is_active: bool,
-    palette: &ThemePalette,
-    clicked_row: &mut Option<(usize, bool, bool)>,
-) {
-    render_grid_row_inner(
-        row,
-        line,
-        RowVisualState {
-            is_selected,
-            is_active,
-        },
-        palette,
-        None,
-        None,
-        clicked_row,
-    );
+/// Grid CPS cell colour: critical at >= 25, warning at >= 18, else normal.
+fn cps_color(cps: f32, palette: &ThemePalette) -> egui::Color32 {
+    if cps >= 25.0 {
+        palette.cps_critical
+    } else if cps >= 18.0 {
+        palette.cps_warning
+    } else {
+        palette.cps_normal
+    }
 }
 
 fn render_grid_row_inner(
@@ -297,20 +219,14 @@ fn render_grid_row_inner(
     line: &grid::SubtitleLine,
     vis: RowVisualState,
     palette: &ThemePalette,
-    mut cache: Option<&mut RowGalleyCache>,
-    meta: Option<&RowPaintMeta>,
+    cache: &mut RowGalleyCache,
+    meta: &RowPaintMeta,
     clicked_row: &mut Option<(usize, bool, bool)>,
 ) {
     let idx = row.index();
     row.set_selected(vis.is_selected);
 
-    let cps_color = if line.cps >= 25.0 {
-        palette.cps_critical
-    } else if line.cps >= 18.0 {
-        palette.cps_warning
-    } else {
-        palette.cps_normal
-    };
+    let cps_color = cps_color(line.cps, palette);
 
     let cols: [(&str, CellStyle); 6] = [
         (
@@ -363,17 +279,42 @@ fn render_grid_row_inner(
         ),
     ];
 
+    // Resolve the per-row cache slot once per row instead of up to 2× per cell.
+    if cache.slots.is_empty() {
+        cache.slots.resize(ROW_CACHE_SLOTS, None);
+    }
+    let slot = &mut cache.slots[idx & (ROW_CACHE_SLOTS - 1)];
+    let matches = slot.as_ref().is_some_and(|e| {
+        e.row_idx == idx
+            && e.version == line.version
+            && e.palette_sig == meta.palette_sig
+            && e.dpi_bits == meta.dpi_bits
+    });
+    if !matches {
+        *slot = Some(CachedRowGalleys {
+            row_idx: idx,
+            version: line.version,
+            palette_sig: meta.palette_sig,
+            dpi_bits: meta.dpi_bits,
+            cols: [None, None, None, None, None, None],
+        });
+    }
+    let row_cols = match slot {
+        Some(entry) => &mut entry.cols,
+        None => unreachable!(),
+    };
+    let shared = &mut cache.shared;
+
     for (col_idx, (text, style)) in cols.into_iter().enumerate() {
         let spec = CellPaintSpec {
             col_idx,
             text,
-            line_version: line.version,
             style,
             vis,
             palette,
             meta,
         };
-        paint_cell_text(row, &spec, cache.as_deref_mut());
+        paint_cell_text(row, &spec, row_cols, shared);
     }
 
     if row.response().clicked() {
@@ -445,8 +386,8 @@ pub fn render_grid_table(
                         is_active: active_row == idx,
                     },
                     palette,
-                    Some(galley_cache),
-                    Some(&meta),
+                    galley_cache,
+                    &meta,
                     &mut clicked_row,
                 );
             });

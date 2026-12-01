@@ -41,6 +41,28 @@ impl PcmSource for AudioCache<f32> {
 /// Stack scratch size (samples) used to convert `i16` blocks without heap allocation.
 const I16_SCRATCH: usize = 4096;
 
+/// Reciprocal of `32768.0` for `i16 -> f32` conversion.
+const INV_I16_SCALE: f32 = 1.0 / 32_768.0;
+
+#[inline]
+fn convert_i16_to_f32(src: &[i16], dst: &mut [f32]) {
+    let (s_chunks, s_rem) = src.as_chunks::<8>();
+    let (d_chunks, d_rem) = dst.as_chunks_mut::<8>();
+    for (sc, dc) in s_chunks.iter().zip(d_chunks.iter_mut()) {
+        dc[0] = f32::from(sc[0]) * INV_I16_SCALE;
+        dc[1] = f32::from(sc[1]) * INV_I16_SCALE;
+        dc[2] = f32::from(sc[2]) * INV_I16_SCALE;
+        dc[3] = f32::from(sc[3]) * INV_I16_SCALE;
+        dc[4] = f32::from(sc[4]) * INV_I16_SCALE;
+        dc[5] = f32::from(sc[5]) * INV_I16_SCALE;
+        dc[6] = f32::from(sc[6]) * INV_I16_SCALE;
+        dc[7] = f32::from(sc[7]) * INV_I16_SCALE;
+    }
+    for (d, &s) in d_rem.iter_mut().zip(s_rem) {
+        *d = f32::from(s) * INV_I16_SCALE;
+    }
+}
+
 impl PcmSource for AudioCache<i16> {
     fn sample_rate(&self) -> u32 {
         self.config().sample_rate
@@ -68,12 +90,7 @@ impl PcmSource for AudioCache<i16> {
             if n == 0 {
                 break;
             }
-            for (dst, &s) in out[done * ch..(done + n) * ch]
-                .iter_mut()
-                .zip(&scratch[..n * ch])
-            {
-                *dst = f32::from(s) * (1.0 / 32_768.0);
-            }
+            convert_i16_to_f32(&scratch[..n * ch], &mut out[done * ch..(done + n) * ch]);
             done += n;
             if n < want {
                 break;

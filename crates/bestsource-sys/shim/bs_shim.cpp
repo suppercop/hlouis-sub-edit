@@ -40,6 +40,7 @@ extern "C" {
 }
 
 #include "hash_semiplanar.h"
+#include "scene_downscale.h"
 
 namespace {
 
@@ -330,6 +331,9 @@ public:
 };
 
 thread_local PartialIndexData *g_partial_sink = nullptr;
+thread_local bs_scene_frame_cb g_scene_cb = nullptr;
+thread_local void *g_scene_user = nullptr;
+thread_local uint32_t g_scene_frame_idx = 0;
 thread_local bool g_abort_on_cache_miss = false;
 thread_local const AVFormatContext *g_stream_probe = nullptr;
 thread_local bool g_stream_audio = false;
@@ -363,6 +367,23 @@ struct ScopedPartialHook {
     PartialIndexData *Prev;
     explicit ScopedPartialHook(PartialIndexData *Sink) : Prev(g_partial_sink) { g_partial_sink = Sink; }
     ~ScopedPartialHook() { g_partial_sink = Prev; }
+};
+
+struct ScopedSceneHook {
+    bs_scene_frame_cb PrevCb;
+    void *PrevUser;
+    uint32_t PrevIdx;
+    ScopedSceneHook(bs_scene_frame_cb Cb, void *User)
+        : PrevCb(g_scene_cb), PrevUser(g_scene_user), PrevIdx(g_scene_frame_idx) {
+        g_scene_cb = Cb;
+        g_scene_user = User;
+        g_scene_frame_idx = 0;
+    }
+    ~ScopedSceneHook() {
+        g_scene_cb = PrevCb;
+        g_scene_user = PrevUser;
+        g_scene_frame_idx = PrevIdx;
+    }
 };
 
 struct ScopedCacheOnlyGuard {
@@ -424,7 +445,7 @@ int ProbeAudioStreamInfo(AVFormatContext *Format, int Track) {
     return ProbeStreamInfo(Format);
 }
 
-void OnFrameIndexed(int64_t pts, bool keyframe) noexcept {
+void OnFrameIndexed(int64_t pts, bool keyframe, const AVFrame *frame) noexcept {
     if (PartialIndexData *Sink = g_partial_sink) {
         try {
             std::lock_guard<std::mutex> Lock(Sink->Mu);
@@ -432,6 +453,41 @@ void OnFrameIndexed(int64_t pts, bool keyframe) noexcept {
             Sink->Pts.push_back(pts);
             if (keyframe)
                 Sink->Keyframes.push_back(Idx);
+        } catch (...) {
+        }
+    }
+    if (g_scene_cb && frame && frame->data[0] && frame->width > 0 && frame->height > 0 && frame->linesize[0] > 0) {
+        try {
+            const uint32_t FrameIdx = g_scene_frame_idx++;
+            const AVPixFmtDescriptor *Desc = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(frame->format));
+            if (!Desc || (Desc->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL | AV_PIX_FMT_FLAG_BE |
+                                         AV_PIX_FMT_FLAG_BITSTREAM | AV_PIX_FMT_FLAG_FLOAT)) ||
+                Desc->nb_components < 1) {
+                return;
+            }
+            const AVComponentDescriptor &YComp = Desc->comp[0];
+            if (YComp.plane != 0 || YComp.offset != 0)
+                return;
+            thread_local std::vector<uint8_t> SceneScratch;
+            int OutW = 0;
+            int OutH = 0;
+            if (YComp.step == 1 && YComp.depth == 8 && frame->linesize[0] >= frame->width) {
+                bs_scene::Downscale4x4U8(frame->data[0], frame->width, frame->height, frame->linesize[0],
+                                         SceneScratch, OutW, OutH);
+            } else if (YComp.step == 2 && YComp.depth >= 8 && YComp.depth <= 16 &&
+                       frame->linesize[0] >= frame->width * 2 && (frame->linesize[0] & 1) == 0) {
+                const int RightShift = (YComp.depth - 8) + YComp.shift;
+                bs_scene::Downscale4x4U16(reinterpret_cast<const uint16_t *>(frame->data[0]),
+                                          frame->width, frame->height, frame->linesize[0] / 2,
+                                          RightShift, SceneScratch, OutW, OutH);
+            } else {
+                return;
+            }
+            if (OutW > 0 && OutH > 0 &&
+                g_scene_cb(g_scene_user, FrameIdx, SceneScratch.data(), OutW, OutH) != 0) {
+                g_scene_cb = nullptr;
+                g_scene_user = nullptr;
+            }
         } catch (...) {
         }
     }
@@ -480,6 +536,43 @@ static bool CheckDisplayHash(int Width, int Height, bool Padded) {
 extern "C" int bs_test_display_hash(int Width, int Height, int Padded) {
     return CheckDisplayHash<uint8_t, 0>(Width, Height, Padded != 0) &&
            CheckDisplayHash<uint16_t, 6>(Width, Height, Padded != 0);
+}
+
+extern "C" int bs_test_scene_downscale(int Width, int Height, int Padded) {
+    const int Stride = Width + (Padded ? 13 : 0);
+    std::vector<uint8_t> Plane8(static_cast<size_t>(Stride) * Height, 0x5a);
+    std::vector<uint16_t> Plane10(static_cast<size_t>(Stride) * Height, 0x3ff);
+    for (int y = 0; y < Height; ++y) {
+        for (int x = 0; x < Width; ++x) {
+            const uint8_t v = static_cast<uint8_t>((x * 13 + y * 7) & 0xff);
+            Plane8[static_cast<size_t>(y) * Stride + x] = v;
+            Plane10[static_cast<size_t>(y) * Stride + x] = static_cast<uint16_t>(v << 2);
+        }
+    }
+    std::vector<uint8_t> Out8, Out10;
+    int W8 = 0, H8 = 0, W10 = 0, H10 = 0;
+    bs_scene::Downscale4x4U8(Plane8.data(), Width, Height, Stride, Out8, W8, H8);
+    bs_scene::Downscale4x4U16(Plane10.data(), Width, Height, Stride, 2, Out10, W10, H10);
+    if (W8 != W10 || H8 != H10 || Out8 != Out10)
+        return 0;
+    const bool Small = Width < 8 || Height < 8;
+    for (int dy = 0; dy < H8; ++dy) {
+        for (int dx = 0; dx < W8; ++dx) {
+            const int sy0 = Small ? dy : dy * 4;
+            const int sx0 = Small ? dx : dx * 4;
+            const int sy1 = Small ? dy + 1 : std::min(sy0 + 4, Height);
+            const int sx1 = Small ? dx + 1 : std::min(sx0 + 4, Width);
+            uint32_t sum = 0, cnt = 0;
+            for (int sy = sy0; sy < sy1; ++sy)
+                for (int sx = sx0; sx < sx1; ++sx) {
+                    sum += Plane8[static_cast<size_t>(sy) * Stride + sx];
+                    ++cnt;
+                }
+            if (Out8[static_cast<size_t>(dy) * W8 + dx] != static_cast<uint8_t>((sum + cnt / 2) / cnt))
+                return 0;
+        }
+    }
+    return 1;
 }
 
 struct bs_partial_index {
@@ -571,6 +664,10 @@ extern "C" void bs_set_ffmpeg_log_level(int level) {
 }
 
 extern "C" int bs_track_list(const char *path_utf8, int *media_types, int cap, char *err, size_t err_len) {
+    if (!path_utf8) {
+        SetErr(err, err_len, "null argument");
+        return BS_ERR;
+    }
     return Guard(err, err_len, [&]() -> int {
         BestTrackList TL(CreateProbablyUTF8Path(path_utf8), nullptr);
         int N = TL.GetNumTracks();
@@ -582,10 +679,11 @@ extern "C" int bs_track_list(const char *path_utf8, int *media_types, int cap, c
     });
 }
 
-extern "C" int bs_video_open_with_partial(const char *path_utf8, int track, int threads, int cache_mode,
-                                          const char *cache_path_utf8, bs_partial_index *partial,
-                                          bs_progress_cb progress, void *progress_user, bs_video **out,
-                                          char *err, size_t err_len) {
+extern "C" int bs_video_open_with_partial_and_scene(const char *path_utf8, int track, int threads, int cache_mode,
+                                                    const char *cache_path_utf8, bs_partial_index *partial,
+                                                    bs_progress_cb progress, void *progress_user,
+                                                    bs_scene_frame_cb scene_cb, void *scene_user,
+                                                    bs_video **out, char *err, size_t err_len) {
     if (!out || !path_utf8) {
         SetErr(err, err_len, "null argument");
         return BS_ERR;
@@ -600,6 +698,7 @@ extern "C" int bs_video_open_with_partial(const char *path_utf8, int track, int 
     ProgressCtx Ctx{progress, progress_user};
     int R = Guard(err, err_len, [&]() -> int {
         ScopedPartialHook Hook(Sink);
+        ScopedSceneHook SceneHook(scene_cb, scene_user);
         auto V = std::make_unique<bs_video>();
         V->Src = std::make_unique<BestVideoSource>(CreateProbablyUTF8Path(path_utf8), false, std::nullopt, track, 0,
                                                    ThreadsOf(threads), cache_mode, CachePathOf(cache_path_utf8),
@@ -612,6 +711,14 @@ extern "C" int bs_video_open_with_partial(const char *path_utf8, int track, int 
         return BS_CANCELLED;
     }
     return R;
+}
+
+extern "C" int bs_video_open_with_partial(const char *path_utf8, int track, int threads, int cache_mode,
+                                          const char *cache_path_utf8, bs_partial_index *partial,
+                                          bs_progress_cb progress, void *progress_user, bs_video **out,
+                                          char *err, size_t err_len) {
+    return bs_video_open_with_partial_and_scene(path_utf8, track, threads, cache_mode, cache_path_utf8, partial,
+                                                progress, progress_user, nullptr, nullptr, out, err, err_len);
 }
 
 extern "C" int bs_video_open(const char *path_utf8, int track, int threads, int cache_mode,
@@ -772,8 +879,8 @@ extern "C" int bs_video_get_frame_d3d11(bs_video *v, int64_t n, int playback, bs
         return BS_OK;
     });
     if (rc != BS_OK && rc != BS_CANCELLED && v && v->D3D11) {
+        // Keep `TriedD3D11 = true` so subsequent calls fail fast instead of recreating the device.
         v->CloseDisplay();
-        v->TriedD3D11 = false;
     }
     return rc;
 }
@@ -891,6 +998,10 @@ extern "C" int bs_audio_get_packed(bs_audio *a, uint8_t *dst, int64_t start, int
 extern "C" int bs_scan_packets(const char *path, int track, bs_packet_cb cb, void *user,
                                int *time_num, int *time_den, int64_t *duration_ns, int *trusted,
                                char *err, size_t err_len) {
+    if (!path || !cb || !time_num || !time_den || !duration_ns || !trusted) {
+        SetErr(err, err_len, "null argument");
+        return BS_ERR;
+    }
     return Guard(err, err_len, [&]() -> int {
         AVFormatContext *input = nullptr;
         if (avformat_open_input(&input, path, nullptr, nullptr) < 0)
@@ -943,6 +1054,10 @@ extern "C" int bs_scan_packets(const char *path, int track, bs_packet_cb cb, voi
 
 extern "C" int bs_verify_video_meta(const char *path, int track, int *width, int *height,
                                     const char **codec, char *err, size_t err_len) {
+    if (!path || !width || !height || !codec) {
+        SetErr(err, err_len, "null argument");
+        return BS_ERR;
+    }
     return Guard(err, err_len, [&]() -> int {
         AVFormatContext *input = nullptr;
         if (avformat_open_input(&input, path, nullptr, nullptr) < 0)
@@ -968,6 +1083,8 @@ extern "C" int bs_verify_video_meta(const char *path, int track, int *width, int
 
 extern "C" size_t bs_partial_index_read(const bs_partial_index *index, size_t start,
                                         int64_t *pts, uint8_t *keys, size_t capacity) {
+    if (!index || !index->Data || !pts || !keys || capacity == 0)
+        return 0;
     const auto &data = index->Data;
     std::lock_guard<std::mutex> lock(data->Mu);
     if (start >= data->Pts.size())
@@ -985,6 +1102,8 @@ extern "C" size_t bs_partial_index_read(const bs_partial_index *index, size_t st
 
 extern "C" int bs_partial_index_append(bs_partial_index *index, size_t start, const int64_t *pts,
                                        size_t count, const int64_t *keys, size_t key_count) {
+    if (!index || !index->Data || (count > 0 && !pts) || (key_count > 0 && !keys))
+        return BS_ERR;
     return Guard(nullptr, 0, [&]() -> int {
         const auto &data = index->Data;
         std::lock_guard<std::mutex> lock(data->Mu);
@@ -998,6 +1117,8 @@ extern "C" int bs_partial_index_append(bs_partial_index *index, size_t start, co
 
 extern "C" int bs_partial_index_replace(bs_partial_index *index, const int64_t *pts, size_t count,
                                         const int64_t *keys, size_t key_count) {
+    if (!index || !index->Data || (count > 0 && !pts) || (key_count > 0 && !keys))
+        return BS_ERR;
     return Guard(nullptr, 0, [&]() -> int {
         std::vector<int64_t> timestamps(pts, pts + count);
         std::vector<int64_t> keyframes(keys, keys + key_count);
@@ -1036,6 +1157,11 @@ struct bs_stream_audio {
 
 extern "C" int bs_stream_audio_open(const char *path, bs_stream_audio **out, bs_audio_props *props,
                                     char *err, size_t err_len) {
+    if (!path || !out || !props) {
+        SetErr(err, err_len, "null argument");
+        return BS_ERR;
+    }
+    *out = nullptr;
     return Guard(err, err_len, [&]() -> int {
         ScopedAudioProbe probe;
         auto audio = std::make_unique<bs_stream_audio>();
@@ -1089,6 +1215,10 @@ extern "C" int bs_stream_audio_open(const char *path, bs_stream_audio **out, bs_
 extern "C" void bs_stream_audio_close(bs_stream_audio *audio) { delete audio; }
 
 extern "C" int bs_stream_audio_seek(bs_stream_audio *audio, int64_t target, char *err, size_t err_len) {
+    if (!audio) {
+        SetErr(err, err_len, "null argument");
+        return BS_ERR;
+    }
     return Guard(err, err_len, [&]() -> int {
         const AVRational samples = {1, audio->sample_rate};
         const int preroll = std::max(audio->decoder->GetSeekPreroll(), audio->sample_rate / 5);
@@ -1128,6 +1258,10 @@ extern "C" int bs_stream_audio_seek(bs_stream_audio *audio, int64_t target, char
 
 extern "C" int bs_stream_audio_read(bs_stream_audio *audio, uint8_t *dst, size_t frames,
                                     size_t *written, char *err, size_t err_len) {
+    if (!audio || !written || (frames > 0 && !dst)) {
+        SetErr(err, err_len, "null argument");
+        return BS_ERR;
+    }
     return Guard(err, err_len, [&]() -> int {
         *written = 0;
         const auto format = audio->format;
@@ -1153,11 +1287,30 @@ extern "C" int bs_stream_audio_read(bs_stream_audio *audio, uint8_t *dst, size_t
             const size_t count = std::min(frames - *written, static_cast<size_t>(f->nb_samples - audio->offset));
             auto *out = dst + *written * stride;
             if (av_sample_fmt_is_planar(format)) {
-                for (size_t i = 0; i < count; ++i) {
-                    for (size_t ch = 0; ch < channels; ++ch)
-                        std::memcpy(out + (i * channels + ch) * bytes,
-                                    f->extended_data[ch] + (static_cast<size_t>(audio->offset) + i) * bytes,
-                                    bytes);
+                const size_t base = static_cast<size_t>(audio->offset);
+                if (channels == 2 && bytes == 4) {
+                    const auto *l = reinterpret_cast<const uint32_t *>(f->extended_data[0]) + base;
+                    const auto *r = reinterpret_cast<const uint32_t *>(f->extended_data[1]) + base;
+                    auto *d = reinterpret_cast<uint32_t *>(out);
+                    for (size_t i = 0; i < count; ++i) {
+                        d[i * 2] = l[i];
+                        d[i * 2 + 1] = r[i];
+                    }
+                } else if (channels == 2 && bytes == 2) {
+                    const auto *l = reinterpret_cast<const uint16_t *>(f->extended_data[0]) + base;
+                    const auto *r = reinterpret_cast<const uint16_t *>(f->extended_data[1]) + base;
+                    auto *d = reinterpret_cast<uint16_t *>(out);
+                    for (size_t i = 0; i < count; ++i) {
+                        d[i * 2] = l[i];
+                        d[i * 2 + 1] = r[i];
+                    }
+                } else {
+                    for (size_t i = 0; i < count; ++i) {
+                        for (size_t ch = 0; ch < channels; ++ch)
+                            std::memcpy(out + (i * channels + ch) * bytes,
+                                        f->extended_data[ch] + (base + i) * bytes,
+                                        bytes);
+                    }
                 }
             } else if (count != 0) {
                 std::memcpy(out, f->extended_data[0] + static_cast<size_t>(audio->offset) * stride, count * stride);
@@ -1216,7 +1369,7 @@ struct bs_quick {
 
     /* Slot (CFR frame number) of a timestamp, rounded to nearest. */
     int64_t SlotOf(int64_t Pts) const {
-        if (Pts == AV_NOPTS_VALUE)
+        if (Pts == AV_NOPTS_VALUE || VP.TimeBase.Den <= 0 || VP.FPS.Den <= 0)
             return LastN + 1;
         const long double Num = static_cast<long double>(Pts - FirstPTS) * VP.TimeBase.Num * VP.FPS.Num;
         const long double Den = static_cast<long double>(VP.TimeBase.Den) * VP.FPS.Den;
@@ -1224,6 +1377,8 @@ struct bs_quick {
     }
 
     int64_t PtsDeltaForFrames(int64_t DeltaFrames) const {
+        if (VP.FPS.Num <= 0 || VP.TimeBase.Num <= 0)
+            return 0;
         const long double T = static_cast<long double>(DeltaFrames) * VP.FPS.Den * VP.TimeBase.Den /
                               (static_cast<long double>(VP.FPS.Num) * VP.TimeBase.Num);
         return static_cast<int64_t>(T + (T >= 0 ? 0.5L : -0.5L));
@@ -1234,6 +1389,8 @@ struct bs_quick {
     }
 
     int64_t FrameDeltaForPts(int64_t DeltaPts) const {
+        if (VP.TimeBase.Den <= 0 || VP.FPS.Den <= 0)
+            return 0;
         const long double Num = static_cast<long double>(DeltaPts) * VP.TimeBase.Num * VP.FPS.Num;
         const long double Den = static_cast<long double>(VP.TimeBase.Den) * VP.FPS.Den;
         return static_cast<int64_t>(Num / Den + (Num >= 0 ? 0.5L : -0.5L));
@@ -1513,7 +1670,7 @@ extern "C" int bs_quick_open(const char *path_utf8, int track, int threads, bs_q
             }
         }
         /* LWVideoDecoder's estimate ignores the time base (Duration * fps), so redo it. */
-        if (Q->VP.Duration > 0)
+        if (Q->VP.Duration > 0 && Q->VP.TimeBase.Den > 0 && Q->VP.FPS.Den > 0)
             Q->VP.NumFrames = av_rescale(Q->VP.Duration, static_cast<int64_t>(Q->VP.TimeBase.Num) * Q->VP.FPS.Num,
                                          static_cast<int64_t>(Q->VP.TimeBase.Den) * Q->VP.FPS.Den);
         if (Q->VP.TimeBase.Num <= 0 || Q->VP.TimeBase.Den <= 0)
@@ -1541,11 +1698,15 @@ extern "C" void bs_quick_set_partial_index(bs_quick *q, bs_partial_index *partia
 }
 
 extern "C" int bs_quick_last_exact(const bs_quick *q, int64_t frame) {
-    return q->LastExact && q->LastN == frame;
+    return (q && q->LastExact && q->LastN == frame) ? 1 : 0;
 }
 
 extern "C" int bs_quick_enable_keyframe_preview(bs_quick *q) {
+    if (!q || !q->Last)
+        return BS_ERR;
     return Guard(nullptr, 0, [&]() -> int {
+        if (q->KeyframePreview)
+            return BS_OK;
         q->LinearPts.push_back(bs_quick::PtsOf(q->Last));
         if (q->Last->flags & AV_FRAME_FLAG_KEY)
             q->LinearKeys.push_back(0);

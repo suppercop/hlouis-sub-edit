@@ -283,12 +283,10 @@ dependencies = [
  "egui_kittest",
  "frame-cache",
  "frame-tools",
- "golden-tools",
  "hlouis-tools",
  "hound",
  "i18n-catalog",
  "kara-templater",
- "karaoke-timing",
  "karaskel",
  "keyframes",
  "layout",
@@ -330,6 +328,7 @@ dependencies = [
  "app-core",
  "ass-core",
  "audio-cache",
+ "audio-eq",
  "audio-out",
  "audio-peaks",
  "bytemuck",
@@ -348,8 +347,6 @@ dependencies = [
  "spectrum",
  "tempfile",
  "theme",
- "ui-audio",
- "ui-video",
 ]
 
 [[package]]
@@ -632,8 +629,10 @@ name = "audio-out"
 version = "0.1.0"
 dependencies = [
  "audio-cache",
+ "audio-eq",
  "cpal",
  "criterion",
+ "playback",
  "rubato",
  "thiserror 2.0.21",
  "windows-sys 0.61.2",
@@ -1056,16 +1055,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "colored"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "117725a109d387c937a1533ce01b450cbde6b88abceea8473c4d7a85853cda3c"
-dependencies = [
- "lazy_static",
- "windows-sys 0.59.0",
-]
-
-[[package]]
 name = "combine"
 version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1328,19 +1317,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dify"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90ce0fb972943b4e88cd03b8f92953df0c71bb05e0bde8e5b684895d808013cc"
-dependencies = [
- "anyhow",
- "colored",
- "getopts",
- "image",
- "rayon",
-]
-
-[[package]]
 name = "dispatch"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1577,17 +1553,14 @@ version = "0.37.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0979c2e37860fcf13a2bea77508607f067a9a6a84ba9bd47b5e298582fb59b86"
 dependencies = [
- "dify",
  "eframe",
  "egui",
  "egui-wgpu",
  "image",
  "kittest",
  "log",
- "open",
  "pollster",
  "serde",
- "tempfile",
  "toml",
  "wgpu",
 ]
@@ -2100,15 +2073,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "getopts"
-version = "0.2.24"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cfe4fbac503b8d1f88e6676011885f34b7174f46e59956bba534ba83abded4df"
-dependencies = [
- "unicode-width",
-]
-
-[[package]]
 name = "getrandom"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2354,7 +2318,6 @@ dependencies = [
  "egui_extras",
  "fluent",
  "i18n",
- "layout",
  "media",
  "playback",
  "render",
@@ -2550,25 +2513,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "078ea7b7c29a2b4df841a7f6ac8775ff6074020c6776d48491ce2268e068f972"
 dependencies = [
  "unic-langid",
-]
-
-[[package]]
-name = "is-docker"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "928bae27f42bc99b60d9ac7334e3a21d10ad8f1835a4e12ec3ec0464765ed1b3"
-dependencies = [
- "once_cell",
-]
-
-[[package]]
-name = "is-wsl"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "173609498df190136aa7dea1a91db051746d339e18476eed5ca40521f02d7aa5"
-dependencies = [
- "is-docker",
- "once_cell",
 ]
 
 [[package]]
@@ -3573,16 +3517,6 @@ name = "oorandom"
 version = "11.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
-
-[[package]]
-name = "open"
-version = "5.4.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d8c8b8e725ad26404d6896eb2f064294a0a7b4f1d9120210d85544684c4ca95"
-dependencies = [
- "is-wsl",
- "libc",
-]
 
 [[package]]
 name = "orbclient"
@@ -5166,17 +5100,18 @@ name = "ui-dialogs-extra"
 version = "0.1.0"
 dependencies = [
  "ass-core",
+ "criterion",
  "edit-ops",
  "egui",
  "egui_kittest",
  "encoding_rs",
  "fonts",
+ "frame-tools",
  "i18n-catalog",
  "keyframes",
  "rfd",
  "script-props",
  "styles-catalog",
- "tempfile",
  "theme",
  "ui-theme",
 ]
@@ -5288,6 +5223,7 @@ name = "ui-style-manager"
 version = "0.1.0"
 dependencies = [
  "ass-core",
+ "criterion",
  "egui",
  "egui_kittest",
  "i18n-catalog",

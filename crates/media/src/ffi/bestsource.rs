@@ -57,6 +57,44 @@ unsafe extern "C" fn progress_trampoline(
     c_int::from(panicked || state.cancel.load(Ordering::Relaxed))
 }
 
+pub(crate) type SceneFrameCallback<'a> = &'a mut dyn FnMut(u32, &[u8], usize, usize) -> bool;
+
+struct SceneCallbackState<'a> {
+    on_frame: SceneFrameCallback<'a>,
+}
+
+// SAFETY: called synchronously by `bs_video_open_with_partial_and_scene` on the calling thread
+// while `SceneCallbackState` lives on that thread's stack.
+unsafe extern "C" fn scene_frame_trampoline(
+    user: *mut c_void,
+    frame_index: u32,
+    y_downscaled: *const u8,
+    width: c_int,
+    height: c_int,
+) -> c_int {
+    if user.is_null() || y_downscaled.is_null() || width <= 0 || height <= 0 {
+        return 1;
+    }
+    let Ok(w) = usize::try_from(width) else {
+        return 1;
+    };
+    let Ok(h) = usize::try_from(height) else {
+        return 1;
+    };
+    let Some(len) = w.checked_mul(h) else {
+        return 1;
+    };
+    // SAFETY: `user` points to the stack-pinned `SceneCallbackState` during the synchronous open.
+    let state = unsafe { &mut *user.cast::<SceneCallbackState<'_>>() };
+    // SAFETY: The shim passes a tightly packed `w * h` downscaled luma buffer valid for this call.
+    let plane = unsafe { std::slice::from_raw_parts(y_downscaled, len) };
+    let keep_going = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        (state.on_frame)(frame_index, plane, w, h)
+    }))
+    .unwrap_or(false);
+    c_int::from(!keep_going)
+}
+
 // SAFETY: `user` is the `Arc<AtomicBool>` pointer owned by the handle that registered this
 // callback; the handle unregisters it before dropping the `Arc` (see `Drop` impls).
 unsafe extern "C" fn cancel_trampoline(user: *mut c_void) -> c_int {
@@ -510,6 +548,62 @@ impl RawBsVideo {
                 partial_ptr,
                 Some(progress_trampoline),
                 (&raw mut state).cast::<c_void>(),
+                &raw mut out,
+                err.as_mut_ptr(),
+                ERR_LEN,
+            )
+        };
+        if cancel.load(Ordering::Relaxed) {
+            if let Some(h) = NonNull::new(out) {
+                drop(Self {
+                    handle: h,
+                    cancel: None,
+                });
+            }
+            return Err(MediaError::Cancelled);
+        }
+        map_rc(rc, &err)?;
+        let handle =
+            NonNull::new(out).ok_or_else(|| MediaError::BestSource("null handle".to_owned()))?;
+        Ok(Self {
+            handle,
+            cancel: None,
+        })
+    }
+
+    pub(crate) fn open_with_scene(
+        args: &OpenArgs<'_>,
+        partial: Option<&PartialIndex>,
+        cancel: &AtomicBool,
+        on_progress: &mut dyn FnMut(i64, i64),
+        on_scene_frame: SceneFrameCallback<'_>,
+    ) -> Result<Self, MediaError> {
+        let path = c_path(args.path)?;
+        let cache = args.cache_path.map(c_path).transpose()?;
+        let mut state = ProgressState {
+            cancel,
+            on_progress,
+        };
+        let mut scene_state = SceneCallbackState {
+            on_frame: on_scene_frame,
+        };
+        let mut out: *mut sys::bs_video = std::ptr::null_mut();
+        let mut err = [0 as c_char; ERR_LEN];
+        let partial_ptr = partial.map_or(std::ptr::null_mut(), PartialIndex::as_ptr);
+        // SAFETY: all pointers and callback states live on the calling thread's stack for the
+        // entire synchronous `bs_video_open_with_partial_and_scene` call.
+        let rc = unsafe {
+            sys::bs_video_open_with_partial_and_scene(
+                path.as_ptr(),
+                args.track,
+                args.threads,
+                args.cache_mode,
+                cache.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+                partial_ptr,
+                Some(progress_trampoline),
+                (&raw mut state).cast::<c_void>(),
+                Some(scene_frame_trampoline),
+                (&raw mut scene_state).cast::<c_void>(),
                 &raw mut out,
                 err.as_mut_ptr(),
                 ERR_LEN,

@@ -45,6 +45,23 @@ fn bench(c: &mut Criterion) {
             black_box(n)
         });
     });
+
+    // New bench appended after existing ones with fresh state.
+    let mut astral_glyphs = glyphs.clone();
+    for cp in 0x1F600u32..=0x1F64F {
+        if let Some(ch) = char::from_u32(cp) {
+            astral_glyphs.insert(ch);
+        }
+    }
+    c.bench_function("fonts_dwrite/missing_glyphs_50x2080_with_astral", |b| {
+        b.iter(|| {
+            let mut n = 0usize;
+            for s in &specs {
+                n += p.missing_glyphs(black_box(s), &astral_glyphs).len();
+            }
+            black_box(n)
+        });
+    });
 }
 
 criterion_group!(benches, bench);

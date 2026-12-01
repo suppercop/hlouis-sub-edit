@@ -23,12 +23,11 @@ frame-cache = { path = "../frame-cache" }
 frame-tools = { path = "../frame-tools" }
 eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
 egui = { workspace = true, features = ["default_fonts"] }
-egui_kittest = { version = "0.37.0", features = ["wgpu", "snapshot"] }
+egui_kittest = { version = "0.37.0", features = ["wgpu"] }
 hlouis-tools = { path = "../hlouis-tools" }
 hound = "3.5"
 i18n-catalog = { path = "../i18n-catalog" }
 kara-templater = { path = "../kara-templater" }
-karaoke-timing = { path = "../karaoke-timing" }
 karaskel = { path = "../karaskel" }
 keyframes = { path = "../keyframes" }
 layout = { path = "../layout" }
@@ -59,7 +58,6 @@ ui-theme = { path = "../ui-theme" }
 ui-video = { path = "../ui-video" }
 
 [dev-dependencies]
-golden-tools = { path = "../golden-tools" }
 style-editor = { path = "../style-editor" }
 styles-catalog = { path = "../styles-catalog" }
 tempfile = "3"
