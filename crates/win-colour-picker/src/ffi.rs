@@ -127,7 +127,7 @@ pub fn dpi_at(p: Point) -> Option<u32> {
     }
 }
 
-/// Reusable GDI capture resources (DC + DIBSection) released in reverse order on drop.
+/// Reusable GDI capture resources (DC + `DIBSection`) released in reverse order on drop.
 pub struct ReusableCapture {
     screen: HDC,
     mem: HDC,
