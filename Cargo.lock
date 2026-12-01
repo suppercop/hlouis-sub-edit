@@ -2220,6 +2220,7 @@ version = "0.1.0"
 dependencies = [
  "ass-core",
  "criterion",
+ "line-class",
 ]
 
 [[package]]
@@ -2744,6 +2745,14 @@ dependencies = [
  "libc",
  "plain",
  "redox_syscall 0.9.5",
+]
+
+[[package]]
+name = "line-class"
+version = "0.1.0"
+dependencies = [
+ "ass-core",
+ "criterion",
 ]
 
 [[package]]

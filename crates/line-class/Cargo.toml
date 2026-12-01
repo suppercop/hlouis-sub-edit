@@ -1,0 +1,18 @@
+[package]
+name = "line-class"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ass-core = { path = "../ass-core" }
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "line_class"
+harness = false
+
+[lints]
+workspace = true

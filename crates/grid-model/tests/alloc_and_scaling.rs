@@ -1,6 +1,7 @@
 //! Zero-allocation hot-path & linear scaling (`n` vs `2n`) tests for `grid-model`.
 
-use grid_model::{FontMetrics, GridModel, OverlapIndex, RowFlags, RowTiming};
+use ass_core::{AssEvent, AssTime, ScriptFile};
+use grid_model::{FontMetrics, GridModel, LineFilter, OverlapIndex, RowFlags, RowTiming};
 
 struct FixedFont;
 impl FontMetrics for FixedFont {
@@ -54,7 +55,6 @@ fn hot_path_visible_rows_and_overlap_update_zero_alloc() {
     let mut model = GridModel::new();
     model.load_rows(&rows);
     let mut visible: Vec<RowFlags> = Vec::with_capacity(64);
-    // Warm up internal scratch buffer.
     model.update_row_timing(
         50,
         RowTiming {
@@ -82,6 +82,62 @@ fn hot_path_visible_rows_and_overlap_update_zero_alloc() {
         after - before,
         0,
         "grid-model hot path allocated {} times",
+        after - before
+    );
+}
+
+fn hot_path_edit_reclassify_and_filter_switch_zero_alloc() {
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    for i in 0..2_000u32 {
+        let mut ev = AssEvent::dialogue(
+            AssTime::from_cs(i * 100),
+            AssTime::from_cs(i * 100 + 80),
+            if i % 10 == 0 {
+                r"{\k30}Ka{\kf40}ra".to_owned()
+            } else {
+                r"{\an8}Dialogue".to_owned()
+            },
+        );
+        if i % 10 == 0 {
+            ev.set_style("OP-Romaji".to_owned());
+        }
+        sec.push_event(ev);
+    }
+    let mut model = GridModel::new();
+    model.load_script(&script);
+    let ev_d = AssEvent::dialogue(
+        AssTime::from_cs(500),
+        AssTime::from_cs(580),
+        r"{\an8}Dialogue edited".to_owned(),
+    );
+    let ev_k = AssEvent::dialogue(
+        AssTime::from_cs(500),
+        AssTime::from_cs(580),
+        r"{\k25}Karaoke edited".to_owned(),
+    );
+    let mut vis: Vec<RowFlags> = Vec::with_capacity(64);
+
+    let before = allocs();
+    for step in 0..100usize {
+        let next = match step % 3 {
+            0 => LineFilter::All,
+            1 => LineFilter::Dialogue,
+            _ => LineFilter::Karaoke,
+        };
+        model.set_line_filter(next);
+        model.visible_rows_into(600.0, &FixedFont, Some(500), &mut vis);
+        if step % 2 == 0 {
+            let _ = model.update_row_class(5, &ev_k);
+        } else {
+            let _ = model.update_row_class(5, &ev_d);
+        }
+    }
+    let after = allocs();
+    assert_eq!(
+        after - before,
+        0,
+        "edit_reclassify + filter_switch allocated {} times",
         after - before
     );
 }
@@ -116,5 +172,6 @@ fn scaling_n_vs_2n_overlap_rebuild() {
 #[test]
 fn zero_alloc_hot_path_and_scaling() {
     hot_path_visible_rows_and_overlap_update_zero_alloc();
+    hot_path_edit_reclassify_and_filter_switch_zero_alloc();
     scaling_n_vs_2n_overlap_rebuild();
 }

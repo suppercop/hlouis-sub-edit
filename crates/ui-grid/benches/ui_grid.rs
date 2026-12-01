@@ -21,6 +21,7 @@ fn make_200k_script() -> ScriptFile {
     script
 }
 
+#[allow(clippy::too_many_lines)]
 fn bench_ui_grid(c: &mut Criterion) {
     let script = make_200k_script();
     let mut state = SubtitleGridState::default();
@@ -89,6 +90,62 @@ fn bench_ui_grid(c: &mut Criterion) {
         b.iter(|| {
             filter_state.apply_quick_filter(black_box(&script));
             black_box(filter_state.model.visible_row_count());
+        });
+    });
+
+    // Filtered 200k scroll frame benchmark (appended after existing benches with fresh state).
+    let mut mixed_script = ScriptFile::new_default();
+    {
+        let sec = mixed_script.ensure_events_section_mut();
+        for i in 0..200_000u32 {
+            let mut ev = if i % 5 == 0 {
+                let mut k = AssEvent::dialogue(
+                    AssTime::from_cs(i * 5),
+                    AssTime::from_cs(i * 5 + 120),
+                    format!(r"{{\k30}}Ka{{\kf40}}ra line #{i}"),
+                );
+                k.set_style("OP-Romaji".to_owned());
+                k
+            } else {
+                AssEvent::dialogue(
+                    AssTime::from_cs(i * 5),
+                    AssTime::from_cs(i * 5 + 120),
+                    format!(r"{{\fad(0,500)\an8\pos(970,845)}}Dialogue line #{i}"),
+                )
+            };
+            if i == 0 {
+                ev.set_effect("template line".to_owned());
+            }
+            sec.push_event(ev);
+        }
+    }
+    let mut filtered_state = SubtitleGridState::default();
+    filtered_state.sync_from_script(&mixed_script);
+    filtered_state
+        .model
+        .set_line_filter(ui_grid::LineFilter::Karaoke);
+    let mut f_step = 0usize;
+    c.bench_function("grid_200k_scroll_frame_filtered", |b| {
+        b.iter(|| {
+            f_step = (f_step + 17) % 39_000;
+            if let Some(row) = filtered_state.model.logical_row_at_visible(f_step) {
+                filtered_state.model.click(row);
+                filtered_state.scroll_to_active();
+            }
+            let out = ctx.run_ui(raw_input.clone(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let act = show_subtitle_grid(
+                        ui,
+                        &mixed_script,
+                        &mut filtered_state,
+                        Some(500_000),
+                        &pal,
+                        &cat,
+                    );
+                    let _ = black_box(act);
+                });
+            });
+            black_box(out.shapes.len());
         });
     });
 }

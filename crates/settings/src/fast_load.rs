@@ -1102,6 +1102,10 @@ fn parse_ui_state(sc: &mut Scanner<'_>, dst: &mut UiStatePrefs) -> Option<()> {
                 mark_seen(&mut seen, 29)?;
                 s.parse_string_map(&mut dst.recent_video_for_sub)?;
             }
+            "recent_line_filter_for_sub" => {
+                mark_seen(&mut seen, 30)?;
+                s.parse_string_map(&mut dst.recent_line_filter_for_sub)?;
+            }
             _ => return None,
         }
         Some(())
@@ -1224,6 +1228,7 @@ fn empty_strings_default() -> AppSettings {
             export_strip_unused_styles: false,
             export_strip_comments: false,
             recent_video_for_sub: BTreeMap::new(),
+            recent_line_filter_for_sub: BTreeMap::new(),
         },
         unknown: Map::new(),
         playback_speed: 1.0,
@@ -1790,7 +1795,12 @@ fn try_parse_canonical(json: &str) -> Option<AppSettings> {
             return None;
         }
         s.parse_string_map(&mut out.ui_state.recent_video_for_sub)?;
-        if !s.eat(b'}') {
+        if s.comma_key_colon(br#""recent_line_filter_for_sub""#) {
+            s.parse_string_map(&mut out.ui_state.recent_line_filter_for_sub)?;
+            if !s.eat(b'}') {
+                return None;
+            }
+        } else if !s.eat(b'}') {
             return None;
         }
     }

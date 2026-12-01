@@ -450,6 +450,47 @@ impl AppShell {
                     cmd_to_run = Some("app/display/subs");
                     ui.close();
                 }
+                ui.separator();
+                let cur_filter = self.grid.model.line_filter();
+                let filter_menu_lbl = self
+                    .catalog
+                    .get("menu-view-line-filter")
+                    .unwrap_or("Line Filter");
+                ui.menu_button(filter_menu_lbl, |ui| {
+                    let all_lbl = self
+                        .catalog
+                        .get("menu-view-line-filter-all")
+                        .unwrap_or("All Lines");
+                    if ui
+                        .selectable_label(cur_filter == ui_grid::LineFilter::All, all_lbl)
+                        .clicked()
+                    {
+                        cmd_to_run = Some("view/filter/all");
+                        ui.close();
+                    }
+                    let dlg_lbl = self
+                        .catalog
+                        .get("menu-view-line-filter-dialogue")
+                        .unwrap_or("Dialogue Only");
+                    if ui
+                        .selectable_label(cur_filter == ui_grid::LineFilter::Dialogue, dlg_lbl)
+                        .clicked()
+                    {
+                        cmd_to_run = Some("view/filter/dialogue");
+                        ui.close();
+                    }
+                    let kara_lbl = self
+                        .catalog
+                        .get("menu-view-line-filter-karaoke")
+                        .unwrap_or("Karaoke Only");
+                    if ui
+                        .selectable_label(cur_filter == ui_grid::LineFilter::Karaoke, kara_lbl)
+                        .clicked()
+                    {
+                        cmd_to_run = Some("view/filter/karaoke");
+                        ui.close();
+                    }
+                });
                 ui.menu_button("Layout Presets", |ui| {
                     let names: Vec<(String, bool)> = self
                         .layout_presets
