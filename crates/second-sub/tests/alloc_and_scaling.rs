@@ -1,7 +1,11 @@
-//! Zero-allocation steady-state matching / panel refresh and O(log n) scaling tests for `second-sub`.
+//! Zero-allocation steady-state matching / panel refresh / incremental class updates and O(log n)
+//! scaling tests for `second-sub`.
 
 use ass_core::{AssEvent, AssTime, ScriptFile};
-use second_sub::{MatchGroup, SecondSubController, SecondSubFormat, SecondSubPanelCache};
+use second_sub::{
+    LineClass, LineClassIndex, LineFilter, MatchGroup, SecondSubController, SecondSubFormat,
+    SecondSubPanelCache,
+};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -52,7 +56,6 @@ fn hot_path_zero_alloc() {
     let mut hits = Vec::with_capacity(32);
     let mut cache = SecondSubPanelCache::new();
 
-    // Warm up panel cache and hit buffer once.
     cache.refresh(&main, Some(500), 1, &ctrl);
     ctrl.index
         .query_overlaps_into(5_000, 5_150, MatchGroup::Dialogue, &mut hits);
@@ -73,6 +76,48 @@ fn hot_path_zero_alloc() {
         after - before,
         0,
         "second-sub hot path allocated {} times",
+        after - before
+    );
+}
+
+fn incremental_class_update_zero_alloc() {
+    let main = make_script(1_000);
+    let second = make_script(1_000);
+    let main_cls = LineClassIndex::from_script(&main);
+    let mut ctrl = SecondSubController::from_script_classified(second, None, SecondSubFormat::Ass);
+    ctrl.sync_main_classes_from(&main_cls);
+    let mut hits = Vec::with_capacity(32);
+    let ev = main
+        .events_section()
+        .and_then(|s| s.get_event(250))
+        .expect("ev 250");
+
+    // Warm up query buffer once.
+    ctrl.match_for_main_event_into(250, ev, &mut hits);
+
+    let before = allocs();
+    for i in 0..500usize {
+        let cls = if i % 2 == 0 {
+            LineClass::Karaoke
+        } else {
+            LineClass::Dialogue
+        };
+        ctrl.update_main_row_class(250, cls);
+        ctrl.update_second_row(250);
+        ctrl.set_active_line_filter(if i % 3 == 0 {
+            LineFilter::Karaoke
+        } else {
+            LineFilter::All
+        });
+        ctrl.match_for_main_event_into(250, ev, &mut hits);
+        let best = ctrl.best_match_for_main_event(250, ev);
+        let _ = std::hint::black_box((hits.len(), best));
+    }
+    let after = allocs();
+    assert_eq!(
+        after - before,
+        0,
+        "incremental class update & classified match allocated {} times",
         after - before
     );
 }
@@ -111,7 +156,6 @@ fn scaling_match_lookup() {
         }
     });
 
-    // 4x larger script should be well within 3x lookup time (O(log n)).
     assert!(
         d2 <= d1 * 4 + 100_000,
         "expected O(log n) lookup scaling: 10k={d1}ns, 40k={d2}ns"
@@ -121,5 +165,6 @@ fn scaling_match_lookup() {
 #[test]
 fn zero_alloc_hot_path_and_scaling() {
     hot_path_zero_alloc();
+    incremental_class_update_zero_alloc();
     scaling_match_lookup();
 }

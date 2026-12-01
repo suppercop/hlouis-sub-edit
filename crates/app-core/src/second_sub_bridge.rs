@@ -160,6 +160,21 @@ pub(crate) fn sync_pre_show(app: &mut EditorApp) {
         return;
     };
 
+    // Keep grid line filter and main-script classification synced (0 allocs when unchanged).
+    sec.set_active_line_filter(app.shell.grid.model.line_filter());
+    let main_cls = app.shell.grid.model.line_class_index();
+    if sec.second_class_index().is_some()
+        && main_cls.len()
+            == app
+                .shell
+                .doc
+                .script()
+                .events_section()
+                .map_or(0, ass_core::EventsSection::event_count)
+    {
+        sec.sync_main_classes_from(main_cls);
+    }
+
     // Karaoke mode works ONLY on the main subtitle; force edit target to Main and hide markers.
     if karaoke_on && sec.edit_target == EditTarget::Second {
         sec.set_edit_target(EditTarget::Main);
@@ -413,8 +428,10 @@ pub(crate) fn discover_second_sub_recoveries(app: &EditorApp) -> Vec<autosave::R
 impl EditorApp {
     /// Opens a second subtitle from an `.ass`, `.ssa`, `.srt`, or `.vtt` file (Mode A default).
     pub fn open_second_subtitle(&mut self, path: &Path) -> Result<(), AppError> {
-        let ctrl =
+        let mut ctrl =
             SecondSubController::open_path(path).map_err(|e| AppError::Document(e.to_string()))?;
+        ctrl.sync_main_classes_from(self.shell.grid.model.line_class_index());
+        ctrl.set_active_line_filter(self.shell.grid.model.line_filter());
         self.second_sub = Some(ctrl);
         self.second_sub_close_prompt_open = false;
         self.shell.second_sub_ui.panel_state.cache.clear();
@@ -430,7 +447,10 @@ impl EditorApp {
         path: Option<PathBuf>,
         format: SecondSubFormat,
     ) {
-        self.second_sub = Some(SecondSubController::from_script(script, path, format));
+        let mut ctrl = SecondSubController::from_script_classified(script, path, format);
+        ctrl.sync_main_classes_from(self.shell.grid.model.line_class_index());
+        ctrl.set_active_line_filter(self.shell.grid.model.line_filter());
+        self.second_sub = Some(ctrl);
         self.second_sub_close_prompt_open = false;
         self.shell.second_sub_ui.panel_state.cache.clear();
         save_per_file_prefs(self);
@@ -442,8 +462,10 @@ impl EditorApp {
         mkv_path: &Path,
         track_number: u64,
     ) -> Result<(), AppError> {
-        let ctrl = SecondSubController::open_mkv_track(mkv_path, track_number)
+        let mut ctrl = SecondSubController::open_mkv_track(mkv_path, track_number)
             .map_err(|e| AppError::Mkv(e.to_string()))?;
+        ctrl.sync_main_classes_from(self.shell.grid.model.line_class_index());
+        ctrl.set_active_line_filter(self.shell.grid.model.line_filter());
         self.second_sub = Some(ctrl);
         self.second_sub_close_prompt_open = false;
         self.shell.second_sub_ui.panel_state.cache.clear();
@@ -508,6 +530,18 @@ impl EditorApp {
             sec.show_grid_column = visible;
         }
         save_per_file_prefs(self);
+    }
+
+    /// Sets a per-style [`second_sub::StyleClassOverride`] on the open second subtitle and
+    /// updates its matcher classes in-place.
+    pub fn set_second_subtitle_style_override(
+        &mut self,
+        style: &str,
+        mode: second_sub::StyleClassOverride,
+    ) {
+        if let Some(ref mut sec) = self.second_sub {
+            sec.set_second_style_override(style, mode);
+        }
     }
 
     /// Button 1 (`Alt+Shift+1`): copies matched second-subtitle text into the active main line

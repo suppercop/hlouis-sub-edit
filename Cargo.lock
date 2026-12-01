@@ -4389,6 +4389,7 @@ dependencies = [
  "criterion",
  "document",
  "edit-ops",
+ "line-class",
  "mkv-import",
  "mkv-subs",
  "tempfile",
