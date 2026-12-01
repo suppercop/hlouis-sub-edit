@@ -46,9 +46,9 @@ const INV_I16_SCALE: f32 = 1.0 / 32_768.0;
 
 #[inline]
 fn convert_i16_to_f32(src: &[i16], dst: &mut [f32]) {
-    let mut s_chunks = src.chunks_exact(8);
-    let mut d_chunks = dst.chunks_exact_mut(8);
-    for (sc, dc) in (&mut s_chunks).zip(&mut d_chunks) {
+    let (s_chunks, s_rem) = src.as_chunks::<8>();
+    let (d_chunks, d_rem) = dst.as_chunks_mut::<8>();
+    for (sc, dc) in s_chunks.iter().zip(d_chunks.iter_mut()) {
         dc[0] = f32::from(sc[0]) * INV_I16_SCALE;
         dc[1] = f32::from(sc[1]) * INV_I16_SCALE;
         dc[2] = f32::from(sc[2]) * INV_I16_SCALE;
@@ -58,11 +58,7 @@ fn convert_i16_to_f32(src: &[i16], dst: &mut [f32]) {
         dc[6] = f32::from(sc[6]) * INV_I16_SCALE;
         dc[7] = f32::from(sc[7]) * INV_I16_SCALE;
     }
-    for (d, &s) in d_chunks
-        .into_remainder()
-        .iter_mut()
-        .zip(s_chunks.remainder())
-    {
+    for (d, &s) in d_rem.iter_mut().zip(s_rem) {
         *d = f32::from(s) * INV_I16_SCALE;
     }
 }

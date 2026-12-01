@@ -808,6 +808,93 @@ impl Engine {
         false
     }
 
+    #[inline]
+    fn render_passthrough_fast(
+        &mut self,
+        out: &mut [f32],
+        frames: usize,
+        step: f32,
+        unity_gain: bool,
+    ) -> usize {
+        let remaining = usize::try_from(self.target - self.emitted).unwrap_or(usize::MAX);
+        let n = frames.min(remaining);
+        if n == 0 {
+            return 0;
+        }
+        let ch = self.dev_ch;
+        let dst = &mut out[..n * ch];
+        let avail = usize::try_from(self.end.saturating_sub(self.cursor))
+            .unwrap_or(n)
+            .min(n);
+        let got = if avail > 0 {
+            self.source
+                .read_f32(self.cursor, &mut dst[..avail * ch])
+                .min(avail)
+        } else {
+            0
+        };
+        dst[got * ch..].fill(0.0);
+        if !unity_gain {
+            apply_gain_in_place(dst, ch, self.gain, step);
+        }
+        self.cursor += n as u64;
+        self.emitted += n as u64;
+        self.src_emitted += n as f64 * self.src_per_dev * self.active_speed;
+        n
+    }
+
+    #[inline]
+    fn render_buffered(
+        &mut self,
+        out: &mut [f32],
+        frames: usize,
+        step: f32,
+        eq_bypassed: bool,
+    ) -> usize {
+        let mut written = 0usize;
+        while written < frames {
+            if !self.playing || self.emitted >= self.target {
+                break;
+            }
+            if self.fifo_len == 0 {
+                if !self.produce() {
+                    break;
+                }
+                continue;
+            }
+            let remaining = usize::try_from(self.target - self.emitted).unwrap_or(usize::MAX);
+            let n = (frames - written).min(self.fifo_len).min(remaining);
+            let fifo_start = self.fifo_pos * self.src_ch;
+            let fifo_end = (self.fifo_pos + n) * self.src_ch;
+            if self.crossfade_len > 0 {
+                blend_crossfade(
+                    &self.crossfade_tail,
+                    &mut self.crossfade_pos,
+                    &mut self.crossfade_len,
+                    &mut self.fifo[fifo_start..fifo_end],
+                    self.src_ch,
+                    n,
+                );
+            }
+            let src = &self.fifo[fifo_start..fifo_end];
+            let dst = &mut out[written * self.dev_ch..(written + n) * self.dev_ch];
+            if eq_bypassed {
+                let mut gain = self.gain + step * written as f32;
+                mix_frames(src, self.src_ch, dst, self.dev_ch, &mut gain, step);
+            } else {
+                // Map channels at unity gain first so EQ runs before user volume scaling.
+                let mut unity = 1.0f32;
+                mix_frames(src, self.src_ch, dst, self.dev_ch, &mut unity, 0.0);
+            }
+            written += n;
+            self.emitted += n as u64;
+            self.src_emitted += n as f64 * self.src_per_dev * self.active_speed;
+            self.fifo_pos += n;
+            self.fifo_len -= n;
+        }
+        written
+    }
+
     /// Renders one interleaved device buffer and publishes the clock for it.
     pub(crate) fn render(&mut self, shared: &Shared, out: &mut [f32], cb_ns: u64, latency_ns: u64) {
         self.apply_commands(shared);
@@ -824,10 +911,8 @@ impl Engine {
         let eq_bypassed = self.eq.is_bit_identical_bypass();
         let unity_gain = self.gain.to_bits() == 1.0f32.to_bits() && step == 0.0;
 
-        let mut written = 0usize;
-
         // Zero-copy fast path for 1.0x same-rate same-channel passthrough with EQ bypassed.
-        if self.playing
+        let written = if self.playing
             && self.emitted < self.target
             && self.resampler.is_none()
             && !self.stretch_active
@@ -836,72 +921,10 @@ impl Engine {
             && self.src_ch == self.dev_ch
             && eq_bypassed
         {
-            let remaining = usize::try_from(self.target - self.emitted).unwrap_or(usize::MAX);
-            let n = frames.min(remaining);
-            if n > 0 {
-                let ch = self.dev_ch;
-                let dst = &mut out[..n * ch];
-                let avail = usize::try_from(self.end.saturating_sub(self.cursor))
-                    .unwrap_or(n)
-                    .min(n);
-                let got = if avail > 0 {
-                    self.source
-                        .read_f32(self.cursor, &mut dst[..avail * ch])
-                        .min(avail)
-                } else {
-                    0
-                };
-                dst[got * ch..].fill(0.0);
-                if !unity_gain {
-                    apply_gain_in_place(dst, ch, self.gain, step);
-                }
-                self.cursor += n as u64;
-                written = n;
-                self.emitted += n as u64;
-                self.src_emitted += n as f64 * self.src_per_dev * self.active_speed;
-            }
+            self.render_passthrough_fast(out, frames, step, unity_gain)
         } else {
-            while written < frames {
-                if !self.playing || self.emitted >= self.target {
-                    break;
-                }
-                if self.fifo_len == 0 {
-                    if !self.produce() {
-                        break;
-                    }
-                    continue;
-                }
-                let remaining = usize::try_from(self.target - self.emitted).unwrap_or(usize::MAX);
-                let n = (frames - written).min(self.fifo_len).min(remaining);
-                let fifo_start = self.fifo_pos * self.src_ch;
-                let fifo_end = (self.fifo_pos + n) * self.src_ch;
-                if self.crossfade_len > 0 {
-                    blend_crossfade(
-                        &self.crossfade_tail,
-                        &mut self.crossfade_pos,
-                        &mut self.crossfade_len,
-                        &mut self.fifo[fifo_start..fifo_end],
-                        self.src_ch,
-                        n,
-                    );
-                }
-                let src = &self.fifo[fifo_start..fifo_end];
-                let dst = &mut out[written * self.dev_ch..(written + n) * self.dev_ch];
-                if eq_bypassed {
-                    let mut gain = self.gain + step * written as f32;
-                    mix_frames(src, self.src_ch, dst, self.dev_ch, &mut gain, step);
-                } else {
-                    // Map channels at unity gain first so EQ runs before user volume scaling.
-                    let mut unity = 1.0f32;
-                    mix_frames(src, self.src_ch, dst, self.dev_ch, &mut unity, 0.0);
-                }
-                written += n;
-                self.emitted += n as u64;
-                self.src_emitted += n as f64 * self.src_per_dev * self.active_speed;
-                self.fifo_pos += n;
-                self.fifo_len -= n;
-            }
-        }
+            self.render_buffered(out, frames, step, eq_bypassed)
+        };
 
         out[written * self.dev_ch..].fill(0.0);
 
@@ -1227,13 +1250,12 @@ mod tests {
 
     #[test]
     fn stretcher_preserves_pitch_and_scales_duration() {
-        for speed in [0.5, 0.75, 1.5, 2.0] {
+        for (speed, blocks) in [(0.5, 205), (0.75, 139), (1.5, 72), (2.0, 55)] {
             let src = tone_cache(48_000, 2, 96_000, 440.0);
             let shared = Shared::new();
             let mut eng = Engine::new(src, 48_000, 2).unwrap();
             shared.set_playback_speed(speed);
             shared.play(0, 48_000);
-            let blocks = ((48_000.0 / speed) / 480.0).ceil() as usize + 5;
             let out = render_all(&mut eng, &shared, 2, blocks);
             let f = zero_cross_freq(&out, 2, 48_000);
             assert!(
