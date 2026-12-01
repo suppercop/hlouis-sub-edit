@@ -157,13 +157,13 @@ finally {
 
 $vcpkgTripletDir = Join-Path $VcpkgInstalledDir "x64-windows"
 
-# 2. Download pinned LGPL FFmpeg shared build (n9.0.2-982-g836df4e858, LGPL-3.0) from native-deps-v1 release
-$ffmpegUrl = "https://github.com/suppercop/hlouis-sub-edit/releases/download/native-deps-v1/ffmpeg-n9.0.2-982-g836df4e858-win64-lgpl-shared-9.0.zip"
-$ffmpegSha256 = "F7BA27E7986A2D0835881E742A682DEC17896F6DC2CDCF9E596F043D2763D894"
-$ffmpegArchive = Join-Path $DownloadsDir "ffmpeg-n9.0.2-982-g836df4e858-win64-lgpl-shared-9.0.zip"
+# 2. Download pinned LGPL FFmpeg shared build (n9.1-7-gb19b76de55, LGPL-3.0) from native-deps-v2 release
+$ffmpegUrl = "https://github.com/suppercop/hlouis-sub-edit/releases/download/native-deps-v2/ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-shared-9.1.zip"
+$ffmpegSha256 = "6A8AF335105D39A89A4314B03D913E5E2D37A54301BA3C88E9D4A02B04FDCED7"
+$ffmpegArchive = Join-Path $DownloadsDir "ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-shared-9.1.zip"
 Invoke-PinnedDownload -Url $ffmpegUrl -DestPath $ffmpegArchive -ExpectedSha256 $ffmpegSha256
 
-$ffmpegRoot = Join-Path $WorkDir "ffmpeg-n9.0.2-982-g836df4e858-win64-lgpl-shared-9.0"
+$ffmpegRoot = Join-Path $WorkDir "ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-shared-9.1"
 if ($Force -or (-not (Test-Path (Join-Path $ffmpegRoot "lib\avcodec.lib")))) {
     Write-Host "[native] Extracting FFmpeg LGPL shared build ..."
     if (Test-Path $ffmpegRoot) {
@@ -291,7 +291,7 @@ New-Item -ItemType Directory -Force -Path $SrcOut | Out-Null
 $bsSources = @(
     @{ Name = "bestsource"; Url = "https://github.com/vapoursynth/bestsource/archive/refs/tags/R23.tar.gz"; Sha = "1CBC9586BD83668BE130B2D69FAA46448D3F6A2E2C075DAE2977A87358E8986B"; Archive = "bestsource-R23.tar.gz"; Dir = "bestsource-R23" },
     @{ Name = "libp2p"; Url = "https://github.com/sekrit-twc/libp2p/archive/869fa993041f9f3af7d9ac8b10158920c6ddce66.tar.gz"; Sha = "CACEF2683A19A8B288CF567544B507F7F06DD66160DB566BF3349E5EE0B73D90"; Archive = "libp2p-869fa993.tar.gz"; Dir = "libp2p-869fa993041f9f3af7d9ac8b10158920c6ddce66" },
-    @{ Name = "xxhash"; Url = "https://github.com/Cyan4973/xxHash/archive/refs/tags/v0.8.3.tar.gz"; Sha = "AAE608DFE8213DFD05D909A57718EF82F30722C392344583D3F39050C7F29A80"; Archive = "xxHash-0.8.3.tar.gz"; Dir = "xxHash-0.8.3" }
+    @{ Name = "xxhash"; Url = "https://github.com/Cyan4973/xxHash/archive/refs/tags/v0.8.4.tar.gz"; Sha = "5738270935E7C3D38A79B3ADF7C9692566CE7895A25F67DE43AD52AB504ACD32"; Archive = "xxHash-0.8.4.tar.gz"; Dir = "xxHash-0.8.4" }
 )
 foreach ($s in $bsSources) {
     $archivePath = Join-Path $DownloadsDir $s.Archive

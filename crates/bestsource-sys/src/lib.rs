@@ -5,6 +5,12 @@
 
 #![allow(non_camel_case_types, clippy::missing_safety_doc)]
 
+mod audio_interleave;
+mod d3d11;
+mod hash;
+mod scene_downscale;
+mod xxh3;
+
 use std::os::raw::{c_char, c_int, c_void};
 
 pub const BS_OK: c_int = 0;
@@ -376,16 +382,19 @@ pub struct bs_quick_props {
 }
 
 #[cfg(test)]
+// Test fixtures use small, known dimensions/channel counts; the casts cannot truncate or wrap.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::too_many_lines
+)]
 mod tests {
-    unsafe extern "C" {
-        fn bs_test_display_hash(width: i32, height: i32, padded: i32) -> i32;
-        fn bs_test_scene_downscale(width: i32, height: i32, padded: i32) -> i32;
-    }
+    use super::{audio_interleave, d3d11, hash, scene_downscale, xxh3};
 
     #[test]
     fn semiplanar_hash_matches_planar_with_scalar_and_runtime_dispatch() {
         for (width, height) in [
-            (1, 1),
+            (1usize, 1usize),
             (15, 3),
             (17, 5),
             (31, 7),
@@ -393,21 +402,230 @@ mod tests {
             (64, 8),
             (65, 11),
         ] {
-            for padded in [0, 1] {
-                // SAFETY: Positive, small dimensions for the shim's owned test fixture.
-                assert_eq!(unsafe { bs_test_display_hash(width, height, padded) }, 1);
+            for padded in [false, true] {
+                let y_stride = width + usize::from(padded) * 7;
+                let uv_stride = width.div_ceil(2) * 2 + usize::from(padded) * 9;
+
+                // NV12 (8-bit, shift 0)
+                let mut y8 = vec![0x5au8; y_stride * height];
+                let mut uv8 = vec![0xa5u8; uv_stride * height.div_ceil(2)];
+                for y in 0..height {
+                    for x in 0..width {
+                        y8[y * y_stride + x] = ((x * 173 + y * 71) & 0xff) as u8;
+                    }
+                }
+                for y in 0..height.div_ceil(2) {
+                    for x in 0..width.div_ceil(2) * 2 {
+                        uv8[y * uv_stride + x] = ((x * 131 + y * 37) & 0xff) as u8;
+                    }
+                }
+                let mut planar8 = Vec::new();
+                for y in 0..height {
+                    planar8.extend_from_slice(&y8[y * y_stride..y * y_stride + width]);
+                }
+                for plane in 0..2 {
+                    for y in 0..height / 2 {
+                        for x in 0..width / 2 {
+                            planar8.push(uv8[y * uv_stride + 2 * x + plane]);
+                        }
+                    }
+                }
+                let expected8 = xxh3::xxh3_64bits(&planar8);
+                // SAFETY: Synthetic test planes satisfy stride and dimension bounds.
+                let scalar8 = unsafe {
+                    hash::hash_nv12_scalar(
+                        y8.as_ptr(),
+                        y_stride as isize,
+                        uv8.as_ptr(),
+                        uv_stride as isize,
+                        width,
+                        height,
+                    )
+                };
+                // SAFETY: Synthetic test planes satisfy stride and dimension bounds.
+                let dispatched8 = unsafe {
+                    hash::bs_rust_hash_display_planes(
+                        y8.as_ptr(),
+                        y_stride as i32,
+                        uv8.as_ptr(),
+                        uv_stride as i32,
+                        width as i32,
+                        height as i32,
+                        0,
+                    )
+                };
+                assert_eq!(scalar8, expected8);
+                assert_eq!(dispatched8, expected8);
+
+                // P010LE (10-bit in 16-bit, shift 6)
+                let mut y10 = vec![0x5au16; y_stride * height];
+                let mut uv10 = vec![0xa5u16; uv_stride * height.div_ceil(2)];
+                for y in 0..height {
+                    for x in 0..width {
+                        y10[y * y_stride + x] =
+                            ((((x * 173 + y * 71) << 6) | 0x3f) & 0xffff) as u16;
+                    }
+                }
+                for y in 0..height.div_ceil(2) {
+                    for x in 0..width.div_ceil(2) * 2 {
+                        uv10[y * uv_stride + x] =
+                            ((((x * 131 + y * 37) << 6) | 0x3f) & 0xffff) as u16;
+                    }
+                }
+                let mut planar10 = Vec::new();
+                for y in 0..height {
+                    for x in 0..width {
+                        planar10.extend_from_slice(&(y10[y * y_stride + x] >> 6).to_le_bytes());
+                    }
+                }
+                for plane in 0..2 {
+                    for y in 0..height / 2 {
+                        for x in 0..width / 2 {
+                            planar10.extend_from_slice(
+                                &(uv10[y * uv_stride + 2 * x + plane] >> 6).to_le_bytes(),
+                            );
+                        }
+                    }
+                }
+                let expected10 = xxh3::xxh3_64bits(&planar10);
+                // SAFETY: Synthetic test planes satisfy stride and dimension bounds.
+                let scalar10 = unsafe {
+                    hash::hash_p010_scalar(
+                        y10.as_ptr().cast::<u8>(),
+                        (y_stride * 2) as isize,
+                        uv10.as_ptr().cast::<u8>(),
+                        (uv_stride * 2) as isize,
+                        width,
+                        height,
+                    )
+                };
+                // SAFETY: Synthetic test planes satisfy stride and dimension bounds.
+                let dispatched10 = unsafe {
+                    hash::bs_rust_hash_display_planes(
+                        y10.as_ptr().cast::<u8>(),
+                        (y_stride * 2) as i32,
+                        uv10.as_ptr().cast::<u8>(),
+                        (uv_stride * 2) as i32,
+                        width as i32,
+                        height as i32,
+                        1,
+                    )
+                };
+                assert_eq!(scalar10, expected10);
+                assert_eq!(dispatched10, expected10);
             }
         }
     }
 
     #[test]
     fn scene_downscale_matches_reference_across_edge_dimensions() {
-        for (width, height) in [(6, 6), (16, 16), (33, 19), (65, 37), (128, 72), (323, 181)] {
-            for padded in [0, 1] {
-                // SAFETY: Positive, small dimensions for the shim's owned test fixture.
-                assert_eq!(unsafe { bs_test_scene_downscale(width, height, padded) }, 1);
+        for (width, height) in [
+            (6usize, 6usize),
+            (16, 16),
+            (33, 19),
+            (65, 37),
+            (128, 72),
+            (323, 181),
+        ] {
+            for padded in [false, true] {
+                let stride = width + usize::from(padded) * 13;
+                let mut plane8 = vec![0x5au8; stride * height];
+                let mut plane10 = vec![0x3ffu16; stride * height];
+                for y in 0..height {
+                    for x in 0..width {
+                        let v = ((x * 13 + y * 7) & 0xff) as u8;
+                        plane8[y * stride + x] = v;
+                        plane10[y * stride + x] = u16::from(v) << 2;
+                    }
+                }
+                let mut out8 = Vec::new();
+                let mut out10 = Vec::new();
+                // SAFETY: Test planes have `stride * height` elements.
+                let (w8, h8) = unsafe {
+                    scene_downscale::downscale_4x4_u8(
+                        plane8.as_ptr(),
+                        width,
+                        height,
+                        stride,
+                        &mut out8,
+                    )
+                };
+                // SAFETY: Test planes have `stride * height` elements.
+                let (w10, h10) = unsafe {
+                    scene_downscale::downscale_4x4_u16(
+                        plane10.as_ptr(),
+                        width,
+                        height,
+                        stride,
+                        2,
+                        &mut out10,
+                    )
+                };
+                assert_eq!((w8, h8), (w10, h10));
+                assert_eq!(out8, out10);
+
+                let small = width < 8 || height < 8;
+                for dy in 0..h8 {
+                    for dx in 0..w8 {
+                        let sy0 = if small { dy } else { dy * 4 };
+                        let sx0 = if small { dx } else { dx * 4 };
+                        let sy1 = if small { dy + 1 } else { (sy0 + 4).min(height) };
+                        let sx1 = if small { dx + 1 } else { (sx0 + 4).min(width) };
+                        let mut sum = 0u32;
+                        let mut cnt = 0u32;
+                        for sy in sy0..sy1 {
+                            for sx in sx0..sx1 {
+                                sum += u32::from(plane8[sy * stride + sx]);
+                                cnt += 1;
+                            }
+                        }
+                        assert_eq!(out8[dy * w8 + dx], ((sum + cnt / 2) / cnt) as u8);
+                    }
+                }
             }
         }
+    }
+
+    #[test]
+    fn audio_interleave_and_d3d11_budget_invariants() {
+        let ch0: Vec<u32> = (0..37).map(|i| i * 3 + 1).collect();
+        let ch1: Vec<u32> = (0..37).map(|i| i * 5 + 2).collect();
+        let ptrs = [ch0.as_ptr().cast::<u8>(), ch1.as_ptr().cast::<u8>()];
+        let mut out_dispatch = vec![0u8; 30 * 2 * 4];
+        let mut out_scalar = vec![0u8; 30 * 2 * 4];
+        // SAFETY: Both channels hold 37 `u32` samples and `offset + count = 37`.
+        unsafe {
+            audio_interleave::bs_rust_interleave_audio(
+                ptrs.as_ptr(),
+                7,
+                30,
+                2,
+                4,
+                1,
+                out_dispatch.as_mut_ptr(),
+            );
+            audio_interleave::interleave_audio_scalar(
+                ptrs.as_ptr(),
+                7,
+                30,
+                2,
+                4,
+                true,
+                out_scalar.as_mut_ptr(),
+            );
+        }
+        assert_eq!(out_dispatch, out_scalar);
+
+        assert_eq!(d3d11::compute_headroom(1_000, 200), 100);
+        assert_eq!(d3d11::compute_headroom(200, 1_000), 0);
+        assert_eq!(d3d11::compute_display_budget(0, 1080, false, 10_000, 1), 0);
+        assert_eq!(
+            d3d11::compute_display_budget(1920, 1080, false, 10_000, 1),
+            10_000
+        );
+        assert_eq!(d3d11::bs_rust_sws_colorspace(1, 480), 1);
+        assert_eq!(d3d11::bs_rust_sws_colorspace(2, 1080), 1);
+        assert_eq!(d3d11::bs_rust_sws_colorspace(2, 480), 5);
     }
 
     #[test]
