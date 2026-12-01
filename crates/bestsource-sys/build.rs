@@ -32,9 +32,6 @@ fn main() {
     println!("cargo:rerun-if-env-changed=HLOUIS_NATIVE_DIR");
     println!("cargo:rerun-if-changed=shim/bs_shim.cpp");
     println!("cargo:rerun-if-changed=shim/bs_shim.h");
-    println!("cargo:rerun-if-changed=shim/video_hash_avx2.cpp");
-    println!("cargo:rerun-if-changed=shim/hash_semiplanar.h");
-    println!("cargo:rerun-if-changed=shim/scene_downscale.h");
 
     let native = native_dir();
     let src = native.join("src");
@@ -107,19 +104,6 @@ fn main() {
     build.file("shim/bs_shim.cpp");
     build.compile("bestsource_shim");
 
-    // Only this translation unit may emit AVX2. The patched caller checks FFmpeg's
-    // runtime CPU flags before entering it, including OS support for saving YMM state.
-    cc::Build::new()
-        .cpp(true)
-        .std("c++17")
-        .flag("/arch:AVX2")
-        .define("XXH_INLINE_ALL", None)
-        .define("XXH_VECTOR", "XXH_AVX2")
-        .include(&xxh)
-        .include(&include)
-        .file("shim/video_hash_avx2.cpp")
-        .compile("bestsource_video_hash_avx2");
-
     println!("cargo:rustc-link-search=native={}", lib.display());
     for l in ["avformat", "avcodec", "avutil", "swscale"] {
         println!("cargo:rustc-link-lib=dylib={l}");
@@ -171,14 +155,14 @@ fn patch_videosource(src_path: &Path, out_dir: &Path) -> PathBuf {
     patch_once(
         &mut text,
         "#include \"version.h\"",
-        "#include \"version.h\"\n\nextern \"C\" {\n#include <libavutil/cpu.h>\n}\n\nnamespace bs_shim_hooks {\nvoid OnFrameIndexed(int64_t pts, bool keyframe, const AVFrame *frame) noexcept;\nbool ShouldAbortOnCacheMiss() noexcept;\nAVBufferRef *D3D11Device() noexcept;\nbool ConsumeDecoderReset() noexcept;\nbool IsSequentialDisplayFrame(int64_t frame) noexcept;\nuint64_t HashD3D11Readback(const AVFrame *frame);\nuint64_t HashVideoPlanesAvx2(const AVFrame *frame, const int *sample_sizes, int planes, int chroma_w, int chroma_h);\n}",
+        "#include \"version.h\"\n\nextern \"C\" {\nuint64_t bs_rust_hash_video_planes(const uint8_t *const *planes, const int *strides, const int *sample_sizes, int num_planes, int width, int height, int chroma_w, int chroma_h);\n}\n\nnamespace bs_shim_hooks {\nvoid OnFrameIndexed(int64_t pts, bool keyframe, const AVFrame *frame) noexcept;\nbool ShouldAbortOnCacheMiss() noexcept;\nAVBufferRef *D3D11Device() noexcept;\nbool ConsumeDecoderReset() noexcept;\nbool IsSequentialDisplayFrame(int64_t frame) noexcept;\nuint64_t HashD3D11Readback(const AVFrame *frame);\n}",
         "videosource hooks decl",
     );
     patch_once(
         &mut text,
         "    XXH3_state_t *hctx = XXH3_createState();",
-        "    if (av_get_cpu_flags() & AV_CPU_FLAG_AVX2) {\n        const uint64_t Hash = bs_shim_hooks::HashVideoPlanesAvx2(Frame, SampleSize, NumPlanes, desc->log2_chroma_w, desc->log2_chroma_h);\n        static_assert(sizeof(Result) == sizeof(Hash));\n        memcpy(Result.data(), &Hash, sizeof(Hash));\n        return Result;\n    }\n\n    XXH3_state_t *hctx = XXH3_createState();",
-        "videosource runtime AVX2 frame hashing",
+        "    const uint64_t Hash = bs_rust_hash_video_planes(Frame->data, Frame->linesize, SampleSize, NumPlanes, Frame->width, Frame->height, desc->log2_chroma_w, desc->log2_chroma_h);\n    static_assert(sizeof(Result) == sizeof(Hash));\n    memcpy(Result.data(), &Hash, sizeof(Hash));\n    return Result;\n\n    XXH3_state_t *hctx = XXH3_createState();",
+        "videosource Rust runtime-dispatched frame hashing",
     );
     patch_once(
         &mut text,
@@ -388,7 +372,9 @@ fn patch_audiosource(src_path: &Path, out_dir: &Path) -> PathBuf {
         "audiosource consult Matroska video cues",
     );
 
-    text.push_str("\nint LWAudioDecoder::GetSeekPreroll() const {\n    return FormatContext->streams[TrackNumber]->codecpar->seek_preroll;\n}\n");
+    // FFmpeg 9.1 (lavc 63.23.102): decoders such as AAC may raise AVCodecContext.seek_preroll
+    // beyond codecpar->seek_preroll.
+    text.push_str("\nint LWAudioDecoder::GetSeekPreroll() const {\n    const int StreamPreroll = FormatContext->streams[TrackNumber]->codecpar->seek_preroll;\n    const int CodecPreroll = CodecContext ? CodecContext->seek_preroll : 0;\n    return StreamPreroll > CodecPreroll ? StreamPreroll : CodecPreroll;\n}\n");
     let out = out_dir.join("audiosource.cpp");
     std::fs::write(&out, text).expect("write patched audiosource.cpp");
     out
