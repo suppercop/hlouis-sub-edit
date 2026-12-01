@@ -2271,3 +2271,12 @@ mod tests {
         ));
     }
 }
+
+impl VideoPlayerHandle {
+    pub(crate) fn attach_scene_consumer(
+        &self,
+        consumer: Box<dyn media::SceneFrameConsumer>,
+    ) -> bool {
+        self.activity.scene_tap().attach(consumer)
+    }
+}

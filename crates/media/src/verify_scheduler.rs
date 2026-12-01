@@ -6,7 +6,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Default)]
@@ -17,16 +17,36 @@ struct ActivityState {
 }
 
 /// Foreground signals shared with the verification monitor.
-#[derive(Debug, Default)]
-pub struct VerifyActivity(Mutex<ActivityState>);
+#[derive(Default)]
+pub struct VerifyActivity {
+    state: Mutex<ActivityState>,
+    scene_tap: Arc<crate::scene_feed::SceneTap>,
+}
+
+impl std::fmt::Debug for VerifyActivity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifyActivity")
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
 
 impl VerifyActivity {
     pub fn note(&self) {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).latest = Some(Instant::now());
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .latest = Some(Instant::now());
+    }
+
+    /// Returns the shared [`crate::SceneTap`] associated with this verifier activity handle.
+    #[must_use]
+    pub fn scene_tap(&self) -> &Arc<crate::scene_feed::SceneTap> {
+        &self.scene_tap
     }
 
     pub fn set_playing(&self, playing: bool) {
-        let mut state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.playing == playing {
             return;
         }
@@ -43,12 +63,12 @@ impl VerifyActivity {
 
     pub(crate) fn other_editors_playing(&self) -> bool {
         // Keep our playback marker stable during the session query.
-        let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         !state.playing && crate::ffi::win::any_editor_playing()
     }
 
     pub(crate) fn snapshot(&self) -> (Option<Instant>, bool) {
-        let state = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         (state.latest, state.playing)
     }
 }

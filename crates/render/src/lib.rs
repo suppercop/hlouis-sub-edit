@@ -45,14 +45,14 @@ pub struct AssBitmap<'a> {
 }
 
 mod ffi {
-    use super::{AssBitmap, RenderError, RenderStats};
+    use super::{AssBitmap, RenderError, RenderStats, blend_rgb_swar, fast_div_255};
     use libass_sys::{
         ASS_FONTPROVIDER_AUTODETECT, ASS_HINTING_NONE, ASS_Image, ASS_Library, ASS_Renderer,
-        ASS_SHAPING_COMPLEX, ASS_Track, ass_free_track, ass_library_done, ass_library_init,
-        ass_library_version, ass_read_memory, ass_render_frame, ass_renderer_done,
-        ass_renderer_init, ass_set_cache_limits, ass_set_extract_fonts, ass_set_fonts,
-        ass_set_frame_size, ass_set_hinting, ass_set_message_cb, ass_set_shaper,
-        ass_set_storage_size,
+        ASS_SHAPING_COMPLEX, ASS_Track, ass_add_font, ass_clear_fonts, ass_free_track,
+        ass_library_done, ass_library_init, ass_library_version, ass_read_memory, ass_render_frame,
+        ass_renderer_done, ass_renderer_init, ass_set_cache_limits, ass_set_extract_fonts,
+        ass_set_fonts, ass_set_fonts_dir, ass_set_frame_size, ass_set_hinting, ass_set_message_cb,
+        ass_set_pixel_aspect, ass_set_shaper, ass_set_storage_size,
     };
     use std::ffi::CString;
     use std::marker::PhantomData;
@@ -72,6 +72,7 @@ mod ffi {
         library: NonNull<ASS_Library>,
         renderer: NonNull<ASS_Renderer>,
         track: Option<NonNull<ASS_Track>>,
+        parse_buf: Vec<u8>,
     }
 
     // SAFETY: `RawAssContext` owns its `ASS_Library`, `ASS_Renderer`, and `ASS_Track`
@@ -100,9 +101,8 @@ mod ffi {
 
             let w = c_int::try_from(width.max(1)).unwrap_or(c_int::MAX);
             let h = c_int::try_from(height.max(1)).unwrap_or(c_int::MAX);
-            let default_family = CString::new("sans-serif")?;
 
-            // SAFETY: `renderer` is valid and `default_family` is a valid NUL-terminated C string.
+            // SAFETY: `renderer` is valid and `c"sans-serif"` is a static NUL-terminated C string.
             unsafe {
                 ass_set_frame_size(renderer.as_ptr(), w, h);
                 ass_set_storage_size(renderer.as_ptr(), w, h);
@@ -112,7 +112,7 @@ mod ffi {
                 ass_set_fonts(
                     renderer.as_ptr(),
                     ptr::null(),
-                    default_family.as_ptr(),
+                    c"sans-serif".as_ptr(),
                     ASS_FONTPROVIDER_AUTODETECT,
                     ptr::null(),
                     1,
@@ -123,6 +123,7 @@ mod ffi {
                 library,
                 renderer,
                 track: None,
+                parse_buf: Vec::new(),
             })
         }
 
@@ -141,19 +142,73 @@ mod ffi {
             }
         }
 
-        pub(crate) fn load_ass_memory(&mut self, content: &str) -> Result<(), RenderError> {
-            let mut bytes = content.as_bytes().to_vec();
-            let buf_len = bytes.len();
-            let codepage = CString::new("UTF-8")?;
+        pub(crate) fn set_storage_size(&mut self, width: u32, height: u32) {
+            let w = c_int::try_from(width.max(1)).unwrap_or(c_int::MAX);
+            let h = c_int::try_from(height.max(1)).unwrap_or(c_int::MAX);
+            // SAFETY: `self.renderer` is valid for the lifetime of `self`.
+            unsafe {
+                ass_set_storage_size(self.renderer.as_ptr(), w, h);
+            }
+        }
 
-            // SAFETY: `self.library` is valid; `bytes` is a mutable buffer of length `buf_len`
-            // (libass allows temporary modification during parsing and does not retain the pointer).
+        pub(crate) fn set_pixel_aspect(&mut self, par: f64) {
+            let clamped = if par.is_finite() && par > 0.0 {
+                par
+            } else {
+                1.0
+            };
+            // SAFETY: `self.renderer` is valid for the lifetime of `self`.
+            unsafe {
+                ass_set_pixel_aspect(self.renderer.as_ptr(), clamped);
+            }
+        }
+
+        pub(crate) fn add_font(&mut self, name: &str, data: &[u8]) -> Result<(), RenderError> {
+            let c_name = CString::new(name)?;
+            let data_size = c_int::try_from(data.len()).unwrap_or(c_int::MAX);
+            // SAFETY: `self.library` is valid, `c_name` is NUL-terminated, and `data` has at least
+            // `data_size` readable bytes (libass copies the font buffer internally).
+            unsafe {
+                ass_add_font(
+                    self.library.as_ptr(),
+                    c_name.as_ptr(),
+                    data.as_ptr().cast::<c_char>(),
+                    data_size,
+                );
+            }
+            Ok(())
+        }
+
+        pub(crate) fn clear_fonts(&mut self) {
+            // SAFETY: `self.library` is valid for the lifetime of `self`.
+            unsafe {
+                ass_clear_fonts(self.library.as_ptr());
+            }
+        }
+
+        pub(crate) fn set_fonts_dir(&mut self, dir: &str) -> Result<(), RenderError> {
+            let c_dir = CString::new(dir)?;
+            // SAFETY: `self.library` is valid and `c_dir` is NUL-terminated.
+            unsafe {
+                ass_set_fonts_dir(self.library.as_ptr(), c_dir.as_ptr());
+            }
+            Ok(())
+        }
+
+        pub(crate) fn load_ass_memory(&mut self, content: &str) -> Result<(), RenderError> {
+            self.parse_buf.clear();
+            self.parse_buf.extend_from_slice(content.as_bytes());
+            let buf_len = self.parse_buf.len();
+
+            // SAFETY: `self.library` is valid; `self.parse_buf` is a mutable buffer of length `buf_len`
+            // (libass allows temporary modification during parsing and does not retain the pointer),
+            // and `c"UTF-8"` is a static NUL-terminated C string.
             let track_ptr = unsafe {
                 ass_read_memory(
                     self.library.as_ptr(),
-                    bytes.as_mut_ptr().cast::<c_char>(),
+                    self.parse_buf.as_mut_ptr().cast::<c_char>(),
                     buf_len,
-                    codepage.as_ptr(),
+                    c"UTF-8".as_ptr(),
                 )
             };
             let track = NonNull::new(track_ptr).ok_or(RenderError::TrackLoadFailed)?;
@@ -249,6 +304,186 @@ mod ffi {
             unsafe { ass_library_done(self.library.as_ptr()) };
         }
     }
+
+    /// AVX2 8-pixel-at-a-time RGBA alpha blender, bit-for-bit identical to the scalar SWAR path.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    pub(crate) unsafe fn blend_row_avx2<const TRANSPARENT: bool, const OPAQUE_SRC: bool>(
+        src_row: &[u8],
+        dst_pixels: &mut [[u8; 4]],
+        src_r: u32,
+        src_g: u32,
+        src_b: u32,
+        src_a: u32,
+    ) {
+        use std::arch::x86_64::{
+            __m256i, _mm_add_epi16, _mm_cvtepu8_epi16, _mm_cvtsi64_si128, _mm_mullo_epi16,
+            _mm_srli_epi16, _mm_srli_si128, _mm_testz_si128, _mm256_add_epi16, _mm256_blendv_epi8,
+            _mm256_broadcastq_epi64, _mm256_castsi256_si128, _mm256_cmpgt_epi16,
+            _mm256_cvtepu8_epi16, _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_mullo_epi16,
+            _mm256_or_si256, _mm256_packs_epi16, _mm256_packus_epi16, _mm256_permute4x64_epi64,
+            _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi8, _mm256_setr_epi16,
+            _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srli_epi16, _mm256_storeu_si256,
+            _mm256_sub_epi16,
+        };
+
+        let opaque_u32 = src_r | (src_g << 8) | (src_b << 16) | (255u32 << 24);
+        let opaque_v = _mm256_set1_epi32(opaque_u32 as i32);
+        let v_src_rgba = _mm256_setr_epi16(
+            src_r as i16,
+            src_g as i16,
+            src_b as i16,
+            255,
+            src_r as i16,
+            src_g as i16,
+            src_b as i16,
+            255,
+            src_r as i16,
+            src_g as i16,
+            src_b as i16,
+            255,
+            src_r as i16,
+            src_g as i16,
+            src_b as i16,
+            255,
+        );
+        let v_src_a = _mm256_set1_epi16(src_a as i16);
+        let v_128 = _mm256_set1_epi16(128);
+        let v_255 = _mm256_set1_epi16(255);
+        let v_zero = _mm256_setzero_si256();
+        let v_alpha_mask = _mm256_set1_epi32((0xFFu32 << 24) as i32);
+        let v_shuffle_alpha = _mm256_setr_epi8(
+            0, 1, 0, 1, 0, 1, 0, 1, 2, 3, 2, 3, 2, 3, 2, 3, 4, 5, 4, 5, 4, 5, 4, 5, 6, 7, 6, 7, 6,
+            7, 6, 7,
+        );
+
+        let (src_chunks, src_rem) = src_row.as_chunks::<8>();
+        let (dst_chunks, dst_rem) = dst_pixels.as_chunks_mut::<8>();
+
+        for (sc, dc) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+            let cov_u64 = u64::from_ne_bytes(*sc);
+            if cov_u64 == 0 {
+                continue;
+            }
+            if OPAQUE_SRC && cov_u64 == u64::MAX {
+                // SAFETY: `dc` is `[ [u8; 4]; 8 ]` = 32 contiguous writable bytes.
+                unsafe { _mm256_storeu_si256(dc.as_mut_ptr().cast::<__m256i>(), opaque_v) };
+                continue;
+            }
+            let cov_64 = _mm_cvtsi64_si128(cov_u64 as i64);
+            let cov_16 = _mm_cvtepu8_epi16(cov_64);
+            let alpha_16 = if OPAQUE_SRC {
+                cov_16
+            } else {
+                let prod = _mm_mullo_epi16(cov_16, _mm256_castsi256_si128(v_src_a));
+                let t = _mm_add_epi16(prod, _mm256_castsi256_si128(v_128));
+                _mm_srli_epi16(_mm_add_epi16(t, _mm_srli_epi16(t, 8)), 8)
+            };
+            if !OPAQUE_SRC && _mm_testz_si128(alpha_16, alpha_16) != 0 {
+                continue;
+            }
+
+            let dst_ptr = dc.as_mut_ptr().cast::<__m256i>();
+            // SAFETY: `dc` is 32 contiguous readable and writable bytes.
+            let dst_raw = unsafe { _mm256_loadu_si256(dst_ptr) };
+
+            let dst_lo = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(dst_raw));
+            let dst_hi = _mm256_cvtepu8_epi16(_mm256_extracti128_si256(dst_raw, 1));
+
+            let a_lo_exp = _mm256_shuffle_epi8(_mm256_broadcastq_epi64(alpha_16), v_shuffle_alpha);
+            let a_hi_exp = _mm256_shuffle_epi8(
+                _mm256_broadcastq_epi64(_mm_srli_si128(alpha_16, 8)),
+                v_shuffle_alpha,
+            );
+
+            let inv_lo = _mm256_sub_epi16(v_255, a_lo_exp);
+            let inv_hi = _mm256_sub_epi16(v_255, a_hi_exp);
+
+            let t_lo = _mm256_add_epi16(
+                _mm256_add_epi16(
+                    _mm256_mullo_epi16(v_src_rgba, a_lo_exp),
+                    _mm256_mullo_epi16(dst_lo, inv_lo),
+                ),
+                v_128,
+            );
+            let res_lo = _mm256_srli_epi16(_mm256_add_epi16(t_lo, _mm256_srli_epi16(t_lo, 8)), 8);
+
+            let t_hi = _mm256_add_epi16(
+                _mm256_add_epi16(
+                    _mm256_mullo_epi16(v_src_rgba, a_hi_exp),
+                    _mm256_mullo_epi16(dst_hi, inv_hi),
+                ),
+                v_128,
+            );
+            let res_hi = _mm256_srli_epi16(_mm256_add_epi16(t_hi, _mm256_srli_epi16(t_hi, 8)), 8);
+
+            let packed = _mm256_permute4x64_epi64(_mm256_packus_epi16(res_lo, res_hi), 0xD8);
+            let nz_lo = _mm256_cmpgt_epi16(a_lo_exp, v_zero);
+            let nz_hi = _mm256_cmpgt_epi16(a_hi_exp, v_zero);
+            let nz_mask = _mm256_permute4x64_epi64(_mm256_packs_epi16(nz_lo, nz_hi), 0xD8);
+
+            let blended = if TRANSPARENT {
+                _mm256_blendv_epi8(dst_raw, packed, nz_mask)
+            } else {
+                _mm256_blendv_epi8(dst_raw, _mm256_or_si256(packed, v_alpha_mask), nz_mask)
+            };
+            // SAFETY: `dc` is 32 contiguous writable bytes.
+            unsafe { _mm256_storeu_si256(dst_ptr, blended) };
+        }
+
+        let opaque_px = [src_r as u8, src_g as u8, src_b as u8, 255];
+        let src_rgb = u64::from(src_r) | (u64::from(src_g) << 16) | (u64::from(src_b) << 32);
+        for (&cov, px) in src_rem.iter().zip(dst_rem.iter_mut()) {
+            if cov == 0 {
+                continue;
+            }
+            let alpha = if OPAQUE_SRC {
+                u32::from(cov)
+            } else {
+                fast_div_255(src_a * u32::from(cov))
+            };
+            if !OPAQUE_SRC && alpha == 0 {
+                continue;
+            }
+            if OPAQUE_SRC && alpha == 255 {
+                *px = opaque_px;
+            } else {
+                let (r, g, b) = blend_rgb_swar(src_rgb, px[0], px[1], px[2], alpha);
+                px[0] = r;
+                px[1] = g;
+                px[2] = b;
+                px[3] = if TRANSPARENT {
+                    (alpha + fast_div_255(u32::from(px[3]) * (255 - alpha))) as u8
+                } else {
+                    255
+                };
+            }
+        }
+    }
+
+    pub(crate) fn try_blend_row_avx2<const TRANSPARENT: bool, const OPAQUE_SRC: bool>(
+        src_row: &[u8],
+        dst_pixels: &mut [[u8; 4]],
+        src_r: u32,
+        src_g: u32,
+        src_b: u32,
+        src_a: u32,
+    ) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 availability was verified at runtime above.
+                unsafe {
+                    blend_row_avx2::<TRANSPARENT, OPAQUE_SRC>(
+                        src_row, dst_pixels, src_r, src_g, src_b, src_a,
+                    );
+                }
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// Bounds of a tightly packed premultiplied subtitle overlay, in video pixels.
@@ -332,6 +567,9 @@ impl SubtitleOverlay {
 fn changed_pixels(previous: &SubtitleOverlay, current: &SubtitleOverlay) -> Option<OverlayRect> {
     let rect = current.rect();
     let stride = rect.width() as usize * 4;
+    if stride == 0 || previous.rgba().len() != current.rgba().len() {
+        return (rect.x < rect.right && rect.y < rect.bottom).then_some(rect);
+    }
     let mut dirty = None;
     for (row, (before, after)) in previous
         .rgba()
@@ -404,6 +642,39 @@ impl AssSubRenderer {
             self.ctx.resize(w, h);
             self.overlay_valid = false;
         }
+    }
+
+    /// Sets the video storage size independently of the output frame size (Aegisub parity for
+    /// anamorphic / SAR-scaled video).
+    pub fn set_storage_size(&mut self, width: u32, height: u32) {
+        self.ctx.set_storage_size(width, height);
+        self.overlay_valid = false;
+    }
+
+    /// Sets the pixel aspect ratio (`sar_num / sar_den`) used by `libass` (Aegisub parity).
+    pub fn set_pixel_aspect(&mut self, par: f64) {
+        self.ctx.set_pixel_aspect(par);
+        self.overlay_valid = false;
+    }
+
+    /// Registers an in-memory font attachment (e.g. MKV embedded TTF/OTF) with `libass`.
+    pub fn add_font(&mut self, name: &str, data: &[u8]) -> Result<(), RenderError> {
+        self.ctx.add_font(name, data)?;
+        self.overlay_valid = false;
+        Ok(())
+    }
+
+    /// Clears all in-memory font attachments previously added via [`Self::add_font`].
+    pub fn clear_fonts(&mut self) {
+        self.ctx.clear_fonts();
+        self.overlay_valid = false;
+    }
+
+    /// Sets an additional directory for `libass` to search for font files.
+    pub fn set_fonts_dir(&mut self, dir: &str) -> Result<(), RenderError> {
+        self.ctx.set_fonts_dir(dir)?;
+        self.overlay_valid = false;
+        Ok(())
     }
 
     /// Loads an ASS script from UTF-8 text in memory.
@@ -528,15 +799,48 @@ pub fn blend_rgba_mask(
             actual: frame_rgba.len(),
         });
     }
-    let needed_mask = bitmap.stride.saturating_mul(bitmap.height as usize);
-    if bitmap.width == 0
-        || bitmap.height == 0
-        || bitmap.stride < bitmap.width as usize
-        || bitmap.data.len() < needed_mask
-    {
+    if bitmap.width == 0 || bitmap.height == 0 || bitmap.stride < bitmap.width as usize {
+        return Ok(());
+    }
+    let needed_mask = bitmap
+        .stride
+        .saturating_mul(bitmap.height as usize - 1)
+        .saturating_add(bitmap.width as usize);
+    if bitmap.data.len() < needed_mask {
         return Ok(());
     }
     blend_bitmap_into_rgba(bitmap, frame_rgba, frame_width, frame_height);
+    Ok(())
+}
+
+/// Alpha-blends a single 8-bit coverage `bitmap` onto a premultiplied transparent overlay
+/// (`frame_rgba`, `frame_width * frame_height * 4` bytes).
+pub fn blend_rgba_mask_overlay(
+    bitmap: &AssBitmap<'_>,
+    frame_rgba: &mut [u8],
+    frame_width: u32,
+    frame_height: u32,
+) -> Result<(), RenderError> {
+    let expected = (frame_width as usize)
+        .saturating_mul(frame_height as usize)
+        .saturating_mul(4);
+    if frame_rgba.len() != expected {
+        return Err(RenderError::FrameSizeMismatch {
+            expected,
+            actual: frame_rgba.len(),
+        });
+    }
+    if bitmap.width == 0 || bitmap.height == 0 || bitmap.stride < bitmap.width as usize {
+        return Ok(());
+    }
+    let needed_mask = bitmap
+        .stride
+        .saturating_mul(bitmap.height as usize - 1)
+        .saturating_add(bitmap.width as usize);
+    if bitmap.data.len() < needed_mask {
+        return Ok(());
+    }
+    blend_bitmap::<true>(bitmap, frame_rgba, frame_width, frame_height);
     Ok(())
 }
 
@@ -667,7 +971,54 @@ fn blend_rows<const TRANSPARENT: bool, const OPAQUE_SRC: bool>(
         let dst_row = &mut frame_rgba[dst_row_start..dst_row_start + cols * 4];
         let (dst_pixels, _) = dst_row.as_chunks_mut::<4>();
 
-        for (&cov, px) in src_row.iter().zip(dst_pixels.iter_mut()) {
+        if ffi::try_blend_row_avx2::<TRANSPARENT, OPAQUE_SRC>(
+            src_row, dst_pixels, src_r, src_g, src_b, src_a,
+        ) {
+            continue;
+        }
+
+        let (src_chunks, src_rem) = src_row.as_chunks::<8>();
+        let (dst_chunks, dst_rem) = dst_pixels.as_chunks_mut::<8>();
+        for (sc, dc) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+            let word = u64::from_ne_bytes(*sc);
+            if word == 0 {
+                continue;
+            }
+            if OPAQUE_SRC && word == u64::MAX {
+                dc.fill(opaque_px);
+                continue;
+            }
+            for (&cov, px) in sc.iter().zip(dc.iter_mut()) {
+                if cov == 0 {
+                    continue;
+                }
+                let alpha = if OPAQUE_SRC {
+                    u32::from(cov)
+                } else {
+                    fast_div_255(src_a * u32::from(cov))
+                };
+                if !OPAQUE_SRC && alpha == 0 {
+                    continue;
+                }
+                if OPAQUE_SRC && alpha == 255 {
+                    *px = opaque_px;
+                } else {
+                    let (r, g, b) = blend_rgb_swar(src_rgb, px[0], px[1], px[2], alpha);
+                    px[0] = r;
+                    px[1] = g;
+                    px[2] = b;
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        px[3] = if TRANSPARENT {
+                            (alpha + fast_div_255(u32::from(px[3]) * (255 - alpha))) as u8
+                        } else {
+                            255
+                        };
+                    }
+                }
+            }
+        }
+        for (&cov, px) in src_rem.iter().zip(dst_rem.iter_mut()) {
             if cov == 0 {
                 continue;
             }
@@ -810,6 +1161,26 @@ mod tests {
         // Pixel (0, 2) corresponds to src (1, 1) with cov=255 -> full red
         let p02 = &frame[8 * 4..8 * 4 + 4];
         assert_eq!(p02, &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn blend_rgba_mask_accepts_libass_unpadded_last_row() {
+        // stride=4, width=2, height=2 -> valid libass slice length is stride*(h-1)+w = 6 (not 8).
+        let data = [255u8, 255, 0, 0, 255, 255];
+        let bmp = AssBitmap {
+            dst_x: 0,
+            dst_y: 0,
+            width: 2,
+            height: 2,
+            stride: 4,
+            color: 0x00FF_0000,
+            data: &data,
+        };
+        let mut frame = vec![0u8; 2 * 2 * 4];
+        blend_rgba_mask(&bmp, &mut frame, 2, 2).expect("blend unpadded tail");
+        for px in frame.as_chunks::<4>().0 {
+            assert_eq!(px, &[0, 255, 0, 255]);
+        }
     }
 
     #[test]

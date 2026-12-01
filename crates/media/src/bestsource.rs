@@ -150,6 +150,35 @@ impl BestSourceProvider {
         Self::from_raw(raw)
     }
 
+    /// Indexes the selected video track while streaming both progressive `partial` updates and
+    /// 4x4 downscaled Y8 luma frames to `on_scene_frame` (return `false` to detach the scene tap
+    /// without cancelling indexing).
+    pub fn open_with_partial_progress_and_scene(
+        path: &Path,
+        opts: &BestSourceOptions,
+        partial: Option<&PartialIndex>,
+        cancel: &AtomicBool,
+        mut on_progress: impl FnMut(i64, i64),
+        mut on_scene_frame: impl FnMut(u32, &[u8], usize, usize) -> bool,
+    ) -> Result<Self, MediaError> {
+        let (cache_mode, cache_path) = opts.cache.mode_and_path();
+        let args = OpenArgs {
+            path,
+            track: opts.track,
+            threads: opts.threads,
+            cache_mode,
+            cache_path,
+        };
+        let raw = RawBsVideo::open_with_scene(
+            &args,
+            partial,
+            cancel,
+            &mut on_progress,
+            &mut on_scene_frame,
+        )?;
+        Self::from_raw(raw)
+    }
+
     /// Opens the selected video track strictly from an existing valid on-disk index cache.
     /// Fails immediately without indexing if the cache is missing, stale, or corrupted.
     pub fn open_cached_only(path: &Path, opts: &BestSourceOptions) -> Result<Self, MediaError> {
@@ -183,15 +212,16 @@ impl BestSourceProvider {
         let (pts, key) = raw.frame_table(num_frames)?;
         let tb_num = i64::from(p.time_base_num) * 1000;
         let tb_den = i64::from(p.time_base_den);
-        let frame_pts_ms: Vec<i64> = pts
-            .iter()
-            .map(|&t| pts_to_ms_rounded(t, tb_num, tb_den))
-            .collect();
-        let keyframes: Vec<usize> = key
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &k)| (k != 0).then_some(i))
-            .collect();
+        let mut frame_pts_ms = Vec::with_capacity(num_frames);
+        let mut pts_ns = Vec::with_capacity(num_frames);
+        let mut keyframes = Vec::new();
+        for (i, (&t, &k)) in pts.iter().zip(key.iter()).enumerate() {
+            frame_pts_ms.push(pts_to_ms_rounded(t, tb_num, tb_den));
+            pts_ns.push(crate::timestamp_ns(t, p.time_base_num, p.time_base_den));
+            if k != 0 {
+                keyframes.push(i);
+            }
+        }
         let fps_num = i64::from(p.fps_num);
         let fps_den = i64::from(p.fps_den);
         let fps = if fps_den > 0 && fps_num > 0 {
@@ -207,6 +237,7 @@ impl BestSourceProvider {
         };
         let pts_first = pts[0];
         let planar = planar_format(&p, width, height);
+        let time_map_keyframes = keyframes.clone();
         Ok(Self {
             raw,
             info: VideoInfo {
@@ -223,15 +254,8 @@ impl BestSourceProvider {
                 sar_den: u32::try_from(p.sar_den).unwrap_or(0),
             },
             time_map: keyframes::FrameTimeMap {
-                pts_ns: pts
-                    .into_iter()
-                    .map(|t| crate::timestamp_ns(t, p.time_base_num, p.time_base_den))
-                    .collect(),
-                keyframes: key
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(i, k)| (k != 0).then_some(i))
-                    .collect(),
+                pts_ns,
+                keyframes: time_map_keyframes,
                 duration_ns: if p.duration > 0 && pts_first != i64::MIN {
                     crate::timestamp_ns(
                         pts_first.saturating_add(p.duration),

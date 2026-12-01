@@ -21,9 +21,11 @@ fn timestamp_ns(pts: i64, num: i32, den: i32) -> i64 {
 mod bestsource;
 mod index_store;
 pub mod partial_protocol;
+pub mod scene_feed;
 mod verify;
 pub mod verify_scheduler;
 pub use partial_protocol::{PartialBatchAccumulator, decode_frame_batch, encode_frame_batch};
+pub use scene_feed::{CachedLumaSource, SceneFrameConsumer, SceneFrameSource, SceneTap};
 pub use verify::dispatch_verify_helper;
 pub use verify_scheduler::{
     PowerSource, VerifyMode, VerifyScheduler, VerifySchedulerConfig, VideoCodecClass,
@@ -140,6 +142,41 @@ mod ffi {
     use std::ptr::NonNull;
     use std::sync::Once;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Copies `height` rows of `row_bytes` (with source stride `linesize`) into `out_rgba`
+    /// without pre-zeroing uninitialized capacity.
+    #[inline]
+    pub(crate) fn copy_rgba_rows(
+        src: &[u8],
+        linesize: usize,
+        row_bytes: usize,
+        height: usize,
+        total_bytes: usize,
+        out_rgba: &mut Vec<u8>,
+    ) {
+        if out_rgba.capacity() < total_bytes {
+            out_rgba.reserve(total_bytes - out_rgba.len());
+        }
+        // SAFETY: Caller verified `src.len() >= (height - 1) * linesize + row_bytes` and
+        // `out_rgba.capacity() >= total_bytes == height * row_bytes`. Every byte in
+        // `0..total_bytes` is written before `set_len(total_bytes)`.
+        unsafe {
+            let src_base = src.as_ptr();
+            let dst_base = out_rgba.as_mut_ptr();
+            if linesize == row_bytes {
+                std::ptr::copy_nonoverlapping(src_base, dst_base, total_bytes);
+            } else {
+                let mut s = src_base;
+                let mut d = dst_base;
+                for _ in 0..height {
+                    std::ptr::copy_nonoverlapping(s, d, row_bytes);
+                    s = s.add(linesize);
+                    d = d.add(row_bytes);
+                }
+            }
+            out_rgba.set_len(total_bytes);
+        }
+    }
 
     static FFMS_INIT: Once = Once::new();
 
@@ -619,19 +656,14 @@ pub fn copy_rgba_plane(
         return Err(MediaError::InvalidMetadata);
     }
 
-    if out_rgba.len() != total_bytes {
-        out_rgba.resize(total_bytes, 0);
-    }
-    if linesize == row_bytes {
-        out_rgba.copy_from_slice(&src[..total_bytes]);
-    } else {
-        for (dst_row, src_row) in out_rgba
-            .chunks_exact_mut(row_bytes)
-            .zip(src.chunks(linesize))
-        {
-            dst_row.copy_from_slice(&src_row[..row_bytes]);
-        }
-    }
+    ffi::copy_rgba_rows(
+        src,
+        linesize,
+        row_bytes,
+        height_usize,
+        total_bytes,
+        out_rgba,
+    );
     Ok(())
 }
 

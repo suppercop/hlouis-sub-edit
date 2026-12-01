@@ -5,15 +5,91 @@
 
 #![forbid(unsafe_code)]
 
-use std::fmt::Write as _;
-
 /// Prefix used for progressive frame-index lines on the helper's `stdout`.
 pub const FRAMES_LINE_PREFIX: &str = "frames ";
+
+#[inline]
+fn fmt_u64(mut v: u64, buf: &mut [u8; 24]) -> &str {
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            buf[i] = b'0' + (v % 10) as u8;
+        }
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buf[i..]).unwrap_or("")
+}
+
+#[inline]
+fn fmt_i64(v: i64, buf: &mut [u8; 24]) -> &str {
+    let neg = v < 0;
+    let mut u = v.unsigned_abs();
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            buf[i] = b'0' + (u % 10) as u8;
+        }
+        u /= 10;
+        if u == 0 {
+            break;
+        }
+    }
+    if neg {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    std::str::from_utf8(&buf[i..]).unwrap_or("")
+}
+
+#[inline]
+fn parse_i64_fast(bytes: &[u8]) -> Option<i64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let (neg, digits) = if bytes[0] == b'-' {
+        (true, &bytes[1..])
+    } else {
+        (false, bytes)
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut acc: u64 = 0;
+    for &b in digits {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(u64::from(d))?;
+    }
+    if neg {
+        if acc == i64::MAX.cast_unsigned() + 1 {
+            Some(i64::MIN)
+        } else {
+            i64::try_from(acc).ok().map(|v| -v)
+        }
+    } else {
+        i64::try_from(acc).ok()
+    }
+}
 
 /// Appends a single `frames ...` protocol line into `out` (without a trailing newline).
 pub fn encode_frame_batch(start_idx: usize, batch: &[(i64, bool)], out: &mut String) {
     out.clear();
-    let _ = write!(out, "{FRAMES_LINE_PREFIX}{start_idx}");
+    let needed = FRAMES_LINE_PREFIX.len() + 21 + batch.len().saturating_mul(12);
+    if out.capacity() < needed {
+        out.reserve(needed - out.capacity());
+    }
+    let mut tmp = [0u8; 24];
+    out.push_str(FRAMES_LINE_PREFIX);
+    out.push_str(fmt_u64(start_idx as u64, &mut tmp));
     if batch.is_empty() {
         return;
     }
@@ -22,8 +98,8 @@ pub fn encode_frame_batch(start_idx: usize, batch: &[(i64, bool)], out: &mut Str
         if i > 0 {
             out.push(',');
         }
-        let key_flag = u8::from(is_key);
-        let _ = write!(out, "{pts}:{key_flag}");
+        out.push_str(fmt_i64(pts, &mut tmp));
+        out.push_str(if is_key { ":1" } else { ":0" });
     }
 }
 
@@ -39,15 +115,19 @@ pub fn decode_frame_batch(line: &str) -> Option<(usize, Vec<(i64, bool)>)> {
     if items_str.is_empty() {
         return Some((start_idx, Vec::new()));
     }
-    let mut out = Vec::new();
-    for token in items_str.split(',') {
-        let (pts_str, key_str) = token.split_once(':')?;
-        let pts: i64 = pts_str.parse().ok()?;
-        let is_key = match key_str {
-            "0" => false,
-            "1" => true,
+    let bytes = items_str.as_bytes();
+    let mut out = Vec::with_capacity((bytes.len() / 8).clamp(16, 1024));
+    for token in bytes.split(|&b| b == b',') {
+        let len = token.len();
+        if len < 3 || token[len - 2] != b':' {
+            return None;
+        }
+        let is_key = match token[len - 1] {
+            b'0' => false,
+            b'1' => true,
             _ => return None,
         };
+        let pts = parse_i64_fast(&token[..len - 2])?;
         out.push((pts, is_key));
     }
     Some((start_idx, out))

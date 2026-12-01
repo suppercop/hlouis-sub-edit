@@ -1,3 +1,4 @@
+use crate::scene_feed::SceneFrameConsumer;
 use crate::verify_scheduler::{
     VerifyActivity, VerifyMode, VerifyScheduler, recommended_verify_threads,
 };
@@ -5,11 +6,11 @@ use crate::{
     AudioProvider, BestSourceAudio, BestSourceOptions, BestSourceProvider, IndexCache, MediaError,
     VideoProvider,
 };
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -46,12 +47,88 @@ pub fn dispatch_verify_helper() -> Result<bool, MediaError> {
         .and_then(|s| s.to_str().and_then(|s| s.parse().ok()))
         .ok_or_else(|| helper_error("invalid decoder thread count"))?;
     let send_prefix = args.next().as_deref() == Some(std::ffi::OsStr::new("prefix"));
-    let result = verify(&path, &cache, track, threads, send_prefix);
+    let send_scene = args.next().as_deref() == Some(std::ffi::OsStr::new("scene"));
+    let result = verify(&path, &cache, track, threads, send_prefix, send_scene);
     if let Err(err) = &result {
         // The editor is a Windows-subsystem executable. Send its diagnostic over the pipe.
         writeln!(std::io::stdout().lock(), "error {err}").map_err(helper_error)?;
     }
     result.map(|()| true)
+}
+
+struct HelperSceneSender {
+    tx: Option<mpsc::SyncSender<(u32, u32, u32, Vec<u8>)>>,
+    recycle_rx: mpsc::Receiver<Vec<u8>>,
+    broken: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl HelperSceneSender {
+    fn spawn() -> io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel::<(u32, u32, u32, Vec<u8>)>(16);
+        let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(16);
+        let broken = Arc::new(AtomicBool::new(false));
+        let broken_w = Arc::clone(&broken);
+        let worker = thread::Builder::new()
+            .name("verify-scene-tx".into())
+            .spawn(move || {
+                let mut writer = BufWriter::with_capacity(256 * 1024, std::io::stderr().lock());
+                while let Ok((frame_idx, w, h, buf)) = rx.recv() {
+                    if crate::scene_feed::write_scene_frame(&mut writer, frame_idx, w, h, &buf)
+                        .is_err()
+                    {
+                        broken_w.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                    let _ = recycle_tx.try_send(buf);
+                }
+                let _ = writer.flush();
+            })?;
+        Ok(Self {
+            tx: Some(tx),
+            recycle_rx,
+            broken,
+            worker: Some(worker),
+        })
+    }
+
+    fn push(&mut self, frame_idx: u32, plane: &[u8], w: usize, h: usize) -> bool {
+        if self.broken.load(Ordering::Relaxed) {
+            return false;
+        }
+        let (Ok(w32), Ok(h32)) = (u32::try_from(w), u32::try_from(h)) else {
+            return false;
+        };
+        let Some(tx) = &self.tx else {
+            return false;
+        };
+        let mut buf = self.recycle_rx.try_recv().unwrap_or_default();
+        buf.clear();
+        buf.extend_from_slice(plane);
+        match tx.try_send((frame_idx, w32, h32, buf)) {
+            Ok(()) | Err(mpsc::TrySendError::Full(_)) => true,
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                self.broken.store(true, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    fn finish(mut self) {
+        self.tx = None;
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for HelperSceneSender {
+    fn drop(&mut self) {
+        self.tx = None;
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 fn verify(
@@ -60,6 +137,7 @@ fn verify(
     track: i32,
     configured_threads: i32,
     send_prefix: bool,
+    send_scene: bool,
 ) -> Result<(), MediaError> {
     // Wait for the parent to establish lifetime tracking and start reading diagnostics.
     let mut first = [0];
@@ -117,26 +195,58 @@ fn verify(
         }
         Ok(())
     };
-    let verified = BestSourceProvider::open_with_partial_and_progress(
-        path,
-        &opts,
-        partial.as_ref(),
-        &cancel,
-        |cur, total| {
-            pace_decoder(&control, &cancel);
-            if last_report.elapsed() >= Duration::from_millis(200) && cur != i64::MAX {
-                last_report = Instant::now();
-                let mut output = output.lock();
-                if let Err(e) = publish(&mut output)
-                    .and_then(|()| writeln!(output, "progress {cur} {total}"))
-                    .and_then(|()| output.flush())
-                {
-                    io_error = Some(e);
-                    cancel.store(true, Ordering::Relaxed);
+    let mut scene_sender = if send_scene {
+        HelperSceneSender::spawn().ok()
+    } else {
+        None
+    };
+    let verified = if let Some(sender) = scene_sender.as_mut() {
+        BestSourceProvider::open_with_partial_progress_and_scene(
+            path,
+            &opts,
+            partial.as_ref(),
+            &cancel,
+            |cur, total| {
+                pace_decoder(&control, &cancel);
+                if last_report.elapsed() >= Duration::from_millis(200) && cur != i64::MAX {
+                    last_report = Instant::now();
+                    let mut output = output.lock();
+                    if let Err(e) = publish(&mut output)
+                        .and_then(|()| writeln!(output, "progress {cur} {total}"))
+                        .and_then(|()| output.flush())
+                    {
+                        io_error = Some(e);
+                        cancel.store(true, Ordering::Relaxed);
+                    }
                 }
-            }
-        },
-    );
+            },
+            |frame_idx, plane, w, h| sender.push(frame_idx, plane, w, h),
+        )
+    } else {
+        BestSourceProvider::open_with_partial_and_progress(
+            path,
+            &opts,
+            partial.as_ref(),
+            &cancel,
+            |cur, total| {
+                pace_decoder(&control, &cancel);
+                if last_report.elapsed() >= Duration::from_millis(200) && cur != i64::MAX {
+                    last_report = Instant::now();
+                    let mut output = output.lock();
+                    if let Err(e) = publish(&mut output)
+                        .and_then(|()| writeln!(output, "progress {cur} {total}"))
+                        .and_then(|()| output.flush())
+                    {
+                        io_error = Some(e);
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+            },
+        )
+    };
+    if let Some(sender) = scene_sender.take() {
+        sender.finish();
+    }
     if let Some(err) = control
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -445,10 +555,12 @@ pub(crate) fn wait_for_cache_writer(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build(
     path: &Path,
     opts: &BestSourceOptions,
     open: Option<(&crate::PartialIndex, &BestSourceOptions)>,
+    scene: Option<Box<dyn SceneFrameConsumer>>,
     cancel: &AtomicBool,
     activity: &VerifyActivity,
     is_paused: impl Fn() -> bool,
@@ -481,10 +593,18 @@ pub(crate) fn build(
     let stage = StagingDir::create(prefix).map_err(helper_error)?;
     let temp_prefix = stage.0.join("video");
     let fingerprint_before = crate::IndexStore::key_for(path).map_err(helper_error)?;
-    let (_job, mut child) = spawn_verifier(path, opts, &stage.0, &temp_prefix, partial.is_some())?;
+    let (_job, mut child) = spawn_verifier(
+        path,
+        opts,
+        &stage.0,
+        &temp_prefix,
+        partial.is_some(),
+        scene.is_some(),
+    )?;
     let track = monitor(
         &mut child.0,
         partial,
+        scene,
         cancel,
         activity,
         || {
@@ -534,25 +654,34 @@ fn spawn_verifier(
     stage: &Path,
     temp_prefix: &Path,
     send_prefix: bool,
+    send_scene: bool,
 ) -> Result<(Option<std::os::windows::io::OwnedHandle>, ChildGuard), MediaError> {
     use std::os::windows::process::CommandExt as _;
     let executable = EXECUTABLE
         .get()
         .ok_or_else(|| helper_error("helper was not registered"))?;
     let job = crate::ffi::win::verifier_job();
-    let child = Command::new(executable)
-        .args([
-            std::ffi::OsStr::new(ARG),
-            path.as_os_str(),
-            temp_prefix.as_os_str(),
-        ])
-        .arg(opts.track.to_string())
-        .arg(opts.threads.to_string())
-        .arg(if send_prefix { "prefix" } else { "no-prefix" })
+    let mut cmd = Command::new(executable);
+    cmd.args([
+        std::ffi::OsStr::new(ARG),
+        path.as_os_str(),
+        temp_prefix.as_os_str(),
+    ])
+    .arg(opts.track.to_string())
+    .arg(opts.threads.to_string())
+    .arg(if send_prefix { "prefix" } else { "no-prefix" });
+    if send_scene {
+        cmd.arg("scene");
+    }
+    let child = cmd
         .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(if send_scene {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .spawn()
         .map_err(helper_error)?;
     let child = ChildGuard(child);
@@ -644,6 +773,43 @@ fn spawn_progress_reader(
                 if tx.send(line).is_err() {
                     break;
                 }
+            }
+        })
+        .map_err(helper_error)
+}
+
+fn spawn_scene_reader(
+    stderr: std::process::ChildStderr,
+    mut consumer: Box<dyn SceneFrameConsumer>,
+    cancel: Arc<AtomicBool>,
+) -> Result<thread::JoinHandle<()>, MediaError> {
+    thread::Builder::new()
+        .name("verify-scene-rx".into())
+        .spawn(move || {
+            let _ = crate::ffi::win::set_current_thread_priority(
+                crate::ffi::win::ThreadPriority::BelowNormal,
+            );
+            let _ = crate::ffi::win::set_current_thread_eco_qos(true);
+            let mut reader = BufReader::with_capacity(256 * 1024, stderr);
+            let mut buf = Vec::new();
+            let mut saw_frame = false;
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                match crate::scene_feed::read_scene_frame(&mut reader, &mut buf) {
+                    Ok(Some((frame_idx, w, h))) => {
+                        saw_frame = true;
+                        if !consumer.on_downscaled_y8(frame_idx, &buf, w, h, w) {
+                            return;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => return,
+                }
+            }
+            if saw_frame && !cancel.load(Ordering::Relaxed) {
+                consumer.finish();
             }
         })
         .map_err(helper_error)
@@ -748,6 +914,7 @@ impl MonitorSchedule {
 fn monitor(
     child: &mut Child,
     partial: Option<&crate::PartialIndex>,
+    scene: Option<Box<dyn SceneFrameConsumer>>,
     cancel: &AtomicBool,
     activity: &VerifyActivity,
     is_paused: impl Fn() -> bool,
@@ -761,6 +928,15 @@ fn monitor(
         .stdout
         .take()
         .ok_or_else(|| helper_error("stdout pipe is missing"))?;
+    let scene_cancel = Arc::new(AtomicBool::new(false));
+    let scene_reader = match (scene, child.stderr.take()) {
+        (Some(consumer), Some(stderr)) => Some(spawn_scene_reader(
+            stderr,
+            consumer,
+            Arc::clone(&scene_cancel),
+        )?),
+        _ => None,
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     let reader = spawn_progress_reader(output, tx)?;
     let result = (|| {
@@ -827,6 +1003,9 @@ fn monitor(
         track.ok_or_else(|| helper_error("helper did not return a video track"))
     })();
     drop(input);
+    if result.is_err() {
+        scene_cancel.store(true, Ordering::Relaxed);
+    }
     if result.is_err() && !matches!(child.try_wait(), Ok(Some(_))) {
         // Reap before joining the reader so cancellation can never leave it blocked.
         if let Err(e) = child.kill() {
@@ -835,6 +1014,9 @@ fn monitor(
         if let Err(e) = child.wait() {
             eprintln!("cannot reap cancelled verifier: {e}");
         }
+    }
+    if let Some(scene_reader) = scene_reader {
+        let _ = scene_reader.join();
     }
     let reader_result = reader
         .join()

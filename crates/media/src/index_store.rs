@@ -26,6 +26,12 @@ pub struct IndexStore {
     max_bytes: u64,
 }
 
+fn matches_key_entry(file_name: &str, key: &str) -> bool {
+    file_name
+        .strip_prefix(key)
+        .is_some_and(|rest| rest.starts_with('.') && rest.ends_with(SUFFIX))
+}
+
 impl IndexStore {
     /// Default limit: 2 GiB (a 24-min 1080p episode needs about 1.5 MB).
     pub const DEFAULT_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -213,22 +219,37 @@ impl IndexStore {
     /// Index files belonging to `video` (one per indexed track).
     pub fn entries_for(&self, video: &Path) -> io::Result<Vec<PathBuf>> {
         let key = Self::key_for(video)?;
-        Ok(self
-            .list()?
-            .into_iter()
-            .filter(|(p, _, _)| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with(&key) && n.ends_with(SUFFIX))
-            })
-            .map(|(p, _, _)| p)
-            .collect())
+        let rd = match fs::read_dir(&self.dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut out = Vec::new();
+        for e in rd.flatten() {
+            if e.file_name()
+                .to_str()
+                .is_some_and(|n| matches_key_entry(n, &key))
+            {
+                out.push(e.path());
+            }
+        }
+        Ok(out)
     }
 
     /// Whether some track of `video` has a cached index.
     #[must_use]
     pub fn has_index(&self, video: &Path) -> bool {
-        self.entries_for(video).is_ok_and(|e| !e.is_empty())
+        let Ok(key) = Self::key_for(video) else {
+            return false;
+        };
+        let Ok(rd) = fs::read_dir(&self.dir) else {
+            return false;
+        };
+        rd.flatten().any(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| matches_key_entry(n, &key))
+        })
     }
 
     /// Marks `video`'s entries as recently used.
@@ -274,7 +295,7 @@ impl IndexStore {
             let protected = keep_key.as_deref().is_some_and(|key| {
                 p.file_name()
                     .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with(key))
+                    .is_some_and(|n| matches_key_entry(n, key))
             });
             if protected {
                 continue;
@@ -350,9 +371,11 @@ fn newest_staging_write(path: &Path, meta: &fs::Metadata) -> io::Result<SystemTi
 fn read_up_to(f: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     let mut n = 0;
     while n < buf.len() {
-        match f.read(&mut buf[n..])? {
-            0 => break,
-            k => n += k,
+        match f.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
         }
     }
     Ok(n)
