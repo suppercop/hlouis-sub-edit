@@ -34,6 +34,7 @@ pub struct SecondSubPanelCache {
     rows: Vec<CachedMatchRow>,
     active_len: usize,
     hits_scratch: Vec<MatchHit>,
+    generation: u64,
 }
 
 impl SecondSubPanelCache {
@@ -45,13 +46,22 @@ impl SecondSubPanelCache {
             rows: Vec::with_capacity(4),
             active_len: 0,
             hits_scratch: Vec::with_capacity(8),
+            generation: 0,
         }
     }
 
-    /// Invalidates the cache (e.g. when closing the second subtitle).
+    /// Monotonic counter incremented whenever the cached snapshot is cleared or refreshed.
+    #[inline]
+    #[must_use]
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Invalidates the cache (e.g. when closing or replacing the second subtitle).
     pub fn clear(&mut self) {
         self.key = None;
         self.active_len = 0;
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// Refreshes the cached match rows if any input key changed.
@@ -78,6 +88,7 @@ impl SecondSubPanelCache {
         }
         self.key = Some(key);
         self.active_len = 0;
+        self.generation = self.generation.wrapping_add(1);
 
         let Some(row_idx) = main_row else {
             return;
@@ -93,14 +104,15 @@ impl SecondSubPanelCache {
         let second_sec = second.doc.script().events_section();
         let cps_opts = CpsOptions::default();
 
-        for (slot, hit) in self.hits_scratch.iter().enumerate() {
+        for hit in &self.hits_scratch {
             let Some(sec_ev) = second_sec.and_then(|s| s.get_event(hit.second_row)) else {
                 continue;
             };
-            if slot >= self.rows.len() {
+            let out_idx = self.active_len;
+            if out_idx >= self.rows.len() {
                 self.rows.push(CachedMatchRow::default());
             }
-            let entry = &mut self.rows[slot];
+            let entry = &mut self.rows[out_idx];
             entry.second_row = hit.second_row;
             entry.overlap_cs = hit.overlap_cs;
 
@@ -118,7 +130,7 @@ impl SecondSubPanelCache {
 
             entry.text.clear();
             entry.text.push_str(sec_ev.text());
-            self.active_len = slot + 1;
+            self.active_len = out_idx + 1;
         }
     }
 
@@ -140,4 +152,70 @@ pub fn format_ass_time_cs(cs: u32, out: &mut String) {
     let m = total_m % 60;
     let h = total_m / 60;
     let _ = write!(out, "{h}:{m:02}:{s:02}.{c:02}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SecondSubFormat;
+    use ass_core::{AssEvent, AssTime, EditCommand};
+    use document::CommitType;
+
+    fn make_script(lines: &[(u32, u32, &str)]) -> ScriptFile {
+        let mut s = ScriptFile::new_default();
+        let sec = s.ensure_events_section_mut();
+        for &(st, en, txt) in lines {
+            sec.push_event(AssEvent::dialogue(
+                AssTime::from_cs(st),
+                AssTime::from_cs(en),
+                txt.to_owned(),
+            ));
+        }
+        s
+    }
+
+    #[test]
+    fn refresh_skips_missing_second_event_without_panic_or_stale_rows() {
+        let main = make_script(&[(100, 300, "Main")]);
+        // Two overlapping second events: row 1 has greater overlap than row 0, so hits = [row 1, row 0].
+        let second = make_script(&[(100, 200, "Keep"), (100, 300, "WillDelete")]);
+        let mut ctrl = SecondSubController::from_script(second, None, SecondSubFormat::Ass);
+        ctrl.set_mode(crate::SecondSubMode::Editable);
+
+        // Pre-populate cache with a stale row 0 ("Stale") then remove event 1 from doc without
+        // rebuilding ctrl.index so hits_scratch contains a missing row 1 followed by valid row 0.
+        let mut cache = SecondSubPanelCache::new();
+        cache.refresh(&main, Some(0), 0, &ctrl);
+        assert_eq!(cache.rows().len(), 2);
+        assert_eq!(cache.rows()[0].text, "WillDelete");
+
+        // Delete row 1 directly on doc so index still references second_row = 1 (out of range).
+        let removed_ev = ctrl
+            .doc
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(1))
+            .expect("ev 1")
+            .clone();
+        ctrl.doc
+            .commit(
+                "delete row 1",
+                EditCommand::DeleteEvents(vec![(1, removed_ev)]),
+                CommitType::ORDER,
+            )
+            .expect("commit");
+
+        // Fresh empty cache: previously panicked out-of-bounds on self.rows[1].
+        let mut fresh_cache = SecondSubPanelCache::new();
+        fresh_cache.refresh(&main, Some(0), 0, &ctrl);
+        assert_eq!(fresh_cache.rows().len(), 1);
+        assert_eq!(fresh_cache.rows()[0].second_row, 0);
+        assert_eq!(fresh_cache.rows()[0].text, "Keep");
+
+        // Reused cache: previously left stale "WillDelete" in slot 0 and exposed 2 rows.
+        cache.refresh(&main, Some(0), 0, &ctrl);
+        assert_eq!(cache.rows().len(), 1);
+        assert_eq!(cache.rows()[0].second_row, 0);
+        assert_eq!(cache.rows()[0].text, "Keep");
+    }
 }

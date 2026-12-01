@@ -11,7 +11,7 @@ use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
@@ -162,23 +162,26 @@ impl RingLogBuffer {
     /// capacity).
     #[inline]
     pub fn push(&self, record: LogRecord) {
-        if let Ok(mut guard) = self.shared.inner.lock() {
-            if guard.entries.len() < guard.capacity {
-                guard.entries.push(record);
-                self.shared
-                    .len
-                    .store(guard.entries.len(), Ordering::Release);
-            } else {
-                let idx = guard.head;
-                guard.entries[idx] = record;
-                let next = idx + 1;
-                guard.head = if next == guard.capacity { 0 } else { next };
-            }
-            guard.revision = guard.revision.wrapping_add(1);
+        let mut guard = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.entries.len() < guard.capacity {
+            guard.entries.push(record);
             self.shared
-                .revision
-                .store(guard.revision, Ordering::Release);
+                .len
+                .store(guard.entries.len(), Ordering::Release);
+        } else {
+            let idx = guard.head;
+            guard.entries[idx] = record;
+            let next = idx + 1;
+            guard.head = if next == guard.capacity { 0 } else { next };
         }
+        guard.revision = guard.revision.wrapping_add(1);
+        self.shared
+            .revision
+            .store(guard.revision, Ordering::Release);
     }
 
     /// Returns the number of entries currently stored in the ring buffer (lock-free).
@@ -212,9 +215,11 @@ impl RingLogBuffer {
     ) -> Vec<LogRecord> {
         let m_low = module_filter.to_ascii_lowercase();
         let s_low = search.to_ascii_lowercase();
-        let Ok(guard) = self.shared.inner.lock() else {
-            return Vec::new();
-        };
+        let guard = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         guard
             .iter_chronological()
             .filter(|r| record_matches(r, min_level, &m_low, &s_low))
@@ -227,9 +232,11 @@ impl RingLogBuffer {
     pub fn format_text(&self, min_level: LogLevel, module_filter: &str, search: &str) -> String {
         let m_low = module_filter.to_ascii_lowercase();
         let s_low = search.to_ascii_lowercase();
-        let Ok(guard) = self.shared.inner.lock() else {
-            return String::new();
-        };
+        let guard = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut out = String::with_capacity(guard.entries.len().min(64) * 64);
         for r in guard
             .iter_chronological()
@@ -249,15 +256,18 @@ impl RingLogBuffer {
 
     /// Clears all buffered entries.
     pub fn clear(&self) {
-        if let Ok(mut guard) = self.shared.inner.lock() {
-            guard.entries.clear();
-            guard.head = 0;
-            guard.revision = guard.revision.wrapping_add(1);
-            self.shared.len.store(0, Ordering::Release);
-            self.shared
-                .revision
-                .store(guard.revision, Ordering::Release);
-        }
+        let mut guard = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.entries.clear();
+        guard.head = 0;
+        guard.revision = guard.revision.wrapping_add(1);
+        self.shared.len.store(0, Ordering::Release);
+        self.shared
+            .revision
+            .store(guard.revision, Ordering::Release);
     }
 
     fn fill_formatted_rows(
@@ -270,9 +280,11 @@ impl RingLogBuffer {
         out.clear();
         let m_low = module_filter.to_ascii_lowercase();
         let s_low = search.to_ascii_lowercase();
-        let Ok(guard) = self.shared.inner.lock() else {
-            return;
-        };
+        let guard = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         for r in guard
             .iter_chronological()
             .filter(|r| record_matches(r, min_level, &m_low, &s_low))
@@ -378,6 +390,36 @@ fn personal_path_prefix_len(bytes: &[u8], i: usize) -> Option<usize> {
     None
 }
 
+/// Finds the end byte offset of the username segment immediately after a personal path prefix.
+/// Supports Windows usernames containing spaces (e.g. `C:\Users\John Doe\subs\ep01.ass`) when
+/// terminated by a path separator before any delimiter or another path prefix.
+#[inline]
+fn username_segment_end(after: &str, is_windows: bool) -> usize {
+    let basic_end = after
+        .find(['\\', '/', ' ', '"', '\'', ',', ';', '\n', '\r'])
+        .unwrap_or(after.len());
+    if !is_windows || after.as_bytes().get(basic_end) != Some(&b' ') {
+        return basic_end;
+    }
+    let bytes = after.as_bytes();
+    let mut k = basic_end;
+    while k < bytes.len() {
+        match bytes[k] {
+            b'\\' | b'/' => {
+                // Only treat spaces as part of the username if the separator is not preceded by
+                // whitespace (which would indicate a separate path token like ` /home/...`).
+                if k > 0 && bytes[k - 1] != b' ' {
+                    return k;
+                }
+                return basic_end;
+            }
+            b'"' | b'\'' | b',' | b';' | b'\n' | b'\r' | b':' => return basic_end,
+            _ => k += 1,
+        }
+    }
+    basic_end
+}
+
 /// Redacts common Windows (`<drive>:\Users\<name>\...`, `<drive>:/Users/<name>/...`) and Unix
 /// (`/home/<name>/...`, `/Users/<name>/...`) personal directory paths when `include_personal_paths`
 /// is `false`.
@@ -394,9 +436,7 @@ pub fn redact_personal_paths(input: &str) -> String {
             out.push_str("<REDACTED_USER>");
             let after_start = i + prefix_len;
             let after = &input[after_start..];
-            let end_rel = after
-                .find(['\\', '/', ' ', '"', '\'', ',', ';', '\n', '\r'])
-                .unwrap_or(after.len());
+            let end_rel = username_segment_end(after, prefix_len == 9);
             i = after_start + end_rel;
             last_copy = i;
         } else {
@@ -417,7 +457,9 @@ pub fn build_problem_report_bundle(
     buffer: &RingLogBuffer,
     include_personal_paths: bool,
 ) -> String {
-    let settings_json = settings.save_json().unwrap_or_else(|_| "{}".to_owned());
+    let settings_json = settings
+        .save_json()
+        .unwrap_or_else(|e| format!("<settings serialization error: {e}>"));
     let logs = buffer.format_text(LogLevel::Trace, "", "");
     let raw = format!(
         "=== HLouis Sub Edit Problem Report ===\n\
@@ -681,5 +723,36 @@ mod tests {
         assert!(!out.contains("dave"));
         assert!(!out.contains("eve"));
         assert_eq!(out.matches("<REDACTED_USER>").count(), 4);
+    }
+
+    #[test]
+    fn redact_handles_windows_username_with_spaces() {
+        let input = r"Opened C:\Users\John Doe\Documents\ep01.ass cleanly";
+        let out = redact_personal_paths(input);
+        assert!(!out.contains("John"));
+        assert!(!out.contains("Doe"));
+        assert_eq!(out, r"Opened <REDACTED_USER>\Documents\ep01.ass cleanly");
+    }
+
+    #[test]
+    fn ring_buffer_recovers_after_poisoned_mutex() {
+        let buf = RingLogBuffer::new(4);
+        let shared = Arc::clone(&buf.shared);
+        let _ = std::thread::spawn(move || {
+            let _guard = shared.inner.lock().expect("lock");
+            panic!("intentional poison");
+        })
+        .join();
+
+        buf.push(LogRecord {
+            timestamp_ms: 42,
+            level: LogLevel::Error,
+            target: "app".to_owned(),
+            message: "still logging".to_owned(),
+        });
+        assert_eq!(buf.len(), 1);
+        let snap = buf.snapshot_filtered(LogLevel::Trace, "", "");
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].message, "still logging");
     }
 }

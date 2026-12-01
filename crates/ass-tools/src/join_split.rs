@@ -142,9 +142,20 @@ pub fn join_lines(
             out
         }
         JoinMode::AsKaraoke => {
+            // Sort chronologically (tie-broken by original index) so out-of-order lines
+            // do not produce bogus leading gaps or zeroed durations.
+            let mut ordered: Vec<(usize, &AssEvent)> = Vec::with_capacity(selected.len());
+            ordered.push((first_idx, first));
+            for cmd in cmds[1..].iter().rev() {
+                if let EditCommand::DeleteEvent { index, event } = cmd {
+                    ordered.push((*index, event));
+                }
+            }
+            ordered.sort_by_key(|&(idx, ev)| (ev.start(), ev.end(), idx));
+
             let mut out = String::with_capacity(total_text_len + selected.len() * 8);
             let mut prev_end = min_start;
-            let mut push_karaoke = |ev: &AssEvent| {
+            for (_, ev) in ordered {
                 if ev.start() > prev_end {
                     let gap = ev.start().as_cs().saturating_sub(prev_end.as_cs());
                     if gap > 0 {
@@ -156,12 +167,6 @@ pub fn join_lines(
                 let dur = ev.end().as_cs().saturating_sub(eff_start.as_cs());
                 let _ = write!(out, "{{\\k{dur}}}{}", ev.text());
                 prev_end = prev_end.max(ev.end());
-            };
-            push_karaoke(first);
-            for cmd in cmds[1..].iter().rev() {
-                if let EditCommand::DeleteEvent { event, .. } = cmd {
-                    push_karaoke(event);
-                }
             }
             out
         }
@@ -345,25 +350,32 @@ fn split_by_karaoke(ev: &AssEvent) -> Vec<(AssTime, AssTime, String)> {
     let mut cursor = ev.start();
     for i in 0..items.len() {
         let (kind, dur_cs, ref text) = items[i];
-        let (syl_start, syl_end) = if kind == Some(KaraokeKind::Kt) {
+        if kind == Some(KaraokeKind::Kt) {
             let s = ev.start().saturating_add_cs(dur_cs).min(ev.end());
-            let e = if let Some(&(next_kind, next_dur, _)) = items.get(i + 1) {
+            if let Some(&(next_kind, next_dur, _)) = items.get(i + 1) {
                 if next_kind == Some(KaraokeKind::Kt) {
-                    ev.start().saturating_add_cs(next_dur).min(ev.end()).max(s)
+                    let e = ev.start().saturating_add_cs(next_dur).min(ev.end()).max(s);
+                    out.push((s, e, text.clone()));
+                    cursor = e;
+                } else if text.is_empty() {
+                    // `\kt<N>` before `\k<M>` only repositions the cursor to `ev.start() + N`.
+                    cursor = s;
                 } else {
-                    s.saturating_add_cs(next_dur).min(ev.end())
+                    // `\kt<N>` has zero intrinsic duration before a `\k` tag; do not double-count `next_dur`.
+                    out.push((s, s, text.clone()));
+                    cursor = s;
                 }
             } else {
-                ev.end().max(s)
-            };
-            (s, e)
+                let e = ev.end().max(s);
+                out.push((s, e, text.clone()));
+                cursor = e;
+            }
         } else {
             let s = cursor;
             let e = s.saturating_add_cs(dur_cs).min(ev.end());
-            (s, e)
-        };
-        out.push((syl_start, syl_end, text.clone()));
-        cursor = syl_end;
+            out.push((s, e, text.clone()));
+            cursor = e;
+        }
     }
     out
 }
@@ -564,6 +576,27 @@ mod tests {
         cmd.apply(&mut script).expect("apply");
         assert_eq!(script.events().next().unwrap().text(), r"{\k150}A{\k50}B");
 
+        // Out-of-order lines must sort chronologically in AsKaraoke.
+        let mut unsorted = ScriptFile::new_default();
+        unsorted.ensure_events_section_mut().set_entries(vec![
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(200),
+                AssTime::from_cs(300),
+                "Second",
+            )),
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(200),
+                "First",
+            )),
+        ]);
+        let cmd_u = join_lines(&unsorted, &sel, &JoinMode::AsKaraoke).expect("join unsorted");
+        cmd_u.apply(&mut unsorted).expect("apply unsorted");
+        assert_eq!(
+            unsorted.events().next().unwrap().text(),
+            r"{\k100}First{\k100}Second"
+        );
+
         // SplitMode::AtCursor inside {...} snaps cleanly out of braces.
         let mut brace_script = ScriptFile::new_default();
         brace_script
@@ -598,5 +631,22 @@ mod tests {
         assert_eq!(kt_evs[1].start(), AssTime::from_cs(170));
         assert_eq!(kt_evs[1].end(), AssTime::from_cs(300));
         assert_eq!(kt_evs[1].text(), "ra");
+
+        // `\kt` followed by `\k` must NOT double-count `\k`'s duration.
+        let mut kt_k = ScriptFile::new_default();
+        kt_k.ensure_events_section_mut()
+            .set_entries(vec![EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(300),
+                r"{\kt20}Ka{\k30}ra",
+            ))]);
+        let cmd_kt_k = split_line(&kt_k, 0, SplitMode::ByKaraoke).expect("kt+k");
+        cmd_kt_k.apply(&mut kt_k).expect("apply kt+k");
+        let evs_kt_k: Vec<_> = kt_k.events().collect();
+        assert_eq!(evs_kt_k.len(), 2);
+        assert_eq!(evs_kt_k[0].start(), AssTime::from_cs(120));
+        assert_eq!(evs_kt_k[0].end(), AssTime::from_cs(120));
+        assert_eq!(evs_kt_k[1].start(), AssTime::from_cs(120));
+        assert_eq!(evs_kt_k[1].end(), AssTime::from_cs(150));
     }
 }

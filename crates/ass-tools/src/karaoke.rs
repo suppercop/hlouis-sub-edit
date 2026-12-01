@@ -352,6 +352,11 @@ impl<'a> ParseAccum<'a> {
                 karaoke_in_block += 1;
                 let multi_k = karaoke_in_block > 1;
                 if self.has_started {
+                    if multi_k {
+                        // A multi-\k block cannot safely emit an unclosed raw prefix for its
+                        // first syllable; rebuild from structured kind/dur/tags instead.
+                        self.needs_raw = false;
+                    }
                     // Flush the previous syllable *before* attaching pending tags from this block,
                     // so tags before `\k` stay with the new syllable instead of moving earlier.
                     self.flush_current();
@@ -402,6 +407,7 @@ impl<'a> ParseAccum<'a> {
                 self.needs_raw = true;
                 if !open_brace {
                     self.push_raw_range(brace_pos, brace_pos + 1);
+                    open_brace = true;
                 }
                 self.push_raw_range(ps, pe);
             }
@@ -411,6 +417,9 @@ impl<'a> ParseAccum<'a> {
                 self.push_raw_range(next - 1, next);
             } else {
                 self.needs_raw = true;
+                if !open_brace {
+                    self.push_raw_range(brace_pos, next);
+                }
             }
         }
     }
@@ -819,6 +828,23 @@ mod tests {
         assert!(!rebuilt.contains(r"}\c"));
         assert!(!rebuilt.contains(r"Ka\k"));
         assert_eq!(rebuilt, r"{\k50}Ka{\c&H00FF00&\k40}ra");
+    }
+
+    #[test]
+    fn multi_k_with_preceding_tag_or_non_canonical_num_keeps_balanced_braces() {
+        let s1 = parse_karaoke_syllables(r"{\c&H00FF00&\k30\k40}ra");
+        let r1 = rebuild_karaoke_line(&s1);
+        assert_eq!(r1.matches('{').count(), r1.matches('}').count(), "{r1}");
+        assert_eq!(r1, r"{\k30}{\c&H00FF00&}{\k40}ra");
+
+        let s2 = parse_karaoke_syllables(r"{\k05\k40}ra");
+        let r2 = rebuild_karaoke_line(&s2);
+        assert_eq!(r2.matches('{').count(), r2.matches('}').count(), "{r2}");
+        assert_eq!(r2, r"{\k5}{\k40}ra");
+
+        let unclosed = r"{\k40";
+        let s3 = parse_karaoke_syllables(unclosed);
+        assert_eq!(rebuild_karaoke_line(&s3), unclosed);
     }
 
     #[test]

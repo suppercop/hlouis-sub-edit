@@ -445,7 +445,8 @@ impl IntervalIndex {
                 let new_pos = self.sorted_starts.partition_point(|&k| k < new_key);
                 self.sorted_starts.insert(new_pos, new_key);
                 let repair_from = old_pos.min(new_pos);
-                self.recompute_prefix_max_from(repair_from);
+                let must_reach = old_pos.max(new_pos);
+                self.repair_prefix_max_local(repair_from, must_reach);
             } else {
                 self.sorted_starts.sort_unstable();
                 self.recompute_prefix_max_from(0);
@@ -453,7 +454,7 @@ impl IntervalIndex {
         } else if old_end != end_cs {
             let key = pack_key(start_cs, row);
             if let Ok(pos) = self.sorted_starts.binary_search(&key) {
-                self.repair_prefix_max_local(pos);
+                self.repair_prefix_max_local(pos, pos);
             } else {
                 self.recompute_prefix_max_from(0);
             }
@@ -477,7 +478,9 @@ impl IntervalIndex {
         }
     }
 
-    fn repair_prefix_max_local(&mut self, from: usize) {
+    /// Repairs `prefix_max_end` starting at `from`, stopping as soon as `i > must_reach`
+    /// and the recomputed running max matches the existing `prefix_max_end[i]`.
+    fn repair_prefix_max_local(&mut self, from: usize, must_reach: usize) {
         let mut running = if from > 0 {
             self.prefix_max_end[from - 1]
         } else {
@@ -489,19 +492,15 @@ impl IntervalIndex {
             if end_cs > running {
                 running = end_cs;
             }
-            if self.prefix_max_end[i] == running {
+            if i > must_reach && self.prefix_max_end[i] == running {
                 break;
             }
             self.prefix_max_end[i] = running;
         }
     }
 
-    /// Queries all second-subtitle rows overlapping `[start_cs, end_cs)` with matching `query_group`.
-    ///
-    /// Results are written into `out` (reusing its capacity: **0 heap allocations** once warmed)
-    /// sorted by **best overlap first** (largest `overlap_cs`, tie-broken by closest start time,
-    /// then ascending `second_row`).
-    pub fn query_overlaps_into(
+    /// Collects all overlapping hits into `out` without sorting.
+    fn collect_overlaps_into(
         &self,
         start_cs: u32,
         end_cs: u32,
@@ -547,7 +546,21 @@ impl IntervalIndex {
                 }
             }
         }
+    }
 
+    /// Queries all second-subtitle rows overlapping `[start_cs, end_cs)` with matching `query_group`.
+    ///
+    /// Results are written into `out` (reusing its capacity: **0 heap allocations** once warmed)
+    /// sorted by **best overlap first** (largest `overlap_cs`, tie-broken by closest start time,
+    /// then ascending `second_row`).
+    pub fn query_overlaps_into(
+        &self,
+        start_cs: u32,
+        end_cs: u32,
+        query_group: MatchGroup,
+        out: &mut Vec<MatchHit>,
+    ) {
+        self.collect_overlaps_into(start_cs, end_cs, query_group, out);
         if out.len() > 1 {
             out.sort_unstable_by(|a, b| {
                 b.overlap_cs
@@ -583,7 +596,7 @@ impl IntervalIndex {
             self.query_overlaps_into(start_cs, end_cs, query_group, out);
             return;
         }
-        self.query_overlaps_into(start_cs, end_cs, query_group, out);
+        self.collect_overlaps_into(start_cs, end_cs, query_group, out);
         if out.len() > 1 {
             out.sort_unstable_by(|a, b| {
                 let ta = karaoke_priority_tier(
@@ -702,5 +715,90 @@ impl IntervalIndex {
             }
         }
         best.map(|(_, hit)| hit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ass_core::{AssEvent, AssTime};
+
+    #[test]
+    fn incremental_timing_repairs_and_best_match_equal_full_rebuild() {
+        let mut script = ScriptFile::new_default();
+        let mut classes = Vec::new();
+        let styles = ["Default", "OP-Romaji", "OP-TL", "ED-Romaji"];
+        let mut seed: u64 = 0x5EED_1234_ABCD;
+        let next_u32 = |s: &mut u64| -> u32 {
+            *s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (*s >> 32) as u32
+        };
+
+        {
+            let sec = script.ensure_events_section_mut();
+            for i in 0..80usize {
+                let start = (next_u32(&mut seed) % 2000) * 10;
+                let dur = 50 + (next_u32(&mut seed) % 600);
+                let mut ev = AssEvent::dialogue(
+                    AssTime::from_cs(start),
+                    AssTime::from_cs(start + dur),
+                    format!("Line {i}"),
+                );
+                let style = styles[i % styles.len()];
+                ev.set_style(style);
+                let cls = match i % 4 {
+                    0 => LineClass::Dialogue,
+                    2 => LineClass::KaraokeTranslation,
+                    _ => LineClass::Karaoke,
+                };
+                classes.push(cls);
+                sec.push_event(ev);
+            }
+        }
+
+        let mut inc = IntervalIndex::new();
+        inc.rebuild_from_script_classified(&script, &classes);
+
+        // Perform 60 mixed start-time and end-time incremental edits.
+        for _ in 0..60 {
+            let row = (next_u32(&mut seed) as usize) % 80;
+            let new_start = (next_u32(&mut seed) % 2000) * 10;
+            let new_dur = 20 + (next_u32(&mut seed) % 800);
+            let new_end = new_start + new_dur;
+            let ev = script
+                .ensure_events_section_mut()
+                .get_event_mut(row)
+                .expect("ev");
+            ev.set_start(AssTime::from_cs(new_start));
+            ev.set_end(AssTime::from_cs(new_end));
+            let sh = style_name_hash(ev.style());
+            inc.update_row_classified(row, new_start, new_end, classes[row], sh);
+        }
+
+        let mut rebuilt = IntervalIndex::new();
+        rebuilt.rebuild_from_script_classified(&script, &classes);
+        assert_eq!(inc.sorted_starts, rebuilt.sorted_starts);
+        assert_eq!(inc.prefix_max_end, rebuilt.prefix_max_end);
+
+        let mut out_inc = Vec::new();
+        let mut out_reb = Vec::new();
+        for q in 0..40 {
+            let qs = (next_u32(&mut seed) % 2000) * 10;
+            let qe = qs + 50 + (next_u32(&mut seed) % 500);
+            let (grp, role, sh) = if q % 2 == 0 {
+                (
+                    MatchGroup::Karaoke,
+                    KaraokeRole::Karaoke,
+                    style_name_hash("OP-Romaji"),
+                )
+            } else {
+                (MatchGroup::Dialogue, KaraokeRole::None, 0)
+            };
+            inc.query_overlaps_classified_into(qs, qe, grp, role, sh, &mut out_inc);
+            rebuilt.query_overlaps_classified_into(qs, qe, grp, role, sh, &mut out_reb);
+            assert_eq!(out_inc, out_reb);
+            let best = inc.best_match_classified(qs, qe, grp, role, sh);
+            assert_eq!(best, out_inc.first().copied());
+        }
     }
 }

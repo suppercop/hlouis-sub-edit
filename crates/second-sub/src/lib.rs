@@ -17,13 +17,13 @@ pub mod panel_cache;
 pub mod vtt;
 
 use ass_core::{
-    AssEvent, AssTime, EditCommand, EventTimeChange, ScriptFile, parse_ass_bytes, parse_srt_bytes,
-    serialize_ass_bytes, write_srt,
+    AssEvent, AssTime, EditCommand, EventKind, EventTimeChange, ScriptFile, parse_ass_bytes,
+    parse_srt_bytes, serialize_ass_bytes, write_srt,
 };
 use autosave::write_atomic;
 use document::{CommitType, DocumentController, DocumentError};
-use mkv_import::{ImportError, ImportOutput, MultiTrackMode, import_tracks};
-use mkv_subs::list_tracks;
+use mkv_import::{ImportError, ImportOutput, MultiTrackMode, import_tracks_with_warnings};
+use mkv_subs::MkvError;
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -45,6 +45,14 @@ fn script_event_count(script: &ScriptFile) -> usize {
 #[inline]
 fn script_get_event(script: &ScriptFile, row: usize) -> Option<&AssEvent> {
     script.events_section().and_then(|s| s.get_event(row))
+}
+
+#[inline]
+fn starts_with_keyword_ci(s: &str, kw: &[u8]) -> bool {
+    let b = s.as_bytes();
+    b.len() >= kw.len()
+        && b[..kw.len()].eq_ignore_ascii_case(kw)
+        && (b.len() == kw.len() || b[kw.len()].is_ascii_whitespace())
 }
 
 /// Operating mode for the second subtitle.
@@ -186,21 +194,20 @@ pub fn open_from_mkv_track(
 ) -> Result<LoadedSecondSub, SecondSubError> {
     let file = File::open(mkv_path)?;
     let mut reader = BufReader::new(file);
-    let tracks = list_tracks(&mut reader).map_err(|e| SecondSubError::Mkv(e.to_string()))?;
-    if !tracks.iter().any(|t| t.number == track_number) {
-        return Err(SecondSubError::MkvTrackNotFound {
-            path: mkv_path.display().to_string(),
-            track_number,
-        });
-    }
-
-    let file2 = File::open(mkv_path)?;
-    let mut reader2 = BufReader::new(file2);
-    let output = import_tracks(
-        &mut reader2,
+    let (output, raw_warnings) = match import_tracks_with_warnings(
+        &mut reader,
         &[track_number],
         MultiTrackMode::SeparateScripts,
-    )?;
+    ) {
+        Ok(res) => res,
+        Err(ImportError::Mkv(MkvError::TrackNotFound(_))) => {
+            return Err(SecondSubError::MkvTrackNotFound {
+                path: mkv_path.display().to_string(),
+                track_number,
+            });
+        }
+        Err(err) => return Err(SecondSubError::MkvImport(err)),
+    };
 
     let script = match output {
         ImportOutput::Merged(s) => s,
@@ -217,11 +224,13 @@ pub fn open_from_mkv_track(
         return Err(SecondSubError::ZeroEvents(mkv_path.display().to_string()));
     }
 
+    let warnings = raw_warnings;
+
     Ok(LoadedSecondSub {
         script,
         path: None,
         format: SecondSubFormat::MkvTrack { track_number },
-        warnings: Vec::new(),
+        warnings,
     })
 }
 
@@ -268,6 +277,8 @@ pub struct SecondSubController {
     main_groups: Vec<MatchGroup>,
     /// Optional `line-class` classification index for the second subtitle (incl. its own overrides).
     second_class: Option<LineClassIndex>,
+    /// Preserved non-`Auto` per-style overrides so `sync_index` / `undo` never wipes them.
+    second_style_overrides: Vec<(String, StyleClassOverride)>,
     /// Cached per-row [`LineClass`] for the main subtitle (updated incrementally per row).
     main_classes: Vec<LineClass>,
     /// Active grid line filter (`All` / `Dialogue` / `Karaoke`) scoping matches (Rule 5).
@@ -303,6 +314,7 @@ impl SecondSubController {
             index,
             main_groups: Vec::new(),
             second_class: None,
+            second_style_overrides: Vec::new(),
             main_classes: Vec::new(),
             active_filter: LineFilter::All,
             last_indexed_commit: cid,
@@ -334,6 +346,7 @@ impl SecondSubController {
             index,
             main_groups: Vec::new(),
             second_class: Some(second_class),
+            second_style_overrides: Vec::new(),
             main_classes: Vec::new(),
             active_filter: LineFilter::All,
             last_indexed_commit: cid,
@@ -387,7 +400,10 @@ impl SecondSubController {
     /// Enables `line-class` classification on an existing controller (no-op if already enabled).
     pub fn enable_line_classification(&mut self) {
         if self.second_class.is_none() {
-            let cls = LineClassIndex::from_script(self.doc.script());
+            let mut cls = LineClassIndex::from_script(self.doc.script());
+            for (style, mode) in &self.second_style_overrides {
+                cls.set_style_override(style, *mode);
+            }
             self.index
                 .rebuild_from_script_classified(self.doc.script(), cls.classes());
             self.second_class = Some(cls);
@@ -405,6 +421,20 @@ impl SecondSubController {
     /// Sets a per-style [`StyleClassOverride`] on the second subtitle and updates the matcher
     /// groups in-place.
     pub fn set_second_style_override(&mut self, style: &str, mode: StyleClassOverride) {
+        if let Some(pos) = self
+            .second_style_overrides
+            .iter()
+            .position(|(s, _)| s == style)
+        {
+            if mode == StyleClassOverride::Auto {
+                self.second_style_overrides.swap_remove(pos);
+            } else {
+                self.second_style_overrides[pos].1 = mode;
+            }
+        } else if mode != StyleClassOverride::Auto {
+            self.second_style_overrides.push((style.to_owned(), mode));
+        }
+
         self.enable_line_classification();
         if let Some(ref mut sec_cls) = self.second_class {
             sec_cls.set_style_override(style, mode);
@@ -438,7 +468,7 @@ impl SecondSubController {
     }
 
     /// Incrementally updates a single edited row in the second subtitle (reclassifies via
-    /// [`LineClassIndex::update_line`] and updates [`IntervalIndex::update_row_classified`])
+    /// [`LineClassIndex::update_line_fields`] and updates [`IntervalIndex::update_row_classified`])
     /// with **zero heap allocations** and no full rebuild.
     #[inline]
     pub fn update_second_row(&mut self, row: usize) {
@@ -452,11 +482,17 @@ impl SecondSubController {
         let start_cs = ev.start().as_cs();
         let end_cs = ev.end().as_cs();
         if let Some(ref mut sec_cls) = self.second_class {
-            let _ = sec_cls.update_line_fields(row, ev.style(), ev.effect(), effective_text);
+            let class_changed =
+                sec_cls.update_line_fields(row, ev.style(), ev.effect(), effective_text);
             let cls = sec_cls.class_of(row).unwrap_or(LineClass::Dialogue);
             let sh = style_name_hash(ev.style());
             self.index
                 .update_row_classified(row, start_cs, end_cs, cls, sh);
+            if class_changed {
+                // Re-sync classifications in case a style's karaoke majority flipped sibling rows.
+                self.index
+                    .apply_classifications(sec_cls.classes(), self.doc.script());
+            }
         } else {
             self.index.update_row(row, start_cs, end_cs, None);
         }
@@ -514,7 +550,8 @@ impl SecondSubController {
     #[must_use]
     pub fn has_unsaved_changes(&self) -> bool {
         self.mode == SecondSubMode::Editable
-            && (self.doc.commit_id() != self.saved_commit_id || self.doc.is_dirty())
+            && (self.doc.commit_id() != self.saved_commit_id
+                || self.doc.amended_text_line().is_some())
     }
 
     /// Single-call hook to plug in per-line matching groups.
@@ -522,10 +559,16 @@ impl SecondSubController {
     /// Pass `main_groups` for the main script and `second_groups` for the second script.
     /// `Template` and `Generated` lines should be mapped to [`MatchGroup::Excluded`].
     pub fn set_group_filter(&mut self, main_groups: &[MatchGroup], second_groups: &[MatchGroup]) {
+        let main_changed =
+            !self.main_classes.is_empty() || self.main_groups.as_slice() != main_groups;
         self.main_classes.clear();
         self.main_groups.clear();
         self.main_groups.extend_from_slice(main_groups);
+        let rev_before = self.index.revision();
         self.index.set_groups(second_groups);
+        if main_changed && self.index.revision() == rev_before {
+            self.index.bump_revision();
+        }
     }
 
     /// Resolves the [`MatchGroup`] for a main-script row (respecting `main_classes`,
@@ -552,8 +595,9 @@ impl SecondSubController {
         } else if self.second_class.is_some() {
             // Fallback intrinsic classification if main_classes wasn't synced yet.
             let eff = main_ev.effect().trim();
-            if eff.len() >= 8 && eff.as_bytes()[..8].eq_ignore_ascii_case(b"template")
-                || eff.len() >= 4 && eff.as_bytes()[..4].eq_ignore_ascii_case(b"code")
+            if main_ev.kind() == EventKind::Comment
+                || starts_with_keyword_ci(eff, b"template")
+                || starts_with_keyword_ci(eff, b"code")
                 || eff.eq_ignore_ascii_case("fx")
             {
                 (MatchGroup::Excluded, KaraokeRole::None)
@@ -607,6 +651,9 @@ impl SecondSubController {
         }
         if let Some(ref mut sec_cls) = self.second_class {
             *sec_cls = LineClassIndex::from_script(self.doc.script());
+            for (style, mode) in &self.second_style_overrides {
+                sec_cls.set_style_override(style, *mode);
+            }
             self.index
                 .rebuild_from_script_classified(self.doc.script(), sec_cls.classes());
         } else {
@@ -1030,7 +1077,13 @@ mod tests {
         ctrl.commit_row_timing_ms(2, 1200, 2500).expect("commit");
 
         let main_ev = AssEvent::dialogue(AssTime::from_cs(100), AssTime::from_cs(250), "Query");
-        let hits = ctrl.match_for_main_event(0, &main_ev);
+        let hits = ctrl.match_for_main_event(0, &main_ev).to_vec();
+
+        let mut rebuilt = IntervalIndex::new();
+        rebuilt.rebuild_from_script(ctrl.doc.script());
+        let mut rebuilt_hits = Vec::new();
+        rebuilt.query_overlaps_into(100, 250, MatchGroup::Dialogue, &mut rebuilt_hits);
+        assert_eq!(hits, rebuilt_hits);
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].second_row, 2);
         assert_eq!(hits[0].overlap_cs, 130);
@@ -1118,5 +1171,54 @@ mod tests {
                 .as_cs(),
             120
         );
+    }
+
+    #[test]
+    fn save_as_srt_and_vtt_clears_unsaved_changes() {
+        let second = sample_script(&[(100, 300, "Before")]);
+        let mut ctrl = SecondSubController::from_script(second, None, SecondSubFormat::Srt);
+        ctrl.set_mode(SecondSubMode::Editable);
+        ctrl.commit_row_timing_ms(0, 1500, 3500).expect("commit");
+        assert!(ctrl.has_unsaved_changes());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let srt_path = dir.path().join("out.srt");
+        ctrl.save_as(&srt_path).expect("save srt");
+        assert!(!ctrl.has_unsaved_changes());
+
+        ctrl.commit_row_timing_ms(0, 1600, 3600).expect("commit2");
+        assert!(ctrl.has_unsaved_changes());
+        let vtt_path = dir.path().join("out.vtt");
+        ctrl.save_as(&vtt_path).expect("save vtt");
+        assert!(!ctrl.has_unsaved_changes());
+    }
+
+    #[test]
+    fn style_override_survives_undo_and_sync_index() {
+        let second = sample_script(&[(100, 300, "Plain line")]);
+        let mut ctrl =
+            SecondSubController::from_script_classified(second, None, SecondSubFormat::Ass);
+        ctrl.set_mode(SecondSubMode::Editable);
+        ctrl.set_second_style_override("Default", StyleClassOverride::Karaoke);
+        assert_eq!(
+            ctrl.second_class_index().and_then(|c| c.class_of(0)),
+            Some(LineClass::Karaoke)
+        );
+
+        ctrl.commit_row_timing_ms(0, 1200, 3200).expect("commit");
+        ctrl.undo().expect("undo");
+        assert_eq!(
+            ctrl.second_class_index().and_then(|c| c.class_of(0)),
+            Some(LineClass::Karaoke)
+        );
+    }
+
+    #[test]
+    fn set_group_filter_bumps_revision_when_only_main_groups_change() {
+        let second = sample_script(&[(100, 300, "S")]);
+        let mut ctrl = SecondSubController::from_script(second, None, SecondSubFormat::Ass);
+        let rev0 = ctrl.index.revision();
+        ctrl.set_group_filter(&[MatchGroup::Excluded], &[MatchGroup::Dialogue]);
+        assert_ne!(ctrl.index.revision(), rev0);
     }
 }

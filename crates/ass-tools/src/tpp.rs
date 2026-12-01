@@ -60,6 +60,56 @@ struct TppItem {
     end_cs: u32,
 }
 
+#[inline]
+fn link_pair(
+    items: &mut [TppItem],
+    prev: usize,
+    curr: usize,
+    thresh_cs: u32,
+    bias_mode: BiasMode,
+    prevent_overlap: bool,
+) {
+    let prev_end = items[prev].end_cs;
+    let next_start = items[curr].start_cs;
+
+    if next_start > prev_end {
+        let gap = next_start - prev_end;
+        if gap <= thresh_cs {
+            let shift = compute_biased_shift(gap, bias_mode);
+            let meet = prev_end.saturating_add(shift).min(next_start);
+            items[prev].end_cs = meet;
+            items[curr].start_cs = meet;
+        }
+    } else if prevent_overlap && prev_end > next_start {
+        let overlap = prev_end - next_start;
+        if overlap <= thresh_cs {
+            let shift = compute_biased_shift(overlap, bias_mode);
+            let meet = next_start.saturating_add(shift).min(prev_end);
+            // Never invert a line (keep end >= start).
+            if meet >= items[prev].start_cs && meet <= items[curr].end_cs {
+                items[prev].end_cs = meet;
+                items[curr].start_cs = meet;
+            }
+        }
+    }
+}
+
+/// Advances `pos` in sorted `kfs` to the first index with `kfs[idx] >= target` in O(1) for
+/// nearby targets and O(log K) for distant jumps.
+#[inline]
+fn advance_kf_pos(kfs: &[u32], mut pos: usize, target: u32) -> usize {
+    if pos < kfs.len() && kfs[pos] < target {
+        if pos + 4 < kfs.len() && kfs[pos + 4] < target {
+            pos += kfs[pos..].partition_point(|&t| t < target);
+        } else {
+            while pos < kfs.len() && kfs[pos] < target {
+                pos += 1;
+            }
+        }
+    }
+    pos
+}
+
 /// Runs the Timing Post-Processor over `script` and returns one atomic [`EditCommand::ModifyEventTimes`].
 #[must_use]
 #[allow(clippy::too_many_lines)]
@@ -112,7 +162,11 @@ pub fn timing_post_process(script: &ScriptFile, opts: TppOptions<'_>) -> EditCom
         && items.len() >= 2
     {
         let thresh_cs = ms_to_cs(adj.threshold_ms);
-        let bias = adj.bias.clamp(0.0, 1.0);
+        let bias = if adj.bias.is_finite() {
+            adj.bias.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
         let bias_mode = if bias == 0.0 {
             BiasMode::ExtendPrev
         } else if (bias - 1.0).abs() <= f64::EPSILON {
@@ -127,38 +181,40 @@ pub fn timing_post_process(script: &ScriptFile, opts: TppOptions<'_>) -> EditCom
         order.sort_by_key(|&i| (items[i].start_cs, items[i].end_cs, items[i].index));
 
         let mut prev = order[0];
+        let mut inner_prev: Option<usize> = None;
         for &curr in &order[1..] {
-            // If `prev` completely spans `curr` (e.g. a long background/sign line over dialogue),
-            // do not chop `prev`, collapse `curr`, or skip linking `prev` with the following line.
+            // If `prev` completely spans `curr` (e.g. a long background/sign/logo line over
+            // dialogue), keep `prev` intact so it still links with the next outer line, while
+            // still linking enclosed dialogue lines with each other via `inner_prev`.
             if items[curr].end_cs <= items[prev].end_cs {
+                if let Some(ip) = inner_prev {
+                    if items[curr].end_cs > items[ip].end_cs {
+                        link_pair(
+                            &mut items,
+                            ip,
+                            curr,
+                            thresh_cs,
+                            bias_mode,
+                            adj.prevent_overlap,
+                        );
+                        inner_prev = Some(curr);
+                    }
+                } else {
+                    inner_prev = Some(curr);
+                }
                 continue;
             }
 
-            let prev_end = items[prev].end_cs;
-            let next_start = items[curr].start_cs;
-
-            if next_start > prev_end {
-                let gap = next_start - prev_end;
-                if gap <= thresh_cs {
-                    let shift = compute_biased_shift(gap, bias_mode);
-                    let meet = prev_end.saturating_add(shift).min(next_start);
-                    items[prev].end_cs = meet;
-                    items[curr].start_cs = meet;
-                }
-            } else if adj.prevent_overlap && prev_end > next_start {
-                let overlap = prev_end - next_start;
-                if overlap <= thresh_cs {
-                    let shift = compute_biased_shift(overlap, bias_mode);
-                    let meet = next_start.saturating_add(shift).min(prev_end);
-                    // Never invert a line (keep end >= start).
-                    if meet >= items[prev].start_cs && meet <= items[curr].end_cs {
-                        items[prev].end_cs = meet;
-                        items[curr].start_cs = meet;
-                    }
-                }
-            }
-
+            link_pair(
+                &mut items,
+                prev,
+                curr,
+                thresh_cs,
+                bias_mode,
+                adj.prevent_overlap,
+            );
             prev = curr;
+            inner_prev = None;
         }
     }
 
@@ -181,27 +237,21 @@ pub fn timing_post_process(script: &ScriptFile, opts: TppOptions<'_>) -> EditCom
         let end_after = ms_to_cs(kf.end_after_ms);
 
         // O(N + K) two-pointer scan when items are in non-decreasing start order, with
-        // binary-search fallback on out-of-order jumps.
+        // O(log K) galloping/binary-search fallback on jumps or dense keyframes.
         let mut kf_pos = 0usize;
         let mut prev_start = 0u32;
         for item in &mut items {
             if item.start_cs < prev_start {
                 kf_pos = kfs.partition_point(|&t| t < item.start_cs);
             } else {
-                while kf_pos < kfs.len() && kfs[kf_pos] < item.start_cs {
-                    kf_pos += 1;
-                }
+                kf_pos = advance_kf_pos(kfs, kf_pos, item.start_cs);
             }
             prev_start = item.start_cs;
 
             let snapped_start = snap_at_pos(item.start_cs, kfs, kf_pos, start_before, start_after);
 
             let end_pos = if item.end_cs >= item.start_cs {
-                let mut p = kf_pos;
-                while p < kfs.len() && kfs[p] < item.end_cs {
-                    p += 1;
-                }
-                p
+                advance_kf_pos(kfs, kf_pos, item.end_cs)
             } else {
                 kfs.partition_point(|&t| t < item.end_cs)
             };
@@ -441,6 +491,46 @@ mod tests {
     }
 
     #[test]
+    fn enclosed_dialogue_lines_still_link_under_spanning_logo_and_nan_bias_defaults_to_midpoint() {
+        let mut script = ScriptFile::new_default();
+        script.ensure_events_section_mut().set_entries(vec![
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(0),
+                AssTime::from_cs(1000),
+                "Logo",
+            )),
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(200),
+                "D1",
+            )),
+            EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(220),
+                AssTime::from_cs(300),
+                "D2",
+            )),
+        ]);
+
+        let cmd = timing_post_process(
+            &script,
+            TppOptions {
+                adjacent: Some(AdjacentLinkConfig {
+                    threshold_ms: 300,
+                    bias: f64::NAN,
+                    prevent_overlap: false,
+                }),
+                ..TppOptions::default()
+            },
+        );
+        cmd.apply(&mut script).expect("apply");
+        let evs: Vec<&AssEvent> = script.events().collect();
+        assert_eq!(evs[0].start(), AssTime::from_cs(0));
+        assert_eq!(evs[0].end(), AssTime::from_cs(1000));
+        assert_eq!(evs[1].end(), AssTime::from_cs(210));
+        assert_eq!(evs[2].start(), AssTime::from_cs(210));
+    }
+
+    #[test]
     fn keyframe_snap_inversion_unsorted_kfs_and_empty_noop() {
         let empty = ScriptFile::new_default();
         assert_eq!(
@@ -448,15 +538,6 @@ mod tests {
             EditCommand::ModifyEventTimes(Vec::new())
         );
 
-        // Short line 100..120 with unsorted keyframes [125, 90]:
-        // start wants 125 (dist 25) or 90 (dist 10) -> 90;
-        // if keyframes are [115, 105] with before=200ms (20cs), after=200ms (20cs):
-        // start=100 -> 105 (dist 5), end=120 -> 115 (dist 5) -> non-inverted.
-        // Test true inversion: line 100..108, kfs = [110, 95] (unsorted):
-        // start=100 snaps to 95 (dist 5 < 10), end=108 snaps to 110 (dist 2).
-        // Now test start=100..108 with start_after=0, start_before=200ms (snaps start to 110 > 108),
-        // end_before=0, end_after=200ms (snaps end to 95 < 100):
-        // snapped_start (110) > snapped_end (95) -> closer snap (end: dist 13 vs start: dist 10) wins.
         let mut script = ScriptFile::new_default();
         script
             .ensure_events_section_mut()

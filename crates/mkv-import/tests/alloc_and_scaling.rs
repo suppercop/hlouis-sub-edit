@@ -4,6 +4,7 @@ use ass_core::AssTime;
 use mkv_import::{TrackPickerModel, convert_srt_events_to_ass, srt_text_to_ass_into};
 use mkv_subs::{SubtitleCodec, TrackInfo, TrackType};
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::hint::black_box;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -14,14 +15,17 @@ static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
+// SAFETY: Delegates directly to the system global allocator after bumping an atomic counter.
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: Forwarding `layout` directly to `System::alloc` satisfies `GlobalAlloc`.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: Forwarding `ptr` and `layout` directly to `System::dealloc` satisfies `GlobalAlloc`.
         unsafe { System.dealloc(ptr, layout) }
     }
 }
@@ -71,47 +75,60 @@ fn hot_path_srt_convert_and_picker_toggle_zero_alloc() {
     );
 }
 
-fn measure_min_ns(mut f: impl FnMut()) -> u128 {
-    f();
-    (0..5)
-        .map(|_| {
-            let t = Instant::now();
-            f();
-            t.elapsed().as_nanos().max(1)
-        })
-        .min()
-        .unwrap_or(1)
-}
-
 fn scaling_n_vs_2n_srt_conversion() {
     let sample = "<i>Hello</i> &amp; <b>world</b>\n<font color=\"#00FF80\">Subtitle line</font>";
-    let ev1: Vec<(AssTime, AssTime, &str)> = (0..1_000u32)
+    let ev1: Vec<(AssTime, AssTime, &str)> = (0..2_000u32)
         .map(|i| {
             let s = i * 100;
             (AssTime::from_cs(s), AssTime::from_cs(s + 90), sample)
         })
         .collect();
-    let ev2: Vec<(AssTime, AssTime, &str)> = (0..2_000u32)
+    let ev2: Vec<(AssTime, AssTime, &str)> = (0..4_000u32)
         .map(|i| {
             let s = i * 100;
             (AssTime::from_cs(s), AssTime::from_cs(s + 90), sample)
         })
         .collect();
 
-    let mut c1 = 0;
-    let d1 = measure_min_ns(|| {
-        c1 = convert_srt_events_to_ass(&ev1, "Default").events().count();
-    });
-    let mut c2 = 0;
-    let d2 = measure_min_ns(|| {
-        c2 = convert_srt_events_to_ass(&ev2, "Default").events().count();
-    });
+    // Warm up allocator / caches.
+    let c1 = black_box(convert_srt_events_to_ass(&ev1, "Default").events().count());
+    let c2 = black_box(convert_srt_events_to_ass(&ev2, "Default").events().count());
+    assert_eq!(c1, 2_000);
+    assert_eq!(c2, 4_000);
 
-    assert_eq!(c1, 1_000);
-    assert_eq!(c2, 2_000);
+    // CPU-independent allocation-count linearity check: doubling n must stay <= 2.25x allocations.
+    let a1_before = allocs();
+    black_box(convert_srt_events_to_ass(&ev1, "Default"));
+    let a1 = allocs().saturating_sub(a1_before);
+
+    let a2_before = allocs();
+    black_box(convert_srt_events_to_ass(&ev2, "Default"));
+    let a2 = allocs().saturating_sub(a2_before);
+
     assert!(
-        d2 <= d1 * 4,
-        "expected near-linear scaling: n={d1}ns, 2n={d2}ns"
+        a1 > 0 && a2 * 4 <= a1 * 9,
+        "expected linear allocation scaling: n={a1} allocs, 2n={a2} allocs"
+    );
+
+    // Interleave n and 2n over 11 rounds and compare minima so transient OS scheduling jitter
+    // does not cause false failures while super-linear regressions are still caught.
+    let mut min_d1 = u128::MAX;
+    let mut min_d2 = u128::MAX;
+    for _ in 0..11 {
+        let t1 = Instant::now();
+        let n1 = convert_srt_events_to_ass(&ev1, "Default").events().count();
+        min_d1 = min_d1.min(t1.elapsed().as_nanos().max(1));
+        assert_eq!(n1, 2_000);
+
+        let t2 = Instant::now();
+        let n2 = convert_srt_events_to_ass(&ev2, "Default").events().count();
+        min_d2 = min_d2.min(t2.elapsed().as_nanos().max(1));
+        assert_eq!(n2, 4_000);
+    }
+
+    assert!(
+        min_d2 <= min_d1 * 4,
+        "expected near-linear scaling: n={min_d1}ns, 2n={min_d2}ns"
     );
 }
 
