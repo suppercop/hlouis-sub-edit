@@ -12,11 +12,20 @@ mod ffi {
         static ALLOCS: Cell<usize> = const { Cell::new(0) };
     }
 
+    struct CountingGuard;
+
+    impl Drop for CountingGuard {
+        fn drop(&mut self) {
+            let _ = COUNTING.try_with(|flag| flag.set(false));
+        }
+    }
+
     pub fn measure<T>(f: impl FnOnce() -> T) -> (T, usize) {
         let _ = ALLOCS.try_with(|c| c.set(0));
         let _ = COUNTING.try_with(|flag| flag.set(true));
+        let guard = CountingGuard;
         let out = f();
-        let _ = COUNTING.try_with(|flag| flag.set(false));
+        drop(guard);
         let count = ALLOCS.try_with(Cell::get).unwrap_or(0);
         (out, count)
     }

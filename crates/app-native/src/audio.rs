@@ -1,6 +1,7 @@
 //! [`NativeAudio`]: background `BestSource` audio decode into an [`AudioCache`], waveform peaks
 //! ([`WaveformPyramid`]), on-demand STFT spectrum, and WASAPI playback through [`AudioOutput`].
 
+use crate::audio_control::NativeAudioControl;
 use crate::video::{AudioGate, GateState};
 use app_core::media::{AudioProvider, MediaEvent};
 use audio_cache::{
@@ -13,6 +14,7 @@ use media::StreamingAudio;
 use media::{
     AudioProvider as _, BestSourceAudio, BestSourceOptions, IndexStore, MediaError, track_types,
 };
+use playback::DEFAULT_PLAYBACK_SPEED;
 use spectrum::{ColorLut, SpectrumCache, SpectrumColorScheme, SpectrumQuality};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -66,6 +68,7 @@ struct Scratch {
     rgba: Vec<u8>,
     mono: Vec<f32>,
     pcm: Vec<i16>,
+    peaks: Vec<PeakBucket>,
 }
 
 /// Decoded audio with waveform, spectrum and speaker output.
@@ -78,6 +81,10 @@ pub struct NativeAudio {
     channels: u16,
     scratch: RefCell<Scratch>,
     volume: f32,
+    control: NativeAudioControl,
+    applied_speed_bits: u64,
+    applied_volume_bits: u32,
+    applied_eq_version: u64,
     ctx: egui::Context,
     pending_play: Option<PendingPlay>,
 }
@@ -526,11 +533,15 @@ impl NativeAudio {
         ctx: &egui::Context,
         gate: Option<Arc<AudioGate>>,
     ) -> Result<Self, String> {
-        Self::spawn(path, ctx, gate, false)
+        Self::spawn(path, ctx, gate, false, NativeAudioControl::new())
     }
 
-    pub(crate) fn stream(path: &Path, ctx: &egui::Context) -> Result<Self, String> {
-        Self::spawn(path, ctx, None, true)
+    pub(crate) fn stream_with_control(
+        path: &Path,
+        ctx: &egui::Context,
+        control: NativeAudioControl,
+    ) -> Result<Self, String> {
+        Self::spawn(path, ctx, None, true, control)
     }
 
     fn spawn(
@@ -538,6 +549,7 @@ impl NativeAudio {
         ctx: &egui::Context,
         gate: Option<Arc<AudioGate>>,
         stream: bool,
+        control: NativeAudioControl,
     ) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -553,6 +565,7 @@ impl NativeAudio {
                 }
             })
             .map_err(|e| format!("cannot start the audio decoder: {e}"))?;
+        let volume = control.volume();
         Ok(Self {
             rx,
             cancel,
@@ -565,11 +578,41 @@ impl NativeAudio {
                 rgba: Vec::new(),
                 mono: Vec::new(),
                 pcm: Vec::new(),
+                peaks: Vec::new(),
             }),
-            volume: 1.0,
+            volume,
+            control,
+            applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
+            applied_volume_bits: volume.to_bits(),
+            applied_eq_version: u64::MAX,
             ctx: ctx.clone(),
             pending_play: None,
         })
+    }
+
+    fn sync_control_to_output(&mut self, force: bool) {
+        let Some(output) = &self.out else {
+            return;
+        };
+        let speed = self.control.playback_speed();
+        let speed_bits = speed.to_bits();
+        if force || speed_bits != self.applied_speed_bits {
+            output.set_playback_speed(speed);
+            self.applied_speed_bits = speed_bits;
+        }
+        let vol = self.control.volume();
+        let vol_bits = vol.to_bits();
+        if force || vol_bits != self.applied_volume_bits {
+            self.volume = vol;
+            output.set_volume(vol);
+            self.applied_volume_bits = vol_bits;
+        }
+        let eq_ver = self.control.eq_version();
+        if force || eq_ver != self.applied_eq_version {
+            let eq = self.control.eq_snapshot();
+            output.set_eq(eq.enabled, eq.bands_db);
+            self.applied_eq_version = eq_ver;
+        }
     }
 
     fn request_preview(&self, frame: u64) {
@@ -634,6 +677,9 @@ fn read_mono_samples(
     out: &mut Vec<i16>,
 ) {
     out.clear();
+    if channels == 0 || count == 0 {
+        return;
+    }
     scratch.clear();
     scratch.resize(count * channels, 0);
     // Preserve the audio preview contract: unavailable cache reads produce silence.
@@ -701,20 +747,28 @@ impl AudioProvider for NativeAudio {
         } else {
             0
         };
-        out.resize(pad, PeakBucket::default());
         let rest = width_px - pad;
         if rest == 0 {
+            out.resize(pad, PeakBucket::default());
             return;
         }
         let s = self.frames_for_ms(start_ms.max(0));
         let e = self.frames_for_ms(end_ms).max(s + 1);
         self.request_preview(s + (e - s) / 2);
-        let mut tmp = Vec::with_capacity(rest);
-        l.pyramid
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .query_columns(s, e, rest, &mut tmp);
-        out.extend_from_slice(&tmp);
+        if pad == 0 {
+            l.pyramid
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .query_columns(s, e, rest, out);
+        } else {
+            out.resize(pad, PeakBucket::default());
+            let mut sc = self.scratch.borrow_mut();
+            l.pyramid
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .query_columns(s, e, rest, &mut sc.peaks);
+            out.extend_from_slice(&sc.peaks);
+        }
     }
     fn poll(&mut self, out: &mut Vec<MediaEvent>) {
         while let Ok(msg) = self.rx.try_recv() {
@@ -731,8 +785,8 @@ impl AudioProvider for NativeAudio {
                     self.channels = channels;
                     match *output {
                         Ok(o) => {
-                            o.set_volume(self.volume);
                             self.out = Some(o);
+                            self.sync_control_to_output(true);
                         }
                         Err(e) => out.push(MediaEvent::Error(format!(
                             "Audio output unavailable ({e}); waveform works but nothing will play"
@@ -796,10 +850,12 @@ impl AudioProvider for NativeAudio {
                 Msg::Error(e) => out.push(MediaEvent::Error(format!("Audio: {e}"))),
             }
         }
+        self.sync_control_to_output(false);
         self.poll_pending_play();
     }
     fn play(&mut self, start_ms: i64, end_ms: i64) {
         let _trace = perf_metrics::frame_trace::span("ui.audio_play");
+        self.sync_control_to_output(false);
         let s = self.frames_for_ms(start_ms);
         let (Some(loaded), Some(output)) = (&self.loaded, &self.out) else {
             return;
@@ -858,6 +914,8 @@ impl AudioProvider for NativeAudio {
     }
     fn set_volume(&mut self, volume: f32) {
         self.volume = volume;
+        self.control.set_volume(volume);
+        self.applied_volume_bits = self.control.volume().to_bits();
         if let Some(o) = &self.out {
             o.set_volume(volume);
         }
@@ -1195,8 +1253,13 @@ mod tests {
                 rgba: Vec::new(),
                 mono: Vec::new(),
                 pcm: Vec::new(),
+                peaks: Vec::new(),
             }),
             volume: 1.0,
+            control: NativeAudioControl::new(),
+            applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
+            applied_volume_bits: 1.0f32.to_bits(),
+            applied_eq_version: 0,
             ctx: egui::Context::default(),
             pending_play: None,
         };

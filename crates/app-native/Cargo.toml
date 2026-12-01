@@ -9,6 +9,7 @@ perf-metrics = { path = "../perf-metrics" }
 anyhow.workspace = true
 app-core = { path = "../app-core" }
 audio-cache = { path = "../audio-cache" }
+audio-eq = { path = "../audio-eq" }
 audio-out = { path = "../audio-out" }
 audio-peaks = { path = "../audio-peaks" }
 bytemuck = { version = "1.25.2", features = ["extern_crate_alloc"] }
@@ -29,8 +30,6 @@ theme = { path = "../theme" }
 egui_kittest = { version = "0.37.0", features = ["wgpu"] }
 pollster = "1"
 tempfile = "3"
-ui-audio = { path = "../ui-audio" }
-ui-video = { path = "../ui-video" }
 
 [lints]
 workspace = true

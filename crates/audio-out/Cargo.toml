@@ -6,7 +6,9 @@ license.workspace = true
 
 [dependencies]
 audio-cache = { path = "../audio-cache" }
+audio-eq = { path = "../audio-eq" }
 cpal = "0.18"
+playback = { path = "../playback" }
 rubato = "5"
 thiserror.workspace = true
 windows-sys = { workspace = true, features = ["Win32_System_WindowsProgramming"] }

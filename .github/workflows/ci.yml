@@ -118,7 +118,7 @@ jobs:
           fetch-depth: 0
       - uses: ./.github/actions/setup-rust-native
         with:
-          cache-prefix: bench
+          cache-prefix: bench-s${{ matrix.shard }}
       - name: Restore cached main bench baseline and executables
         id: restore-main-cache
         if: ${{ needs.bench-plan.outputs.is_main != 'true' }}

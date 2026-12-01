@@ -3,6 +3,7 @@
 //! with waveform/spectrum from the real decoded audio, DirectWrite fonts and `rfd` file dialogs.
 
 mod audio;
+mod audio_control;
 mod factory;
 mod fonts;
 mod gpu_preview;
@@ -10,6 +11,7 @@ mod video;
 pub mod video_player;
 
 pub use audio::NativeAudio;
+pub use audio_control::NativeAudioControl;
 pub use factory::{NativeFactory, NativeFileDialogs};
 pub use fonts::{LibassRenderer, NativeFontProvider};
 pub use video::{AudioGate, GateState, NativeVideo};
@@ -47,14 +49,29 @@ pub fn native_editor_with_gpu(
     script: ScriptFile,
     gpu: Option<egui_wgpu::RenderState>,
 ) -> (EditorApp, Vec<String>) {
+    let (app, _ctrl, problems) = native_editor_with_gpu_and_control(script, gpu);
+    (app, problems)
+}
+
+/// Creates the native editor with the wgpu preview path and returns a [`NativeAudioControl`]
+/// handle for live playback speed, 10-band EQ, and volume synchronization with WASAPI output.
+#[must_use]
+pub fn native_editor_with_gpu_and_control(
+    script: ScriptFile,
+    gpu: Option<egui_wgpu::RenderState>,
+) -> (EditorApp, NativeAudioControl, Vec<String>) {
     let mut app = EditorApp::new_without_demo_media(script);
     let mut problems = Vec::new();
-    app.factory = Some(Box::new(NativeFactory::with_gpu(gpu)));
+    let control = NativeAudioControl::new();
+    app.factory = Some(Box::new(NativeFactory::with_gpu_and_control(
+        gpu,
+        control.clone(),
+    )));
     app.file_dialogs = Some(Box::new(NativeFileDialogs));
     app.renderer = Box::new(LibassRenderer::default());
     match NativeFontProvider::new() {
         Ok(f) => app.fonts = Box::new(f),
         Err(e) => problems.push(e),
     }
-    (app, problems)
+    (app, control, problems)
 }

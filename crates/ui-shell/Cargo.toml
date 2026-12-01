@@ -42,7 +42,7 @@ ui-video = { path = "../ui-video" }
 
 [dev-dependencies]
 criterion.workspace = true
-egui_kittest = { version = "0.37.0", features = ["wgpu", "snapshot"] }
+egui_kittest = "0.37.0"
 
 [[bench]]
 name = "ui_shell"
