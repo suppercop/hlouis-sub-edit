@@ -149,7 +149,7 @@ impl Coverage {
 }
 
 /// Returns `true` for whitespace and invisible formatting/control characters that should not be
-/// reported as missing glyphs (matching Aegisub / VSFilter / libass expectations).
+/// reported as missing glyphs (matching Aegisub / `VSFilter` / libass expectations).
 #[inline]
 fn is_ignorable_glyph(ch: char) -> bool {
     ch.is_whitespace()
