@@ -183,6 +183,13 @@ const fn vowel_char(row: usize, tone: usize) -> Option<char> {
 fn lower(c: char) -> char {
     if c.is_ascii() {
         c.to_ascii_lowercase()
+    } else if matches!(c, '\u{00E0}'..='\u{00FF}' | '\u{1EA1}'..='\u{1EF9}') && (c as u32) & 1 == 1
+    {
+        // Fast path for already-lowercase Vietnamese extended vowels (odd codepoints in U+1EA0..U+1EF9).
+        c
+    } else if matches!(c, '\u{1EA0}'..='\u{1EF8}') && (c as u32) & 1 == 0 {
+        // Uppercase Vietnamese extended vowels (even codepoints in U+1EA0..U+1EF8) -> +1.
+        char::from_u32((c as u32) + 1).unwrap_or(c)
     } else {
         c.to_lowercase().next().unwrap_or(c)
     }
@@ -201,10 +208,12 @@ fn with_case(c: char, upper: bool) -> char {
     }
 }
 
-/// Converts one NFC letter run (a single syllable) to `target`, or `None` if it does not differ.
-fn convert_syllable(run: &str, target: ToneStyle) -> Option<String> {
+/// Converts one NFC letter run (a single syllable) to `target`, writing the converted chars into
+/// `out` and returning `true` if the syllable differs.
+#[inline]
+fn convert_syllable_into(run: &str, target: ToneStyle, out: &mut String) -> bool {
     if target == ToneStyle::Both || run.is_ascii() {
-        return None;
+        return false;
     }
     // No Vietnamese syllable exceeds 7 chars; use a fixed stack buffer to avoid heap allocation.
     let mut chars = ['\0'; 16];
@@ -212,7 +221,7 @@ fn convert_syllable(run: &str, target: ToneStyle) -> Option<String> {
     let mut len = 0usize;
     for ch in run.chars() {
         if len >= 16 {
-            return None;
+            return false;
         }
         chars[len] = ch;
         low[len] = lower(ch);
@@ -225,38 +234,56 @@ fn convert_syllable(run: &str, target: ToneStyle) -> Option<String> {
         vstart -= 1;
     }
     if vend - vstart != 2 {
-        return None;
+        return false;
     }
     // Onset is consonants only and never `qu` / `gi` (those absorb a vowel).
     let onset = &low[..vstart];
     if onset.last() == Some(&'q') {
-        return None;
+        return false;
     }
     if onset.last() == Some(&'g') && low[vstart] == 'i' {
-        return None;
+        return false;
     }
-    let (r1, t1) = vowel_info(low[vstart])?;
-    let (r2, t2) = vowel_info(low[vstart + 1])?;
+    let Some((r1, t1)) = vowel_info(low[vstart]) else {
+        return false;
+    };
+    let Some((r2, t2)) = vowel_info(low[vstart + 1]) else {
+        return false;
+    };
     let rhyme_ok = (r1 == ROW_O && (r2 == ROW_A || r2 == ROW_E)) || (r1 == ROW_U && r2 == ROW_Y);
     if !rhyme_ok || (t1 != 0) == (t2 != 0) {
-        return None;
+        return false;
     }
     let (from_first, tone) = if t1 != 0 { (true, t1) } else { (false, t2) };
     let want_first = target == ToneStyle::Traditional;
     if from_first == want_first {
-        return None;
+        return false;
     }
     let (new_t1, new_t2) = if want_first { (tone, 0) } else { (0, tone) };
-    chars[vstart] = with_case(vowel_char(r1, new_t1)?, chars[vstart].is_uppercase());
-    chars[vstart + 1] = with_case(vowel_char(r2, new_t2)?, chars[vstart + 1].is_uppercase());
-    let mut out = String::with_capacity(run.len());
+    let (Some(c1), Some(c2)) = (vowel_char(r1, new_t1), vowel_char(r2, new_t2)) else {
+        return false;
+    };
+    chars[vstart] = with_case(c1, chars[vstart].is_uppercase());
+    chars[vstart + 1] = with_case(c2, chars[vstart + 1].is_uppercase());
     for &c in &chars[..len] {
         out.push(c);
     }
-    Some(out)
+    true
+}
+
+/// Converts one NFC letter run (a single syllable) to `target`, or `None` if it does not differ.
+#[inline]
+fn convert_syllable(run: &str, target: ToneStyle) -> Option<String> {
+    let mut out = String::new();
+    if convert_syllable_into(run, target, &mut out) {
+        Some(out)
+    } else {
+        None
+    }
 }
 
 /// Calls `f(start, end)` for every letter run (letters + combining marks) of plain text.
+#[inline]
 fn for_each_run(text: &str, mut f: impl FnMut(usize, usize)) {
     for_each_plain_segment(text, |seg_s, seg_e| {
         let seg = &text[seg_s..seg_e];
@@ -264,18 +291,51 @@ fn for_each_run(text: &str, mut f: impl FnMut(usize, usize)) {
             if is_url_or_email(chunk) {
                 return;
             }
+            let bytes = chunk.as_bytes();
+            let len = bytes.len();
+            let mut i = 0usize;
             let mut start: Option<usize> = None;
-            for (i, ch) in chunk.char_indices() {
-                if ch.is_alphabetic() || is_combining_mark(ch) {
+            while i < len {
+                let b = bytes[i];
+                if b < 0x80 {
+                    if b.is_ascii_alphabetic() {
+                        if start.is_none() {
+                            start = Some(i);
+                        }
+                    } else if let Some(s) = start.take() {
+                        f(abs + s, abs + i);
+                    }
+                    i += 1;
+                } else if b == 0xE1 && i + 1 < len && (bytes[i + 1] == 0xBA || bytes[i + 1] == 0xBB)
+                {
                     if start.is_none() {
                         start = Some(i);
                     }
-                } else if let Some(s) = start.take() {
-                    f(abs + s, abs + i);
+                    i += 3;
+                } else if (0xC3..=0xC6).contains(&b)
+                    && i + 1 < len
+                    && !(b == 0xC3 && (bytes[i + 1] == 0x97 || bytes[i + 1] == 0xB7))
+                {
+                    if start.is_none() {
+                        start = Some(i);
+                    }
+                    i += 2;
+                } else {
+                    let Some(ch) = chunk[i..].chars().next() else {
+                        break;
+                    };
+                    if ch.is_alphabetic() || is_combining_mark(ch) {
+                        if start.is_none() {
+                            start = Some(i);
+                        }
+                    } else if let Some(s) = start.take() {
+                        f(abs + s, abs + i);
+                    }
+                    i += ch.len_utf8();
                 }
             }
             if let Some(s) = start {
-                f(abs + s, abs + chunk.len());
+                f(abs + s, abs + len);
             }
         });
     });
@@ -290,18 +350,20 @@ pub fn convert_word(word: &str, target: ToneStyle) -> Option<String> {
     let mut out = String::new();
     let mut changed = false;
     let mut last = 0usize;
+    let mut conv_buf = String::new();
     for_each_run(word, |s, e| {
         let slice = &word[s..e];
         if slice.is_ascii() {
             return;
         }
         let nfc = to_nfc(slice);
-        if let Some(conv) = convert_syllable(&nfc, target) {
+        conv_buf.clear();
+        if convert_syllable_into(&nfc, target, &mut conv_buf) {
             if !changed {
                 out.reserve(word.len());
             }
             out.push_str(&word[last..s]);
-            out.push_str(&conv);
+            out.push_str(&conv_buf);
             last = e;
             changed = true;
         }
@@ -344,19 +406,36 @@ pub fn find_tone_changes(text: &str, target: ToneStyle) -> Vec<ToneChange> {
 /// byte-identical; converted syllables are NFC. Returns `None` if nothing changes.
 #[must_use]
 pub fn normalize_tone_marks(text: &str, target: ToneStyle) -> Option<String> {
-    let changes = find_tone_changes(text, target);
-    if changes.is_empty() {
+    if target == ToneStyle::Both || text.is_empty() || text.is_ascii() {
         return None;
     }
-    let mut out = String::with_capacity(text.len());
+    let mut out = String::new();
+    let mut changed = false;
     let mut last = 0usize;
-    for c in &changes {
-        out.push_str(&text[last..c.start]);
-        out.push_str(&c.converted);
-        last = c.end;
+    let mut conv_buf = String::new();
+    for_each_run(text, |s, e| {
+        let slice = &text[s..e];
+        if slice.is_ascii() {
+            return;
+        }
+        let nfc = to_nfc(slice);
+        conv_buf.clear();
+        if convert_syllable_into(&nfc, target, &mut conv_buf) {
+            if !changed {
+                out.reserve(text.len());
+            }
+            out.push_str(&text[last..s]);
+            out.push_str(&conv_buf);
+            last = e;
+            changed = true;
+        }
+    });
+    if changed {
+        out.push_str(&text[last..]);
+        Some(out)
+    } else {
+        None
     }
-    out.push_str(&text[last..]);
-    Some(out)
 }
 
 #[cfg(test)]

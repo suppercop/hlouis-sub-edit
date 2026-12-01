@@ -90,7 +90,7 @@ impl WsolaTimeStretcher {
     /// [`AudioTimeStretcher::process`] perform zero heap allocations.
     #[must_use]
     pub fn new(sample_rate: u32, channels: usize) -> Self {
-        let sr = sample_rate.max(8_000);
+        let sr = sample_rate.clamp(8_000, 384_000);
         let ch = channels.max(1);
         // 20 ms analysis window (even frame count), 10 ms synthesis hop, 5 ms search radius.
         let raw_win = ((sr as usize) * 20 / 1_000).max(64);
@@ -151,23 +151,58 @@ impl WsolaTimeStretcher {
         }
     }
 
-    /// Evaluates similarity score between `prev_tail` and `in_buf[cand..cand + syn_hop]`.
+    /// Evaluates a signed, strictly monotonic similarity metric `dot * |dot| / energy` between
+    /// `prev_tail` and `in_buf[cand..cand + syn_hop]`. Because `sign(d) * (d / sqrt(e))^2` is
+    /// strictly increasing in `d / sqrt(e)` for all `e > 0`, its `argmax` is identical to
+    /// `dot / energy.sqrt()` without paying for `sqrt` on every candidate.
     #[inline]
-    fn similarity_score(&self, cand: usize, sample_stride: usize) -> f32 {
+    fn similarity_score_monotonic(&self, cand: usize, sample_stride: usize) -> f32 {
         let ch = self.channels;
-        let base = cand * ch;
-        let mut dot = 0.0f32;
-        let mut energy = 1e-12f32;
-        let mut i = 0;
-        while i < self.syn_hop {
-            let off = i * ch;
-            let a = self.prev_tail[off];
-            let b = self.in_buf[base + off];
+        let step = sample_stride * ch;
+        let end = self.syn_hop * ch;
+        let prev = &self.prev_tail[..end];
+        let cand_slice = &self.in_buf[cand * ch..cand * ch + end];
+
+        let mut dot0 = 0.0f32;
+        let mut dot1 = 0.0f32;
+        let mut dot2 = 0.0f32;
+        let mut dot3 = 0.0f32;
+        let mut eng0 = 0.0f32;
+        let mut eng1 = 0.0f32;
+        let mut eng2 = 0.0f32;
+        let mut eng3 = 0.0f32;
+
+        let step4 = step * 4;
+        let mut off = 0usize;
+        while off + step4 <= end {
+            let a0 = prev[off];
+            let b0 = cand_slice[off];
+            let a1 = prev[off + step];
+            let b1 = cand_slice[off + step];
+            let a2 = prev[off + step * 2];
+            let b2 = cand_slice[off + step * 2];
+            let a3 = prev[off + step * 3];
+            let b3 = cand_slice[off + step * 3];
+            dot0 += a0 * b0;
+            eng0 += b0 * b0;
+            dot1 += a1 * b1;
+            eng1 += b1 * b1;
+            dot2 += a2 * b2;
+            eng2 += b2 * b2;
+            dot3 += a3 * b3;
+            eng3 += b3 * b3;
+            off += step4;
+        }
+        let mut dot = (dot0 + dot1) + (dot2 + dot3);
+        let mut energy = 1e-12f32 + (eng0 + eng1) + (eng2 + eng3);
+        while off < end {
+            let a = prev[off];
+            let b = cand_slice[off];
             dot += a * b;
             energy += b * b;
-            i += sample_stride;
+            off += step;
         }
-        dot / energy.sqrt()
+        (dot * dot.abs()) / energy
     }
 
     fn find_best_match(&self, lo: usize, hi: usize) -> usize {
@@ -179,7 +214,7 @@ impl WsolaTimeStretcher {
         let mut best_score = f32::NEG_INFINITY;
         let mut c = lo;
         while c <= hi {
-            let s = self.similarity_score(c, 4);
+            let s = self.similarity_score_monotonic(c, 4);
             if s > best_score {
                 best_score = s;
                 best_cand = c;
@@ -192,7 +227,7 @@ impl WsolaTimeStretcher {
         let mut fine_best = best_cand;
         let mut fine_score = f32::NEG_INFINITY;
         for cand in refine_lo..=refine_hi {
-            let s = self.similarity_score(cand, 2);
+            let s = self.similarity_score_monotonic(cand, 2);
             if s > fine_score {
                 fine_score = s;
                 fine_best = cand;
@@ -239,12 +274,24 @@ impl WsolaTimeStretcher {
         let out_base = self.out_write * ch;
         let in_base = best * ch;
 
-        for (i, &w_in) in self.fade_in.iter().enumerate() {
-            let w_out = 1.0 - w_in;
-            let row = i * ch;
-            for c in 0..ch {
-                self.out_buf[out_base + row + c] =
-                    self.prev_tail[row + c] * w_out + self.in_buf[in_base + row + c] * w_in;
+        if ch == 2 {
+            let out_slice = &mut self.out_buf[out_base..out_base + self.syn_hop * 2];
+            let prev_slice = &self.prev_tail[..self.syn_hop * 2];
+            let in_slice = &self.in_buf[in_base..in_base + self.syn_hop * 2];
+            for (i, &w_in) in self.fade_in.iter().enumerate() {
+                let w_out = 1.0 - w_in;
+                let row = i * 2;
+                out_slice[row] = prev_slice[row] * w_out + in_slice[row] * w_in;
+                out_slice[row + 1] = prev_slice[row + 1] * w_out + in_slice[row + 1] * w_in;
+            }
+        } else {
+            for (i, &w_in) in self.fade_in.iter().enumerate() {
+                let w_out = 1.0 - w_in;
+                let row = i * ch;
+                for c in 0..ch {
+                    self.out_buf[out_base + row + c] =
+                        self.prev_tail[row + c] * w_out + self.in_buf[in_base + row + c] * w_in;
+                }
             }
         }
 
@@ -350,15 +397,21 @@ impl AudioTimeStretcher for WsolaTimeStretcher {
                 }
             }
 
-            // 2. Feed input frames into internal staging buffer.
+            // 2. Feed input frames into internal staging buffer, sanitizing non-finite samples
+            //    so NaN/Inf cannot poison WSOLA overlap buffers.
             let in_rem = total_in_frames - in_consumed;
             let in_space = self.in_cap_frames - self.in_frames;
             let feed = in_rem.min(in_space);
             if feed > 0 {
                 let src_start = in_consumed * ch;
                 let dst_start = self.in_frames * ch;
-                self.in_buf[dst_start..dst_start + feed * ch]
-                    .copy_from_slice(&input[src_start..src_start + feed * ch]);
+                let n_samples = feed * ch;
+                for (dst, &src) in self.in_buf[dst_start..dst_start + n_samples]
+                    .iter_mut()
+                    .zip(&input[src_start..src_start + n_samples])
+                {
+                    *dst = if src.is_finite() { src } else { 0.0 };
+                }
                 self.in_frames += feed;
                 in_consumed += feed;
             }
@@ -372,6 +425,76 @@ impl AudioTimeStretcher for WsolaTimeStretcher {
         StretchOutcome {
             input_frames_consumed: in_consumed,
             output_frames_written: out_written,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extreme_sample_rate_and_nan_inf_inputs_are_safe() {
+        let s = WsolaTimeStretcher::new(u32::MAX, 2);
+        assert_eq!(s.sample_rate(), 384_000);
+        let mut s_low = WsolaTimeStretcher::new(0, 0);
+        assert_eq!(s_low.sample_rate(), 8_000);
+        assert_eq!(s_low.channels(), 1);
+        s_low.set_speed(1.5);
+
+        let mut input = vec![0.25f32; 2_000];
+        input[10] = f32::NAN;
+        input[11] = f32::INFINITY;
+        input[12] = f32::NEG_INFINITY;
+        let mut out = vec![0.0f32; 2_000];
+        let res = s_low.process(&input, &mut out);
+        assert!(res.output_frames_written > 0);
+        for &v in &out[..res.output_frames_written] {
+            assert!(v.is_finite(), "WSOLA emitted non-finite sample {v}");
+        }
+    }
+
+    #[test]
+    fn monotonic_similarity_matches_sqrt_argmax_exactly() {
+        let mut s = WsolaTimeStretcher::new(48_000, 2);
+        s.set_speed(1.5);
+        for i in 0..s.prev_tail.len() {
+            s.prev_tail[i] = ((i as f32) * 0.043).sin() * 0.6;
+        }
+        for i in 0..s.in_buf.len() {
+            s.in_buf[i] = ((i as f32) * 0.043 + 0.3).sin() * 0.6;
+        }
+        let lo = 100usize;
+        let hi = lo + 2 * s.search_radius;
+        for stride in [2usize, 4usize] {
+            let mut best_fast = lo;
+            let mut best_fast_score = f32::NEG_INFINITY;
+            let mut best_ref = lo;
+            let mut best_ref_score = f32::NEG_INFINITY;
+            for cand in lo..=hi {
+                let fast = s.similarity_score_monotonic(cand, stride);
+                if fast > best_fast_score {
+                    best_fast_score = fast;
+                    best_fast = cand;
+                }
+                let mut dot = 0.0f32;
+                let mut eng = 1e-12f32;
+                let mut i = 0;
+                while i < s.syn_hop {
+                    let off = i * 2;
+                    let a = s.prev_tail[off];
+                    let b = s.in_buf[cand * 2 + off];
+                    dot += a * b;
+                    eng += b * b;
+                    i += stride;
+                }
+                let ref_score = dot / eng.sqrt();
+                if ref_score > best_ref_score {
+                    best_ref_score = ref_score;
+                    best_ref = cand;
+                }
+            }
+            assert_eq!(best_fast, best_ref, "stride {stride} argmax mismatch");
         }
     }
 }

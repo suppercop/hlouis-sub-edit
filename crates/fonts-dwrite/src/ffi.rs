@@ -256,6 +256,9 @@ fn file_key_from_face(face: &IDWriteFontFace) -> Option<(String, u32)> {
         let mut key: *mut core::ffi::c_void = core::ptr::null_mut();
         let mut key_size = 0u32;
         file.GetReferenceKey(&raw mut key, &raw mut key_size).ok()?;
+        if key.is_null() || key_size == 0 {
+            return None;
+        }
         let loader = file
             .GetLoader()
             .ok()?

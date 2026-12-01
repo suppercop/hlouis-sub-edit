@@ -291,7 +291,11 @@ impl SpectrumCache {
         // Scale by 1/N^2 (with 512x reference calibration so Better/512 matches original brightness
         // while Regular/High/Insane have identical sinusoid energy).
         let inv_fft_sq = 512.0 / ((fft_size * fft_size) as f32);
-        let scale = derivation_scale.max(0.1);
+        let scale = if derivation_scale.is_finite() {
+            derivation_scale.max(0.1)
+        } else {
+            DEFAULT_DERIVATION_SCALE
+        };
         let gain = 256.0 * scale * inv_fft_sq;
         let quarter_gain = 0.25 * gain;
 
@@ -508,6 +512,16 @@ impl SpectrumCache {
         let mut x = 0usize;
         while x < view_width {
             let Some(col0) = start_col.checked_add(x) else {
+                let rem_w = view_width - x;
+                for y in 0..view_height {
+                    let row_dst = (y * view_width + x) * 4;
+                    for px in rgba_out[row_dst..row_dst + rem_w * 4]
+                        .as_chunks_mut::<4>()
+                        .0
+                    {
+                        *px = [bg.r, bg.g, bg.b, 255];
+                    }
+                }
                 break;
             };
             let tile_idx = col0 / TILE_WIDTH;
@@ -521,8 +535,9 @@ impl SpectrumCache {
             });
 
             // Hoist selection check out of the y/x pixel loop into at most 3 sub-spans.
+            let col_end = col0.saturating_add(span_w);
             let (sel_s, sel_e) = match sel_col_range {
-                Some((s, e)) if e > col0 && s < col0 + span_w => (
+                Some((s, e)) if e > col0 && s < col_end => (
                     s.saturating_sub(col0).min(span_w),
                     e.saturating_sub(col0).min(span_w),
                 ),
@@ -990,7 +1005,12 @@ impl RealtimeSpectrumRenderer {
         let span_ms = spec.end_ms.saturating_sub(spec.start_ms).max(1) as f64;
         let sr_f = f64::from(spec.sample_rate);
         let width_f = spec.width_px as f64;
-        let boost_db = 20.0 * spec.v_zoom.max(0.05).log10();
+        let clean_vzoom = if spec.v_zoom.is_finite() {
+            spec.v_zoom.clamp(0.05, 100.0)
+        } else {
+            1.0
+        };
+        let boost_db = 20.0 * clean_vzoom.log10();
         let inv_span = 1.0 / (self.auto_db_ceil - self.auto_db_floor).max(1.0);
         let floor_db = self.auto_db_floor;
 
@@ -1462,5 +1482,70 @@ mod tests {
             })
             .unwrap_or(0);
         assert!((24..=40).contains(&peak_y), "peak_y={peak_y}");
+    }
+
+    #[test]
+    fn render_viewport_overflow_fills_trailing_bg_and_packed_fft_matches_single_col() {
+        let sr = 48_000u32;
+        let samples: Vec<f32> = (0..10_000)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                0.5 * (2.0 * PI * 1_500.0 * t).sin() + 0.3 * (2.0 * PI * 4_200.0 * t).cos()
+            })
+            .collect();
+        let cache = SpectrumCache::build_from_mono(&samples, sr, SpectrumQuality::Better, 16.0);
+        let pal = theme::palette(ThemeSpec::Dark);
+        let lut = ColorLut::build(SpectrumColorScheme::IcyBlue, &pal);
+        let bg = lut.normal[0];
+
+        // start_col near usize::MAX must not overflow and must fill every pixel with bg.
+        let mut rgba = vec![99u8; 32 * 8 * 4];
+        cache.render_viewport_into(
+            0,
+            usize::MAX - 5,
+            32,
+            8,
+            Some((usize::MAX - 3, usize::MAX)),
+            &lut,
+            &mut rgba,
+        );
+        for px in rgba.as_chunks::<4>().0 {
+            assert_eq!(*px, [bg.r, bg.g, bg.b, 255]);
+        }
+
+        // Verify 2-in-1 packed FFT in SpectrumCache::build_from_mono matches single-column FFT.
+        let fft_size = SpectrumQuality::Better.fft_size();
+        let bins = SpectrumQuality::Better.freq_bins();
+        let hop = SpectrumQuality::Better.base_hop();
+        let window = hann_window(fft_size);
+        let mut planner = FftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(fft_size);
+        let gain = 256.0 * 16.0 * (512.0 / ((fft_size * fft_size) as f32));
+        let tile = cache
+            .tiles
+            .get(&TileKey {
+                zoom_level: 0,
+                tile_index: 0,
+            })
+            .expect("tile 0");
+
+        let mut buf = vec![Complex::new(0.0f32, 0.0f32); fft_size];
+        for col in 0..tile.width {
+            let s0 = col * hop;
+            for i in 0..fft_size {
+                buf[i] = Complex::new(samples[s0 + i] * window[i], 0.0);
+            }
+            fft.process(&mut buf);
+            for bin in 0..bins {
+                let c = buf[bin];
+                let expected = (fast_log10(1.0 + (c.re * c.re + c.im * c.im) * gain) * 96.0)
+                    .clamp(0.0, 255.0) as u8;
+                let actual = tile.intensities[col * bins + bin];
+                assert!(
+                    actual.abs_diff(expected) <= 1,
+                    "col={col} bin={bin}: packed={actual} vs single={expected}"
+                );
+            }
+        }
     }
 }

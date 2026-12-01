@@ -25,22 +25,33 @@ if (-not (Test-Path $CriterionDir)) {
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
+$inv = [System.Globalization.CultureInfo]::InvariantCulture
+
+function Get-OptionalProperty {
+    param($Obj, [string]$Name)
+    if ($null -eq $Obj) { return $null }
+    $prop = $Obj.PSObject.Properties[$Name]
+    if ($null -eq $prop) { return $null }
+    return $prop.Value
+}
+
 function Format-DurationNs {
     param([double]$Ns)
     if ($Ns -ge 1000000.0) {
-        return ("{0:F3} ms" -f ($Ns / 1000000.0))
+        return [string]::Format($inv, "{0:F3} ms", ($Ns / 1000000.0))
     }
     elseif ($Ns -ge 1000.0) {
-        return ("{0:F2} us" -f ($Ns / 1000.0))
+        return [string]::Format($inv, "{0:F2} us", ($Ns / 1000.0))
     }
-    return ("{0:F1} ns" -f $Ns)
+    return [string]::Format($inv, "{0:F1} ns", $Ns)
 }
 
 $ceilingsMap = @{}
 if (-not [string]::IsNullOrWhiteSpace($CeilingsPath) -and (Test-Path $CeilingsPath)) {
     $cJson = Get-Content -Raw $CeilingsPath | ConvertFrom-Json
-    if ($null -ne $cJson.benchmarks) {
-        foreach ($prop in $cJson.benchmarks.PSObject.Properties) {
+    $cBenches = Get-OptionalProperty $cJson "benchmarks"
+    if ($null -ne $cBenches) {
+        foreach ($prop in $cBenches.PSObject.Properties) {
             $ceilingsMap[$prop.Name] = $prop.Value
         }
     }
@@ -49,8 +60,9 @@ if (-not [string]::IsNullOrWhiteSpace($CeilingsPath) -and (Test-Path $CeilingsPa
 $manifestMap = @{}
 if (-not [string]::IsNullOrWhiteSpace($ManifestPath) -and (Test-Path $ManifestPath)) {
     $mJson = Get-Content -Raw $ManifestPath | ConvertFrom-Json
-    if ($null -ne $mJson.benchmarks) {
-        foreach ($prop in $mJson.benchmarks.PSObject.Properties) {
+    $mBenches = Get-OptionalProperty $mJson "benchmarks"
+    if ($null -ne $mBenches) {
+        foreach ($prop in $mBenches.PSObject.Properties) {
             $manifestMap[$prop.Name] = $prop.Value
         }
     }
@@ -87,8 +99,9 @@ foreach ($benchDir in $benchDirs) {
     $benchMetaPath = Join-Path $curDir "benchmark.json"
     if (Test-Path $benchMetaPath) {
         $metaObj = Get-Content -Raw $benchMetaPath | ConvertFrom-Json
-        if ($null -ne $metaObj.full_id -and -not [string]::IsNullOrWhiteSpace($metaObj.full_id)) {
-            $fullId = [string]$metaObj.full_id
+        $metaFullId = Get-OptionalProperty $metaObj "full_id"
+        if ($null -ne $metaFullId -and -not [string]::IsNullOrWhiteSpace([string]$metaFullId)) {
+            $fullId = [string]$metaFullId
         }
     }
 
@@ -105,7 +118,7 @@ foreach ($benchDir in $benchDirs) {
             $deltaPct = (($curMedianNs - $baseMedianNs) / $baseMedianNs) * 100.0
             if ($deltaPct -gt $MaxRegressionPct) {
                 $statuses += "REGRESSION"
-                $regressions += "$relName (+$("{0:F2}" -f $deltaPct)%)"
+                $regressions += "$relName (+$([string]::Format($inv, '{0:F2}', $deltaPct))%)"
                 $breached = $true
             }
             elseif ($deltaPct -lt -5.0) {
@@ -118,14 +131,21 @@ foreach ($benchDir in $benchDirs) {
     }
 
     $ciMaxNs = $null
+    $cEntry = $null
     if ($ceilingsMap.ContainsKey($relName)) {
-        $entry = $ceilingsMap[$relName]
+        $cEntry = $ceilingsMap[$relName]
+    } elseif ($ceilingsMap.ContainsKey($fullId)) {
+        $cEntry = $ceilingsMap[$fullId]
+    }
+    if ($null -ne $cEntry) {
         # In Strict mode use owner_max_ns (AGENTS.md budgets, owner's PC only).
         # In normal CI mode use ci_max_ns (calibrated from windows-latest runs * 1.3).
-        $effectiveMax = if ($Strict -and $null -ne $entry.owner_max_ns) {
-            [double]$entry.owner_max_ns
-        } elseif (-not $Strict -and $null -ne $entry.ci_max_ns) {
-            [double]$entry.ci_max_ns
+        $ownerMaxVal = Get-OptionalProperty $cEntry "owner_max_ns"
+        $ciMaxVal = Get-OptionalProperty $cEntry "ci_max_ns"
+        $effectiveMax = if ($Strict -and $null -ne $ownerMaxVal) {
+            [double]$ownerMaxVal
+        } elseif (-not $Strict -and $null -ne $ciMaxVal) {
+            [double]$ciMaxVal
         } else {
             $null
         }
@@ -157,12 +177,15 @@ foreach ($benchDir in $benchDirs) {
         } elseif ($manifestMap.ContainsKey($relName)) {
             $mEntry = $manifestMap[$relName]
         }
+        $mCrate = Get-OptionalProperty $mEntry "crate"
+        $mTarget = Get-OptionalProperty $mEntry "target"
+        $mExe = Get-OptionalProperty $mEntry "exe"
         $failedEntries += [PSCustomObject]@{
             id      = $fullId
             relName = $relName
-            crate   = if ($null -ne $mEntry) { [string]$mEntry.crate } else { "" }
-            target  = if ($null -ne $mEntry) { [string]$mEntry.target } else { "" }
-            exe     = if ($null -ne $mEntry) { [string]$mEntry.exe } else { "" }
+            crate   = if ($null -ne $mCrate) { [string]$mCrate } else { "" }
+            target  = if ($null -ne $mTarget) { [string]$mTarget } else { "" }
+            exe     = if ($null -ne $mExe) { [string]$mExe } else { "" }
             reasons = @($statuses)
         }
     }
@@ -174,7 +197,7 @@ foreach ($benchDir in $benchDirs) {
         BaselineMedian  = if ($null -ne $baseMedianNs) { Format-DurationNs $baseMedianNs } else { "N/A" }
         CurrentMedian   = Format-DurationNs $curMedianNs
         CurrentMean     = Format-DurationNs $curMeanNs
-        Delta           = if ($null -ne $deltaPct) { ("{0:+0.00;-0.00;0.00}%" -f $deltaPct) } else { "N/A" }
+        Delta           = if ($null -ne $deltaPct) { [string]::Format($inv, "{0:+0.00;-0.00;0.00}%", $deltaPct) } else { "N/A" }
         CiCeiling       = if ($null -ne $ciMaxNs) { "$(Format-DurationNs $ciMaxNs)$(if ($Strict) { ' [owner]' } else { ' [CI]' })" } else { "uncalibrated" }
         Status          = $statusStr
         BaselineNs      = $baseMedianNs

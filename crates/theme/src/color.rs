@@ -520,11 +520,15 @@ pub fn warm(color: Rgba8, strength: u8) -> Rgba8 {
 /// Caps CIELAB chroma `C*` of `color` to `max_chroma` while preserving `L*` and hue.
 #[must_use]
 pub fn cap_chroma(color: Rgba8, max_chroma: f64) -> Rgba8 {
+    if !max_chroma.is_finite() {
+        return color;
+    }
+    let cap = max_chroma.max(0.0);
     let luts = &*SRGB_LUTS;
     let mut lab = rgba_to_lab_with_lut(color, luts);
     let c = lab.chroma();
-    if c > max_chroma && c > 1e-6 {
-        let scale = max_chroma / c;
+    if c > cap && c > 1e-6 {
+        let scale = cap / c;
         lab.a *= scale;
         lab.b *= scale;
         return lab_to_rgba_with_lut(lab, color.a, luts);

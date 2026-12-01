@@ -303,8 +303,8 @@ impl UploadTextures {
             }
         }
         let texture = self.texture.as_mut()?;
-        let len_y = yuv.strides[0] as usize * frame.height as usize;
-        let (luma, chroma) = frame.rgba.split_at(len_y);
+        let len_y = (yuv.strides[0] as usize).checked_mul(frame.height as usize)?;
+        let (luma, chroma) = frame.rgba.split_at_checked(len_y)?;
         texture.upload(
             &state.device,
             &state.queue,

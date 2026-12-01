@@ -172,7 +172,8 @@ pub fn collect_attached_fonts(script: &ScriptFile) -> Vec<String> {
 }
 
 /// Returns `true` if `spec`'s family name matches any embedded `[Fonts]` attachment filename
-/// (ignoring case, spaces/hyphens/underscores, and Aegisub's `_0` / `_B` / `_I` suffixes).
+/// (ignoring case, spaces/hyphens/underscores, and Aegisub's `_0` / `_B` / `_I` / style suffixes,
+/// without falsely matching distinct families that share a prefix like `"Arial"` vs `"ArialNarrow"`).
 #[must_use]
 pub fn is_font_attached(spec: &FontSpec, attached_files: &[String]) -> bool {
     let norm_family = normalize_font_key(&spec.family);
@@ -184,8 +185,60 @@ pub fn is_font_attached(spec: &FontSpec, attached_files: &[String]) -> bool {
             .rsplit_once('.')
             .map_or(file.as_str(), |(base, _)| base);
         let norm_file = normalize_font_key(stem);
-        norm_file == norm_family || norm_file.starts_with(&norm_family)
+        if norm_file == norm_family {
+            return true;
+        }
+        let Some(rest) = norm_file.strip_prefix(&norm_family) else {
+            return false;
+        };
+        is_attachment_style_suffix(rest)
     })
+}
+
+fn is_attachment_style_suffix(rest: &str) -> bool {
+    let trimmed = rest.trim_end_matches(|ch: char| ch.is_ascii_digit());
+    if trimmed.is_empty() {
+        return true;
+    }
+    matches!(
+        trimmed,
+        "b" | "i"
+            | "bi"
+            | "ib"
+            | "r"
+            | "reg"
+            | "regular"
+            | "normal"
+            | "roman"
+            | "book"
+            | "bold"
+            | "italic"
+            | "oblique"
+            | "bolditalic"
+            | "boldoblique"
+            | "semibold"
+            | "semibolditalic"
+            | "demibold"
+            | "demibolditalic"
+            | "extrabold"
+            | "extrabolditalic"
+            | "ultrabold"
+            | "ultrabolditalic"
+            | "medium"
+            | "mediumitalic"
+            | "light"
+            | "lightitalic"
+            | "extralight"
+            | "extralightitalic"
+            | "ultralight"
+            | "ultralightitalic"
+            | "thin"
+            | "thinitalic"
+            | "black"
+            | "blackitalic"
+            | "heavy"
+            | "heavyitalic"
+    )
 }
 
 fn normalize_font_key(s: &str) -> String {
@@ -257,12 +310,10 @@ pub fn collect_used_fonts_with_warnings(
     };
 
     let mut table = UsageTable::new();
-    let mut active_family = String::new();
-
-    // Cache the most recently seen event style string to skip HashMap lookups on consecutive lines.
     let mut last_ev_style: Option<&str> = None;
     let mut last_base_idx: Option<usize> = None;
     let mut last_is_unknown = false;
+    let mut last_usage_idx: Option<usize> = None;
 
     for (line_idx, ev) in events_sec.events().enumerate() {
         if ev.kind() != EventKind::Dialogue {
@@ -287,6 +338,7 @@ pub fn collect_used_fonts_with_warnings(
             last_ev_style = Some(raw_style);
             last_base_idx = found_idx;
             last_is_unknown = found_idx.is_none();
+            last_usage_idx = None;
             let spec = found_idx.map_or(&styles.default_spec, |i| &styles.specs[i]);
             (spec, found_idx.is_none(), style_name)
         };
@@ -298,26 +350,15 @@ pub fn collect_used_fonts_with_warnings(
             });
         }
 
-        if text.as_bytes().contains(&b'{') {
-            scan_override_line(
-                text,
-                base_spec,
-                &styles,
-                line_idx,
-                &mut active_family,
-                &mut table,
-                &mut warnings,
-            );
-        } else {
-            record_plain_segment(
-                text,
-                &base_spec.family,
-                base_spec.weight,
-                base_spec.italic,
-                line_idx,
-                &mut table,
-            );
-        }
+        scan_dialogue_line(
+            text,
+            base_spec,
+            &styles,
+            line_idx,
+            &mut last_usage_idx,
+            &mut table,
+            &mut warnings,
+        );
     }
 
     if table.is_empty() {
@@ -326,33 +367,122 @@ pub fn collect_used_fonts_with_warnings(
     (table.into_sorted_usages(), warnings)
 }
 
-fn scan_override_line(
-    text: &str,
-    base_spec: &FontSpec,
-    styles: &StyleIndex<'_>,
+#[inline]
+fn scan_dialogue_line<'a>(
+    text: &'a str,
+    base_spec: &'a FontSpec,
+    styles: &'a StyleIndex<'_>,
     line_idx: usize,
-    active_family: &mut String,
+    last_usage_idx: &mut Option<usize>,
     table: &mut UsageTable,
     warnings: &mut Vec<FontCheckWarning>,
 ) {
-    active_family.clear();
-    active_family.push_str(&base_spec.family);
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut masks = [0u64; 2];
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b < 0x80 {
+            if b == b'{' || b == b'\\' {
+                break;
+            }
+            if (0x20..0x7F).contains(&b) {
+                masks[(b >> 6) as usize] |= 1u64 << (b & 63);
+            }
+            i += 1;
+        } else {
+            break;
+        }
+    }
+
+    if i == len {
+        if (masks[0] | masks[1]) != 0 {
+            let idx = *last_usage_idx.get_or_insert_with(|| {
+                table.get_or_insert_idx(&base_spec.family, base_spec.weight, base_spec.italic)
+            });
+            let acc = table.get_mut_by_idx(idx);
+            acc.ascii_masks[0] |= masks[0];
+            acc.ascii_masks[1] |= masks[1];
+            acc.record_line(line_idx);
+        }
+        return;
+    }
+
+    if bytes[i] == b'{' {
+        if (masks[0] | masks[1]) != 0 {
+            let idx = *last_usage_idx.get_or_insert_with(|| {
+                table.get_or_insert_idx(&base_spec.family, base_spec.weight, base_spec.italic)
+            });
+            let acc = table.get_mut_by_idx(idx);
+            acc.ascii_masks[0] |= masks[0];
+            acc.ascii_masks[1] |= masks[1];
+            acc.record_line(line_idx);
+        }
+        scan_override_line(text, i, base_spec, styles, line_idx, table, warnings);
+    } else if let Some(rel_brace) = find_byte(&bytes[i..], b'{') {
+        let first_brace = i + rel_brace;
+        record_plain_segment(
+            &text[..first_brace],
+            &base_spec.family,
+            base_spec.weight,
+            base_spec.italic,
+            line_idx,
+            table,
+        );
+        scan_override_line(
+            text,
+            first_brace,
+            base_spec,
+            styles,
+            line_idx,
+            table,
+            warnings,
+        );
+    } else {
+        record_plain_segment_from(
+            text,
+            i,
+            masks,
+            &base_spec.family,
+            base_spec.weight,
+            base_spec.italic,
+            line_idx,
+            table,
+        );
+    }
+}
+
+#[inline]
+fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+    haystack.iter().position(|&b| b == needle)
+}
+
+fn scan_override_line<'a>(
+    text: &'a str,
+    first_brace: usize,
+    base_spec: &'a FontSpec,
+    styles: &'a StyleIndex<'_>,
+    line_idx: usize,
+    table: &mut UsageTable,
+    warnings: &mut Vec<FontCheckWarning>,
+) {
+    let mut active_family: &'a str = &base_spec.family;
     let mut active_weight = base_spec.weight;
     let mut active_italic = base_spec.italic;
-    let mut current_style: &FontSpec = base_spec;
+    let mut current_style: &'a FontSpec = base_spec;
     let mut drawing_level: u32 = 0;
 
     let bytes = text.as_bytes();
     let len = bytes.len();
-    let mut pos = 0usize;
+    let mut pos = first_brace;
 
     while pos < len {
         if bytes[pos] == b'{' {
-            pos += 1;
             pos = scan_override_block(
                 text,
-                pos,
-                active_family,
+                pos + 1,
+                &mut active_family,
                 &mut active_weight,
                 &mut active_italic,
                 &mut current_style,
@@ -363,10 +493,7 @@ fn scan_override_line(
                 warnings,
             );
         } else {
-            let next_brace = bytes[pos..]
-                .iter()
-                .position(|&b| b == b'{')
-                .map_or(len, |rel| pos + rel);
+            let next_brace = find_byte(&bytes[pos..], b'{').map_or(len, |rel| pos + rel);
             if drawing_level == 0 {
                 record_plain_segment(
                     &text[pos..next_brace],
@@ -414,10 +541,11 @@ pub fn check_fonts(script: &ScriptFile, provider: &dyn FontProvider) -> FontChec
 
 struct FontUsageAccum {
     lines: Vec<usize>,
-    ascii_mask: u128,
-    /// Small direct-mapped cache for recently recorded non-ASCII characters to avoid
+    /// Branchless 128-bit ASCII bitmask split into two native `u64` words (`0..64`, `64..128`).
+    ascii_masks: [u64; 2],
+    /// Direct-mapped 64-slot cache for recently recorded non-ASCII characters to avoid
     /// repeated `BTreeSet` traversals on recurring CJK/Vietnamese/Cyrillic glyphs.
-    non_ascii_cache: [char; 16],
+    non_ascii_cache: [char; 64],
     non_ascii: BTreeSet<char>,
 }
 
@@ -425,8 +553,8 @@ impl Default for FontUsageAccum {
     fn default() -> Self {
         Self {
             lines: Vec::new(),
-            ascii_mask: 0,
-            non_ascii_cache: ['\0'; 16],
+            ascii_masks: [0; 2],
+            non_ascii_cache: ['\0'; 64],
             non_ascii: BTreeSet::new(),
         }
     }
@@ -441,13 +569,8 @@ impl FontUsageAccum {
     }
 
     #[inline]
-    fn record_ascii_byte(&mut self, b: u8) {
-        self.ascii_mask |= 1u128 << b;
-    }
-
-    #[inline]
     fn record_non_ascii_char(&mut self, ch: char) {
-        let slot = (ch as usize) & 15;
+        let slot = (ch as usize) & 63;
         if self.non_ascii_cache[slot] != ch {
             self.non_ascii_cache[slot] = ch;
             self.non_ascii.insert(ch);
@@ -455,12 +578,13 @@ impl FontUsageAccum {
     }
 
     fn into_usage(mut self, spec: FontSpec) -> FontUsage {
-        let mut mask = self.ascii_mask;
-        while mask != 0 {
-            let bit = mask.trailing_zeros();
-            mask &= mask - 1;
-            if let Some(ch) = char::from_u32(bit) {
-                self.non_ascii.insert(ch);
+        for (base, mut mask) in [(0u32, self.ascii_masks[0]), (64u32, self.ascii_masks[1])] {
+            while mask != 0 {
+                let bit = base + mask.trailing_zeros();
+                mask &= mask - 1;
+                if let Some(ch) = char::from_u32(bit) {
+                    self.non_ascii.insert(ch);
+                }
             }
         }
         let lines = self.lines.into_iter().collect();
@@ -472,11 +596,13 @@ impl FontUsageAccum {
     }
 }
 
-/// Compact flat-vector table of `(FontSpec, FontUsageAccum)` with last-hit caching.
-/// Scripts typically use 1–16 distinct fonts, so linear scan in L1 cache beats `BTreeMap`.
+/// Compact flat-vector table of `(FontSpec, FontUsageAccum)` with 2-slot MRU caching.
+/// Scripts typically use 1–16 distinct fonts (and frequently alternate between 2 fonts),
+/// so a 2-slot MRU + linear scan in L1 cache beats `BTreeMap`.
 struct UsageTable {
     entries: Vec<(FontSpec, FontUsageAccum)>,
     last_idx: usize,
+    prev_idx: usize,
 }
 
 impl UsageTable {
@@ -484,6 +610,7 @@ impl UsageTable {
         Self {
             entries: Vec::with_capacity(8),
             last_idx: 0,
+            prev_idx: 0,
         }
     }
 
@@ -498,8 +625,16 @@ impl UsageTable {
         {
             return self.last_idx;
         }
+        if self.prev_idx != self.last_idx
+            && let Some((spec, _)) = self.entries.get(self.prev_idx)
+            && spec.matches(family, weight, italic)
+        {
+            std::mem::swap(&mut self.last_idx, &mut self.prev_idx);
+            return self.last_idx;
+        }
         for (idx, (spec, _)) in self.entries.iter().enumerate() {
             if spec.matches(family, weight, italic) {
+                self.prev_idx = self.last_idx;
                 self.last_idx = idx;
                 return idx;
             }
@@ -513,6 +648,7 @@ impl UsageTable {
             },
             FontUsageAccum::default(),
         ));
+        self.prev_idx = self.last_idx;
         self.last_idx = idx;
         idx
     }
@@ -537,9 +673,9 @@ impl UsageTable {
     }
 }
 
-/// Scans a plain text segment (outside `{...}` and with `drawing_level == 0`), honoring `\N`,
-/// `\n`, and `\h` escapes, and only inserting into `table` if at least one visible character
-/// is present.
+/// Scans a plain text segment (outside `{...}` and with `drawing_level == 0`) in a single pass,
+/// honoring `\N`, `\n`, and `\h` escapes, and only inserting into `table` if at least one visible
+/// character is present.
 fn record_plain_segment(
     segment: &str,
     family: &str,
@@ -554,51 +690,64 @@ fn record_plain_segment(
         return;
     }
 
-    let has_backslash = bytes.contains(&b'\\');
-    if !has_backslash {
-        // Fast path: no escapes; accumulate ASCII bitmask locally before touching `table`.
-        let mut ascii_mask = 0u128;
-        let mut has_non_ascii = false;
-        for &b in bytes {
-            if b < 0x80 {
-                if (0x20..0x7F).contains(&b) {
-                    ascii_mask |= 1u128 << b;
-                }
-            } else {
-                has_non_ascii = true;
+    let mut masks = [0u64; 2];
+    let mut i = 0usize;
+
+    // Fast single-pass loop over plain ASCII prefix until hitting `\` or non-ASCII UTF-8.
+    while i < len {
+        let b = bytes[i];
+        if b < 0x80 {
+            if b == b'\\' {
+                break;
             }
+            if (0x20..0x7F).contains(&b) {
+                masks[(b >> 6) as usize] |= 1u64 << (b & 63);
+            }
+            i += 1;
+        } else {
+            break;
         }
-        if ascii_mask == 0 && !has_non_ascii {
-            return;
-        }
-        if !has_non_ascii {
+    }
+
+    if i == len {
+        if (masks[0] | masks[1]) != 0 {
             let acc = table.get_or_insert(family, weight, italic);
-            acc.ascii_mask |= ascii_mask;
+            acc.ascii_masks[0] |= masks[0];
+            acc.ascii_masks[1] |= masks[1];
             acc.record_line(line_idx);
-            return;
-        }
-        // Mixed ASCII + UTF-8: verify at least one visible char exists before inserting.
-        let mut any_visible = ascii_mask != 0;
-        if !any_visible {
-            any_visible = segment.chars().any(|ch| !ch.is_control());
-            if !any_visible {
-                return;
-            }
-        }
-        let acc = table.get_or_insert(family, weight, italic);
-        acc.ascii_mask |= ascii_mask;
-        acc.record_line(line_idx);
-        for ch in segment.chars() {
-            if (ch as u32) >= 0x80 && !ch.is_control() {
-                acc.record_non_ascii_char(ch);
-            }
         }
         return;
     }
 
-    // Segment contains at least one `\`; handle `\N`, `\n`, `\h` escapes.
-    let mut acc_idx: Option<usize> = None;
-    let mut i = 0usize;
+    record_plain_segment_from(segment, i, masks, family, weight, italic, line_idx, table);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_plain_segment_from(
+    segment: &str,
+    mut i: usize,
+    prefix_masks: [u64; 2],
+    family: &str,
+    weight: u16,
+    italic: bool,
+    line_idx: usize,
+    table: &mut UsageTable,
+) {
+    let bytes = segment.as_bytes();
+    let len = bytes.len();
+
+    let mut acc_idx: Option<usize> = if (prefix_masks[0] | prefix_masks[1]) != 0 {
+        let idx = table.get_or_insert_idx(family, weight, italic);
+        let acc = table.get_mut_by_idx(idx);
+        acc.ascii_masks[0] |= prefix_masks[0];
+        acc.ascii_masks[1] |= prefix_masks[1];
+        acc.record_line(line_idx);
+        Some(idx)
+    } else {
+        None
+    };
+
+    let mut tail_masks = [0u64; 2];
     while i < len {
         let b = bytes[i];
         if b == b'\\' && i + 1 < len {
@@ -608,11 +757,12 @@ fn record_plain_segment(
                     continue;
                 }
                 b'h' => {
-                    let idx = *acc_idx
-                        .get_or_insert_with(|| table.get_or_insert_idx(family, weight, italic));
-                    let acc = table.get_mut_by_idx(idx);
-                    acc.record_line(line_idx);
-                    acc.record_non_ascii_char('\u{00A0}');
+                    let idx = *acc_idx.get_or_insert_with(|| {
+                        let new_idx = table.get_or_insert_idx(family, weight, italic);
+                        table.get_mut_by_idx(new_idx).record_line(line_idx);
+                        new_idx
+                    });
+                    table.get_mut_by_idx(idx).record_non_ascii_char('\u{00A0}');
                     i += 2;
                     continue;
                 }
@@ -621,41 +771,105 @@ fn record_plain_segment(
         }
         if b < 0x80 {
             if (0x20..0x7F).contains(&b) {
-                let idx =
-                    *acc_idx.get_or_insert_with(|| table.get_or_insert_idx(family, weight, italic));
-                let acc = table.get_mut_by_idx(idx);
-                acc.record_line(line_idx);
-                acc.record_ascii_byte(b);
+                tail_masks[(b >> 6) as usize] |= 1u64 << (b & 63);
             }
             i += 1;
         } else if let Some(ch) = segment[i..].chars().next() {
             if !ch.is_control() {
-                let idx =
-                    *acc_idx.get_or_insert_with(|| table.get_or_insert_idx(family, weight, italic));
-                let acc = table.get_mut_by_idx(idx);
-                acc.record_line(line_idx);
-                acc.record_non_ascii_char(ch);
+                let idx = *acc_idx.get_or_insert_with(|| {
+                    let new_idx = table.get_or_insert_idx(family, weight, italic);
+                    table.get_mut_by_idx(new_idx).record_line(line_idx);
+                    new_idx
+                });
+                table.get_mut_by_idx(idx).record_non_ascii_char(ch);
             }
             i += ch.len_utf8();
         } else {
             break;
         }
     }
+
+    if (tail_masks[0] | tail_masks[1]) != 0 {
+        let idx = *acc_idx.get_or_insert_with(|| {
+            let new_idx = table.get_or_insert_idx(family, weight, italic);
+            table.get_mut_by_idx(new_idx).record_line(line_idx);
+            new_idx
+        });
+        let acc = table.get_mut_by_idx(idx);
+        acc.ascii_masks[0] |= tail_masks[0];
+        acc.ascii_masks[1] |= tail_masks[1];
+    }
+}
+
+#[inline]
+fn parse_ascii_i32(s: &str) -> Option<i32> {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return None;
+    }
+    let (neg, digits) = if b[0] == b'-' {
+        (true, &b[1..])
+    } else if b[0] == b'+' {
+        (false, &b[1..])
+    } else {
+        (false, b)
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut val = 0u32;
+    for &ch in digits {
+        let d = ch.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(u32::from(d))?;
+    }
+    if neg {
+        if val == (i32::MAX as u32) + 1 {
+            Some(i32::MIN)
+        } else {
+            i32::try_from(val).ok().map(|v| -v)
+        }
+    } else {
+        i32::try_from(val).ok()
+    }
+}
+
+#[inline]
+fn parse_ascii_u32(s: &str) -> Option<u32> {
+    let b = s.as_bytes();
+    if b.is_empty() {
+        return None;
+    }
+    let digits = if b[0] == b'+' { &b[1..] } else { b };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut val = 0u32;
+    for &ch in digits {
+        let d = ch.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(u32::from(d))?;
+    }
+    Some(val)
 }
 
 /// Scans an `{...}` override block starting immediately after `{`, applying `\fn`, `\b`, `\i`,
 /// `\r`, and `\p` overrides in-place with zero heap allocations. Returns the byte index after `}`
 /// (or `text.len()` if unclosed).
 #[allow(clippy::too_many_arguments)]
-fn scan_override_block<'s>(
-    text: &str,
+fn scan_override_block<'a>(
+    text: &'a str,
     mut pos: usize,
-    active_family: &mut String,
+    active_family: &mut &'a str,
     active_weight: &mut u16,
     active_italic: &mut bool,
-    current_style: &mut &'s FontSpec,
-    base_spec: &'s FontSpec,
-    styles: &'s StyleIndex<'_>,
+    current_style: &mut &'a FontSpec,
+    base_spec: &'a FontSpec,
+    styles: &'a StyleIndex<'_>,
     drawing_level: &mut u32,
     line_idx: usize,
     warnings: &mut Vec<FontCheckWarning>,
@@ -698,19 +912,16 @@ fn scan_override_block<'s>(
             b'f' if tb.len() >= 2 && tb[1] == b'n' => {
                 let val = raw_tag[2..].trim();
                 if val.is_empty() {
-                    active_family.clear();
-                    active_family.push_str(&current_style.family);
+                    *active_family = &current_style.family;
                 } else {
-                    let cleaned = val.strip_prefix('@').unwrap_or(val);
-                    active_family.clear();
-                    active_family.push_str(cleaned);
+                    *active_family = val.strip_prefix('@').unwrap_or(val);
                 }
             }
             b'b' if tb.len() == 1 || !tb[1].is_ascii_alphabetic() => {
                 let val = raw_tag[1..].trim();
                 if val.is_empty() {
                     *active_weight = current_style.weight;
-                } else if let Ok(v) = val.parse::<i32>() {
+                } else if let Some(v) = parse_ascii_i32(val) {
                     *active_weight = ass_bold_to_weight(v);
                 }
             }
@@ -718,7 +929,7 @@ fn scan_override_block<'s>(
                 let val = raw_tag[1..].trim();
                 if val.is_empty() {
                     *active_italic = current_style.italic;
-                } else if let Ok(v) = val.parse::<i32>() {
+                } else if let Some(v) = parse_ascii_i32(val) {
                     *active_italic = v != 0;
                 }
             }
@@ -738,8 +949,7 @@ fn scan_override_block<'s>(
                         *current_style = base_spec;
                     }
                 }
-                active_family.clear();
-                active_family.push_str(&current_style.family);
+                *active_family = &current_style.family;
                 *active_weight = current_style.weight;
                 *active_italic = current_style.italic;
             }
@@ -747,7 +957,7 @@ fn scan_override_block<'s>(
                 let val = raw_tag[1..].trim();
                 if val.is_empty() {
                     *drawing_level = 0;
-                } else if let Ok(v) = val.parse::<u32>() {
+                } else if let Some(v) = parse_ascii_u32(val) {
                     *drawing_level = v;
                 }
             }
@@ -818,6 +1028,7 @@ impl FontProvider for MockFontProvider {
 mod tests {
     use super::*;
     use ass_core::parse_ass;
+    use std::collections::BTreeMap;
 
     #[test]
     fn collects_styles_overrides_resets_and_ignores_comments_unused_styles_and_drawings() {
@@ -980,6 +1191,10 @@ fontname: Roboto-Bold_0.ttf
 !!!dummyuuencodeddata!!!
 fontname: SegoeUI.ttf
 !!!moredata!!!
+fontname: ArialNarrow.ttf
+!!!moredata!!!
+fontname: NotoSansJP-Regular.otf
+!!!moredata!!!
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -987,7 +1202,15 @@ Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hi
 ";
         let script = parse_ass(raw).value;
         let attached = collect_attached_fonts(&script);
-        assert_eq!(attached, vec!["Roboto-Bold_0.ttf", "SegoeUI.ttf"]);
+        assert_eq!(
+            attached,
+            vec![
+                "Roboto-Bold_0.ttf",
+                "SegoeUI.ttf",
+                "ArialNarrow.ttf",
+                "NotoSansJP-Regular.otf",
+            ]
+        );
         assert!(is_font_attached(
             &FontSpec::new("Roboto", WEIGHT_BOLD, false),
             &attached
@@ -1000,5 +1223,92 @@ Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hi
             &FontSpec::new("Comic Sans MS", WEIGHT_NORMAL, false),
             &attached
         ));
+        // Regression: distinct families sharing a prefix must not falsely match.
+        assert!(!is_font_attached(
+            &FontSpec::new("Arial", WEIGHT_NORMAL, false),
+            &attached
+        ));
+        assert!(!is_font_attached(
+            &FontSpec::new("Noto", WEIGHT_NORMAL, false),
+            &attached
+        ));
+        assert!(is_font_attached(
+            &FontSpec::new("Noto Sans JP", WEIGHT_NORMAL, false),
+            &attached
+        ));
+    }
+
+    /// Simple char-by-char reference implementation for `record_plain_segment` equivalence testing.
+    fn ref_record_plain_segment(
+        segment: &str,
+        spec: &FontSpec,
+        line_idx: usize,
+        out: &mut BTreeMap<FontSpec, (BTreeSet<usize>, BTreeSet<char>)>,
+    ) {
+        let chars: Vec<char> = segment.chars().collect();
+        let mut i = 0usize;
+        let mut glyphs = Vec::new();
+        while i < chars.len() {
+            if chars[i] == '\\' && i + 1 < chars.len() {
+                match chars[i + 1] {
+                    'N' | 'n' => {
+                        i += 2;
+                        continue;
+                    }
+                    'h' => {
+                        glyphs.push('\u{00A0}');
+                        i += 2;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if !chars[i].is_control() {
+                glyphs.push(chars[i]);
+            }
+            i += 1;
+        }
+        if !glyphs.is_empty() {
+            let entry = out.entry(spec.clone()).or_default();
+            entry.0.insert(line_idx);
+            for ch in glyphs {
+                entry.1.insert(ch);
+            }
+        }
+    }
+
+    #[test]
+    fn fast_plain_segment_matches_reference_across_ascii_unicode_and_escapes() {
+        let cases = [
+            "",
+            "\t\r\n",
+            "\\N\\n",
+            "\\h",
+            "Hello World 123!",
+            "Tiếng Việt có dấu ĂÂĐÊÔƠƯ ăâđêôơư",
+            "Hello\\NTiếng Việt\\h日本語\\nC:\\Users\\test\\",
+            "\x01\x02Tiếng Việt",
+            "ASCII prefix \\N suffix 語",
+            "Only\\n\\Ncontrol\x07",
+        ];
+        let spec = FontSpec::new("Noto Sans", WEIGHT_NORMAL, false);
+        let mut fast = UsageTable::new();
+        let mut reference: BTreeMap<FontSpec, (BTreeSet<usize>, BTreeSet<char>)> = BTreeMap::new();
+
+        for (idx, seg) in cases.iter().enumerate() {
+            record_plain_segment(seg, &spec.family, spec.weight, spec.italic, idx, &mut fast);
+            ref_record_plain_segment(seg, &spec, idx, &mut reference);
+        }
+
+        let fast_usages = fast.into_sorted_usages();
+        let ref_usages: Vec<FontUsage> = reference
+            .into_iter()
+            .map(|(spec, (lines, glyphs))| FontUsage {
+                spec,
+                lines,
+                glyphs,
+            })
+            .collect();
+        assert_eq!(fast_usages, ref_usages);
     }
 }

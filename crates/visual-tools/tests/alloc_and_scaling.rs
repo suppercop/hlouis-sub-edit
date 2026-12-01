@@ -32,7 +32,6 @@ fn allocs() -> usize {
 fn make_path(n: usize) -> VectorClipPath {
     let mut p = VectorClipPath::default();
     for i in 0..n {
-        #[allow(clippy::cast_precision_loss)]
         let x = (i as f64) * 3.0;
         p.append_line(Vec2::new(x, (x * 0.1).sin() * 50.0));
     }
@@ -46,7 +45,6 @@ fn hot_path_hit_test_drag_and_write_zero_alloc() {
 
     let before = allocs();
     for i in 0..50usize {
-        #[allow(clippy::cast_precision_loss)]
         let q = Vec2::new((i as f64) * 3.0, 0.0);
         let hit = path.hit_test_vertex(q, 100.0);
         if let Some(idx) = hit {

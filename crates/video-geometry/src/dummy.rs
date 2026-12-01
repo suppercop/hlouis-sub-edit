@@ -85,7 +85,7 @@ impl DummyVideoConfig {
             return Err(DummyVideoError::InvalidUri(uri.to_owned()));
         }
 
-        if !fps.is_finite() || fps <= 0.0 || frames == 0 || width == 0 || height == 0 {
+        if !fps.is_normal() || fps <= 0.0 || frames == 0 || width == 0 || height == 0 {
             return Err(DummyVideoError::InvalidUri(uri.to_owned()));
         }
 

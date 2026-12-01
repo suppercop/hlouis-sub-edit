@@ -368,7 +368,9 @@ impl FrameCache {
     ) {
         self.budget_bytes = budget_bytes;
         self.keyframe_budget_bytes = budget_bytes / 2;
-        while self.current_bytes > self.budget_bytes {
+        while self.current_bytes > self.budget_bytes
+            || (self.budget_bytes == 0 && self.entry_count > 0)
+        {
             if let Some(victim) = self.evict_one_raw(None, dropped.as_deref_mut()) {
                 self.free_slots.push(victim);
             } else {
@@ -378,7 +380,10 @@ impl FrameCache {
         let mut i = 0;
         while i < self.pool.len() {
             let cap = self.pool[i].pixels.capacity();
-            if self.pool_bytes > self.budget_bytes || cap > self.budget_bytes {
+            if self.budget_bytes == 0
+                || self.pool_bytes > self.budget_bytes
+                || cap > self.budget_bytes
+            {
                 let buf = self.pool.swap_remove(i);
                 self.pool_bytes = self.pool_bytes.saturating_sub(cap);
                 if let Some(ref mut out) = dropped {
@@ -451,7 +456,10 @@ impl FrameCache {
                     if written >= out.len() {
                         break;
                     }
-                    if cand != current_frame && !self.contains(cand) {
+                    if cand != current_frame
+                        && !out[..written].contains(&cand)
+                        && !self.contains(cand)
+                    {
                         out[written] = cand;
                         written += 1;
                     }
@@ -934,6 +942,10 @@ mod tests {
         // Clamp against max_frame when current_frame > total_frames.
         let nc = cache.plan_prefetch(200, 10, StepDirection::Backward, &[0, 5], &mut plan);
         assert_eq!(&plan[..nc], &[5, 6, 7, 8, 9]);
+
+        // Paused prefetch on a 1-frame clip with out-of-range current_frame must not emit duplicates.
+        let np = cache.plan_prefetch(5, 1, StepDirection::Paused, &[0], &mut plan);
+        assert_eq!(&plan[..np], &[0]);
     }
 
     #[test]
@@ -973,6 +985,21 @@ mod tests {
             assert!(cache.insert(make_frame(f, 0, false)));
         }
         assert!(cache.stats().entry_count <= 4);
+
+        // Setting budget to 0 must evict even 0-byte entries and pooled buffers.
+        cache.set_budget(0);
+        assert_eq!(cache.stats().entry_count, 0);
+        assert_eq!(cache.stats().pooled_buffers, 0);
+
+        // Replacing an existing entry with a larger one evicts other entries to stay within budget.
+        let mut repl = FrameCache::new(4096, 1024);
+        assert!(repl.insert(make_frame(1, 1024, true)));
+        assert!(repl.insert(make_frame(2, 1024, false)));
+        assert!(repl.insert(make_frame(3, 1024, false)));
+        assert!(repl.insert(make_frame(1, 3072, false)));
+        assert!(repl.current_bytes() <= repl.budget_bytes());
+        assert!(repl.contains(1));
+        assert_eq!(repl.stats().keyframe_count, 0);
 
         let shared = SharedFrameCache::new(4096, 1024);
         assert!(shared.insert(make_frame(1, 2048, false)));

@@ -162,7 +162,6 @@ pub fn align_to_video(
         });
     }
 
-    #[allow(clippy::cast_precision_loss)]
     let (x0, y0, x1, y1) = (
         bbox.min_x as f64,
         bbox.min_y as f64,
@@ -181,22 +180,18 @@ pub fn align_to_video(
         _ => y1,
     };
 
-    #[allow(clippy::cast_precision_loss)]
     let res_x = if options.play_res_x.is_finite() && options.play_res_x > 0.0 {
         options.play_res_x
     } else {
         width as f64
     };
-    #[allow(clippy::cast_precision_loss)]
     let res_y = if options.play_res_y.is_finite() && options.play_res_y > 0.0 {
         options.play_res_y
     } else {
         height as f64
     };
 
-    #[allow(clippy::cast_precision_loss)]
     let sx = ((vx * res_x / (width as f64)) * 100.0).round() / 100.0;
-    #[allow(clippy::cast_precision_loss)]
     let sy = ((vy * res_y / (height as f64)) * 100.0).round() / 100.0;
 
     Ok(AlignResult {
@@ -206,16 +201,85 @@ pub fn align_to_video(
     })
 }
 
-/// Strips existing `\pos(...)`, `\move(...)`, and optionally `\an<digits>` / `\a<digits>` tags
-/// from an ASS override block body (the text between `{` and `}`).
-fn strip_position_tags_from_block(block: &str, strip_an: bool) -> String {
+/// Appends a finite coordinate `v` to `out` with output identical to `write!(out, "{v}")`
+/// (with `-0.0` normalized to `0`), using a fast stack-buffer path for integers and up to
+/// 2-decimal-place values produced by [`align_to_video`].
+#[inline]
+fn push_coord_into(out: &mut String, v: f64) {
+    let v = if v == 0.0 { 0.0 } else { v };
+    if v.abs() < 1e13 {
+        let scaled = (v * 100.0).round();
+        if (scaled / 100.0).to_bits() == v.to_bits() {
+            #[allow(clippy::cast_possible_truncation)]
+            let centis = scaled as i64;
+            let neg = centis < 0;
+            let abs = centis.unsigned_abs();
+            let whole = abs / 100;
+            #[allow(clippy::cast_possible_truncation)]
+            let frac = (abs % 100) as u8;
+            let mut buf = [0u8; 24];
+            let mut pos = buf.len();
+            if frac != 0 {
+                let d1 = frac % 10;
+                let d0 = frac / 10;
+                if d1 != 0 {
+                    pos -= 1;
+                    buf[pos] = b'0' + d1;
+                }
+                pos -= 1;
+                buf[pos] = b'0' + d0;
+                pos -= 1;
+                buf[pos] = b'.';
+            }
+            let mut n = whole;
+            loop {
+                pos -= 1;
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    buf[pos] = b'0' + (n % 10) as u8;
+                }
+                n /= 10;
+                if n == 0 {
+                    break;
+                }
+            }
+            if neg {
+                pos -= 1;
+                buf[pos] = b'-';
+            }
+            if let Ok(s) = std::str::from_utf8(&buf[pos..]) {
+                out.push_str(s);
+                return;
+            }
+        }
+    }
+    let _ = write!(out, "{v}");
+}
+
+#[inline]
+fn push_align_tag_into(out: &mut String, valid_an: Option<u8>, sx: f64, sy: f64) {
+    if let Some(an) = valid_an {
+        out.push_str("\\an");
+        out.push(char::from(b'0' + an));
+    }
+    out.push_str("\\pos(");
+    push_coord_into(out, sx);
+    out.push(',');
+    push_coord_into(out, sy);
+    out.push(')');
+}
+
+/// Appends an ASS override block body (the text between `{` and `}`) into `out`, stripping
+/// existing `\pos(...)`, `\move(...)`, and optionally `\an<digits>` / `\a<digits>` tags.
+#[inline]
+fn strip_position_tags_into(block: &str, strip_an: bool, out: &mut String) {
     let bytes = block.as_bytes();
-    let mut out = String::with_capacity(block.len());
+    let len = bytes.len();
     let mut i = 0usize;
-    while i < bytes.len() {
+    while i < len {
         if bytes[i] != b'\\' {
             let start = i;
-            while i < bytes.len() && bytes[i] != b'\\' {
+            while i < len && bytes[i] != b'\\' {
                 i += 1;
             }
             out.push_str(&block[start..i]);
@@ -224,9 +288,13 @@ fn strip_position_tags_from_block(block: &str, strip_an: bool) -> String {
         let tag_start = i;
         i += 1;
         let mut parens = 0usize;
-        while i < bytes.len() {
+        let mut first_paren: Option<usize> = None;
+        while i < len {
             let c = bytes[i];
             if c == b'(' {
+                if first_paren.is_none() {
+                    first_paren = Some(i);
+                }
                 parens += 1;
             } else if c == b')' && parens > 0 {
                 parens -= 1;
@@ -238,32 +306,35 @@ fn strip_position_tags_from_block(block: &str, strip_an: bool) -> String {
         // If parens are unbalanced at end-of-block, fall back to stopping at the next `\`.
         if parens > 0 {
             let mut j = tag_start + 1;
-            while j < bytes.len() && bytes[j] != b'\\' {
+            first_paren = None;
+            while j < len && bytes[j] != b'\\' {
+                if bytes[j] == b'(' && first_paren.is_none() {
+                    first_paren = Some(j);
+                }
                 j += 1;
             }
             i = j;
         }
 
-        let raw = &block[tag_start + 1..i];
-        let is_pos_or_move = raw.find('(').is_some_and(|p| {
-            let name = raw[..p].trim();
+        let is_pos_or_move = first_paren.is_some_and(|p| {
+            let name = block[tag_start + 1..p].trim();
             name == "pos" || name == "move"
         });
-        let trimmed = raw.trim();
-        let is_an = strip_an
-            && (trimmed.strip_prefix("an").is_some_and(|rest| {
+        let is_an = !is_pos_or_move && strip_an && {
+            let trimmed = block[tag_start + 1..i].trim();
+            trimmed.strip_prefix("an").is_some_and(|rest| {
                 let r = rest.trim_start();
                 r.is_empty() || r.as_bytes()[0].is_ascii_digit()
             }) || trimmed.strip_prefix('a').is_some_and(|rest| {
                 let r = rest.trim_start();
                 r.is_empty() || r.as_bytes()[0].is_ascii_digit()
-            }));
+            })
+        };
 
         if !is_pos_or_move && !is_an {
             out.push_str(&block[tag_start..i]);
         }
     }
-    out
 }
 
 /// Builds an atomic [`EditCommand::ModifyEventText`] applying `\pos(x,y)` (and `\an` if requested)
@@ -276,47 +347,27 @@ pub fn build_align_edit_command(
     result: AlignResult,
     set_an_tag: Option<u8>,
 ) -> Option<EditCommand> {
-    if !result.script_pos.0.is_finite() || !result.script_pos.1.is_finite() {
+    let (sx, sy) = result.script_pos;
+    if !sx.is_finite() || !sy.is_finite() {
         return None;
     }
     let valid_an = set_an_tag.filter(|an| (1..=9).contains(an));
-    let mut tag = String::with_capacity(32);
-    if let Some(an) = valid_an {
-        let _ = write!(tag, "\\an{an}");
-    }
-    let sx = if result.script_pos.0 == 0.0 {
-        0.0
-    } else {
-        result.script_pos.0
-    };
-    let sy = if result.script_pos.1 == 0.0 {
-        0.0
-    } else {
-        result.script_pos.1
-    };
-    let _ = write!(tag, "\\pos({sx},{sy})");
-
     let text = event.text();
     let strip_an = valid_an.is_some();
-    let mut after = String::with_capacity(text.len() + tag.len() + 2);
-    let mut placed_tag = false;
+    let mut after = String::with_capacity(text.len() + 36);
     let mut rest = text;
 
     if let Some(after_open) = text.strip_prefix('{')
         && let Some(close) = after_open.find('}')
     {
-        let cleaned = strip_position_tags_from_block(&after_open[..close], strip_an);
         after.push('{');
-        after.push_str(&cleaned);
-        after.push_str(&tag);
+        strip_position_tags_into(&after_open[..close], strip_an, &mut after);
+        push_align_tag_into(&mut after, valid_an, sx, sy);
         after.push('}');
-        placed_tag = true;
         rest = &after_open[close + 1..];
-    }
-
-    if !placed_tag {
+    } else {
         after.push('{');
-        after.push_str(&tag);
+        push_align_tag_into(&mut after, valid_an, sx, sy);
         after.push('}');
     }
 
@@ -324,10 +375,12 @@ pub fn build_align_edit_command(
         after.push_str(&rest[..open]);
         let after_open = &rest[open + 1..];
         if let Some(close) = after_open.find('}') {
-            let cleaned = strip_position_tags_from_block(&after_open[..close], strip_an);
-            if !cleaned.is_empty() {
-                after.push('{');
-                after.push_str(&cleaned);
+            let mark = after.len();
+            after.push('{');
+            strip_position_tags_into(&after_open[..close], strip_an, &mut after);
+            if after.len() == mark + 1 {
+                after.truncate(mark);
+            } else {
                 after.push('}');
             }
             rest = &after_open[close + 1..];
@@ -417,6 +470,48 @@ impl PixelMatcher for EuclideanMatcher {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn dispatch_flood_fill<M: PixelMatcher>(
+    rgba: &[u8],
+    width: usize,
+    height: usize,
+    stride_bytes: usize,
+    row_bytes: usize,
+    seed_x: usize,
+    seed_y: usize,
+    max_pixels: usize,
+    matcher: &M,
+    scratch: &mut AlignScratch,
+) -> RegionBBox {
+    if max_pixels == 0 {
+        flood_fill_inner::<M, false>(
+            rgba,
+            width,
+            height,
+            stride_bytes,
+            row_bytes,
+            seed_x,
+            seed_y,
+            usize::MAX,
+            matcher,
+            scratch,
+        )
+    } else {
+        flood_fill_inner::<M, true>(
+            rgba,
+            width,
+            height,
+            stride_bytes,
+            row_bytes,
+            seed_x,
+            seed_y,
+            max_pixels,
+            matcher,
+            scratch,
+        )
+    }
+}
+
 /// Fast Heckbert scanline flood-fill over an RGBA8 frame using a reusable 1-bit-per-pixel bitset.
 ///
 /// # Errors
@@ -485,14 +580,8 @@ pub fn flood_fill_region(
     scratch.dirty_width = width;
     scratch.stack.clear();
 
-    let cap = if max_pixels == 0 {
-        usize::MAX
-    } else {
-        max_pixels
-    };
-
     Ok(match metric {
-        ColorMetric::MaxChannel => flood_fill_inner(
+        ColorMetric::MaxChannel => dispatch_flood_fill(
             rgba,
             width,
             height,
@@ -500,11 +589,11 @@ pub fn flood_fill_region(
             row_bytes,
             seed_x,
             seed_y,
-            cap,
+            max_pixels,
             &MaxChannelMatcher::new(target, tolerance),
             scratch,
         ),
-        ColorMetric::Manhattan => flood_fill_inner(
+        ColorMetric::Manhattan => dispatch_flood_fill(
             rgba,
             width,
             height,
@@ -512,7 +601,7 @@ pub fn flood_fill_region(
             row_bytes,
             seed_x,
             seed_y,
-            cap,
+            max_pixels,
             &ManhattanMatcher {
                 target: [
                     i32::from(target[0]),
@@ -525,7 +614,7 @@ pub fn flood_fill_region(
         ),
         ColorMetric::Euclidean => {
             let tol = i32::from(tolerance);
-            flood_fill_inner(
+            dispatch_flood_fill(
                 rgba,
                 width,
                 height,
@@ -533,7 +622,7 @@ pub fn flood_fill_region(
                 row_bytes,
                 seed_x,
                 seed_y,
-                cap,
+                max_pixels,
                 &EuclideanMatcher {
                     target: [
                         i32::from(target[0]),
@@ -549,7 +638,7 @@ pub fn flood_fill_region(
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn flood_fill_inner<M: PixelMatcher>(
+fn flood_fill_inner<M: PixelMatcher, const CAPPED: bool>(
     rgba: &[u8],
     width: usize,
     height: usize,
@@ -577,14 +666,21 @@ fn flood_fill_inner<M: PixelMatcher>(
 
     let mut count = 1usize;
     let mut lx = seed_x;
-    while lx > 0 && count < cap && matcher.matches(seed_row[lx - 1]) {
+    while lx > 0 && (!CAPPED || count < cap) && matcher.matches(seed_row[lx - 1]) {
         lx -= 1;
-        count += 1;
+        if CAPPED {
+            count += 1;
+        }
     }
     let mut rx_excl = seed_x + 1;
-    while rx_excl < width && count < cap && matcher.matches(seed_row[rx_excl]) {
+    while rx_excl < width && (!CAPPED || count < cap) && matcher.matches(seed_row[rx_excl]) {
         rx_excl += 1;
-        count += 1;
+        if CAPPED {
+            count += 1;
+        }
+    }
+    if !CAPPED {
+        count = rx_excl - lx;
     }
     let rx = rx_excl - 1;
     let seed_bit_row = seed_y * width;
@@ -599,7 +695,7 @@ fn flood_fill_inner<M: PixelMatcher>(
     let mut min_y = seed_y;
     let mut max_y = seed_y;
 
-    if count < cap {
+    if !CAPPED || count < cap {
         if seed_y > 0 {
             scratch.stack.push((lx, rx, seed_y - 1, -1));
         }
@@ -609,7 +705,7 @@ fn flood_fill_inner<M: PixelMatcher>(
     }
 
     while let Some((x1, x2, y, dy)) = scratch.stack.pop() {
-        if count >= cap {
+        if CAPPED && count >= cap {
             break;
         }
         let row_base = y * stride_bytes;
@@ -617,33 +713,42 @@ fn flood_fill_inner<M: PixelMatcher>(
         let bit_row = y * width;
 
         let mut x = x1;
-        while x <= x2 && count < cap {
+        while x <= x2 && (!CAPPED || count < cap) {
             if is_visited(&scratch.visited_bits, bit_row + x) || !matcher.matches(row_px[x]) {
                 x += 1;
                 continue;
             }
 
             let mut run_l = x;
-            count += 1;
+            if CAPPED {
+                count += 1;
+            }
             if x == x1 {
                 while run_l > 0
-                    && count < cap
+                    && (!CAPPED || count < cap)
                     && !is_visited(&scratch.visited_bits, bit_row + run_l - 1)
                     && matcher.matches(row_px[run_l - 1])
                 {
                     run_l -= 1;
-                    count += 1;
+                    if CAPPED {
+                        count += 1;
+                    }
                 }
             }
 
             let mut run_r_excl = x + 1;
             while run_r_excl < width
-                && count < cap
+                && (!CAPPED || count < cap)
                 && !is_visited(&scratch.visited_bits, bit_row + run_r_excl)
                 && matcher.matches(row_px[run_r_excl])
             {
                 run_r_excl += 1;
-                count += 1;
+                if CAPPED {
+                    count += 1;
+                }
+            }
+            if !CAPPED {
+                count += run_r_excl - run_l;
             }
             let run_r = run_r_excl - 1;
 
@@ -666,7 +771,7 @@ fn flood_fill_inner<M: PixelMatcher>(
                 max_y = y;
             }
 
-            if count < cap {
+            if !CAPPED || count < cap {
                 if let Some(ny) = y.checked_add_signed(dy)
                     && ny < height
                 {
@@ -723,6 +828,170 @@ fn mark_visited_range(bits: &mut [u64], start_idx: usize, end_idx_excl: usize) {
 mod tests {
     use super::*;
     use ass_core::AssTime;
+    use std::collections::VecDeque;
+
+    #[test]
+    fn push_coord_into_matches_display_across_values() {
+        let samples = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.01,
+            -0.01,
+            0.05,
+            0.1,
+            0.25,
+            0.5,
+            0.99,
+            12.34,
+            -12.34,
+            768.0,
+            950.5,
+            1920.0,
+            12.345,
+            0.001,
+            1e-9,
+            9_999_999_999_999.0,
+            1e15,
+            -1e20,
+        ];
+        let mut buf = String::new();
+        for v in samples {
+            buf.clear();
+            push_coord_into(&mut buf, v);
+            let norm = if v == 0.0 { 0.0 } else { v };
+            assert_eq!(buf, format!("{norm}"), "mismatch for {v:?}");
+        }
+    }
+
+    fn bfs_flood_fill_reference(
+        rgba: &[u8],
+        width: usize,
+        height: usize,
+        stride_bytes: usize,
+        seed: (usize, usize),
+        tolerance: u8,
+        metric: ColorMetric,
+    ) -> RegionBBox {
+        let (seed_x, seed_y) = seed;
+        let seed_off = seed_y * stride_bytes + seed_x * 4;
+        let target = [rgba[seed_off], rgba[seed_off + 1], rgba[seed_off + 2]];
+        let matches = |x: usize, y: usize| -> bool {
+            let off = y * stride_bytes + x * 4;
+            let dr = (i32::from(rgba[off]) - i32::from(target[0])).abs();
+            let dg = (i32::from(rgba[off + 1]) - i32::from(target[1])).abs();
+            let db = (i32::from(rgba[off + 2]) - i32::from(target[2])).abs();
+            match metric {
+                ColorMetric::MaxChannel => dr.max(dg).max(db) <= i32::from(tolerance),
+                ColorMetric::Manhattan => dr + dg + db <= i32::from(tolerance) * 3,
+                ColorMetric::Euclidean => {
+                    let t = i32::from(tolerance);
+                    dr * dr + dg * dg + db * db <= t * t * 3
+                }
+            }
+        };
+        let mut vis = vec![false; width * height];
+        let mut q = VecDeque::new();
+        vis[seed_y * width + seed_x] = true;
+        q.push_back((seed_x, seed_y));
+        let mut min_x = seed_x;
+        let mut max_x = seed_x;
+        let mut min_y = seed_y;
+        let mut max_y = seed_y;
+        let mut count = 0usize;
+        while let Some((x, y)) = q.pop_front() {
+            count += 1;
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+            for (dx, dy) in [(-1isize, 0isize), (1, 0), (0, -1), (0, 1)] {
+                if let (Some(nx), Some(ny)) = (x.checked_add_signed(dx), y.checked_add_signed(dy))
+                    && nx < width
+                    && ny < height
+                    && !vis[ny * width + nx]
+                    && matches(nx, ny)
+                {
+                    vis[ny * width + nx] = true;
+                    q.push_back((nx, ny));
+                }
+            }
+        }
+        RegionBBox {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+            pixel_count: count,
+        }
+    }
+
+    #[test]
+    fn flood_fill_matches_bfs_reference_across_metrics_spiral_and_padded_stride() {
+        let w = 67usize;
+        let h = 53usize;
+        let stride = w * 4 + 28; // padded stride
+        let mut rgba = vec![10u8; h * stride];
+        // Build a concave comb/spiral pattern with slight per-pixel colour variation.
+        for y in 0..h {
+            for x in 0..w {
+                let is_fg = (y == 3 && (4..60).contains(&x))
+                    || (y == 48 && (4..60).contains(&x))
+                    || ((3..=48).contains(&y) && (x % 6 == 4 || x % 6 == 5))
+                    || (y == 25 && (10..55).contains(&x));
+                if is_fg {
+                    let off = y * stride + x * 4;
+                    #[allow(clippy::cast_possible_truncation)]
+                    let jitter = ((x * 7 + y * 11) % 15) as u8;
+                    rgba[off] = 200 + jitter;
+                    rgba[off + 1] = 205u8.saturating_sub(jitter / 2);
+                    rgba[off + 2] = 202 + (jitter % 5);
+                    rgba[off + 3] = 255;
+                }
+            }
+        }
+
+        let mut scratch = AlignScratch::new();
+        for metric in [
+            ColorMetric::MaxChannel,
+            ColorMetric::Manhattan,
+            ColorMetric::Euclidean,
+        ] {
+            let got =
+                flood_fill_region(&rgba, w, h, stride, 4, 3, None, 12, metric, 0, &mut scratch)
+                    .expect("flood_fill");
+            let want = bfs_flood_fill_reference(&rgba, w, h, stride, (4, 3), 12, metric);
+            assert_eq!(got, want, "BFS mismatch for {metric:?}");
+        }
+
+        // 1x1 frame edge case
+        let one = [120u8, 130, 140, 255];
+        let r1 = flood_fill_region(
+            &one,
+            1,
+            1,
+            4,
+            0,
+            0,
+            None,
+            0,
+            ColorMetric::MaxChannel,
+            0,
+            &mut scratch,
+        )
+        .expect("1x1");
+        assert_eq!(
+            r1,
+            RegionBBox {
+                min_x: 0,
+                min_y: 0,
+                max_x: 0,
+                max_y: 0,
+                pixel_count: 1,
+            }
+        );
+    }
 
     #[test]
     fn flood_fills_sign_region_and_aligns_pos_for_an() {

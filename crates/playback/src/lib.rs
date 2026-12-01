@@ -145,7 +145,7 @@ const SCRUB_TIME_MS: u8 = 2;
 /// actually applied in `tick()` or `commit_scrub()`, avoiding 999 redundant conversions per 1,000
 /// coalesced slider events.
 #[derive(Debug, Clone, Copy)]
-#[repr(C, align(32))]
+#[repr(C, align(64))]
 struct ScrubState {
     coalesced: u64,
     pending_time_ms: i64,
@@ -173,10 +173,11 @@ impl ScrubState {
         self.pending_kind = SCRUB_NONE;
     }
 
-    #[inline(always)]
-    #[allow(clippy::inline_always)]
-    const fn has_pending(&self) -> bool {
-        self.pending_kind != SCRUB_NONE
+    #[cold]
+    #[inline(never)]
+    fn transition_kind(&mut self, new_kind: u8) {
+        self.coalesced += u64::from(self.pending_kind != SCRUB_NONE);
+        self.pending_kind = new_kind;
     }
 }
 
@@ -656,13 +657,11 @@ impl PlaybackController {
     #[allow(clippy::inline_always)]
     pub fn scrub_to_frame(&mut self, frame: u32) {
         let f = self.clamp_frame(frame);
+        self.scrub.pending_frame = f;
         if self.scrub.pending_kind == SCRUB_FRAME {
-            self.scrub.pending_frame = f;
-            self.scrub.coalesced += 1;
+            self.scrub.coalesced = self.scrub.coalesced.wrapping_add(1);
         } else {
-            self.scrub.coalesced += u64::from(self.scrub.has_pending());
-            self.scrub.pending_frame = f;
-            self.scrub.pending_kind = SCRUB_FRAME;
+            self.scrub.transition_kind(SCRUB_FRAME);
         }
     }
 
@@ -673,13 +672,11 @@ impl PlaybackController {
     #[inline(always)]
     #[allow(clippy::inline_always)]
     pub fn scrub_to_time_ms(&mut self, time_ms: i64) {
+        self.scrub.pending_time_ms = time_ms;
         if self.scrub.pending_kind == SCRUB_TIME_MS {
-            self.scrub.pending_time_ms = time_ms;
-            self.scrub.coalesced += 1;
+            self.scrub.coalesced = self.scrub.coalesced.wrapping_add(1);
         } else {
-            self.scrub.coalesced += u64::from(self.scrub.has_pending());
-            self.scrub.pending_time_ms = time_ms;
-            self.scrub.pending_kind = SCRUB_TIME_MS;
+            self.scrub.transition_kind(SCRUB_TIME_MS);
         }
     }
 

@@ -88,7 +88,7 @@ impl CoordTransform {
             self.viewport_offset.x + p.x * (self.video_w.max(1.0) * z / self.play_res_x.max(1.0));
         let sy =
             self.viewport_offset.y + p.y * (self.video_h.max(1.0) * z / self.play_res_y.max(1.0));
-        if (sx + sy).is_finite() {
+        if (sx + sy + self.zoom).is_finite() {
             Vec2::new(sx, sy)
         } else {
             self.script_to_screen_sanitized(p)
@@ -148,7 +148,7 @@ impl CoordTransform {
             * (self.play_res_x.max(1.0) / (self.video_w.max(1.0) * z));
         let sy = (p.y - self.viewport_offset.y)
             * (self.play_res_y.max(1.0) / (self.video_h.max(1.0) * z));
-        if (sx + sy).is_finite() {
+        if (sx + sy + self.zoom).is_finite() {
             Vec2::new(sx, sy)
         } else {
             self.screen_to_script_sanitized(p)
@@ -206,7 +206,7 @@ impl CoordTransform {
         let inv_z = 1.0 / self.zoom.max(1e-6);
         let vx = (p.x - self.viewport_offset.x) * inv_z;
         let vy = (p.y - self.viewport_offset.y) * inv_z;
-        if (vx + vy).is_finite() {
+        if (vx + vy + self.zoom).is_finite() {
             Vec2::new(vx, vy)
         } else {
             self.screen_to_video_sanitized(p)
@@ -651,7 +651,12 @@ fn parse_move_tag_with_span(text: &str) -> Option<(usize, usize, MoveTag)> {
         let body = &text[b_start..b_start + rel_close];
         if let Some((s, e)) = find_exact_tag_span(body, "move") {
             let tag = &body[s + 1..e];
-            if let Some(inner) = tag.strip_prefix("move(").and_then(|r| r.strip_suffix(')')) {
+            if let Some(after_move) = tag.strip_prefix("move")
+                && let Some(inner) = after_move
+                    .trim_start()
+                    .strip_prefix('(')
+                    .and_then(|r| r.trim_end().strip_suffix(')'))
+            {
                 let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
                 if parts.len() == 4 || parts.len() == 6 {
                     let x1 = parts[0].parse::<f64>().ok().filter(|v| v.is_finite())?;
@@ -798,6 +803,7 @@ mod tests {
             ),
             90.0
         );
+
         let (sx, sy) = compute_scale_pct(
             100.0,
             50.0,
@@ -852,6 +858,22 @@ mod tests {
     }
 
     #[test]
+    fn coord_transform_fast_path_matches_sanitized_for_nan_zoom() {
+        let tf = CoordTransform {
+            play_res_x: 1920.0,
+            play_res_y: 1080.0,
+            video_w: 1920.0,
+            video_h: 1080.0,
+            viewport_offset: Vec2::new(10.0, 20.0),
+            zoom: f64::NAN,
+        };
+        let p = Vec2::new(100.0, 200.0);
+        assert_eq!(tf.script_to_screen(p), tf.script_to_screen_sanitized(p));
+        assert_eq!(tf.screen_to_script(p), tf.screen_to_script_sanitized(p));
+        assert_eq!(tf.screen_to_video(p), tf.screen_to_video_sanitized(p));
+    }
+
+    #[test]
     fn vector_clip_preserves_bspline_spc_and_roundtrips_byte_identically() {
         let payload = "m 0 0 s 10 20 30 40 50 60 p 70 80 c";
         let mut path = VectorClipPath::parse(payload, false);
@@ -881,8 +903,8 @@ mod tests {
         assert_eq!(mv.p2, Vec2::new(100.0, 200.0));
         assert_eq!((mv.t1, mv.t2), (Some(0), Some(500)));
 
-        // \pos before \move in same block still parses \move.
-        let mv2 = parse_move_tag(r"{\pos(0,0)\move(10,20,30,40)}Hi").expect("move after pos");
+        // \pos before \move in same block still parses \move, including optional space before `(`.
+        let mv2 = parse_move_tag(r"{\pos(0,0)\move (10,20,30,40)}Hi").expect("move after pos");
         assert_eq!(mv2.p1, Vec2::new(10.0, 20.0));
 
         // Non-finite \move rejected.

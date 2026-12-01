@@ -140,6 +140,8 @@ pub fn build_second_sub_overlay(
 
 /// Hit-tests pointer coordinates `(x, y)` against the Second Subtitle top-strip grab handles.
 ///
+/// When both handles overlap, the closest handle center wins (with `SecondSubStartHandle` winning
+/// exact ties, matching [`AudioFrameLayout::hit_test`]).
 /// Returns `None` when `karaoke_mode` is `true`, `overlay` is `None`, or `(x, y)` lies outside
 /// both top-strip handle rectangles (preserving main timing clicks everywhere else).
 #[must_use]
@@ -153,12 +155,19 @@ pub fn hit_test_second_sub_handles(
         return None;
     }
     let ov = overlay?;
-    if ov.start_handle.contains(x, y) {
-        Some(HitTarget::SecondSubStartHandle)
-    } else if ov.end_handle.contains(x, y) {
-        Some(HitTarget::SecondSubEndHandle)
-    } else {
-        None
+    let hit_start = ov.start_handle.contains(x, y);
+    let hit_end = ov.end_handle.contains(x, y);
+    match (hit_start, hit_end) {
+        (true, true) => {
+            if (x - ov.start_x).abs() <= (x - ov.end_x).abs() {
+                Some(HitTarget::SecondSubStartHandle)
+            } else {
+                Some(HitTarget::SecondSubEndHandle)
+            }
+        }
+        (true, false) => Some(HitTarget::SecondSubStartHandle),
+        (false, true) => Some(HitTarget::SecondSubEndHandle),
+        (false, false) => None,
     }
 }
 
@@ -359,14 +368,42 @@ pub struct TimelineMarkerIndex {
     pub line_boundaries_ms: Vec<i64>,
 }
 
+/// Sorts and deduplicates `v` in place, using a single read-only pass when `v` is already
+/// strictly ascending (the common case for subtitle timelines and keyframe lists).
+#[inline]
+fn sort_and_dedup_i64(v: &mut Vec<i64>) {
+    let slice = v.as_slice();
+    if slice.len() <= 1 {
+        return;
+    }
+    let mut prev = slice[0];
+    let mut has_dup = false;
+    let mut unsorted = false;
+    for &x in &slice[1..] {
+        if x <= prev {
+            if x < prev {
+                unsorted = true;
+                break;
+            }
+            has_dup = true;
+        }
+        prev = x;
+    }
+    if !unsorted && !has_dup {
+        return;
+    }
+    if unsorted {
+        v.sort_unstable();
+    }
+    v.dedup();
+}
+
 impl TimelineMarkerIndex {
     /// Builds a sorted index from raw keyframe and line-boundary millisecond arrays.
     #[must_use]
     pub fn new(mut keyframes_ms: Vec<i64>, mut line_boundaries_ms: Vec<i64>) -> Self {
-        keyframes_ms.sort_unstable();
-        keyframes_ms.dedup();
-        line_boundaries_ms.sort_unstable();
-        line_boundaries_ms.dedup();
+        sort_and_dedup_i64(&mut keyframes_ms);
+        sort_and_dedup_i64(&mut line_boundaries_ms);
         Self {
             keyframes_ms,
             line_boundaries_ms,
@@ -673,8 +710,16 @@ pub fn build_frame_layout(
         0.0
     };
     let scroll_ms = vp.safe_scroll_ms();
-    let inv_ms_per_px = 1.0 / vp.safe_ms_per_px();
-    let vis = vp.visible_range_ms();
+    let ms_per_px = vp.safe_ms_per_px();
+    let inv_ms_per_px = 1.0 / ms_per_px;
+    #[allow(clippy::cast_possible_truncation)]
+    let vis_start = scroll_ms.floor() as i64;
+    #[allow(clippy::cast_possible_truncation)]
+    let vis_span = (f64::from(max_w) * ms_per_px).ceil() as i64;
+    let vis = TimeRangeMs {
+        start_ms: vis_start,
+        end_ms: vis_start.saturating_add(vis_span.max(0)),
+    };
     out.visible_range = vis;
     out.spans.clear();
     out.markers.clear();
@@ -840,6 +885,7 @@ fn push_video_marker(
     }
 }
 
+#[inline]
 fn push_visible_markers(
     sorted_ms: &[i64],
     vis: TimeRangeMs,
@@ -1005,6 +1051,12 @@ mod tests {
         assert_eq!(idx.snap_target(1_005, 20, true, true), Some((1_000, true)));
         assert_eq!(idx.snap_target(2_515, 20, true, true), Some((2_500, false)));
         assert_eq!(idx.snap_target(2_515, 20, true, false), None);
+
+        // Verify unsorted and duplicate inputs still sort & deduplicate identically.
+        let dup_idx =
+            TimelineMarkerIndex::new(vec![3_000, 1_000, 1_000], vec![2_500, 2_500, 1_010]);
+        assert_eq!(dup_idx.keyframes_ms, vec![1_000, 3_000]);
+        assert_eq!(dup_idx.line_boundaries_ms, vec![1_010, 2_500]);
     }
 
     #[test]
@@ -1121,6 +1173,25 @@ mod tests {
         assert_eq!(
             hit_test_second_sub_handles(350.0, 6.0, Some(&ov), true),
             None
+        );
+
+        // (d) Overlapping handles on short second-sub lines pick the closest handle center.
+        let short_range = TimeRangeMs {
+            start_ms: 1_000, // x = 100.0
+            end_ms: 1_050,   // x = 105.0 (handles overlap on [99.0, 106.0])
+        };
+        let short_ov = build_second_sub_overlay(&vp, Some(short_range), false).expect("short");
+        assert_eq!(
+            hit_test_second_sub_handles(104.5, 6.0, Some(&short_ov), false),
+            Some(HitTarget::SecondSubEndHandle)
+        );
+        assert_eq!(
+            hit_test_second_sub_handles(100.5, 6.0, Some(&short_ov), false),
+            Some(HitTarget::SecondSubStartHandle)
+        );
+        assert_eq!(
+            hit_test_second_sub_handles(102.5, 6.0, Some(&short_ov), false),
+            Some(HitTarget::SecondSubStartHandle)
         );
     }
 }

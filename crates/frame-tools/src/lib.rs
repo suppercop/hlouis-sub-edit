@@ -77,21 +77,34 @@ pub fn transform_framerate_in_place(
         .events_section_mut()
         .ok_or(FrameToolsError::MissingEventsSection)?;
     let mut changed = 0usize;
+    let fast_pair = input.fast_cfr().zip(output.fast_cfr());
 
-    for ev in sec.events_mut() {
+    sec.events_mut().for_each(|ev| {
         let old_start = ev.start();
         let old_end = ev.end();
-        let (new_start, new_end) = map_event_times(old_start, old_end, input, output);
+        let (new_start, new_end) = if let Some((in_fc, out_fc)) = fast_pair
+            && let Some((ns, ne)) =
+                in_fc.map_pair_cs_fast(out_fc, old_start.as_cs(), old_end.as_cs())
+        {
+            (AssTime::from_cs(ns), AssTime::from_cs(ne))
+        } else {
+            map_event_times(old_start, old_end, input, output)
+        };
 
-        let new_text = transform_text_time_tags(
-            ev.text(),
-            old_start.as_ms().cast_signed(),
-            old_end.as_ms().cast_signed(),
-            new_start.as_ms().cast_signed(),
-            new_end.as_ms().cast_signed(),
-            input,
-            output,
-        );
+        let text = ev.text();
+        let new_text = if text.as_bytes().contains(&b'{') {
+            transform_text_time_tags(
+                text,
+                old_start.as_ms().cast_signed(),
+                old_end.as_ms().cast_signed(),
+                new_start.as_ms().cast_signed(),
+                new_end.as_ms().cast_signed(),
+                input,
+                output,
+            )
+        } else {
+            None
+        };
 
         if new_start != old_start || new_end != old_end || new_text.is_some() {
             ev.set_start(new_start);
@@ -101,7 +114,7 @@ pub fn transform_framerate_in_place(
             }
             changed += 1;
         }
-    }
+    });
 
     Ok(changed)
 }
@@ -118,22 +131,35 @@ pub fn transform_framerate(
     let sec = script
         .events_section()
         .ok_or(FrameToolsError::MissingEventsSection)?;
-    let mut cmds = Vec::new();
+    let mut cmds = Vec::with_capacity(sec.event_count());
+    let fast_pair = input.fast_cfr().zip(output.fast_cfr());
 
-    for (idx, ev) in sec.events().enumerate() {
+    sec.events().enumerate().for_each(|(idx, ev)| {
         let old_start = ev.start();
         let old_end = ev.end();
-        let (new_start, new_end) = map_event_times(old_start, old_end, input, output);
+        let (new_start, new_end) = if let Some((in_fc, out_fc)) = fast_pair
+            && let Some((ns, ne)) =
+                in_fc.map_pair_cs_fast(out_fc, old_start.as_cs(), old_end.as_cs())
+        {
+            (AssTime::from_cs(ns), AssTime::from_cs(ne))
+        } else {
+            map_event_times(old_start, old_end, input, output)
+        };
 
-        let new_text = transform_text_time_tags(
-            ev.text(),
-            old_start.as_ms().cast_signed(),
-            old_end.as_ms().cast_signed(),
-            new_start.as_ms().cast_signed(),
-            new_end.as_ms().cast_signed(),
-            input,
-            output,
-        );
+        let text = ev.text();
+        let new_text = if text.as_bytes().contains(&b'{') {
+            transform_text_time_tags(
+                text,
+                old_start.as_ms().cast_signed(),
+                old_end.as_ms().cast_signed(),
+                new_start.as_ms().cast_signed(),
+                new_end.as_ms().cast_signed(),
+                input,
+                output,
+            )
+        } else {
+            None
+        };
 
         if new_start != old_start || new_end != old_end || new_text.is_some() {
             let before = ev.clone();
@@ -149,7 +175,7 @@ pub fn transform_framerate(
                 after: Box::new(after),
             });
         }
-    }
+    });
 
     Ok(EditCommand::Batch(cmds))
 }
@@ -185,17 +211,15 @@ pub fn snap_to_video_frames_in_place(
             }
         }
     } else if let Some(fc) = timecodes.fast_cfr() {
-        for ev in sec.events_mut() {
+        let limit = fc.max_unclamped_cs();
+        sec.events_mut().for_each(|ev| {
             let old_s = ev.start();
             let old_e = ev.end();
-            let (new_s, new_e) = if old_s.as_cs() <= 100_000_000 && old_e.as_cs() <= 100_000_000 {
-                let ns = AssTime::from_cs(fc.snap_start_cs(old_s.as_cs()));
-                if old_e <= old_s || old_e.as_cs() == 0 {
-                    (ns, ns)
-                } else {
-                    let ne = AssTime::from_cs(fc.snap_end_cs(old_e.as_cs())).max(ns);
-                    (ns, ne)
-                }
+            let s_cs = old_s.as_cs();
+            let e_cs = old_e.as_cs();
+            let (new_s, new_e) = if s_cs <= limit && e_cs <= limit {
+                let (ns, ne) = fc.snap_pair_cs_unclamped(s_cs, e_cs);
+                (AssTime::from_cs(ns), AssTime::from_cs(ne))
             } else {
                 snap_event_times(old_s, old_e, timecodes)
             };
@@ -204,13 +228,13 @@ pub fn snap_to_video_frames_in_place(
                 ev.set_end(new_e);
                 changed += 1;
             }
-        }
+        });
     } else {
-        for ev in sec.events_mut() {
+        sec.events_mut().for_each(|ev| {
             if snap_one_event(ev, timecodes) {
                 changed += 1;
             }
-        }
+        });
     }
 
     Ok(changed)
@@ -228,28 +252,54 @@ pub fn snap_to_video_frames(
     let sec = script
         .events_section()
         .ok_or(FrameToolsError::MissingEventsSection)?;
-    let evs: Vec<&AssEvent> = sec.events().collect();
-    let indices: Vec<usize> = match selection {
-        Some(sel) => {
-            let mut v: Vec<usize> = sel.iter().copied().filter(|&i| i < evs.len()).collect();
-            v.sort_unstable();
-            v.dedup();
-            v
-        }
-        None => (0..evs.len()).collect(),
-    };
-
-    let mut cmds = Vec::new();
-    for idx in indices {
-        let ev = evs[idx];
-        let mut after = ev.clone();
-        if snap_one_event(&mut after, timecodes) {
+    let fast_cfr = timecodes.fast_cfr();
+    let push_if_changed = |cmds: &mut Vec<EditCommand>, idx: usize, ev: &AssEvent| {
+        let old_s = ev.start();
+        let old_e = ev.end();
+        let (new_s, new_e) = if let Some(fc) = fast_cfr {
+            let limit = fc.max_unclamped_cs();
+            let s_cs = old_s.as_cs();
+            let e_cs = old_e.as_cs();
+            if s_cs <= limit && e_cs <= limit {
+                let (ns, ne) = fc.snap_pair_cs_unclamped(s_cs, e_cs);
+                (AssTime::from_cs(ns), AssTime::from_cs(ne))
+            } else {
+                snap_event_times(old_s, old_e, timecodes)
+            }
+        } else {
+            snap_event_times(old_s, old_e, timecodes)
+        };
+        if new_s != old_s || new_e != old_e {
+            let before = ev.clone();
+            let mut after = before.clone();
+            after.set_start(new_s);
+            after.set_end(new_e);
             cmds.push(EditCommand::ModifyEvent {
                 index: idx,
-                before: Box::new(ev.clone()),
+                before: Box::new(before),
                 after: Box::new(after),
             });
         }
+    };
+
+    let mut cmds;
+    if let Some(sel) = selection {
+        let mut sorted: Vec<usize> = sel.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        cmds = Vec::with_capacity(sorted.len());
+        let mut sel_cursor = 0usize;
+        sec.events().enumerate().for_each(|(idx, ev)| {
+            if sel_cursor < sorted.len() && sorted[sel_cursor] == idx {
+                push_if_changed(&mut cmds, idx, ev);
+                sel_cursor += 1;
+            }
+        });
+    } else {
+        cmds = Vec::with_capacity(sec.event_count());
+        sec.events().enumerate().for_each(|(idx, ev)| {
+            push_if_changed(&mut cmds, idx, ev);
+        });
     }
     Ok(EditCommand::Batch(cmds))
 }
@@ -281,59 +331,85 @@ pub fn make_times_continuous(
     let sec = script
         .events_section()
         .ok_or(FrameToolsError::MissingEventsSection)?;
-    let evs: Vec<&AssEvent> = sec.events().collect();
-    let mut idxs: Vec<usize> = selected
-        .iter()
-        .copied()
-        .filter(|&i| i < evs.len())
-        .collect();
-    idxs.sort_unstable();
-    idxs.dedup();
+    let total = sec.event_count();
+    if selected.len() < 2 || total < 2 {
+        return Ok(EditCommand::Batch(Vec::new()));
+    }
+    let mut strictly_increasing_in_bounds = selected[0] < total;
+    if strictly_increasing_in_bounds {
+        for w in selected.windows(2) {
+            if w[0] >= w[1] || w[1] >= total {
+                strictly_increasing_in_bounds = false;
+                break;
+            }
+        }
+    }
+    let owned_idxs;
+    let idxs: &[usize] = if strictly_increasing_in_bounds {
+        selected
+    } else {
+        let mut v: Vec<usize> = selected.iter().copied().filter(|&i| i < total).collect();
+        v.sort_unstable();
+        v.dedup();
+        owned_idxs = v;
+        &owned_idxs
+    };
     if idxs.len() < 2 {
         return Ok(EditCommand::Batch(Vec::new()));
     }
 
-    let mut cmds = Vec::new();
+    let mut cmds = Vec::with_capacity(idxs.len() - 1);
+    let mut sel_cursor = 0usize;
     match mode {
         ContinuousMode::ChangeStart => {
-            let mut prev_end = evs[idxs[0]].end();
-            for &idx in &idxs[1..] {
-                let cur = evs[idx];
-                let new_start = prev_end;
-                let new_end = cur.end().max(new_start);
-                if cur.start() != new_start || cur.end() != new_end {
-                    let before = cur.clone();
-                    let mut after = before.clone();
-                    after.set_start(new_start);
-                    after.set_end(new_end);
-                    cmds.push(EditCommand::ModifyEvent {
-                        index: idx,
-                        before: Box::new(before),
-                        after: Box::new(after),
-                    });
+            let mut prev_end: Option<AssTime> = None;
+            sec.events().enumerate().for_each(|(idx, cur)| {
+                if sel_cursor < idxs.len() && idxs[sel_cursor] == idx {
+                    sel_cursor += 1;
+                    if let Some(pe) = prev_end {
+                        let new_start = pe;
+                        let new_end = cur.end().max(new_start);
+                        if cur.start() != new_start || cur.end() != new_end {
+                            let before = cur.clone();
+                            let mut after = before.clone();
+                            after.set_start(new_start);
+                            after.set_end(new_end);
+                            cmds.push(EditCommand::ModifyEvent {
+                                index: idx,
+                                before: Box::new(before),
+                                after: Box::new(after),
+                            });
+                        }
+                        prev_end = Some(new_end);
+                    } else {
+                        prev_end = Some(cur.end());
+                    }
                 }
-                prev_end = new_end;
-            }
+            });
         }
         ContinuousMode::ChangeEnd => {
-            for w in idxs.windows(2) {
-                let idx = w[0];
-                let next_idx = w[1];
-                let cur = evs[idx];
-                let new_end = evs[next_idx].start();
-                let new_start = cur.start().min(new_end);
-                if cur.start() != new_start || cur.end() != new_end {
-                    let before = cur.clone();
-                    let mut after = before.clone();
-                    after.set_start(new_start);
-                    after.set_end(new_end);
-                    cmds.push(EditCommand::ModifyEvent {
-                        index: idx,
-                        before: Box::new(before),
-                        after: Box::new(after),
-                    });
+            let mut prev: Option<(usize, &AssEvent)> = None;
+            sec.events().enumerate().for_each(|(idx, cur)| {
+                if sel_cursor < idxs.len() && idxs[sel_cursor] == idx {
+                    sel_cursor += 1;
+                    if let Some((prev_idx, prev_ev)) = prev {
+                        let new_end = cur.start();
+                        let new_start = prev_ev.start().min(new_end);
+                        if prev_ev.start() != new_start || prev_ev.end() != new_end {
+                            let before = prev_ev.clone();
+                            let mut after = before.clone();
+                            after.set_start(new_start);
+                            after.set_end(new_end);
+                            cmds.push(EditCommand::ModifyEvent {
+                                index: prev_idx,
+                                before: Box::new(before),
+                                after: Box::new(after),
+                            });
+                        }
+                    }
+                    prev = Some((idx, cur));
                 }
-            }
+            });
         }
     }
     Ok(EditCommand::Batch(cmds))
@@ -386,151 +462,182 @@ pub fn recombine_lines(
     // Sort by start time (then end time, then original index) to match Aegisub's sort order.
     idxs.sort_by_key(|&i| (evs[i].start(), evs[i].end(), i));
 
-    let mut work: Vec<WorkItem> = idxs
+    let mut work: Vec<Option<WorkItem>> = idxs
         .iter()
-        .map(|&i| WorkItem {
-            origin: WorkOrigin::Existing(i),
-            ev: evs[i].clone(),
+        .map(|&i| {
+            Some(WorkItem {
+                origin: WorkOrigin::Existing(i),
+                ev: evs[i].clone(),
+            })
         })
         .collect();
+    let mut next_work: Vec<Option<WorkItem>> = Vec::with_capacity(work.len());
     let mut deleted: Vec<(usize, AssEvent)> = Vec::new();
 
-    // Fixed-point multi-pass recombination (bounded to prevent pathological loops).
-    for _pass in 0..work.len() {
+    // Fixed-point multi-pass recombination (O(N) per pass via double-buffering, bounded passes).
+    let max_passes = work.len();
+    for _pass in 0..max_passes {
         let mut changed = false;
+        next_work.clear();
+        let len = work.len();
         let mut i = 0usize;
-        while i + 1 < work.len() {
+        while i < len {
+            let Some(mut cur) = work[i].take() else {
+                i += 1;
+                continue;
+            };
+
             // 1. Accumulate any chain of 2+ identical touching/overlapping lines (even if
             // another non-matching line shares the same start timestamp).
             let mut j = i + 1;
-            while j < work.len() {
-                if work[j].ev.start() > work[i].ev.end() {
+            let mut next_live: Option<usize> = None;
+            while j < len {
+                let Some(ref cand) = work[j] else {
+                    j += 1;
+                    continue;
+                };
+                if cand.ev.start() > cur.ev.end() {
+                    if next_live.is_none() {
+                        next_live = Some(j);
+                    }
                     break;
                 }
-                let can_merge = {
-                    let a = &work[i].ev;
-                    let b = &work[j].ev;
-                    same_meta(a, b) && a.text() == b.text() && b.end() >= a.start()
-                };
+                let can_merge = same_meta(&cur.ev, &cand.ev)
+                    && cur.ev.text() == cand.ev.text()
+                    && cand.ev.end() >= cur.ev.start();
                 if can_merge {
-                    let b_start = work[j].ev.start();
-                    let b_end = work[j].ev.end();
-                    let a_start = work[i].ev.start().min(b_start);
-                    let a_end = work[i].ev.end().max(b_end);
-                    work[i].ev.set_start(a_start);
-                    work[i].ev.set_end(a_end);
-                    let removed = work.remove(j);
-                    if let WorkOrigin::Existing(orig_idx) = removed.origin {
-                        deleted.push((orig_idx, evs[orig_idx].clone()));
+                    if let Some(removed) = work[j].take() {
+                        let a_start = cur.ev.start().min(removed.ev.start());
+                        let a_end = cur.ev.end().max(removed.ev.end());
+                        cur.ev.set_start(a_start);
+                        cur.ev.set_end(a_end);
+                        if let WorkOrigin::Existing(orig_idx) = removed.origin {
+                            deleted.push((orig_idx, evs[orig_idx].clone()));
+                        }
+                        changed = true;
                     }
-                    changed = true;
-                } else {
-                    j += 1;
+                } else if next_live.is_none() {
+                    next_live = Some(j);
                 }
-            }
-            if i + 1 >= work.len() {
-                break;
+                j += 1;
             }
 
-            // 2. Check two-line split overlaps between `work[i]` and `work[i + 1]`.
-            let overlaps = {
-                let a = &work[i].ev;
-                let b = &work[i + 1].ev;
-                !a.text().is_empty()
-                    && !b.text().is_empty()
-                    && same_meta(a, b)
-                    && b.start() <= a.end()
-                    && b.end() >= a.start()
+            // Locate the immediate next live item after `i` if not already found in loop 1.
+            let k = if let Some(idx) = next_live {
+                Some(idx)
+            } else {
+                let mut scan = j;
+                let mut found = None;
+                while scan < len {
+                    if work[scan].is_some() {
+                        found = Some(scan);
+                        break;
+                    }
+                    scan += 1;
+                }
+                found
             };
-            if overlaps {
-                let a_text = work[i].ev.text().to_owned();
-                let b_text = work[i + 1].ev.text().to_owned();
-                let a_start = work[i].ev.start();
-                let a_end = work[i].ev.end();
-                let b_start = work[i + 1].ev.start();
-                let b_end = work[i + 1].ev.end();
-                let comb_start = a_start.min(b_start);
-                let comb_end = a_end.max(b_end);
 
-                // Case 2a: `A` + `A\NB` -> extend `A` to `comb_start..comb_end`, trim `b` to `B`.
-                if let Some(rest) = b_text.strip_prefix(a_text.as_str())
-                    && let Some(b_only) = rest.strip_prefix(r"\N")
-                    && !b_only.is_empty()
-                {
-                    work[i].ev.set_start(comb_start);
-                    work[i].ev.set_end(comb_end);
-                    work[i + 1].ev.set_text(b_only);
-                    changed = true;
-                    i += 1;
-                    continue;
-                }
-                // Case 2b: `A` + `B\NA` -> extend `A` to `comb_start..comb_end`, trim `b` to `B`.
-                if let Some(rest) = b_text.strip_suffix(a_text.as_str())
-                    && let Some(b_only) = rest.strip_suffix(r"\N")
-                    && !b_only.is_empty()
-                {
-                    work[i].ev.set_start(comb_start);
-                    work[i].ev.set_end(comb_end);
-                    work[i + 1].ev.set_text(b_only);
-                    changed = true;
-                    i += 1;
-                    continue;
-                }
-                // Case 2c: `A\NB` + `B` -> trim `a` to `A`, extend `b` to `comb_start..comb_end`.
-                if let Some(rest) = a_text.strip_suffix(b_text.as_str())
-                    && let Some(a_only) = rest.strip_suffix(r"\N")
-                    && !a_only.is_empty()
-                {
-                    work[i].ev.set_text(a_only);
-                    work[i + 1].ev.set_start(comb_start);
-                    work[i + 1].ev.set_end(comb_end);
-                    changed = true;
-                    i += 1;
-                    continue;
-                }
-                // Case 2d: `A\NB` + `A` -> trim `a` to `B`, extend `b` to `comb_start..comb_end`.
-                if let Some(rest) = a_text.strip_prefix(b_text.as_str())
-                    && let Some(a_only) = rest.strip_prefix(r"\N")
-                    && !a_only.is_empty()
-                {
-                    work[i].ev.set_text(a_only);
-                    work[i + 1].ev.set_start(comb_start);
-                    work[i + 1].ev.set_end(comb_end);
-                    changed = true;
-                    i += 1;
-                    continue;
-                }
-                // Case 2e: `A\NB` + `B\NC` -> `A` (a.start..a.end), `B` (comb_start..comb_end), `C` (b.start..b.end).
-                if let Some((a_first, a_second)) = a_text.split_once(r"\N")
-                    && let Some((b_first, b_second)) = b_text.split_once(r"\N")
-                    && a_second == b_first
-                    && !a_first.is_empty()
-                    && !a_second.is_empty()
-                    && !b_second.is_empty()
-                {
-                    let mut mid_ev = work[i].ev.clone();
-                    mid_ev.set_start(comb_start);
-                    mid_ev.set_end(comb_end);
-                    mid_ev.set_text(a_second);
-                    work[i].ev.set_text(a_first);
-                    work[i + 1].ev.set_text(b_second);
-                    let insert_anchor = match work[i + 1].origin {
-                        WorkOrigin::Existing(idx) | WorkOrigin::Inserted(idx) => idx,
-                    };
-                    work.insert(
-                        i + 1,
-                        WorkItem {
+            // 2. Check two-line split overlaps between `cur` and `work[k]`.
+            if let Some(k_idx) = k
+                && let Some(ref mut nxt) = work[k_idx]
+            {
+                let overlaps = !cur.ev.text().is_empty()
+                    && !nxt.ev.text().is_empty()
+                    && same_meta(&cur.ev, &nxt.ev)
+                    && nxt.ev.start() <= cur.ev.end()
+                    && nxt.ev.end() >= cur.ev.start();
+                if overlaps {
+                    let a_text = cur.ev.text().to_owned();
+                    let b_text = nxt.ev.text().to_owned();
+                    let comb_start = cur.ev.start().min(nxt.ev.start());
+                    let comb_end = cur.ev.end().max(nxt.ev.end());
+
+                    // Case 2a: `A` + `A\NB` -> extend `A` to `comb_start..comb_end`, trim `b` to `B`.
+                    if let Some(rest) = b_text.strip_prefix(a_text.as_str())
+                        && let Some(b_only) = rest.strip_prefix(r"\N")
+                        && !b_only.is_empty()
+                    {
+                        cur.ev.set_start(comb_start);
+                        cur.ev.set_end(comb_end);
+                        nxt.ev.set_text(b_only);
+                        next_work.push(Some(cur));
+                        changed = true;
+                        i = k_idx;
+                        continue;
+                    }
+                    // Case 2b: `A` + `B\NA` -> extend `A` to `comb_start..comb_end`, trim `b` to `B`.
+                    if let Some(rest) = b_text.strip_suffix(a_text.as_str())
+                        && let Some(b_only) = rest.strip_suffix(r"\N")
+                        && !b_only.is_empty()
+                    {
+                        cur.ev.set_start(comb_start);
+                        cur.ev.set_end(comb_end);
+                        nxt.ev.set_text(b_only);
+                        next_work.push(Some(cur));
+                        changed = true;
+                        i = k_idx;
+                        continue;
+                    }
+                    // Case 2c: `A\NB` + `B` -> trim `a` to `A`, extend `b` to `comb_start..comb_end`.
+                    if let Some(rest) = a_text.strip_suffix(b_text.as_str())
+                        && let Some(a_only) = rest.strip_suffix(r"\N")
+                        && !a_only.is_empty()
+                    {
+                        cur.ev.set_text(a_only);
+                        nxt.ev.set_start(comb_start);
+                        nxt.ev.set_end(comb_end);
+                        next_work.push(Some(cur));
+                        changed = true;
+                        i = k_idx;
+                        continue;
+                    }
+                    // Case 2d: `A\NB` + `A` -> trim `a` to `B`, extend `b` to `comb_start..comb_end`.
+                    if let Some(rest) = a_text.strip_prefix(b_text.as_str())
+                        && let Some(a_only) = rest.strip_prefix(r"\N")
+                        && !a_only.is_empty()
+                    {
+                        cur.ev.set_text(a_only);
+                        nxt.ev.set_start(comb_start);
+                        nxt.ev.set_end(comb_end);
+                        next_work.push(Some(cur));
+                        changed = true;
+                        i = k_idx;
+                        continue;
+                    }
+                    // Case 2e: `A\NB` + `B\NC` -> `A` (a.start..a.end), `B` (comb_start..comb_end), `C` (b.start..b.end).
+                    if let Some((a_first, a_second)) = a_text.split_once(r"\N")
+                        && let Some((b_first, b_second)) = b_text.split_once(r"\N")
+                        && a_second == b_first
+                        && !a_first.is_empty()
+                        && !a_second.is_empty()
+                        && !b_second.is_empty()
+                    {
+                        let mut mid_ev = cur.ev.clone();
+                        mid_ev.set_start(comb_start);
+                        mid_ev.set_end(comb_end);
+                        mid_ev.set_text(a_second);
+                        cur.ev.set_text(a_first);
+                        nxt.ev.set_text(b_second);
+                        let insert_anchor = match nxt.origin {
+                            WorkOrigin::Existing(idx) | WorkOrigin::Inserted(idx) => idx,
+                        };
+                        next_work.push(Some(cur));
+                        next_work.push(Some(WorkItem {
                             origin: WorkOrigin::Inserted(insert_anchor),
                             ev: mid_ev,
-                        },
-                    );
-                    changed = true;
-                    i += 2;
-                    continue;
+                        }));
+                        changed = true;
+                        i = k_idx;
+                        continue;
+                    }
                 }
             }
-            i += 1;
+
+            next_work.push(Some(cur));
+            i = k.unwrap_or(len);
         }
+        std::mem::swap(&mut work, &mut next_work);
         if !changed {
             break;
         }
@@ -539,7 +646,7 @@ pub fn recombine_lines(
     let mut mods = Vec::new();
     let mut structural: Vec<Structural> = Vec::with_capacity(deleted.len() + work.len());
 
-    for item in work {
+    for item in work.into_iter().flatten() {
         match item.origin {
             WorkOrigin::Existing(idx) => {
                 if item.ev != *evs[idx] {
@@ -559,12 +666,12 @@ pub fn recombine_lines(
         structural.push(Structural::Delete(idx, ev));
     }
 
-    // Apply inserts and deletes in descending index order after modifications so indices remain valid.
-    structural.sort_by_key(|s| {
-        let idx = match s {
-            Structural::Insert(i, _) | Structural::Delete(i, _) => *i,
-        };
-        std::cmp::Reverse(idx)
+    // Apply inserts and deletes in descending index order after modifications so indices remain
+    // valid. When a Delete and an Insert target the same index, run Delete before Insert so the
+    // Delete removes the original event rather than the newly inserted one.
+    structural.sort_by_key(|s| match s {
+        Structural::Delete(i, _) => (std::cmp::Reverse(*i), 0u8),
+        Structural::Insert(i, _) => (std::cmp::Reverse(*i), 1u8),
     });
     for op in structural {
         match op {
@@ -634,6 +741,20 @@ mod tests {
                 &tc24,
                 &tc24,
             ),
+            None
+        );
+
+        // Long (> 160-byte) unchanged \fade and \move must also return None (no false dirtying).
+        let long_num = "0".repeat(80);
+        let long_fade = format!("{{\\fade({long_num},{long_num},{long_num},100,200,300,400)}}Hi");
+        assert_eq!(
+            transform_text_time_tags(&long_fade, 1000, 2000, 1000, 2000, &tc24, &tc24),
+            None
+        );
+        let long_move =
+            format!("{{\\move({long_num},{long_num},{long_num},{long_num},100,200)}}Hi");
+        assert_eq!(
+            transform_text_time_tags(&long_move, 1000, 2000, 1000, 2000, &tc24, &tc24),
             None
         );
 
@@ -713,6 +834,28 @@ mod tests {
     }
 
     #[test]
+    fn recombine_same_index_insert_and_delete_preserves_inserted_and_undoes_cleanly() {
+        // Pass 1 splits A\NB (idx 1, 0..2s) + B\NB (idx 0, 2..4s) -> [Existing(1): A,
+        // Inserted(0): B (0..4s), Existing(0): B (2..4s)].
+        // Pass 2 merges Existing(0): B into Inserted(0): B -> emits BOTH Delete(0) and Insert(0).
+        // Delete(0) must run before Insert(0) so B is preserved and revert restores the original.
+        let mut script = ass_core::parse_ass(
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:02.00,0:00:04.00,Default,,0,0,0,,B\\NB\nDialogue: 0,0:00:00.00,0:00:02.00,Default,,0,0,0,,A\\NB\n",
+        )
+        .value;
+        let orig_texts: Vec<String> = script.events().map(|e| e.text().to_owned()).collect();
+        let cmd = recombine_lines(&script, &[0, 1]).expect("recombine");
+        cmd.apply(&mut script).expect("apply");
+        let after_texts: Vec<&str> = script.events().map(AssEvent::text).collect();
+        assert_eq!(after_texts, vec!["B", "A"]);
+
+        // Undo must restore the exact original script.
+        cmd.revert(&mut script).expect("revert");
+        let reverted_texts: Vec<String> = script.events().map(|e| e.text().to_owned()).collect();
+        assert_eq!(reverted_texts, orig_texts);
+    }
+
+    #[test]
     fn recombine_respects_margins_multipass_and_2c_bounds() {
         // Different margins must not merge; A + A\NB + B must recombine in 2 passes; empty text ignored.
         let mut script = ass_core::parse_ass(
@@ -763,6 +906,32 @@ mod tests {
                 let s = AssTime::from_cs(cs);
                 let e = AssTime::from_cs(cs + 45);
                 assert_eq!(snap_event_times(s, e, &tc), map_event_times(s, e, &tc, &tc));
+            }
+        }
+    }
+
+    #[test]
+    fn snap_in_place_matches_undoable_across_cfr_vfr_and_selections() {
+        let base = ass_core::parse_ass(
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,,Zero\nDialogue: 0,0:00:01.01,0:00:02.02,Default,,0,0,0,,One\nDialogue: 0,0:00:03.33,0:00:04.44,Default,,0,0,0,,Two\n",
+        )
+        .value;
+        let cfr = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let vfr = Timecodes::from_vfr_ms((0..200i64).map(|i| i * 41).collect()).expect("vfr");
+        for tc in [&cfr, &vfr] {
+            for sel in [None, Some(&[2usize, 0, 2, 99][..])] {
+                let mut a = base.clone();
+                let mut b = base.clone();
+                snap_to_video_frames_in_place(&mut a, sel, tc).expect("in_place");
+                snap_to_video_frames(&b, sel, tc)
+                    .expect("undoable")
+                    .apply(&mut b)
+                    .expect("apply");
+                let times_a: Vec<(AssTime, AssTime)> =
+                    a.events().map(|e| (e.start(), e.end())).collect();
+                let times_b: Vec<(AssTime, AssTime)> =
+                    b.events().map(|e| (e.start(), e.end())).collect();
+                assert_eq!(times_a, times_b);
             }
         }
     }

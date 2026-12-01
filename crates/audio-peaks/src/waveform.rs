@@ -46,23 +46,38 @@ impl PeakBucket {
         Self {
             min: min_v,
             max: max_v,
-            rms: mean_sq.sqrt().min(f32::from(u16::MAX)) as u16,
+            rms: mean_sq.sqrt() as u16,
         }
     }
 
-    /// Merges 2 child buckets into a parent bucket using bit-shift division.
+    /// Merges 3 child buckets into a parent bucket.
+    #[inline]
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn merge_3(a: Self, b: Self, c: Self) -> Self {
+        let r0 = f32::from(a.rms);
+        let r1 = f32::from(b.rms);
+        let r2 = f32::from(c.rms);
+        let mean_sq = (r0 * r0 + r1 * r1 + r2 * r2) * (1.0 / 3.0);
+        Self {
+            min: a.min.min(b.min).min(c.min),
+            max: a.max.max(b.max).max(c.max),
+            rms: mean_sq.sqrt() as u16,
+        }
+    }
+
+    /// Merges 2 child buckets into a parent bucket.
     #[inline]
     #[must_use]
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn merge_2(a: Self, b: Self) -> Self {
         let r0 = f32::from(a.rms);
         let r1 = f32::from(b.rms);
+        let mean_sq = f32::midpoint(r0 * r0, r1 * r1);
         Self {
             min: a.min.min(b.min),
             max: a.max.max(b.max),
-            rms: f32::midpoint(r0 * r0, r1 * r1)
-                .sqrt()
-                .min(f32::from(u16::MAX)) as u16,
+            rms: mean_sq.sqrt() as u16,
         }
     }
 
@@ -70,17 +85,13 @@ impl PeakBucket {
     #[inline]
     #[must_use]
     fn merge_slice(children: &[Self]) -> Self {
-        if children.len() == 4 {
-            return Self::merge_4([children[0], children[1], children[2], children[3]]);
-        }
-        if children.len() == 2 {
-            return Self::merge_2(children[0], children[1]);
-        }
-        if children.len() == 1 {
-            return children[0];
-        }
-        if children.is_empty() {
-            return Self::default();
+        match children.len() {
+            0 => return Self::default(),
+            1 => return children[0],
+            2 => return Self::merge_2(children[0], children[1]),
+            3 => return Self::merge_3(children[0], children[1], children[2]),
+            4 => return Self::merge_4([children[0], children[1], children[2], children[3]]),
+            _ => {}
         }
         let mut min_v = i16::MAX;
         let mut max_v = i16::MIN;
@@ -276,6 +287,12 @@ impl WaveformPyramid {
                             .zip(chunks.par_iter())
                             .for_each(|(out, chunk)| *out = reduce_stereo_i16_256(chunk));
                     }
+                    6 => {
+                        let chunks = base_slice.as_chunks::<{ BASE_BUCKET_FRAMES * 6 }>().0;
+                        dst.par_iter_mut()
+                            .zip(chunks.par_iter())
+                            .for_each(|(out, chunk)| *out = reduce_6ch_i16_256(chunk));
+                    }
                     _ => {
                         dst.par_iter_mut()
                             .zip(base_slice.par_chunks_exact(BASE_BUCKET_FRAMES * ch))
@@ -299,6 +316,11 @@ impl WaveformPyramid {
                 2 => {
                     for chunk in base_slice.as_chunks::<{ BASE_BUCKET_FRAMES * 2 }>().0 {
                         self.levels[0].push(reduce_stereo_i16_256(chunk));
+                    }
+                }
+                6 => {
+                    for chunk in base_slice.as_chunks::<{ BASE_BUCKET_FRAMES * 6 }>().0 {
+                        self.levels[0].push(reduce_6ch_i16_256(chunk));
                     }
                 }
                 _ => {
@@ -345,33 +367,11 @@ impl WaveformPyramid {
 
         let full_buckets = frame_count / BASE_BUCKET_FRAMES;
         let full_slice = &samples[..full_buckets * BASE_BUCKET_FRAMES * ch];
-        match ch {
-            1 => {
-                for (i, chunk) in full_slice
-                    .as_chunks::<BASE_BUCKET_FRAMES>()
-                    .0
-                    .iter()
-                    .enumerate()
-                {
-                    self.levels[0][base_start + i] = reduce_mono_i16_256(chunk);
-                }
-            }
-            2 => {
-                for (i, chunk) in full_slice
-                    .as_chunks::<{ BASE_BUCKET_FRAMES * 2 }>()
-                    .0
-                    .iter()
-                    .enumerate()
-                {
-                    self.levels[0][base_start + i] = reduce_stereo_i16_256(chunk);
-                }
-            }
-            _ => {
-                for (i, chunk) in full_slice.chunks_exact(BASE_BUCKET_FRAMES * ch).enumerate() {
-                    self.levels[0][base_start + i] = reduce_generic_i16(chunk, ch);
-                }
-            }
-        }
+        fill_l0_buckets(
+            &mut self.levels[0][base_start..base_start + full_buckets],
+            full_slice,
+            ch,
+        );
 
         let rem_start = full_buckets * BASE_BUCKET_FRAMES;
         let tail_frames = frame_count - rem_start;
@@ -398,20 +398,30 @@ impl WaveformPyramid {
             if self.levels[lvl].len() < parent_end {
                 self.levels[lvl].resize(parent_end, PeakBucket::default());
             }
-            for p in 0..parent_count {
-                let c0 = (parent_start + p) * MIP_RATIO;
-                let c1 = (c0 + MIP_RATIO).min(child_end);
-                let is_tail_group = c1 == child_end && child_last_frames != child_full_frames;
-                let merged = if is_tail_group {
-                    PeakBucket::merge_slice_weighted(
-                        &self.levels[lvl - 1][c0..c1],
-                        child_full_frames,
-                        child_last_frames,
-                    )
-                } else {
-                    PeakBucket::merge_slice(&self.levels[lvl - 1][c0..c1])
-                };
-                self.levels[lvl][parent_start + p] = merged;
+            let (prev_levels, cur_levels) = self.levels.split_at_mut(lvl);
+            let prev = &prev_levels[lvl - 1];
+            let cur = &mut cur_levels[0];
+            if child_last_frames == child_full_frames && child_count.is_multiple_of(MIP_RATIO) {
+                let groups = prev[child_start..child_end].as_chunks::<MIP_RATIO>().0;
+                for (dst, &grp) in cur[parent_start..parent_end].iter_mut().zip(groups) {
+                    *dst = PeakBucket::merge_4(grp);
+                }
+            } else {
+                for p in 0..parent_count {
+                    let c0 = (parent_start + p) * MIP_RATIO;
+                    let c1 = (c0 + MIP_RATIO).min(child_end);
+                    let is_tail_group = c1 == child_end && child_last_frames != child_full_frames;
+                    let merged = if is_tail_group {
+                        PeakBucket::merge_slice_weighted(
+                            &prev[c0..c1],
+                            child_full_frames,
+                            child_last_frames,
+                        )
+                    } else {
+                        PeakBucket::merge_slice(&prev[c0..c1])
+                    };
+                    cur[parent_start + p] = merged;
+                }
             }
             // Keep folded_counts synchronized so a subsequent finish() does not append duplicates.
             self.folded_counts[lvl - 1] = self.levels[lvl - 1].len();
@@ -508,16 +518,15 @@ impl WaveformPyramid {
         num_columns: usize,
         out: &mut Vec<PeakBucket>,
     ) {
-        out.clear();
         let has_partial = self.partial_count > 0;
         if num_columns == 0
             || end_frame <= start_frame
             || (self.levels[0].is_empty() && !has_partial)
         {
+            out.clear();
             out.resize(num_columns, PeakBucket::default());
             return;
         }
-        out.reserve(num_columns);
 
         let span = end_frame - start_frame;
         let frames_per_col = (span / (num_columns as u64)).max(1);
@@ -569,35 +578,71 @@ impl WaveformPyramid {
 
         let max_stored_frame = (stored_len as u64).checked_shl(bucket_shift);
         if !include_partial && max_stored_frame.is_some_and(|m| end_frame <= m) {
-            for _ in 0..num_columns {
-                let mut c1 = c0 + step;
-                acc += rem;
-                if acc >= cols_u64 {
-                    c1 += 1;
-                    acc -= cols_u64;
+            out.resize(num_columns, PeakBucket::default());
+            let dst_slice = &mut out[..num_columns];
+            let has_partial_tail = last_stored_frames != full_bucket_frames;
+            if step >= 1 {
+                for dst in dst_slice {
+                    let mut c1 = c0 + step;
+                    acc += rem;
+                    if acc >= cols_u64 {
+                        c1 += 1;
+                        acc -= cols_u64;
+                    }
+                    #[allow(clippy::cast_possible_truncation)]
+                    let b0 = (c0 >> bucket_shift) as usize;
+                    #[allow(clippy::cast_possible_truncation)]
+                    let b1 = ((c1 - 1) >> bucket_shift) as usize + 1;
+                    *dst = if b1 <= b0 + 1 {
+                        buckets[b0]
+                    } else if b1 == stored_len && has_partial_tail {
+                        PeakBucket::merge_slice_weighted(
+                            &buckets[b0..b1],
+                            full_bucket_frames,
+                            last_stored_frames,
+                        )
+                    } else if b1 == b0 + 2 {
+                        PeakBucket::merge_2(buckets[b0], buckets[b0 + 1])
+                    } else if b1 == b0 + 3 {
+                        PeakBucket::merge_3(buckets[b0], buckets[b0 + 1], buckets[b0 + 2])
+                    } else {
+                        PeakBucket::merge_slice(&buckets[b0..b1])
+                    };
+                    c0 = c1;
                 }
-                #[allow(clippy::cast_possible_truncation)]
-                let b0 = (c0 >> bucket_shift) as usize;
-                #[allow(clippy::cast_possible_truncation)]
-                let b1 = ((c1 - 1) >> bucket_shift) as usize + 1;
-                out.push(if b1 <= b0 + 1 {
-                    buckets[b0]
-                } else if b1 == stored_len && last_stored_frames != full_bucket_frames {
-                    PeakBucket::merge_slice_weighted(
-                        &buckets[b0..b1],
-                        full_bucket_frames,
-                        last_stored_frames,
-                    )
-                } else if b1 == b0 + 2 {
-                    PeakBucket::merge_2(buckets[b0], buckets[b0 + 1])
-                } else {
-                    PeakBucket::merge_slice(&buckets[b0..b1])
-                });
-                c0 = c1;
+            } else {
+                for dst in dst_slice {
+                    let mut c1 = c0;
+                    acc += rem;
+                    if acc >= cols_u64 {
+                        c1 += 1;
+                        acc -= cols_u64;
+                    }
+                    #[allow(clippy::cast_possible_truncation)]
+                    let b0 = (c0 >> bucket_shift) as usize;
+                    #[allow(clippy::cast_possible_truncation)]
+                    let b1 = ((c1.max(c0 + 1) - 1) >> bucket_shift) as usize + 1;
+                    *dst = if b1 <= b0 + 1 {
+                        buckets[b0]
+                    } else if b1 == stored_len && has_partial_tail {
+                        PeakBucket::merge_slice_weighted(
+                            &buckets[b0..b1],
+                            full_bucket_frames,
+                            last_stored_frames,
+                        )
+                    } else if b1 == b0 + 2 {
+                        PeakBucket::merge_2(buckets[b0], buckets[b0 + 1])
+                    } else {
+                        PeakBucket::merge_slice(&buckets[b0..b1])
+                    };
+                    c0 = c1;
+                }
             }
             return;
         }
 
+        out.clear();
+        out.reserve(num_columns);
         let mask = (1u64 << bucket_shift) - 1;
         for _ in 0..num_columns {
             let mut c1 = c0.saturating_add(step);
@@ -689,18 +734,54 @@ impl WaveformPyramid {
 
     fn fold_higher_levels(&mut self) {
         for lvl in 1..NUM_MIP_LEVELS {
-            let src_len = self.levels[lvl - 1].len();
-            let mut done = self.folded_counts[lvl - 1];
-            let pending = src_len.saturating_sub(done) / MIP_RATIO;
+            let done = self.folded_counts[lvl - 1];
+            let (prev_levels, cur_levels) = self.levels.split_at_mut(lvl);
+            let src = &prev_levels[lvl - 1];
+            let pending = src.len().saturating_sub(done) / MIP_RATIO;
             if pending > 0 {
-                self.levels[lvl].reserve(pending);
-                while done + MIP_RATIO <= src_len {
-                    let s = &self.levels[lvl - 1][done..done + MIP_RATIO];
-                    let merged = PeakBucket::merge_4([s[0], s[1], s[2], s[3]]);
-                    self.levels[lvl].push(merged);
-                    done += MIP_RATIO;
-                }
-                self.folded_counts[lvl - 1] = done;
+                let groups = src[done..done + pending * MIP_RATIO]
+                    .as_chunks::<MIP_RATIO>()
+                    .0;
+                cur_levels[0].extend(groups.iter().map(|&g| PeakBucket::merge_4(g)));
+                self.folded_counts[lvl - 1] = done + pending * MIP_RATIO;
+            }
+        }
+    }
+}
+
+#[inline]
+fn fill_l0_buckets(dst: &mut [PeakBucket], full_slice: &[i16], ch: usize) {
+    match ch {
+        1 => {
+            for (out, chunk) in dst
+                .iter_mut()
+                .zip(full_slice.as_chunks::<BASE_BUCKET_FRAMES>().0)
+            {
+                *out = reduce_mono_i16_256(chunk);
+            }
+        }
+        2 => {
+            for (out, chunk) in dst
+                .iter_mut()
+                .zip(full_slice.as_chunks::<{ BASE_BUCKET_FRAMES * 2 }>().0)
+            {
+                *out = reduce_stereo_i16_256(chunk);
+            }
+        }
+        6 => {
+            for (out, chunk) in dst
+                .iter_mut()
+                .zip(full_slice.as_chunks::<{ BASE_BUCKET_FRAMES * 6 }>().0)
+            {
+                *out = reduce_6ch_i16_256(chunk);
+            }
+        }
+        _ => {
+            for (out, chunk) in dst
+                .iter_mut()
+                .zip(full_slice.chunks_exact(BASE_BUCKET_FRAMES * ch))
+            {
+                *out = reduce_generic_i16(chunk, ch);
             }
         }
     }
@@ -728,19 +809,46 @@ fn mix_frame_i16(frame: &[i16]) -> i16 {
 /// Auto-vectorizable 256-frame mono reduction.
 #[inline]
 fn reduce_mono_i16_256(chunk: &[i16; BASE_BUCKET_FRAMES]) -> PeakBucket {
-    let mut min_v = i16::MAX;
-    let mut max_v = i16::MIN;
-    let mut sum_sq = 0u64;
-    for &s in chunk {
-        min_v = min_v.min(s);
-        max_v = max_v.max(s);
-        let v = i64::from(s);
-        sum_sq += (v * v).cast_unsigned();
+    let mut min0 = i16::MAX;
+    let mut min1 = i16::MAX;
+    let mut min2 = i16::MAX;
+    let mut min3 = i16::MAX;
+    let mut max0 = i16::MIN;
+    let mut max1 = i16::MIN;
+    let mut max2 = i16::MIN;
+    let mut max3 = i16::MIN;
+    let mut sum0 = 0.0_f32;
+    let mut sum1 = 0.0_f32;
+    let mut sum2 = 0.0_f32;
+    let mut sum3 = 0.0_f32;
+    for g in chunk.as_chunks::<4>().0 {
+        let m0 = g[0];
+        let m1 = g[1];
+        let m2 = g[2];
+        let m3 = g[3];
+        min0 = min0.min(m0);
+        min1 = min1.min(m1);
+        min2 = min2.min(m2);
+        min3 = min3.min(m3);
+        max0 = max0.max(m0);
+        max1 = max1.max(m1);
+        max2 = max2.max(m2);
+        max3 = max3.max(m3);
+        let f0 = f32::from(m0);
+        let f1 = f32::from(m1);
+        let f2 = f32::from(m2);
+        let f3 = f32::from(m3);
+        sum0 += f0 * f0;
+        sum1 += f1 * f1;
+        sum2 += f2 * f2;
+        sum3 += f3 * f3;
     }
+    let sum_sq = (sum0 + sum1) + (sum2 + sum3);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     PeakBucket {
-        min: min_v,
-        max: max_v,
-        rms: integer_sqrt_u64(sum_sq >> 8),
+        min: min0.min(min1).min(min2).min(min3),
+        max: max0.max(max1).max(max2).max(max3),
+        rms: (sum_sq * (1.0 / 256.0)).sqrt().min(f32::from(u16::MAX)) as u16,
     }
 }
 
@@ -791,6 +899,51 @@ fn reduce_stereo_i16_256(chunk: &[i16; BASE_BUCKET_FRAMES * 2]) -> PeakBucket {
         min: min0.min(min1).min(min2).min(min3),
         max: max0.max(max1).max(max2).max(max3),
         rms: (sum_sq * (1.0 / 256.0)).sqrt().min(f32::from(u16::MAX)) as u16,
+    }
+}
+
+/// Auto-vectorizable 256-frame 5.1 surround reduction (1,536 interleaved `i16` samples).
+#[inline]
+fn reduce_6ch_i16_256(chunk: &[i16; BASE_BUCKET_FRAMES * 6]) -> PeakBucket {
+    let mut min0 = i16::MAX;
+    let mut min1 = i16::MAX;
+    let mut max0 = i16::MIN;
+    let mut max1 = i16::MIN;
+    let mut sum0 = 0.0_f32;
+    let mut sum1 = 0.0_f32;
+    for g in chunk.as_chunks::<12>().0 {
+        #[allow(clippy::cast_possible_truncation)]
+        let m0 = ((i32::from(g[0])
+            + i32::from(g[1])
+            + i32::from(g[2])
+            + i32::from(g[3])
+            + i32::from(g[4])
+            + i32::from(g[5]))
+            / 6) as i16;
+        #[allow(clippy::cast_possible_truncation)]
+        let m1 = ((i32::from(g[6])
+            + i32::from(g[7])
+            + i32::from(g[8])
+            + i32::from(g[9])
+            + i32::from(g[10])
+            + i32::from(g[11]))
+            / 6) as i16;
+        min0 = min0.min(m0);
+        min1 = min1.min(m1);
+        max0 = max0.max(m0);
+        max1 = max1.max(m1);
+        let f0 = f32::from(m0);
+        let f1 = f32::from(m1);
+        sum0 += f0 * f0;
+        sum1 += f1 * f1;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    PeakBucket {
+        min: min0.min(min1),
+        max: max0.max(max1),
+        rms: ((sum0 + sum1) * (1.0 / 256.0))
+            .sqrt()
+            .min(f32::from(u16::MAX)) as u16,
     }
 }
 
@@ -935,5 +1088,35 @@ mod tests {
             "expected weighted RMS near 9995, got {}",
             cols[0].rms
         );
+    }
+
+    #[test]
+    fn query_columns_zoomed_in_at_origin_does_not_underflow_and_matches_slow_path() {
+        let mut pyr = WaveformPyramid::new(48_000, 1).expect("pyr");
+        let pcm: Vec<i16> = (0..2_048)
+            .map(|i| if i < 256 { 8_000 } else { -4_000 })
+            .collect();
+        pyr.push_interleaved_i16(&pcm);
+        pyr.finish();
+
+        // span (100) < num_columns (2000) starting at frame 0 used to underflow `c1 - 1` on the fast path.
+        let mut fast_cols = Vec::new();
+        pyr.query_columns(0, 100, 2_000, &mut fast_cols);
+        assert_eq!(fast_cols.len(), 2_000);
+        assert!(fast_cols.iter().all(|b| b.max == 8_000 && b.rms == 8_000));
+
+        // Compare fast path against slow path (triggered by pushing 1 extra unflushed partial frame
+        // beyond the queried window, which does not change buckets in [0, 1024)).
+        let mut slow_pyr = pyr.clone();
+        slow_pyr.push_interleaved_i16(&[0i16; 1]);
+        let mut slow_cols = Vec::new();
+        for (start, end, px) in [(0, 100, 500), (0, 512, 1_000), (128, 1_024, 300)] {
+            pyr.query_columns(start, end, px, &mut fast_cols);
+            slow_pyr.query_columns(start, end, px, &mut slow_cols);
+            assert_eq!(
+                fast_cols, slow_cols,
+                "fast vs slow mismatch for {start}..{end} px={px}"
+            );
+        }
     }
 }

@@ -8,6 +8,8 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod fast_parse;
+
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -54,90 +56,7 @@ impl RgbaColor {
     /// or ASS `&HBBGGRR&` / `&HAABBGGRR&`).
     #[must_use]
     pub fn parse_aegisub(raw: &str) -> Option<Self> {
-        let trimmed = raw.trim();
-        if let Some(inner) = trimmed
-            .strip_prefix("rgba(")
-            .and_then(|x| x.strip_suffix(')'))
-        {
-            let mut it = inner.split(',').map(str::trim);
-            let r = it.next()?.parse::<u8>().ok()?;
-            let g = it.next()?.parse::<u8>().ok()?;
-            let b = it.next()?.parse::<u8>().ok()?;
-            let a_str = it.next()?;
-            if it.next().is_some() {
-                return None;
-            }
-            let a = if let Ok(byte) = a_str.parse::<u8>() {
-                byte
-            } else if let Ok(frac) = a_str.parse::<f32>() {
-                if !frac.is_finite() {
-                    return None;
-                }
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                {
-                    (frac.clamp(0.0, 1.0) * 255.0).round() as u8
-                }
-            } else {
-                return None;
-            };
-            return Some(Self { r, g, b, a });
-        }
-        if let Some(inner) = trimmed
-            .strip_prefix("rgb(")
-            .and_then(|x| x.strip_suffix(')'))
-        {
-            let mut it = inner.split(',').map(str::trim);
-            let r = it.next()?.parse::<u8>().ok()?;
-            let g = it.next()?.parse::<u8>().ok()?;
-            let b = it.next()?.parse::<u8>().ok()?;
-            if it.next().is_some() {
-                return None;
-            }
-            return Some(Self::rgb(r, g, b));
-        }
-        if let Some(hex) = trimmed.strip_prefix('#')
-            && hex.is_ascii()
-        {
-            if hex.len() == 6 {
-                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                return Some(Self::rgb(r, g, b));
-            }
-            if hex.len() == 8 {
-                let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
-                return Some(Self { r, g, b, a });
-            }
-        }
-        if let Some(rest) = trimmed
-            .strip_prefix("&H")
-            .or_else(|| trimmed.strip_prefix("&h"))
-        {
-            let hex = rest.strip_suffix('&').unwrap_or(rest);
-            if hex.is_ascii() && hex.len() == 6 {
-                let b = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                let r = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                return Some(Self::rgb(r, g, b));
-            }
-            if hex.is_ascii() && hex.len() == 8 {
-                // ASS alpha is inverted (`00` = opaque, `FF` = transparent).
-                let ass_a = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                let b = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                let g = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                let r = u8::from_str_radix(&hex[6..8], 16).ok()?;
-                return Some(Self {
-                    r,
-                    g,
-                    b,
-                    a: 255 - ass_a,
-                });
-            }
-        }
-        None
+        fast_parse::parse_aegisub_color(raw)
     }
 }
 
@@ -485,6 +404,14 @@ pub fn import_aegisub_files(
 /// Returns [`ConfigImportError::Json`] if `config_json` is invalid JSON and
 /// [`ConfigImportError::NotAnObject`] if its top level is not an object.
 pub fn import_config_json(config_json: &str) -> Result<ImportedSettings, ConfigImportError> {
+    let clean = config_json.strip_prefix('\u{FEFF}').unwrap_or(config_json);
+    if let Some(parsed) = fast_parse::try_parse_config(clean) {
+        return Ok(parsed);
+    }
+    import_config_json_serde(clean)
+}
+
+fn import_config_json_serde(config_json: &str) -> Result<ImportedSettings, ConfigImportError> {
     let mut de = serde_json::Deserializer::from_str(config_json);
     let mut out = ImportedSettings::default();
     let result = RootConfigSeed(&mut out).deserialize(&mut de)?;
@@ -505,6 +432,14 @@ pub fn import_config_json(config_json: &str) -> Result<ImportedSettings, ConfigI
 /// Returns [`ConfigImportError::Json`] if `hotkey_json` is invalid JSON and
 /// [`ConfigImportError::NotAnObject`] if its top level is not an object.
 pub fn import_hotkey_json(hotkey_json: &str) -> Result<HotkeySettings, ConfigImportError> {
+    let clean = hotkey_json.strip_prefix('\u{FEFF}').unwrap_or(hotkey_json);
+    if let Some(parsed) = fast_parse::try_parse_hotkey(clean) {
+        return Ok(parsed);
+    }
+    import_hotkey_json_serde(clean)
+}
+
+fn import_hotkey_json_serde(hotkey_json: &str) -> Result<HotkeySettings, ConfigImportError> {
     let mut de = serde_json::Deserializer::from_str(hotkey_json);
     let mut out = HotkeySettings::default();
     let result = RootHotkeySeed(&mut out).deserialize(&mut de)?;
@@ -1270,13 +1205,13 @@ impl<'de> DeserializeSeed<'de> for RootHotkeySeed<'_> {
     }
 }
 
-fn map_aegisub_command(name: &str) -> Option<CommandId> {
+pub(crate) fn map_aegisub_command(name: &str) -> Option<CommandId> {
     match name {
         "app/exit" => Some(CommandId::AppExit),
         "subtitle/new" => Some(CommandId::FileNew),
         "subtitle/open" => Some(CommandId::FileOpen),
         "subtitle/save" => Some(CommandId::FileSave),
-        "subtitle/save_as" => Some(CommandId::FileSaveAs),
+        "subtitle/save_as" | "subtitle/save/as" => Some(CommandId::FileSaveAs),
         "subtitle/select/all" => Some(CommandId::SubtitleSelectAll),
         "subtitle/select/visible" => Some(CommandId::SubtitleSelectVisible),
         "edit/undo" => Some(CommandId::EditUndo),
@@ -1485,6 +1420,64 @@ mod tests {
                 b: 0x33,
                 a: 0xFF
             })
+        );
+        // Fractional alpha and byte alpha in rgba().
+        assert_eq!(
+            RgbaColor::parse_aegisub("rgba(216, 222, 245, 0.85)"),
+            Some(RgbaColor {
+                r: 216,
+                g: 222,
+                b: 245,
+                a: 217
+            })
+        );
+        assert_eq!(
+            RgbaColor::parse_aegisub("rgba(10, 20, 30, 128)"),
+            Some(RgbaColor {
+                r: 10,
+                g: 20,
+                b: 30,
+                a: 128
+            })
+        );
+    }
+
+    #[test]
+    fn fast_parse_matches_serde_and_handles_utf8_bom() {
+        // Fixture equivalence (fast path must hit and match serde_json identically).
+        let fast_cfg = fast_parse::try_parse_config(CONFIG_FIXTURE).expect("fast config hit");
+        let serde_cfg = import_config_json_serde(CONFIG_FIXTURE).expect("serde config");
+        assert_eq!(fast_cfg, serde_cfg);
+
+        let fast_hk = fast_parse::try_parse_hotkey(HOTKEY_FIXTURE).expect("fast hotkey hit");
+        let serde_hk = import_hotkey_json_serde(HOTKEY_FIXTURE).expect("serde hotkey");
+        assert_eq!(fast_hk, serde_hk);
+
+        // Edge cases: mismatched types, partial objects, Unicode, CRLF.
+        let tricky_cfg = "{\r\n  \"App\": {\"Language\": \"vi_VN Tiếng Việt\", \"Show Video\": \"not_a_bool\", \"Auto\": {\"Save Every Seconds\": -5}},\r\n  \"Tool\": {\"Timing Post Processor\": {\"Adjacent Bias\": 0.5, \"Threshold\": {\"Adjacent\": 12.5}}},\r\n  \"Extra\": [1, true, null, {\"nested\": \"ok\"}]\r\n}";
+        assert_eq!(
+            fast_parse::try_parse_config(tricky_cfg).expect("fast tricky cfg"),
+            import_config_json_serde(tricky_cfg).expect("serde tricky cfg")
+        );
+
+        let tricky_hk = "{\r\n  \"Always\": {\"subtitle/save/as\": [{\"modifiers\": [\"Ctrl\", \"Shift\"], \"key\": \"S\"}]},\r\n  \"BadCtx\": [1, 2, 3]\r\n}";
+        assert_eq!(
+            fast_parse::try_parse_hotkey(tricky_hk).expect("fast tricky hk"),
+            import_hotkey_json_serde(tricky_hk).expect("serde tricky hk")
+        );
+
+        // Escaped strings fall back cleanly to serde_json.
+        let escaped_cfg = r#"{"Path":{"Auto":{"Save":"C:\\Users\\Aegisub\\autosave"}}}"#;
+        assert!(fast_parse::try_parse_config(escaped_cfg).is_none());
+        let parsed = import_config_json(escaped_cfg).expect("escaped fallback");
+        assert_eq!(parsed.autosave.autosave_dir, r"C:\Users\Aegisub\autosave");
+
+        // UTF-8 BOM prefix is accepted cleanly.
+        let bom_cfg = format!("\u{FEFF}{CONFIG_FIXTURE}");
+        let bom_hk = format!("\u{FEFF}{HOTKEY_FIXTURE}");
+        assert_eq!(
+            import_aegisub_json(&bom_cfg, &bom_hk).expect("bom import"),
+            import_aegisub_json(CONFIG_FIXTURE, HOTKEY_FIXTURE).expect("plain import")
         );
     }
 

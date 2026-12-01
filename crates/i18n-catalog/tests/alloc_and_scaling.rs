@@ -2,6 +2,7 @@
 
 use i18n_catalog::{Catalog, Locale};
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -9,13 +10,19 @@ struct CountingAlloc;
 
 static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+}
+
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        if COUNTING.try_with(Cell::get).unwrap_or(false) {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
         unsafe { System.alloc(layout) }
     }
 
@@ -33,6 +40,7 @@ fn hot_path_lookup_and_format_zero_alloc() {
     let mut out = String::with_capacity(256);
 
     let before = allocs();
+    COUNTING.with(|c| c.set(true));
     for _ in 0..1_000 {
         let m = vi.get("grid-col-start");
         assert!(m.is_some());
@@ -42,6 +50,7 @@ fn hot_path_lookup_and_format_zero_alloc() {
             &mut out
         ));
     }
+    COUNTING.with(|c| c.set(false));
     let after = allocs();
     assert_ne!(out.len(), 0);
     assert_eq!(

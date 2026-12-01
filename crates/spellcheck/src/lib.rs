@@ -158,12 +158,13 @@ pub fn detect_language(ass_text: &str) -> &'static str {
     if ass_text.is_ascii() {
         return "en";
     }
-    let tokens = extract_words(ass_text);
-    if tokens.iter().any(|t| has_vietnamese_diacritics(t.text)) {
-        "vi"
-    } else {
-        "en"
-    }
+    let mut is_vi = false;
+    tokenize::for_each_word(ass_text, |tok| {
+        if !is_vi && has_vietnamese_diacritics(tok.text) {
+            is_vi = true;
+        }
+    });
+    if is_vi { "vi" } else { "en" }
 }
 
 const fn is_vn_vowel(ch: char) -> bool {
@@ -681,6 +682,7 @@ impl SpellChecker {
             || self.script_names.contains(&key)
     }
 
+    #[inline]
     fn check_word_with_dict(dict: &HunspellDict, word: &str) -> bool {
         if dict.check(word) {
             return true;
@@ -722,6 +724,147 @@ impl SpellChecker {
         })
     }
 
+    #[inline]
+    fn check_line_single_dict(
+        &self,
+        ass_text: &str,
+        dict: &HunspellDict,
+        skip_foreign_names: bool,
+        max_suggestions: usize,
+        errors: &mut Vec<MisspelledSpan>,
+    ) {
+        tokenize::for_each_word(ass_text, |tok| {
+            if self.is_in_custom_lists(tok.text)
+                || (skip_foreign_names && is_probable_foreign_name(tok.text))
+            {
+                return;
+            }
+            if !Self::check_word_with_dict(dict, tok.text) {
+                let suggestions = if max_suggestions > 0 {
+                    dict.suggest(tok.text, max_suggestions)
+                } else {
+                    Vec::new()
+                };
+                errors.push(MisspelledSpan {
+                    start: tok.start,
+                    end: tok.end,
+                    word: tok.text.to_owned(),
+                    suggestions,
+                    kind: SpanKind::Spelling,
+                });
+            }
+        });
+    }
+
+    #[inline]
+    fn check_line_auto_ascii(
+        &self,
+        ass_text: &str,
+        en_dict: &HunspellDict,
+        max_suggestions: usize,
+        errors: &mut Vec<MisspelledSpan>,
+    ) {
+        tokenize::for_each_word(ass_text, |tok| {
+            if !self.is_in_custom_lists(tok.text) && !Self::check_word_with_dict(en_dict, tok.text)
+            {
+                let suggestions = if is_probable_foreign_name(tok.text) {
+                    let Some(s) = Self::classify_auto_capitalized_unknown(
+                        tok.text,
+                        Some(en_dict),
+                        max_suggestions,
+                    ) else {
+                        return;
+                    };
+                    s
+                } else if max_suggestions > 0 {
+                    en_dict.suggest(tok.text, max_suggestions)
+                } else {
+                    Vec::new()
+                };
+                errors.push(MisspelledSpan {
+                    start: tok.start,
+                    end: tok.end,
+                    word: tok.text.to_owned(),
+                    suggestions,
+                    kind: SpanKind::Spelling,
+                });
+            }
+        });
+    }
+
+    fn check_line_auto_unicode(
+        &self,
+        ass_text: &str,
+        max_suggestions: usize,
+        errors: &mut Vec<MisspelledSpan>,
+    ) {
+        let vi_dict = self.dicts.get("vi").map(Arc::as_ref);
+        let en_dict = self.dicts.get("en").map(Arc::as_ref);
+        if vi_dict.is_none() && en_dict.is_none() {
+            return;
+        }
+        let mut line_is_vi = false;
+        tokenize::for_each_plain_segment(ass_text, |s, e| {
+            if !line_is_vi && has_vietnamese_diacritics(&ass_text[s..e]) {
+                line_is_vi = true;
+            }
+        });
+
+        tokenize::for_each_word(ass_text, |tok| {
+            if self.is_in_custom_lists(tok.text) {
+                return;
+            }
+            let (is_ok, suggest_dict) = if line_is_vi {
+                match (vi_dict, en_dict) {
+                    (Some(v), Some(e)) => {
+                        let ok = Self::check_word_with_dict(v, tok.text)
+                            || (!has_vietnamese_diacritics(tok.text)
+                                && Self::check_word_with_dict(e, tok.text));
+                        (ok, Some(v))
+                    }
+                    (Some(v), None) => (Self::check_word_with_dict(v, tok.text), Some(v)),
+                    (None, Some(e)) => {
+                        if has_vietnamese_diacritics(tok.text) {
+                            (true, None)
+                        } else {
+                            (Self::check_word_with_dict(e, tok.text), Some(e))
+                        }
+                    }
+                    (None, None) => (true, None),
+                }
+            } else {
+                match en_dict {
+                    Some(d) => (Self::check_word_with_dict(d, tok.text), Some(d)),
+                    None => (true, None),
+                }
+            };
+
+            if !is_ok {
+                let suggestions = if is_probable_foreign_name(tok.text) {
+                    let Some(s) = Self::classify_auto_capitalized_unknown(
+                        tok.text,
+                        suggest_dict,
+                        max_suggestions,
+                    ) else {
+                        return;
+                    };
+                    s
+                } else if max_suggestions > 0 {
+                    suggest_dict.map_or_default(|d| d.suggest(tok.text, max_suggestions))
+                } else {
+                    Vec::new()
+                };
+                errors.push(MisspelledSpan {
+                    start: tok.start,
+                    end: tok.end,
+                    word: tok.text.to_owned(),
+                    suggestions,
+                    kind: SpanKind::Spelling,
+                });
+            }
+        });
+    }
+
     /// Checks a single ASS dialogue line and returns misspelled spans.
     ///
     /// Strictly returns an empty `Vec` when no dictionary is loaded for the target language
@@ -736,91 +879,54 @@ impl SpellChecker {
         if *lang == SpellLanguage::None || ass_text.is_empty() {
             return Vec::new();
         }
-        let tokens = extract_words(ass_text);
-        let vi_dict = self.dicts.get("vi").map(Arc::as_ref);
-        let en_dict = self.dicts.get("en").map(Arc::as_ref);
-        let custom_dict = match lang {
-            SpellLanguage::Custom(code) => {
-                self.dicts.get(&code.to_ascii_lowercase()).map(Arc::as_ref)
-            }
-            _ => None,
-        };
-
-        let line_is_vi = *lang == SpellLanguage::Auto
-            && !ass_text.is_ascii()
-            && tokens.iter().any(|t| has_vietnamese_diacritics(t.text));
-
         let mut errors = Vec::new();
-        for tok in tokens {
-            if self.is_in_custom_lists(tok.text) {
-                continue;
-            }
-            if *lang == SpellLanguage::Vi && is_probable_foreign_name(tok.text) {
-                continue;
-            }
-            let (is_ok, suggest_dict) = match lang {
-                SpellLanguage::None => (true, None),
-                SpellLanguage::Vi => match vi_dict {
-                    Some(d) => (Self::check_word_with_dict(d, tok.text), Some(d)),
-                    None => (true, None),
-                },
-                SpellLanguage::En => match en_dict {
-                    Some(d) => (Self::check_word_with_dict(d, tok.text), Some(d)),
-                    None => (true, None),
-                },
-                SpellLanguage::Custom(_) => match custom_dict {
-                    Some(d) => (Self::check_word_with_dict(d, tok.text), Some(d)),
-                    None => (true, None),
-                },
-                SpellLanguage::Auto => {
-                    if has_vietnamese_diacritics(tok.text) {
-                        match vi_dict {
-                            Some(d) => (Self::check_word_with_dict(d, tok.text), Some(d)),
-                            None => (true, None),
-                        }
-                    } else if line_is_vi {
-                        match (vi_dict, en_dict) {
-                            (None, None) => (true, None),
-                            (Some(v), Some(e)) => {
-                                let ok = Self::check_word_with_dict(v, tok.text)
-                                    || Self::check_word_with_dict(e, tok.text);
-                                (ok, Some(v))
-                            }
-                            (Some(v), None) => (Self::check_word_with_dict(v, tok.text), Some(v)),
-                            (None, Some(e)) => (Self::check_word_with_dict(e, tok.text), Some(e)),
-                        }
-                    } else {
-                        match en_dict {
-                            Some(d) => (Self::check_word_with_dict(d, tok.text), Some(d)),
-                            None => (true, None),
-                        }
-                    }
+        match lang {
+            SpellLanguage::None => return errors,
+            SpellLanguage::En => {
+                if let Some(en_dict) = self.dicts.get("en").map(Arc::as_ref) {
+                    self.check_line_single_dict(
+                        ass_text,
+                        en_dict,
+                        false,
+                        max_suggestions,
+                        &mut errors,
+                    );
                 }
-            };
-
-            if !is_ok {
-                let suggestions =
-                    if *lang == SpellLanguage::Auto && is_probable_foreign_name(tok.text) {
-                        let Some(s) = Self::classify_auto_capitalized_unknown(
-                            tok.text,
-                            suggest_dict,
-                            max_suggestions,
-                        ) else {
-                            continue;
-                        };
-                        s
-                    } else if max_suggestions > 0 {
-                        suggest_dict.map_or_default(|d| d.suggest(tok.text, max_suggestions))
-                    } else {
-                        Vec::new()
-                    };
-                errors.push(MisspelledSpan {
-                    start: tok.start,
-                    end: tok.end,
-                    word: tok.text.to_owned(),
-                    suggestions,
-                    kind: SpanKind::Spelling,
-                });
+                return errors;
+            }
+            SpellLanguage::Vi => {
+                if let Some(vi_dict) = self.dicts.get("vi").map(Arc::as_ref) {
+                    self.check_line_single_dict(
+                        ass_text,
+                        vi_dict,
+                        true,
+                        max_suggestions,
+                        &mut errors,
+                    );
+                }
+            }
+            SpellLanguage::Custom(code) => {
+                if let Some(custom_dict) =
+                    self.dicts.get(&code.to_ascii_lowercase()).map(Arc::as_ref)
+                {
+                    self.check_line_single_dict(
+                        ass_text,
+                        custom_dict,
+                        false,
+                        max_suggestions,
+                        &mut errors,
+                    );
+                }
+                return errors;
+            }
+            SpellLanguage::Auto if ass_text.is_ascii() => {
+                if let Some(en_dict) = self.dicts.get("en").map(Arc::as_ref) {
+                    self.check_line_auto_ascii(ass_text, en_dict, max_suggestions, &mut errors);
+                }
+                return errors;
+            }
+            SpellLanguage::Auto => {
+                self.check_line_auto_unicode(ass_text, max_suggestions, &mut errors);
             }
         }
         self.add_tone_style_spans(ass_text, lang, &mut errors);

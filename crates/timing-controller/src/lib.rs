@@ -20,6 +20,12 @@ pub use vad::{
     snap_next_speech_segment,
 };
 
+#[cold]
+#[inline(never)]
+fn partition_point_cold(sorted: &[i64], target_ms: i64) -> usize {
+    sorted.partition_point(|&t| t < target_ms)
+}
+
 #[inline(always)]
 #[allow(clippy::inline_always)]
 fn partition_point_hinted(sorted: &[i64], target_ms: i64, hint: &mut usize) -> usize {
@@ -37,10 +43,10 @@ fn partition_point_hinted(sorted: &[i64], target_ms: i64, hint: &mut usize) -> u
         if i < end || end == n {
             i
         } else {
-            end + sorted[end..].partition_point(|&t| t < target_ms)
+            end + partition_point_cold(&sorted[end..], target_ms)
         }
     } else if h == 0 || sorted[h - 1] < target_ms {
-        h
+        return h;
     } else {
         let start = h.saturating_sub(4);
         let mut i = h - 1;
@@ -50,7 +56,7 @@ fn partition_point_hinted(sorted: &[i64], target_ms: i64, hint: &mut usize) -> u
         if i > start || start == 0 {
             i
         } else {
-            sorted[..start].partition_point(|&t| t < target_ms)
+            partition_point_cold(&sorted[..start], target_ms)
         }
     };
     *hint = pos;
@@ -194,10 +200,21 @@ impl SnapIndex {
     #[must_use]
     pub fn build(script: &ScriptFile, keyframes_ms: &[i64]) -> Self {
         let mut kf = keyframes_ms.to_vec();
-        if !kf.is_sorted() {
-            kf.sort_unstable();
+        let mut strictly_sorted = true;
+        let mut prev_kf = i64::MIN;
+        for &t in &kf {
+            if t <= prev_kf {
+                strictly_sorted = false;
+                break;
+            }
+            prev_kf = t;
         }
-        kf.dedup();
+        if !strictly_sorted {
+            if !kf.is_sorted() {
+                kf.sort_unstable();
+            }
+            kf.dedup();
+        }
 
         let (bounds, owners) = Self::build_line_boundaries(script);
 
@@ -253,35 +270,32 @@ impl SnapIndex {
         let mut bounds: Vec<i64> = Vec::with_capacity(cap);
         let mut owners: Vec<u32> = Vec::with_capacity(cap);
         let mut last_ms = i64::MIN;
-        let mut raw_fallback: Option<Vec<(i64, u32)>> = None;
+        let mut idx = 0usize;
 
-        for (idx, ev) in sec.events().enumerate() {
+        let status = sec.events().try_for_each(|ev| {
+            let cur_idx = idx;
+            idx += 1;
             if ev.kind() != EventKind::Dialogue {
-                continue;
+                return std::ops::ControlFlow::Continue(());
             }
-            let owner = u32::try_from(idx).unwrap_or(u32::MAX);
+            let owner = u32::try_from(cur_idx).unwrap_or(u32::MAX);
             let s_ms = i64::from(ev.start().as_cs()) * 10;
             let e_ms = i64::from(ev.end().as_cs()) * 10;
 
-            if let Some(raw) = raw_fallback.as_mut() {
-                raw.push((s_ms, owner));
-                raw.push((e_ms, owner));
-                continue;
+            if s_ms > last_ms && e_ms > s_ms {
+                last_ms = e_ms;
+                bounds.push(s_ms);
+                bounds.push(e_ms);
+                owners.push(owner);
+                owners.push(owner);
+                return std::ops::ControlFlow::Continue(());
             }
 
             if s_ms < last_ms || e_ms < s_ms {
-                let mut raw = Vec::with_capacity(cap);
-                for (&ms, &own) in bounds.iter().zip(owners.iter()) {
-                    raw.push((ms, own));
-                }
-                raw.push((s_ms, owner));
-                raw.push((e_ms, owner));
-                raw_fallback = Some(raw);
-                continue;
+                return std::ops::ControlFlow::Break(());
             }
 
-            // Fast path: monotonically non-decreasing boundaries -> dedup in a single pass with
-            // zero intermediate `raw_bounds` allocation.
+            // Monotonically non-decreasing with an equal boundary (`s_ms == last_ms` or `e_ms == s_ms`).
             if s_ms == last_ms && !bounds.is_empty() {
                 if let Some(last_owner) = owners.last_mut()
                     && *last_owner != owner
@@ -304,25 +318,49 @@ impl SnapIndex {
                 bounds.push(e_ms);
                 owners.push(owner);
             }
+            std::ops::ControlFlow::Continue(())
+        });
+        if status.is_break() {
+            return Self::build_line_boundaries_unsorted(script, cap, bounds, owners);
         }
+        (bounds, owners)
+    }
 
-        if let Some(mut raw_bounds) = raw_fallback {
-            raw_bounds.sort_unstable_by_key(|&(ms, _)| ms);
-            bounds.clear();
-            owners.clear();
-            let mut prev = i64::MIN;
-            for (ms, owner) in raw_bounds {
-                if ms == prev && !bounds.is_empty() {
-                    if let Some(last_owner) = owners.last_mut()
-                        && *last_owner != owner
-                    {
-                        *last_owner = u32::MAX;
-                    }
-                } else {
-                    prev = ms;
-                    bounds.push(ms);
-                    owners.push(owner);
+    #[cold]
+    #[inline(never)]
+    fn build_line_boundaries_unsorted(
+        script: &ScriptFile,
+        cap: usize,
+        mut bounds: Vec<i64>,
+        mut owners: Vec<u32>,
+    ) -> (Vec<i64>, Vec<u32>) {
+        let Some(sec) = script.events_section() else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut raw_bounds = Vec::with_capacity(cap);
+        for (idx, ev) in sec.events().enumerate() {
+            if ev.kind() != EventKind::Dialogue {
+                continue;
+            }
+            let owner = u32::try_from(idx).unwrap_or(u32::MAX);
+            raw_bounds.push((i64::from(ev.start().as_cs()) * 10, owner));
+            raw_bounds.push((i64::from(ev.end().as_cs()) * 10, owner));
+        }
+        raw_bounds.sort_unstable_by_key(|&(ms, _)| ms);
+        bounds.clear();
+        owners.clear();
+        let mut prev = i64::MIN;
+        for (ms, owner) in raw_bounds {
+            if ms == prev && !bounds.is_empty() {
+                if let Some(last_owner) = owners.last_mut()
+                    && *last_owner != owner
+                {
+                    *last_owner = u32::MAX;
                 }
+            } else {
+                prev = ms;
+                bounds.push(ms);
+                owners.push(owner);
             }
         }
         (bounds, owners)
@@ -351,40 +389,147 @@ impl SnapIndex {
     #[inline]
     #[must_use]
     pub fn nearest_keyframe_start(&self, target_ms: i64, threshold_ms: i64) -> Option<i64> {
-        Self::nearest_in_sorted(&self.keyframe_start_ms, target_ms, threshold_ms, None)
-            .map(|(_, ms)| ms)
+        if threshold_ms < 0 {
+            return None;
+        }
+        Self::nearest_in_sorted_max_d(
+            &self.keyframe_start_ms,
+            target_ms,
+            threshold_ms.cast_unsigned(),
+            None,
+        )
+        .map(|(_, ms)| ms)
     }
 
     /// Nearest end-midpoint keyframe timestamp within `threshold_ms`, if any.
     #[inline]
     #[must_use]
     pub fn nearest_keyframe_end(&self, target_ms: i64, threshold_ms: i64) -> Option<i64> {
+        if threshold_ms < 0 {
+            return None;
+        }
         let kf_ms = if self.keyframe_end_ms.is_empty() {
             &self.keyframe_start_ms
         } else {
             &self.keyframe_end_ms
         };
-        Self::nearest_in_sorted(kf_ms, target_ms, threshold_ms, None).map(|(_, ms)| ms)
+        Self::nearest_in_sorted_max_d(kf_ms, target_ms, threshold_ms.cast_unsigned(), None)
+            .map(|(_, ms)| ms)
     }
 
-    /// Finds the nearest value in a sorted slice within `threshold_ms`, in O(log N) (or O(1) with
+    /// Nearest start-midpoint keyframe timestamp within `threshold_ms`, initializing `hint`.
+    #[inline]
+    pub(crate) fn nearest_keyframe_start_init_hint(
+        &self,
+        target_ms: i64,
+        threshold_ms: i64,
+        hint: &mut usize,
+    ) -> Option<i64> {
+        if threshold_ms < 0 || self.keyframe_start_ms.is_empty() {
+            return None;
+        }
+        let pos = self.keyframe_start_ms.partition_point(|&t| t < target_ms);
+        *hint = pos;
+        Self::pick_nearest_at(
+            &self.keyframe_start_ms,
+            pos,
+            target_ms,
+            threshold_ms.cast_unsigned(),
+        )
+        .map(|(_, ms)| ms)
+    }
+
+    /// Nearest start-midpoint keyframe timestamp within `threshold_ms`, updating `hint`.
+    #[inline]
+    pub(crate) fn nearest_keyframe_start_hinted(
+        &self,
+        target_ms: i64,
+        threshold_ms: i64,
+        hint: &mut usize,
+    ) -> Option<i64> {
+        if threshold_ms < 0 {
+            return None;
+        }
+        Self::nearest_in_sorted_max_d(
+            &self.keyframe_start_ms,
+            target_ms,
+            threshold_ms.cast_unsigned(),
+            Some(hint),
+        )
+        .map(|(_, ms)| ms)
+    }
+
+    /// Nearest end-midpoint keyframe timestamp within `threshold_ms`, updating `hint`.
+    #[inline]
+    pub(crate) fn nearest_keyframe_end_hinted(
+        &self,
+        target_ms: i64,
+        threshold_ms: i64,
+        hint: &mut usize,
+    ) -> Option<i64> {
+        if threshold_ms < 0 {
+            return None;
+        }
+        let kf_ms = if self.keyframe_end_ms.is_empty() {
+            &self.keyframe_start_ms
+        } else {
+            &self.keyframe_end_ms
+        };
+        Self::nearest_in_sorted_max_d(kf_ms, target_ms, threshold_ms.cast_unsigned(), Some(hint))
+            .map(|(_, ms)| ms)
+    }
+
+    /// Finds the nearest value in a sorted slice within `max_d`, in O(log N) (or O(1) with
     /// locality hint) with zero allocs.
     #[inline(always)]
     #[allow(clippy::inline_always)]
-    fn nearest_in_sorted(
+    fn nearest_in_sorted_max_d(
         sorted: &[i64],
         target_ms: i64,
-        threshold_ms: i64,
+        max_d: u64,
         hint: Option<&mut usize>,
     ) -> Option<(u64, i64)> {
-        if sorted.is_empty() || threshold_ms < 0 {
+        let n = sorted.len();
+        if n == 0 {
             return None;
         }
-        let max_d = threshold_ms.cast_unsigned();
-        let pos = match hint {
-            Some(h) => partition_point_hinted(sorted, target_ms, h),
-            None => sorted.partition_point(|&t| t < target_ms),
-        };
+        if let Some(h_ref) = hint {
+            let h = (*h_ref).min(n - 1);
+            let right = sorted[h];
+            if right >= target_ms {
+                if h == 0 {
+                    let dr = right.abs_diff(target_ms);
+                    return if dr <= max_d { Some((dr, right)) } else { None };
+                }
+                let left = sorted[h - 1];
+                if left < target_ms {
+                    // Hot path: hint already brackets `target_ms` (`sorted[h-1] < target <= sorted[h]`).
+                    let dr = right.abs_diff(target_ms);
+                    let dl = target_ms.abs_diff(left);
+                    return if dl < dr {
+                        if dl <= max_d { Some((dl, left)) } else { None }
+                    } else if dr <= max_d {
+                        Some((dr, right))
+                    } else {
+                        None
+                    };
+                }
+            }
+            let pos = partition_point_hinted(sorted, target_ms, h_ref);
+            return Self::pick_nearest_at(sorted, pos, target_ms, max_d);
+        }
+        let pos = sorted.partition_point(|&t| t < target_ms);
+        Self::pick_nearest_at(sorted, pos, target_ms, max_d)
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn pick_nearest_at(
+        sorted: &[i64],
+        pos: usize,
+        target_ms: i64,
+        max_d: u64,
+    ) -> Option<(u64, i64)> {
         let mut best: Option<(u64, i64)> = None;
         if let Some(&right) = sorted.get(pos) {
             let d = right.abs_diff(target_ms);
@@ -409,17 +554,30 @@ impl SnapIndex {
     /// `exclude_line`.
     #[inline(always)]
     #[allow(clippy::inline_always)]
-    fn nearest_line_boundary(
+    fn nearest_line_boundary_max_d(
         &self,
         target_ms: i64,
-        threshold_ms: i64,
+        max_d: u64,
         exclude_line: Option<usize>,
         hint: Option<&mut usize>,
     ) -> Option<(u64, i64)> {
-        if self.line_boundary_ms.is_empty() || threshold_ms < 0 {
+        if self.line_boundary_owner.is_empty() || exclude_line.is_none() {
+            return Self::nearest_in_sorted_max_d(&self.line_boundary_ms, target_ms, max_d, hint);
+        }
+        self.nearest_line_boundary_with_owner(target_ms, max_d, exclude_line, hint)
+    }
+
+    #[cold]
+    fn nearest_line_boundary_with_owner(
+        &self,
+        target_ms: i64,
+        max_d: u64,
+        exclude_line: Option<usize>,
+        hint: Option<&mut usize>,
+    ) -> Option<(u64, i64)> {
+        if self.line_boundary_ms.is_empty() {
             return None;
         }
-        let max_d = threshold_ms.cast_unsigned();
         let pos = match hint {
             Some(h) => partition_point_hinted(&self.line_boundary_ms, target_ms, h),
             None => self.line_boundary_ms.partition_point(|&t| t < target_ms),
@@ -427,7 +585,7 @@ impl SnapIndex {
         let excl = exclude_line
             .and_then(|i| u32::try_from(i).ok())
             .unwrap_or(u32::MAX);
-        let check_owner = !self.line_boundary_owner.is_empty() && excl != u32::MAX;
+        let check_owner = excl != u32::MAX;
         let mut best: Option<(u64, i64)> = None;
 
         // Scan rightward skipping entries owned solely by `exclude_line`.
@@ -504,12 +662,17 @@ impl SnapIndex {
         disable_snap: bool,
         exclude_line: Option<usize>,
     ) -> SnapResult {
-        self.snap_excluding_kind(
+        if disable_snap || threshold_ms <= 0 {
+            return SnapResult {
+                snapped_ms: target_ms,
+                source: None,
+            };
+        }
+        self.snap_excluding_kind_max_d(
             target_ms,
-            threshold_ms,
+            threshold_ms.cast_unsigned(),
             video_pos_ms,
             cfg,
-            disable_snap,
             exclude_line,
             false,
             None,
@@ -520,26 +683,17 @@ impl SnapIndex {
     #[inline(always)]
     #[allow(clippy::inline_always)]
     #[allow(clippy::too_many_arguments)]
-    fn snap_excluding_kind(
+    fn snap_excluding_kind_max_d(
         &self,
         target_ms: i64,
-        threshold_ms: i64,
+        max_d: u64,
         video_pos_ms: Option<i64>,
         cfg: &TimingControllerConfig,
-        disable_snap: bool,
         exclude_line: Option<usize>,
         is_end: bool,
         kf_hint: Option<&mut usize>,
         bound_hint: Option<&mut usize>,
     ) -> SnapResult {
-        if disable_snap || threshold_ms <= 0 {
-            return SnapResult {
-                snapped_ms: target_ms,
-                source: None,
-            };
-        }
-
-        let max_d = threshold_ms.cast_unsigned();
         let mut best_dist = max_d.saturating_add(1);
         let mut best_val = target_ms;
         let mut best_src: Option<SnapSource> = None;
@@ -550,7 +704,7 @@ impl SnapIndex {
             } else {
                 &self.keyframe_start_ms
             };
-            if let Some((d, v)) = Self::nearest_in_sorted(kf_ms, target_ms, threshold_ms, kf_hint)
+            if let Some((d, v)) = Self::nearest_in_sorted_max_d(kf_ms, target_ms, max_d, kf_hint)
                 && d < best_dist
             {
                 best_dist = d;
@@ -581,13 +735,10 @@ impl SnapIndex {
             }
         }
         if cfg.snap_to_lines {
-            let tight_thresh = i64::try_from(best_dist.saturating_sub(1)).unwrap_or(threshold_ms);
-            if let Some((d, v)) = self.nearest_line_boundary(
-                target_ms,
-                tight_thresh.min(threshold_ms),
-                exclude_line,
-                bound_hint,
-            ) && d < best_dist
+            let tight_max_d = best_dist.saturating_sub(1).min(max_d);
+            if let Some((d, v)) =
+                self.nearest_line_boundary_max_d(target_ms, tight_max_d, exclude_line, bound_hint)
+                && d < best_dist
             {
                 best_val = v;
                 best_src = Some(SnapSource::LineBoundary);
@@ -772,6 +923,12 @@ impl DialogueTimingController {
         let upper = self.upper_bound_ms();
         let clamped_ptr = pointer_ms.clamp(0, upper);
         let exclude = Some(self.active_line_index);
+        let can_snap = !disable_snap && snap_threshold_ms > 0;
+        let max_d = if can_snap {
+            snap_threshold_ms.cast_unsigned()
+        } else {
+            0
+        };
 
         let Some(target) = self.active_drag else {
             return SnapResult {
@@ -782,18 +939,24 @@ impl DialogueTimingController {
 
         match target {
             DragTarget::Start => {
-                let video_ms = self.video_marker.map(|v| v.frame_start_ms);
-                let mut snap = snap_index.snap_excluding_kind(
-                    clamped_ptr,
-                    snap_threshold_ms,
-                    video_ms,
-                    &self.config,
-                    disable_snap,
-                    exclude,
-                    false,
-                    Some(&mut self.kf_hint_start),
-                    Some(&mut self.bound_hint_start),
-                );
+                let mut snap = if can_snap {
+                    let video_ms = self.video_marker.map(|v| v.frame_start_ms);
+                    snap_index.snap_excluding_kind_max_d(
+                        clamped_ptr,
+                        max_d,
+                        video_ms,
+                        &self.config,
+                        exclude,
+                        false,
+                        Some(&mut self.kf_hint_start),
+                        Some(&mut self.bound_hint_start),
+                    )
+                } else {
+                    SnapResult {
+                        snapped_ms: clamped_ptr,
+                        source: None,
+                    }
+                };
                 let final_ms = snap.snapped_ms.clamp(0, self.end_ms.max(0));
                 if final_ms != snap.snapped_ms {
                     snap.snapped_ms = final_ms;
@@ -804,18 +967,24 @@ impl DialogueTimingController {
                 snap
             }
             DragTarget::End => {
-                let video_ms = self.video_marker.map(|v| v.frame_end_ms);
-                let mut snap = snap_index.snap_excluding_kind(
-                    clamped_ptr,
-                    snap_threshold_ms,
-                    video_ms,
-                    &self.config,
-                    disable_snap,
-                    exclude,
-                    true,
-                    Some(&mut self.kf_hint_end),
-                    Some(&mut self.bound_hint_end),
-                );
+                let mut snap = if can_snap {
+                    let video_ms = self.video_marker.map(|v| v.frame_end_ms);
+                    snap_index.snap_excluding_kind_max_d(
+                        clamped_ptr,
+                        max_d,
+                        video_ms,
+                        &self.config,
+                        exclude,
+                        true,
+                        Some(&mut self.kf_hint_end),
+                        Some(&mut self.bound_hint_end),
+                    )
+                } else {
+                    SnapResult {
+                        snapped_ms: clamped_ptr,
+                        source: None,
+                    }
+                };
                 let lo = self.start_ms.max(0);
                 let hi = upper.max(lo);
                 let final_ms = snap.snapped_ms.clamp(lo, hi);
@@ -835,41 +1004,65 @@ impl DialogueTimingController {
                     .clamp(0, max_start);
                 let desired_end = desired_start.saturating_add(dur);
 
-                let snap_start = snap_index.snap_excluding_kind(
-                    desired_start,
-                    snap_threshold_ms,
-                    self.video_marker.map(|v| v.frame_start_ms),
-                    &self.config,
-                    disable_snap,
-                    exclude,
-                    false,
-                    Some(&mut self.kf_hint_start),
-                    Some(&mut self.bound_hint_start),
-                );
-                let snap_end = snap_index.snap_excluding_kind(
-                    desired_end,
-                    snap_threshold_ms,
-                    self.video_marker.map(|v| v.frame_end_ms),
-                    &self.config,
-                    disable_snap,
-                    exclude,
-                    true,
-                    Some(&mut self.kf_hint_end),
-                    Some(&mut self.bound_hint_end),
-                );
-
-                let (mut winner, raw_start) = match (snap_start.source, snap_end.source) {
-                    (Some(_), Some(_)) => {
+                let (mut winner, raw_start) = if can_snap {
+                    let snap_start = snap_index.snap_excluding_kind_max_d(
+                        desired_start,
+                        max_d,
+                        self.video_marker.map(|v| v.frame_start_ms),
+                        &self.config,
+                        exclude,
+                        false,
+                        Some(&mut self.kf_hint_start),
+                        Some(&mut self.bound_hint_start),
+                    );
+                    if snap_start.source.is_some() {
                         let d_start = snap_start.snapped_ms.abs_diff(desired_start);
-                        let d_end = snap_end.snapped_ms.abs_diff(desired_end);
-                        if d_end < d_start {
+                        if d_start == 0 {
+                            (snap_start, snap_start.snapped_ms)
+                        } else {
+                            // End edge only beats start edge if strictly closer (`d_end < d_start`).
+                            let end_max_d = (d_start - 1).min(max_d);
+                            let snap_end = snap_index.snap_excluding_kind_max_d(
+                                desired_end,
+                                end_max_d,
+                                self.video_marker.map(|v| v.frame_end_ms),
+                                &self.config,
+                                exclude,
+                                true,
+                                Some(&mut self.kf_hint_end),
+                                Some(&mut self.bound_hint_end),
+                            );
+                            if snap_end.source.is_some() {
+                                (snap_end, snap_end.snapped_ms.saturating_sub(dur))
+                            } else {
+                                (snap_start, snap_start.snapped_ms)
+                            }
+                        }
+                    } else {
+                        let snap_end = snap_index.snap_excluding_kind_max_d(
+                            desired_end,
+                            max_d,
+                            self.video_marker.map(|v| v.frame_end_ms),
+                            &self.config,
+                            exclude,
+                            true,
+                            Some(&mut self.kf_hint_end),
+                            Some(&mut self.bound_hint_end),
+                        );
+                        if snap_end.source.is_some() {
                             (snap_end, snap_end.snapped_ms.saturating_sub(dur))
                         } else {
                             (snap_start, snap_start.snapped_ms)
                         }
                     }
-                    (None, Some(_)) => (snap_end, snap_end.snapped_ms.saturating_sub(dur)),
-                    _ => (snap_start, snap_start.snapped_ms),
+                } else {
+                    (
+                        SnapResult {
+                            snapped_ms: desired_start,
+                            source: None,
+                        },
+                        desired_start,
+                    )
                 };
 
                 let final_start = raw_start.clamp(0, max_start);

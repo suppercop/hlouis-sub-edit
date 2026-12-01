@@ -229,13 +229,16 @@ impl VideoDisplayState {
         let y = (vp_h - draw_h) * 0.5 + self.pan.y;
 
         // Combine all domain checks with bitwise `&` so there is only one predicted-taken branch.
+        // Include `vw`, `vh`, and `self.dpi_scale` in the finiteness check so `dpi_scale = NaN`
+        // (which `f64::max(0.25)` turns into `0.25`) or `video_w = Inf` under a non-Default AR
+        // override always fall back to `video_rect_sanitized`.
         let valid = custom_ok
             & (vw > 0.0)
             & (vh > 0.0)
             & (self.zoom > 0.0)
             & (vp_w >= 0.0)
             & (vp_h >= 0.0)
-            & (draw_w + draw_h + x + y + dpi).is_finite();
+            & (draw_w + draw_h + x + y + vw + vh + self.dpi_scale).is_finite();
         if valid {
             (
                 DisplayRect {
@@ -525,6 +528,25 @@ mod tests {
     }
 
     #[test]
+    fn video_rect_fast_matches_sanitized_for_nan_dpi_and_inf_video_w() {
+        // NaN dpi_scale must fall back to dpi = 1.0, not 0.25 from f64::max.
+        let mut nan_dpi = VideoDisplayState::new(1920.0, 1080.0, 1280.0, 800.0);
+        nan_dpi.dpi_scale = f64::NAN;
+        assert_eq!(nan_dpi.video_rect_fast(), nan_dpi.video_rect_sanitized());
+
+        // Infinite video_w under a non-Default aspect ratio must fall back and sanitize vw to 1.0.
+        let mut inf_vw = VideoDisplayState::new(f64::INFINITY, 1080.0, 1280.0, 800.0);
+        inf_vw.aspect_mode = AspectRatioMode::Widescreen16x9;
+        assert_eq!(inf_vw.video_rect_fast(), inf_vw.video_rect_sanitized());
+        assert!(
+            inf_vw
+                .screen_to_video(Vec2::new(640.0, 400.0))
+                .x
+                .is_finite()
+        );
+    }
+
+    #[test]
     fn screen_video_roundtrip() {
         let mut st = VideoDisplayState::new(1920.0, 1080.0, 1280.0, 800.0);
         st.rotation = Rotation::Deg270;
@@ -555,9 +577,10 @@ mod tests {
         render_dummy_frame_rgba(&dark, 0, &mut dark_buf).expect("render dark");
         assert_eq!(&dark_buf[8 * 4..8 * 4 + 4], &[24, 24, 24, 255]);
 
-        // Reject invalid 8th token, frames == 0, and overflow
+        // Reject invalid 8th token, frames == 0, subnormal fps, and overflow
         assert!(DummyVideoConfig::parse_uri("?dummy:24:10:64:32:0:0:0:bogus").is_err());
         assert!(DummyVideoConfig::parse_uri("?dummy:24:0:64:32:0:0:0:").is_err());
+        assert!(DummyVideoConfig::parse_uri("?dummy:1e-320:10:64:32:0:0:0:").is_err());
         let big = DummyVideoConfig {
             fps: 24.0,
             frames: 1,
@@ -572,5 +595,37 @@ mod tests {
             render_dummy_frame_rgba(&big, 0, &mut []),
             Err(DummyVideoError::DimensionsOverflow)
         );
+    }
+
+    #[test]
+    fn dummy_checkerboard_fast_and_ultrawide_paths_match_reference() {
+        for (w, h) in [(37u32, 19u32), (2050, 19)] {
+            let cfg = DummyVideoConfig {
+                fps: 24.0,
+                frames: 1,
+                width: w,
+                height: h,
+                red: 47,
+                green: 163,
+                blue: 254,
+                checkerboard: true,
+            };
+            let mut got = vec![0u8; cfg.rgba_byte_len()];
+            render_dummy_frame_rgba(&cfg, 0, &mut got).expect("render");
+            let c1 = [got[0], got[1], got[2], got[3]];
+            let c2 = [got[8 * 4], got[8 * 4 + 1], got[8 * 4 + 2], got[8 * 4 + 3]];
+            assert_ne!(c1, c2);
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let want = if ((x / 8) + (y / 8)) % 2 == 0 { c1 } else { c2 };
+                    let off = (y * (w as usize) + x) * 4;
+                    assert_eq!(
+                        &got[off..off + 4],
+                        &want,
+                        "mismatch at ({x},{y}) for {w}x{h}"
+                    );
+                }
+            }
+        }
     }
 }

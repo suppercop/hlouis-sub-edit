@@ -4,8 +4,48 @@ use crate::nfc::to_nfc;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io;
 use std::path::Path;
+
+/// Fast non-cryptographic FxHash-style hasher for read-only dictionary stem lookups.
+#[derive(Default, Clone)]
+struct FastStemHasher(u64);
+
+impl Hasher for FastStemHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        let mut i = 0usize;
+        while i + 8 <= bytes.len() {
+            let chunk = u64::from_le_bytes([
+                bytes[i],
+                bytes[i + 1],
+                bytes[i + 2],
+                bytes[i + 3],
+                bytes[i + 4],
+                bytes[i + 5],
+                bytes[i + 6],
+                bytes[i + 7],
+            ]);
+            h = (h.rotate_left(5) ^ chunk).wrapping_mul(K);
+            i += 8;
+        }
+        while i < bytes.len() {
+            h = (h.rotate_left(5) ^ u64::from(bytes[i])).wrapping_mul(K);
+            i += 1;
+        }
+        self.0 = h;
+    }
+}
+
+type FastStemMap = HashMap<String, String, BuildHasherDefault<FastStemHasher>>;
 
 #[derive(Debug, Clone)]
 enum CondAtom {
@@ -26,7 +66,7 @@ struct AffixRule {
 /// Pure-Rust Hunspell dictionary loaded from `.aff` and `.dic` files or embedded strings.
 #[derive(Debug, Clone)]
 pub struct HunspellDict {
-    stems: HashMap<String, String>,
+    stems: FastStemMap,
     prefixes: Vec<AffixRule>,
     suffixes: Vec<AffixRule>,
     /// Indices into `suffixes` grouped by the last byte of `rule.add` for O(1) dispatch.
@@ -38,6 +78,7 @@ pub struct HunspellDict {
     /// Indices into `prefixes` whose `rule.add` is empty.
     empty_add_prefixes: Vec<usize>,
     iconv: Vec<(String, String)>,
+    iconv_all_non_ascii: bool,
     rep: Vec<(String, String)>,
     try_chars: Vec<char>,
     nosuggest_flag: Option<char>,
@@ -169,12 +210,19 @@ impl HunspellDict {
             }
         }
 
-        let mut lines = dic.lines();
-        let cap = lines
-            .next()
-            .and_then(|l| l.trim().parse::<usize>().ok())
-            .unwrap_or(1024);
-        let mut stems = HashMap::with_capacity(cap);
+        let mut lines = dic.lines().peekable();
+        let cap = if let Some(&first) = lines.peek()
+            && let Ok(n) = first.trim().parse::<usize>()
+        {
+            lines.next();
+            n
+        } else {
+            1024
+        };
+        let mut stems = FastStemMap::with_capacity_and_hasher(
+            cap,
+            BuildHasherDefault::<FastStemHasher>::default(),
+        );
         for raw_line in lines {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -201,6 +249,8 @@ impl HunspellDict {
                 .or_insert_with(|| flags.to_owned());
         }
 
+        let iconv_all_non_ascii = iconv.iter().all(|(from, _)| !from.is_ascii());
+
         Self {
             stems,
             prefixes,
@@ -210,6 +260,7 @@ impl HunspellDict {
             prefixes_by_first_byte,
             empty_add_prefixes,
             iconv,
+            iconv_all_non_ascii,
             rep,
             try_chars,
             nosuggest_flag,
@@ -235,12 +286,19 @@ impl HunspellDict {
 
     /// Normalizes `word` to NFC and applies `ICONV` rules with zero allocations on the common
     /// already-normalized path.
+    #[inline]
     fn normalize<'a>(&self, word: &'a str) -> Cow<'a, str> {
+        if word.is_ascii() && self.iconv_all_non_ascii {
+            return Cow::Borrowed(word);
+        }
         let mut s = to_nfc(word);
         if self.iconv.is_empty() {
             return s;
         }
         let is_ascii = s.is_ascii();
+        if is_ascii && self.iconv_all_non_ascii {
+            return s;
+        }
         for (from, to) in &self.iconv {
             if is_ascii && !from.is_ascii() {
                 continue;
@@ -262,6 +320,33 @@ impl HunspellDict {
         let norm = self.normalize(word);
         if self.check_exact_case(&norm) {
             return true;
+        }
+        if norm.is_ascii() {
+            let bytes = norm.as_bytes();
+            if !bytes.iter().any(u8::is_ascii_uppercase) {
+                return false;
+            }
+            if bytes.len() <= 64 {
+                let mut buf = [0u8; 64];
+                let n = bytes.len();
+                buf[..n].copy_from_slice(bytes);
+                buf[..n].make_ascii_lowercase();
+                if let Ok(lower) = std::str::from_utf8(&buf[..n])
+                    && self.check_exact_case(lower)
+                {
+                    return true;
+                }
+                if is_all_upper_ascii(bytes) && n > 1 {
+                    buf[0] = buf[0].to_ascii_uppercase();
+                    if let Ok(titled) = std::str::from_utf8(&buf[..n])
+                        && titled != norm.as_ref()
+                        && self.check_exact_case(titled)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
         }
         let has_upper = norm.chars().any(char::is_uppercase);
         if !has_upper {
@@ -303,23 +388,15 @@ impl HunspellDict {
         if self.suffixes.is_empty() && self.prefixes.is_empty() {
             return false;
         }
-        let mut stem_buf = String::with_capacity(word.len() + 8);
+        let mut stem_buf = String::new();
         let mut base_buf = String::new();
 
         if let Some(&last_b) = word.as_bytes().last() {
             let bucket = &self.suffixes_by_last_byte[usize::from(last_b)];
             for &idx in bucket.iter().chain(self.empty_add_suffixes.iter()) {
                 let sfx = &self.suffixes[idx];
-                if strip_suffix_rule_into(word, sfx, &mut stem_buf) {
-                    if self.is_valid_stem(&stem_buf, Some(sfx.flag)) {
-                        return true;
-                    }
-                    if sfx.cross_product
-                        && !self.prefixes.is_empty()
-                        && self.check_cross_prefixes(&stem_buf, sfx.flag, &mut base_buf)
-                    {
-                        return true;
-                    }
+                if self.check_suffix_rule(word, sfx, &mut stem_buf, &mut base_buf) {
+                    return true;
                 }
             }
         }
@@ -327,14 +404,58 @@ impl HunspellDict {
             let bucket = &self.prefixes_by_first_byte[usize::from(first_b)];
             for &idx in bucket.iter().chain(self.empty_add_prefixes.iter()) {
                 let pfx = &self.prefixes[idx];
-                if strip_prefix_rule_into(word, pfx, &mut stem_buf)
-                    && self.is_valid_stem(&stem_buf, Some(pfx.flag))
-                {
+                if self.check_prefix_rule(word, pfx, &mut stem_buf) {
                     return true;
                 }
             }
         }
         false
+    }
+
+    #[inline]
+    fn check_suffix_rule(
+        &self,
+        word: &str,
+        sfx: &AffixRule,
+        stem_buf: &mut String,
+        base_buf: &mut String,
+    ) -> bool {
+        let Some(base) = word.strip_suffix(sfx.add.as_str()) else {
+            return false;
+        };
+        let stem: &str = if sfx.strip.is_empty() {
+            base
+        } else {
+            stem_buf.clear();
+            stem_buf.push_str(base);
+            stem_buf.push_str(&sfx.strip);
+            stem_buf.as_str()
+        };
+        if !matches_suffix_cond(stem, &sfx.cond) {
+            return false;
+        }
+        if self.is_valid_stem(stem, Some(sfx.flag)) {
+            return true;
+        }
+        sfx.cross_product
+            && !self.prefixes.is_empty()
+            && self.check_cross_prefixes(stem, sfx.flag, base_buf)
+    }
+
+    #[inline]
+    fn check_prefix_rule(&self, word: &str, pfx: &AffixRule, stem_buf: &mut String) -> bool {
+        let Some(base) = word.strip_prefix(pfx.add.as_str()) else {
+            return false;
+        };
+        let stem: &str = if pfx.strip.is_empty() {
+            base
+        } else {
+            stem_buf.clear();
+            stem_buf.push_str(&pfx.strip);
+            stem_buf.push_str(base);
+            stem_buf.as_str()
+        };
+        matches_prefix_cond(stem, &pfx.cond) && self.is_valid_stem(stem, Some(pfx.flag))
     }
 
     fn check_cross_prefixes(&self, stem: &str, sfx_flag: char, base_buf: &mut String) -> bool {
@@ -347,8 +468,19 @@ impl HunspellDict {
             if !pfx.cross_product {
                 continue;
             }
-            if strip_prefix_rule_into(stem, pfx, base_buf)
-                && let Some(flags) = self.stems.get(base_buf.as_str())
+            let Some(base) = stem.strip_prefix(pfx.add.as_str()) else {
+                continue;
+            };
+            let cand: &str = if pfx.strip.is_empty() {
+                base
+            } else {
+                base_buf.clear();
+                base_buf.push_str(&pfx.strip);
+                base_buf.push_str(base);
+                base_buf.as_str()
+            };
+            if matches_prefix_cond(cand, &pfx.cond)
+                && let Some(flags) = self.stems.get(cand)
                 && self
                     .onlyincompound_flag
                     .is_none_or(|oic| !flags.contains(oic))
@@ -501,10 +633,20 @@ impl HunspellDict {
             let mut sc: Vec<char> = Vec::with_capacity(32);
             let mut prev: Vec<usize> = Vec::with_capacity(32);
             let mut curr: Vec<usize> = Vec::with_capacity(32);
+            let min_bytes = target_len.saturating_sub(2);
+            let max_bytes = target_len.saturating_add(2).saturating_mul(4);
             for stem in self.stems.keys() {
                 if let Some(f) = first
                     && !stem.starts_with(f)
                 {
+                    continue;
+                }
+                let blen = stem.len();
+                if stem.is_ascii() {
+                    if blen.abs_diff(target_len) > 2 {
+                        continue;
+                    }
+                } else if blen < min_bytes || blen > max_bytes {
                     continue;
                 }
                 sc.clear();
@@ -512,8 +654,7 @@ impl HunspellDict {
                 if sc.len().abs_diff(target_len) > 2 {
                     continue;
                 }
-                let d = levenshtein_reuse(&chars, &sc, &mut prev, &mut curr);
-                if d <= 2 {
+                if let Some(d) = levenshtein_reuse_max2(&chars, &sc, &mut prev, &mut curr) {
                     scored.push((d, stem.as_str()));
                 }
             }
@@ -615,25 +756,17 @@ fn matches_prefix_cond(stem: &str, cond: &[CondAtom]) -> bool {
 }
 
 #[inline]
-fn strip_suffix_rule_into(word: &str, rule: &AffixRule, out: &mut String) -> bool {
-    let Some(base) = word.strip_suffix(rule.add.as_str()) else {
-        return false;
-    };
-    out.clear();
-    out.push_str(base);
-    out.push_str(&rule.strip);
-    matches_suffix_cond(out, &rule.cond)
-}
-
-#[inline]
-fn strip_prefix_rule_into(word: &str, rule: &AffixRule, out: &mut String) -> bool {
-    let Some(base) = word.strip_prefix(rule.add.as_str()) else {
-        return false;
-    };
-    out.clear();
-    out.push_str(&rule.strip);
-    out.push_str(base);
-    matches_prefix_cond(out, &rule.cond)
+fn is_all_upper_ascii(bytes: &[u8]) -> bool {
+    let mut has_alpha = false;
+    for &b in bytes {
+        if b.is_ascii_alphabetic() {
+            has_alpha = true;
+            if !b.is_ascii_uppercase() {
+                return false;
+            }
+        }
+    }
+    has_alpha
 }
 
 fn is_all_upper(s: &str) -> bool {
@@ -669,23 +802,33 @@ fn to_title_case(s: &str) -> String {
     out
 }
 
-fn levenshtein_reuse(
+/// Levenshtein edit distance with early exit when the distance strictly exceeds 2.
+fn levenshtein_reuse_max2(
     a: &[char],
     b: &[char],
     prev: &mut Vec<usize>,
     curr: &mut Vec<usize>,
-) -> usize {
+) -> Option<usize> {
     let blen = b.len();
     prev.clear();
     prev.extend(0..=blen);
     curr.resize(blen + 1, 0);
     for (i, &ca) in a.iter().enumerate() {
         curr[0] = i + 1;
+        let mut row_min = curr[0];
         for (j, &cb) in b.iter().enumerate() {
             let cost = usize::from(ca != cb);
-            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+            let v = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+            curr[j + 1] = v;
+            if v < row_min {
+                row_min = v;
+            }
+        }
+        if row_min > 2 {
+            return None;
         }
         std::mem::swap(prev, curr);
     }
-    prev[blen]
+    let d = prev[blen];
+    (d <= 2).then_some(d)
 }

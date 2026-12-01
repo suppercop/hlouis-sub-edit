@@ -33,7 +33,7 @@ pub fn process_cpu_time() -> Option<Duration> {
     if ok == 0 {
         return None;
     }
-    let total_100ns = filetime_100ns(kernel) + filetime_100ns(user);
+    let total_100ns = filetime_100ns(kernel).saturating_add(filetime_100ns(user));
     Some(Duration::from_nanos(total_100ns.saturating_mul(100)))
 }
 
@@ -67,5 +67,5 @@ pub fn cycles_per_second(spin: Duration) -> Option<f64> {
     }
     let c1 = thread_cpu_cycles()?;
     let secs = t0.elapsed().as_secs_f64();
-    (secs > 0.0).then(|| (c1 - c0) as f64 / secs)
+    (secs > 0.0).then(|| c1.saturating_sub(c0) as f64 / secs)
 }

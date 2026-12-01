@@ -2,6 +2,7 @@
 
 use commands::{CommandRegistry, HotkeyContext, KeyChord};
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -9,13 +10,19 @@ struct CountingAlloc;
 
 static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+}
+
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        if COUNTING.try_with(Cell::get).unwrap_or(false) {
+            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
         unsafe { System.alloc(layout) }
     }
 
@@ -34,6 +41,7 @@ fn hot_path_hotkey_lookup_and_get_zero_alloc() {
     let space = KeyChord::from_parts(0, "Space").unwrap();
 
     let before = allocs();
+    COUNTING.with(|c| c.set(true));
     for _ in 0..1000 {
         assert_eq!(
             reg.lookup(HotkeyContext::SubtitleGrid, ctrl_s),
@@ -42,6 +50,7 @@ fn hot_path_hotkey_lookup_and_get_zero_alloc() {
         assert_eq!(reg.lookup(HotkeyContext::Video, space), Some("video/play"));
         assert!(reg.get("time/snap/scene").is_some());
     }
+    COUNTING.with(|c| c.set(false));
     let after = allocs();
     assert_eq!(
         after - before,

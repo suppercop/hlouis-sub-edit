@@ -289,6 +289,24 @@ mod tests {
     }
 
     #[test]
+    fn tr_plain_fast_path_matches_fluent_bundle_for_all_plain_keys() {
+        let mut i18n = I18n::new(Locale::En).expect("init i18n");
+        for (&key, &plain) in &i18n.en_plain {
+            let formatted = format_from_bundle(&i18n.en_bundle, key, None)
+                .unwrap_or_else(|| panic!("missing EN bundle key `{key}`"));
+            assert_eq!(plain, formatted, "EN tr_plain mismatch for `{key}`");
+            assert_eq!(i18n.tr_plain(key), Some(plain));
+        }
+        i18n.set_locale(Locale::Vi);
+        for (&key, &plain) in &i18n.vi_plain {
+            let formatted = format_from_bundle(&i18n.vi_bundle, key, None)
+                .unwrap_or_else(|| panic!("missing VI bundle key `{key}`"));
+            assert_eq!(plain, formatted, "VI tr_plain mismatch for `{key}`");
+            assert_eq!(i18n.tr_plain(key), Some(plain));
+        }
+    }
+
+    #[test]
     fn runtime_switch_and_args_formatting() {
         let mut i18n = I18n::new(Locale::En).expect("init i18n");
         assert_eq!(i18n.tr("theme-light"), "Light");

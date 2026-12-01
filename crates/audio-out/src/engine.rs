@@ -65,6 +65,9 @@ pub(crate) struct Shared {
     clk_src_pos_bits: AtomicU64,
     clk_buf_src_bits: AtomicU64,
     clk_speed_bits: AtomicU64,
+    clk_prev_speed_bits: AtomicU64,
+    clk_speed_change_audible_ns: AtomicU64,
+    clk_speed_change_src_bits: AtomicU64,
     clk_stretcher_latency: AtomicU64,
     clk_cb_ns: AtomicU64,
     clk_latency_ns: AtomicU64,
@@ -96,6 +99,14 @@ pub(crate) struct ClockSnapshot {
     pub buffer_src_frames: f64,
     /// Active playback speed during the latest callback (`0.5..=2.0`).
     pub speed: f64,
+    /// Playback speed in effect before the most recent live speed change (used while earlier
+    /// buffers rendered at the old speed are still draining from the WASAPI device buffer).
+    pub prev_speed: f64,
+    /// Monotonic time (`ns` since [`Shared::base`]) at which the first frame rendered at `speed`
+    /// becomes audible (`0` when no live speed transition is draining).
+    pub speed_change_audible_ns: u64,
+    /// Fractional source frame at the live speed-change boundary.
+    pub speed_change_src_pos: f64,
     /// Algorithmic stretcher latency in device frames (`0` at `1.0x` exact bypass).
     pub stretcher_latency_frames: u64,
     /// Time of the latest callback (ns since [`Shared::base`]).
@@ -132,6 +143,9 @@ impl Shared {
             clk_src_pos_bits: AtomicU64::new(0.0f64.to_bits()),
             clk_buf_src_bits: AtomicU64::new(0.0f64.to_bits()),
             clk_speed_bits: AtomicU64::new(DEFAULT_PLAYBACK_SPEED.to_bits()),
+            clk_prev_speed_bits: AtomicU64::new(DEFAULT_PLAYBACK_SPEED.to_bits()),
+            clk_speed_change_audible_ns: AtomicU64::new(0),
+            clk_speed_change_src_bits: AtomicU64::new(0.0f64.to_bits()),
             clk_stretcher_latency: AtomicU64::new(0),
             clk_cb_ns: AtomicU64::new(0),
             clk_latency_ns: AtomicU64::new(0),
@@ -186,8 +200,12 @@ impl Shared {
             .cmd_write_lock
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let v = self.cmd_version.load(Ordering::Relaxed);
+        self.cmd_version.store(v.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
         let start = self.cmd_start.load(Ordering::Relaxed);
-        self.cmd_end.store(end.max(start), Ordering::Release);
+        self.cmd_end.store(end.max(start), Ordering::Relaxed);
+        self.cmd_version.store(v.wrapping_add(2), Ordering::Release);
     }
 
     pub(crate) fn set_volume(&self, volume: f32) {
@@ -318,6 +336,12 @@ impl Shared {
             .store(s.buffer_src_frames.to_bits(), Ordering::Relaxed);
         self.clk_speed_bits
             .store(s.speed.to_bits(), Ordering::Relaxed);
+        self.clk_prev_speed_bits
+            .store(s.prev_speed.to_bits(), Ordering::Relaxed);
+        self.clk_speed_change_audible_ns
+            .store(s.speed_change_audible_ns, Ordering::Relaxed);
+        self.clk_speed_change_src_bits
+            .store(s.speed_change_src_pos.to_bits(), Ordering::Relaxed);
         self.clk_stretcher_latency
             .store(s.stretcher_latency_frames, Ordering::Relaxed);
         self.clk_cb_ns.store(s.cb_ns, Ordering::Relaxed);
@@ -343,6 +367,11 @@ impl Shared {
                 src_pos_at_cb: f64::from_bits(self.clk_src_pos_bits.load(Ordering::Relaxed)),
                 buffer_src_frames: f64::from_bits(self.clk_buf_src_bits.load(Ordering::Relaxed)),
                 speed: f64::from_bits(self.clk_speed_bits.load(Ordering::Relaxed)),
+                prev_speed: f64::from_bits(self.clk_prev_speed_bits.load(Ordering::Relaxed)),
+                speed_change_audible_ns: self.clk_speed_change_audible_ns.load(Ordering::Relaxed),
+                speed_change_src_pos: f64::from_bits(
+                    self.clk_speed_change_src_bits.load(Ordering::Relaxed),
+                ),
                 stretcher_latency_frames: self.clk_stretcher_latency.load(Ordering::Relaxed),
                 cb_ns: self.clk_cb_ns.load(Ordering::Relaxed),
                 latency_ns: self.clk_latency_ns.load(Ordering::Relaxed),
@@ -367,17 +396,28 @@ impl Shared {
 ///
 /// The first frame of the latest buffer becomes audible at `cb_ns + latency_ns`; frames emitted
 /// earlier are still draining from the device buffer until then. Accounts for active playback
-/// speed so variable-speed playback stays locked to the video timeline.
+/// speed (and in-flight live speed transitions draining through the device latency buffer) so
+/// variable-speed playback stays monotonic and locked to the video timeline.
 #[must_use]
 pub(crate) fn position_at(s: &ClockSnapshot, now_ns: u64, src_rate: u32, _dev_rate: u32) -> f64 {
-    let elapsed_s = now_ns.saturating_sub(s.cb_ns) as f64 * 1e-9;
-    let latency_s = s.latency_ns as f64 * 1e-9;
     let speed = if s.speed.is_finite() && s.speed > 0.0 {
         s.speed
     } else {
         DEFAULT_PLAYBACK_SPEED
     };
-    let pos = s.src_pos_at_cb + (elapsed_s - latency_s) * f64::from(src_rate) * speed;
+    let pos = if s.speed_change_audible_ns > 0 && now_ns < s.speed_change_audible_ns {
+        let prev_speed = if s.prev_speed.is_finite() && s.prev_speed > 0.0 {
+            s.prev_speed
+        } else {
+            speed
+        };
+        let until_change_s = (s.speed_change_audible_ns - now_ns) as f64 * 1e-9;
+        s.speed_change_src_pos - until_change_s * f64::from(src_rate) * prev_speed
+    } else {
+        let elapsed_s = now_ns.saturating_sub(s.cb_ns) as f64 * 1e-9;
+        let latency_s = s.latency_ns as f64 * 1e-9;
+        s.src_pos_at_cb + (elapsed_s - latency_s) * f64::from(src_rate) * speed
+    };
     let upper = (s.src_pos_at_cb + s.buffer_src_frames).min(s.end as f64);
     pos.clamp(s.start as f64, upper.max(s.start as f64))
 }
@@ -411,6 +451,9 @@ pub(crate) struct Engine {
     stretcher: WsolaTimeStretcher,
     stretch_active: bool,
     active_speed: f64,
+    prev_speed: f64,
+    speed_change_audible_ns: u64,
+    speed_change_src_pos: f64,
     eq: GraphicEq,
     eq_version: u64,
     eq_pending_disable: bool,
@@ -483,6 +526,9 @@ impl Engine {
             stretcher,
             stretch_active: false,
             active_speed: DEFAULT_PLAYBACK_SPEED,
+            prev_speed: DEFAULT_PLAYBACK_SPEED,
+            speed_change_audible_ns: 0,
+            speed_change_src_pos: 0.0,
             eq,
             eq_version: 0,
             eq_pending_disable: false,
@@ -517,6 +563,15 @@ impl Engine {
         self.dev_rate
     }
 
+    fn finish_pending_eq_disable(&mut self) {
+        if self.eq_pending_disable {
+            self.eq.set_all_gains_db([0.0; BAND_COUNT]);
+            self.eq.snap_smoothing();
+            self.eq.set_enabled(false);
+            self.eq_pending_disable = false;
+        }
+    }
+
     fn restart(&mut self, start: u64, end: u64, speed: f64) {
         self.total_frames = self.total_frames.max(self.source.total_frames());
         let end = end.min(self.total_frames);
@@ -524,6 +579,9 @@ impl Engine {
         self.end = end;
         self.cursor = self.start;
         self.active_speed = speed;
+        self.prev_speed = speed;
+        self.speed_change_audible_ns = 0;
+        self.speed_change_src_pos = self.start as f64;
         self.stretch_active = speed.to_bits() != DEFAULT_PLAYBACK_SPEED.to_bits();
         self.target =
             device_frames_for_speed(self.end - self.start, self.src_rate, self.dev_rate, speed);
@@ -537,6 +595,7 @@ impl Engine {
         self.crossfade_len = 0;
         self.stretcher.reset();
         self.stretcher.set_speed(speed);
+        self.finish_pending_eq_disable();
         self.eq.reset_states();
         if let Some(rs) = self.resampler.as_mut() {
             rs.reset();
@@ -564,9 +623,17 @@ impl Engine {
                     self.eq.set_all_gains_db(params.bands_db);
                 }
             } else if self.eq.is_enabled() {
-                // Click-free disable: ramp smoothly to flat unity, then bypass once settled.
-                self.eq.set_all_gains_db([0.0; BAND_COUNT]);
-                self.eq_pending_disable = true;
+                if self.playing {
+                    // Click-free disable: ramp smoothly to flat unity, then bypass once settled.
+                    self.eq.set_all_gains_db([0.0; BAND_COUNT]);
+                    self.eq_pending_disable = true;
+                } else {
+                    // Stopped: bypass immediately so the next `play()` starts bit-identical.
+                    self.eq.set_all_gains_db([0.0; BAND_COUNT]);
+                    self.eq.snap_smoothing();
+                    self.eq.set_enabled(false);
+                    self.eq_pending_disable = false;
+                }
             }
         }
         if self.eq_pending_disable && self.eq.is_bit_identical_bypass() {
@@ -575,19 +642,32 @@ impl Engine {
         }
     }
 
-    fn apply_speed_change(&mut self, new_speed: f64) {
+    fn apply_speed_change(&mut self, new_speed: f64, cb_ns: u64, latency_ns: u64) {
         if new_speed.to_bits() == self.active_speed.to_bits() {
             return;
         }
+        let old_speed = self.active_speed;
         let was_stretched = self.stretch_active;
         let now_stretched = new_speed.to_bits() != DEFAULT_PLAYBACK_SPEED.to_bits();
         self.active_speed = new_speed;
 
         if !self.playing {
+            self.prev_speed = new_speed;
+            self.speed_change_audible_ns = 0;
             self.stretch_active = now_stretched;
             self.stretcher.reset();
             self.stretcher.set_speed(new_speed);
             return;
+        }
+
+        if latency_ns > 0 {
+            self.prev_speed = old_speed;
+            self.speed_change_audible_ns = cb_ns.saturating_add(latency_ns);
+            self.speed_change_src_pos = self.src_emitted;
+        } else {
+            self.prev_speed = new_speed;
+            self.speed_change_audible_ns = 0;
+            self.speed_change_src_pos = self.src_emitted;
         }
 
         // Recompute remaining device frames from current source position at the new speed.
@@ -616,8 +696,9 @@ impl Engine {
                 self.fifo_len = 0;
             }
         } else if was_stretched && !now_stretched {
-            // non-1.0x -> 1.0x: capture a short tail from stretcher at 1.0x for a click-free
-            // crossfade back into zero-latency 1.0x bypass.
+            // non-1.0x -> 1.0x: capture a full CROSSFADE_FRAMES tail from the stretcher before
+            // resetting so the transition back to zero-latency 1.0x bypass is always click-free
+            // (even when `fifo_len == 0` at 48 kHz / 480-frame WASAPI callbacks).
             self.stretcher.set_speed(DEFAULT_PLAYBACK_SPEED);
             let ch = self.src_ch;
             let mut captured = 0usize;
@@ -627,12 +708,27 @@ impl Engine {
                     .copy_from_slice(&self.fifo[self.fifo_pos * ch..(self.fifo_pos + take) * ch]);
                 captured = take;
             }
-            if captured < CROSSFADE_FRAMES {
+            for _ in 0..MAX_STRETCH_REFILL_ITERS {
+                if captured >= CROSSFADE_FRAMES {
+                    break;
+                }
+                if self.rs_len == 0 && !self.produce_unscaled_to_rs_out() {
+                    break;
+                }
+                let input_slice = &self.rs_out[self.rs_pos * ch..(self.rs_pos + self.rs_len) * ch];
                 let outcome = self.stretcher.process(
-                    &[],
+                    input_slice,
                     &mut self.crossfade_tail[captured * ch..CROSSFADE_FRAMES * ch],
                 );
+                self.rs_pos += outcome.input_frames_consumed;
+                self.rs_len -= outcome.input_frames_consumed;
+                if self.rs_len == 0 {
+                    self.rs_pos = 0;
+                }
                 captured += outcome.output_frames_written;
+                if outcome.output_frames_written == 0 && outcome.input_frames_consumed == 0 {
+                    break;
+                }
             }
             self.crossfade_pos = 0;
             self.crossfade_len = captured;
@@ -660,7 +756,7 @@ impl Engine {
         }
     }
 
-    fn apply_commands(&mut self, shared: &Shared) {
+    fn apply_commands(&mut self, shared: &Shared, cb_ns: u64, latency_ns: u64) {
         let target_speed = shared.playback_speed();
         if let Some((seq, start, end, play)) = shared.try_read_command() {
             if seq != self.applied_seq {
@@ -669,7 +765,9 @@ impl Engine {
                     self.restart(start, end, target_speed);
                 } else {
                     self.playing = false;
+                    self.speed_change_audible_ns = 0;
                     self.stretcher.reset();
+                    self.finish_pending_eq_disable();
                     self.eq.reset_states();
                     self.crossfade_pos = 0;
                     self.crossfade_len = 0;
@@ -688,7 +786,7 @@ impl Engine {
                 }
             }
         }
-        self.apply_speed_change(target_speed);
+        self.apply_speed_change(target_speed, cb_ns, latency_ns);
         self.apply_eq_params(shared);
     }
 
@@ -897,7 +995,7 @@ impl Engine {
 
     /// Renders one interleaved device buffer and publishes the clock for it.
     pub(crate) fn render(&mut self, shared: &Shared, out: &mut [f32], cb_ns: u64, latency_ns: u64) {
-        self.apply_commands(shared);
+        self.apply_commands(shared, cb_ns, latency_ns);
         let frames = out.len() / self.dev_ch;
         let emitted_before = self.emitted;
         let src_pos_before = self.src_emitted;
@@ -962,6 +1060,9 @@ impl Engine {
             src_pos_at_cb: src_pos_before,
             buffer_src_frames: self.src_emitted - src_pos_before,
             speed: self.active_speed,
+            prev_speed: self.prev_speed,
+            speed_change_audible_ns: self.speed_change_audible_ns,
+            speed_change_src_pos: self.speed_change_src_pos,
             stretcher_latency_frames,
             cb_ns,
             latency_ns,
@@ -982,9 +1083,9 @@ fn blend_crossfade(
 ) {
     let rem = *len - *pos;
     let blend = n.min(rem);
-    let total = (*len).max(1) as f32;
+    let denom = (*len + 1) as f32;
     for f in 0..blend {
-        let alpha = (*pos + f + 1) as f32 / total;
+        let alpha = (*pos + f + 1) as f32 / denom;
         let inv = 1.0 - alpha;
         let tail_off = (*pos + f) * ch;
         let dst_off = f * ch;
@@ -1212,6 +1313,9 @@ mod tests {
             src_pos_at_cb: 58_000.0,
             buffer_src_frames: 480.0,
             speed: 1.0,
+            prev_speed: 1.0,
+            speed_change_audible_ns: 0,
+            speed_change_src_pos: 0.0,
             stretcher_latency_frames: 0,
             cb_ns: 1_000_000_000,
             latency_ns: 20_000_000,
