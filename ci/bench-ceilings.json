@@ -3,28 +3,73 @@
     "calibration_rule": "CI ceiling on windows-latest = max_of_3_runs * 1.3 (or * 2.0 when max_of_3_runs < 1000 ns); max (not median) because runner spread between runs is the noise we must cover",
     "owner_rule": "Initial owner-PC ceilings from AGENTS.md; ratchet down to new measured + 15% after quiet wins; applied by compare-benches.ps1 -Strict",
     "calibrated_on_ci": true,
-    "calibration_run_id": 46046446814,
+    "calibration_run_id": 46612976295,
     "calibration_runs": 3
   },
   "benchmarks": {
     "aegisub_config_parse_and_map_both": {
-      "ci_median_ns": 33371.83,
-      "ci_max_ns": 47390,
+      "ci_median_ns": 18645.54,
+      "ci_max_ns": 26703,
       "owner_max_ns": 50000
     },
+    "aegisub_config_parse_config_only": {
+      "ci_median_ns": 6910.53,
+      "ci_max_ns": 10142,
+      "owner_max_ns": null
+    },
+    "aegisub_config_parse_hotkey_only": {
+      "ci_median_ns": 10617.31,
+      "ci_max_ns": 14453,
+      "owner_max_ns": null
+    },
+    "aegisub_config_parse_rgba_color": {
+      "ci_median_ns": 92.75,
+      "ci_max_ns": 190,
+      "owner_max_ns": null
+    },
+    "align_to_video_1080p_300x200_euclidean": {
+      "ci_median_ns": 161537.63,
+      "ci_max_ns": 245328,
+      "owner_max_ns": null
+    },
+    "align_to_video_1080p_300x200_manhattan": {
+      "ci_median_ns": 162895.58,
+      "ci_max_ns": 223031,
+      "owner_max_ns": null
+    },
     "align_to_video_1080p_300x200_region": {
-      "ci_median_ns": 526351.93,
-      "ci_max_ns": 730032,
+      "ci_median_ns": 128134.31,
+      "ci_max_ns": 181964,
       "owner_max_ns": 700000
     },
+    "align_to_video_1080p_full_frame": {
+      "ci_median_ns": 4250675,
+      "ci_max_ns": 5975445,
+      "owner_max_ns": null
+    },
+    "align_to_video_512_concave_comb": {
+      "ci_median_ns": 1232862.01,
+      "ci_max_ns": 1656304,
+      "owner_max_ns": null
+    },
+    "align_to_video_build_edit_command": {
+      "ci_median_ns": 619.82,
+      "ci_max_ns": 1436,
+      "owner_max_ns": null
+    },
     "app_hot_paths/grid_200k_generate": {
-      "ci_median_ns": 78735675,
-      "ci_max_ns": 107131570,
+      "ci_median_ns": 44455400,
+      "ci_max_ns": 58927798,
       "owner_max_ns": null
     },
     "app_hot_paths/grid_200k_scroll_frame": {
-      "ci_median_ns": 132179.54,
-      "ci_max_ns": 209235,
+      "ci_median_ns": 106610.35,
+      "ci_max_ns": 167439,
+      "owner_max_ns": null
+    },
+    "app_hot_paths/grid_200k_scroll_frame_uncached": {
+      "ci_median_ns": 346516.83,
+      "ci_max_ns": 485052,
       "owner_max_ns": null
     },
     "app_hot_paths/grid_200k_select_all": {
@@ -33,88 +78,248 @@
       "owner_max_ns": null
     },
     "app_hot_paths/syntax_layout_job": {
-      "ci_median_ns": 4406.28,
-      "ci_max_ns": 6048,
+      "ci_median_ns": 1238.41,
+      "ci_max_ns": 1713,
+      "owner_max_ns": null
+    },
+    "app_hot_paths/syntax_tokenize_into": {
+      "ci_median_ns": 460.92,
+      "ci_max_ns": 941,
+      "owner_max_ns": null
+    },
+    "app_services_crash_report_tail_50": {
+      "ci_median_ns": 4608,
+      "ci_max_ns": 6344,
       "owner_max_ns": null
     },
     "app_services_filter_100k_entries": {
-      "ci_median_ns": 356726,
-      "ci_max_ns": 478057,
+      "ci_median_ns": 73697.19,
+      "ci_max_ns": 117981,
       "owner_max_ns": null
     },
     "app_services_log_append_steady_state": {
-      "ci_median_ns": 9.02,
-      "ci_max_ns": 19,
+      "ci_median_ns": 4.95,
+      "ci_max_ns": 13,
+      "owner_max_ns": null
+    },
+    "app_services_semver_parse_and_cmp": {
+      "ci_median_ns": 197.67,
+      "ci_max_ns": 428,
+      "owner_max_ns": null
+    },
+    "atomic_save_with_fsync_4kb": {
+      "ci_median_ns": 5221610,
+      "ci_max_ns": 7268994,
+      "owner_max_ns": null
+    },
+    "audio_cache_cross_block_100ms_read": {
+      "ci_median_ns": 314.93,
+      "ci_max_ns": 669,
+      "owner_max_ns": null
+    },
+    "audio_cache_disk_spill_reload_16kb": {
+      "ci_median_ns": 2554.9,
+      "ci_max_ns": 3389,
       "owner_max_ns": null
     },
     "audio_cache_fill/fill_16mb_from_memory": {
-      "ci_median_ns": 810313.19,
-      "ci_max_ns": 1796993,
+      "ci_median_ns": 520748.62,
+      "ci_max_ns": 974732,
+      "owner_max_ns": null
+    },
+    "audio_cache_fill/fill_long_file_evicting": {
+      "ci_median_ns": 354065.69,
+      "ci_max_ns": 489440,
+      "owner_max_ns": null
+    },
+    "audio_cache_has_range_100ms": {
+      "ci_median_ns": 3.74,
+      "ci_max_ns": 11,
+      "owner_max_ns": null
+    },
+    "audio_cache_priority_coalescer_burst": {
+      "ci_median_ns": 4.47,
+      "ci_max_ns": 10,
       "owner_max_ns": null
     },
     "audio_cache_random_100ms_hot_read": {
-      "ci_median_ns": 586.34,
-      "ci_max_ns": 1560,
+      "ci_median_ns": 442.28,
+      "ci_max_ns": 1134,
+      "owner_max_ns": null
+    },
+    "audio_cache_range_revision_100ms": {
+      "ci_median_ns": 6.8,
+      "ci_max_ns": 39,
+      "owner_max_ns": null
+    },
+    "audio_eq_10ms_stereo_48khz_all_10_bands_active": {
+      "ci_median_ns": 18650.22,
+      "ci_max_ns": 25105,
+      "owner_max_ns": null
+    },
+    "audio_eq_10ms_stereo_48khz_dialogue_clarity": {
+      "ci_median_ns": 18642.02,
+      "ci_max_ns": 24704,
+      "owner_max_ns": null
+    },
+    "audio_eq_10ms_stereo_48khz_flat_bypass": {
+      "ci_median_ns": 6.02,
+      "ci_max_ns": 14,
+      "owner_max_ns": null
+    },
+    "audio_out_render_1s_eq_48k": {
+      "ci_median_ns": 1887157.13,
+      "ci_max_ns": 2512111,
       "owner_max_ns": null
     },
     "audio_out_render_1s_passthrough_48k": {
-      "ci_median_ns": 81123.5,
-      "ci_max_ns": 116587,
+      "ci_median_ns": 18736.57,
+      "ci_max_ns": 29908,
       "owner_max_ns": null
     },
     "audio_out_render_1s_resample_44k1_to_48k": {
-      "ci_median_ns": 777550.76,
-      "ci_max_ns": 1148350,
+      "ci_median_ns": 719522.4,
+      "ci_max_ns": 1024850,
+      "owner_max_ns": null
+    },
+    "audio_out_render_1s_stretch_1_5x_48k": {
+      "ci_median_ns": 1390883.01,
+      "ci_max_ns": 2215323,
+      "owner_max_ns": null
+    },
+    "audio_out_render_1s_stretch_1_5x_eq_48k": {
+      "ci_median_ns": 3284730,
+      "ci_max_ns": 4629937,
       "owner_max_ns": null
     },
     "audio_peaks_24min/spectrum_fft1024_50pct_24min_48khz": {
-      "ci_median_ns": 410767400,
-      "ci_max_ns": 595447938,
+      "ci_median_ns": 180662689.58,
+      "ci_max_ns": 262950589,
       "owner_max_ns": 270000000
     },
     "audio_peaks_24min/waveform_pyramid_24min_48khz_stereo": {
-      "ci_median_ns": 53875811.61,
-      "ci_max_ns": 75253995,
+      "ci_median_ns": 15905998.61,
+      "ci_max_ns": 23132177,
       "owner_max_ns": 150000000
     },
+    "audio_view_compute_ruler_ticks": {
+      "ci_median_ns": 2.43,
+      "ci_max_ns": 7,
+      "owner_max_ns": null
+    },
     "audio_view_frame_2000px_20k_lines_3k_kf": {
-      "ci_median_ns": 1134.04,
-      "ci_max_ns": 1906,
+      "ci_median_ns": 690.26,
+      "ci_max_ns": 1561,
       "owner_max_ns": 1500
     },
+    "audio_view_frame_with_pyramid_2000px": {
+      "ci_median_ns": 16842.85,
+      "ci_max_ns": 24067,
+      "owner_max_ns": null
+    },
+    "audio_view_hit_test": {
+      "ci_median_ns": 49.46,
+      "ci_max_ns": 124,
+      "owner_max_ns": null
+    },
+    "audio_view_marker_index_new_40k_3k": {
+      "ci_median_ns": 59754.48,
+      "ci_max_ns": 80553,
+      "owner_max_ns": null
+    },
+    "audio_view_snap_target_40k_3k": {
+      "ci_median_ns": 40.23,
+      "ci_max_ns": 93,
+      "owner_max_ns": null
+    },
     "autosave_20k_end_to_end_with_fsync": {
-      "ci_median_ns": 15812750,
-      "ci_max_ns": 31212935,
+      "ci_median_ns": 13268337.5,
+      "ci_max_ns": 22493510,
       "owner_max_ns": 30000000
     },
     "autosave_20k_snapshot_handoff": {
-      "ci_median_ns": 115.03,
-      "ci_max_ns": 242,
+      "ci_median_ns": 43.92,
+      "ci_max_ns": 136,
       "owner_max_ns": 5000000
     },
     "cfr_convert_200k_frames": {
-      "ci_median_ns": 6106038.89,
-      "ci_max_ns": 10013120,
+      "ci_median_ns": 1297203.46,
+      "ci_max_ns": 1956665,
       "owner_max_ns": 6000000
     },
     "check_fonts_20k_lines": {
-      "ci_median_ns": 15188737.5,
-      "ci_max_ns": 20714477,
+      "ci_median_ns": 2270611.9,
+      "ci_max_ns": 3276143,
       "owner_max_ns": 20000000
     },
+    "classify_200k": {
+      "ci_median_ns": 19153733.33,
+      "ci_max_ns": 27088534,
+      "owner_max_ns": null
+    },
+    "classify_timeline_diff_200k_frames": {
+      "ci_median_ns": 914.37,
+      "ci_max_ns": 1888,
+      "owner_max_ns": null
+    },
+    "classify_timeline_diff_exact_match_200k": {
+      "ci_median_ns": 40496.06,
+      "ci_max_ns": 122294,
+      "owner_max_ns": null
+    },
+    "classify_timeline_diff_local_vfr_drift_200k": {
+      "ci_median_ns": 25071.99,
+      "ci_max_ns": 51292,
+      "owner_max_ns": null
+    },
+    "collect_used_fonts_5k_override_heavy": {
+      "ci_median_ns": 1135753.4,
+      "ci_max_ns": 1591848,
+      "owner_max_ns": null
+    },
     "commands_build_registry": {
-      "ci_median_ns": 8073.26,
-      "ci_max_ns": 11181,
+      "ci_median_ns": 9.17,
+      "ci_max_ns": 21,
       "owner_max_ns": null
     },
     "commands_hotkey_lookup": {
-      "ci_median_ns": 13.44,
-      "ci_max_ns": 43,
+      "ci_median_ns": 2.65,
+      "ci_max_ns": 7,
+      "owner_max_ns": null
+    },
+    "compute_gpu_tile_256x256": {
+      "ci_median_ns": 463499.89,
+      "ci_max_ns": 656242,
+      "owner_max_ns": null
+    },
+    "compute_line_diff_1000_lines_append": {
+      "ci_median_ns": 69393.66,
+      "ci_max_ns": 99688,
+      "owner_max_ns": null
+    },
+    "compute_line_diff_1000_lines_insert_start": {
+      "ci_median_ns": 85905.57,
+      "ci_max_ns": 125695,
+      "owner_max_ns": null
+    },
+    "create_autobackup_20k": {
+      "ci_median_ns": 14268250,
+      "ci_max_ns": 24498760,
       "owner_max_ns": null
     },
     "dialogs_model_field_update_and_validate": {
-      "ci_median_ns": 8.48,
-      "ci_max_ns": 19,
+      "ci_median_ns": 3.94,
+      "ci_max_ns": 9,
+      "owner_max_ns": null
+    },
+    "discover_recoveries_20_files": {
+      "ci_median_ns": 73586.03,
+      "ci_max_ns": 155629,
+      "owner_max_ns": null
+    },
+    "document_amend_time_and_flush": {
+      "ci_median_ns": 110.2,
+      "ci_max_ns": 223,
       "owner_max_ns": null
     },
     "document_amend_while_typing_zero_alloc": {
@@ -123,13 +328,18 @@
       "owner_max_ns": null
     },
     "document_commit_text_with_notify": {
-      "ci_median_ns": 221.42,
-      "ci_max_ns": 471,
+      "ci_median_ns": 146.88,
+      "ci_max_ns": 329,
       "owner_max_ns": null
     },
     "document_undo_redo_single_line": {
-      "ci_median_ns": 134.07,
-      "ci_max_ns": 285,
+      "ci_median_ns": 33.4,
+      "ci_max_ns": 84,
+      "owner_max_ns": null
+    },
+    "edit_box_ops_effective_state_at_2000_char": {
+      "ci_median_ns": 3021.26,
+      "ci_max_ns": 4395,
       "owner_max_ns": null
     },
     "edit_box_ops_insert_newline_2000_char": {
@@ -138,128 +348,358 @@
       "owner_max_ns": null
     },
     "edit_box_ops_set_alignment_2000_char": {
-      "ci_median_ns": 140.4,
-      "ci_max_ns": 304,
+      "ci_median_ns": 99.25,
+      "ci_max_ns": 212,
       "owner_max_ns": null
     },
     "edit_box_ops_set_color_2000_char": {
-      "ci_median_ns": 273.76,
-      "ci_max_ns": 564,
+      "ci_median_ns": 146.93,
+      "ci_max_ns": 330,
       "owner_max_ns": null
     },
     "edit_box_ops_toggle_bold_2000_char": {
-      "ci_median_ns": 2186.59,
-      "ci_max_ns": 2896,
+      "ci_median_ns": 498.88,
+      "ci_max_ns": 1007,
+      "owner_max_ns": null
+    },
+    "edit_box_panel_frame": {
+      "ci_median_ns": 12690.7,
+      "ci_max_ns": 20259,
+      "owner_max_ns": null
+    },
+    "edit_ops_copy_5000_lines": {
+      "ci_median_ns": 1009156.92,
+      "ci_max_ns": 1399994,
       "owner_max_ns": null
     },
     "edit_ops_cps_all_20k_lines": {
-      "ci_median_ns": 1385242.78,
-      "ci_max_ns": 2037309,
+      "ci_median_ns": 640254.83,
+      "ci_max_ns": 916327,
       "owner_max_ns": 1500000
     },
     "edit_ops_delete_10000_selected": {
-      "ci_median_ns": 2219082.61,
-      "ci_max_ns": 3573845,
+      "ci_median_ns": 952795.61,
+      "ci_max_ns": 1418436,
       "owner_max_ns": 2000000
     },
     "edit_ops_paste_5000_lines": {
-      "ci_median_ns": 2255661.36,
-      "ci_max_ns": 3193355,
+      "ci_median_ns": 1014139.56,
+      "ci_max_ns": 1330693,
       "owner_max_ns": 4000000
     },
     "edit_ops_sort_20k_by_start_cmd": {
-      "ci_median_ns": 490348.61,
-      "ci_max_ns": 692652,
+      "ci_median_ns": 229963.67,
+      "ci_max_ns": 364341,
       "owner_max_ns": 6000000
     },
     "edit_ops_sort_20k_by_start_in_place": {
-      "ci_median_ns": 3928464.29,
-      "ci_max_ns": 7768293,
+      "ci_median_ns": 626528.12,
+      "ci_max_ns": 1445362,
       "owner_max_ns": 6000000
     },
+    "edit_reclassify": {
+      "ci_median_ns": 53.54,
+      "ci_max_ns": 129,
+      "owner_max_ns": null
+    },
+    "eval_spectrum_pixel_cpu_256x128": {
+      "ci_median_ns": 1673716.99,
+      "ci_max_ns": 2607938,
+      "owner_max_ns": null
+    },
+    "filter_switch_200k": {
+      "ci_median_ns": 36.37,
+      "ci_max_ns": 78,
+      "owner_max_ns": null
+    },
+    "find_replace_icase_20k": {
+      "ci_median_ns": 2959829.41,
+      "ci_max_ns": 3986535,
+      "owner_max_ns": null
+    },
+    "find_replace_regex_20k": {
+      "ci_median_ns": 12087080,
+      "ci_max_ns": 17261010,
+      "owner_max_ns": null
+    },
     "find_replace_skip_tags_20k": {
-      "ci_median_ns": 5020555,
-      "ci_max_ns": 7744794,
+      "ci_median_ns": 3207884.38,
+      "ci_max_ns": 4351629,
       "owner_max_ns": 17000000
     },
     "fonts_dwrite_missing_glyphs_50x2000_warm": {
-      "ci_median_ns": 524120.18,
-      "ci_max_ns": 702452,
+      "ci_median_ns": 446512.4,
+      "ci_max_ns": 642514,
+      "owner_max_ns": null
+    },
+    "fonts_dwrite_missing_glyphs_50x2080_with_astral": {
+      "ci_median_ns": 475073.84,
+      "ci_max_ns": 675758,
       "owner_max_ns": null
     },
     "frame_cache_get_hit": {
-      "ci_median_ns": 20.91,
-      "ci_max_ns": 47,
+      "ci_median_ns": 6.4,
+      "ci_max_ns": 38,
+      "owner_max_ns": null
+    },
+    "frame_cache_get_miss": {
+      "ci_median_ns": 3.44,
+      "ci_max_ns": 9,
+      "owner_max_ns": null
+    },
+    "frame_cache_insert_replace_existing": {
+      "ci_median_ns": 21.05,
+      "ci_max_ns": 62,
+      "owner_max_ns": null
+    },
+    "frame_cache_insert_with_keyframe_eviction": {
+      "ci_median_ns": 32.28,
+      "ci_max_ns": 74,
+      "owner_max_ns": null
+    },
+    "frame_cache_plan_prefetch_backward": {
+      "ci_median_ns": 27.85,
+      "ci_max_ns": 71,
+      "owner_max_ns": null
+    },
+    "frame_cache_plan_prefetch_forward": {
+      "ci_median_ns": 34.84,
+      "ci_max_ns": 92,
       "owner_max_ns": null
     },
     "frame_cache_steady_insert_with_pool": {
-      "ci_median_ns": 50.09,
-      "ci_max_ns": 127,
+      "ci_median_ns": 29.18,
+      "ci_max_ns": 73,
+      "owner_max_ns": null
+    },
+    "frame_time_map_from_timecodes_200k": {
+      "ci_median_ns": 641216.49,
+      "ci_max_ns": 899686,
+      "owner_max_ns": null
+    },
+    "frame_tools_make_times_continuous_20k": {
+      "ci_median_ns": 8527183.33,
+      "ci_max_ns": 12593477,
+      "owner_max_ns": null
+    },
+    "frame_tools_recombine_lines_2k": {
+      "ci_median_ns": 4493445.83,
+      "ci_max_ns": 5944558,
       "owner_max_ns": null
     },
     "frame_tools_snap_20k_lines": {
-      "ci_median_ns": 1867323.08,
-      "ci_max_ns": 2835501,
+      "ci_median_ns": 177432,
+      "ci_max_ns": 475274,
       "owner_max_ns": 2300000
     },
+    "frame_tools_snap_undoable_20k_lines": {
+      "ci_median_ns": 8166121.43,
+      "ci_max_ns": 12444835,
+      "owner_max_ns": null
+    },
+    "frame_tools_tag_time_karaoke_move_fade_1k": {
+      "ci_median_ns": 1359031.51,
+      "ci_max_ns": 1962993,
+      "owner_max_ns": null
+    },
     "frame_tools_transform_20k_lines_with_tags": {
-      "ci_median_ns": 4647592.86,
-      "ci_max_ns": 7139969,
+      "ci_median_ns": 2065113.64,
+      "ci_max_ns": 2807822,
       "owner_max_ns": 6000000
     },
+    "frame_tools_transform_undoable_20k_lines": {
+      "ci_median_ns": 9075416.67,
+      "ci_max_ns": 13228423,
+      "owner_max_ns": null
+    },
+    "get_event_100k_on_200k_interleaved": {
+      "ci_median_ns": 6.23,
+      "ci_max_ns": 13,
+      "owner_max_ns": null
+    },
+    "grid_200k_scroll_frame_filtered": {
+      "ci_median_ns": 313102.33,
+      "ci_max_ns": 437133,
+      "owner_max_ns": null
+    },
+    "grid_200k_scroll_frame_with_second_column": {
+      "ci_median_ns": 28393.77,
+      "ci_max_ns": 42010,
+      "owner_max_ns": null
+    },
+    "grid_model_click_200k": {
+      "ci_median_ns": 3.77,
+      "ci_max_ns": 10,
+      "owner_max_ns": null
+    },
     "grid_model_incremental_overlap_update_1_row": {
-      "ci_median_ns": 137.27,
-      "ci_max_ns": 284,
+      "ci_median_ns": 69.21,
+      "ci_max_ns": 145,
       "owner_max_ns": null
     },
     "grid_model_overlap_rebuild_200k": {
-      "ci_median_ns": 935098.38,
-      "ci_max_ns": 1386260,
+      "ci_median_ns": 613854.83,
+      "ci_max_ns": 834780,
+      "owner_max_ns": null
+    },
+    "grid_model_overlap_rebuild_200k_unsorted": {
+      "ci_median_ns": 822291.84,
+      "ci_max_ns": 1379009,
       "owner_max_ns": null
     },
     "grid_model_select_all_200k": {
-      "ci_median_ns": 133.06,
-      "ci_max_ns": 430,
+      "ci_median_ns": 0.33,
+      "ci_max_ns": 1,
       "owner_max_ns": null
     },
     "grid_model_visible_60_rows_flags": {
-      "ci_median_ns": 144.7,
-      "ci_max_ns": 332,
+      "ci_median_ns": 73.17,
+      "ci_max_ns": 166,
+      "owner_max_ns": null
+    },
+    "hlouis_build_style_counts_200k": {
+      "ci_median_ns": 951121.1,
+      "ci_max_ns": 1390229,
+      "owner_max_ns": null
+    },
+    "hlouis_clean_collapse_internal_spaces_200k": {
+      "ci_median_ns": 19635733.33,
+      "ci_max_ns": 27549687,
+      "owner_max_ns": null
+    },
+    "hlouis_clean_selected_only_200k": {
+      "ci_median_ns": 230165.79,
+      "ci_max_ns": 303162,
+      "owner_max_ns": null
+    },
+    "hlouis_clean_whitespace_200k": {
+      "ci_median_ns": 9513341.67,
+      "ci_max_ns": 13178919,
+      "owner_max_ns": null
+    },
+    "hlouis_clean_whitespace_vi_200k": {
+      "ci_median_ns": 28077300,
+      "ci_max_ns": 37908163,
+      "owner_max_ns": null
+    },
+    "hlouis_preview_clean_200k": {
+      "ci_median_ns": 9069841.67,
+      "ci_max_ns": 12053481,
+      "owner_max_ns": null
+    },
+    "hlouis_quick_select_by_style_200k": {
+      "ci_median_ns": 1128666.67,
+      "ci_max_ns": 1683770,
       "owner_max_ns": null
     },
     "i18n_catalog_format_placeables": {
-      "ci_median_ns": 83.92,
-      "ci_max_ns": 186,
+      "ci_median_ns": 65.82,
+      "ci_max_ns": 139,
       "owner_max_ns": null
     },
     "i18n_catalog_lookup_simple": {
-      "ci_median_ns": 20.26,
-      "ci_max_ns": 53,
+      "ci_median_ns": 10.71,
+      "ci_max_ns": 27,
+      "owner_max_ns": null
+    },
+    "i18n_switch_locale_and_tr": {
+      "ci_median_ns": 109.79,
+      "ci_max_ns": 287,
+      "owner_max_ns": null
+    },
+    "i18n_tr_args": {
+      "ci_median_ns": 272.83,
+      "ci_max_ns": 616,
+      "owner_max_ns": null
+    },
+    "i18n_tr_simple": {
+      "ci_median_ns": 62.23,
+      "ci_max_ns": 128,
       "owner_max_ns": null
     },
     "join_100_lines_in_20k": {
-      "ci_median_ns": 34041.72,
-      "ci_max_ns": 47307,
+      "ci_median_ns": 9619.67,
+      "ci_max_ns": 12766,
       "owner_max_ns": 50000
     },
+    "join_as_karaoke_100_lines_in_20k": {
+      "ci_median_ns": 15569.33,
+      "ci_max_ns": 20330,
+      "owner_max_ns": null
+    },
+    "kara_templater_500_syls_x_10_templates": {
+      "ci_median_ns": 14203300,
+      "ci_max_ns": 19769767,
+      "owner_max_ns": null
+    },
+    "kara_templater_code_syl_fxgroup_mixin": {
+      "ci_median_ns": 4038480.77,
+      "ci_max_ns": 5707645,
+      "owner_max_ns": null
+    },
+    "kara_templater_loop_20": {
+      "ci_median_ns": 2296381.82,
+      "ci_max_ns": 3271441,
+      "owner_max_ns": null
+    },
+    "kara_templater_strip_fx_5k_interleaved": {
+      "ci_median_ns": 421895.46,
+      "ci_max_ns": 591865,
+      "owner_max_ns": null
+    },
+    "kara_templater_template_char": {
+      "ci_median_ns": 7453871.43,
+      "ci_max_ns": 10616005,
+      "owner_max_ns": null
+    },
+    "kara_templater_template_furi": {
+      "ci_median_ns": 7019868.75,
+      "ci_max_ns": 9993927,
+      "owner_max_ns": null
+    },
     "karaoke_parse_rebuild_20k": {
-      "ci_median_ns": 8216100,
-      "ci_max_ns": 11690987,
+      "ci_median_ns": 7335650,
+      "ci_max_ns": 10007930,
       "owner_max_ns": 15000000
     },
     "karaoke_timing_commit_200_syllables": {
-      "ci_median_ns": 3897.16,
-      "ci_max_ns": 5588,
+      "ci_median_ns": 2088.22,
+      "ci_max_ns": 2783,
       "owner_max_ns": 2000
     },
     "karaoke_timing_drag_200_syllables": {
-      "ci_median_ns": 22.86,
-      "ci_max_ns": 52,
+      "ci_median_ns": 12.09,
+      "ci_max_ns": 30,
       "owner_max_ns": 100
     },
+    "karaoke_timing_drag_no_snap_200_syllables": {
+      "ci_median_ns": 7.84,
+      "ci_max_ns": 19,
+      "owner_max_ns": null
+    },
+    "karaoke_timing_from_event_200_syllables": {
+      "ci_median_ns": 13855.19,
+      "ci_max_ns": 19198,
+      "owner_max_ns": null
+    },
+    "karaoke_timing_split_and_join_200_syllables": {
+      "ci_median_ns": 11693.6,
+      "ci_max_ns": 16011,
+      "owner_max_ns": null
+    },
+    "karaskel_preprocess_1000_lines_furi_multihighlight": {
+      "ci_median_ns": 2581010,
+      "ci_max_ns": 3586614,
+      "owner_max_ns": null
+    },
     "karaskel_preprocess_2000_lines_20_syls": {
-      "ci_median_ns": 2855376.47,
-      "ci_max_ns": 4793180,
+      "ci_median_ns": 2382566.67,
+      "ci_max_ns": 3331829,
+      "owner_max_ns": null
+    },
+    "karaskel_preprocess_500_lines_long_unique_syls": {
+      "ci_median_ns": 403997.36,
+      "ci_max_ns": 562950,
       "owner_max_ns": null
     },
     "layout_compute_full_workspace": {
@@ -267,34 +707,134 @@
       "ci_max_ns": 31,
       "owner_max_ns": null
     },
+    "layout_compute_subs_only": {
+      "ci_median_ns": 10.48,
+      "ci_max_ns": 22,
+      "owner_max_ns": null
+    },
+    "layout_compute_with_video_aspect": {
+      "ci_median_ns": 15.55,
+      "ci_max_ns": 42,
+      "owner_max_ns": null
+    },
+    "layout_store_restore_clamped": {
+      "ci_median_ns": 43.14,
+      "ci_max_ns": 108,
+      "owner_max_ns": null
+    },
+    "list_recoverable_scripts_10x500_events": {
+      "ci_median_ns": 517657.72,
+      "ci_max_ns": 960603,
+      "owner_max_ns": null
+    },
+    "log_window_frame_4096_cached": {
+      "ci_median_ns": 38247.14,
+      "ci_max_ns": 56361,
+      "owner_max_ns": null
+    },
+    "log_window_redact_paths_128_lines": {
+      "ci_median_ns": 18240.37,
+      "ci_max_ns": 23981,
+      "owner_max_ns": null
+    },
+    "log_window_ring_push": {
+      "ci_median_ns": 14.53,
+      "ci_max_ns": 40,
+      "owner_max_ns": null
+    },
+    "log_window_snapshot_filtered_4096": {
+      "ci_median_ns": 61770.97,
+      "ci_max_ns": 91930,
+      "owner_max_ns": null
+    },
+    "match_lookup": {
+      "ci_median_ns": 763.49,
+      "ci_max_ns": 1660,
+      "owner_max_ns": null
+    },
+    "match_lookup_classified": {
+      "ci_median_ns": 689.52,
+      "ci_max_ns": 1757,
+      "owner_max_ns": null
+    },
+    "media_hot_paths/partial_protocol_roundtrip_512": {
+      "ci_median_ns": 15779.54,
+      "ci_max_ns": 21466,
+      "owner_max_ns": null
+    },
     "media_hot_paths/rgba_upload_prep_1080p": {
-      "ci_median_ns": 520761.54,
-      "ci_max_ns": 933994,
+      "ci_median_ns": 227305.22,
+      "ci_max_ns": 698669,
+      "owner_max_ns": null
+    },
+    "mkv_extract_1000_ass_events": {
+      "ci_median_ns": 740330.78,
+      "ci_max_ns": 1024210,
+      "owner_max_ns": null
+    },
+    "mkv_extract_1000_zlib_srt_events": {
+      "ci_median_ns": 3400183.33,
+      "ci_max_ns": 5655418,
+      "owner_max_ns": null
+    },
+    "mkv_import_500_srt_blocks_from_mkv": {
+      "ci_median_ns": 362423.54,
+      "ci_max_ns": 514724,
       "owner_max_ns": null
     },
     "mkv_import_build_picker_64_tracks": {
-      "ci_median_ns": 10031.82,
-      "ci_max_ns": 13292,
+      "ci_median_ns": 9319.88,
+      "ci_max_ns": 12638,
       "owner_max_ns": null
     },
     "mkv_import_convert_2000_srt_to_ass": {
-      "ci_median_ns": 722364.96,
-      "ci_max_ns": 975839,
+      "ci_median_ns": 488083.55,
+      "ci_max_ns": 671105,
+      "owner_max_ns": null
+    },
+    "mkv_import_srt_text_to_ass_into": {
+      "ci_median_ns": 179.66,
+      "ci_max_ns": 367,
+      "owner_max_ns": null
+    },
+    "mkv_list_tracks_64": {
+      "ci_median_ns": 18753.62,
+      "ci_max_ns": 27901,
       "owner_max_ns": null
     },
     "mkv_skip_heavy_40_tracks/extract_all_37_srt_tracks_16mb": {
-      "ci_median_ns": 3728200,
-      "ci_max_ns": 6083356,
+      "ci_median_ns": 347011.46,
+      "ci_max_ns": 458859,
       "owner_max_ns": 250000000
     },
     "parse_20k_lines": {
-      "ci_median_ns": 7332008.33,
-      "ci_max_ns": 11316045,
+      "ci_median_ns": 3526875,
+      "ci_max_ns": 4860955,
       "owner_max_ns": 10000000
     },
+    "parse_keyframes_aegisub_4k": {
+      "ci_median_ns": 131825.38,
+      "ci_max_ns": 175324,
+      "owner_max_ns": null
+    },
+    "parse_text_blocks_complex_line": {
+      "ci_median_ns": 1679.71,
+      "ci_max_ns": 2269,
+      "owner_max_ns": null
+    },
+    "parse_timecodes_v2_20k": {
+      "ci_median_ns": 708211.9,
+      "ci_max_ns": 976049,
+      "owner_max_ns": null
+    },
+    "perf_metrics_format_json": {
+      "ci_median_ns": 531.29,
+      "ci_max_ns": 1181,
+      "owner_max_ns": null
+    },
     "perf_metrics_hdr_percentile_p99": {
-      "ci_median_ns": 168.23,
-      "ci_max_ns": 367,
+      "ci_median_ns": 32.97,
+      "ci_max_ns": 78,
       "owner_max_ns": null
     },
     "perf_metrics_hdr_record": {
@@ -302,165 +842,715 @@
       "ci_max_ns": 6,
       "owner_max_ns": null
     },
+    "perf_metrics_rolling_window_push": {
+      "ci_median_ns": 1.86,
+      "ci_max_ns": 10,
+      "owner_max_ns": null
+    },
+    "perf_report_parse_bench_ui": {
+      "ci_median_ns": 283.97,
+      "ci_max_ns": 620,
+      "owner_max_ns": null
+    },
+    "perf_report_render_50_rows": {
+      "ci_median_ns": 4034.65,
+      "ci_max_ns": 5431,
+      "owner_max_ns": null
+    },
+    "playback_audio_drift_tick": {
+      "ci_median_ns": 12.12,
+      "ci_max_ns": 29,
+      "owner_max_ns": null
+    },
     "playback_scrub_coalescing_1000_events": {
-      "ci_median_ns": 1355.59,
-      "ci_max_ns": 2430,
+      "ci_median_ns": 828.4,
+      "ci_max_ns": 1904,
+      "owner_max_ns": null
+    },
+    "playback_scrub_to_time_ms_1000_events": {
+      "ci_median_ns": 654.34,
+      "ci_max_ns": 1477,
+      "owner_max_ns": null
+    },
+    "playback_seek_keyframe": {
+      "ci_median_ns": 3.16,
+      "ci_max_ns": 8,
       "owner_max_ns": null
     },
     "playback_tick_scheduling_decision": {
-      "ci_median_ns": 23.34,
-      "ci_max_ns": 58,
+      "ci_median_ns": 8.48,
+      "ci_max_ns": 20,
+      "owner_max_ns": null
+    },
+    "playback_variable_speed_tick_1_5x": {
+      "ci_median_ns": 9.42,
+      "ci_max_ns": 23,
+      "owner_max_ns": null
+    },
+    "playback_vfr_tick_scheduling_decision": {
+      "ci_median_ns": 8.25,
+      "ci_max_ns": 20,
+      "owner_max_ns": null
+    },
+    "playback_wsola_stretcher_10ms_stereo_1_0x_bypass": {
+      "ci_median_ns": 42.15,
+      "ci_max_ns": 96,
+      "owner_max_ns": null
+    },
+    "playback_wsola_stretcher_10ms_stereo_1_5x": {
+      "ci_median_ns": 13668.53,
+      "ci_max_ns": 21201,
       "owner_max_ns": null
     },
     "project_read_write_links_20k_script": {
-      "ci_median_ns": 519.92,
-      "ci_max_ns": 1239,
+      "ci_median_ns": 270.91,
+      "ci_max_ns": 682,
       "owner_max_ns": 1000
     },
+    "project_resolve_and_relativize_win_paths": {
+      "ci_median_ns": 895.21,
+      "ci_max_ns": 1992,
+      "owner_max_ns": null
+    },
+    "realtime_spectrum_full_1200x140_log": {
+      "ci_median_ns": 2739102.63,
+      "ci_max_ns": 3862113,
+      "owner_max_ns": null
+    },
+    "realtime_spectrum_scroll_8cols_140px": {
+      "ci_median_ns": 17355.66,
+      "ci_max_ns": 24871,
+      "owner_max_ns": null
+    },
+    "recovery_diff_1000_lines": {
+      "ci_median_ns": 2564.35,
+      "ci_max_ns": 3939,
+      "owner_max_ns": null
+    },
     "render_hot_paths/libass_render_blend_1080p": {
-      "ci_median_ns": 288709.23,
-      "ci_max_ns": 388795,
+      "ci_median_ns": 80599.83,
+      "ci_max_ns": 120630,
       "owner_max_ns": null
     },
     "render_hot_paths/rgba_blend_mask_1080p": {
-      "ci_median_ns": 720720.16,
-      "ci_max_ns": 962210,
+      "ci_median_ns": 130646.09,
+      "ci_max_ns": 177128,
+      "owner_max_ns": null
+    },
+    "render_hot_paths/rgba_blend_transparent_overlay_1080p": {
+      "ci_median_ns": 125836.58,
+      "ci_max_ns": 169025,
       "owner_max_ns": null
     },
     "resample_resolution_20k_tags_drawings": {
-      "ci_median_ns": 8682283.33,
-      "ci_max_ns": 12171099,
+      "ci_median_ns": 3981053.85,
+      "ci_max_ns": 5513517,
       "owner_max_ns": 15000000
     },
+    "resample_resolution_ycbcr_20k": {
+      "ci_median_ns": 7666835.71,
+      "ci_max_ns": 10298981,
+      "owner_max_ns": null
+    },
+    "scene_detect_1080p_full_res": {
+      "ci_median_ns": 913972.19,
+      "ci_max_ns": 1192388,
+      "owner_max_ns": null
+    },
+    "scene_detect_1080p_padded_stride": {
+      "ci_median_ns": 187427.34,
+      "ci_max_ns": 272651,
+      "owner_max_ns": null
+    },
     "scene_detect_1080p_quarter_res_per_frame": {
-      "ci_median_ns": 287244.89,
-      "ci_max_ns": 563624,
+      "ci_median_ns": 187203.16,
+      "ci_max_ns": 268381,
       "owner_max_ns": 500000
     },
+    "scene_detect_1080p_quarter_res_steady_scene": {
+      "ci_median_ns": 184969.79,
+      "ci_max_ns": 262982,
+      "owner_max_ns": null
+    },
+    "scene_detect_1080p_scxvid_quarter_res": {
+      "ci_median_ns": 291795.28,
+      "ci_max_ns": 383348,
+      "owner_max_ns": null
+    },
+    "scene_detect_1080p_u16_10bit_quarter_res": {
+      "ci_median_ns": 207596.21,
+      "ci_max_ns": 315960,
+      "owner_max_ns": null
+    },
+    "scene_detect_480x270_downscaled_y8": {
+      "ci_median_ns": 50217.98,
+      "ci_max_ns": 74074,
+      "owner_max_ns": null
+    },
+    "scene_detect_4k_quarter_res": {
+      "ci_median_ns": 741972.33,
+      "ci_max_ns": 1083376,
+      "owner_max_ns": null
+    },
+    "scene_detect_to_aegisub_keyframes_500": {
+      "ci_median_ns": 11541.78,
+      "ci_max_ns": 15107,
+      "owner_max_ns": null
+    },
     "script_props_read_edit_apply": {
-      "ci_median_ns": 2156.33,
-      "ci_max_ns": 2864,
+      "ci_median_ns": 850.6,
+      "ci_max_ns": 1771,
+      "owner_max_ns": null
+    },
+    "script_props_untouched_noop": {
+      "ci_median_ns": 103.34,
+      "ci_max_ns": 243,
+      "owner_max_ns": null
+    },
+    "second_sub_open_200k": {
+      "ci_median_ns": 34088225,
+      "ci_max_ns": 46708285,
+      "owner_max_ns": null
+    },
+    "second_sub_open_200k_classified": {
+      "ci_median_ns": 37103675,
+      "ci_max_ns": 54220725,
       "owner_max_ns": null
     },
     "select_lines_20k": {
-      "ci_median_ns": 1006102.81,
-      "ci_max_ns": 1406422,
+      "ci_median_ns": 595991.7,
+      "ci_max_ns": 791453,
       "owner_max_ns": 1500000
     },
+    "select_lines_regex_20k": {
+      "ci_median_ns": 1194098.08,
+      "ci_max_ns": 1961181,
+      "owner_max_ns": null
+    },
     "serialize_20k_lines": {
-      "ci_median_ns": 3022279.41,
-      "ci_max_ns": 4875432,
+      "ci_median_ns": 1336803.31,
+      "ci_max_ns": 2032533,
       "owner_max_ns": 8000000
     },
     "settings_load_and_validate": {
-      "ci_median_ns": 3457.16,
-      "ci_max_ns": 5198,
+      "ci_median_ns": 759.24,
+      "ci_max_ns": 1577,
       "owner_max_ns": null
     },
     "settings_save_json": {
-      "ci_median_ns": 2549.9,
-      "ci_max_ns": 3414,
+      "ci_median_ns": 110.91,
+      "ci_max_ns": 245,
+      "owner_max_ns": null
+    },
+    "shared_frame_cache_get_insert": {
+      "ci_median_ns": 47.2,
+      "ci_max_ns": 190,
       "owner_max_ns": null
     },
     "shift_times_20k": {
-      "ci_median_ns": 88468.97,
-      "ci_max_ns": 157956,
+      "ci_median_ns": 50687.89,
+      "ci_max_ns": 106317,
       "owner_max_ns": 11000000
     },
+    "shift_times_frames_20k": {
+      "ci_median_ns": 961135.69,
+      "ci_max_ns": 1290703,
+      "owner_max_ns": null
+    },
+    "spectrum_24min/spectrum_build_24min_48khz_mono": {
+      "ci_median_ns": 29782026.11,
+      "ci_max_ns": 38842694,
+      "owner_max_ns": null
+    },
+    "spectrum_scroll_tile_256x128": {
+      "ci_median_ns": 27506.53,
+      "ci_max_ns": 42597,
+      "owner_max_ns": null
+    },
+    "spellcheck_check_line_en_clean": {
+      "ci_median_ns": 2041.41,
+      "ci_max_ns": 3271,
+      "owner_max_ns": null
+    },
+    "spellcheck_check_line_vi_clean": {
+      "ci_median_ns": 6848.96,
+      "ci_max_ns": 10171,
+      "owner_max_ns": null
+    },
+    "spellcheck_suggest_en_typo": {
+      "ci_median_ns": 1375263.01,
+      "ci_max_ns": 1840560,
+      "owner_max_ns": null
+    },
+    "spellcheck_suggest_vi_typo": {
+      "ci_median_ns": 188564.16,
+      "ci_max_ns": 275593,
+      "owner_max_ns": null
+    },
+    "spellcheck_tokenize_ass_line": {
+      "ci_median_ns": 2789.97,
+      "ci_max_ns": 4172,
+      "owner_max_ns": null
+    },
+    "spellcheck_vietnamese_tone_check": {
+      "ci_median_ns": 1695.59,
+      "ci_max_ns": 2522,
+      "owner_max_ns": null
+    },
+    "spellcheck_vietnamese_tone_normalize": {
+      "ci_median_ns": 1783.99,
+      "ci_max_ns": 2661,
+      "owner_max_ns": null
+    },
+    "split_by_karaoke_in_20k": {
+      "ci_median_ns": 1200.5,
+      "ci_max_ns": 1709,
+      "owner_max_ns": null
+    },
     "split_by_newline_in_20k": {
-      "ci_median_ns": 35764.26,
-      "ci_max_ns": 116541,
+      "ci_median_ns": 732.02,
+      "ci_max_ns": 1644,
       "owner_max_ns": 50000
     },
     "style_editor_apply_with_rename_20k": {
-      "ci_median_ns": 721332.03,
-      "ci_max_ns": 1285187,
+      "ci_median_ns": 458079.82,
+      "ci_max_ns": 614656,
+      "owner_max_ns": null
+    },
+    "style_editor_color_and_sort": {
+      "ci_median_ns": 163.02,
+      "ci_max_ns": 350,
+      "owner_max_ns": null
+    },
+    "styles_catalog_find_unused_20k": {
+      "ci_median_ns": 511013.74,
+      "ci_max_ns": 747280,
       "owner_max_ns": null
     },
     "styles_catalog_import_200_styles": {
-      "ci_median_ns": 100725.34,
-      "ci_max_ns": 133246,
+      "ci_median_ns": 81915.05,
+      "ci_max_ns": 110858,
       "owner_max_ns": 130000
     },
     "styles_catalog_rename_propagate_20k": {
-      "ci_median_ns": 601236.14,
-      "ci_max_ns": 879482,
+      "ci_median_ns": 432184.24,
+      "ci_max_ns": 579205,
       "owner_max_ns": 800000
     },
     "syntax_highlight_grid_display_200_rows": {
-      "ci_median_ns": 13275,
-      "ci_max_ns": 19647,
+      "ci_median_ns": 8495.7,
+      "ci_max_ns": 11806,
       "owner_max_ns": 15000
     },
+    "syntax_highlight_grid_display_hide_truncated_200_rows": {
+      "ci_median_ns": 7606.02,
+      "ci_max_ns": 10775,
+      "owner_max_ns": null
+    },
     "syntax_highlight_retokenize_1_char_edit": {
-      "ci_median_ns": 539.23,
-      "ci_max_ns": 1145,
+      "ci_median_ns": 366.95,
+      "ci_max_ns": 790,
       "owner_max_ns": 1000
     },
     "syntax_highlight_tokenize_2000_char": {
-      "ci_median_ns": 20066.33,
-      "ci_max_ns": 28857,
+      "ci_median_ns": 2548.03,
+      "ci_max_ns": 3784,
       "owner_max_ns": 20000
     },
+    "template_doctor_fix_all_safe_500_lines": {
+      "ci_median_ns": 7782428.57,
+      "ci_max_ns": 10466523,
+      "owner_max_ns": null
+    },
+    "template_doctor_lint_2000_karaoke_lines": {
+      "ci_median_ns": 131878.33,
+      "ci_max_ns": 176727,
+      "owner_max_ns": null
+    },
+    "template_doctor_lint_2000_lines": {
+      "ci_median_ns": 2619123.53,
+      "ci_max_ns": 3625323,
+      "owner_max_ns": null
+    },
+    "template_doctor_lint_500_expr_heavy": {
+      "ci_median_ns": 5399470,
+      "ci_max_ns": 8009211,
+      "owner_max_ns": null
+    },
     "theme_eye_comfort_full_palette_dark_100": {
-      "ci_median_ns": 20011.71,
-      "ci_max_ns": 29324,
+      "ci_median_ns": 2882.34,
+      "ci_max_ns": 3873,
       "owner_max_ns": null
     },
     "theme_eye_comfort_full_palette_light_100": {
-      "ci_median_ns": 23052.31,
-      "ci_max_ns": 33571,
+      "ci_median_ns": 3989.99,
+      "ci_max_ns": 5304,
+      "owner_max_ns": null
+    },
+    "theme_mean_linear_blue": {
+      "ci_median_ns": 25.76,
+      "ci_max_ns": 70,
+      "owner_max_ns": null
+    },
+    "theme_nudge_contrast": {
+      "ci_median_ns": 586.98,
+      "ci_max_ns": 1269,
+      "owner_max_ns": null
+    },
+    "theme_warm_single_color": {
+      "ci_median_ns": 69.52,
+      "ci_max_ns": 174,
+      "owner_max_ns": null
+    },
+    "tiled_spectrum_lru_get_hit": {
+      "ci_median_ns": 27.02,
+      "ci_max_ns": 65,
+      "owner_max_ns": null
+    },
+    "tiled_spectrum_lru_insert_evict": {
+      "ci_median_ns": 3767.42,
+      "ci_max_ns": 7720,
+      "owner_max_ns": null
+    },
+    "timing_controller_drag_both_20k_lines_3k_kf": {
+      "ci_median_ns": 22.96,
+      "ci_max_ns": 55,
+      "owner_max_ns": null
+    },
+    "timing_controller_drag_end_20k_lines_3k_kf": {
+      "ci_median_ns": 13.49,
+      "ci_max_ns": 34,
       "owner_max_ns": null
     },
     "timing_controller_drag_snap_20k_lines_3k_kf": {
-      "ci_median_ns": 50.11,
-      "ci_max_ns": 103,
+      "ci_median_ns": 13.06,
+      "ci_max_ns": 32,
       "owner_max_ns": 100
     },
+    "timing_controller_quick_timing_next_speech_1200_segs": {
+      "ci_median_ns": 70.59,
+      "ci_max_ns": 172,
+      "owner_max_ns": null
+    },
+    "timing_controller_snap_index_build_20k_lines": {
+      "ci_median_ns": 111557.8,
+      "ci_max_ns": 186669,
+      "owner_max_ns": null
+    },
+    "timing_controller_vad_detect_10s_16khz_i16": {
+      "ci_median_ns": 3339683.33,
+      "ci_max_ns": 4652775,
+      "owner_max_ns": null
+    },
     "tpp_full_pipeline_20k": {
-      "ci_median_ns": 747133.16,
-      "ci_max_ns": 1040059,
+      "ci_median_ns": 289014.34,
+      "ci_max_ns": 414012,
       "owner_max_ns": 13000000
     },
+    "ui_audio_first_screen_10s_2000px": {
+      "ci_median_ns": 3330276.67,
+      "ci_max_ns": 5072741,
+      "owner_max_ns": null
+    },
+    "ui_audio_frame_2000px_20000_lines": {
+      "ci_median_ns": 26064.03,
+      "ci_max_ns": 38399,
+      "owner_max_ns": null
+    },
+    "ui_audio_scroll_10s_2000px": {
+      "ci_median_ns": 59722.64,
+      "ci_max_ns": 80398,
+      "owner_max_ns": null
+    },
+    "ui_audio_timing_drag_frame_2000px": {
+      "ci_median_ns": 26264.89,
+      "ci_max_ns": 37539,
+      "owner_max_ns": null
+    },
+    "ui_dialogs_audio_eq_frame": {
+      "ci_median_ns": 65862.06,
+      "ci_max_ns": 98084,
+      "owner_max_ns": null
+    },
+    "ui_dialogs_extra_attachments_frame": {
+      "ci_median_ns": 29548.41,
+      "ci_max_ns": 38423,
+      "owner_max_ns": null
+    },
+    "ui_dialogs_extra_export_frame": {
+      "ci_median_ns": 46350.86,
+      "ci_max_ns": 64144,
+      "owner_max_ns": null
+    },
+    "ui_dialogs_extra_export_transform_200": {
+      "ci_median_ns": 104488.14,
+      "ci_max_ns": 146703,
+      "owner_max_ns": null
+    },
+    "ui_dialogs_extra_fonts_check_frame": {
+      "ci_median_ns": 15275.89,
+      "ci_max_ns": 23064,
+      "owner_max_ns": null
+    },
+    "ui_dialogs_extra_paste_over_frame": {
+      "ci_median_ns": 32924.23,
+      "ci_max_ns": 47510,
+      "owner_max_ns": null
+    },
+    "ui_dialogs_tpp_frame": {
+      "ci_median_ns": 25712.13,
+      "ci_max_ns": 35986,
+      "owner_max_ns": null
+    },
+    "ui_editbox_keystroke_relayout_2000_char_typeset": {
+      "ci_median_ns": 23707.05,
+      "ci_max_ns": 32246,
+      "owner_max_ns": null
+    },
+    "ui_editbox_layout_job_with_spell_2000_char": {
+      "ci_median_ns": 9488.29,
+      "ci_max_ns": 12509,
+      "owner_max_ns": null
+    },
+    "ui_grid_frame_200k_scroll_uncached": {
+      "ci_median_ns": 295758.51,
+      "ci_max_ns": 399551,
+      "owner_max_ns": null
+    },
+    "ui_grid_frame_200k_scrolled_middle": {
+      "ci_median_ns": 26980.71,
+      "ci_max_ns": 40487,
+      "owner_max_ns": null
+    },
+    "ui_grid_quick_filter_200k": {
+      "ci_median_ns": 20214750,
+      "ci_max_ns": 31798715,
+      "owner_max_ns": null
+    },
+    "ui_mkv_import_68_tracks_filtered_frame": {
+      "ci_median_ns": 35500.86,
+      "ci_max_ns": 51758,
+      "owner_max_ns": null
+    },
+    "ui_mkv_import_68_tracks_frame": {
+      "ci_median_ns": 36171.59,
+      "ci_max_ns": 52525,
+      "owner_max_ns": null
+    },
+    "ui_mkv_import_filter_68_rows_ci": {
+      "ci_median_ns": 691.52,
+      "ci_max_ns": 1665,
+      "owner_max_ns": null
+    },
+    "ui_preferences_frame": {
+      "ci_median_ns": 21041.02,
+      "ci_max_ns": 30744,
+      "owner_max_ns": null
+    },
+    "ui_preferences_hotkeys_page_frame": {
+      "ci_median_ns": 52395.14,
+      "ci_max_ns": 72773,
+      "owner_max_ns": null
+    },
+    "ui_preferences_interface_page_frame": {
+      "ci_median_ns": 39008.03,
+      "ci_max_ns": 54122,
+      "owner_max_ns": null
+    },
+    "ui_shell_full_frame_200k_lines": {
+      "ci_median_ns": 155948.81,
+      "ci_max_ns": 209695,
+      "owner_max_ns": null
+    },
+    "ui_shell_full_frame_200k_uncached": {
+      "ci_median_ns": 616458.21,
+      "ci_max_ns": 844768,
+      "owner_max_ns": null
+    },
+    "ui_shell_quick_timing_jump": {
+      "ci_median_ns": 114.19,
+      "ci_max_ns": 258,
+      "owner_max_ns": null
+    },
+    "ui_style_manager_editor_idle_frame": {
+      "ci_median_ns": 126858.45,
+      "ci_max_ns": 171458,
+      "owner_max_ns": null
+    },
+    "ui_style_manager_list_frame_20s_500e": {
+      "ci_median_ns": 149826.8,
+      "ci_max_ns": 203556,
+      "owner_max_ns": null
+    },
+    "ui_style_manager_preview_miss": {
+      "ci_median_ns": 45167.23,
+      "ci_max_ns": 59210,
+      "owner_max_ns": null
+    },
+    "ui_theme_build_style_eye_comfort": {
+      "ci_median_ns": 84.57,
+      "ci_max_ns": 174,
+      "owner_max_ns": null
+    },
+    "ui_theme_icon_atlas_16_slots_32px": {
+      "ci_median_ns": 1574617.39,
+      "ci_max_ns": 2057446,
+      "owner_max_ns": null
+    },
+    "ui_theme_resolve_spec_1440": {
+      "ci_median_ns": 3092.09,
+      "ci_max_ns": 4734,
+      "owner_max_ns": null
+    },
+    "ui_video_drag_500_point_vector_clip": {
+      "ci_median_ns": 15617.31,
+      "ci_max_ns": 22395,
+      "owner_max_ns": null
+    },
+    "ui_video_overlay_500_point_clip": {
+      "ci_median_ns": 8772.19,
+      "ci_max_ns": 14860,
+      "owner_max_ns": null
+    },
+    "ui_video_overlay_500_point_clip_rotated_scaled": {
+      "ci_median_ns": 13180.95,
+      "ci_max_ns": 18571,
+      "owner_max_ns": null
+    },
+    "ui_video_panel_toolbar_frame": {
+      "ci_median_ns": 34469.82,
+      "ci_max_ns": 49447,
+      "owner_max_ns": null
+    },
     "undo_redo_step_20k_lines": {
-      "ci_median_ns": 44.5,
-      "ci_max_ns": 106,
+      "ci_median_ns": 20.13,
+      "ci_max_ns": 42,
       "owner_max_ns": 100000
     },
+    "version_check_parse_release_json": {
+      "ci_median_ns": 412.42,
+      "ci_max_ns": 909,
+      "owner_max_ns": null
+    },
+    "version_check_semver_parse": {
+      "ci_median_ns": 11.5,
+      "ci_max_ns": 26,
+      "owner_max_ns": null
+    },
     "vfr_convert_200k_frames": {
-      "ci_median_ns": 5033295,
-      "ci_max_ns": 6805266,
+      "ci_median_ns": 4391908.33,
+      "ci_max_ns": 6504856,
       "owner_max_ns": 5000000
     },
     "video_geometry_dummy_1080p_checkerboard_fill": {
-      "ci_median_ns": 329487.88,
-      "ci_max_ns": 474240,
+      "ci_median_ns": 153703.82,
+      "ci_max_ns": 422451,
       "owner_max_ns": 350000
     },
+    "video_geometry_dummy_1080p_solid_fill": {
+      "ci_median_ns": 163723.09,
+      "ci_max_ns": 411470,
+      "owner_max_ns": null
+    },
+    "video_geometry_dummy_uri_parse_roundtrip": {
+      "ci_median_ns": 335.65,
+      "ci_max_ns": 772,
+      "owner_max_ns": null
+    },
+    "video_geometry_screen_to_video_rotated_flipped": {
+      "ci_median_ns": 3.95,
+      "ci_max_ns": 9,
+      "owner_max_ns": null
+    },
     "video_geometry_transform_per_frame": {
-      "ci_median_ns": 19.43,
-      "ci_max_ns": 43,
+      "ci_median_ns": 6.15,
+      "ci_max_ns": 14,
       "owner_max_ns": 50
     },
+    "video_geometry_zoom_around_point": {
+      "ci_median_ns": 24.59,
+      "ci_max_ns": 59,
+      "owner_max_ns": null
+    },
+    "visual_tools_append_freehand_1000pt_smooth": {
+      "ci_median_ns": 70982.96,
+      "ci_max_ns": 101229,
+      "owner_max_ns": null
+    },
     "visual_tools_hit_test_and_drag_500pt_vector_clip": {
-      "ci_median_ns": 676.05,
-      "ci_max_ns": 1504,
+      "ci_median_ns": 428.04,
+      "ci_max_ns": 943,
       "owner_max_ns": 1000
     },
+    "visual_tools_insert_on_nearest_segment_500pt": {
+      "ci_median_ns": 28761.19,
+      "ci_max_ns": 37854,
+      "owner_max_ns": null
+    },
+    "visual_tools_parse_500pt_mixed_vector_clip": {
+      "ci_median_ns": 7946.97,
+      "ci_max_ns": 10380,
+      "owner_max_ns": null
+    },
+    "visual_tools_serialize_500pt_fractional_bezier": {
+      "ci_median_ns": 5300.21,
+      "ci_max_ns": 8253,
+      "owner_max_ns": null
+    },
     "visual_tools_serialize_500pt_vector_clip": {
-      "ci_median_ns": 19564.64,
-      "ci_max_ns": 26368,
+      "ci_median_ns": 5589.64,
+      "ci_max_ns": 8392,
       "owner_max_ns": 25000
     },
     "waveform_first_screen_10s": {
-      "ci_median_ns": 302887.75,
-      "ci_max_ns": 428630,
+      "ci_median_ns": 148036.29,
+      "ci_max_ns": 205424,
       "owner_max_ns": 500000
     },
+    "waveform_first_screen_10s_5ch1": {
+      "ci_median_ns": 868945.09,
+      "ci_max_ns": 1175401,
+      "owner_max_ns": null
+    },
+    "waveform_first_screen_10s_mono": {
+      "ci_median_ns": 114033.77,
+      "ci_max_ns": 152222,
+      "owner_max_ns": null
+    },
     "waveform_query_2000px": {
-      "ci_median_ns": 18628.08,
-      "ci_max_ns": 25762,
+      "ci_median_ns": 18502.03,
+      "ci_max_ns": 24557,
       "owner_max_ns": 30000
+    },
+    "waveform_query_2000px_zoomed_l0": {
+      "ci_median_ns": 4663.55,
+      "ci_max_ns": 6318,
+      "owner_max_ns": null
+    },
+    "waveform_write_block_i16_64k_stereo": {
+      "ci_median_ns": 29168.16,
+      "ci_max_ns": 38090,
+      "owner_max_ns": null
+    },
+    "write_atomic_20k_with_fsync": {
+      "ci_median_ns": 16599566.67,
+      "ci_max_ns": 21909160,
+      "owner_max_ns": null
+    },
+    "write_autosave_small_with_prune": {
+      "ci_median_ns": 5374638.89,
+      "ci_max_ns": 7455797,
+      "owner_max_ns": null
+    },
+    "write_v1_20k_frames": {
+      "ci_median_ns": 56775.8,
+      "ci_max_ns": 77711,
+      "owner_max_ns": null
+    },
+    "write_v2_20k_frames": {
+      "ci_median_ns": 962068.22,
+      "ci_max_ns": 1523062,
+      "owner_max_ns": null
     }
   }
 }
