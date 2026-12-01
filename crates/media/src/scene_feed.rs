@@ -423,6 +423,9 @@ impl SceneFrameSource for CachedLumaSource {
         if frame >= self.frame_count || self.width == 0 || self.height == 0 {
             return false;
         }
+        let Some(expected_px) = self.width.checked_mul(self.height) else {
+            return false;
+        };
         self.ensure_open();
         let idx = frame as usize;
         match &mut self.reader {
@@ -440,17 +443,19 @@ impl SceneFrameSource for CachedLumaSource {
                     && provider.decode_planar_into(idx, planar).is_ok()
                 {
                     let y_bytes = &planar.planes[0];
-                    let expected_px = self.width * self.height;
                     if fmt.bytes_per_sample == 1 && y_bytes.len() >= expected_px {
                         out_y8.clear();
                         out_y8.extend_from_slice(&y_bytes[..expected_px]);
                         return true;
                     }
-                    if fmt.bytes_per_sample == 2 && y_bytes.len() >= expected_px * 2 {
+                    if fmt.bytes_per_sample == 2
+                        && let Some(expected_bytes) = expected_px.checked_mul(2)
+                        && y_bytes.len() >= expected_bytes
+                    {
                         let shift = u32::try_from((fmt.bits - 8).clamp(0, 8)).unwrap_or(0);
                         out_y8.clear();
                         out_y8.reserve(expected_px);
-                        for pair in y_bytes[..expected_px * 2].as_chunks::<2>().0 {
+                        for pair in y_bytes[..expected_bytes].as_chunks::<2>().0 {
                             let sample = u16::from_le_bytes(*pair);
                             #[allow(clippy::cast_possible_truncation)]
                             out_y8.push((u32::from(sample) >> shift).min(255) as u8);
@@ -462,14 +467,14 @@ impl SceneFrameSource for CachedLumaSource {
                     return false;
                 }
                 extract_luma_from_rgba(rgba, out_y8);
-                out_y8.len() == self.width * self.height
+                out_y8.len() == expected_px
             }
             LazyReader::Quick { provider, rgba } => {
                 if provider.decode_frame_into(idx, rgba).is_err() {
                     return false;
                 }
                 extract_luma_from_rgba(rgba, out_y8);
-                out_y8.len() == self.width * self.height
+                out_y8.len() == expected_px
             }
             LazyReader::Unopened | LazyReader::Failed => false,
         }

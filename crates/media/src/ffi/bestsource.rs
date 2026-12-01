@@ -281,8 +281,9 @@ impl StreamingAudio {
             )
         };
         map_rc(rc, &err)?;
-        out.truncate(count * stride);
-        Ok(count)
+        let written = count.min(frames);
+        out.truncate(written.saturating_mul(stride));
+        Ok(written)
     }
 }
 
@@ -313,7 +314,10 @@ pub(crate) fn verify_video_meta(
         )
     };
     map_rc(rc, &err)?;
-    // SAFETY: a successful probe returns a static NUL-terminated FFmpeg codec name.
+    if codec.is_null() {
+        return Err(MediaError::InvalidMetadata);
+    }
+    // SAFETY: a successful probe returns a non-null static NUL-terminated FFmpeg codec name.
     let codec = unsafe { std::ffi::CStr::from_ptr(codec) }.to_string_lossy();
     Ok((
         width.max(0).cast_unsigned(),
@@ -780,8 +784,13 @@ impl RawBsVideo {
         width: u32,
         height: u32,
     ) -> Result<i64, MediaError> {
-        let stride = (width as usize) * 4;
-        if dst.len() < stride * height as usize {
+        let stride = (width as usize)
+            .checked_mul(4)
+            .ok_or(MediaError::InvalidMetadata)?;
+        let total = stride
+            .checked_mul(height as usize)
+            .ok_or(MediaError::InvalidMetadata)?;
+        if width == 0 || height == 0 || dst.len() < total {
             return Err(MediaError::InvalidMetadata);
         }
         let w = c_int::try_from(width).map_err(|_| MediaError::InvalidMetadata)?;
@@ -1134,8 +1143,13 @@ impl RawBsQuick {
         width: u32,
         height: u32,
     ) -> Result<i64, MediaError> {
-        let stride = (width as usize) * 4;
-        if dst.len() < stride * height as usize {
+        let stride = (width as usize)
+            .checked_mul(4)
+            .ok_or(MediaError::InvalidMetadata)?;
+        let total = stride
+            .checked_mul(height as usize)
+            .ok_or(MediaError::InvalidMetadata)?;
+        if width == 0 || height == 0 || dst.len() < total {
             return Err(MediaError::InvalidMetadata);
         }
         let w = c_int::try_from(width).map_err(|_| MediaError::InvalidMetadata)?;

@@ -3,7 +3,7 @@
 //! Paste-Over dialog, Sort dialog).
 
 use crate::{AppError, EditorApp, parse_srt_to_script};
-use ass_core::parse_ass;
+use ass_core::{EditCommand, parse_ass};
 use document::{CommitType, DiskStamp, DocumentController};
 use edit_ops::{PasteOverMask, paste_over};
 use script_props::{ScriptProperties, YCbCrMatrix, YCbCrMismatchDecision, check_ycbcr_mismatch};
@@ -13,7 +13,7 @@ use std::path::Path;
 use ui_dialogs::ActiveDialog;
 use ui_dialogs_extra::{ChooseEncodingState, FontAvailability, VideoDetailsInfo, inspect_charset};
 
-/// Evaluates YCbCr Matrix mismatch for the currently open script and video using the single
+/// Evaluates `YCbCr` Matrix mismatch for the currently open script and video using the single
 /// authoritative implementation in [`script_props::check_ycbcr_mismatch`].
 #[must_use]
 pub fn check_ycbcr_mismatch_for_current_video(app: &EditorApp) -> YCbCrMismatchDecision {
@@ -42,16 +42,25 @@ pub fn sync_video_details_from_provider(app: &mut EditorApp) {
     let h = app.video.height();
     let frames = app.video.frame_count();
     let tc = app.video.timecodes();
-    let duration_ms =
-        i64::from(tc.frame_to_time_cs(frames.saturating_sub(1), keyframes::TimeType::End)) * 10;
+    let duration_ms = if frames == 0 {
+        0
+    } else {
+        i64::from(tc.frame_to_time_cs(frames - 1, keyframes::TimeType::End)) * 10
+    };
     let fps = if duration_ms > 0 && frames > 1 {
         (f64::from(frames) * 1000.0) / (duration_ms as f64)
     } else {
         24_000.0 / 1_001.0
     };
+    let source_name = app
+        .video_path
+        .as_deref()
+        .and_then(Path::file_name)
+        .and_then(|s| s.to_str())
+        .map_or_else(|| "Loaded Video".to_owned(), str::to_owned);
     let matrix = VideoDetailsInfo::infer_matrix_from_dimensions(w, h);
     app.shell.video_details = VideoDetailsInfo {
-        source_name: "Loaded Video".to_owned(),
+        source_name,
         width: w,
         height: h,
         frame_count: frames,
@@ -72,11 +81,40 @@ impl FontAvailability for FontProviderBridge<'_> {
     }
 }
 
+fn open_with_charset_inspection(
+    app: &mut EditorApp,
+    path: &Path,
+    bytes: Vec<u8>,
+    stamp: DiskStamp,
+) -> Result<bool, AppError> {
+    let inspection = inspect_charset(&bytes);
+    if !inspection.is_certain {
+        app.pending_encoding_stamp = Some((path.to_path_buf(), stamp));
+        app.shell.choose_encoding =
+            ChooseEncodingState::from_bytes(path.to_path_buf(), bytes, inspection.detected.name);
+        app.shell.dialogs.open = Some(ActiveDialog::ChooseEncoding);
+        app.shell.status_message = format!(
+            "Uncertain encoding ({}); please confirm encoding.",
+            inspection.detected.name
+        );
+        return Ok(false);
+    }
+    load_with_stamp(app, path, &inspection.decoded_text, stamp)?;
+    app.shell.status_message = format!(
+        "Opened '{}' ({})",
+        app.shell.script_name, inspection.detected.name
+    );
+    Ok(true)
+}
+
 /// Opens an `.ass`, `.ssa`, or `.srt` file with charset detection:
 /// - If detection is confident (BOM, UTF-8, clear Windows-1258, or clean multi-byte Shift-JIS/GBK),
-///   opens directly and shows the chosen encoding in the status bar.
-/// - Otherwise opens the "Choose Encoding" dialog with a live preview.
-pub fn open_subtitle_with_charset_check(app: &mut EditorApp, path: &Path) -> Result<(), AppError> {
+///   opens directly, shows the chosen encoding in the status bar, and returns `Ok(true)`.
+/// - Otherwise opens the "Choose Encoding" dialog with a live preview and returns `Ok(false)`.
+pub fn open_subtitle_with_charset_check(
+    app: &mut EditorApp,
+    path: &Path,
+) -> Result<bool, AppError> {
     let mut file = fs::File::open(path)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
@@ -89,52 +127,14 @@ pub fn open_subtitle_with_charset_check(app: &mut EditorApp, path: &Path) -> Res
             Ok(text) => {
                 load_with_stamp(app, path, &text, stamp)?;
                 app.shell.status_message = format!("Opened '{}' (UTF-8)", app.shell.script_name);
-                return Ok(());
+                return Ok(true);
             }
             Err(err) => {
-                let bytes = err.into_bytes();
-                let inspection = inspect_charset(&bytes);
-                if !inspection.is_certain {
-                    app.pending_encoding_stamp = Some((path.to_path_buf(), stamp));
-                    app.shell.choose_encoding = ChooseEncodingState::from_bytes(
-                        path.to_path_buf(),
-                        bytes,
-                        inspection.detected.name,
-                    );
-                    app.shell.dialogs.open = Some(ActiveDialog::ChooseEncoding);
-                    app.shell.status_message = format!(
-                        "Uncertain encoding ({}); please confirm encoding.",
-                        inspection.detected.name
-                    );
-                    return Ok(());
-                }
-                load_with_stamp(app, path, &inspection.decoded_text, stamp)?;
-                app.shell.status_message = format!(
-                    "Opened '{}' ({})",
-                    app.shell.script_name, inspection.detected.name
-                );
-                return Ok(());
+                return open_with_charset_inspection(app, path, err.into_bytes(), stamp);
             }
         }
     }
-    let inspection = inspect_charset(&bytes);
-    if !inspection.is_certain {
-        app.pending_encoding_stamp = Some((path.to_path_buf(), stamp));
-        app.shell.choose_encoding =
-            ChooseEncodingState::from_bytes(path.to_path_buf(), bytes, inspection.detected.name);
-        app.shell.dialogs.open = Some(ActiveDialog::ChooseEncoding);
-        app.shell.status_message = format!(
-            "Uncertain encoding ({}); please confirm encoding.",
-            inspection.detected.name
-        );
-        return Ok(());
-    }
-    load_with_stamp(app, path, &inspection.decoded_text, stamp)?;
-    app.shell.status_message = format!(
-        "Opened '{}' ({})",
-        app.shell.script_name, inspection.detected.name
-    );
-    Ok(())
+    open_with_charset_inspection(app, path, bytes, stamp)
 }
 
 /// Parses already-decoded subtitle text (`.ass`/`.ssa`/`.srt`) into `app`.
@@ -166,6 +166,11 @@ fn load_with_stamp(
         let script = parse_srt_to_script(decoded_text)?;
         app.shell.doc = DocumentController::new(script);
         app.transport.invalidate();
+        app.visual_drag.invalidate();
+        app.shell.video.overlay.pending_events.clear();
+        app.spell_sync.reset_keys();
+        app.autosave_enqueued_commit = None;
+        app.close_confirmed = false;
         app.stage1_tracker.reset_lines();
         app.pending_reconcile = None;
         app.release_session_lock();
@@ -184,6 +189,11 @@ fn load_with_stamp(
     document.associate_open_file(path, stamp);
     app.shell.doc = document;
     app.transport.invalidate();
+    app.visual_drag.invalidate();
+    app.shell.video.overlay.pending_events.clear();
+    app.spell_sync.reset_keys();
+    app.autosave_enqueued_commit = None;
+    app.close_confirmed = false;
     app.stage1_tracker.reset_lines();
     app.pending_reconcile = None;
     app.current_path = Some(path.to_path_buf());
@@ -195,26 +205,54 @@ fn load_with_stamp(
     Ok(())
 }
 
+/// Derives the [`CommitType`] flags affected by a [`PasteOverMask`].
+#[must_use]
+pub fn commit_type_for_paste_over_mask(mask: PasteOverMask) -> CommitType {
+    let mut commit_type = CommitType::NONE;
+    if mask.text {
+        commit_type = commit_type.union(CommitType::TEXT);
+    }
+    if mask.start || mask.end {
+        commit_type = commit_type.union(CommitType::TIMES);
+    }
+    if mask.style {
+        commit_type = commit_type.union(CommitType::STYLES);
+    }
+    if mask.kind
+        || mask.layer
+        || mask.name
+        || mask.margin_l
+        || mask.margin_r
+        || mask.margin_v
+        || mask.effect
+    {
+        commit_type = commit_type.union(CommitType::ORDER);
+    }
+    if commit_type.is_empty() {
+        CommitType::TEXT
+    } else {
+        commit_type
+    }
+}
+
 /// Applies a [`PasteOverMask`] from `app.clipboard` over the active selection.
 pub fn apply_paste_over(app: &mut EditorApp, mask: PasteOverMask) -> Result<(), AppError> {
     let sel: Vec<usize> = app.shell.doc.selection().to_vec();
     let cmd = paste_over(app.shell.doc.script(), &sel, &app.clipboard, mask)
         .map_err(|e| AppError::Edit(e.to_string()))?;
+    if matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
+        return Ok(());
+    }
     let tracked = app.collect_time_edits_for_cmd(&cmd, |_, _, _| {
         crate::reconcile::TimingProvenance::AudioOrTyped
     });
-    app.commit_and_sync_tracked("paste over", cmd, CommitType::TEXT, &tracked)
+    let commit_type = commit_type_for_paste_over_mask(mask);
+    app.commit_and_sync_tracked("paste over", cmd, commit_type, &tracked)
 }
 
 /// Drains pending dialog confirmations from `app.shell` that require `EditorApp` state
 /// (Paste-Over clipboard apply, Choose Encoding file load).
 pub fn process_pending_extra_actions(app: &mut EditorApp) {
-    app.shell.clipboard_preview_lines = if app.clipboard.is_empty() {
-        0
-    } else {
-        app.clipboard.lines().count()
-    };
-
     if let Some(mask) = app.shell.pending_paste_over.take() {
         if let Err(err) = apply_paste_over(app, mask) {
             app.shell.status_message = format!("Paste Over failed: {err}");
@@ -233,6 +271,7 @@ pub fn process_pending_extra_actions(app: &mut EditorApp) {
         if let Err(err) = result {
             app.shell.status_message = format!("Open failed: {err}");
         } else {
+            app.finish_subtitle_open_hooks(&path);
             app.shell.status_message = format!(
                 "Opened '{}' ({})",
                 app.shell.script_name, app.shell.choose_encoding.selected_encoding

@@ -304,11 +304,7 @@ fn measure_frames(
 
 /// Runs the interactive smoothness, worst-frame breakdown, startup/open, and throughput suite.
 #[must_use]
-#[allow(
-    clippy::too_many_lines,
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss
-)]
+#[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
 pub fn run_smoothness_suite() -> String {
     use egui::{Event, ImeEvent, Key, Modifiers, MouseWheelUnit, PointerButton};
     use std::fmt::Write as _;
@@ -724,6 +720,64 @@ pub fn run_smoothness_suite() -> String {
         );
         ev_row.note = format!("immediate_frame={ev_hits}/60");
         rows.push(ev_row);
+    }
+
+    // 4l. fast_snippet_200k: fresh 200k-line state measuring direct snippet serialization.
+    {
+        let mut fast_app = EditorApp::new_without_demo_media(build_demo_script(200_000));
+        let _ = fast_app
+            .shell
+            .doc
+            .amend_text(100_000, "typing", "Fast snippet preview");
+        // Warm index once before measuring steady-state per-frame snippet builds.
+        let _ = std::hint::black_box(fast_app.build_fast_snippet_for_time_cs(0));
+        let mut total_bytes = 0usize;
+        let mut fast_row = measure_frames(
+            "fast_snippet_200k",
+            60,
+            |i| {
+                let frame_time_cs = ((i as u32) * 250) % 500_000;
+                let t0 = Instant::now();
+                let (snippet, has_active) =
+                    std::hint::black_box(fast_app.build_fast_snippet_for_time_cs(frame_time_cs));
+                let dt = t0.elapsed().as_micros() as u64;
+                if has_active {
+                    total_bytes += snippet.len();
+                }
+                dt
+            },
+            String::new(),
+        );
+        fast_row.note = format!("active_bytes={total_bytes}");
+        rows.push(fast_row);
+    }
+
+    // 4m. keyframe_resolve_2k: fresh 2,000-keyframe table measuring O(log K) keyframe lookup.
+    if let Ok(tc) = keyframes::Timecodes::from_cfr(24_000, 1_001) {
+        let kfs: Vec<u32> = (0..2_000u32).map(|i| i * 24).collect();
+        let mut hits = 0u32;
+        let mut kf_row = measure_frames(
+            "keyframe_resolve_2k",
+            60,
+            |i| {
+                let cs = (i as u32) * 3_210;
+                let t0 = Instant::now();
+                let res = std::hint::black_box(crate::resolve_keyframe_for_cs(
+                    cs,
+                    crate::reconcile::BoundaryKind::Start,
+                    &tc,
+                    &kfs,
+                ));
+                let dt = t0.elapsed().as_micros() as u64;
+                if res.is_some() {
+                    hits += 1;
+                }
+                dt
+            },
+            String::new(),
+        );
+        kf_row.note = format!("hits={hits}/60");
+        rows.push(kf_row);
     }
 
     let _ = writeln!(

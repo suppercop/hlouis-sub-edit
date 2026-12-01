@@ -91,22 +91,56 @@ pub(crate) unsafe fn interleave_audio_scalar(
     if count == 0 || channels == 0 || sample_bytes == 0 || planes.is_null() || dst.is_null() {
         return;
     }
-    let stride = channels * sample_bytes;
+    let Some(stride) = channels.checked_mul(sample_bytes) else {
+        return;
+    };
+    let Some(total_frames) = offset.checked_add(count) else {
+        return;
+    };
+    let Some(dst_bytes) = count.checked_mul(stride) else {
+        return;
+    };
+    let max_offset = isize::MAX.cast_unsigned();
+    if dst_bytes > max_offset {
+        return;
+    }
     if !is_planar || channels == 1 {
+        let Some(src_end) = total_frames.checked_mul(stride) else {
+            return;
+        };
+        if src_end > max_offset {
+            return;
+        }
         // SAFETY: `planes[0]` holds at least `(offset + count) * stride` readable bytes;
         // `dst` holds at least `count * stride` writable bytes.
         unsafe {
-            let src = (*planes).add(offset * stride);
-            std::ptr::copy_nonoverlapping(src, dst, count * stride);
+            let p0 = *planes;
+            if p0.is_null() {
+                return;
+            }
+            let src = p0.add(offset * stride);
+            std::ptr::copy_nonoverlapping(src, dst, dst_bytes);
         }
+        return;
+    }
+
+    let Some(plane_end) = total_frames.checked_mul(sample_bytes) else {
+        return;
+    };
+    if plane_end > max_offset {
         return;
     }
 
     if channels == 2 && sample_bytes == 4 {
         // SAFETY: `planes[0]` and `planes[1]` each hold `(offset + count) * 4` readable bytes.
         unsafe {
-            let l = (*planes).add(offset * 4);
-            let r = (*planes.add(1)).add(offset * 4);
+            let p0 = *planes;
+            let p1 = *planes.add(1);
+            if p0.is_null() || p1.is_null() {
+                return;
+            }
+            let l = p0.add(offset * 4);
+            let r = p1.add(offset * 4);
             for i in 0..count {
                 std::ptr::copy_nonoverlapping(l.add(i * 4), dst.add(i * 8), 4);
                 std::ptr::copy_nonoverlapping(r.add(i * 4), dst.add(i * 8 + 4), 4);
@@ -118,14 +152,26 @@ pub(crate) unsafe fn interleave_audio_scalar(
     if channels == 2 && sample_bytes == 2 {
         // SAFETY: `planes[0]` and `planes[1]` each hold `(offset + count) * 2` readable bytes.
         unsafe {
-            let l = (*planes).add(offset * 2);
-            let r = (*planes.add(1)).add(offset * 2);
+            let p0 = *planes;
+            let p1 = *planes.add(1);
+            if p0.is_null() || p1.is_null() {
+                return;
+            }
+            let l = p0.add(offset * 2);
+            let r = p1.add(offset * 2);
             for i in 0..count {
                 std::ptr::copy_nonoverlapping(l.add(i * 2), dst.add(i * 4), 2);
                 std::ptr::copy_nonoverlapping(r.add(i * 2), dst.add(i * 4 + 2), 2);
             }
         }
         return;
+    }
+
+    for ch in 0..channels {
+        // SAFETY: `ch < channels` guaranteed by caller contract.
+        if unsafe { (*planes.add(ch)).is_null() } {
+            return;
+        }
     }
 
     for i in 0..count {
@@ -164,14 +210,35 @@ pub unsafe extern "C" fn bs_rust_interleave_audio(
     if count == 0 || channels == 0 || sample_bytes == 0 || planes.is_null() || dst.is_null() {
         return;
     }
+    let max_offset = isize::MAX.cast_unsigned();
+    let Some(total_frames) = offset.checked_add(count) else {
+        return;
+    };
+    let Some(stride) = channels.checked_mul(sample_bytes) else {
+        return;
+    };
+    if count.checked_mul(stride).is_none_or(|b| b > max_offset) {
+        return;
+    }
 
     #[cfg(target_arch = "x86_64")]
-    if is_planar != 0 && channels == 2 && std::is_x86_feature_detected!("avx2") {
+    if is_planar != 0
+        && channels == 2
+        && total_frames
+            .checked_mul(sample_bytes)
+            .is_some_and(|b| b <= max_offset)
+        && std::is_x86_feature_detected!("avx2")
+    {
         if sample_bytes == 4 {
             // SAFETY: AVX2 verified; `planes[0..2]` and `dst` meet caller bounds.
             unsafe {
-                let l = (*planes).add(offset * 4);
-                let r = (*planes.add(1)).add(offset * 4);
+                let p0 = *planes;
+                let p1 = *planes.add(1);
+                if p0.is_null() || p1.is_null() {
+                    return;
+                }
+                let l = p0.add(offset * 4);
+                let r = p1.add(offset * 4);
                 interleave_stereo_u32_avx2(l, r, dst, count);
             }
             return;
@@ -179,8 +246,13 @@ pub unsafe extern "C" fn bs_rust_interleave_audio(
         if sample_bytes == 2 {
             // SAFETY: AVX2 verified; `planes[0..2]` and `dst` meet caller bounds.
             unsafe {
-                let l = (*planes).add(offset * 2);
-                let r = (*planes.add(1)).add(offset * 2);
+                let p0 = *planes;
+                let p1 = *planes.add(1);
+                if p0.is_null() || p1.is_null() {
+                    return;
+                }
+                let l = p0.add(offset * 2);
+                let r = p1.add(offset * 2);
                 interleave_stereo_u16_avx2(l, r, dst, count);
             }
             return;

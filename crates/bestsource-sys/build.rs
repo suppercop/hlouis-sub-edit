@@ -355,7 +355,7 @@ fn patch_audiosource(src_path: &Path, out_dir: &Path) -> PathBuf {
     patch_once(
         &mut text,
         "    DecodeSuccess = (av_seek_frame(FormatContext, TrackNumber, PTS, AVSEEK_FLAG_BACKWARD) >= 0);",
-        r#"    if (UseVideoAnchors && !strcmp(FormatContext->iformat->name, "matroska,webm")) {
+        r#"    if (UseVideoAnchors && FormatContext->iformat && FormatContext->iformat->name && !strcmp(FormatContext->iformat->name, "matroska,webm")) {
         for (unsigned i = 0; i < FormatContext->nb_streams; ++i) {
             const AVStream *Video = FormatContext->streams[i];
             if (Video->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && !(Video->disposition & AV_DISPOSITION_ATTACHED_PIC)) {

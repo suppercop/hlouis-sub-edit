@@ -12,11 +12,10 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use scene_detect::{SceneDetectConfig, SceneDetector};
 
@@ -147,13 +146,38 @@ fn cache_file_path(cache_dir: &Path, cache_key: &str) -> PathBuf {
     cache_dir.join(format!("{cache_key}.{CACHE_EXT}"))
 }
 
+/// Attempts to load cached scene-detected keyframes from `<cache_dir>/<cache_key>.scenekf`,
+/// distinguishing a missing cache file (`Ok(None)`) from read/parse failures (`Err(reason)`).
+pub fn try_load_cached_keyframes(
+    cache_dir: &Path,
+    cache_key: &str,
+) -> Result<Option<Vec<u32>>, String> {
+    let path = cache_file_path(cache_dir, cache_key);
+    let text = match fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "failed to read scene cache '{}': {e}",
+                path.display()
+            ));
+        }
+    };
+    let (kfs, _) = keyframes::parse_keyframes(&text)
+        .map_err(|e| format!("failed to parse scene cache '{}': {e}", path.display()))?;
+    if kfs.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(kfs))
+    }
+}
+
 /// Attempts to load cached scene-detected keyframes from `<cache_dir>/<cache_key>.scenekf`.
 #[must_use]
 pub fn load_cached_keyframes(cache_dir: &Path, cache_key: &str) -> Option<Vec<u32>> {
-    let path = cache_file_path(cache_dir, cache_key);
-    let text = fs::read_to_string(path).ok()?;
-    let (kfs, _) = keyframes::parse_keyframes(&text).ok()?;
-    if kfs.is_empty() { None } else { Some(kfs) }
+    try_load_cached_keyframes(cache_dir, cache_key)
+        .ok()
+        .flatten()
 }
 
 /// Atomically saves detected keyframes to `<cache_dir>/<cache_key>.scenekf`.
@@ -329,6 +353,7 @@ pub struct SceneDetectController {
     completed: bool,
     from_cache: bool,
     active_key: Option<String>,
+    pending_error: Option<String>,
 }
 
 impl Default for SceneDetectController {
@@ -349,6 +374,7 @@ impl SceneDetectController {
             completed: false,
             from_cache: false,
             active_key: None,
+            pending_error: None,
         }
     }
 
@@ -409,7 +435,9 @@ impl SceneDetectController {
         if let Some(mut job) = self.active.take() {
             job.cancel.store(true, Ordering::Relaxed);
             drop(job.rx);
-            if let Some(handle) = job.worker.take() {
+            if let Some(handle) = job.worker.take()
+                && handle.is_finished()
+            {
                 let _ = handle.join();
             }
         }
@@ -417,20 +445,28 @@ impl SceneDetectController {
         self.completed = false;
         self.from_cache = false;
         self.active_key = None;
+        self.pending_error = None;
     }
 
     /// Checks the on-disk cache for `cache_key`. If present, immediately populates `keyframes`
-    /// with `from_cache = true` and returns `true`.
+    /// with `from_cache = true` and returns `true`. Any cache read/parse error is recorded and
+    /// surfaced on the next [`Self::poll`].
     pub fn try_load_cache(&mut self, cache_key: &str) -> bool {
-        if let Some(dir) = self.cache_dir.as_deref()
-            && let Some(kfs) = load_cached_keyframes(dir, cache_key)
-        {
-            self.cancel();
-            self.keyframes = kfs;
-            self.completed = true;
-            self.from_cache = true;
-            self.active_key = Some(cache_key.to_owned());
-            return true;
+        if let Some(dir) = self.cache_dir.as_deref() {
+            match try_load_cached_keyframes(dir, cache_key) {
+                Ok(Some(kfs)) => {
+                    self.cancel();
+                    self.keyframes = kfs;
+                    self.completed = true;
+                    self.from_cache = true;
+                    self.active_key = Some(cache_key.to_owned());
+                    return true;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    self.pending_error = Some(err);
+                }
+            }
         }
         false
     }
@@ -473,8 +509,11 @@ impl SceneDetectController {
         {
             return true;
         }
+        let cache_err = self.pending_error.take();
         self.cancel();
+        self.pending_error = cache_err;
         let (tx, rx) = mpsc::channel();
+        let err_tx = tx.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
         let activity = Arc::clone(&self.activity_ns);
@@ -482,56 +521,56 @@ impl SceneDetectController {
         let key_worker = cache_key.clone();
 
         let builder = thread::Builder::new().name("scene-detect".to_owned());
-        let worker = builder
-            .spawn(move || {
-                // Coordinate across app instances: at most one boosted helper runs unthrottled;
-                // secondary instances yield politely between frames.
-                let boost_lock = cache_dir
-                    .as_deref()
-                    .and_then(|dir| autosave::SessionLock::acquire(dir, "scene_detect_boost").ok())
-                    .map(|(lock, _)| lock);
-                let is_secondary = boost_lock
-                    .as_ref()
-                    .is_some_and(|lock| lock.other_live_pid().is_some());
+        let worker = match builder.spawn(move || {
+            // Coordinate across app instances: at most one boosted helper runs unthrottled;
+            // secondary instances yield politely between frames.
+            let boost_lock = cache_dir
+                .as_deref()
+                .and_then(|dir| autosave::SessionLock::acquire(dir, "scene_detect_boost").ok())
+                .map(|(lock, _)| lock);
+            let is_secondary = boost_lock
+                .as_ref()
+                .is_some_and(|lock| lock.other_live_pid().is_some());
 
-                let mut consumer = DetectorConsumer::new(
-                    tx,
-                    Arc::clone(&cancel_worker),
-                    cache_dir,
-                    key_worker,
-                    fps,
-                );
-                let total = source.frame_count();
-                let w = source.width();
-                let h = source.height();
-                let mut luma = Vec::with_capacity(w.saturating_mul(h));
+            let mut consumer =
+                DetectorConsumer::new(tx, Arc::clone(&cancel_worker), cache_dir, key_worker, fps);
+            let total = source.frame_count();
+            let w = source.width();
+            let h = source.height();
+            let mut luma = Vec::with_capacity(w.saturating_mul(h));
 
-                for f in 0..total {
-                    if cancel_worker.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    // Yield politely while the user is actively interacting or when another app
-                    // instance already holds the boosted scene-detect slot.
-                    let last_act = activity.load(Ordering::Relaxed);
-                    let now = monotonic_ns();
-                    if is_secondary {
-                        thread::sleep(Duration::from_millis(2));
-                    } else if last_act > 0
-                        && now.saturating_sub(last_act) < ACTIVITY_YIELD_WINDOW_NS
-                    {
-                        thread::yield_now();
-                    }
-                    if !source.read_luma_frame(f, &mut luma) {
-                        break;
-                    }
-                    if !consumer.on_y8(f, &luma, w, h, w) {
-                        return;
-                    }
+            for f in 0..total {
+                if cancel_worker.load(Ordering::Relaxed) {
+                    return;
                 }
-                consumer.finish();
-                drop(boost_lock);
-            })
-            .ok();
+                // Yield politely while the user is actively interacting or when another app
+                // instance already holds the boosted scene-detect slot.
+                let last_act = activity.load(Ordering::Relaxed);
+                let now = monotonic_ns();
+                if is_secondary {
+                    thread::sleep(Duration::from_millis(2));
+                } else if last_act > 0 && now.saturating_sub(last_act) < ACTIVITY_YIELD_WINDOW_NS {
+                    thread::yield_now();
+                }
+                if !source.read_luma_frame(f, &mut luma) {
+                    break;
+                }
+                if !consumer.on_y8(f, &luma, w, h, w) {
+                    return;
+                }
+            }
+            // Release lock before emitting Finished so poll() does not race with lock cleanup.
+            drop(boost_lock);
+            consumer.finish();
+        }) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                let _ = err_tx.send(SceneDetectEvent::Error(format!(
+                    "failed to start scene-detect worker: {err}"
+                )));
+                None
+            }
+        };
 
         self.active = Some(ActiveJob { cancel, rx, worker });
         self.active_key = cache_key;
@@ -541,11 +580,11 @@ impl SceneDetectController {
     /// Polls for incremental batches or completion without blocking the UI thread.
     /// Returns `(keyframes_updated, optional_error)`.
     pub fn poll(&mut self) -> (bool, Option<String>) {
+        let mut error = self.pending_error.take();
         let Some(job) = self.active.as_ref() else {
-            return (false, None);
+            return (false, error);
         };
         let mut updated = false;
-        let mut error = None;
         let mut done = false;
 
         loop {
@@ -570,9 +609,10 @@ impl SceneDetectController {
                     break;
                 }
                 Ok(SceneDetectEvent::Error(msg)) => {
+                    // Keep draining so a non-fatal error (such as cache-write failure) does not
+                    // drop a subsequent `Finished` event; fatal worker errors close the channel
+                    // and terminate via `Disconnected`.
                     error = Some(msg);
-                    done = true;
-                    break;
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -585,6 +625,7 @@ impl SceneDetectController {
         if done
             && let Some(mut finished_job) = self.active.take()
             && let Some(handle) = finished_job.worker.take()
+            && handle.is_finished()
         {
             let _ = handle.join();
         }
@@ -598,10 +639,13 @@ impl Drop for SceneDetectController {
     }
 }
 
+static MONOTONIC_ORIGIN: OnceLock<Instant> = OnceLock::new();
+
 fn monotonic_ns() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+    let origin = MONOTONIC_ORIGIN.get_or_init(Instant::now);
+    u64::try_from(origin.elapsed().as_nanos())
+        .unwrap_or(u64::MAX)
+        .saturating_add(1)
 }
 
 /// Minimal pure-Rust SipHash-2-4 matching `siphasher::sip::SipHasher24` with zero extra deps.

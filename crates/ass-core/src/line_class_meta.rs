@@ -53,22 +53,18 @@ impl StyleClassOverride {
 }
 
 fn encode_style_name(name: &str, out: &mut String) {
-    for b in name.bytes() {
-        if matches!(b, b'%' | b';' | b'=' | b'\r' | b'\n') {
-            let _ = write!(out, "%{b:02X}");
-        } else if b.is_ascii() {
-            out.push(char::from(b));
-        } else {
-            // Non-ASCII bytes are valid UTF-8 sequences copied below; fall back to char iteration.
-            out.clear();
-            for ch in name.chars() {
-                if ch.is_ascii() && matches!(ch as u8, b'%' | b';' | b'=' | b'\r' | b'\n') {
-                    let _ = write!(out, "%{:02X}", ch as u8);
-                } else {
-                    out.push(ch);
-                }
+    let trimmed_start_len = name.len() - name.trim_start().len();
+    let trimmed_end_start = name.trim_end().len();
+    for (idx, ch) in name.char_indices() {
+        let is_edge_ws =
+            ch.is_whitespace() && (idx < trimmed_start_len || idx >= trimmed_end_start);
+        if is_edge_ws || (ch.is_ascii() && matches!(ch as u8, b'%' | b';' | b'=' | b'\r' | b'\n')) {
+            let mut buf = [0u8; 4];
+            for &b in ch.encode_utf8(&mut buf).as_bytes() {
+                let _ = write!(out, "%{b:02X}");
             }
-            return;
+        } else {
+            out.push(ch);
         }
     }
 }
@@ -142,7 +138,6 @@ pub fn read_style_class_overrides(script: &ScriptFile) -> BTreeMap<String, Style
 #[must_use]
 pub fn format_style_class_overrides(overrides: &BTreeMap<String, StyleClassOverride>) -> String {
     let mut out = String::new();
-    let mut enc_buf = String::new();
     let mut first = true;
     for (style, &mode) in overrides {
         if mode == StyleClassOverride::Auto || style.is_empty() {
@@ -152,9 +147,7 @@ pub fn format_style_class_overrides(overrides: &BTreeMap<String, StyleClassOverr
             out.push_str("; ");
         }
         first = false;
-        enc_buf.clear();
-        encode_style_name(style, &mut enc_buf);
-        out.push_str(&enc_buf);
+        encode_style_name(style, &mut out);
         out.push('=');
         out.push_str(mode.as_token());
     }
@@ -274,5 +267,29 @@ mod tests {
         set_style_class_override(&mut cleared, "Tiếng Việt", StyleClassOverride::Auto);
         let raw_cleared = serialize_ass(&cleared);
         assert!(!raw_cleared.contains("HLouis Line Class:"));
+    }
+
+    #[test]
+    fn encode_style_name_preserves_existing_buffer_and_edge_whitespace() {
+        let mut buf = String::from("prefix:");
+        encode_style_name("Tiếng Việt", &mut buf);
+        assert_eq!(buf, "prefix:Tiếng Việt");
+
+        let mut script = ScriptFile::new_default();
+        set_style_class_override(&mut script, " Leading", StyleClassOverride::Dialogue);
+        set_style_class_override(&mut script, "Trailing ", StyleClassOverride::Karaoke);
+        set_style_class_override(&mut script, "  Tiếng Việt  ", StyleClassOverride::Karaoke);
+        set_style_class_override(&mut script, "   ", StyleClassOverride::Dialogue);
+
+        let raw = serialize_ass(&script);
+        let parsed = parse_ass(&raw).value;
+        let map = read_style_class_overrides(&parsed);
+        assert_eq!(map.get(" Leading"), Some(&StyleClassOverride::Dialogue));
+        assert_eq!(map.get("Trailing "), Some(&StyleClassOverride::Karaoke));
+        assert_eq!(
+            map.get("  Tiếng Việt  "),
+            Some(&StyleClassOverride::Karaoke)
+        );
+        assert_eq!(map.get("   "), Some(&StyleClassOverride::Dialogue));
     }
 }

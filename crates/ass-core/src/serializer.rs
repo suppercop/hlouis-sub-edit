@@ -852,3 +852,126 @@ fn write_custom_event(out: &mut String, ev: &AssEvent, cols: &[EventCol]) {
         }
     }
 }
+
+/// Serializes a single [`AssEvent`] directly into `out` (without a leading or trailing newline),
+/// optionally substituting `text_override` for `ev.text` (for example, an un-flushed edit-box
+/// amend buffer) without cloning the event or allocating an intermediate [`ScriptFile`].
+// One flat match over every event column, kept together to mirror the full event serializer.
+#[allow(clippy::too_many_lines)]
+pub fn write_event_line_into(
+    out: &mut String,
+    ev: &AssEvent,
+    text_override: Option<&str>,
+    format: &[String],
+) {
+    if text_override.is_none()
+        && let Some(raw) = &ev.raw_line
+    {
+        out.push_str(raw);
+        return;
+    }
+
+    if format.is_empty() || is_default_event_format(format) {
+        if ev.layer == 0 {
+            match ev.kind {
+                EventKind::Dialogue => out.push_str("Dialogue: 0,"),
+                EventKind::Comment => out.push_str("Comment: 0,"),
+            }
+        } else {
+            match ev.kind {
+                EventKind::Dialogue => out.push_str("Dialogue: "),
+                EventKind::Comment => out.push_str("Comment: "),
+            }
+            write_i32_ascii(out, ev.layer);
+            out.push(',');
+        }
+        ev.start.write_ass(out);
+        out.push(',');
+        ev.end.write_ass(out);
+        out.push(',');
+        let csv_clean = (ev.clean_flags & CLEAN_CSV_FIELDS) != 0;
+        if csv_clean {
+            out.push_str(ev.style.as_str());
+            out.push(',');
+            out.push_str(ev.name.as_str());
+        } else {
+            write_sanitized_csv_field(out, ev.style.as_str());
+            out.push(',');
+            write_sanitized_csv_field(out, ev.name.as_str());
+        }
+        if ev.margin_l == 0 && ev.margin_r == 0 && ev.margin_v == 0 && ev.effect.is_empty() {
+            out.push_str(",0,0,0,,");
+        } else {
+            out.push(',');
+            write_i32_ascii(out, ev.margin_l);
+            out.push(',');
+            write_i32_ascii(out, ev.margin_r);
+            out.push(',');
+            write_i32_ascii(out, ev.margin_v);
+            out.push(',');
+            if csv_clean {
+                out.push_str(ev.effect.as_str());
+            } else {
+                write_sanitized_csv_field(out, ev.effect.as_str());
+            }
+            out.push(',');
+        }
+        if let Some(txt) = text_override {
+            write_sanitized_event_text(out, txt);
+        } else if (ev.clean_flags & CLEAN_TEXT_NO_CRLF) != 0 {
+            out.push_str(&ev.text);
+        } else {
+            write_sanitized_event_text(out, &ev.text);
+        }
+        return;
+    }
+
+    let cols = map_event_format(format);
+    out.push_str(ev.kind.as_str());
+    out.push_str(": ");
+    let csv_clean = (ev.clean_flags & CLEAN_CSV_FIELDS) != 0;
+    for (i, &col) in cols.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        match col {
+            EventCol::Layer => write_i32_ascii(out, ev.layer),
+            EventCol::Start => ev.start.write_ass(out),
+            EventCol::End => ev.end.write_ass(out),
+            EventCol::Style => {
+                if csv_clean {
+                    out.push_str(ev.style.as_str());
+                } else {
+                    write_sanitized_csv_field(out, ev.style.as_str());
+                }
+            }
+            EventCol::Name => {
+                if csv_clean {
+                    out.push_str(ev.name.as_str());
+                } else {
+                    write_sanitized_csv_field(out, ev.name.as_str());
+                }
+            }
+            EventCol::MarginL => write_i32_ascii(out, ev.margin_l),
+            EventCol::MarginR => write_i32_ascii(out, ev.margin_r),
+            EventCol::MarginV => write_i32_ascii(out, ev.margin_v),
+            EventCol::Effect => {
+                if csv_clean {
+                    out.push_str(ev.effect.as_str());
+                } else {
+                    write_sanitized_csv_field(out, ev.effect.as_str());
+                }
+            }
+            EventCol::Text => {
+                if let Some(txt) = text_override {
+                    write_sanitized_event_text(out, txt);
+                } else if (ev.clean_flags & CLEAN_TEXT_NO_CRLF) != 0 {
+                    out.push_str(&ev.text);
+                } else {
+                    write_sanitized_event_text(out, &ev.text);
+                }
+            }
+            EventCol::Unknown => {}
+        }
+    }
+}

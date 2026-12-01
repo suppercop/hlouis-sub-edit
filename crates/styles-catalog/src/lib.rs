@@ -323,10 +323,7 @@ fn validate_catalog_name(name: &str) -> Result<(), StylesCatalogError> {
         || name.ends_with('.')
         || name.ends_with(' ')
         || name.chars().any(|c| {
-            matches!(
-                c,
-                '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
-            )
+            c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
         })
     {
         return Err(StylesCatalogError::InvalidTargetName(name.to_owned()));
@@ -558,7 +555,7 @@ pub fn rename_style(
     }
     let (style_idx, target_style) =
         target.ok_or_else(|| StylesCatalogError::StyleNotFound(old_name.to_owned()))?;
-    if old_name == new_name {
+    if target_style.name() == new_name {
         return Ok(EditCommand::Batch(Vec::new()));
     }
 
@@ -599,17 +596,44 @@ pub fn event_text_uses_r_style(text: &str, target_name: &str) -> bool {
 /// event's `Style` field or `\rStyleName` override tag.
 #[must_use]
 pub fn find_unused_styles(script: &ScriptFile) -> Vec<String> {
-    let mut used: HashSet<StyleBytesKey<'_>, FnvBuildHasher> = HashSet::with_hasher(FnvBuildHasher);
-    for ev in script.events() {
-        used.insert(StyleBytesKey::new(ev.style_bytes()));
-        visit_r_tag_spans(ev.text(), |start, end| {
-            used.insert(StyleBytesKey::new(&ev.text().as_bytes()[start..end]));
-            true
-        });
+    let Some(styles_sec) = script.styles_section() else {
+        return Vec::new();
+    };
+    let style_count = styles_sec.style_count();
+    if style_count == 0 {
+        return Vec::new();
     }
-    script
+
+    // Track the shrinking set of still-unreferenced defined styles so we can exit early as soon
+    // as every defined style has been seen, and never grow the set on unknown event styles.
+    let mut remaining: HashSet<StyleBytesKey<'_>, FnvBuildHasher> =
+        HashSet::with_capacity_and_hasher(style_count, FnvBuildHasher);
+    for st in styles_sec.styles() {
+        remaining.insert(StyleBytesKey::new(st.name().as_bytes()));
+    }
+
+    let mut last_style: Option<&[u8]> = None;
+    for ev in script.events() {
+        let style_bytes = ev.style_bytes();
+        if last_style != Some(style_bytes) {
+            last_style = Some(style_bytes);
+            remaining.remove(&StyleBytesKey::new(style_bytes));
+            if remaining.is_empty() {
+                return Vec::new();
+            }
+        }
+        visit_r_tag_spans(ev.text(), |start, end| {
+            remaining.remove(&StyleBytesKey::new(&ev.text().as_bytes()[start..end]));
+            !remaining.is_empty()
+        });
+        if remaining.is_empty() {
+            return Vec::new();
+        }
+    }
+
+    styles_sec
         .styles()
-        .filter(|st| !used.contains(&StyleBytesKey::new(st.name().as_bytes())))
+        .filter(|st| remaining.contains(&StyleBytesKey::new(st.name().as_bytes())))
         .map(|st| st.name().to_owned())
         .collect()
 }
@@ -666,11 +690,32 @@ where
     }
 }
 
+/// Returns `true` if `bytes[after_r..block_end]` starts a `VSFilterMod` `\rnd` / `\rndx` / `\rndy`
+/// / `\rndz` / `\rnds` override tag rather than a `\r<style>` reset tag.
+#[inline]
+fn is_rnd_tag(bytes: &[u8], after_r: usize, block_end: usize, in_t: bool) -> bool {
+    let rest = &bytes[after_r..block_end];
+    if !rest.starts_with(b"nd") {
+        return false;
+    }
+    let mut idx = 2usize;
+    if idx < rest.len() && matches!(rest[idx], b'x' | b'y' | b'z' | b's') {
+        idx += 1;
+    }
+    match rest.get(idx).copied() {
+        None | Some(b'\\' | b'+' | b'-' | b'.') => true,
+        Some(b')') => in_t,
+        Some(b) => b.is_ascii_digit() || b.is_ascii_whitespace(),
+    }
+}
+
 /// Visits every non-empty `\r<style>` name span `(name_start, name_end)` inside `{...}` blocks.
 ///
-/// Tracks `\t(...)` nesting depth so `)` terminates `\r<name>` inside `\t(...)` (e.g.
-/// `{\t(\rSign)}`) while allowing parentheses inside style names outside `\t` (e.g.
-/// `{\rDefault (1)}`). Returning `false` from `visit` stops scanning early.
+/// Tracks `\t(...)` parenthesis nesting depth (including nested `(` from tags like `\clip(...)`
+/// and balanced parentheses inside style names like `{\t(\rDefault (1))}`) so the closing `)` of
+/// `\t(...)` terminates `\r<name>`, while allowing parentheses inside style names outside `\t`
+/// (e.g. `{\rDefault (1)}`). Skips `\rnd` / `\rnd[xyzs]` override tags so `\rnd5` is never
+/// misread as `\r` with style `"nd5"`. Returning `false` from `visit` stops scanning early.
 #[inline]
 fn visit_r_tag_spans<F>(text: &str, mut visit: F)
 where
@@ -703,11 +748,26 @@ where
                     let next = bytes[i + 1];
                     if next == b'r' {
                         let name_start = i + 2;
+                        if is_rnd_tag(bytes, name_start, block_end, t_depth > 0) {
+                            i = name_start + 2;
+                            continue;
+                        }
                         let mut name_end = name_start;
+                        let mut inner_parens = 0u32;
                         while name_end < block_end {
                             let nb = bytes[name_end];
-                            if nb == b'\\' || (t_depth > 0 && nb == b')') {
+                            if nb == b'\\' {
                                 break;
+                            }
+                            if t_depth > 0 {
+                                if nb == b'(' {
+                                    inner_parens = inner_parens.saturating_add(1);
+                                } else if nb == b')' {
+                                    if inner_parens == 0 {
+                                        break;
+                                    }
+                                    inner_parens -= 1;
+                                }
                             }
                             name_end += 1;
                         }
@@ -728,6 +788,9 @@ where
                         }
                     }
                 }
+                i += 1;
+            } else if b == b'(' && t_depth > 0 {
+                t_depth = t_depth.saturating_add(1);
                 i += 1;
             } else if b == b')' && t_depth > 0 {
                 t_depth -= 1;
@@ -780,7 +843,7 @@ ScriptType: v4.00+
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
 Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
 Style: Sign,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1
-Style: UnusedStyle,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+Style: UnusedStyle,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -861,9 +924,63 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Sign,,0,0,0,,{\\rDefault (1)}A{\\t(\\rSign)}B
     }
 
     #[test]
+    fn r_tag_nested_parens_in_t_and_rnd_tags_regression() {
+        let raw = "\
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+Style: Default (1),Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+Style: Sign,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\t(0,500,\\clip(0,0,100,100)\\rSign)}A{\\t(\\clip(0,0,10,10)\\rDefault (1))}B
+Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,{\\rnd5\\rnd-2.5\\rndx10\\rndy3\\rndz1\\rnds2\\rnd}C
+";
+        let mut script = ass_core::parse_ass(raw).value;
+        assert_eq!(find_unused_styles(&script), Vec::<String>::new());
+        assert_eq!(find_missing_style_events(&script), Vec::new());
+
+        assert!(!event_text_uses_r_style(r"{\rnd5}", "nd5"));
+        assert!(!event_text_uses_r_style(r"{\rndx10}", "ndx10"));
+        assert!(!event_text_uses_r_style(r"{\t(\rnd5)}", "nd5"));
+        assert!(event_text_uses_r_style(
+            r"{\t(\clip(0,0,100,100)\rSign)}",
+            "Sign"
+        ));
+        assert!(event_text_uses_r_style(
+            r"{\t(\clip(0,0,10,10)\rDefault (1))}",
+            "Default (1)"
+        ));
+
+        let cmd = rename_style(&script, "Sign", "SignNew", true).expect("rename Sign");
+        cmd.apply(&mut script).expect("apply Sign");
+        assert_eq!(
+            script.events().next().expect("ev0").text(),
+            r"{\t(0,500,\clip(0,0,100,100)\rSignNew)}A{\t(\clip(0,0,10,10)\rDefault (1))}B"
+        );
+
+        let cmd2 = rename_style(&script, "Default (1)", "MainOne", true).expect("rename Default1");
+        cmd2.apply(&mut script).expect("apply Default1");
+        assert_eq!(
+            script.events().next().expect("ev0").text(),
+            r"{\t(0,500,\clip(0,0,100,100)\rSignNew)}A{\t(\clip(0,0,10,10)\rMainOne)}B"
+        );
+    }
+
+    #[test]
     fn catalog_name_validation_and_missing_style_dedup() {
         let dir = tempdir().expect("tmp");
-        for bad in ["", ".", "..", "a:b", "a*b", "foo."] {
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a:b",
+            "a*b",
+            "foo.",
+            "bad\nname",
+            "bad\tname",
+        ] {
             assert!(
                 load_catalog(dir.path(), bad).is_err(),
                 "expected err for {bad:?}"
@@ -884,5 +1001,44 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Ghost,,0,0,0,,{\\rGhost}a{\\rghost}b
             vec![(0, "Ghost".to_owned())]
         );
         assert!(rename_style(&script, "Default", "***", true).is_err());
+    }
+
+    #[test]
+    fn find_unused_styles_equivalence_and_edge_cases() {
+        // Empty script (no styles, no events)
+        let empty = ass_core::parse_ass("[Script Info]\nScriptType: v4.00+\n").value;
+        assert_eq!(find_unused_styles(&empty), Vec::<String>::new());
+
+        // Styles with no events -> all unused in declaration order
+        let no_events = "\
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Alpha,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+Style: Tiếng Việt,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+";
+        let script_no_ev = ass_core::parse_ass(no_events).value;
+        assert_eq!(
+            find_unused_styles(&script_no_ev),
+            vec!["Alpha".to_owned(), "Tiếng Việt".to_owned()]
+        );
+
+        // Mix of repeated styles, * prefix, case-insensitivity, \r usage, unknown styles, and one unused style
+        let mixed = "\
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+Style: *Sign,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1
+Style: Tiếng Việt,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1
+Style: Orphan,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,default,,0,0,0,,Line 1
+Dialogue: 0,0:00:02.00,0:00:03.00,default,,0,0,0,,Line 2
+Dialogue: 0,0:00:03.00,0:00:04.00,Ghost,,0,0,0,,{\\rSIGN}Line 3
+Dialogue: 0,0:00:04.00,0:00:05.00,default,,0,0,0,,{\\t(\\clip(0,0,1,1)\\rTiếng Việt)}Line 4
+";
+        let script_mixed = ass_core::parse_ass(mixed).value;
+        assert_eq!(find_unused_styles(&script_mixed), vec!["Orphan".to_owned()]);
     }
 }

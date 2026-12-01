@@ -134,15 +134,6 @@ pub enum TagArgs {
     Raw(String),
 }
 
-/// Known ASS override tag names, ordered longest-first to avoid prefix collisions.
-const KNOWN_TAGS: &[&str] = &[
-    "1img", "2img", "3img", "4img", "1vc", "2vc", "3vc", "4vc", "1va", "2va", "3va", "4va", "1c",
-    "2c", "3c", "4c", "1a", "2a", "3a", "4a", "xbord", "ybord", "xshad", "yshad", "alpha", "fscx",
-    "fscy", "iclip", "clip", "move", "fade", "blur", "bord", "shad", "fsvp", "fsc", "fsp", "frx",
-    "fry", "frz", "fax", "fay", "pbo", "pos", "org", "fad", "frs", "rnd", "fn", "fs", "fe", "fr",
-    "kf", "ko", "kt", "be", "an", "a", "b", "i", "u", "s", "c", "k", "K", "p", "q", "r", "t",
-];
-
 /// Parses an ASS event `Text` field into a lossless stream of [`TextBlock`]s.
 #[must_use]
 pub fn parse_text_blocks(text: &str) -> Vec<TextBlock> {
@@ -219,6 +210,7 @@ fn parse_plain_segment(segment: &str, blocks: &mut Vec<TextBlock>) {
     let mut plain_start = 0usize;
 
     while i < len {
+        // `\` (0x5C) is ASCII and never appears inside multi-byte UTF-8 sequences.
         if bytes[i] == b'\\' && i + 1 < len {
             let esc = match bytes[i + 1] {
                 b'N' => Some(EscapeKind::HardNewline),
@@ -236,7 +228,7 @@ fn parse_plain_segment(segment: &str, blocks: &mut Vec<TextBlock>) {
                 continue;
             }
         }
-        i = advance_char(segment, i);
+        i += 1;
     }
 
     if plain_start < len {
@@ -310,8 +302,9 @@ pub fn scan_override_block<'a>(
     while i < len && bytes[i] != b'}' {
         if bytes[i] != b'\\' {
             let cstart = i;
+            // `}` and `\` are ASCII (< 0x80) and never occur in multi-byte UTF-8 sequences.
             while i < len && bytes[i] != b'}' && bytes[i] != b'\\' {
-                i = advance_char(text, i);
+                i += 1;
             }
             f(RawOverrideItem::Comment(&text[cstart..i]));
             continue;
@@ -345,12 +338,12 @@ pub fn scan_override_block<'a>(
                 } else if b == b'\\' && paren_depth == 0 {
                     break;
                 } else {
-                    i = advance_char(text, i);
+                    i += 1;
                 }
             }
         } else {
             while i < len && bytes[i] != b'}' && bytes[i] != b'\\' {
-                i = advance_char(text, i);
+                i += 1;
             }
         }
 
@@ -390,9 +383,7 @@ pub fn parse_tag_args(name: &str, raw_args: &str) -> TagArgs {
 fn parse_tag_args_depth(name: &str, raw_args: &str, depth: usize) -> TagArgs {
     match name {
         "pos" | "org" => {
-            if let Some(nums) = parse_paren_f64_list(raw_args)
-                && nums.len() == 2
-            {
+            if let Some((nums, 2)) = parse_paren_f64_array::<2>(raw_args) {
                 return TagArgs::Point {
                     x: nums[0],
                     y: nums[1],
@@ -400,11 +391,11 @@ fn parse_tag_args_depth(name: &str, raw_args: &str, depth: usize) -> TagArgs {
             }
         }
         "move" => {
-            if let Some(nums) = parse_paren_f64_list(raw_args)
-                && (nums.len() == 4 || nums.len() == 6)
+            if let Some((nums, len)) = parse_paren_f64_array::<6>(raw_args)
+                && (len == 4 || len == 6)
             {
                 #[allow(clippy::cast_possible_truncation)]
-                let (t1, t2) = if nums.len() == 6 {
+                let (t1, t2) = if len == 6 {
                     (Some(nums[4].round() as i64), Some(nums[5].round() as i64))
                 } else {
                     (None, None)
@@ -420,9 +411,7 @@ fn parse_tag_args_depth(name: &str, raw_args: &str, depth: usize) -> TagArgs {
             }
         }
         "fad" => {
-            if let Some(nums) = parse_paren_i64_list(raw_args)
-                && nums.len() == 2
-            {
+            if let Some((nums, 2)) = parse_paren_i64_array::<2>(raw_args) {
                 return TagArgs::Fad {
                     t1: nums[0],
                     t2: nums[1],
@@ -430,9 +419,7 @@ fn parse_tag_args_depth(name: &str, raw_args: &str, depth: usize) -> TagArgs {
             }
         }
         "fade" => {
-            if let Some(nums) = parse_paren_i64_list(raw_args)
-                && nums.len() == 7
-            {
+            if let Some((nums, 7)) = parse_paren_i64_array::<7>(raw_args) {
                 return TagArgs::Fade {
                     a1: nums[0],
                     a2: nums[1],
@@ -490,14 +477,42 @@ fn parse_tag_args_depth(name: &str, raw_args: &str, depth: usize) -> TagArgs {
     TagArgs::Raw(raw_args.to_owned())
 }
 
+enum NumericCsvResult {
+    Exact4([f64; 4]),
+    WrongCount,
+    NotNumeric,
+}
+
+fn classify_clip_numeric_csv(inner: &str) -> NumericCsvResult {
+    let mut out = [0.0_f64; 4];
+    let mut count = 0usize;
+    for part in inner.split(',') {
+        let Ok(v) = part.trim().parse::<f64>() else {
+            return NumericCsvResult::NotNumeric;
+        };
+        if !v.is_finite() {
+            return NumericCsvResult::NotNumeric;
+        }
+        if count < 4 {
+            out[count] = v;
+        }
+        count += 1;
+    }
+    if count == 4 {
+        NumericCsvResult::Exact4(out)
+    } else {
+        NumericCsvResult::WrongCount
+    }
+}
+
 fn parse_clip_args(inverted: bool, raw_args: &str) -> Option<TagArgs> {
     let inner = strip_outer_parens(raw_args)?;
     let trimmed = inner.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if let Some(nums) = parse_f64_csv(trimmed) {
-        if nums.len() == 4 {
+    match classify_clip_numeric_csv(trimmed) {
+        NumericCsvResult::Exact4(nums) => {
             return Some(TagArgs::ClipRect {
                 inverted,
                 x1: nums[0],
@@ -506,8 +521,11 @@ fn parse_clip_args(inverted: bool, raw_args: &str) -> Option<TagArgs> {
                 y2: nums[3],
             });
         }
-        // Pure numeric list with != 4 elements is malformed, not vector drawing commands.
-        return None;
+        NumericCsvResult::WrongCount => {
+            // Pure numeric list with != 4 elements is malformed, not vector drawing commands.
+            return None;
+        }
+        NumericCsvResult::NotNumeric => {}
     }
     if let Some((scale_str, cmds)) = trimmed.split_once(',')
         && let Ok(scale) = scale_str.trim().parse::<u32>()
@@ -603,38 +621,94 @@ fn strip_outer_parens(s: &str) -> Option<&str> {
     None
 }
 
-fn parse_f64_csv(inner: &str) -> Option<Vec<f64>> {
-    let mut out = Vec::new();
+#[inline]
+fn parse_paren_f64_array<const N: usize>(raw: &str) -> Option<([f64; N], usize)> {
+    let inner = strip_outer_parens(raw)?;
+    let mut out = [0.0_f64; N];
+    let mut count = 0usize;
     for part in inner.split(',') {
+        if count >= N {
+            return None;
+        }
         let v = part.trim().parse::<f64>().ok()?;
         if !v.is_finite() {
             return None;
         }
-        out.push(v);
+        out[count] = v;
+        count += 1;
     }
-    Some(out)
+    Some((out, count))
 }
 
-fn parse_paren_f64_list(raw: &str) -> Option<Vec<f64>> {
+#[inline]
+fn parse_paren_i64_array<const N: usize>(raw: &str) -> Option<([i64; N], usize)> {
     let inner = strip_outer_parens(raw)?;
-    parse_f64_csv(inner)
-}
-
-fn parse_paren_i64_list(raw: &str) -> Option<Vec<i64>> {
-    let inner = strip_outer_parens(raw)?;
-    let mut out = Vec::new();
+    let mut out = [0_i64; N];
+    let mut count = 0usize;
     for part in inner.split(',') {
-        out.push(part.trim().parse::<i64>().ok()?);
+        if count >= N {
+            return None;
+        }
+        out[count] = part.trim().parse::<i64>().ok()?;
+        count += 1;
     }
-    Some(out)
+    Some((out, count))
 }
 
+#[inline]
+fn match_candidates(
+    rest: &[u8],
+    start: usize,
+    candidates: &[&'static str],
+) -> Option<(&'static str, usize)> {
+    for &tag in candidates {
+        let tb = tag.as_bytes();
+        if rest.starts_with(tb) {
+            return Some((tag, start + tb.len()));
+        }
+    }
+    None
+}
+
+/// First-byte dispatched tag name matcher (longest-first within each bucket, matching the
+/// canonical ASS tag list).
+#[inline]
 fn match_tag_name(bytes: &[u8], start: usize) -> (&str, usize) {
     let rest = &bytes[start..];
-    for &tag in KNOWN_TAGS {
-        let tb = tag.as_bytes();
-        if rest.first() == Some(&tb[0]) && rest.starts_with(tb) {
-            return (tag, start + tb.len());
+    if let Some(&first) = rest.first() {
+        let matched = match first {
+            b'1' => match_candidates(rest, start, &["1img", "1vc", "1va", "1c", "1a"]),
+            b'2' => match_candidates(rest, start, &["2img", "2vc", "2va", "2c", "2a"]),
+            b'3' => match_candidates(rest, start, &["3img", "3vc", "3va", "3c", "3a"]),
+            b'4' => match_candidates(rest, start, &["4img", "4vc", "4va", "4c", "4a"]),
+            b'a' => match_candidates(rest, start, &["alpha", "an", "a"]),
+            b'b' => match_candidates(rest, start, &["blur", "bord", "be", "b"]),
+            b'c' => match_candidates(rest, start, &["clip", "c"]),
+            b'f' => match_candidates(
+                rest,
+                start,
+                &[
+                    "fscx", "fscy", "fade", "fsvp", "fsc", "fsp", "frx", "fry", "frz", "fax",
+                    "fay", "fad", "frs", "fn", "fs", "fe", "fr",
+                ],
+            ),
+            b'i' => match_candidates(rest, start, &["iclip", "i"]),
+            b'k' => match_candidates(rest, start, &["kf", "ko", "kt", "k"]),
+            b'K' => Some(("K", start + 1)),
+            b'm' => match_candidates(rest, start, &["move"]),
+            b'o' => match_candidates(rest, start, &["org"]),
+            b'p' => match_candidates(rest, start, &["pbo", "pos", "p"]),
+            b'q' => Some(("q", start + 1)),
+            b'r' => match_candidates(rest, start, &["rnd", "r"]),
+            b's' => match_candidates(rest, start, &["shad", "s"]),
+            b't' => Some(("t", start + 1)),
+            b'u' => Some(("u", start + 1)),
+            b'x' => match_candidates(rest, start, &["xbord", "xshad"]),
+            b'y' => match_candidates(rest, start, &["ybord", "yshad"]),
+            _ => None,
+        };
+        if let Some(res) = matched {
+            return res;
         }
     }
 
@@ -646,21 +720,71 @@ fn match_tag_name(bytes: &[u8], start: usize) -> (&str, usize) {
     (slice, end)
 }
 
-#[inline]
-fn advance_char(text: &str, byte_idx: usize) -> usize {
-    let b = text.as_bytes()[byte_idx];
-    if b < 0x80 {
-        byte_idx + 1
-    } else {
-        text.get(byte_idx..)
-            .and_then(|s| s.chars().next())
-            .map_or(text.len(), |ch| byte_idx + ch.len_utf8())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const REFERENCE_KNOWN_TAGS: &[&str] = &[
+        "1img", "2img", "3img", "4img", "1vc", "2vc", "3vc", "4vc", "1va", "2va", "3va", "4va",
+        "1c", "2c", "3c", "4c", "1a", "2a", "3a", "4a", "xbord", "ybord", "xshad", "yshad",
+        "alpha", "fscx", "fscy", "iclip", "clip", "move", "fade", "blur", "bord", "shad", "fsvp",
+        "fsc", "fsp", "frx", "fry", "frz", "fax", "fay", "pbo", "pos", "org", "fad", "frs", "rnd",
+        "fn", "fs", "fe", "fr", "kf", "ko", "kt", "be", "an", "a", "b", "i", "u", "s", "c", "k",
+        "K", "p", "q", "r", "t",
+    ];
+
+    fn match_tag_name_reference(bytes: &[u8], start: usize) -> (&str, usize) {
+        let rest = &bytes[start..];
+        for &tag in REFERENCE_KNOWN_TAGS {
+            let tb = tag.as_bytes();
+            if rest.first() == Some(&tb[0]) && rest.starts_with(tb) {
+                return (tag, start + tb.len());
+            }
+        }
+        let mut end = start;
+        while end < bytes.len() && bytes[end].is_ascii_alphabetic() {
+            end += 1;
+        }
+        let slice = std::str::from_utf8(&bytes[start..end]).unwrap_or("");
+        (slice, end)
+    }
+
+    #[test]
+    fn first_byte_tag_dispatch_matches_reference_exhaustively() {
+        for &tag in REFERENCE_KNOWN_TAGS {
+            let sample = format!("{tag}123");
+            assert_eq!(
+                match_tag_name(sample.as_bytes(), 0),
+                match_tag_name_reference(sample.as_bytes(), 0),
+                "mismatch on known tag `{tag}`"
+            );
+            let sample_alpha = format!("{tag}xyz");
+            assert_eq!(
+                match_tag_name(sample_alpha.as_bytes(), 0),
+                match_tag_name_reference(sample_alpha.as_bytes(), 0),
+                "mismatch on known tag + alpha `{tag}`"
+            );
+        }
+        for unknown in [
+            "",
+            "1",
+            "1x",
+            "unknownTag42",
+            "mov(1,2)",
+            "or(1,2)",
+            "xb2",
+            "yb2",
+            "z99",
+            "Tiếng",
+            "(1,2)",
+        ] {
+            assert_eq!(
+                match_tag_name(unknown.as_bytes(), 0),
+                match_tag_name_reference(unknown.as_bytes(), 0),
+                "mismatch on input `{unknown}`"
+            );
+        }
+    }
 
     #[test]
     fn parses_known_tags_and_round_trips_losslessly() {

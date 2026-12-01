@@ -21,6 +21,55 @@ pub struct QuickVideo {
     keyframe_preview: bool,
 }
 
+pub(crate) fn validate_quick_props(
+    p: &bestsource_sys::bs_quick_props,
+) -> Result<(u32, u32, f64, f64, usize), MediaError> {
+    let width = u32::try_from(p.width).map_err(|_| MediaError::InvalidMetadata)?;
+    let height = u32::try_from(p.height).map_err(|_| MediaError::InvalidMetadata)?;
+    if width == 0
+        || height == 0
+        || p.fps_num <= 0
+        || p.fps_den <= 0
+        || p.time_base_num <= 0
+        || p.time_base_den <= 0
+    {
+        return Err(MediaError::InvalidMetadata);
+    }
+    let fps_num = i64::from(p.fps_num);
+    let fps_den = i64::from(p.fps_den);
+    let fps = fps_num as f64 / fps_den as f64;
+    if !fps.is_finite() || fps <= 0.0 {
+        return Err(MediaError::InvalidMetadata);
+    }
+    let tb_num_ms = i64::from(p.time_base_num) * 1000;
+    let tb_den = i64::from(p.time_base_den);
+    let raw_duration_ms = if p.duration > 0 {
+        let d = p.duration as f64 * tb_num_ms as f64 / tb_den as f64;
+        if d.is_finite() && d > 0.0 { d } else { 0.0 }
+    } else {
+        0.0
+    };
+    let estimate = if p.num_frames_estimate > 0 {
+        p.num_frames_estimate
+    } else if raw_duration_ms > 0.0 {
+        // Truncation is intended: whole frames that fit in the duration.
+        #[allow(clippy::cast_possible_truncation)]
+        let n = (raw_duration_ms * fps / 1000.0)
+            .floor()
+            .clamp(0.0, i64::MAX as f64) as i64;
+        n
+    } else {
+        0
+    };
+    let num_frames = usize::try_from(estimate.max(1)).unwrap_or(1);
+    let duration_ms = if raw_duration_ms > 0.0 {
+        raw_duration_ms
+    } else {
+        num_frames as f64 * 1000.0 / fps
+    };
+    Ok((width, height, fps, duration_ms, num_frames))
+}
+
 impl QuickVideo {
     /// Opens `path` and decodes frame 0 (no indexing). `track < 0` = n-th video track.
     pub fn open(path: &Path, track: i32, threads: i32) -> Result<Self, MediaError> {
@@ -39,30 +88,11 @@ impl QuickVideo {
             raw.set_partial_index(Some(p));
         }
         let p = raw.props();
-        let width = u32::try_from(p.width).map_err(|_| MediaError::InvalidMetadata)?;
-        let height = u32::try_from(p.height).map_err(|_| MediaError::InvalidMetadata)?;
-        if width == 0 || height == 0 || p.fps_num <= 0 || p.fps_den <= 0 || p.time_base_den <= 0 {
-            return Err(MediaError::InvalidMetadata);
-        }
+        let (width, height, fps, duration_ms, num_frames) = validate_quick_props(&p)?;
         let fps_num = i64::from(p.fps_num);
         let fps_den = i64::from(p.fps_den);
-        let fps = fps_num as f64 / fps_den as f64;
         let tb_num_ms = i64::from(p.time_base_num) * 1000;
         let tb_den = i64::from(p.time_base_den);
-        let duration_ms = if p.duration > 0 {
-            p.duration as f64 * tb_num_ms as f64 / tb_den as f64
-        } else {
-            0.0
-        };
-        let estimate = if p.num_frames_estimate > 0 {
-            p.num_frames_estimate
-        } else {
-            // Truncation is intended: whole frames that fit in the duration.
-            #[allow(clippy::cast_possible_truncation)]
-            let n = (duration_ms * fps / 1000.0).floor() as i64;
-            n
-        };
-        let num_frames = usize::try_from(estimate.max(1)).unwrap_or(1);
         let first_ms = pts_to_ms_rounded(p.first_pts, tb_num_ms, tb_den);
         let frame_pts_ms = (0..num_frames)
             .map(|i| {
@@ -70,11 +100,6 @@ impl QuickVideo {
                 first_ms + pts_to_ms_rounded(i.saturating_mul(fps_den), 1000, fps_num)
             })
             .collect();
-        let duration_ms = if duration_ms > 0.0 {
-            duration_ms
-        } else {
-            num_frames as f64 * 1000.0 / fps
-        };
         Ok(Self {
             raw,
             info: VideoInfo {
@@ -251,5 +276,50 @@ impl VideoProvider for QuickVideo {
             .as_ref()
             .and_then(|p| p.prev_keyframe(current))
             .filter(|&kf| kf < self.info.num_frames)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bestsource_sys::bs_quick_props;
+
+    fn valid_props() -> bs_quick_props {
+        bs_quick_props {
+            track: 0,
+            width: 1920,
+            height: 1080,
+            num_frames_estimate: 240,
+            fps_num: 24000,
+            fps_den: 1001,
+            time_base_num: 1,
+            time_base_den: 1000,
+            first_pts: 0,
+            duration: 10_010,
+            sar_num: 1,
+            sar_den: 1,
+        }
+    }
+
+    #[test]
+    fn quick_props_rejects_non_positive_time_base_num_and_fps() {
+        assert!(validate_quick_props(&valid_props()).is_ok());
+        let mut bad_tb = valid_props();
+        bad_tb.time_base_num = 0;
+        assert!(matches!(
+            validate_quick_props(&bad_tb),
+            Err(MediaError::InvalidMetadata)
+        ));
+        bad_tb.time_base_num = -1;
+        assert!(matches!(
+            validate_quick_props(&bad_tb),
+            Err(MediaError::InvalidMetadata)
+        ));
+        let mut bad_fps = valid_props();
+        bad_fps.fps_num = 0;
+        assert!(matches!(
+            validate_quick_props(&bad_fps),
+            Err(MediaError::InvalidMetadata)
+        ));
     }
 }
