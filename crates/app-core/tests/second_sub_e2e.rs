@@ -257,8 +257,9 @@ fn mode_b_separate_undo_save_prompt_video_switch_karaoke_guards_and_style_copy()
     assert!(!app.request_close());
     assert!(app.close_prompt_open);
 
-    // Autosave + recovery covers second subtitle.
-    let autosaved = app.poll_autosave(120_000_000_000).expect("poll autosave");
+    // Autosave + recovery covers second subtitle (off-UI-thread via AutosaveWorker).
+    let _ = app.poll_autosave(120_000_000_000).expect("poll autosave");
+    let autosaved = app.flush_autosave().expect("flush autosave");
     assert!(autosaved.is_some());
     assert!(app.check_crash_recovery() >= 1);
 

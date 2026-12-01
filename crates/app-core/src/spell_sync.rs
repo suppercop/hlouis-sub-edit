@@ -79,13 +79,14 @@ pub(crate) struct SpellSync {
 }
 
 impl SpellSync {
-    /// Forces the next frame to refresh the edit box and the whole visible grid.
+    /// Forces the next frame to refresh the cached script config, edit box, and visible grid.
     pub(crate) fn reset_keys(&mut self) {
         self.active_key = None;
         self.active_dirty_since = None;
         self.active_grid_pending = false;
         self.grid_key = None;
         self.grid_pending_vis = None;
+        self.cfg = None;
     }
 }
 
@@ -99,17 +100,22 @@ pub(crate) fn to_info(s: &MisspelledSpan) -> SpellErrorInfo {
     }
 }
 
-/// Returns `true` for lines that must never be spell-checked:
-/// - Karaoke lines (effect is `karaoke`, or override blocks contain `\k`, `\K`, `\kf`, `\ko`, `\kt`).
-/// - Template / code / mixin / fx lines (Comment lines whose Effect starts with `template`,
-///   `code`, `mixin`, or `fx`).
+/// Returns `true` if `s` starts with ASCII `prefix` (case-insensitive) followed by end-of-string
+/// or ASCII whitespace.
 #[must_use]
 #[inline]
-fn starts_with_icase(s: &str, prefix: &[u8]) -> bool {
+fn starts_with_word_icase(s: &str, prefix: &[u8]) -> bool {
     let b = s.as_bytes();
-    b.len() >= prefix.len() && b[..prefix.len()].eq_ignore_ascii_case(prefix)
+    b.len() >= prefix.len()
+        && b[..prefix.len()].eq_ignore_ascii_case(prefix)
+        && (b.len() == prefix.len() || b[prefix.len()].is_ascii_whitespace())
 }
 
+/// Returns `true` for lines that must never be spell-checked:
+/// - Karaoke lines (effect is `karaoke`, or override blocks contain `\k`, `\K`, `\kf`, `\ko`, `\kt`).
+/// - Generated karaoke `fx` lines (Dialogue or Comment whose Effect starts with `fx`).
+/// - Template / code / mixin lines (Comment lines whose Effect starts with `template`,
+///   `code`, or `mixin`).
 #[inline]
 #[must_use]
 pub(crate) fn should_skip_spellcheck_meta(is_comment: bool, effect: &str) -> bool {
@@ -117,14 +123,13 @@ pub(crate) fn should_skip_spellcheck_meta(is_comment: bool, effect: &str) -> boo
     if eff.is_empty() {
         return false;
     }
-    if eff.eq_ignore_ascii_case("karaoke") {
+    if eff.eq_ignore_ascii_case("karaoke") || starts_with_word_icase(eff, b"fx") {
         return true;
     }
     is_comment
-        && (starts_with_icase(eff, b"template")
-            || starts_with_icase(eff, b"code")
-            || starts_with_icase(eff, b"mixin")
-            || starts_with_icase(eff, b"fx"))
+        && (starts_with_word_icase(eff, b"template")
+            || starts_with_word_icase(eff, b"code")
+            || starts_with_word_icase(eff, b"mixin"))
 }
 
 fn has_karaoke_override_tag(text: &str) -> bool {
@@ -152,6 +157,11 @@ fn has_karaoke_override_tag(text: &str) -> bool {
     false
 }
 
+#[inline]
+fn is_spell_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '\'' || ch == '-'
+}
+
 impl EditorApp {
     /// Resolves the active spell-check language (Script Info `Spellcheck Language` overrides
     /// `settings.spellcheck.language`).
@@ -171,6 +181,23 @@ impl EditorApp {
     #[must_use]
     pub fn active_tone_style(&self) -> ToneStyle {
         self.shell.active_tone_style()
+    }
+
+    fn should_skip_row_spellcheck(&self, row: usize, raw: &str) -> bool {
+        if has_karaoke_override_tag(raw) {
+            return true;
+        }
+        if let Some((is_comment, effect)) = self.shell.grid.row_meta_for_spell(row) {
+            return should_skip_spellcheck_meta(is_comment, effect);
+        }
+        self.shell
+            .doc
+            .script()
+            .events_section()
+            .and_then(|s| s.get_event(row))
+            .is_some_and(|ev| {
+                should_skip_spellcheck_meta(ev.kind() == ass_core::EventKind::Comment, ev.effect())
+            })
     }
 
     /// Refreshes the cached language/tone pair only when `[Script Info]` overrides or settings
@@ -234,9 +261,10 @@ impl EditorApp {
         self.spell_sync.reset_keys();
     }
 
-    /// Maps raw-ASS misspelled word spans onto the grid's stripped `display_text` so edit box
-    /// and grid always share the exact same single source of truth (never checking override tags,
-    /// drawings, or escape sequences).
+    /// Maps raw-ASS misspelled word spans onto the grid's stripped `display_text` on word
+    /// boundaries so edit box and grid always share the exact same single source of truth (never
+    /// checking override tags, drawings, or escape sequences, and never highlighting a substring
+    /// inside a longer valid word).
     fn map_spans_to_display(display: &str, spans: &[MisspelledSpan], out: &mut Vec<SpellSpan>) {
         out.clear();
         if spans.is_empty() || display.is_empty() {
@@ -247,14 +275,31 @@ impl EditorApp {
             if s.word.is_empty() {
                 continue;
             }
-            if let Some(rel) = display[cursor..].find(&s.word) {
-                let start = cursor + rel;
+            let mut search = cursor;
+            while search < display.len() {
+                let Some(rel) = display[search..].find(&s.word) else {
+                    break;
+                };
+                let start = search + rel;
                 let end = start + s.word.len();
-                out.push(SpellSpan {
-                    range: start..end,
-                    soft: s.kind == SpanKind::ToneStyle,
-                });
-                cursor = end;
+                let before_ok = display[..start]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !is_spell_word_char(c));
+                let after_ok = display[end..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !is_spell_word_char(c));
+                if before_ok && after_ok {
+                    out.push(SpellSpan {
+                        range: start..end,
+                        soft: s.kind == SpanKind::ToneStyle,
+                    });
+                    cursor = end;
+                    break;
+                }
+                let step = display[start..].chars().next().map_or(1, char::len_utf8);
+                search = start + step;
             }
         }
     }
@@ -264,24 +309,7 @@ impl EditorApp {
         let Some(raw) = self.shell.doc.effective_event_text(row) else {
             return;
         };
-        let skip = if has_karaoke_override_tag(raw) {
-            true
-        } else if let Some((is_comment, effect)) = self.shell.grid.row_meta_for_spell(row) {
-            should_skip_spellcheck_meta(is_comment, effect)
-        } else {
-            self.shell
-                .doc
-                .script()
-                .events_section()
-                .and_then(|s| s.get_event(row))
-                .is_some_and(|ev| {
-                    should_skip_spellcheck_meta(
-                        ev.kind() == ass_core::EventKind::Comment,
-                        ev.effect(),
-                    )
-                })
-        };
-        if skip {
+        if self.should_skip_row_spellcheck(row, raw) {
             self.shell.grid.spell.set_row(row, &[]);
             return;
         }
@@ -312,7 +340,6 @@ impl EditorApp {
             return;
         }
 
-        // During rapid typing on the same active line, debounce background queueing so the
         // Defer spellcheck work on rapid typing AND on immediate line-switch frame 0 so
         // selection clicks/arrows pay 0 us for spellcheck (stale underlines are cleared at once
         // and the background check runs on the next frame).
@@ -355,23 +382,7 @@ impl EditorApp {
             self.spell_sync.active_last_idx = Some(active_idx);
             return;
         };
-        let skip_active = if has_karaoke_override_tag(raw_text) {
-            true
-        } else if let Some((is_comment, effect)) = self.shell.grid.row_meta_for_spell(active_idx) {
-            should_skip_spellcheck_meta(is_comment, effect)
-        } else {
-            self.shell
-                .doc
-                .script()
-                .events_section()
-                .and_then(|s| s.get_event(active_idx))
-                .is_some_and(|ev| {
-                    should_skip_spellcheck_meta(
-                        ev.kind() == ass_core::EventKind::Comment,
-                        ev.effect(),
-                    )
-                })
-        };
+        let skip_active = self.should_skip_row_spellcheck(active_idx, raw_text);
         let text_hash = ui_editbox::spell_text_hash(raw_text);
         if skip_active {
             self.shell.editbox.spell_errors.clear();
@@ -486,9 +497,11 @@ impl EditorApp {
             if !self.shell.editbox.spell_errors.is_empty() {
                 self.shell.editbox.spell_errors.clear();
             }
+            self.shell.editbox.spell_errors_key = None;
             if self.shell.grid.spell.flagged_rows() > 0 {
                 self.shell.grid.spell.clear();
             }
+            self.spell_sync.reset_keys();
             return;
         }
         self.refresh_cfg();
@@ -506,7 +519,9 @@ impl EditorApp {
     pub fn flush_spellcheck_visible(&mut self) {
         if !self.shell.settings.spellcheck.enabled {
             self.shell.editbox.spell_errors.clear();
+            self.shell.editbox.spell_errors_key = None;
             self.shell.grid.spell.clear();
+            self.spell_sync.reset_keys();
             return;
         }
         self.refresh_cfg();
@@ -521,26 +536,36 @@ impl EditorApp {
             .map(str::to_owned)
         {
             let text_hash = ui_editbox::spell_text_hash(&raw_text);
-            let spans = self
-                .spellcheck
-                .check_sync_cached(active_idx, &raw_text, &lang, 5);
-            self.shell.editbox.spell_errors = spans.iter().map(to_info).collect();
-            self.shell.editbox.spell_errors_key = Some((active_idx, text_hash));
+            if self.should_skip_row_spellcheck(active_idx, &raw_text) {
+                self.shell.editbox.spell_errors.clear();
+                self.shell.editbox.spell_errors_key = Some((active_idx, text_hash));
+                self.shell.grid.spell.set_row(active_idx, &[]);
+            } else {
+                let spans = self
+                    .spellcheck
+                    .check_sync_cached(active_idx, &raw_text, &lang, 5);
+                self.shell.editbox.spell_errors = spans.iter().map(to_info).collect();
+                self.shell.editbox.spell_errors_key = Some((active_idx, text_hash));
+            }
         } else {
             self.shell.editbox.spell_errors.clear();
             self.shell.editbox.spell_errors_key = None;
         }
 
         let vis = self.shell.grid.spell.last_visible_range.clone();
-        let end = if vis.is_empty() {
-            self.shell.grid.model.row_count().min(32)
+        let range = if vis.is_empty() {
+            0..self.shell.grid.model.row_count().min(32)
         } else {
-            vis.end
+            vis
         };
-        for row in vis.start..end {
+        for row in range.clone() {
             let Some(raw) = self.shell.doc.effective_event_text(row).map(str::to_owned) else {
                 continue;
             };
+            if self.should_skip_row_spellcheck(row, &raw) {
+                self.shell.grid.spell.set_row(row, &[]);
+                continue;
+            }
             let Some(disp) = self.shell.grid.row_display_text(row).map(str::to_owned) else {
                 continue;
             };
@@ -560,6 +585,6 @@ impl EditorApp {
         self.spell_sync.active_dirty_since = None;
         self.spell_sync.active_grid_pending = false;
         self.spell_sync.grid_pending_vis = None;
-        self.spell_sync.grid_key = Some((vis.start..end, self.spellcheck.dict_rev()));
+        self.spell_sync.grid_key = Some((range, self.spellcheck.dict_rev()));
     }
 }
