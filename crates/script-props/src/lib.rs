@@ -18,9 +18,6 @@ pub enum ScriptPropsError {
     /// Script has no `[Script Info]` section.
     #[error("script has no [Script Info] section")]
     MissingScriptInfo,
-    /// Underlying `ass-core` edit failed.
-    #[error("ass-core edit failed: {0}")]
-    Core(String),
 }
 
 /// ASS `WrapStyle` (`0..=3`, matches libass / Aegisub `src/dialog_properties.cpp`).
@@ -38,15 +35,24 @@ pub enum WrapStyle {
 }
 
 impl WrapStyle {
-    /// Parses `"0"`..`"3"` into [`WrapStyle`].
+    /// Strictly parses `"0"`..`"3"` into [`WrapStyle`], returning `None` for unrecognized values.
+    #[must_use]
+    pub fn try_from_str_ass(s: &str) -> Option<Self> {
+        match s.trim() {
+            "0" => Some(Self::SmartTopWider),
+            "1" => Some(Self::EndOfLine),
+            "2" => Some(Self::NoWrap),
+            "3" => Some(Self::SmartBottomWider),
+            _ => None,
+        }
+    }
+
+    /// Parses `"0"`..`"3"` into [`WrapStyle`], falling back to [`Self::SmartTopWider`] (`0`) when
+    /// unrecognized. Prefer [`Self::try_from_str_ass`] or
+    /// [`ScriptProperties::from_script_with_warnings`] when invalid inputs should be reported.
     #[must_use]
     pub fn from_str_ass(s: &str) -> Self {
-        match s.trim() {
-            "1" => Self::EndOfLine,
-            "2" => Self::NoWrap,
-            "3" => Self::SmartBottomWider,
-            _ => Self::SmartTopWider,
-        }
+        Self::try_from_str_ass(s).unwrap_or_default()
     }
 
     /// Formats as ASS integer string.
@@ -77,29 +83,41 @@ pub enum YCbCrMatrix {
 }
 
 impl YCbCrMatrix {
-    /// Parses an ASS `YCbCr Matrix` value string.
+    /// Strictly parses a recognized ASS `YCbCr Matrix` value string (`None`, `TV.601`, `PC.601`,
+    /// `TV.709`, `PC.709`, `TV.FCC`, `PC.FCC`, `TV.240M`, `PC.240M`), returning `None` for
+    /// unrecognized values.
+    #[must_use]
+    pub fn try_from_ass(s: &str) -> Option<Self> {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("None") {
+            Some(Self::None)
+        } else if t.eq_ignore_ascii_case("TV.601") {
+            Some(Self::Tv601)
+        } else if t.eq_ignore_ascii_case("PC.601") {
+            Some(Self::Pc601)
+        } else if t.eq_ignore_ascii_case("TV.709") {
+            Some(Self::Tv709)
+        } else if t.eq_ignore_ascii_case("PC.709") {
+            Some(Self::Pc709)
+        } else if t.eq_ignore_ascii_case("TV.FCC") {
+            Some(Self::TvFcc)
+        } else if t.eq_ignore_ascii_case("PC.FCC") {
+            Some(Self::PcFcc)
+        } else if t.eq_ignore_ascii_case("TV.240M") {
+            Some(Self::Tv240m)
+        } else if t.eq_ignore_ascii_case("PC.240M") {
+            Some(Self::Pc240m)
+        } else {
+            None
+        }
+    }
+
+    /// Parses an ASS `YCbCr Matrix` value string, falling back to [`Self::None`] when
+    /// unrecognized. Prefer [`Self::try_from_ass`] or
+    /// [`ScriptProperties::from_script_with_warnings`] when invalid inputs should be reported.
     #[must_use]
     pub fn from_ass(s: &str) -> Self {
-        let t = s.trim();
-        if t.eq_ignore_ascii_case("TV.601") {
-            Self::Tv601
-        } else if t.eq_ignore_ascii_case("PC.601") {
-            Self::Pc601
-        } else if t.eq_ignore_ascii_case("TV.709") {
-            Self::Tv709
-        } else if t.eq_ignore_ascii_case("PC.709") {
-            Self::Pc709
-        } else if t.eq_ignore_ascii_case("TV.FCC") {
-            Self::TvFcc
-        } else if t.eq_ignore_ascii_case("PC.FCC") {
-            Self::PcFcc
-        } else if t.eq_ignore_ascii_case("TV.240M") {
-            Self::Tv240m
-        } else if t.eq_ignore_ascii_case("PC.240M") {
-            Self::Pc240m
-        } else {
-            Self::None
-        }
+        Self::try_from_ass(s).unwrap_or_default()
     }
 
     /// Formats as canonical ASS header value.
@@ -262,8 +280,9 @@ impl ScriptProperties {
         Self::from_script_inner(script, None)
     }
 
-    /// Like [`ScriptProperties::from_script`] but also reports every resolution value that was
-    /// present yet unparseable (and therefore replaced by a default).
+    /// Like [`ScriptProperties::from_script`] but also reports every property value (`PlayResX`,
+    /// `PlayResY`, `LayoutResX`, `LayoutResY`, `WrapStyle`, `YCbCr Matrix`) that was present yet
+    /// unparseable (and therefore replaced by a default).
     #[must_use]
     pub fn from_script_with_warnings(script: &ScriptFile) -> (Self, Vec<String>) {
         let mut warnings = Vec::new();
@@ -345,9 +364,31 @@ impl ScriptProperties {
                         }
                     }
                 },
-                12 => props.wrap_style = Some(WrapStyle::from_str_ass(value)),
+                12 => {
+                    if let Some(ws) = WrapStyle::try_from_str_ass(value) {
+                        props.wrap_style = Some(ws);
+                    } else {
+                        props.wrap_style = Some(WrapStyle::default());
+                        if let Some(w) = warnings.as_deref_mut() {
+                            w.push(format!(
+                                "`WrapStyle: {value}` is not a valid wrap style (expected 0..=3); defaulted to 0"
+                            ));
+                        }
+                    }
+                }
                 13 => props.scaled_border_and_shadow = Some(parse_ass_bool(value)),
-                14 => props.ycbcr_matrix = Some(YCbCrMatrix::from_ass(value)),
+                14 => {
+                    if let Some(matrix) = YCbCrMatrix::try_from_ass(value) {
+                        props.ycbcr_matrix = Some(matrix);
+                    } else {
+                        props.ycbcr_matrix = Some(YCbCrMatrix::None);
+                        if let Some(w) = warnings.as_deref_mut() {
+                            w.push(format!(
+                                "`YCbCr Matrix: {value}` is not a recognized matrix; defaulted to None"
+                            ));
+                        }
+                    }
+                }
                 15 => props.kerning = parse_ass_bool(value),
                 _ => {}
             }
@@ -512,19 +553,33 @@ impl ScriptInfoEdit {
 
     /// Applies all changes forward directly to `script`'s `[Script Info]` section.
     ///
+    /// Invalidates cached mixed per-line endings (`script.line_endings`) whenever entries are
+    /// inserted so serialization stays aligned with the script's line count.
+    ///
     /// # Errors
     /// Returns [`ScriptPropsError::MissingScriptInfo`] if `[Script Info]` is absent.
     pub fn apply(&self, script: &mut ScriptFile) -> Result<(), ScriptPropsError> {
         let info = script
             .script_info_mut()
             .ok_or(ScriptPropsError::MissingScriptInfo)?;
+        let mut count_changed = false;
         for ch in &self.changes {
+            let before_len = info.entries.len();
             info.set(ch.key, ch.after.as_str());
+            if info.entries.len() != before_len {
+                count_changed = true;
+            }
+        }
+        if count_changed {
+            script.line_endings = None;
         }
         Ok(())
     }
 
     /// Reverts all changes back to their prior values (keys that did not exist are removed).
+    ///
+    /// Invalidates cached mixed per-line endings (`script.line_endings`) whenever entries are
+    /// inserted or removed so serialization stays aligned with the script's line count.
     ///
     /// # Errors
     /// Returns [`ScriptPropsError::MissingScriptInfo`] if `[Script Info]` is absent.
@@ -532,13 +587,21 @@ impl ScriptInfoEdit {
         let info = script
             .script_info_mut()
             .ok_or(ScriptPropsError::MissingScriptInfo)?;
+        let mut count_changed = false;
         for ch in self.changes.iter().rev() {
+            let before_len = info.entries.len();
             match &ch.before {
                 Some(prev) => info.set(ch.key, prev.as_str()),
                 None => {
                     info.remove(ch.key);
                 }
             }
+            if info.entries.len() != before_len {
+                count_changed = true;
+            }
+        }
+        if count_changed {
+            script.line_endings = None;
         }
         Ok(())
     }
@@ -752,12 +815,69 @@ mod tests {
     }
 
     #[test]
-    fn invalid_resolution_is_reported() {
-        let script = ass_core::parse_ass("[Script Info]\nPlayResX: wide\nPlayResY: 480\n").value;
+    fn invalid_resolution_wrap_style_and_ycbcr_are_reported() {
+        let script = ass_core::parse_ass(
+            "[Script Info]\nPlayResX: wide\nPlayResY: 480\nWrapStyle: 9\nYCbCr Matrix: BT.2020\n",
+        )
+        .value;
         let (props, warnings) = ScriptProperties::from_script_with_warnings(&script);
         assert_eq!(props.play_res_y, 480);
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(props.wrap_style, Some(WrapStyle::SmartTopWider));
+        assert_eq!(props.ycbcr_matrix, Some(YCbCrMatrix::None));
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
         assert!(warnings[0].contains("PlayResX"));
+        assert!(warnings[1].contains("WrapStyle"));
+        assert!(warnings[2].contains("YCbCr Matrix"));
+
+        // Valid values (including explicit `0` and `None`) must produce zero warnings.
+        let valid = ass_core::parse_ass(
+            "[Script Info]\nPlayResX: 1920\nPlayResY: 1080\nWrapStyle: 0\nYCbCr Matrix: None\n",
+        )
+        .value;
+        let (valid_props, valid_warnings) = ScriptProperties::from_script_with_warnings(&valid);
+        assert_eq!(valid_props.wrap_style, Some(WrapStyle::SmartTopWider));
+        assert_eq!(valid_props.ycbcr_matrix, Some(YCbCrMatrix::None));
+        assert!(valid_warnings.is_empty(), "{valid_warnings:?}");
+    }
+
+    #[test]
+    fn apply_and_revert_invalidate_mixed_line_endings_when_entry_count_changes() {
+        let raw = "[Script Info]\r\nTitle: Old\nPlayResX: 1280\r\nPlayResY: 720\n";
+        let mut script = ass_core::parse_ass(raw).value;
+        assert!(script.line_endings.is_some());
+
+        // In-place modification preserves mixed line endings.
+        let mut props_inplace = ScriptProperties::from_script(&script);
+        props_inplace.play_res_x = 1920;
+        let edit_inplace = props_inplace.build_edit(&script).expect("inplace edit");
+        edit_inplace.apply(&mut script).expect("apply inplace");
+        assert!(
+            script.line_endings.is_some(),
+            "in-place value edit should preserve mixed line_endings"
+        );
+        edit_inplace.revert(&mut script).expect("revert inplace");
+        assert!(script.line_endings.is_some());
+
+        // Adding a new key changes entry count -> must invalidate `line_endings`.
+        let mut props_add = ScriptProperties::from_script(&script);
+        props_add.kerning = true;
+        let edit_add = props_add.build_edit(&script).expect("add edit");
+        edit_add.apply(&mut script).expect("apply add");
+        assert!(
+            script.line_endings.is_none(),
+            "inserting a new [Script Info] key must clear stale line_endings"
+        );
+
+        // Removing a key in revert also changes entry count -> must invalidate `line_endings`.
+        let raw_with_kerning =
+            "[Script Info]\r\nTitle: Old\nPlayResX: 1280\r\nPlayResY: 720\nKerning: yes\r\n";
+        let mut script2 = ass_core::parse_ass(raw_with_kerning).value;
+        assert!(script2.line_endings.is_some());
+        edit_add.revert(&mut script2).expect("revert remove");
+        assert!(
+            script2.line_endings.is_none(),
+            "removing a [Script Info] key on revert must clear stale line_endings"
+        );
     }
 
     #[test]

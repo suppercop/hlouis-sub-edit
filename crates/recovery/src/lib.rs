@@ -15,6 +15,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
+use theme::{Rgba8, ThemeSpec};
 use thiserror::Error;
 
 /// Errors returned by crash-recovery operations.
@@ -35,6 +36,11 @@ pub enum FaultMode {
 }
 
 static RECOVERY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn rgba8_to_color32(c: Rgba8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a)
+}
 
 /// Caps temp-file base name length so valid filenames near the 255-byte filesystem limit
 /// never fail with `ENAMETOOLONG` when `.tmp-<pid>-<seq>` is appended.
@@ -153,18 +159,19 @@ fn map_autosave_err(err: autosave::AutosaveError) -> RecoveryError {
     }
 }
 
-/// Builds the unified PID + start-time + timestamp lock file payload matching [`autosave`].
+/// Builds the unified PID + start-time + millisecond timestamp lock file payload matching
+/// [`autosave::write_lock_file`].
 fn format_current_lock_payload() -> String {
     use std::fmt::Write as _;
     let pid = std::process::id();
-    let ts = std::time::SystemTime::now()
+    let ts_ms = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
     let mut payload = format!("pid={pid}\n");
     if let Some(st) = autosave::current_process_start_time() {
         let _ = writeln!(payload, "start_time={st}");
     }
-    let _ = writeln!(payload, "ts={ts}");
+    let _ = writeln!(payload, "ts={ts_ms:013}");
     payload
 }
 
@@ -879,8 +886,14 @@ pub struct RecoveryDialogState {
     pub diff_preview: Vec<DiffLine>,
 }
 
-/// Renders the right-hand diff preview pane with summary counts and color-coded lines.
-fn render_diff_preview_pane(ui: &mut Ui, diff_preview: &[DiffLine], catalog: &Catalog) {
+/// Renders the right-hand diff preview pane with summary counts and theme-tokenized colors.
+fn render_diff_preview_pane(
+    ui: &mut Ui,
+    diff_preview: &[DiffLine],
+    catalog: &Catalog,
+    removed_color: Color32,
+    added_color: Color32,
+) {
     ui.vertical(|ui| {
         ui.set_min_width(320.0);
         let added = diff_preview
@@ -904,7 +917,10 @@ fn render_diff_preview_pane(ui: &mut Ui, diff_preview: &[DiffLine], catalog: &Ca
             .max_height(200.0)
             .show(ui, |ui| {
                 if diff_preview.is_empty() {
-                    ui.label(RichText::new("(No differences from disk)").weak());
+                    let no_diff = catalog
+                        .get("recovery-no-diff")
+                        .unwrap_or("(No differences from disk)");
+                    ui.label(RichText::new(no_diff).weak());
                 } else {
                     for line in diff_preview {
                         match line {
@@ -915,14 +931,14 @@ fn render_diff_preview_pane(ui: &mut Ui, diff_preview: &[DiffLine], catalog: &Ca
                                 ui.label(
                                     RichText::new(format!("- {s}"))
                                         .monospace()
-                                        .color(Color32::from_rgb(210, 80, 80)),
+                                        .color(removed_color),
                                 );
                             }
                             DiffLine::Added(s) => {
                                 ui.label(
                                     RichText::new(format!("+ {s}"))
                                         .monospace()
-                                        .color(Color32::from_rgb(70, 180, 90)),
+                                        .color(added_color),
                                 );
                             }
                         }
@@ -942,7 +958,7 @@ pub fn show_recovery_dialog(
 }
 
 /// Renders the egui Crash Recovery dialog, optionally displaying non-fatal scan warnings from
-/// [`scan_recoverable_scripts`].
+/// [`scan_recoverable_scripts`], using active theme visuals and [`theme::Palette`] tokens.
 pub fn show_recovery_dialog_with_warnings(
     ui: &mut Ui,
     state: &mut RecoveryDialogState,
@@ -956,16 +972,28 @@ pub fn show_recovery_dialog_with_warnings(
         state.selected = state.selected.min(state.entries.len() - 1);
     }
 
+    let visuals = ui.visuals();
+    let spec = if visuals.dark_mode {
+        ThemeSpec::Dark
+    } else {
+        ThemeSpec::Light
+    };
+    let pal = theme::palette(spec);
+    let warn_color = visuals.warn_fg_color;
+    let removed_color = visuals.error_fg_color;
+    let added_color = rgba8_to_color32(pal.syntax_tag_value);
+
     ui.heading(catalog.get("recovery-title").unwrap_or("Crash Recovery"));
     ui.separator();
 
     if !warnings.is_empty() {
+        let warn_prefix = catalog.get("recovery-warning-prefix").unwrap_or("Warning");
         ui.vertical(|ui| {
             for warning in warnings {
                 ui.label(
-                    RichText::new(format!("Warning: {warning}"))
+                    RichText::new(format!("{warn_prefix}: {warning}"))
                         .small()
-                        .color(Color32::from_rgb(200, 140, 40)),
+                        .color(warn_color),
                 );
             }
         });
@@ -976,17 +1004,29 @@ pub fn show_recovery_dialog_with_warnings(
         ui.vertical(|ui| {
             ui.set_min_width(260.0);
             if state.entries.is_empty() {
-                ui.label("No recoverable autosaves found.");
+                ui.label(
+                    catalog
+                        .get("recovery-empty")
+                        .unwrap_or("No recoverable autosaves found."),
+                );
             } else {
+                let lines_label = catalog.get("recovery-lines-label").unwrap_or("lines");
+                let unknown_time = catalog
+                    .get("recovery-unknown-time")
+                    .unwrap_or("unknown time");
                 ScrollArea::vertical()
                     .id_salt("recovery_entries_list")
                     .max_height(220.0)
                     .show(ui, |ui| {
                         for (idx, entry) in state.entries.iter().enumerate() {
-                            let timestamp = format_unix_timestamp(entry.modified_unix_secs);
+                            let timestamp = if entry.modified_unix_secs == 0 {
+                                unknown_time.to_owned()
+                            } else {
+                                format_unix_timestamp(entry.modified_unix_secs)
+                            };
                             let label = format!(
-                                "{} ({} lines, {})",
-                                entry.display_name, entry.event_line_count, timestamp
+                                "{} ({} {}, {})",
+                                entry.display_name, entry.event_line_count, lines_label, timestamp
                             );
                             if ui.selectable_label(state.selected == idx, label).clicked() {
                                 state.selected = idx;
@@ -996,7 +1036,7 @@ pub fn show_recovery_dialog_with_warnings(
             }
         });
         ui.separator();
-        render_diff_preview_pane(ui, &state.diff_preview, catalog);
+        render_diff_preview_pane(ui, &state.diff_preview, catalog, removed_color, added_color);
     });
 
     ui.separator();
@@ -1091,7 +1131,7 @@ mod tests {
         restore_entry(&list[0], &target).expect("restore");
         assert_eq!(fs::read_to_string(&target).expect("read restored"), new_ass);
 
-        // Render egui Crash Recovery dialog
+        // Render egui Crash Recovery dialog (EN in kittest; verify VI catalog keys directly).
         let mut state = RecoveryDialogState {
             entries: list.clone(),
             selected: 0,
@@ -1104,10 +1144,47 @@ mod tests {
         });
         harness.run();
 
+        let vi_cat = Catalog::for_locale(Locale::Vi);
+        for key in [
+            "recovery-no-diff",
+            "recovery-warning-prefix",
+            "recovery-empty",
+            "recovery-lines-label",
+            "recovery-unknown-time",
+        ] {
+            assert!(
+                vi_cat.get(key).is_some(),
+                "missing VI translation for `{key}`"
+            );
+        }
+
         discard_entry(&list[0]).expect("discard");
         assert!(!auto_file.exists());
         sentinel.mark_clean_shutdown().expect("clean");
         assert!(!sentinel.was_unclean_shutdown());
         assert_eq!(sentinel.status(), LockStatus::Absent);
+    }
+
+    #[test]
+    fn lock_payload_records_millisecond_timestamp_matching_autosave() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sentinel = SessionSentinel::new(dir.path());
+        sentinel.mark_session_started().expect("claim absent lock");
+        let content =
+            fs::read_to_string(dir.path().join(".hlouis_session.lock")).expect("read lock");
+        let ts_line = content
+            .lines()
+            .find_map(|l| l.strip_prefix("ts="))
+            .expect("ts= line present");
+        assert!(
+            ts_line.len() >= 13,
+            "expected >= 13-digit millisecond timestamp matching autosave, got ts={ts_line}"
+        );
+        let ts_val: u64 = ts_line.parse().expect("numeric ts");
+        assert!(
+            ts_val >= 1_600_000_000_000,
+            "expected Unix epoch milliseconds (>= 2020-09-13), got {ts_val}"
+        );
+        sentinel.mark_clean_shutdown().expect("clean");
     }
 }

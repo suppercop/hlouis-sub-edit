@@ -8,8 +8,8 @@
 //! - `src/selection_controller.cpp` (active line + sorted multi-selection set)
 //!
 //! Performance:
-//! - Single-line text commit incl. listener notification: `< 2 Âµs`
-//! - Undo / redo of a single-line edit: `< 5 Âµs`
+//! - Single-line text commit incl. listener notification: `< 2 µs`
+//! - Undo / redo of a single-line edit: `< 5 µs`
 //! - `"amend"` merging of consecutive keystrokes on the same field: **0 heap allocations** via a
 //!   pre-allocated scratch buffer flushed lazily on commit/undo/redo/save/selection-change.
 

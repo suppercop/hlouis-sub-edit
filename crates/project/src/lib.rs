@@ -273,6 +273,10 @@ fn insert_missing_str(
 
 /// Writes `links` into `[Aegisub Project Garbage]` on `script`, preserving all unknown keys
 /// and leaving untouched entries byte-identical (never touching `[Events]`).
+///
+/// Legacy `Audio URI` entries are removed on write (canonicalized to `Audio File` when
+/// `links.audio_file` is `Some`, or cleared completely when `None`) so cleared audio is never
+/// resurrected on subsequent reads.
 #[allow(clippy::too_many_lines)]
 pub fn write_project_links(script: &mut ScriptFile, links: &ProjectLinks) {
     // If nothing to write and section doesn't exist, keep script completely untouched.
@@ -283,11 +287,15 @@ pub fn write_project_links(script: &mut ScriptFile, links: &ProjectLinks) {
     let sec = ensure_garbage_section_mut(script);
     let mut seen: u16 = 0;
 
-    // Single-pass in-place update, deduplication, and removal of cleared parseable keys.
+    // Single-pass in-place update, deduplication, legacy `Audio URI` removal, and removal of
+    // cleared parseable keys.
     sec.entries.retain_mut(|entry| {
         let KeyValueEntry::KeyValue { key, value, .. } = entry else {
             return true;
         };
+        if key.eq_ignore_ascii_case(keys::AUDIO_URI) {
+            return false;
+        }
         let Some(known) = KnownKey::from_key_str(key) else {
             return true;
         };
@@ -582,6 +590,124 @@ fn sanitize_single_line(s: &str) -> Cow<'_, str> {
     )
 }
 
+/// Borrowed root of an absolute path (zero heap allocation).
+#[derive(Clone, Copy)]
+enum PathRoot<'a> {
+    /// Windows drive letter, stored as uppercase ASCII `b'A'..=b'Z'`.
+    Drive(u8),
+    /// UNC `\\server\share` root.
+    Unc { server: &'a str, share: &'a str },
+    /// POSIX `/` root.
+    Posix,
+}
+
+impl PathRoot<'_> {
+    #[inline]
+    const fn is_windows(self) -> bool {
+        !matches!(self, Self::Posix)
+    }
+
+    #[inline]
+    fn eq_root(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Drive(a), Self::Drive(b)) => a == b,
+            (
+                Self::Unc {
+                    server: s1,
+                    share: h1,
+                },
+                Self::Unc {
+                    server: s2,
+                    share: h2,
+                },
+            ) => s1.eq_ignore_ascii_case(s2) && h1.eq_ignore_ascii_case(h2),
+            (Self::Posix, Self::Posix) => true,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    const fn formatted_len(self) -> usize {
+        match self {
+            Self::Drive(_) => 2,
+            Self::Unc { server, share } => 2 + server.len() + 1 + share.len(),
+            Self::Posix => 0,
+        }
+    }
+
+    #[inline]
+    fn write_to(self, out: &mut String) {
+        match self {
+            Self::Drive(d) => {
+                out.push(d as char);
+                out.push(':');
+            }
+            Self::Unc { server, share } => {
+                out.push_str(r"\\");
+                out.push_str(server);
+                out.push('\\');
+                out.push_str(share);
+            }
+            Self::Posix => {}
+        }
+    }
+}
+
+/// Stack-backed path-component buffer avoiding heap allocation for paths up to 32 segments deep.
+#[allow(clippy::large_enum_variant)]
+enum SmallParts<'a> {
+    Inline { buf: [&'a str; 32], len: usize },
+    Heap(Vec<&'a str>),
+}
+
+impl<'a> SmallParts<'a> {
+    #[inline]
+    const fn new() -> Self {
+        Self::Inline {
+            buf: [""; 32],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, seg: &'a str) {
+        match self {
+            Self::Inline { buf, len } => {
+                if *len < buf.len() {
+                    buf[*len] = seg;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(64);
+                    v.extend_from_slice(&buf[..*len]);
+                    v.push(seg);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(seg),
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) {
+        match self {
+            Self::Inline { len, .. } => {
+                *len = len.saturating_sub(1);
+            }
+            Self::Heap(v) => {
+                let _ = v.pop();
+            }
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[&'a str] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
 /// Returns `true` if `path` is an Aegisub virtual/dummy media marker (`?video`, `?audio`, or
 /// `?dummy:...`). Note: `?script/...` is a path prefix resolved by [`resolve_project_path`].
 #[must_use]
@@ -608,14 +734,16 @@ pub fn make_relative_to_script(script_dir: &str, target_path: &str) -> String {
         return target_path.to_owned();
     };
 
-    if !base_root.eq_ignore_ascii_case(&tgt_root) {
+    if !base_root.eq_root(tgt_root) {
         return target_path.to_owned();
     }
 
-    let case_insensitive = !base_root.is_empty();
-    let common = base_parts
+    let case_insensitive = base_root.is_windows();
+    let base_slice = base_parts.as_slice();
+    let tgt_slice = tgt_parts.as_slice();
+    let common = base_slice
         .iter()
-        .zip(tgt_parts.iter())
+        .zip(tgt_slice.iter())
         .take_while(|(a, b)| {
             if case_insensitive {
                 a.eq_ignore_ascii_case(b)
@@ -625,16 +753,31 @@ pub fn make_relative_to_script(script_dir: &str, target_path: &str) -> String {
         })
         .count();
 
-    let mut rel = vec![".."; base_parts.len() - common];
-    for part in &tgt_parts[common..] {
-        rel.push(part);
+    let up_count = base_slice.len() - common;
+    let tail = &tgt_slice[common..];
+    if up_count == 0 && tail.is_empty() {
+        return ".".to_owned();
     }
 
-    if rel.is_empty() {
-        ".".to_owned()
-    } else {
-        rel.join("/")
+    let seg_count = up_count + tail.len();
+    let tail_bytes: usize = tail.iter().map(|s| s.len()).sum();
+    let mut out = String::with_capacity(up_count * 2 + tail_bytes + seg_count.saturating_sub(1));
+    let mut first = true;
+    for _ in 0..up_count {
+        if !first {
+            out.push('/');
+        }
+        first = false;
+        out.push_str("..");
     }
+    for part in tail {
+        if !first {
+            out.push('/');
+        }
+        first = false;
+        out.push_str(part);
+    }
+    out
 }
 
 /// Resolves a stored project path (relative, `?script/...`, or absolute) against `script_dir`.
@@ -651,7 +794,7 @@ pub fn resolve_project_path(script_dir: &str, stored: &str) -> String {
         &stored[8..]
     } else if stored.eq_ignore_ascii_case("?script") {
         return script_dir.to_owned();
-    } else if is_aegisub_marker(stored) || split_win_path(stored).is_some() {
+    } else if is_aegisub_marker(stored) || parse_path_root(stored).is_some() {
         return stored.to_owned();
     } else {
         stored
@@ -660,55 +803,61 @@ pub fn resolve_project_path(script_dir: &str, stored: &str) -> String {
     let Some((root, mut parts)) = split_win_path(script_dir) else {
         return effective.to_owned();
     };
-    let is_win = !root.is_empty();
-    let segs: Vec<&str> = if is_win {
-        effective.split(['/', '\\']).collect()
+    let is_win = root.is_windows();
+    if is_win {
+        for seg in effective.split(['/', '\\']) {
+            apply_segment(&mut parts, seg);
+        }
     } else {
-        effective.split('/').collect()
-    };
-    for seg in segs {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                let _ = parts.pop();
-            }
-            other => parts.push(other),
+        for seg in effective.split('/') {
+            apply_segment(&mut parts, seg);
         }
     }
-    let sep = if is_win { "\\" } else { "/" };
-    if parts.is_empty() {
-        format!("{root}{sep}")
-    } else {
-        format!("{root}{sep}{}", parts.join(sep))
+
+    let sep = if is_win { '\\' } else { '/' };
+    let slice = parts.as_slice();
+    let parts_bytes: usize = slice.iter().map(|s| s.len()).sum();
+    let cap = root.formatted_len() + 1 + parts_bytes + slice.len().saturating_sub(1);
+    let mut out = String::with_capacity(cap);
+    root.write_to(&mut out);
+    out.push(sep);
+    for (i, part) in slice.iter().enumerate() {
+        if i > 0 {
+            out.push(sep);
+        }
+        out.push_str(part);
+    }
+    out
+}
+
+#[inline]
+fn apply_segment<'a>(parts: &mut SmallParts<'a>, seg: &'a str) {
+    match seg {
+        "" | "." => {}
+        ".." => parts.pop(),
+        other => parts.push(other),
     }
 }
 
-/// Splits an absolute Windows drive (`C:\...`), UNC (`\\server\share\...`), or POSIX (`/...`)
-/// path into `(root, normalized_components)`. Returns `None` for relative paths.
-fn split_win_path(path: &str) -> Option<(String, Vec<&str>)> {
+/// Parses the borrowed [`PathRoot`] and remaining un-split path tail without heap allocation.
+/// Returns `None` for relative paths or Windows device paths (`\\.\...`).
+#[inline]
+fn parse_path_root(path: &str) -> Option<(PathRoot<'_>, &str)> {
     if path.is_empty() {
         return None;
     }
     if path.len() >= 8 && path.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\UNC\") {
         let unc = &path[8..];
-        let mut iter = unc.split(['\\', '/']).filter(|s| !s.is_empty());
-        let server = iter.next()?;
-        let share = iter.next()?;
-        let root = format!(r"\\{server}\{share}");
-        let parts = normalize_parts(iter);
-        return Some((root, parts));
+        let (server, share, rest) = split_unc_root(unc)?;
+        return Some((PathRoot::Unc { server, share }, rest));
     }
     let rest_path = path.strip_prefix(r"\\?\").unwrap_or(path);
     if rest_path.starts_with(r"\\.\") {
         return None;
     }
     if let Some(rest) = rest_path.strip_prefix(r"\\") {
-        let mut iter = rest.split(['\\', '/']).filter(|s| !s.is_empty());
-        let server = iter.next()?;
-        let share = iter.next()?;
-        let root = format!(r"\\{server}\{share}");
-        let parts = normalize_parts(iter);
-        return Some((root, parts));
+        let (server, share, tail) = split_unc_root(rest)?;
+        return Some((PathRoot::Unc { server, share }, tail));
     }
     let bytes = rest_path.as_bytes();
     if bytes.len() >= 3
@@ -716,30 +865,51 @@ fn split_win_path(path: &str) -> Option<(String, Vec<&str>)> {
         && bytes[1] == b':'
         && (bytes[2] == b'\\' || bytes[2] == b'/')
     {
-        let root = rest_path[..2].to_ascii_uppercase();
-        let rest = &rest_path[2..];
-        let parts = normalize_parts(rest.split(['\\', '/']).filter(|s| !s.is_empty()));
-        return Some((root, parts));
+        return Some((
+            PathRoot::Drive(bytes[0].to_ascii_uppercase()),
+            &rest_path[2..],
+        ));
     }
     if let Some(rest) = rest_path.strip_prefix('/') {
-        let parts = normalize_parts(rest.split('/').filter(|s| !s.is_empty()));
-        return Some((String::new(), parts));
+        return Some((PathRoot::Posix, rest));
     }
     None
 }
 
-fn normalize_parts<'a>(iter: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
-    let mut out = Vec::new();
-    for seg in iter {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                let _ = out.pop();
-            }
-            other => out.push(other),
+/// Extracts `(server, share, remainder)` from a UNC tail after `\\` or `\\?\UNC\`.
+#[inline]
+fn split_unc_root(s: &str) -> Option<(&str, &str, &str)> {
+    let s = s.trim_start_matches(['\\', '/']);
+    let sep1 = s.find(['\\', '/'])?;
+    let server = &s[..sep1];
+    if server.is_empty() {
+        return None;
+    }
+    let after_server = s[sep1 + 1..].trim_start_matches(['\\', '/']);
+    if after_server.is_empty() {
+        return None;
+    }
+    match after_server.find(['\\', '/']) {
+        Some(sep2) => Some((server, &after_server[..sep2], &after_server[sep2 + 1..])),
+        None => Some((server, after_server, "")),
+    }
+}
+
+/// Splits an absolute Windows drive (`C:\...`), UNC (`\\server\share\...`), or POSIX (`/...`)
+/// path into `(borrowed_root, normalized_components)`. Returns `None` for relative paths.
+fn split_win_path(path: &str) -> Option<(PathRoot<'_>, SmallParts<'_>)> {
+    let (root, rest) = parse_path_root(path)?;
+    let mut parts = SmallParts::new();
+    if root.is_windows() {
+        for seg in rest.split(['\\', '/']) {
+            apply_segment(&mut parts, seg);
+        }
+    } else {
+        for seg in rest.split('/') {
+            apply_segment(&mut parts, seg);
         }
     }
-    out
+    Some((root, parts))
 }
 
 #[cfg(test)]
@@ -809,6 +979,21 @@ mod tests {
             make_relative_to_script("/home/user/subs", "//home/user/ep01.mkv"),
             "../ep01.mkv"
         );
+        assert_eq!(
+            resolve_project_path(r"\\NAS\Anime\Ep01\Subs", "../raw.mkv"),
+            r"\\NAS\Anime\Ep01\raw.mkv"
+        );
+        // Deep path (> 32 segments) exercises Heap spillover.
+        let deep_base = format!(
+            "C:\\{}",
+            (0..40)
+                .map(|i| format!("d{i}"))
+                .collect::<Vec<_>>()
+                .join("\\")
+        );
+        let deep_tgt = format!("{deep_base}\\file.mkv");
+        assert_eq!(make_relative_to_script(&deep_base, &deep_tgt), "file.mkv");
+        assert_eq!(resolve_project_path(&deep_base, "file.mkv"), deep_tgt);
     }
 
     #[test]
@@ -835,5 +1020,39 @@ Audio URI: ep01.mka
         assert_eq!(warnings.len(), 3, "{warnings:?}");
         assert!(warnings.iter().any(|w| w.contains("Video Position")));
         assert!(warnings.iter().any(|w| w.contains("Video Zoom Percent")));
+    }
+
+    #[test]
+    fn clearing_or_updating_audio_removes_legacy_audio_uri_without_resurrection() {
+        let raw = "[Script Info]\nScriptType: v4.00+\n\n[Aegisub Project Garbage]\nAudio URI: legacy.mka\nVideo File: ep01.mkv\n";
+        let mut script = parse_ass(raw).value;
+
+        // Legacy Audio URI is read as audio_file.
+        let mut links = read_project_links(&script);
+        assert_eq!(links.audio_file.as_deref(), Some("legacy.mka"));
+
+        // Clearing audio_file must remove Audio URI so it does not resurrect on reload.
+        links.audio_file = None;
+        write_project_links(&mut script, &links);
+        let after_clear = serialize_ass(&script);
+        assert!(!after_clear.contains("Audio URI"), "{after_clear}");
+        assert!(!after_clear.contains("legacy.mka"), "{after_clear}");
+        assert_eq!(read_project_links(&script).audio_file, None);
+
+        // Updating from Audio URI to a new file canonicalizes to Audio File and drops Audio URI.
+        let mut script2 = parse_ass(raw).value;
+        let mut links2 = read_project_links(&script2);
+        links2.audio_file = Some("new.mka".to_owned());
+        write_project_links(&mut script2, &links2);
+        let after_update = serialize_ass(&script2);
+        assert!(!after_update.contains("Audio URI"), "{after_update}");
+        assert!(
+            after_update.contains("Audio File: new.mka"),
+            "{after_update}"
+        );
+        assert_eq!(
+            read_project_links(&script2).audio_file.as_deref(),
+            Some("new.mka")
+        );
     }
 }

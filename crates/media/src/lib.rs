@@ -18,6 +18,27 @@ fn timestamp_ns(pts: i64, num: i32, den: i32) -> i64 {
     i64::try_from(rounded).unwrap_or(if rounded < 0 { i64::MIN + 1 } else { i64::MAX })
 }
 
+pub(crate) fn compute_ffms_fps_and_duration(
+    fps_num: i64,
+    fps_den: i64,
+    last_end_time_s: f64,
+    last_pts_ms: Option<i64>,
+) -> (f64, f64) {
+    let fps = if fps_num > 0 && fps_den > 0 {
+        fps_num as f64 / fps_den as f64
+    } else {
+        23.976
+    };
+    let duration_ms = if last_end_time_s.is_finite() && last_end_time_s > 0.0 {
+        last_end_time_s * 1000.0
+    } else if let Some(last_pts) = last_pts_ms {
+        last_pts as f64 + (1000.0 / fps.max(1.0))
+    } else {
+        0.0
+    };
+    (fps, duration_ms)
+}
+
 mod bestsource;
 mod index_store;
 pub mod partial_protocol;
@@ -530,18 +551,12 @@ mod ffi {
 
         let fps_num = i64::from(props.FPSNumerator);
         let fps_den = i64::from(props.FPSDenominator);
-        let fps = if fps_den > 0 {
-            fps_num as f64 / fps_den as f64
-        } else {
-            23.976
-        };
-        let duration_ms = if props.LastEndTime > 0.0 {
-            props.LastEndTime * 1000.0
-        } else if let Some(&last_pts) = frame_pts_ms.last() {
-            last_pts as f64 + (1000.0 / fps.max(1.0))
-        } else {
-            0.0
-        };
+        let (fps, duration_ms) = super::compute_ffms_fps_and_duration(
+            fps_num,
+            fps_den,
+            props.LastEndTime,
+            frame_pts_ms.last().copied(),
+        );
 
         Ok(VideoInfo {
             width,
@@ -674,6 +689,21 @@ mod tests {
     #[test]
     fn ffms_version_is_nonzero() {
         assert!(FfmsVideo::ffms_version() > 0);
+    }
+
+    #[test]
+    fn ffms_fps_and_duration_reject_non_positive_fps_and_non_finite_end_time() {
+        let (fps, dur) = compute_ffms_fps_and_duration(0, 1001, f64::INFINITY, Some(1000));
+        assert!((fps - 23.976).abs() < 1e-6);
+        assert!(dur.is_finite() && dur > 1000.0);
+
+        let (fps_neg, dur_nan) = compute_ffms_fps_and_duration(-24000, 1001, f64::NAN, Some(500));
+        assert!((fps_neg - 23.976).abs() < 1e-6);
+        assert!(dur_nan.is_finite() && dur_nan > 500.0);
+
+        let (fps_ok, dur_ok) = compute_ffms_fps_and_duration(24000, 1001, 10.5, Some(10_400));
+        assert!((fps_ok - 24000.0 / 1001.0).abs() < 1e-6);
+        assert!((dur_ok - 10_500.0).abs() < 1e-6);
     }
 
     #[test]

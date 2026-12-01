@@ -3,6 +3,7 @@
 
 #include "bs_shim.h"
 
+#include <climits>
 #include <cstdio>
 #include <cstdarg>
 #include <cstring>
@@ -79,6 +80,11 @@ void SetErr(char *err, size_t len, const char *msg) {
     std::snprintf(err, len, "%s", msg ? msg : "unknown error");
 }
 
+bool ValidRgbaLayout(int width, int height, ptrdiff_t stride) {
+    return width > 0 && height > 0 && width <= INT_MAX / 4 &&
+           stride >= static_cast<ptrdiff_t>(width) * 4 && stride <= INT_MAX;
+}
+
 struct ProgressCtx {
     bs_progress_cb Cb;
     void *User;
@@ -136,6 +142,8 @@ public:
     ~RgbaConverter() { sws_freeContext(Sws); }
 
     void Convert(const AVFrame *F, int Width, int Height, uint8_t *Dst, ptrdiff_t Stride) {
+        if (!F || !Dst || !ValidRgbaLayout(Width, Height, Stride))
+            throw BestSourceException("invalid RGBA output dimensions or stride");
         int NewCs = bs_rust_sws_colorspace(F->colorspace, F->height);
         int NewRange = F->color_range == AVCOL_RANGE_JPEG ? 1 : 0;
         if (!Sws || W != Width || H != Height || Fmt != F->format || Cs != NewCs || Range != NewRange) {
@@ -210,8 +218,12 @@ public:
 
     void Open(const AVBufferRef *Device) {
         Reset();
+        if (!Device || !Device->data)
+            return;
         const auto *Context = reinterpret_cast<const AVHWDeviceContext *>(Device->data);
         const auto *D3D11 = static_cast<const AVD3D11VADeviceContext *>(Context->hwctx);
+        if (!D3D11 || !D3D11->device)
+            return;
         ComPtr<IDXGIDevice> DxgiDevice;
         ComPtr<IDXGIAdapter> Adapter;
         if (FAILED(D3D11->device->QueryInterface(IID_PPV_ARGS(&DxgiDevice))) ||
@@ -226,6 +238,8 @@ public:
     }
 
     uint64_t Query(const AVFrame *Frame) {
+        if (!Frame)
+            return 0;
         if (bs_rust_display_budget_should_poll(Rust)) {
             DXGI_QUERY_VIDEO_MEMORY_INFO Memory{};
             const bool Ok = Adapter3 &&
@@ -255,7 +269,7 @@ void BestSourceLog(void *Object, int Level, const char *Format, va_list Args) {
     // FFmpeg emits this warning on the format context, not an AVStream. Scope the
     // filter to our probe and use the reported stream index to identify attachments.
     constexpr char MissingParameters[] = "Could not find codec parameters for stream %d (";
-    if (Level == AV_LOG_WARNING && g_stream_probe && Object == g_stream_probe &&
+    if (Level == AV_LOG_WARNING && g_stream_probe && Object == g_stream_probe && Format &&
         std::strncmp(Format, MissingParameters, sizeof(MissingParameters) - 1) == 0) {
         va_list Copy;
         va_copy(Copy, Args);
@@ -263,7 +277,7 @@ void BestSourceLog(void *Object, int Level, const char *Format, va_list Args) {
         va_end(Copy);
         if (Stream < g_stream_probe->nb_streams) {
             const AVCodecParameters *Codec = g_stream_probe->streams[Stream]->codecpar;
-            if (Codec->codec_type == AVMEDIA_TYPE_ATTACHMENT && Codec->codec_id == AV_CODEC_ID_NONE)
+            if (Codec && Codec->codec_type == AVMEDIA_TYPE_ATTACHMENT && Codec->codec_id == AV_CODEC_ID_NONE)
                 return;
         }
     }
@@ -336,10 +350,11 @@ int ProbeStreamInfo(AVFormatContext *Format) {
 int ProbeAudioStreamInfo(AVFormatContext *Format, int Track) {
     // Matroska provides the PCM layout and codec initialization in its headers.
     // Skip probing unrelated streams when opening the independent PCM decoder.
-    if (g_stream_audio && Format->duration > 0 && !strcmp(Format->iformat->name, "matroska,webm")) {
+    if (g_stream_audio && Format && Format->iformat && Format->iformat->name &&
+        Format->duration > 0 && !strcmp(Format->iformat->name, "matroska,webm")) {
         for (unsigned i = 0; i < Format->nb_streams; ++i) {
             const auto *p = Format->streams[i]->codecpar;
-            if (p->codec_type != AVMEDIA_TYPE_AUDIO)
+            if (!p || p->codec_type != AVMEDIA_TYPE_AUDIO)
                 continue;
             if (Track < 0 ? ++Track != 0 : i != static_cast<unsigned>(Track))
                 continue;
@@ -486,7 +501,7 @@ extern "C" int bs_track_list(const char *path_utf8, int *media_types, int cap, c
     return Guard(err, err_len, [&]() -> int {
         BestTrackList TL(CreateProbablyUTF8Path(path_utf8), nullptr);
         int N = TL.GetNumTracks();
-        if (media_types) {
+        if (media_types && cap > 0) {
             for (int i = 0; i < N && i < cap; i++)
                 media_types[i] = TL.GetTrackInfo(i).MediaType;
         }
@@ -609,7 +624,7 @@ extern "C" void bs_video_get_props(const bs_video *v, bs_video_props *o) {
 }
 
 extern "C" int bs_video_frame_table(const bs_video *v, int64_t *pts, uint8_t *keyframe, int64_t count) {
-    if (!v)
+    if (!v || count < 0)
         return BS_ERR;
     try {
         int64_t N = v->Src->GetVideoProperties().NumFrames;
@@ -632,6 +647,10 @@ extern "C" int bs_video_get_frame_rgba(bs_video *v, int64_t n, uint8_t *dst, ptr
                                        int64_t *pts_out, char *err, size_t err_len) {
     if (!v || !dst) {
         SetErr(err, err_len, "null argument");
+        return BS_ERR;
+    }
+    if (!ValidRgbaLayout(width, height, stride)) {
+        SetErr(err, err_len, "invalid dimensions or stride");
         return BS_ERR;
     }
     return Guard(err, err_len, [&]() -> int {
@@ -666,6 +685,8 @@ extern "C" int bs_video_get_frame_d3d11(bs_video *v, int64_t n, int playback, bs
     const int rc = Guard(err, err_len, [&]() -> int {
         if (!v || !out)
             throw BestSourceException("null D3D11VA argument");
+        if (n < 0 || n >= v->Src->GetVideoProperties().NumFrames)
+            throw BestSourceHWDecoderException("D3D11VA frame index out of range");
         if (!v->D3D11) {
             if (v->TriedD3D11)
                 throw BestSourceHWDecoderException("D3D11VA is disabled for this file");
@@ -684,6 +705,8 @@ extern "C" int bs_video_get_frame_d3d11(bs_video *v, int64_t n, int playback, bs
         if (!v->DisplayFrame)
             throw BestSourceHWDecoderException("D3D11VA failed to decode the requested indexed frame");
         const AVFrame *F = v->DisplayFrame->GetAVFrame();
+        if (!F)
+            throw BestSourceHWDecoderException("D3D11VA returned an empty frame");
         const auto &Indexed = v->Src->GetFrameInfo(n);
         if (!bs_rust_validate_d3d11_frame(F->pts, Indexed.PTS, F->width, F->height,
                                           Indexed.Width, Indexed.Height, F->format, Indexed.Format))
@@ -798,6 +821,10 @@ extern "C" int bs_audio_get_packed(bs_audio *a, uint8_t *dst, int64_t start, int
         SetErr(err, err_len, "null argument");
         return BS_ERR;
     }
+    if (count < 0) {
+        SetErr(err, err_len, "negative sample count");
+        return BS_ERR;
+    }
     return Guard(err, err_len, [&]() -> int {
         a->Src->GetPackedAudio(dst, start, count);
         return BS_OK;
@@ -825,9 +852,12 @@ extern "C" int bs_scan_packets(const char *path, int track, bs_packet_cb cb, voi
         if (track < 0 || static_cast<unsigned>(track) >= input->nb_streams)
             throw BestSourceException("no video stream for packet indexing");
         const AVStream *stream = input->streams[track];
+        if (!stream || !stream->codecpar)
+            throw BestSourceException("invalid video stream for packet indexing");
         *time_num = stream->time_base.num;
         *time_den = stream->time_base.den;
-        const auto container = std::string(input->iformat->name);
+        const char *fmt_name = (input->iformat && input->iformat->name) ? input->iformat->name : "";
+        const auto container = std::string(fmt_name);
         const auto codec = stream->codecpar->codec_id;
         *trusted = (container == "matroska,webm" || container == "mov,mp4,m4a,3gp,3g2,mj2") &&
                    (codec == AV_CODEC_ID_H264 || codec == AV_CODEC_ID_HEVC ||
@@ -882,7 +912,7 @@ extern "C" int bs_verify_video_meta(const char *path, int track, int *width, int
             throw BestSourceException("cannot inspect streams for video verification");
         for (unsigned i = 0; i < input->nb_streams; ++i) {
             const AVCodecParameters *p = input->streams[i]->codecpar;
-            if (p->codec_type != AVMEDIA_TYPE_VIDEO)
+            if (!p || p->codec_type != AVMEDIA_TYPE_VIDEO)
                 continue;
             if (track < 0 ? ++track != 0 : i != static_cast<unsigned>(track))
                 continue;
@@ -983,6 +1013,8 @@ extern "C" int bs_stream_audio_open(const char *path, bs_stream_audio **out, bs_
         audio->decoder = std::make_unique<LWAudioDecoder>(CreateProbablyUTF8Path(path), -1, 2, options, 0.0);
         LWAudioProperties stream = {};
         audio->decoder->GetAudioProperties(stream);
+        if (stream.TimeBase.Num <= 0 || stream.TimeBase.Den <= 0)
+            throw BestSourceException("invalid audio time base");
         audio->frame = audio->decoder->GetNextFrame();
         const AVFrame *f = audio->frame;
         if (!f || f->sample_rate <= 0 || f->ch_layout.nb_channels <= 0)
@@ -1079,7 +1111,10 @@ extern "C" int bs_stream_audio_read(bs_stream_audio *audio, uint8_t *dst, size_t
     return Guard(err, err_len, [&]() -> int {
         *written = 0;
         const auto format = audio->format;
-        const auto bytes = static_cast<size_t>(av_get_bytes_per_sample(format));
+        const int bps = av_get_bytes_per_sample(format);
+        if (bps <= 0 || audio->channels <= 0)
+            throw BestSourceException("invalid streaming audio format");
+        const auto bytes = static_cast<size_t>(bps);
         const auto channels = static_cast<size_t>(audio->channels);
         const auto stride = bytes * channels;
         if (audio->preroll > 0) {
@@ -1093,6 +1128,8 @@ extern "C" int bs_stream_audio_read(bs_stream_audio *audio, uint8_t *dst, size_t
             if (f->format != format || f->ch_layout.nb_channels != audio->channels ||
                 f->sample_rate != audio->sample_rate)
                 throw BestSourceException("audio format changed during streaming decode");
+            if (f->nb_samples < audio->offset)
+                throw BestSourceException("invalid audio frame sample count");
             if (audio->preroll < 0) {
                 const auto skip = std::min<int64_t>(f->nb_samples - audio->offset, -audio->preroll);
                 audio->offset += static_cast<int>(skip);
@@ -1364,7 +1401,8 @@ struct bs_quick {
                 Keep(F, LastN + 1, true);
                 if (static_cast<size_t>(LastN) == LinearPts.size()) {
                     const int64_t pts = PtsOf(F);
-                    LinearPtsOrdered = LinearPtsOrdered && pts != AV_NOPTS_VALUE && pts > LinearPts.back();
+                    LinearPtsOrdered = LinearPtsOrdered && pts != AV_NOPTS_VALUE &&
+                                       (LinearPts.empty() || pts > LinearPts.back());
                     LinearPts.push_back(pts);
                     if (F->flags & AV_FRAME_FLAG_KEY)
                         LinearKeys.push_back(LastN);
@@ -1530,6 +1568,10 @@ extern "C" int bs_quick_get_frame_rgba(bs_quick *q, int64_t n, uint8_t *dst, ptr
         SetErr(err, err_len, "null argument");
         return BS_ERR;
     }
+    if (!ValidRgbaLayout(width, height, stride)) {
+        SetErr(err, err_len, "invalid dimensions or stride");
+        return BS_ERR;
+    }
     return Guard(err, err_len, [&]() -> int {
         q->Get(n < 0 ? 0 : n);
         if (!q->Last)
@@ -1578,7 +1620,7 @@ extern "C" int bs_quick_get_frame_d3d11(bs_quick *q, int64_t n, bs_display_frame
             !Display.GetExact(n, Timing))
             return BS_OK;
         const AVFrame *Frame = Display.Last;
-        if (bs_quick::PtsOf(Frame) != Timing.TargetPts)
+        if (!Frame || bs_quick::PtsOf(Frame) != Timing.TargetPts)
             return BS_OK; // The packet target has no matching decoded frame.
         if ((Frame->format != AV_PIX_FMT_NV12 && Frame->format != AV_PIX_FMT_P010LE) ||
             Frame->width != q->Width || Frame->height != q->Height)

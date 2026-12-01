@@ -68,6 +68,29 @@ fn uppercase_format_and_extra_style_commas_and_overflow_time_roundtrip() {
 }
 
 #[test]
+fn custom_format_trailing_csv_field_is_sanitized_after_edit() {
+    // When Style is the last column in a custom Format:, splitn preserves commas inside Style.
+    // After editing another field (invalidating raw_line), serializer must sanitize Style's comma
+    // rather than assuming CLEAN_CSV_FIELDS.
+    let raw = "[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Text, Style\nDialogue: 0,0:00:01.00,0:00:02.00,Hello,A,B\n";
+    let mut script = parse_ass(raw).value;
+    {
+        let ev = script
+            .events_section_mut()
+            .expect("events")
+            .get_event_mut(0)
+            .expect("ev");
+        assert_eq!(ev.style(), "A,B");
+        ev.set_text_str("World");
+    }
+    let out = serialize_ass(&script);
+    assert!(
+        out.contains("Dialogue: 0,0:00:01.00,0:00:02.00,World,AB"),
+        "expected sanitized style without comma, got:\n{out}"
+    );
+}
+
+#[test]
 fn serializer_sanitizes_newlines_commas_and_non_finite_style_floats() {
     let mut script = ScriptFile::new_default();
     let mut ev = AssEvent::dialogue(

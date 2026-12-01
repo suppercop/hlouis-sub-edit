@@ -64,6 +64,7 @@ impl ScriptCoords {
             if let Some(v) = info
                 .get("PlayResX")
                 .and_then(|s| s.trim().parse::<f64>().ok())
+                && v.is_finite()
                 && v > 0.0
             {
                 rx = v;
@@ -71,6 +72,7 @@ impl ScriptCoords {
             if let Some(v) = info
                 .get("PlayResY")
                 .and_then(|s| s.trim().parse::<f64>().ok())
+                && v.is_finite()
                 && v > 0.0
             {
                 ry = v;
@@ -319,8 +321,6 @@ pub fn default_anchor(
 
 /// Evaluates the frame-accurate visual state of `event` in `script` at `video_time_ms`,
 /// resolving style defaults, `\move` interpolation, and all `\t(...)` transforms.
-/// Evaluates the frame-accurate visual state of `event` in `script` at `video_time_ms`,
-/// resolving style defaults, `\move` interpolation, and all `\t(...)` transforms.
 #[must_use]
 pub fn evaluate_visual_state(
     script: &ScriptFile,
@@ -343,9 +343,11 @@ pub fn evaluate_visual_state_with_text(
     video_time_ms: i64,
 ) -> EffectiveVisualState {
     let tags = parse_visual_tags(text);
-    let style = script
-        .styles_section()
-        .and_then(|s| s.styles().find(|st| st.name() == event.style()));
+    // Match Aegisub / libass style resolution: ASCII case-insensitive with leading `*` stripped.
+    let style = script.styles_section().and_then(|s| {
+        s.styles()
+            .find(|st| event.style_matches_ignore_ascii_case(st.name().trim_start_matches('*')))
+    });
     let an = tags
         .an
         .unwrap_or_else(|| style.map_or(2, |s| u8::try_from(s.alignment()).unwrap_or(2)));
@@ -954,6 +956,57 @@ fn find_active_transform_tag_span(
     best
 }
 
+/// Given `bytes[start] == b'\\'`, returns the end byte index of this override tag inside a `{...}`
+/// body. Only `\t(...)` may contain nested `\` override tags inside parentheses (matching Aegisub
+/// and libass).
+#[inline]
+fn scan_tag_end(bytes: &[u8], start: usize) -> usize {
+    let len = bytes.len();
+    let mut j = start + 1;
+    let is_transform =
+        bytes.get(j) == Some(&b't') && !bytes.get(j + 1).is_some_and(u8::is_ascii_alphabetic);
+    if is_transform {
+        let mut parens = 0usize;
+        let mut saw_open = false;
+        while j < len {
+            let c = bytes[j];
+            if c == b'(' {
+                parens += 1;
+                saw_open = true;
+            } else if c == b')' {
+                if parens > 0 {
+                    parens -= 1;
+                    if saw_open && parens == 0 {
+                        return j + 1;
+                    }
+                }
+            } else if parens == 0 && c == b'\\' {
+                break;
+            }
+            j += 1;
+        }
+    } else {
+        while j < len && bytes[j] != b'\\' {
+            j += 1;
+        }
+    }
+    j
+}
+
+#[inline]
+fn strip_tag_parens<'a>(trimmed_raw: &'a str, name: &str) -> Option<&'a str> {
+    trimmed_raw
+        .strip_prefix(name)?
+        .trim_start()
+        .strip_prefix('(')?
+        .strip_suffix(')')
+}
+
+#[inline]
+fn parse_finite_f64(s: &str) -> Option<f64> {
+    s.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
 fn find_top_level_tag_span(body: &str, name: &str) -> Option<(usize, usize)> {
     let bytes = body.as_bytes();
     let target = name.as_bytes();
@@ -965,19 +1018,7 @@ fn find_top_level_tag_span(body: &str, name: &str) -> Option<(usize, usize)> {
             continue;
         }
         let start = i;
-        let mut j = i + 1;
-        let mut parens = 0usize;
-        while j < len {
-            let c = bytes[j];
-            if c == b'(' {
-                parens += 1;
-            } else if c == b')' && parens > 0 {
-                parens -= 1;
-            } else if parens == 0 && c == b'\\' {
-                break;
-            }
-            j += 1;
-        }
+        let j = scan_tag_end(bytes, start);
         let raw = &bytes[start + 1..j];
         if raw.starts_with(target) {
             let rest = &raw[target.len()..];
@@ -1001,37 +1042,37 @@ fn parse_tags_in_body(body: &str, out: &mut ParsedVisualTags, collect_transforms
             continue;
         }
         let start = i;
-        let mut j = i + 1;
-        let mut parens = 0usize;
-        while j < len {
-            let c = bytes[j];
-            if c == b'(' {
-                parens += 1;
-            } else if c == b')' && parens > 0 {
-                parens -= 1;
-            } else if parens == 0 && c == b'\\' {
-                break;
-            }
-            j += 1;
-        }
-        let raw = &body[start + 1..j];
-        if let Some(inner) = raw.strip_prefix("pos(").and_then(|r| r.strip_suffix(')')) {
+        let j = scan_tag_end(bytes, start);
+        let raw = body[start + 1..j].trim_end();
+        if let Some(inner) = strip_tag_parens(raw, "pos") {
             if let Some((a, b)) = inner.split_once(',')
-                && let (Ok(x), Ok(y)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>())
+                && let (Some(x), Some(y)) = (parse_finite_f64(a), parse_finite_f64(b))
             {
                 out.pos = Some(Point2::new(x, y));
             }
-        } else if let Some(inner) = raw.strip_prefix("move(").and_then(|r| r.strip_suffix(')')) {
-            let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-            if (parts.len() == 4 || parts.len() == 6)
-                && let (Ok(x1), Ok(y1), Ok(x2), Ok(y2)) = (
-                    parts[0].parse::<f64>(),
-                    parts[1].parse::<f64>(),
-                    parts[2].parse::<f64>(),
-                    parts[3].parse::<f64>(),
+        } else if let Some(inner) = strip_tag_parens(raw, "move") {
+            let mut parts = [""; 6];
+            let mut n = 0usize;
+            let mut overflow = false;
+            for p in inner.split(',') {
+                if n < 6 {
+                    parts[n] = p.trim();
+                    n += 1;
+                } else {
+                    overflow = true;
+                    break;
+                }
+            }
+            if !overflow
+                && (n == 4 || n == 6)
+                && let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
+                    parse_finite_f64(parts[0]),
+                    parse_finite_f64(parts[1]),
+                    parse_finite_f64(parts[2]),
+                    parse_finite_f64(parts[3]),
                 )
             {
-                let (t1, t2) = if parts.len() == 6 {
+                let (t1, t2) = if n == 6 {
                     (parts[4].parse::<i64>().ok(), parts[5].parse::<i64>().ok())
                 } else {
                     (None, None)
@@ -1043,37 +1084,37 @@ fn parse_tags_in_body(body: &str, out: &mut ParsedVisualTags, collect_transforms
                     t2,
                 });
             }
-        } else if let Some(inner) = raw.strip_prefix("org(").and_then(|r| r.strip_suffix(')')) {
+        } else if let Some(inner) = strip_tag_parens(raw, "org") {
             if let Some((a, b)) = inner.split_once(',')
-                && let (Ok(x), Ok(y)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>())
+                && let (Some(x), Some(y)) = (parse_finite_f64(a), parse_finite_f64(b))
             {
                 out.org = Some(Point2::new(x, y));
             }
         } else if let Some(val) = raw.strip_prefix("frz") {
-            if let Ok(v) = val.trim().parse::<f64>() {
+            if let Some(v) = parse_finite_f64(val) {
                 out.frz = Some(v);
             }
         } else if let Some(val) = raw.strip_prefix("frx") {
-            if let Ok(v) = val.trim().parse::<f64>() {
+            if let Some(v) = parse_finite_f64(val) {
                 out.frx = Some(v);
             }
         } else if let Some(val) = raw.strip_prefix("fry") {
-            if let Ok(v) = val.trim().parse::<f64>() {
+            if let Some(v) = parse_finite_f64(val) {
                 out.fry = Some(v);
             }
         } else if let Some(val) = raw
             .strip_prefix("fr")
             .filter(|v| !v.starts_with(|c: char| c.is_ascii_alphabetic()))
         {
-            if let Ok(v) = val.trim().parse::<f64>() {
+            if let Some(v) = parse_finite_f64(val) {
                 out.frz = Some(v);
             }
         } else if let Some(val) = raw.strip_prefix("fscx") {
-            if let Ok(v) = val.trim().parse::<f64>() {
+            if let Some(v) = parse_finite_f64(val) {
                 out.fscx = Some(v);
             }
         } else if let Some(val) = raw.strip_prefix("fscy") {
-            if let Ok(v) = val.trim().parse::<f64>() {
+            if let Some(v) = parse_finite_f64(val) {
                 out.fscy = Some(v);
             }
         } else if let Some(val) = raw
@@ -1085,14 +1126,14 @@ fn parse_tags_in_body(body: &str, out: &mut ParsedVisualTags, collect_transforms
             {
                 out.an = Some(v);
             }
-        } else if let Some(inner) = raw.strip_prefix("clip(").and_then(|r| r.strip_suffix(')')) {
+        } else if let Some(inner) = strip_tag_parens(raw, "clip") {
             parse_clip_payload(inner, false, out);
-        } else if let Some(inner) = raw.strip_prefix("iclip(").and_then(|r| r.strip_suffix(')')) {
+        } else if let Some(inner) = strip_tag_parens(raw, "iclip") {
             parse_clip_payload(inner, true, out);
         } else if collect_transforms
             && raw.starts_with("t(")
             && raw.ends_with(')')
-            && let Some(tb) = parse_transform_block(body, start, j)
+            && let Some(tb) = parse_transform_block(body, start, start + 1 + raw.len())
         {
             out.transforms.push(tb);
         }
@@ -1101,13 +1142,25 @@ fn parse_tags_in_body(body: &str, out: &mut ParsedVisualTags, collect_transforms
 }
 
 fn parse_clip_payload(inner: &str, inverted: bool, out: &mut ParsedVisualTags) {
-    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
-    if parts.len() == 4
-        && let (Ok(x1), Ok(y1), Ok(x2), Ok(y2)) = (
-            parts[0].parse::<f64>(),
-            parts[1].parse::<f64>(),
-            parts[2].parse::<f64>(),
-            parts[3].parse::<f64>(),
+    let mut parts = [""; 4];
+    let mut n = 0usize;
+    let mut overflow = false;
+    for p in inner.split(',') {
+        if n < 4 {
+            parts[n] = p.trim();
+            n += 1;
+        } else {
+            overflow = true;
+            break;
+        }
+    }
+    if !overflow
+        && n == 4
+        && let (Some(x1), Some(y1), Some(x2), Some(y2)) = (
+            parse_finite_f64(parts[0]),
+            parse_finite_f64(parts[1]),
+            parse_finite_f64(parts[2]),
+            parse_finite_f64(parts[3]),
         )
     {
         out.rect_clip = Some(RectClipSpec {
@@ -1118,6 +1171,11 @@ fn parse_clip_payload(inner: &str, inverted: bool, out: &mut ParsedVisualTags) {
             inverted,
         });
         out.vector_clip = None;
+        return;
+    }
+    if !overflow && n == 4 && parts.iter().all(|p| p.parse::<f64>().is_ok()) {
+        // Reject non-finite 4-tuple numeric clip (e.g. `\clip(NaN,0,10,10)`) rather than treating
+        // it as a vector clip.
         return;
     }
     if !inner.trim().is_empty() {
@@ -1138,22 +1196,24 @@ fn parse_transform_block(body: &str, start: usize, end: usize) -> Option<Transfo
     }
     let inner = &body[inner_start..inner_end];
     // Split top-level commas (outside nested parens like `\clip(...)`).
-    let mut commas = Vec::new();
+    let mut commas = [0usize; 3];
+    let mut comma_count = 0usize;
     let mut parens = 0usize;
     for (idx, b) in inner.bytes().enumerate() {
         if b == b'(' {
             parens += 1;
         } else if b == b')' && parens > 0 {
             parens -= 1;
-        } else if parens == 0 && b == b',' {
-            commas.push(idx);
+        } else if parens == 0 && b == b',' && comma_count < 3 {
+            commas[comma_count] = idx;
+            comma_count += 1;
         }
     }
 
-    let (t1, t2, accel, tags_rel_start) = match commas.len() {
+    let (t1, t2, accel, tags_rel_start) = match comma_count {
         0 => (None, None, 1.0, 0),
         1 => {
-            let a = inner[..commas[0]].trim().parse::<f64>().unwrap_or(1.0);
+            let a = parse_finite_f64(&inner[..commas[0]]).unwrap_or(1.0);
             (None, None, a, commas[0] + 1)
         }
         2 => {
@@ -1164,10 +1224,7 @@ fn parse_transform_block(body: &str, start: usize, end: usize) -> Option<Transfo
         _ => {
             let t1 = inner[..commas[0]].trim().parse::<i64>().ok();
             let t2 = inner[commas[0] + 1..commas[1]].trim().parse::<i64>().ok();
-            let a = inner[commas[1] + 1..commas[2]]
-                .trim()
-                .parse::<f64>()
-                .unwrap_or(1.0);
+            let a = parse_finite_f64(&inner[commas[1] + 1..commas[2]]).unwrap_or(1.0);
             (t1, t2, a, commas[2] + 1)
         }
     };

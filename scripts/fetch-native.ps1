@@ -202,6 +202,9 @@ $currentStamp = if (Test-Path $ffmsStampPath) { (Get-Content -Raw $ffmsStampPath
 if ($Force -or (-not (Test-Path $ffmsOutDll)) -or (-not (Test-Path $ffmsOutLib)) -or ($currentStamp -ne $desiredStamp)) {
     Write-Host "[native] Compiling ffms2.dll with MSVC ..."
     $ffmsBuildDir = Join-Path $WorkDir "ffms2-obj"
+    if (Test-Path $ffmsBuildDir) {
+        Remove-Item -Recurse -Force $ffmsBuildDir
+    }
     New-Item -ItemType Directory -Force -Path $ffmsBuildDir | Out-Null
 
     $coreSources = @(
@@ -330,6 +333,7 @@ foreach ($libName in @("avcodec.lib", "avformat.lib", "avutil.lib", "swscale.lib
 # (kept off PATH on purpose)
 $ToolsOut = Join-Path $OutputDir "tools"
 New-Item -ItemType Directory -Force -Path $ToolsOut | Out-Null
+Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $ToolsOut "*.dll")
 Copy-Item -Force (Join-Path $ffmpegRoot "bin\ffmpeg.exe") $ToolsOut
 Copy-Item -Force (Join-Path $ffmpegRoot "bin\ffprobe.exe") $ToolsOut
 Get-ChildItem (Join-Path $ffmpegRoot "bin") -Filter "*.dll" | ForEach-Object { Copy-Item -Force $_.FullName $ToolsOut }
@@ -376,6 +380,9 @@ foreach ($pattern in $ffmpegDlls) {
 # License texts
 Copy-Item -Force (Join-Path $ffmpegRoot "LICENSE.txt") (Join-Path $LicensesOut "FFmpeg-LGPLv3.txt")
 Copy-Item -Force (Join-Path $ffmsRoot "COPYING") (Join-Path $LicensesOut "FFMS2-MIT.txt")
+Copy-Item -Force (Join-Path $SrcOut "bestsource\LICENSE") (Join-Path $LicensesOut "BestSource-MIT.txt")
+Copy-Item -Force (Join-Path $SrcOut "libp2p\COPYING") (Join-Path $LicensesOut "libp2p-WTFPL.txt")
+Copy-Item -Force (Join-Path $SrcOut "xxhash\LICENSE") (Join-Path $LicensesOut "xxHash-BSD-2-Clause.txt")
 $vcpkgShare = Join-Path $vcpkgTripletDir "share"
 if (Test-Path $vcpkgShare) {
     Get-ChildItem $vcpkgShare -Recurse -Filter "copyright" | ForEach-Object {

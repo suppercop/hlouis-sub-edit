@@ -36,9 +36,20 @@ use thiserror::Error;
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Maximum byte length for a sanitized base stem so suffixes (`.p<pid>-<seq>.AUTOSAVE.<ts>-<seq>.ass`)
-/// stay well under the 255-byte per-component filesystem limit.
+/// Maximum byte length for any sanitized stem (including `.hash16` and optional `.p<pid>-<seq>`)
+/// so suffixes (`.AUTOSAVE.<ts>-<seq>.ass`, `.session.lock`) stay well under the 255-byte
+/// per-component filesystem limit.
 const MAX_STEM_BYTES: usize = 160;
+
+/// Reserved byte budget for secondary-instance suffix `.p<pid>-<seq>` (up to 10-digit PID + seq).
+const MAX_INSTANCE_SUFFIX_BYTES: usize = 24;
+
+/// Byte length of the path-namespace hash suffix `.<16 hex chars>`.
+const HASH_SUFFIX_BYTES: usize = 17;
+
+/// Maximum byte length for a base/namespaced stem (before any `.p<pid>-<seq>` secondary suffix)
+/// so write, primary lock, secondary lock, and recovery discovery always agree on the exact stem.
+const MAX_BASE_STEM_BYTES: usize = MAX_STEM_BYTES - MAX_INSTANCE_SUFFIX_BYTES;
 
 /// Typed errors returned by `autosave` operations.
 #[derive(Debug, Error)]
@@ -165,7 +176,9 @@ pub fn canonical_path_hash(path: &Path) -> u64 {
 }
 
 /// Returns a path-namespaced autosave stem (`<safe_stem>.<hash16>`) when `doc_path` is `Some`,
-/// or `<safe_stem>` for unsaved/untitled documents.
+/// or `<safe_stem>` for unsaved/untitled documents, capped to `<= MAX_BASE_STEM_BYTES` (136 bytes)
+/// so adding a secondary-instance suffix (`.p<pid>-<seq>`) stays within `MAX_STEM_BYTES` (160)
+/// consistently across write, lock, and recovery discovery.
 #[must_use]
 pub fn namespaced_doc_stem(doc_path: Option<&Path>, fallback_stem: &str) -> String {
     match doc_path {
@@ -174,11 +187,11 @@ pub fn namespaced_doc_stem(doc_path: Option<&Path>, fallback_stem: &str) -> Stri
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or(fallback_stem);
-            let safe = sanitize_stem(base);
+            let safe = sanitize_stem_with_limit(base, MAX_BASE_STEM_BYTES - HASH_SUFFIX_BYTES);
             let hash = canonical_path_hash(path);
             format!("{safe}.{hash:016x}")
         }
-        None => sanitize_stem(fallback_stem).into_owned(),
+        None => sanitize_stem_with_limit(fallback_stem, MAX_BASE_STEM_BYTES).into_owned(),
     }
 }
 
@@ -485,10 +498,15 @@ pub fn write_autosave_now(
     max_keep: usize,
     cancel: Option<&AtomicBool>,
 ) -> Result<PathBuf, AutosaveError> {
-    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
         return Err(AutosaveError::Cancelled);
     }
-    let safe_stem = sanitize_stem(doc_stem);
+    let max_len = if has_instance_suffix(doc_stem) {
+        MAX_STEM_BYTES
+    } else {
+        MAX_BASE_STEM_BYTES
+    };
+    let safe_stem = sanitize_stem_with_limit(doc_stem, max_len);
     let ts = timestamp_millis()?;
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut file_name = String::with_capacity(safe_stem.len() + 38);
@@ -529,7 +547,7 @@ pub fn create_autobackup(saved_file: &Path, backup_dir: &Path) -> Result<PathBuf
         || "untitled".to_owned(),
         |s| s.to_string_lossy().into_owned(),
     );
-    let safe_stem = sanitize_stem(&stem);
+    let safe_stem = sanitize_stem_with_limit(&stem, MAX_BASE_STEM_BYTES);
     let ext = autobackup_extension(saved_file);
     let dest = backup_dir.join(format!("{safe_stem}.ORIGINAL.{ext}"));
     write_atomic(&dest, &bytes)?;
@@ -588,7 +606,7 @@ impl SessionLock {
     pub fn acquire(autosave_dir: &Path, doc_stem: &str) -> Result<(Self, bool), AutosaveError> {
         fs::create_dir_all(autosave_dir)
             .map_err(|e| classify_io_err(autosave_dir.to_path_buf(), e))?;
-        let safe_stem = sanitize_stem(doc_stem);
+        let safe_stem = sanitize_stem_with_limit(doc_stem, MAX_BASE_STEM_BYTES);
         let lock_path = autosave_dir.join(format!("{safe_stem}.session.lock"));
 
         // Serialize check, secondary scan, and marker publish across concurrent processes.
@@ -824,6 +842,13 @@ fn is_instance_tag(tag: &str) -> bool {
     !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_digit() || b == b'-')
 }
 
+fn has_instance_suffix(stem: &str) -> bool {
+    stem.rsplit_once('.').is_some_and(|(_, suffix)| {
+        suffix.len() < MAX_INSTANCE_SUFFIX_BYTES
+            && suffix.strip_prefix('p').is_some_and(is_instance_tag)
+    })
+}
+
 /// Parses `(epoch_ms, seq)` from a `<stem>.AUTOSAVE.<epoch_ms>-<seq>.ass` filename when present,
 /// so ordering remains exact even if `seq` crosses a digit-width boundary.
 fn parse_autosave_order_key(name: &str) -> Option<(u64, u64)> {
@@ -1010,7 +1035,7 @@ pub fn discover_recoveries(
     doc_stem: &str,
     saved_file: Option<&Path>,
 ) -> Result<RecoveryReport, AutosaveError> {
-    let legacy_stem = sanitize_stem(doc_stem);
+    let legacy_stem = sanitize_stem_with_limit(doc_stem, MAX_BASE_STEM_BYTES);
     let namespaced_stem = saved_file.map(|p| namespaced_doc_stem(Some(p), doc_stem));
     let (unclean_shutdown_detected, locked_by_live_pid) =
         inspect_recovery_locks(autosave_dir, namespaced_stem.as_deref(), &legacy_stem);
@@ -1209,7 +1234,7 @@ impl AutosaveWorker {
 
     fn enqueue_job(&self, doc_stem: &str, payload: PendingPayload) -> Result<(), AutosaveError> {
         let job = PendingJob {
-            enqueued_gen: self.shared.cancel_gen.0.load(Ordering::Relaxed),
+            enqueued_gen: self.shared.cancel_gen.0.load(Ordering::Acquire),
             payload,
         };
         let superseded = {
@@ -1287,7 +1312,7 @@ impl AutosaveWorker {
     /// Non-blocking drain of completed autosave results.
     #[must_use]
     pub fn drain_results(&self) -> Vec<Result<PathBuf, AutosaveError>> {
-        if !self.shared.results_ready.0.load(Ordering::Relaxed) {
+        if !self.shared.results_ready.0.load(Ordering::Acquire) {
             return Vec::new();
         }
         self.shared.results_ready.0.swap(false, Ordering::SeqCst);
@@ -1446,9 +1471,14 @@ fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
     &s[..cut]
 }
 
+#[cfg(test)]
 fn sanitize_stem(stem: &str) -> Cow<'_, str> {
+    sanitize_stem_with_limit(stem, MAX_STEM_BYTES)
+}
+
+fn sanitize_stem_with_limit(stem: &str, max_bytes: usize) -> Cow<'_, str> {
     if !stem.is_empty()
-        && stem.len() <= MAX_STEM_BYTES
+        && stem.len() <= max_bytes
         && !stem.starts_with('.')
         && !stem.ends_with('.')
         && stem.trim() == stem
@@ -1481,14 +1511,14 @@ fn sanitize_stem(stem: &str) -> Cow<'_, str> {
     if is_windows_reserved_name(&cleaned) {
         cleaned.insert(0, '_');
     }
-    if cleaned.len() > MAX_STEM_BYTES {
+    if cleaned.len() > max_bytes {
         // Preserve a trailing `.hash16` or `.p<pid>-<seq>` suffix when truncating a long stem.
         if let Some((prefix, suffix)) = cleaned.rsplit_once('.')
             && suffix.len() <= 24
             && ((suffix.len() == 16 && suffix.bytes().all(|b| b.is_ascii_hexdigit()))
                 || suffix.strip_prefix('p').is_some_and(is_instance_tag))
         {
-            let budget = MAX_STEM_BYTES.saturating_sub(suffix.len() + 1);
+            let budget = max_bytes.saturating_sub(suffix.len() + 1);
             let short = truncate_utf8_prefix(prefix, budget)
                 .trim_end_matches(|c: char| c.is_whitespace() || c == '.');
             cleaned = if short.is_empty() {
@@ -1497,7 +1527,7 @@ fn sanitize_stem(stem: &str) -> Cow<'_, str> {
                 format!("{short}.{suffix}")
             };
         } else {
-            let short = truncate_utf8_prefix(&cleaned, MAX_STEM_BYTES)
+            let short = truncate_utf8_prefix(&cleaned, max_bytes)
                 .trim_end_matches(|c: char| c.is_whitespace() || c == '.');
             cleaned = if short.is_empty() {
                 "untitled".to_owned()
@@ -1640,6 +1670,78 @@ mod tests {
             "different-folder ep01.ass autosave must not leak into season1 recovery"
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn long_namespaced_stem_stays_consistent_across_lock_write_and_discover() {
+        let base = temp_test_dir("long_ns_consistency");
+        let autosave_dir = base.join("autosave");
+        // 195-byte UTF-8 stem (> MAX_STEM_BYTES) that previously expanded to 177 bytes in
+        // namespaced_doc_stem and got truncated on write/lock but not on discover.
+        let long_stem = "あ".repeat(65);
+        let doc_path = base.join(format!("{long_stem}.ass"));
+        write_atomic(&doc_path, b"[Script Info]\nTitle: Long\n").expect("write doc");
+        std::thread::sleep(Duration::from_millis(20));
+
+        let ns = namespaced_doc_stem(Some(&doc_path), &long_stem);
+        assert!(
+            ns.len() <= MAX_BASE_STEM_BYTES,
+            "namespaced stem must fit base budget: {} > {}",
+            ns.len(),
+            MAX_BASE_STEM_BYTES
+        );
+
+        let (primary, had_stale) =
+            SessionLock::acquire_for_path(&autosave_dir, Some(&doc_path), &long_stem)
+                .expect("primary lock");
+        assert!(!had_stale);
+        assert!(primary.is_primary_owner());
+        assert_eq!(primary.autosave_stem(), ns);
+
+        let (secondary, _) =
+            SessionLock::acquire_for_path(&autosave_dir, Some(&doc_path), &long_stem)
+                .expect("secondary lock");
+        assert!(!secondary.is_primary_owner());
+        assert!(
+            secondary.autosave_stem().len() <= MAX_STEM_BYTES,
+            "secondary isolated stem must fit MAX_STEM_BYTES: {} > {}",
+            secondary.autosave_stem().len(),
+            MAX_STEM_BYTES
+        );
+
+        let p_auto = write_autosave_now(
+            &autosave_dir,
+            primary.autosave_stem(),
+            b"primary payload",
+            2,
+            None,
+        )
+        .expect("primary autosave");
+        let s_auto = write_autosave_now(
+            &autosave_dir,
+            secondary.autosave_stem(),
+            b"secondary payload",
+            2,
+            None,
+        )
+        .expect("secondary autosave");
+
+        let report =
+            discover_recoveries(&autosave_dir, &long_stem, Some(&doc_path)).expect("discover");
+        let found: Vec<&Path> = report.candidates.iter().map(|c| c.path.as_path()).collect();
+        assert_eq!(report.locked_by_live_pid, Some(std::process::id()));
+        assert!(
+            found.contains(&p_auto.as_path()),
+            "primary long-stem autosave must be discovered: {found:?}"
+        );
+        assert!(
+            found.contains(&s_auto.as_path()),
+            "secondary long-stem autosave must be discovered: {found:?}"
+        );
+
+        drop(secondary);
+        drop(primary);
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -1856,19 +1958,24 @@ mod tests {
         let base = temp_test_dir("cancel_gen");
         let cfg = AutosaveConfig::from_base_dir(&base);
         let worker = AutosaveWorker::spawn(cfg).expect("spawn");
+        let started = Arc::new(AtomicBool::new(false));
+        let started_clone = Arc::clone(&started);
         let gate = Arc::new(AtomicBool::new(false));
         let gate_clone = Arc::clone(&gate);
 
         // Block the worker on job 1 while we enqueue job 2, cancel, and enqueue job 3.
         worker
             .enqueue_snapshot("doc1", move || {
+                started_clone.store(true, Ordering::Release);
                 while !gate_clone.load(Ordering::Acquire) {
                     std::thread::sleep(Duration::from_millis(1));
                 }
                 b"job1".to_vec()
             })
             .expect("enqueue 1");
-        std::thread::sleep(Duration::from_millis(10));
+        while !started.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         worker
             .enqueue_bytes("doc2", b"job2".to_vec())
             .expect("enqueue 2");

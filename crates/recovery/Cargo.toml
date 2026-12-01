@@ -12,6 +12,7 @@ ass-core = { path = "../ass-core" }
 autosave = { path = "../autosave" }
 egui = { workspace = true, features = ["default_fonts"] }
 i18n-catalog = { path = "../i18n-catalog" }
+theme = { path = "../theme" }
 thiserror = "2.0"
 
 [dev-dependencies]

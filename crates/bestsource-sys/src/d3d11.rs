@@ -72,19 +72,20 @@ pub extern "C" fn bs_rust_validate_d3d11_frame(
     frame_format: c_int,
     indexed_format: c_int,
 ) -> c_int {
-    if frame_pts != indexed_pts || frame_width != indexed_width || frame_height != indexed_height {
-        return 0;
-    }
-    if frame_format == AV_PIX_FMT_NV12
-        && indexed_format != AV_PIX_FMT_YUV420P
-        && indexed_format != AV_PIX_FMT_YUVJ420P
+    if frame_pts != indexed_pts
+        || frame_width <= 0
+        || frame_height <= 0
+        || frame_width != indexed_width
+        || frame_height != indexed_height
     {
         return 0;
     }
-    if frame_format == AV_PIX_FMT_P010LE && indexed_format != AV_PIX_FMT_YUV420P10LE {
-        return 0;
-    }
-    1
+    let valid_format = matches!(
+        (frame_format, indexed_format),
+        (AV_PIX_FMT_NV12, AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUVJ420P)
+            | (AV_PIX_FMT_P010LE, AV_PIX_FMT_YUV420P10LE)
+    );
+    c_int::from(valid_format)
 }
 
 /// Computes local VRAM headroom as `(budget - current_usage) / 8`, saturated at 0.
