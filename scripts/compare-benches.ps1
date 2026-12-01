@@ -12,7 +12,8 @@ param(
     [string]$RecordMedianJson = "",
     [string]$OutDir = "dist/bench-results",
     [string]$ManifestPath = "",
-    [string]$FailedOutPath = ""
+    [string]$FailedOutPath = "",
+    [switch]$NoStepSummary
 )
 
 $ErrorActionPreference = "Stop"
@@ -234,7 +235,7 @@ if (-not [string]::IsNullOrWhiteSpace($FailedOutPath)) {
     ConvertTo-Json -InputObject @($failedEntries) -Depth 4 | Set-Content -Path $FailedOutPath -Encoding UTF8
 }
 
-if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_STEP_SUMMARY)) {
+if (-not $NoStepSummary -and -not [string]::IsNullOrWhiteSpace($env:GITHUB_STEP_SUMMARY)) {
     Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "`n$md`n" -Encoding UTF8
 }
 
