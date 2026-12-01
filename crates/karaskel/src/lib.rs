@@ -1095,7 +1095,7 @@ fn cached_extents(
         #[allow(clippy::cast_possible_truncation)]
         let mut idx = (h as usize) & mask;
         loop {
-            let slot = sc.slots[idx];
+            let slot = &sc.slots[idx];
             if slot.epoch != sc.epoch {
                 let m = extents.extents(style, text);
                 if sc.len < 2048 {
@@ -1128,7 +1128,7 @@ fn cached_extents(
         #[allow(clippy::cast_possible_truncation)]
         let mut idx = (h as usize) & mask;
         loop {
-            let slot = sc.slots[idx];
+            let slot = &sc.slots[idx];
             if slot.epoch != sc.epoch {
                 let m = extents.extents(style, text);
                 if sc.len < 2048 {
@@ -1197,41 +1197,53 @@ fn whitespace_lens(s: &str) -> (u32, u32) {
     }
     let first = b[0];
     let last = b[len - 1];
-    if first < 0x80 && !first.is_ascii_whitespace() && last < 0x80 && !last.is_ascii_whitespace() {
+    let first_maybe_ws = first <= b' ' || matches!(first, 0xC2 | 0xE1 | 0xE2 | 0xE3);
+    let last_maybe_ws = if last < 0x80 {
+        last <= b' '
+    } else {
+        let mut lb_i = len - 1;
+        while lb_i > 0 && (b[lb_i] & 0xC0) == 0x80 {
+            lb_i -= 1;
+        }
+        matches!(b[lb_i], 0xC2 | 0xE1 | 0xE2 | 0xE3)
+    };
+    if !first_maybe_ws && !last_maybe_ws {
         return (0, 0);
     }
-
     let mut lead = 0usize;
-    while lead < len {
-        let c = b[lead];
-        if c < 0x80 {
-            if c.is_ascii_whitespace() {
-                lead += 1;
+    if first_maybe_ws {
+        while lead < len {
+            let c = b[lead];
+            if c < 0x80 {
+                if c.is_ascii_whitespace() {
+                    lead += 1;
+                } else {
+                    break;
+                }
             } else {
+                let rest = &s[lead..];
+                lead += rest.len() - rest.trim_start().len();
                 break;
             }
-        } else {
-            let rest = &s[lead..];
-            lead += rest.len() - rest.trim_start().len();
-            break;
         }
     }
-
     let mut trail = 0usize;
-    let mut end = len;
-    while end > lead {
-        let c = b[end - 1];
-        if c < 0x80 {
-            if c.is_ascii_whitespace() {
-                end -= 1;
-                trail += 1;
+    if last_maybe_ws {
+        let mut end = len;
+        while end > lead {
+            let c = b[end - 1];
+            if c < 0x80 {
+                if c.is_ascii_whitespace() {
+                    end -= 1;
+                    trail += 1;
+                } else {
+                    break;
+                }
             } else {
+                let rest = &s[lead..end];
+                trail += rest.len() - rest.trim_end().len();
                 break;
             }
-        } else {
-            let rest = &s[lead..end];
-            trail += rest.len() - rest.trim_end().len();
-            break;
         }
     }
 
@@ -1239,6 +1251,16 @@ fn whitespace_lens(s: &str) -> (u32, u32) {
         u32::try_from(lead).unwrap_or(u32::MAX),
         u32::try_from(trail).unwrap_or(u32::MAX),
     )
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_pending_fx(out: &mut KaraskelOutput, fx: &str, cur_fx_range: &mut CompactRange) {
+    if fx.is_empty() {
+        *cur_fx_range = CompactRange::EMPTY;
+    } else {
+        *cur_fx_range = out.push_str(fx);
+    }
 }
 
 #[allow(
@@ -1272,18 +1294,16 @@ fn flush_syl(
     let rb = raw_slice.as_bytes();
     let is_hash = if rb.len() == 1 {
         rb[0] == b'#'
+    } else if rb.len() == 3 && rb == [0xEF, 0xBC, 0x83] {
+        true
     } else if !rb.is_empty()
-        && (rb[0].is_ascii_whitespace()
-            || !rb[0].is_ascii()
-            || rb[rb.len() - 1].is_ascii_whitespace()
-            || !rb[rb.len() - 1].is_ascii())
+        && (rb[0] <= b' ' || matches!(rb[0], 0xC2 | 0xE1 | 0xE2 | 0xE3) || rb[rb.len() - 1] <= b' ')
     {
         let t = raw_slice.trim();
         t == "#" || t == "＃"
     } else {
         false
     };
-
     if *syl_counter > 0
         && out.syllables.len() > line_syl_base
         && is_hash
@@ -1302,15 +1322,9 @@ fn flush_syl(
         prev.mid_time = prev.start_time.saturating_add(prev.duration / 2);
         prev.kdur = prev.duration / 10;
         prev.highlights_range.end = u32::try_from(hl_end).unwrap_or(u32::MAX);
-        // Truncate the discarded `#` text BEFORE pushing any pending `\-fx` so `cur_fx_range`
-        // is never invalidated by `text_arena.truncate`.
         out.text_arena.truncate(*cur_text_start);
         if let Some(fx) = pending_fx.take() {
-            if fx.is_empty() {
-                *cur_fx_range = CompactRange::EMPTY;
-            } else {
-                *cur_fx_range = out.push_str(fx);
-            }
+            resolve_pending_fx(out, fx, cur_fx_range);
         }
         *cur_ms = end_time;
         *cur_dur_ms = 0;
@@ -1320,14 +1334,8 @@ fn flush_syl(
         return;
     }
 
-    // Resolve any pending `\-fx` after `raw_end` so `text_arena[*cur_text_start..raw_end]`
-    // stays contiguous.
     if let Some(fx) = pending_fx.take() {
-        if fx.is_empty() {
-            *cur_fx_range = CompactRange::EMPTY;
-        } else {
-            *cur_fx_range = out.push_str(fx);
-        }
+        resolve_pending_fx(out, fx, cur_fx_range);
     }
 
     let furi_start = out.furigana.len();
@@ -1447,6 +1455,54 @@ fn parse_syllables_into(
             while close < len && bytes[close] != b'}' {
                 close += 1;
             }
+            // Fast path for the dominant `{\k<digits>}` / `{\K<digits>}` block (single pass).
+            if pos + 4 < len
+                && bytes[pos + 1] == b'\\'
+                && (bytes[pos + 2] == b'k' || bytes[pos + 2] == b'K')
+                && bytes[pos + 3].is_ascii_digit()
+            {
+                let mut k = pos + 3;
+                let mut cs = u32::from(bytes[k] - b'0');
+                k += 1;
+                while k < len && bytes[k].is_ascii_digit() {
+                    cs = cs
+                        .saturating_mul(10)
+                        .saturating_add(u32::from(bytes[k] - b'0'));
+                    k += 1;
+                }
+                if k < len && bytes[k] == b'}' {
+                    if have_started {
+                        flush_syl(
+                            out,
+                            generate_furigana,
+                            has_furi_style,
+                            line_syl_base,
+                            &mut syl_counter,
+                            &mut cur_ms,
+                            &mut cur_dur_ms,
+                            &mut cur_has_k,
+                            cur_tag,
+                            &mut cur_fx_range,
+                            &mut pending_fx,
+                            &mut cur_hl_start,
+                            &mut cur_text_start,
+                        );
+                    }
+                    let dur = i64::from(cs) * 10;
+                    let hl_start = cur_ms.saturating_add(cur_dur_ms);
+                    out.highlights.push(Highlight {
+                        start_time: hl_start,
+                        end_time: hl_start.saturating_add(dur),
+                        duration: dur,
+                    });
+                    cur_dur_ms = cur_dur_ms.saturating_add(dur);
+                    cur_has_k = true;
+                    cur_tag = if bytes[pos + 2] == b'K' { "K" } else { "k" };
+                    have_started = true;
+                    pos = k + 1;
+                    continue;
+                }
+            }
             if close < len {
                 let mut i = pos + 1;
                 while i < close {
@@ -1479,7 +1535,7 @@ fn parse_syllables_into(
                                     &mut cur_text_start,
                                 );
                             }
-                            let dur = i64::from(cs).saturating_mul(10);
+                            let dur = i64::from(cs) * 10;
                             let hl_start = cur_ms.saturating_add(cur_dur_ms);
                             out.highlights.push(Highlight {
                                 start_time: hl_start,
