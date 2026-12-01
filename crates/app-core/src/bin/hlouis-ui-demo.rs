@@ -2,11 +2,7 @@
 //! headless `--snapshots <dir>` PNG rendering and `--bench-ui` scripted benchmarking.
 
 #![forbid(unsafe_code)]
-#![allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
+#![allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use app_core::{EditorApp, build_demo_script, refresh_demo_diagnostics};
@@ -144,14 +140,19 @@ Dialogue: 0,0:00:12.50,0:00:15.00,Default,,0,0,0,,Ki\xea\xd2m tra b\xe3ng m\xe3 
 struct DemoEframeApp {
     app: EditorApp,
     clock: InstantClock,
+    last_title: String,
 }
 
 impl eframe::App for DemoEframeApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.app.show(ui, &self.clock);
         let _ = self.app.poll_autosave(self.clock.now_ns());
-        ui.ctx()
-            .send_viewport_cmd(egui::ViewportCommand::Title(self.app.shell.window_title()));
+        let title = self.app.shell.window_title();
+        if title != self.last_title {
+            self.last_title.clone_from(&title);
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
     }
 }
 
@@ -163,6 +164,7 @@ fn run_interactive_window(initial_file: Option<&Path>) -> ExitCode {
         eprintln!("failed to open {}: {e}", p.display());
     }
     let title = app.shell.window_title();
+    let initial_title = title.clone();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(title)
@@ -177,6 +179,7 @@ fn run_interactive_window(initial_file: Option<&Path>) -> ExitCode {
             Ok(Box::new(DemoEframeApp {
                 app,
                 clock: InstantClock(Instant::now()),
+                last_title: initial_title,
             }))
         }),
     );

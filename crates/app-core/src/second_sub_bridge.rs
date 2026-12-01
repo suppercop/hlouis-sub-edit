@@ -23,7 +23,15 @@ struct PerFileSecondSubPrefs {
 }
 
 fn normalized_main_key(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
+    let norm = path.to_string_lossy().replace('\\', "/");
+    #[cfg(windows)]
+    {
+        norm.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        norm
+    }
 }
 
 fn read_per_file_prefs(app: &EditorApp, main_path: &Path) -> Option<PerFileSecondSubPrefs> {
@@ -153,6 +161,7 @@ pub(crate) fn sync_pre_show(app: &mut EditorApp) {
 
     let Some(ref mut sec) = app.second_sub else {
         app.shell.audio.second_sub_range_ms = None;
+        app.second_sub_range_sync_key = None;
         app.shell.video.second_sub_switch_visible = false;
         app.shell.video.show_second_sub_on_video = false;
         app.shell.style_manager.second_sub_available = false;
@@ -193,17 +202,24 @@ pub(crate) fn sync_pre_show(app: &mut EditorApp) {
     if editable && !karaoke_on {
         sec.sync_index();
         let active_main = app.shell.doc.active_line();
-        let matched_range = active_main.and_then(|row| {
-            let main_ev = app.shell.doc.script().events_section()?.get_event(row)?;
-            let hit = sec.best_match_for_main_event(row, main_ev)?;
-            Some((i64::from(hit.start_cs) * 10, i64::from(hit.end_cs) * 10))
-        });
-        // Keep active drag preview if user is currently dragging a second-sub handle.
-        if app.shell.audio.second_sub_range_ms.is_none() || matched_range.is_some() {
+        let sync_key = (active_main, app.shell.doc.revision(), sec.doc.revision());
+        // Refresh markers whenever selection or either document changed (including clearing to
+        // `None` on unmatched lines), while preserving live drag preview during an active drag
+        // on the same unchanged line.
+        if app.second_sub_range_sync_key != Some(sync_key)
+            || app.shell.audio.second_sub_range_ms.is_none()
+        {
+            let matched_range = active_main.and_then(|row| {
+                let main_ev = app.shell.doc.script().events_section()?.get_event(row)?;
+                let hit = sec.best_match_for_main_event(row, main_ev)?;
+                Some((i64::from(hit.start_cs) * 10, i64::from(hit.end_cs) * 10))
+            });
             app.shell.audio.second_sub_range_ms = matched_range;
+            app.second_sub_range_sync_key = Some(sync_key);
         }
     } else {
         app.shell.audio.second_sub_range_ms = None;
+        app.second_sub_range_sync_key = None;
     }
 }
 
@@ -250,6 +266,7 @@ pub(crate) fn process_post_show(app: &mut EditorApp) {
     }
 
     // 3. Waveform top-strip grab handle drag commit (Mode B only, never in karaoke mode).
+    let karaoke_on = app.shell.audio.karaoke_mode || app.shell.karaoke.is_some();
     if let Some(ui_audio::AudioPanelAction::SecondSubTiming {
         start_ms,
         end_ms,
@@ -258,6 +275,7 @@ pub(crate) fn process_post_show(app: &mut EditorApp) {
     {
         app.shell.last_audio_action = None;
         if commit
+            && !karaoke_on
             && let Some(row) = app.shell.doc.active_line()
             && let Some(main_ev) = app
                 .shell
@@ -266,12 +284,18 @@ pub(crate) fn process_post_show(app: &mut EditorApp) {
                 .events_section()
                 .and_then(|s| s.get_event(row))
             && let Some(ref mut sec) = app.second_sub
-            && let Some(hit) = sec.best_match_for_main_event(row, main_ev)
+            && sec.mode == SecondSubMode::Editable
         {
-            if let Err(e) = sec.commit_row_timing_ms(hit.second_row, start_ms, end_ms) {
-                app.notify_error(e.to_string());
-            } else if video_target_is_second(app) {
-                app.transport.invalidate();
+            sec.sync_index();
+            if let Some(hit) = sec.best_match_for_main_event(row, main_ev) {
+                if let Err(e) = sec.commit_row_timing_ms(hit.second_row, start_ms, end_ms) {
+                    app.notify_error(e.to_string());
+                } else {
+                    app.second_sub_range_sync_key = None;
+                    if video_target_is_second(app) {
+                        app.transport.invalidate();
+                    }
+                }
             }
         }
     }
@@ -332,7 +356,7 @@ pub(crate) fn try_run_second_sub_command(
             Ok(true)
         }
         "subtitle/second/save" => {
-            app.save_second_subtitle()?;
+            let _ = app.save_second_subtitle_or_save_as()?;
             Ok(true)
         }
         "subtitle/second/close" => {
@@ -378,36 +402,50 @@ pub(crate) fn try_run_second_sub_command(
     }
 }
 
-/// Polls autosave for the second subtitle (Mode B only) using a dedicated `.second` stem.
-pub(crate) fn poll_second_sub_autosave(app: &mut EditorApp) -> Result<Option<PathBuf>, AppError> {
-    let Some(ref mut sec) = app.second_sub else {
-        return Ok(None);
+/// Enqueues an off-UI-thread autosave snapshot for the second subtitle (Mode B only) onto
+/// [`autosave::AutosaveWorker`] using a dedicated `.second` stem. Returns `Ok(true)` if a job was
+/// enqueued.
+pub(crate) fn poll_second_sub_autosave(app: &mut EditorApp, now_ns: u64) -> Result<bool, AppError> {
+    let interval_ns = app.shell.autosave_interval_ns;
+    if interval_ns == 0 {
+        return Ok(false);
+    }
+    if now_ns.saturating_sub(app.second_sub_last_autosave_ns) < interval_ns {
+        return Ok(false);
+    }
+    let (cid, stem, bytes) = {
+        let Some(ref mut sec) = app.second_sub else {
+            return Ok(false);
+        };
+        if !sec.has_unsaved_changes() {
+            return Ok(false);
+        }
+        let cid = sec.doc.commit_id();
+        if sec.autosave_enqueued_commit == Some(cid) {
+            return Ok(false);
+        }
+        sec.doc
+            .flush_amend()
+            .map_err(|e| AppError::Document(e.to_string()))?;
+        let base_stem = sec
+            .path
+            .as_deref()
+            .and_then(Path::file_stem)
+            .and_then(|s| s.to_str())
+            .unwrap_or("second_sub");
+        let stem = format!("{base_stem}.second");
+        let bytes = ass_core::serialize_ass_bytes(sec.doc.script());
+        (cid, stem, bytes)
     };
-    if !sec.has_unsaved_changes() {
-        return Ok(None);
+    app.ensure_autosave_worker()?
+        .enqueue_bytes(stem, bytes)
+        .map_err(|e| AppError::Autosave(e.to_string()))?;
+    app.autosave_in_flight = app.autosave_in_flight.saturating_add(1);
+    app.second_sub_last_autosave_ns = now_ns;
+    if let Some(ref mut sec) = app.second_sub {
+        sec.autosave_enqueued_commit = Some(cid);
     }
-    let cid = sec.doc.commit_id();
-    if sec.autosave_enqueued_commit == Some(cid) {
-        return Ok(None);
-    }
-    let base_stem = sec
-        .path
-        .as_deref()
-        .and_then(Path::file_stem)
-        .and_then(|s| s.to_str())
-        .unwrap_or("second_sub");
-    let stem = format!("{base_stem}.second");
-    let bytes = ass_core::serialize_ass_bytes(sec.doc.script());
-    let dest = autosave::write_autosave_now(
-        &app.autosave_cfg.autosave_dir,
-        &stem,
-        &bytes,
-        app.autosave_cfg.max_keep,
-        None,
-    )
-    .map_err(|e| AppError::Autosave(e.to_string()))?;
-    sec.autosave_enqueued_commit = Some(cid);
-    Ok(Some(dest))
+    Ok(true)
 }
 
 /// Discovers crash-recovery candidates for the second subtitle as well.
@@ -434,6 +472,7 @@ impl EditorApp {
         ctrl.set_active_line_filter(self.shell.grid.model.line_filter());
         self.second_sub = Some(ctrl);
         self.second_sub_close_prompt_open = false;
+        self.second_sub_range_sync_key = None;
         self.shell.second_sub_ui.panel_state.cache.clear();
         save_per_file_prefs(self);
         self.notify_status(format!("Opened second subtitle: {}", path.display()));
@@ -452,6 +491,7 @@ impl EditorApp {
         ctrl.set_active_line_filter(self.shell.grid.model.line_filter());
         self.second_sub = Some(ctrl);
         self.second_sub_close_prompt_open = false;
+        self.second_sub_range_sync_key = None;
         self.shell.second_sub_ui.panel_state.cache.clear();
         save_per_file_prefs(self);
     }
@@ -468,6 +508,7 @@ impl EditorApp {
         ctrl.set_active_line_filter(self.shell.grid.model.line_filter());
         self.second_sub = Some(ctrl);
         self.second_sub_close_prompt_open = false;
+        self.second_sub_range_sync_key = None;
         self.shell.second_sub_ui.panel_state.cache.clear();
         save_per_file_prefs(self);
         self.notify_status(format!(
@@ -481,6 +522,7 @@ impl EditorApp {
         let was_video_second = video_target_is_second(self);
         if let Some(ref mut sec) = self.second_sub {
             sec.set_mode(mode);
+            self.second_sub_range_sync_key = None;
             if was_video_second && mode == SecondSubMode::ReferenceOnly {
                 self.transport.invalidate();
             }
@@ -562,7 +604,8 @@ impl EditorApp {
     }
 
     /// Button 2 (`Alt+Shift+2`): applies matched second-subtitle timing to the active main line
-    /// (one undo step in MAIN; scales `\k` tags proportionally in centiseconds if present).
+    /// (one undo step in MAIN; scales `\k` tags proportionally in centiseconds if present, and
+    /// records `AudioOrTyped` Stage-1 provenance).
     pub fn second_sub_use_second_timing(&mut self) -> Result<bool, AppError> {
         let Some(row) = self.shell.doc.active_line() else {
             return Ok(false);
@@ -576,10 +619,14 @@ impl EditorApp {
         else {
             return Ok(false);
         };
-        self.commit_and_sync(
+        let tracked = self.collect_time_edits_for_cmd(&cmd, |_, _, _| {
+            crate::reconcile::TimingProvenance::AudioOrTyped
+        });
+        self.commit_and_sync_tracked(
             "Use second subtitle timing",
             cmd,
             CommitType::TIMES.union(CommitType::TEXT),
+            &tracked,
         )?;
         Ok(true)
     }
@@ -596,8 +643,11 @@ impl EditorApp {
         let res = sec
             .apply_main_timing_to_second(self.shell.doc.script(), row, None)
             .map_err(|e| AppError::Edit(e.to_string()))?;
-        if res.is_some() && video_target_is_second(self) {
-            self.transport.invalidate();
+        if res.is_some() {
+            self.second_sub_range_sync_key = None;
+            if video_target_is_second(self) {
+                self.transport.invalidate();
+            }
         }
         Ok(res.is_some())
     }
@@ -624,6 +674,32 @@ impl EditorApp {
         Ok(())
     }
 
+    /// Saves the second subtitle directly if it has a path, otherwise opens Save As via
+    /// `self.file_dialogs`. Returns `Ok(true)` if saved or `Ok(false)` if Save As was cancelled.
+    pub fn save_second_subtitle_or_save_as(&mut self) -> Result<bool, AppError> {
+        let has_path = self
+            .second_sub
+            .as_ref()
+            .is_some_and(|sec| sec.path.is_some());
+        if has_path {
+            let _ = self.save_second_subtitle()?;
+            return Ok(true);
+        }
+        if self.second_sub.is_none() {
+            return Err(AppError::Document("no second subtitle is open".to_owned()));
+        }
+        let Some(dialogs) = self.file_dialogs.as_mut() else {
+            return Err(AppError::Document(
+                "second subtitle has no file path; use Save As".to_owned(),
+            ));
+        };
+        let Some(dest) = dialogs.pick_save("second_subtitle.ass") else {
+            return Ok(false);
+        };
+        self.save_second_subtitle_as(&dest)?;
+        Ok(true)
+    }
+
     /// Closes the second subtitle; returns `false` and opens `second_sub_close_prompt_open` if
     /// it has unsaved changes in Mode B.
     pub fn request_close_second_subtitle(&mut self) -> bool {
@@ -644,6 +720,7 @@ impl EditorApp {
         let was_video_second = video_target_is_second(self);
         self.second_sub = None;
         self.second_sub_close_prompt_open = false;
+        self.second_sub_range_sync_key = None;
         self.shell.second_sub_ui.panel_state.cache.clear();
         self.shell.audio.second_sub_range_ms = None;
         self.shell.video.second_sub_switch_visible = false;
@@ -679,6 +756,9 @@ impl EditorApp {
             };
             sec.commit_edit(cmd, CommitType::STYLES, "Copy style from main subtitle")
                 .map_err(|e| AppError::Edit(e.to_string()))?;
+            if video_target_is_second(self) {
+                self.transport.invalidate();
+            }
             self.notify_status(format!("Copied style '{style_name}' to second subtitle"));
         } else {
             let idx = self

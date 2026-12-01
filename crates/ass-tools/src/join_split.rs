@@ -11,6 +11,8 @@
 //!     by visible character count (or 50/50 if both sides have 0 visible characters).
 //!   - `ByHardNewline`: splits on `\N` segments, distributing duration proportionally by visible chars.
 //!   - `ByKaraoke`: splits at each `\k`/`\kf`/`\K`/`\ko`/`\kt` syllable using exact syllable centisecond timings.
+//!   - `PreserveTimes(byte_pos)`: splits at a UTF-8 char boundary in `Text`, keeping the original `start..end` on both halves.
+//!   - `AtTime(time)`: splits a line at `time` (when `start < time < end`) into `start..time` and `time..end` with the same text.
 
 use crate::karaoke::parse_karaoke_syllables;
 use crate::{ToolsError, skip_override_block_tracking_drawing};
@@ -38,6 +40,10 @@ pub enum SplitMode {
     ByHardNewline,
     /// Split into one line per karaoke syllable (`\k`, `\kf`, `\K`, `\ko`, `\kt`).
     ByKaraoke,
+    /// Split at the given byte offset inside `Text`, preserving the original `start..end` on both halves.
+    PreserveTimes(usize),
+    /// Split at a timestamp `t` (when `start < t < end`), duplicating text across `start..t` and `t..end`.
+    AtTime(AssTime),
 }
 
 /// Joins the selected logical event indices into a single event at the lowest selected index,
@@ -195,6 +201,8 @@ pub fn split_line(
         SplitMode::AtCursor(byte_pos) => split_at_cursor(ev, byte_pos),
         SplitMode::ByHardNewline => split_by_hard_newline(ev),
         SplitMode::ByKaraoke => split_by_karaoke(ev),
+        SplitMode::PreserveTimes(byte_pos) => split_at_cursor_preserve(ev, byte_pos),
+        SplitMode::AtTime(time) => split_at_time(ev, time),
     };
 
     if pieces.len() < 2 {
@@ -227,8 +235,7 @@ pub fn split_line(
     Ok(EditCommand::Batch(cmds))
 }
 
-fn split_at_cursor(ev: &AssEvent, byte_pos: usize) -> Vec<(AssTime, AssTime, String)> {
-    let text = ev.text();
+fn split_text_at_cursor(text: &str, byte_pos: usize) -> Option<(String, String)> {
     let mut split_idx = byte_pos.min(text.len());
     while split_idx > 0 && !text.is_char_boundary(split_idx) {
         split_idx -= 1;
@@ -263,11 +270,33 @@ fn split_at_cursor(ev: &AssEvent, byte_pos: usize) -> Vec<(AssTime, AssTime, Str
     }
 
     if split_idx == 0 || split_idx >= text.len() {
+        return None;
+    }
+    Some((text[..split_idx].to_owned(), text[split_idx..].to_owned()))
+}
+
+fn split_at_cursor(ev: &AssEvent, byte_pos: usize) -> Vec<(AssTime, AssTime, String)> {
+    let Some((left, right)) = split_text_at_cursor(ev.text(), byte_pos) else {
+        return Vec::new();
+    };
+    distribute_times_proportionally(ev.start(), ev.end(), vec![left, right])
+}
+
+fn split_at_cursor_preserve(ev: &AssEvent, byte_pos: usize) -> Vec<(AssTime, AssTime, String)> {
+    let Some((left, right)) = split_text_at_cursor(ev.text(), byte_pos) else {
+        return Vec::new();
+    };
+    vec![(ev.start(), ev.end(), left), (ev.start(), ev.end(), right)]
+}
+
+fn split_at_time(ev: &AssEvent, time: AssTime) -> Vec<(AssTime, AssTime, String)> {
+    if time <= ev.start() || time >= ev.end() {
         return Vec::new();
     }
-    let left = text[..split_idx].to_owned();
-    let right = text[split_idx..].to_owned();
-    distribute_times_proportionally(ev.start(), ev.end(), vec![left, right])
+    vec![
+        (ev.start(), time, ev.text().to_owned()),
+        (time, ev.end(), ev.text().to_owned()),
+    ]
 }
 
 fn split_by_hard_newline(ev: &AssEvent) -> Vec<(AssTime, AssTime, String)> {
@@ -598,5 +627,44 @@ mod tests {
         assert_eq!(kt_evs[1].start(), AssTime::from_cs(170));
         assert_eq!(kt_evs[1].end(), AssTime::from_cs(300));
         assert_eq!(kt_evs[1].text(), "ra");
+    }
+
+    #[test]
+    fn split_preserve_times_and_at_time() {
+        let mut script = ScriptFile::new_default();
+        script
+            .ensure_events_section_mut()
+            .set_entries(vec![EventEntry::Event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(500),
+                "Hello World",
+            ))]);
+
+        let cmd_p = split_line(&script, 0, SplitMode::PreserveTimes(5)).expect("preserve");
+        cmd_p.apply(&mut script).expect("apply preserve");
+        let evs: Vec<_> = script.events().collect();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0].start(), AssTime::from_cs(100));
+        assert_eq!(evs[0].end(), AssTime::from_cs(500));
+        assert_eq!(evs[0].text(), "Hello");
+        assert_eq!(evs[1].start(), AssTime::from_cs(100));
+        assert_eq!(evs[1].end(), AssTime::from_cs(500));
+        assert_eq!(evs[1].text(), " World");
+
+        let cmd_t = split_line(&script, 0, SplitMode::AtTime(AssTime::from_cs(250))).expect("time");
+        cmd_t.apply(&mut script).expect("apply time");
+        let evs2: Vec<_> = script.events().collect();
+        assert_eq!(evs2.len(), 3);
+        assert_eq!(evs2[0].start(), AssTime::from_cs(100));
+        assert_eq!(evs2[0].end(), AssTime::from_cs(250));
+        assert_eq!(evs2[0].text(), "Hello");
+        assert_eq!(evs2[1].start(), AssTime::from_cs(250));
+        assert_eq!(evs2[1].end(), AssTime::from_cs(500));
+        assert_eq!(evs2[1].text(), "Hello");
+
+        // Out-of-range split time returns an empty batch.
+        let cmd_noop =
+            split_line(&script, 0, SplitMode::AtTime(AssTime::from_cs(100))).expect("noop");
+        assert!(matches!(cmd_noop, EditCommand::Batch(v) if v.is_empty()));
     }
 }

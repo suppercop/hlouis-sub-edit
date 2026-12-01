@@ -82,6 +82,12 @@ impl UiStatePersistence {
         self.baseline = Some(Box::new(settings.clone()));
     }
 
+    /// Marks the persisted settings as dirty so the next [`EditorApp::poll_persist_ui_state`]
+    /// schedules a debounced background save even when `restore_ui_state_from_settings` just ran.
+    pub(crate) fn mark_dirty_for_persist(&mut self) {
+        self.last_fingerprint = Some(self.last_fingerprint.unwrap_or(0).wrapping_add(1));
+    }
+
     #[allow(clippy::too_many_lines)]
     pub(crate) fn save(
         &mut self,
@@ -229,6 +235,41 @@ fn hash_str(mut h: u64, s: &str) -> u64 {
     hash_u64(h, 0xFF)
 }
 
+fn hash_json_value(mut h: u64, val: &serde_json::Value) -> u64 {
+    match val {
+        serde_json::Value::Null => hash_u64(h, 0),
+        serde_json::Value::Bool(b) => hash_u64(hash_u64(h, 1), u64::from(*b)),
+        serde_json::Value::Number(n) => {
+            h = hash_u64(h, 2);
+            if let Some(u) = n.as_u64() {
+                hash_u64(h, u)
+            } else if let Some(i) = n.as_i64() {
+                hash_u64(h, i.cast_unsigned())
+            } else if let Some(f) = n.as_f64() {
+                hash_u64(h, f.to_bits())
+            } else {
+                h
+            }
+        }
+        serde_json::Value::String(s) => hash_str(hash_u64(h, 3), s),
+        serde_json::Value::Array(arr) => {
+            h = hash_u64(hash_u64(h, 4), arr.len() as u64);
+            for item in arr {
+                h = hash_json_value(h, item);
+            }
+            h
+        }
+        serde_json::Value::Object(map) => {
+            h = hash_u64(hash_u64(h, 5), map.len() as u64);
+            for (k, v) in map {
+                h = hash_str(h, k);
+                h = hash_json_value(h, v);
+            }
+            h
+        }
+    }
+}
+
 fn sort_key_to_str(k: SortKey) -> &'static str {
     match k {
         SortKey::Start => "Start",
@@ -282,6 +323,16 @@ impl EditorApp {
         h = hash_opt_f32(h, ui_st.window_x);
         h = hash_opt_f32(h, ui_st.window_y);
         h = hash_u64(h, u64::from(ui_st.window_maximized));
+        h = hash_u64(h, ui_st.recent_video_for_sub.len() as u64);
+        for (k, v) in &ui_st.recent_video_for_sub {
+            h = hash_str(h, k);
+            h = hash_str(h, v);
+        }
+        h = hash_u64(h, self.shell.settings.unknown.len() as u64);
+        for (k, v) in &self.shell.settings.unknown {
+            h = hash_str(h, k);
+            h = hash_json_value(h, v);
+        }
 
         // Dialog states (shift times, TPP, resample, find/replace, sort, export).
         let d = &self.shell.dialogs.models;

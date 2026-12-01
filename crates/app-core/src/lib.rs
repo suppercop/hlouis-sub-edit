@@ -151,14 +151,14 @@ pub struct EditorApp {
     pub frame_cache: frame_cache::SharedFrameCache,
     /// Sorted keyframe/line-boundary snap index built with Aegisub Start/End midpoint timecodes.
     pub snap_index: timing_controller::SnapIndex,
-    /// Audio dialogue timing controller supporting drag preview and Escape/revert cancel.
-    pub timing_ctl: timing_controller::DialogueTimingController,
     /// Reusable scratch buffer for zero-allocation "Align subtitle to video" flood fills.
     align_scratch: align_to_video::AlignScratch,
     /// Optional second subtitle controller (Mode A Reference only / Mode B Editable).
     pub second_sub: Option<second_sub::SecondSubController>,
     /// Unsaved-changes confirmation prompt for closing the second subtitle.
     pub second_sub_close_prompt_open: bool,
+    pub(crate) second_sub_last_autosave_ns: u64,
+    pub(crate) second_sub_range_sync_key: Option<(Option<usize>, u64, u64)>,
 }
 
 impl EditorApp {
@@ -187,7 +187,6 @@ impl EditorApp {
         let frame_cache_bytes = usize::try_from(shell.settings.video.frame_cache_max_mb)
             .unwrap_or(256)
             .saturating_mul(1024 * 1024);
-        let synth_dur = synth_audio.duration_ms();
         let mut app = Self {
             shell,
             current_path: None,
@@ -230,13 +229,11 @@ impl EditorApp {
             scene_detect: scene_detection::SceneDetectController::default(),
             frame_cache: frame_cache::SharedFrameCache::new(frame_cache_bytes, 64 * 1024),
             snap_index: timing_controller::SnapIndex::default(),
-            timing_ctl: timing_controller::DialogueTimingController::new(
-                timing_controller::TimingControllerConfig::default(),
-                synth_dur,
-            ),
             align_scratch: align_to_video::AlignScratch::new(),
             second_sub: None,
             second_sub_close_prompt_open: false,
+            second_sub_last_autosave_ns: 0,
+            second_sub_range_sync_key: None,
         };
         dialogs_extra_bridge::sync_video_details_from_provider(&mut app);
         app.rebuild_markers();
@@ -298,13 +295,11 @@ impl EditorApp {
             scene_detect: scene_detection::SceneDetectController::default(),
             frame_cache: frame_cache::SharedFrameCache::new(frame_cache_bytes, 64 * 1024),
             snap_index: timing_controller::SnapIndex::default(),
-            timing_ctl: timing_controller::DialogueTimingController::new(
-                timing_controller::TimingControllerConfig::default(),
-                0,
-            ),
             align_scratch: align_to_video::AlignScratch::new(),
             second_sub: None,
             second_sub_close_prompt_open: false,
+            second_sub_last_autosave_ns: 0,
+            second_sub_range_sync_key: None,
         };
         app.init_ui_state_fingerprint();
         app
@@ -319,6 +314,10 @@ impl EditorApp {
         );
         self.shell.doc = DocumentController::new(script);
         self.transport.invalidate();
+        self.visual_drag.invalidate();
+        self.shell.video.overlay.pending_events.clear();
+        self.spell_sync.reset_keys();
+        self.autosave_enqueued_commit = None;
         self.stage1_tracker.reset_lines();
         self.pending_reconcile = None;
         self.release_session_lock();
@@ -326,6 +325,17 @@ impl EditorApp {
         self.close_confirmed = false;
         "Untitled.ass".clone_into(&mut self.shell.script_name);
         self.sync_ui_from_doc();
+    }
+
+    /// Runs per-subtitle-file restore hooks once a subtitle file has actually been loaded into
+    /// `self.shell.doc` (both immediate opens and deferred Choose Encoding confirmations).
+    pub(crate) fn finish_subtitle_open_hooks(&mut self, path: &Path) {
+        self.check_remembered_video_for_subtitle(path);
+        second_sub_bridge::restore_per_file_prefs(self, path);
+        self.shell.restore_line_filter_for_path(path);
+        if let Some(ref mut sec) = self.second_sub {
+            sec.set_active_line_filter(self.shell.grid.model.line_filter());
+        }
     }
 
     /// Opens an `.ass`, `.ssa`, `.srt`, `.wav`, or `.mkv` file from disk (never silent on errors).
@@ -345,12 +355,8 @@ impl EditorApp {
             return Ok(());
         }
         self.close_confirmed = false;
-        dialogs_extra_bridge::open_subtitle_with_charset_check(self, path)?;
-        self.check_remembered_video_for_subtitle(path);
-        second_sub_bridge::restore_per_file_prefs(self, path);
-        self.shell.restore_line_filter_for_path(path);
-        if let Some(ref mut sec) = self.second_sub {
-            sec.set_active_line_filter(self.shell.grid.model.line_filter());
+        if dialogs_extra_bridge::open_subtitle_with_charset_check(self, path)? {
+            self.finish_subtitle_open_hooks(path);
         }
         Ok(())
     }
@@ -515,7 +521,7 @@ impl EditorApp {
         Ok(true)
     }
 
-    fn ensure_autosave_worker(&mut self) -> Result<&AutosaveWorker, AppError> {
+    pub(crate) fn ensure_autosave_worker(&mut self) -> Result<&AutosaveWorker, AppError> {
         let desired = (
             self.autosave_cfg.autosave_dir.clone(),
             self.autosave_cfg.max_keep,
@@ -527,6 +533,7 @@ impl EditorApp {
             );
             self.autosave_worker_cfg = Some(desired);
             self.autosave_in_flight = 0;
+            self.autosave_enqueued_commit = None;
         }
         self.autosave_worker
             .as_ref()
@@ -540,7 +547,17 @@ impl EditorApp {
         self.autosave_in_flight = self.autosave_in_flight.saturating_sub(1);
         match res {
             Ok(path) => {
-                if self.autosave_enqueued_commit == Some(self.shell.doc.commit_id()) {
+                let is_second = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.contains(".second."));
+                if is_second {
+                    if let Some(ref mut sec) = self.second_sub
+                        && sec.autosave_enqueued_commit == Some(sec.doc.commit_id())
+                    {
+                        sec.doc.mark_autosaved();
+                    }
+                } else if self.autosave_enqueued_commit == Some(self.shell.doc.commit_id()) {
                     self.shell.doc.mark_autosaved();
                 }
                 Ok(path)
@@ -649,10 +666,10 @@ impl EditorApp {
             self.shell.last_autosave_ns = now_ns;
         }
 
-        if let Ok(Some(sec_path)) = second_sub_bridge::poll_second_sub_autosave(self)
-            && completed.is_none()
+        if let Err(err) = second_sub_bridge::poll_second_sub_autosave(self, now_ns)
+            && first_err.is_none()
         {
-            completed = Some(sec_path);
+            first_err = Some(err);
         }
 
         if let Some(err) = first_err {
@@ -716,50 +733,65 @@ impl EditorApp {
     }
 
     /// Handles a window close request:
-    /// - With Auto Save on and a file path: saves directly without asking.
-    /// - With Auto Save on and an untitled file: opens Save As (cancel aborts close).
-    /// - With Auto Save off: opens the Save / Discard / Cancel prompt.
+    /// - With Auto Save on and a file path: saves dirty subtitle(s) directly without asking.
+    /// - With Auto Save on and an untitled dirty file: opens Save As (cancel aborts close).
+    /// - With Auto Save off: opens the Save / Discard / Cancel prompt covering both main and
+    ///   second subtitles so unsaved edits are never silently discarded.
     pub fn request_close(&mut self) -> bool {
+        let main_dirty = self.shell.doc.is_dirty();
         let second_dirty = self
             .second_sub
             .as_ref()
             .is_some_and(second_sub::SecondSubController::has_unsaved_changes);
-        if self.close_confirmed || (!self.shell.doc.is_dirty() && !second_dirty) {
+        if self.close_confirmed || (!main_dirty && !second_dirty) {
             self.flush_ui_state_save();
             return true;
         }
         if self.shell.settings.general.save_on_close {
-            if let Some(path) = self.current_path.clone() {
-                match self.save_as(&path) {
-                    Ok(()) => {
-                        if second_dirty {
-                            self.close_prompt_open = true;
-                            return false;
-                        }
-                        self.flush_ui_state_save();
-                        self.close_confirmed = true;
-                        return true;
-                    }
-                    Err(e) => {
+            if main_dirty {
+                if let Some(path) = self.current_path.clone() {
+                    if let Err(e) = self.save_as(&path) {
                         self.notify_error(format!("Auto-save on close failed: {e}"));
                         return false;
                     }
+                } else if self.file_dialogs.is_some() {
+                    match self.save_or_save_as() {
+                        Ok(true) => {}
+                        Ok(false) => return false,
+                        Err(e) => {
+                            self.notify_error(format!("Save As failed: {e}"));
+                            return false;
+                        }
+                    }
+                } else {
+                    self.close_prompt_open = true;
+                    return false;
                 }
             }
-            if self.file_dialogs.is_some() {
-                match self.save_or_save_as() {
-                    Ok(true) => {
-                        self.flush_ui_state_save();
-                        self.close_confirmed = true;
-                        return true;
-                    }
-                    Ok(false) => return false,
-                    Err(e) => {
-                        self.notify_error(format!("Save As failed: {e}"));
+            if second_dirty {
+                let sec_has_path = self.second_sub.as_ref().is_some_and(|s| s.path.is_some());
+                if sec_has_path {
+                    if let Err(e) = self.save_second_subtitle() {
+                        self.notify_error(format!("Auto-save second subtitle failed: {e}"));
                         return false;
                     }
+                } else if self.file_dialogs.is_some() {
+                    match self.save_second_subtitle_or_save_as() {
+                        Ok(true) => {}
+                        Ok(false) => return false,
+                        Err(e) => {
+                            self.notify_error(format!("Save second subtitle failed: {e}"));
+                            return false;
+                        }
+                    }
+                } else {
+                    self.close_prompt_open = true;
+                    return false;
                 }
             }
+            self.flush_ui_state_save();
+            self.close_confirmed = true;
+            return true;
         }
         self.close_prompt_open = true;
         false
@@ -810,9 +842,15 @@ impl EditorApp {
         let imported_lines = script.events().count();
         self.shell.doc = DocumentController::new(script);
         self.transport.invalidate();
+        self.visual_drag.invalidate();
+        self.shell.video.overlay.pending_events.clear();
+        self.spell_sync.reset_keys();
+        self.autosave_enqueued_commit = None;
         self.stage1_tracker.reset_lines();
         self.pending_reconcile = None;
+        self.release_session_lock();
         self.current_path = None;
+        self.close_confirmed = false;
         let stem = mkv_path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -899,10 +937,44 @@ impl EditorApp {
         let sc = &self.shell.settings.spellcheck;
         self.shell.editbox.spellcheck_enabled = sc.enabled;
         self.shell.grid.spell.enabled = sc.enabled;
-        if let Some(ref dir) = sc.dict_dir {
-            self.spellcheck.load_user_dir(Path::new(dir));
-        }
+        let dict_dir = sc.dict_dir.clone();
         self.spellcheck.set_user_words(&sc.user_dictionary);
+        if let Some(dir) = dict_dir {
+            let dir_path = Path::new(&dir);
+            match fs::read_dir(dir_path) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let Ok(entry) = entry else {
+                            continue;
+                        };
+                        let path = entry.path();
+                        if path.extension().and_then(|e| e.to_str()) != Some("dic") {
+                            continue;
+                        }
+                        let aff_path = path.with_extension("aff");
+                        if !aff_path.is_file() {
+                            self.notify_error(format!(
+                                "Spellcheck dictionary '{}' is missing matching .aff file",
+                                path.display()
+                            ));
+                            continue;
+                        }
+                        if let Err(err) = spellcheck::HunspellDict::from_files(&aff_path, &path) {
+                            self.notify_error(format!(
+                                "Failed to load spellcheck dictionary '{}': {err}",
+                                path.display()
+                            ));
+                        }
+                    }
+                    self.spellcheck.load_user_dir(dir_path);
+                }
+                Err(err) => {
+                    self.notify_error(format!(
+                        "Failed to read spellcheck dictionary directory '{dir}': {err}"
+                    ));
+                }
+            }
+        }
         self.restore_ui_state_from_settings();
         self.sync_frame_cache_budget();
         if self.shell.settings.video.scene_detection {
@@ -937,9 +1009,7 @@ impl EditorApp {
             .styles()
             .map(|st| st.name().to_owned())
             .collect();
-        if !styles.is_empty() {
-            self.shell.dialogs.script_styles = styles;
-        }
+        self.shell.dialogs.script_styles = styles;
     }
 
     /// Executes a canonical command ID end-to-end against `document` and logic crates.
@@ -1099,22 +1169,31 @@ impl EditorApp {
                 self.shell.editbox.request_focus = true;
             }
             "edit/line/duplicate" => {
-                let mut sorted_sel = sel.clone();
+                let count = self
+                    .shell
+                    .doc
+                    .script()
+                    .events_section()
+                    .map_or(0, ass_core::EventsSection::event_count);
+                let mut sorted_sel: Vec<usize> =
+                    sel.iter().copied().filter(|&i| i < count).collect();
                 sorted_sel.sort_unstable();
                 sorted_sel.dedup();
-                let cmd = duplicate_selected(self.shell.doc.script(), &sorted_sel)
-                    .map_err(|e| AppError::Edit(e.to_string()))?;
-                self.commit_and_sync("duplicate lines", cmd, CommitType::ORDER)?;
                 if !sorted_sel.is_empty() {
-                    let new_sel: Vec<usize> = sorted_sel
-                        .iter()
-                        .enumerate()
-                        .map(|(k, &orig)| orig + k + 1)
-                        .collect();
-                    let new_active = new_sel.first().copied();
-                    self.shell.doc.set_selection(new_active, &new_sel);
-                    self.shell.grid.model.set_selection(new_active, &new_sel);
-                    self.shell.grid.scroll_to_active();
+                    let cmd = duplicate_selected(self.shell.doc.script(), &sorted_sel)
+                        .map_err(|e| AppError::Edit(e.to_string()))?;
+                    if !matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
+                        self.commit_and_sync("duplicate lines", cmd, CommitType::ORDER)?;
+                        let new_sel: Vec<usize> = sorted_sel
+                            .iter()
+                            .enumerate()
+                            .map(|(k, &orig)| orig + k + 1)
+                            .collect();
+                        let new_active = new_sel.first().copied();
+                        self.shell.doc.set_selection(new_active, &new_sel);
+                        self.shell.grid.model.set_selection(new_active, &new_sel);
+                        self.shell.grid.scroll_to_active();
+                    }
                 }
             }
             "edit/line/delete" => {
@@ -1140,14 +1219,31 @@ impl EditorApp {
             "edit/line/copy" => {
                 self.clipboard = copy_lines(self.shell.doc.script(), &sel)
                     .map_err(|e| AppError::Edit(e.to_string()))?;
+                self.shell.clipboard_preview_lines = self.clipboard.lines().count();
                 self.shell.pending_copy_text = Some(self.clipboard.clone());
             }
             "edit/line/cut" => {
+                let first_sel = sel.iter().copied().min().unwrap_or(0);
                 let (clip, cmd) = cut_lines(self.shell.doc.script(), &sel)
                     .map_err(|e| AppError::Edit(e.to_string()))?;
                 self.clipboard = clip;
+                self.shell.clipboard_preview_lines = self.clipboard.lines().count();
                 self.shell.pending_copy_text = Some(self.clipboard.clone());
                 self.commit_and_sync("cut lines", cmd, CommitType::ORDER)?;
+                let rem = self
+                    .shell
+                    .doc
+                    .script()
+                    .events_section()
+                    .map_or(0, ass_core::EventsSection::event_count);
+                if rem > 0 {
+                    let next = first_sel.min(rem - 1);
+                    self.shell.doc.set_selection(Some(next), &[next]);
+                    self.shell.grid.model.set_selection(Some(next), &[next]);
+                } else {
+                    self.shell.doc.set_selection(None, &[]);
+                    self.shell.grid.model.set_selection(None, &[]);
+                }
             }
             "edit/line/paste" => {
                 if let Some(ext) = self.shell.pending_paste_text.take()
@@ -1157,6 +1253,7 @@ impl EditorApp {
                         || ext.contains("Comment:"))
                 {
                     self.clipboard = ext;
+                    self.shell.clipboard_preview_lines = self.clipboard.lines().count();
                 }
                 if !self.clipboard.is_empty() {
                     let cmd = paste_lines(self.shell.doc.script(), active, &self.clipboard)
@@ -1171,7 +1268,7 @@ impl EditorApp {
             "edit/line/comment/toggle" => {
                 let cmd = toggle_comment_selected(self.shell.doc.script(), &sel)
                     .map_err(|e| AppError::Edit(e.to_string()))?;
-                self.commit_and_sync("toggle comment", cmd, CommitType::TEXT)?;
+                self.commit_and_sync("toggle comment", cmd, CommitType::ORDER)?;
             }
             "subtitle/sort/start" => {
                 let cmd = stable_sort(self.shell.doc.script(), SortKey::Start, false, None)
@@ -1212,11 +1309,13 @@ impl EditorApp {
             "grid/move/up" => {
                 let cmd = move_selection_up(self.shell.doc.script(), &sel)
                     .map_err(|e| AppError::Edit(e.to_string()))?;
-                self.commit_and_sync("move lines up", cmd, CommitType::ORDER)?;
-                let shifted: Vec<usize> = sel.iter().map(|&i| i.saturating_sub(1)).collect();
-                let act = self.shell.doc.active_line().map(|i| i.saturating_sub(1));
-                self.shell.doc.set_selection(act, &shifted);
-                self.shell.grid.model.set_selection(act, &shifted);
+                if !matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
+                    self.commit_and_sync("move lines up", cmd, CommitType::ORDER)?;
+                    let shifted: Vec<usize> = sel.iter().map(|&i| i.saturating_sub(1)).collect();
+                    let act = self.shell.doc.active_line().map(|i| i.saturating_sub(1));
+                    self.shell.doc.set_selection(act, &shifted);
+                    self.shell.grid.model.set_selection(act, &shifted);
+                }
             }
             "grid/move/down" => {
                 let count = self
@@ -1227,12 +1326,21 @@ impl EditorApp {
                     .map_or(0, ass_core::EventsSection::event_count);
                 let cmd = move_selection_down(self.shell.doc.script(), &sel)
                     .map_err(|e| AppError::Edit(e.to_string()))?;
-                self.commit_and_sync("move lines down", cmd, CommitType::ORDER)?;
-                let max_idx = count.saturating_sub(1);
-                let shifted: Vec<usize> = sel.iter().map(|&i| (i + 1).min(max_idx)).collect();
-                let act = self.shell.doc.active_line().map(|i| (i + 1).min(max_idx));
-                self.shell.doc.set_selection(act, &shifted);
-                self.shell.grid.model.set_selection(act, &shifted);
+                if !matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
+                    self.commit_and_sync("move lines down", cmd, CommitType::ORDER)?;
+                    let max_idx = count.saturating_sub(1);
+                    let shifted: Vec<usize> = sel
+                        .iter()
+                        .map(|&i| i.saturating_add(1).min(max_idx))
+                        .collect();
+                    let act = self
+                        .shell
+                        .doc
+                        .active_line()
+                        .map(|i| i.saturating_add(1).min(max_idx));
+                    self.shell.doc.set_selection(act, &shifted);
+                    self.shell.grid.model.set_selection(act, &shifted);
+                }
             }
             "edit/line/join/concatenate" => {
                 let sel_set: BTreeSet<usize> = sel.iter().copied().collect();
@@ -1303,10 +1411,33 @@ impl EditorApp {
                     )?;
                 }
             }
-            "edit/line/split/video" | "edit/line/split/by_newline" => {
+            "edit/line/split/video" => {
+                if let Some(frame) = self
+                    .shell
+                    .playback
+                    .as_ref()
+                    .map(playback::PlaybackController::current_frame)
+                {
+                    let tc = self.active_video_timecodes();
+                    let split_time =
+                        AssTime::from_cs(tc.frame_to_time_cs(frame, keyframes::TimeType::Start));
+                    let cmd = split_line(
+                        self.shell.doc.script(),
+                        active,
+                        SplitMode::AtTime(split_time),
+                    )
+                    .map_err(|e| AppError::Edit(e.to_string()))?;
+                    if !matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
+                        self.commit_and_sync("split line at video", cmd, CommitType::ORDER)?;
+                    }
+                }
+            }
+            "edit/line/split/by_newline" => {
                 let cmd = split_line(self.shell.doc.script(), active, SplitMode::ByHardNewline)
                     .map_err(|e| AppError::Edit(e.to_string()))?;
-                self.commit_and_sync("split line", cmd, CommitType::ORDER)?;
+                if !matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
+                    self.commit_and_sync("split line", cmd, CommitType::ORDER)?;
+                }
             }
             "edit/line/split/estimate" | "edit/line/split/preserve" => {
                 let text = self
@@ -1320,18 +1451,29 @@ impl EditorApp {
                     text,
                     self.shell.editbox.cursor_char_index(),
                 );
-                let cmd = split_line(
-                    self.shell.doc.script(),
-                    active,
-                    SplitMode::AtCursor(byte_pos),
-                )
-                .map_err(|e| AppError::Edit(e.to_string()))?;
-                self.commit_and_sync("split line (estimate times)", cmd, CommitType::ORDER)?;
+                let preserve = cmd_id == "edit/line/split/preserve";
+                let mode = if preserve {
+                    SplitMode::PreserveTimes(byte_pos)
+                } else {
+                    SplitMode::AtCursor(byte_pos)
+                };
+                let desc = if preserve {
+                    "split line (preserve times)"
+                } else {
+                    "split line (estimate times)"
+                };
+                let cmd = split_line(self.shell.doc.script(), active, mode)
+                    .map_err(|e| AppError::Edit(e.to_string()))?;
+                if !matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
+                    self.commit_and_sync(desc, cmd, CommitType::ORDER)?;
+                }
             }
             "edit/line/split/by_karaoke" => {
                 let cmd = split_line(self.shell.doc.script(), active, SplitMode::ByKaraoke)
                     .map_err(|e| AppError::Edit(e.to_string()))?;
-                self.commit_and_sync("split line (karaoke)", cmd, CommitType::ORDER)?;
+                if !matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
+                    self.commit_and_sync("split line (karaoke)", cmd, CommitType::ORDER)?;
+                }
             }
             "hlouis/select_by_style" => {
                 let rep = quick_select_by_style(self.shell.doc.script(), active, false);
@@ -1407,14 +1549,10 @@ impl EditorApp {
             "audio/commit/next" => {
                 let prev_end_ms = self.shell.audio.active_selection.end_ms.max(0);
                 self.execute_command("audio/commit")?;
-                let next_idx = self
-                    .shell
-                    .grid
-                    .model
-                    .next_visible_row(active)
-                    .unwrap_or(active + 1);
-                self.select_line(next_idx);
-                self.apply_smart_timing_to_untimed_line(next_idx, prev_end_ms);
+                if let Some(next_idx) = self.shell.grid.model.next_visible_row(active) {
+                    self.select_line(next_idx);
+                    self.apply_smart_timing_to_untimed_line(next_idx, prev_end_ms);
+                }
             }
             "grid/line/next" => {
                 if let Some(next_idx) = self.shell.grid.model.next_visible_row(active) {
@@ -2188,7 +2326,10 @@ impl EditorApp {
                     });
                 });
             if do_accept {
-                let _ = self.accept_aegisub_import();
+                if let Err(err) = self.accept_aegisub_import() {
+                    self.first_run_import.prompt_open = false;
+                    self.notify_error(format!("Aegisub import failed: {err}"));
+                }
             } else if do_decline {
                 self.decline_aegisub_import();
             }
@@ -2198,8 +2339,70 @@ impl EditorApp {
             self.show_remembered_video_dialog(ctx);
         }
 
+        if self.second_sub_close_prompt_open {
+            self.show_second_sub_close_prompt(ctx);
+        }
+
         if self.close_prompt_open {
             self.show_close_prompt(ctx);
+        }
+    }
+
+    fn show_second_sub_close_prompt(&mut self, ctx: &egui::Context) {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum SecondCloseChoice {
+            None,
+            Save,
+            Discard,
+            Cancel,
+        }
+        let mut choice = SecondCloseChoice::None;
+        let sec_name = self
+            .second_sub
+            .as_ref()
+            .and_then(|s| s.path.as_deref())
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .unwrap_or("second subtitle")
+            .to_owned();
+        egui::Window::new("Unsaved Second Subtitle Changes")
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .default_size(egui::Vec2::new(416.0, 234.0))
+            .order(Order::Foreground)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(format!("Save changes to '{sec_name}' before closing?"));
+                ui.horizontal(|ui| {
+                    if ui.button("Save").clicked() {
+                        choice = SecondCloseChoice::Save;
+                    }
+                    if ui.button("Discard").clicked() {
+                        choice = SecondCloseChoice::Discard;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        choice = SecondCloseChoice::Cancel;
+                    }
+                });
+            });
+        match choice {
+            SecondCloseChoice::Save => {
+                self.second_sub_close_prompt_open = false;
+                match self.save_second_subtitle_or_save_as() {
+                    Ok(true) => self.force_close_second_subtitle(),
+                    Ok(false) => {}
+                    Err(e) => {
+                        self.notify_error(format!("Save second subtitle failed: {e}"));
+                    }
+                }
+            }
+            SecondCloseChoice::Discard => {
+                self.force_close_second_subtitle();
+            }
+            SecondCloseChoice::Cancel => {
+                self.second_sub_close_prompt_open = false;
+            }
+            SecondCloseChoice::None => {}
         }
     }
 
@@ -2283,6 +2486,22 @@ impl EditorApp {
             Discard,
             Cancel,
         }
+        let main_dirty = self.shell.doc.is_dirty();
+        let second_dirty = self
+            .second_sub
+            .as_ref()
+            .is_some_and(second_sub::SecondSubController::has_unsaved_changes);
+        let prompt_msg = match (main_dirty, second_dirty) {
+            (true, true) => format!(
+                "Save changes to '{}' and the second subtitle before closing?",
+                self.shell.script_name
+            ),
+            (false, true) => "Save changes to the second subtitle before closing?".to_owned(),
+            _ => format!(
+                "Save changes to '{}' before closing?",
+                self.shell.script_name
+            ),
+        };
         let mut choice = CloseChoice::None;
         egui::Window::new("Unsaved Changes")
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
@@ -2291,10 +2510,7 @@ impl EditorApp {
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
-                ui.label(format!(
-                    "Save changes to '{}' before closing?",
-                    self.shell.script_name
-                ));
+                ui.label(&prompt_msg);
                 ui.horizontal(|ui| {
                     if ui.button("Save").clicked() {
                         choice = CloseChoice::Save;
@@ -2310,17 +2526,29 @@ impl EditorApp {
         match choice {
             CloseChoice::Save => {
                 self.close_prompt_open = false;
-                match self.save_or_save_as() {
-                    Ok(true) => {
-                        self.flush_ui_state_save();
-                        self.close_confirmed = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        self.notify_error(format!("Save failed: {e}"));
+                if main_dirty {
+                    match self.save_or_save_as() {
+                        Ok(true) => {}
+                        Ok(false) => return,
+                        Err(e) => {
+                            self.notify_error(format!("Save failed: {e}"));
+                            return;
+                        }
                     }
                 }
+                if second_dirty {
+                    match self.save_second_subtitle_or_save_as() {
+                        Ok(true) => {}
+                        Ok(false) => return,
+                        Err(e) => {
+                            self.notify_error(format!("Save second subtitle failed: {e}"));
+                            return;
+                        }
+                    }
+                }
+                self.flush_ui_state_save();
+                self.close_confirmed = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             CloseChoice::Discard => {
                 self.close_prompt_open = false;
@@ -2341,38 +2569,48 @@ impl EditorApp {
 pub fn parse_srt_to_script(raw: &str) -> Result<ScriptFile, AppError> {
     let mut script = ScriptFile::new_default();
     let sec = script.ensure_events_section_mut();
-    let normalized = raw.replace("\r\n", "\n");
+    let stripped = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    let normalized = stripped.replace("\r\n", "\n").replace('\r', "\n");
     let mut text_buf = String::with_capacity(128);
     let mut idx = 0usize;
+    let mut block_lines: Vec<&str> = Vec::new();
 
-    for block in normalized.split("\n\n") {
-        let lines: Vec<&str> = block
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect();
+    let mut flush_block = |lines: &mut Vec<&str>| -> Result<(), AppError> {
         if lines.is_empty() {
-            continue;
+            return Ok(());
         }
-        let Some(time_pos) = lines.iter().position(|l| l.contains("-->")) else {
-            continue;
-        };
-        let parts: Vec<&str> = lines[time_pos].split("-->").collect();
-        if parts.len() != 2 {
-            continue;
+        let time_pos = lines.iter().position(|l| l.contains("-->"));
+        if let Some(tp) = time_pos {
+            let parts: Vec<&str> = lines[tp].split("-->").collect();
+            if parts.len() == 2 {
+                let start = parse_srt_ts(parts[0].trim()).ok_or_else(|| {
+                    AppError::Document(format!("invalid SRT start: {}", parts[0]))
+                })?;
+                let end = parse_srt_ts(parts[1].trim())
+                    .ok_or_else(|| AppError::Document(format!("invalid SRT end: {}", parts[1])))?
+                    .max(start);
+                let body = lines[tp + 1..].join("\n");
+                text_buf.clear();
+                srt_text_to_ass_into(&body, &mut text_buf);
+                let mut ev = AssEvent::dialogue(start, end, text_buf.as_str());
+                ev.set_kind(EventKind::Dialogue);
+                sec.push_event(ev);
+                idx += 1;
+            }
         }
-        let start = parse_srt_ts(parts[0].trim())
-            .ok_or_else(|| AppError::Document(format!("invalid SRT start: {}", parts[0])))?;
-        let end = parse_srt_ts(parts[1].trim())
-            .ok_or_else(|| AppError::Document(format!("invalid SRT end: {}", parts[1])))?;
-        let body = lines[time_pos + 1..].join("\n");
-        text_buf.clear();
-        srt_text_to_ass_into(&body, &mut text_buf);
-        let mut ev = AssEvent::dialogue(start, end, text_buf.as_str());
-        ev.set_kind(EventKind::Dialogue);
-        sec.insert_event(idx, ev);
-        idx += 1;
+        lines.clear();
+        Ok(())
+    };
+
+    for line in normalized.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            flush_block(&mut block_lines)?;
+        } else {
+            block_lines.push(trimmed);
+        }
     }
+    flush_block(&mut block_lines)?;
 
     if idx == 0 {
         return Err(AppError::Document(
@@ -2385,13 +2623,31 @@ pub fn parse_srt_to_script(raw: &str) -> Result<ScriptFile, AppError> {
 fn parse_srt_ts(raw: &str) -> Option<AssTime> {
     let clean = raw.split_whitespace().next()?;
     let (hms, ms_part) = clean.split_once(',').or_else(|| clean.split_once('.'))?;
+    if ms_part.is_empty() || !ms_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let mut it = hms.split(':');
-    let h: u32 = it.next()?.parse().ok()?;
-    let m: u32 = it.next()?.parse().ok()?;
-    let s: u32 = it.next()?.parse().ok()?;
-    let ms: u32 = ms_part.parse().ok()?;
-    let total_cs = ((h * 3600 + m * 60 + s) * 100) + (ms + 5) / 10;
-    Some(AssTime::from_cs(total_cs))
+    let h: u64 = it.next()?.parse().ok()?;
+    let m: u64 = it.next()?.parse().ok()?;
+    let s: u64 = it.next()?.parse().ok()?;
+    if it.next().is_some() {
+        return None;
+    }
+    // Normalize fractional seconds to 3-digit milliseconds (e.g. "5" -> 500 ms, "50" -> 500 ms).
+    let ms: u64 = match ms_part.len() {
+        1 => ms_part.parse::<u64>().ok()?.checked_mul(100)?,
+        2 => ms_part.parse::<u64>().ok()?.checked_mul(10)?,
+        3 => ms_part.parse::<u64>().ok()?,
+        _ => ms_part[..3].parse::<u64>().ok()?,
+    };
+    let total_secs = h
+        .checked_mul(3_600)?
+        .checked_add(m.checked_mul(60)?)?
+        .checked_add(s)?;
+    let total_cs = total_secs
+        .checked_mul(100)?
+        .checked_add(ms.checked_add(5)? / 10)?;
+    u32::try_from(total_cs).ok().map(AssTime::from_cs)
 }
 
 /// Helper to build a populated demo script with styles, karaoke, signs, comments, and `\N`.
@@ -2539,7 +2795,7 @@ fn collect_cmd_time_edits(
     }
 }
 
-fn resolve_keyframe_for_cs(
+pub(crate) fn resolve_keyframe_for_cs(
     cs: u32,
     boundary: reconcile::BoundaryKind,
     tc: &keyframes::Timecodes,
@@ -2552,14 +2808,16 @@ fn resolve_keyframe_for_cs(
         reconcile::BoundaryKind::Start => keyframes::TimeType::Start,
         reconcile::BoundaryKind::End => keyframes::TimeType::End,
     };
+    let pos = keyframes.partition_point(|&kf| tc.frame_to_time_cs(kf, tt) < cs);
     let mut best_kf = None;
     let mut best_diff = u32::MAX;
-    for &kf in keyframes {
-        let kf_cs = tc.frame_to_time_cs(kf, tt);
-        let diff = kf_cs.abs_diff(cs);
-        if diff < best_diff {
-            best_diff = diff;
-            best_kf = Some(kf);
+    for idx in [pos.checked_sub(1), Some(pos)].into_iter().flatten() {
+        if let Some(&kf) = keyframes.get(idx) {
+            let diff = tc.frame_to_time_cs(kf, tt).abs_diff(cs);
+            if diff < best_diff {
+                best_diff = diff;
+                best_kf = Some(kf);
+            }
         }
     }
     if best_diff <= 2 { best_kf } else { None }
@@ -2719,6 +2977,10 @@ impl EditorApp {
     /// Polls background scene detection for progressive keyframe batches (zero cost when idle).
     pub fn poll_scene_detection(&mut self) {
         if !self.scene_detect.is_running() {
+            let (_, err) = self.scene_detect.poll();
+            if let Some(msg) = err {
+                self.notify_error(format!("Scene detection: {msg}"));
+            }
             return;
         }
         let (updated, err) = self.scene_detect.poll();
@@ -2769,7 +3031,7 @@ impl EditorApp {
         res.source.map(|_| res.snapped_ms)
     }
 
-    /// Begins an audio timing marker drag on [`Self::timing_ctl`] synced to the active line.
+    /// Begins an audio timing marker drag on `self.shell.dialogue_timing` synced to the active line.
     pub fn begin_audio_timing_drag(&mut self, target: timing_controller::DragTarget) {
         if let Some(idx) = self.shell.doc.active_line()
             && let Some(ev) = self
@@ -2779,9 +3041,9 @@ impl EditorApp {
                 .events_section()
                 .and_then(|s| s.get_event(idx))
         {
-            self.timing_ctl.select_line(idx, ev);
+            self.shell.dialogue_timing.select_line(idx, ev);
         }
-        self.timing_ctl.begin_drag(target);
+        self.shell.dialogue_timing.begin_drag(target);
     }
 
     /// Updates an active audio timing drag using [`Self::snap_index`] and syncs the preview selection.
@@ -2791,21 +3053,21 @@ impl EditorApp {
         snap_threshold_ms: i64,
         disable_snap: bool,
     ) -> timing_controller::SnapResult {
-        let res = self.timing_ctl.update_drag(
+        let res = self.shell.dialogue_timing.update_drag(
             pointer_ms,
             snap_threshold_ms,
             disable_snap,
             &self.snap_index,
         );
-        self.shell.audio.active_selection = self.timing_ctl.selection_ms();
+        self.shell.audio.active_selection = self.shell.dialogue_timing.selection_ms();
         res
     }
 
     /// Cancels an in-progress audio timing drag via [`timing_controller::DialogueTimingController::revert`],
     /// restoring the last committed selection boundaries without modifying undo history.
     pub fn revert_audio_timing_drag(&mut self) {
-        self.timing_ctl.revert();
-        self.shell.audio.active_selection = self.timing_ctl.selection_ms();
+        self.shell.dialogue_timing.revert();
+        self.shell.audio.active_selection = self.shell.dialogue_timing.selection_ms();
         self.shell.audio.start_snapped_keyframe_ms = None;
         self.shell.audio.end_snapped_keyframe_ms = None;
     }
@@ -2992,5 +3254,93 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
             app.shell.doc.script().events().nth(1).unwrap().text(),
             r"{\k50}Ka{\k50}ra"
         );
+    }
+
+    #[test]
+    fn srt_timestamp_parsing_handles_short_ms_overflow_and_whitespace_blocks() {
+        assert_eq!(parse_srt_ts("00:00:01,5"), Some(AssTime::from_cs(150)));
+        assert_eq!(parse_srt_ts("00:00:01,50"), Some(AssTime::from_cs(150)));
+        assert_eq!(parse_srt_ts("00:00:01,500"), Some(AssTime::from_cs(150)));
+        assert_eq!(parse_srt_ts("00:00:01,5059"), Some(AssTime::from_cs(151)));
+        assert_eq!(parse_srt_ts("99999999:00:00,000"), None);
+        assert_eq!(parse_srt_ts("00:00:01:02,500"), None);
+        assert_eq!(parse_srt_ts("00:00:01,abc"), None);
+
+        let srt = "\u{FEFF}1\r\n00:00:01,5 --> 00:00:02,0\r\nHello\r\n   \r\n2\r\n00:00:03,000 --> 00:00:02,000\r\nWorld\r\n";
+        let script = parse_srt_to_script(srt).expect("parse srt");
+        let evs: Vec<_> = script.events().collect();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0].start(), AssTime::from_cs(150));
+        assert_eq!(evs[0].end(), AssTime::from_cs(200));
+        assert_eq!(evs[1].start(), AssTime::from_cs(300));
+        assert_eq!(evs[1].end(), AssTime::from_cs(300));
+    }
+
+    #[test]
+    fn resolve_keyframe_for_cs_binary_search_matches_linear_scan() {
+        let tc = keyframes::Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let kfs: Vec<u32> = (0..2_000).map(|i| i * 24).collect();
+        for cs in [0u32, 100, 101, 250, 1_000, 12_345, 99_999] {
+            for boundary in [reconcile::BoundaryKind::Start, reconcile::BoundaryKind::End] {
+                let tt = match boundary {
+                    reconcile::BoundaryKind::Start => keyframes::TimeType::Start,
+                    reconcile::BoundaryKind::End => keyframes::TimeType::End,
+                };
+                let mut best_kf = None;
+                let mut best_diff = u32::MAX;
+                for &kf in &kfs {
+                    let diff = tc.frame_to_time_cs(kf, tt).abs_diff(cs);
+                    if diff < best_diff {
+                        best_diff = diff;
+                        best_kf = Some(kf);
+                    }
+                }
+                let expected = if best_diff <= 2 { best_kf } else { None };
+                assert_eq!(resolve_keyframe_for_cs(cs, boundary, &tc, &kfs), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn w4_regressions_split_move_cut_and_dirty_second_sub_close() {
+        let mut app = EditorApp::new_without_demo_media(build_demo_script(3));
+        let tc = keyframes::Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        app.shell.attach_video(tc, 240, vec![0, 24, 48], 640, 360);
+
+        // grid/move/up at first row does not shift selection or dirty undo.
+        app.shell.doc.set_selection(Some(0), &[0, 2]);
+        app.shell.grid.model.set_selection(Some(0), &[0, 2]);
+        let before_undo = app.shell.doc.undo_len();
+        app.execute_command("grid/move/up").expect("move up");
+        assert_eq!(app.shell.doc.undo_len(), before_undo);
+        assert_eq!(app.shell.doc.selection(), &[0, 2]);
+
+        // edit/line/cut collapses selection cleanly like delete.
+        app.shell.doc.set_selection(Some(2), &[2]);
+        app.shell.grid.model.set_selection(Some(2), &[2]);
+        app.execute_command("edit/line/cut").expect("cut last");
+        assert_eq!(app.shell.doc.active_line(), Some(1));
+        assert_eq!(app.shell.doc.selection(), &[1]);
+
+        // edit/line/split/preserve keeps original start..end on both halves.
+        app.select_line(0);
+        let orig_ev = app.shell.doc.script().events().next().unwrap().clone();
+        app.execute_command("edit/line/split/preserve")
+            .expect("split preserve");
+        let evs: Vec<_> = app.shell.doc.script().events().collect();
+        assert_eq!(evs[0].start(), orig_ev.start());
+        assert_eq!(evs[0].end(), orig_ev.end());
+        assert_eq!(evs[1].start(), orig_ev.start());
+        assert_eq!(evs[1].end(), orig_ev.end());
+
+        // edit/line/split/video splits at current video frame timestamp.
+        if let Some(pb) = app.shell.playback.as_mut() {
+            pb.seek_frame(24);
+        }
+        let before_len = app.shell.doc.script().events().count();
+        app.select_line(0);
+        app.execute_command("edit/line/split/video")
+            .expect("split video");
+        assert_eq!(app.shell.doc.script().events().count(), before_len + 1);
     }
 }
