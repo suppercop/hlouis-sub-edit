@@ -55,23 +55,9 @@ unsafe fn hash_video_planes_avx2(
         let plane_w = (width >> if chroma { cw } else { 0 }) as usize;
         let row_bytes = plane_w.saturating_mul(sample_size as usize);
         let plane_h = (height >> if chroma { ch } else { 0 }) as usize;
-        if row_bytes == 0 || plane_h == 0 {
-            continue;
-        }
-        if stride > 0 && (stride as usize) == row_bytes {
-            // SAFETY: Contiguous plane with `row_bytes * plane_h` valid readable bytes.
-            let slice = unsafe { std::slice::from_raw_parts(data, row_bytes * plane_h) };
-            // SAFETY: AVX2 is active in this function.
-            unsafe { state.update_avx2(slice) };
-        } else {
-            for y in 0..plane_h {
-                // SAFETY: Each row `y < plane_h` lies within the plane buffer at `y * stride`.
-                let row = unsafe {
-                    std::slice::from_raw_parts(data.offset(y.cast_signed() * stride), row_bytes)
-                };
-                // SAFETY: AVX2 is active in this function.
-                unsafe { state.update_avx2(row) };
-            }
+        // SAFETY: Plane `p` has `plane_h` readable rows of `row_bytes` at `stride`; AVX2 is active.
+        unsafe {
+            state.update_plane_avx2(data, stride, row_bytes, plane_h);
         }
     }
     state.digest()
@@ -319,18 +305,9 @@ unsafe fn hash_nv12_avx2(
         let chroma_w = width / 2;
         let chroma_h = height / 2;
 
-        if y_stride > 0 && (y_stride as usize) == width {
-            // SAFETY: Contiguous Y plane of `width * height` bytes; AVX2 is active.
-            let slice = unsafe { std::slice::from_raw_parts(y_plane, width * height) };
-            unsafe { state.update_avx2(slice) };
-        } else {
-            for y in 0..height {
-                // SAFETY: Row `y` of Y plane has `width` readable bytes; AVX2 is active.
-                let y_row = unsafe {
-                    std::slice::from_raw_parts(y_plane.offset(y.cast_signed() * y_stride), width)
-                };
-                unsafe { state.update_avx2(y_row) };
-            }
+        // SAFETY: Y plane has `height` readable rows of `width` bytes at `y_stride`; AVX2 is active.
+        unsafe {
+            state.update_plane_avx2(y_plane, y_stride, width, height);
         }
 
         let v_len = chroma_w * chroma_h;

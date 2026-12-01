@@ -319,6 +319,95 @@ unsafe fn scramble_regs_avx2(
     }
 }
 
+/// Accumulates `len / 64` full stripes into live YMM accumulators without touching memory for `acc`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn accumulate_stripes_regs_avx2(
+    acc0: &mut std::arch::x86_64::__m256i,
+    acc1: &mut std::arch::x86_64::__m256i,
+    nb_stripes_so_far: &mut usize,
+    mut ptr: *const u8,
+    mut len: usize,
+) {
+    let secret = DEFAULT_SECRET.0.as_ptr();
+    // SAFETY: `SECRET_DEFAULT_SIZE - STRIPE_LEN == 128 < 192`.
+    let secret_end = unsafe { secret.add(SECRET_DEFAULT_SIZE - STRIPE_LEN) };
+
+    if *nb_stripes_so_far > 0 && len >= STRIPE_LEN {
+        let nb_stripes = len / STRIPE_LEN;
+        let to_end = NB_STRIPES_PER_BLOCK - *nb_stripes_so_far;
+        if nb_stripes >= to_end {
+            for s in 0..to_end {
+                let sec_off = (*nb_stripes_so_far + s) * SECRET_CONSUME_RATE;
+                // SAFETY: `to_end * 64 <= len` and `sec_off + 64 <= 192`.
+                unsafe {
+                    accumulate_512_regs_avx2(
+                        acc0,
+                        acc1,
+                        ptr.add(s * STRIPE_LEN),
+                        secret.add(sec_off),
+                    );
+                }
+            }
+            // SAFETY: `secret_end` has 64 readable bytes.
+            unsafe { scramble_regs_avx2(acc0, acc1, secret_end) };
+            *nb_stripes_so_far = 0;
+            // SAFETY: `to_end * 64 <= len`.
+            ptr = unsafe { ptr.add(to_end * STRIPE_LEN) };
+            len -= to_end * STRIPE_LEN;
+        } else {
+            for s in 0..nb_stripes {
+                let sec_off = (*nb_stripes_so_far + s) * SECRET_CONSUME_RATE;
+                // SAFETY: `nb_stripes * 64 <= len` and `sec_off + 64 <= 192`.
+                unsafe {
+                    accumulate_512_regs_avx2(
+                        acc0,
+                        acc1,
+                        ptr.add(s * STRIPE_LEN),
+                        secret.add(sec_off),
+                    );
+                }
+            }
+            *nb_stripes_so_far += nb_stripes;
+            return;
+        }
+    }
+
+    while len >= BLOCK_LEN {
+        for s in 0..NB_STRIPES_PER_BLOCK {
+            // SAFETY: `len >= BLOCK_LEN == 16 * 64` and `s * 8 + 64 <= 192`.
+            unsafe {
+                accumulate_512_regs_avx2(
+                    acc0,
+                    acc1,
+                    ptr.add(s * STRIPE_LEN),
+                    secret.add(s * SECRET_CONSUME_RATE),
+                );
+            }
+        }
+        // SAFETY: `secret_end` has 64 readable bytes.
+        unsafe { scramble_regs_avx2(acc0, acc1, secret_end) };
+        // SAFETY: `len >= BLOCK_LEN`.
+        ptr = unsafe { ptr.add(BLOCK_LEN) };
+        len -= BLOCK_LEN;
+    }
+
+    let rem_stripes = len / STRIPE_LEN;
+    for s in 0..rem_stripes {
+        // SAFETY: `rem_stripes < 16` and `rem_stripes * 64 <= len`.
+        unsafe {
+            accumulate_512_regs_avx2(
+                acc0,
+                acc1,
+                ptr.add(s * STRIPE_LEN),
+                secret.add(s * SECRET_CONSUME_RATE),
+            );
+        }
+    }
+    *nb_stripes_so_far += rem_stripes;
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::cast_ptr_alignment)]
@@ -343,106 +432,17 @@ unsafe fn accumulate_512_avx2(acc: &mut [u64; 8], input: *const u8, secret: *con
 unsafe fn accumulate_stripes_avx2(
     acc: &mut [u64; 8],
     nb_stripes_so_far: &mut usize,
-    mut ptr: *const u8,
-    mut len: usize,
+    ptr: *const u8,
+    len: usize,
 ) {
     use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
 
-    let secret = DEFAULT_SECRET.0.as_ptr();
-    // SAFETY: `SECRET_DEFAULT_SIZE - STRIPE_LEN == 128 < 192`.
-    let secret_end = unsafe { secret.add(SECRET_DEFAULT_SIZE - STRIPE_LEN) };
     let acc_ptr = acc.as_mut_ptr().cast::<__m256i>();
-
-    // Keep accumulators in YMM registers for the entire call.
     // SAFETY: `acc` holds 8 `u64` (64 bytes).
-    let (mut acc0, mut acc1) = unsafe {
-        (
-            _mm256_loadu_si256(acc_ptr),
-            _mm256_loadu_si256(acc_ptr.add(1)),
-        )
-    };
-
-    if *nb_stripes_so_far > 0 && len >= STRIPE_LEN {
-        let nb_stripes = len / STRIPE_LEN;
-        let to_end = NB_STRIPES_PER_BLOCK - *nb_stripes_so_far;
-        if nb_stripes >= to_end {
-            for s in 0..to_end {
-                let sec_off = (*nb_stripes_so_far + s) * SECRET_CONSUME_RATE;
-                // SAFETY: `to_end * 64 <= len` and `sec_off + 64 <= 192`.
-                unsafe {
-                    accumulate_512_regs_avx2(
-                        &mut acc0,
-                        &mut acc1,
-                        ptr.add(s * STRIPE_LEN),
-                        secret.add(sec_off),
-                    );
-                }
-            }
-            // SAFETY: `secret_end` has 64 readable bytes.
-            unsafe { scramble_regs_avx2(&mut acc0, &mut acc1, secret_end) };
-            *nb_stripes_so_far = 0;
-            // SAFETY: `to_end * 64 <= len`.
-            ptr = unsafe { ptr.add(to_end * STRIPE_LEN) };
-            len -= to_end * STRIPE_LEN;
-        } else {
-            for s in 0..nb_stripes {
-                let sec_off = (*nb_stripes_so_far + s) * SECRET_CONSUME_RATE;
-                // SAFETY: `nb_stripes * 64 <= len` and `sec_off + 64 <= 192`.
-                unsafe {
-                    accumulate_512_regs_avx2(
-                        &mut acc0,
-                        &mut acc1,
-                        ptr.add(s * STRIPE_LEN),
-                        secret.add(sec_off),
-                    );
-                }
-            }
-            *nb_stripes_so_far += nb_stripes;
-            // SAFETY: `acc` holds 64 bytes.
-            unsafe {
-                _mm256_storeu_si256(acc_ptr, acc0);
-                _mm256_storeu_si256(acc_ptr.add(1), acc1);
-            }
-            return;
-        }
-    }
-
-    // Fast path: full 1024-byte blocks with zero per-stripe memory traffic on `acc`.
-    while len >= BLOCK_LEN {
-        for s in 0..NB_STRIPES_PER_BLOCK {
-            // SAFETY: `len >= BLOCK_LEN == 16 * 64` and `s * 8 + 64 <= 192`.
-            unsafe {
-                accumulate_512_regs_avx2(
-                    &mut acc0,
-                    &mut acc1,
-                    ptr.add(s * STRIPE_LEN),
-                    secret.add(s * SECRET_CONSUME_RATE),
-                );
-            }
-        }
-        // SAFETY: `secret_end` has 64 readable bytes.
-        unsafe { scramble_regs_avx2(&mut acc0, &mut acc1, secret_end) };
-        // SAFETY: `len >= BLOCK_LEN`.
-        ptr = unsafe { ptr.add(BLOCK_LEN) };
-        len -= BLOCK_LEN;
-    }
-
-    let rem_stripes = len / STRIPE_LEN;
-    for s in 0..rem_stripes {
-        // SAFETY: `rem_stripes < 16` and `rem_stripes * 64 <= len`.
-        unsafe {
-            accumulate_512_regs_avx2(
-                &mut acc0,
-                &mut acc1,
-                ptr.add(s * STRIPE_LEN),
-                secret.add(s * SECRET_CONSUME_RATE),
-            );
-        }
-    }
-    *nb_stripes_so_far += rem_stripes;
-
-    // SAFETY: `acc` holds 64 bytes.
     unsafe {
+        let mut acc0 = _mm256_loadu_si256(acc_ptr);
+        let mut acc1 = _mm256_loadu_si256(acc_ptr.add(1));
+        accumulate_stripes_regs_avx2(&mut acc0, &mut acc1, nb_stripes_so_far, ptr, len);
         _mm256_storeu_si256(acc_ptr, acc0);
         _mm256_storeu_si256(acc_ptr.add(1), acc1);
     }
@@ -539,6 +539,101 @@ impl Xxh3State {
         accumulate_stripes_scalar(acc, nb_stripes_so_far, data);
     }
 
+    /// Streams an entire strided 2D video plane directly into YMM accumulators when `row_bytes`
+    /// is a multiple of 64, avoiding per-row buffer copies and accumulator reloads.
+    ///
+    /// # Safety
+    /// - Caller must ensure CPU AVX2 support is active.
+    /// - `data` must point to `rows` readable rows of `row_bytes` bytes at byte stride `stride`.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::cast_ptr_alignment)]
+    pub(crate) unsafe fn update_plane_avx2(
+        &mut self,
+        data: *const u8,
+        stride: isize,
+        row_bytes: usize,
+        rows: usize,
+    ) {
+        use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
+
+        if row_bytes == 0 || rows == 0 {
+            return;
+        }
+        let total_bytes = row_bytes.saturating_mul(rows);
+        if stride > 0 && stride.cast_unsigned() == row_bytes {
+            // SAFETY: Contiguous plane with `total_bytes` readable bytes; AVX2 is active.
+            let slice = unsafe { std::slice::from_raw_parts(data, total_bytes) };
+            unsafe { self.update_avx2(slice) };
+            return;
+        }
+
+        // Fast path: stripe-aligned rows (e.g. 720p/1080p/1440p/4K Y, U, V) in the long XXH3 path.
+        if (self.buffered_size == 0 || self.buffered_size == STRIPE_LEN)
+            && row_bytes >= STRIPE_LEN
+            && row_bytes.is_multiple_of(STRIPE_LEN)
+            && self.total_len.saturating_add(total_bytes as u64) > MIDSIZE_MAX as u64
+        {
+            self.total_len = self.total_len.wrapping_add(total_bytes as u64);
+            let acc_ptr = self.acc.as_mut_ptr().cast::<__m256i>();
+            // SAFETY: `self.acc` holds 64 bytes; all row slices lie within the caller's plane.
+            unsafe {
+                let mut acc0 = _mm256_loadu_si256(acc_ptr);
+                let mut acc1 = _mm256_loadu_si256(acc_ptr.add(1));
+
+                if self.buffered_size == STRIPE_LEN {
+                    accumulate_stripes_regs_avx2(
+                        &mut acc0,
+                        &mut acc1,
+                        &mut self.nb_stripes_so_far,
+                        self.buffer.as_ptr(),
+                        STRIPE_LEN,
+                    );
+                }
+
+                for y in 0..rows - 1 {
+                    accumulate_stripes_regs_avx2(
+                        &mut acc0,
+                        &mut acc1,
+                        &mut self.nb_stripes_so_far,
+                        data.offset(y.cast_signed() * stride),
+                        row_bytes,
+                    );
+                }
+
+                let last_row = data.offset((rows - 1).cast_signed() * stride);
+                if row_bytes > STRIPE_LEN {
+                    accumulate_stripes_regs_avx2(
+                        &mut acc0,
+                        &mut acc1,
+                        &mut self.nb_stripes_so_far,
+                        last_row,
+                        row_bytes - STRIPE_LEN,
+                    );
+                }
+                std::ptr::copy_nonoverlapping(
+                    last_row.add(row_bytes - STRIPE_LEN),
+                    self.buffer.as_mut_ptr(),
+                    STRIPE_LEN,
+                );
+                self.buffered_size = STRIPE_LEN;
+
+                _mm256_storeu_si256(acc_ptr, acc0);
+                _mm256_storeu_si256(acc_ptr.add(1), acc1);
+            }
+            return;
+        }
+
+        for y in 0..rows {
+            // SAFETY: Each row `y < rows` has `row_bytes` readable bytes at `y * stride`.
+            let row = unsafe {
+                std::slice::from_raw_parts(data.offset(y.cast_signed() * stride), row_bytes)
+            };
+            // SAFETY: AVX2 is active in this function.
+            unsafe { self.update_avx2(row) };
+        }
+    }
+
     /// AVX2-targeted streaming update for callers already executing inside `#[target_feature(enable = "avx2")]`.
     ///
     /// # Safety
@@ -546,7 +641,10 @@ impl Xxh3State {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     #[inline]
+    #[allow(clippy::cast_ptr_alignment)]
     pub(crate) unsafe fn update_avx2(&mut self, mut input: &[u8]) {
+        use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
+
         if input.is_empty() {
             return;
         }
@@ -559,38 +657,85 @@ impl Xxh3State {
             return;
         }
 
-        if self.buffered_size > 0 {
-            let load_size = INTERNAL_BUFFER_SIZE - self.buffered_size;
-            self.buffer[self.buffered_size..INTERNAL_BUFFER_SIZE]
-                .copy_from_slice(&input[..load_size]);
-            input = &input[load_size..];
-            // SAFETY: AVX2 is active; `self.buffer` holds 256 bytes.
+        // Fast path: buffered state holds an exact 64-byte stripe and `input` is a multiple of 64.
+        if (self.buffered_size == 0 || self.buffered_size == STRIPE_LEN)
+            && input.len() >= STRIPE_LEN
+            && input.len().is_multiple_of(STRIPE_LEN)
+            && self.total_len > MIDSIZE_MAX as u64
+        {
+            let acc_ptr = self.acc.as_mut_ptr().cast::<__m256i>();
+            // SAFETY: `self.acc` holds 64 bytes; `input` has at least 64 readable bytes.
             unsafe {
-                accumulate_stripes_avx2(
-                    &mut self.acc,
+                let mut acc0 = _mm256_loadu_si256(acc_ptr);
+                let mut acc1 = _mm256_loadu_si256(acc_ptr.add(1));
+                if self.buffered_size == STRIPE_LEN {
+                    accumulate_stripes_regs_avx2(
+                        &mut acc0,
+                        &mut acc1,
+                        &mut self.nb_stripes_so_far,
+                        self.buffer.as_ptr(),
+                        STRIPE_LEN,
+                    );
+                }
+                let head = input.len() - STRIPE_LEN;
+                if head > 0 {
+                    accumulate_stripes_regs_avx2(
+                        &mut acc0,
+                        &mut acc1,
+                        &mut self.nb_stripes_so_far,
+                        input.as_ptr(),
+                        head,
+                    );
+                }
+                _mm256_storeu_si256(acc_ptr, acc0);
+                _mm256_storeu_si256(acc_ptr.add(1), acc1);
+            }
+            self.buffer[..STRIPE_LEN].copy_from_slice(&input[input.len() - STRIPE_LEN..]);
+            self.buffered_size = STRIPE_LEN;
+            return;
+        }
+
+        let acc_ptr = self.acc.as_mut_ptr().cast::<__m256i>();
+        // SAFETY: `self.acc` holds 64 bytes; load once across both buffer flush and input stripes.
+        unsafe {
+            let mut acc0 = _mm256_loadu_si256(acc_ptr);
+            let mut acc1 = _mm256_loadu_si256(acc_ptr.add(1));
+
+            if self.buffered_size > 0 {
+                let load_size = INTERNAL_BUFFER_SIZE - self.buffered_size;
+                self.buffer[self.buffered_size..INTERNAL_BUFFER_SIZE]
+                    .copy_from_slice(&input[..load_size]);
+                input = &input[load_size..];
+                accumulate_stripes_regs_avx2(
+                    &mut acc0,
+                    &mut acc1,
                     &mut self.nb_stripes_so_far,
                     self.buffer.as_ptr(),
                     INTERNAL_BUFFER_SIZE,
                 );
+                self.buffered_size = 0;
             }
-            self.buffered_size = 0;
-        }
 
-        if input.len() > INTERNAL_BUFFER_SIZE {
-            let nb_full_stripes = (input.len() - 1) / STRIPE_LEN;
-            let full_bytes = nb_full_stripes * STRIPE_LEN;
-            // SAFETY: AVX2 is active; `full_bytes <= input.len()`.
-            unsafe {
-                accumulate_stripes_avx2(
-                    &mut self.acc,
+            if input.len() > INTERNAL_BUFFER_SIZE {
+                let nb_full_stripes = (input.len() - 1) / STRIPE_LEN;
+                let full_bytes = nb_full_stripes * STRIPE_LEN;
+                accumulate_stripes_regs_avx2(
+                    &mut acc0,
+                    &mut acc1,
                     &mut self.nb_stripes_so_far,
                     input.as_ptr(),
                     full_bytes,
                 );
+                let rem = input.len() - full_bytes;
+                if rem < STRIPE_LEN {
+                    self.buffer[INTERNAL_BUFFER_SIZE - STRIPE_LEN..]
+                        .copy_from_slice(&input[full_bytes - STRIPE_LEN..full_bytes]);
+                }
+                input = &input[full_bytes..];
             }
-            self.buffer[INTERNAL_BUFFER_SIZE - STRIPE_LEN..]
-                .copy_from_slice(&input[full_bytes - STRIPE_LEN..full_bytes]);
-            input = &input[full_bytes..];
+
+            _mm256_storeu_si256(acc_ptr, acc0);
+            _mm256_storeu_si256(acc_ptr.add(1), acc1);
         }
 
         self.buffer[..input.len()].copy_from_slice(input);

@@ -382,6 +382,12 @@ pub struct bs_quick_props {
 }
 
 #[cfg(test)]
+// Test fixtures use small, known dimensions/channel counts; the casts cannot truncate or wrap.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::too_many_lines
+)]
 mod tests {
     use super::{audio_interleave, d3d11, hash, scene_downscale, xxh3};
 
