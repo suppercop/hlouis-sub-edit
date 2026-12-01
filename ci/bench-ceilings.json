@@ -238,8 +238,8 @@
       "owner_max_ns": 30000000
     },
     "autosave_20k_snapshot_handoff": {
-      "ci_median_ns": 43.92,
-      "ci_max_ns": 136,
+      "ci_median_ns": 45.39,
+      "ci_max_ns": 135,
       "owner_max_ns": 5000000
     },
     "cfr_convert_200k_frames": {
@@ -303,8 +303,8 @@
       "owner_max_ns": null
     },
     "create_autobackup_20k": {
-      "ci_median_ns": 14268250,
-      "ci_max_ns": 24498760,
+      "ci_median_ns": 16982966.67,
+      "ci_max_ns": 23768615,
       "owner_max_ns": null
     },
     "dialogs_model_field_update_and_validate": {
@@ -1533,13 +1533,13 @@
       "owner_max_ns": null
     },
     "write_atomic_20k_with_fsync": {
-      "ci_median_ns": 16599566.67,
-      "ci_max_ns": 21909160,
+      "ci_median_ns": 16203212.5,
+      "ci_max_ns": 22667190,
       "owner_max_ns": null
     },
     "write_autosave_small_with_prune": {
-      "ci_median_ns": 5374638.89,
-      "ci_max_ns": 7455797,
+      "ci_median_ns": 6516650,
+      "ci_max_ns": 11687997,
       "owner_max_ns": null
     },
     "write_v1_20k_frames": {
