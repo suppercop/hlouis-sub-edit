@@ -260,6 +260,7 @@ fn preindex_one_sibling(
             sibling,
             &opts,
             None,
+            None,
             &ctrl.cancel_flag,
             &ctrl.activity,
             || ctrl.is_paused(),

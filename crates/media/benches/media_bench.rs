@@ -1,5 +1,8 @@
 use criterion::{Criterion, criterion_group, criterion_main};
-use media::{BestSourceOptions, BestSourceProvider, FfmsVideo, VideoProvider, copy_rgba_plane};
+use media::{
+    BestSourceOptions, BestSourceProvider, FfmsVideo, VideoProvider, copy_rgba_plane,
+    decode_frame_batch, encode_frame_batch,
+};
 use std::hint::black_box;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -61,6 +64,16 @@ fn bench_media(c: &mut Criterion) {
             });
         }
     }
+
+    let batch: Vec<(i64, bool)> = (0..512).map(|i| (i * 3_750, i % 48 == 0)).collect();
+    let mut line = String::new();
+    group.bench_function("partial_protocol_roundtrip_512", |b| {
+        b.iter(|| {
+            encode_frame_batch(1024, &batch, &mut line);
+            let decoded = decode_frame_batch(&line);
+            black_box(decoded.is_some());
+        });
+    });
 
     group.finish();
 }

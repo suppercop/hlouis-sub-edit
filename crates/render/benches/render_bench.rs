@@ -1,5 +1,5 @@
 use criterion::{Criterion, criterion_group, criterion_main};
-use render::{AssBitmap, AssSubRenderer, blend_rgba_mask};
+use render::{AssBitmap, AssSubRenderer, blend_rgba_mask, blend_rgba_mask_overlay};
 use std::hint::black_box;
 use std::time::Duration;
 
@@ -57,6 +57,14 @@ fn bench_render(c: &mut Criterion) {
     group.bench_function("rgba_blend_mask_1080p", |b| {
         b.iter(|| {
             let res = blend_rgba_mask(&bitmap, &mut frame, 1920, 1080);
+            black_box(res.is_ok());
+        });
+    });
+
+    let mut overlay = vec![0u8; 1920 * 1080 * 4];
+    group.bench_function("rgba_blend_transparent_overlay_1080p", |b| {
+        b.iter(|| {
+            let res = blend_rgba_mask_overlay(&bitmap, &mut overlay, 1920, 1080);
             black_box(res.is_ok());
         });
     });

@@ -71,6 +71,13 @@ unsafe extern "C" {
     pub fn ass_library_done(priv_: *mut ASS_Library);
     pub fn ass_set_fonts_dir(priv_: *mut ASS_Library, fonts_dir: *const c_char);
     pub fn ass_set_extract_fonts(priv_: *mut ASS_Library, extract: c_int);
+    pub fn ass_add_font(
+        library: *mut ASS_Library,
+        name: *const c_char,
+        data: *const c_char,
+        data_size: c_int,
+    );
+    pub fn ass_clear_fonts(library: *mut ASS_Library);
     pub fn ass_set_message_cb(
         priv_: *mut ASS_Library,
         msg_cb: AssMessageCallback,

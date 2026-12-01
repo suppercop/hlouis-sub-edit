@@ -28,6 +28,10 @@ extern "C" {
 typedef int (*bs_progress_cb)(void *user, int track, int64_t current, int64_t total);
 /* Polled while seeking/decoding; return non-zero to abandon the request. */
 typedef int (*bs_cancel_cb)(void *user);
+/* Receives a tightly-packed 4x4 downscaled Y8 luma plane for each sequentially indexed frame;
+   return non-zero to detach the scene tap without cancelling indexing. */
+typedef int (*bs_scene_frame_cb)(void *user, uint32_t frame_index, const uint8_t *y_downscaled,
+                                 int width, int height);
 
 typedef struct bs_video bs_video;
 typedef struct bs_audio bs_audio;
@@ -89,6 +93,11 @@ int bs_video_open_with_partial(const char *path_utf8, int track, int threads, in
                                const char *cache_path_utf8, bs_partial_index *partial,
                                bs_progress_cb progress, void *progress_user, bs_video **out,
                                char *err, size_t err_len);
+int bs_video_open_with_partial_and_scene(const char *path_utf8, int track, int threads, int cache_mode,
+                                         const char *cache_path_utf8, bs_partial_index *partial,
+                                         bs_progress_cb progress, void *progress_user,
+                                         bs_scene_frame_cb scene_cb, void *scene_user,
+                                         bs_video **out, char *err, size_t err_len);
 /* Opens only if a valid cached index exists (fails immediately without indexing otherwise). */
 int bs_video_open_cached(const char *path_utf8, int track, int threads, int cache_mode,
                          const char *cache_path_utf8, bs_video **out, char *err, size_t err_len);

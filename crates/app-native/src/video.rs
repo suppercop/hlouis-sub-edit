@@ -55,6 +55,8 @@ pub struct NativeVideo {
     last_ass_error: Option<String>,
     subtitle_epoch: Option<u64>,
     playback_snapshot: bool,
+    video_path: std::path::PathBuf,
+    index_cache_max_mb: u64,
 }
 
 fn meta_from(info: &VideoInfo) -> Option<VideoMeta> {
@@ -133,6 +135,8 @@ impl NativeVideo {
             last_ass_error: None,
             subtitle_epoch: None,
             playback_snapshot: false,
+            video_path: path.to_path_buf(),
+            index_cache_max_mb: index_preferences.1,
         })
     }
 
@@ -456,6 +460,95 @@ impl VideoProvider for NativeVideo {
             }
         }
         self.adopt_uploaded_frame();
+    }
+    fn attach_scene_consumer(
+        &mut self,
+        consumer: Box<dyn app_core::scene_detection::SceneFrameConsumer>,
+    ) -> bool {
+        self.handle
+            .attach_scene_consumer(Box::new(AppCoreSceneConsumerAdapter(consumer)))
+    }
+    fn scene_detect_source(&self) -> Option<Box<dyn app_core::scene_detection::SceneFrameSource>> {
+        if self.width == 0 || self.height == 0 || self.frame_count == 0 {
+            return None;
+        }
+        let store = media::IndexStore::default_location().map(|mut s| {
+            s.set_max_bytes(self.index_cache_max_mb.saturating_mul(1024 * 1024));
+            s
+        });
+        let source = media::CachedLumaSource::new(
+            self.video_path.clone(),
+            store,
+            -1,
+            self.width,
+            self.height,
+            self.frame_count,
+        );
+        Some(Box::new(NativeSceneSourceAdapter(source)))
+    }
+}
+
+struct AppCoreSceneConsumerAdapter(Box<dyn app_core::scene_detection::SceneFrameConsumer>);
+
+impl media::SceneFrameConsumer for AppCoreSceneConsumerAdapter {
+    fn on_downscaled_y8(
+        &mut self,
+        frame_index: u32,
+        y_plane: &[u8],
+        width: usize,
+        height: usize,
+        stride: usize,
+    ) -> bool {
+        self.0
+            .on_downscaled_y8(frame_index, y_plane, width, height, stride)
+    }
+
+    fn on_y8(
+        &mut self,
+        frame_index: u32,
+        y_plane: &[u8],
+        width: usize,
+        height: usize,
+        stride: usize,
+    ) -> bool {
+        self.0.on_y8(frame_index, y_plane, width, height, stride)
+    }
+
+    fn on_y16(
+        &mut self,
+        frame_index: u32,
+        y_plane: &[u16],
+        width: usize,
+        height: usize,
+        stride: usize,
+        bit_depth: u8,
+    ) -> bool {
+        self.0
+            .on_y16(frame_index, y_plane, width, height, stride, bit_depth)
+    }
+
+    fn finish(&mut self) {
+        self.0.finish();
+    }
+}
+
+struct NativeSceneSourceAdapter(media::CachedLumaSource);
+
+impl app_core::scene_detection::SceneFrameSource for NativeSceneSourceAdapter {
+    fn frame_count(&self) -> u32 {
+        media::SceneFrameSource::frame_count(&self.0)
+    }
+
+    fn width(&self) -> usize {
+        media::SceneFrameSource::width(&self.0)
+    }
+
+    fn height(&self) -> usize {
+        media::SceneFrameSource::height(&self.0)
+    }
+
+    fn read_luma_frame(&mut self, frame: u32, out_y8: &mut Vec<u8>) -> bool {
+        media::SceneFrameSource::read_luma_frame(&mut self.0, frame, out_y8)
     }
 }
 

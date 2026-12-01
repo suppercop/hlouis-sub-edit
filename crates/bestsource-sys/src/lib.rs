@@ -25,6 +25,15 @@ pub type bs_progress_cb = Option<
     unsafe extern "C" fn(user: *mut c_void, track: c_int, current: i64, total: i64) -> c_int,
 >;
 pub type bs_cancel_cb = Option<unsafe extern "C" fn(user: *mut c_void) -> c_int>;
+pub type bs_scene_frame_cb = Option<
+    unsafe extern "C" fn(
+        user: *mut c_void,
+        frame_index: u32,
+        y_downscaled: *const u8,
+        width: c_int,
+        height: c_int,
+    ) -> c_int,
+>;
 
 #[repr(C)]
 pub struct bs_video {
@@ -133,6 +142,21 @@ unsafe extern "C" {
         partial: *mut bs_partial_index,
         progress: bs_progress_cb,
         progress_user: *mut c_void,
+        out: *mut *mut bs_video,
+        err: *mut c_char,
+        err_len: usize,
+    ) -> c_int;
+    pub fn bs_video_open_with_partial_and_scene(
+        path_utf8: *const c_char,
+        track: c_int,
+        threads: c_int,
+        cache_mode: c_int,
+        cache_path_utf8: *const c_char,
+        partial: *mut bs_partial_index,
+        progress: bs_progress_cb,
+        progress_user: *mut c_void,
+        scene_cb: bs_scene_frame_cb,
+        scene_user: *mut c_void,
         out: *mut *mut bs_video,
         err: *mut c_char,
         err_len: usize,
@@ -355,6 +379,7 @@ pub struct bs_quick_props {
 mod tests {
     unsafe extern "C" {
         fn bs_test_display_hash(width: i32, height: i32, padded: i32) -> i32;
+        fn bs_test_scene_downscale(width: i32, height: i32, padded: i32) -> i32;
     }
 
     #[test]
@@ -371,6 +396,16 @@ mod tests {
             for padded in [0, 1] {
                 // SAFETY: Positive, small dimensions for the shim's owned test fixture.
                 assert_eq!(unsafe { bs_test_display_hash(width, height, padded) }, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn scene_downscale_matches_reference_across_edge_dimensions() {
+        for (width, height) in [(6, 6), (16, 16), (33, 19), (65, 37), (128, 72), (323, 181)] {
+            for padded in [0, 1] {
+                // SAFETY: Positive, small dimensions for the shim's owned test fixture.
+                assert_eq!(unsafe { bs_test_scene_downscale(width, height, padded) }, 1);
             }
         }
     }
