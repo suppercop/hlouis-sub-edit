@@ -4,7 +4,9 @@ use egui::{Pos2, Rect, Vec2};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
-use ui_video::VideoPanelState;
+use ui_video::{VideoPanelState, drag_vector_clip_vertex_step, format_playback_speed_into};
+use video_geometry::Rotation;
+use visual_tools::Vec2 as V2;
 
 struct CountingAlloc;
 
@@ -31,17 +33,50 @@ fn allocs() -> usize {
 
 fn hot_path_zero_alloc() {
     let vr = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::new(640.0, 360.0));
+    let mut state = VideoPanelState::new(1920, 1080);
+    state.display.rotation = Rotation::Deg90;
+    state.display.flip_h = true;
+    state.vclip_path.scale = 3;
+    for i in 0..32u32 {
+        state
+            .vclip_path
+            .append_line(V2::new(f64::from(i) * 40.0, 400.0));
+    }
+    state.dragging_vertex = Some(10);
+    let mut speed_buf = String::with_capacity(16);
+
+    // Warm up reusable scratch buffer once before measuring steady-state zero-alloc hot path.
+    let warm_sp = state
+        .overlay
+        .script_to_screen_transformed(&state.display, vr, 1920.0, 1080.0);
+    let _ = drag_vector_clip_vertex_step(&mut state, vr, warm_sp);
+
     let before = allocs();
     for i in 0..1_000u32 {
         let sp = VideoPanelState::video_to_screen(vr, 1920.0, 1080.0, f64::from(i), 540.0);
         let vp = VideoPanelState::screen_to_video(vr, 1920.0, 1080.0, sp);
         let _ = std::hint::black_box(vp);
+
+        let rsp =
+            state
+                .overlay
+                .script_to_screen_transformed(&state.display, vr, f64::from(i), 540.0);
+        let rvp = state
+            .overlay
+            .screen_to_script_transformed(&state.display, vr, rsp);
+        let _ = std::hint::black_box(rvp);
+
+        let moved = drag_vector_clip_vertex_step(&mut state, vr, rsp);
+        let _ = std::hint::black_box(moved);
+
+        let shown = format_playback_speed_into(1.5, &mut speed_buf);
+        let _ = std::hint::black_box(shown);
     }
     let after = allocs();
     assert_eq!(
         after - before,
         0,
-        "ui-video coordinate transform allocated {} times",
+        "ui-video hot paths allocated {} times",
         after - before
     );
 }

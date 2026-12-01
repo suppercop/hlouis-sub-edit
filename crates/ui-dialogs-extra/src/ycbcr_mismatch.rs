@@ -1,9 +1,9 @@
 //! YCbCr Matrix mismatch detection and prompt dialog (`src/video_controller.cpp`).
 
 use ass_core::{EditCommand, ScriptFile};
-use egui::{Color32, Grid, RichText, Ui};
+use egui::{Grid, RichText, Ui};
 use i18n_catalog::Catalog;
-use script_props::{ScriptProperties, YCbCrMatrix};
+use script_props::{ScriptProperties, YCbCrMatrix, YCbCrMismatchDecision, check_ycbcr_mismatch};
 
 /// Details of a detected `YCbCr Matrix` mismatch between the script header and loaded video.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,7 +25,8 @@ impl Default for YCbCrMismatchInfo {
     }
 }
 
-/// Checks whether `script`'s `YCbCr Matrix` header conflicts with `video_matrix`.
+/// Checks whether `script`'s `YCbCr Matrix` header conflicts with `video_matrix`,
+/// delegating the mismatch decision to [`script_props::check_ycbcr_mismatch`].
 #[must_use]
 pub fn detect_ycbcr_mismatch(
     script: &ScriptFile,
@@ -33,16 +34,18 @@ pub fn detect_ycbcr_mismatch(
     video_w: u32,
     video_h: u32,
 ) -> Option<YCbCrMismatchInfo> {
-    if video_matrix == YCbCrMatrix::None {
-        return None;
-    }
     let props = ScriptProperties::from_script(script);
-    if props.ycbcr_matrix == Some(video_matrix) || props.ycbcr_matrix == Some(YCbCrMatrix::None) {
-        return None;
-    }
+    let (script_matrix, resolved_video_matrix) = match check_ycbcr_mismatch(&props, video_matrix) {
+        YCbCrMismatchDecision::NoAction => return None,
+        YCbCrMismatchDecision::SetHeader(vm) => (YCbCrMatrix::None, vm),
+        YCbCrMismatchDecision::PromptUser {
+            script_matrix,
+            video_matrix,
+        } => (script_matrix, video_matrix),
+    };
     Some(YCbCrMismatchInfo {
-        script_matrix: props.ycbcr_matrix.unwrap_or(YCbCrMatrix::None),
-        video_matrix,
+        script_matrix,
+        video_matrix: resolved_video_matrix,
         script_res: format!("{} x {}", props.play_res_x, props.play_res_y),
         video_res: format!("{video_w} x {video_h}"),
     })
@@ -83,8 +86,13 @@ pub fn show_ycbcr_mismatch(
     let mut action = YCbCrMismatchAction::None;
 
     ui.colored_label(
-        Color32::from_rgb(220, 140, 40),
-        RichText::new("The script's YCbCr Matrix does not match the loaded video.").strong(),
+        ui.visuals().warn_fg_color,
+        RichText::new(
+            catalog
+                .get("prompt-ycbcr-mismatch-title")
+                .unwrap_or("The script's YCbCr Matrix does not match the loaded video."),
+        )
+        .strong(),
     );
     ui.label("Rendered subtitle colours may differ from expectations unless the header matches.");
     ui.separator();
@@ -118,7 +126,12 @@ pub fn show_ycbcr_mismatch(
             action = YCbCrMismatchAction::SetHeaderNone;
         }
         if ui
-            .button(catalog.get("btn-cancel").unwrap_or("Keep Current"))
+            .button(
+                catalog
+                    .get("prompt-res-mismatch-ignore")
+                    .or_else(|| catalog.get("btn-cancel"))
+                    .unwrap_or("Keep Current"),
+            )
             .clicked()
         {
             action = YCbCrMismatchAction::KeepScript;

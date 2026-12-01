@@ -4,13 +4,13 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use egui::{ScrollArea, Ui};
+use egui::{RichText, ScrollArea, Ui};
 use i18n_catalog::Catalog;
 use settings::AppSettings;
-use std::collections::VecDeque;
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::field::{Field, Visit};
@@ -66,13 +66,77 @@ pub struct LogRecord {
 /// Thread-safe bounded ring buffer backing both [`TracingRingLayer`] and [`show_log_window`].
 #[derive(Debug, Clone)]
 pub struct RingLogBuffer {
-    inner: Arc<Mutex<RingInner>>,
+    shared: Arc<RingShared>,
+}
+
+#[derive(Debug)]
+struct RingShared {
+    len: AtomicUsize,
+    revision: AtomicU64,
+    inner: Mutex<RingInner>,
 }
 
 #[derive(Debug)]
 struct RingInner {
     capacity: usize,
-    entries: VecDeque<LogRecord>,
+    head: usize,
+    revision: u64,
+    entries: Vec<LogRecord>,
+}
+
+impl RingInner {
+    fn iter_chronological(&self) -> impl Iterator<Item = &LogRecord> {
+        let (first, second) = if self.entries.len() < self.capacity {
+            (self.entries.as_slice(), &[][..])
+        } else {
+            (&self.entries[self.head..], &self.entries[..self.head])
+        };
+        first.iter().chain(second.iter())
+    }
+}
+
+/// Zero-allocation ASCII case-insensitive substring check (`needle_lower` must already be ASCII
+/// lowercase).
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    let first = n[0];
+    let limit = h.len() - n.len();
+    let mut i = 0;
+    while i <= limit {
+        if h[i].to_ascii_lowercase() == first {
+            let mut matched = true;
+            let mut j = 1;
+            while j < n.len() {
+                if h[i + j].to_ascii_lowercase() != n[j] {
+                    matched = false;
+                    break;
+                }
+                j += 1;
+            }
+            if matched {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn record_matches(r: &LogRecord, min_level: LogLevel, m_low: &str, s_low: &str) -> bool {
+    r.level >= min_level
+        && (m_low.is_empty() || contains_ascii_ci(&r.target, m_low))
+        && (s_low.is_empty()
+            || contains_ascii_ci(&r.message, s_low)
+            || contains_ascii_ci(&r.target, s_low))
 }
 
 impl RingLogBuffer {
@@ -81,33 +145,61 @@ impl RingLogBuffer {
     pub fn new(capacity: usize) -> Self {
         let cap = capacity.max(1);
         Self {
-            inner: Arc::new(Mutex::new(RingInner {
-                capacity: cap,
-                entries: VecDeque::with_capacity(cap),
-            })),
+            shared: Arc::new(RingShared {
+                len: AtomicUsize::new(0),
+                revision: AtomicU64::new(0),
+                inner: Mutex::new(RingInner {
+                    capacity: cap,
+                    head: 0,
+                    revision: 0,
+                    entries: Vec::with_capacity(cap),
+                }),
+            }),
         }
     }
 
-    /// Appends one entry, evicting the oldest entry if full.
+    /// Appends one entry, evicting the oldest entry if full (zero heap allocations once at
+    /// capacity).
+    #[inline]
     pub fn push(&self, record: LogRecord) {
-        if let Ok(mut guard) = self.inner.lock() {
-            if guard.entries.len() == guard.capacity {
-                guard.entries.pop_front();
+        if let Ok(mut guard) = self.shared.inner.lock() {
+            if guard.entries.len() < guard.capacity {
+                guard.entries.push(record);
+                self.shared
+                    .len
+                    .store(guard.entries.len(), Ordering::Release);
+            } else {
+                let idx = guard.head;
+                guard.entries[idx] = record;
+                let next = idx + 1;
+                guard.head = if next == guard.capacity { 0 } else { next };
             }
-            guard.entries.push_back(record);
+            guard.revision = guard.revision.wrapping_add(1);
+            self.shared
+                .revision
+                .store(guard.revision, Ordering::Release);
         }
     }
 
-    /// Appends a pre-allocated entry without growing the ring once at capacity.
+    /// Returns the number of entries currently stored in the ring buffer (lock-free).
+    #[inline]
     #[must_use]
     pub fn len(&self) -> usize {
-        self.inner.lock().map_or(0, |g| g.entries.len())
+        self.shared.len.load(Ordering::Relaxed)
     }
 
     /// Returns `true` when the ring buffer holds no entries.
+    #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Monotonic revision bumped on every `push` or `clear` (lock-free).
+    #[inline]
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.shared.revision.load(Ordering::Acquire)
     }
 
     /// Copies filtered entries matching `min_level`, `module_filter`, and `search`.
@@ -120,19 +212,12 @@ impl RingLogBuffer {
     ) -> Vec<LogRecord> {
         let m_low = module_filter.to_ascii_lowercase();
         let s_low = search.to_ascii_lowercase();
-        let Ok(guard) = self.inner.lock() else {
+        let Ok(guard) = self.shared.inner.lock() else {
             return Vec::new();
         };
         guard
-            .entries
-            .iter()
-            .filter(|r| {
-                r.level >= min_level
-                    && (m_low.is_empty() || r.target.to_ascii_lowercase().contains(&m_low))
-                    && (s_low.is_empty()
-                        || r.message.to_ascii_lowercase().contains(&s_low)
-                        || r.target.to_ascii_lowercase().contains(&s_low))
-            })
+            .iter_chronological()
+            .filter(|r| record_matches(r, min_level, &m_low, &s_low))
             .cloned()
             .collect()
     }
@@ -140,9 +225,16 @@ impl RingLogBuffer {
     /// Formats all matching entries as plain text lines.
     #[must_use]
     pub fn format_text(&self, min_level: LogLevel, module_filter: &str, search: &str) -> String {
-        let rows = self.snapshot_filtered(min_level, module_filter, search);
-        let mut out = String::with_capacity(rows.len() * 64);
-        for r in rows {
+        let m_low = module_filter.to_ascii_lowercase();
+        let s_low = search.to_ascii_lowercase();
+        let Ok(guard) = self.shared.inner.lock() else {
+            return String::new();
+        };
+        let mut out = String::with_capacity(guard.entries.len().min(64) * 64);
+        for r in guard
+            .iter_chronological()
+            .filter(|r| record_matches(r, min_level, &m_low, &s_low))
+        {
             let _ = writeln!(
                 out,
                 "[{}] {:5} [{}] {}",
@@ -157,8 +249,48 @@ impl RingLogBuffer {
 
     /// Clears all buffered entries.
     pub fn clear(&self) {
-        if let Ok(mut guard) = self.inner.lock() {
+        if let Ok(mut guard) = self.shared.inner.lock() {
             guard.entries.clear();
+            guard.head = 0;
+            guard.revision = guard.revision.wrapping_add(1);
+            self.shared.len.store(0, Ordering::Release);
+            self.shared
+                .revision
+                .store(guard.revision, Ordering::Release);
+        }
+    }
+
+    fn fill_formatted_rows(
+        &self,
+        min_level: LogLevel,
+        module_filter: &str,
+        search: &str,
+        out: &mut Vec<(LogLevel, String)>,
+    ) {
+        out.clear();
+        let m_low = module_filter.to_ascii_lowercase();
+        let s_low = search.to_ascii_lowercase();
+        let Ok(guard) = self.shared.inner.lock() else {
+            return;
+        };
+        for r in guard
+            .iter_chronological()
+            .filter(|r| record_matches(r, min_level, &m_low, &s_low))
+        {
+            let secs = (r.timestamp_ms / 1_000) % 86_400;
+            let h = secs / 3_600;
+            let m = (secs % 3_600) / 60;
+            let s = secs % 60;
+            let ms = r.timestamp_ms % 1_000;
+            let mut line = String::with_capacity(32 + r.target.len() + r.message.len());
+            let _ = write!(
+                line,
+                "[{h:02}:{m:02}:{s:02}.{ms:03}] [{:5}] [{}] {}",
+                r.level.tag(),
+                r.target,
+                r.message
+            );
+            out.push((r.level, line));
         }
     }
 }
@@ -222,29 +354,56 @@ impl<S: Subscriber> Layer<S> for TracingRingLayer {
     }
 }
 
-/// Redacts common Windows (`C:\Users\<name>\...`) and Unix (`/home/<name>/...`, `/Users/<name>/...`)
-/// personal directory paths when `include_personal_paths` is `false`.
+/// Matches a personal directory prefix at byte offset `i` in `bytes`, returning its byte length.
+/// Recognizes `<drive>:\Users\`, `<drive>:/Users/` (case-insensitive), `/home/`, and `/Users/`.
+#[inline]
+fn personal_path_prefix_len(bytes: &[u8], i: usize) -> Option<usize> {
+    let rem = &bytes[i..];
+    // Windows: `[A-Za-z]:\Users\` or `[A-Za-z]:/Users/` (9 bytes)
+    if rem.len() >= 9
+        && rem[0].is_ascii_alphabetic()
+        && rem[1] == b':'
+        && (rem[2] == b'\\' || rem[2] == b'/')
+        && rem[3..8].eq_ignore_ascii_case(b"users")
+        && (rem[8] == b'\\' || rem[8] == b'/')
+    {
+        return Some(9);
+    }
+    if rem.starts_with(b"/home/") {
+        return Some(6);
+    }
+    if rem.starts_with(b"/Users/") {
+        return Some(7);
+    }
+    None
+}
+
+/// Redacts common Windows (`<drive>:\Users\<name>\...`, `<drive>:/Users/<name>/...`) and Unix
+/// (`/home/<name>/...`, `/Users/<name>/...`) personal directory paths when `include_personal_paths`
+/// is `false`.
 #[must_use]
 pub fn redact_personal_paths(input: &str) -> String {
+    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
-    for line in input.lines() {
-        let mut cur = line.to_owned();
-        for prefix in ["C:\\Users\\", "c:\\Users\\", "/home/", "/Users/"] {
-            while let Some(pos) = cur.find(prefix) {
-                let after = &cur[pos + prefix.len()..];
-                let end_rel = after
-                    .find(['\\', '/', ' ', '"', '\'', ',', ';'])
-                    .unwrap_or(after.len());
-                let mut next = String::with_capacity(cur.len());
-                next.push_str(&cur[..pos]);
-                next.push_str("<REDACTED_USER>");
-                next.push_str(&after[end_rel..]);
-                cur = next;
-            }
+    let mut last_copy = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if let Some(prefix_len) = personal_path_prefix_len(bytes, i) {
+            out.push_str(&input[last_copy..i]);
+            out.push_str("<REDACTED_USER>");
+            let after_start = i + prefix_len;
+            let after = &input[after_start..];
+            let end_rel = after
+                .find(['\\', '/', ' ', '"', '\'', ',', ';', '\n', '\r'])
+                .unwrap_or(after.len());
+            i = after_start + end_rel;
+            last_copy = i;
+        } else {
+            i += 1;
         }
-        out.push_str(&cur);
-        out.push('\n');
     }
+    out.push_str(&input[last_copy..]);
     out
 }
 
@@ -292,8 +451,15 @@ pub struct LogWindowState {
     pub module_filter: String,
     pub search: String,
     pub include_personal_paths: bool,
+    pub auto_scroll: bool,
     pub last_copied: Option<String>,
     pub last_bundle: Option<String>,
+    cache_revision: u64,
+    cache_level: LogLevel,
+    cache_module: String,
+    cache_search: String,
+    cache_valid: bool,
+    cached_rows: Vec<(LogLevel, String)>,
 }
 
 impl Default for LogWindowState {
@@ -303,13 +469,46 @@ impl Default for LogWindowState {
             module_filter: String::new(),
             search: String::new(),
             include_personal_paths: false,
+            auto_scroll: true,
             last_copied: None,
             last_bundle: None,
+            cache_revision: 0,
+            cache_level: LogLevel::Info,
+            cache_module: String::new(),
+            cache_search: String::new(),
+            cache_valid: false,
+            cached_rows: Vec::new(),
         }
     }
 }
 
-/// Renders the egui Event Log window with search, level/module filters, Copy, and Problem Report.
+impl LogWindowState {
+    fn sync_cache(&mut self, buffer: &RingLogBuffer) {
+        let rev = buffer.revision();
+        if self.cache_valid
+            && self.cache_revision == rev
+            && self.cache_level == self.min_level
+            && self.cache_module == self.module_filter
+            && self.cache_search == self.search
+        {
+            return;
+        }
+        buffer.fill_formatted_rows(
+            self.min_level,
+            &self.module_filter,
+            &self.search,
+            &mut self.cached_rows,
+        );
+        self.cache_revision = rev;
+        self.cache_level = self.min_level;
+        self.cache_module.clone_from(&self.module_filter);
+        self.cache_search.clone_from(&self.search);
+        self.cache_valid = true;
+    }
+}
+
+/// Renders the egui Event Log window with search, level/module filters, Clear, Auto-scroll, Copy,
+/// and Problem Report export.
 pub fn show_log_window(
     ui: &mut Ui,
     state: &mut LogWindowState,
@@ -351,6 +550,12 @@ pub fn show_log_window(
             state.last_copied = Some(txt);
         }
         if ui
+            .button(catalog.get("log-clear").unwrap_or("Clear"))
+            .clicked()
+        {
+            buffer.clear();
+        }
+        if ui
             .button(
                 catalog
                     .get("log-report-bundle")
@@ -365,19 +570,39 @@ pub fn show_log_window(
                 state.include_personal_paths,
             ));
         }
+        ui.checkbox(&mut state.auto_scroll, "Auto-scroll");
         ui.checkbox(
             &mut state.include_personal_paths,
             "Include personal file paths in report",
         );
     });
 
+    state.sync_cache(buffer);
+
     ui.separator();
-    let rows = buffer.snapshot_filtered(state.min_level, &state.module_filter, &state.search);
-    ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-        for r in &rows {
-            ui.monospace(format!("[{}] [{}] {}", r.level.tag(), r.target, r.message));
-        }
-    });
+    let row_height =
+        ui.text_style_height(&egui::TextStyle::Monospace) + ui.spacing().item_spacing.y;
+    let total_rows = state.cached_rows.len();
+    let warn_color = ui.visuals().warn_fg_color;
+    let err_color = ui.visuals().error_fg_color;
+    let weak_color = ui.visuals().weak_text_color();
+
+    ScrollArea::vertical()
+        .max_height(260.0)
+        .stick_to_bottom(state.auto_scroll)
+        .show_rows(ui, row_height, total_rows, |ui, range| {
+            for (level, line) in &state.cached_rows[range] {
+                let text = match level {
+                    LogLevel::Error => RichText::new(line).monospace().color(err_color),
+                    LogLevel::Warn => RichText::new(line).monospace().color(warn_color),
+                    LogLevel::Trace | LogLevel::Debug => {
+                        RichText::new(line).monospace().color(weak_color)
+                    }
+                    LogLevel::Info => RichText::new(line).monospace(),
+                };
+                ui.label(text);
+            }
+        });
 }
 
 #[cfg(test)]
@@ -427,5 +652,34 @@ mod tests {
             show_log_window(ui, &mut state, &buf, &settings, "0.1.0", &cat);
         });
         harness.run();
+    }
+
+    #[test]
+    fn ring_buffer_wrap_preserves_chronological_order() {
+        let buf = RingLogBuffer::new(3);
+        for i in 1..=5u64 {
+            buf.push(LogRecord {
+                timestamp_ms: i * 100,
+                level: LogLevel::Info,
+                target: "mod".to_owned(),
+                message: format!("msg-{i}"),
+            });
+        }
+        assert_eq!(buf.len(), 3);
+        let snap = buf.snapshot_filtered(LogLevel::Trace, "", "");
+        let msgs: Vec<&str> = snap.iter().map(|r| r.message.as_str()).collect();
+        assert_eq!(msgs, vec!["msg-3", "msg-4", "msg-5"]);
+    }
+
+    #[test]
+    fn redact_handles_case_insensitive_windows_and_unix_without_extra_newline() {
+        let input = r"D:\users\Bob\a.ass C:/Users/Carol/b.ass /home/dave/c.ass /Users/eve/d.ass";
+        let out = redact_personal_paths(input);
+        assert!(!out.ends_with('\n'));
+        assert!(!out.contains("Bob"));
+        assert!(!out.contains("Carol"));
+        assert!(!out.contains("dave"));
+        assert!(!out.contains("eve"));
+        assert_eq!(out.matches("<REDACTED_USER>").count(), 4);
     }
 }

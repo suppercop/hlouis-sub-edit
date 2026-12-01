@@ -11,6 +11,7 @@
 use egui::{ProgressBar, ScrollArea, Ui};
 use i18n_catalog::Catalog;
 use mkv_import::{ImportError, ImportOutput, MultiTrackMode, TrackPickerModel, TrackPickerRow};
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -38,6 +39,17 @@ pub struct MkvImportDialogState {
     pub progress: f32,
     pub cancel_flag: Arc<AtomicBool>,
     pub status_warning: Option<String>,
+    // Per-frame render caches (rebuilt only when rows/filter/selection count change).
+    cached_row_labels: Vec<String>,
+    cached_event_counts: Vec<Option<usize>>,
+    cached_filter: String,
+    cached_filter_indices: Vec<usize>,
+    cached_filter_valid: bool,
+    cached_track_count: usize,
+    cached_track_count_text: String,
+    cached_ok_count: usize,
+    cached_ok_prefix: String,
+    cached_ok_text: String,
 }
 
 impl Default for MkvImportDialogState {
@@ -51,6 +63,16 @@ impl Default for MkvImportDialogState {
             progress: 0.0,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             status_warning: None,
+            cached_row_labels: Vec::new(),
+            cached_event_counts: Vec::new(),
+            cached_filter: String::new(),
+            cached_filter_indices: Vec::new(),
+            cached_filter_valid: false,
+            cached_track_count: usize::MAX,
+            cached_track_count_text: String::new(),
+            cached_ok_count: usize::MAX,
+            cached_ok_prefix: String::new(),
+            cached_ok_text: String::new(),
         }
     }
 }
@@ -68,7 +90,7 @@ impl MkvImportDialogState {
     }
 
     /// Validates an [`ImportOutput`] and populates [`Self::status_warning`] if any imported track
-    /// yielded 0 events (never fails silently).
+    /// yielded 0 events or failed (never fails silently).
     pub fn record_import_result(
         &mut self,
         result: Result<&ImportOutput, &ImportError>,
@@ -78,8 +100,11 @@ impl MkvImportDialogState {
             .get("mkv-import-zero-events")
             .unwrap_or("Selected track yielded 0 subtitle events");
         match result {
-            Err(err) => {
+            Err(err @ ImportError::ZeroEventsTrack { .. }) => {
                 self.status_warning = Some(format!("{zero_msg}: {err}"));
+            }
+            Err(err) => {
+                self.status_warning = Some(err.to_string());
             }
             Ok(output) => {
                 let empty = match output {
@@ -92,18 +117,133 @@ impl MkvImportDialogState {
             }
         }
     }
+
+    fn sync_row_label_cache(&mut self) {
+        let rows = self.picker.rows();
+        let needs_rebuild = self.cached_row_labels.len() != rows.len()
+            || self.cached_event_counts.len() != rows.len()
+            || rows
+                .iter()
+                .zip(self.cached_event_counts.iter())
+                .any(|(r, &c)| r.event_count != c);
+        if !needs_rebuild {
+            return;
+        }
+        self.cached_row_labels.clear();
+        self.cached_row_labels.reserve(rows.len());
+        self.cached_event_counts.clear();
+        self.cached_event_counts.reserve(rows.len());
+        for row in rows {
+            self.cached_event_counts.push(row.event_count);
+            self.cached_row_labels.push(format_track_row_label(row));
+        }
+        self.cached_filter_valid = false;
+    }
+
+    fn sync_filter_cache(&mut self) {
+        let rows = self.picker.rows();
+        if self.cached_filter_valid && self.cached_filter == self.filter_text {
+            return;
+        }
+        self.cached_filter.clone_from(&self.filter_text);
+        self.cached_filter_indices.clear();
+        if !self.filter_text.is_empty() {
+            let filter_lower = self.filter_text.to_ascii_lowercase();
+            for (idx, row) in rows.iter().enumerate() {
+                if row_matches_filter(row, &filter_lower) {
+                    self.cached_filter_indices.push(idx);
+                }
+            }
+        }
+        self.cached_filter_valid = true;
+    }
+
+    fn track_count_text(&mut self) -> &str {
+        let count = self.picker.rows().len();
+        if self.cached_track_count != count {
+            self.cached_track_count = count;
+            self.cached_track_count_text.clear();
+            let _ = write!(self.cached_track_count_text, "({count} tracks)");
+        }
+        &self.cached_track_count_text
+    }
+
+    fn ok_button_text(&mut self, prefix: &str, selected_count: usize) -> &str {
+        if self.cached_ok_count != selected_count || self.cached_ok_prefix != prefix {
+            self.cached_ok_count = selected_count;
+            self.cached_ok_prefix.clear();
+            self.cached_ok_prefix.push_str(prefix);
+            self.cached_ok_text.clear();
+            let _ = write!(self.cached_ok_text, "{prefix} ({selected_count})");
+        }
+        &self.cached_ok_text
+    }
 }
 
-/// Returns `true` when `row` matches the case-insensitive `filter` (0 heap allocations when
-/// `filter` is empty).
+fn format_track_row_label(row: &TrackPickerRow) -> String {
+    let flags = match (row.is_default, row.is_forced) {
+        (true, true) => " [Default, Forced]",
+        (true, false) => " [Default]",
+        (false, true) => " [Forced]",
+        (false, false) => "",
+    };
+    let mut out = String::with_capacity(
+        24 + row.codec_id.len() + row.language.len() + row.name.len() + flags.len(),
+    );
+    let _ = write!(
+        out,
+        "#{} {} | {} | {}{}",
+        row.track_number, row.codec_id, row.language, row.name, flags
+    );
+    if let Some(c) = row.event_count {
+        let _ = write!(out, " ({c} lines)");
+    }
+    out
+}
+
+/// Zero-allocation ASCII case-insensitive substring check (`needle_lower` must be ASCII lowercase).
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    let first = n[0];
+    let limit = h.len() - n.len();
+    let mut i = 0;
+    while i <= limit {
+        if h[i].to_ascii_lowercase() == first {
+            let mut matched = true;
+            let mut j = 1;
+            while j < n.len() {
+                if h[i + j].to_ascii_lowercase() != n[j] {
+                    matched = false;
+                    break;
+                }
+                j += 1;
+            }
+            if matched {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Returns `true` when `row` matches the case-insensitive `filter_lower` (0 heap allocations).
 #[must_use]
 pub fn row_matches_filter(row: &TrackPickerRow, filter_lower: &str) -> bool {
     if filter_lower.is_empty() {
         return true;
     }
-    row.language.to_ascii_lowercase().contains(filter_lower)
-        || row.name.to_ascii_lowercase().contains(filter_lower)
-        || row.codec_id.to_ascii_lowercase().contains(filter_lower)
+    contains_ascii_ci(&row.language, filter_lower)
+        || contains_ascii_ci(&row.name, filter_lower)
+        || contains_ascii_ci(&row.codec_id, filter_lower)
 }
 
 /// Renders the egui "Open subtitles from video (MKV)" dialog.
@@ -129,7 +269,7 @@ pub fn show_mkv_import_dialog(
                 .unwrap_or("Filter by language or title..."),
         );
         ui.text_edit_singleline(&mut state.filter_text);
-        ui.label(format!("({} tracks)", state.picker.rows().len()));
+        ui.label(state.track_count_text());
     });
 
     // Progress + Cancel bar when reading
@@ -148,22 +288,45 @@ pub fn show_mkv_import_dialog(
 
     ui.separator();
 
-    let filter_lower = state.filter_text.to_ascii_lowercase();
+    state.sync_row_label_cache();
+    state.sync_filter_cache();
+
     let mut toggle_track: Option<u64> = None;
     let mut focus_track: Option<u64> = None;
+    let mut double_click_import: Option<u64> = None;
+
+    let filter_active = !state.filter_text.is_empty();
+    let visible_count = if filter_active {
+        state.cached_filter_indices.len()
+    } else {
+        state.picker.rows().len()
+    };
+    let row_height = ui
+        .spacing()
+        .interact_size
+        .y
+        .max(ui.text_style_height(&egui::TextStyle::Body) + 4.0);
+    let bitmap_fallback = catalog
+        .get("mkv-import-bitmap-disabled")
+        .unwrap_or("Bitmap track unsupported");
 
     ui.horizontal(|ui| {
-        // Left: complete track list (no 32-track cap)
+        // Left: virtualized complete track list (no 32-track cap)
         ui.vertical(|ui| {
             ui.set_min_width(420.0);
             ScrollArea::vertical()
                 .id_salt("mkv_track_list")
                 .max_height(260.0)
-                .show(ui, |ui| {
-                    for row in state.picker.rows() {
-                        if !row_matches_filter(row, &filter_lower) {
-                            continue;
-                        }
+                .show_rows(ui, row_height, visible_count, |ui, range| {
+                    let rows = state.picker.rows();
+                    for vis_idx in range {
+                        let row_idx = if filter_active {
+                            state.cached_filter_indices[vis_idx]
+                        } else {
+                            vis_idx
+                        };
+                        let row = &rows[row_idx];
+                        let label = &state.cached_row_labels[row_idx];
                         ui.horizontal(|ui| {
                             let mut checked = row.selected;
                             let cb = ui
@@ -171,36 +334,21 @@ pub fn show_mkv_import_dialog(
                             if cb.changed() {
                                 toggle_track = Some(row.track_number);
                             }
-                            let flags = match (row.is_default, row.is_forced) {
-                                (true, true) => " [Default, Forced]",
-                                (true, false) => " [Default]",
-                                (false, true) => " [Forced]",
-                                (false, false) => "",
-                            };
-                            let count_str = row
-                                .event_count
-                                .map_or_else(String::new, |c| format!(" ({c} lines)"));
-                            let label = format!(
-                                "#{} {} | {} | {}{}{}",
-                                row.track_number,
-                                row.codec_id,
-                                row.language,
-                                row.name,
-                                flags,
-                                count_str
-                            );
                             let is_focused = state.focused_track == Some(row.track_number);
-                            if ui.selectable_label(is_focused, label).clicked() {
+                            let resp = ui.selectable_label(is_focused, label);
+                            if resp.clicked() {
                                 focus_track = Some(row.track_number);
                             }
+                            if resp.double_clicked() && row.selectable && !state.in_progress {
+                                double_click_import = Some(row.track_number);
+                            }
                             if !row.selectable {
-                                let reason =
-                                    row.unselectable_reason.as_deref().unwrap_or_else(|| {
-                                        catalog
-                                            .get("mkv-import-bitmap-disabled")
-                                            .unwrap_or("Bitmap track unsupported")
-                                    });
-                                ui.weak(format!("— {reason}"));
+                                let reason = row
+                                    .unselectable_reason
+                                    .as_deref()
+                                    .unwrap_or(bitmap_fallback);
+                                ui.weak("—");
+                                ui.weak(reason);
                             }
                         });
                     }
@@ -233,8 +381,15 @@ pub fn show_mkv_import_dialog(
 
     if let Some(tn) = toggle_track {
         state.picker.toggle_select(tn);
+        state.status_warning = None;
     }
-    if let Some(tn) = focus_track {
+    if let Some(tn) = double_click_import {
+        state.focused_track = Some(tn);
+        action = MkvImportAction::ImportSelected {
+            track_numbers: vec![tn],
+            mode: state.multi_mode,
+        };
+    } else if let Some(tn) = focus_track {
         state.focused_track = Some(tn);
         if action == MkvImportAction::None {
             action = MkvImportAction::RequestPreview(tn);
@@ -262,24 +417,22 @@ pub fn show_mkv_import_dialog(
     });
 
     if let Some(ref warn) = state.status_warning {
-        ui.colored_label(egui::Color32::from_rgb(230, 120, 40), warn);
+        ui.colored_label(ui.visuals().warn_fg_color, warn);
     }
 
     ui.horizontal(|ui| {
-        let selected = state.picker.selected_track_numbers();
-        if ui
+        let selected_count = state.picker.rows().iter().filter(|r| r.selected).count();
+        let ok_prefix = catalog.get("btn-ok").unwrap_or("OK");
+        let enabled = selected_count > 0 && !state.in_progress;
+        let ok_clicked = ui
             .add_enabled(
-                !selected.is_empty() && !state.in_progress,
-                egui::Button::new(format!(
-                    "{} ({})",
-                    catalog.get("btn-ok").unwrap_or("OK"),
-                    selected.len()
-                )),
+                enabled,
+                egui::Button::new(state.ok_button_text(ok_prefix, selected_count)),
             )
-            .clicked()
-        {
+            .clicked();
+        if ok_clicked {
             action = MkvImportAction::ImportSelected {
-                track_numbers: selected,
+                track_numbers: state.picker.selected_track_numbers(),
                 mode: state.multi_mode,
             };
         }
@@ -420,5 +573,42 @@ mod tests {
             });
             harness.run();
         }
+    }
+
+    #[test]
+    fn non_zero_event_error_does_not_prepend_zero_events_message() {
+        let mut state = MkvImportDialogState::default();
+        let cat = Catalog::for_locale(Locale::En);
+        let err = ImportError::UnsupportedImageTrack {
+            track: 65,
+            codec: "S_HDMV/PGS".to_owned(),
+        };
+        state.record_import_result(Err(&err), &cat);
+        let warn = state.status_warning.expect("warning");
+        assert!(warn.contains("S_HDMV/PGS"));
+        assert!(!warn.contains("0 subtitle events"));
+    }
+
+    #[test]
+    fn case_insensitive_filter_matches_language_name_and_codec() {
+        let row = TrackPickerRow {
+            display_index: 1,
+            track_number: 1,
+            codec_id: "S_TEXT/ASS".to_owned(),
+            codec: mkv_subs::SubtitleCodec::Ass,
+            language: "VIE".to_owned(),
+            name: "Vietnamese Signs".to_owned(),
+            is_default: true,
+            is_forced: false,
+            event_count: Some(10),
+            preview_lines: Vec::new(),
+            selectable: true,
+            unselectable_reason: None,
+            selected: true,
+        };
+        assert!(row_matches_filter(&row, "vie"));
+        assert!(row_matches_filter(&row, "signs"));
+        assert!(row_matches_filter(&row, "ass"));
+        assert!(!row_matches_filter(&row, "jpn"));
     }
 }

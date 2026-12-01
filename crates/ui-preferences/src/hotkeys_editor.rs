@@ -3,8 +3,10 @@
 //! modifier + key controls, and pre-save conflict detection.
 
 use commands::{CommandRegistry, HotkeyContext, KeyChord};
-use egui::{Color32, Event, Key, Modifiers, RichText, ScrollArea, Ui};
+use egui::{Event, Key, Modifiers, RichText, ScrollArea, Ui};
 use i18n_catalog::Catalog;
+use std::collections::HashMap;
+use std::fmt::Write as _;
 
 /// Contexts exposed in the Preferences Hotkey Editor dropdown.
 pub const EDITABLE_CONTEXTS: &[(HotkeyContext, &str)] = &[
@@ -18,12 +20,88 @@ pub const EDITABLE_CONTEXTS: &[(HotkeyContext, &str)] = &[
 
 /// Common key names for the manual hotkey chord builder.
 const KEY_CHOICES: &[&str] = &[
-    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S",
-    "T", "U", "V", "W", "X", "Y", "Z", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "F1",
-    "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "Space", "Return",
-    "Escape", "Tab", "Delete", "Insert", "Home", "End", "PageUp", "PageDown", "Left", "Right",
-    "Up", "Down",
+    "A",
+    "B",
+    "C",
+    "D",
+    "E",
+    "F",
+    "G",
+    "H",
+    "I",
+    "J",
+    "K",
+    "L",
+    "M",
+    "N",
+    "O",
+    "P",
+    "Q",
+    "R",
+    "S",
+    "T",
+    "U",
+    "V",
+    "W",
+    "X",
+    "Y",
+    "Z",
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "F1",
+    "F2",
+    "F3",
+    "F4",
+    "F5",
+    "F6",
+    "F7",
+    "F8",
+    "F9",
+    "F10",
+    "F11",
+    "F12",
+    "Space",
+    "Return",
+    "Escape",
+    "Tab",
+    "Backspace",
+    "Delete",
+    "Insert",
+    "Home",
+    "End",
+    "PageUp",
+    "PageDown",
+    "Left",
+    "Right",
+    "Up",
+    "Down",
+    "-",
+    "=",
+    "[",
+    "]",
+    ";",
+    "'",
+    ",",
+    ".",
+    "/",
+    "\\",
+    "`",
 ];
+
+#[derive(Debug, Clone)]
+struct CachedCommandRow {
+    id: &'static str,
+    label: String,
+    first_chord: Option<KeyChord>,
+}
 
 /// Interactive UI state for the Preferences Context Hotkey Editor.
 #[derive(Debug, Clone)]
@@ -38,6 +116,12 @@ pub struct HotkeyEditorState {
     /// When `true`, the next key press is captured into `(mod_ctrl, mod_alt, mod_shift, key_name)`.
     pub capturing: bool,
     pub status_message: Option<String>,
+    // Per-frame render cache (rebuilt only on context/filter/binding changes).
+    cache_valid: bool,
+    cache_context: HotkeyContext,
+    cache_filter: String,
+    cached_rows: Vec<CachedCommandRow>,
+    cached_conflict_count: usize,
 }
 
 impl Default for HotkeyEditorState {
@@ -51,11 +135,22 @@ impl Default for HotkeyEditorState {
             key_name: "K".to_owned(),
             capturing: false,
             status_message: None,
+            cache_valid: false,
+            cache_context: HotkeyContext::Default,
+            cache_filter: String::new(),
+            cached_rows: Vec::new(),
+            cached_conflict_count: 0,
         }
     }
 }
 
 impl HotkeyEditorState {
+    /// Invalidates the cached command/binding list so the next frame refreshes from
+    /// [`CommandRegistry`].
+    pub const fn invalidate_cache(&mut self) {
+        self.cache_valid = false;
+    }
+
     /// Builds a [`KeyChord`] from the current modifier checkboxes and key selection.
     #[must_use]
     pub fn build_chord(&self) -> Option<KeyChord> {
@@ -121,6 +216,7 @@ impl HotkeyEditorState {
             return false;
         };
         commands.bind(self.context, chord, cmd_id);
+        self.cache_valid = false;
         self.status_message = Some(format!(
             "Bound {} -> {} ({:?})",
             chord.display_en(),
@@ -129,6 +225,91 @@ impl HotkeyEditorState {
         ));
         true
     }
+
+    fn sync_cache(&mut self, filter: &str, commands: &CommandRegistry, catalog: &Catalog) {
+        if self.cache_valid && self.cache_context == self.context && self.cache_filter == filter {
+            return;
+        }
+        self.cache_context = self.context;
+        self.cache_filter.clear();
+        self.cache_filter.push_str(filter);
+        self.cached_conflict_count = commands.conflicts().len();
+
+        let bindings = commands.bindings_for_context(self.context);
+        let mut by_cmd: HashMap<&str, Vec<KeyChord>> = HashMap::with_capacity(bindings.len());
+        for (chord, id) in &bindings {
+            by_cmd.entry(id.as_str()).or_default().push(*chord);
+        }
+
+        let q = filter.to_ascii_lowercase();
+        self.cached_rows.clear();
+        for cmd in commands::COMMANDS {
+            if !q.is_empty() {
+                let id_match = contains_ascii_ci(cmd.id, &q);
+                let name_match = catalog
+                    .get(cmd.ftl_name)
+                    .is_some_and(|n| contains_ascii_ci(n, &q));
+                if !id_match && !name_match {
+                    continue;
+                }
+            }
+            let chords = by_cmd.get(cmd.id);
+            let first_chord = chords.and_then(|v| v.first().copied());
+            let mut label = String::with_capacity(cmd.id.len() + 20);
+            label.push_str(cmd.id);
+            label.push_str("  [");
+            if let Some(list) = chords {
+                for (idx, chord) in list.iter().enumerate() {
+                    if idx > 0 {
+                        label.push_str(", ");
+                    }
+                    let _ = write!(label, "{}", chord.display_en());
+                }
+            } else {
+                label.push_str("(unbound)");
+            }
+            label.push(']');
+            self.cached_rows.push(CachedCommandRow {
+                id: cmd.id,
+                label,
+                first_chord,
+            });
+        }
+        self.cache_valid = true;
+    }
+}
+
+#[inline]
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    let first = n[0];
+    let limit = h.len() - n.len();
+    let mut i = 0;
+    while i <= limit {
+        if h[i].to_ascii_lowercase() == first {
+            let mut matched = true;
+            let mut j = 1;
+            while j < n.len() {
+                if h[i + j].to_ascii_lowercase() != n[j] {
+                    matched = false;
+                    break;
+                }
+                j += 1;
+            }
+            if matched {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Maps an `egui::Key` to its canonical Aegisub key name string.
@@ -186,6 +367,7 @@ pub const fn egui_key_to_name(key: Key) -> Option<&'static str> {
         Key::Space => Some("Space"),
         Key::Enter => Some("Return"),
         Key::Tab => Some("Tab"),
+        Key::Backspace => Some("Backspace"),
         Key::Delete => Some("Delete"),
         Key::Insert => Some("Insert"),
         Key::Home => Some("Home"),
@@ -196,6 +378,17 @@ pub const fn egui_key_to_name(key: Key) -> Option<&'static str> {
         Key::ArrowRight => Some("Right"),
         Key::ArrowUp => Some("Up"),
         Key::ArrowDown => Some("Down"),
+        Key::Minus => Some("-"),
+        Key::Equals | Key::Plus => Some("="),
+        Key::OpenBracket => Some("["),
+        Key::CloseBracket => Some("]"),
+        Key::Semicolon => Some(";"),
+        Key::Quote => Some("'"),
+        Key::Comma => Some(","),
+        Key::Period => Some("."),
+        Key::Slash => Some("/"),
+        Key::Backslash => Some("\\"),
+        Key::Backtick => Some("`"),
         _ => None,
     }
 }
@@ -262,55 +455,43 @@ pub fn show_hotkeys_editor_page(
 
         if ui.button("Reset Defaults").clicked() {
             commands.reset_to_defaults();
+            editor.invalidate_cache();
             editor.status_message = Some("Restored default hotkeys.".to_owned());
         }
     });
 
-    let conflict_count = commands.conflicts().len();
-    if conflict_count > 0 {
+    editor.sync_cache(filter, commands, catalog);
+
+    let err_color = ui.visuals().error_fg_color;
+    if editor.cached_conflict_count > 0 {
         ui.colored_label(
-            Color32::from_rgb(220, 80, 60),
-            format!("Registered conflicts: {conflict_count}"),
+            err_color,
+            format!("Registered conflicts: {}", editor.cached_conflict_count),
         );
     }
 
     ui.separator();
 
-    // 2. Scrollable command + binding list for the selected context
-    let bindings = commands.bindings_for_context(editor.context);
-    let q = filter.to_ascii_lowercase();
+    // 2. Virtualized scrollable command + binding list for the selected context
     let mut unbind_chord: Option<KeyChord> = None;
+    let mut clicked_cmd: Option<&'static str> = None;
+    let row_height = ui
+        .spacing()
+        .interact_size
+        .y
+        .max(ui.text_style_height(&egui::TextStyle::Body) + 4.0);
 
     ScrollArea::vertical()
         .id_salt("prefs_hotkeys_list")
         .max_height(155.0)
-        .show(ui, |ui| {
-            for cmd in commands::COMMANDS {
-                if !q.is_empty() && !cmd.id.to_ascii_lowercase().contains(&q) {
-                    continue;
-                }
-                let bound_chords: Vec<KeyChord> = bindings
-                    .iter()
-                    .filter_map(|(chord, id)| if id == cmd.id { Some(*chord) } else { None })
-                    .collect();
-                let shortcut_str = if bound_chords.is_empty() {
-                    "(unbound)".to_owned()
-                } else {
-                    bound_chords
-                        .iter()
-                        .map(|c| c.display_en())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                };
-                let selected = editor.selected_command.as_deref() == Some(cmd.id);
+        .show_rows(ui, row_height, editor.cached_rows.len(), |ui, range| {
+            for row in &editor.cached_rows[range] {
+                let selected = editor.selected_command.as_deref() == Some(row.id);
                 ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(selected, format!("{}  [{}]", cmd.id, shortcut_str))
-                        .clicked()
-                    {
-                        editor.selected_command = Some(cmd.id.to_owned());
+                    if ui.selectable_label(selected, &row.label).clicked() {
+                        clicked_cmd = Some(row.id);
                     }
-                    if let Some(&first_chord) = bound_chords.first()
+                    if let Some(first_chord) = row.first_chord
                         && ui.small_button("Unbind").clicked()
                     {
                         unbind_chord = Some(first_chord);
@@ -319,8 +500,13 @@ pub fn show_hotkeys_editor_page(
             }
         });
 
+    if let Some(id) = clicked_cmd {
+        editor.selected_command = Some(id.to_owned());
+    }
+
     if let Some(chord) = unbind_chord {
         commands.unbind(editor.context, chord);
+        editor.invalidate_cache();
         editor.status_message = Some(format!(
             "Unbound {} in {:?}",
             chord.display_en(),
@@ -349,7 +535,7 @@ pub fn show_hotkeys_editor_page(
             };
             let btn = if editor.capturing {
                 egui::Button::new(RichText::new(cap_label).strong())
-                    .fill(Color32::from_rgb(56, 108, 176))
+                    .fill(ui.visuals().selection.bg_fill)
             } else {
                 egui::Button::new(cap_label)
             };
@@ -367,7 +553,9 @@ pub fn show_hotkeys_editor_page(
                 .width(84.0)
                 .show_ui(ui, |ui| {
                     for &k in KEY_CHOICES {
-                        ui.selectable_value(&mut editor.key_name, k.to_owned(), k);
+                        if ui.selectable_label(editor.key_name == k, k).clicked() {
+                            k.clone_into(&mut editor.key_name);
+                        }
                     }
                 });
             if ui.button("Bind / Update").clicked() {
@@ -381,7 +569,7 @@ pub fn show_hotkeys_editor_page(
                 .build_chord()
                 .map_or_else(String::new, KeyChord::display_en);
             ui.colored_label(
-                Color32::from_rgb(220, 80, 60),
+                err_color,
                 format!(
                     "Conflict: {chord_disp} is already bound to '{conflict_cmd}' in {}.",
                     context_label(editor.context)
@@ -393,4 +581,52 @@ pub fn show_hotkeys_editor_page(
             ui.small(msg);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use i18n_catalog::Locale;
+
+    #[test]
+    fn key_capture_handles_backspace_brackets_and_escape() {
+        let mut st = HotkeyEditorState {
+            capturing: true,
+            ..Default::default()
+        };
+        assert!(st.capture_key_event(Key::Backspace, Modifiers::NONE));
+        assert!(!st.capturing);
+        assert_eq!(st.key_name, "Backspace");
+
+        st.capturing = true;
+        assert!(st.capture_key_event(Key::OpenBracket, Modifiers::CTRL));
+        assert_eq!(st.key_name, "[");
+        assert!(st.mod_ctrl);
+
+        st.capturing = true;
+        assert!(st.capture_key_event(Key::Escape, Modifiers::NONE));
+        assert!(!st.capturing);
+        assert_eq!(st.key_name, "[");
+    }
+
+    #[test]
+    fn hotkey_cache_invalidates_on_bind_and_filter() {
+        let mut reg = CommandRegistry::new_default();
+        let cat = Catalog::for_locale(Locale::En);
+        let mut st = HotkeyEditorState::default();
+        st.sync_cache("", &reg, &cat);
+        let total = st.cached_rows.len();
+        assert!(total > 10);
+
+        st.sync_cache("subtitle/open", &reg, &cat);
+        assert!(st.cached_rows.len() < total);
+        assert!(st.cached_rows.iter().any(|r| r.id == "subtitle/open"));
+
+        st.selected_command = Some("subtitle/open".to_owned());
+        st.mod_ctrl = true;
+        st.mod_alt = true;
+        st.key_name = "F9".to_owned();
+        assert!(st.apply_binding(&mut reg));
+        assert!(!st.cache_valid);
+    }
 }

@@ -85,6 +85,19 @@ impl Default for StyleManagerState {
     }
 }
 
+fn is_safe_catalog_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains("..")
+        && !name.chars().any(|c| {
+            matches!(
+                c,
+                '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+            )
+        })
+}
+
 impl StyleManagerState {
     /// Creates an in-memory Styles Manager seeded with a `"Default"` catalog.
     #[must_use]
@@ -151,7 +164,7 @@ impl StyleManagerState {
 
     /// Returns a mutable reference to the currently active [`StyleCatalog`].
     pub fn active_catalog_mut(&mut self) -> Option<&mut StyleCatalog> {
-        let active = self.active_catalog.clone();
+        let active = self.active_catalog.as_str();
         self.catalogs.iter_mut().find(|c| c.name == active)
     }
 
@@ -194,10 +207,10 @@ impl StyleManagerState {
         true
     }
 
-    /// Creates a new catalog named `name` (if non-empty and not duplicate) and activates it.
+    /// Creates a new catalog named `name` (if valid, non-empty, and not duplicate) and activates it.
     pub fn create_catalog(&mut self, name: &str) -> bool {
         let clean = name.trim();
-        if clean.is_empty() || self.catalogs.iter().any(|c| c.name == clean) {
+        if !is_safe_catalog_name(clean) || self.catalogs.iter().any(|c| c.name == clean) {
             return false;
         }
         let cat = StyleCatalog::new(clean);
@@ -217,7 +230,9 @@ impl StyleManagerState {
         }
         let name = self.active_catalog.clone();
         self.catalogs.retain(|c| c.name != name);
-        if let Some(ref dir) = self.storage_dir {
+        if let Some(ref dir) = self.storage_dir
+            && is_safe_catalog_name(&name)
+        {
             let path = dir.join(format!("{name}.sty"));
             let _ = fs::remove_file(path);
         }
@@ -233,12 +248,14 @@ impl StyleManagerState {
         true
     }
 
-    /// Loads styles from an external `.ass` file on disk into `import_panel`.
+    /// Loads styles from an external `.ass` file on disk into `import_panel`, auto-detecting
+    /// non-UTF-8 encodings (Shift-JIS, Windows-1258, UTF-16, etc.).
     ///
     /// # Errors
     /// Returns an error message if `path` cannot be read.
     pub fn load_import_script_file(&mut self, path: &Path) -> Result<usize, String> {
-        let raw = fs::read_to_string(path).map_err(|e| format!("Cannot read file: {e}"))?;
+        let bytes = fs::read(path).map_err(|e| format!("Cannot read file: {e}"))?;
+        let (raw, _) = ass_core::decode_bytes(&bytes);
         let parsed = ass_core::parse_ass(&raw).value;
         let styles: Vec<AssStyle> = parsed.styles().cloned().collect();
         let count = styles.len();
@@ -292,7 +309,7 @@ pub fn move_script_style(script: &ScriptFile, from: usize, to: usize) -> Option<
     reordered.insert(to, item);
     let mut cmds = Vec::new();
     for (idx, (before, after)) in styles.into_iter().zip(reordered).enumerate() {
-        if before.name() != after.name() {
+        if before != after {
             cmds.push(EditCommand::ModifyStyle {
                 index: idx,
                 before: Box::new(before),
@@ -407,10 +424,12 @@ fn move_icon_button(ui: &mut Ui, icon: MoveIcon, enabled: bool, tooltip: &str) -
     resp.on_hover_text(tooltip).clicked() && enabled
 }
 
-fn build_style_usage_map(script: &ScriptFile) -> HashMap<String, usize> {
-    let mut map = HashMap::new();
+/// Counts dialogue/comment event references per style name borrowing directly from `script`
+/// (zero per-event heap allocations).
+fn build_style_usage_map(script: &ScriptFile) -> HashMap<&str, usize> {
+    let mut map: HashMap<&str, usize> = HashMap::new();
     for ev in script.events() {
-        *map.entry(ev.style().to_owned()).or_insert(0) += 1;
+        *map.entry(ev.style()).or_insert(0) += 1;
     }
     map
 }
@@ -441,6 +460,14 @@ const fn conflict_policy_label(policy: ConflictPolicy) -> &'static str {
     }
 }
 
+fn clamp_selection(sel: &mut Option<usize>, len: usize) {
+    if let Some(idx) = *sel
+        && idx >= len
+    {
+        *sel = if len == 0 { None } else { Some(len - 1) };
+    }
+}
+
 /// Renders the Styles Manager dialog into `ui`.
 #[allow(clippy::too_many_lines)]
 pub fn show_styles_manager(
@@ -454,21 +481,23 @@ pub fn show_styles_manager(
     // 1. Catalog selector & Conflict policy bar
     ui.horizontal_wrapped(|ui| {
         ui.label("Catalog:");
-        let catalog_names: Vec<String> = state.catalogs.iter().map(|c| c.name.clone()).collect();
+        let mut switched_catalog: Option<String> = None;
         egui::ComboBox::from_id_salt("hlouis_style_mgr_catalog")
             .selected_text(&state.active_catalog)
             .show_ui(ui, |ui| {
-                for name in &catalog_names {
-                    if ui
-                        .selectable_value(&mut state.active_catalog, name.clone(), name)
-                        .clicked()
-                    {
-                        state.selected_storage = state
-                            .active_catalog_ref()
-                            .and_then(|c| if c.styles.is_empty() { None } else { Some(0) });
+                for cat in &state.catalogs {
+                    let selected = state.active_catalog == cat.name;
+                    if ui.selectable_label(selected, &cat.name).clicked() && !selected {
+                        switched_catalog = Some(cat.name.clone());
                     }
                 }
             });
+        if let Some(new_active) = switched_catalog {
+            state.active_catalog = new_active;
+            state.selected_storage = state
+                .active_catalog_ref()
+                .and_then(|c| if c.styles.is_empty() { None } else { Some(0) });
+        }
 
         ui.add(
             egui::TextEdit::singleline(&mut state.new_catalog_name)
@@ -510,7 +539,7 @@ pub fn show_styles_manager(
     if let Some(pending) = state.pending_delete.clone() {
         ui.group(|ui| {
             ui.colored_label(
-                Color32::from_rgb(220, 140, 40),
+                ui.visuals().warn_fg_color,
                 format!(
                     "Style '{}' is used by {} dialogue line(s). Delete anyway?",
                     pending.style_name, pending.in_use_count
@@ -528,7 +557,10 @@ pub fn show_styles_manager(
                     }
                     state.pending_delete = None;
                 }
-                if ui.button("Cancel").clicked() {
+                if ui
+                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
+                    .clicked()
+                {
                     state.pending_delete = None;
                 }
             });
@@ -541,7 +573,10 @@ pub fn show_styles_manager(
         ui.group(|ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Import Styles from Script").strong());
-                if ui.button("Close").clicked() {
+                if ui
+                    .button(catalog.get("btn-close").unwrap_or("Close"))
+                    .clicked()
+                {
                     state.import_panel.open = false;
                 }
             });
@@ -601,38 +636,62 @@ pub fn show_styles_manager(
     }
 
     // 4. Two side-by-side panels: Storage (Catalog) vs Current Script
-    let script_styles: Vec<AssStyle> = script.styles().cloned().collect();
+    let script_styles: Vec<&AssStyle> = script.styles().collect();
     let usage = build_style_usage_map(script);
+    let storage_len = state.active_catalog_ref().map_or(0, |c| c.styles.len());
+    clamp_selection(&mut state.selected_storage, storage_len);
+    clamp_selection(&mut state.selected_script, script_styles.len());
 
     ui.columns(2, |cols| {
         // Left column: Storage
         cols[0].group(|ui| {
-            let count = state.active_catalog_ref().map_or(0, |c| c.styles.len());
-            ui.label(RichText::new(format!("Storage ({count})")).strong());
+            ui.label(RichText::new(format!("Storage ({storage_len})")).strong());
+            let mut clicked_storage: Option<usize> = None;
+            let mut double_clicked_storage: Option<usize> = None;
             ScrollArea::vertical()
                 .id_salt("hlouis_style_mgr_storage_scroll")
                 .max_height(210.0)
                 .show(ui, |ui| {
-                    let rows: Vec<(String, String, f64)> =
-                        state.active_catalog_ref().map_or_default(|c| {
-                            c.styles
-                                .iter()
-                                .map(|s| {
-                                    (s.name().to_owned(), s.fontname().to_owned(), s.fontsize())
-                                })
-                                .collect()
-                        });
-                    for (i, (name, font, size)) in rows.iter().enumerate() {
-                        let sel = state.selected_storage == Some(i);
-                        let label = format!("{name}  ({font} {size:.0}pt)");
-                        if ui.selectable_label(sel, label).clicked() {
-                            state.selected_storage = Some(i);
+                    if let Some(cat) = state.active_catalog_ref() {
+                        for (i, st) in cat.styles.iter().enumerate() {
+                            let sel = state.selected_storage == Some(i);
+                            let label = format!(
+                                "{}  ({} {:.0}pt)",
+                                st.name(),
+                                st.fontname(),
+                                st.fontsize()
+                            );
+                            let resp = ui.selectable_label(sel, label);
+                            if resp.clicked() {
+                                clicked_storage = Some(i);
+                            }
+                            if resp.double_clicked() {
+                                double_clicked_storage = Some(i);
+                            }
                         }
                     }
                 });
+            if let Some(i) = clicked_storage {
+                state.selected_storage = Some(i);
+            }
+            if let Some(i) = double_clicked_storage {
+                state.selected_storage = Some(i);
+                if let Some(cat) = state.active_catalog_ref()
+                    && let Some(st) = cat.styles.get(i).cloned()
+                {
+                    action = StyleManagerUiAction::OpenStorageStyleEditor {
+                        catalog_name: cat.name.clone(),
+                        index: i,
+                        style: st,
+                    };
+                }
+            }
 
+            let has_storage_sel = state.selected_storage.is_some_and(|i| i < storage_len);
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Copy to Script >>").clicked()
+                if ui
+                    .add_enabled(has_storage_sel, egui::Button::new("Copy to Script >>"))
+                    .clicked()
                     && let Some(i) = state.selected_storage
                     && let Some(st) = state
                         .active_catalog_ref()
@@ -653,7 +712,7 @@ pub fn show_styles_manager(
                         }
                     }
                 }
-                if ui.button("New").clicked()
+                if ui.button(catalog.get("btn-new").unwrap_or("New")).clicked()
                     && let Some(cat) = state.active_catalog_mut()
                 {
                     let new_name = next_unique_style_name(
@@ -673,7 +732,12 @@ pub fn show_styles_manager(
                         style: st,
                     };
                 }
-                if ui.button("Edit").clicked()
+                if ui
+                    .add_enabled(
+                        has_storage_sel,
+                        egui::Button::new(catalog.get("btn-edit").unwrap_or("Edit")),
+                    )
+                    .clicked()
                     && let Some(i) = state.selected_storage
                     && let Some(cat) = state.active_catalog_ref()
                     && let Some(st) = cat.styles.get(i).cloned()
@@ -684,7 +748,12 @@ pub fn show_styles_manager(
                         style: st,
                     };
                 }
-                if ui.button("Copy").clicked()
+                if ui
+                    .add_enabled(
+                        has_storage_sel,
+                        egui::Button::new(catalog.get("btn-copy").unwrap_or("Copy")),
+                    )
+                    .clicked()
                     && let Some(i) = state.selected_storage
                     && let Some(cat) = state.active_catalog_mut()
                     && let Some(src) = cat.styles.get(i).cloned()
@@ -698,7 +767,12 @@ pub fn show_styles_manager(
                     state.selected_storage = Some(cat.styles.len() - 1);
                     state.persist_active_catalog();
                 }
-                if ui.button("Delete").clicked()
+                if ui
+                    .add_enabled(
+                        has_storage_sel,
+                        egui::Button::new(catalog.get("btn-delete").unwrap_or("Delete")),
+                    )
+                    .clicked()
                     && let Some(i) = state.selected_storage
                     && let Some(cat) = state.active_catalog_mut()
                     && i < cat.styles.len()
@@ -716,9 +790,11 @@ pub fn show_styles_manager(
             // Compact reorder icon bar (Top / Up / Down / Bottom + Sort)
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
-                let storage_len = state.active_catalog_ref().map_or(0, |c| c.styles.len());
+                let storage_len_now = state.active_catalog_ref().map_or(0, |c| c.styles.len());
                 let can_up = state.selected_storage.is_some_and(|i| i > 0);
-                let can_down = state.selected_storage.is_some_and(|i| i + 1 < storage_len);
+                let can_down = state
+                    .selected_storage
+                    .is_some_and(|i| i + 1 < storage_len_now);
                 if move_icon_button(ui, MoveIcon::Top, can_up, "Move to Top")
                     && let Some(i) = state.selected_storage
                 {
@@ -736,9 +812,9 @@ pub fn show_styles_manager(
                 }
                 if move_icon_button(ui, MoveIcon::Bottom, can_down, "Move to Bottom")
                     && let Some(i) = state.selected_storage
-                    && storage_len > 0
+                    && storage_len_now > 0
                 {
-                    let _ = state.move_storage_style(i, storage_len - 1);
+                    let _ = state.move_storage_style(i, storage_len_now - 1);
                 }
                 ui.add_space(4.0);
                 if ui.button("Sort").clicked()
@@ -760,25 +836,40 @@ pub fn show_styles_manager(
                     for (i, st) in script_styles.iter().enumerate() {
                         let sel = state.selected_script == Some(i);
                         let used = usage.get(st.name()).copied().unwrap_or(0);
-                        let badge = if used == 0 {
-                            "unused".to_owned()
+                        let label = if used == 0 {
+                            format!(
+                                "{}  ({} {:.0}pt, unused)",
+                                st.name(),
+                                st.fontname(),
+                                st.fontsize()
+                            )
                         } else {
-                            format!("{used} lines")
+                            format!(
+                                "{}  ({} {:.0}pt, {used} lines)",
+                                st.name(),
+                                st.fontname(),
+                                st.fontsize()
+                            )
                         };
-                        let label = format!(
-                            "{}  ({} {:.0}pt, {badge})",
-                            st.name(),
-                            st.fontname(),
-                            st.fontsize()
-                        );
-                        if ui.selectable_label(sel, label).clicked() {
+                        let resp = ui.selectable_label(sel, label);
+                        if resp.clicked() {
                             state.selected_script = Some(i);
+                        }
+                        if resp.double_clicked() {
+                            state.selected_script = Some(i);
+                            action =
+                                StyleManagerUiAction::OpenScriptStyleEditor(st.name().to_owned());
                         }
                     }
                 });
 
+            let has_script_sel = state
+                .selected_script
+                .is_some_and(|i| i < script_styles.len());
             ui.horizontal_wrapped(|ui| {
-                if ui.button("<< Copy to Storage").clicked()
+                if ui
+                    .add_enabled(has_script_sel, egui::Button::new("<< Copy to Storage"))
+                    .clicked()
                     && let Some(i) = state.selected_script
                     && let Some(st) = script_styles.get(i)
                 {
@@ -795,11 +886,9 @@ pub fn show_styles_manager(
                         }
                     }
                 }
-                if ui.button("New").clicked() {
-                    let new_name = next_unique_style_name(
-                        "New Style",
-                        script_styles.iter().map(AssStyle::name),
-                    );
+                if ui.button(catalog.get("btn-new").unwrap_or("New")).clicked() {
+                    let new_name =
+                        next_unique_style_name("New Style", script_styles.iter().map(|s| s.name()));
                     let mut st = AssStyle::default();
                     st.set_name(new_name.clone());
                     let cmd = EditCommand::InsertStyle {
@@ -812,13 +901,23 @@ pub fn show_styles_manager(
                         command: cmd,
                     };
                 }
-                if ui.button("Edit").clicked()
+                if ui
+                    .add_enabled(
+                        has_script_sel,
+                        egui::Button::new(catalog.get("btn-edit").unwrap_or("Edit")),
+                    )
+                    .clicked()
                     && let Some(i) = state.selected_script
                     && let Some(st) = script_styles.get(i)
                 {
                     action = StyleManagerUiAction::OpenScriptStyleEditor(st.name().to_owned());
                 }
-                if ui.button("Copy").clicked()
+                if ui
+                    .add_enabled(
+                        has_script_sel,
+                        egui::Button::new(catalog.get("btn-copy").unwrap_or("Copy")),
+                    )
+                    .clicked()
                     && let Some(i) = state.selected_script
                     && let Some(st) = script_styles.get(i)
                 {
@@ -833,7 +932,12 @@ pub fn show_styles_manager(
                         Err(err) => state.status_message = Some(err.to_string()),
                     }
                 }
-                if ui.button("Delete").clicked()
+                if ui
+                    .add_enabled(
+                        has_script_sel,
+                        egui::Button::new(catalog.get("btn-delete").unwrap_or("Delete")),
+                    )
+                    .clicked()
                     && let Some(i) = state.selected_script
                     && let Some(st) = script_styles.get(i)
                 {
@@ -917,7 +1021,14 @@ pub fn show_styles_manager(
                     }
                 }
                 ui.add_space(4.0);
-                if ui.button("Import from Script...").clicked() {
+                if ui
+                    .button(
+                        catalog
+                            .get("dlg-styles-import-script")
+                            .unwrap_or("Import from Script..."),
+                    )
+                    .clicked()
+                {
                     if state.headless_import_fallback {
                         state.import_panel.open = !state.import_panel.open;
                     } else if let Some(path) = rfd::FileDialog::new()

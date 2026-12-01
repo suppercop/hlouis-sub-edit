@@ -1,4 +1,4 @@
-//! Full 8-page Aegisub-style Preferences dialog (`egui 0.37`) bound to [`settings::AppSettings`]
+//! Full 7-page Aegisub-style Preferences dialog (`egui 0.37`) bound to [`settings::AppSettings`]
 //! and [`aegisub_config`], featuring injectable `%APPDATA%\Aegisub\config.json` import and live
 //! theme / Eye Comfort preview.
 
@@ -9,13 +9,13 @@ pub mod hotkeys_editor;
 
 use aegisub_config::import_config_json;
 use commands::CommandRegistry;
-use egui::Ui;
-use i18n_catalog::Catalog;
+use egui::{Color32, Galley, TextStyle, Ui};
+use i18n_catalog::{Catalog, Locale};
 use settings::{AppSettings, HiddenTagMarker, ThemeMode};
 use std::fs;
 use std::path::{Path, PathBuf};
-use theme::{BaseTheme, ThemeSpec};
-use ui_theme::ThemeController;
+use std::sync::Arc;
+use ui_theme::{GalleyEpoch, ThemeController, resolve_theme_spec};
 
 /// Navigation pages matching Aegisub 3.5.1's Preferences tree (minus legacy Automation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +56,74 @@ impl PrefsPage {
     }
 }
 
+/// Cached text galleys for the Preferences shell & General page so steady-state frames avoid
+/// re-allocating `String` / `LayoutJob` for static labels and sidebar buttons.
+#[derive(Clone, Default)]
+struct ChromeGalleyCache {
+    epoch: GalleyEpoch,
+    generation: u64,
+    locale: Option<Locale>,
+    sidebar: Option<[Arc<Galley>; 7]>,
+    general_heading: Option<Arc<Galley>>,
+    undo_label: Option<Arc<Galley>>,
+    update_check: Option<Arc<Galley>>,
+    import_btn: Option<Arc<Galley>>,
+    ok_btn: Option<Arc<Galley>>,
+    cancel_btn: Option<Arc<Galley>>,
+}
+
+impl std::fmt::Debug for ChromeGalleyCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChromeGalleyCache")
+            .field("generation", &self.generation)
+            .field("locale", &self.locale)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ChromeGalleyCache {
+    fn sync(&mut self, ui: &Ui, catalog: &Catalog) {
+        let epoch_gen = self.epoch.sync(ui.ctx());
+        let loc = catalog.locale();
+        if self.generation == epoch_gen && self.locale == Some(loc) && self.sidebar.is_some() {
+            return;
+        }
+        let style = ui.style();
+        let body_font = TextStyle::Body.resolve(style);
+        let button_font = TextStyle::Button.resolve(style);
+        let heading_font = TextStyle::Heading.resolve(style);
+
+        ui.ctx().fonts_mut(|f| {
+            let mut layout = |text: &str, font: &egui::FontId| {
+                f.layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER)
+            };
+            self.sidebar = Some(PrefsPage::ALL.map(|p| {
+                let label = catalog.get(p.ftl_key()).unwrap_or(p.ftl_key());
+                layout(label, &button_font)
+            }));
+            self.general_heading = Some(layout(
+                catalog.get("prefs-page-general").unwrap_or("General"),
+                &heading_font,
+            ));
+            self.undo_label = Some(layout("Undo levels:", &body_font));
+            self.update_check = Some(layout("Opt-in update check", &body_font));
+            self.import_btn = Some(layout(
+                catalog
+                    .get("prefs-import-aegisub")
+                    .unwrap_or("Import my Aegisub settings..."),
+                &button_font,
+            ));
+            self.ok_btn = Some(layout(catalog.get("btn-ok").unwrap_or("OK"), &button_font));
+            self.cancel_btn = Some(layout(
+                catalog.get("btn-cancel").unwrap_or("Cancel"),
+                &button_font,
+            ));
+        });
+        self.generation = epoch_gen;
+        self.locale = Some(loc);
+    }
+}
+
 /// Persistent UI state for the Preferences dialog.
 #[derive(Debug, Clone)]
 pub struct PreferencesDialogState {
@@ -64,6 +132,7 @@ pub struct PreferencesDialogState {
     pub hotkey_filter: String,
     pub hotkey_editor: hotkeys_editor::HotkeyEditorState,
     pub import_status: Option<String>,
+    chrome_cache: ChromeGalleyCache,
 }
 
 impl Default for PreferencesDialogState {
@@ -74,6 +143,7 @@ impl Default for PreferencesDialogState {
             hotkey_filter: String::new(),
             hotkey_editor: hotkeys_editor::HotkeyEditorState::default(),
             import_status: None,
+            chrome_cache: ChromeGalleyCache::default(),
         }
     }
 }
@@ -121,8 +191,7 @@ pub enum PrefsDialogAction {
     Cancel,
 }
 
-/// Renders the full 8-page Preferences dialog into `ui`, applying live theme previews to `theme_ctl`.
-#[allow(clippy::too_many_lines)]
+/// Renders the full 7-page Preferences dialog into `ui`, applying live theme previews to `theme_ctl`.
 pub fn show_preferences_dialog(
     ui: &mut Ui,
     state: &mut PreferencesDialogState,
@@ -132,14 +201,19 @@ pub fn show_preferences_dialog(
     catalog: &Catalog,
 ) -> PrefsDialogAction {
     let mut action = PrefsDialogAction::None;
+    state.chrome_cache.sync(ui, catalog);
 
     ui.horizontal(|ui| {
         ui.vertical(|ui| {
             ui.set_min_width(150.0);
-            for page in PrefsPage::ALL {
-                let label = catalog.get(page.ftl_key()).unwrap_or(page.ftl_key());
-                if ui.selectable_label(state.active_page == page, label).clicked() {
-                    state.active_page = page;
+            if let Some(ref sidebar) = state.chrome_cache.sidebar {
+                for (page, galley) in PrefsPage::ALL.iter().copied().zip(sidebar.iter()) {
+                    if ui
+                        .selectable_label(state.active_page == page, Arc::clone(galley))
+                        .clicked()
+                    {
+                        state.active_page = page;
+                    }
                 }
             }
         });
@@ -149,201 +223,11 @@ pub fn show_preferences_dialog(
         ui.vertical(|ui| {
             ui.set_min_width(420.0);
             match state.active_page {
-                PrefsPage::General => {
-                    ui.heading(catalog.get("prefs-page-general").unwrap_or("General"));
-                    ui.horizontal(|ui| {
-                        ui.label("Undo levels:");
-                        ui.add(
-                            egui::DragValue::new(&mut settings.general.undo_levels)
-                                .range(10..=10_000),
-                        );
-                    });
-                    ui.checkbox(&mut settings.general.check_for_updates, "Opt-in update check");
-                    ui.separator();
-                    let btn_label = catalog
-                        .get("prefs-import-aegisub")
-                        .unwrap_or("Import my Aegisub settings...");
-                    if ui.button(btn_label).clicked() {
-                        match import_aegisub_settings_from_path(&state.aegisub_config_path, settings)
-                        {
-                            Ok(msg) => state.import_status = Some(msg),
-                            Err(err) => state.import_status = Some(err),
-                        }
-                    }
-                    if let Some(ref st) = state.import_status {
-                        ui.label(st);
-                    }
-                }
-                PrefsPage::Audio => {
-                    ui.heading(catalog.get("prefs-page-audio").unwrap_or("Audio"));
-                    ui.horizontal(|ui| {
-                        ui.label("Lead-in (ms):");
-                        ui.add(
-                            egui::DragValue::new(&mut settings.audio.lead_in_ms).range(0..=5_000),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Lead-out (ms):");
-                        ui.add(
-                            egui::DragValue::new(&mut settings.audio.lead_out_ms).range(0..=5_000),
-                        );
-                    });
-                    ui.checkbox(&mut settings.audio.spectrum, "Default to Spectrum mode");
-                    ui.checkbox(&mut settings.audio.medusa_hotkeys, "Enable Medusa numpad hotkeys");
-                    ui.checkbox(&mut settings.audio.auto_commit, "Auto-commit timing changes");
-                    ui.checkbox(
-                        &mut settings.audio.smart_timing,
-                        "Smart timing (snap new/untimed lines to speech)",
-                    );
-                    ui.separator();
-                    ui.checkbox(
-                        &mut settings.audio.auto_snap_keyframes,
-                        "Auto-snap to keyframes",
-                    );
-                    ui.checkbox(
-                        &mut settings.audio.snap_to_lines,
-                        "Auto-snap to neighbouring line boundaries",
-                    );
-                    ui.horizontal(|ui| {
-                        ui.label("Snap distance (px):");
-                        ui.add(
-                            egui::DragValue::new(&mut settings.audio.snap_distance_px)
-                                .range(1..=64),
-                        );
-                    });
-                }
-                PrefsPage::Video => {
-                    ui.heading(catalog.get("prefs-page-video").unwrap_or("Video"));
-                    ui.checkbox(&mut settings.video.detached_video, "Detached video window");
-                    ui.horizontal(|ui| {
-                        ui.label("Fast jump step (frames):");
-                        ui.add(
-                            egui::DragValue::new(&mut settings.video.fast_jump_step)
-                                .range(1..=1000),
-                        );
-                    });
-                    ui.checkbox(
-                        &mut settings.video.scene_detection,
-                        "Background scene detection (auto-detect keyframes)",
-                    );
-                    ui.horizontal(|ui| {
-                        ui.label("Video frame cache (MiB):");
-                        ui.add(
-                            egui::DragValue::new(&mut settings.video.frame_cache_max_mb)
-                                .range(32..=4096),
-                        );
-                    });
-                }
+                PrefsPage::General => show_general_page(ui, state, settings),
+                PrefsPage::Audio => show_audio_page(ui, settings, catalog),
+                PrefsPage::Video => show_video_page(ui, settings, catalog),
                 PrefsPage::InterfaceColours => {
-                    ui.heading(
-                        catalog
-                            .get("prefs-page-interface")
-                            .unwrap_or("Interface / Colours"),
-                    );
-                    let mut changed = false;
-                    ui.horizontal(|ui| {
-                        if ui
-                            .selectable_label(
-                                settings.appearance.theme_mode == ThemeMode::Light,
-                                "Light",
-                            )
-                            .clicked()
-                        {
-                            settings.appearance.theme_mode = ThemeMode::Light;
-                            changed = true;
-                        }
-                        if ui
-                            .selectable_label(
-                                settings.appearance.theme_mode == ThemeMode::Dark,
-                                "Dark",
-                            )
-                            .clicked()
-                        {
-                            settings.appearance.theme_mode = ThemeMode::Dark;
-                            changed = true;
-                        }
-                        if ui
-                            .selectable_label(
-                                settings.appearance.theme_mode == ThemeMode::EyeComfortDark,
-                                "Eye Comfort",
-                            )
-                            .clicked()
-                        {
-                            settings.appearance.theme_mode = ThemeMode::EyeComfortDark;
-                            changed = true;
-                        }
-                    });
-                    if ui
-                        .add(
-                            egui::Slider::new(
-                                &mut settings.appearance.eye_comfort_strength,
-                                0..=100,
-                            )
-                            .text("Eye Comfort strength")
-                            .suffix("%"),
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    if changed {
-                        let spec = match settings.appearance.theme_mode {
-                            ThemeMode::Light => ThemeSpec::Light,
-                            ThemeMode::Dark | ThemeMode::System => ThemeSpec::Dark,
-                            ThemeMode::EyeComfortLight => ThemeSpec::EyeComfort {
-                                base: BaseTheme::Light,
-                                strength: settings.appearance.eye_comfort_strength,
-                            },
-                            ThemeMode::EyeComfortDark => ThemeSpec::EyeComfort {
-                                base: BaseTheme::Dark,
-                                strength: settings.appearance.eye_comfort_strength,
-                            },
-                        };
-                        let _ = theme_ctl.set_spec(spec);
-                    }
-                    ui.checkbox(
-                        &mut settings.appearance.show_performance_overlay,
-                        "Show performance overlay in status bar",
-                    );
-                    ui.separator();
-                    ui.strong("Grid");
-                    ui.horizontal(|ui| {
-                        ui.label("Hidden tag marker:");
-                        let current_label = match settings.interface.hidden_tag_marker {
-                            HiddenTagMarker::AegisubCircle => "Aegisub circle",
-                            HiddenTagMarker::SmallDot => "Small dot",
-                            HiddenTagMarker::AegisubSun => "Aegisub sun",
-                            HiddenTagMarker::None => "None",
-                        };
-                        egui::ComboBox::from_id_salt("prefs_hidden_tag_marker")
-                            .selected_text(current_label)
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut settings.interface.hidden_tag_marker,
-                                    HiddenTagMarker::AegisubCircle,
-                                    "Aegisub circle",
-                                );
-                                ui.selectable_value(
-                                    &mut settings.interface.hidden_tag_marker,
-                                    HiddenTagMarker::SmallDot,
-                                    "Small dot",
-                                );
-                                ui.selectable_value(
-                                    &mut settings.interface.hidden_tag_marker,
-                                    HiddenTagMarker::AegisubSun,
-                                    "Aegisub sun",
-                                );
-                                ui.selectable_value(
-                                    &mut settings.interface.hidden_tag_marker,
-                                    HiddenTagMarker::None,
-                                    "None",
-                                );
-                            });
-                    });
-                    ui.checkbox(
-                        &mut settings.interface.hide_karaoke_only_markers,
-                        r"Hide markers for karaoke-only blocks ({\k \kf \ko \K} with nothing else)",
-                    );
+                    show_interface_page(ui, settings, theme_ctl, catalog);
                 }
                 PrefsPage::Hotkeys => {
                     hotkeys_editor::show_hotkeys_editor_page(
@@ -374,19 +258,209 @@ pub fn show_preferences_dialog(
 
     ui.separator();
     ui.horizontal(|ui| {
-        if ui.button(catalog.get("btn-ok").unwrap_or("OK")).clicked() {
+        if state
+            .chrome_cache
+            .ok_btn
+            .as_ref()
+            .is_some_and(|g| ui.button(Arc::clone(g)).clicked())
+        {
             settings.validate_and_clamp();
             action = PrefsDialogAction::ApplyAndClose;
         }
-        if ui
-            .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-            .clicked()
+        if state
+            .chrome_cache
+            .cancel_btn
+            .as_ref()
+            .is_some_and(|g| ui.button(Arc::clone(g)).clicked())
         {
             action = PrefsDialogAction::Cancel;
         }
     });
 
     action
+}
+
+fn show_general_page(ui: &mut Ui, state: &mut PreferencesDialogState, settings: &mut AppSettings) {
+    if let Some(ref heading) = state.chrome_cache.general_heading {
+        ui.label(Arc::clone(heading));
+    }
+    ui.horizontal(|ui| {
+        if let Some(ref lbl) = state.chrome_cache.undo_label {
+            ui.label(Arc::clone(lbl));
+        }
+        ui.add(egui::DragValue::new(&mut settings.general.undo_levels).range(10..=10_000));
+    });
+    if let Some(ref chk) = state.chrome_cache.update_check {
+        ui.checkbox(&mut settings.general.check_for_updates, Arc::clone(chk));
+    }
+    ui.separator();
+    let import_clicked = state
+        .chrome_cache
+        .import_btn
+        .as_ref()
+        .is_some_and(|g| ui.button(Arc::clone(g)).clicked());
+    if import_clicked {
+        match import_aegisub_settings_from_path(&state.aegisub_config_path, settings) {
+            Ok(msg) => state.import_status = Some(msg),
+            Err(err) => state.import_status = Some(err),
+        }
+    }
+    if let Some(ref st) = state.import_status {
+        ui.label(st);
+    }
+}
+
+fn show_audio_page(ui: &mut Ui, settings: &mut AppSettings, catalog: &Catalog) {
+    ui.heading(catalog.get("prefs-page-audio").unwrap_or("Audio"));
+    ui.horizontal(|ui| {
+        ui.label("Lead-in (ms):");
+        ui.add(egui::DragValue::new(&mut settings.audio.lead_in_ms).range(0..=5_000));
+    });
+    ui.horizontal(|ui| {
+        ui.label("Lead-out (ms):");
+        ui.add(egui::DragValue::new(&mut settings.audio.lead_out_ms).range(0..=5_000));
+    });
+    ui.checkbox(&mut settings.audio.spectrum, "Default to Spectrum mode");
+    ui.checkbox(
+        &mut settings.audio.medusa_hotkeys,
+        "Enable Medusa numpad hotkeys",
+    );
+    ui.checkbox(
+        &mut settings.audio.auto_commit,
+        "Auto-commit timing changes",
+    );
+    ui.checkbox(
+        &mut settings.audio.smart_timing,
+        "Smart timing (snap new/untimed lines to speech)",
+    );
+    ui.separator();
+    ui.checkbox(
+        &mut settings.audio.auto_snap_keyframes,
+        "Auto-snap to keyframes",
+    );
+    ui.checkbox(
+        &mut settings.audio.snap_to_lines,
+        "Auto-snap to neighbouring line boundaries",
+    );
+    ui.horizontal(|ui| {
+        ui.label("Snap distance (px):");
+        ui.add(egui::DragValue::new(&mut settings.audio.snap_distance_px).range(1..=64));
+    });
+}
+
+fn show_video_page(ui: &mut Ui, settings: &mut AppSettings, catalog: &Catalog) {
+    ui.heading(catalog.get("prefs-page-video").unwrap_or("Video"));
+    ui.checkbox(&mut settings.video.detached_video, "Detached video window");
+    ui.horizontal(|ui| {
+        ui.label("Fast jump step (frames):");
+        ui.add(egui::DragValue::new(&mut settings.video.fast_jump_step).range(1..=1000));
+    });
+    ui.checkbox(
+        &mut settings.video.scene_detection,
+        "Background scene detection (auto-detect keyframes)",
+    );
+    ui.horizontal(|ui| {
+        ui.label("Video frame cache (MiB):");
+        ui.add(egui::DragValue::new(&mut settings.video.frame_cache_max_mb).range(32..=4096));
+    });
+}
+
+fn show_interface_page(
+    ui: &mut Ui,
+    settings: &mut AppSettings,
+    theme_ctl: &mut ThemeController,
+    catalog: &Catalog,
+) {
+    ui.heading(
+        catalog
+            .get("prefs-page-interface")
+            .unwrap_or("Interface / Colours"),
+    );
+    let mut changed = false;
+    ui.horizontal_wrapped(|ui| {
+        for (mode, label) in [
+            (ThemeMode::System, "System"),
+            (ThemeMode::Light, "Light"),
+            (ThemeMode::Dark, "Dark"),
+            (ThemeMode::EyeComfortLight, "Eye Comfort (Light)"),
+            (ThemeMode::EyeComfortDark, "Eye Comfort (Dark)"),
+        ] {
+            if ui
+                .selectable_label(settings.appearance.theme_mode == mode, label)
+                .clicked()
+            {
+                settings.appearance.theme_mode = mode;
+                changed = true;
+            }
+        }
+    });
+    if ui
+        .add(
+            egui::Slider::new(&mut settings.appearance.eye_comfort_strength, 0..=100)
+                .text("Eye Comfort strength")
+                .suffix("%"),
+        )
+        .changed()
+    {
+        changed = true;
+    }
+    if ui
+        .checkbox(
+            &mut settings.appearance.eye_comfort_schedule_enabled,
+            "Schedule Eye Comfort automatically",
+        )
+        .changed()
+    {
+        changed = true;
+    }
+    if changed {
+        let system_is_dark = ui.visuals().dark_mode;
+        let spec = resolve_theme_spec(&settings.appearance, system_is_dark, 0);
+        let _ = theme_ctl.set_spec(spec);
+    }
+    ui.checkbox(
+        &mut settings.appearance.show_performance_overlay,
+        "Show performance overlay in status bar",
+    );
+    ui.separator();
+    ui.strong("Grid");
+    ui.horizontal(|ui| {
+        ui.label("Hidden tag marker:");
+        let current_label = match settings.interface.hidden_tag_marker {
+            HiddenTagMarker::AegisubCircle => "Aegisub circle",
+            HiddenTagMarker::SmallDot => "Small dot",
+            HiddenTagMarker::AegisubSun => "Aegisub sun",
+            HiddenTagMarker::None => "None",
+        };
+        egui::ComboBox::from_id_salt("prefs_hidden_tag_marker")
+            .selected_text(current_label)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(
+                    &mut settings.interface.hidden_tag_marker,
+                    HiddenTagMarker::AegisubCircle,
+                    "Aegisub circle",
+                );
+                ui.selectable_value(
+                    &mut settings.interface.hidden_tag_marker,
+                    HiddenTagMarker::SmallDot,
+                    "Small dot",
+                );
+                ui.selectable_value(
+                    &mut settings.interface.hidden_tag_marker,
+                    HiddenTagMarker::AegisubSun,
+                    "Aegisub sun",
+                );
+                ui.selectable_value(
+                    &mut settings.interface.hidden_tag_marker,
+                    HiddenTagMarker::None,
+                    "None",
+                );
+            });
+    });
+    ui.checkbox(
+        &mut settings.interface.hide_karaoke_only_markers,
+        r"Hide markers for karaoke-only blocks ({\k \kf \ko \K} with nothing else)",
+    );
 }
 
 /// Language choices of the Spelling page: persisted code and label.
@@ -408,8 +482,7 @@ fn code_combo(ui: &mut Ui, id: &str, value: &mut String, choices: &[(&str, &str)
     let selected = choices
         .iter()
         .find(|(code, _)| code.eq_ignore_ascii_case(value))
-        .map_or(value.as_str(), |(_, label)| *label)
-        .to_owned();
+        .map_or(value.as_str(), |(_, label)| *label);
     egui::ComboBox::from_id_salt(id)
         .selected_text(selected)
         .width(300.0)
@@ -464,11 +537,11 @@ fn show_spelling_page(ui: &mut Ui, settings: &mut AppSettings, catalog: &Catalog
 mod tests {
     use super::*;
     use egui_kittest::Harness;
-    use i18n_catalog::Locale;
+    use theme::ThemeSpec;
     use ui_theme::FontConfig;
 
     #[test]
-    fn import_aegisub_config_and_render_all_8_pages() {
+    fn import_aegisub_config_and_render_all_7_pages() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg_path = dir.path().join("config.json");
         fs::write(
@@ -509,6 +582,40 @@ mod tests {
                 );
             });
             harness.run();
+        }
+    }
+
+    #[test]
+    fn chrome_galley_cache_has_zero_stale_galleys_after_ppp_change() {
+        let mut state = PreferencesDialogState::default();
+        let mut settings = AppSettings::default();
+        let mut theme_ctl = ThemeController::new(ThemeSpec::Dark, FontConfig::default());
+        let mut commands = CommandRegistry::new_default();
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(&FontConfig::default()));
+
+        for ppp in [1.0_f32, 2.0_f32] {
+            ctx.set_pixels_per_point(ppp);
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(720.0, 520.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let _ = show_preferences_dialog(
+                    ui,
+                    &mut state,
+                    &mut settings,
+                    &mut theme_ctl,
+                    &mut commands,
+                    &cat,
+                );
+            });
+            assert_eq!(ui_theme::galley_check::count_stale(&ctx, &out.shapes), 0);
+            out.textures_delta.clear();
         }
     }
 }

@@ -18,9 +18,15 @@ keyframes = { path = "../keyframes" }
 rfd = { workspace = true }
 script-props = { path = "../script-props" }
 styles-catalog = { path = "../styles-catalog" }
+frame-tools = { path = "../frame-tools" }
 
 [dev-dependencies]
 egui_kittest = "0.37.0"
 tempfile = "3"
 theme = { path = "../theme" }
 ui-theme = { path = "../ui-theme" }
+criterion.workspace = true
+
+[[bench]]
+name = "ui_dialogs_extra"
+harness = false

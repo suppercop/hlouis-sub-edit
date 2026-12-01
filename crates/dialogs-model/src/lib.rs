@@ -61,6 +61,8 @@ pub enum ValidationError {
     EmptyEqProfileName,
     #[error("equalizer profile not found")]
     EqProfileNotFound,
+    #[error("equalizer profile name already exists")]
+    DuplicateEqProfileName,
 }
 
 /// Serialization error for persisting remembered dialog values.

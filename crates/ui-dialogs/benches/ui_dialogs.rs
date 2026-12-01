@@ -31,6 +31,30 @@ fn bench_ui_dialogs(c: &mut Criterion) {
             black_box(out.shapes.len());
         });
     });
+
+    let mut eq_host = DialogHostState::new();
+    eq_host.open = Some(ActiveDialog::AudioEqualizer);
+    eq_host.models.audio_eq.set_enabled(true);
+    let mut eq_settings = AppSettings::default();
+    c.bench_function("ui_dialogs_audio_eq_frame", |b| {
+        b.iter(|| {
+            let out = ctx.run_ui(raw.clone(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let act = show_active_dialog(
+                        ui,
+                        &mut eq_host,
+                        &mut eq_settings,
+                        &cmds,
+                        None,
+                        &pal,
+                        &cat,
+                    );
+                    let _ = black_box(act);
+                });
+            });
+            black_box(out.shapes.len());
+        });
+    });
 }
 
 criterion_group!(benches, bench_ui_dialogs);

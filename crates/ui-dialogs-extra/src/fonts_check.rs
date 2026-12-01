@@ -2,7 +2,7 @@
 //! wired through the [`FontAvailability`] trait (adapted directly to `app_core::media::FontProvider`).
 
 use ass_core::ScriptFile;
-use egui::{Color32, RichText, ScrollArea, Ui};
+use egui::{RichText, ScrollArea, Ui};
 use fonts::{FontCheckReport, FontProvider as CoreFontProvider, FontSpec, check_fonts};
 use i18n_catalog::Catalog;
 use std::collections::BTreeSet;
@@ -66,7 +66,14 @@ pub fn show_fonts_check(
     }
 
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Check for Missing Fonts").strong());
+        ui.label(
+            RichText::new(
+                catalog
+                    .get("dlg-fonts-check-only")
+                    .unwrap_or("Check for Missing Fonts"),
+            )
+            .strong(),
+        );
         if let Some(prov) = provider
             && ui.button("Re-check").clicked()
         {
@@ -80,12 +87,17 @@ pub fn show_fonts_check(
         let missing = report.missing_fonts.len();
         if missing == 0 {
             ui.colored_label(
-                Color32::from_rgb(48, 160, 88),
-                format!("All {total} font(s) used by active dialogue lines are installed."),
+                ui.visuals().selection.stroke.color,
+                format!(
+                    "{} ({total} font(s) checked)",
+                    catalog
+                        .get("dlg-fonts-all-ok")
+                        .unwrap_or("All required fonts are installed.")
+                ),
             );
         } else {
             ui.colored_label(
-                Color32::from_rgb(220, 96, 60),
+                ui.visuals().error_fg_color,
                 format!("Missing {missing} of {total} used font(s):"),
             );
             ScrollArea::vertical()

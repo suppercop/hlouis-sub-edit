@@ -74,8 +74,16 @@ pub fn show_paste_over(
     });
 
     ui.separator();
+    let can_apply =
+        clipboard_line_count > 0 && selected_line_count > 0 && state.mask != PasteOverMask::none();
     ui.horizontal(|ui| {
-        if ui.button(catalog.get("btn-ok").unwrap_or("OK")).clicked() {
+        if ui
+            .add_enabled(
+                can_apply,
+                egui::Button::new(catalog.get("btn-ok").unwrap_or("OK")),
+            )
+            .clicked()
+        {
             action = PasteOverAction::Apply(state.mask);
         }
         if ui

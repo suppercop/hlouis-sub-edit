@@ -5,6 +5,7 @@ use crate::preview::{PreviewBackdrop, StylePreviewCache, StylePreviewTarget};
 use ass_core::{AssStyle, EditCommand, ScriptFile};
 use egui::{Color32, RichText, ScrollArea, Stroke, Ui, Vec2};
 use i18n_catalog::Catalog;
+use std::borrow::Cow;
 use style_editor::{AssColor, BorderStyle, StyleDraft, apply_style_edit};
 use theme::Palette;
 use ui_theme::rgba;
@@ -27,6 +28,12 @@ pub const ENCODING_PRESETS: &[(i32, &str)] = &[
     (204, "204 - Russian (Cyrillic)"),
     (222, "222 - Thai"),
     (238, "238 - East European"),
+];
+
+const ALIGNMENT_GRID: [[(u8, &str); 3]; 3] = [
+    [(7, "7"), (8, "8"), (9, "9")],
+    [(4, "4"), (5, "5"), (6, "6")],
+    [(1, "1"), (2, "2"), (3, "3")],
 ];
 
 /// Whether the Style Editor is editing a style in the active script or in a storage catalog.
@@ -195,6 +202,23 @@ impl StyleEditorState {
     }
 }
 
+/// Formats `AssColor` as `&HAABBGGRR` into a 10-byte stack buffer (zero heap allocations).
+#[inline]
+fn format_ass_color_stack(col: AssColor, buf: &mut [u8; 10]) -> &str {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    buf[0] = b'&';
+    buf[1] = b'H';
+    buf[2] = HEX[usize::from(col.alpha >> 4)];
+    buf[3] = HEX[usize::from(col.alpha & 0x0F)];
+    buf[4] = HEX[usize::from(col.b >> 4)];
+    buf[5] = HEX[usize::from(col.b & 0x0F)];
+    buf[6] = HEX[usize::from(col.g >> 4)];
+    buf[7] = HEX[usize::from(col.g & 0x0F)];
+    buf[8] = HEX[usize::from(col.r >> 4)];
+    buf[9] = HEX[usize::from(col.r & 0x0F)];
+    std::str::from_utf8(buf).unwrap_or("&H00000000")
+}
+
 fn ass_color_row(ui: &mut Ui, label: &str, col: &mut AssColor, border: Color32) {
     ui.horizontal(|ui| {
         ui.label(label);
@@ -215,17 +239,18 @@ fn ass_color_row(ui: &mut Ui, label: &str, col: &mut AssColor, border: Color32) 
         ui.painter().rect_filled(r, 2.0, swatch);
         ui.painter()
             .rect_stroke(r, 2.0, Stroke::new(0.5, border), egui::StrokeKind::Inside);
-        ui.monospace(col.to_ass_string());
+        let mut hex_buf = [0u8; 10];
+        ui.monospace(format_ass_color_stack(*col, &mut hex_buf));
     });
 }
 
-fn encoding_label(code: i32) -> String {
+fn encoding_label(code: i32) -> Cow<'static, str> {
     for &(c, label) in ENCODING_PRESETS {
         if c == code {
-            return label.to_owned();
+            return Cow::Borrowed(label);
         }
     }
-    format!("{code} - Custom")
+    Cow::Owned(format!("{code} - Custom"))
 }
 
 /// Renders the full Style Editor dialog contents into `ui`.
@@ -241,6 +266,7 @@ pub fn show_style_editor(
 ) -> StyleEditorAction {
     let mut action = StyleEditorAction::None;
     let border = rgba(palette.border);
+    let error_color = rgba(palette.error);
 
     ScrollArea::vertical()
         .id_salt("hlouis_style_editor_scroll")
@@ -268,7 +294,7 @@ pub fn show_style_editor(
             }
 
             if let Some(ref err) = state.error_message {
-                ui.colored_label(Color32::from_rgb(220, 68, 68), err);
+                ui.colored_label(error_color, err);
             }
 
             // 2. Font family, size, style flags
@@ -320,10 +346,10 @@ pub fn show_style_editor(
 
                 cols[1].group(|ui| {
                     ui.label(RichText::new("Alignment (\\an)").strong());
-                    for row in [[7u8, 8, 9], [4, 5, 6], [1, 2, 3]] {
+                    for row in ALIGNMENT_GRID {
                         ui.horizontal(|ui| {
-                            for an in row {
-                                ui.radio_value(&mut state.draft.alignment, an, format!("{an}"));
+                            for (an, label) in row {
+                                ui.radio_value(&mut state.draft.alignment, an, label);
                             }
                         });
                     }
@@ -408,8 +434,9 @@ pub fn show_style_editor(
                 });
                 ui.horizontal(|ui| {
                     ui.label("Encoding:");
+                    let enc_label = encoding_label(state.draft.encoding);
                     egui::ComboBox::from_id_salt("style_ed_encoding_combo")
-                        .selected_text(encoding_label(state.draft.encoding))
+                        .selected_text(enc_label.as_ref())
                         .width(220.0)
                         .show_ui(ui, |ui| {
                             for &(code, label) in ENCODING_PRESETS {
@@ -485,7 +512,10 @@ pub fn show_style_editor(
         if ui.button(catalog.get("btn-ok").unwrap_or("OK")).clicked() {
             action = state.build_commit_action(script, true);
         }
-        if ui.button("Apply").clicked() {
+        if ui
+            .button(catalog.get("btn-apply").unwrap_or("Apply"))
+            .clicked()
+        {
             action = state.build_commit_action(script, false);
         }
         if ui

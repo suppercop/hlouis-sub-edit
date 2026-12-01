@@ -17,7 +17,7 @@ use egui::{
 };
 use settings::{AppearancePrefs, ThemeMode};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use theme::{BaseTheme, Palette, Rgba8, ThemeSpec, eye_comfort_active};
 
 /// Maximum animation duration (seconds) allowed across the UI (`<= 150 ms`).
@@ -119,18 +119,20 @@ fn insert_first_available_font(
     defs: &mut FontDefinitions,
     name: &str,
     paths: &[PathBuf],
-    family: &FontFamily,
+    families: &[FontFamily],
     front: bool,
 ) {
     for p in paths {
         if let Ok(bytes) = std::fs::read(p) {
             defs.font_data
                 .insert(name.to_owned(), Arc::new(FontData::from_owned(bytes)));
-            if let Some(list) = defs.families.get_mut(family) {
-                if front {
-                    list.insert(0, name.to_owned());
-                } else {
-                    list.push(name.to_owned());
+            for family in families {
+                if let Some(list) = defs.families.get_mut(family) {
+                    if front {
+                        list.insert(0, name.to_owned());
+                    } else {
+                        list.push(name.to_owned());
+                    }
                 }
             }
             break;
@@ -139,7 +141,8 @@ fn insert_first_available_font(
 }
 
 /// Builds [`FontDefinitions`] with the bundled Noto Sans UI font (full precomposed and combining
-/// Vietnamese coverage), optional monospace edit-box font, and CJK fallback chain.
+/// Vietnamese coverage), optional proportional/monospace system fonts, and a shared CJK fallback
+/// chain (read once from disk and shared between proportional and monospace families).
 #[must_use]
 pub fn build_font_definitions(cfg: &FontConfig) -> FontDefinitions {
     let mut defs = FontDefinitions::default();
@@ -156,9 +159,16 @@ pub fn build_font_definitions(cfg: &FontConfig) -> FontDefinitions {
 
     insert_first_available_font(
         &mut defs,
+        "hlouis_ui_fallback",
+        &cfg.proportional_paths,
+        &[FontFamily::Proportional],
+        false,
+    );
+    insert_first_available_font(
+        &mut defs,
         "hlouis_mono",
         &cfg.monospace_paths,
-        &FontFamily::Monospace,
+        &[FontFamily::Monospace],
         true,
     );
     if let Some(list) = defs.families.get_mut(&FontFamily::Monospace) {
@@ -166,16 +176,9 @@ pub fn build_font_definitions(cfg: &FontConfig) -> FontDefinitions {
     }
     insert_first_available_font(
         &mut defs,
-        "hlouis_cjk_vi_p",
+        "hlouis_cjk_vi",
         &cfg.fallback_paths,
-        &FontFamily::Proportional,
-        false,
-    );
-    insert_first_available_font(
-        &mut defs,
-        "hlouis_cjk_vi_m",
-        &cfg.fallback_paths,
-        &FontFamily::Monospace,
+        &[FontFamily::Proportional, FontFamily::Monospace],
         false,
     );
     defs
@@ -237,14 +240,90 @@ pub const fn resolve_theme_spec(
 #[inline]
 #[must_use]
 pub const fn is_dark_spec(spec: ThemeSpec) -> bool {
-    matches!(
-        spec,
-        ThemeSpec::Dark
-            | ThemeSpec::EyeComfort {
-                base: BaseTheme::Dark,
-                ..
-            }
-    )
+    spec.is_dark()
+}
+
+#[inline]
+fn apply_palette_to_visuals(v: &mut Visuals, pal: &Palette) {
+    let border_stroke = Stroke::new(1.0, rgba(pal.border));
+    let focus_stroke = Stroke::new(1.0, rgba(pal.focus_ring));
+    let text_primary_stroke = Stroke::new(1.0, rgba(pal.text_primary));
+    let selection_text_stroke = Stroke::new(1.0, rgba(pal.selection_text));
+    let rounding = CornerRadius::same(2);
+
+    let panel_bg = rgba(pal.panel_bg);
+    let toolbar_bg = rgba(pal.toolbar_bg);
+    let hover = rgba(pal.hover);
+    let selection_bg = rgba(pal.selection_bg);
+    let menu_bg = rgba(pal.menu_bg);
+
+    v.panel_fill = panel_bg;
+    v.window_fill = rgba(pal.dialog_bg);
+    v.faint_bg_color = rgba(pal.grid_zebra_bg);
+    v.extreme_bg_color = rgba(pal.grid_bg);
+    v.code_bg_color = panel_bg;
+    v.hyperlink_color = rgba(pal.focus_ring);
+    v.window_stroke = border_stroke;
+    v.window_corner_radius = CornerRadius::same(3);
+    v.menu_corner_radius = rounding;
+    v.warn_fg_color = rgba(pal.warning);
+    v.error_fg_color = rgba(pal.error);
+    v.override_text_color = Some(rgba(pal.text_primary));
+
+    v.selection = Selection {
+        bg_fill: selection_bg,
+        stroke: selection_text_stroke,
+    };
+
+    v.text_cursor = TextCursorStyle {
+        stroke: Stroke::new(1.5, rgba(pal.focus_ring)),
+        preview: false,
+        blink: false, // Caret blink OFF by default per UI spec
+        ..v.text_cursor
+    };
+
+    v.widgets = Widgets {
+        noninteractive: WidgetVisuals {
+            bg_fill: panel_bg,
+            weak_bg_fill: toolbar_bg,
+            bg_stroke: border_stroke,
+            corner_radius: rounding,
+            fg_stroke: text_primary_stroke,
+            expansion: 0.0,
+        },
+        inactive: WidgetVisuals {
+            bg_fill: toolbar_bg,
+            weak_bg_fill: toolbar_bg,
+            bg_stroke: border_stroke,
+            corner_radius: rounding,
+            fg_stroke: text_primary_stroke,
+            expansion: 0.0,
+        },
+        hovered: WidgetVisuals {
+            bg_fill: hover,
+            weak_bg_fill: hover,
+            bg_stroke: focus_stroke,
+            corner_radius: rounding,
+            fg_stroke: text_primary_stroke,
+            expansion: 0.0,
+        },
+        active: WidgetVisuals {
+            bg_fill: selection_bg,
+            weak_bg_fill: selection_bg,
+            bg_stroke: focus_stroke,
+            corner_radius: rounding,
+            fg_stroke: selection_text_stroke,
+            expansion: 0.0,
+        },
+        open: WidgetVisuals {
+            bg_fill: menu_bg,
+            weak_bg_fill: menu_bg,
+            bg_stroke: focus_stroke,
+            corner_radius: rounding,
+            fg_stroke: text_primary_stroke,
+            expansion: 0.0,
+        },
+    };
 }
 
 /// Maps a [`theme::Palette`] into [`egui::Visuals`] with Aegisub 3.2.2 compact widget geometry,
@@ -256,91 +335,17 @@ pub fn build_visuals(pal: &Palette, dark: bool) -> Visuals {
     } else {
         Visuals::light()
     };
-
-    let border_stroke = Stroke::new(1.0, rgba(pal.border));
-    let focus_stroke = Stroke::new(1.0, rgba(pal.focus_ring));
-    let rounding = CornerRadius::same(2);
-
-    v.panel_fill = rgba(pal.panel_bg);
-    v.window_fill = rgba(pal.dialog_bg);
-    v.faint_bg_color = rgba(pal.grid_zebra_bg);
-    v.extreme_bg_color = rgba(pal.grid_bg);
-    v.code_bg_color = rgba(pal.panel_bg);
-    v.window_stroke = border_stroke;
-    v.window_corner_radius = CornerRadius::same(3);
-    v.menu_corner_radius = CornerRadius::same(2);
-    v.warn_fg_color = rgba(pal.warning);
-    v.error_fg_color = rgba(pal.error);
-    v.override_text_color = Some(rgba(pal.text_primary));
-
-    v.selection = Selection {
-        bg_fill: rgba(pal.selection_bg),
-        stroke: Stroke::new(1.0, rgba(pal.selection_text)),
-    };
-
-    v.text_cursor = TextCursorStyle {
-        stroke: Stroke::new(1.5, rgba(pal.focus_ring)),
-        preview: false,
-        blink: false, // Caret blink OFF by default per UI spec
-        ..Default::default()
-    };
-
-    let noninteractive = WidgetVisuals {
-        bg_fill: rgba(pal.panel_bg),
-        weak_bg_fill: rgba(pal.toolbar_bg),
-        bg_stroke: border_stroke,
-        corner_radius: rounding,
-        fg_stroke: Stroke::new(1.0, rgba(pal.text_primary)),
-        expansion: 0.0,
-    };
-    let inactive = WidgetVisuals {
-        bg_fill: rgba(pal.toolbar_bg),
-        weak_bg_fill: rgba(pal.toolbar_bg),
-        bg_stroke: border_stroke,
-        corner_radius: rounding,
-        fg_stroke: Stroke::new(1.0, rgba(pal.text_primary)),
-        expansion: 0.0,
-    };
-    let hovered = WidgetVisuals {
-        bg_fill: rgba(pal.hover),
-        weak_bg_fill: rgba(pal.hover),
-        bg_stroke: focus_stroke,
-        corner_radius: rounding,
-        fg_stroke: Stroke::new(1.0, rgba(pal.text_primary)),
-        expansion: 0.0,
-    };
-    let active = WidgetVisuals {
-        bg_fill: rgba(pal.selection_bg),
-        weak_bg_fill: rgba(pal.selection_bg),
-        bg_stroke: focus_stroke,
-        corner_radius: rounding,
-        fg_stroke: Stroke::new(1.0, rgba(pal.selection_text)),
-        expansion: 0.0,
-    };
-    let open = WidgetVisuals {
-        bg_fill: rgba(pal.menu_bg),
-        weak_bg_fill: rgba(pal.menu_bg),
-        bg_stroke: focus_stroke,
-        corner_radius: rounding,
-        fg_stroke: Stroke::new(1.0, rgba(pal.text_primary)),
-        expansion: 0.0,
-    };
-
-    v.widgets = Widgets {
-        noninteractive,
-        inactive,
-        hovered,
-        active,
-        open,
-    };
+    apply_palette_to_visuals(&mut v, pal);
     v
 }
 
-/// Maps [`Palette`] + [`FontConfig`] into a full [`egui::Style`] matching Aegisub 3.2.2 density.
-#[must_use]
-pub fn build_style(pal: &Palette, dark: bool, fonts: &FontConfig) -> Style {
+fn init_base_style(dark: bool) -> Style {
     let mut style = Style {
-        visuals: build_visuals(pal, dark),
+        visuals: if dark {
+            Visuals::dark()
+        } else {
+            Visuals::light()
+        },
         animation_time: MAX_ANIMATION_SECS,
         ..Style::default()
     };
@@ -355,20 +360,41 @@ pub fn build_style(pal: &Palette, dark: bool, fonts: &FontConfig) -> Style {
     style.spacing.scroll.bar_width = 10.0;
 
     style
-        .text_styles
-        .insert(TextStyle::Body, FontId::proportional(fonts.ui_size));
-    style
-        .text_styles
-        .insert(TextStyle::Button, FontId::proportional(fonts.ui_size));
-    style
-        .text_styles
-        .insert(TextStyle::Small, FontId::proportional(fonts.small_size));
-    style
-        .text_styles
-        .insert(TextStyle::Heading, FontId::proportional(fonts.heading_size));
-    style
-        .text_styles
-        .insert(TextStyle::Monospace, FontId::monospace(fonts.edit_box_size));
+}
+
+fn base_style_template(dark: bool) -> &'static Style {
+    static DARK: OnceLock<Style> = OnceLock::new();
+    static LIGHT: OnceLock<Style> = OnceLock::new();
+    if dark {
+        DARK.get_or_init(|| init_base_style(true))
+    } else {
+        LIGHT.get_or_init(|| init_base_style(false))
+    }
+}
+
+/// Maps [`Palette`] + [`FontConfig`] into a full [`egui::Style`] matching Aegisub 3.2.2 density.
+#[must_use]
+pub fn build_style(pal: &Palette, dark: bool, fonts: &FontConfig) -> Style {
+    let mut style = base_style_template(dark).clone();
+    apply_palette_to_visuals(&mut style.visuals, pal);
+
+    for (text_style, font_id) in &mut style.text_styles {
+        match text_style {
+            TextStyle::Body | TextStyle::Button => {
+                *font_id = FontId::proportional(fonts.ui_size);
+            }
+            TextStyle::Small => {
+                *font_id = FontId::proportional(fonts.small_size);
+            }
+            TextStyle::Heading => {
+                *font_id = FontId::proportional(fonts.heading_size);
+            }
+            TextStyle::Monospace => {
+                *font_id = FontId::monospace(fonts.edit_box_size);
+            }
+            TextStyle::Name(_) => {}
+        }
+    }
 
     style
 }
@@ -434,6 +460,16 @@ impl ThemeController {
         }
         self.spec = spec;
         self.palette = theme::palette(spec);
+        self.revision += 1;
+        true
+    }
+
+    /// Updates the font configuration if changed. Returns `true` if the config changed.
+    pub fn set_fonts(&mut self, fonts: FontConfig) -> bool {
+        if self.fonts == fonts {
+            return false;
+        }
+        self.fonts = fonts;
         self.revision += 1;
         true
     }
@@ -511,6 +547,15 @@ mod tests {
             let style = build_style(&pal, is_dark_spec(spec), ctrl.fonts());
             assert!(!style.visuals.text_cursor.blink);
             assert!(style.animation_time <= 0.15);
+            assert_eq!(style.visuals.hyperlink_color, rgba(pal.focus_ring));
+            assert_eq!(
+                style.text_styles.get(&TextStyle::Body),
+                Some(&FontId::proportional(ctrl.fonts().ui_size))
+            );
+            assert_eq!(
+                style.text_styles.get(&TextStyle::Monospace),
+                Some(&FontId::monospace(ctrl.fonts().edit_box_size))
+            );
 
             let fonts_defs = build_font_definitions(ctrl.fonts());
             let mut inited = false;
@@ -530,6 +575,10 @@ mod tests {
     fn bundled_noto_sans_is_primary_proportional_and_mono_fallback() {
         let defs = build_font_definitions(&FontConfig::default());
         assert!(defs.font_data.contains_key(BUNDLED_UI_FONT_NAME));
+        assert!(
+            !defs.font_data.contains_key("hlouis_cjk_vi_p"),
+            "fallback font must not be loaded twice"
+        );
         let prop = defs
             .families
             .get(&FontFamily::Proportional)
@@ -540,6 +589,21 @@ mod tests {
             .get(&FontFamily::Monospace)
             .expect("monospace family");
         assert!(mono.iter().any(|name| name == BUNDLED_UI_FONT_NAME));
+    }
+
+    #[test]
+    fn theme_controller_set_fonts_bumps_revision_only_on_change() {
+        let mut ctrl = ThemeController::default();
+        let rev0 = ctrl.revision();
+        assert!(!ctrl.set_fonts(FontConfig::default()));
+        assert_eq!(ctrl.revision(), rev0);
+
+        let updated = FontConfig {
+            ui_size: 13.0,
+            ..FontConfig::default()
+        };
+        assert!(ctrl.set_fonts(updated));
+        assert_eq!(ctrl.revision(), rev0 + 1);
     }
 }
 

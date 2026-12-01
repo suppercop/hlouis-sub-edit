@@ -2,7 +2,6 @@
 //! Full Style Editor UI (`egui 0.37`) with live RGBA preview through [`StylePreviewTarget`].
 
 #![forbid(unsafe_code)]
-#![allow(clippy::cast_precision_loss)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod editor;
@@ -83,6 +82,9 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let storage_dir = dir.path().join("catalog");
         let mut mgr = StyleManagerState::with_storage_dir(storage_dir.clone());
+        // Regression: unsafe catalog names with path separators / traversal must be rejected.
+        assert!(!mgr.create_catalog("../escape"));
+        assert!(!mgr.create_catalog("sub/dir"));
         assert!(mgr.create_catalog("AnimeOP"));
         assert_eq!(
             list_catalogs(&storage_dir).expect("list"),
@@ -122,6 +124,18 @@ mod tests {
         let names_bot: Vec<&str> = script.styles().map(AssStyle::name).collect();
         assert_eq!(names_bot, vec!["Default", "Sign", "Romaji"]);
 
+        // Regression: moving duplicate-named styles with different fonts must still emit edits.
+        let mut dup_script = ass_core::parse_ass(
+            "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Dup,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\nStyle: Dup,Tahoma,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n",
+        )
+        .value;
+        let swap_dup = move_script_style(&dup_script, 1, 0).expect("swap duplicate-named styles");
+        swap_dup.apply(&mut dup_script).expect("apply swap");
+        assert_eq!(
+            dup_script.styles().next().expect("st0").fontname(),
+            "Tahoma"
+        );
+
         // Write an external .ass script and import its styles into `script`.
         let ext_path = dir.path().join("other.ass");
         std::fs::write(
@@ -142,6 +156,20 @@ mod tests {
         let names: Vec<&str> = script.styles().map(AssStyle::name).collect();
         assert!(names.contains(&"KaraokeRomaji"));
         assert!(names.contains(&"Default (1)"));
+
+        // Regression: importing styles from a non-UTF-8 (Shift-JIS) .ass file succeeds.
+        let sjis_path = dir.path().join("sjis.ass");
+        let mut sjis_bytes = b"[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: ".to_vec();
+        sjis_bytes.extend_from_slice(&[0x82, 0xB1, 0x82, 0xF1, 0x82, 0xC9, 0x82, 0xBF, 0x82, 0xCD]);
+        sjis_bytes.extend_from_slice(
+            b",Arial,44,&H00FFFFFF,&H0000FFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1\n",
+        );
+        std::fs::write(&sjis_path, sjis_bytes).expect("write sjis.ass");
+        let sjis_count = mgr
+            .load_import_script_file(&sjis_path)
+            .expect("load sjis import");
+        assert_eq!(sjis_count, 1);
+        assert_eq!(mgr.import_panel.loaded_styles[0].name(), "こんにちは");
     }
 
     #[test]

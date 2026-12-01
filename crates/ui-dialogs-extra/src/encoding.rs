@@ -5,6 +5,7 @@ use ass_core::charset::{DetectedEncoding, decode_bytes};
 use egui::{RichText, ScrollArea, Ui};
 use encoding_rs::Encoding;
 use i18n_catalog::Catalog;
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 /// Common subtitle encodings shown in the "Choose Encoding" dialog (including Windows-1258 & VISCII).
@@ -32,7 +33,7 @@ const VISCII_HIGH_TABLE: [char; 128] = [
     '\u{1ECA}', '\u{1ECE}', '\u{1ECC}', '\u{1EC8}', '\u{1EE6}', '\u{0168}', '\u{1EE4}', '\u{1EF2}',
     '\u{00D5}', '\u{1EAF}', '\u{1EB1}', '\u{1EB7}', '\u{1EA5}', '\u{1EA7}', '\u{1EA9}', '\u{1EAD}',
     '\u{1EBD}', '\u{1EB9}', '\u{1EBF}', '\u{1EC1}', '\u{1EC3}', '\u{1EC5}', '\u{1EC7}', '\u{1ED1}',
-    '\u{1ED3}', '\u{1ED5}', '\u{1ED7}', '\u{1EE0}', '\u{01A0}', '\u{1EDB}', '\u{1EDD}', '\u{1EDF}',
+    '\u{1ED3}', '\u{1ED5}', '\u{1ED7}', '\u{1EE0}', '\u{01A0}', '\u{1ED9}', '\u{1EDD}', '\u{1EDF}',
     '\u{1ECB}', '\u{1EF0}', '\u{1EE8}', '\u{1EEA}', '\u{1EEC}', '\u{01A1}', '\u{1EDB}', '\u{01AF}',
     '\u{00C0}', '\u{00C1}', '\u{00C2}', '\u{00C3}', '\u{1EA2}', '\u{0102}', '\u{1EB3}', '\u{1EB5}',
     '\u{00C8}', '\u{00C9}', '\u{00CA}', '\u{1EBA}', '\u{00CC}', '\u{00CD}', '\u{0128}', '\u{1EF3}',
@@ -41,7 +42,7 @@ const VISCII_HIGH_TABLE: [char; 128] = [
     '\u{00E0}', '\u{00E1}', '\u{00E2}', '\u{00E3}', '\u{1EA3}', '\u{0103}', '\u{1EEF}', '\u{1EAB}',
     '\u{00E8}', '\u{00E9}', '\u{00EA}', '\u{1EBB}', '\u{00EC}', '\u{00ED}', '\u{0129}', '\u{1EC9}',
     '\u{0111}', '\u{1EF1}', '\u{00F2}', '\u{00F3}', '\u{00F4}', '\u{00F5}', '\u{1ECF}', '\u{1ECD}',
-    '\u{1EE5}', '\u{00F9}', '\u{00FA}', '\u{0169}', '\u{1EE7}', '\u{00FD}', '\u{1EE3}', '\u{01AF}',
+    '\u{1EE5}', '\u{00F9}', '\u{00FA}', '\u{0169}', '\u{1EE7}', '\u{00FD}', '\u{1EE3}', '\u{1EEE}',
 ];
 
 /// Decodes raw bytes as RFC 1456 VISCII (including the 6 Vietnamese C0 code points).
@@ -108,6 +109,40 @@ pub fn decode_with_encoding(bytes: &[u8], label: &str) -> (String, bool) {
     (cow.into_owned(), had_errors)
 }
 
+/// Computes a safe preview byte prefix length (`<= max_len`) that avoids slicing in the middle
+/// of a multi-byte UTF-8, Shift-JIS, GB18030, or UTF-16 code unit when `bytes.len() > max_len`.
+fn preview_sample_len(bytes: &[u8], max_len: usize, encoding: &str) -> usize {
+    if bytes.len() <= max_len {
+        return bytes.len();
+    }
+    let is_utf16 =
+        encoding.eq_ignore_ascii_case("UTF-16LE") || encoding.eq_ignore_ascii_case("UTF-16BE");
+    if is_utf16 {
+        // Align to an even byte boundary; prefer a UTF-16 newline if present.
+        let aligned = max_len & !1;
+        let pat = if encoding.eq_ignore_ascii_case("UTF-16BE") {
+            [0x00u8, b'\n']
+        } else {
+            [b'\n', 0x00u8]
+        };
+        let mut pos = aligned;
+        while pos >= 2 {
+            if bytes[pos - 2] == pat[0] && bytes[pos - 1] == pat[1] {
+                return pos;
+            }
+            pos -= 2;
+        }
+        return aligned;
+    }
+    // For ASCII-superset encodings (UTF-8, Shift_JIS, GB18030, Big5, EUC-KR, Windows-125x, VISCII),
+    // `0x0A` (`\n`) never appears as a trail byte, so truncating at the last `\n` guarantees
+    // a clean multi-byte character boundary.
+    if let Some(nl) = bytes[..max_len].iter().rposition(|&b| b == b'\n') {
+        return nl + 1;
+    }
+    max_len
+}
+
 /// Outcome emitted by [`show_choose_encoding`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChooseEncodingAction {
@@ -149,7 +184,7 @@ impl ChooseEncodingState {
 
     /// Re-decodes a short preview snippet using `self.selected_encoding`.
     pub fn refresh_preview(&mut self) {
-        let sample_len = self.raw_bytes.len().min(4096);
+        let sample_len = preview_sample_len(&self.raw_bytes, 4096, &self.selected_encoding);
         let (decoded, had_errors) =
             decode_with_encoding(&self.raw_bytes[..sample_len], &self.selected_encoding);
         self.preview_had_errors = had_errors;
@@ -173,13 +208,13 @@ impl ChooseEncodingState {
     }
 }
 
-fn choice_label(code: &str) -> String {
+fn choice_label(code: &str) -> Cow<'_, str> {
     for &(id, label) in ENCODING_CHOICES {
         if id.eq_ignore_ascii_case(code) {
-            return label.to_owned();
+            return Cow::Borrowed(label);
         }
     }
-    code.to_owned()
+    Cow::Borrowed(code)
 }
 
 /// Renders the "Choose Encoding" dialog into `ui`.
@@ -218,7 +253,7 @@ pub fn show_choose_encoding(
     ui.horizontal(|ui| {
         ui.label("Character encoding:");
         egui::ComboBox::from_id_salt("hlouis_choose_encoding_combo")
-            .selected_text(choice_label(&state.selected_encoding))
+            .selected_text(choice_label(&state.selected_encoding).as_ref())
             .width(240.0)
             .show_ui(ui, |ui| {
                 for &(code, label) in ENCODING_CHOICES {
@@ -246,7 +281,10 @@ pub fn show_choose_encoding(
                 }
             });
         if state.preview_had_errors {
-            ui.small("Warning: replacement characters appeared with this encoding.");
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "Warning: replacement characters appeared with this encoding.",
+            );
         }
     });
 

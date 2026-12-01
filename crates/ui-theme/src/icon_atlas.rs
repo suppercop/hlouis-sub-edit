@@ -4,6 +4,14 @@
 use egui::{Color32, ColorImage, Vec2};
 use std::f32::consts::TAU;
 
+#[inline]
+fn mix_premul(sc: u8, dc: u8, cov: f32, inv_sa: f32) -> u8 {
+    let v = f32::from(sc) * cov + f32::from(dc) * inv_sa;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let b = v.round().clamp(0.0, 255.0) as u8;
+    b
+}
+
 /// Normalized `16×16` icon rasterizer that writes directly into a horizontal sprite-atlas buffer.
 pub struct IconAtlasBuilder {
     slot_px: usize,
@@ -17,10 +25,11 @@ impl IconAtlasBuilder {
     #[must_use]
     pub fn new(slot_count: usize, slot_px: usize) -> Self {
         let slot_px = slot_px.clamp(16, 64);
-        let atlas_w = slot_px.saturating_mul(slot_count.max(1));
+        let slot_count = slot_count.max(1);
+        let atlas_w = slot_px.saturating_mul(slot_count);
         Self {
             slot_px,
-            slot_count: slot_count.max(1),
+            slot_count,
             atlas_w,
             pixels: vec![Color32::TRANSPARENT; atlas_w.saturating_mul(slot_px)],
         }
@@ -55,57 +64,72 @@ pub struct IconSlot<'a> {
 }
 
 impl IconSlot<'_> {
+    /// Porter-Duff Source-Over in premultiplied RGBA space (matching `egui::Color32` storage).
     #[inline]
     fn blend_pixel(&mut self, px: usize, py: usize, src: Color32, coverage: f32) {
         if coverage <= 0.0 || px >= self.builder.slot_px || py >= self.builder.slot_px {
             return;
         }
-        let idx = py * self.builder.atlas_w + self.slot * self.builder.slot_px + px;
-        let dst = self.builder.pixels[idx];
-        let sa = (f32::from(src.a()) / 255.0) * coverage.clamp(0.0, 1.0);
+        let cov = coverage.clamp(0.0, 1.0);
+        let sa = (f32::from(src.a()) / 255.0) * cov;
         if sa <= 0.0 {
             return;
         }
-        let da = f32::from(dst.a()) / 255.0;
-        let out_a = sa + da * (1.0 - sa);
-        if out_a <= 0.0001 {
-            return;
-        }
-        let blend = |sc: u8, dc: u8| -> u8 {
-            let v = (f32::from(sc) * sa + f32::from(dc) * da * (1.0 - sa)) / out_a;
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let b = v.round().clamp(0.0, 255.0) as u8;
-            b
-        };
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let oa = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
-        self.builder.pixels[idx] = Color32::from_rgba_unmultiplied(
-            blend(src.r(), dst.r()),
-            blend(src.g(), dst.g()),
-            blend(src.b(), dst.b()),
-            oa,
+        let idx = py * self.builder.atlas_w + self.slot * self.builder.slot_px + px;
+        let dst = self.builder.pixels[idx];
+        let inv_sa = 1.0 - sa;
+
+        self.builder.pixels[idx] = Color32::from_rgba_premultiplied(
+            mix_premul(src.r(), dst.r(), cov, inv_sa),
+            mix_premul(src.g(), dst.g(), cov, inv_sa),
+            mix_premul(src.b(), dst.b(), cov, inv_sa),
+            mix_premul(src.a(), dst.a(), cov, inv_sa),
         );
     }
 
-    fn shade_sdf(&mut self, color: Color32, sdf: impl Fn(f32, f32) -> f32) {
+    fn shade_sdf_bbox(
+        &mut self,
+        color: Color32,
+        min_x: f32,
+        min_y: f32,
+        max_x: f32,
+        max_y: f32,
+        sdf: impl Fn(f32, f32) -> f32,
+    ) {
         let n = self.builder.slot_px;
         #[allow(clippy::cast_precision_loss)]
-        let scale = 16.0 / (n as f32);
+        let n_f = n as f32;
+        let scale = 16.0 / n_f;
+        let inv_scale = n_f / 16.0;
         let aa = scale * 0.65;
-        for py in 0..n {
-            for px in 0..n {
-                // 2x2 supersampling inside the pixel for crisp anti-aliased edges.
-                let mut cov = 0.0_f32;
-                for sy in [0.25_f32, 0.75] {
-                    #[allow(clippy::cast_precision_loss)]
-                    let y = (py as f32 + sy) * scale;
-                    for sx in [0.25_f32, 0.75] {
-                        #[allow(clippy::cast_precision_loss)]
-                        let x = (px as f32 + sx) * scale;
-                        let d = sdf(x, y);
-                        cov += ((0.5 - d / aa).clamp(0.0, 1.0)) * 0.25;
-                    }
-                }
+        let inv_aa = 1.0 / aa;
+        let pad = aa + scale;
+
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let px0 = ((min_x - pad) * inv_scale).floor().clamp(0.0, n_f) as usize;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let py0 = ((min_y - pad) * inv_scale).floor().clamp(0.0, n_f) as usize;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let px1 = ((max_x + pad) * inv_scale).ceil().clamp(0.0, n_f) as usize;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let py1 = ((max_y + pad) * inv_scale).ceil().clamp(0.0, n_f) as usize;
+
+        for py in py0..py1 {
+            #[allow(clippy::cast_precision_loss)]
+            let row_f = py as f32;
+            let y0 = (row_f + 0.25) * scale;
+            let y1 = (row_f + 0.75) * scale;
+            for px in px0..px1 {
+                #[allow(clippy::cast_precision_loss)]
+                let col_f = px as f32;
+                let x0 = (col_f + 0.25) * scale;
+                let x1 = (col_f + 0.75) * scale;
+
+                let c0 = (0.5 - sdf(x0, y0) * inv_aa).clamp(0.0, 1.0);
+                let c1 = (0.5 - sdf(x1, y0) * inv_aa).clamp(0.0, 1.0);
+                let c2 = (0.5 - sdf(x0, y1) * inv_aa).clamp(0.0, 1.0);
+                let c3 = (0.5 - sdf(x1, y1) * inv_aa).clamp(0.0, 1.0);
+                let cov = (c0 + c1 + c2 + c3) * 0.25;
                 if cov > 0.0 {
                     self.blend_pixel(px, py, color, cov);
                 }
@@ -115,11 +139,15 @@ impl IconSlot<'_> {
 
     /// Paints a filled rounded rectangle in `0..16` icon coordinates.
     pub fn fill_rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, color: Color32) {
-        let cx = f32::midpoint(x0, x1);
-        let cy = f32::midpoint(y0, y1);
-        let hx = ((x1 - x0) * 0.5 - radius).max(0.0);
-        let hy = ((y1 - y0) * 0.5 - radius).max(0.0);
-        self.shade_sdf(color, |x, y| {
+        let min_x = x0.min(x1);
+        let max_x = x0.max(x1);
+        let min_y = y0.min(y1);
+        let max_y = y0.max(y1);
+        let cx = f32::midpoint(min_x, max_x);
+        let cy = f32::midpoint(min_y, max_y);
+        let hx = ((max_x - min_x) * 0.5 - radius).max(0.0);
+        let hy = ((max_y - min_y) * 0.5 - radius).max(0.0);
+        self.shade_sdf_bbox(color, min_x, min_y, max_x, max_y, |x, y| {
             let dx = (x - cx).abs() - hx;
             let dy = (y - cy).abs() - hy;
             let out = dx.max(0.0).hypot(dy.max(0.0));
@@ -140,28 +168,49 @@ impl IconSlot<'_> {
         width: f32,
         color: Color32,
     ) {
-        let cx = f32::midpoint(x0, x1);
-        let cy = f32::midpoint(y0, y1);
-        let hx = ((x1 - x0) * 0.5 - radius).max(0.0);
-        let hy = ((y1 - y0) * 0.5 - radius).max(0.0);
+        let min_x = x0.min(x1);
+        let max_x = x0.max(x1);
+        let min_y = y0.min(y1);
+        let max_y = y0.max(y1);
+        let cx = f32::midpoint(min_x, max_x);
+        let cy = f32::midpoint(min_y, max_y);
+        let hx = ((max_x - min_x) * 0.5 - radius).max(0.0);
+        let hy = ((max_y - min_y) * 0.5 - radius).max(0.0);
         let hw = width * 0.5;
-        self.shade_sdf(color, |x, y| {
-            let dx = (x - cx).abs() - hx;
-            let dy = (y - cy).abs() - hy;
-            let d = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
-            d.abs() - hw
-        });
+        self.shade_sdf_bbox(
+            color,
+            min_x - hw,
+            min_y - hw,
+            max_x + hw,
+            max_y + hw,
+            |x, y| {
+                let dx = (x - cx).abs() - hx;
+                let dy = (y - cy).abs() - hy;
+                let d = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
+                d.abs() - hw
+            },
+        );
     }
 
     /// Paints a filled circle in `0..16` icon coordinates.
     pub fn fill_circle(&mut self, cx: f32, cy: f32, r: f32, color: Color32) {
-        self.shade_sdf(color, |x, y| (x - cx).hypot(y - cy) - r);
+        self.shade_sdf_bbox(color, cx - r, cy - r, cx + r, cy + r, |x, y| {
+            (x - cx).hypot(y - cy) - r
+        });
     }
 
     /// Paints a stroked circle in `0..16` icon coordinates.
     pub fn stroke_circle(&mut self, cx: f32, cy: f32, r: f32, width: f32, color: Color32) {
         let hw = width * 0.5;
-        self.shade_sdf(color, |x, y| ((x - cx).hypot(y - cy) - r).abs() - hw);
+        let outer = r + hw;
+        self.shade_sdf_bbox(
+            color,
+            cx - outer,
+            cy - outer,
+            cx + outer,
+            cy + outer,
+            |x, y| ((x - cx).hypot(y - cy) - r).abs() - hw,
+        );
     }
 
     /// Paints a round-capped line segment in `0..16` icon coordinates.
@@ -170,21 +219,34 @@ impl IconSlot<'_> {
         let dy = y1 - y0;
         let len_sq = dx * dx + dy * dy;
         let hw = width * 0.5;
-        self.shade_sdf(color, |x, y| {
-            let t = if len_sq > 1e-6 {
-                (((x - x0) * dx + (y - y0) * dy) / len_sq).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let px = x0 + t * dx;
-            let py = y0 + t * dy;
-            (x - px).hypot(y - py) - hw
-        });
+        self.shade_sdf_bbox(
+            color,
+            x0.min(x1) - hw,
+            y0.min(y1) - hw,
+            x0.max(x1) + hw,
+            y0.max(y1) + hw,
+            |x, y| {
+                let t = if len_sq > 1e-6 {
+                    (((x - x0) * dx + (y - y0) * dy) / len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let px = x0 + t * dx;
+                let py = y0 + t * dy;
+                (x - px).hypot(y - py) - hw
+            },
+        );
     }
 
     /// Paints a filled triangle in `0..16` icon coordinates.
     pub fn fill_tri(&mut self, p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], color: Color32) {
-        self.shade_sdf(color, |x, y| tri_sdf(x, y, p0, p1, p2));
+        let min_x = p0[0].min(p1[0]).min(p2[0]);
+        let max_x = p0[0].max(p1[0]).max(p2[0]);
+        let min_y = p0[1].min(p1[1]).min(p2[1]);
+        let max_y = p0[1].max(p1[1]).max(p2[1]);
+        self.shade_sdf_bbox(color, min_x, min_y, max_x, max_y, |x, y| {
+            tri_sdf(x, y, p0, p1, p2)
+        });
     }
 
     /// Paints an elliptical arc from angle `a0` to `a1` (radians) in `0..16` icon coordinates.
@@ -200,16 +262,51 @@ impl IconSlot<'_> {
         width: f32,
         color: Color32,
     ) {
-        let steps = 16usize;
-        let mut prev = [cx + a0.cos() * rx, cy + a0.sin() * ry];
-        for i in 1..=steps {
+        const STEPS: usize = 16;
+        let mut pts = [[0.0_f32; 2]; STEPS + 1];
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for (i, pt) in pts.iter_mut().enumerate() {
             #[allow(clippy::cast_precision_loss)]
-            let t = (i as f32) / (steps as f32);
+            let t = (i as f32) / (STEPS as f32);
             let a = a0 + (a1 - a0) * t;
-            let cur = [cx + a.cos() * rx, cy + a.sin() * ry];
-            self.line(prev[0], prev[1], cur[0], cur[1], width, color);
-            prev = cur;
+            let px = cx + a.cos() * rx;
+            let py = cy + a.sin() * ry;
+            *pt = [px, py];
+            min_x = min_x.min(px);
+            max_x = max_x.max(px);
+            min_y = min_y.min(py);
+            max_y = max_y.max(py);
         }
+        let hw = width * 0.5;
+        self.shade_sdf_bbox(
+            color,
+            min_x - hw,
+            min_y - hw,
+            max_x + hw,
+            max_y + hw,
+            |x, y| {
+                let mut best_sq = f32::INFINITY;
+                for seg in pts.windows(2) {
+                    let x0 = seg[0][0];
+                    let y0 = seg[0][1];
+                    let dx = seg[1][0] - x0;
+                    let dy = seg[1][1] - y0;
+                    let len_sq = dx * dx + dy * dy;
+                    let t = if len_sq > 1e-6 {
+                        (((x - x0) * dx + (y - y0) * dy) / len_sq).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let rx = x - (x0 + t * dx);
+                    let ry = y - (y0 + t * dy);
+                    best_sq = best_sq.min(rx * rx + ry * ry);
+                }
+                best_sq.sqrt() - hw
+            },
+        );
     }
 
     /// Paints a closed ellipse outline in `0..16` icon coordinates.
@@ -261,11 +358,44 @@ fn tri_sdf(px: f32, py: f32, p0: [f32; 2], p1: [f32; 2], p2: [f32; 2]) -> f32 {
 #[inline]
 #[must_use]
 pub fn slot_uv(slot: usize, slot_count: usize) -> egui::Rect {
+    let count = slot_count.max(1);
+    let clamped = slot.min(count - 1);
     #[allow(clippy::cast_precision_loss)]
-    let n = slot_count.max(1) as f32;
+    let n = count as f32;
     #[allow(clippy::cast_precision_loss)]
-    let u0 = (slot as f32) / n;
+    let u0 = (clamped as f32) / n;
     #[allow(clippy::cast_precision_loss)]
-    let u1 = ((slot + 1) as f32) / n;
+    let u1 = ((clamped + 1) as f32) / n;
     egui::Rect::from_min_max(egui::Pos2::new(u0, 0.0), egui::Pos2::new(u1, 1.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn premultiplied_blend_avoids_double_alpha_darkening() {
+        let mut atlas = IconAtlasBuilder::new(1, 16);
+        let semi_red = Color32::from_rgba_unmultiplied(255, 0, 0, 128);
+        atlas.slot(0).fill_rect(2.0, 2.0, 14.0, 14.0, 0.0, semi_red);
+        let img = atlas.into_color_image();
+        let center = img.pixels[8 * 16 + 8];
+        // Center pixel has coverage 1.0, so it must match `semi_red` (r ~ 128, a ~ 128),
+        // not double-premultiplied (r ~ 64).
+        assert!((i32::from(center.r()) - i32::from(semi_red.r())).abs() <= 2);
+        assert!((i32::from(center.a()) - i32::from(semi_red.a())).abs() <= 2);
+    }
+
+    #[test]
+    fn arc_and_slot_uv_stay_within_bounds() {
+        let mut atlas = IconAtlasBuilder::new(2, 16);
+        let semi = Color32::from_rgba_unmultiplied(200, 200, 200, 128);
+        atlas.slot(0).stroke_ellipse(8.0, 8.0, 5.0, 5.0, 1.5, semi);
+        let img = atlas.into_color_image();
+        // No pixel on a single-pass semi-transparent arc may exceed the source alpha.
+        assert!(img.pixels.iter().all(|p| p.a() <= semi.a() + 1));
+
+        let uv = slot_uv(99, 2);
+        assert!(uv.max.x <= 1.0 + f32::EPSILON);
+    }
 }
