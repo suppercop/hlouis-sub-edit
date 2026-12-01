@@ -1,4 +1,4 @@
-//! egui "Open subtitles from video (MKV)" dialog on top of [`mkv_import`] and [`mkv_subs`].
+//! egui "Open subtitles from video (MKV)" dialog on top of [`mkv_import`].
 //!
 //! Fixes Aegisub 3.5.1's 32-track Matroska limit by listing every subtitle track (64+ verified),
 //! showing bitmap tracks (`PGS`/`VobSub`) as disabled with their reason, filtering by language or
@@ -109,7 +109,7 @@ impl MkvImportDialogState {
             Ok(output) => {
                 let empty = match output {
                     ImportOutput::Separate(docs) => {
-                        docs.iter().any(|(_, s)| s.events().count() == 0)
+                        docs.is_empty() || docs.iter().any(|(_, s)| s.events().count() == 0)
                     }
                     ImportOutput::Merged(s) => s.events().count() == 0,
                 };
@@ -587,6 +587,15 @@ mod tests {
         let warn = state.status_warning.expect("warning");
         assert!(warn.contains("S_HDMV/PGS"));
         assert!(!warn.contains("0 subtitle events"));
+    }
+
+    #[test]
+    fn separate_empty_docs_surfaces_zero_events_warning() {
+        let mut state = MkvImportDialogState::default();
+        let cat = Catalog::for_locale(Locale::En);
+        let out = ImportOutput::Separate(Vec::new());
+        state.record_import_result(Ok(&out), &cat);
+        assert!(state.status_warning.is_some());
     }
 
     #[test]

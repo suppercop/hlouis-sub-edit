@@ -228,6 +228,23 @@ impl VisualOverlayState {
         self.drag_active
     }
 
+    /// Cancels/finalizes an active drag gesture when switching tools mid-drag, emitting
+    /// [`VisualOverlayEvent::DragEnd`] for `prev_tool`.
+    pub(crate) fn end_active_drag(&mut self, prev_tool: ActiveVisualTool) {
+        self.drag_active = false;
+        self.drag_origin_mode = false;
+        self.drag_rect_handle = OverlayRectHandle::None;
+        self.drag_persp_corner = None;
+        self.freehand_scratch.clear();
+        self.pending_events
+            .push(VisualOverlayEvent::DragEnd { tool: prev_tool });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_drag_active_for_test(&mut self, active: bool) {
+        self.drag_active = active;
+    }
+
     /// Maps script `(sx, sy)` into screen coordinates inside `video_rect` (0 allocations).
     #[inline]
     #[must_use]
@@ -291,39 +308,39 @@ impl VisualOverlayState {
     }
 }
 
-/// Handles visual tool keyboard shortcuts when no text box owns keyboard focus.
+/// Handles visual tool keyboard shortcuts when no text box or focusable widget owns keyboard focus.
 pub(crate) fn handle_visual_tool_hotkeys(ui: &Ui, state: &mut VideoPanelState) -> bool {
-    if ui.ctx().egui_wants_keyboard_input() {
+    if ui.ctx().egui_wants_keyboard_input() || ui.ctx().memory(|m| m.focused().is_some()) {
         return false;
     }
     let mut handled = false;
     ui.ctx().input(|inp| {
-        if inp.modifiers.ctrl || inp.modifiers.alt || inp.modifiers.command {
+        if inp.modifiers.ctrl || inp.modifiers.alt || inp.modifiers.command || inp.modifiers.shift {
             return;
         }
         if inp.key_pressed(Key::S) {
-            state.active_tool = ActiveVisualTool::Cross;
+            state.set_active_tool(ActiveVisualTool::Cross);
             handled = true;
         } else if inp.key_pressed(Key::D) {
-            state.active_tool = ActiveVisualTool::Drag;
+            state.set_active_tool(ActiveVisualTool::Drag);
             handled = true;
         } else if inp.key_pressed(Key::Z) {
-            state.active_tool = ActiveVisualTool::RotateZ;
+            state.set_active_tool(ActiveVisualTool::RotateZ);
             handled = true;
         } else if inp.key_pressed(Key::X) {
-            state.active_tool = ActiveVisualTool::RotateXY;
+            state.set_active_tool(ActiveVisualTool::RotateXY);
             handled = true;
         } else if inp.key_pressed(Key::F) {
-            state.active_tool = ActiveVisualTool::Scale;
+            state.set_active_tool(ActiveVisualTool::Scale);
             handled = true;
         } else if inp.key_pressed(Key::C) {
-            state.active_tool = ActiveVisualTool::RectClip;
+            state.set_active_tool(ActiveVisualTool::RectClip);
             handled = true;
         } else if inp.key_pressed(Key::V) {
-            state.active_tool = ActiveVisualTool::VectorClip;
+            state.set_active_tool(ActiveVisualTool::VectorClip);
             handled = true;
         } else if inp.key_pressed(Key::P) {
-            state.active_tool = ActiveVisualTool::Perspective;
+            state.set_active_tool(ActiveVisualTool::Perspective);
             handled = true;
         } else if state.active_tool == ActiveVisualTool::Drag && inp.key_pressed(Key::M) {
             state

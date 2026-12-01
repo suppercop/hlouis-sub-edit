@@ -1,18 +1,20 @@
 //! Native Rust implementations of the two `HLouis` Aegisub Lua macros:
-//! 1. **Select by Style** (`"Chá»n dÃ²ng theo Style"`): quick single-key select + style-count
+//! 1. **Select by Style** (`"Chọn dòng theo Style"`): quick single-key select + style-count
 //!    summaries with missing-style detection.
-//! 2. **Clean Whitespace & Redundant Line Breaks** (`"HLouis Â· Dá»n khoáº£ng tráº¯ng"`): single-pass,
+//! 2. **Clean Whitespace & Redundant Line Breaks** (`"HLouis · Dọn khoảng trắng"`): single-pass,
 //!    zero-regex cleaner with `\p1+` drawing-segment awareness, Unicode space handling, dry-run
 //!    diff preview, and zero allocation for unchanged lines (< 40 ms on 200,000 lines).
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use ass_core::{AssEvent, EditCommand, EventEntry, EventKind, ScriptFile};
+use ass_core::{
+    AssEvent, EditCommand, EventEntry, EventKind, RawOverrideItem, ScriptFile, scan_override_block,
+};
 use std::collections::{BTreeSet, HashMap};
 
 // ===========================================================================
-// 1. Select by Style ("Chá»n dÃ²ng theo Style")
+// 1. Select by Style ("Chọn dòng theo Style")
 // ===========================================================================
 
 /// Style summary entry shown in the Select by Style dialog.
@@ -48,32 +50,18 @@ pub struct QuickSelectReport {
 /// names (`<= 16` bytes), keeping hot event loops free of function-call register clobbers.
 #[inline]
 fn eq_same_len_bytes(ab: &[u8], bb: &[u8]) -> bool {
-    let len = ab.len();
-    if let (Some(ah), Some(bh), Some(at), Some(bt)) = (
-        ab.first_chunk::<8>(),
-        bb.first_chunk::<8>(),
-        ab.last_chunk::<8>(),
-        bb.last_chunk::<8>(),
-    ) {
-        if len <= 16 {
-            return ah == bh && at == bt;
-        }
-        return eq_bytes_long(ab, bb);
-    }
-    if let (Some(ah), Some(bh), Some(at), Some(bt)) = (
-        ab.first_chunk::<4>(),
-        bb.first_chunk::<4>(),
-        ab.last_chunk::<4>(),
-        bb.last_chunk::<4>(),
-    ) {
+    if ab.len() <= 8
+        && let (Some(ah), Some(bh), Some(at), Some(bt)) = (
+            ab.first_chunk::<4>(),
+            bb.first_chunk::<4>(),
+            ab.last_chunk::<4>(),
+            bb.last_chunk::<4>(),
+        )
+    {
         return ah == bh && at == bt;
     }
-    if len == 0 {
-        return true;
-    }
-    ab[0] == bb[0] && ab[len >> 1] == bb[len >> 1] && ab[len - 1] == bb[len - 1]
+    eq_bytes_long(ab, bb)
 }
-
 #[cold]
 #[inline(never)]
 fn eq_bytes_long(a: &[u8], b: &[u8]) -> bool {
@@ -88,28 +76,45 @@ fn collect_matching_style_indices(
     out: &mut Vec<usize>,
 ) {
     out.clear();
+    let entries = events_sec.entries();
     let tb = target_style.as_bytes();
     let tlen = tb.len();
 
     macro_rules! scan_entries {
         ($matches_style:expr) => {{
-            let mut idx = 0usize;
-            if include_comments {
-                for entry in events_sec.entries() {
-                    let EventEntry::Event(ev) = entry else {
-                        continue;
-                    };
-                    if $matches_style(ev.style_bytes()) {
-                        out.push(idx);
+            let all_events = entries.len() == events_sec.event_count();
+            if all_events {
+                let (chunks, rem) = entries.as_chunks::<4>();
+                let mut base = 0usize;
+                for chunk in chunks {
+                    let m0 = matches!(&chunk[0], EventEntry::Event(ev) if (include_comments || ev.kind() == EventKind::Dialogue) && $matches_style(ev.style_bytes()));
+                    let m1 = matches!(&chunk[1], EventEntry::Event(ev) if (include_comments || ev.kind() == EventKind::Dialogue) && $matches_style(ev.style_bytes()));
+                    let m2 = matches!(&chunk[2], EventEntry::Event(ev) if (include_comments || ev.kind() == EventKind::Dialogue) && $matches_style(ev.style_bytes()));
+                    let m3 = matches!(&chunk[3], EventEntry::Event(ev) if (include_comments || ev.kind() == EventKind::Dialogue) && $matches_style(ev.style_bytes()));
+                    if m0 { out.push(base); }
+                    if m1 { out.push(base + 1); }
+                    if m2 { out.push(base + 2); }
+                    if m3 { out.push(base + 3); }
+                    base += 4;
+                }
+                for entry in rem {
+                    if let EventEntry::Event(ev) = entry
+                        && (include_comments || ev.kind() == EventKind::Dialogue)
+                        && $matches_style(ev.style_bytes())
+                    {
+                        out.push(base);
                     }
-                    idx += 1;
+                    base += 1;
                 }
             } else {
-                for entry in events_sec.entries() {
+                let mut idx = 0usize;
+                for entry in entries {
                     let EventEntry::Event(ev) = entry else {
                         continue;
                     };
-                    if ev.kind() == EventKind::Dialogue && $matches_style(ev.style_bytes()) {
+                    if (include_comments || ev.kind() == EventKind::Dialogue)
+                        && $matches_style(ev.style_bytes())
+                    {
                         out.push(idx);
                     }
                     idx += 1;
@@ -117,7 +122,6 @@ fn collect_matching_style_indices(
             }
         }};
     }
-
     if (4..=7).contains(&tlen)
         && let (Some(&head), Some(&tail)) = (tb.first_chunk::<4>(), tb.last_chunk::<4>())
     {
@@ -157,7 +161,7 @@ pub fn quick_select_by_style(
             active_line: None,
             active_was_not_dialogue: true,
             message_en: "Script has no events.".to_owned(),
-            message_vi: "Ká»‹ch báº£n khÃ´ng cÃ³ dÃ²ng phá»¥ Ä‘á» nÃ o.".to_owned(),
+            message_vi: "Kịch bản không có dòng phụ đề nào.".to_owned(),
         };
     };
     let Some(active_ev) = events_sec.get_event(active_line) else {
@@ -167,7 +171,7 @@ pub fn quick_select_by_style(
             active_line: None,
             active_was_not_dialogue: true,
             message_en: format!("Active line {active_line} is out of range."),
-            message_vi: format!("DÃ²ng hiá»‡n táº¡i {active_line} náº±m ngoÃ i pháº¡m vi."),
+            message_vi: format!("Dòng hiện tại {active_line} nằm ngoài phạm vi."),
         };
     };
     if !include_comments && active_ev.kind() != EventKind::Dialogue {
@@ -177,8 +181,7 @@ pub fn quick_select_by_style(
             active_line: Some(active_line),
             active_was_not_dialogue: true,
             message_en: "Active line is a comment, not a dialogue line.".to_owned(),
-            message_vi: "DÃ²ng hiá»‡n táº¡i lÃ  ghi chÃº (Comment), khÃ´ng pháº£i lá»i thoáº¡i."
-                .to_owned(),
+            message_vi: "Dòng hiện tại là ghi chú (Comment), không phải lời thoại.".to_owned(),
         };
     }
 
@@ -193,7 +196,7 @@ pub fn quick_select_by_style(
         active_line: Some(active_line),
         active_was_not_dialogue: false,
         message_en: format!("Selected {count} lines with style '{style_owned}'."),
-        message_vi: format!("ÄÃ£ chá»n {count} dÃ²ng cÃ³ style '{style_owned}'."),
+        message_vi: format!("Đã chọn {count} dòng có style '{style_owned}'."),
     }
 }
 
@@ -326,7 +329,7 @@ pub fn build_style_counts(script: &ScriptFile) -> Vec<StyleCountEntry> {
 }
 
 // ===========================================================================
-// 2. Clean Whitespace & Redundant Line Breaks ("HLouis Â· Dá»n khoáº£ng tráº¯ng")
+// 2. Clean Whitespace & Redundant Line Breaks ("HLouis · Dọn khoảng trắng")
 // ===========================================================================
 
 /// Options for the whitespace & redundant line-break cleaner.
@@ -368,53 +371,53 @@ pub struct CleanReport {
 }
 
 /// Updates drawing mode (`\p<N>`, bare `\p`, or `\p<=0`) by scanning an override block `{...}`
-/// without allocating.
+/// via `ass_core::scan_override_block` (ignoring `\p` inside `\t(...)`) without allocating.
 #[inline]
 fn update_drawing_mode(tag_block: &str, drawing_scale: &mut u32) {
-    let bytes = tag_block.as_bytes();
-    if !bytes.contains(&b'p') {
+    if !tag_block.as_bytes().contains(&b'p') {
         return;
     }
-    let len = bytes.len();
-    let mut i = 0usize;
-    while i < len {
-        if bytes[i] == b'\\' && i + 1 < len && bytes[i + 1] == b'p' {
-            let mut j = i + 2;
-            while j < len && bytes[j] == b' ' {
-                j += 1;
-            }
-            if j >= len || bytes[j] == b'}' || bytes[j] == b'\\' {
+    update_drawing_mode_slow(tag_block, drawing_scale);
+}
+
+#[cold]
+#[inline(never)]
+fn update_drawing_mode_slow(tag_block: &str, drawing_scale: &mut u32) {
+    let start = usize::from(tag_block.starts_with('{'));
+    let _ = scan_override_block(tag_block, start, |item| {
+        let RawOverrideItem::Tag {
+            name: "p",
+            raw_args,
+        } = item
+        else {
+            return;
+        };
+        let trimmed = raw_args.trim();
+        if trimmed.is_empty() {
+            *drawing_scale = 0;
+            return;
+        }
+        if let Some(rest) = trimmed.strip_prefix('-') {
+            if rest.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
                 *drawing_scale = 0;
-                i = j;
-                continue;
             }
-            if bytes[j] == b'-' && j + 1 < len && bytes[j + 1].is_ascii_digit() {
-                *drawing_scale = 0;
-                i = j + 2;
-                while i < len && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
-                continue;
-            }
-            if bytes[j] == b'+' {
-                j += 1;
-            }
-            if j < len && bytes[j].is_ascii_digit() {
-                let mut val = 0u32;
-                let mut k = j;
-                while k < len && bytes[k].is_ascii_digit() {
-                    val = val
-                        .saturating_mul(10)
-                        .saturating_add(u32::from(bytes[k] - b'0'));
-                    k += 1;
-                }
-                *drawing_scale = val;
-                i = k;
-                continue;
+            return;
+        }
+        let digits = trimmed.strip_prefix('+').unwrap_or(trimmed);
+        let mut val = 0u32;
+        let mut any = false;
+        for b in digits.bytes() {
+            if b.is_ascii_digit() {
+                any = true;
+                val = val.saturating_mul(10).saturating_add(u32::from(b - b'0'));
+            } else {
+                break;
             }
         }
-        i += 1;
-    }
+        if any {
+            *drawing_scale = val;
+        }
+    });
 }
 
 /// Returns the UTF-8 byte length of a cleanable space at `bytes[i]`, or `0` if not a space.
@@ -448,25 +451,84 @@ fn cleanable_space_len(bytes: &[u8], i: usize) -> usize {
 }
 
 #[inline]
-fn has_special_byte_swar(bytes: &[u8]) -> bool {
-    const MASK_BRACE: u64 = u64::from_ne_bytes([b'{'; 8]);
-    const MASK_BSLASH: u64 = u64::from_ne_bytes([b'\\'; 8]);
+const fn has_byte_swar(w: u64, byte: u8) -> u64 {
     const LO: u64 = 0x0101_0101_0101_0101;
+    let x = w ^ u64::from_ne_bytes([byte; 8]);
+    x.wrapping_sub(LO) & !x
+}
+
+/// 8-byte SWAR detector for `{`, `\`, or any cleanable Unicode whitespace byte
+/// (`0xC2`, `0xE1 0x9A 0x80` via `0x9A`, `0xE2`, `0xE3`, `0xEF`).
+///
+/// Pure-ASCII chunks (`(w & HI) == 0`) check only `{` and `\` in 2 SWAR ops, while non-ASCII
+/// chunks (including clean Vietnamese UTF-8) check the 5 Unicode whitespace bytes in the same pass
+/// without falling back to the scalar loop.
+#[inline]
+fn has_special_byte_swar(bytes: &[u8]) -> bool {
     const HI: u64 = 0x8080_8080_8080_8080;
     let (chunks, remainder) = bytes.as_chunks::<8>();
+    let mut hit = 0u64;
     for &chunk in chunks {
         let w = u64::from_ne_bytes(chunk);
-        let x1 = w ^ MASK_BRACE;
-        let x2 = w ^ MASK_BSLASH;
-        let hit = w | (x1.wrapping_sub(LO) & !x1) | (x2.wrapping_sub(LO) & !x2);
-        if (hit & HI) != 0 {
+        hit |= has_byte_swar(w, b'{') | has_byte_swar(w, b'\\');
+        if (w & HI) != 0 {
+            hit |= has_byte_swar(w, 0xC2)
+                | has_byte_swar(w, 0x9A)
+                | has_byte_swar(w, 0xE2)
+                | has_byte_swar(w, 0xE3)
+                | has_byte_swar(w, 0xEF);
+        }
+    }
+    if (hit & HI) != 0 {
+        return true;
+    }
+    for &b in remainder {
+        if matches!(b, b'{' | b'\\' | 0xC2 | 0x9A | 0xE2 | 0xE3 | 0xEF) {
             return true;
         }
     }
-    for &b in remainder {
-        if b >= 0x80 || b == b'{' || b == b'\\' {
+    false
+}
+
+/// 8-byte SWAR detector for `collapse_internal_spaces == true`: detects `{`, `\`, `\t`,
+/// adjacent `' '` pairs, or any cleanable Unicode whitespace byte.
+#[inline]
+fn has_special_or_double_space_swar(bytes: &[u8]) -> bool {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    let mut hit = 0u64;
+    let mut prev_sp = false;
+    for &chunk in chunks {
+        let w = u64::from_ne_bytes(chunk);
+        let sp = has_byte_swar(w, b' ') & HI;
+        hit |= has_byte_swar(w, b'{')
+            | has_byte_swar(w, b'\\')
+            | has_byte_swar(w, b'\t')
+            | (sp & (sp >> 8));
+        if prev_sp && chunk[0] == b' ' {
             return true;
         }
+        prev_sp = chunk[7] == b' ';
+        if (w & HI) != 0 {
+            hit |= has_byte_swar(w, 0xC2)
+                | has_byte_swar(w, 0x9A)
+                | has_byte_swar(w, 0xE2)
+                | has_byte_swar(w, 0xE3)
+                | has_byte_swar(w, 0xEF);
+        }
+    }
+    if (hit & HI) != 0 {
+        return true;
+    }
+    for &b in remainder {
+        if matches!(b, b'{' | b'\\' | b'\t' | 0xC2 | 0x9A | 0xE2 | 0xE3 | 0xEF) {
+            return true;
+        }
+        let is_sp = b == b' ';
+        if is_sp && prev_sp {
+            return true;
+        }
+        prev_sp = is_sp;
     }
     false
 }
@@ -480,11 +542,11 @@ fn line_might_need_cleaning(input: &str, opts: CleanOptions) -> bool {
     }
     let first = bytes[0];
     let last = bytes[bytes.len() - 1];
-    if first == b' ' || first == b'\t' || last == b' ' || last == b'\t' {
+    if first == b' ' || first == b'\t' || first == b'{' || last == b' ' || last == b'\t' {
         return true;
     }
     if !opts.collapse_internal_spaces {
-        // SWAR 8-byte scan: clean ASCII lines with no `{`, `\`, or non-ASCII
+        // SWAR 8-byte scan: clean ASCII and Vietnamese lines with no `{`, `\`, or Unicode space
         // bytes cannot need cleaning when internal space collapsing is off.
         if !has_special_byte_swar(bytes) {
             return false;
@@ -498,11 +560,17 @@ fn line_might_need_cleaning(input: &str, opts: CleanOptions) -> bool {
             if b == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'N' | b'n') {
                 return true;
             }
-            if matches!(b, 0xC2 | 0xE1 | 0xE2 | 0xE3 | 0xEF) && cleanable_space_len(bytes, i) > 0 {
+            if b >= 0x80
+                && matches!(b, 0xC2 | 0xE1 | 0xE2 | 0xE3 | 0xEF)
+                && cleanable_space_len(bytes, i) > 0
+            {
                 return true;
             }
             i += 1;
         }
+        return false;
+    }
+    if !has_special_or_double_space_swar(bytes) {
         return false;
     }
     let mut prev_space = false;
@@ -515,7 +583,10 @@ fn line_might_need_cleaning(input: &str, opts: CleanOptions) -> bool {
         if b == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'N' | b'n') {
             return true;
         }
-        if matches!(b, 0xC2 | 0xE1 | 0xE2 | 0xE3 | 0xEF) && cleanable_space_len(bytes, i) > 0 {
+        if b >= 0x80
+            && matches!(b, 0xC2 | 0xE1 | 0xE2 | 0xE3 | 0xEF)
+            && cleanable_space_len(bytes, i) > 0
+        {
             return true;
         }
         let is_sp = b == b' ';
@@ -593,26 +664,34 @@ fn clean_line_single_pass(
     while i < len {
         if bytes[i] == b'{' {
             let start = i;
-            let end = bytes[i + 1..]
-                .iter()
-                .position(|&b| b == b'}')
-                .map_or(len, |rel| i + 1 + rel + 1);
+            let mut end = i + 1;
+            while end < len && bytes[end] != b'}' {
+                end += 1;
+            }
+            if end < len {
+                end += 1;
+            }
             let block = &input[start..end];
+            if end == len {
+                if has_content && out.len() > last_content_out_len {
+                    if has_tags_after_last_content {
+                        strip_non_tags_in_tail(out, last_content_out_len, scratch_tags, false);
+                    } else {
+                        out.truncate(last_content_out_len);
+                    }
+                }
+                out.push_str(block);
+                return out.as_str() != input;
+            }
             update_drawing_mode(block, &mut drawing_scale);
             if has_content {
-                if end == len {
-                    pending_nl_count = 0;
-                    pending_nl_first = "";
-                    pending_sp = None;
-                } else {
-                    flush_ws_before_content(
-                        out,
-                        &mut pending_nl_count,
-                        &mut pending_nl_first,
-                        &mut pending_sp,
-                    );
-                    has_tags_after_last_content = true;
-                }
+                flush_ws_before_content(
+                    out,
+                    &mut pending_nl_count,
+                    &mut pending_nl_first,
+                    &mut pending_sp,
+                );
+                has_tags_after_last_content = true;
             }
             out.push_str(block);
             i = end;
@@ -689,21 +768,43 @@ fn clean_line_single_pass(
             }
         }
 
-        let sp_len = cleanable_space_len(bytes, i);
-        if sp_len > 0 {
+        if bytes[i] == b' ' || bytes[i] == b'\t' {
             let start = i;
-            i += sp_len;
-            while i < len {
-                let n = cleanable_space_len(bytes, i);
-                if n == 0 {
-                    break;
+            i += 1;
+            while i < len && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                i += 1;
+            }
+            if i < len && bytes[i] >= 0x80 {
+                while i < len {
+                    let n = cleanable_space_len(bytes, i);
+                    if n == 0 {
+                        break;
+                    }
+                    i += n;
                 }
-                i += n;
             }
             if has_content && pending_nl_count == 0 && !prev_was_drawing {
                 pending_sp = Some(&input[start..i]);
             }
             continue;
+        }
+        if bytes[i] >= 0x80 {
+            let sp_len = cleanable_space_len(bytes, i);
+            if sp_len > 0 {
+                let start = i;
+                i += sp_len;
+                while i < len {
+                    let n = cleanable_space_len(bytes, i);
+                    if n == 0 {
+                        break;
+                    }
+                    i += n;
+                }
+                if has_content && pending_nl_count == 0 && !prev_was_drawing {
+                    pending_sp = Some(&input[start..i]);
+                }
+                continue;
+            }
         }
 
         // Normal visible text run until `{`, `\N`, `\n`, `\h`, or cleanable space.
@@ -711,24 +812,28 @@ fn clean_line_single_pass(
         i += 1;
         while i < len {
             let b = bytes[i];
-            if b == b' ' {
-                if !opts.collapse_internal_spaces
-                    && i + 1 < len
-                    && !matches!(bytes[i + 1], b' ' | b'\t' | b'{' | b'\\')
-                    && bytes[i + 1] < 0x80
-                {
-                    i += 2;
-                    continue;
+            if b < 0x80 {
+                if b == b' ' {
+                    if !opts.collapse_internal_spaces
+                        && i + 1 < len
+                        && !matches!(bytes[i + 1], b' ' | b'\t' | b'{' | b'\\')
+                        && bytes[i + 1] < 0x80
+                    {
+                        i += 2;
+                        continue;
+                    }
+                    break;
                 }
-                break;
-            }
-            if b == b'{' || b == b'\t' {
-                break;
-            }
-            if b == b'\\' && i + 1 < len && matches!(bytes[i + 1], b'N' | b'n' | b'h') {
-                break;
-            }
-            if matches!(b, 0xC2 | 0xE1 | 0xE2 | 0xE3 | 0xEF) && cleanable_space_len(bytes, i) > 0 {
+                if b == b'{' || b == b'\t' {
+                    break;
+                }
+                if b == b'\\' && i + 1 < len && matches!(bytes[i + 1], b'N' | b'n' | b'h') {
+                    break;
+                }
+            } else if (matches!(b, 0xC2 | 0xE2 | 0xE3 | 0xEF)
+                || (b == 0xE1 && bytes.get(i + 1) == Some(&0x9A)))
+                && cleanable_space_len(bytes, i) > 0
+            {
                 break;
             }
             i += 1;
@@ -748,8 +853,12 @@ fn clean_line_single_pass(
         has_tags_after_last_content = false;
     }
 
-    if has_content && has_tags_after_last_content && out.len() > last_content_out_len {
-        strip_non_tags_in_tail(out, last_content_out_len, scratch_tags, false);
+    if has_content && out.len() > last_content_out_len {
+        if has_tags_after_last_content {
+            strip_non_tags_in_tail(out, last_content_out_len, scratch_tags, false);
+        } else {
+            out.truncate(last_content_out_len);
+        }
     }
 
     out.as_str() != input
@@ -848,15 +957,19 @@ pub fn preview_clean(
     selected: &BTreeSet<usize>,
     opts: CleanOptions,
 ) -> CleanPreview {
+    let ev_total = script
+        .events_section()
+        .map_or(0, ass_core::EventsSection::event_count);
     let cap = if opts.selected_only {
         selected.len()
     } else {
-        script
-            .events_section()
-            .map_or(0, |s| s.event_count().min(256))
+        ev_total.min(256)
     };
     let mut diffs = Vec::with_capacity(cap);
     for_each_cleaned_event(script, selected, opts, |idx, before, after| {
+        if !opts.selected_only && diffs.len() == 256 && ev_total > 2048 {
+            diffs.reserve(ev_total / 10);
+        }
         diffs.push(CleanDiff {
             line_index: idx,
             before: before.to_owned(),
@@ -878,16 +991,14 @@ pub fn clean_whitespace(
     selected: &BTreeSet<usize>,
     opts: CleanOptions,
 ) -> CleanReport {
-    let cap = if opts.selected_only {
-        selected.len()
-    } else {
-        script
-            .events_section()
-            .map_or(0, |s| s.event_count().min(256))
-    };
     let ev_total = script
         .events_section()
         .map_or(0, ass_core::EventsSection::event_count);
+    let cap = if opts.selected_only {
+        selected.len()
+    } else {
+        ev_total.min(256)
+    };
     let mut cmds = Vec::with_capacity(cap);
     for_each_cleaned_event(script, selected, opts, |idx, before, after| {
         if !opts.selected_only && cmds.len() == 256 && ev_total > 2048 {
@@ -904,10 +1015,9 @@ pub fn clean_whitespace(
         command: EditCommand::Batch(cmds),
         changed_count,
         message_en: format!("Cleaned {changed_count} lines."),
-        message_vi: format!("ÄÃ£ dá»n {changed_count} dÃ²ng."),
+        message_vi: format!("Đã dọn {changed_count} dòng."),
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -925,8 +1035,8 @@ mod tests {
 
         // 1. Tags at start and end with spaces right after/before them
         assert_eq!(
-            clean_one(r"{\i1}   Xin chÃ o   {\i0}", def),
-            r"{\i1}Xin chÃ o{\i0}"
+            clean_one(r"{\i1}   Xin chào   {\i0}", def),
+            r"{\i1}Xin chào{\i0}"
         );
         assert_eq!(
             clean_one(r"  {\pos(100,200)}  Hello  {\r}  ", def),
@@ -937,11 +1047,15 @@ mod tests {
         assert_eq!(clean_one(r"Line 1  \N  Line 2", def), r"Line 1\NLine 2");
         assert_eq!(clean_one(r"Line 1 \n Line 2", def), r"Line 1\nLine 2");
 
-        // 3. Redundant \N / \n at start and end (with spaces around them)
+        // 3. Redundant \N / \n at start and end (with or without trailing tags/spaces)
         assert_eq!(
             clean_one(r"  \N  {\b1} \N Hello \N  {\b0} \n ", def),
             r"{\b1}Hello{\b0}"
         );
+        assert_eq!(clean_one(r"Hello\N", def), "Hello");
+        assert_eq!(clean_one(r"Hello\n  ", def), "Hello");
+        assert_eq!(clean_one(r"Hello\N{\i0}", def), r"Hello{\i0}");
+        assert_eq!(clean_one(r"Hello\N\N", def), "Hello");
 
         // 4. Consecutive \N\N kept by default, collapsed to \N when option enabled
         assert_eq!(clean_one(r"A \N \N B", def), r"A\N\NB");
@@ -965,14 +1079,14 @@ mod tests {
         // 6. NBSP & Unicode spaces (U+1680, U+2000..U+200B, U+202F, U+205F, U+2060, U+3000, U+FEFF)
         assert_eq!(
             clean_one(
-                "\u{00A0}\u{1680}\u{3000}Tiáº¿ng Viá»‡t\u{200B}\u{202F}\u{205F}\u{2060}\u{FEFF}",
+                "\u{00A0}\u{1680}\u{3000}Tiếng Việt\u{200B}\u{202F}\u{205F}\u{2060}\u{FEFF}",
                 def
             ),
-            "Tiáº¿ng Viá»‡t"
+            "Tiếng Việt"
         );
         assert_eq!(
-            clean_one("\u{3000}æ—¥æœ¬èªžãƒ†ã‚¹ãƒˆ\u{3000}", def),
-            "æ—¥æœ¬èªžãƒ†ã‚¹ãƒˆ"
+            clean_one("\u{3000}日本語テスト\u{3000}", def),
+            "日本語テスト"
         );
 
         // 7. Never touch inside {...} override blocks, never touch \h
@@ -996,6 +1110,11 @@ mod tests {
         assert_eq!(
             clean_one(r"{\p1} m 0 0 {\p-1}  after  ", def),
             r"{\p1} m 0 0 {\p-1}after"
+        );
+        // `\p1` inside `\t(...)` must NOT activate drawing mode.
+        assert_eq!(
+            clean_one(r"{\t(0,500,\p1)}  Hello  ", def),
+            r"{\t(0,500,\p1)}Hello"
         );
 
         // 9. Karaoke tags preserved, spaces around \N cleaned
@@ -1029,11 +1148,13 @@ mod tests {
         let r0 = quick_select_by_style(&script, 0, false);
         assert!(r0.active_was_not_dialogue);
         assert_eq!(r0.selection.len(), 0);
+        assert!(r0.message_vi.contains("ghi chú"));
 
         // Active line 0 is Comment with include_comments=true -> selects 0, 1, 3
         let r0_inc = quick_select_by_style(&script, 0, true);
         assert!(!r0_inc.active_was_not_dialogue);
         assert_eq!(r0_inc.selection, vec![0, 1, 3]);
+        assert!(r0_inc.message_vi.contains("Đã chọn 3 dòng"));
 
         // Active line 1 is Dialogue Default -> selects 1 and 3
         let r1 = quick_select_by_style(&script, 1, false);
@@ -1053,6 +1174,7 @@ mod tests {
         assert_eq!(preview.diffs[0].after, "Hello");
         let report = clean_whitespace(&script, &BTreeSet::new(), CleanOptions::default());
         assert_eq!(report.changed_count, 1);
+        assert_eq!(report.message_vi, "Đã dọn 1 dòng.");
         report.command.apply(&mut script).expect("apply");
         assert_eq!(
             script
@@ -1076,7 +1198,7 @@ mod tests {
             "ABC",
             "Sign",
             "Default",
-            "DefXult", // same len & head/tail? no, middle differs from "Default"
+            "DefXult",
             "12345678",
             "1234567890123456",
             "123456789012345X",
@@ -1111,16 +1233,18 @@ mod tests {
         let cases = [
             "",
             "Clean subtitle line without extra spaces",
-            "Clean Vietnamese Tiáº¿ng Viá»‡t without extra spaces",
+            "Clean Vietnamese Tiếng Việt without extra spaces",
             "Clean line with  two  internal spaces",
             "A\tB",
             r"Hard\hspace stays intact",
             r"Literal \ backslash only",
             "  leading and trailing  ",
             "\tleading tab\t",
-            r"{\i1}  Xin chÃ o  \N  tháº¿ giá»›i  {\i0}",
+            r"{\i1}  Xin chào  \N  thế giới  {\i0}",
             r"Line 1  \N  Line 2",
             r"Line 1 \n\n Line 2",
+            r"Trailing newline\N",
+            r"Trailing newline before tag\N{\i0}",
             "\u{00A0}NBSP lead\u{3000}",
             "\u{FEFF}BOM\u{2060}WJ\u{1680}",
             r"{\p1}  m 0 0 l 10 10  {\p0}  after  ",

@@ -34,6 +34,7 @@ struct RowGalleyKey {
     main_commit_id: u64,
     second_commit_id: u64,
     index_rev: u64,
+    cache_gen: u64,
     mode: SecondSubMode,
     edit_target: EditTarget,
     generation: u64,
@@ -398,6 +399,7 @@ pub fn show_second_sub_panel(
         main_commit_id,
         second_commit_id: second.doc.commit_id(),
         index_rev: second.index.revision(),
+        cache_gen: panel_state.cache.generation(),
         mode: second.mode,
         edit_target: second.edit_target,
         generation,
@@ -494,6 +496,36 @@ mod tests {
             "expected em-dash when no match, got {texts:?}"
         );
         assert!(!state.has_match());
+    }
+
+    #[test]
+    fn cache_clear_invalidates_row_galleys_on_second_sub_replacement() {
+        let main = make_script(&[(100, 300, "Main line")]);
+        let second_a = SecondSubController::from_script(
+            make_script(&[(100, 300, "First second file")]),
+            None,
+            SecondSubFormat::Ass,
+        );
+        let second_b = SecondSubController::from_script(
+            make_script(&[(100, 300, "Replaced second file")]),
+            None,
+            SecondSubFormat::Ass,
+        );
+        let mut state = SecondSubPanelState::new();
+        let pal = theme::palette(ThemeSpec::Dark);
+        let ctx = egui::Context::default();
+
+        let texts_a = collect_painted_texts(&ctx, &main, Some(0), &second_a, &mut state, &pal);
+        assert!(texts_a.iter().any(|t| t == "First second file"));
+
+        // Even if caller only clears `state.cache` (as app-core does on open/close),
+        // `cache_gen` in RowGalleyKey ensures row galleys rebuild for the new file.
+        state.cache.clear();
+        let texts_b = collect_painted_texts(&ctx, &main, Some(0), &second_b, &mut state, &pal);
+        assert!(
+            texts_b.iter().any(|t| t == "Replaced second file"),
+            "stale galley painted after cache.clear(): {texts_b:?}"
+        );
     }
 
     #[test]

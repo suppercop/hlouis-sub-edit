@@ -31,6 +31,9 @@ runs:
       with:
         prefix-key: ${{ inputs.cache-prefix }}-${{ runner.os }}
         cache-all-crates: true
+        # Only main saves Cargo caches; PRs restore them. PR-saved duplicates pushed the repo over the 10 GB cache
+        # limit and evicted the main bench-executable cache.
+        save-if: ${{ github.ref == 'refs/heads/main' }}
 
     - name: Cache native dependencies (.native)
       id: cache-native

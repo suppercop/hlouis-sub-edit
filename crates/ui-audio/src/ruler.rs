@@ -5,7 +5,7 @@
 //! repeating tile texture and shifting UVs on horizontal scroll requires **0 CPU writes and 0 GPU
 //! texture uploads** during scroll.
 
-use super::{AudioPanelState, align_up_ms, is_light_palette, shade_color};
+use super::{AudioPanelState, align_up_ms, shade_color};
 use audio_view::compute_ruler_ticks;
 use egui::{
     Color32, ColorImage, FontId, Pos2, Rect, TextureFilter, TextureOptions, TextureWrapMode, Ui,
@@ -74,15 +74,11 @@ fn ensure_ruler_tile_texture(
         (((spec.major_ms as f64 / ms_per_px) * f64::from(ppp)).round() as usize).clamp(4, max_side);
     let tile_h = phys_h.min(max_side).max(1);
 
-    let bg = if is_light_palette(palette) {
-        Color32::from_rgb(22, 26, 34)
-    } else {
-        shade_color(rgba(palette.panel_bg), -8)
-    };
-    let border_col = Color32::from_rgb(104, 152, 214);
-    let minor_col = Color32::from_rgb(112, 138, 174);
-    let medium_col = Color32::from_rgb(142, 178, 224);
-    let major_col = Color32::from_rgb(184, 212, 248);
+    let bg = shade_color(rgba(palette.panel_bg), -8);
+    let border_col = rgba(palette.border);
+    let minor_col = rgba(palette.text_disabled);
+    let medium_col = rgba(palette.text_secondary);
+    let major_col = rgba(palette.text_primary);
 
     let total = tile_w.saturating_mul(tile_h);
     if state.ruler_pixel_buf.len() == total {
@@ -106,6 +102,8 @@ fn ensure_ruler_tile_texture(
     let major_h = ((tile_h * 66) / 100).max(medium_h + 1);
 
     let major_f = spec.major_ms.max(1) as f64;
+    let minor_step = spec.minor_ms.max(1);
+    let medium_step = spec.medium_ms.max(1);
     let mut t = 0i64;
     while t < spec.major_ms {
         let frac = (t as f64 / major_f).clamp(0.0, 1.0);
@@ -113,7 +111,7 @@ fn ensure_ruler_tile_texture(
         let x0 = ((frac * (tile_w as f64)).round() as usize).min(tile_w - 1);
         let (th, col) = if t == 0 {
             (major_h, major_col)
-        } else if t % spec.medium_ms == 0 {
+        } else if t % medium_step == 0 {
             (medium_h, medium_col)
         } else {
             (minor_h, minor_col)
@@ -124,7 +122,10 @@ fn ensure_ruler_tile_texture(
             let row = y * tile_w;
             state.ruler_pixel_buf[(row + x0)..(row + x1)].fill(col);
         }
-        t = t.saturating_add(spec.minor_ms);
+        let Some(next_t) = t.checked_add(minor_step) else {
+            break;
+        };
+        t = next_t;
     }
 
     let img = ColorImage {
@@ -165,7 +166,7 @@ pub(super) fn paint_time_ruler(
         #[allow(clippy::cast_possible_truncation)]
         let u0 = ((start_ms as f64) / major_f).rem_euclid(1.0) as f32;
         #[allow(clippy::cast_possible_truncation)]
-        let u_span = ((end_ms - start_ms).max(1) as f64 / major_f) as f32;
+        let u_span = ((end_ms.saturating_sub(start_ms)).max(1) as f64 / major_f) as f32;
         rp.image(
             rtex.id(),
             ruler_rect,
@@ -173,12 +174,12 @@ pub(super) fn paint_time_ruler(
             Color32::WHITE,
         );
     } else {
-        rp.rect_filled(ruler_rect, 0.0, Color32::from_rgb(22, 26, 34));
+        rp.rect_filled(ruler_rect, 0.0, shade_color(rgba(palette.panel_bg), -8));
     }
 
     // Non-overlapping second labels over the repeating tick tile (cached galleys).
     let tick_font = FontId::proportional(9.5);
-    let tick_col = Color32::from_rgb(164, 206, 250);
+    let tick_col = rgba(palette.text_secondary);
     let rkey = RulerLabelKey {
         start_ms,
         end_ms,
@@ -197,15 +198,15 @@ pub(super) fn paint_time_ruler(
             state.ruler_full_galleys.clear();
             state.ruler_sec_key = sk;
         }
-        let step_ms = spec.major_ms;
+        let step_ms = spec.major_ms.max(1);
         let first_label = align_up_ms(start_ms, step_ms);
         let mut t_ms = first_label;
         let mut tick_idx = 0usize;
         let mut last_label_right = -100.0f32;
-        let inv_span = 1.0 / (span_ms as f32);
+        let inv_span = 1.0 / (span_ms.max(1) as f32);
         let ruler_w = ruler_rect.width();
         while t_ms <= end_ms {
-            let rel_x = ((t_ms - start_ms) as f32 * inv_span) * ruler_w;
+            let rel_x = ((t_ms.saturating_sub(start_ms)) as f32 * inv_span) * ruler_w;
             let total_s = (t_ms / 1_000).max(0);
             let s = total_s % 60;
             let is_full = tick_idx == 0 || s == 0;
@@ -248,7 +249,10 @@ pub(super) fn paint_time_ruler(
                 state.ruler_ticks.push((rel_x, g));
                 last_label_right = rel_x + est_w;
             }
-            t_ms = t_ms.saturating_add(step_ms);
+            let Some(next_ms) = t_ms.checked_add(step_ms) else {
+                break;
+            };
+            t_ms = next_ms;
             tick_idx += 1;
         }
         state.ruler_key = Some(rkey);

@@ -145,14 +145,17 @@ impl IconSlot<'_> {
         let max_y = y0.max(y1);
         let cx = f32::midpoint(min_x, max_x);
         let cy = f32::midpoint(min_y, max_y);
-        let hx = ((max_x - min_x) * 0.5 - radius).max(0.0);
-        let hy = ((max_y - min_y) * 0.5 - radius).max(0.0);
+        let half_w = (max_x - min_x) * 0.5;
+        let half_h = (max_y - min_y) * 0.5;
+        let r = radius.clamp(0.0, half_w.min(half_h));
+        let hx = (half_w - r).max(0.0);
+        let hy = (half_h - r).max(0.0);
         self.shade_sdf_bbox(color, min_x, min_y, max_x, max_y, |x, y| {
             let dx = (x - cx).abs() - hx;
             let dy = (y - cy).abs() - hy;
             let out = dx.max(0.0).hypot(dy.max(0.0));
             let inside = dx.max(dy).min(0.0);
-            out + inside - radius
+            out + inside - r
         });
     }
 
@@ -174,8 +177,11 @@ impl IconSlot<'_> {
         let max_y = y0.max(y1);
         let cx = f32::midpoint(min_x, max_x);
         let cy = f32::midpoint(min_y, max_y);
-        let hx = ((max_x - min_x) * 0.5 - radius).max(0.0);
-        let hy = ((max_y - min_y) * 0.5 - radius).max(0.0);
+        let half_w = (max_x - min_x) * 0.5;
+        let half_h = (max_y - min_y) * 0.5;
+        let r = radius.clamp(0.0, half_w.min(half_h));
+        let hx = (half_w - r).max(0.0);
+        let hy = (half_h - r).max(0.0);
         let hw = width * 0.5;
         self.shade_sdf_bbox(
             color,
@@ -186,7 +192,7 @@ impl IconSlot<'_> {
             |x, y| {
                 let dx = (x - cx).abs() - hx;
                 let dy = (y - cy).abs() - hy;
-                let d = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
+                let d = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
                 d.abs() - hw
             },
         );
@@ -384,6 +390,19 @@ mod tests {
         // not double-premultiplied (r ~ 64).
         assert!((i32::from(center.r()) - i32::from(semi_red.r())).abs() <= 2);
         assert!((i32::from(center.a()) - i32::from(semi_red.a())).abs() <= 2);
+    }
+
+    #[test]
+    fn oversized_radius_in_fill_rect_stays_clamped_to_half_extent() {
+        let mut atlas = IconAtlasBuilder::new(1, 16);
+        // 4x4 rect centered at (8,8) with oversized radius 10.0 -> clamped to circle r=2.0.
+        // Corner pixel (6,6) is outside the inscribed circle (dist = sqrt(2)*2 ≈ 2.83 > 2.0).
+        atlas
+            .slot(0)
+            .fill_rect(6.0, 6.0, 10.0, 10.0, 10.0, Color32::WHITE);
+        let img = atlas.into_color_image();
+        assert_eq!(img.pixels[5 * 16 + 5].a(), 0);
+        assert!(img.pixels[8 * 16 + 8].a() > 200);
     }
 
     #[test]

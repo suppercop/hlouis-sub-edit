@@ -655,12 +655,27 @@ pub fn build_highlighted_layout_job_with_spell(
     let hard_stroke = Stroke::new(1.5, Color32::from_rgb(224, 52, 52));
     let soft_stroke = Stroke::new(1.0, rgba(palette.warning));
     let mut err_idx = 0usize;
+    while err_idx < spell_errors.len() {
+        let err = &spell_errors[err_idx];
+        if err.start >= err.end
+            || err.end > text_len
+            || (!is_ascii && (!text.is_char_boundary(err.start) || !text.is_char_boundary(err.end)))
+        {
+            err_idx += 1;
+        } else {
+            break;
+        }
+    }
 
     let mut append_seg =
         |sections: &mut Vec<LayoutSection>, seg_s: usize, seg_e: usize, col: Color32| {
             if seg_e <= seg_s
                 || (!is_ascii && (!text.is_char_boundary(seg_s) || !text.is_char_boundary(seg_e)))
             {
+                return;
+            }
+            if err_idx >= spell_errors.len() || spell_errors[err_idx].start >= seg_e {
+                push_layout_section(sections, seg_s, seg_e, col, Stroke::NONE, font_id);
                 return;
             }
             let mut pos = seg_s;
@@ -2296,7 +2311,7 @@ pub fn effective_biu_flags_at(
                 }
                 j += 1;
             }
-            if ts < j {
+            if ts < j && matches!(blk[ts], b'b' | b'i' | b'u' | b's' | b'r') {
                 let first = blk[ts];
                 let rest = &text[block_start + ts + 1..block_start + j];
                 match first {
@@ -3099,6 +3114,25 @@ Dialogue: 0,0:00:00.00,0:00:02.00,Sign,,0,0,0,,Test
         });
         out4.textures_delta.clear();
         assert_eq!(doc.active_line(), Some(1));
+    }
+
+    #[test]
+    fn effective_biu_flags_does_not_panic_on_non_ascii_tag_start() {
+        let script = ScriptFile::new_default();
+        // Multi-byte UTF-8 character immediately after `\` must not panic on byte slice `ts + 1`.
+        let s = r"{\ệ\b1}hello";
+        for b in 0..=s.len() {
+            let _ = effective_biu_flags_at(s, "Default", &script, b);
+        }
+        assert!(effective_biu_flags_at(s, "Default", &script, s.len())[0]);
+        // Bare `{\ệ}` without subsequent tags must also be safe.
+        let bare = r"{\ệ}";
+        for b in 0..=bare.len() {
+            assert_eq!(
+                effective_biu_flags_at(bare, "Default", &script, b),
+                [false; 4]
+            );
+        }
     }
 }
 

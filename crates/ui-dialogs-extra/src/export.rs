@@ -140,25 +140,14 @@ fn fps_to_timecodes(fps: f64) -> Option<Timecodes> {
     None
 }
 
-/// Builds a transformed & cleaned clone of `script` (CFR->CFR only) without mutating the active document.
-#[must_use]
-pub fn build_exported_script(
-    script: &ScriptFile,
-    opts: &ExportOptions,
-) -> (ScriptFile, ExportSummary) {
-    build_exported_script_with_timecodes(script, opts, None)
-}
-
-/// Builds a transformed & cleaned clone of `script`, supporting both `CfrToCfr` and `VfrToCfr`
-/// when `timecodes` are supplied.
-#[must_use]
-pub fn build_exported_script_with_timecodes(
+fn build_exported_script_inner(
     script: &ScriptFile,
     opts: &ExportOptions,
     timecodes: Option<&Timecodes>,
-) -> (ScriptFile, ExportSummary) {
+) -> (ScriptFile, ExportSummary, Option<String>) {
     let mut out = script.clone();
     let mut summary = ExportSummary::default();
+    let mut transform_err: Option<String> = None;
 
     // 1. Clean Script Info filter
     if opts.clean_info.enabled {
@@ -206,9 +195,16 @@ pub fn build_exported_script_with_timecodes(
 
     // 2. Framerate Transform filter (delegated to `frame_tools::transform_framerate_in_place`,
     //    which applies Aegisub Start/End frame semantics and rewrites `\t`/`\move`/`\fad`/`\k` tags).
-    if opts.framerate.enabled
-        && let Some(output_tc) = fps_to_timecodes(opts.framerate.output_fps)
-    {
+    if opts.framerate.enabled {
+        let Some(output_tc) = fps_to_timecodes(opts.framerate.output_fps) else {
+            transform_err = Some(format!(
+                "invalid output FPS for framerate transform: {}",
+                opts.framerate.output_fps
+            ));
+            summary.output_events = out.events().count();
+            summary.output_styles = out.styles().count();
+            return (out, summary, transform_err);
+        };
         match opts.framerate.mode {
             FramerateTransformMode::VfrToCfr => {
                 if let Some(vfr_tc) = timecodes {
@@ -217,7 +213,12 @@ pub fn build_exported_script_with_timecodes(
                     } else {
                         (vfr_tc, &output_tc)
                     };
-                    let _ = transform_framerate_in_place(&mut out, src, dst);
+                    if let Err(err) = transform_framerate_in_place(&mut out, src, dst) {
+                        transform_err = Some(format!("framerate transform failed: {err}"));
+                    }
+                } else {
+                    transform_err =
+                        Some("VFR framerate transform requires loaded video timecodes".to_owned());
                 }
             }
             FramerateTransformMode::CfrToCfr => {
@@ -227,7 +228,14 @@ pub fn build_exported_script_with_timecodes(
                     } else {
                         (&input_tc, &output_tc)
                     };
-                    let _ = transform_framerate_in_place(&mut out, src, dst);
+                    if let Err(err) = transform_framerate_in_place(&mut out, src, dst) {
+                        transform_err = Some(format!("framerate transform failed: {err}"));
+                    }
+                } else {
+                    transform_err = Some(format!(
+                        "invalid input FPS for framerate transform: {}",
+                        opts.framerate.input_fps
+                    ));
                 }
             }
         }
@@ -235,7 +243,46 @@ pub fn build_exported_script_with_timecodes(
 
     summary.output_events = out.events().count();
     summary.output_styles = out.styles().count();
+    (out, summary, transform_err)
+}
+
+/// Builds a transformed & cleaned clone of `script` (CFR->CFR only) without mutating the active document.
+#[must_use]
+pub fn build_exported_script(
+    script: &ScriptFile,
+    opts: &ExportOptions,
+) -> (ScriptFile, ExportSummary) {
+    build_exported_script_with_timecodes(script, opts, None)
+}
+
+/// Builds a transformed & cleaned clone of `script`, supporting both `CfrToCfr` and `VfrToCfr`
+/// when `timecodes` are supplied.
+#[must_use]
+pub fn build_exported_script_with_timecodes(
+    script: &ScriptFile,
+    opts: &ExportOptions,
+    timecodes: Option<&Timecodes>,
+) -> (ScriptFile, ExportSummary) {
+    let (out, summary, _) = build_exported_script_inner(script, opts, timecodes);
     (out, summary)
+}
+
+/// Fallible variant of [`build_exported_script_with_timecodes`] that surfaces framerate transform
+/// configuration or execution errors instead of silently ignoring them.
+///
+/// # Errors
+/// Returns an error message if framerate transform is enabled with invalid FPS, missing VFR
+/// timecodes, or if `frame_tools::transform_framerate_in_place` fails.
+pub fn try_build_exported_script_with_timecodes(
+    script: &ScriptFile,
+    opts: &ExportOptions,
+    timecodes: Option<&Timecodes>,
+) -> Result<(ScriptFile, ExportSummary), String> {
+    let (out, summary, err) = build_exported_script_inner(script, opts, timecodes);
+    if let Some(msg) = err {
+        return Err(msg);
+    }
+    Ok((out, summary))
 }
 
 /// Applies export filters and serializes to `.ass` or `.srt` text.
@@ -262,10 +309,28 @@ pub fn export_script_to_string_with_timecodes(
     (text, summary)
 }
 
+/// Fallible variant of [`export_script_to_string_with_timecodes`] that surfaces framerate
+/// transform errors.
+///
+/// # Errors
+/// Returns an error message if framerate transformation fails.
+pub fn try_export_script_to_string_with_timecodes(
+    script: &ScriptFile,
+    opts: &ExportOptions,
+    timecodes: Option<&Timecodes>,
+) -> Result<(String, ExportSummary), String> {
+    let (transformed, summary) = try_build_exported_script_with_timecodes(script, opts, timecodes)?;
+    let text = match opts.format {
+        ExportFormat::Ass => serialize_ass(&transformed),
+        ExportFormat::Srt => write_srt(&transformed),
+    };
+    Ok((text, summary))
+}
+
 /// Exports `script` to `dest` on disk using `opts`.
 ///
 /// # Errors
-/// Returns an error message if writing `dest` fails.
+/// Returns an error message if framerate transformation or writing `dest` fails.
 pub fn export_script_to_path(
     script: &ScriptFile,
     opts: &ExportOptions,
@@ -277,14 +342,14 @@ pub fn export_script_to_path(
 /// Exports `script` to `dest` on disk using `opts` and optional `timecodes`.
 ///
 /// # Errors
-/// Returns an error message if writing `dest` fails.
+/// Returns an error message if framerate transformation or writing `dest` fails.
 pub fn export_script_to_path_with_timecodes(
     script: &ScriptFile,
     opts: &ExportOptions,
     timecodes: Option<&Timecodes>,
     dest: &Path,
 ) -> Result<ExportSummary, String> {
-    let (text, summary) = export_script_to_string_with_timecodes(script, opts, timecodes);
+    let (text, summary) = try_export_script_to_string_with_timecodes(script, opts, timecodes)?;
     fs::write(dest, text.as_bytes())
         .map_err(|e| format!("failed to write {}: {e}", dest.display()))?;
     Ok(summary)
@@ -455,4 +520,55 @@ pub fn show_export_dialog(
     }
 
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ass_core::{AssEvent, AssTime};
+
+    #[test]
+    fn export_surfaces_framerate_transform_errors_instead_of_ignoring() {
+        let mut script = ScriptFile::new_default();
+        script
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(300),
+                "Hello",
+            ));
+
+        // 1. VFR mode without loaded timecodes must return an explicit error.
+        let opts_vfr = ExportOptions {
+            framerate: FramerateTransformConfig {
+                enabled: true,
+                mode: FramerateTransformMode::VfrToCfr,
+                input_fps: 24.0,
+                output_fps: 25.0,
+                reverse: false,
+            },
+            ..ExportOptions::default()
+        };
+        let err_vfr = try_build_exported_script_with_timecodes(&script, &opts_vfr, None)
+            .expect_err("missing VFR timecodes must fail");
+        assert!(err_vfr.contains("timecodes"));
+
+        // 2. Non-finite / invalid FPS must return an explicit error and not write a file.
+        let opts_bad_fps = ExportOptions {
+            framerate: FramerateTransformConfig {
+                enabled: true,
+                mode: FramerateTransformMode::CfrToCfr,
+                input_fps: 0.0,
+                output_fps: 25.0,
+                reverse: false,
+            },
+            ..ExportOptions::default()
+        };
+        let dest = std::env::temp_dir().join("hlouis_export_err_should_not_exist.ass");
+        let _ = fs::remove_file(&dest);
+        let err_path = export_script_to_path(&script, &opts_bad_fps, &dest)
+            .expect_err("invalid input FPS must fail export");
+        assert!(err_path.contains("invalid input FPS"));
+        assert!(!dest.exists());
+    }
 }

@@ -140,6 +140,28 @@ fn preview_sample_len(bytes: &[u8], max_len: usize, encoding: &str) -> usize {
     if let Some(nl) = bytes[..max_len].iter().rposition(|&b| b == b'\n') {
         return nl + 1;
     }
+    // Single line longer than `max_len`: for UTF-8, walk back past any trailing incomplete
+    // multi-byte sequence so preview decoding does not report a spurious replacement error.
+    if encoding.eq_ignore_ascii_case("UTF-8") || encoding.eq_ignore_ascii_case("UTF8") {
+        let mut start = max_len;
+        let floor = max_len.saturating_sub(4);
+        while start > floor && (bytes[start - 1] & 0xC0) == 0x80 {
+            start -= 1;
+        }
+        if start > floor {
+            let lead = bytes[start - 1];
+            let expected = match lead {
+                0x00..=0x7F => 1,
+                0xC2..=0xDF => 2,
+                0xE0..=0xEF => 3,
+                0xF0..=0xF4 => 4,
+                _ => 0,
+            };
+            if expected > 1 && (start - 1) + expected > max_len {
+                return start - 1;
+            }
+        }
+    }
     max_len
 }
 
@@ -302,4 +324,25 @@ pub fn show_choose_encoding(
     });
 
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_sample_len_does_not_split_long_utf8_line() {
+        // 3-byte Vietnamese character 'ệ' (0xE1 0xBB 0x87) repeated > 4096 bytes with no newline.
+        let long_line = "ệ".repeat(1500);
+        assert!(long_line.len() > 4096);
+        let state = ChooseEncodingState::from_bytes(
+            PathBuf::from("long.srt"),
+            long_line.into_bytes(),
+            "UTF-8",
+        );
+        assert!(
+            !state.preview_had_errors,
+            "UTF-8 preview must not slice mid-codepoint on a long single line"
+        );
+    }
 }

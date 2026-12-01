@@ -291,18 +291,29 @@ pub(crate) fn scan_override_block_fast<'a>(
         i = after_name;
 
         let arg_start = i;
-        let mut paren_depth: u32 = 0;
-        while i < len && bytes[i] != b'}' {
-            let b = bytes[i];
-            if b == b'(' {
-                paren_depth = paren_depth.saturating_add(1);
-                i += 1;
-            } else if b == b')' {
-                paren_depth = paren_depth.saturating_sub(1);
-                i += 1;
-            } else if b == b'\\' && paren_depth == 0 {
-                break;
-            } else {
+        if tag_name == "t" {
+            let mut paren_depth: u32 = 0;
+            let mut saw_open_paren = false;
+            while i < len && bytes[i] != b'}' {
+                let b = bytes[i];
+                if b == b'(' {
+                    paren_depth = paren_depth.saturating_add(1);
+                    saw_open_paren = true;
+                    i += 1;
+                } else if b == b')' {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    i += 1;
+                    if saw_open_paren && paren_depth == 0 {
+                        break;
+                    }
+                } else if b == b'\\' && paren_depth == 0 {
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+        } else {
+            while i < len && bytes[i] != b'}' && bytes[i] != b'\\' {
                 i += 1;
             }
         }
@@ -375,6 +386,9 @@ mod tests {
             r"{\1img(a)\2vc(b)\3va(c)\4c&HFF&\1a&H00&\xbord2\ybord3\xshad1\yshad-1\fscx120\fscy80\fade(0,1,2,3,4,5,6)\blur2\bord1\shad1\fsvp1\fsc100\fsp2\frx10\fry20\frz30\fax0.1\fay0.2\pbo4\frs5\rnd1\fnArial\fs40\fe1\fr15\be1\an8\a2\b1\i1\u1\s1\c&H00&\p1\q2\rDefault}",
             r"{Tiếng Việt\pos(1,2) unclosed",
             r"{\123\foo99}",
+            r"{\fnFont (1\fs40}",
+            r"{\rStyle (A\k30}",
+            r"{\t(0,500,\fs60)note\b1}",
         ];
         for case in cases {
             let mut expected = Vec::new();

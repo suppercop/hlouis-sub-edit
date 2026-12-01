@@ -299,5 +299,32 @@ fn bench_resample_and_karaoke(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_ass_tools, bench_resample_and_karaoke);
+fn bench_split_by_karaoke_real_20k(c: &mut Criterion) {
+    let mut kara_20k = ScriptFile::new_default();
+    let entries: Vec<EventEntry> = (0..20_000u32)
+        .map(|i| {
+            let start = AssTime::from_cs(i * 150);
+            let end = start.saturating_add_cs(180);
+            EventEntry::Event(AssEvent::dialogue(
+                start,
+                end,
+                r"{\k30}Ka{\kf40}ra{\ko50}o{\k60}ke",
+            ))
+        })
+        .collect();
+    kara_20k.ensure_events_section_mut().set_entries(entries);
+    c.bench_function("split_by_karaoke_real_20k", |b| {
+        b.iter(|| {
+            let res = split_line(black_box(&kara_20k), 19_996, SplitMode::ByKaraoke);
+            black_box(res).expect("split karaoke 20k")
+        });
+    });
+}
+
+criterion_group!(
+    benches,
+    bench_ass_tools,
+    bench_resample_and_karaoke,
+    bench_split_by_karaoke_real_20k
+);
 criterion_main!(benches);

@@ -180,7 +180,7 @@ $ownerRule = if ($null -ne $existingMeta -and -not [string]::IsNullOrWhiteSpace(
     "Initial owner-PC ceilings from AGENTS.md; ratchet down to new measured + 15% after quiet wins; applied by compare-benches.ps1 -Strict"
 }
 
-$calibrationRule = "CI ceiling on windows-latest = max_of_${runCount}_runs * 1.3 (or * 2.0 when max_of_${runCount}_runs < 1000 ns); max (not median) because runner spread between runs is the noise we must cover"
+$calibrationRule = "CI ceiling on windows-latest = median_of_${runCount}_runs * 1.3 (or * 1.5 when the median < 1000 ns); median (owner 2026-12-01) because slow runners are handled by the slow-runner rule in compare-benches.ps1 (main itself over a ceiling on the same runner -> warning, not failure), so the ceiling can sit close to typical speed and keep pressure to optimise"
 
 # Build merged benchmark dictionary (existing + measured) with strict ratchet rule.
 $allBenchNamesSet = New-Object System.Collections.Generic.HashSet[string]([System.StringComparer]::Ordinal)
@@ -216,8 +216,10 @@ foreach ($name in $allBenchNames) {
     $minVal = [double]$vals[0]
     $maxVal = [double]$vals[$vals.Count - 1]
     $medVal = Get-MedianDouble -Values $vals
-    $mult = if ($maxVal -lt 1000.0) { 2.0 } else { 1.3 }
-    $computedMax = [long][Math]::Ceiling($maxVal * $mult)
+    # Owner 2026-12-01: ceiling from the MEDIAN of runs (slow runners are covered by the slow-runner rule in
+    # compare-benches.ps1), x1.3, or x1.5 for sub-microsecond benches.
+    $mult = if ($medVal -lt 1000.0) { 1.5 } else { 1.3 }
+    $computedMax = [long][Math]::Ceiling($medVal * $mult)
 
     $ownerMax = if ($hasExisting -and $null -ne $existingBenches[$name].owner_max_ns) {
         [long]$existingBenches[$name].owner_max_ns

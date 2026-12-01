@@ -638,3 +638,56 @@ fn quick_timing_jump_to_next_speech_moves_viewport_playhead_and_preselects_uncom
     assert_eq!(shell.dialogue_timing.selection_ms().start_ms, 0);
     assert_eq!(shell.dialogue_timing.selection_ms().end_ms, 0);
 }
+
+#[test]
+fn egui_key_to_chord_maps_open_and_close_brackets() {
+    let ctrl = egui::Modifiers {
+        ctrl: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        egui_key_to_chord(ctrl, Key::OpenBracket),
+        KeyChord::from_parts(KeyChord::CTRL, "[")
+    );
+    assert_eq!(
+        egui_key_to_chord(ctrl, Key::CloseBracket),
+        KeyChord::from_parts(KeyChord::CTRL, "]")
+    );
+}
+
+#[test]
+fn shell_sync_from_script_preserves_active_quick_filter_mask() {
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    sec.insert_event(
+        0,
+        AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(100), "alpha one"),
+    );
+    sec.insert_event(
+        1,
+        AssEvent::dialogue(AssTime::from_cs(100), AssTime::from_cs(200), "beta two"),
+    );
+    sec.insert_event(
+        2,
+        AssEvent::dialogue(AssTime::from_cs(200), AssTime::from_cs(300), "alpha three"),
+    );
+
+    let mut shell = AppShell::new(script);
+    shell.grid.filter.text = "alpha".to_owned();
+    shell.grid.apply_quick_filter(shell.doc.script());
+    assert_eq!(shell.grid.model.visible_row_count(), 2);
+
+    // Mutate and undo through AppShell command path, which calls grid.sync_from_script.
+    shell
+        .doc
+        .amend_text(0, "typing", "alpha one edited")
+        .expect("amend text");
+    shell.execute_command("edit/undo");
+
+    assert!(shell.grid.filter.is_active());
+    assert_eq!(
+        shell.grid.model.visible_row_count(),
+        2,
+        "quick-filter mask must survive grid.sync_from_script"
+    );
+}

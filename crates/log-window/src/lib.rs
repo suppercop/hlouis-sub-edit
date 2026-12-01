@@ -4,14 +4,14 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use egui::{RichText, ScrollArea, Ui};
+use egui::{Color32, FontId, Galley, ScrollArea, Ui};
 use i18n_catalog::Catalog;
 use settings::AppSettings;
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
@@ -96,9 +96,10 @@ impl RingInner {
 }
 
 /// Zero-allocation ASCII case-insensitive substring check (`needle_lower` must already be ASCII
-/// lowercase).
+/// lowercase) accelerated with 8-byte SWAR first-byte scanning.
 #[inline]
 fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    const HI: u64 = 0x8080_8080_8080_8080;
     let h = haystack.as_bytes();
     let n = needle_lower.as_bytes();
     if n.is_empty() {
@@ -108,22 +109,32 @@ fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
         return false;
     }
     let first = n[0];
-    let limit = h.len() - n.len();
-    let mut i = 0;
-    while i <= limit {
-        if h[i].to_ascii_lowercase() == first {
-            let mut matched = true;
-            let mut j = 1;
-            while j < n.len() {
-                if h[i + j].to_ascii_lowercase() != n[j] {
-                    matched = false;
-                    break;
-                }
-                j += 1;
-            }
-            if matched {
+    let first_alt = first.to_ascii_uppercase();
+    let scan_end = h.len() - n.len() + 1;
+    let scan = &h[..scan_end];
+    let (chunks, rem) = scan.as_chunks::<8>();
+    let mut i = 0usize;
+    for &chunk in chunks {
+        let w = u64::from_ne_bytes(chunk);
+        let hit = if first == first_alt {
+            has_byte_swar(w, first) & HI
+        } else {
+            (has_byte_swar(w, first) | has_byte_swar(w, first_alt)) & HI
+        };
+        let mut hit_le = hit.to_le();
+        while hit_le != 0 {
+            let off = hit_le.trailing_zeros() as usize >> 3;
+            let pos = i + off;
+            if h[pos + 1..pos + n.len()].eq_ignore_ascii_case(&n[1..]) {
                 return true;
             }
+            hit_le &= hit_le - 1;
+        }
+        i += 8;
+    }
+    for &b in rem {
+        if (b == first || b == first_alt) && h[i + 1..i + n.len()].eq_ignore_ascii_case(&n[1..]) {
+            return true;
         }
         i += 1;
     }
@@ -162,23 +173,26 @@ impl RingLogBuffer {
     /// capacity).
     #[inline]
     pub fn push(&self, record: LogRecord) {
-        if let Ok(mut guard) = self.shared.inner.lock() {
-            if guard.entries.len() < guard.capacity {
-                guard.entries.push(record);
-                self.shared
-                    .len
-                    .store(guard.entries.len(), Ordering::Release);
-            } else {
-                let idx = guard.head;
-                guard.entries[idx] = record;
-                let next = idx + 1;
-                guard.head = if next == guard.capacity { 0 } else { next };
-            }
-            guard.revision = guard.revision.wrapping_add(1);
+        let mut guard = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.entries.len() < guard.capacity {
+            guard.entries.push(record);
             self.shared
-                .revision
-                .store(guard.revision, Ordering::Release);
+                .len
+                .store(guard.entries.len(), Ordering::Release);
+        } else {
+            let idx = guard.head;
+            guard.entries[idx] = record;
+            let next = idx + 1;
+            guard.head = if next == guard.capacity { 0 } else { next };
         }
+        guard.revision = guard.revision.wrapping_add(1);
+        self.shared
+            .revision
+            .store(guard.revision, Ordering::Release);
     }
 
     /// Returns the number of entries currently stored in the ring buffer (lock-free).
@@ -212,9 +226,11 @@ impl RingLogBuffer {
     ) -> Vec<LogRecord> {
         let m_low = module_filter.to_ascii_lowercase();
         let s_low = search.to_ascii_lowercase();
-        let Ok(guard) = self.shared.inner.lock() else {
-            return Vec::new();
-        };
+        let guard = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         guard
             .iter_chronological()
             .filter(|r| record_matches(r, min_level, &m_low, &s_low))
@@ -227,9 +243,11 @@ impl RingLogBuffer {
     pub fn format_text(&self, min_level: LogLevel, module_filter: &str, search: &str) -> String {
         let m_low = module_filter.to_ascii_lowercase();
         let s_low = search.to_ascii_lowercase();
-        let Ok(guard) = self.shared.inner.lock() else {
-            return String::new();
-        };
+        let guard = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let mut out = String::with_capacity(guard.entries.len().min(64) * 64);
         for r in guard
             .iter_chronological()
@@ -249,15 +267,18 @@ impl RingLogBuffer {
 
     /// Clears all buffered entries.
     pub fn clear(&self) {
-        if let Ok(mut guard) = self.shared.inner.lock() {
-            guard.entries.clear();
-            guard.head = 0;
-            guard.revision = guard.revision.wrapping_add(1);
-            self.shared.len.store(0, Ordering::Release);
-            self.shared
-                .revision
-                .store(guard.revision, Ordering::Release);
-        }
+        let mut guard = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.entries.clear();
+        guard.head = 0;
+        guard.revision = guard.revision.wrapping_add(1);
+        self.shared.len.store(0, Ordering::Release);
+        self.shared
+            .revision
+            .store(guard.revision, Ordering::Release);
     }
 
     fn fill_formatted_rows(
@@ -270,9 +291,11 @@ impl RingLogBuffer {
         out.clear();
         let m_low = module_filter.to_ascii_lowercase();
         let s_low = search.to_ascii_lowercase();
-        let Ok(guard) = self.shared.inner.lock() else {
-            return;
-        };
+        let guard = self
+            .shared
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         for r in guard
             .iter_chronological()
             .filter(|r| record_matches(r, min_level, &m_low, &s_low))
@@ -355,27 +378,70 @@ impl<S: Subscriber> Layer<S> for TracingRingLayer {
 }
 
 /// Matches a personal directory prefix at byte offset `i` in `bytes`, returning its byte length.
-/// Recognizes `<drive>:\Users\`, `<drive>:/Users/` (case-insensitive), `/home/`, and `/Users/`.
 #[inline]
-fn personal_path_prefix_len(bytes: &[u8], i: usize) -> Option<usize> {
-    let rem = &bytes[i..];
-    // Windows: `[A-Za-z]:\Users\` or `[A-Za-z]:/Users/` (9 bytes)
-    if rem.len() >= 9
-        && rem[0].is_ascii_alphabetic()
-        && rem[1] == b':'
-        && (rem[2] == b'\\' || rem[2] == b'/')
-        && rem[3..8].eq_ignore_ascii_case(b"users")
-        && (rem[8] == b'\\' || rem[8] == b'/')
-    {
-        return Some(9);
+const fn has_byte_swar(w: u64, byte: u8) -> u64 {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    let x = w ^ u64::from_ne_bytes([byte; 8]);
+    x.wrapping_sub(LO) & !x
+}
+
+/// Finds the next `\` or `/` byte at or after `from` using 8-byte SWAR.
+#[inline]
+fn find_next_slash(bytes: &[u8], from: usize) -> Option<usize> {
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let mut i = from;
+    let tail = &bytes[from..];
+    let (chunks, rem) = tail.as_chunks::<8>();
+    for &chunk in chunks {
+        let w = u64::from_ne_bytes(chunk);
+        let hit = (has_byte_swar(w, b'/') | has_byte_swar(w, b'\\')) & HI;
+        if hit != 0 {
+            return Some(i + (hit.to_le().trailing_zeros() as usize >> 3));
+        }
+        i += 8;
     }
-    if rem.starts_with(b"/home/") {
-        return Some(6);
-    }
-    if rem.starts_with(b"/Users/") {
-        return Some(7);
+    for &b in rem {
+        if b == b'/' || b == b'\\' {
+            return Some(i);
+        }
+        i += 1;
     }
     None
+}
+
+/// Finds the end byte offset of the username segment immediately after a personal path prefix.
+/// Supports Windows usernames containing spaces (e.g. `C:\Users\John Doe\subs\ep01.ass`) when
+/// terminated by a path separator before any delimiter or another path prefix.
+#[inline]
+fn username_segment_end(bytes: &[u8], is_windows: bool) -> usize {
+    let len = bytes.len();
+    let mut basic_end = 0usize;
+    while basic_end < len {
+        if matches!(
+            bytes[basic_end],
+            b'\\' | b'/' | b' ' | b'"' | b'\'' | b',' | b';' | b'\n' | b'\r'
+        ) {
+            break;
+        }
+        basic_end += 1;
+    }
+    if !is_windows || basic_end >= len || bytes[basic_end] != b' ' {
+        return basic_end;
+    }
+    let mut k = basic_end + 1;
+    while k < len {
+        match bytes[k] {
+            b'\\' | b'/' => {
+                if bytes[k - 1] != b' ' {
+                    return k;
+                }
+                return basic_end;
+            }
+            b'"' | b'\'' | b',' | b';' | b'\n' | b'\r' | b':' => return basic_end,
+            _ => k += 1,
+        }
+    }
+    basic_end
 }
 
 /// Redacts common Windows (`<drive>:\Users\<name>\...`, `<drive>:/Users/<name>/...`) and Unix
@@ -384,23 +450,43 @@ fn personal_path_prefix_len(bytes: &[u8], i: usize) -> Option<usize> {
 #[must_use]
 pub fn redact_personal_paths(input: &str) -> String {
     let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
     let mut last_copy = 0usize;
     let mut i = 0usize;
 
-    while i < bytes.len() {
-        if let Some(prefix_len) = personal_path_prefix_len(bytes, i) {
-            out.push_str(&input[last_copy..i]);
+    while let Some(slash) = find_next_slash(bytes, i) {
+        // Windows: `[A-Za-z]:\Users\` or `[A-Za-z]:/Users/` (9 bytes, slash at offset +2).
+        if slash >= last_copy + 2
+            && slash + 7 <= len
+            && bytes[slash - 1] == b':'
+            && bytes[slash - 2].is_ascii_alphabetic()
+            && bytes[slash + 1..slash + 6].eq_ignore_ascii_case(b"users")
+            && (bytes[slash + 6] == b'\\' || bytes[slash + 6] == b'/')
+        {
+            let m_start = slash - 2;
+            out.push_str(&input[last_copy..m_start]);
             out.push_str("<REDACTED_USER>");
-            let after_start = i + prefix_len;
-            let after = &input[after_start..];
-            let end_rel = after
-                .find(['\\', '/', ' ', '"', '\'', ',', ';', '\n', '\r'])
-                .unwrap_or(after.len());
+            let after_start = slash + 7;
+            let end_rel = username_segment_end(&bytes[after_start..], true);
+            i = after_start + end_rel;
+            last_copy = i;
+        } else if bytes[slash] == b'/' && bytes[slash..].starts_with(b"/home/") {
+            out.push_str(&input[last_copy..slash]);
+            out.push_str("<REDACTED_USER>");
+            let after_start = slash + 6;
+            let end_rel = username_segment_end(&bytes[after_start..], false);
+            i = after_start + end_rel;
+            last_copy = i;
+        } else if bytes[slash] == b'/' && bytes[slash..].starts_with(b"/Users/") {
+            out.push_str(&input[last_copy..slash]);
+            out.push_str("<REDACTED_USER>");
+            let after_start = slash + 7;
+            let end_rel = username_segment_end(&bytes[after_start..], false);
             i = after_start + end_rel;
             last_copy = i;
         } else {
-            i += 1;
+            i = slash + 1;
         }
     }
     out.push_str(&input[last_copy..]);
@@ -417,7 +503,9 @@ pub fn build_problem_report_bundle(
     buffer: &RingLogBuffer,
     include_personal_paths: bool,
 ) -> String {
-    let settings_json = settings.save_json().unwrap_or_else(|_| "{}".to_owned());
+    let settings_json = settings
+        .save_json()
+        .unwrap_or_else(|e| format!("<settings serialization error: {e}>"));
     let logs = buffer.format_text(LogLevel::Trace, "", "");
     let raw = format!(
         "=== HLouis Sub Edit Problem Report ===\n\
@@ -460,6 +548,11 @@ pub struct LogWindowState {
     cache_search: String,
     cache_valid: bool,
     cached_rows: Vec<(LogLevel, String)>,
+    cached_galleys: Vec<Option<Arc<Galley>>>,
+    cache_font_id: Option<FontId>,
+    cache_wrap_width_bits: u32,
+    cache_ppp_bits: u32,
+    cache_colors: [Color32; 4],
 }
 
 impl Default for LogWindowState {
@@ -478,6 +571,11 @@ impl Default for LogWindowState {
             cache_search: String::new(),
             cache_valid: false,
             cached_rows: Vec::new(),
+            cached_galleys: Vec::new(),
+            cache_font_id: None,
+            cache_wrap_width_bits: 0,
+            cache_ppp_bits: 0,
+            cache_colors: [Color32::TRANSPARENT; 4],
         }
     }
 }
@@ -499,11 +597,33 @@ impl LogWindowState {
             &self.search,
             &mut self.cached_rows,
         );
+        self.cached_galleys.clear();
+        self.cached_galleys.resize(self.cached_rows.len(), None);
         self.cache_revision = rev;
         self.cache_level = self.min_level;
         self.cache_module.clone_from(&self.module_filter);
         self.cache_search.clone_from(&self.search);
         self.cache_valid = true;
+    }
+
+    fn sync_galley_cache(
+        &mut self,
+        font_id: &FontId,
+        wrap_width_bits: u32,
+        ppp_bits: u32,
+        colors: [Color32; 4],
+    ) {
+        if self.cache_font_id.as_ref() != Some(font_id)
+            || self.cache_wrap_width_bits != wrap_width_bits
+            || self.cache_ppp_bits != ppp_bits
+            || self.cache_colors != colors
+        {
+            self.cached_galleys.fill(None);
+            self.cache_font_id = Some(font_id.clone());
+            self.cache_wrap_width_bits = wrap_width_bits;
+            self.cache_ppp_bits = ppp_bits;
+            self.cache_colors = colors;
+        }
     }
 }
 
@@ -583,24 +703,35 @@ pub fn show_log_window(
     let row_height =
         ui.text_style_height(&egui::TextStyle::Monospace) + ui.spacing().item_spacing.y;
     let total_rows = state.cached_rows.len();
-    let warn_color = ui.visuals().warn_fg_color;
-    let err_color = ui.visuals().error_fg_color;
-    let weak_color = ui.visuals().weak_text_color();
+    let colors = [
+        ui.visuals().text_color(),
+        ui.visuals().warn_fg_color,
+        ui.visuals().error_fg_color,
+        ui.visuals().weak_text_color(),
+    ];
+    let font_id = egui::TextStyle::Monospace.resolve(ui.style());
+    let ppp_bits = ui.ctx().pixels_per_point().to_bits();
 
     ScrollArea::vertical()
         .max_height(260.0)
         .stick_to_bottom(state.auto_scroll)
         .show_rows(ui, row_height, total_rows, |ui, range| {
-            for (level, line) in &state.cached_rows[range] {
-                let text = match level {
-                    LogLevel::Error => RichText::new(line).monospace().color(err_color),
-                    LogLevel::Warn => RichText::new(line).monospace().color(warn_color),
-                    LogLevel::Trace | LogLevel::Debug => {
-                        RichText::new(line).monospace().color(weak_color)
-                    }
-                    LogLevel::Info => RichText::new(line).monospace(),
+            let wrap_width = ui.available_width();
+            state.sync_galley_cache(&font_id, wrap_width.to_bits(), ppp_bits, colors);
+            let painter = ui.painter().clone();
+            for row_idx in range {
+                let (level, ref line) = state.cached_rows[row_idx];
+                let color = match level {
+                    LogLevel::Error => colors[2],
+                    LogLevel::Warn => colors[1],
+                    LogLevel::Trace | LogLevel::Debug => colors[3],
+                    LogLevel::Info => colors[0],
                 };
-                ui.label(text);
+                let galley = state.cached_galleys[row_idx].get_or_insert_with(|| {
+                    painter.layout(line.clone(), font_id.clone(), color, wrap_width)
+                });
+                let (_id, rect) = ui.allocate_space(galley.size());
+                painter.galley(rect.min, Arc::clone(galley), color);
             }
         });
 }
@@ -681,5 +812,36 @@ mod tests {
         assert!(!out.contains("dave"));
         assert!(!out.contains("eve"));
         assert_eq!(out.matches("<REDACTED_USER>").count(), 4);
+    }
+
+    #[test]
+    fn redact_handles_windows_username_with_spaces() {
+        let input = r"Opened C:\Users\John Doe\Documents\ep01.ass cleanly";
+        let out = redact_personal_paths(input);
+        assert!(!out.contains("John"));
+        assert!(!out.contains("Doe"));
+        assert_eq!(out, r"Opened <REDACTED_USER>\Documents\ep01.ass cleanly");
+    }
+
+    #[test]
+    fn ring_buffer_recovers_after_poisoned_mutex() {
+        let buf = RingLogBuffer::new(4);
+        let shared = Arc::clone(&buf.shared);
+        let _ = std::thread::spawn(move || {
+            let _guard = shared.inner.lock().expect("lock");
+            panic!("intentional poison");
+        })
+        .join();
+
+        buf.push(LogRecord {
+            timestamp_ms: 42,
+            level: LogLevel::Error,
+            target: "app".to_owned(),
+            message: "still logging".to_owned(),
+        });
+        assert_eq!(buf.len(), 1);
+        let snap = buf.snapshot_filtered(LogLevel::Trace, "", "");
+        assert_eq!(snap.len(), 1);
+        assert_eq!(snap[0].message, "still logging");
     }
 }
