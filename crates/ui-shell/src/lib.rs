@@ -1003,6 +1003,7 @@ impl AppShell {
             }
             "audio/equalizer" => {
                 self.dialogs.models.sync_from_settings(&self.settings);
+                self.dialogs.open = Some(ActiveDialog::AudioEqualizer);
                 self.status_message = self
                     .catalog
                     .get("dlg-eq-title")
@@ -1055,6 +1056,7 @@ impl AppShell {
             self.cached_palette = Arc::new(p);
             self.cached_palette_rev = pal_rev;
         }
+        self.video.playback_speed = self.settings.playback_speed;
 
         // Single merged input pass: collect OS drag-and-drop files AND keyboard/clipboard events
         // in one lock acquisition, exiting early on idle frames.

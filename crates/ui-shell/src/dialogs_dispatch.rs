@@ -262,6 +262,9 @@ impl AppShell {
                     self.dialogs.template_diags = lint_script(self.doc.script());
                 }
             }
+            DialogAction::AudioEqChanged => {
+                // Live EQ updates apply immediately while keeping the window open.
+            }
             _ => {
                 self.dialogs.open = None;
             }

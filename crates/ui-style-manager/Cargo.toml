@@ -20,3 +20,8 @@ ui-theme = { path = "../ui-theme" }
 [dev-dependencies]
 egui_kittest = "0.37.0"
 tempfile = "3"
+criterion.workspace = true
+
+[[bench]]
+name = "ui_style_manager"
+harness = false

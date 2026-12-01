@@ -1,12 +1,11 @@
 //! Aegisub Export Subtitles dialog with Framerate Transform (CFR->CFR and VFR->CFR via
 //! loaded timecodes) and Clean Script Info filters.
 
-use ass_core::{
-    AssTime, EventKind, KeyValueEntry, ScriptFile, Section, serialize_ass, srt::write_srt,
-};
+use ass_core::{EventKind, KeyValueEntry, ScriptFile, Section, serialize_ass, srt::write_srt};
 use egui::{RichText, Ui};
+use frame_tools::transform_framerate_in_place;
 use i18n_catalog::Catalog;
-use keyframes::{TimeType, Timecodes};
+use keyframes::Timecodes;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -110,6 +109,37 @@ const ESSENTIAL_INFO_KEYS: &[&str] = &[
     "Kerning",
 ];
 
+const NTSC_RATES: [(u64, u64); 4] = [
+    (24_000, 1_001),
+    (30_000, 1_001),
+    (60_000, 1_001),
+    (120_000, 1_001),
+];
+
+/// Converts a positive finite FPS value into a CFR [`Timecodes`] table, recognizing exact
+/// NTSC rational rates (`23.976`, `29.97`, `59.94`, `119.88`) and exact integer rates.
+fn fps_to_timecodes(fps: f64) -> Option<Timecodes> {
+    if !fps.is_finite() || fps <= 0.0 {
+        return None;
+    }
+    for (num, den) in NTSC_RATES {
+        if (fps - (num as f64 / den as f64)).abs() < 1e-3 {
+            return Timecodes::from_cfr(num, den).ok();
+        }
+    }
+    let rounded = fps.round();
+    if (fps - rounded).abs() < 1e-9 && (1.0..=10_000_000.0).contains(&rounded) {
+        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+        return Timecodes::from_cfr(rounded as u64, 1).ok();
+    }
+    let scaled = (fps * 1_000.0).round();
+    if (1.0..=10_000_000.0).contains(&scaled) {
+        #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+        return Timecodes::from_cfr(scaled as u64, 1_000).ok();
+    }
+    None
+}
+
 /// Builds a transformed & cleaned clone of `script` (CFR->CFR only) without mutating the active document.
 #[must_use]
 pub fn build_exported_script(
@@ -122,7 +152,6 @@ pub fn build_exported_script(
 /// Builds a transformed & cleaned clone of `script`, supporting both `CfrToCfr` and `VfrToCfr`
 /// when `timecodes` are supplied.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn build_exported_script_with_timecodes(
     script: &ScriptFile,
     opts: &ExportOptions,
@@ -175,59 +204,30 @@ pub fn build_exported_script_with_timecodes(
         }
     }
 
-    // 2. Framerate Transform filter
-    if opts.framerate.enabled && opts.framerate.output_fps > 0.0 {
+    // 2. Framerate Transform filter (delegated to `frame_tools::transform_framerate_in_place`,
+    //    which applies Aegisub Start/End frame semantics and rewrites `\t`/`\move`/`\fad`/`\k` tags).
+    if opts.framerate.enabled
+        && let Some(output_tc) = fps_to_timecodes(opts.framerate.output_fps)
+    {
         match opts.framerate.mode {
             FramerateTransformMode::VfrToCfr => {
-                if let (Some(tc), Some(ev_sec)) = (timecodes, out.events_section_mut()) {
-                    for ev in ev_sec.events_mut() {
-                        {
-                            let start_f = tc.time_cs_to_frame(ev.start().as_cs(), TimeType::Start);
-                            let end_f = tc.time_cs_to_frame(ev.end().as_cs(), TimeType::End);
-                            #[allow(clippy::cast_sign_loss)]
-                            let new_start = ((f64::from(start_f) / opts.framerate.output_fps)
-                                * 100.0)
-                                .round()
-                                .clamp(0.0, f64::from(u32::MAX))
-                                as u32;
-                            #[allow(clippy::cast_sign_loss)]
-                            let new_end = ((f64::from(end_f.saturating_add(1))
-                                / opts.framerate.output_fps)
-                                * 100.0)
-                                .round()
-                                .clamp(0.0, f64::from(u32::MAX))
-                                as u32;
-                            ev.set_start(AssTime::from_cs(new_start));
-                            ev.set_end(AssTime::from_cs(new_end.max(new_start)));
-                        }
-                    }
+                if let Some(vfr_tc) = timecodes {
+                    let (src, dst) = if opts.framerate.reverse {
+                        (&output_tc, vfr_tc)
+                    } else {
+                        (vfr_tc, &output_tc)
+                    };
+                    let _ = transform_framerate_in_place(&mut out, src, dst);
                 }
             }
             FramerateTransformMode::CfrToCfr => {
-                if opts.framerate.input_fps > 0.0
-                    && let Some(ev_sec) = out.events_section_mut()
-                {
-                    let ratio = if opts.framerate.reverse {
-                        opts.framerate.output_fps / opts.framerate.input_fps
+                if let Some(input_tc) = fps_to_timecodes(opts.framerate.input_fps) {
+                    let (src, dst) = if opts.framerate.reverse {
+                        (&output_tc, &input_tc)
                     } else {
-                        opts.framerate.input_fps / opts.framerate.output_fps
+                        (&input_tc, &output_tc)
                     };
-                    for ev in ev_sec.events_mut() {
-                        {
-                            #[allow(clippy::cast_sign_loss)]
-                            let new_start = (f64::from(ev.start().as_cs()) * ratio)
-                                .round()
-                                .clamp(0.0, f64::from(u32::MAX))
-                                as u32;
-                            #[allow(clippy::cast_sign_loss)]
-                            let new_end = (f64::from(ev.end().as_cs()) * ratio)
-                                .round()
-                                .clamp(0.0, f64::from(u32::MAX))
-                                as u32;
-                            ev.set_start(AssTime::from_cs(new_start));
-                            ev.set_end(AssTime::from_cs(new_end.max(new_start)));
-                        }
-                    }
+                    let _ = transform_framerate_in_place(&mut out, src, dst);
                 }
             }
         }
@@ -409,9 +409,7 @@ pub fn show_export_dialog(
                     }
                 }
             });
-            if state.options.framerate.mode == FramerateTransformMode::CfrToCfr {
-                ui.checkbox(&mut state.options.framerate.reverse, "Reverse transform");
-            }
+            ui.checkbox(&mut state.options.framerate.reverse, "Reverse transform");
         });
     });
 

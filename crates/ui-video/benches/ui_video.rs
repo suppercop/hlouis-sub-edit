@@ -57,5 +57,133 @@ fn bench_ui_video(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_ui_video);
+fn bench_ui_video_rotated_scaled(c: &mut Criterion) {
+    let pal = theme::palette(ThemeSpec::Dark);
+    let ctx = egui::Context::default();
+    let raw_input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))),
+        ..Default::default()
+    };
+    let vr = Rect::from_min_size(Pos2::new(40.0, 20.0), Vec2::new(360.0, 640.0));
+
+    let mut rot_state = VideoPanelState::new(1920, 1080);
+    rot_state.active_tool = ActiveVisualTool::VectorClip;
+    rot_state.display.rotation = video_geometry::Rotation::Deg90;
+    rot_state.display.flip_h = true;
+    rot_state.vclip_path.scale = 3;
+    for i in 0..500u32 {
+        let x = f64::from(i) * 14.0;
+        let y = 2160.0 + (x * 0.005).sin() * 800.0;
+        rot_state.vclip_path.append_line(V2::new(x, y));
+    }
+    c.bench_function("ui_video_overlay_500_point_clip_rotated_scaled", |b| {
+        b.iter(|| {
+            let out = ctx.run_ui(raw_input.clone(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let painter = ui.painter_at(vr);
+                    paint_visual_overlay(&painter, vr, 1920.0, 1080.0, &mut rot_state, &pal, 1.0);
+                });
+            });
+            black_box(out.shapes.len());
+        });
+    });
+}
+
+fn bench_ui_video_toolbar(c: &mut Criterion) {
+    struct BenchSupplier {
+        rgba: Vec<u8>,
+        keyframes: Vec<u32>,
+    }
+    impl ui_video::VideoFrameSupplier for BenchSupplier {
+        fn total_frames(&self) -> u32 {
+            24_000
+        }
+        fn is_keyframe(&self, frame: u32) -> bool {
+            frame.is_multiple_of(120)
+        }
+        fn keyframes(&self) -> Option<&[u32]> {
+            Some(&self.keyframes)
+        }
+        fn frame_revision(&self, _frame: u32) -> u64 {
+            1
+        }
+        fn frame_rgba(&self, _frame: u32) -> Option<ui_video::RgbaFrameRef<'_>> {
+            Some(ui_video::RgbaFrameRef {
+                width: 64,
+                height: 36,
+                rgba: &self.rgba,
+            })
+        }
+    }
+    struct BenchClock;
+    impl playback::Clock for BenchClock {
+        fn now_ns(&self) -> u64 {
+            0
+        }
+    }
+
+    let Ok(tc) = keyframes::Timecodes::from_cfr(24_000, 1_001) else {
+        return;
+    };
+    let pal = theme::palette(ThemeSpec::Dark);
+    let ctx = egui::Context::default();
+    let raw_input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0))),
+        ..Default::default()
+    };
+    let mut panel_state = VideoPanelState::new(1920, 1080);
+    panel_state.playback_speed = 1.5;
+    panel_state.show_overscan = true;
+    let sup = BenchSupplier {
+        rgba: vec![48; 64 * 36 * 4],
+        keyframes: (0..24_000u32).step_by(120).collect(),
+    };
+    let mut pb = playback::PlaybackController::new(
+        tc,
+        24_000,
+        sup.keyframes.clone(),
+        playback::PlaybackConfig::default(),
+    );
+    let cat = i18n_catalog::Catalog::for_locale(i18n_catalog::Locale::En);
+    let mut warm_out = ctx.run_ui(raw_input.clone(), |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            let _ = ui_video::show_video_panel(
+                ui,
+                &mut panel_state,
+                &sup,
+                &mut pb,
+                &BenchClock,
+                &pal,
+                &cat,
+            );
+        });
+    });
+    warm_out.textures_delta.clear();
+    c.bench_function("ui_video_panel_toolbar_frame", |b| {
+        b.iter(|| {
+            let out = ctx.run_ui(raw_input.clone(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let act = ui_video::show_video_panel(
+                        ui,
+                        &mut panel_state,
+                        &sup,
+                        &mut pb,
+                        &BenchClock,
+                        &pal,
+                        &cat,
+                    );
+                    black_box(act);
+                });
+            });
+            black_box(out.shapes.len());
+        });
+    });
+}
+
+criterion_group!(
+    benches,
+    bench_ui_video,
+    bench_ui_video_rotated_scaled,
+    bench_ui_video_toolbar
+);
 criterion_main!(benches);

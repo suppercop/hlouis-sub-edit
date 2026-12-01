@@ -1,17 +1,57 @@
 //! Interactive visual typesetting overlay state, coordinate transforms, input handling,
-//! hotkeys, and painting for all 7 Aegisub visual tools (`ui-video`).
+//! hotkeys, and painting for all 8 visual tools (`ui-video`).
 //!
 //! Zero heap allocations on the drag hot path: all scratch buffers (`vclip_tag_scratch`,
-//! `freehand_scratch`, `poly_scratch`) are pre-allocated and reused across frames.
+//! `freehand_scratch`) are pre-allocated and reused across frames.
 
-use crate::{ActiveVisualTool, VideoPanelAction, VideoPanelState};
-use egui::{Color32, Key, Pos2, Rect, Response, Stroke, Ui, Vec2};
+use crate::{ActiveVisualTool, VideoPanelAction, VideoPanelState, with_alpha};
+use egui::{Color32, Key, Mesh, Pos2, Rect, Response, Shape, Stroke, Ui, Vec2};
+use i18n_catalog::Catalog;
 use theme::Palette;
 use ui_theme::{rgba, snap_px};
+use video_geometry::{AspectRatioMode, Rotation, VideoDisplayState};
 use visual_tools::vector_clip::{VectorClipMode, VectorVertexKind};
 use visual_tools::{
     Modifiers, Vec2 as V2, compute_frxy_deg, compute_frz_deg, compute_scale_pct, constrained_delta,
 };
+
+#[inline]
+const fn has_view_transform(display: &VideoDisplayState) -> bool {
+    !matches!(display.rotation, Rotation::Deg0) || display.flip_h || display.flip_v
+}
+
+/// Builds a [`VideoDisplayState`] whose rendered `video_rect` matches `video_rect` exactly so
+/// [`VideoDisplayState::video_to_screen`] and [`VideoDisplayState::screen_to_video`] map
+/// video coordinates into `video_rect` with full rotation and horizontal/vertical flip support.
+#[inline]
+fn display_aligned_to_rect(display: &VideoDisplayState, video_rect: Rect) -> VideoDisplayState {
+    let vw = if display.video_w.is_finite() && display.video_w > 0.0 {
+        display.video_w
+    } else {
+        1.0
+    };
+    let vh = if display.video_h.is_finite() && display.video_h > 0.0 {
+        display.video_h
+    } else {
+        1.0
+    };
+    let rw = f64::from(video_rect.width().max(1.0));
+    let rh = f64::from(video_rect.height().max(1.0));
+
+    let (aspect, zoom) = match display.rotation {
+        Rotation::Deg0 | Rotation::Deg180 => (rw / rh, rh / vh),
+        Rotation::Deg90 | Rotation::Deg270 => (rh / rw, rw / vh),
+    };
+
+    let mut aligned = VideoDisplayState::new(vw, vh, rw, rh);
+    aligned.aspect_mode = AspectRatioMode::Custom(aspect);
+    aligned.zoom = zoom;
+    aligned.pan = V2::new(f64::from(video_rect.left()), f64::from(video_rect.top()));
+    aligned.rotation = display.rotation;
+    aligned.flip_h = display.flip_h;
+    aligned.flip_v = display.flip_v;
+    aligned
+}
 
 /// Which endpoint(s) of a `\move` tag are dragged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -207,10 +247,52 @@ impl VisualOverlayState {
             * self.play_res_y.max(1.0);
         V2::new(sx, sy)
     }
+
+    /// Maps script `(sx, sy)` into screen coordinates inside `video_rect`, applying any active
+    /// rotation and horizontal/vertical flip from `display` via [`VideoDisplayState::video_to_screen`].
+    #[inline]
+    #[must_use]
+    pub fn script_to_screen_transformed(
+        &self,
+        display: &VideoDisplayState,
+        video_rect: Rect,
+        sx: f64,
+        sy: f64,
+    ) -> Pos2 {
+        if !has_view_transform(display) {
+            return self.script_to_screen(video_rect, sx, sy);
+        }
+        let aligned = display_aligned_to_rect(display, video_rect);
+        let rx = self.play_res_x.max(1.0);
+        let ry = self.play_res_y.max(1.0);
+        let vp = V2::new((sx / rx) * aligned.video_w, (sy / ry) * aligned.video_h);
+        let sp = aligned.video_to_screen(vp);
+        Pos2::new(sp.x as f32, sp.y as f32)
+    }
+
+    /// Maps screen `pos` inside `video_rect` back to script coordinates, inverting any active
+    /// rotation and horizontal/vertical flip from `display` via [`VideoDisplayState::screen_to_video`].
+    #[inline]
+    #[must_use]
+    pub fn screen_to_script_transformed(
+        &self,
+        display: &VideoDisplayState,
+        video_rect: Rect,
+        pos: Pos2,
+    ) -> V2 {
+        if !has_view_transform(display) {
+            return self.screen_to_script(video_rect, pos);
+        }
+        let aligned = display_aligned_to_rect(display, video_rect);
+        let vp = aligned.screen_to_video(V2::new(f64::from(pos.x), f64::from(pos.y)));
+        let rx = self.play_res_x.max(1.0);
+        let ry = self.play_res_y.max(1.0);
+        V2::new((vp.x / aligned.video_w) * rx, (vp.y / aligned.video_h) * ry)
+    }
 }
 
 /// Handles visual tool keyboard shortcuts when no text box owns keyboard focus.
-pub fn handle_visual_tool_hotkeys(ui: &Ui, state: &mut VideoPanelState) -> bool {
+pub(crate) fn handle_visual_tool_hotkeys(ui: &Ui, state: &mut VideoPanelState) -> bool {
     if ui.ctx().egui_wants_keyboard_input() {
         return false;
     }
@@ -319,8 +401,11 @@ pub fn drag_vector_clip_vertex_step(
     let Some(idx) = state.dragging_vertex else {
         return false;
     };
-    let spos = state.overlay.screen_to_script(video_rect, screen_pos);
-    state.vclip_path.drag_vertex(idx, spos);
+    let spos = state
+        .overlay
+        .screen_to_script_transformed(&state.display, video_rect, screen_pos);
+    let cpos = state.vclip_path.script_to_clip(spos);
+    state.vclip_path.drag_vertex(idx, cpos);
     state
         .vclip_path
         .write_tag_into(&mut state.overlay.vclip_tag_scratch);
@@ -329,7 +414,7 @@ pub fn drag_vector_clip_vertex_step(
 
 /// Processes pointer interactions on the video canvas for the active visual tool.
 #[allow(clippy::too_many_lines)]
-pub fn handle_video_canvas_interaction(
+pub(crate) fn handle_video_canvas_interaction(
     ui: &Ui,
     resp: &Response,
     video_rect: Rect,
@@ -339,7 +424,9 @@ pub fn handle_video_canvas_interaction(
     let mut action = None;
 
     if let Some(hover) = resp.hover_pos() {
-        let sp = state.overlay.screen_to_script(video_rect, hover);
+        let sp = state
+            .overlay
+            .screen_to_script_transformed(&state.display, video_rect, hover);
         state.overlay.hover_script_pos = Some([sp.x, sp.y]);
     } else {
         state.overlay.hover_script_pos = None;
@@ -361,7 +448,10 @@ pub fn handle_video_canvas_interaction(
             if resp.double_clicked()
                 && let Some(pos) = resp.interact_pointer_pos()
             {
-                let sp = state.overlay.screen_to_script(video_rect, pos);
+                let sp =
+                    state
+                        .overlay
+                        .screen_to_script_transformed(&state.display, video_rect, pos);
                 state.drag_pos = [sp.x, sp.y];
                 state
                     .overlay
@@ -375,19 +465,24 @@ pub fn handle_video_canvas_interaction(
                 && let Some(cur_pos) = resp.interact_pointer_pos()
             {
                 let pos = press_origin.unwrap_or(cur_pos);
-                let sp = state.overlay.screen_to_script(video_rect, pos);
+                let sp =
+                    state
+                        .overlay
+                        .screen_to_script_transformed(&state.display, video_rect, pos);
                 state.overlay.drag_active = true;
                 state.overlay.drag_start_script = sp;
                 state.overlay.drag_start_pos = state.drag_pos;
                 state.overlay.drag_start_move_p1 = state.overlay.move_p1;
                 state.overlay.drag_start_move_p2 = state.overlay.move_p2;
                 state.overlay.drag_move_target = if state.overlay.has_move {
-                    let s1 = state.overlay.script_to_screen(
+                    let s1 = state.overlay.script_to_screen_transformed(
+                        &state.display,
                         video_rect,
                         state.overlay.move_p1[0],
                         state.overlay.move_p1[1],
                     );
-                    let s2 = state.overlay.script_to_screen(
+                    let s2 = state.overlay.script_to_screen_transformed(
+                        &state.display,
                         video_rect,
                         state.overlay.move_p2[0],
                         state.overlay.move_p2[1],
@@ -417,7 +512,10 @@ pub fn handle_video_canvas_interaction(
                 && state.overlay.drag_active
                 && let Some(pos) = resp.interact_pointer_pos()
             {
-                let sp = state.overlay.screen_to_script(video_rect, pos);
+                let sp =
+                    state
+                        .overlay
+                        .screen_to_script_transformed(&state.display, video_rect, pos);
                 let delta = constrained_delta(state.overlay.drag_start_script, sp, mods);
                 if state.overlay.has_move {
                     match state.overlay.drag_move_target {
@@ -475,8 +573,12 @@ pub fn handle_video_canvas_interaction(
                 && let Some(cur_pos) = resp.interact_pointer_pos()
             {
                 let pos = press_origin.unwrap_or(cur_pos);
-                let sp = state.overlay.screen_to_script(video_rect, pos);
-                let orig_scr = state.overlay.script_to_screen(
+                let sp =
+                    state
+                        .overlay
+                        .screen_to_script_transformed(&state.display, video_rect, pos);
+                let orig_scr = state.overlay.script_to_screen_transformed(
+                    &state.display,
                     video_rect,
                     state.overlay.origin_pos[0],
                     state.overlay.origin_pos[1],
@@ -501,7 +603,10 @@ pub fn handle_video_canvas_interaction(
                 && let Some(pos) = resp.interact_pointer_pos()
             {
                 if state.overlay.drag_origin_mode {
-                    let sp = state.overlay.screen_to_script(video_rect, pos);
+                    let sp =
+                        state
+                            .overlay
+                            .screen_to_script_transformed(&state.display, video_rect, pos);
                     state.overlay.origin_pos = [sp.x, sp.y];
                     state
                         .overlay
@@ -509,7 +614,8 @@ pub fn handle_video_canvas_interaction(
                         .push(VisualOverlayEvent::SetOrigin { x: sp.x, y: sp.y });
                 } else {
                     // Use screen-space vectors around origin so anamorphic DAR stays visually accurate.
-                    let orig_scr = state.overlay.script_to_screen(
+                    let orig_scr = state.overlay.script_to_screen_transformed(
+                        &state.display,
                         video_rect,
                         state.overlay.origin_pos[0],
                         state.overlay.origin_pos[1],
@@ -546,8 +652,12 @@ pub fn handle_video_canvas_interaction(
                 && let Some(cur_pos) = resp.interact_pointer_pos()
             {
                 let pos = press_origin.unwrap_or(cur_pos);
-                let sp = state.overlay.screen_to_script(video_rect, pos);
-                let orig_scr = state.overlay.script_to_screen(
+                let sp =
+                    state
+                        .overlay
+                        .screen_to_script_transformed(&state.display, video_rect, pos);
+                let orig_scr = state.overlay.script_to_screen_transformed(
+                    &state.display,
                     video_rect,
                     state.overlay.origin_pos[0],
                     state.overlay.origin_pos[1],
@@ -571,7 +681,10 @@ pub fn handle_video_canvas_interaction(
                 && state.overlay.drag_active
                 && let Some(pos) = resp.interact_pointer_pos()
             {
-                let sp = state.overlay.screen_to_script(video_rect, pos);
+                let sp =
+                    state
+                        .overlay
+                        .screen_to_script_transformed(&state.display, video_rect, pos);
                 if state.overlay.drag_origin_mode {
                     state.overlay.origin_pos = [sp.x, sp.y];
                     state
@@ -617,7 +730,10 @@ pub fn handle_video_canvas_interaction(
                 && let Some(cur_pos) = resp.interact_pointer_pos()
             {
                 let pos = press_origin.unwrap_or(cur_pos);
-                let sp = state.overlay.screen_to_script(video_rect, pos);
+                let sp =
+                    state
+                        .overlay
+                        .screen_to_script_transformed(&state.display, video_rect, pos);
                 state.overlay.drag_active = true;
                 state.overlay.drag_start_script = sp;
                 state.overlay.drag_start_scale = [state.overlay.scale_x, state.overlay.scale_y];
@@ -632,7 +748,10 @@ pub fn handle_video_canvas_interaction(
                 && state.overlay.drag_active
                 && let Some(pos) = resp.interact_pointer_pos()
             {
-                let sp = state.overlay.screen_to_script(video_rect, pos);
+                let sp =
+                    state
+                        .overlay
+                        .screen_to_script_transformed(&state.display, video_rect, pos);
                 let (sx, sy) = compute_scale_pct(
                     state.overlay.drag_start_scale[0],
                     state.overlay.drag_start_scale[1],
@@ -670,13 +789,36 @@ pub fn handle_video_canvas_interaction(
                 && let Some(cur_pos) = resp.interact_pointer_pos()
             {
                 let pos = press_origin.unwrap_or(cur_pos);
-                let sp = state.overlay.screen_to_script(video_rect, pos);
+                let sp =
+                    state
+                        .overlay
+                        .screen_to_script_transformed(&state.display, video_rect, pos);
                 let rc = state.rect_clip;
                 let corners = [
-                    state.overlay.script_to_screen(video_rect, rc[0], rc[1]),
-                    state.overlay.script_to_screen(video_rect, rc[2], rc[1]),
-                    state.overlay.script_to_screen(video_rect, rc[2], rc[3]),
-                    state.overlay.script_to_screen(video_rect, rc[0], rc[3]),
+                    state.overlay.script_to_screen_transformed(
+                        &state.display,
+                        video_rect,
+                        rc[0],
+                        rc[1],
+                    ),
+                    state.overlay.script_to_screen_transformed(
+                        &state.display,
+                        video_rect,
+                        rc[2],
+                        rc[1],
+                    ),
+                    state.overlay.script_to_screen_transformed(
+                        &state.display,
+                        video_rect,
+                        rc[2],
+                        rc[3],
+                    ),
+                    state.overlay.script_to_screen_transformed(
+                        &state.display,
+                        video_rect,
+                        rc[0],
+                        rc[3],
+                    ),
                 ];
                 let mut hit = OverlayRectHandle::None;
                 for (i, c) in corners.iter().enumerate() {
@@ -709,7 +851,10 @@ pub fn handle_video_canvas_interaction(
                 && state.overlay.drag_active
                 && let Some(pos) = resp.interact_pointer_pos()
             {
-                let sp = state.overlay.screen_to_script(video_rect, pos);
+                let sp =
+                    state
+                        .overlay
+                        .screen_to_script_transformed(&state.display, video_rect, pos);
                 match state.overlay.drag_rect_handle {
                     OverlayRectHandle::Corner(0) => {
                         state.rect_clip[0] = sp.x;
@@ -778,11 +923,31 @@ fn hit_test_vclip_screen(
 ) -> Option<usize> {
     let mut best_d2 = 14.0_f32 * 14.0_f32;
     let mut best_idx = None;
+    let inv_clip_scale = 1.0 / state.vclip_path.coord_scale();
+    let rx = state.overlay.play_res_x.max(1.0);
+    let ry = state.overlay.play_res_y.max(1.0);
+    let transformed = has_view_transform(&state.display);
+    let aligned = transformed.then(|| display_aligned_to_rect(&state.display, video_rect));
+    let scale_x = (inv_clip_scale / rx) as f32 * video_rect.width();
+    let scale_y = (inv_clip_scale / ry) as f32 * video_rect.height();
+    let ox = video_rect.left();
+    let oy = video_rect.top();
+
     for (i, v) in state.vclip_path.vertices.iter().enumerate() {
         if v.kind == VectorVertexKind::SplineClose {
             continue;
         }
-        let sp = state.overlay.script_to_screen(video_rect, v.pos.x, v.pos.y);
+        let sp = if let Some(ref d) = aligned {
+            let script = state.vclip_path.clip_to_script(v.pos);
+            let vp = V2::new((script.x / rx) * d.video_w, (script.y / ry) * d.video_h);
+            let mapped = d.video_to_screen(vp);
+            Pos2::new(mapped.x as f32, mapped.y as f32)
+        } else {
+            Pos2::new(
+                ox + (v.pos.x as f32) * scale_x,
+                oy + (v.pos.y as f32) * scale_y,
+            )
+        };
         let d2 = sp.distance_sq(screen_pos);
         if d2 <= best_d2 {
             best_d2 = d2;
@@ -803,7 +968,6 @@ fn handle_vector_clip_interaction(
     let inverted = state.overlay.vclip_inverted;
     state.vclip_path.inverted = inverted;
 
-    // Discrete click modes (also triggered on drag_started for instant feel).
     let clicked_pos = if resp.clicked() {
         resp.interact_pointer_pos()
     } else {
@@ -851,8 +1015,12 @@ fn handle_vector_clip_interaction(
         }
         VectorClipMode::Line => {
             if let Some(pos) = clicked_pos {
-                let sp = state.overlay.screen_to_script(video_rect, pos);
-                state.vclip_path.append_line(sp);
+                let sp =
+                    state
+                        .overlay
+                        .screen_to_script_transformed(&state.display, video_rect, pos);
+                let cp = state.vclip_path.script_to_clip(sp);
+                state.vclip_path.append_line(cp);
                 state
                     .vclip_path
                     .write_tag_into(&mut state.overlay.vclip_tag_scratch);
@@ -865,8 +1033,12 @@ fn handle_vector_clip_interaction(
         }
         VectorClipMode::Bicubic => {
             if let Some(pos) = clicked_pos {
-                let sp = state.overlay.screen_to_script(video_rect, pos);
-                state.vclip_path.append_bicubic(sp);
+                let sp =
+                    state
+                        .overlay
+                        .screen_to_script_transformed(&state.display, video_rect, pos);
+                let cp = state.vclip_path.script_to_clip(sp);
+                state.vclip_path.append_bicubic(cp);
                 state
                     .vclip_path
                     .write_tag_into(&mut state.overlay.vclip_tag_scratch);
@@ -894,8 +1066,12 @@ fn handle_vector_clip_interaction(
         }
         VectorClipMode::Insert => {
             if let Some(pos) = clicked_pos {
-                let sp = state.overlay.screen_to_script(video_rect, pos);
-                if state.vclip_path.insert_on_nearest_segment(sp).is_some() {
+                let sp =
+                    state
+                        .overlay
+                        .screen_to_script_transformed(&state.display, video_rect, pos);
+                let cp = state.vclip_path.script_to_clip(sp);
+                if state.vclip_path.insert_on_nearest_segment(cp).is_some() {
                     state
                         .vclip_path
                         .write_tag_into(&mut state.overlay.vclip_tag_scratch);
@@ -928,7 +1104,10 @@ fn handle_vector_clip_interaction(
                 && let Some(cur_pos) = resp.interact_pointer_pos()
             {
                 let pos = press_origin.unwrap_or(cur_pos);
-                let sp = state.overlay.screen_to_script(video_rect, pos);
+                let sp =
+                    state
+                        .overlay
+                        .screen_to_script_transformed(&state.display, video_rect, pos);
                 state.overlay.freehand_scratch.clear();
                 state.overlay.freehand_scratch.push(sp);
                 state.overlay.drag_active = true;
@@ -937,7 +1116,10 @@ fn handle_vector_clip_interaction(
                 && state.overlay.drag_active
                 && let Some(pos) = resp.interact_pointer_pos()
             {
-                let sp = state.overlay.screen_to_script(video_rect, pos);
+                let sp =
+                    state
+                        .overlay
+                        .screen_to_script_transformed(&state.display, video_rect, pos);
                 let push_pt = state
                     .overlay
                     .freehand_scratch
@@ -950,7 +1132,13 @@ fn handle_vector_clip_interaction(
             if resp.drag_stopped() && state.overlay.drag_active {
                 state.overlay.drag_active = false;
                 if state.overlay.freehand_scratch.len() >= 2 {
-                    let tol = if smooth { 3.0 } else { 2.0 };
+                    let scale = state.vclip_path.coord_scale();
+                    if state.vclip_path.scale > 1 {
+                        for pt in &mut state.overlay.freehand_scratch {
+                            *pt = state.vclip_path.script_to_clip(*pt);
+                        }
+                    }
+                    let tol = if smooth { 3.0 } else { 2.0 } * scale;
                     state
                         .vclip_path
                         .append_freehand(&state.overlay.freehand_scratch, tol, smooth);
@@ -985,7 +1173,10 @@ fn handle_perspective_input(
         let mut hit = None;
         let mut best = 16.0_f32;
         for (i, q) in state.perspective_quad.iter().enumerate() {
-            let sp = state.overlay.script_to_screen(video_rect, q[0], q[1]);
+            let sp =
+                state
+                    .overlay
+                    .script_to_screen_transformed(&state.display, video_rect, q[0], q[1]);
             let d = sp.distance(pos);
             if d < best {
                 best = d;
@@ -995,7 +1186,10 @@ fn handle_perspective_input(
         state.overlay.drag_active = true;
         state.overlay.drag_persp_corner = hit;
         state.overlay.drag_start_quad = state.perspective_quad;
-        state.overlay.drag_start_script = state.overlay.screen_to_script(video_rect, pos);
+        state.overlay.drag_start_script =
+            state
+                .overlay
+                .screen_to_script_transformed(&state.display, video_rect, pos);
         state
             .overlay
             .pending_events
@@ -1007,7 +1201,9 @@ fn handle_perspective_input(
         && state.overlay.drag_active
         && let Some(pos) = pointer_pos
     {
-        let cur = state.overlay.screen_to_script(video_rect, pos);
+        let cur = state
+            .overlay
+            .screen_to_script_transformed(&state.display, video_rect, pos);
         let dx = cur.x - state.overlay.drag_start_script.x;
         let dy = cur.y - state.overlay.drag_start_script.y;
         if let Some(ci) = state.overlay.drag_persp_corner {
@@ -1047,7 +1243,7 @@ fn handle_perspective_input(
 }
 
 /// Renders the sub-toolbar for tools that have sub-modes (`Drag`, `RectClip`, `VectorClip`).
-pub fn show_tool_sub_toolbar(ui: &mut Ui, state: &mut VideoPanelState) {
+pub(crate) fn show_tool_sub_toolbar(ui: &mut Ui, state: &mut VideoPanelState, catalog: &Catalog) {
     match state.active_tool {
         ActiveVisualTool::Drag => {
             ui.horizontal(|ui| {
@@ -1101,17 +1297,22 @@ pub fn show_tool_sub_toolbar(ui: &mut Ui, state: &mut VideoPanelState) {
         }
         ActiveVisualTool::VectorClip => {
             ui.horizontal(|ui| {
-                for (mode, lbl) in [
-                    (VectorClipMode::Drag, "Drag"),
-                    (VectorClipMode::Line, "Line"),
-                    (VectorClipMode::Bicubic, "Curve"),
-                    (VectorClipMode::Convert, "Conv"),
-                    (VectorClipMode::Insert, "Ins"),
-                    (VectorClipMode::Remove, "Del"),
-                    (VectorClipMode::Freehand, "Free"),
-                    (VectorClipMode::FreehandSmooth, "Smooth"),
+                for (mode, lbl, tip_key) in [
+                    (VectorClipMode::Drag, "Drag", "tb-vclip-drag"),
+                    (VectorClipMode::Line, "Line", "tb-vclip-line"),
+                    (VectorClipMode::Bicubic, "Curve", "tb-vclip-bicubic"),
+                    (VectorClipMode::Convert, "Conv", "tb-vclip-convert"),
+                    (VectorClipMode::Insert, "Ins", "tb-vclip-insert"),
+                    (VectorClipMode::Remove, "Del", "tb-vclip-remove"),
+                    (VectorClipMode::Freehand, "Free", "tb-vclip-freehand"),
+                    (VectorClipMode::FreehandSmooth, "Smooth", "tb-vclip-smooth"),
                 ] {
-                    if ui.selectable_label(state.vclip_mode == mode, lbl).clicked() {
+                    let tip = catalog.get(tip_key).unwrap_or(lbl);
+                    if ui
+                        .selectable_label(state.vclip_mode == mode, lbl)
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
                         state.vclip_mode = mode;
                     }
                 }
@@ -1136,10 +1337,197 @@ pub fn show_tool_sub_toolbar(ui: &mut Ui, state: &mut VideoPanelState) {
     }
 }
 
-/// Paints the active visual tool overlay onto `painter` inside `video_rect` (0 allocations in
-/// steady state; `< 0.3 ms` even for a 500-point vector clip).
+#[inline]
+fn push_handle_quad(mesh: &mut Mesh, center: Pos2, half: f32, color: Color32) {
+    let base = mesh.vertices.len() as u32;
+    let uv = egui::epaint::WHITE_UV;
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: Pos2::new(center.x - half, center.y - half),
+        uv,
+        color,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: Pos2::new(center.x + half, center.y - half),
+        uv,
+        color,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: Pos2::new(center.x + half, center.y + half),
+        uv,
+        color,
+    });
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: Pos2::new(center.x - half, center.y + half),
+        uv,
+        color,
+    });
+    mesh.indices
+        .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+}
+
+#[inline]
+fn push_cubic_bezier_samples(out: &mut Vec<Pos2>, p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2) {
+    const STEPS: usize = 12;
+    for step in 1..=STEPS {
+        let t = step as f32 / STEPS as f32;
+        let u = 1.0 - t;
+        let u2 = u * u;
+        let t2 = t * t;
+        let x = u2 * u * p0.x + 3.0 * u2 * t * p1.x + 3.0 * u * t2 * p2.x + t2 * t * p3.x;
+        let y = u2 * u * p0.y + 3.0 * u2 * t * p1.y + 3.0 * u * t2 * p2.y + t2 * t * p3.y;
+        out.push(Pos2::new(x, y));
+    }
+}
+
+fn paint_overscan_mask(painter: &egui::Painter, video_rect: Rect, palette: &Palette, inv_ppp: f32) {
+    // SMPTE/EBU broadcast safe zones: 5% Action Safe (90%) and 10% Title Safe (80%).
+    let action_inset = Vec2::new(video_rect.width() * 0.05, video_rect.height() * 0.05);
+    let title_inset = Vec2::new(video_rect.width() * 0.10, video_rect.height() * 0.10);
+    let action_rect = video_rect.shrink2(action_inset);
+    let title_rect = video_rect.shrink2(title_inset);
+    painter.rect_stroke(
+        action_rect,
+        0.0,
+        Stroke::new(1.0 * inv_ppp, with_alpha(rgba(palette.focus_ring), 160)),
+        egui::StrokeKind::Inside,
+    );
+    painter.rect_stroke(
+        title_rect,
+        0.0,
+        Stroke::new(1.0 * inv_ppp, with_alpha(rgba(palette.warning), 160)),
+        egui::StrokeKind::Inside,
+    );
+}
+
 #[allow(clippy::too_many_lines)]
-pub fn paint_visual_overlay_impl(
+fn paint_vector_clip_overlay(
+    painter: &egui::Painter,
+    video_rect: Rect,
+    state: &VideoPanelState,
+    palette: &Palette,
+    outline_stroke: Stroke,
+    handle_col: Color32,
+    inv_ppp: f32,
+) {
+    let verts = &state.vclip_path.vertices;
+    if !verts.is_empty() {
+        let ctrl_col = rgba(palette.warning);
+        let tangent_stroke = Stroke::new(1.0 * inv_ppp, with_alpha(ctrl_col, 140));
+        let inv_clip_scale = 1.0 / state.vclip_path.coord_scale();
+        let rx = state.overlay.play_res_x.max(1.0);
+        let ry = state.overlay.play_res_y.max(1.0);
+        let transformed = has_view_transform(&state.display);
+        let aligned = transformed.then(|| display_aligned_to_rect(&state.display, video_rect));
+        let scale_x = (inv_clip_scale / rx) as f32 * video_rect.width();
+        let scale_y = (inv_clip_scale / ry) as f32 * video_rect.height();
+        let ox = video_rect.left();
+        let oy = video_rect.top();
+
+        let map_pt = |pos: V2| -> Pos2 {
+            if let Some(ref d) = aligned {
+                let script = state.vclip_path.clip_to_script(pos);
+                let vp = V2::new((script.x / rx) * d.video_w, (script.y / ry) * d.video_h);
+                let mapped = d.video_to_screen(vp);
+                Pos2::new(mapped.x as f32, mapped.y as f32)
+            } else {
+                Pos2::new(ox + (pos.x as f32) * scale_x, oy + (pos.y as f32) * scale_y)
+            }
+        };
+
+        let mut handles_mesh = Mesh::default();
+        handles_mesh.vertices.reserve(verts.len() * 4);
+        handles_mesh.indices.reserve(verts.len() * 6);
+
+        let mut contour_pts: Vec<Pos2> = Vec::with_capacity(verts.len() + 1);
+        let mut pending_c1: Option<Pos2> = None;
+        let mut pending_c2: Option<Pos2> = None;
+        let mut last_anchor: Option<Pos2> = None;
+
+        for v in verts {
+            if v.kind == VectorVertexKind::SplineClose {
+                continue;
+            }
+            let sp = map_pt(v.pos);
+            let col = match v.kind {
+                VectorVertexKind::BezierCtrl1 | VectorVertexKind::BezierCtrl2 => ctrl_col,
+                _ => handle_col,
+            };
+            push_handle_quad(&mut handles_mesh, sp, 2.5, col);
+
+            match v.kind {
+                VectorVertexKind::Move => {
+                    if contour_pts.len() >= 2 {
+                        let pts = std::mem::take(&mut contour_pts);
+                        painter.add(Shape::closed_line(pts, outline_stroke));
+                    } else {
+                        contour_pts.clear();
+                    }
+                    contour_pts.push(sp);
+                    last_anchor = Some(sp);
+                    pending_c1 = None;
+                    pending_c2 = None;
+                }
+                VectorVertexKind::BezierCtrl1 => {
+                    if let Some(anchor) = last_anchor {
+                        painter.line_segment([anchor, sp], tangent_stroke);
+                    }
+                    pending_c1 = Some(sp);
+                }
+                VectorVertexKind::BezierCtrl2 => {
+                    pending_c2 = Some(sp);
+                }
+                VectorVertexKind::BezierEnd => {
+                    if let Some(c2) = pending_c2 {
+                        painter.line_segment([c2, sp], tangent_stroke);
+                    }
+                    if let (Some(p0), Some(c1), Some(c2)) = (last_anchor, pending_c1, pending_c2) {
+                        push_cubic_bezier_samples(&mut contour_pts, p0, c1, c2, sp);
+                    } else {
+                        contour_pts.push(sp);
+                    }
+                    last_anchor = Some(sp);
+                    pending_c1 = None;
+                    pending_c2 = None;
+                }
+                VectorVertexKind::Line
+                | VectorVertexKind::Spline
+                | VectorVertexKind::SplineExtend => {
+                    contour_pts.push(sp);
+                    last_anchor = Some(sp);
+                    pending_c1 = None;
+                    pending_c2 = None;
+                }
+                VectorVertexKind::SplineClose => {}
+            }
+        }
+
+        if contour_pts.len() >= 2 {
+            painter.add(Shape::closed_line(contour_pts, outline_stroke));
+        }
+        if !handles_mesh.indices.is_empty() {
+            painter.add(Shape::mesh(handles_mesh));
+        }
+    }
+
+    // Live freehand preview stroke.
+    if state.overlay.freehand_scratch.len() >= 2 {
+        let pts: Vec<Pos2> = state
+            .overlay
+            .freehand_scratch
+            .iter()
+            .map(|p| {
+                state
+                    .overlay
+                    .script_to_screen_transformed(&state.display, video_rect, p.x, p.y)
+            })
+            .collect();
+        painter.add(Shape::line(pts, outline_stroke));
+    }
+}
+
+/// Paints the active visual tool overlay onto `painter` inside `video_rect`.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn paint_visual_overlay_impl(
     painter: &egui::Painter,
     video_rect: Rect,
     state: &mut VideoPanelState,
@@ -1151,12 +1539,19 @@ pub fn paint_visual_overlay_impl(
     let handle_col = rgba(palette.overlay_handle);
     let cross_stroke = Stroke::new(1.0 * inv_ppp, rgba(palette.overlay_cross));
 
+    if state.show_overscan {
+        paint_overscan_mask(painter, video_rect, palette, inv_ppp);
+    }
+
     match state.active_tool {
         ActiveVisualTool::Cross => {
             // Aegisub Standard mode: draw crosshair + script coordinates ONLY while hovering
             // over the video frame; draw nothing when the pointer leaves.
             if let Some([sx, sy]) = state.overlay.hover_script_pos {
-                let center = state.overlay.script_to_screen(video_rect, sx, sy);
+                let center =
+                    state
+                        .overlay
+                        .script_to_screen_transformed(&state.display, video_rect, sx, sy);
                 if video_rect.contains(center) {
                     let cx = snap_px(center.x, pixels_per_point);
                     let cy = snap_px(center.y, pixels_per_point);
@@ -1174,12 +1569,11 @@ pub fn paint_visual_overlay_impl(
                         ],
                         cross_stroke,
                     );
-                    #[allow(clippy::cast_possible_truncation)]
                     let label = format!("{}, {}", sx.round() as i64, sy.round() as i64);
                     let galley = painter.layout_no_wrap(
                         label,
                         egui::FontId::monospace(11.0),
-                        Color32::from_rgb(245, 245, 248),
+                        rgba(palette.text_primary),
                     );
                     let pad = Vec2::new(4.0, 2.0);
                     let box_size = galley.size() + pad * 2.0;
@@ -1192,48 +1586,42 @@ pub fn paint_visual_overlay_impl(
                         ly = (cy - 8.0 - box_size.y).max(video_rect.top() + 2.0);
                     }
                     let bg_rect = Rect::from_min_size(Pos2::new(lx, ly), box_size);
-                    painter.rect_filled(
-                        bg_rect,
-                        2.0,
-                        Color32::from_rgba_unmultiplied(16, 18, 24, 210),
-                    );
-                    painter.galley(bg_rect.min + pad, galley, Color32::WHITE);
+                    painter.rect_filled(bg_rect, 2.0, with_alpha(rgba(palette.window_bg), 220));
+                    painter.galley(bg_rect.min + pad, galley, rgba(palette.text_primary));
                 }
             }
         }
         ActiveVisualTool::Drag => {
             if state.overlay.has_move {
-                let p1 = state.overlay.script_to_screen(
+                let p1 = state.overlay.script_to_screen_transformed(
+                    &state.display,
                     video_rect,
                     state.overlay.move_p1[0],
                     state.overlay.move_p1[1],
                 );
-                let p2 = state.overlay.script_to_screen(
+                let p2 = state.overlay.script_to_screen_transformed(
+                    &state.display,
                     video_rect,
                     state.overlay.move_p2[0],
                     state.overlay.move_p2[1],
                 );
-                let cur = state.overlay.script_to_screen(
+                let cur = state.overlay.script_to_screen_transformed(
+                    &state.display,
                     video_rect,
                     state.drag_pos[0],
                     state.drag_pos[1],
                 );
+                let start_col = rgba(palette.grid_cps_ok);
+                let end_col = rgba(palette.error);
                 painter.line_segment([p1, p2], outline_stroke);
-                painter.circle_stroke(
-                    p1,
-                    6.0,
-                    Stroke::new(1.5 * inv_ppp, Color32::from_rgb(76, 196, 112)),
-                );
-                painter.circle_filled(p1, 3.0, Color32::from_rgb(76, 196, 112));
-                painter.circle_stroke(
-                    p2,
-                    6.0,
-                    Stroke::new(1.5 * inv_ppp, Color32::from_rgb(228, 86, 86)),
-                );
-                painter.circle_filled(p2, 3.0, Color32::from_rgb(228, 86, 86));
+                painter.circle_stroke(p1, 6.0, Stroke::new(1.5 * inv_ppp, start_col));
+                painter.circle_filled(p1, 3.0, start_col);
+                painter.circle_stroke(p2, 6.0, Stroke::new(1.5 * inv_ppp, end_col));
+                painter.circle_filled(p2, 3.0, end_col);
                 painter.circle_filled(cur, 3.0, handle_col);
             } else {
-                let p = state.overlay.script_to_screen(
+                let p = state.overlay.script_to_screen_transformed(
+                    &state.display,
                     video_rect,
                     state.drag_pos[0],
                     state.drag_pos[1],
@@ -1243,7 +1631,8 @@ pub fn paint_visual_overlay_impl(
             }
         }
         ActiveVisualTool::RotateZ => {
-            let orig = state.overlay.script_to_screen(
+            let orig = state.overlay.script_to_screen_transformed(
+                &state.display,
                 video_rect,
                 state.overlay.origin_pos[0],
                 state.overlay.origin_pos[1],
@@ -1253,11 +1642,12 @@ pub fn paint_visual_overlay_impl(
             let theta = -(state.overlay.rot_z as f32).to_radians();
             let arm = Pos2::new(orig.x + rad * theta.cos(), orig.y + rad * theta.sin());
             painter.line_segment([orig, arm], outline_stroke);
-            painter.circle_filled(orig, 4.0, Color32::from_rgb(232, 176, 56));
+            painter.circle_filled(orig, 4.0, rgba(palette.warning));
             painter.circle_filled(arm, 3.5, handle_col);
         }
         ActiveVisualTool::RotateXY => {
-            let orig = state.overlay.script_to_screen(
+            let orig = state.overlay.script_to_screen_transformed(
+                &state.display,
                 video_rect,
                 state.overlay.origin_pos[0],
                 state.overlay.origin_pos[1],
@@ -1265,20 +1655,22 @@ pub fn paint_visual_overlay_impl(
             let r = 42.0_f32;
             painter.line_segment(
                 [Pos2::new(orig.x - r, orig.y), Pos2::new(orig.x + r, orig.y)],
-                Stroke::new(1.4 * inv_ppp, Color32::from_rgb(228, 92, 92)),
+                Stroke::new(1.4 * inv_ppp, rgba(palette.error)),
             );
             painter.line_segment(
                 [Pos2::new(orig.x, orig.y - r), Pos2::new(orig.x, orig.y + r)],
-                Stroke::new(1.4 * inv_ppp, Color32::from_rgb(76, 196, 112)),
+                Stroke::new(1.4 * inv_ppp, rgba(palette.grid_cps_ok)),
             );
             painter.circle_stroke(orig, 6.0, outline_stroke);
-            painter.circle_filled(orig, 3.5, Color32::from_rgb(232, 176, 56));
+            painter.circle_filled(orig, 3.5, rgba(palette.warning));
         }
         ActiveVisualTool::Scale => {
-            let p =
-                state
-                    .overlay
-                    .script_to_screen(video_rect, state.drag_pos[0], state.drag_pos[1]);
+            let p = state.overlay.script_to_screen_transformed(
+                &state.display,
+                video_rect,
+                state.drag_pos[0],
+                state.drag_pos[1],
+            );
             let sx = ((state.overlay.scale_x as f32) * 0.4).clamp(12.0, 120.0);
             let sy = ((state.overlay.scale_y as f32) * 0.4).clamp(12.0, 120.0);
             let box_r = Rect::from_center_size(p, Vec2::new(sx, sy));
@@ -1286,17 +1678,21 @@ pub fn paint_visual_overlay_impl(
             painter.circle_filled(box_r.right_bottom(), 4.0, handle_col);
         }
         ActiveVisualTool::RectClip => {
-            let tl =
-                state
-                    .overlay
-                    .script_to_screen(video_rect, state.rect_clip[0], state.rect_clip[1]);
-            let br =
-                state
-                    .overlay
-                    .script_to_screen(video_rect, state.rect_clip[2], state.rect_clip[3]);
+            let tl = state.overlay.script_to_screen_transformed(
+                &state.display,
+                video_rect,
+                state.rect_clip[0],
+                state.rect_clip[1],
+            );
+            let br = state.overlay.script_to_screen_transformed(
+                &state.display,
+                video_rect,
+                state.rect_clip[2],
+                state.rect_clip[3],
+            );
             let r = Rect::from_two_pos(tl, br);
             if state.overlay.rect_clip_inverted {
-                painter.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(180, 48, 48, 42));
+                painter.rect_filled(r, 0.0, with_alpha(rgba(palette.error), 42));
             }
             painter.rect_stroke(r, 0.0, outline_stroke, egui::StrokeKind::Inside);
             for corner in [
@@ -1309,42 +1705,25 @@ pub fn paint_visual_overlay_impl(
             }
         }
         ActiveVisualTool::VectorClip => {
-            state.poly_scratch.clear();
-            let ctrl_col = Color32::from_rgb(232, 176, 56);
-            let mut prev_pos: Option<Pos2> = None;
-            for v in &state.vclip_path.vertices {
-                if v.kind == VectorVertexKind::SplineClose {
-                    continue;
-                }
-                let sp = state.overlay.script_to_screen(video_rect, v.pos.x, v.pos.y);
-                if v.kind != VectorVertexKind::Move
-                    && let Some(prev) = prev_pos
-                {
-                    painter.line_segment([prev, sp], outline_stroke);
-                }
-                let col = match v.kind {
-                    VectorVertexKind::BezierCtrl1 | VectorVertexKind::BezierCtrl2 => ctrl_col,
-                    _ => handle_col,
-                };
-                painter.rect_filled(Rect::from_center_size(sp, Vec2::splat(5.0)), 0.0, col);
-                prev_pos = Some(sp);
-            }
-            // Live freehand preview stroke.
-            if state.overlay.freehand_scratch.len() >= 2 {
-                for w in state.overlay.freehand_scratch.windows(2) {
-                    let a = state.overlay.script_to_screen(video_rect, w[0].x, w[0].y);
-                    let b = state.overlay.script_to_screen(video_rect, w[1].x, w[1].y);
-                    painter.line_segment([a, b], outline_stroke);
-                }
-            }
+            paint_vector_clip_overlay(
+                painter,
+                video_rect,
+                state,
+                palette,
+                outline_stroke,
+                handle_col,
+                inv_ppp,
+            );
         }
         ActiveVisualTool::Perspective => {
             let qs: [Pos2; 4] = std::array::from_fn(|i| {
                 let q = state.perspective_quad[i];
-                state.overlay.script_to_screen(video_rect, q[0], q[1])
+                state
+                    .overlay
+                    .script_to_screen_transformed(&state.display, video_rect, q[0], q[1])
             });
             // Draw 4x4 interior grid inside the quad.
-            let grid_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(120, 210, 255, 110));
+            let grid_stroke = Stroke::new(1.0, with_alpha(rgba(palette.focus_ring), 110));
             let lerp2 =
                 |a: Pos2, b: Pos2, t: f32| Pos2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
             for step in 1..4 {
