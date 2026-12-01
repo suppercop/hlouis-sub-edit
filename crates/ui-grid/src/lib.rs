@@ -19,8 +19,8 @@ use egui::{
     Align, Color32, FontId, Galley, Key, Layout, Popup, PopupAnchor, PopupKind, Pos2, Rect,
     ScrollArea, Sense, SetOpenCommand, Stroke, Ui, Vec2,
 };
-pub use grid_model::GridColumn;
-use grid_model::{ColumnVisibility, GridModel, KeyNav, RowTiming};
+use grid_model::{ColumnVisibility, GridModel, KeyNav, LineClassIndex, RowTiming};
+pub use grid_model::{GridColumn, LineClass, LineFilter, StyleClassOverride};
 use i18n_catalog::Catalog;
 pub use settings::HiddenTagMarker;
 use settings::InterfacePrefs;
@@ -275,9 +275,15 @@ fn populate_marker_xs(
 /// Action emitted by the subtitle grid (mouse/keyboard selection or context menu).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GridAction {
-    SelectionChanged { active: Option<usize> },
+    SelectionChanged {
+        active: Option<usize>,
+    },
     Command(&'static str),
     FoldChanged,
+    SetStyleClassOverride {
+        row: usize,
+        mode: StyleClassOverride,
+    },
 }
 
 /// Compact quick-filter state for the subtitle grid (zero per-frame cost when closed/inactive).
@@ -670,7 +676,8 @@ impl SubtitleGridState {
                 });
             }
         }
-        self.model.load_rows(&rows);
+        self.model
+            .load_rows_with_class(&rows, LineClassIndex::from_script(script));
         self.spell.all_dirty = true;
         self.spell.clear();
         self.spell.dirty_rows.clear();
@@ -697,6 +704,9 @@ impl SubtitleGridState {
                 is_comment,
             },
         );
+        let _ =
+            self.model
+                .update_row_class_fields(row_idx, ev.style(), ev.effect(), effective_text);
         if let Some(slot) = self.cached_rows.get_mut(row_idx) {
             let meta_changed = !slot.hydrated
                 || slot.is_comment != is_comment
@@ -2716,6 +2726,51 @@ pub fn show_subtitle_grid(
                 if ui.button("Quick Filter...").clicked() {
                     action = Some(GridAction::Command("grid/filter/toggle"));
                     ui.close();
+                }
+                if let Some(ctx_row) = state.context_menu_row {
+                    let cur_override = state.model.style_class_override_for_row(ctx_row);
+                    let style_cls_lbl = catalog
+                        .get("grid-ctx-style-class")
+                        .unwrap_or("This style is");
+                    ui.menu_button(style_cls_lbl, |ui| {
+                        let auto_lbl = catalog.get("grid-ctx-style-class-auto").unwrap_or("Auto");
+                        if ui
+                            .selectable_label(cur_override == StyleClassOverride::Auto, auto_lbl)
+                            .clicked()
+                        {
+                            action = Some(GridAction::SetStyleClassOverride {
+                                row: ctx_row,
+                                mode: StyleClassOverride::Auto,
+                            });
+                            ui.close();
+                        }
+                        let dlg_lbl = catalog
+                            .get("grid-ctx-style-class-dialogue")
+                            .unwrap_or("Dialogue");
+                        if ui
+                            .selectable_label(cur_override == StyleClassOverride::Dialogue, dlg_lbl)
+                            .clicked()
+                        {
+                            action = Some(GridAction::SetStyleClassOverride {
+                                row: ctx_row,
+                                mode: StyleClassOverride::Dialogue,
+                            });
+                            ui.close();
+                        }
+                        let kara_lbl = catalog
+                            .get("grid-ctx-style-class-karaoke")
+                            .unwrap_or("Karaoke");
+                        if ui
+                            .selectable_label(cur_override == StyleClassOverride::Karaoke, kara_lbl)
+                            .clicked()
+                        {
+                            action = Some(GridAction::SetStyleClassOverride {
+                                row: ctx_row,
+                                mode: StyleClassOverride::Karaoke,
+                            });
+                            ui.close();
+                        }
+                    });
                 }
                 ui.separator();
                 if ui.button("Cut").clicked() {

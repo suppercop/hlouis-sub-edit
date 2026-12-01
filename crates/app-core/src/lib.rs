@@ -338,6 +338,7 @@ impl EditorApp {
         self.close_confirmed = false;
         dialogs_extra_bridge::open_subtitle_with_charset_check(self, path)?;
         self.check_remembered_video_for_subtitle(path);
+        self.shell.restore_line_filter_for_path(path);
         Ok(())
     }
 
@@ -1584,7 +1585,22 @@ impl EditorApp {
 
     /// Runs `ass_tools::find_and_replace` through `document` undo/redo.
     pub fn apply_find_replace(&mut self, opts: FindReplaceOptions<'_>) -> Result<usize, AppError> {
-        let (cmd, count) = find_and_replace(self.shell.doc.script(), opts)
+        let filtered_scope: Option<BTreeSet<usize>> =
+            self.shell
+                .grid
+                .model
+                .visible_slice()
+                .map(|vis| match opts.scope {
+                    ass_tools::SearchScope::All => vis.iter().copied().collect(),
+                    ass_tools::SearchScope::Selected(sel) => {
+                        vis.iter().copied().filter(|r| sel.contains(r)).collect()
+                    }
+                });
+        let mut effective_opts = opts;
+        if let Some(ref set) = filtered_scope {
+            effective_opts.scope = ass_tools::SearchScope::Selected(set);
+        }
+        let (cmd, count) = find_and_replace(self.shell.doc.script(), effective_opts)
             .map_err(|e| AppError::Edit(e.to_string()))?;
         if count > 0 {
             self.commit_and_sync("find and replace", cmd, CommitType::TEXT)?;

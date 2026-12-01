@@ -2,13 +2,15 @@
 //! (mirrors Aegisub `src/base_grid.cpp` and `src/selection_controller.cpp`).
 //!
 //! Uses a bitset selection model (O(N/64) select-all in ~1 µs), an interval-sweep overlap index
-//! with incremental single-row updates (< 10 µs), and allocation-free visible-row flag queries.
+//! with incremental single-row updates (< 10 µs), O(1) Dialogue/Karaoke line-filter switching,
+//! and allocation-free visible-row flag queries.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub use ass_core::FoldRange;
-use ass_core::{AssEvent, EventKind};
+use ass_core::{AssEvent, EventKind, ScriptFile};
+pub use line_class::{LineClass, LineClassIndex, LineFilter, StyleClassOverride};
 
 /// Font metrics provider for computing grid row height.
 pub trait FontMetrics {
@@ -139,22 +141,14 @@ fn partition_point_near(slice: &[u64], hint: usize, key: u64) -> usize {
 #[derive(Debug, Default, Clone)]
 pub struct OverlapIndex {
     rows: Vec<RowTiming>,
-    /// Packed `(start_cs << 32) | row_idx` sorted ascending for fast sweep & range queries.
     sorted_starts: Vec<u64>,
-    /// Running maximum `end_cs` up to each position in `sorted_starts` (enables O(log N) pruning).
     prefix_max_end: Vec<u32>,
-    /// Overlap flag per logical row (`0` = no overlap, `1` = overlaps another non-comment row).
     overlaps: Vec<u8>,
-    /// Reusable scratch buffer of `(row_idx, hint_pos)` for incremental neighbour re-evaluation
-    /// (0 allocs in steady state).
     scratch_affected: Vec<(usize, usize)>,
 }
 
 impl OverlapIndex {
     /// Rebuilds the overlap index from a slice of [`RowTiming`] entries.
-    ///
-    /// Runs in a single O(N) pass when `rows` are already ordered by `start_cs` (the common case
-    /// for subtitle scripts), falling back to an O(N log N) sort + sweep otherwise.
     pub fn rebuild(&mut self, rows: &[RowTiming]) {
         let n = rows.len();
         if self.rows.len() == n {
@@ -233,8 +227,6 @@ impl OverlapIndex {
         !t.is_comment && t.end_cs > t.start_cs
     }
 
-    /// Returns `true` if `row` overlaps at least one other active row in the current index,
-    /// using `hint` as a starting position in `sorted_starts`.
     #[inline]
     fn has_any_overlap_near(&self, row: usize, hint: usize) -> bool {
         let t = self.rows[row];
@@ -264,9 +256,8 @@ impl OverlapIndex {
         false
     }
 
-    /// Incrementally updates overlap status for a single edited row, maintaining exact overlap
-    /// flags for `row` AND every neighbour that gained or lost an overlap (bit-identical to
-    /// [`OverlapIndex::rebuild`]). Zero heap allocations in steady state.
+    /// Incrementally updates overlap status for a single edited row. Zero heap allocations in
+    /// steady state.
     #[allow(clippy::too_many_lines)]
     pub fn update_row(&mut self, row: usize, new_timing: RowTiming) {
         if row >= self.rows.len() {
@@ -276,7 +267,6 @@ impl OverlapIndex {
         let old_active = Self::is_active_timing(old_timing);
         let new_active = Self::is_active_timing(new_timing);
 
-        // Locate `row`'s current entry once (single binary search).
         #[allow(clippy::cast_possible_truncation)]
         let old_pos = if old_active {
             let old_packed = (u64::from(old_timing.start_cs) << 32) | (row as u64);
@@ -285,8 +275,6 @@ impl OverlapIndex {
             None
         };
 
-        // 1. Collect previous neighbours of `row` before mutating `sorted_starts`, using
-        //    galloping search from `old_pos` instead of a full-array binary search.
         self.scratch_affected.clear();
         if let Some(op) = old_pos {
             let key_hi = u64::from(old_timing.end_cs) << 32;
@@ -311,8 +299,6 @@ impl OverlapIndex {
             }
         }
 
-        // 2. Re-position the packed entry. When the row stays active (the common edit) it is
-        //    located via local gallop from `old_pos` and moved with a bounded rotate.
         self.rows[row] = new_timing;
 
         #[allow(clippy::cast_possible_truncation)]
@@ -343,7 +329,6 @@ impl OverlapIndex {
             (None, false) => None,
         };
 
-        // 3. Repair `prefix_max_end` from the earliest touched position until values converge.
         let len = self.sorted_starts.len();
         if len > 0 {
             let start_repair = old_pos.unwrap_or(len).min(new_pos.unwrap_or(len));
@@ -367,7 +352,6 @@ impl OverlapIndex {
             }
         }
 
-        // 4. Mark `row` and all its new neighbours (galloping from `new_pos`).
         if let Some(np) = new_pos {
             let key_hi = u64::from(new_timing.end_cs) << 32;
             let mut k = partition_point_near(&self.sorted_starts, np + 1, key_hi);
@@ -396,7 +380,6 @@ impl OverlapIndex {
             self.overlaps[row] = 0;
         }
 
-        // 5. Re-evaluate every previous neighbour so cleared overlaps are reset accurately.
         for i in 0..self.scratch_affected.len() {
             let (cand, hint_k) = self.scratch_affected[i];
             self.overlaps[cand] = u8::from(self.has_any_overlap_near(cand, hint_k));
@@ -432,8 +415,8 @@ impl OverlapIndex {
     }
 }
 
-/// Subtitle grid view model with bitset multi-selection, scroll geometry, and incremental overlap
-/// tracking.
+/// Subtitle grid view model with bitset multi-selection, scroll geometry, incremental overlap
+/// tracking, and O(1) Dialogue/Karaoke line filtering.
 #[derive(Debug, Default, Clone)]
 pub struct GridModel {
     pub columns: ColumnVisibility,
@@ -442,14 +425,16 @@ pub struct GridModel {
     anchor_row: Option<usize>,
     selected_bits: Vec<u64>,
     selected_count: usize,
+    /// Cached fast-path flag: `true` iff `visible_map.is_some()` or an active `line_filter` applies.
+    has_visible_subset: bool,
+    /// Cached fast-path flag: `true` only when `!has_visible_subset && n > 0 && selected_count == n && active_row.is_some()`.
+    all_rows_selected: bool,
     overlap: OverlapIndex,
-    /// Aegisub-compatible line folds (`_aegi_folddata`), sorted by `(start, Reverse(end))`.
     folds: Vec<FoldRange>,
-    /// Optional quick-filter pass mask (`1` = passes filter, `0` = hidden). `None` when inactive.
     filter_mask: Option<Vec<u8>>,
-    /// Sorted logical row indices currently visible when any fold is collapsed or filter is active.
-    /// `None` in the common unfiltered/unfolded case (zero per-frame overhead).
     visible_map: Option<Vec<usize>>,
+    line_filter: LineFilter,
+    line_class: LineClassIndex,
 }
 
 impl GridModel {
@@ -467,6 +452,7 @@ impl GridModel {
         self.selected_bits.clear();
         self.selected_bits.resize(words, 0);
         self.selected_count = 0;
+        self.all_rows_selected = false;
         if n > 0 {
             self.set_bit(0, true);
             self.active_row = Some(0);
@@ -481,7 +467,38 @@ impl GridModel {
         {
             self.filter_mask = None;
         }
+        if self.line_class.len() != n {
+            self.line_class = LineClassIndex::new();
+            self.line_filter = LineFilter::All;
+        }
         self.rebuild_visible_map();
+        self.sync_visible_subset_flag();
+    }
+
+    /// Syncs timings together with a pre-built [`LineClassIndex`], preserving `line_filter`.
+    pub fn load_rows_with_class(&mut self, rows: &[RowTiming], line_class: LineClassIndex) {
+        let prev_filter = self.line_filter;
+        self.line_class = line_class;
+        self.line_filter = prev_filter;
+        self.load_rows(rows);
+        if self.line_filter != LineFilter::All {
+            self.ensure_active_row_visible();
+        }
+    }
+
+    /// Loads events and classifies every line in a single pass, building pre-computed Dialogue and
+    /// Karaoke index lists for O(1) filter switching.
+    pub fn load_script(&mut self, script: &ScriptFile) {
+        let line_class = LineClassIndex::from_script(script);
+        let rows: Vec<RowTiming> = script
+            .events()
+            .map(|ev| RowTiming {
+                start_cs: ev.start().as_cs(),
+                end_cs: ev.end().as_cs(),
+                is_comment: ev.kind() == EventKind::Comment,
+            })
+            .collect();
+        self.load_rows_with_class(&rows, line_class);
     }
 
     /// Convenience helper building [`RowTiming`] entries directly from an `ass_core::AssEvent`
@@ -507,6 +524,185 @@ impl GridModel {
         self.overlap.update_row(row, timing);
     }
 
+    /// Incrementally reclassifies a single edited row (zero heap allocations in steady state).
+    pub fn update_row_class(&mut self, row: usize, ev: &AssEvent) -> bool {
+        self.update_row_class_fields(row, ev.style(), ev.effect(), ev.text())
+    }
+
+    /// Incrementally reclassifies a single edited row using borrowed `(style, effect, text)`
+    /// slices (zero heap allocations in steady state).
+    pub fn update_row_class_fields(
+        &mut self,
+        row: usize,
+        style: &str,
+        effect: &str,
+        text: &str,
+    ) -> bool {
+        if self.line_class.len() != self.row_count() {
+            return false;
+        }
+        let changed = self.line_class.update_line_fields(row, style, effect, text);
+        if changed && self.visible_map.is_some() {
+            self.rebuild_visible_map();
+        }
+        if changed && self.line_filter != LineFilter::All {
+            self.ensure_active_row_visible();
+        }
+        changed
+    }
+
+    /// Returns the active [`LineFilter`] (`All` / `Dialogue` / `Karaoke`).
+    #[inline]
+    #[must_use]
+    pub const fn line_filter(&self) -> LineFilter {
+        self.line_filter
+    }
+
+    /// Returns a reference to the underlying [`LineClassIndex`].
+    #[inline]
+    #[must_use]
+    pub const fn line_class_index(&self) -> &LineClassIndex {
+        &self.line_class
+    }
+
+    /// Returns the classification of `row`, if classified.
+    #[inline]
+    #[must_use]
+    pub fn line_class_of(&self, row: usize) -> Option<LineClass> {
+        self.line_class.class_of(row)
+    }
+
+    /// Returns the manual style-class override currently active for `row`'s style.
+    #[inline]
+    #[must_use]
+    pub fn style_class_override_for_row(&self, row: usize) -> StyleClassOverride {
+        self.line_class.style_override_for_row(row)
+    }
+
+    /// Applies a manual style override in memory and updates visibility if filtered.
+    pub fn set_style_class_override(&mut self, style: &str, mode: StyleClassOverride) {
+        self.line_class.set_style_override(style, mode);
+        if self.visible_map.is_some() {
+            self.rebuild_visible_map();
+        }
+        if self.line_filter != LineFilter::All {
+            self.ensure_active_row_visible();
+        }
+    }
+
+    /// Switches the active line filter (`All` / `Dialogue` / `Karaoke`) in O(1) when no folds or
+    /// quick-filter are active, keeping the active line visible (or snapping to the nearest
+    /// visible row).
+    pub fn set_line_filter(&mut self, filter: LineFilter) {
+        if self.line_filter == filter {
+            return;
+        }
+        self.line_filter = filter;
+        if self.visible_map.is_some() {
+            self.rebuild_visible_map();
+        }
+        self.sync_visible_subset_flag();
+        self.ensure_active_row_visible();
+    }
+
+    fn ensure_active_row_visible(&mut self) {
+        let Some(vis) = self.visible_slice() else {
+            if self.active_row.is_none() && self.row_count() > 0 {
+                self.click(0);
+            }
+            return;
+        };
+        if vis.is_empty() {
+            self.clear_selection();
+            self.active_row = None;
+            self.anchor_row = None;
+            return;
+        }
+
+        if let Some(active) = self.active_row {
+            let active_visible = vis.binary_search(&active).is_ok();
+            if active_visible {
+                if self.selected_count > 1 {
+                    self.prune_hidden_selections();
+                }
+                return;
+            }
+            let pos = vis.partition_point(|&r| r < active);
+            let nearest = if pos == 0 {
+                vis[0]
+            } else if pos >= vis.len() {
+                vis[vis.len() - 1]
+            } else {
+                let prev = vis[pos - 1];
+                let next = vis[pos];
+                if active - prev <= next - active {
+                    prev
+                } else {
+                    next
+                }
+            };
+            self.click(nearest);
+        } else {
+            let first = vis[0];
+            self.click(first);
+        }
+    }
+
+    fn prune_hidden_selections(&mut self) {
+        let n = self.row_count();
+        for wi in 0..self.selected_bits.len() {
+            let mut w = self.selected_bits[wi];
+            if w == 0 {
+                continue;
+            }
+            let mut cleared = 0u64;
+            while w != 0 {
+                let tz = w.trailing_zeros() as usize;
+                let row = (wi << 6) + tz;
+                if row < n && self.visible_index_of(row).is_none() {
+                    cleared |= 1u64 << tz;
+                    self.selected_count -= 1;
+                }
+                w &= w - 1;
+            }
+            if cleared != 0 {
+                self.selected_bits[wi] &= !cleared;
+            }
+        }
+        self.all_rows_selected = false;
+    }
+
+    /// Returns the active sorted visible-row index slice, or `None` when all `0..row_count()` rows
+    /// are visible contiguously.
+    #[inline]
+    #[must_use]
+    pub fn visible_slice(&self) -> Option<&[usize]> {
+        if !self.has_visible_subset {
+            return None;
+        }
+        self.visible_slice_filtered()
+    }
+
+    #[cold]
+    fn visible_slice_filtered(&self) -> Option<&[usize]> {
+        if let Some(ref map) = self.visible_map {
+            Some(map.as_slice())
+        } else if self.line_filter != LineFilter::All && self.line_class.len() == self.row_count() {
+            self.line_class.rows_for_filter(self.line_filter)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn sync_visible_subset_flag(&mut self) {
+        self.has_visible_subset = self.visible_map.is_some()
+            || (self.line_filter != LineFilter::All && self.line_class.len() == self.row_count());
+        if self.has_visible_subset {
+            self.all_rows_selected = false;
+        }
+    }
+
     /// Total row count (logical rows in the script, including folded/filtered rows).
     #[inline]
     #[must_use]
@@ -521,8 +717,7 @@ impl GridModel {
         self.overlap.is_overlapping(row)
     }
 
-    /// Returns `true` if `row` overlaps the currently active row in time (Aegisub `BaseGrid`
-    /// collision highlight, ignoring comments and zero-duration lines).
+    /// Returns `true` if `row` overlaps the currently active row in time.
     #[inline]
     #[must_use]
     pub fn overlaps_active(&self, row: usize) -> bool {
@@ -547,20 +742,19 @@ impl GridModel {
         self.overlap.row_timing(row)
     }
 
-    /// Number of rows currently visible in the grid (after collapsed folds and quick filter).
+    /// Number of rows currently visible in the grid. O(1).
     #[inline]
     #[must_use]
     pub fn visible_row_count(&self) -> usize {
-        self.visible_map
-            .as_ref()
-            .map_or_else(|| self.row_count(), Vec::len)
+        self.visible_slice()
+            .map_or_else(|| self.row_count(), <[usize]>::len)
     }
 
     /// Maps a visible grid slot `vis_idx` to its logical script row index.
     #[inline]
     #[must_use]
     pub fn logical_row_at_visible(&self, vis_idx: usize) -> Option<usize> {
-        if let Some(map) = &self.visible_map {
+        if let Some(map) = self.visible_slice() {
             map.get(vis_idx).copied()
         } else if vis_idx < self.row_count() {
             Some(vis_idx)
@@ -573,7 +767,7 @@ impl GridModel {
     #[inline]
     #[must_use]
     pub fn visible_index_of(&self, logical_row: usize) -> Option<usize> {
-        if let Some(map) = &self.visible_map {
+        if let Some(map) = self.visible_slice() {
             map.binary_search(&logical_row).ok()
         } else if logical_row < self.row_count() {
             Some(logical_row)
@@ -585,7 +779,7 @@ impl GridModel {
     /// Returns the next visible logical row strictly after `from`, skipping folded/filtered rows.
     #[must_use]
     pub fn next_visible_row(&self, from: usize) -> Option<usize> {
-        if let Some(map) = &self.visible_map {
+        if let Some(map) = self.visible_slice() {
             let pos = map.partition_point(|&r| r <= from);
             map.get(pos).copied()
         } else {
@@ -596,7 +790,7 @@ impl GridModel {
     /// Returns the previous visible logical row strictly before `from`, skipping folded/filtered rows.
     #[must_use]
     pub fn prev_visible_row(&self, from: usize) -> Option<usize> {
-        if let Some(map) = &self.visible_map {
+        if let Some(map) = self.visible_slice() {
             let pos = map.partition_point(|&r| r < from);
             pos.checked_sub(1).and_then(|i| map.get(i).copied())
         } else {
@@ -611,7 +805,6 @@ impl GridModel {
         &self.folds
     }
 
-    /// Finds the outermost collapsed fold header containing `row`, if any.
     fn outermost_collapsed_header(&self, row: usize) -> Option<usize> {
         self.folds
             .iter()
@@ -676,8 +869,7 @@ impl GridModel {
             .count()
     }
 
-    /// Creates a new collapsed fold spanning the selected rows (`min..=max`), allowing nested
-    /// folds while rejecting partial crossings. Returns `true` if a fold was created.
+    /// Creates a new collapsed fold spanning the selected rows (`min..=max`).
     pub fn create_fold_from_selection(&mut self) -> bool {
         let sel = self.selected_indices();
         if sel.len() < 2 {
@@ -868,18 +1060,18 @@ impl GridModel {
         }
     }
 
-    /// Returns `true` when a quick filter is active.
+    /// Returns `true` when either a quick filter or a line-class filter is active.
     #[inline]
     #[must_use]
     pub const fn is_filtered(&self) -> bool {
-        self.filter_mask.is_some()
+        self.filter_mask.is_some() || !matches!(self.line_filter, LineFilter::All)
     }
 
-    /// Rebuilds `visible_map` in O(N + F) using a difference-array sweep for nested folds.
     fn rebuild_visible_map(&mut self) {
         let has_collapsed = self.folds.iter().any(|f| f.collapsed);
         if !has_collapsed && self.filter_mask.is_none() {
             self.visible_map = None;
+            self.sync_visible_subset_flag();
             return;
         }
         let n = self.row_count();
@@ -896,6 +1088,9 @@ impl GridModel {
                 }
             }
         }
+        let use_line_filter = self.line_filter != LineFilter::All && self.line_class.len() == n;
+        let classes = self.line_class.classes();
+        let lf = self.line_filter;
         let mut vis = Vec::with_capacity(n);
         let mut depth = 0i32;
         for row in 0..n {
@@ -910,9 +1105,13 @@ impl GridModel {
             {
                 continue;
             }
+            if use_line_filter && !classes[row].matches_filter(lf) {
+                continue;
+            }
             vis.push(row);
         }
         self.visible_map = Some(vis);
+        self.sync_visible_subset_flag();
     }
 
     /// Currently active (focused) row.
@@ -978,26 +1177,43 @@ impl GridModel {
     }
 
     /// Plain click: selects only `row` and sets both active & anchor.
+    #[inline]
     pub fn click(&mut self, row: usize) {
         if row >= self.row_count() {
             return;
         }
+        if self.selected_count == 1
+            && let Some(prev) = self.active_row
+        {
+            let prev_w = prev >> 6;
+            let row_w = row >> 6;
+            let bits = self.selected_bits.as_mut_slice();
+            if prev_w.max(row_w) < bits.len() {
+                bits[prev_w] &= !(1u64 << (prev & 63));
+                bits[row_w] |= 1u64 << (row & 63);
+                self.active_row = Some(row);
+                self.anchor_row = Some(row);
+                return;
+            }
+        }
+        self.click_slow(row);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn click_slow(&mut self, row: usize) {
         self.clear_selection();
         self.set_bit(row, true);
         self.active_row = Some(row);
         self.anchor_row = Some(row);
     }
 
-    /// Shift+click: selects inclusive range `[anchor..=row]`.
+    /// Shift+click: selects inclusive visible range `[anchor..=row]`.
     pub fn shift_click(&mut self, row: usize) {
         if row >= self.row_count() {
             return;
         }
-        if self
-            .filter_mask
-            .as_ref()
-            .is_some_and(|m| m.get(row).copied().unwrap_or(0) == 0)
-        {
+        if self.visible_index_of(row).is_none() {
             return;
         }
         let anchor = self.anchor_row.or(self.active_row).unwrap_or(row);
@@ -1007,13 +1223,21 @@ impl GridModel {
         } else {
             (row, anchor)
         };
-        if let Some(mask) = &self.filter_mask {
+        let n = self.row_count();
+        let vis_opt = if let Some(ref map) = self.visible_map {
+            Some(map.as_slice())
+        } else if self.line_filter != LineFilter::All && self.line_class.len() == n {
+            self.line_class.rows_for_filter(self.line_filter)
+        } else {
+            None
+        };
+        if let Some(vis) = vis_opt {
+            let start = vis.partition_point(|&r| r < lo);
+            let end = vis.partition_point(|&r| r <= hi);
             let mut count = 0usize;
-            for (r, &vis) in mask.iter().enumerate().take(hi + 1).skip(lo) {
-                if vis != 0 {
-                    self.selected_bits[r >> 6] |= 1u64 << (r & 63);
-                    count += 1;
-                }
+            for &r in &vis[start..end] {
+                self.selected_bits[r >> 6] |= 1u64 << (r & 63);
+                count += 1;
             }
             self.selected_count = count;
         } else {
@@ -1026,15 +1250,13 @@ impl GridModel {
         self.anchor_row = Some(anchor);
     }
 
-    /// Ctrl+click: toggles `row`, NEVER leaving zero rows selected (matches Aegisub
-    /// `BaseGrid::OnMouseEvent` / Phase 0 invariant).
+    /// Ctrl+click: toggles `row`, NEVER leaving zero rows selected.
     pub fn ctrl_click(&mut self, row: usize) {
         if row >= self.row_count() {
             return;
         }
         if self.is_selected(row) {
             if self.selected_count <= 1 {
-                // Keep the sole selected row selected.
                 self.active_row = Some(row);
                 return;
             }
@@ -1049,41 +1271,65 @@ impl GridModel {
         }
     }
 
-    /// Selects all rows in O(N/64) (~1 µs for 200,000 rows), or O(1) if already all selected.
+    /// Selects all visible rows in O(N/64) (~1 µs for 200,000 rows), or O(V) when filtered.
+    #[inline]
     pub fn select_all(&mut self) {
+        if self.all_rows_selected {
+            return;
+        }
+        self.select_all_slow();
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn select_all_slow(&mut self) {
         let n = self.row_count();
         if n == 0 {
             return;
         }
-        if let Some(mask) = &self.filter_mask {
-            self.selected_bits.fill(0);
-            let mut count = 0usize;
-            for (r, &vis) in mask.iter().enumerate() {
-                if vis != 0 {
-                    self.selected_bits[r >> 6] |= 1u64 << (r & 63);
-                    count += 1;
-                }
-            }
-            self.selected_count = count;
+        if self.has_visible_subset {
+            self.select_all_filtered();
+            return;
+        }
+        if self.selected_count == n {
             if self.active_row.is_none() {
-                self.active_row = self.logical_row_at_visible(0);
+                self.active_row = Some(0);
             }
+            self.all_rows_selected = true;
+            return;
+        }
+        let full_words = n / 64;
+        self.selected_bits[..full_words].fill(u64::MAX);
+        let rem = n % 64;
+        if rem > 0 {
+            self.selected_bits[full_words] = (1u64 << rem) - 1;
+        }
+        self.selected_count = n;
+        if self.active_row.is_none() {
+            self.active_row = Some(0);
+        }
+        self.all_rows_selected = true;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn select_all_filtered(&mut self) {
+        let n = self.row_count();
+        let vis_opt = if let Some(ref map) = self.visible_map {
+            Some(map.as_slice())
+        } else if self.line_filter != LineFilter::All && self.line_class.len() == n {
+            self.line_class.rows_for_filter(self.line_filter)
         } else {
-            if self.selected_count == n {
-                if self.active_row.is_none() {
-                    self.active_row = self.logical_row_at_visible(0);
-                }
-                return;
+            None
+        };
+        if let Some(vis) = vis_opt {
+            self.selected_bits.fill(0);
+            for &r in vis {
+                self.selected_bits[r >> 6] |= 1u64 << (r & 63);
             }
-            let full_words = n / 64;
-            self.selected_bits[..full_words].fill(u64::MAX);
-            let rem = n % 64;
-            if rem > 0 {
-                self.selected_bits[full_words] = (1u64 << rem) - 1;
-            }
-            self.selected_count = n;
+            self.selected_count = vis.len();
             if self.active_row.is_none() {
-                self.active_row = self.logical_row_at_visible(0);
+                self.active_row = vis.first().copied();
             }
         }
     }
@@ -1091,7 +1337,7 @@ impl GridModel {
     /// Keyboard navigation with optional Shift range extension (skips folded/filtered lines).
     pub fn key_move(&mut self, nav: KeyNav, shift: bool, page_rows: usize) {
         let step = page_rows.max(1);
-        let next = if let Some(map) = &self.visible_map {
+        let next = if let Some(map) = self.visible_slice() {
             let vn = map.len();
             if vn == 0 {
                 return;
@@ -1160,7 +1406,7 @@ impl GridModel {
         let has_sel = self.selected_count > 0;
         let active_idx = self.active_row.unwrap_or(usize::MAX);
 
-        if let Some(map) = &self.visible_map {
+        if let Some(map) = self.visible_slice() {
             out.extend(map[start..end].iter().map(|&row| {
                 let rt = self.overlap.row_timing(row);
                 let on_frame = video_time_cs
@@ -1177,8 +1423,6 @@ impl GridModel {
             return;
         }
 
-        // Fast contiguous path using TrustedLen `extend` + pre-sliced buffers (zero per-row
-        // capacity or bounds checks).
         let rows = &self.overlap.rows[start..end];
         let overlaps = &self.overlap.overlaps[start..end];
         let single_active_sel =
@@ -1332,13 +1576,29 @@ impl GridModel {
         max_w + pad_px
     }
 
-    /// Finds the next row index (wrapping around) matching `predicate`, starting after
+    /// Finds the next visible row index (wrapping around) matching `predicate`, starting after
     /// `active_row`.
     #[must_use]
     pub fn find_next<F>(&self, mut predicate: F) -> Option<usize>
     where
         F: FnMut(usize) -> bool,
     {
+        if let Some(vis) = self.visible_slice() {
+            let vn = vis.len();
+            if vn == 0 {
+                return None;
+            }
+            let start = self
+                .active_row
+                .map_or(0, |r| vis.partition_point(|&x| x <= r) % vn);
+            for offset in 0..vn {
+                let idx = vis[(start + offset) % vn];
+                if predicate(idx) {
+                    return Some(idx);
+                }
+            }
+            return None;
+        }
         let n = self.row_count();
         if n == 0 {
             return None;
@@ -1353,13 +1613,30 @@ impl GridModel {
         None
     }
 
-    /// Finds the previous row index (wrapping around) matching `predicate`, starting before
-    /// `active_row`.
+    /// Finds the previous visible row index (wrapping around) matching `predicate`, starting
+    /// before `active_row`.
     #[must_use]
     pub fn find_prev<F>(&self, mut predicate: F) -> Option<usize>
     where
         F: FnMut(usize) -> bool,
     {
+        if let Some(vis) = self.visible_slice() {
+            let vn = vis.len();
+            if vn == 0 {
+                return None;
+            }
+            let start = self.active_row.map_or(vn - 1, |r| {
+                let pos = vis.partition_point(|&x| x < r);
+                if pos == 0 { vn - 1 } else { pos - 1 }
+            });
+            for offset in 0..vn {
+                let idx = vis[(start + vn - offset) % vn];
+                if predicate(idx) {
+                    return Some(idx);
+                }
+            }
+            return None;
+        }
         let n = self.row_count();
         if n == 0 {
             return None;
@@ -1386,6 +1663,7 @@ impl GridModel {
         } else if !val && had {
             *word &= !mask;
             self.selected_count -= 1;
+            self.all_rows_selected = false;
         }
     }
 
@@ -1393,6 +1671,7 @@ impl GridModel {
         if self.selected_count == 0 {
             return;
         }
+        self.all_rows_selected = false;
         if self.selected_count == 1
             && let Some(r) = self.active_row
             && self.is_selected(r)
@@ -1441,7 +1720,7 @@ mod tests {
                 start_cs: 150,
                 end_cs: 300,
                 is_comment: false,
-            }, // overlaps 0
+            },
             RowTiming {
                 start_cs: 400,
                 end_cs: 500,
@@ -1451,27 +1730,23 @@ mod tests {
                 start_cs: 450,
                 end_cs: 550,
                 is_comment: true,
-            }, // comment ignored for overlap
+            },
         ];
         grid.load_rows(&rows);
 
-        // Ctrl+click on the sole selected row keeps it selected
         grid.ctrl_click(0);
         assert_eq!(grid.selected_count(), 1);
         assert!(grid.is_selected(0));
 
-        // Active-row collision check (Aegisub parity)
         assert!(grid.overlaps_active(1));
         assert!(!grid.overlaps_active(0));
         assert!(!grid.overlaps_active(2));
         assert!(!grid.overlaps_active(3));
 
-        // Shift+click range
         grid.shift_click(2);
         assert_eq!(grid.selected_count(), 3);
         assert_eq!(grid.active_row(), Some(2));
 
-        // Visible rows + flags at video time 175 cs (both 0 and 1 visible & overlapping)
         let mut vis = Vec::new();
         grid.visible_rows_into(100.0, &FixedFont, Some(175), &mut vis);
         assert_eq!(vis.len(), 4);
@@ -1480,7 +1755,6 @@ mod tests {
         assert!(!vis[2].is_overlapping && !vis[2].is_visible_on_video_frame);
         assert!(vis[3].is_comment);
 
-        // Select all & keyboard navigation
         grid.select_all();
         assert_eq!(grid.selected_count(), 4);
         grid.key_move(KeyNav::End, false, 10);
@@ -1554,38 +1828,31 @@ mod tests {
             })
             .collect();
         model.load_rows(&timings);
-        // Inner fold [4..=6], outer fold [2..=8]
         model.set_selection(Some(4), &[4, 5, 6]);
         assert!(model.create_fold_from_selection());
         model.set_selection(Some(2), &[2, 3, 4, 5, 6, 7, 8]);
         assert!(model.create_fold_from_selection());
-        // Outer fold is collapsed: rows 3..=8 hidden -> visible: [0, 1, 2, 9]
         assert_eq!(model.visible_row_count(), 4);
         assert_eq!(model.logical_row_at_visible(2), Some(2));
         assert_eq!(model.logical_row_at_visible(3), Some(9));
 
-        // Navigation skips folded rows: from row 2, Down lands on row 9, Up returns to row 2.
         model.click(2);
         model.key_move(KeyNav::Down, false, 10);
         assert_eq!(model.active_row(), Some(9));
         model.key_move(KeyNav::Up, false, 10);
         assert_eq!(model.active_row(), Some(2));
 
-        // Expand outer fold -> inner fold [4..=6] is still collapsed -> visible: [0,1,2,3,4,7,8,9]
         assert!(model.toggle_fold_at(2));
         assert_eq!(model.visible_row_count(), 8);
         assert_eq!(model.next_visible_row(4), Some(7));
 
-        // Quick filter mask keeping only even rows -> intersects with inner collapsed fold.
         let mask: Vec<u8> = (0..10).map(|i| u8::from(i % 2 == 0)).collect();
         model.set_filter_mask(Some(mask));
-        // Even rows not in 5..=6: [0, 2, 4, 8]
         assert_eq!(model.visible_row_count(), 4);
         model.clear_filter();
         assert!(model.expand_all_folds());
         assert_eq!(model.visible_row_count(), 10);
 
-        // 200k-line fold + filter performance sanity check.
         let big: Vec<RowTiming> = (0..200_000u32)
             .map(|i| RowTiming {
                 start_cs: i * 10,
@@ -1628,7 +1895,6 @@ mod tests {
         model.load_rows(&rows);
         assert_eq!(model.prev_visible_row(500), Some(99));
 
-        // Fold 0..=90 -> row 95 is at visible index 5, so scroll_to_active stays near top.
         model.set_folds(vec![FoldRange {
             id: 0,
             start: 0,
@@ -1639,7 +1905,6 @@ mod tests {
         model.scroll_to_active(100.0, &FixedFont);
         assert!(model.scroll_y < 100.0);
 
-        // Filter to [1, 5, 9]: shift_click and select_all must not select hidden rows.
         model.set_folds(Vec::new());
         let mut mask = vec![0u8; 100];
         for &r in &[1usize, 5, 9] {
@@ -1652,7 +1917,6 @@ mod tests {
         model.select_all();
         assert_eq!(model.selected_indices(), vec![1, 5, 9]);
 
-        // All-zero filter clears active_row and selection.
         model.set_filter_mask(Some(vec![0u8; 100]));
         assert_eq!(model.active_row(), None);
         assert_eq!(model.selected_count(), 0);
@@ -1670,7 +1934,6 @@ mod tests {
         let mut model = GridModel::new();
         model.load_rows(&rows);
 
-        // Collapse all folds while active is inside fold [10..=15]: active must land on header 10.
         model.set_folds(vec![FoldRange {
             id: 0,
             start: 10,
@@ -1682,15 +1945,54 @@ mod tests {
         assert_eq!(model.active_row(), Some(10));
         assert_eq!(model.selected_indices(), vec![10]);
 
-        // Shift-clicking a filtered-out row must not leave active_row pointing to a hidden row.
         model.set_folds(Vec::new());
         let mut mask = vec![0u8; 20];
         mask[2] = 1;
         mask[8] = 1;
         model.set_filter_mask(Some(mask));
         model.click(2);
-        model.shift_click(5); // row 5 is hidden
+        model.shift_click(5);
         assert_eq!(model.active_row(), Some(2));
         assert_eq!(model.selected_indices(), vec![2]);
+    }
+
+    #[test]
+    fn line_filter_swaps_in_o1_keeps_nearest_active_and_scopes_select_all() {
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        for i in 0..6u32 {
+            let mut ev = AssEvent::dialogue(
+                ass_core::AssTime::from_cs(i * 100),
+                ass_core::AssTime::from_cs(i * 100 + 80),
+                if i == 1 || i == 4 {
+                    r"{\k30}Ka{\kf40}ra".to_owned()
+                } else {
+                    format!(r"{{\fad(0,500)\an8}}Dialogue {i}")
+                },
+            );
+            if i == 1 || i == 4 {
+                ev.set_style("OP-Romaji".to_owned());
+            }
+            sec.push_event(ev);
+        }
+
+        let mut model = GridModel::new();
+        model.load_script(&script);
+        assert_eq!(model.visible_row_count(), 6);
+
+        model.click(2);
+        model.set_line_filter(LineFilter::Karaoke);
+        assert_eq!(model.visible_row_count(), 2);
+        assert_eq!(model.active_row(), Some(1));
+        assert_eq!(model.next_visible_row(1), Some(4));
+
+        model.select_all();
+        assert_eq!(model.selected_indices(), vec![1, 4]);
+
+        model.set_line_filter(LineFilter::Dialogue);
+        assert_eq!(model.visible_row_count(), 4);
+        assert_eq!(model.active_row(), Some(0));
+        model.select_all();
+        assert_eq!(model.selected_indices(), vec![0, 2, 3, 5]);
     }
 }

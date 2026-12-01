@@ -733,6 +733,11 @@ const DEFAULT_HOTKEYS: &[(HotkeyContext, KeyChord, &str)] = &[
         KeyChord::from_code(KeyChord::CTRL | KeyChord::ALT, b'J' as u16),
         "timing/jump_to_next_speech",
     ),
+    (
+        HotkeyContext::Default,
+        KeyChord::from_code(KeyChord::CTRL | KeyChord::ALT, b'K' as u16),
+        "view/filter/cycle",
+    ),
 ];
 
 #[inline]

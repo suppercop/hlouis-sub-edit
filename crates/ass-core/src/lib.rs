@@ -10,6 +10,7 @@ pub mod charset;
 mod event_fast;
 pub mod extradata;
 pub mod history;
+pub mod line_class_meta;
 pub mod model;
 pub mod parser;
 pub mod serializer;

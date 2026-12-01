@@ -286,3 +286,15 @@ dlg-eq-err-duplicate-name = Đã tồn tại hồ sơ trùng tên này.
 dlg-eq-err-invalid-gain = Mức tăng dải tần phải nằm trong khoảng -12 đến +12 dB.
 dlg-eq-no-profiles = Chưa có hồ sơ người dùng
 log-clear = Xóa
+
+# Grid line filter (All / Dialogue / Karaoke)
+menu-view-line-filter = Bộ lọc dòng
+menu-view-line-filter-all = Tất cả dòng
+menu-view-line-filter-dialogue = Chỉ lời thoại
+menu-view-line-filter-karaoke = Chỉ Karaoke
+grid-ctx-style-class = Kiểu chữ này là
+grid-ctx-style-class-auto = Tự động
+grid-ctx-style-class-dialogue = Lời thoại
+grid-ctx-style-class-karaoke = Karaoke
+status-filtering-dialogue = Đang lọc: Lời thoại ({ $shown }/{ $total } dòng)
+status-filtering-karaoke = Đang lọc: Karaoke ({ $shown }/{ $total } dòng)
