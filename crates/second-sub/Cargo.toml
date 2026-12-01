@@ -13,6 +13,7 @@ ass-tools = { path = "../ass-tools" }
 autosave = { path = "../autosave" }
 document = { path = "../document" }
 edit-ops = { path = "../edit-ops" }
+line-class = { path = "../line-class" }
 mkv-import = { path = "../mkv-import" }
 mkv-subs = { path = "../mkv-subs" }
 thiserror.workspace = true

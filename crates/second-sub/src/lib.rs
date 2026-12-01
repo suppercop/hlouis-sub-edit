@@ -2,10 +2,11 @@
 //!
 //! Supports opening ASS, SRT, `WebVTT`, or a subtitle track from an MKV container (reusing
 //! `mkv-import`), O(log n) time-overlap matching via a precomputed interval index with
-//! incremental updates and a single-call pluggable per-line group filter, Mode A
-//! (`ReferenceOnly`) and Mode B (`Editable`) with an isolated [`DocumentController`] /
-//! [`ass_core::UndoHistory`], exact centisecond proportional `\k` scaling, and zero-allocation
-//! steady-state panel caching.
+//! incremental updates and `line-class` integration (dialogue <-> dialogue, karaoke <-> karaoke
+//! with same-style-first / same-role-second priority, `Template`/`Generated` excluded, and grid
+//! filter scoping), Mode A (`ReferenceOnly`) and Mode B (`Editable`) with an isolated
+//! [`DocumentController`] / [`ass_core::UndoHistory`], exact centisecond proportional `\k`
+//! scaling, and zero-allocation steady-state panel caching.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
@@ -28,8 +29,9 @@ use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
-pub use index::{IntervalIndex, MatchGroup, MatchHit};
+pub use index::{IntervalIndex, KaraokeRole, MatchGroup, MatchHit, style_name_hash};
 pub use karaoke_scale::{build_use_timing_command, has_karaoke_tags, scale_karaoke_to_duration};
+pub use line_class::{LineClass, LineClassIndex, LineFilter, StyleClassOverride};
 pub use panel_cache::{CachedMatchRow, SecondSubPanelCache, format_ass_time_cs};
 pub use vtt::{parse_vtt, parse_vtt_bytes, write_vtt};
 
@@ -238,8 +240,9 @@ pub fn save_script_to_path(script: &ScriptFile, dest: &Path) -> Result<(), Secon
 /// Complete state controller for an open second subtitle.
 ///
 /// Owns an independent [`DocumentController`] (separate [`ass_core::UndoHistory`], dirty flag,
-/// and save path), a precomputed [`IntervalIndex`], mode/target switches, and reusable scratch
-/// buffers for zero-allocation hot-path matching.
+/// and save path), a precomputed [`IntervalIndex`], incremental [`LineClassIndex`] for the
+/// second subtitle, cached main-script [`LineClass`] vector, active [`LineFilter`], mode/target
+/// switches, and reusable scratch buffers for zero-allocation hot-path matching.
 pub struct SecondSubController {
     /// Completely isolated document + undo stack for the second subtitle.
     pub doc: DocumentController,
@@ -263,6 +266,12 @@ pub struct SecondSubController {
     pub index: IntervalIndex,
     /// Optional plugged-in group classification for main-script rows.
     main_groups: Vec<MatchGroup>,
+    /// Optional `line-class` classification index for the second subtitle (incl. its own overrides).
+    second_class: Option<LineClassIndex>,
+    /// Cached per-row [`LineClass`] for the main subtitle (updated incrementally per row).
+    main_classes: Vec<LineClass>,
+    /// Active grid line filter (`All` / `Dialogue` / `Karaoke`) scoping matches (Rule 5).
+    active_filter: LineFilter,
     /// Last `doc.commit_id()` synchronized into `index`.
     last_indexed_commit: u64,
     /// Reusable scratch vector for zero-alloc queries.
@@ -274,7 +283,7 @@ pub struct SecondSubController {
 }
 
 impl SecondSubController {
-    /// Creates a controller from a [`LoadedSecondSub`] in Mode A (`ReferenceOnly`).
+    /// Creates an unclassified controller from a [`LoadedSecondSub`] in Mode A (`ReferenceOnly`).
     #[must_use]
     pub fn from_loaded(loaded: LoadedSecondSub) -> Self {
         let doc = DocumentController::new(loaded.script);
@@ -293,6 +302,9 @@ impl SecondSubController {
             warnings: loaded.warnings,
             index,
             main_groups: Vec::new(),
+            second_class: None,
+            main_classes: Vec::new(),
+            active_filter: LineFilter::All,
             last_indexed_commit: cid,
             match_scratch: Vec::with_capacity(8),
             autosave_enqueued_commit: None,
@@ -300,7 +312,38 @@ impl SecondSubController {
         }
     }
 
-    /// Creates a controller directly from an in-memory [`ScriptFile`].
+    /// Creates a `line-class`-classified controller from a [`LoadedSecondSub`] in Mode A
+    /// (`ReferenceOnly`), classifying the second script with its own per-style overrides.
+    #[must_use]
+    pub fn from_loaded_classified(loaded: LoadedSecondSub) -> Self {
+        let doc = DocumentController::new(loaded.script);
+        let second_class = LineClassIndex::from_script(doc.script());
+        let mut index = IntervalIndex::new();
+        index.rebuild_from_script_classified(doc.script(), second_class.classes());
+        let cid = doc.commit_id();
+        Self {
+            doc,
+            path: loaded.path,
+            saved_commit_id: cid,
+            mode: SecondSubMode::ReferenceOnly,
+            edit_target: EditTarget::Main,
+            video_target: VideoSubTarget::Main,
+            format: loaded.format,
+            mkv_source: None,
+            warnings: loaded.warnings,
+            index,
+            main_groups: Vec::new(),
+            second_class: Some(second_class),
+            main_classes: Vec::new(),
+            active_filter: LineFilter::All,
+            last_indexed_commit: cid,
+            match_scratch: Vec::with_capacity(8),
+            autosave_enqueued_commit: None,
+            show_grid_column: false,
+        }
+    }
+
+    /// Creates a controller directly from an in-memory [`ScriptFile`] (fast unclassified path).
     #[must_use]
     pub fn from_script(script: ScriptFile, path: Option<PathBuf>, format: SecondSubFormat) -> Self {
         Self::from_loaded(LoadedSecondSub {
@@ -311,18 +354,130 @@ impl SecondSubController {
         })
     }
 
-    /// Opens a second subtitle from a file path (`.ass`, `.ssa`, `.srt`, `.vtt`).
-    pub fn open_path(path: &Path) -> Result<Self, SecondSubError> {
-        let loaded = open_from_path(path)?;
-        Ok(Self::from_loaded(loaded))
+    /// Creates a `line-class`-classified controller directly from an in-memory [`ScriptFile`].
+    #[must_use]
+    pub fn from_script_classified(
+        script: ScriptFile,
+        path: Option<PathBuf>,
+        format: SecondSubFormat,
+    ) -> Self {
+        Self::from_loaded_classified(LoadedSecondSub {
+            script,
+            path,
+            format,
+            warnings: Vec::new(),
+        })
     }
 
-    /// Opens a second subtitle track from an MKV container.
+    /// Opens a second subtitle from a file path (`.ass`, `.ssa`, `.srt`, `.vtt`) with full
+    /// `line-class` classification (including the file's own per-style overrides).
+    pub fn open_path(path: &Path) -> Result<Self, SecondSubError> {
+        let loaded = open_from_path(path)?;
+        Ok(Self::from_loaded_classified(loaded))
+    }
+
+    /// Opens a second subtitle track from an MKV container with full `line-class` classification.
     pub fn open_mkv_track(mkv_path: &Path, track_number: u64) -> Result<Self, SecondSubError> {
         let loaded = open_from_mkv_track(mkv_path, track_number)?;
-        let mut ctrl = Self::from_loaded(loaded);
+        let mut ctrl = Self::from_loaded_classified(loaded);
         ctrl.mkv_source = Some((mkv_path.to_path_buf(), track_number));
         Ok(ctrl)
+    }
+
+    /// Enables `line-class` classification on an existing controller (no-op if already enabled).
+    pub fn enable_line_classification(&mut self) {
+        if self.second_class.is_none() {
+            let cls = LineClassIndex::from_script(self.doc.script());
+            self.index
+                .rebuild_from_script_classified(self.doc.script(), cls.classes());
+            self.second_class = Some(cls);
+            self.last_indexed_commit = self.doc.commit_id();
+        }
+    }
+
+    /// Returns the second subtitle's [`LineClassIndex`], if classification is enabled.
+    #[inline]
+    #[must_use]
+    pub const fn second_class_index(&self) -> Option<&LineClassIndex> {
+        self.second_class.as_ref()
+    }
+
+    /// Sets a per-style [`StyleClassOverride`] on the second subtitle and updates the matcher
+    /// groups in-place.
+    pub fn set_second_style_override(&mut self, style: &str, mode: StyleClassOverride) {
+        self.enable_line_classification();
+        if let Some(ref mut sec_cls) = self.second_class {
+            sec_cls.set_style_override(style, mode);
+            self.index
+                .apply_classifications(sec_cls.classes(), self.doc.script());
+        }
+    }
+
+    /// Syncs main-script [`LineClass`] values from `main_class` (reusing buffer capacity;
+    /// bumps `index.revision()` only when classes actually changed).
+    pub fn sync_main_classes_from(&mut self, main_class: &LineClassIndex) {
+        let src = main_class.classes();
+        if self.main_classes.as_slice() == src {
+            return;
+        }
+        self.main_classes.clear();
+        self.main_classes.extend_from_slice(src);
+        self.index.bump_revision();
+    }
+
+    /// Incrementally updates a single main-script row's [`LineClass`] in O(1) with **zero heap
+    /// allocations** (bumps `index.revision()` only if the class changed).
+    #[inline]
+    pub fn update_main_row_class(&mut self, row: usize, cls: LineClass) {
+        if let Some(slot) = self.main_classes.get_mut(row)
+            && *slot != cls
+        {
+            *slot = cls;
+            self.index.bump_revision();
+        }
+    }
+
+    /// Incrementally updates a single edited row in the second subtitle (reclassifies via
+    /// [`LineClassIndex::update_line`] and updates [`IntervalIndex::update_row_classified`])
+    /// with **zero heap allocations** and no full rebuild.
+    #[inline]
+    pub fn update_second_row(&mut self, row: usize) {
+        let Some(ev) = script_get_event(self.doc.script(), row) else {
+            return;
+        };
+        let effective_text = self
+            .doc
+            .effective_event_text(row)
+            .unwrap_or_else(|| ev.text());
+        let start_cs = ev.start().as_cs();
+        let end_cs = ev.end().as_cs();
+        if let Some(ref mut sec_cls) = self.second_class {
+            let _ = sec_cls.update_line_fields(row, ev.style(), ev.effect(), effective_text);
+            let cls = sec_cls.class_of(row).unwrap_or(LineClass::Dialogue);
+            let sh = style_name_hash(ev.style());
+            self.index
+                .update_row_classified(row, start_cs, end_cs, cls, sh);
+        } else {
+            self.index.update_row(row, start_cs, end_cs, None);
+        }
+        self.last_indexed_commit = self.doc.commit_id();
+    }
+
+    /// Sets the active grid [`LineFilter`] (`All` / `Dialogue` / `Karaoke`) scoping panel and
+    /// `"Second"` column matches (Rule 5). Zero heap allocations.
+    #[inline]
+    pub fn set_active_line_filter(&mut self, filter: LineFilter) {
+        if self.active_filter != filter {
+            self.active_filter = filter;
+            self.index.bump_revision();
+        }
+    }
+
+    /// Returns the currently active grid [`LineFilter`].
+    #[inline]
+    #[must_use]
+    pub const fn active_line_filter(&self) -> LineFilter {
+        self.active_filter
     }
 
     /// Switches between Mode A (`ReferenceOnly`) and Mode B (`Editable`).
@@ -362,27 +517,87 @@ impl SecondSubController {
             && (self.doc.commit_id() != self.saved_commit_id || self.doc.is_dirty())
     }
 
-    /// Single-call hook to plug in per-line matching groups (e.g. from `line-class`).
+    /// Single-call hook to plug in per-line matching groups.
     ///
     /// Pass `main_groups` for the main script and `second_groups` for the second script.
     /// `Template` and `Generated` lines should be mapped to [`MatchGroup::Excluded`].
     pub fn set_group_filter(&mut self, main_groups: &[MatchGroup], second_groups: &[MatchGroup]) {
+        self.main_classes.clear();
         self.main_groups.clear();
         self.main_groups.extend_from_slice(main_groups);
         self.index.set_groups(second_groups);
     }
 
-    /// Resolves the [`MatchGroup`] for a main-script row.
+    /// Resolves the [`MatchGroup`] for a main-script row (respecting `main_classes`,
+    /// `main_groups`, and `active_filter`).
     #[inline]
     #[must_use]
     pub fn main_group_for(&self, main_row: usize, main_ev: &AssEvent) -> MatchGroup {
-        self.main_groups
-            .get(main_row)
-            .copied()
-            .unwrap_or_else(|| MatchGroup::default_for_kind(main_ev.kind()))
+        self.resolve_main_query(main_row, main_ev).0
     }
 
-    /// Ensures the interval index is up to date with `self.doc`.
+    #[inline]
+    fn resolve_main_query(
+        &self,
+        main_row: usize,
+        main_ev: &AssEvent,
+    ) -> (MatchGroup, KaraokeRole, u32) {
+        let (raw_group, role) = if let Some(&cls) = self.main_classes.get(main_row) {
+            (
+                MatchGroup::from_line_class(cls),
+                KaraokeRole::from_line_class(cls),
+            )
+        } else if let Some(&g) = self.main_groups.get(main_row) {
+            (g, KaraokeRole::None)
+        } else if self.second_class.is_some() {
+            // Fallback intrinsic classification if main_classes wasn't synced yet.
+            let eff = main_ev.effect().trim();
+            if eff.len() >= 8 && eff.as_bytes()[..8].eq_ignore_ascii_case(b"template")
+                || eff.len() >= 4 && eff.as_bytes()[..4].eq_ignore_ascii_case(b"code")
+                || eff.eq_ignore_ascii_case("fx")
+            {
+                (MatchGroup::Excluded, KaraokeRole::None)
+            } else if eff.eq_ignore_ascii_case("karaoke")
+                || line_class::has_karaoke_override_tag(main_ev.text())
+            {
+                (MatchGroup::Karaoke, KaraokeRole::Karaoke)
+            } else {
+                (MatchGroup::Dialogue, KaraokeRole::None)
+            }
+        } else {
+            (
+                MatchGroup::default_for_kind(main_ev.kind()),
+                KaraokeRole::None,
+            )
+        };
+
+        let group = match self.active_filter {
+            LineFilter::All => raw_group,
+            LineFilter::Dialogue => {
+                if raw_group == MatchGroup::Dialogue {
+                    MatchGroup::Dialogue
+                } else {
+                    MatchGroup::Excluded
+                }
+            }
+            LineFilter::Karaoke => {
+                if raw_group == MatchGroup::Karaoke {
+                    MatchGroup::Karaoke
+                } else {
+                    MatchGroup::Excluded
+                }
+            }
+        };
+
+        let style_hash = if matches!(group, MatchGroup::Karaoke) {
+            style_name_hash(main_ev.style())
+        } else {
+            0
+        };
+        (group, role, style_hash)
+    }
+
+    /// Ensures the interval index (and `second_class` when enabled) is up to date with `self.doc`.
     /// O(1) no-op when `self.doc.commit_id()` has not changed.
     #[inline]
     pub fn sync_index(&mut self) {
@@ -390,22 +605,26 @@ impl SecondSubController {
         if cid == self.last_indexed_commit {
             return;
         }
-        self.index.rebuild_from_script(self.doc.script());
+        if let Some(ref mut sec_cls) = self.second_class {
+            *sec_cls = LineClassIndex::from_script(self.doc.script());
+            self.index
+                .rebuild_from_script_classified(self.doc.script(), sec_cls.classes());
+        } else {
+            self.index.rebuild_from_script(self.doc.script());
+        }
         self.last_indexed_commit = cid;
     }
 
-    /// Incrementally updates a single edited row in the interval index and records `doc.commit_id()`.
+    /// Incrementally updates a single edited row in the interval index and `second_class`
+    /// with zero heap allocations, and records `doc.commit_id()`.
     #[inline]
     pub fn notify_row_timing_edited(&mut self, row: usize) {
-        if let Some(ev) = script_get_event(self.doc.script(), row) {
-            self.index
-                .update_row(row, ev.start().as_cs(), ev.end().as_cs(), None);
-            self.last_indexed_commit = self.doc.commit_id();
-        }
+        self.update_second_row(row);
     }
 
-    /// Queries all matching second-subtitle lines for `main_ev` at `main_row`, sorted best
-    /// overlap first. Zero allocation when `out` has sufficient capacity.
+    /// Queries all matching second-subtitle lines for `main_ev` at `main_row`, sorted by
+    /// karaoke style/role priority (Rules 1–3) then best overlap first.
+    /// Zero allocation when `out` has sufficient capacity.
     #[inline]
     pub fn match_for_main_event_into(
         &self,
@@ -413,19 +632,27 @@ impl SecondSubController {
         main_ev: &AssEvent,
         out: &mut Vec<MatchHit>,
     ) {
-        let group = self.main_group_for(main_row, main_ev);
-        self.index
-            .query_overlaps_into(main_ev.start().as_cs(), main_ev.end().as_cs(), group, out);
+        let (group, role, style_hash) = self.resolve_main_query(main_row, main_ev);
+        self.index.query_overlaps_classified_into(
+            main_ev.start().as_cs(),
+            main_ev.end().as_cs(),
+            group,
+            role,
+            style_hash,
+            out,
+        );
     }
 
     /// Queries all matching second-subtitle lines into internal scratch and returns the slice.
     pub fn match_for_main_event(&mut self, main_row: usize, main_ev: &AssEvent) -> &[MatchHit] {
         self.sync_index();
-        let group = self.main_group_for(main_row, main_ev);
-        self.index.query_overlaps_into(
+        let (group, role, style_hash) = self.resolve_main_query(main_row, main_ev);
+        self.index.query_overlaps_classified_into(
             main_ev.start().as_cs(),
             main_ev.end().as_cs(),
             group,
+            role,
+            style_hash,
             &mut self.match_scratch,
         );
         &self.match_scratch
@@ -439,9 +666,14 @@ impl SecondSubController {
         main_row: usize,
         main_ev: &AssEvent,
     ) -> Option<MatchHit> {
-        let group = self.main_group_for(main_row, main_ev);
-        self.index
-            .best_match(main_ev.start().as_cs(), main_ev.end().as_cs(), group)
+        let (group, role, style_hash) = self.resolve_main_query(main_row, main_ev);
+        self.index.best_match_classified(
+            main_ev.start().as_cs(),
+            main_ev.end().as_cs(),
+            group,
+            role,
+            style_hash,
+        )
     }
 
     /// Returns the best matched second-subtitle text for a main event (zero heap allocation).
@@ -544,7 +776,7 @@ impl SecondSubController {
             cmd,
             CommitType::TIMES.union(CommitType::TEXT),
         )?;
-        self.notify_row_timing_edited(sec_row);
+        self.update_second_row(sec_row);
         Ok(Some(sec_row))
     }
 
@@ -558,8 +790,21 @@ impl SecondSubController {
         if self.mode != SecondSubMode::Editable {
             return Err(SecondSubError::ReadOnly);
         }
+        // Fast incremental single-row path for single-line text or timing edits.
+        let single_row = match &cmd {
+            EditCommand::ModifyEventText { index, .. } => Some(*index),
+            EditCommand::ModifyEventTimes(changes) if changes.len() == 1 => Some(changes[0].index),
+            _ => None,
+        };
         let cid = self.doc.commit(description, cmd, commit_type)?;
-        if commit_type.contains(CommitType::TIMES) || commit_type.contains(CommitType::ORDER) {
+        if let Some(row) = single_row {
+            self.update_second_row(row);
+        } else if commit_type.contains(CommitType::TIMES)
+            || commit_type.contains(CommitType::ORDER)
+            || (self.second_class.is_some()
+                && (commit_type.contains(CommitType::TEXT)
+                    || commit_type.contains(CommitType::STYLES)))
+        {
             self.sync_index();
         } else {
             self.last_indexed_commit = cid;
@@ -644,7 +889,7 @@ impl SecondSubController {
         }]);
         self.doc
             .commit("Adjust second subtitle timing", cmd, CommitType::TIMES)?;
-        self.notify_row_timing_edited(row);
+        self.update_second_row(row);
         Ok(())
     }
 }
@@ -652,7 +897,7 @@ impl SecondSubController {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ass_core::AssTime;
+    use ass_core::{AssTime, parse_ass};
 
     fn sample_script(lines: &[(u32, u32, &str)]) -> ScriptFile {
         let mut s = ScriptFile::new_default();
@@ -710,6 +955,71 @@ mod tests {
 
         let hits_excluded = ctrl.match_for_main_event(1, &main_kara);
         assert_eq!(hits_excluded, []);
+    }
+
+    #[test]
+    fn class_aware_karaoke_style_and_role_priority_and_filter_scoping() {
+        let main = parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n\
+             [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Comment: 0,0:00:01.00,0:00:04.00,OP-Romaji,,0,0,0,code once,x = 1\n\
+             Comment: 0,0:00:01.00,0:00:04.00,OP-Romaji,,0,0,0,template syl,!retime(\"syl\")!\n\
+             Dialogue: 0,0:00:01.00,0:00:04.00,OP-Romaji,,0,0,0,,{\\k50}A{\\k50}i\n\
+             Dialogue: 0,0:00:01.00,0:00:04.00,OP-TL,,0,0,0,,Love\n\
+             Dialogue: 0,0:00:01.00,0:00:04.00,OP-Romaji,,0,0,0,fx,Generated FX\n\
+             Dialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,Overlapping dialogue\n",
+        )
+        .value;
+
+        let second = parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n\
+             [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Comment: 0,0:00:01.00,0:00:04.00,OP-Romaji,,0,0,0,template line,tmpl\n\
+             Dialogue: 0,0:00:01.00,0:00:04.00,OP-Romaji,,0,0,0,fx,Sec FX\n\
+             Dialogue: 0,0:00:01.00,0:00:04.00,OP-AltKara,,0,0,0,,{\\k50}A{\\k50}i\n\
+             Dialogue: 0,0:00:01.00,0:00:04.00,OP-Romaji,,0,0,0,,{\\k50}A{\\k50}i same style\n\
+             Dialogue: 0,0:00:01.00,0:00:04.00,OP-AltTL,,0,0,0,,Alt translation\n\
+             Dialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,Second dialogue\n",
+        )
+        .value;
+
+        let main_cls = LineClassIndex::from_script(&main);
+        let mut ctrl =
+            SecondSubController::from_script_classified(second, None, SecondSubFormat::Ass);
+        ctrl.sync_main_classes_from(&main_cls);
+
+        let ev = |r: usize| script_get_event(&main, r).expect("ev");
+
+        // Template / code / fx lines in main NEVER match anything.
+        assert_eq!(ctrl.match_for_main_event(0, ev(0)), []);
+        assert_eq!(ctrl.match_for_main_event(1, ev(1)), []);
+        assert_eq!(ctrl.match_for_main_event(4, ev(4)), []);
+
+        // Dialogue matches ONLY dialogue (row 5), ignoring all overlapping OP lines.
+        let dlg_hits = ctrl.match_for_main_event(5, ev(5));
+        assert_eq!(dlg_hits.len(), 1);
+        assert_eq!(dlg_hits[0].second_row, 5);
+
+        // Karaoke OP-Romaji matches ONLY karaoke/translation rows (2, 3, 4), NEVER template(0)/fx(1)/dialogue(5),
+        // with same-style OP-Romaji (row 3) first, then same-role \k OP-AltKara (row 2), then translation (row 4).
+        let kara_hits = ctrl.match_for_main_event(2, ev(2));
+        assert_eq!(
+            kara_hits.iter().map(|h| h.second_row).collect::<Vec<_>>(),
+            vec![3, 2, 4]
+        );
+
+        // KaraokeTranslation OP-TL (no exact style match in second) prefers same-role translation (row 4) over \k rows.
+        let tl_hits = ctrl.match_for_main_event(3, ev(3));
+        assert_eq!(tl_hits[0].second_row, 4);
+
+        // Grid filter on Karaoke hides Dialogue matches; filter on Dialogue hides Karaoke matches.
+        ctrl.set_active_line_filter(LineFilter::Karaoke);
+        assert_eq!(ctrl.match_for_main_event(5, ev(5)), []);
+        assert_ne!(ctrl.match_for_main_event(2, ev(2)), []);
+
+        ctrl.set_active_line_filter(LineFilter::Dialogue);
+        assert_eq!(ctrl.match_for_main_event(2, ev(2)), []);
+        assert_eq!(ctrl.match_for_main_event(5, ev(5)).len(), 1);
     }
 
     #[test]

@@ -1544,7 +1544,11 @@ impl AppShell {
                                 &self.catalog,
                             )
                         {
-                            sec.sync_index();
+                            if let Some(active) = sec.doc.active_line() {
+                                sec.update_second_row(active);
+                            } else {
+                                sec.sync_index();
+                            }
                         }
                     } else if show_edit_box(
                         &mut child,
@@ -1565,6 +1569,11 @@ impl AppShell {
                             .effective_event_text(active)
                             .unwrap_or_else(|| ev.text());
                         self.grid.sync_row_with_text(active, ev, txt);
+                        if let Some(ref mut sec) = second_sub
+                            && let Some(cls) = self.grid.model.line_class_index().class_of(active)
+                        {
+                            sec.update_main_row_class(active, cls);
+                        }
                     }
                     if self.editbox.edit_style_requested {
                         self.editbox.edit_style_requested = false;
@@ -1627,6 +1636,9 @@ impl AppShell {
                             }
                             GridAction::SetStyleClassOverride { row, mode } => {
                                 self.set_style_class_override_for_row(row, mode);
+                                if let Some(ref mut sec) = second_sub {
+                                    sec.sync_main_classes_from(self.grid.model.line_class_index());
+                                }
                             }
                         }
                     }

@@ -383,3 +383,279 @@ fn vtt_and_group_filter_integration() {
     );
     assert!(err.is_err());
 }
+
+fn make_op_main_script() -> ScriptFile {
+    parse_ass(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n\
+         [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+         Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\
+         Style: OP-Romaji,Arial,42,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1\n\
+         Style: OP-TL,Arial,38,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\
+         Style: OP-OtherTL,Arial,38,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\
+         Style: CustomStyle,Arial,44,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n\
+         [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+         Comment: 0,0:00:10.00,0:00:15.00,OP-Romaji,,0,0,0,code once,x = 1\n\
+         Comment: 0,0:00:10.00,0:00:15.00,OP-Romaji,,0,0,0,template line,!retime(\"line\",0,0)!\n\
+         Dialogue: 0,0:00:10.00,0:00:15.00,OP-Romaji,,0,0,0,karaoke,{\\k100}So{\\k150}ra{\\k250} e\n\
+         Dialogue: 0,0:00:10.00,0:00:15.00,OP-TL,,0,0,0,,Toward the sky (main TL)\n\
+         Dialogue: 0,0:00:10.00,0:00:15.00,OP-OtherTL,,0,0,0,,Alt TL (different style name)\n\
+         Dialogue: 0,0:00:10.00,0:00:15.00,OP-Romaji,,0,0,0,fx,{\\pos(960,80)}Sora e\n\
+         Dialogue: 0,0:00:11.00,0:00:14.00,Default,,0,0,0,,Spoken line over OP\n\
+         Dialogue: 0,0:00:20.00,0:00:23.00,CustomStyle,,0,0,0,,Normal line to flip\n",
+    )
+    .value
+}
+
+fn make_op_second_script() -> ScriptFile {
+    parse_ass(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n\
+         [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+         Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\
+         Style: OP-Romaji,Arial,42,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1\n\
+         Style: OP-TL,Arial,38,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\
+         Style: CustomStyle,Arial,44,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n\
+         [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+         Comment: 0,0:00:10.00,0:00:15.00,OP-Romaji,,0,0,0,code once,y = 2\n\
+         Comment: 0,0:00:10.00,0:00:15.00,OP-Romaji,,0,0,0,template syl,!retime(\"syl\",0,0)!\n\
+         Dialogue: 0,0:00:10.00,0:00:15.00,OP-Romaji,,0,0,0,karaoke,{\\k100}So{\\k150}ra{\\k250} e (ref)\n\
+         Dialogue: 0,0:00:10.00,0:00:15.00,OP-TL,,0,0,0,,Huong ve bau troi (ref TL)\n\
+         Dialogue: 0,0:00:10.00,0:00:15.00,OP-Romaji,,0,0,0,fx,{\\pos(960,80)}Sora e FX\n\
+         Dialogue: 0,0:00:11.00,0:00:12.00,Default,,0,0,0,,Split dialogue part 1\n\
+         Dialogue: 0,0:00:12.00,0:00:14.00,Default,,0,0,0,,Split dialogue part 2 (longer)\n\
+         Dialogue: 0,0:00:20.00,0:00:23.00,CustomStyle,,0,0,0,,{\\k150}Ka{\\k150}ra ref\n",
+    )
+    .value
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn class_aware_op_karaoke_dialogue_templates_fx_and_filter_switching() {
+    use second_sub::{LineClass, LineFilter, SecondSubPanelCache, StyleClassOverride};
+
+    let mut app = EditorApp::new(make_op_main_script());
+    app.open_second_subtitle_script(make_op_second_script(), None, SecondSubFormat::Ass);
+    app.set_second_subtitle_column_visible(true);
+
+    let mut panel_cache = SecondSubPanelCache::new();
+
+    // Helper closure to inspect both panel cache rows and grid-column best match for a main row.
+    let inspect_row = |app: &EditorApp, cache: &mut SecondSubPanelCache, row: usize| {
+        let sec = app.second_sub.as_ref().expect("sec open");
+        cache.refresh(
+            app.shell.doc.script(),
+            Some(row),
+            app.shell.doc.commit_id(),
+            sec,
+        );
+        let panel_rows: Vec<usize> = cache.rows().iter().map(|r| r.second_row).collect();
+        let main_ev = app
+            .shell
+            .doc
+            .script()
+            .events_section()
+            .expect("ev")
+            .get_event(row)
+            .expect("main row");
+        let grid_best = sec
+            .best_match_for_main_event(row, main_ev)
+            .map(|h| h.second_row);
+        (panel_rows, grid_best)
+    };
+
+    // Rule 2: code once (row 0), template line (row 1), and generated fx (row 5) NEVER match.
+    for excluded_row in [0usize, 1, 5] {
+        let (panel, grid) = inspect_row(&app, &mut panel_cache, excluded_row);
+        assert!(
+            panel.is_empty() && grid.is_none(),
+            "excluded row {excluded_row} must never match, got panel={panel:?} grid={grid:?}"
+        );
+    }
+
+    // Rule 1 + Split/Merge: Dialogue row 6 (0:11-0:14) matches ONLY split dialogue rows 5 & 6
+    // in second (best overlap first = row 6), NEVER OP karaoke/template/fx!
+    let (dlg_panel, dlg_grid) = inspect_row(&app, &mut panel_cache, 6);
+    assert_eq!(dlg_panel, vec![6, 5]);
+    assert_eq!(dlg_grid, Some(6));
+
+    // Rule 3 (same style first): Main OP-Romaji \k (row 2) matches Second OP-Romaji \k (row 2)
+    // first, followed by OP-TL (row 3); never template/code/fx/dialogue.
+    let (romaji_panel, romaji_grid) = inspect_row(&app, &mut panel_cache, 2);
+    assert_eq!(romaji_panel, vec![2, 3]);
+    assert_eq!(romaji_grid, Some(2));
+
+    // Rule 3 (same style first): Main OP-TL (row 3) matches Second OP-TL (row 3) first.
+    let (tl_panel, tl_grid) = inspect_row(&app, &mut panel_cache, 3);
+    assert_eq!(tl_panel, vec![3, 2]);
+    assert_eq!(tl_grid, Some(3));
+
+    // Rule 3 (role fallback when style name differs): Main OP-OtherTL (row 4, KaraokeTranslation)
+    // has no matching style in second, so it ranks Second OP-TL (row 3, same role = Translation)
+    // ahead of Second OP-Romaji (row 2, \k).
+    let (other_tl_panel, other_tl_grid) = inspect_row(&app, &mut panel_cache, 4);
+    assert_eq!(other_tl_panel, vec![3, 2]);
+    assert_eq!(other_tl_grid, Some(3));
+
+    // Rule 5: Grid filter switching scopes BOTH panel and "Second" grid column.
+    app.execute_command("view/filter/karaoke")
+        .expect("filter karaoke");
+    assert_eq!(
+        app.second_sub.as_ref().expect("sec").active_line_filter(),
+        LineFilter::Karaoke
+    );
+    // Dialogue row 6 is suppressed under Karaoke filter; karaoke row 2 still matches.
+    let (under_karaoke_dlg_panel, under_karaoke_dlg_grid) = inspect_row(&app, &mut panel_cache, 6);
+    assert!(under_karaoke_dlg_panel.is_empty() && under_karaoke_dlg_grid.is_none());
+    let (under_karaoke_rom_panel, under_karaoke_rom_grid) = inspect_row(&app, &mut panel_cache, 2);
+    assert_eq!(under_karaoke_rom_panel, vec![2, 3]);
+    assert_eq!(under_karaoke_rom_grid, Some(2));
+
+    // Switch to Dialogue filter: karaoke row 2 suppressed, dialogue row 6 restored.
+    app.execute_command("view/filter/dialogue")
+        .expect("filter dialogue");
+    let (under_dialogue_rom_panel, under_dialogue_rom_grid) =
+        inspect_row(&app, &mut panel_cache, 2);
+    assert!(under_dialogue_rom_panel.is_empty() && under_dialogue_rom_grid.is_none());
+    let (under_dialogue_dlg_panel, under_dialogue_dlg_grid) =
+        inspect_row(&app, &mut panel_cache, 6);
+    assert_eq!(under_dialogue_dlg_panel, vec![6, 5]);
+    assert_eq!(under_dialogue_dlg_grid, Some(6));
+
+    // Switch back to All.
+    app.execute_command("view/filter/all").expect("filter all");
+    let (rom_all_panel, _) = inspect_row(&app, &mut panel_cache, 2);
+    assert_eq!(rom_all_panel, vec![2, 3]);
+
+    // Rule 4: Row 7 (CustomStyle, Dialogue in main) vs Second row 7 (CustomStyle, \k Karaoke in
+    // second) initially do NOT match because their classes differ.
+    let (r7_before_panel, r7_before_grid) = inspect_row(&app, &mut panel_cache, 7);
+    assert!(r7_before_panel.is_empty() && r7_before_grid.is_none());
+
+    // Edit main row 7 to add \k tags -> flips main row 7 from Dialogue to Karaoke!
+    let cmd_flip_main = EditCommand::ModifyEventText {
+        index: 7,
+        before: "Normal line to flip".to_owned(),
+        after: "{\\k100}Flip{\\k200}ped".to_owned(),
+    };
+    app.shell
+        .doc
+        .commit("Flip main line to karaoke", cmd_flip_main, CommitType::TEXT)
+        .expect("commit main flip");
+    {
+        let ev7 = app
+            .shell
+            .doc
+            .script()
+            .events_section()
+            .expect("ev")
+            .get_event(7)
+            .expect("ev7")
+            .clone();
+        app.shell.grid.sync_row_with_text(7, &ev7, ev7.text());
+        let cls7 = app
+            .shell
+            .grid
+            .model
+            .line_class_index()
+            .class_of(7)
+            .expect("cls7");
+        assert_eq!(cls7, LineClass::Karaoke);
+        app.second_sub
+            .as_mut()
+            .expect("sec")
+            .update_main_row_class(7, cls7);
+    }
+    let (r7_after_panel, r7_after_grid) = inspect_row(&app, &mut panel_cache, 7);
+    assert_eq!(r7_after_panel, vec![7]);
+    assert_eq!(r7_after_grid, Some(7));
+
+    // Edit second row 7 in Mode B to set effect="fx" -> flips second row 7 to Generated (excluded).
+    app.set_second_subtitle_mode(SecondSubMode::Editable);
+    {
+        let sec = app.second_sub.as_mut().expect("sec");
+        let orig = sec
+            .doc
+            .script()
+            .events_section()
+            .expect("ev")
+            .get_event(7)
+            .expect("sec row 7")
+            .clone();
+        let mut fx_ev = orig.clone();
+        fx_ev.set_effect("fx");
+        sec.commit_edit(
+            EditCommand::ModifyEvent {
+                index: 7,
+                before: Box::new(orig),
+                after: Box::new(fx_ev),
+            },
+            CommitType::TEXT,
+            "Mark second row as fx",
+        )
+        .expect("commit second fx");
+    }
+    let (r7_fx_panel, r7_fx_grid) = inspect_row(&app, &mut panel_cache, 7);
+    assert!(r7_fx_panel.is_empty() && r7_fx_grid.is_none());
+
+    // Undo second edit -> restores Karaoke match.
+    assert!(app.second_sub.as_mut().expect("sec").undo().expect("undo"));
+    let (r7_restored_panel, _) = inspect_row(&app, &mut panel_cache, 7);
+    assert_eq!(r7_restored_panel, vec![7]);
+
+    // Per-style override on second subtitle: force CustomStyle to Dialogue in second ->
+    // no longer matches main row 7 (which has \k = Karaoke).
+    app.set_second_subtitle_style_override("CustomStyle", StyleClassOverride::Dialogue);
+    let (r7_ov_panel, r7_ov_grid) = inspect_row(&app, &mut panel_cache, 7);
+    assert!(r7_ov_panel.is_empty() && r7_ov_grid.is_none());
+
+    // Force CustomStyle to Dialogue in main as well -> now both are Dialogue and match again!
+    app.shell
+        .set_style_class_override_for_row(7, StyleClassOverride::Dialogue);
+    if let Some(ref mut sec) = app.second_sub {
+        sec.sync_main_classes_from(app.shell.grid.model.line_class_index());
+    }
+    let (r7_both_dlg_panel, r7_both_dlg_grid) = inspect_row(&app, &mut panel_cache, 7);
+    assert_eq!(r7_both_dlg_panel, vec![7]);
+    assert_eq!(r7_both_dlg_grid, Some(7));
+
+    // Split/merge in main: join main rows 6 & 7? Instead split dialogue row 6 by hard newline
+    // or join second split dialogue rows 5 & 6 into one merged line and verify matching adapts.
+    {
+        let sec = app.second_sub.as_mut().expect("sec");
+        let before5 = sec
+            .doc
+            .script()
+            .events_section()
+            .expect("ev")
+            .get_event(5)
+            .expect("row 5")
+            .clone();
+        let before6 = sec
+            .doc
+            .script()
+            .events_section()
+            .expect("ev")
+            .get_event(6)
+            .expect("row 6")
+            .clone();
+        let merged = AssEvent::dialogue(before5.start(), before6.end(), "Merged dialogue line");
+        sec.commit_edit(
+            EditCommand::Batch(vec![
+                EditCommand::DeleteEvent {
+                    index: 6,
+                    event: before6,
+                },
+                EditCommand::ModifyEvent {
+                    index: 5,
+                    before: Box::new(before5),
+                    after: Box::new(merged),
+                },
+            ]),
+            CommitType::EVERYTHING,
+            "Merge split dialogue lines",
+        )
+        .expect("merge second dialogue");
+    }
+    let (merged_panel, merged_grid) = inspect_row(&app, &mut panel_cache, 6);
+    assert_eq!(merged_panel, vec![5]);
+    assert_eq!(merged_grid, Some(5));
+}

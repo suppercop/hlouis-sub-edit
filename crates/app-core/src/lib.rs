@@ -349,6 +349,9 @@ impl EditorApp {
         self.check_remembered_video_for_subtitle(path);
         second_sub_bridge::restore_per_file_prefs(self, path);
         self.shell.restore_line_filter_for_path(path);
+        if let Some(ref mut sec) = self.second_sub {
+            sec.set_active_line_filter(self.shell.grid.model.line_filter());
+        }
         Ok(())
     }
 
@@ -914,6 +917,9 @@ impl EditorApp {
         self.last_audio_inactive_line = None;
         self.spell_sync.reset_keys();
         self.shell.grid.sync_from_script(self.shell.doc.script());
+        if let Some(ref mut sec) = self.second_sub {
+            sec.sync_main_classes_from(self.shell.grid.model.line_class_index());
+        }
         let folds = ass_core::extract_folds(self.shell.doc.script());
         self.shell.grid.model.set_folds(folds);
         if self.shell.grid.filter.is_active() {
@@ -1520,6 +1526,9 @@ impl EditorApp {
                     && !visual_tools_bridge::try_run_visual_command(self, cmd_id)
                 {
                     self.shell.execute_command(cmd_id);
+                    if let Some(ref mut sec) = self.second_sub {
+                        sec.set_active_line_filter(self.shell.grid.model.line_filter());
+                    }
                 }
             }
         }

@@ -1,27 +1,26 @@
 //! Precomputed interval index (sorted starts + prefix max-end) for O(log n) time-overlap
 //! matching between main subtitle lines and second subtitle lines.
 //!
-//! Designed so a per-line group classifier (e.g. from the upcoming `line-class` crate:
-//! `Dialogue`, `Karaoke`, `KaraokeTranslation`, `Template`, `Generated`) can be plugged in
-//! with a single call without depending on that crate.
+//! Supports both the generic [`MatchGroup`] filter hook and full `line-class` classification
+//! (`Dialogue`, `Karaoke`, `KaraokeTranslation`, `Template`, `Generated`) with same-style-first
+//! and same-role-second karaoke ranking, plus zero-allocation incremental single-row updates.
 
 use ass_core::{EventKind, ScriptFile};
+use line_class::LineClass;
 
 /// Matching group for a subtitle line.
 ///
 /// Only lines in the same non-[`MatchGroup::Excluded`] group match each other.
-/// When the `line-class` crate lands (`Dialogue`, `Karaoke`, `KaraokeTranslation`,
-/// `Template`, `Generated`), map:
-/// - `Dialogue` -> `MatchGroup::Dialogue`
-/// - `Karaoke` -> `MatchGroup::Karaoke`
-/// - `KaraokeTranslation` -> `MatchGroup::Custom(1)` (or `Dialogue` as desired)
-/// - `Template` / `Generated` -> `MatchGroup::Excluded`
+/// `LineClass` mapping:
+/// - `LineClass::Dialogue` -> `MatchGroup::Dialogue`
+/// - `LineClass::Karaoke` / `LineClass::KaraokeTranslation` -> `MatchGroup::Karaoke`
+/// - `LineClass::Template` / `LineClass::Generated` -> `MatchGroup::Excluded`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum MatchGroup {
     /// Normal dialogue line.
     #[default]
     Dialogue,
-    /// Karaoke line.
+    /// Karaoke or karaoke-translation line.
     Karaoke,
     /// Custom group tag for future classifications.
     Custom(u8),
@@ -39,6 +38,66 @@ impl MatchGroup {
             EventKind::Comment => Self::Excluded,
         }
     }
+
+    /// Maps a [`LineClass`] to its [`MatchGroup`].
+    ///
+    /// - `Dialogue` -> `Dialogue`
+    /// - `Karaoke` / `KaraokeTranslation` -> `Karaoke`
+    /// - `Template` / `Generated` -> `Excluded` (never matched)
+    #[inline]
+    #[must_use]
+    pub const fn from_line_class(cls: LineClass) -> Self {
+        match cls {
+            LineClass::Dialogue => Self::Dialogue,
+            LineClass::Karaoke | LineClass::KaraokeTranslation => Self::Karaoke,
+            LineClass::Template | LineClass::Generated => Self::Excluded,
+        }
+    }
+}
+
+/// Sub-role within [`MatchGroup::Karaoke`] used to prefer `\k <-> \k` and
+/// `translation <-> translation` when style names differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[repr(u8)]
+pub enum KaraokeRole {
+    /// Not a karaoke line (or unclassified).
+    #[default]
+    None = 0,
+    /// Timed karaoke line (`LineClass::Karaoke`).
+    Karaoke = 1,
+    /// Karaoke translation line (`LineClass::KaraokeTranslation`).
+    Translation = 2,
+}
+
+impl KaraokeRole {
+    /// Maps a [`LineClass`] to its [`KaraokeRole`].
+    #[inline]
+    #[must_use]
+    pub const fn from_line_class(cls: LineClass) -> Self {
+        match cls {
+            LineClass::Karaoke => Self::Karaoke,
+            LineClass::KaraokeTranslation => Self::Translation,
+            LineClass::Dialogue | LineClass::Template | LineClass::Generated => Self::None,
+        }
+    }
+}
+
+/// Fast, zero-allocation 32-bit FNV-1a hash of a style name (`0` reserved for empty).
+#[inline]
+#[must_use]
+pub const fn style_name_hash(style: &str) -> u32 {
+    let bytes = style.as_bytes();
+    if bytes.is_empty() {
+        return 0;
+    }
+    let mut h: u32 = 0x811c_9dc5;
+    let mut i = 0;
+    while i < bytes.len() {
+        h ^= bytes[i] as u32;
+        h = h.wrapping_mul(0x0100_0193);
+        i += 1;
+    }
+    if h == 0 { 1 } else { h }
 }
 
 /// One time-overlap match in the second subtitle.
@@ -59,7 +118,10 @@ struct IntervalEntry {
     start_cs: u32,
     end_cs: u32,
     group: MatchGroup,
+    role: KaraokeRole,
 }
+
+const _: () = assert!(std::mem::size_of::<IntervalEntry>() == 12);
 
 #[inline]
 const fn pack_key(start_cs: u32, row: usize) -> u64 {
@@ -71,16 +133,50 @@ const fn unpack_row(key: u64) -> usize {
     (key & 0xFFFF_FFFF) as usize
 }
 
+/// Priority tier for karaoke matching:
+/// - `3`: same style name AND same karaoke role
+/// - `2`: same style name (different role)
+/// - `1`: different style name, same role (`\k <-> \k` or `translation <-> translation`)
+/// - `0`: different style name and different role (or non-karaoke)
+#[inline]
+const fn karaoke_priority_tier(
+    entry: IntervalEntry,
+    entry_style_hash: u32,
+    query_group: MatchGroup,
+    query_role: KaraokeRole,
+    query_style_hash: u32,
+) -> u8 {
+    if !matches!(query_group, MatchGroup::Karaoke) {
+        return 0;
+    }
+    let same_style = query_style_hash != 0 && entry_style_hash == query_style_hash;
+    let same_role = !matches!(query_role, KaraokeRole::None)
+        && matches!(
+            (entry.role, query_role),
+            (KaraokeRole::Karaoke, KaraokeRole::Karaoke)
+                | (KaraokeRole::Translation, KaraokeRole::Translation)
+        );
+    match (same_style, same_role) {
+        (true, true) => 3,
+        (true, false) => 2,
+        (false, true) => 1,
+        (false, false) => 0,
+    }
+}
+
 /// Sorted-starts + prefix-max-end interval index supporting O(log n) overlap queries
 /// and incremental single-row updates.
 #[derive(Debug, Default, Clone)]
 pub struct IntervalIndex {
     entries: Vec<IntervalEntry>,
+    /// Optional per-row style-name hash (populated only for classified indexes so unclassified
+    /// `entries` stays 12 bytes/row with zero extra memory traffic).
+    style_hashes: Vec<u32>,
     /// Packed `(start_cs << 32) | row_idx`, sorted ascending.
     sorted_starts: Vec<u64>,
     /// `prefix_max_end[i] = max(entries[unpack_row(sorted_starts[j])].end_cs for j in 0..=i)`.
     prefix_max_end: Vec<u32>,
-    /// Monotonic revision bumped on every rebuild, row update, or group change.
+    /// Monotonic revision bumped on every rebuild, row update, group change, or filter change.
     revision: u64,
 }
 
@@ -112,6 +208,12 @@ impl IntervalIndex {
         self.revision
     }
 
+    /// Bumps the revision counter (invalidates downstream grid/panel caches with zero allocations).
+    #[inline]
+    pub fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     /// Rebuilds the index from `script` using default [`MatchGroup::default_for_kind`] groups.
     pub fn rebuild_from_script(&mut self, script: &ScriptFile) {
         self.rebuild_from_script_with_groups(script, &[]);
@@ -126,6 +228,7 @@ impl IntervalIndex {
             .map_or(0, ass_core::EventsSection::event_count);
         self.entries.clear();
         self.entries.reserve(count);
+        self.style_hashes.clear();
         self.sorted_starts.clear();
         self.sorted_starts.reserve(count);
 
@@ -140,6 +243,7 @@ impl IntervalIndex {
                 start_cs,
                 end_cs,
                 group,
+                role: KaraokeRole::None,
             });
             self.sorted_starts.push(pack_key(start_cs, row));
         }
@@ -149,7 +253,85 @@ impl IntervalIndex {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    /// Plugs in a per-line group classification in one call (e.g. from `line-class`).
+    /// Rebuilds the index from `script` using `line-class` classifications and style hashes.
+    pub fn rebuild_from_script_classified(&mut self, script: &ScriptFile, classes: &[LineClass]) {
+        let count = script
+            .events_section()
+            .map_or(0, ass_core::EventsSection::event_count);
+        self.entries.clear();
+        self.entries.reserve(count);
+        self.style_hashes.clear();
+        self.style_hashes.reserve(count);
+        self.sorted_starts.clear();
+        self.sorted_starts.reserve(count);
+
+        for (row, ev) in script.events().enumerate() {
+            let start_cs = ev.start().as_cs();
+            let end_cs = ev.end().as_cs().max(start_cs);
+            let (group, role) = classes.get(row).copied().map_or_else(
+                || (MatchGroup::default_for_kind(ev.kind()), KaraokeRole::None),
+                |cls| {
+                    (
+                        MatchGroup::from_line_class(cls),
+                        KaraokeRole::from_line_class(cls),
+                    )
+                },
+            );
+            let style_hash = if matches!(group, MatchGroup::Karaoke) {
+                style_name_hash(ev.style())
+            } else {
+                0
+            };
+            self.entries.push(IntervalEntry {
+                start_cs,
+                end_cs,
+                group,
+                role,
+            });
+            self.style_hashes.push(style_hash);
+            self.sorted_starts.push(pack_key(start_cs, row));
+        }
+
+        self.sorted_starts.sort_unstable();
+        self.recompute_prefix_max_from(0);
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Updates per-row classifications and style hashes in-place without rebuilding intervals.
+    pub fn apply_classifications(&mut self, classes: &[LineClass], script: &ScriptFile) {
+        let mut changed = false;
+        if let Some(sec) = script.events_section() {
+            if self.style_hashes.len() < self.entries.len() {
+                self.style_hashes.resize(self.entries.len(), 0);
+            }
+            let limit = self.entries.len().min(classes.len());
+            for (row, &cls) in classes.iter().enumerate().take(limit) {
+                let group = MatchGroup::from_line_class(cls);
+                let role = KaraokeRole::from_line_class(cls);
+                let style_hash = if matches!(group, MatchGroup::Karaoke) {
+                    sec.get_event(row)
+                        .map_or(0, |ev| style_name_hash(ev.style()))
+                } else {
+                    0
+                };
+                let entry = &mut self.entries[row];
+                if entry.group != group
+                    || entry.role != role
+                    || self.style_hashes[row] != style_hash
+                {
+                    entry.group = group;
+                    entry.role = role;
+                    self.style_hashes[row] = style_hash;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// Plugs in a per-line group classification in one call.
     ///
     /// Rows beyond `groups.len()` keep their existing group.
     pub fn set_groups(&mut self, groups: &[MatchGroup]) {
@@ -177,7 +359,7 @@ impl IntervalIndex {
     }
 
     /// Incrementally updates one row's start/end timing (and optionally group) in O(log n)
-    /// search + local `prefix_max_end` repair.
+    /// search + local `prefix_max_end` repair. Zero heap allocations.
     pub fn update_row(
         &mut self,
         row: usize,
@@ -199,7 +381,62 @@ impl IntervalIndex {
         entry.start_cs = start_cs;
         entry.end_cs = end_cs;
         entry.group = new_group;
+        self.repair_after_timing_change(row, old_start, old_end, start_cs, end_cs);
+        self.revision = self.revision.wrapping_add(1);
+    }
 
+    /// Incrementally updates one row's timing, [`LineClass`], and style hash in O(log n)
+    /// with **zero heap allocations**.
+    pub fn update_row_classified(
+        &mut self,
+        row: usize,
+        start_cs: u32,
+        end_cs: u32,
+        cls: LineClass,
+        style_hash: u32,
+    ) {
+        let Some(entry) = self.entries.get_mut(row) else {
+            return;
+        };
+        let end_cs = end_cs.max(start_cs);
+        let old_start = entry.start_cs;
+        let old_end = entry.end_cs;
+        let new_group = MatchGroup::from_line_class(cls);
+        let new_role = KaraokeRole::from_line_class(cls);
+        let new_hash = if matches!(new_group, MatchGroup::Karaoke) {
+            style_hash
+        } else {
+            0
+        };
+        let old_hash = self.style_hashes.get(row).copied().unwrap_or(0);
+        if old_start == start_cs
+            && old_end == end_cs
+            && entry.group == new_group
+            && entry.role == new_role
+            && old_hash == new_hash
+        {
+            return;
+        }
+
+        entry.start_cs = start_cs;
+        entry.end_cs = end_cs;
+        entry.group = new_group;
+        entry.role = new_role;
+        if let Some(slot) = self.style_hashes.get_mut(row) {
+            *slot = new_hash;
+        }
+        self.repair_after_timing_change(row, old_start, old_end, start_cs, end_cs);
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    fn repair_after_timing_change(
+        &mut self,
+        row: usize,
+        old_start: u32,
+        old_end: u32,
+        start_cs: u32,
+        end_cs: u32,
+    ) {
         if old_start != start_cs {
             let old_key = pack_key(old_start, row);
             let new_key = pack_key(start_cs, row);
@@ -221,8 +458,6 @@ impl IntervalIndex {
                 self.recompute_prefix_max_from(0);
             }
         }
-
-        self.revision = self.revision.wrapping_add(1);
     }
 
     fn recompute_prefix_max_from(&mut self, from: usize) {
@@ -327,6 +562,56 @@ impl IntervalIndex {
         }
     }
 
+    /// Class-, style-, and role-aware overlap query (Rules 1–3).
+    ///
+    /// For `MatchGroup::Karaoke`, ranks matches by:
+    /// 1. Same style name first (and same role before cross-role when style matches)
+    /// 2. Same role (`\k <-> \k`, `translation <-> translation`)
+    /// 3. Largest overlap duration, closest start time, ascending row index.
+    ///
+    /// Zero heap allocations when `out` has capacity.
+    pub fn query_overlaps_classified_into(
+        &self,
+        start_cs: u32,
+        end_cs: u32,
+        query_group: MatchGroup,
+        query_role: KaraokeRole,
+        query_style_hash: u32,
+        out: &mut Vec<MatchHit>,
+    ) {
+        if !matches!(query_group, MatchGroup::Karaoke) {
+            self.query_overlaps_into(start_cs, end_cs, query_group, out);
+            return;
+        }
+        self.query_overlaps_into(start_cs, end_cs, query_group, out);
+        if out.len() > 1 {
+            out.sort_unstable_by(|a, b| {
+                let ta = karaoke_priority_tier(
+                    self.entries[a.second_row],
+                    self.style_hashes.get(a.second_row).copied().unwrap_or(0),
+                    query_group,
+                    query_role,
+                    query_style_hash,
+                );
+                let tb = karaoke_priority_tier(
+                    self.entries[b.second_row],
+                    self.style_hashes.get(b.second_row).copied().unwrap_or(0),
+                    query_group,
+                    query_role,
+                    query_style_hash,
+                );
+                tb.cmp(&ta)
+                    .then_with(|| b.overlap_cs.cmp(&a.overlap_cs))
+                    .then_with(|| {
+                        a.start_cs
+                            .abs_diff(start_cs)
+                            .cmp(&b.start_cs.abs_diff(start_cs))
+                    })
+                    .then_with(|| a.second_row.cmp(&b.second_row))
+            });
+        }
+    }
+
     /// Returns the single best overlapping match in O(log n) with **zero heap allocations**.
     #[inline]
     #[must_use]
@@ -335,6 +620,21 @@ impl IntervalIndex {
         start_cs: u32,
         end_cs: u32,
         query_group: MatchGroup,
+    ) -> Option<MatchHit> {
+        self.best_match_classified(start_cs, end_cs, query_group, KaraokeRole::None, 0)
+    }
+
+    /// Returns the single best overlapping match honoring class, style name, and karaoke role
+    /// priority in O(log n) with **zero heap allocations**.
+    #[inline]
+    #[must_use]
+    pub fn best_match_classified(
+        &self,
+        start_cs: u32,
+        end_cs: u32,
+        query_group: MatchGroup,
+        query_role: KaraokeRole,
+        query_style_hash: u32,
     ) -> Option<MatchHit> {
         if query_group == MatchGroup::Excluded
             || self.sorted_starts.is_empty()
@@ -349,7 +649,7 @@ impl IntervalIndex {
             return None;
         }
 
-        let mut best: Option<MatchHit> = None;
+        let mut best: Option<(u8, MatchHit)> = None;
         let mut i = hi;
         while i > 0 {
             i -= 1;
@@ -368,6 +668,14 @@ impl IntervalIndex {
                 if overlap_cs == 0 {
                     continue;
                 }
+                let entry_style_hash = self.style_hashes.get(row).copied().unwrap_or(0);
+                let tier = karaoke_priority_tier(
+                    entry,
+                    entry_style_hash,
+                    query_group,
+                    query_role,
+                    query_style_hash,
+                );
                 let cand = MatchHit {
                     second_row: row,
                     overlap_cs,
@@ -376,21 +684,23 @@ impl IntervalIndex {
                 };
                 let is_better = match best {
                     None => true,
-                    Some(cur) => {
-                        cand.overlap_cs > cur.overlap_cs
-                            || (cand.overlap_cs == cur.overlap_cs
-                                && (cand.start_cs.abs_diff(start_cs)
-                                    < cur.start_cs.abs_diff(start_cs)
-                                    || (cand.start_cs.abs_diff(start_cs)
-                                        == cur.start_cs.abs_diff(start_cs)
-                                        && cand.second_row < cur.second_row)))
+                    Some((cur_tier, cur)) => {
+                        tier > cur_tier
+                            || (tier == cur_tier
+                                && (cand.overlap_cs > cur.overlap_cs
+                                    || (cand.overlap_cs == cur.overlap_cs
+                                        && (cand.start_cs.abs_diff(start_cs)
+                                            < cur.start_cs.abs_diff(start_cs)
+                                            || (cand.start_cs.abs_diff(start_cs)
+                                                == cur.start_cs.abs_diff(start_cs)
+                                                && cand.second_row < cur.second_row)))))
                     }
                 };
                 if is_better {
-                    best = Some(cand);
+                    best = Some((tier, cand));
                 }
             }
         }
-        best
+        best.map(|(_, hit)| hit)
     }
 }
