@@ -391,6 +391,11 @@ enum AudioResult {
     Failed(MediaError),
 }
 
+enum CachedOpen {
+    Hit(Box<HybridVideo>),
+    Miss(Option<BestSourceAudio>),
+}
+
 /// Instant open + progressive exact seeking + frame-exact switch:
 ///
 /// 1. Frames come immediately from [`QuickVideo`] (or `FFMS2`) while `BestSource` indexes on
@@ -455,34 +460,19 @@ impl HybridVideo {
             .or_else(|| opts.activity.as_ref().map(|a| Arc::clone(a.scene_tap())))
             .unwrap_or_else(|| Arc::new(SceneTap::new()));
         scene_tap.reset_for_new_video();
-        let mut cached_audio: Option<BestSourceAudio> = None;
 
-        if let Some(store) = &opts.store
-            && store.has_index(path)
-        {
-            if let Ok(bs) = BestSourceProvider::open_cached_only(path, &bs_opts) {
-                let _ = store.touch(path);
-                scene_tap.mark_verifier_unavailable();
-                return Self::finish_with_cached_video(
-                    path,
-                    opts,
-                    bs,
-                    &audio_opts,
-                    progress,
-                    bg_cancel,
-                    scene_tap,
-                );
-            }
-            if !opts.instant_open || opts.index_audio {
-                cached_audio = if opts.instant_open && verify::available() {
-                    // An isolated verifier can replace a bad video index under its writer
-                    // lock. Deleting the cache here could remove a concurrent publication.
-                    BestSourceAudio::open_cached_only(path, &audio_opts).ok()
-                } else {
-                    salvage_cached_audio(store, path, opts.index_audio, &audio_opts)
-                };
-            }
-        }
+        let cached_audio = match Self::try_open_cached_video(
+            path,
+            opts,
+            &bs_opts,
+            &audio_opts,
+            &progress,
+            &bg_cancel,
+            &scene_tap,
+        )? {
+            CachedOpen::Hit(hybrid) => return Ok(*hybrid),
+            CachedOpen::Miss(audio) => audio,
+        };
 
         let partial = PartialIndex::new()?;
         let quick_threads = bs_opts.threads.min(4);
@@ -554,6 +544,49 @@ impl HybridVideo {
             fallback_notice,
             runtime_fallback_error: None,
         })
+    }
+
+    fn try_open_cached_video(
+        path: &Path,
+        opts: &HybridOptions,
+        bs_opts: &BestSourceOptions,
+        audio_opts: &BestSourceOptions,
+        progress: &Arc<Shared>,
+        bg_cancel: &Arc<AtomicBool>,
+        scene_tap: &Arc<SceneTap>,
+    ) -> Result<CachedOpen, MediaError> {
+        let Some(store) = &opts.store else {
+            return Ok(CachedOpen::Miss(None));
+        };
+        if !store.has_index(path) {
+            return Ok(CachedOpen::Miss(None));
+        }
+        if let Ok(bs) = BestSourceProvider::open_cached_only(path, bs_opts) {
+            let _ = store.touch(path);
+            scene_tap.mark_verifier_unavailable();
+            let hybrid = Self::finish_with_cached_video(
+                path,
+                opts,
+                bs,
+                audio_opts,
+                Arc::clone(progress),
+                Arc::clone(bg_cancel),
+                Arc::clone(scene_tap),
+            )?;
+            return Ok(CachedOpen::Hit(Box::new(hybrid)));
+        }
+        let cached_audio = if !opts.instant_open || opts.index_audio {
+            if opts.instant_open && verify::available() {
+                // An isolated verifier can replace a bad video index under its writer
+                // lock. Deleting the cache here could remove a concurrent publication.
+                BestSourceAudio::open_cached_only(path, audio_opts).ok()
+            } else {
+                salvage_cached_audio(store, path, opts.index_audio, audio_opts)
+            }
+        } else {
+            None
+        };
+        Ok(CachedOpen::Miss(cached_audio))
     }
 
     fn finish_with_cached_video(
@@ -636,6 +669,7 @@ impl HybridVideo {
     /// Attaches a [`SceneFrameConsumer`] to piggy-back on the background index verifier's
     /// sequential decode pass. Returns `false` when the verifier is not running (cached index)
     /// or has already progressed past frame 0.
+    #[must_use]
     pub fn attach_scene_consumer(&self, consumer: Box<dyn SceneFrameConsumer>) -> bool {
         if !self.is_indexing_video() {
             return false;

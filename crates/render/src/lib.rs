@@ -305,6 +305,46 @@ mod ffi {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[allow(clippy::cast_possible_truncation)]
+    fn blend_row_tail<const TRANSPARENT: bool, const OPAQUE_SRC: bool>(
+        src_rem: &[u8],
+        dst_rem: &mut [[u8; 4]],
+        src_r: u32,
+        src_g: u32,
+        src_b: u32,
+        src_a: u32,
+    ) {
+        let opaque_px = [src_r as u8, src_g as u8, src_b as u8, 255];
+        let src_rgb = u64::from(src_r) | (u64::from(src_g) << 16) | (u64::from(src_b) << 32);
+        for (&cov, px) in src_rem.iter().zip(dst_rem.iter_mut()) {
+            if cov == 0 {
+                continue;
+            }
+            let alpha = if OPAQUE_SRC {
+                u32::from(cov)
+            } else {
+                fast_div_255(src_a * u32::from(cov))
+            };
+            if !OPAQUE_SRC && alpha == 0 {
+                continue;
+            }
+            if OPAQUE_SRC && alpha == 255 {
+                *px = opaque_px;
+            } else {
+                let (r, g, b) = blend_rgb_swar(src_rgb, px[0], px[1], px[2], alpha);
+                px[0] = r;
+                px[1] = g;
+                px[2] = b;
+                px[3] = if TRANSPARENT {
+                    (alpha + fast_div_255(u32::from(px[3]) * (255 - alpha))) as u8
+                } else {
+                    255
+                };
+            }
+        }
+    }
+
     /// AVX2 8-pixel-at-a-time RGBA alpha blender, bit-for-bit identical to the scalar SWAR path.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
@@ -330,24 +370,8 @@ mod ffi {
 
         let opaque_u32 = src_r | (src_g << 8) | (src_b << 16) | (255u32 << 24);
         let opaque_v = _mm256_set1_epi32(opaque_u32 as i32);
-        let v_src_rgba = _mm256_setr_epi16(
-            src_r as i16,
-            src_g as i16,
-            src_b as i16,
-            255,
-            src_r as i16,
-            src_g as i16,
-            src_b as i16,
-            255,
-            src_r as i16,
-            src_g as i16,
-            src_b as i16,
-            255,
-            src_r as i16,
-            src_g as i16,
-            src_b as i16,
-            255,
-        );
+        let (r, g, b) = (src_r as i16, src_g as i16, src_b as i16);
+        let v_src_rgba = _mm256_setr_epi16(r, g, b, 255, r, g, b, 255, r, g, b, 255, r, g, b, 255);
         let v_src_a = _mm256_set1_epi16(src_a as i16);
         let v_128 = _mm256_set1_epi16(128);
         let v_255 = _mm256_set1_epi16(255);
@@ -371,12 +395,12 @@ mod ffi {
                 unsafe { _mm256_storeu_si256(dc.as_mut_ptr().cast::<__m256i>(), opaque_v) };
                 continue;
             }
-            let cov_64 = _mm_cvtsi64_si128(cov_u64 as i64);
-            let cov_16 = _mm_cvtepu8_epi16(cov_64);
+            let cov_vec = _mm_cvtsi64_si128(cov_u64 as i64);
+            let cov_lanes = _mm_cvtepu8_epi16(cov_vec);
             let alpha_16 = if OPAQUE_SRC {
-                cov_16
+                cov_lanes
             } else {
-                let prod = _mm_mullo_epi16(cov_16, _mm256_castsi256_si128(v_src_a));
+                let prod = _mm_mullo_epi16(cov_lanes, _mm256_castsi256_si128(v_src_a));
                 let t = _mm_add_epi16(prod, _mm256_castsi256_si128(v_128));
                 _mm_srli_epi16(_mm_add_epi16(t, _mm_srli_epi16(t, 8)), 8)
             };
@@ -432,34 +456,7 @@ mod ffi {
             unsafe { _mm256_storeu_si256(dst_ptr, blended) };
         }
 
-        let opaque_px = [src_r as u8, src_g as u8, src_b as u8, 255];
-        let src_rgb = u64::from(src_r) | (u64::from(src_g) << 16) | (u64::from(src_b) << 32);
-        for (&cov, px) in src_rem.iter().zip(dst_rem.iter_mut()) {
-            if cov == 0 {
-                continue;
-            }
-            let alpha = if OPAQUE_SRC {
-                u32::from(cov)
-            } else {
-                fast_div_255(src_a * u32::from(cov))
-            };
-            if !OPAQUE_SRC && alpha == 0 {
-                continue;
-            }
-            if OPAQUE_SRC && alpha == 255 {
-                *px = opaque_px;
-            } else {
-                let (r, g, b) = blend_rgb_swar(src_rgb, px[0], px[1], px[2], alpha);
-                px[0] = r;
-                px[1] = g;
-                px[2] = b;
-                px[3] = if TRANSPARENT {
-                    (alpha + fast_div_255(u32::from(px[3]) * (255 - alpha))) as u8
-                } else {
-                    255
-                };
-            }
-        }
+        blend_row_tail::<TRANSPARENT, OPAQUE_SRC>(src_rem, dst_rem, src_r, src_g, src_b, src_a);
     }
 
     pub(crate) fn try_blend_row_avx2<const TRANSPARENT: bool, const OPAQUE_SRC: bool>(
