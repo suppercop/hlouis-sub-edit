@@ -363,7 +363,11 @@ try {
                         continue
                     }
                 }
-                throw
+                # Main measured against itself: a remaining ceiling breach means this runner is slower than the
+                # calibration runners (same as the slow-runner rule on PRs). Warn, keep going, and still stage the
+                # main bench cache - failing here left every PR without a cache (two fat-LTO builds per shard).
+                Write-Host "::warning::Shard $ShardId main run over CI ceiling(s) on this runner (slow runner, not failing): $_"
+                break
             }
         }
 
