@@ -201,16 +201,85 @@ pub fn align_to_video(
     })
 }
 
-/// Strips existing `\pos(...)`, `\move(...)`, and optionally `\an<digits>` / `\a<digits>` tags
-/// from an ASS override block body (the text between `{` and `}`).
-fn strip_position_tags_from_block(block: &str, strip_an: bool) -> String {
+/// Appends a finite coordinate `v` to `out` with output identical to `write!(out, "{v}")`
+/// (with `-0.0` normalized to `0`), using a fast stack-buffer path for integers and up to
+/// 2-decimal-place values produced by [`align_to_video`].
+#[inline]
+fn push_coord_into(out: &mut String, v: f64) {
+    let v = if v == 0.0 { 0.0 } else { v };
+    if v.abs() < 1e13 {
+        let scaled = (v * 100.0).round();
+        if (scaled / 100.0).to_bits() == v.to_bits() {
+            #[allow(clippy::cast_possible_truncation)]
+            let centis = scaled as i64;
+            let neg = centis < 0;
+            let abs = centis.unsigned_abs();
+            let whole = abs / 100;
+            #[allow(clippy::cast_possible_truncation)]
+            let frac = (abs % 100) as u8;
+            let mut buf = [0u8; 24];
+            let mut pos = buf.len();
+            if frac != 0 {
+                let d1 = frac % 10;
+                let d0 = frac / 10;
+                if d1 != 0 {
+                    pos -= 1;
+                    buf[pos] = b'0' + d1;
+                }
+                pos -= 1;
+                buf[pos] = b'0' + d0;
+                pos -= 1;
+                buf[pos] = b'.';
+            }
+            let mut n = whole;
+            loop {
+                pos -= 1;
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    buf[pos] = b'0' + (n % 10) as u8;
+                }
+                n /= 10;
+                if n == 0 {
+                    break;
+                }
+            }
+            if neg {
+                pos -= 1;
+                buf[pos] = b'-';
+            }
+            if let Ok(s) = std::str::from_utf8(&buf[pos..]) {
+                out.push_str(s);
+                return;
+            }
+        }
+    }
+    let _ = write!(out, "{v}");
+}
+
+#[inline]
+fn push_align_tag_into(out: &mut String, valid_an: Option<u8>, sx: f64, sy: f64) {
+    if let Some(an) = valid_an {
+        out.push_str("\\an");
+        out.push(char::from(b'0' + an));
+    }
+    out.push_str("\\pos(");
+    push_coord_into(out, sx);
+    out.push(',');
+    push_coord_into(out, sy);
+    out.push(')');
+}
+
+/// Appends an ASS override block body (the text between `{` and `}`) into `out`, stripping
+/// existing `\pos(...)`, `\move(...)`, and optionally `\an<digits>` / `\a<digits>` tags.
+#[inline]
+fn strip_position_tags_into(block: &str, strip_an: bool, out: &mut String) {
     let bytes = block.as_bytes();
-    let mut out = String::with_capacity(block.len());
+    let len = bytes.len();
     let mut i = 0usize;
-    while i < bytes.len() {
+    while i < len {
         if bytes[i] != b'\\' {
             let start = i;
-            while i < bytes.len() && bytes[i] != b'\\' {
+            while i < len && bytes[i] != b'\\' {
                 i += 1;
             }
             out.push_str(&block[start..i]);
@@ -219,9 +288,13 @@ fn strip_position_tags_from_block(block: &str, strip_an: bool) -> String {
         let tag_start = i;
         i += 1;
         let mut parens = 0usize;
-        while i < bytes.len() {
+        let mut first_paren: Option<usize> = None;
+        while i < len {
             let c = bytes[i];
             if c == b'(' {
+                if first_paren.is_none() {
+                    first_paren = Some(i);
+                }
                 parens += 1;
             } else if c == b')' && parens > 0 {
                 parens -= 1;
@@ -233,32 +306,35 @@ fn strip_position_tags_from_block(block: &str, strip_an: bool) -> String {
         // If parens are unbalanced at end-of-block, fall back to stopping at the next `\`.
         if parens > 0 {
             let mut j = tag_start + 1;
-            while j < bytes.len() && bytes[j] != b'\\' {
+            first_paren = None;
+            while j < len && bytes[j] != b'\\' {
+                if bytes[j] == b'(' && first_paren.is_none() {
+                    first_paren = Some(j);
+                }
                 j += 1;
             }
             i = j;
         }
 
-        let raw = &block[tag_start + 1..i];
-        let is_pos_or_move = raw.find('(').is_some_and(|p| {
-            let name = raw[..p].trim();
+        let is_pos_or_move = first_paren.is_some_and(|p| {
+            let name = block[tag_start + 1..p].trim();
             name == "pos" || name == "move"
         });
-        let trimmed = raw.trim();
-        let is_an = strip_an
-            && (trimmed.strip_prefix("an").is_some_and(|rest| {
+        let is_an = !is_pos_or_move && strip_an && {
+            let trimmed = block[tag_start + 1..i].trim();
+            trimmed.strip_prefix("an").is_some_and(|rest| {
                 let r = rest.trim_start();
                 r.is_empty() || r.as_bytes()[0].is_ascii_digit()
             }) || trimmed.strip_prefix('a').is_some_and(|rest| {
                 let r = rest.trim_start();
                 r.is_empty() || r.as_bytes()[0].is_ascii_digit()
-            }));
+            })
+        };
 
         if !is_pos_or_move && !is_an {
             out.push_str(&block[tag_start..i]);
         }
     }
-    out
 }
 
 /// Builds an atomic [`EditCommand::ModifyEventText`] applying `\pos(x,y)` (and `\an` if requested)
@@ -271,47 +347,27 @@ pub fn build_align_edit_command(
     result: AlignResult,
     set_an_tag: Option<u8>,
 ) -> Option<EditCommand> {
-    if !result.script_pos.0.is_finite() || !result.script_pos.1.is_finite() {
+    let (sx, sy) = result.script_pos;
+    if !sx.is_finite() || !sy.is_finite() {
         return None;
     }
     let valid_an = set_an_tag.filter(|an| (1..=9).contains(an));
-    let mut tag = String::with_capacity(32);
-    if let Some(an) = valid_an {
-        let _ = write!(tag, "\\an{an}");
-    }
-    let sx = if result.script_pos.0 == 0.0 {
-        0.0
-    } else {
-        result.script_pos.0
-    };
-    let sy = if result.script_pos.1 == 0.0 {
-        0.0
-    } else {
-        result.script_pos.1
-    };
-    let _ = write!(tag, "\\pos({sx},{sy})");
-
     let text = event.text();
     let strip_an = valid_an.is_some();
-    let mut after = String::with_capacity(text.len() + tag.len() + 2);
-    let mut placed_tag = false;
+    let mut after = String::with_capacity(text.len() + 36);
     let mut rest = text;
 
     if let Some(after_open) = text.strip_prefix('{')
         && let Some(close) = after_open.find('}')
     {
-        let cleaned = strip_position_tags_from_block(&after_open[..close], strip_an);
         after.push('{');
-        after.push_str(&cleaned);
-        after.push_str(&tag);
+        strip_position_tags_into(&after_open[..close], strip_an, &mut after);
+        push_align_tag_into(&mut after, valid_an, sx, sy);
         after.push('}');
-        placed_tag = true;
         rest = &after_open[close + 1..];
-    }
-
-    if !placed_tag {
+    } else {
         after.push('{');
-        after.push_str(&tag);
+        push_align_tag_into(&mut after, valid_an, sx, sy);
         after.push('}');
     }
 
@@ -319,10 +375,12 @@ pub fn build_align_edit_command(
         after.push_str(&rest[..open]);
         let after_open = &rest[open + 1..];
         if let Some(close) = after_open.find('}') {
-            let cleaned = strip_position_tags_from_block(&after_open[..close], strip_an);
-            if !cleaned.is_empty() {
-                after.push('{');
-                after.push_str(&cleaned);
+            let mark = after.len();
+            after.push('{');
+            strip_position_tags_into(&after_open[..close], strip_an, &mut after);
+            if after.len() == mark + 1 {
+                after.truncate(mark);
+            } else {
                 after.push('}');
             }
             rest = &after_open[close + 1..];
@@ -771,6 +829,41 @@ mod tests {
     use super::*;
     use ass_core::AssTime;
     use std::collections::VecDeque;
+
+    #[test]
+    fn push_coord_into_matches_display_across_values() {
+        let samples = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            0.01,
+            -0.01,
+            0.05,
+            0.1,
+            0.25,
+            0.5,
+            0.99,
+            12.34,
+            -12.34,
+            768.0,
+            950.5,
+            1920.0,
+            12.345,
+            0.001,
+            1e-9,
+            9_999_999_999_999.0,
+            1e15,
+            -1e20,
+        ];
+        let mut buf = String::new();
+        for v in samples {
+            buf.clear();
+            push_coord_into(&mut buf, v);
+            let norm = if v == 0.0 { 0.0 } else { v };
+            assert_eq!(buf, format!("{norm}"), "mismatch for {v:?}");
+        }
+    }
 
     fn bfs_flood_fill_reference(
         rgba: &[u8],
