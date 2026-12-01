@@ -1,27 +1,46 @@
 param(
     [string]$BaseRef = "main",
+    [string]$BaseSha = "",
+    [string]$IncludePackages = "",
     [switch]$All,
+    [switch]$NoBaselineSanity,
     [int]$ShardCount = 0,
+    [double]$MinShardSeconds = 0.0,
     [string]$TimesPath = ""
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
-# Build map of crates/<dir> -> @{ Name; Weight } (only for crates defining [[bench]]).
-$crateMap = @{}
+# Scan ALL workspace crates to build:
+# - dirName -> pkgName, dirRel -> pkgName, pkgName -> dirName
+# - benchedPkgs (crates defining [[bench]]) + estimated bench count weight
+# - reverse workspace dependency graph (depPkg -> HashSet of dependent pkgs)
+$dirToPkg = @{}
+$dirRelToPkg = @{}
+$benchedPkgs = New-Object System.Collections.Generic.HashSet[string]
 $weightByPkg = @{}
+$rawDepsByPkg = @{}
+
 foreach ($toml in Get-ChildItem -Path "crates" -Filter "Cargo.toml" -Depth 1) {
     $raw = Get-Content -Raw $toml.FullName
-    if ($raw -notmatch '\[\[bench\]\]') {
+    if ($raw -notmatch '(?m)^\s*name\s*=\s*"([^"]+)"') {
         continue
     }
-    if ($raw -match '(?m)^\s*name\s*=\s*"([^"]+)"') {
-        $pkgName = $Matches[1]
-        $dirRel = "crates/$($toml.Directory.Name)/"
-        $crateMap[$dirRel] = $pkgName
+    $pkgName = $Matches[1]
+    $dirName = $toml.Directory.Name
+    $dirRel = "crates/$dirName/"
+    $dirToPkg[$dirName] = $pkgName
+    $dirRelToPkg[$dirRel] = $pkgName
 
-        # Estimate crate bench weight from bench_function / bench_with_input calls in benches/*.rs.
+    $depDirs = New-Object System.Collections.Generic.HashSet[string]
+    foreach ($m in [regex]::Matches($raw, 'path\s*=\s*["'']\.\./([^/"''\\]+)["'']')) {
+        [void]$depDirs.Add($m.Groups[1].Value)
+    }
+    $rawDepsByPkg[$pkgName] = $depDirs
+
+    if ($raw -match '\[\[bench\]\]') {
+        [void]$benchedPkgs.Add($pkgName)
         $weight = 0
         $benchDir = Join-Path $toml.Directory.FullName "benches"
         if (Test-Path $benchDir) {
@@ -35,52 +54,148 @@ foreach ($toml in Get-ChildItem -Path "crates" -Filter "Cargo.toml" -Depth 1) {
     }
 }
 
-if ($All -and $ShardCount -le 0) {
+$reverseDeps = @{}
+foreach ($kv in $rawDepsByPkg.GetEnumerator()) {
+    $pkg = $kv.Key
+    foreach ($depDir in $kv.Value) {
+        if ($dirToPkg.ContainsKey($depDir)) {
+            $depPkg = $dirToPkg[$depDir]
+            if (-not $reverseDeps.ContainsKey($depPkg)) {
+                $reverseDeps[$depPkg] = New-Object System.Collections.Generic.HashSet[string]
+            }
+            [void]$reverseDeps[$depPkg].Add($pkg)
+        }
+    }
+}
+
+if (($All -or $IncludePackages.Trim() -eq "--workspace") -and $ShardCount -le 0) {
     Write-Output "--workspace"
     exit 0
 }
 
 $selected = New-Object System.Collections.Generic.HashSet[string]
-if ($All) {
-    foreach ($pkg in $crateMap.Values) {
+if ($All -or $IncludePackages.Trim() -eq "--workspace") {
+    foreach ($pkg in $benchedPkgs) {
         [void]$selected.Add($pkg)
     }
+} elseif (-not [string]::IsNullOrWhiteSpace($IncludePackages)) {
+    $tokens = @($IncludePackages -split '\s+' | Where-Object { $_ -ne '' })
+    for ($i = 0; $i -lt $tokens.Count; $i++) {
+        $tok = $tokens[$i]
+        if ($tok -eq "-p" -or $tok -eq "--package") {
+            if (($i + 1) -lt $tokens.Count) {
+                $pkg = $tokens[$i + 1]
+                if ($benchedPkgs.Contains($pkg)) {
+                    [void]$selected.Add($pkg)
+                } else {
+                    Write-Warning "Requested package '$pkg' does not define [[bench]]; skipping."
+                }
+                $i++
+            }
+        } elseif ($tok -eq "--workspace") {
+            foreach ($pkg in $benchedPkgs) {
+                [void]$selected.Add($pkg)
+            }
+        } elseif (-not $tok.StartsWith("-")) {
+            if ($benchedPkgs.Contains($tok)) {
+                [void]$selected.Add($tok)
+            } else {
+                Write-Warning "Requested package '$tok' does not define [[bench]]; skipping."
+            }
+        }
+    }
 } else {
-    # Always benchmark ass-core to keep a baseline sanity signal on every PR.
-    if ($crateMap.Values -contains "ass-core") {
-        [void]$selected.Add("ass-core")
+    $changedFiles = @()
+    if (-not [string]::IsNullOrWhiteSpace($BaseSha)) {
+        $changedFiles = @(git diff --name-only "$BaseSha..HEAD" 2>$null)
+        if ($LASTEXITCODE -ne 0) {
+            $changedFiles = @(git diff --name-only "$BaseSha...HEAD" 2>$null)
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to compute git diff against BaseSha '$BaseSha'"
+            }
+        }
+    } else {
+        $diffTarget = "origin/$BaseRef...HEAD"
+        $null = git rev-parse --verify "origin/$BaseRef" 2>$null
+        if ($LASTEXITCODE -eq 0) {
+            $changedFiles = @(git diff --name-only $diffTarget)
+        } else {
+            $changedFiles = @(git diff --name-only "HEAD~1..HEAD" 2>$null)
+        }
     }
 
-    $changedFiles = @()
-    $diffTarget = "origin/$BaseRef...HEAD"
-    $null = git rev-parse --verify "origin/$BaseRef" 2>$null
-    if ($LASTEXITCODE -eq 0) {
-        $changedFiles = @(git diff --name-only $diffTarget)
-    } else {
-        $changedFiles = @(git diff --name-only "HEAD~1..HEAD" 2>$null)
-    }
+    $selectAllWorkspace = $false
+    $directlyChanged = New-Object System.Collections.Generic.HashSet[string]
 
     foreach ($file in $changedFiles) {
+        if ([string]::IsNullOrWhiteSpace($file)) { continue }
         $norm = $file.Replace('\', '/')
-        foreach ($prefix in $crateMap.Keys) {
+        if ($norm -eq "Cargo.toml" -or $norm -eq "rust-toolchain.toml" -or $norm.StartsWith(".cargo/", [System.StringComparison]::OrdinalIgnoreCase)) {
+            $selectAllWorkspace = $true
+            break
+        }
+        foreach ($prefix in $dirRelToPkg.Keys) {
             if ($norm.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
                 $rel = $norm.Substring($prefix.Length)
                 if ($rel -match '^(src/|benches/|Cargo\.toml$|build\.rs$)') {
-                    [void]$selected.Add($crateMap[$prefix])
+                    [void]$directlyChanged.Add($dirRelToPkg[$prefix])
                 }
             }
         }
     }
 
-    if ($selected.Count -eq 0) {
-        if ($ShardCount -le 0) {
-            Write-Output "--workspace"
-            exit 0
-        }
-        foreach ($pkg in $crateMap.Values) {
+    if ($selectAllWorkspace) {
+        foreach ($pkg in $benchedPkgs) {
             [void]$selected.Add($pkg)
         }
+    } else {
+        # BFS through reverse workspace dependencies so any crate depending on a changed crate is also selected.
+        $affected = New-Object System.Collections.Generic.HashSet[string]
+        $queue = New-Object System.Collections.Generic.Queue[string]
+        foreach ($pkg in $directlyChanged) {
+            if ($affected.Add($pkg)) {
+                $queue.Enqueue($pkg)
+            }
+        }
+        while ($queue.Count -gt 0) {
+            $cur = $queue.Dequeue()
+            if ($reverseDeps.ContainsKey($cur)) {
+                foreach ($depOf in $reverseDeps[$cur]) {
+                    if ($affected.Add($depOf)) {
+                        $queue.Enqueue($depOf)
+                    }
+                }
+            }
+        }
+
+        foreach ($pkg in $affected) {
+            if ($benchedPkgs.Contains($pkg)) {
+                [void]$selected.Add($pkg)
+            }
+        }
+
+        if ($selected.Count -eq 0 -and -not $NoBaselineSanity) {
+            # Keep a single fast baseline sanity check on PRs touching only CI/scripts/unbenched crates,
+            # instead of falling back to all workspace crates.
+            if ($benchedPkgs.Contains("ass-core")) {
+                [void]$selected.Add("ass-core")
+            } else {
+                foreach ($pkg in $benchedPkgs) {
+                    [void]$selected.Add($pkg)
+                    break
+                }
+            }
+        }
     }
+}
+
+if ($selected.Count -eq 0) {
+    if ($ShardCount -le 0) {
+        Write-Output ""
+    } else {
+        Write-Output "[]"
+    }
+    exit 0
 }
 
 if ($ShardCount -le 0) {
@@ -93,7 +208,7 @@ if ($ShardCount -le 0) {
     exit 0
 }
 
-# Greedy LPT bin packing into min(ShardCount, selected.Count) balanced shards.
+# Greedy LPT bin packing into balanced shards.
 # Prefer measured per-crate runtimes (seconds) when available, falling back to bench count.
 $resolvedTimesPath = $TimesPath
 if ([string]::IsNullOrWhiteSpace($resolvedTimesPath)) {
@@ -130,20 +245,44 @@ if (-not [string]::IsNullOrWhiteSpace($resolvedTimesPath) -and (Test-Path $resol
 $useMeasuredTimes = $measuredSecByPkg.Count -gt 0
 $fallbackSecPerBench = 10.0
 if ($useMeasuredTimes) {
-    $totalSec = 0.0
-    $totalBenches = 0
+    $totalSecAll = 0.0
+    $totalBenchesAll = 0
     foreach ($kv in $measuredSecByPkg.GetEnumerator()) {
         if ($weightByPkg.ContainsKey($kv.Key)) {
-            $totalSec += [double]$kv.Value
-            $totalBenches += [int]$weightByPkg[$kv.Key]
+            $totalSecAll += [double]$kv.Value
+            $totalBenchesAll += [int]$weightByPkg[$kv.Key]
         }
     }
-    if ($totalBenches -gt 0 -and $totalSec -gt 0.0) {
-        $fallbackSecPerBench = [Math]::Max(1.0, $totalSec / $totalBenches)
+    if ($totalBenchesAll -gt 0 -and $totalSecAll -gt 0.0) {
+        $fallbackSecPerBench = [Math]::Max(1.0, $totalSecAll / $totalBenchesAll)
     }
 }
 
+$ordered = @($selected | ForEach-Object {
+    $benchCount = if ($weightByPkg.ContainsKey($_)) { [int]$weightByPkg[$_] } else { 1 }
+    $estSec = if ($useMeasuredTimes -and $measuredSecByPkg.ContainsKey($_)) {
+        [double]$measuredSecByPkg[$_]
+    } else {
+        [double]$benchCount * $fallbackSecPerBench
+    }
+    $w = if ($useMeasuredTimes) { $estSec } else { [double]$benchCount }
+    [PSCustomObject]@{
+        name    = $_
+        weight  = $w
+        est_sec = $estSec
+    }
+} | Sort-Object @{ Expression = { -[double]$_.weight } }, @{ Expression = { $_.name } })
+
 $effectiveShards = [Math]::Min($ShardCount, $selected.Count)
+if ($MinShardSeconds -gt 0.0) {
+    $selectedTotalSec = 0.0
+    foreach ($item in $ordered) {
+        $selectedTotalSec += [double]$item.est_sec
+    }
+    $desiredShards = [int][Math]::Ceiling($selectedTotalSec / $MinShardSeconds)
+    if ($desiredShards -lt 1) { $desiredShards = 1 }
+    $effectiveShards = [Math]::Min($effectiveShards, $desiredShards)
+}
 if ($effectiveShards -lt 1) { $effectiveShards = 1 }
 
 $bins = @()
@@ -154,23 +293,6 @@ for ($i = 0; $i -lt $effectiveShards; $i++) {
         weight = 0.0
     }
 }
-
-$ordered = $selected | ForEach-Object {
-    $benchCount = if ($weightByPkg.ContainsKey($_)) { [int]$weightByPkg[$_] } else { 1 }
-    $w = if ($useMeasuredTimes) {
-        if ($measuredSecByPkg.ContainsKey($_)) {
-            [double]$measuredSecByPkg[$_]
-        } else {
-            [double]$benchCount * $fallbackSecPerBench
-        }
-    } else {
-        [double]$benchCount
-    }
-    [PSCustomObject]@{
-        name   = $_
-        weight = $w
-    }
-} | Sort-Object @{ Expression = { -[double]$_.weight } }, @{ Expression = { $_.name } }
 
 foreach ($item in $ordered) {
     $best = $bins[0]

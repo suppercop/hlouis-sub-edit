@@ -23,10 +23,22 @@ on:
       calibrate_runs:
         description: "Calibration runs as a JSON list, one runner each, e.g. [1,2,3,4,5]"
         type: string
-        default: "[1,2,3]"
+        default: "[1,2,3,4,5]"
+      calibrate_incremental:
+        description: "Re-measure only crates changed (or whose deps changed) since _meta.calibration_run_id's commit"
+        type: boolean
+        default: false
+      calibrate_shards:
+        description: "Parallel measurement shards per calibration run (default: 4)"
+        type: string
+        default: "4"
+      calibrate_allow_raise:
+        description: "Comma-separated benchmark names approved to raise ci_max_ns"
+        type: string
+        default: ""
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ci-${{ inputs.calibrate_ceilings && 'calibrate' || (github.event.pull_request.number || github.ref) }}
   cancel-in-progress: true
 
 env:
@@ -71,6 +83,7 @@ jobs:
       is_main: ${{ steps.plan.outputs.is_main }}
       base_ref: ${{ steps.plan.outputs.base_ref }}
       base_sha: ${{ steps.plan.outputs.base_sha }}
+      cache_base_sha: ${{ steps.plan.outputs.cache_base_sha }}
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
@@ -96,20 +109,28 @@ jobs:
           $timesPath = ".bench-crate-times/crate-times.json"
           if ($isMain) {
               $baseSha = "${{ github.sha }}"
+              $cacheBaseSha = $baseSha
               $matrixJson = ./scripts/select-bench-crates.ps1 -All -ShardCount 4 -TimesPath $timesPath
           } else {
               $baseSha = (git merge-base "origin/$baseRef" HEAD 2>$null | Select-Object -First 1)
               if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($baseSha)) {
                   $baseSha = "${{ github.event.pull_request.base.sha }}"
               }
-              $matrixJson = ./scripts/select-bench-crates.ps1 -BaseRef $baseRef -ShardCount 4 -TimesPath $timesPath
+              # If docs-only commits landed on main after the last CI run, the last code-touching commit
+              # at or before baseSha has identical Rust code and holds the cached main bench executables.
+              $cacheBaseSha = (git log -n 1 --format=%H $baseSha -- . ':(exclude)docs' ':(exclude)*.md' ':(exclude)licenses' ':(exclude)tools' 2>$null | Select-Object -First 1)
+              if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($cacheBaseSha)) {
+                  $cacheBaseSha = $baseSha
+              }
+              $matrixJson = ./scripts/select-bench-crates.ps1 -BaseSha $baseSha -BaseRef $baseRef -ShardCount 4 -MinShardSeconds 120 -TimesPath $timesPath
           }
 
-          Write-Host "is_main=$isMain base_ref=$baseRef base_sha=$baseSha"
+          Write-Host "is_main=$isMain base_ref=$baseRef base_sha=$baseSha cache_base_sha=$cacheBaseSha"
           Write-Host "matrix=$matrixJson"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "is_main=$($isMain.ToString().ToLowerInvariant())"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "base_ref=$baseRef"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "base_sha=$baseSha"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "cache_base_sha=$cacheBaseSha"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "matrix=$matrixJson"
 
   bench-shard:
@@ -136,6 +157,14 @@ jobs:
           key: bench-main-v1-windows-x64-${{ needs.bench-plan.outputs.base_sha }}
           # Saved by the ubuntu `bench` job; restoring a Linux-made cache on Windows needs this on both sides.
           enableCrossOsArchive: true
+      - name: Restore cached main bench executables from last code-touching base commit
+        id: restore-main-cache-codebase
+        if: ${{ needs.bench-plan.outputs.is_main != 'true' && steps.restore-main-cache.outputs.cache-hit != 'true' && needs.bench-plan.outputs.cache_base_sha != needs.bench-plan.outputs.base_sha }}
+        uses: actions/cache/restore@v4
+        with:
+          path: .bench-main-cache
+          key: bench-main-v1-windows-x64-${{ needs.bench-plan.outputs.cache_base_sha }}
+          enableCrossOsArchive: true
       - name: Run shard ${{ matrix.shard }} benchmarks
         shell: pwsh
         run: |
@@ -148,11 +177,12 @@ jobs:
               CeilingsPath     = "ci/bench-ceilings.json"
               MaxRegressionPct = 10.0
               OutDir           = $shardOut
+              RecheckRounds    = 3
           }
           if ("${{ needs.bench-plan.outputs.is_main }}" -eq "true") {
               $argsList["IsMain"] = $true
               $argsList["StageMainCacheDir"] = "dist/shard-${{ matrix.shard }}/main-cache"
-          } elseif ("${{ steps.restore-main-cache.outputs.cache-hit }}" -eq "true") {
+          } elseif ("${{ steps.restore-main-cache.outputs.cache-hit }}" -eq "true" -or "${{ steps.restore-main-cache-codebase.outputs.cache-hit }}" -eq "true") {
               $argsList["BaseCacheDir"] = ".bench-main-cache"
           }
           ./scripts/run-bench-shard.ps1 @argsList
@@ -214,36 +244,369 @@ jobs:
           Write-Error "One or more benchmark shards failed (bench-shard result: ${{ needs.bench-shard.result }})."
           exit 1
 
-  calibrate-ceilings:
+  calibrate-plan:
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.calibrate_ceilings == true }}
+    runs-on: ubuntu-latest
+    outputs:
+      has_work: ${{ steps.plan.outputs.has_work }}
+      build_pkg_args: ${{ steps.plan.outputs.build_pkg_args }}
+      selected_crates: ${{ steps.plan.outputs.selected_crates }}
+      measure_matrix: ${{ steps.plan.outputs.measure_matrix }}
+      cache_sha: ${{ steps.plan.outputs.cache_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Restore cached main crate bench runtimes
+        uses: actions/cache/restore@v4
+        with:
+          path: .bench-crate-times
+          key: bench-times-v1-windows-x64-${{ github.sha }}
+          restore-keys: |
+            bench-times-v1-windows-x64-
+          enableCrossOsArchive: true
+      - name: Plan calibration build and parallel run x shard matrix
+        id: plan
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CAL_PACKAGES: ${{ inputs.calibrate_packages || '--workspace' }}
+          CAL_RUNS: ${{ inputs.calibrate_runs || '[1,2,3,4,5]' }}
+          CAL_INCREMENTAL: ${{ inputs.calibrate_incremental }}
+          CAL_SHARDS: ${{ inputs.calibrate_shards || '4' }}
+          GITHUB_REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $runs = @($env:CAL_RUNS | ConvertFrom-Json)
+          if ($runs.Count -eq 0) { throw "calibrate_runs must be a non-empty JSON list, got '$($env:CAL_RUNS)'" }
+          $shardCount = [int]$env:CAL_SHARDS
+          if ($shardCount -lt 1) { $shardCount = 1 }
+
+          $timesPath = ".bench-crate-times/crate-times.json"
+          $pkgs = $env:CAL_PACKAGES.Trim()
+          $isIncremental = ($env:CAL_INCREMENTAL -eq "true")
+
+          if ($isIncremental -and ($pkgs -eq "--workspace" -or [string]::IsNullOrWhiteSpace($pkgs))) {
+              if (-not (Test-Path "ci/bench-ceilings.json")) {
+                  throw "Incremental calibration requires ci/bench-ceilings.json"
+              }
+              $ceil = Get-Content -Raw "ci/bench-ceilings.json" | ConvertFrom-Json
+              $calRunId = $ceil._meta.calibration_run_id
+              if ($null -eq $calRunId -or [long]$calRunId -le 0) {
+                  throw "ci/bench-ceilings.json _meta.calibration_run_id is missing or invalid"
+              }
+              $sinceSha = (gh api "repos/$($env:GITHUB_REPO)/actions/runs/$calRunId" --jq ".head_sha").Trim()
+              if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($sinceSha)) {
+                  throw "Failed to resolve head_sha for calibration_run_id=$calRunId via GitHub API"
+              }
+              Write-Host "Incremental calibration since run $calRunId (commit $sinceSha)"
+              $shardsJson = ./scripts/select-bench-crates.ps1 -BaseSha $sinceSha -ShardCount $shardCount -MinShardSeconds 120 -TimesPath $timesPath -NoBaselineSanity
+          } elseif ($pkgs -ne "--workspace" -and -not [string]::IsNullOrWhiteSpace($pkgs)) {
+              $shardsJson = ./scripts/select-bench-crates.ps1 -IncludePackages $pkgs -ShardCount $shardCount -MinShardSeconds 120 -TimesPath $timesPath -NoBaselineSanity
+          } else {
+              $shardsJson = ./scripts/select-bench-crates.ps1 -All -ShardCount $shardCount -TimesPath $timesPath
+          }
+
+          $shards = @($shardsJson | ConvertFrom-Json)
+          if ($shards.Count -eq 0) {
+              Write-Host "No benchmarked crates selected for calibration (0 changed since last calibration)."
+              Add-Content -Path $env:GITHUB_OUTPUT -Value "has_work=false"
+              Add-Content -Path $env:GITHUB_OUTPUT -Value "build_pkg_args="
+              Add-Content -Path $env:GITHUB_OUTPUT -Value "selected_crates=[]"
+              Add-Content -Path $env:GITHUB_OUTPUT -Value "measure_matrix=[]"
+              Add-Content -Path $env:GITHUB_OUTPUT -Value "cache_sha=${{ github.sha }}"
+              exit 0
+          }
+
+          $allCrates = @($shards | ForEach-Object { $_.crates } | Sort-Object -Unique)
+          $buildArgs = @()
+          foreach ($c in $allCrates) {
+              $buildArgs += "-p"
+              $buildArgs += $c
+          }
+
+          $measureMatrix = @()
+          foreach ($r in $runs) {
+              foreach ($s in $shards) {
+                  $measureMatrix += [PSCustomObject]@{
+                      run      = [int]$r
+                      shard    = [int]$s.shard
+                      crates   = @($s.crates)
+                      pkg_args = [string]$s.pkg_args
+                      weight   = $s.weight
+                  }
+              }
+          }
+
+          $cacheSha = (git log -n 1 --format=%H HEAD -- . ':(exclude)docs' ':(exclude)*.md' ':(exclude)licenses' ':(exclude)tools' 2>$null | Select-Object -First 1)
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($cacheSha)) {
+              $cacheSha = "${{ github.sha }}"
+          }
+
+          $selectedCratesJson = ConvertTo-Json -InputObject @($allCrates) -Depth 3 -Compress
+          $measureMatrixJson = ConvertTo-Json -InputObject @($measureMatrix) -Depth 4 -Compress
+
+          Write-Host "Selected $($allCrates.Count) crate(s) across $($shards.Count) shard(s) x $($runs.Count) run(s) = $($measureMatrix.Count) measurement job(s)."
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "has_work=true"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "build_pkg_args=$($buildArgs -join ' ')"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "selected_crates=$selectedCratesJson"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "measure_matrix=$measureMatrixJson"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "cache_sha=$cacheSha"
+
+  calibrate-build:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.calibrate_ceilings == true && needs.calibrate-plan.outputs.has_work == 'true' }}
+    needs: calibrate-plan
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore cached main bench executables (exact commit)
+        id: restore-main-bins
+        uses: actions/cache/restore@v4
+        with:
+          path: .bench-main-cache
+          key: bench-main-v1-windows-x64-${{ github.sha }}
+          enableCrossOsArchive: true
+      - name: Restore cached main bench executables (last code-touching commit)
+        id: restore-main-bins-codebase
+        if: ${{ steps.restore-main-bins.outputs.cache-hit != 'true' && needs.calibrate-plan.outputs.cache_sha != github.sha }}
+        uses: actions/cache/restore@v4
+        with:
+          path: .bench-main-cache
+          key: bench-main-v1-windows-x64-${{ needs.calibrate-plan.outputs.cache_sha }}
+          enableCrossOsArchive: true
+      - name: Check whether cached main bench executables cover all selected crates
+        id: check-cache
+        shell: pwsh
+        env:
+          SELECTED_CRATES: ${{ needs.calibrate-plan.outputs.selected_crates }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $needed = @($env:SELECTED_CRATES | ConvertFrom-Json)
+          $cacheManifest = ".bench-main-cache/manifest.json"
+          $reuse = $false
+
+          if (Test-Path $cacheManifest) {
+              $man = Get-Content -Raw $cacheManifest | ConvertFrom-Json
+              $exeByKey = [ordered]@{}
+              $covered = New-Object System.Collections.Generic.HashSet[string]
+              if ($null -ne $man.benchmarks) {
+                  foreach ($prop in $man.benchmarks.PSObject.Properties) {
+                      $c = [string]$prop.Value.crate
+                      $t = [string]$prop.Value.target
+                      $relExe = [string]$prop.Value.exe
+                      $absExe = Join-Path ".bench-main-cache" $relExe
+                      if (($needed -contains $c) -and (Test-Path $absExe)) {
+                          [void]$covered.Add($c)
+                          $k = "$c::$t"
+                          if (-not $exeByKey.Contains($k)) {
+                              $exeByKey[$k] = [PSCustomObject]@{ crate = $c; target = $t; abs = $absExe; rel = $relExe }
+                          }
+                      }
+                  }
+              }
+              $missing = @($needed | Where-Object { -not $covered.Contains($_) })
+              if ($missing.Count -eq 0 -and $exeByKey.Count -gt 0) {
+                  Write-Host "Cache HIT covers all $($needed.Count) calibration crate(s); skipping fat-LTO build!"
+                  New-Item -ItemType Directory -Force -Path "dist/cal-bins/bin" | Out-Null
+                  $staged = @()
+                  foreach ($v in $exeByKey.Values) {
+                      $fname = Split-Path -Leaf $v.abs
+                      Copy-Item -Force $v.abs (Join-Path "dist/cal-bins/bin" $fname)
+                      $staged += [PSCustomObject]@{ crate = $v.crate; target = $v.target; exe = "bin/$fname" }
+                  }
+                  [PSCustomObject]@{ executables = @($staged) } | ConvertTo-Json -Depth 4 | Set-Content -Path "dist/cal-bins/manifest.json" -Encoding UTF8
+                  $reuse = $true
+              } else {
+                  Write-Host "Cached main bench binaries missing $($missing.Count) crate(s): $($missing -join ', '); building once."
+              }
+          }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "reused=$($reuse.ToString().ToLowerInvariant())"
+      - name: Setup Rust and native dependencies (build once)
+        if: ${{ steps.check-cache.outputs.reused != 'true' }}
+        uses: ./.github/actions/setup-rust-native
+        with:
+          cache-prefix: bench-cal-build
+      - name: Build calibration bench executables once
+        if: ${{ steps.check-cache.outputs.reused != 'true' }}
+        shell: pwsh
+        env:
+          BUILD_PKG_ARGS: ${{ needs.calibrate-plan.outputs.build_pkg_args }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkgArgList = @($env:BUILD_PKG_ARGS -split '\s+' | Where-Object { $_ -ne '' })
+          $lines = & cargo bench @pkgArgList --bench '*' --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          New-Item -ItemType Directory -Force -Path "dist/cal-bins/bin" | Out-Null
+          $staged = @()
+          foreach ($line in $lines) {
+              if ([string]::IsNullOrWhiteSpace($line) -or -not $line.StartsWith("{")) { continue }
+              $msg = $null
+              try { $msg = $line | ConvertFrom-Json } catch { continue }
+              if ($msg.reason -ne "compiler-artifact") { continue }
+              if ($null -eq $msg.executable -or [string]::IsNullOrWhiteSpace($msg.executable)) { continue }
+              $kinds = @($msg.target.kind)
+              if (-not ($kinds -contains "bench")) { continue }
+
+              $crateName = ""
+              if (-not [string]::IsNullOrWhiteSpace([string]$msg.manifest_path) -and (Test-Path $msg.manifest_path)) {
+                  $rawToml = Get-Content -Raw $msg.manifest_path
+                  if ($rawToml -match '(?m)^\s*name\s*=\s*"([^"]+)"') { $crateName = $Matches[1] }
+              }
+              if ([string]::IsNullOrWhiteSpace($crateName) -and ([string]$msg.package_id) -match '#([^@#]+)@') {
+                  $crateName = $Matches[1]
+              }
+              $targetName = [string]$msg.target.name
+              $exePath = [string]$msg.executable
+              $ext = [System.IO.Path]::GetExtension($exePath)
+              $safeName = "${crateName}__${targetName}${ext}"
+              Copy-Item -Force $exePath (Join-Path "dist/cal-bins/bin" $safeName)
+              $staged += [PSCustomObject]@{ crate = $crateName; target = $targetName; exe = "bin/$safeName" }
+          }
+          if ($staged.Count -eq 0) {
+              throw "No bench executables were produced by cargo bench --no-run"
+          }
+          [PSCustomObject]@{ executables = @($staged) } | ConvertTo-Json -Depth 4 | Set-Content -Path "dist/cal-bins/manifest.json" -Encoding UTF8
+          Write-Host "Staged $($staged.Count) prebuilt bench executable(s) for parallel calibration measurement."
+      - name: Upload prebuilt calibration bench executables
+        uses: actions/upload-artifact@v4
+        with:
+          name: calibration-bench-bins
+          path: dist/cal-bins/
+          retention-days: 1
+
+  calibrate-measure:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.calibrate_ceilings == true && needs.calibrate-plan.outputs.has_work == 'true' }}
+    needs: [calibrate-plan, calibrate-build]
     runs-on: windows-latest
     strategy:
       fail-fast: false
       matrix:
-        run: ${{ fromJSON(inputs.calibrate_runs || '[1,2,3]') }}
+        include: ${{ fromJson(needs.calibrate-plan.outputs.measure_matrix) }}
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup-rust-native
         with:
-          cache-prefix: bench
-      - name: Run Criterion benches (calibration run ${{ matrix.run }})
+          native-only: "true"
+      - name: Download prebuilt calibration bench executables
+        uses: actions/download-artifact@v4
+        with:
+          name: calibration-bench-bins
+          path: .cal-bins
+      - name: Measure calibration run ${{ matrix.run }} shard ${{ matrix.shard }}
         shell: pwsh
         env:
-          CAL_PACKAGES: ${{ inputs.calibrate_packages || '--workspace' }}
+          SHARD_CRATES: ${{ toJson(matrix.crates) }}
+          CAL_RUN: ${{ matrix.run }}
+          CAL_SHARD: ${{ matrix.shard }}
         run: |
-          $pkgs = $env:CAL_PACKAGES -split '\s+' | Where-Object { $_ }
-          cargo bench @pkgs --bench '*' -- --save-baseline cal
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $ErrorActionPreference = "Stop"
+          $shardCrates = @($env:SHARD_CRATES | ConvertFrom-Json)
+          $man = Get-Content -Raw ".cal-bins/manifest.json" | ConvertFrom-Json
+          $toRun = @($man.executables | Where-Object { $shardCrates -contains $_.crate })
+          if ($toRun.Count -eq 0) {
+              throw "No prebuilt bench executables matched shard crates: $($shardCrates -join ', ')"
+          }
+
+          $criterionDir = Join-Path (Get-Location).Path "target/criterion"
+          if (Test-Path $criterionDir) { Remove-Item -Recurse -Force $criterionDir }
+          New-Item -ItemType Directory -Force -Path $criterionDir | Out-Null
+          $env:CRITERION_HOME = $criterionDir
+
+          $crateTimes = @{}
+          foreach ($item in $toRun) {
+              $exeAbs = Join-Path ".cal-bins" $item.exe
+              if (-not (Test-Path $exeAbs)) {
+                  throw "Missing prebuilt bench executable '$exeAbs'"
+              }
+              Write-Host "Calibration run $($env:CAL_RUN) shard $($env:CAL_SHARD): $($item.crate) :: $($item.target)"
+              $sw = [System.Diagnostics.Stopwatch]::StartNew()
+              & $exeAbs --bench --save-baseline cal
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $sw.Stop()
+              if (-not $crateTimes.ContainsKey($item.crate)) { $crateTimes[$item.crate] = 0.0 }
+              $crateTimes[$item.crate] = [double]$crateTimes[$item.crate] + $sw.Elapsed.TotalSeconds
+          }
+
+          $outDir = "dist/cal-shard"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $orderedTimes = [ordered]@{}
+          foreach ($k in ($crateTimes.Keys | Sort-Object)) {
+              $orderedTimes[$k] = [Math]::Round([double]$crateTimes[$k], 3)
+          }
+          $orderedTimes | ConvertTo-Json -Depth 3 | Set-Content -Path (Join-Path $outDir "crate-times.json") -Encoding UTF8
+
           ./scripts/compare-benches.ps1 `
+              -CriterionDir $criterionDir `
               -CurrentBaseline cal `
               -ReferenceBaseline cal `
-              -RecordMedianJson dist/bench-results/medians-run-${{ matrix.run }}.json `
-              -OutDir dist/bench-results
-      - name: Upload calibration medians
+              -RecordMedianJson (Join-Path $outDir "medians-run-$($env:CAL_RUN)-shard-$($env:CAL_SHARD).json") `
+              -OutDir $outDir `
+              -NoStepSummary
+      - name: Upload calibration shard medians
         uses: actions/upload-artifact@v4
         with:
-          name: calibration-run-${{ matrix.run }}
-          path: dist/bench-results/medians-run-${{ matrix.run }}.json
+          name: calibration-run-${{ matrix.run }}-shard-${{ matrix.shard }}
+          path: |
+            dist/cal-shard/medians-run-${{ matrix.run }}-shard-${{ matrix.shard }}.json
+            dist/cal-shard/crate-times.json
+          retention-days: 1
+
+  calibrate-ceilings:
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && inputs.calibrate_ceilings == true && needs.calibrate-plan.result == 'success' }}
+    needs: [calibrate-plan, calibrate-build, calibrate-measure]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Handle no-op incremental calibration
+        if: ${{ needs.calibrate-plan.outputs.has_work != 'true' }}
+        shell: pwsh
+        run: |
+          $msg = "### Calibration: No Affected Crates`n`nNo benchmarked crates (or their workspace dependencies) changed since the last calibration commit."
+          Write-Host $msg
+          if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_STEP_SUMMARY)) {
+              Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "`n$msg`n" -Encoding UTF8
+          }
+      - name: Download all calibration shard artifacts
+        if: ${{ needs.calibrate-plan.outputs.has_work == 'true' }}
+        uses: actions/download-artifact@v4
+        with:
+          pattern: calibration-run-*
+          path: dist/cal-inputs
+      - name: Generate updated bench-ceilings.json and diff table
+        if: ${{ needs.calibrate-plan.outputs.has_work == 'true' && needs.calibrate-build.result == 'success' && needs.calibrate-measure.result == 'success' }}
+        shell: pwsh
+        env:
+          ALLOW_RAISE: ${{ inputs.calibrate_allow_raise }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          $argsMap = @{
+              InputsDir        = "dist/cal-inputs"
+              ExistingPath     = "ci/bench-ceilings.json"
+              OutPath          = "dist/calibration/bench-ceilings.json"
+              SummaryOutPath   = "dist/calibration/ceilings-diff.md"
+              MergedRunsDir    = "dist/calibration/runs"
+              CalibrationRunId = [long]$env:RUN_ID
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:ALLOW_RAISE)) {
+              $argsMap["AllowRaise"] = @($env:ALLOW_RAISE)
+          }
+          ./scripts/update-bench-ceilings.ps1 @argsMap
+      - name: Upload calibration ceilings and diff artifact
+        if: ${{ needs.calibrate-plan.outputs.has_work == 'true' && needs.calibrate-build.result == 'success' && needs.calibrate-measure.result == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: calibration-ceilings
+          path: dist/calibration/
+      - name: Fail if calibration build or measurement failed
+        if: ${{ needs.calibrate-plan.outputs.has_work == 'true' && (needs.calibrate-build.result != 'success' || needs.calibrate-measure.result != 'success') }}
+        shell: pwsh
+        run: |
+          Write-Error "Calibration failed (calibrate-build=$($env:BUILD_RES), calibrate-measure=$($env:MEAS_RES))."
+          exit 1
+        env:
+          BUILD_RES: ${{ needs.calibrate-build.result }}
+          MEAS_RES: ${{ needs.calibrate-measure.result }}
 
   release-build:
     if: ${{ github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) }}
