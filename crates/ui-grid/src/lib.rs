@@ -583,8 +583,8 @@ pub struct SubtitleGridState {
     cps_galley_cache: Vec<Option<Arc<Galley>>>,
     cps_galley_key: (u32, u64),
     time_galley_cache: Vec<CachedTimeGalley>,
-    /// Pre-shaped single-char galleys for `'0'..='9'`, `':'`, `'.'` (0 layout calls on jumps!).
-    digit_galleys: [Option<(Arc<Galley>, f32)>; 12],
+    /// Pre-shaped single-char galleys for `'0'..='9'`, `':'`, `'.'`, `'-'` (0 layout calls on jumps!).
+    digit_galleys: [Option<(Arc<Galley>, f32)>; 13],
     digit_galleys_key: (u32, u64),
     second_header_galley: Option<CachedHeaderGalley>,
     second_row_galley_cache: Vec<CachedSecondRowGalley>,
@@ -669,7 +669,8 @@ impl Default for SubtitleGridState {
 }
 
 impl SubtitleGridState {
-    /// Syncs the underlying [`GridModel`] timings and O(1) render cache from `script`.
+    /// Syncs the underlying [`GridModel`] timings and O(1) render cache from `script`,
+    /// preserving any active quick-filter mask.
     pub fn sync_from_script(&mut self, script: &ScriptFile) {
         self.grid_rev = self.grid_rev.wrapping_add(1);
         let rev = self.grid_rev;
@@ -752,6 +753,9 @@ impl SubtitleGridState {
         }
         self.model
             .load_rows_with_class(&rows, LineClassIndex::from_script(script));
+        if self.filter.is_active() {
+            self.apply_quick_filter(script);
+        }
         self.spell.all_dirty = true;
         self.spell.clear();
         self.spell.dirty_rows.clear();
@@ -1044,6 +1048,24 @@ impl SubtitleGridState {
         self.galley_epoch.sync(ctx)
     }
 
+    #[inline]
+    fn cached_second_row_galley_at(
+        &self,
+        slot_idx: usize,
+        row_idx: usize,
+        second_sub: &second_sub::SecondSubController,
+        font_bits: u32,
+        generation: u64,
+    ) -> Option<(bool, Option<&Arc<Galley>>)> {
+        let row = self.cached_rows.get(row_idx)?;
+        let slot = self.second_row_galley_cache.get(slot_idx)?;
+        if slot.matches_key(row_idx, row, second_sub, font_bits, generation) {
+            Some((slot.matched, slot.galley.as_ref()))
+        } else {
+            None
+        }
+    }
+
     /// Returns `Some((matched, galley))` if the cached second-subtitle cell galley for `row_idx`
     /// is valid for the current row timing, second-subtitle index/commit revision, font size, and
     /// atlas generation. Performs **0 heap allocations**.
@@ -1056,13 +1078,8 @@ impl SubtitleGridState {
         font_bits: u32,
         generation: u64,
     ) -> Option<(bool, Option<&Arc<Galley>>)> {
-        let row = self.cached_rows.get(row_idx)?;
-        let slot = self.second_row_galley_cache.get(row_idx & 255)?;
-        if slot.matches_key(row_idx, row, second_sub, font_bits, generation) {
-            Some((slot.matched, slot.galley.as_ref()))
-        } else {
-            None
-        }
+        let vis_idx = self.model.visible_index_of(row_idx).unwrap_or(row_idx);
+        self.cached_second_row_galley_at(vis_idx & 255, row_idx, second_sub, font_bits, generation)
     }
 }
 
@@ -2008,7 +2025,9 @@ pub fn show_subtitle_grid_with_second_sub(
     }
 
     if state.digit_galleys_key != (font_bits, generation) {
-        const CHARS: [&str; 12] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ":", "."];
+        const CHARS: [&str; 13] = [
+            "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ":", ".", "-",
+        ];
         ctx.fonts_mut(|f| {
             for (i, ch) in CHARS.iter().enumerate() {
                 let g = f.layout_no_wrap((*ch).to_owned(), font_body.clone(), Color32::PLACEHOLDER);
@@ -2050,25 +2069,28 @@ pub fn show_subtitle_grid_with_second_sub(
             state.spell.last_visible_range = first_l.zip(last_l).map_or(0..0, |(f, l)| f..(l + 1));
         }
 
-        // Collect visible logical row indices into a stack array (spill only if > 64 visible rows).
-        let mut vis_rows_stack = [0usize; 64];
-        let mut vis_rows_spill: Vec<usize> = Vec::new();
+        // Collect `(vis_idx, row_idx)` pairs into a stack array (spill only if > 64 visible rows).
+        // Indexing the 256-slot row caches by `vis_idx & 255` prevents collisions when filtered or
+        // folded logical row indices are sparse (e.g. multiples of 256).
+        let mut vis_rows_stack = [(0usize, 0usize); 64];
+        let mut vis_rows_spill: Vec<(usize, usize)> = Vec::new();
         let mut vis_len = 0usize;
         for vis_idx in vis_range {
             if let Some(row_idx) = state.model.logical_row_at_visible(vis_idx) {
+                let pair = (vis_idx, row_idx);
                 if vis_len < 64 {
-                    vis_rows_stack[vis_len] = row_idx;
+                    vis_rows_stack[vis_len] = pair;
                 } else {
                     if vis_len == 64 {
                         vis_rows_spill.reserve(96);
                         vis_rows_spill.extend_from_slice(&vis_rows_stack);
                     }
-                    vis_rows_spill.push(row_idx);
+                    vis_rows_spill.push(pair);
                 }
                 vis_len += 1;
             }
         }
-        let vis_rows: &[usize] = if vis_len <= 64 {
+        let vis_rows: &[(usize, usize)] = if vis_len <= 64 {
             &vis_rows_stack[..vis_len]
         } else {
             &vis_rows_spill
@@ -2086,7 +2108,7 @@ pub fn show_subtitle_grid_with_second_sub(
             state.cps_galley_key = cps_key;
         }
 
-        for &row_idx in vis_rows {
+        for &(vis_idx, row_idx) in vis_rows {
             if let Some(slot) = state.cached_rows.get_mut(row_idx)
                 && !slot.hydrated
                 && let Some(ev) = events_sec.and_then(|s| s.get_event(row_idx))
@@ -2123,7 +2145,8 @@ pub fn show_subtitle_grid_with_second_sub(
             let Some(row) = state.cached_rows.get(row_idx) else {
                 continue;
             };
-            let cache_slot = &mut state.row_galley_cache[row_idx & 255];
+            let slot_idx = vis_idx & 255;
+            let cache_slot = &mut state.row_galley_cache[slot_idx];
             if cache_slot.row_idx != row_idx
                 || cache_slot.meta_rev != row.meta_rev
                 || cache_slot.font_bits != font_bits
@@ -2161,7 +2184,7 @@ pub fn show_subtitle_grid_with_second_sub(
                     if let Some(sec) = second_sub_active
                         && !state
                             .second_row_galley_cache
-                            .get(row_idx & 255)
+                            .get(slot_idx)
                             .is_some_and(|s| {
                                 s.matches_key(row_idx, row, sec, font_bits, generation)
                             })
@@ -2236,11 +2259,12 @@ pub fn show_subtitle_grid_with_second_sub(
         if needs_shaping {
             let mut stack_buf = [0u8; 12];
             ctx.fonts_mut(|f| {
-                for &row_idx in vis_rows {
+                for &(vis_idx, row_idx) in vis_rows {
                     let Some(row) = state.cached_rows.get(row_idx) else {
                         continue;
                     };
-                    let cache_slot = &mut state.row_galley_cache[row_idx & 255];
+                    let slot_idx = vis_idx & 255;
+                    let cache_slot = &mut state.row_galley_cache[slot_idx];
                     if cache_slot.row_idx != row_idx {
                         continue;
                     }
@@ -2249,7 +2273,7 @@ pub fn show_subtitle_grid_with_second_sub(
                             if let Some(sec) = second_sub_active {
                                 let sec_index_rev = sec.index.revision();
                                 let sec_commit_id = sec.doc.commit_id();
-                                let sec_slot = &mut state.second_row_galley_cache[row_idx & 255];
+                                let sec_slot = &mut state.second_row_galley_cache[slot_idx];
                                 if sec_slot.row_idx != row_idx
                                     || sec_slot.row_start_cs != row.start_cs
                                     || sec_slot.row_end_cs != row.end_cs
@@ -2561,7 +2585,7 @@ pub fn show_subtitle_grid_with_second_sub(
         let mut body_left = 0.0_f32;
         let mut digit_buf = [0u8; 12];
 
-        for &row_idx in vis_rows {
+        for &(vis_idx, row_idx) in vis_rows {
             let Some(row) = state.cached_rows.get(row_idx) else {
                 continue;
             };
@@ -2617,7 +2641,8 @@ pub fn show_subtitle_grid_with_second_sub(
             };
 
             let cy = row_rect.center().y;
-            let cache_slot = &state.row_galley_cache[row_idx & 255];
+            let slot_idx = vis_idx & 255;
+            let cache_slot = &state.row_galley_cache[slot_idx];
 
             for &(col, col_idx, x_rel, col_w) in active_cols {
                 let cx = row_rect.left() + x_rel;
@@ -2628,8 +2653,10 @@ pub fn show_subtitle_grid_with_second_sub(
 
                 if col == GridColumn::Second {
                     if let Some(sec) = second_sub_active
-                        && let Some((matched, Some(cell_galley))) =
-                            state.cached_second_row_galley(row_idx, sec, font_bits, generation)
+                        && let Some((matched, Some(cell_galley))) = state
+                            .cached_second_row_galley_at(
+                                slot_idx, row_idx, sec, font_bits, generation,
+                            )
                     {
                         let gsize = cell_galley.size();
                         let sec_col = if matched {
@@ -2831,6 +2858,7 @@ pub fn show_subtitle_grid_with_second_sub(
                             b'0'..=b'9' => (b - b'0') as usize,
                             b':' => 10,
                             b'.' => 11,
+                            b'-' => 12,
                             _ => {
                                 all_ok = false;
                                 break;
@@ -2858,7 +2886,8 @@ pub fn show_subtitle_grid_with_second_sub(
                             let di = match b {
                                 b'0'..=b'9' => (b - b'0') as usize,
                                 b':' => 10,
-                                _ => 11,
+                                b'.' => 11,
+                                _ => 12,
                             };
                             if let Some((ref g, adv)) = state.digit_galleys[di] {
                                 body_painter.galley(Pos2::new(dx, dy), Arc::clone(g), text_col);
@@ -3185,7 +3214,7 @@ mod tests {
         let sec = script.ensure_events_section_mut();
         for i in 0..n {
             #[allow(clippy::cast_possible_truncation)]
-            let s = (i as u32) * 100;
+            let s = u32::try_from(i).unwrap_or(0) * 100;
             sec.insert_event(
                 i,
                 AssEvent::dialogue(
@@ -3944,6 +3973,89 @@ mod tests {
         assert!(
             saw_unmatched,
             "expected unmatched '—' in palette.text_disabled"
+        );
+    }
+
+    #[test]
+    fn filtered_rows_at_256_stride_do_not_collide_in_row_cache() {
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        for i in 0..600usize {
+            let mut ev = AssEvent::dialogue(
+                AssTime::from_cs(u32::try_from(i).unwrap_or(0) * 10),
+                AssTime::from_cs(u32::try_from(i).unwrap_or(0) * 10 + 50),
+                if i == 0 {
+                    "Row Zero"
+                } else if i == 256 {
+                    "Row TwoFiftySix"
+                } else if i == 512 {
+                    "Row FiveTwelve"
+                } else {
+                    "Skip"
+                },
+            );
+            if i == 0 || i == 256 || i == 512 {
+                ev.set_style("Keep".to_owned());
+            }
+            sec.insert_event(i, ev);
+        }
+
+        let mut state = SubtitleGridState::default();
+        state.sync_from_script(&script);
+        state.filter.style = "Keep".to_owned();
+        state.apply_quick_filter(&script);
+        assert_eq!(state.model.visible_row_count(), 3);
+
+        let pal = theme::palette(ThemeSpec::Light);
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 220.0));
+        let (out, _) = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+        let galleys = ui_theme::galley_check::text_galleys(&out.shapes);
+        let texts: Vec<&str> = galleys.iter().map(|g| g.job.text.as_str()).collect();
+        assert!(
+            texts.contains(&"Row Zero"),
+            "missing Row Zero in painted galleys: {texts:?}"
+        );
+        assert!(
+            texts.contains(&"Row TwoFiftySix"),
+            "missing Row TwoFiftySix in painted galleys: {texts:?}"
+        );
+        assert!(
+            texts.contains(&"Row FiveTwelve"),
+            "missing Row FiveTwelve in painted galleys: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn negative_layer_renders_minus_sign_on_cold_path() {
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        let mut ev = AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(200), "Neg layer");
+        ev.set_layer(-5);
+        sec.insert_event(0, ev);
+
+        let mut state = SubtitleGridState::default();
+        state.sync_from_script(&script);
+        assert!(state.is_column_shown(GridColumn::Layer));
+
+        let pal = theme::palette(ThemeSpec::Light);
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 220.0));
+        // Frame 1 is the cold path where Layer paints via `digit_galleys`.
+        let (out, _) = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+        let galleys = ui_theme::galley_check::text_galleys(&out.shapes);
+        let texts: Vec<&str> = galleys.iter().map(|g| g.job.text.as_str()).collect();
+        assert!(
+            texts.contains(&"-") && texts.contains(&"5"),
+            "expected '-' and '5' digit galleys for negative Layer on cold path: {texts:?}"
         );
     }
 }

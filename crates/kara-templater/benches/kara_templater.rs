@@ -1,5 +1,5 @@
 use ass_core::{AssStyle, parse_ass};
-use criterion::{Criterion, criterion_group, criterion_main};
+use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use kara_templater::{EngineConfig, KaraTemplater, strip_fx_lines};
 use karaskel::{TextExtents, TextMetric};
 use std::fmt::Write as _;
@@ -173,5 +173,29 @@ fn bench_kara_templater(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_kara_templater);
+fn bench_kara_templater_no_clone(c: &mut Criterion) {
+    let mut strip_src = String::from(header_with_furi());
+    for i in 0..2500 {
+        let _ = writeln!(
+            strip_src,
+            "Comment: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}line{i}"
+        );
+        let _ = writeln!(
+            strip_src,
+            "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,fx,fx{i}"
+        );
+    }
+    let strip_script = parse_ass(&strip_src).value;
+    c.bench_function("kara_templater_strip_fx_5k_no_clone", |b| {
+        b.iter_batched(
+            || strip_script.clone(),
+            |mut s| {
+                black_box(strip_fx_lines(&mut s));
+            },
+            BatchSize::LargeInput,
+        );
+    });
+}
+
+criterion_group!(benches, bench_kara_templater, bench_kara_templater_no_clone);
 criterion_main!(benches);

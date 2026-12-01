@@ -2296,7 +2296,7 @@ pub fn effective_biu_flags_at(
                 }
                 j += 1;
             }
-            if ts < j {
+            if ts < j && matches!(blk[ts], b'b' | b'i' | b'u' | b's' | b'r') {
                 let first = blk[ts];
                 let rest = &text[block_start + ts + 1..block_start + j];
                 match first {
@@ -3099,6 +3099,25 @@ Dialogue: 0,0:00:00.00,0:00:02.00,Sign,,0,0,0,,Test
         });
         out4.textures_delta.clear();
         assert_eq!(doc.active_line(), Some(1));
+    }
+
+    #[test]
+    fn effective_biu_flags_does_not_panic_on_non_ascii_tag_start() {
+        let script = ScriptFile::new_default();
+        // Multi-byte UTF-8 character immediately after `\` must not panic on byte slice `ts + 1`.
+        let s = r"{\ệ\b1}hello";
+        for b in 0..=s.len() {
+            let _ = effective_biu_flags_at(s, "Default", &script, b);
+        }
+        assert!(effective_biu_flags_at(s, "Default", &script, s.len())[0]);
+        // Bare `{\ệ}` without subsequent tags must also be safe.
+        let bare = r"{\ệ}";
+        for b in 0..=bare.len() {
+            assert_eq!(
+                effective_biu_flags_at(bare, "Default", &script, b),
+                [false; 4]
+            );
+        }
     }
 }
 

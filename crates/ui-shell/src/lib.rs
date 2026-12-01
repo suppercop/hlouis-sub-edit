@@ -2177,6 +2177,8 @@ fn egui_key_to_chord(mods: egui::Modifiers, key: Key) -> Option<KeyChord> {
         Key::F10 => "F10",
         Key::F11 => "F11",
         Key::F12 => "F12",
+        Key::OpenBracket => "[",
+        Key::CloseBracket => "]",
         _ => return None,
     };
     KeyChord::from_parts(mask, name)

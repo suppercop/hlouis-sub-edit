@@ -494,6 +494,7 @@ pub fn collect_head(script: &ScriptFile, video_aspect_override: Option<f64>) -> 
         if let Some(x) = info
             .get("PlayResX")
             .and_then(|s| s.trim().parse::<f64>().ok())
+            && x.is_finite()
             && x > 0.0
         {
             parsed_x = Some(x);
@@ -501,6 +502,7 @@ pub fn collect_head(script: &ScriptFile, video_aspect_override: Option<f64>) -> 
         if let Some(y) = info
             .get("PlayResY")
             .and_then(|s| s.trim().parse::<f64>().ok())
+            && y.is_finite()
             && y > 0.0
         {
             parsed_y = Some(y);
@@ -632,13 +634,14 @@ fn find_style_ascii_ci(styles: &[&AssStyle], name: &str) -> Option<usize> {
 
 #[inline]
 fn find_furi_style_ascii_ci(styles: &[&AssStyle], base_name: &str) -> Option<usize> {
-    let suffix = "-furigana";
-    let target_len = base_name.len() + suffix.len();
+    let suffix = b"-furigana";
+    let base_bytes = base_name.as_bytes();
+    let target_len = base_bytes.len() + suffix.len();
     styles.iter().position(|st| {
-        let s = st.name();
+        let s = st.name().as_bytes();
         s.len() == target_len
-            && s[..base_name.len()].eq_ignore_ascii_case(base_name)
-            && s[base_name.len()..].eq_ignore_ascii_case(suffix)
+            && s[..base_bytes.len()].eq_ignore_ascii_case(base_bytes)
+            && s[base_bytes.len()..].eq_ignore_ascii_case(suffix)
     })
 }
 
@@ -1260,18 +1263,8 @@ fn flush_syl(
     cur_text_start: &mut usize,
 ) {
     let start_time = *cur_ms;
-    let end_time = start_time + *cur_dur_ms;
+    let end_time = start_time.saturating_add(*cur_dur_ms);
     let raw_end = out.text_arena.len();
-
-    // Resolve any pending `\-fx` after `raw_end` so `text_arena[*cur_text_start..raw_end]`
-    // stays contiguous.
-    if let Some(fx) = pending_fx.take() {
-        if fx.is_empty() {
-            *cur_fx_range = CompactRange::EMPTY;
-        } else {
-            *cur_fx_range = out.push_str(fx);
-        }
-    }
 
     // Aegisub `karaskel.lua` multi-highlight syntax: a syllable whose trimmed text is `#` or
     // fullwidth `＃` merges its timing slice as an additional highlight on the preceding syllable.
@@ -1305,17 +1298,36 @@ fn flush_syl(
         }
         let hl_end = out.highlights.len();
         prev.end_time = end_time;
-        prev.duration += *cur_dur_ms;
-        prev.mid_time = prev.start_time + prev.duration / 2;
+        prev.duration = prev.duration.saturating_add(*cur_dur_ms);
+        prev.mid_time = prev.start_time.saturating_add(prev.duration / 2);
         prev.kdur = prev.duration / 10;
         prev.highlights_range.end = u32::try_from(hl_end).unwrap_or(u32::MAX);
+        // Truncate the discarded `#` text BEFORE pushing any pending `\-fx` so `cur_fx_range`
+        // is never invalidated by `text_arena.truncate`.
         out.text_arena.truncate(*cur_text_start);
+        if let Some(fx) = pending_fx.take() {
+            if fx.is_empty() {
+                *cur_fx_range = CompactRange::EMPTY;
+            } else {
+                *cur_fx_range = out.push_str(fx);
+            }
+        }
         *cur_ms = end_time;
         *cur_dur_ms = 0;
         *cur_has_k = false;
         *cur_hl_start = hl_end;
         *cur_text_start = out.text_arena.len();
         return;
+    }
+
+    // Resolve any pending `\-fx` after `raw_end` so `text_arena[*cur_text_start..raw_end]`
+    // stays contiguous.
+    if let Some(fx) = pending_fx.take() {
+        if fx.is_empty() {
+            *cur_fx_range = CompactRange::EMPTY;
+        } else {
+            *cur_fx_range = out.push_str(fx);
+        }
     }
 
     let furi_start = out.furigana.len();
@@ -1384,7 +1396,7 @@ fn flush_syl(
         start_time,
         end_time,
         duration: *cur_dur_ms,
-        mid_time: start_time + *cur_dur_ms / 2,
+        mid_time: start_time.saturating_add(*cur_dur_ms / 2),
         kdur: *cur_dur_ms / 10,
         tag: cur_tag,
         text_range: CompactRange::from_usize(*cur_text_start, final_text_end),
@@ -1467,14 +1479,14 @@ fn parse_syllables_into(
                                     &mut cur_text_start,
                                 );
                             }
-                            let dur = i64::from(cs) * 10;
-                            let hl_start = cur_ms + cur_dur_ms;
+                            let dur = i64::from(cs).saturating_mul(10);
+                            let hl_start = cur_ms.saturating_add(cur_dur_ms);
                             out.highlights.push(Highlight {
                                 start_time: hl_start,
-                                end_time: hl_start + dur,
+                                end_time: hl_start.saturating_add(dur),
                                 duration: dur,
                             });
-                            cur_dur_ms += dur;
+                            cur_dur_ms = cur_dur_ms.saturating_add(dur);
                             cur_has_k = true;
                             cur_tag = tag;
                             have_started = true;
@@ -1774,5 +1786,35 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\k50}東京|とう|!きょ�
         assert_eq!(furis[0].align, FuriganaAlign::Default);
         assert_eq!(out.furigana_text(&furis[1]), "きょう");
         assert_eq!(furis[1].align, FuriganaAlign::ForceCenter);
+    }
+
+    #[test]
+    fn furi_style_lookup_non_ascii_boundary_and_hash_with_inline_fx_never_panic() {
+        // Style "AB" (2 bytes) + "-furigana" (9 bytes) = 11 bytes.
+        // Style "ệệệAB" has 3+3+3+2 = 11 bytes, where byte offset 2 lands inside 'ệ'!
+        let raw = "\
+[Script Info]
+PlayResX: inf
+PlayResY: NaN
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: AB,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+Style: ệệệAB,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,1,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:03.00,AB,,0,0,0,,{\\k50}a{\\k20\\-glow}#{\\k30}b
+";
+        let script = ass_core::parse_ass(raw).value;
+        let out = preprocess_script(&script, &MonoExtents, true);
+        assert_eq!(out.meta.res_x, 384.0);
+        assert_eq!(out.meta.res_y, 288.0);
+        let syls = out.line_syllables(&out.lines[0]);
+        assert_eq!(syls.len(), 2);
+        assert_eq!(out.syllable_text(&syls[0]), "a");
+        assert_eq!(syls[0].duration, 700);
+        assert_eq!(out.syllable_text(&syls[1]), "b");
+        assert_eq!(out.syllable_fx(&syls[1]), "glow");
     }
 }

@@ -29,6 +29,10 @@ use mlua::{Function, HookTriggers, Lua, Table, Value, VmState};
 use template_doctor::{Diagnostic, Severity, lint_script};
 use thiserror::Error;
 
+/// Maximum number of loop iterations permitted for a single template unit (`loop N`, `maxloop(N)`,
+/// or `loopctl`) to prevent runaway / `DoS` templates.
+pub const MAX_TEMPLATE_LOOPS: usize = 10_000;
+
 /// Configuration & sandbox limits for [`KaraTemplater`].
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
@@ -388,6 +392,7 @@ enum TemplateSegment {
         e_adj: f64,
     },
     Expr {
+        reads_line: bool,
         expr_index: usize,
         raw: String,
     },
@@ -548,7 +553,6 @@ fn write_inline_var(
         InlineVar::Cn => {
             let _ = write!(out, "{cn}");
         }
-
         InlineVar::Fi => {
             let _ = write!(out, "{fi}");
         }
@@ -1102,6 +1106,7 @@ impl KaraTemplater {
                         }
                         run_template_unit(
                             &lua,
+                            &tables.line,
                             pt,
                             &mixins_buf,
                             &compiled_exprs,
@@ -1133,6 +1138,7 @@ impl KaraTemplater {
                     }
                     run_template_unit(
                         &lua,
+                        &tables.line,
                         pt,
                         &mixins_buf,
                         &compiled_exprs,
@@ -1303,6 +1309,7 @@ impl KaraTemplater {
                                 }
                                 run_template_unit(
                                     &lua,
+                                    &tables.line,
                                     pt,
                                     &mixins_buf,
                                     &compiled_exprs,
@@ -1343,6 +1350,7 @@ impl KaraTemplater {
                                 }
                                 run_template_unit(
                                     &lua,
+                                    &tables.line,
                                     pt,
                                     &mixins_buf,
                                     &compiled_exprs,
@@ -1377,6 +1385,7 @@ impl KaraTemplater {
                                 }
                                 run_template_unit(
                                     &lua,
+                                    &tables.line,
                                     pt,
                                     &mixins_buf,
                                     &compiled_exprs,
@@ -1420,6 +1429,7 @@ impl KaraTemplater {
                                     }
                                     run_template_unit(
                                         &lua,
+                                        &tables.line,
                                         pt,
                                         &mixins_buf,
                                         &compiled_exprs,
@@ -1460,6 +1470,7 @@ impl KaraTemplater {
                             }
                             run_template_unit(
                                 &lua,
+                                &tables.line,
                                 pt,
                                 &mixins_buf,
                                 &compiled_exprs,
@@ -1586,6 +1597,7 @@ fn set_loop_globals(
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_template_unit(
     lua: &Lua,
+    line_tbl: &Table,
     pt: &ParsedTemplate,
     mixins: &[&ParsedTemplate],
     compiled_exprs: &[Function],
@@ -1609,9 +1621,26 @@ fn run_template_unit(
     out_buf: &mut String,
     generated: &mut Vec<AssEvent>,
 ) -> Result<(), KaraError> {
+    if pt.loops > MAX_TEMPLATE_LOOPS {
+        return Err(KaraError::LuaError {
+            line_index: pt.line_index,
+            message: format!(
+                "template loop count {} exceeds limit ({MAX_TEMPLATE_LOOPS})",
+                pt.loops
+            ),
+        });
+    }
     let mut j = 1usize;
     let mut maxj = pt.loops;
+    let mut iterations = 0usize;
     while j <= maxj {
+        iterations += 1;
+        if iterations > MAX_TEMPLATE_LOOPS {
+            return Err(KaraError::LuaError {
+                line_index: pt.line_index,
+                message: format!("template loop iterations exceeded limit ({MAX_TEMPLATE_LOOPS})"),
+            });
+        }
         {
             let mut ctl = ctl_state.borrow_mut();
             if pt.notime {
@@ -1646,11 +1675,14 @@ fn run_template_unit(
 
         set_loop_globals(lua, last_globals, j, maxj, ci, cn);
 
+        let mut line_tbl_dirty = false;
         out_buf.clear();
         evaluate_segments(
             pt,
             compiled_exprs,
             ctl_state,
+            line_tbl,
+            &mut line_tbl_dirty,
             retime_redefined,
             line,
             orig_ev,
@@ -1696,6 +1728,8 @@ fn run_template_unit(
                     m,
                     compiled_exprs,
                     ctl_state,
+                    line_tbl,
+                    &mut line_tbl_dirty,
                     retime_redefined,
                     line,
                     orig_ev,
@@ -1723,6 +1757,14 @@ fn run_template_unit(
             let ctl = ctl_state.borrow();
             (ctl.max_loops == 0, ctl.next_j, ctl.max_loops)
         };
+        if new_maxj > MAX_TEMPLATE_LOOPS {
+            return Err(KaraError::LuaError {
+                line_index: pt.line_index,
+                message: format!(
+                    "template maxloop {new_maxj} exceeds limit ({MAX_TEMPLATE_LOOPS})"
+                ),
+            });
+        }
         maxj = new_maxj;
         if skip_emit {
             break;
@@ -1775,7 +1817,9 @@ fn run_template_unit(
             generated.push(ev);
         }
 
-        j = next_j.unwrap_or(j + 1);
+        // Match Aegisub `kara-templater.lua`: `loopctl(new_j, new_maxj)` sets `j = new_j`
+        // before the loop-tail increment `j = j + 1`, so `loopctl(j, j)` exits after this pass.
+        j = next_j.map_or(j + 1, |nj| nj.saturating_add(1));
     }
     Ok(())
 }
@@ -1809,43 +1853,49 @@ fn append_syl_with_tags(raw_line: &str, target_syl_i: usize, stripped: &str, out
     let mut cur_syl = 0usize;
     let mut found = false;
     while pos < len {
-        if bytes[pos] == b'{'
-            && let Some(rel_close) = bytes[pos + 1..].iter().position(|&c| c == b'}')
-        {
-            let block = &raw_line[pos + 1..pos + 1 + rel_close];
-            let mut has_k = false;
-            for part in block.split('\\').skip(1) {
-                if is_k_tag_prefix(part) {
-                    has_k = true;
-                    break;
+        if bytes[pos] == b'{' {
+            if let Some(rel_close) = bytes[pos + 1..].iter().position(|&c| c == b'}') {
+                let block = &raw_line[pos + 1..pos + 1 + rel_close];
+                let mut has_k = false;
+                for part in block.split('\\').skip(1) {
+                    if is_k_tag_prefix(part) {
+                        has_k = true;
+                        break;
+                    }
                 }
-            }
-            if has_k {
-                cur_syl += 1;
-                if cur_syl > target_syl_i {
-                    break;
+                if has_k {
+                    cur_syl += 1;
+                    if cur_syl > target_syl_i {
+                        break;
+                    }
                 }
+                if cur_syl == target_syl_i {
+                    found = true;
+                    let mut wrote_brace = false;
+                    for part in block.split('\\').skip(1) {
+                        if is_k_tag_prefix(part) || part.starts_with('-') {
+                            continue;
+                        }
+                        if !wrote_brace {
+                            out.push('{');
+                            wrote_brace = true;
+                        }
+                        out.push('\\');
+                        out.push_str(part);
+                    }
+                    if wrote_brace {
+                        out.push('}');
+                    }
+                }
+                pos += rel_close + 2;
+                continue;
             }
+            // Unclosed `{`: treat the remainder as literal text instead of looping forever.
             if cur_syl == target_syl_i {
                 found = true;
-                let mut wrote_brace = false;
-                for part in block.split('\\').skip(1) {
-                    if is_k_tag_prefix(part) || part.starts_with('-') {
-                        continue;
-                    }
-                    if !wrote_brace {
-                        out.push('{');
-                        wrote_brace = true;
-                    }
-                    out.push('\\');
-                    out.push_str(part);
-                }
-                if wrote_brace {
-                    out.push('}');
-                }
+                out.push_str(&raw_line[pos..]);
             }
-            pos += rel_close + 2;
-            continue;
+            break;
         }
         let next_open = bytes[pos..]
             .iter()
@@ -1881,12 +1931,34 @@ fn is_k_tag_prefix(part: &str) -> bool {
     }
     i < b.len() && b[i].is_ascii_digit()
 }
+fn flush_line_tbl(ctl_state: &Rc<RefCell<LineControl>>, line_tbl: &Table, dirty: &mut bool) {
+    let ctl = ctl_state.borrow();
+    let _ = line_tbl.raw_set("start_time", ctl.start_ms);
+    let _ = line_tbl.raw_set("end_time", ctl.end_ms);
+    let _ = line_tbl.raw_set("duration", ctl.end_ms - ctl.start_ms);
+    *dirty = false;
+}
+
+fn write_scalar_lua_val(val: &Value, out: &mut String) {
+    match val {
+        Value::Boolean(b) => {
+            let _ = write!(out, "{b}");
+        }
+        Value::Integer(n) => {
+            let _ = write!(out, "{n}");
+        }
+        Value::Number(n) => format_num(out, *n),
+        _ => {}
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn evaluate_segments(
     pt: &ParsedTemplate,
     compiled_exprs: &[Function],
     ctl_state: &Rc<RefCell<LineControl>>,
+    line_tbl: &Table,
+    line_tbl_dirty: &mut bool,
     retime_redefined: bool,
     line: &PreprocessedLine,
     orig_ev: &AssEvent,
@@ -1946,6 +2018,7 @@ fn evaluate_segments(
                 if !retime_redefined {
                     let mut ctl = ctl_state.borrow_mut();
                     apply_retime_ctl(&mut ctl, *mode, *s_adj, *e_adj);
+                    *line_tbl_dirty = true;
                 } else if let Some(func) = compiled_exprs.get(*expr_index) {
                     let _val: Value = func.call(()).map_err(|e| KaraError::LuaError {
                         line_index: pt.line_index,
@@ -1953,20 +2026,20 @@ fn evaluate_segments(
                     })?;
                 }
             }
-            TemplateSegment::Expr { expr_index, raw } => {
+            TemplateSegment::Expr {
+                expr_index,
+                raw,
+                reads_line,
+            } => {
+                if *reads_line && *line_tbl_dirty {
+                    flush_line_tbl(ctl_state, line_tbl, line_tbl_dirty);
+                }
                 if let Some(func) = compiled_exprs.get(*expr_index) {
                     let val: Value = func.call(()).map_err(|e| KaraError::LuaError {
                         line_index: pt.line_index,
                         message: format!("runtime error in `!{raw}!`: {e}"),
                     })?;
                     match val {
-                        Value::Boolean(b) => {
-                            let _ = write!(out_buf, "{b}");
-                        }
-                        Value::Integer(n) => {
-                            let _ = write!(out_buf, "{n}");
-                        }
-                        Value::Number(n) => format_num(out_buf, n),
                         Value::String(s) => {
                             if let Ok(st) = s.to_str() {
                                 if st.as_bytes().contains(&b'$') {
@@ -1997,7 +2070,7 @@ fn evaluate_segments(
                                 }
                             }
                         }
-                        _ => {}
+                        _ => write_scalar_lua_val(&val, out_buf),
                     }
                 }
             }
@@ -2712,7 +2785,19 @@ fn parse_template_segments(
                         e_adj,
                     });
                 } else {
-                    segs.push(TemplateSegment::Expr { expr_index, raw });
+                    let reads_line = raw.contains("line")
+                        || raw.contains('(')
+                        || raw.contains("_G")
+                        || raw.contains("tenv")
+                        || raw.contains("_ENV")
+                        || raw.contains('"')
+                        || raw.contains('\'')
+                        || raw.contains('{');
+                    segs.push(TemplateSegment::Expr {
+                        expr_index,
+                        raw,
+                        reads_line,
+                    });
                 }
                 i = i + 2 + rel_end;
                 lit_start = i;
@@ -3167,5 +3252,59 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\k50}bit
                 .apply_checked(&mut script, false, &MonoExtents)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn keeptags_unclosed_brace_does_not_hang() {
+        let ass = format!(
+            "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl keeptags,{{\\an5}}\n\
+             Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50\\i1}}hi {{unclosed\n",
+            base_header()
+        );
+        let (script, report) = run_ass(&ass);
+        assert_eq!(report.generated_fx_lines, 1);
+        assert_eq!(fx_lines(&script)[0].text(), r"{\an5}{\i1}hi {unclosed");
+    }
+
+    #[test]
+    fn loopctl_j_j_terminates_and_excessive_loop_count_returns_error() {
+        // `loopctl(j, j)` must terminate after the current iteration (not loop forever).
+        let ass = format!(
+            "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl loop 5,!j == 2 and loopctl(j, j) or \"\"!J=!j!:\n\
+             Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+            base_header()
+        );
+        let (script, report) = run_ass(&ass);
+        assert_eq!(report.generated_fx_lines, 2);
+        let fxs = fx_lines(&script);
+        assert_eq!(fxs[0].text(), "J=1:a");
+        assert_eq!(fxs[1].text(), "J=2:a");
+
+        // Unbounded `loop 999999` must return a template error instead of hanging/OOMing.
+        let ass_big = format!(
+            "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl loop 999999,{{\\b1}}\n\
+             Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+            base_header()
+        );
+        let mut s_big = parse_ass(&ass_big).value;
+        let err = KaraTemplater::new(EngineConfig::default())
+            .apply(&mut s_big, &MonoExtents)
+            .expect_err("loop 999999 must be rejected");
+        assert!(matches!(err, KaraError::LuaError { line_index: 0, .. }));
+        assert!(err.to_string().contains("exceeds limit"));
+    }
+
+    #[test]
+    fn fast_retime_updates_lua_line_table_for_subsequent_expressions() {
+        let ass = format!(
+            "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,!retime(\"syl\",0,0)!!line.start_time!,!line.end_time!,!line.duration!:\n\
+             Dialogue: 0,0:00:02.00,0:00:05.00,Default,,0,0,0,karaoke,{{\\k60}}A{{\\k40}}B\n",
+            base_header()
+        );
+        let (script, report) = run_ass(&ass);
+        assert_eq!(report.generated_fx_lines, 2);
+        let fxs = fx_lines(&script);
+        assert_eq!(fxs[0].text(), "2000,2600,600:A");
+        assert_eq!(fxs[1].text(), "2600,3000,400:B");
     }
 }

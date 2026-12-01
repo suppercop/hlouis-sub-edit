@@ -141,17 +141,30 @@ impl StyleManagerState {
         let Some(ref dir) = self.storage_dir else {
             return;
         };
-        let Ok(names) = list_catalogs(dir) else {
-            return;
+        let names = match list_catalogs(dir) {
+            Ok(names) => names,
+            Err(err) => {
+                self.status_message = Some(format!("Failed to list style catalogs: {err}"));
+                return;
+            }
         };
         if names.is_empty() {
             return;
         }
         let mut loaded = Vec::with_capacity(names.len());
+        let mut first_load_err: Option<String> = None;
         for name in names {
-            if let Ok(cat) = load_catalog(dir, &name) {
-                loaded.push(cat);
+            match load_catalog(dir, &name) {
+                Ok(cat) => loaded.push(cat),
+                Err(err) => {
+                    if first_load_err.is_none() {
+                        first_load_err = Some(format!("Failed to load catalog '{name}': {err}"));
+                    }
+                }
             }
+        }
+        if let Some(err) = first_load_err {
+            self.status_message = Some(err);
         }
         if !loaded.is_empty() {
             self.active_catalog.clone_from(&loaded[0].name);
@@ -237,13 +250,21 @@ impl StyleManagerState {
             return false;
         }
         let name = self.active_catalog.clone();
-        self.catalogs.retain(|c| c.name != name);
         if let Some(ref dir) = self.storage_dir
             && is_safe_catalog_name(&name)
         {
             let path = dir.join(format!("{name}.sty"));
-            let _ = fs::remove_file(path);
+            if let Err(err) = fs::remove_file(&path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                self.status_message = Some(format!(
+                    "Failed to delete catalog file '{}': {err}",
+                    path.display()
+                ));
+                return false;
+            }
         }
+        self.catalogs.retain(|c| c.name != name);
         if let Some(first) = self.catalogs.first() {
             self.active_catalog = first.name.clone();
             self.selected_storage = if first.styles.is_empty() {
@@ -559,13 +580,21 @@ pub fn show_styles_manager(
             );
             ui.horizontal(|ui| {
                 if ui.button("Delete Anyway").clicked() {
-                    if let Ok(plan) = prepare_delete_style(script, &pending.style_name) {
-                        action = StyleManagerUiAction::CommitScriptEdit {
-                            description: format!("delete style '{}'", pending.style_name),
-                            command: plan.command,
-                        };
-                        state.status_message =
-                            Some(format!("Deleted style '{}'", pending.style_name));
+                    match prepare_delete_style(script, &pending.style_name) {
+                        Ok(plan) => {
+                            action = StyleManagerUiAction::CommitScriptEdit {
+                                description: format!("delete style '{}'", pending.style_name),
+                                command: plan.command,
+                            };
+                            state.status_message =
+                                Some(format!("Deleted style '{}'", pending.style_name));
+                        }
+                        Err(err) => {
+                            state.status_message = Some(format!(
+                                "Failed to delete style '{}': {err}",
+                                pending.style_name
+                            ));
+                        }
                     }
                     state.pending_delete = None;
                 }
@@ -1118,4 +1147,32 @@ pub fn show_styles_manager(
     });
 
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delete_active_catalog_surfaces_remove_file_error_instead_of_ignoring() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut state = StyleManagerState::with_storage_dir(dir.path().to_path_buf());
+        assert!(state.create_catalog("Blocked"));
+        // Replace Blocked.sty with a directory so fs::remove_file fails with an I/O error
+        // (IsADirectory / PermissionDenied) on every platform.
+        let sty_path = dir.path().join("Blocked.sty");
+        let _ = fs::remove_file(&sty_path);
+        fs::create_dir(&sty_path).expect("create blocking dir");
+
+        assert!(
+            !state.delete_active_catalog(),
+            "delete must fail when removing the backing file fails"
+        );
+        let msg = state.status_message.as_deref().unwrap_or("");
+        assert!(
+            msg.contains("Failed to delete catalog file"),
+            "expected surfaced error message, got: {msg}"
+        );
+        assert!(state.catalogs.iter().any(|c| c.name == "Blocked"));
+    }
 }
