@@ -90,7 +90,6 @@ impl IncrementalTokenizer {
 
     /// Incrementally updates tokens after `text[edit_start..old_end]` was replaced with
     /// `new_text[edit_start..new_end]`.
-    #[allow(clippy::too_many_lines)]
     pub fn re_tokenize_edit(
         &mut self,
         new_text: &str,
@@ -110,7 +109,7 @@ impl IncrementalTokenizer {
         let delta: isize = new_end.cast_signed() - old_end.cast_signed();
 
         // 1. Find the first token whose `end > edit_start` (binary search: O(log T)).
-        let mut first_tok = self.tokens.partition_point(|t| t.end <= edit_start);
+        let first_tok = self.tokens.partition_point(|t| t.end <= edit_start);
 
         // Fast path: edit stays inside a single `PlainText` token without introducing `{`, `}`,
         // `\`, creating an `\N`/`\n`/`\h` escape, or emptying the token.
@@ -147,6 +146,19 @@ impl IncrementalTokenizer {
             }
         }
 
+        self.re_tokenize_edit_slow(new_text, old_end, delta, first_tok);
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_lines)]
+    fn re_tokenize_edit_slow(
+        &mut self,
+        new_text: &str,
+        old_end: usize,
+        delta: isize,
+        mut first_tok: usize,
+    ) {
         // Step back one token if the edit is adjacent to a PlainText/Escape (e.g. `\` + `N`),
         // but NEVER start re-lexing on a closing `}` without its matching `{`.
         if first_tok > 0 && self.tokens[first_tok - 1].kind != TokenKind::OverrideBrace {
@@ -645,76 +657,32 @@ fn tokenize_override_body(
             });
 
             if name_end < tag_end {
-                if special == TagSpecial::None || special == TagSpecial::DrawingP {
-                    out.push(TokenSpan {
-                        start: base + name_end,
-                        end: base + tag_end,
-                        kind: TokenKind::TagValue,
-                        drawing_after: *in_drawing,
-                    });
-                } else {
-                    let arg_slice = &body[name_end..tag_end];
-                    if special == TagSpecial::Transform
-                        && arg_slice.starts_with(b"(")
-                        && arg_slice.ends_with(b")")
-                    {
-                        // Recursively tokenize tags inside `\t([t1,t2,[accel,]]\tag1\tag2...)`.
-                        let inner = &arg_slice[1..arg_slice.len() - 1];
-                        let inner_base = base + name_end + 1;
-                        if let Some(first_bs) = find_byte(inner, b'\\') {
-                            // Emit `(` + timing/accel prefix up to first `\` as TagValue.
-                            out.push(TokenSpan {
-                                start: base + name_end,
-                                end: inner_base + first_bs,
-                                kind: TokenKind::TagValue,
-                                drawing_after: *in_drawing,
-                            });
-                            // `\p` inside `\t(...)` does not toggle top-level drawing mode.
-                            let mut local_drawing = *in_drawing;
-                            tokenize_override_body(
-                                &inner[first_bs..],
-                                inner_base + first_bs,
-                                &mut local_drawing,
-                                false,
-                                out,
-                            );
-                            // Closing `)` as TagValue.
-                            out.push(TokenSpan {
-                                start: base + tag_end - 1,
-                                end: base + tag_end,
-                                kind: TokenKind::TagValue,
-                                drawing_after: *in_drawing,
-                            });
-                        } else {
-                            out.push(TokenSpan {
-                                start: base + name_end,
-                                end: base + tag_end,
-                                kind: TokenKind::TagValue,
-                                drawing_after: *in_drawing,
-                            });
-                        }
-                    } else if special == TagSpecial::Clip
-                        && arg_slice.starts_with(b"(")
-                        && arg_slice.ends_with(b")")
-                        && is_vector_clip_arg(arg_slice)
-                    {
-                        // Emit `(` (plus optional `scale,`) as TagValue, drawing payload as DrawingCommand, `)` as TagValue.
-                        let inner = &arg_slice[1..arg_slice.len() - 1];
-                        let draw_rel = find_byte(inner, b',').map_or(0, |c| c + 1);
+                let arg_slice = &body[name_end..tag_end];
+                if special == TagSpecial::Transform
+                    && arg_slice.starts_with(b"(")
+                    && arg_slice.ends_with(b")")
+                {
+                    // Recursively tokenize tags inside `\t([t1,t2,[accel,]]\tag1\tag2...)`.
+                    let inner = &arg_slice[1..arg_slice.len() - 1];
+                    let inner_base = base + name_end + 1;
+                    if let Some(first_bs) = find_byte(inner, b'\\') {
+                        // Emit `(` + timing/accel prefix up to first `\` as TagValue.
                         out.push(TokenSpan {
                             start: base + name_end,
-                            end: base + name_end + 1 + draw_rel,
+                            end: inner_base + first_bs,
                             kind: TokenKind::TagValue,
                             drawing_after: *in_drawing,
                         });
-                        if 1 + draw_rel < arg_slice.len() - 1 {
-                            out.push(TokenSpan {
-                                start: base + name_end + 1 + draw_rel,
-                                end: base + tag_end - 1,
-                                kind: TokenKind::DrawingCommand,
-                                drawing_after: *in_drawing,
-                            });
-                        }
+                        // `\p` inside `\t(...)` does not toggle top-level drawing mode.
+                        let mut local_drawing = *in_drawing;
+                        tokenize_override_body(
+                            &inner[first_bs..],
+                            inner_base + first_bs,
+                            &mut local_drawing,
+                            false,
+                            out,
+                        );
+                        // Closing `)` as TagValue.
                         out.push(TokenSpan {
                             start: base + tag_end - 1,
                             end: base + tag_end,
@@ -729,6 +697,41 @@ fn tokenize_override_body(
                             drawing_after: *in_drawing,
                         });
                     }
+                } else if special == TagSpecial::Clip
+                    && arg_slice.starts_with(b"(")
+                    && arg_slice.ends_with(b")")
+                    && is_vector_clip_arg(arg_slice)
+                {
+                    // Emit `(` (plus optional `scale,`) as TagValue, drawing payload as DrawingCommand, `)` as TagValue.
+                    let inner = &arg_slice[1..arg_slice.len() - 1];
+                    let draw_rel = find_byte(inner, b',').map_or(0, |c| c + 1);
+                    out.push(TokenSpan {
+                        start: base + name_end,
+                        end: base + name_end + 1 + draw_rel,
+                        kind: TokenKind::TagValue,
+                        drawing_after: *in_drawing,
+                    });
+                    if 1 + draw_rel < arg_slice.len() - 1 {
+                        out.push(TokenSpan {
+                            start: base + name_end + 1 + draw_rel,
+                            end: base + tag_end - 1,
+                            kind: TokenKind::DrawingCommand,
+                            drawing_after: *in_drawing,
+                        });
+                    }
+                    out.push(TokenSpan {
+                        start: base + tag_end - 1,
+                        end: base + tag_end,
+                        kind: TokenKind::TagValue,
+                        drawing_after: *in_drawing,
+                    });
+                } else {
+                    out.push(TokenSpan {
+                        start: base + name_end,
+                        end: base + tag_end,
+                        kind: TokenKind::TagValue,
+                        drawing_after: *in_drawing,
+                    });
                 }
             }
         } else {
@@ -963,18 +966,33 @@ pub fn format_grid_text_into(raw: &str, cfg: &GridDisplayConfig, out: &mut Strin
             let bytes = raw.as_bytes();
             let len = bytes.len();
             let simplify = cfg.mode == TagDisplayMode::Simplify;
-            let mut marker_buf = [0u8; 4];
-            let marker_str: &str = if simplify {
-                cfg.simplify_marker.encode_utf8(&mut marker_buf)
-            } else {
-                ""
-            };
 
             // Fast path: output char count can never exceed `raw.len()` (every char >= 1 byte,
             // and every `{...}` block is >= 2 bytes -> 0 or 1 char). Skip all truncation / ASCII
             // checks completely when `len <= max_chars`.
             if len <= max_chars {
-                let mut pos = 0usize;
+                let Some(first_open) = find_byte(bytes, b'{') else {
+                    out.push_str(raw);
+                    return;
+                };
+                let mut marker_buf = [0u8; 4];
+                let marker_str: &str = if simplify {
+                    cfg.simplify_marker.encode_utf8(&mut marker_buf)
+                } else {
+                    ""
+                };
+                if first_open > 0 {
+                    out.push_str(&raw[..first_open]);
+                }
+                let mut pos = if let Some(rel_close) = find_byte(&bytes[first_open + 1..], b'}') {
+                    if simplify {
+                        out.push_str(marker_str);
+                    }
+                    first_open + rel_close + 2
+                } else {
+                    out.push_str(&raw[first_open..]);
+                    return;
+                };
                 while pos < len {
                     let Some(rel_open) = find_byte(&bytes[pos..], b'{') else {
                         out.push_str(&raw[pos..]);
@@ -998,6 +1016,12 @@ pub fn format_grid_text_into(raw: &str, cfg: &GridDisplayConfig, out: &mut Strin
                 return;
             }
 
+            let mut marker_buf = [0u8; 4];
+            let marker_str: &str = if simplify {
+                cfg.simplify_marker.encode_utf8(&mut marker_buf)
+            } else {
+                ""
+            };
             format_grid_text_truncated(raw, simplify, marker_str, max_chars, cfg.ellipsis, out);
         }
     }
