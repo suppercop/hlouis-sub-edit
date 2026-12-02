@@ -47,6 +47,10 @@ fn is_default_ui_state(u: &UiStatePrefs) -> bool {
         && u.dialogs_json.is_none()
         && u.recent_video_for_sub.is_empty()
         && u.recent_line_filter_for_sub.is_empty()
+        && u.audio_h_zoom.is_none()
+        && !u.audio_link_zoom_volume
+        && u.grid_column_widths.is_none()
+        && u.layout_view_mode.is_empty()
         && u.sort_key.as_bytes() == b"Start"
         && u.export_format.as_bytes() == b"Ass"
         && u.export_fps_mode.as_bytes() == b"CfrToCfr"
@@ -640,7 +644,30 @@ fn save_json_non_default(s: &AppSettings) -> Result<String, SettingsError> {
         if !s.ui_state.recent_line_filter_for_sub.is_empty() {
             out.push_str("\n    ");
         }
-        out.push_str("}\n  }");
+        out.push('}');
+        if let Some(hz) = s.ui_state.audio_h_zoom {
+            out.push_str(",\n    \"audio_h_zoom\": ");
+            push_f32(&mut out, hz);
+        }
+        if s.ui_state.audio_link_zoom_volume {
+            out.push_str(",\n    \"audio_link_zoom_volume\": true");
+        }
+        if let Some(ref widths) = s.ui_state.grid_column_widths {
+            out.push_str(",\n    \"grid_column_widths\": [\n");
+            for (idx, &w) in widths.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(",\n");
+                }
+                out.push_str("      ");
+                push_f32(&mut out, w);
+            }
+            out.push_str("\n    ]");
+        }
+        if !s.ui_state.layout_view_mode.is_empty() {
+            out.push_str(",\n    \"layout_view_mode\": ");
+            push_str_json(&mut out, &s.ui_state.layout_view_mode);
+        }
+        out.push_str("\n  }");
     }
 
     if is_default_wave2_tail(s) {

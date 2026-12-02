@@ -20,7 +20,7 @@ use ass_core::{
     AssError, AssTime, DEFAULT_MAX_HISTORY_BYTES, DEFAULT_MIN_HISTORY_STEPS, EditCommand,
     EventTimeChange, ParseWarning, ScriptFile, UndoHistory, serialize_ass_bytes,
 };
-use autosave::{AutosaveError, write_atomic};
+use autosave::{AutosaveError, write_atomic_fast};
 use std::collections::VecDeque;
 use std::fmt;
 use std::fs;
@@ -269,6 +269,7 @@ struct ActiveAmend {
     field: AmendField,
     orig_time: AssTime,
     cur_time: AssTime,
+    other_time: AssTime,
 }
 
 struct DescEntry {
@@ -671,10 +672,10 @@ impl DocumentController {
         }
         self.undo.break_coalescing();
         let prev_len = self.undo.undo_len();
+        self.undo.execute(&mut self.script, cmd)?;
         if self.saved_undo_depth.is_some_and(|d| d > prev_len) {
             self.saved_undo_depth = None;
         }
-        self.undo.execute(&mut self.script, cmd)?;
         let new_len = self.undo.undo_len();
         if self.desc_cursor < self.descs.len() {
             self.descs.truncate(self.desc_cursor);
@@ -747,6 +748,7 @@ impl DocumentController {
             field: AmendField::Text(index),
             orig_time: AssTime::ZERO,
             cur_time: AssTime::ZERO,
+            other_time: AssTime::ZERO,
         });
         Ok(())
     }
@@ -769,14 +771,39 @@ impl DocumentController {
         };
         let same_target = matches!(self.amend_state, Some(ref a) if a.field == target)
             && self.amend_desc == description;
-        if !same_target {
+        if same_target {
+            if let Some(ref mut a) = self.amend_state {
+                a.cur_time = new_time;
+            }
+            if let Some(ev) = self
+                .script
+                .events_section_mut()
+                .and_then(|s| s.get_event_mut(index))
+            {
+                if is_end {
+                    ev.set_end(new_time);
+                } else {
+                    ev.set_start(new_time);
+                }
+            }
+        } else {
             self.flush_amend()?;
             let ev = self
                 .script
-                .events_section()
-                .and_then(|s| s.get_event(index))
+                .events_section_mut()
+                .and_then(|s| s.get_event_mut(index))
                 .ok_or(DocumentError::InvalidEventIndex(index))?;
-            let orig_time = if is_end { ev.end() } else { ev.start() };
+            let (orig_time, other_time) = if is_end {
+                let orig = ev.end();
+                let other = ev.start();
+                ev.set_end(new_time);
+                (orig, other)
+            } else {
+                let orig = ev.start();
+                let other = ev.end();
+                ev.set_start(new_time);
+                (orig, other)
+            };
             self.amend_desc.clear();
             self.amend_desc.push_str(description);
             self.amend_text_idx = usize::MAX;
@@ -784,20 +811,8 @@ impl DocumentController {
                 field: target,
                 orig_time,
                 cur_time: new_time,
+                other_time,
             });
-        } else if let Some(ref mut a) = self.amend_state {
-            a.cur_time = new_time;
-        }
-        if let Some(ev) = self
-            .script
-            .events_section_mut()
-            .and_then(|s| s.get_event_mut(index))
-        {
-            if is_end {
-                ev.set_end(new_time);
-            } else {
-                ev.set_start(new_time);
-            }
         }
         self.commit_id = self.commit_id.wrapping_add(1);
         self.non_text_revision = self.non_text_revision.wrapping_add(1);
@@ -833,7 +848,6 @@ impl DocumentController {
         }
     }
 
-    #[cold]
     #[inline(never)]
     fn flush_amend_slow(&mut self) -> Result<(), DocumentError> {
         self.amend_text_idx = usize::MAX;
@@ -865,7 +879,9 @@ impl DocumentController {
                     return Err(err.into());
                 }
                 let new_len = self.undo.undo_len();
-                self.descs.truncate(self.desc_cursor);
+                if self.desc_cursor < self.descs.len() {
+                    self.descs.truncate(self.desc_cursor);
+                }
                 self.descs.push_back(DescEntry {
                     desc: UndoDescription::from_str_slice(&self.amend_desc),
                     commit_type: CommitType::TEXT,
@@ -883,30 +899,28 @@ impl DocumentController {
                     self.autosave_dirty = self.dirty;
                     return Ok(());
                 }
-                let Some(ev) = self
-                    .script
-                    .events_section()
-                    .and_then(|s| s.get_event(index))
-                else {
-                    self.amend_state = Some(active);
-                    return Err(DocumentError::InvalidEventIndex(index));
-                };
                 let (before_start, before_end, after_start, after_end) = match active.field {
-                    AmendField::StartTime(_) => {
-                        (active.orig_time, ev.end(), active.cur_time, ev.end())
-                    }
-                    AmendField::EndTime(_) => {
-                        (ev.start(), active.orig_time, ev.start(), active.cur_time)
-                    }
+                    AmendField::StartTime(_) => (
+                        active.orig_time,
+                        active.other_time,
+                        active.cur_time,
+                        active.other_time,
+                    ),
+                    AmendField::EndTime(_) => (
+                        active.other_time,
+                        active.orig_time,
+                        active.other_time,
+                        active.cur_time,
+                    ),
                     AmendField::Text(_) => unreachable!(),
                 };
-                let cmd = EditCommand::ModifyEventTimes(vec![EventTimeChange {
+                let cmd = EditCommand::ModifyEventTime(EventTimeChange {
                     index,
                     before_start,
                     before_end,
                     after_start,
                     after_end,
-                }]);
+                });
                 self.undo.break_coalescing();
                 let prev_len = self.undo.undo_len();
                 let saved_before = self.saved_undo_depth;
@@ -919,7 +933,9 @@ impl DocumentController {
                     return Err(err.into());
                 }
                 let new_len = self.undo.undo_len();
-                self.descs.truncate(self.desc_cursor);
+                if self.desc_cursor < self.descs.len() {
+                    self.descs.truncate(self.desc_cursor);
+                }
                 self.descs.push_back(DescEntry {
                     desc: UndoDescription::from_str_slice(&self.amend_desc),
                     commit_type: CommitType::TIMES,
@@ -1008,16 +1024,14 @@ impl DocumentController {
     pub fn save_as(&mut self, dest: &Path) -> Result<(), DocumentError> {
         self.flush_amend()?;
         let bytes = serialize_ass_bytes(&self.script);
-        write_atomic(dest, &bytes)?;
+        let meta = write_atomic_fast(dest, &bytes)?;
         self.path = Some(dest.to_path_buf());
         "UTF-8".clone_into(&mut self.encoding);
         self.has_bom = self.script.has_bom;
         self.saved_undo_depth = Some(self.undo.undo_len());
         self.dirty = false;
         self.autosave_dirty = false;
-        if let Ok(stamp) = DiskStamp::from_path(dest) {
-            self.last_disk_stamp = Some(stamp);
-        }
+        self.last_disk_stamp = Some(DiskStamp::from_metadata(&meta));
         Ok(())
     }
 
@@ -1267,5 +1281,66 @@ mod tests {
         .expect("del");
         assert_eq!(doc.active_line(), Some(0));
         assert_eq!(doc.selection(), &[0]);
+    }
+
+    #[test]
+    fn amend_time_start_end_merge_noop_and_undo_redo() {
+        let mut script = ScriptFile::new_default();
+        script
+            .ensure_events_section_mut()
+            .push_event(AssEvent::dialogue(
+                AssTime::from_cs(100),
+                AssTime::from_cs(300),
+                "Timed",
+            ));
+        let mut doc = DocumentController::new(script);
+
+        // Out-of-range index returns InvalidEventIndex.
+        assert!(matches!(
+            doc.amend_time(5, false, "timing", AssTime::from_cs(120)),
+            Err(DocumentError::InvalidEventIndex(5))
+        ));
+
+        // Consecutive start-time amends merge into one undo step and preserve end time.
+        doc.amend_time(0, false, "timing", AssTime::from_cs(120))
+            .expect("start 1");
+        doc.amend_time(0, false, "timing", AssTime::from_cs(150))
+            .expect("start 2");
+        doc.flush_amend().expect("flush start");
+        assert_eq!(doc.undo_len(), 1);
+        let ev = doc.script().events().next().expect("ev");
+        assert_eq!(ev.start(), AssTime::from_cs(150));
+        assert_eq!(ev.end(), AssTime::from_cs(300));
+
+        // Switching to end-time amend flushes cleanly and preserves start time.
+        doc.amend_time(0, true, "timing", AssTime::from_cs(350))
+            .expect("end 1");
+        doc.flush_amend().expect("flush end");
+        assert_eq!(doc.undo_len(), 2);
+        let ev = doc.script().events().next().expect("ev");
+        assert_eq!(ev.start(), AssTime::from_cs(150));
+        assert_eq!(ev.end(), AssTime::from_cs(350));
+
+        // Undo/redo roundtrip restores both start and end accurately.
+        doc.undo().expect("undo end");
+        let ev = doc.script().events().next().expect("ev");
+        assert_eq!(ev.start(), AssTime::from_cs(150));
+        assert_eq!(ev.end(), AssTime::from_cs(300));
+        doc.undo().expect("undo start");
+        let ev = doc.script().events().next().expect("ev");
+        assert_eq!(ev.start(), AssTime::from_cs(100));
+        assert_eq!(ev.end(), AssTime::from_cs(300));
+        doc.redo().expect("redo start");
+        let ev = doc.script().events().next().expect("ev");
+        assert_eq!(ev.start(), AssTime::from_cs(150));
+        assert_eq!(ev.end(), AssTime::from_cs(300));
+
+        // Amending back to original time and flushing creates no extra undo step.
+        doc.amend_time(0, false, "timing", AssTime::from_cs(180))
+            .expect("noop 1");
+        doc.amend_time(0, false, "timing", AssTime::from_cs(150))
+            .expect("noop 2");
+        doc.flush_amend().expect("flush noop");
+        assert_eq!(doc.undo_len(), 1);
     }
 }

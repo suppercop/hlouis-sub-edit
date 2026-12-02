@@ -853,9 +853,9 @@ pub fn upsert_tag_replacing_into(
 ) {
     out.clear();
     // Preserve any leading Aegisub `{=<id>}` extradata/fold prefix untouched before editing tags.
-    let (_, after_extradata) = ass_core::extradata::parse_event_extradata_prefix(src);
-    let prefix_len = src.len() - after_extradata.len();
+    let prefix_len = ass_core::extradata::event_extradata_prefix_len(src);
     let extradata_prefix = &src[..prefix_len];
+    let after_extradata = &src[prefix_len..];
     if let Some(rest) = after_extradata.strip_prefix('{')
         && let Some(close) = rest.find('}')
     {
@@ -924,7 +924,8 @@ fn round2(v: f64) -> f64 {
 }
 
 fn leading_block_body(text: &str) -> Option<&str> {
-    let (_, after_extradata) = ass_core::extradata::parse_event_extradata_prefix(text);
+    let prefix_len = ass_core::extradata::event_extradata_prefix_len(text);
+    let after_extradata = &text[prefix_len..];
     let rest = after_extradata.strip_prefix('{')?;
     let close = rest.find('}')?;
     Some(&rest[..close])
@@ -1204,6 +1205,8 @@ fn parse_transform_block(body: &str, start: usize, end: usize) -> Option<Transfo
             parens += 1;
         } else if b == b')' && parens > 0 {
             parens -= 1;
+        } else if parens == 0 && b == b'\\' {
+            break;
         } else if parens == 0 && b == b',' && comma_count < 3 {
             commas[comma_count] = idx;
             comma_count += 1;

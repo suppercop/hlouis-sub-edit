@@ -54,7 +54,7 @@ pub struct TransportState {
     snippet_header_prefix: String,
     snippet_cache_rev: Option<u64>,
     requested_frame: Option<u32>,
-    last_active_line: Option<usize>,
+    pub(crate) last_active_line: Option<usize>,
     was_playing: bool,
     audio_running: bool,
     last_activity_ns: Option<u64>,
@@ -115,6 +115,7 @@ impl EditorApp {
     pub fn notify_error(&mut self, msg: impl Into<String>) {
         let msg = msg.into();
         self.shell.status_message.clone_from(&msg);
+        self.shell.pending_error = Some(msg.clone());
         self.shell.dialogs.log_lines.push(format!("ERROR {msg}"));
         if self.shell.dialogs.log_lines.len() > 2_000 {
             self.shell.dialogs.log_lines.drain(..1_000);
@@ -171,7 +172,7 @@ impl EditorApp {
                     self.audio = Some(audio);
                     self.audio_path = Some(path.to_path_buf());
                     self.vad_cache.clear();
-                    self.shell.detach_audio();
+                    self.detach_audio_preserving_view_prefs();
                 }
                 Some(Err(e)) => self.notify_error(format!("Audio: {e}")),
                 None => {}
@@ -188,7 +189,7 @@ impl EditorApp {
             self.audio = Some(audio);
             self.audio_path = Some(path.to_path_buf());
             self.vad_cache.clear();
-            self.shell.detach_audio();
+            self.detach_audio_preserving_view_prefs();
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                 self.notify_status(format!("Decoding audio {name} ..."));
             }
@@ -1056,7 +1057,7 @@ impl EditorApp {
                 self.audio = None;
                 self.audio_path = None;
                 self.vad_cache.clear();
-                self.shell.detach_audio();
+                self.detach_audio_preserving_view_prefs();
             }
             "audio/play/selection" => {
                 self.handle_audio_action(AudioPanelAction::Play(PlayRangeKind::Selection), clock);

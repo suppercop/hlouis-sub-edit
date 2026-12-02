@@ -155,7 +155,7 @@ fn patch_videosource(src_path: &Path, out_dir: &Path) -> PathBuf {
     patch_once(
         &mut text,
         "#include \"version.h\"",
-        "#include \"version.h\"\n\nextern \"C\" {\nuint64_t bs_rust_hash_video_planes(const uint8_t *const *planes, const int *strides, const int *sample_sizes, int num_planes, int width, int height, int chroma_w, int chroma_h);\n}\n\nnamespace bs_shim_hooks {\nvoid OnFrameIndexed(int64_t pts, bool keyframe, const AVFrame *frame) noexcept;\nbool ShouldAbortOnCacheMiss() noexcept;\nAVBufferRef *D3D11Device() noexcept;\nbool ConsumeDecoderReset() noexcept;\nbool IsSequentialDisplayFrame(int64_t frame) noexcept;\nuint64_t HashD3D11Readback(const AVFrame *frame);\n}",
+        "#include \"version.h\"\n\nextern \"C\" {\nuint64_t bs_rust_hash_video_planes(const uint8_t *const *planes, const int *strides, const int *sample_sizes, int num_planes, int width, int height, int chroma_w, int chroma_h);\n}\n\nnamespace bs_shim_hooks {\nvoid OnFrameIndexed(int64_t pts, bool keyframe, const AVFrame *frame) noexcept;\nbool ShouldAbortOnCacheMiss() noexcept;\nAVBufferRef *D3D11Device() noexcept;\nbool ConsumeDecoderReset() noexcept;\nbool IsSequentialDisplayFrame(int64_t frame) noexcept;\nbool ShouldSkipD3D11Readback(int64_t frame_pts) noexcept;\nint TransferD3D11Frame(AVFrame *dst, const AVFrame *hw_frame) noexcept;\nuint64_t HashD3D11Readback(const AVFrame *frame);\n}",
         "videosource hooks decl",
     );
     patch_once(
@@ -196,6 +196,8 @@ fn patch_videosource(src_path: &Path, out_dir: &Path) -> PathBuf {
     out
 }
 
+// One ordered list of textual patches to upstream BestSource; splitting it would scatter the patch order.
+#[allow(clippy::too_many_lines)]
 fn patch_d3d11(text: &mut String) {
     patch_once(
         text,
@@ -212,7 +214,7 @@ fn patch_d3d11(text: &mut String) {
     patch_once(
         text,
         "                    if (LastGpuHashValid) {",
-        "                    if (bs_shim_hooks::D3D11Device()) {\n                        if (HWFrame->format != AV_PIX_FMT_D3D11 ||\n                            av_hwframe_transfer_data(DecodeFrame, HWFrame, 0) < 0 ||\n                            av_frame_copy_props(DecodeFrame, HWFrame) < 0 ||\n                            av_frame_apply_cropping(DecodeFrame, AV_FRAME_CROP_UNALIGNED) < 0 ||\n                            (DecodeFrame->format != AV_PIX_FMT_NV12 && DecodeFrame->format != AV_PIX_FMT_P010LE) ||\n                            (DecodeFrame->width & 1) || (DecodeFrame->height & 1))\n                            throw BestSourceHWDecoderException(\"D3D11VA frame readback failed\");\n                    } else if (LastGpuHashValid) {",
+        "                    if (bs_shim_hooks::D3D11Device()) {\n                        if (HWFrame->format != AV_PIX_FMT_D3D11)\n                            throw BestSourceHWDecoderException(\"D3D11VA frame readback failed\");\n                        if (bs_shim_hooks::ShouldSkipD3D11Readback(HWFrame->pts)) {\n                            av_frame_unref(DecodeFrame);\n                            DecodeFrame->format = AV_PIX_FMT_NV12;\n                            DecodeFrame->width = HWFrame->width;\n                            DecodeFrame->height = HWFrame->height;\n                            if (av_frame_copy_props(DecodeFrame, HWFrame) < 0)\n                                throw BestSourceHWDecoderException(\"D3D11VA anchor metadata copy failed\");\n                        } else if (bs_shim_hooks::TransferD3D11Frame(DecodeFrame, HWFrame) < 0 ||\n                            av_frame_copy_props(DecodeFrame, HWFrame) < 0 ||\n                            av_frame_apply_cropping(DecodeFrame, AV_FRAME_CROP_UNALIGNED) < 0 ||\n                            (DecodeFrame->format != AV_PIX_FMT_NV12 && DecodeFrame->format != AV_PIX_FMT_P010LE) ||\n                            (DecodeFrame->width & 1) || (DecodeFrame->height & 1)) {\n                            throw BestSourceHWDecoderException(\"D3D11VA frame readback failed\");\n                        }\n                    } else if (LastGpuHashValid) {",
         "D3D11VA semiplanar readback",
     );
     patch_once(
@@ -264,6 +266,11 @@ fn patch_d3d11(text: &mut String) {
         r#"    if (!F) {
         F.reset(Linear ? GetFrameLinearInternal(N) : GetFrameInternal(N));
     } else if (bs_shim_hooks::D3D11Device() && !bs_shim_hooks::IsSequentialDisplayFrame(N) &&
+               !(TrackIndex.Frames[N].PTS != AV_NOPTS_VALUE &&
+                 F->GetAVFrame()->pts == TrackIndex.Frames[N].PTS &&
+                 (N == 0 || TrackIndex.Frames[N - 1].PTS < TrackIndex.Frames[N].PTS) &&
+                 (N + 1 == static_cast<int64_t>(TrackIndex.Frames.size()) ||
+                  TrackIndex.Frames[N].PTS < TrackIndex.Frames[N + 1].PTS)) &&
                TrackIndex.Frames[N].Hash != HashDecodedFrame(nullptr, F->GetAVFrame())) {
         throw BestSourceHWDecoderException("D3D11VA cached frame does not match the software index");
     }"#,
@@ -286,7 +293,15 @@ fn patch_d3d11(text: &mut String) {
     patch_once(
         text,
         "            if (!Frame || TrackIndex.Frames[FrameNumber].Hash != HashDecodedFrame(Decoder.get(), Frame)) {",
-        r"            if (!Frame || (!(SequentialDisplay && Frame->pts == TrackIndex.Frames[FrameNumber].PTS) &&
+        r"            const bool MissingTargetPixels = bs_shim_hooks::D3D11Device() && Frame && FrameNumber == N && !Frame->data[0];
+            const bool UniqueIndexedPts = bs_shim_hooks::D3D11Device() && Frame && !MissingTargetPixels &&
+                FrameNumber >= 0 && FrameNumber < static_cast<int64_t>(TrackIndex.Frames.size()) &&
+                TrackIndex.Frames[FrameNumber].PTS != AV_NOPTS_VALUE &&
+                Frame->pts == TrackIndex.Frames[FrameNumber].PTS &&
+                (FrameNumber == 0 || TrackIndex.Frames[FrameNumber - 1].PTS < Frame->pts) &&
+                (FrameNumber + 1 == static_cast<int64_t>(TrackIndex.Frames.size()) ||
+                 Frame->pts < TrackIndex.Frames[FrameNumber + 1].PTS);
+            if (!Frame || MissingTargetPixels || (!((SequentialDisplay && Frame->pts == TrackIndex.Frames[FrameNumber].PTS) || UniqueIndexedPts) &&
                            TrackIndex.Frames[FrameNumber].Hash != HashDecodedFrame(Decoder.get(), Frame))) {",
         "D3D11VA skip the hash on timestamp-matched sequential playback",
     );

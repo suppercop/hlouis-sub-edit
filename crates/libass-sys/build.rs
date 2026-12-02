@@ -18,6 +18,11 @@ fn main() {
 
     let lib_dir = native_dir.join("lib");
     let lib_file = lib_dir.join("ass.lib");
+    assert!(
+        !cfg!(windows) || lib_file.exists(),
+        "missing native library {} — run `pwsh -File scripts/fetch-native.ps1` first",
+        lib_file.display()
+    );
     println!("cargo:rerun-if-changed={}", lib_file.display());
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
     println!("cargo:rustc-link-lib=dylib=ass");

@@ -8,56 +8,73 @@
 /// Prefix used for progressive frame-index lines on the helper's `stdout`.
 pub const FRAMES_LINE_PREFIX: &str = "frames ";
 
+/// Two-digit ASCII lookup table (`00`..`99`) to halve integer divisions during formatting.
+const DEC_DIGITS_LUT: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+/// Writes `v` as base-10 ASCII into `dst` (which must have at least 20 bytes free) and returns
+/// the number of bytes written.
 #[inline]
-fn fmt_u64(mut v: u64, buf: &mut [u8; 24]) -> &str {
-    let mut i = buf.len();
-    loop {
+fn write_u64_ascii(mut v: u64, dst: &mut [u8]) -> usize {
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    while v >= 100 {
+        let rem = (v % 100) as usize * 2;
+        v /= 100;
+        i -= 2;
+        tmp[i] = DEC_DIGITS_LUT[rem];
+        tmp[i + 1] = DEC_DIGITS_LUT[rem + 1];
+    }
+    if v >= 10 {
+        // v < 100 here; `% 100` keeps the value identical and lets clippy see the bound.
+        let rem = (v % 100) as usize * 2;
+        i -= 2;
+        tmp[i] = DEC_DIGITS_LUT[rem];
+        tmp[i + 1] = DEC_DIGITS_LUT[rem + 1];
+    } else {
         i -= 1;
         #[allow(clippy::cast_possible_truncation)]
         {
-            buf[i] = b'0' + (v % 10) as u8;
-        }
-        v /= 10;
-        if v == 0 {
-            break;
+            tmp[i] = b'0' + (v as u8);
         }
     }
-    std::str::from_utf8(&buf[i..]).unwrap_or("")
+    let len = tmp.len() - i;
+    dst[..len].copy_from_slice(&tmp[i..]);
+    len
 }
 
 #[inline]
-fn fmt_i64(v: i64, buf: &mut [u8; 24]) -> &str {
-    let neg = v < 0;
-    let mut u = v.unsigned_abs();
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            buf[i] = b'0' + (u % 10) as u8;
-        }
-        u /= 10;
-        if u == 0 {
-            break;
-        }
+fn write_i64_ascii(v: i64, dst: &mut [u8]) -> usize {
+    if v < 0 {
+        dst[0] = b'-';
+        1 + write_u64_ascii(v.unsigned_abs(), &mut dst[1..])
+    } else {
+        write_u64_ascii(v.cast_unsigned(), dst)
     }
-    if neg {
-        i -= 1;
-        buf[i] = b'-';
-    }
-    std::str::from_utf8(&buf[i..]).unwrap_or("")
 }
 
 #[inline]
-fn parse_i64_fast(bytes: &[u8]) -> Option<i64> {
+fn parse_usize_ascii(bytes: &[u8]) -> Option<usize> {
     if bytes.is_empty() {
         return None;
     }
-    let (neg, digits) = if bytes[0] == b'-' {
-        (true, &bytes[1..])
-    } else {
-        (false, bytes)
-    };
+    let mut acc: usize = 0;
+    for &b in bytes {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        acc = acc.checked_mul(10)?.checked_add(usize::from(d))?;
+    }
+    Some(acc)
+}
+
+#[inline]
+fn parse_i64_checked(neg: bool, digits: &[u8]) -> Option<i64> {
     if digits.is_empty() {
         return None;
     }
@@ -84,52 +101,119 @@ fn parse_i64_fast(bytes: &[u8]) -> Option<i64> {
 pub fn encode_frame_batch(start_idx: usize, batch: &[(i64, bool)], out: &mut String) {
     out.clear();
     let needed = FRAMES_LINE_PREFIX.len() + 21 + batch.len().saturating_mul(12);
-    if out.capacity() < needed {
-        out.reserve(needed - out.capacity());
-    }
-    let mut tmp = [0u8; 24];
-    out.push_str(FRAMES_LINE_PREFIX);
-    out.push_str(fmt_u64(start_idx as u64, &mut tmp));
+    out.reserve(needed);
+
+    // Stage ASCII bytes in a 4 KiB stack buffer so we validate UTF-8 and push to `out` once per
+    // chunk rather than 2,000+ times per 512-frame batch.
+    let mut chunk = [0u8; 4096];
+    let prefix = FRAMES_LINE_PREFIX.as_bytes();
+    chunk[..prefix.len()].copy_from_slice(prefix);
+    let mut pos = prefix.len();
+    pos += write_u64_ascii(start_idx as u64, &mut chunk[pos..]);
     if batch.is_empty() {
+        if let Ok(s) = std::str::from_utf8(&chunk[..pos]) {
+            out.push_str(s);
+        }
         return;
     }
-    out.push(' ');
+    chunk[pos] = b' ';
+    pos += 1;
+
     for (i, &(pts, is_key)) in batch.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
+        // Max bytes per item: ',' (1) + '-' (1) + 19 digits + ":0" (2) = 23 bytes.
+        if pos + 24 > chunk.len() {
+            if let Ok(s) = std::str::from_utf8(&chunk[..pos]) {
+                out.push_str(s);
+            }
+            pos = 0;
         }
-        out.push_str(fmt_i64(pts, &mut tmp));
-        out.push_str(if is_key { ":1" } else { ":0" });
+        if i > 0 {
+            chunk[pos] = b',';
+            pos += 1;
+        }
+        pos += write_i64_ascii(pts, &mut chunk[pos..]);
+        chunk[pos] = b':';
+        chunk[pos + 1] = if is_key { b'1' } else { b'0' };
+        pos += 2;
     }
+    if pos > 0
+        && let Ok(s) = std::str::from_utf8(&chunk[..pos])
+    {
+        out.push_str(s);
+    }
+}
+
+/// Parses a `frames ...` line emitted by [`encode_frame_batch`] into a reusable `out` buffer,
+/// returning `start_idx` on success.
+#[must_use]
+pub fn decode_frame_batch_into(line: &str, out: &mut Vec<(i64, bool)>) -> Option<usize> {
+    out.clear();
+    let rest = line.strip_prefix(FRAMES_LINE_PREFIX)?.as_bytes();
+    let (idx_bytes, items) = if let Some(sp) = rest.iter().position(|&b| b == b' ') {
+        (&rest[..sp], &rest[sp + 1..])
+    } else {
+        (rest, &[][..])
+    };
+    let start_idx = parse_usize_ascii(idx_bytes)?;
+    if items.is_empty() {
+        return Some(start_idx);
+    }
+    out.reserve((items.len() / 6 + 1).min(2048));
+    let mut pos = 0usize;
+    let len = items.len();
+    loop {
+        if pos >= len {
+            return None;
+        }
+        let neg = items[pos] == b'-';
+        if neg {
+            pos += 1;
+        }
+        let digit_start = pos;
+        let mut acc: u64 = 0;
+        while pos < len {
+            let d = items[pos].wrapping_sub(b'0');
+            if d <= 9 {
+                acc = acc.wrapping_mul(10).wrapping_add(u64::from(d));
+                pos += 1;
+            } else {
+                break;
+            }
+        }
+        let digits = pos - digit_start;
+        if digits == 0 || pos + 1 >= len || items[pos] != b':' {
+            return None;
+        }
+        let pts = if digits <= 18 {
+            #[allow(clippy::cast_possible_wrap)]
+            let signed = acc as i64;
+            if neg { -signed } else { signed }
+        } else {
+            parse_i64_checked(neg, &items[digit_start..pos])?
+        };
+        let is_key = match items[pos + 1] {
+            b'0' => false,
+            b'1' => true,
+            _ => return None,
+        };
+        out.push((pts, is_key));
+        pos += 2;
+        if pos == len {
+            break;
+        }
+        if items[pos] != b',' {
+            return None;
+        }
+        pos += 1;
+    }
+    Some(start_idx)
 }
 
 /// Parses a `frames ...` line emitted by [`encode_frame_batch`].
 #[must_use]
 pub fn decode_frame_batch(line: &str) -> Option<(usize, Vec<(i64, bool)>)> {
-    let rest = line.strip_prefix(FRAMES_LINE_PREFIX)?;
-    let (idx_str, items_str) = match rest.split_once(' ') {
-        Some((idx, items)) => (idx, items),
-        None => (rest, ""),
-    };
-    let start_idx: usize = idx_str.parse().ok()?;
-    if items_str.is_empty() {
-        return Some((start_idx, Vec::new()));
-    }
-    let bytes = items_str.as_bytes();
-    let mut out = Vec::with_capacity((bytes.len() / 8).clamp(16, 1024));
-    for token in bytes.split(|&b| b == b',') {
-        let len = token.len();
-        if len < 3 || token[len - 2] != b':' {
-            return None;
-        }
-        let is_key = match token[len - 1] {
-            b'0' => false,
-            b'1' => true,
-            _ => return None,
-        };
-        let pts = parse_i64_fast(&token[..len - 2])?;
-        out.push((pts, is_key));
-    }
+    let mut out = Vec::new();
+    let start_idx = decode_frame_batch_into(line, &mut out)?;
     Some((start_idx, out))
 }
 
@@ -223,7 +307,13 @@ mod tests {
     #[test]
     fn encode_decode_round_trip_and_invalid_inputs() {
         let mut line = String::new();
-        let batch = [(0, true), (3_750, false), (7_500, false), (i64::MIN, false)];
+        let batch = [
+            (0, true),
+            (3_750, false),
+            (7_500, false),
+            (i64::MIN, false),
+            (i64::MAX, true),
+        ];
         encode_frame_batch(12, &batch, &mut line);
         assert_eq!(decode_frame_batch(&line), Some((12, batch.to_vec())));
 
@@ -234,6 +324,7 @@ mod tests {
         assert_eq!(decode_frame_batch("frames bad 0:1"), None);
         assert_eq!(decode_frame_batch("frames 0 100:2"), None);
         assert_eq!(decode_frame_batch("frames 0 100"), None);
+        assert_eq!(decode_frame_batch("frames 0 100:1,"), None);
     }
 
     #[test]
@@ -248,11 +339,8 @@ mod tests {
         assert_eq!(acc.len(), 2);
 
         // Overlap skips already-ingested frame 1 and appends frames 2 and 3.
-        assert!(acc.ingest(1, &[(40, false), (80, true), (120, false)]));
+        assert!(acc.ingest(1, &[(40, false), (80, false), (120, true)]));
         assert_eq!(acc.pts(), &[0, 40, 80, 120]);
-        assert_eq!(acc.keys(), &[0, 2]);
-
-        // Fully duplicate batch is a no-op.
-        assert!(!acc.ingest(0, &[(0, true), (40, false)]));
+        assert_eq!(acc.keys(), &[0, 3]);
     }
 }

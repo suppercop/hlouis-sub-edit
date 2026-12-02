@@ -477,6 +477,47 @@ pub struct UiStatePrefs {
     pub recent_video_for_sub: std::collections::BTreeMap<String, String>,
     /// Map of subtitle file path -> last grid line filter (`"all"` / `"dialogue"` / `"karaoke"`).
     pub recent_line_filter_for_sub: std::collections::BTreeMap<String, String>,
+    /// Persisted audio horizontal zoom slider value (`0.25..=8.0`); `None` migrates from `audio_h_zoom_ms_per_px`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_h_zoom: Option<f32>,
+    /// Persisted audio link vertical-zoom-to-volume toggle.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub audio_link_zoom_volume: bool,
+    /// Persisted subtitle grid column widths (`12` columns); `None` uses default widths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_column_widths: Option<[f32; 12]>,
+    /// Persisted layout view mode (`"Full"`, `"VideoAndSubs"`, `"AudioAndSubs"`, `"SubsOnly"`, or `""` for default `"Full"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub layout_view_mode: String,
+}
+
+impl UiStatePrefs {
+    /// Clamps the persisted audio zoom, grid column widths and layout view mode to valid values.
+    fn clamp_view_prefs(&mut self) {
+        if let Some(hz) = self.audio_h_zoom {
+            self.audio_h_zoom = if hz.is_finite() {
+                Some(hz.clamp(0.25, 8.0))
+            } else {
+                None
+            };
+        }
+        if let Some(ref mut widths) = self.grid_column_widths {
+            for w in widths.iter_mut() {
+                // Same rule as `validate_and_clamp`'s `clamp_f32`: non-finite -> fallback.
+                *w = if w.is_finite() {
+                    w.clamp(18.0, 2000.0)
+                } else {
+                    80.0
+                };
+            }
+        }
+        if !matches!(
+            self.layout_view_mode.as_str(),
+            "" | "Full" | "VideoAndSubs" | "AudioAndSubs" | "SubsOnly"
+        ) {
+            self.layout_view_mode.clear();
+        }
+    }
 }
 
 impl Default for UiStatePrefs {
@@ -513,6 +554,10 @@ impl Default for UiStatePrefs {
             export_strip_comments: false,
             recent_video_for_sub: std::collections::BTreeMap::new(),
             recent_line_filter_for_sub: std::collections::BTreeMap::new(),
+            audio_h_zoom: None,
+            audio_link_zoom_volume: false,
+            grid_column_widths: None,
+            layout_view_mode: String::new(),
         }
     }
 }
@@ -1085,6 +1130,7 @@ impl AppSettings {
             }
         }
         self.ui_state.video_zoom_tenths = self.ui_state.video_zoom_tenths.clamp(250, 4000);
+        self.ui_state.clamp_view_prefs();
 
         // Wave 2 — Playback speed & Audio Equalizer validation/clamping.
         self.playback_speed = snap_playback_speed(self.playback_speed);
@@ -1320,6 +1366,27 @@ mod tests {
         s.audio.snap_distance_px = 500;
         s.validate_and_clamp();
         assert_eq!(s.audio.snap_distance_px, 64);
+    }
+
+    #[test]
+    fn ui_state_view_prefs_save_restart_restore() {
+        let mut s = AppSettings::default();
+        s.ui_state.audio_h_zoom = Some(2.5);
+        s.ui_state.audio_link_zoom_volume = true;
+        s.ui_state.grid_column_widths = Some([40.0; 12]);
+        s.ui_state.layout_view_mode = "AudioAndSubs".to_owned();
+        let json = s.save_json().expect("save");
+        assert_eq!(json, serde_json::to_string_pretty(&s).expect("serde"));
+        let back = AppSettings::load_json(&json).expect("load");
+        assert_eq!(back.ui_state.audio_h_zoom, Some(2.5));
+        assert!(back.ui_state.audio_link_zoom_volume);
+        assert_eq!(back.ui_state.grid_column_widths, Some([40.0; 12]));
+        assert_eq!(back.ui_state.layout_view_mode, "AudioAndSubs");
+        // Defaults stay off the wire and come back as defaults.
+        let def = AppSettings::load_json(&AppSettings::default().save_json().expect("save"))
+            .expect("load default");
+        assert_eq!(def.ui_state.audio_h_zoom, None);
+        assert_eq!(def.ui_state.layout_view_mode, "");
     }
 
     #[test]

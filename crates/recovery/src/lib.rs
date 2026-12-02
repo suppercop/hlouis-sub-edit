@@ -398,10 +398,7 @@ fn is_event_line(line: &[u8]) -> bool {
 /// Uses zero-allocation SIMD UTF-8 validation on the common UTF-8 path and falls back to
 /// [`ass_core::decode_bytes`] for UTF-16 / legacy encodings and corruption detection.
 fn validate_and_count_ass_events(bytes: &[u8]) -> Result<usize, &'static str> {
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        return Ok(count_ass_events_str(text));
-    }
-    let (decoded, enc) = ass_core::decode_bytes(bytes);
+    let (decoded, enc) = ass_core::decode_bytes_cow(bytes);
     if enc.had_errors {
         return Err("encoding contained invalid byte sequences");
     }

@@ -300,13 +300,19 @@ fn write_style_line(out: &mut String, style: &AssStyle, cols: &[StyleCol]) {
             out.push(',');
         }
         match col {
-            StyleCol::Name => write_sanitized_csv_field(out, &style.name),
-            StyleCol::Fontname => write_sanitized_csv_field(out, &style.fontname),
+            StyleCol::Name => write_sanitized_csv_field(out, style.name.as_str()),
+            StyleCol::Fontname => write_sanitized_csv_field(out, style.fontname.as_str()),
             StyleCol::Fontsize => write_ass_number(out, style.fontsize),
-            StyleCol::PrimaryColour => write_sanitized_csv_field(out, &style.primary_colour),
-            StyleCol::SecondaryColour => write_sanitized_csv_field(out, &style.secondary_colour),
-            StyleCol::OutlineColour => write_sanitized_csv_field(out, &style.outline_colour),
-            StyleCol::BackColour => write_sanitized_csv_field(out, &style.back_colour),
+            StyleCol::PrimaryColour => {
+                write_sanitized_csv_field(out, style.primary_colour.as_str());
+            }
+            StyleCol::SecondaryColour => {
+                write_sanitized_csv_field(out, style.secondary_colour.as_str());
+            }
+            StyleCol::OutlineColour => {
+                write_sanitized_csv_field(out, style.outline_colour.as_str());
+            }
+            StyleCol::BackColour => write_sanitized_csv_field(out, style.back_colour.as_str()),
             StyleCol::Bold => write_i32_ascii(out, style.bold),
             StyleCol::Italic => write_i32_ascii(out, style.italic),
             StyleCol::Underline => write_i32_ascii(out, style.underline),
@@ -388,6 +394,116 @@ fn map_event_format(format: &[String]) -> Vec<EventCol> {
         .collect()
 }
 
+fn write_standard_events_fast(
+    out: &mut String,
+    entries: &[EventEntry],
+    default_nl: &str,
+    is_crlf: bool,
+) {
+    let mut last_clean_style = "";
+    let mut last_clean_name = "";
+    // Reusable prefix template for `\r\nDialogue: 0,H:MM:SS.cc,H:MM:SS.cc,<style>,<name>,0,0,0,,`.
+    // Avoids zeroing a 96-byte buffer and re-copying unchanged style/name across consecutive lines.
+    let mut fast_buf = [0u8; 96];
+    let nl_len = if is_crlf {
+        fast_buf[0] = b'\r';
+        fast_buf[1] = b'\n';
+        2
+    } else {
+        fast_buf[0] = b'\n';
+        1
+    };
+    let start_off = nl_len + 12;
+    let end_off = start_off + 11;
+    let tail_off = end_off + 11;
+    fast_buf[nl_len..start_off].copy_from_slice(b"Dialogue: 0,");
+    fast_buf[start_off + 10] = b',';
+    fast_buf[end_off + 10] = b',';
+    let mut cached_style_len = usize::MAX;
+    let mut cached_name_len = usize::MAX;
+    let mut cached_pos = 0usize;
+
+    for entry in entries {
+        match entry {
+            EventEntry::Event(ev) => {
+                if let Some(raw) = &ev.raw_line {
+                    out.push_str(default_nl);
+                    out.push_str(raw);
+                } else if ev.kind == EventKind::Dialogue
+                    && ev.layer == 0
+                    && ev.start.as_cs() < 3_600_000
+                    && ev.end.as_cs() < 3_600_000
+                    && (ev.clean_flags & CLEAN_CSV_FIELDS) != 0
+                    && ev.margin_l == 0
+                    && ev.margin_r == 0
+                    && ev.margin_v == 0
+                    && ev.effect.is_empty()
+                    && let (
+                        crate::model::SmallStr::Inline {
+                            len: raw_style_len,
+                            buf: style_buf,
+                        },
+                        crate::model::SmallStr::Inline {
+                            len: raw_name_len,
+                            buf: name_buf,
+                        },
+                    ) = (&ev.style, &ev.name)
+                {
+                    let style_len = usize::from(*raw_style_len);
+                    let name_len = usize::from(*raw_name_len);
+                    let _ = ev
+                        .start
+                        .write_ass_10_bytes(&mut fast_buf[start_off..start_off + 10]);
+                    let _ = ev
+                        .end
+                        .write_ass_10_bytes(&mut fast_buf[end_off..end_off + 10]);
+                    if style_len != cached_style_len
+                        || name_len != cached_name_len
+                        || fast_buf[tail_off..tail_off + style_len] != style_buf[..style_len]
+                        || fast_buf[tail_off + style_len + 1..tail_off + style_len + 1 + name_len]
+                            != name_buf[..name_len]
+                    {
+                        let mut p = tail_off;
+                        fast_buf[p..p + style_len].copy_from_slice(&style_buf[..style_len]);
+                        p += style_len;
+                        fast_buf[p] = b',';
+                        p += 1;
+                        fast_buf[p..p + name_len].copy_from_slice(&name_buf[..name_len]);
+                        p += name_len;
+                        fast_buf[p..p + 8].copy_from_slice(b",0,0,0,,");
+                        cached_style_len = style_len;
+                        cached_name_len = name_len;
+                        cached_pos = p + 8;
+                    }
+                    if let Ok(full_prefix) = std::str::from_utf8(&fast_buf[..cached_pos]) {
+                        out.push_str(full_prefix);
+                    }
+                    if (ev.clean_flags & CLEAN_TEXT_NO_CRLF) != 0 {
+                        out.push_str(&ev.text);
+                    } else {
+                        write_sanitized_event_text(out, &ev.text);
+                    }
+                } else {
+                    write_standard_event_with_nl(
+                        out,
+                        ev,
+                        is_crlf,
+                        &mut last_clean_style,
+                        &mut last_clean_name,
+                    );
+                }
+            }
+            EventEntry::Comment(line) | EventEntry::Raw(line) => {
+                out.push_str(default_nl);
+                out.push_str(line);
+            }
+            EventEntry::Blank => {
+                out.push_str(default_nl);
+            }
+        }
+    }
+}
+
 fn write_events_section(out: &mut String, sec: &EventsSection, nl: &mut NewlineWriter<'_>) {
     nl.start_line(out);
     out.push_str(&sec.header);
@@ -433,33 +549,26 @@ fn write_events_section(out: &mut String, sec: &EventsSection, nl: &mut NewlineW
     if nl.per_line.is_none() && nl.line_idx > 0 {
         let default_nl = nl.default.as_str();
         let is_crlf = matches!(nl.default, crate::model::LineEnding::CrLf);
-        let mut last_clean_style = "";
-        let mut last_clean_name = "";
-        for entry in sec.entries() {
-            match entry {
-                EventEntry::Event(ev) => {
-                    if let Some(raw) = &ev.raw_line {
+        if is_standard_order {
+            write_standard_events_fast(out, sec.entries(), default_nl, is_crlf);
+        } else {
+            for entry in sec.entries() {
+                match entry {
+                    EventEntry::Event(ev) => {
                         out.push_str(default_nl);
-                        out.push_str(raw);
-                    } else if is_standard_order {
-                        write_standard_event_with_nl(
-                            out,
-                            ev,
-                            is_crlf,
-                            &mut last_clean_style,
-                            &mut last_clean_name,
-                        );
-                    } else {
-                        out.push_str(default_nl);
-                        write_custom_event(out, ev, &custom_cols);
+                        if let Some(raw) = &ev.raw_line {
+                            out.push_str(raw);
+                        } else {
+                            write_custom_event(out, ev, &custom_cols);
+                        }
                     }
-                }
-                EventEntry::Comment(line) | EventEntry::Raw(line) => {
-                    out.push_str(default_nl);
-                    out.push_str(line);
-                }
-                EventEntry::Blank => {
-                    out.push_str(default_nl);
+                    EventEntry::Comment(line) | EventEntry::Raw(line) => {
+                        out.push_str(default_nl);
+                        out.push_str(line);
+                    }
+                    EventEntry::Blank => {
+                        out.push_str(default_nl);
+                    }
                 }
             }
         }

@@ -5,6 +5,7 @@ use encoding_rs::{
     BIG5, Encoding, GB18030, GBK, ISO_8859_2, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1250,
     WINDOWS_1252, WINDOWS_1254, WINDOWS_1257, WINDOWS_1258,
 };
+use std::borrow::Cow;
 
 /// Detected character encoding of a subtitle byte stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,11 +63,30 @@ fn decode_utf32_bom(
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn decode_bytes(bytes: &[u8]) -> (String, DetectedEncoding) {
+    let (cow, enc) = decode_bytes_cow(bytes);
+    (cow.into_owned(), enc)
+}
+
+/// Zero-copy variant of [`decode_bytes`] that borrows valid UTF-8 inputs (with or without UTF-8
+/// BOM) directly without allocating a full-file copy.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn decode_bytes_cow(bytes: &[u8]) -> (Cow<'_, str>, DetectedEncoding) {
     // 1. Check explicit BOMs first.
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        if let Ok(valid) = std::str::from_utf8(rest) {
+            return (
+                Cow::Borrowed(valid),
+                DetectedEncoding {
+                    name: UTF_8.name(),
+                    has_bom: true,
+                    had_errors: false,
+                },
+            );
+        }
         let (cow, had_errors) = UTF_8.decode_without_bom_handling(rest);
         return (
-            cow.into_owned(),
+            cow,
             DetectedEncoding {
                 name: UTF_8.name(),
                 has_bom: true,
@@ -77,15 +97,17 @@ pub fn decode_bytes(bytes: &[u8]) -> (String, DetectedEncoding) {
     // Check UTF-32LE / UTF-32BE BOMs before UTF-16 BOMs so `[0xFF, 0xFE, 0x00, 0x00]` and
     // `[0x00, 0x00, 0xFE, 0xFF]` are not misdecoded as UTF-16.
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE, 0x00, 0x00]) {
-        return decode_utf32_bom(rest, true, "UTF-32LE");
+        let (s, enc) = decode_utf32_bom(rest, true, "UTF-32LE");
+        return (Cow::Owned(s), enc);
     }
     if let Some(rest) = bytes.strip_prefix(&[0x00, 0x00, 0xFE, 0xFF]) {
-        return decode_utf32_bom(rest, false, "UTF-32BE");
+        let (s, enc) = decode_utf32_bom(rest, false, "UTF-32BE");
+        return (Cow::Owned(s), enc);
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         let (cow, had_errors) = UTF_16LE.decode_without_bom_handling(rest);
         return (
-            cow.into_owned(),
+            cow,
             DetectedEncoding {
                 name: UTF_16LE.name(),
                 has_bom: true,
@@ -96,7 +118,7 @@ pub fn decode_bytes(bytes: &[u8]) -> (String, DetectedEncoding) {
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
         let (cow, had_errors) = UTF_16BE.decode_without_bom_handling(rest);
         return (
-            cow.into_owned(),
+            cow,
             DetectedEncoding {
                 name: UTF_16BE.name(),
                 has_bom: true,
@@ -107,8 +129,8 @@ pub fn decode_bytes(bytes: &[u8]) -> (String, DetectedEncoding) {
 
     // Detect BOM-less UTF-16LE / UTF-16BE before `str::from_utf8` because ASCII UTF-16 with NUL
     // padding bytes is technically valid UTF-8.
-    if bytes.len() >= 4 && bytes.len().is_multiple_of(2) && bytes.contains(&0) {
-        let sample = &bytes[..bytes.len().min(512)];
+    let sample = &bytes[..bytes.len().min(512)];
+    if bytes.len() >= 4 && bytes.len().is_multiple_of(2) && sample.contains(&0) {
         let pairs = sample.len() / 2;
         let mut even_nul = 0usize;
         let mut odd_nul = 0usize;
@@ -122,7 +144,7 @@ pub fn decode_bytes(bytes: &[u8]) -> (String, DetectedEncoding) {
         if odd_nul * 3 >= pairs && even_nul * 10 <= pairs {
             let (cow, had_errors) = UTF_16LE.decode_without_bom_handling(bytes);
             return (
-                cow.into_owned(),
+                cow,
                 DetectedEncoding {
                     name: UTF_16LE.name(),
                     has_bom: false,
@@ -133,7 +155,7 @@ pub fn decode_bytes(bytes: &[u8]) -> (String, DetectedEncoding) {
         if even_nul * 3 >= pairs && odd_nul * 10 <= pairs {
             let (cow, had_errors) = UTF_16BE.decode_without_bom_handling(bytes);
             return (
-                cow.into_owned(),
+                cow,
                 DetectedEncoding {
                     name: UTF_16BE.name(),
                     has_bom: false,
@@ -146,7 +168,7 @@ pub fn decode_bytes(bytes: &[u8]) -> (String, DetectedEncoding) {
     // 2. Valid UTF-8 without BOM.
     if let Ok(valid_utf8) = std::str::from_utf8(bytes) {
         return (
-            valid_utf8.to_owned(),
+            Cow::Borrowed(valid_utf8),
             DetectedEncoding {
                 name: UTF_8.name(),
                 has_bom: false,
@@ -183,7 +205,7 @@ pub fn decode_bytes(bytes: &[u8]) -> (String, DetectedEncoding) {
 
     let (cow, _, had_errors) = enc.decode(bytes);
     (
-        cow.into_owned(),
+        cow,
         DetectedEncoding {
             name: enc.name(),
             has_bom: false,

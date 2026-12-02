@@ -297,6 +297,9 @@ pub fn scan_override_block<'a>(
 ) -> (usize, bool) {
     let bytes = text.as_bytes();
     let len = bytes.len();
+    if start >= len || !text.is_char_boundary(start) {
+        return (start.min(len), false);
+    }
     let mut i = start;
 
     while i < len && bytes[i] != b'}' {
@@ -555,6 +558,7 @@ fn parse_transform_args(inner: &str, rec_depth: usize) -> TagArgs {
         match b {
             b'(' => depth = depth.saturating_add(1),
             b')' => depth = depth.saturating_sub(1),
+            b'\\' if depth == 0 => break,
             b',' if depth == 0 && comma_count < 3 => {
                 comma_positions[comma_count] = idx;
                 comma_count += 1;
@@ -699,7 +703,7 @@ fn match_tag_name(bytes: &[u8], start: usize) -> (&str, usize) {
             b'o' => match_candidates(rest, start, &["org"]),
             b'p' => match_candidates(rest, start, &["pbo", "pos", "p"]),
             b'q' => Some(("q", start + 1)),
-            b'r' => match_candidates(rest, start, &["rnd", "r"]),
+            b'r' => match_candidates(rest, start, &["rndx", "rndy", "rndz", "rnd", "r"]),
             b's' => match_candidates(rest, start, &["shad", "s"]),
             b't' => Some(("t", start + 1)),
             b'u' => Some(("u", start + 1)),
@@ -728,9 +732,9 @@ mod tests {
         "1img", "2img", "3img", "4img", "1vc", "2vc", "3vc", "4vc", "1va", "2va", "3va", "4va",
         "1c", "2c", "3c", "4c", "1a", "2a", "3a", "4a", "xbord", "ybord", "xshad", "yshad",
         "alpha", "fscx", "fscy", "iclip", "clip", "move", "fade", "blur", "bord", "shad", "fsvp",
-        "fsc", "fsp", "frx", "fry", "frz", "fax", "fay", "pbo", "pos", "org", "fad", "frs", "rnd",
-        "fn", "fs", "fe", "fr", "kf", "ko", "kt", "be", "an", "a", "b", "i", "u", "s", "c", "k",
-        "K", "p", "q", "r", "t",
+        "rndx", "rndy", "rndz", "fsc", "fsp", "frx", "fry", "frz", "fax", "fay", "pbo", "pos",
+        "org", "fad", "frs", "rnd", "fn", "fs", "fe", "fr", "kf", "ko", "kt", "be", "an", "a", "b",
+        "i", "u", "s", "c", "k", "K", "p", "q", "r", "t",
     ];
 
     fn match_tag_name_reference(bytes: &[u8], start: usize) -> (&str, usize) {

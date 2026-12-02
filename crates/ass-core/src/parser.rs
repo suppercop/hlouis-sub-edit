@@ -1,6 +1,6 @@
 //! Lossless, fault-tolerant ASS parser.
 
-use crate::charset::{DetectedEncoding, decode_bytes};
+use crate::charset::{DetectedEncoding, decode_bytes_cow};
 use crate::model::{
     AssEvent, AssStyle, CLEAN_CSV_FIELDS, CLEAN_TEXT_NO_CRLF, EventEntry, EventKind, EventsSection,
     KeyValueEntry, KeyValueSection, LineEnding, RawSection, ScriptFile, Section, SmallStr,
@@ -12,7 +12,7 @@ use crate::{ParseOutcome, ParseWarning};
 /// Decodes raw bytes with charset detection and parses them as an ASS script.
 #[must_use]
 pub fn parse_ass_bytes(bytes: &[u8]) -> (ParseOutcome<ScriptFile>, DetectedEncoding) {
-    let (text, encoding) = decode_bytes(bytes);
+    let (text, encoding) = decode_bytes_cow(bytes);
     let mut outcome = parse_ass_inner(&text, !encoding.has_bom);
     outcome.value.has_bom = encoding.has_bom;
     if encoding.had_errors {
@@ -69,6 +69,24 @@ fn is_known_section_header(trimmed: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("[Aegisub Extradata]")
 }
 
+#[inline]
+fn has_cr(bytes: &[u8]) -> bool {
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    let mut acc = 0u64;
+    for chunk in chunks {
+        let w = u64::from_ne_bytes(*chunk) ^ 0x0D0D_0D0D_0D0D_0D0D;
+        acc |= w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080;
+    }
+    if acc != 0 {
+        return true;
+    }
+    let mut rem_hit = false;
+    for &b in remainder {
+        rem_hit |= b == b'\r';
+    }
+    rem_hit
+}
+
 fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
     let (has_bom, body) = if strip_bom {
         match input.strip_prefix('\u{FEFF}') {
@@ -81,6 +99,7 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
 
     let line_ending = detect_line_ending(body);
     let trailing_newline = body.ends_with('\n');
+    let no_cr_in_file = line_ending == LineEnding::Lf && !has_cr(body.as_bytes());
 
     let mut warnings = Vec::new();
     let mut sections: Vec<Section> = Vec::new();
@@ -144,9 +163,10 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
                     &mut warnings,
                     &mut ev_default_fmt,
                     &mut id_batch,
+                    no_cr_in_file,
                 );
             }
-            Some(sec) => push_section_line(sec, raw_line, line_no, &mut warnings, &mut id_batch),
+            Some(sec) => push_section_line(sec, raw_line, line_no, &mut warnings),
             None => {}
         }
     }
@@ -259,7 +279,6 @@ fn push_section_line(
     raw_line: &str,
     line_no: usize,
     warnings: &mut Vec<ParseWarning>,
-    id_batch: &mut EventIdBatch,
 ) {
     match section {
         Section::Preamble(lines) => lines.push(raw_line.to_owned()),
@@ -267,9 +286,8 @@ fn push_section_line(
             kv.entries.push(parse_kv_entry(raw_line));
         }
         Section::Styles(sec) => parse_style_line(sec, raw_line, line_no, warnings),
-        Section::Events(sec) => {
-            let mut default_fmt = is_default_event_format(&sec.format);
-            parse_event_line(sec, raw_line, line_no, warnings, &mut default_fmt, id_batch);
+        Section::Events(_) => {
+            unreachable!("Section::Events is dispatched directly in parse_ass_inner")
         }
         Section::Fonts(raw) | Section::Graphics(raw) | Section::Unknown(raw) => {
             raw.lines.push(raw_line.to_owned());
@@ -438,6 +456,7 @@ fn parse_event_line(
     warnings: &mut Vec<ParseWarning>,
     default_fmt: &mut bool,
     id_batch: &mut EventIdBatch,
+    no_cr_in_file: bool,
 ) {
     if raw_line.is_empty() {
         sec.push_entry_parsed(EventEntry::Blank);
@@ -489,7 +508,7 @@ fn parse_event_line(
 
     if *default_fmt
         && is_canonical
-        && let Some(ev) = parse_canonical_event_fast(kind, payload, id_batch)
+        && let Some(ev) = parse_canonical_event_fast(kind, payload, id_batch, no_cr_in_file)
     {
         sec.push_event_parsed(ev);
         return;
@@ -524,7 +543,11 @@ fn parse_event_slow(
     let col_count = sec.format.len().max(1);
     // Only set `CLEAN_CSV_FIELDS` for the default column order where `Text` is last; on custom
     // `Format:` lines, `Style`/`Name`/`Effect` could be the last column and hold commas via `splitn`.
-    let clean_flags = CLEAN_TEXT_NO_CRLF | if default_fmt { CLEAN_CSV_FIELDS } else { 0 };
+    let clean_flags = if has_cr(payload.as_bytes()) {
+        0
+    } else {
+        CLEAN_TEXT_NO_CRLF | if default_fmt { CLEAN_CSV_FIELDS } else { 0 }
+    };
     let mut event = AssEvent {
         stable_id: id_batch.alloc(),
         kind,
@@ -584,10 +607,11 @@ fn parse_canonical_event_fast(
     kind: EventKind,
     payload: &str,
     id_batch: &mut EventIdBatch,
+    no_cr_in_file: bool,
 ) -> Option<AssEvent> {
     let bytes = payload.as_bytes();
     if bytes.len() < 24
-        || bytes[0] != b'0'
+        || !bytes[0].is_ascii_digit()
         || bytes[1] != b','
         || bytes[12] != b','
         || bytes[23] != b','
@@ -600,6 +624,11 @@ fn parse_canonical_event_fast(
         return None;
     }
     let rest = &payload[24..];
+    let clean_flags = if no_cr_in_file || !has_cr(rest.as_bytes()) {
+        CLEAN_TEXT_NO_CRLF | CLEAN_CSV_FIELDS
+    } else {
+        0
+    };
     let (f_style, rest) = rest.split_once(',')?;
     let (f_name, rest) = rest.split_once(',')?;
     let f_text = rest.strip_prefix("0,0,0,,")?;
@@ -607,8 +636,8 @@ fn parse_canonical_event_fast(
     Some(AssEvent {
         stable_id: id_batch.alloc(),
         kind,
-        clean_flags: CLEAN_TEXT_NO_CRLF | CLEAN_CSV_FIELDS,
-        layer: 0,
+        clean_flags,
+        layer: i32::from(bytes[0] - b'0'),
         start,
         end,
         style: SmallStr::from_str_slice(f_style),

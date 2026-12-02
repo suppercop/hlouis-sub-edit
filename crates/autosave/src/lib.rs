@@ -388,14 +388,31 @@ pub fn remove_lock_file_if_owned(lock_path: &Path, owner: &LockOwner) -> std::io
 /// # Errors
 /// Returns an [`AutosaveError`] on I/O, permission, disk-full, or worker failures.
 pub fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<(), AutosaveError> {
-    write_atomic_inner(dest, bytes, true)
+    let _ = write_atomic_inner(dest, bytes, true, true, false)?;
+    Ok(())
+}
+
+/// Fast crash-safe atomic write (temp file + atomic rename) without a blocking `FlushFileBuffers`
+/// / `fsync` barrier, returning the written file's metadata for `DiskStamp` tracking.
+/// Intended for interactive user saves (`Ctrl+S`) where rename atomicity protects against app
+/// crashes while avoiding the 8-15 ms NTFS `FlushFileBuffers` stall.
+///
+/// # Errors
+/// Returns an [`AutosaveError`] on permission, read-only target, disk-full, or I/O failures.
+pub fn write_atomic_fast(dest: &Path, bytes: &[u8]) -> Result<fs::Metadata, AutosaveError> {
+    match write_atomic_inner(dest, bytes, true, false, true)? {
+        Some(meta) => Ok(meta),
+        None => fs::metadata(dest).map_err(|e| classify_io_err(dest.to_path_buf(), e)),
+    }
 }
 
 fn write_atomic_inner(
     dest: &Path,
     bytes: &[u8],
     check_existing_dest: bool,
-) -> Result<(), AutosaveError> {
+    durability_sync: bool,
+    want_metadata: bool,
+) -> Result<Option<fs::Metadata>, AutosaveError> {
     let parent = match dest.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -443,7 +460,7 @@ fn write_atomic_inner(
     let _ = write!(temp_name, ".tmp-{pid}-{seq}");
     let temp_path = parent.join(&temp_name);
 
-    let write_res = (|| -> Result<(), std::io::Error> {
+    let write_res = (|| -> Result<Option<fs::Metadata>, std::io::Error> {
         let mut f = match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -460,16 +477,27 @@ fn write_atomic_inner(
             Err(e) => return Err(e),
         };
         f.write_all(bytes)?;
-        f.flush()?;
-        f.sync_all()?;
-        Ok(())
+        if durability_sync {
+            #[cfg(unix)]
+            f.sync_data()?;
+            #[cfg(not(unix))]
+            f.sync_all()?;
+        }
+        if want_metadata {
+            Ok(Some(f.metadata()?))
+        } else {
+            Ok(None)
+        }
     })();
 
-    if let Err(err) = write_res {
-        // Best-effort cleanup of temp file before returning the primary write error.
-        let _ = fs::remove_file(&temp_path);
-        return Err(classify_io_err(temp_path, err));
-    }
+    let meta = match write_res {
+        Ok(m) => m,
+        Err(err) => {
+            // Best-effort cleanup of temp file before returning the primary write error.
+            let _ = fs::remove_file(&temp_path);
+            return Err(classify_io_err(temp_path, err));
+        }
+    };
 
     if let Err(err) = fs::rename(&temp_path, dest) {
         // Best-effort cleanup of temp file before returning the primary rename error.
@@ -479,11 +507,11 @@ fn write_atomic_inner(
 
     // Sync parent directory entry so the atomic rename survives power loss on POSIX filesystems.
     #[cfg(unix)]
-    if let Ok(dir) = fs::File::open(parent) {
+    if durability_sync && let Ok(dir) = fs::File::open(parent) {
         let _ = dir.sync_all();
     }
 
-    Ok(())
+    Ok(meta)
 }
 
 /// Writes one autosave snapshot `<stem>.AUTOSAVE.<epoch_ms>-<seq>.ass` and prunes older
@@ -514,7 +542,7 @@ pub fn write_autosave_now(
     let _ = write!(file_name, ".AUTOSAVE.{ts:013}-{seq:08}.ass");
     let target = autosave_dir.join(&file_name);
 
-    write_atomic_inner(&target, bytes, false)?;
+    let _ = write_atomic_inner(&target, bytes, false, true, false)?;
     prune_old_autosaves(autosave_dir, &safe_stem, max_keep.max(1), Some(&target))?;
     Ok(target)
 }

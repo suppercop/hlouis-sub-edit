@@ -573,12 +573,12 @@ impl OverlayRect {
 
     #[must_use]
     pub fn width(self) -> u32 {
-        self.right - self.x
+        self.right.saturating_sub(self.x)
     }
 
     #[must_use]
     pub fn height(self) -> u32 {
-        self.bottom - self.y
+        self.bottom.saturating_sub(self.y)
     }
 }
 

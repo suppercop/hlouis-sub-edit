@@ -1,8 +1,6 @@
 use std::io;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
-use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, STILL_ACTIVE,
-};
+use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME, STILL_ACTIVE};
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -15,8 +13,10 @@ pub(crate) fn live_start_time(pid: u32) -> io::Result<Option<u64>> {
         let error = io::Error::last_os_error();
         return if matches!(
             error.raw_os_error().map(i32::cast_unsigned),
-            Some(ERROR_INVALID_PARAMETER | ERROR_ACCESS_DENIED)
+            Some(ERROR_INVALID_PARAMETER)
         ) {
+            // Only ERROR_INVALID_PARAMETER indicates the PID does not exist; ERROR_ACCESS_DENIED
+            // means a live (e.g. elevated) process owns the PID and must not be treated as stale.
             Ok(None)
         } else {
             Err(error)

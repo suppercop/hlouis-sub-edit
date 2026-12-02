@@ -19,7 +19,6 @@ edit-ops = { path = "../edit-ops" }
 egui = { workspace = true, features = ["default_fonts"] }
 hlouis-tools = { path = "../hlouis-tools" }
 i18n-catalog = { path = "../i18n-catalog" }
-kara-templater = { path = "../kara-templater" }
 karaskel = { path = "../karaskel" }
 keyframes = { path = "../keyframes" }
 layout = { path = "../layout" }

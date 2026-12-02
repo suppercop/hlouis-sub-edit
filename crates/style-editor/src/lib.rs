@@ -51,13 +51,16 @@ impl AssColor {
             .strip_prefix("&H")
             .or_else(|| trimmed.strip_prefix("&h"))
         {
-            let hex = stripped.trim_end_matches('&');
+            let hex = stripped.strip_suffix('&').unwrap_or(stripped);
             if hex.is_empty() || hex.len() > 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return None;
             }
             u32::from_str_radix(hex, 16).ok()?
         } else {
             let signed = trimmed.parse::<i64>().ok()?;
+            if signed < i64::from(i32::MIN) || signed > i64::from(u32::MAX) {
+                return None;
+            }
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             {
                 signed as u32
@@ -321,28 +324,27 @@ pub fn apply_style_edit(
 
     let orig_trimmed = strip_star(original_name);
     let draft_trimmed = strip_star(&draft.name);
-    let renamed = draft.name != original_name;
 
     let mut target: Option<(usize, &AssStyle)> = None;
-    let mut duplicate = false;
     for (i, s) in styles_sec.styles().enumerate() {
         let s_trimmed = strip_star(s.name());
         if target.is_none()
             && (s.name() == original_name || s_trimmed.eq_ignore_ascii_case(orig_trimmed))
         {
             target = Some((i, s));
-        } else if renamed && s_trimmed.eq_ignore_ascii_case(draft_trimmed) {
-            duplicate = true;
         }
     }
 
     let (style_idx, target_style) =
         target.ok_or_else(|| StyleEditorError::StyleNotFound(original_name.to_owned()))?;
+    let actually_renamed = draft.name != target_style.name();
+    let duplicate = actually_renamed
+        && styles_sec.styles().enumerate().any(|(i, s)| {
+            i != style_idx && strip_star(s.name()).eq_ignore_ascii_case(draft_trimmed)
+        });
     if duplicate {
         return Err(StyleEditorError::DuplicateName(draft.name.clone()));
     }
-
-    let actually_renamed = draft.name != target_style.name();
     let before = target_style.clone();
     let mut after = before.clone();
     draft.write_into(&mut after);

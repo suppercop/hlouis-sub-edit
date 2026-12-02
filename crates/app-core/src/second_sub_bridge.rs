@@ -420,13 +420,13 @@ pub(crate) fn poll_second_sub_autosave(app: &mut EditorApp, now_ns: u64) -> Resu
         if !sec.has_unsaved_changes() {
             return Ok(false);
         }
+        sec.doc
+            .flush_amend()
+            .map_err(|e| AppError::Document(e.to_string()))?;
         let cid = sec.doc.commit_id();
         if sec.autosave_enqueued_commit == Some(cid) {
             return Ok(false);
         }
-        sec.doc
-            .flush_amend()
-            .map_err(|e| AppError::Document(e.to_string()))?;
         let base_stem = sec
             .path
             .as_deref()
@@ -441,6 +441,7 @@ pub(crate) fn poll_second_sub_autosave(app: &mut EditorApp, now_ns: u64) -> Resu
         .enqueue_bytes(stem, bytes)
         .map_err(|e| AppError::Autosave(e.to_string()))?;
     app.autosave_in_flight = app.autosave_in_flight.saturating_add(1);
+    app.autosave_queue.push_back((true, cid));
     app.second_sub_last_autosave_ns = now_ns;
     if let Some(ref mut sec) = app.second_sub {
         sec.autosave_enqueued_commit = Some(cid);

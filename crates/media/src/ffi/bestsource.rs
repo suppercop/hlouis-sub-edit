@@ -142,20 +142,26 @@ unsafe extern "C" fn on_packet(
     position: i64,
     key: c_int,
 ) -> c_int {
-    // SAFETY: user points to the live ScanState on the synchronous caller's stack.
-    let state = unsafe { &mut *user.cast::<ScanState<'_>>() };
-    if state.cancel.load(Ordering::Relaxed) {
+    if user.is_null() {
         return 1;
     }
-    if key >= 0 {
-        state.packets.push(Packet {
-            pts,
-            dts,
-            position,
-            key: key != 0,
-        });
-    }
-    0
+    // SAFETY: user points to the live ScanState on the synchronous caller's stack.
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let state = unsafe { &mut *user.cast::<ScanState<'_>>() };
+        if state.cancel.load(Ordering::Relaxed) {
+            return 1;
+        }
+        if key >= 0 {
+            state.packets.push(Packet {
+                pts,
+                dts,
+                position,
+                key: key != 0,
+            });
+        }
+        0
+    }));
+    res.unwrap_or(1)
 }
 
 pub(crate) fn scan_packets(
@@ -241,6 +247,12 @@ impl StreamingAudio {
             u32::try_from(p.bytes_per_sample).map_err(|_| MediaError::InvalidMetadata)?;
         audio.info.num_samples =
             u64::try_from(p.num_samples).map_err(|_| MediaError::InvalidMetadata)?;
+        if audio.info.sample_rate == 0
+            || audio.info.channels == 0
+            || audio.info.bytes_per_sample == 0
+        {
+            return Err(MediaError::InvalidMetadata);
+        }
         Ok(audio)
     }
 
@@ -1032,8 +1044,10 @@ pub(crate) fn track_types(path: &Path) -> Result<Vec<i32>, MediaError> {
         if n2 < 0 {
             return Err(MediaError::BestSource(err_string(&err)));
         }
+        types.truncate(usize::try_from(n2).unwrap_or(0).min(types.len()));
+    } else {
+        types.truncate(n);
     }
-    types.truncate(n);
     Ok(types)
 }
 

@@ -145,7 +145,15 @@ fn has_karaoke_override_tag(text: &str) -> bool {
                     && matches!(next, b'k' | b'K')
                 {
                     let after = bytes.get(i + 2).copied();
-                    if matches!(after, Some(b'0'..=b'9' | b'-' | b'f' | b'o' | b't')) {
+                    if matches!(after, Some(b'0'..=b'9' | b'-' | b'+')) {
+                        return true;
+                    }
+                    if matches!(after, Some(b'f' | b'o' | b't'))
+                        && matches!(
+                            bytes.get(i + 3).copied(),
+                            None | Some(b'0'..=b'9' | b'-' | b'+' | b'\\' | b'}' | b' ')
+                        )
+                    {
                         return true;
                     }
                 }

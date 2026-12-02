@@ -21,7 +21,10 @@ impl Color {
         let [rv, bu, gu, gv] = self.coefficients;
         let coeff = [rv, bu, -gu, -gv].map(|value| {
             if self.full_range {
-                value * 224 / 255
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    (i64::from(value) * 224 / 255) as i32
+                }
             } else {
                 value
             }

@@ -1,4 +1,4 @@
-//! Raw FFI bindings to `libass` (dynamically linked via `ass.dll`).
+//! Raw FFI bindings to `libass` (dynamically linked via `ass-9.dll`).
 
 #![allow(
     non_camel_case_types,
