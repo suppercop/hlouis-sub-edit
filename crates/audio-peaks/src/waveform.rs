@@ -1,5 +1,7 @@
 //! Incremental multi-resolution waveform peak pyramid (min/max/RMS).
 
+#![forbid(unsafe_code)]
+
 use crate::AudioPeaksError;
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
@@ -1076,28 +1078,22 @@ fn fill_l0_buckets(dst: &mut [PeakBucket], full_slice: &[i16], ch: usize, downmi
     match downmix {
         DownmixMode::Equal => match ch {
             1 => {
-                for (out, chunk) in dst
-                    .iter_mut()
-                    .zip(full_slice.as_chunks::<BASE_BUCKET_FRAMES>().0)
-                {
-                    *out = reduce_mono_i16_256(chunk);
-                }
+                crate::ffi::fill_mono_l0_buckets(
+                    dst,
+                    full_slice.as_chunks::<BASE_BUCKET_FRAMES>().0,
+                );
             }
             2 => {
-                for (out, chunk) in dst
-                    .iter_mut()
-                    .zip(full_slice.as_chunks::<{ BASE_BUCKET_FRAMES * 2 }>().0)
-                {
-                    *out = reduce_stereo_i16_256(chunk);
-                }
+                crate::ffi::fill_stereo_l0_buckets(
+                    dst,
+                    full_slice.as_chunks::<{ BASE_BUCKET_FRAMES * 2 }>().0,
+                );
             }
             6 => {
-                for (out, chunk) in dst
-                    .iter_mut()
-                    .zip(full_slice.as_chunks::<{ BASE_BUCKET_FRAMES * 6 }>().0)
-                {
-                    *out = reduce_6ch_i16_256(chunk);
-                }
+                crate::ffi::fill_6ch_l0_buckets(
+                    dst,
+                    full_slice.as_chunks::<{ BASE_BUCKET_FRAMES * 6 }>().0,
+                );
             }
             _ => {
                 for (out, chunk) in dst
@@ -1110,20 +1106,16 @@ fn fill_l0_buckets(dst: &mut [PeakBucket], full_slice: &[i16], ch: usize, downmi
         },
         DownmixMode::ItuRBs775(layout) => match layout {
             ChannelLayout::Mono => {
-                for (out, chunk) in dst
-                    .iter_mut()
-                    .zip(full_slice.as_chunks::<BASE_BUCKET_FRAMES>().0)
-                {
-                    *out = reduce_mono_i16_256(chunk);
-                }
+                crate::ffi::fill_mono_l0_buckets(
+                    dst,
+                    full_slice.as_chunks::<BASE_BUCKET_FRAMES>().0,
+                );
             }
             ChannelLayout::Stereo => {
-                for (out, chunk) in dst
-                    .iter_mut()
-                    .zip(full_slice.as_chunks::<{ BASE_BUCKET_FRAMES * 2 }>().0)
-                {
-                    *out = reduce_stereo_i16_256(chunk);
-                }
+                crate::ffi::fill_stereo_l0_buckets(
+                    dst,
+                    full_slice.as_chunks::<{ BASE_BUCKET_FRAMES * 2 }>().0,
+                );
             }
             ChannelLayout::Surround51 => {
                 for (out, chunk) in dst
@@ -1152,12 +1144,10 @@ fn fill_l0_buckets(dst: &mut [PeakBucket], full_slice: &[i16], ch: usize, downmi
         },
         DownmixMode::SingleChannel(ch_idx) => {
             if ch == 1 {
-                for (out, chunk) in dst
-                    .iter_mut()
-                    .zip(full_slice.as_chunks::<BASE_BUCKET_FRAMES>().0)
-                {
-                    *out = reduce_mono_i16_256(chunk);
-                }
+                crate::ffi::fill_mono_l0_buckets(
+                    dst,
+                    full_slice.as_chunks::<BASE_BUCKET_FRAMES>().0,
+                );
             } else {
                 let target = usize::from(ch_idx);
                 for (out, chunk) in dst
@@ -1211,81 +1201,41 @@ fn mix_frame_i16(frame: &[i16], downmix: DownmixMode) -> i16 {
     }
 }
 
-/// Exact auto-vectorizable 256-frame mono reduction (bit-identical to `reduce_generic_i16`).
-///
-/// Uses adjacent-pair integer squaring (`a*a + b*b`) so LLVM lowers the hot loop to SSE2
-/// `pminsw`, `pmaxsw`, `pmaddwd`, and `paddq` with zero per-sample `u64` scalar work and
-/// zero floating-point drift.
+/// Exact SIMD 256-frame mono reduction (bit-identical to `reduce_generic_i16`).
 #[inline]
 fn reduce_mono_i16_256(chunk: &[i16; BASE_BUCKET_FRAMES]) -> PeakBucket {
-    let mut min_v = [i16::MAX; 8];
-    let mut max_v = [i16::MIN; 8];
-    let mut sum_sq = [0u64; 4];
-    for g in chunk.as_chunks::<8>().0 {
-        for k in 0..8 {
-            min_v[k] = min_v[k].min(g[k]);
-            max_v[k] = max_v[k].max(g[k]);
-        }
-        // Max of two i16 squares is 2 * (-32768)^2 = 2^31 = 0x8000_0000: wraps to i32::MIN in
-        // signed i32 and reinterprets bit-identically as 2^31 in u32 (exact, no overflow).
-        for k in 0..4 {
-            let a = i32::from(g[2 * k]);
-            let b = i32::from(g[2 * k + 1]);
-            let pair_sq = (a * a).wrapping_add(b * b).cast_unsigned();
-            sum_sq[k] += u64::from(pair_sq);
-        }
-    }
-    let min_all = min_v[0]
-        .min(min_v[1])
-        .min(min_v[2].min(min_v[3]))
-        .min(min_v[4].min(min_v[5]).min(min_v[6].min(min_v[7])));
-    let max_all = max_v[0]
-        .max(max_v[1])
-        .max(max_v[2].max(max_v[3]))
-        .max(max_v[4].max(max_v[5]).max(max_v[6].max(max_v[7])));
-    let total_sq = (sum_sq[0] + sum_sq[1]) + (sum_sq[2] + sum_sq[3]);
+    let (min, max, sum_sq) = crate::ffi::reduce_mono_i16_256(chunk);
     PeakBucket {
-        min: min_all,
-        max: max_all,
-        rms: integer_sqrt_u64(total_sq >> 8),
+        min,
+        max,
+        rms: integer_sqrt_u64(sum_sq >> 8),
     }
 }
 
-/// Exact auto-vectorizable 256-frame stereo reduction (512 interleaved `i16` samples,
+/// Exact SIMD 256-frame stereo reduction (512 interleaved `i16` samples,
 /// bit-identical to `reduce_generic_i16`).
-///
-/// Downmixing into an L1-resident `[i16; 256]` buffer lets LLVM auto-vectorize both the
-/// stereo floor-average pass and the SSE2 `pmaddwd` mono reduction independently at full width.
+#[cfg(test)]
 #[inline]
 fn reduce_stereo_i16_256(chunk: &[i16; BASE_BUCKET_FRAMES * 2]) -> PeakBucket {
-    let mut mono = [0i16; BASE_BUCKET_FRAMES];
-    for (dst, pair) in mono.iter_mut().zip(chunk.as_chunks::<2>().0) {
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            *dst = ((i32::from(pair[0]) + i32::from(pair[1])) >> 1) as i16;
-        }
+    let (min, max, sum_sq) = crate::ffi::reduce_stereo_i16_256(chunk);
+    PeakBucket {
+        min,
+        max,
+        rms: integer_sqrt_u64(sum_sq >> 8),
     }
-    reduce_mono_i16_256(&mono)
 }
 
-/// Exact auto-vectorizable 256-frame 5.1 equal-average reduction (1,536 interleaved `i16` samples,
+/// Exact SIMD 256-frame 5.1 equal-average reduction (1,536 interleaved `i16` samples,
 /// bit-identical to `reduce_generic_i16`).
+#[cfg(test)]
 #[inline]
 fn reduce_6ch_i16_256(chunk: &[i16; BASE_BUCKET_FRAMES * 6]) -> PeakBucket {
-    let mut mono = [0i16; BASE_BUCKET_FRAMES];
-    for (dst, frame) in mono.iter_mut().zip(chunk.as_chunks::<6>().0) {
-        let sum = i32::from(frame[0])
-            + i32::from(frame[1])
-            + i32::from(frame[2])
-            + i32::from(frame[3])
-            + i32::from(frame[4])
-            + i32::from(frame[5]);
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            *dst = (sum / 6) as i16;
-        }
+    let (min, max, sum_sq) = crate::ffi::reduce_6ch_i16_256(chunk);
+    PeakBucket {
+        min,
+        max,
+        rms: integer_sqrt_u64(sum_sq >> 8),
     }
-    reduce_mono_i16_256(&mono)
 }
 
 /// Exact auto-vectorizable 256-frame 5.1 ITU-R BS.775 / `FFmpeg` `swr` mono reduction
@@ -1384,7 +1334,7 @@ fn reduce_partial_i16(slice: &[i16], channels: usize, downmix: DownmixMode) -> P
 /// Branchless hardware square root; `f64` represents all `u16::MAX^2` (`<= 4.29e9 < 2^53`) exactly.
 #[inline]
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn integer_sqrt_u64(v: u64) -> u16 {
+pub(crate) fn integer_sqrt_u64(v: u64) -> u16 {
     (v as f64).sqrt().min(f64::from(u16::MAX)) as u16
 }
 

@@ -111,6 +111,42 @@ impl IncrementalTokenizer {
 
         // 1. Find the first token whose `end > edit_start` (binary search: O(log T)).
         let mut first_tok = self.tokens.partition_point(|t| t.end <= edit_start);
+
+        // Fast path: edit stays inside a single `PlainText` token without introducing `{`, `}`,
+        // `\`, creating an `\N`/`\n`/`\h` escape, or emptying the token.
+        if let Some(&tok) = self.tokens.get(first_tok)
+            && tok.kind == TokenKind::PlainText
+            && tok.start <= edit_start
+            && old_end <= tok.end
+        {
+            let new_tok_end = tok.end.wrapping_add(delta.cast_unsigned());
+            let new_bytes = new_text.as_bytes();
+            let inserted = &new_bytes[edit_start..new_end];
+            let has_special = inserted
+                .iter()
+                .any(|&b| b == b'{' || b == b'}' || b == b'\\');
+            let creates_escape = edit_start > tok.start
+                && new_bytes[edit_start - 1] == b'\\'
+                && edit_start < new_bytes.len()
+                && matches!(new_bytes[edit_start], b'N' | b'n' | b'h');
+            if !has_special
+                && !creates_escape
+                && new_tok_end > tok.start
+                && new_tok_end <= new_bytes.len()
+                && new_text.is_char_boundary(tok.start)
+                && new_text.is_char_boundary(new_tok_end)
+            {
+                let old_last_end = self.tokens[self.tokens.len() - 1].end;
+                if old_last_end.wrapping_add(delta.cast_unsigned()) == new_bytes.len() {
+                    self.tokens[first_tok].end = new_tok_end;
+                    if delta != 0 {
+                        shift_token_spans(&mut self.tokens[first_tok + 1..], delta);
+                    }
+                    return;
+                }
+            }
+        }
+
         // Step back one token if the edit is adjacent to a PlainText/Escape (e.g. `\` + `N`),
         // but NEVER start re-lexing on a closing `}` without its matching `{`.
         if first_tok > 0 && self.tokens[first_tok - 1].kind != TokenKind::OverrideBrace {
@@ -149,7 +185,8 @@ impl IncrementalTokenizer {
 
         // 2. Find the first untouched token strictly after `old_end` at a safe top-level boundary
         // (PlainText / Escape / top-level DrawingCommand / opening `{`).
-        let mut after_tok = self.tokens.partition_point(|t| t.start <= old_end);
+        let mut after_tok =
+            first_tok + self.tokens[first_tok..].partition_point(|t| t.start <= old_end);
         while after_tok < self.tokens.len()
             && !is_safe_sync_start(new_text, &self.tokens, after_tok, delta)
         {
@@ -218,18 +255,8 @@ impl IncrementalTokenizer {
         }
 
         // 5. Shift offsets of untouched trailing tokens and splice `scratch` in place.
-        if delta > 0 {
-            let d = delta.cast_unsigned();
-            for tok in &mut self.tokens[after_tok..] {
-                tok.start += d;
-                tok.end += d;
-            }
-        } else if delta < 0 {
-            let d = delta.unsigned_abs();
-            for tok in &mut self.tokens[after_tok..] {
-                tok.start = tok.start.saturating_sub(d);
-                tok.end = tok.end.saturating_sub(d);
-            }
+        if delta != 0 {
+            shift_token_spans(&mut self.tokens[after_tok..], delta);
         }
         if self.scratch.len() == after_tok - first_tok {
             self.tokens[first_tok..after_tok].copy_from_slice(&self.scratch);
@@ -237,6 +264,25 @@ impl IncrementalTokenizer {
             self.tokens
                 .splice(first_tok..after_tok, self.scratch.iter().copied());
         }
+    }
+}
+
+#[inline]
+fn shift_token_spans(tokens: &mut [TokenSpan], delta: isize) {
+    let d = delta.cast_unsigned();
+    if delta < 0 {
+        let abs_d = delta.unsigned_abs();
+        if tokens.first().is_some_and(|t| t.start < abs_d) {
+            for tok in tokens {
+                tok.start = tok.start.saturating_sub(abs_d);
+                tok.end = tok.end.saturating_sub(abs_d);
+            }
+            return;
+        }
+    }
+    for tok in tokens {
+        tok.start = tok.start.wrapping_add(d);
+        tok.end = tok.end.wrapping_add(d);
     }
 }
 

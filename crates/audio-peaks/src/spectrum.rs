@@ -1,6 +1,8 @@
 //! Incremental Hann-windowed STFT spectrogram (`rustfft` + optional `rayon`) with dB
 //! quantization to `u8`, log-frequency sampling, and Aegisub-style color maps.
 
+#![forbid(unsafe_code)]
+
 use crate::AudioPeaksError;
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;

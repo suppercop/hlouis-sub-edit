@@ -1,5 +1,5 @@
 //! [`NativeAudio`]: background `BestSource` audio decode into an [`AudioCache`], waveform peaks
-//! ([`WaveformPyramid`]), on-demand STFT spectrum, and WASAPI playback through [`AudioOutput`].
+//! ([`WaveformPyramid`]), off-UI-thread STFT spectrum, and WASAPI playback through [`AudioOutput`].
 
 use crate::audio_control::NativeAudioControl;
 use crate::video::{AudioGate, GateState};
@@ -18,7 +18,7 @@ use playback::DEFAULT_PLAYBACK_SPEED;
 use spectrum::{ColorLut, SpectrumCache, SpectrumColorScheme, SpectrumQuality};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -27,13 +27,76 @@ use std::time::{Duration, Instant};
 const BLOCK_FRAMES: usize = 65_536;
 /// RAM budget of the decoded PCM cache; older blocks spill to a temp file beyond it.
 const CACHE_RAM_BYTES: usize = 160 * 1024 * 1024;
+/// Minimum interval between coalesced `DataChanged` / repaint notifications (~60 Hz).
+const NOTIFY_MIN_INTERVAL: Duration = Duration::from_millis(16);
+/// Minimum interval between publishing a fresh `WaveformPyramid` snapshot to the UI.
+const PYRAMID_PUBLISH_INTERVAL: Duration = Duration::from_millis(48);
 
-type Pyramid = Arc<Mutex<WaveformPyramid>>;
+/// Coalescing snapshot publisher from decoder threads to the UI thread.
+///
+/// The UI thread owns its latest `Arc<WaveformPyramid>` (`Loaded::ui_pyramid`) and refreshes it
+/// non-blockingly via `try_take` during `poll()`, so `query_peaks_into` performs zero locking
+/// and never contends with active decoding.
+struct PyramidPublisher {
+    latest: Mutex<Option<Arc<WaveformPyramid>>>,
+    generation: AtomicU64,
+}
+
+impl PyramidPublisher {
+    fn new() -> Self {
+        Self {
+            latest: Mutex::new(None),
+            generation: AtomicU64::new(0),
+        }
+    }
+
+    fn publish(&self, snapshot: Arc<WaveformPyramid>) {
+        let mut slot = self.latest.lock().unwrap_or_else(PoisonError::into_inner);
+        *slot = Some(snapshot);
+        self.generation.fetch_add(1, Ordering::Release);
+    }
+
+    fn try_take(&self, current_generation: u64) -> Option<(u64, Arc<WaveformPyramid>)> {
+        let generation = self.generation.load(Ordering::Acquire);
+        if generation == current_generation {
+            return None;
+        }
+        let mut slot = self.latest.try_lock().ok()?;
+        slot.take().map(|snap| (generation, snap))
+    }
+}
+
+struct DataNotifyInner {
+    range: Option<std::ops::Range<u64>>,
+    last_notify: Option<Instant>,
+    last_publish: Option<Instant>,
+}
+
+/// Coalesces `Msg::DataChanged`, `ctx.request_repaint()`, and `WaveformPyramid` snapshot
+/// publishing across sequential and priority decoder threads.
+struct DataNotifier {
+    data_dirty: AtomicBool,
+    inner: Mutex<DataNotifyInner>,
+}
+
+impl DataNotifier {
+    fn new() -> Self {
+        Self {
+            data_dirty: AtomicBool::new(false),
+            inner: Mutex::new(DataNotifyInner {
+                range: None,
+                last_notify: None,
+                last_publish: None,
+            }),
+        }
+    }
+}
 
 enum Msg {
     Loaded {
         cache: Arc<AudioCache<i16>>,
-        pyramid: Pyramid,
+        pyramid: Arc<WaveformPyramid>,
+        pyramid_pub: Arc<PyramidPublisher>,
         sample_rate: u32,
         channels: u16,
         total_frames: u64,
@@ -50,7 +113,10 @@ enum Msg {
 struct Loaded {
     cache: Arc<AudioCache<i16>>,
     spectrum_pcm: spectrum::TilePcmReader,
-    pyramid: Pyramid,
+    spectrum_worker: Option<SpectrumWorker>,
+    ui_pyramid: Arc<WaveformPyramid>,
+    pyramid_pub: Arc<PyramidPublisher>,
+    pyramid_generation: u64,
     sample_rate: u32,
     total_frames: u64,
     priority: Option<Arc<PriorityDecode>>,
@@ -63,10 +129,247 @@ struct SpectrumChunk {
     cache: SpectrumCache,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SpectrumRequest {
+    start_frame: u64,
+    end_frame: u64,
+    revision: u64,
+    quality: SpectrumQuality,
+}
+
+#[derive(Default)]
+struct SpectrumWorkerState {
+    pending: Option<SpectrumRequest>,
+    shutdown: bool,
+}
+
+/// Dedicated background worker that builds STFT spectrum chunks off the UI thread.
+///
+/// Rapid scroll/zoom requests overwrite the single `pending` slot (latest-request coalescing) so
+/// the worker always computes the latest viewport and skips superseded ones.
+struct SpectrumWorker {
+    shared: Arc<(Mutex<SpectrumWorkerState>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl SpectrumWorker {
+    fn spawn(
+        cache: Arc<AudioCache<i16>>,
+        sample_rate: u32,
+        channels: u16,
+        tx: Sender<SpectrumChunk>,
+        ctx: egui::Context,
+    ) -> Result<Self, String> {
+        let shared = Arc::new((Mutex::new(SpectrumWorkerState::default()), Condvar::new()));
+        let shared_bg = Arc::clone(&shared);
+        let ch = usize::from(channels.max(1));
+        let thread = std::thread::Builder::new()
+            .name("hlouis-spectrum-chunk".into())
+            .spawn(move || {
+                run_spectrum_worker(&shared_bg, &cache, sample_rate, ch, &tx, &ctx);
+            })
+            .map_err(|e| format!("cannot start spectrum worker: {e}"))?;
+        Ok(Self {
+            shared,
+            thread: Some(thread),
+        })
+    }
+
+    fn submit(&self, request: SpectrumRequest) {
+        let (lock, wake) = &*self.shared;
+        let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if !state.shutdown {
+            state.pending = Some(request);
+            wake.notify_one();
+        }
+    }
+}
+
+impl Drop for SpectrumWorker {
+    fn drop(&mut self) {
+        let (lock, wake) = &*self.shared;
+        lock.lock().unwrap_or_else(PoisonError::into_inner).shutdown = true;
+        wake.notify_one();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_spectrum_worker(
+    shared: &(Mutex<SpectrumWorkerState>, Condvar),
+    cache: &AudioCache<i16>,
+    sample_rate: u32,
+    channels: usize,
+    tx: &Sender<SpectrumChunk>,
+    ctx: &egui::Context,
+) {
+    let (lock, wake) = shared;
+    let mut pcm: Vec<i16> = Vec::new();
+    let mut mono: Vec<f32> = Vec::new();
+    loop {
+        let request = {
+            let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            while !state.shutdown && state.pending.is_none() {
+                state = wake.wait(state).unwrap_or_else(PoisonError::into_inner);
+            }
+            if state.shutdown {
+                return;
+            }
+            state.pending.take()
+        };
+        let Some(req) = request else {
+            continue;
+        };
+        let _trace = perf_metrics::frame_trace::span("worker.spectrum_chunk_build");
+        let n = usize::try_from(req.end_frame.saturating_sub(req.start_frame)).unwrap_or(0);
+        if n == 0 {
+            continue;
+        }
+        pcm.clear();
+        pcm.resize(n.saturating_mul(channels), 0);
+        let revision = cache
+            .range_revision(req.start_frame, req.end_frame)
+            .unwrap_or(req.revision);
+        let got = cache.read_frames(req.start_frame, &mut pcm).unwrap_or(0);
+        mono.clear();
+        mono.extend(pcm.chunks_exact(channels).take(got).map(|f| {
+            let sum: f32 = f.iter().map(|&s| f32::from(s)).sum();
+            sum / (32_768.0 * channels as f32)
+        }));
+        let built = SpectrumCache::build_from_mono(
+            &mono,
+            sample_rate,
+            req.quality,
+            spectrum::DEFAULT_DERIVATION_SCALE,
+        );
+        let chunk = SpectrumChunk {
+            start_frame: req.start_frame,
+            end_frame: req.end_frame,
+            revision,
+            cache: built,
+        };
+        if tx.send(chunk).is_err() {
+            return;
+        }
+        ctx.request_repaint();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LutKey {
+    scheme: SpectrumColorScheme,
+    audio_bg: theme::Rgba8,
+    audio_waveform: theme::Rgba8,
+    audio_selection: theme::Rgba8,
+    grid_bg: theme::Rgba8,
+}
+
+impl LutKey {
+    const fn new(scheme: SpectrumColorScheme, palette: &theme::Palette) -> Self {
+        Self {
+            scheme,
+            audio_bg: palette.audio_bg,
+            audio_waveform: palette.audio_waveform,
+            audio_selection: palette.audio_selection,
+            grid_bg: palette.grid_bg,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SpectrumViewport {
+    want_s: u64,
+    want_e: u64,
+    hop: u64,
+    width_px: usize,
+    height_px: usize,
+}
+
+fn blit_spectrum_chunk(
+    chunk: &SpectrumChunk,
+    view: SpectrumViewport,
+    lut: &ColorLut,
+    rgba: &mut Vec<u8>,
+    out: &mut Vec<egui::Color32>,
+) {
+    let bg = lut.normal[0];
+    let bg32 = egui::Color32::from_rgb(bg.r, bg.g, bg.b);
+    let cols_total = chunk.cache.total_columns();
+    let ov_s = view.want_s.max(chunk.start_frame);
+    let ov_e = view.want_e.min(chunk.end_frame);
+    let span = view.want_e.saturating_sub(view.want_s).max(1);
+    if cols_total == 0 || ov_s >= ov_e {
+        out.clear();
+        out.resize(view.width_px.saturating_mul(view.height_px), bg32);
+        return;
+    }
+
+    let px_start = usize::try_from(
+        u128::from(ov_s - view.want_s) * u128::from(view.width_px as u64) / u128::from(span),
+    )
+    .unwrap_or(0)
+    .min(view.width_px);
+    let px_end = usize::try_from(
+        u128::from(ov_e - view.want_s) * u128::from(view.width_px as u64) / u128::from(span),
+    )
+    .unwrap_or(view.width_px)
+    .min(view.width_px);
+    let px_w = px_end.saturating_sub(px_start);
+    if px_w == 0 {
+        out.clear();
+        out.resize(view.width_px.saturating_mul(view.height_px), bg32);
+        return;
+    }
+
+    let first_col = usize::try_from((ov_s - chunk.start_frame) / view.hop)
+        .unwrap_or(0)
+        .min(cols_total - 1);
+    let ov_span = ov_e - ov_s;
+    let ncols = usize::try_from(ov_span / view.hop + 2)
+        .unwrap_or(2)
+        .min(cols_total.saturating_sub(first_col))
+        .max(1);
+
+    rgba.clear();
+    rgba.resize(ncols.saturating_mul(view.height_px).saturating_mul(4), 0);
+    chunk
+        .cache
+        .render_viewport_into(0, first_col, ncols, view.height_px, None, lut, rgba);
+
+    if px_start == 0 && px_end == view.width_px {
+        out.clear();
+        out.reserve(view.width_px.saturating_mul(view.height_px));
+        for y in 0..view.height_px {
+            let src_row = y * ncols;
+            for x in 0..view.width_px {
+                let col = (x * ncols / view.width_px).min(ncols - 1);
+                let i = (src_row + col) * 4;
+                out.push(egui::Color32::from_rgb(rgba[i], rgba[i + 1], rgba[i + 2]));
+            }
+        }
+    } else {
+        out.clear();
+        out.resize(view.width_px.saturating_mul(view.height_px), bg32);
+        for y in 0..view.height_px {
+            let dst_row = y * view.width_px;
+            let src_row = y * ncols;
+            for dx in 0..px_w {
+                let col = (dx * ncols / px_w).min(ncols - 1);
+                let i = (src_row + col) * 4;
+                out[dst_row + px_start + dx] =
+                    egui::Color32::from_rgb(rgba[i], rgba[i + 1], rgba[i + 2]);
+            }
+        }
+    }
+}
+
 struct Scratch {
     chunk: Option<SpectrumChunk>,
+    spectrum_rx: Option<Receiver<SpectrumChunk>>,
+    last_spectrum_req: Option<SpectrumRequest>,
+    cached_lut: Option<(LutKey, ColorLut)>,
     rgba: Vec<u8>,
-    mono: Vec<f32>,
     pcm: Vec<i16>,
     peaks: Vec<PeakBucket>,
 }
@@ -135,9 +438,13 @@ impl PriorityDecode {
 }
 
 /// Serializes cache and peak writes from the two decoders so waveform data follows PCM quality.
+///
+/// The working `pyramid` is touched only by decoder threads; the UI reads immutable snapshots
+/// published through `pyramid_pub`.
 struct AudioBlocks {
     cache: Arc<AudioCache<i16>>,
-    pyramid: Pyramid,
+    pyramid: Mutex<WaveformPyramid>,
+    pyramid_pub: Arc<PyramidPublisher>,
     write_lock: Mutex<()>,
 }
 
@@ -161,6 +468,20 @@ impl AudioBlocks {
             .unwrap_or_else(PoisonError::into_inner)
             .write_block_i16(block, pcm);
         Ok(true)
+    }
+
+    fn snapshot_pyramid(&self) -> Arc<WaveformPyramid> {
+        let _trace = perf_metrics::frame_trace::span("worker.pyramid_snapshot");
+        Arc::new(
+            self.pyramid
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+        )
+    }
+
+    fn publish_pyramid(&self) {
+        self.pyramid_pub.publish(self.snapshot_pyramid());
     }
 }
 
@@ -243,6 +564,7 @@ fn decode_thread(
                         tx,
                         ctx,
                         spatial_audio,
+                        notifier: DataNotifier::new(),
                     },
                 );
             }
@@ -325,6 +647,7 @@ fn decode_thread(
             tx,
             ctx,
             spatial_audio,
+            notifier: DataNotifier::new(),
         },
         |frame, count, bytes| {
             audio
@@ -370,7 +693,6 @@ fn prepare_cache(info: &media::AudioInfo) -> Result<AudioBlocks, String> {
     let mut pyr =
         WaveformPyramid::new(info.sample_rate, channels).map_err(|e| format!("waveform: {e}"))?;
     pyr.reserve_frames(total);
-    let pyramid: Pyramid = Arc::new(Mutex::new(pyr));
     let mut cfg = AudioCacheConfig::new(info.sample_rate, channels, total, CACHE_RAM_BYTES);
     cfg.spill_dir = Some(std::env::temp_dir().join("hlouis-sub-edit-audio"));
     if let Some(d) = &cfg.spill_dir {
@@ -379,7 +701,8 @@ fn prepare_cache(info: &media::AudioInfo) -> Result<AudioBlocks, String> {
     let cache = Arc::new(AudioCache::<i16>::new(cfg).map_err(|e| format!("audio cache: {e}"))?);
     Ok(AudioBlocks {
         cache,
-        pyramid,
+        pyramid: Mutex::new(pyr),
+        pyramid_pub: Arc::new(PyramidPublisher::new()),
         write_lock: Mutex::new(()),
     })
 }
@@ -389,12 +712,76 @@ struct DecodeProgress<'a> {
     tx: &'a Sender<Msg>,
     ctx: &'a egui::Context,
     spatial_audio: bool,
+    notifier: DataNotifier,
 }
 
 impl DecodeProgress<'_> {
     fn send(&self, msg: Msg) {
         let _ = self.tx.send(msg);
         self.ctx.request_repaint();
+    }
+
+    /// Merges `range` into the pending dirty span and emits at most one `Msg::DataChanged` +
+    /// repaint per [`NOTIFY_MIN_INTERVAL`] (or immediately when `urgent` is set).
+    fn notify_data_changed(&self, blocks: &AudioBlocks, range: std::ops::Range<u64>, urgent: bool) {
+        let now = Instant::now();
+        let (should_publish, flushed_range) = {
+            let mut inner = self
+                .notifier
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            inner.range = Some(match inner.range.take() {
+                Some(existing) => existing.start.min(range.start)..existing.end.max(range.end),
+                None => range,
+            });
+            self.notifier.data_dirty.store(true, Ordering::Release);
+
+            let publish = urgent
+                || inner
+                    .last_publish
+                    .is_none_or(|t| now.duration_since(t) >= PYRAMID_PUBLISH_INTERVAL);
+            if publish {
+                inner.last_publish = Some(now);
+            }
+
+            let notify = urgent
+                || inner
+                    .last_notify
+                    .is_none_or(|t| now.duration_since(t) >= NOTIFY_MIN_INTERVAL);
+            let flushed = if notify {
+                inner.last_notify = Some(now);
+                self.notifier.data_dirty.store(false, Ordering::Release);
+                inner.range.take()
+            } else {
+                None
+            };
+            (publish, flushed)
+        };
+
+        if should_publish {
+            blocks.publish_pyramid();
+        }
+        if let Some(merged) = flushed_range {
+            self.send(Msg::DataChanged(merged));
+        }
+    }
+
+    /// Publishes the final pyramid snapshot and flushes any remaining dirty span before `Done`.
+    fn flush_data_changed(&self, blocks: &AudioBlocks) {
+        blocks.publish_pyramid();
+        let flushed = {
+            let mut inner = self
+                .notifier
+                .inner
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.notifier.data_dirty.store(false, Ordering::Release);
+            inner.range.take()
+        };
+        if let Some(merged) = flushed {
+            self.send(Msg::DataChanged(merged));
+        }
     }
 }
 
@@ -474,9 +861,11 @@ fn fill_priority(
                 blocks.write(block, &pcm, BlockState::Provisional)
             })();
             match result {
-                Ok(true) => decode.send(Msg::DataChanged(
-                    block as u64 * BLOCK_FRAMES as u64..(block as u64 + 1) * BLOCK_FRAMES as u64,
-                )),
+                Ok(true) => {
+                    let start = block as u64 * BLOCK_FRAMES as u64;
+                    let end = (block as u64 + 1) * BLOCK_FRAMES as u64;
+                    decode.notify_data_changed(blocks, start..end, block == center);
+                }
                 Ok(false) => {
                     // The sequential decoder may have just landed the requested block between
                     // periodic DataChanged batches; wake the UI so `pending_play` starts now.
@@ -511,7 +900,6 @@ fn fill(
     let mut frame = 0u64;
     let mut ready = false;
     let mut block = 0usize;
-    let mut changed_from = 0;
     loop {
         if decode.cancel.load(Ordering::Relaxed) {
             return Ok(());
@@ -529,16 +917,19 @@ fn fill(
         }
         convert_to_i16(&bytes, info, &mut pcm);
         blocks.write(block, &pcm, BlockState::Exact)?;
+        let block_start = frame;
         frame += got as u64;
         block += 1;
 
         if !ready {
             let channels = u16::try_from(info.channels).map_err(|_| "too many audio channels")?;
+            let initial_pyramid = blocks.snapshot_pyramid();
             if decode
                 .tx
                 .send(Msg::Loaded {
                     cache: Arc::clone(&blocks.cache),
-                    pyramid: Arc::clone(&blocks.pyramid),
+                    pyramid: initial_pyramid,
+                    pyramid_pub: Arc::clone(&blocks.pyramid_pub),
                     sample_rate: info.sample_rate,
                     channels,
                     total_frames: blocks.cache.total_frames(),
@@ -577,10 +968,7 @@ fn fill(
             }
             ready = true;
         }
-        if block == 1 || block.is_multiple_of(8) {
-            decode.send(Msg::DataChanged(changed_from..frame));
-            changed_from = frame;
-        }
+        decode.notify_data_changed(blocks, block_start..frame, block == 1);
         if got < count {
             break;
         }
@@ -588,9 +976,7 @@ fn fill(
     if !ready {
         return Err("audio decoder returned no PCM samples".to_owned());
     }
-    if changed_from < frame {
-        decode.send(Msg::DataChanged(changed_from..frame));
-    }
+    decode.flush_data_changed(blocks);
     decode.send(Msg::Done(frame));
     Ok(())
 }
@@ -653,8 +1039,10 @@ impl NativeAudio {
             channels: 2,
             scratch: RefCell::new(Scratch {
                 chunk: None,
+                spectrum_rx: None,
+                last_spectrum_req: None,
+                cached_lut: None,
                 rgba: Vec::new(),
-                mono: Vec::new(),
                 pcm: Vec::new(),
                 peaks: Vec::new(),
             }),
@@ -734,6 +1122,68 @@ impl NativeAudio {
     fn frames_for_ms(&self, ms: i64) -> u64 {
         let Some(l) = &self.loaded else { return 0 };
         u64::try_from(ms.max(0)).unwrap_or(0) * u64::from(l.sample_rate) / 1_000
+    }
+
+    /// Handles `Msg::Loaded` from the decoder thread (split out of `poll`).
+    fn on_loaded(&mut self, msg: Msg, out: &mut Vec<MediaEvent>) {
+        let Msg::Loaded {
+            cache,
+            pyramid,
+            pyramid_pub,
+            sample_rate,
+            channels,
+            total_frames,
+            priority,
+        } = msg
+        else {
+            return;
+        };
+        self.channels = channels;
+        let spectrum_pcm = {
+            let cache = Arc::clone(&cache);
+            let scratch = Mutex::new(Vec::new());
+            Arc::new(move |start, count, out: &mut Vec<i16>| {
+                let _trace = perf_metrics::frame_trace::span("worker.spectrum_pcm_read");
+                let mut pcm = scratch.lock().unwrap_or_else(PoisonError::into_inner);
+                read_mono_samples(&cache, usize::from(channels), start, count, &mut pcm, out);
+            })
+        };
+        let (spec_tx, spec_rx) = mpsc::channel();
+        let spectrum_worker = match SpectrumWorker::spawn(
+            Arc::clone(&cache),
+            sample_rate,
+            channels,
+            spec_tx,
+            self.ctx.clone(),
+        ) {
+            Ok(worker) => {
+                let mut sc = self.scratch.borrow_mut();
+                sc.chunk = None;
+                sc.last_spectrum_req = None;
+                sc.spectrum_rx = Some(spec_rx);
+                Some(worker)
+            }
+            Err(err) => {
+                out.push(MediaEvent::Error(format!(
+                    "Audio spectrum worker unavailable: {err}"
+                )));
+                None
+            }
+        };
+        self.loaded = Some(Loaded {
+            cache,
+            spectrum_pcm,
+            spectrum_worker,
+            ui_pyramid: pyramid,
+            pyramid_pub,
+            pyramid_generation: 0,
+            sample_rate,
+            total_frames,
+            priority,
+        });
+        out.push(MediaEvent::AudioReady {
+            duration_ms: self.duration_ms(),
+        });
     }
 }
 
@@ -833,62 +1283,20 @@ impl AudioProvider for NativeAudio {
         let s = self.frames_for_ms(start_ms.max(0));
         let e = self.frames_for_ms(end_ms).max(s + 1);
         self.request_preview(s + (e - s) / 2);
+        // Lock-free UI read against the immutable snapshot owned by `Loaded`.
         if pad == 0 {
-            l.pyramid
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .query_columns(s, e, rest, out);
+            l.ui_pyramid.query_columns(s, e, rest, out);
         } else {
             out.resize(pad, PeakBucket::default());
             let mut sc = self.scratch.borrow_mut();
-            l.pyramid
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .query_columns(s, e, rest, &mut sc.peaks);
+            l.ui_pyramid.query_columns(s, e, rest, &mut sc.peaks);
             out.extend_from_slice(&sc.peaks);
         }
     }
     fn poll(&mut self, out: &mut Vec<MediaEvent>) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::Loaded {
-                    cache,
-                    pyramid,
-                    sample_rate,
-                    channels,
-                    total_frames,
-                    priority,
-                } => {
-                    self.channels = channels;
-                    let spectrum_pcm = {
-                        let cache = Arc::clone(&cache);
-                        let scratch = Mutex::new(Vec::new());
-                        Arc::new(move |start, count, out: &mut Vec<i16>| {
-                            let _trace =
-                                perf_metrics::frame_trace::span("worker.spectrum_pcm_read");
-                            let mut pcm = scratch.lock().unwrap_or_else(PoisonError::into_inner);
-                            read_mono_samples(
-                                &cache,
-                                usize::from(channels),
-                                start,
-                                count,
-                                &mut pcm,
-                                out,
-                            );
-                        })
-                    };
-                    self.loaded = Some(Loaded {
-                        cache,
-                        spectrum_pcm,
-                        pyramid,
-                        sample_rate,
-                        total_frames,
-                        priority,
-                    });
-                    out.push(MediaEvent::AudioReady {
-                        duration_ms: self.duration_ms(),
-                    });
-                }
+                msg @ Msg::Loaded { .. } => self.on_loaded(msg, out),
                 Msg::OutputReady(output) => match *output {
                     Ok(o) => {
                         self.out = Some(o);
@@ -929,6 +1337,13 @@ impl AudioProvider for NativeAudio {
                 )),
                 Msg::Error(e) => out.push(MediaEvent::Error(format!("Audio: {e}"))),
             }
+        }
+        if let Some(loaded) = &mut self.loaded
+            && let Some((new_gen, snapshot)) =
+                loaded.pyramid_pub.try_take(loaded.pyramid_generation)
+        {
+            loaded.ui_pyramid = snapshot;
+            loaded.pyramid_generation = new_gen;
         }
         self.sync_control_to_output(false);
         self.poll_pending_play();
@@ -1025,8 +1440,6 @@ impl AudioProvider for NativeAudio {
         }
         let quality = SpectrumQuality::Better;
         let hop = quality.base_hop() as u64;
-        let sr = u64::from(l.sample_rate);
-        let ch = usize::from(self.channels.max(1));
         let want_s = self.frames_for_ms(start_ms.max(0)).min(l.total_frames);
         if want_s >= l.total_frames {
             return false;
@@ -1036,8 +1449,19 @@ impl AudioProvider for NativeAudio {
             .min(l.total_frames)
             .max(want_s + 1);
         let span = want_e - want_s;
-        let mut sc = self.scratch.borrow_mut();
         self.request_preview(want_s + span / 2);
+
+        let mut sc = self.scratch.borrow_mut();
+        if let Some(rx) = &sc.spectrum_rx {
+            let mut latest = None;
+            while let Ok(chunk) = rx.try_recv() {
+                latest = Some(chunk);
+            }
+            if let Some(chunk) = latest {
+                sc.chunk = Some(chunk);
+            }
+        }
+
         let covered = sc.chunk.as_ref().is_some_and(|c| {
             c.start_frame <= want_s
                 && c.end_frame >= want_e
@@ -1045,66 +1469,51 @@ impl AudioProvider for NativeAudio {
                     .range_revision(c.start_frame, c.end_frame)
                     .is_ok_and(|rev| rev == c.revision)
         });
-        if !covered {
+        if !covered && let Some(worker) = &l.spectrum_worker {
             let c_s = want_s.saturating_sub(span);
-            let c_e = (want_e + span).min(l.total_frames);
-            let n = usize::try_from(c_e - c_s).unwrap_or(0);
-            let Scratch { mono, pcm, .. } = &mut *sc;
-            pcm.clear();
-            pcm.resize(n * ch, 0);
+            let c_e = want_e.saturating_add(span).min(l.total_frames);
             let revision = l.cache.range_revision(c_s, c_e).unwrap_or(0);
-            let got = l.cache.read_frames(c_s, pcm).unwrap_or(0);
-            mono.clear();
-            mono.extend(pcm.chunks_exact(ch).take(got).map(|f| {
-                let sum: f32 = f.iter().map(|&s| f32::from(s)).sum();
-                sum / (32_768.0 * ch as f32)
-            }));
-            let cache = SpectrumCache::build_from_mono(
-                mono,
-                l.sample_rate,
-                quality,
-                spectrum::DEFAULT_DERIVATION_SCALE,
-            );
-            sc.chunk = Some(SpectrumChunk {
+            let req = SpectrumRequest {
                 start_frame: c_s,
                 end_frame: c_e,
                 revision,
-                cache,
-            });
-        }
-        let Scratch {
-            chunk,
-            rgba: rgba_buf,
-            ..
-        } = &mut *sc;
-        let Some(chunk) = chunk.as_ref() else {
-            return false;
-        };
-        let cols_total = chunk.cache.total_columns();
-        if cols_total == 0 {
-            return false;
-        }
-        let first_col = usize::try_from((want_s - chunk.start_frame) / hop).unwrap_or(0);
-        let ncols = usize::try_from(span / hop + 2).unwrap_or(2);
-        let ncols = ncols.min(cols_total.saturating_sub(first_col)).max(1);
-        let lut = ColorLut::build(SpectrumColorScheme::ThemePalette, palette);
-        let mut rgba = std::mem::take(rgba_buf);
-        rgba.clear();
-        rgba.resize(ncols * height_px * 4, 0);
-        chunk
-            .cache
-            .render_viewport_into(0, first_col, ncols, height_px, None, &lut, &mut rgba);
-        out.clear();
-        out.reserve(width_px * height_px);
-        let _ = sr;
-        for y in 0..height_px {
-            for x in 0..width_px {
-                let col = (x * ncols / width_px).min(ncols - 1);
-                let i = (y * ncols + col) * 4;
-                out.push(egui::Color32::from_rgb(rgba[i], rgba[i + 1], rgba[i + 2]));
+                quality,
+            };
+            if sc.last_spectrum_req != Some(req) {
+                sc.last_spectrum_req = Some(req);
+                worker.submit(req);
             }
         }
-        *rgba_buf = rgba;
+
+        let lut_key = LutKey::new(SpectrumColorScheme::ThemePalette, palette);
+        if sc.cached_lut.as_ref().is_none_or(|(k, _)| *k != lut_key) {
+            sc.cached_lut = Some((lut_key, ColorLut::build(lut_key.scheme, palette)));
+        }
+
+        let Scratch {
+            chunk,
+            rgba,
+            cached_lut,
+            ..
+        } = &mut *sc;
+        let Some((_, lut)) = cached_lut.as_ref() else {
+            return false;
+        };
+        let view = SpectrumViewport {
+            want_s,
+            want_e,
+            hop,
+            width_px,
+            height_px,
+        };
+        if let Some(chunk) = chunk.as_ref() {
+            blit_spectrum_chunk(chunk, view, lut, rgba, out);
+        } else {
+            let bg = lut.normal[0];
+            let bg32 = egui::Color32::from_rgb(bg.r, bg.g, bg.b);
+            out.clear();
+            out.resize(width_px.saturating_mul(height_px), bg32);
+        }
         true
     }
 }
@@ -1307,6 +1716,11 @@ mod tests {
             .expect("peaks")
             .query_columns(start, end, 1, &mut peak);
         assert_eq!(peak[0].max, 2_000);
+        blocks.publish_pyramid();
+        let (published_gen, snap) = blocks.pyramid_pub.try_take(0).expect("published snapshot");
+        assert!(published_gen >= 1);
+        snap.query_columns(start, end, 1, &mut peak);
+        assert_eq!(peak[0].max, 2_000);
         let mut samples = [0; 8];
         assert_eq!(
             blocks.cache.read_frames(start, &mut samples).expect("PCM"),
@@ -1324,7 +1738,12 @@ mod tests {
         let cfg = AudioCacheConfig::new(48_000, 1, TOTAL as u64, 64 * 1024 * 1024);
         let cache = Arc::new(AudioCache::<i16>::new(cfg).expect("cache"));
         let (_tx, rx) = mpsc::channel();
-        let pyramid: Pyramid = Arc::new(Mutex::new(WaveformPyramid::new(48_000, 1).expect("pyr")));
+        let ctx = egui::Context::default();
+        let (spec_tx, spec_rx) = mpsc::channel();
+        let spectrum_worker =
+            SpectrumWorker::spawn(Arc::clone(&cache), 48_000, 1, spec_tx, ctx.clone())
+                .expect("spectrum worker");
+        let ui_pyramid = Arc::new(WaveformPyramid::new(48_000, 1).expect("pyr"));
         let audio = NativeAudio {
             rx,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -1332,7 +1751,10 @@ mod tests {
             loaded: Some(Loaded {
                 cache: Arc::clone(&cache),
                 spectrum_pcm: Arc::new(|_, _, out| out.clear()),
-                pyramid,
+                spectrum_worker: Some(spectrum_worker),
+                ui_pyramid,
+                pyramid_pub: Arc::new(PyramidPublisher::new()),
+                pyramid_generation: 0,
                 sample_rate: 48_000,
                 total_frames: TOTAL as u64,
                 priority: None,
@@ -1341,8 +1763,10 @@ mod tests {
             channels: 1,
             scratch: RefCell::new(Scratch {
                 chunk: None,
+                spectrum_rx: Some(spec_rx),
+                last_spectrum_req: None,
+                cached_lut: None,
                 rgba: Vec::new(),
-                mono: Vec::new(),
                 pcm: Vec::new(),
                 peaks: Vec::new(),
             }),
@@ -1351,7 +1775,7 @@ mod tests {
             applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
             applied_volume_bits: 1.0f32.to_bits(),
             applied_eq_version: 0,
-            ctx: egui::Context::default(),
+            ctx,
             pending_play: None,
         };
         let blocks = TOTAL.div_ceil(65_536);
@@ -1374,11 +1798,19 @@ mod tests {
                 .put_block(b, tone_block(b, 65_536, TOTAL))
                 .expect("block");
         }
-        assert!(audio.render_spectrum_into(4_000, 5_000, 200, 100, &pal, &mut px));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut lit_count = 0;
+        while Instant::now() < deadline {
+            assert!(audio.render_spectrum_into(4_000, 5_000, 200, 100, &pal, &mut px));
+            lit_count = lit(&px);
+            if lit_count > 200 * 100 / 50 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(
-            lit(&px) > 200 * 100 / 50,
-            "decoded tone must be visible, lit pixels: {}",
-            lit(&px)
+            lit_count > 200 * 100 / 50,
+            "decoded tone must be visible, lit pixels: {lit_count}"
         );
     }
 }

@@ -452,6 +452,86 @@ impl OverlapIndex {
     }
 }
 
+/// Fills `dst` with `RowFlags` for rows whose `is_visible_on_video_frame` is known `false`,
+/// fast-pathing 4-row chunks where all 4 rows are non-comment and non-overlapping (emitting a
+/// single 16-byte store per row with no per-field `pinsrb`).
+#[inline]
+fn fill_plain_row_flags(
+    start_idx: usize,
+    rows: &[RowTiming],
+    overlaps: &[u8],
+    dst: &mut [RowFlags],
+) {
+    let (dst_chunks, dst_rem) = dst.as_chunks_mut::<4>();
+    let (row_chunks, row_rem) = rows.as_chunks::<4>();
+    let (ov_chunks, ov_rem) = overlaps.as_chunks::<4>();
+    let mut base = start_idx;
+    for (d4, (r4, o4)) in dst_chunks
+        .iter_mut()
+        .zip(row_chunks.iter().zip(ov_chunks.iter()))
+    {
+        if u32::from_ne_bytes(*o4) == 0
+            && !(r4[0].is_comment | r4[1].is_comment | r4[2].is_comment | r4[3].is_comment)
+        {
+            d4[0] = RowFlags {
+                row_index: base,
+                is_comment: false,
+                is_selected: false,
+                is_active: false,
+                is_overlapping: false,
+                is_visible_on_video_frame: false,
+            };
+            d4[1] = RowFlags {
+                row_index: base + 1,
+                is_comment: false,
+                is_selected: false,
+                is_active: false,
+                is_overlapping: false,
+                is_visible_on_video_frame: false,
+            };
+            d4[2] = RowFlags {
+                row_index: base + 2,
+                is_comment: false,
+                is_selected: false,
+                is_active: false,
+                is_overlapping: false,
+                is_visible_on_video_frame: false,
+            };
+            d4[3] = RowFlags {
+                row_index: base + 3,
+                is_comment: false,
+                is_selected: false,
+                is_active: false,
+                is_overlapping: false,
+                is_visible_on_video_frame: false,
+            };
+        } else {
+            for k in 0..4 {
+                d4[k] = RowFlags {
+                    row_index: base + k,
+                    is_comment: r4[k].is_comment,
+                    is_selected: false,
+                    is_active: false,
+                    is_overlapping: o4[k] != 0,
+                    is_visible_on_video_frame: false,
+                };
+            }
+        }
+        base += 4;
+    }
+    for (idx, (slot, (rt, &ov))) in (base..).zip(dst_rem.iter_mut().zip(row_rem.iter().zip(ov_rem)))
+    {
+        *slot = RowFlags {
+            row_index: idx,
+            is_comment: rt.is_comment,
+            is_selected: false,
+            is_active: false,
+            is_overlapping: ov != 0,
+            is_visible_on_video_frame: false,
+        };
+    }
+}
+
 /// Subtitle grid view model with bitset multi-selection, scroll geometry, incremental overlap
 /// tracking, and O(1) Dialogue/Karaoke line filtering.
 #[repr(C)]
@@ -1516,9 +1596,16 @@ impl GridModel {
         }
         let rh = font.row_height().max(1.0);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let first = (self.scroll_y.max(0.0) / rh).floor() as usize;
+        let first = if self.scroll_y > 0.0 {
+            (self.scroll_y / rh) as usize
+        } else {
+            0
+        };
+        let ratio = viewport_height / rh;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let count = (viewport_height / rh).ceil() as usize + 1;
+        let trunc = ratio as usize;
+        #[allow(clippy::cast_precision_loss)]
+        let count = trunc + usize::from((trunc as f32) < ratio) + 1;
         let start = first.min(n);
         let end = first.saturating_add(count).min(n);
         if start >= end {
@@ -1536,53 +1623,50 @@ impl GridModel {
 
         if let Some(vt) = video_time_cs {
             if self.overlap.active_starts_sorted {
-                let mut i = 0usize;
-                while i < len {
-                    let rt = rows[i];
+                let mut split = 0usize;
+                for (slot, (rt, &ov)) in dst.iter_mut().zip(rows.iter().zip(overlaps)) {
                     if !rt.is_comment && rt.end_cs > rt.start_cs {
                         if rt.start_cs > vt {
                             break;
                         }
-                        dst[i] = RowFlags {
-                            row_index: start + i,
+                        *slot = RowFlags {
+                            row_index: start + split,
                             is_comment: false,
                             is_selected: false,
                             is_active: false,
-                            is_overlapping: overlaps[i] != 0,
+                            is_overlapping: ov != 0,
                             is_visible_on_video_frame: vt < rt.end_cs,
                         };
                     } else {
-                        dst[i] = RowFlags {
-                            row_index: start + i,
+                        *slot = RowFlags {
+                            row_index: start + split,
                             is_comment: rt.is_comment,
                             is_selected: false,
                             is_active: false,
-                            is_overlapping: overlaps[i] != 0,
+                            is_overlapping: ov != 0,
                             is_visible_on_video_frame: false,
                         };
                     }
-                    i += 1;
+                    split += 1;
                 }
-                while i < len {
-                    dst[i] = RowFlags {
-                        row_index: start + i,
-                        is_comment: rows[i].is_comment,
-                        is_selected: false,
-                        is_active: false,
-                        is_overlapping: overlaps[i] != 0,
-                        is_visible_on_video_frame: false,
-                    };
-                    i += 1;
+                if split < len {
+                    fill_plain_row_flags(
+                        start + split,
+                        &rows[split..],
+                        &overlaps[split..],
+                        &mut dst[split..],
+                    );
                 }
             } else {
-                for i in 0..len {
-                    let rt = rows[i];
-                    dst[i] = RowFlags {
-                        row_index: start + i,
+                for (idx, (slot, (rt, &ov))) in
+                    (start..).zip(dst.iter_mut().zip(rows.iter().zip(overlaps)))
+                {
+                    *slot = RowFlags {
+                        row_index: idx,
                         is_comment: rt.is_comment,
                         is_selected: false,
                         is_active: false,
-                        is_overlapping: overlaps[i] != 0,
+                        is_overlapping: ov != 0,
                         is_visible_on_video_frame: !rt.is_comment
                             && vt >= rt.start_cs
                             && vt < rt.end_cs,
@@ -1590,16 +1674,7 @@ impl GridModel {
                 }
             }
         } else {
-            for i in 0..len {
-                dst[i] = RowFlags {
-                    row_index: start + i,
-                    is_comment: rows[i].is_comment,
-                    is_selected: false,
-                    is_active: false,
-                    is_overlapping: overlaps[i] != 0,
-                    is_visible_on_video_frame: false,
-                };
-            }
+            fill_plain_row_flags(start, rows, overlaps, dst);
         }
 
         let active_idx = self.active_row.unwrap_or(usize::MAX);
@@ -1653,9 +1728,16 @@ impl GridModel {
         }
         let rh = font.row_height().max(1.0);
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let first = (self.scroll_y.max(0.0) / rh).floor() as usize;
+        let first = if self.scroll_y > 0.0 {
+            (self.scroll_y / rh) as usize
+        } else {
+            0
+        };
+        let ratio = viewport_height / rh;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let count = (viewport_height / rh).ceil() as usize + 1;
+        let trunc = ratio as usize;
+        #[allow(clippy::cast_precision_loss)]
+        let count = trunc + usize::from((trunc as f32) < ratio) + 1;
         let start = first.min(n);
         let end = first.saturating_add(count).min(n);
         if start >= end {

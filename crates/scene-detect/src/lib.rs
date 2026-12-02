@@ -13,10 +13,11 @@
 //! Output frame indices (`Vec<u32>`) plug directly into [`keyframes::write_aegisub_keyframes`] and
 //! [`keyframes::write_plain_keyframes`].
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 mod kernels;
+mod simd;
 
 use kernels::{
     HIST_BINS, PlaneTargets, copy_tight_u8, copy_tight_u16, downscale_4x4_u8, downscale_4x4_u16,

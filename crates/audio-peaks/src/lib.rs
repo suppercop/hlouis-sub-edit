@@ -8,9 +8,9 @@
 //! - Incremental Hann-windowed STFT spectrum (`rustfft`, optional `rayon` parallelism) with
 //!   dB quantization to `u8`, log-frequency mapping, and Aegisub-style color palettes.
 
-#![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod ffi;
 pub mod spectrum;
 pub mod waveform;
 

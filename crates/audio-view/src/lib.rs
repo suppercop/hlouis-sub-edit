@@ -371,34 +371,50 @@ pub struct TimelineMarkerIndex {
     pub line_boundaries_ms: Vec<i64>,
 }
 
-/// Sorts and deduplicates `v` in place, using a single read-only pass when `v` is already
-/// strictly ascending (the common case for subtitle timelines and keyframe lists).
+/// Returns `true` if `slice` is already strictly ascending (`slice[i] < slice[i + 1]`).
+///
+/// Uses fixed 8-element chunks without inner early exits so LLVM auto-vectorizes the scan
+/// (`pcmpgtq` on x86-64-v2 / unrolled branchless compares on baseline SSE2).
 #[inline]
-fn sort_and_dedup_i64(v: &mut Vec<i64>) {
-    let slice = v.as_slice();
+fn is_strictly_ascending_i64(slice: &[i64]) -> bool {
     if slice.len() <= 1 {
-        return;
+        return true;
     }
-    let mut prev = slice[0];
-    let mut has_dup = false;
-    let mut unsorted = false;
-    for &x in &slice[1..] {
-        if x <= prev {
-            if x < prev {
-                unsorted = true;
-                break;
-            }
-            has_dup = true;
+    let (a_chunks, a_rem) = slice[..slice.len() - 1].as_chunks::<8>();
+    let (b_chunks, b_rem) = slice[1..].as_chunks::<8>();
+    for (a, b) in a_chunks.iter().zip(b_chunks.iter()) {
+        let mut ok = true;
+        for i in 0..8 {
+            ok &= a[i] < b[i];
         }
-        prev = x;
+        if !ok {
+            return false;
+        }
     }
-    if !unsorted && !has_dup {
-        return;
+    for (&a, &b) in a_rem.iter().zip(b_rem.iter()) {
+        if a >= b {
+            return false;
+        }
     }
-    if unsorted {
+    true
+}
+
+#[cold]
+fn sort_and_dedup_i64_slow(v: &mut Vec<i64>) {
+    if !v.is_sorted() {
         v.sort_unstable();
     }
     v.dedup();
+}
+
+/// Sorts and deduplicates `v` in place, using a single read-only vectorized pass when `v` is
+/// already strictly ascending (the common case for subtitle timelines and keyframe lists).
+#[inline]
+fn sort_and_dedup_i64(v: &mut Vec<i64>) {
+    if is_strictly_ascending_i64(v) {
+        return;
+    }
+    sort_and_dedup_i64_slow(v);
 }
 
 impl TimelineMarkerIndex {
@@ -1060,6 +1076,32 @@ mod tests {
             TimelineMarkerIndex::new(vec![3_000, 1_000, 1_000], vec![2_500, 2_500, 1_010]);
         assert_eq!(dup_idx.keyframes_ms, vec![1_000, 3_000]);
         assert_eq!(dup_idx.line_boundaries_ms, vec![1_010, 2_500]);
+    }
+
+    #[test]
+    fn marker_index_sort_and_dedup_chunk_boundaries() {
+        for n in [0usize, 1, 2, 7, 8, 9, 15, 16, 17, 33] {
+            let asc: Vec<i64> = (0..n)
+                .map(|i| i64::try_from(i).expect("small index") * 10)
+                .collect();
+            let idx = TimelineMarkerIndex::new(asc.clone(), asc.clone());
+            assert_eq!(idx.keyframes_ms, asc);
+            assert_eq!(idx.line_boundaries_ms, asc);
+
+            if n >= 2 {
+                // Duplicate at the last element (tests remainder path).
+                let mut dup_end = asc.clone();
+                dup_end[n - 1] = dup_end[n - 2];
+                let idx_dup = TimelineMarkerIndex::new(dup_end, vec![]);
+                assert_eq!(idx_dup.keyframes_ms, asc[..n - 1]);
+
+                // Inversion at the last element.
+                let mut inv = asc.clone();
+                inv.swap(n - 2, n - 1);
+                let idx_inv = TimelineMarkerIndex::new(vec![], inv);
+                assert_eq!(idx_inv.line_boundaries_ms, asc);
+            }
+        }
     }
 
     #[test]

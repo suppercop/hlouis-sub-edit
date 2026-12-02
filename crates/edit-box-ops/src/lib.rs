@@ -661,45 +661,39 @@ pub fn set_color(
             let tag_b = tag.as_bytes();
             let mut first_span: Option<(usize, usize)> = None;
             let mut has_duplicate = false;
-            let mut paren_depth = 0u32;
-            let mut active_match_start: Option<usize> = None;
             let len = block_bytes.len();
-            for (i, &ch) in block_bytes.iter().enumerate() {
-                if ch == b'\\' {
-                    if paren_depth == 0 {
-                        if let Some(s) = active_match_start.take() {
-                            first_span = Some((s, block_start + i));
-                        }
-                        let rem = len - (i + 1);
-                        // Preserve any colour tags before a `\r` reset in the same block.
-                        if rem >= 1 && block_bytes[i + 1] == b'r' {
-                            first_span = None;
-                            has_duplicate = false;
-                            continue;
-                        }
-                        let is_match = (rem >= 2
-                            && block_bytes[i + 1] == tag_b[0]
-                            && block_bytes[i + 2] == tag_b[1])
-                            || (channel == 1
-                                && rem >= 1
-                                && block_bytes[i + 1] == b'c'
-                                && (rem == 1 || !block_bytes[i + 2].is_ascii_alphabetic()));
-                        if is_match {
-                            if first_span.is_none() {
-                                active_match_start = Some(block_start + i);
-                            } else {
-                                has_duplicate = true;
-                            }
+            let mut cur = 0usize;
+            while cur < len {
+                if block_bytes[cur] != b'\\' {
+                    if let Some(rel) = find_byte(&block_bytes[cur..], b'\\') {
+                        cur += rel;
+                    } else {
+                        break;
+                    }
+                }
+                let tag_end = find_tag_end(block_bytes, cur + 1);
+                let rem = tag_end - (cur + 1);
+                // Preserve any colour tags before a `\r` reset in the same block.
+                if rem >= 1 && block_bytes[cur + 1] == b'r' {
+                    first_span = None;
+                    has_duplicate = false;
+                } else {
+                    let is_match = (rem >= 2
+                        && block_bytes[cur + 1] == tag_b[0]
+                        && block_bytes[cur + 2] == tag_b[1])
+                        || (channel == 1
+                            && rem >= 1
+                            && block_bytes[cur + 1] == b'c'
+                            && (rem == 1 || !block_bytes[cur + 2].is_ascii_alphabetic()));
+                    if is_match {
+                        if first_span.is_none() {
+                            first_span = Some((block_start + cur, block_start + tag_end));
+                        } else {
+                            has_duplicate = true;
                         }
                     }
-                } else if ch == b'(' {
-                    paren_depth += 1;
-                } else if ch == b')' {
-                    paren_depth = paren_depth.saturating_sub(1);
                 }
-            }
-            if let Some(s) = active_match_start {
-                first_span = Some((s, close_idx));
+                cur = tag_end;
             }
             if has_duplicate {
                 let mut out = String::with_capacity(text.len() + 12);
@@ -709,15 +703,24 @@ pub fn set_color(
                 let delta = out.len().cast_signed() - text.len().cast_signed();
                 (out, delta)
             } else if let Some((s, e)) = first_span {
-                let out = [&text[..s], tag_str, &text[e..]].concat();
+                let mut out = String::with_capacity(text.len() - (e - s) + 12);
+                out.push_str(&text[..s]);
+                out.push_str(tag_str);
+                out.push_str(&text[e..]);
                 let delta = out.len().cast_signed() - text.len().cast_signed();
                 (out, delta)
             } else {
-                let out = [&text[..close_idx], tag_str, &text[close_idx..]].concat();
+                let mut out = String::with_capacity(text.len() + 12);
+                out.push_str(&text[..close_idx]);
+                out.push_str(tag_str);
+                out.push_str(&text[close_idx..]);
                 (out, 12isize)
             }
         } else {
-            let out = [&text[..pos], wrapped_str, &text[pos..]].concat();
+            let mut out = String::with_capacity(text.len() + 14);
+            out.push_str(&text[..pos]);
+            out.push_str(wrapped_str);
+            out.push_str(&text[pos..]);
             (out, 14isize)
         };
 
@@ -877,15 +880,23 @@ pub fn set_alignment(
                 });
             }
             let old_len = e - s;
-            let out = [&text[..s], tag_str, &text[e..]].concat();
+            let mut out = String::with_capacity(text.len() - old_len + 4);
+            out.push_str(&text[..s]);
+            out.push_str(tag_str);
+            out.push_str(&text[e..]);
             let d = 4isize - old_len.cast_signed();
             (out, d, s)
         } else {
-            let out = [&text[..close_idx], tag_str, &text[close_idx..]].concat();
+            let mut out = String::with_capacity(text.len() + 4);
+            out.push_str(&text[..close_idx]);
+            out.push_str(tag_str);
+            out.push_str(&text[close_idx..]);
             (out, 4isize, close_idx)
         }
     } else {
-        let out = [AN_WRAPPED[align_idx], text].concat();
+        let mut out = String::with_capacity(text.len() + 6);
+        out.push_str(AN_WRAPPED[align_idx]);
+        out.push_str(text);
         (out, 6isize, 0usize)
     };
 
@@ -1117,6 +1128,37 @@ fn find_byte2(haystack: &[u8], a: u8, b: u8) -> Option<usize> {
     for (j, &c) in rem.iter().enumerate() {
         if c == a || c == b {
             return Some(offset + j);
+        }
+    }
+    None
+}
+
+/// Safe SWAR (8-byte parallel) reverse search for the last occurrence of either of two bytes.
+#[inline]
+fn rfind_byte2(haystack: &[u8], a: u8, b: u8) -> Option<usize> {
+    let sa = u64::from_ne_bytes([a; 8]);
+    let sb = u64::from_ne_bytes([b; 8]);
+    let (rem, chunks) = haystack.as_rchunks::<8>();
+    let mut end = haystack.len();
+    for chunk in chunks.iter().rev() {
+        end -= 8;
+        let word = u64::from_ne_bytes(*chunk);
+        let xa = word ^ sa;
+        let xb = word ^ sb;
+        let ma = xa.wrapping_sub(0x0101_0101_0101_0101) & !xa & 0x8080_8080_8080_8080;
+        let mb = xb.wrapping_sub(0x0101_0101_0101_0101) & !xb & 0x8080_8080_8080_8080;
+        let mask = ma | mb;
+        if mask != 0 {
+            #[cfg(target_endian = "little")]
+            let idx = 7 - ((mask.leading_zeros() >> 3) as usize);
+            #[cfg(target_endian = "big")]
+            let idx = 7 - ((mask.trailing_zeros() >> 3) as usize);
+            return Some(end + idx);
+        }
+    }
+    for (j, &c) in rem.iter().enumerate().rev() {
+        if c == a || c == b {
+            return Some(j);
         }
     }
     None
@@ -1794,7 +1836,10 @@ fn write_block_with_tag(out: &mut String, block: &str, clean_name: &str, value: 
 #[inline]
 fn replace_selection(text: &str, selection: TextSelection, insert: &str) -> TextEditResult {
     let sel = TextSelection::clamped(selection.start, selection.end, text);
-    let out = [&text[..sel.start], insert, &text[sel.end..]].concat();
+    let mut out = String::with_capacity(text.len() - (sel.end - sel.start) + insert.len());
+    out.push_str(&text[..sel.start]);
+    out.push_str(insert);
+    out.push_str(&text[sel.end..]);
     let caret = sel.start + insert.len();
     TextEditResult {
         text: out,
@@ -1831,16 +1876,14 @@ fn insert_or_merge_tag_at(
     }
 
     // Insert a brand-new `{\clean_name<value>}` at `pos`.
-    let out = [
-        &text[..pos],
-        "{",
-        "\\",
-        clean_name,
-        value,
-        "}",
-        &text[pos..],
-    ]
-    .concat();
+    let mut out = String::with_capacity(text.len() + 3 + clean_name.len() + value.len());
+    out.push_str(&text[..pos]);
+    out.push('{');
+    out.push('\\');
+    out.push_str(clean_name);
+    out.push_str(value);
+    out.push('}');
+    out.push_str(&text[pos..]);
     let delta = (3 + clean_name.len() + value.len()).cast_signed();
     (out, delta)
 }
@@ -1849,30 +1892,20 @@ fn insert_or_merge_tag_at(
 fn find_enclosing_or_adjacent_block(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
     // Case 1: immediately after `}` (e.g. `{\an8}|Hello`)
     if pos > 0 && bytes[pos - 1] == b'}' {
-        let mut i = pos - 1;
-        while i > 0 {
-            i -= 1;
-            let c = bytes[i];
-            if c == b'{' {
-                return Some((i, pos - 1));
-            }
-            if c == b'}' {
-                break;
-            }
+        if let Some(i) = rfind_byte2(&bytes[..pos - 1], b'{', b'}')
+            && bytes[i] == b'{'
+        {
+            return Some((i, pos - 1));
         }
+        return None;
     }
-    // Case 2: strictly inside `{...}` — single backwards scan stops at first `{` or `}`.
-    let mut i = pos;
-    while i > 0 {
-        i -= 1;
-        let c = bytes[i];
-        if c == b'{' {
+    // Case 2: strictly inside `{...}` — single backwards SWAR scan stops at first `{` or `}`.
+    if let Some(i) = rfind_byte2(&bytes[..pos], b'{', b'}') {
+        if bytes[i] == b'{' {
             let rel_close = find_byte(&bytes[pos..], b'}')?;
             return Some((i, pos + rel_close));
         }
-        if c == b'}' {
-            return None;
-        }
+        return None;
     }
     // Case 3: immediately before `{` (e.g. `|{\an8}Hello`)
     if pos < bytes.len()
@@ -2192,6 +2225,10 @@ mod tests {
                     assert_eq!(
                         find_byte2(b, b'\\', b'('),
                         b.iter().position(|&c| c == b'\\' || c == b'(')
+                    );
+                    assert_eq!(
+                        rfind_byte2(b, b'{', b'}'),
+                        b.iter().rposition(|&c| c == b'{' || c == b'}')
                     );
                 }
             }
