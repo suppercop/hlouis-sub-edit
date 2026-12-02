@@ -23,6 +23,54 @@ struct StackBuf<const N: usize> {
     len: usize,
 }
 
+fn push_bytes_slice(buf: &mut [u8], len: &mut usize, s: &[u8]) -> bool {
+    if *len + s.len() > buf.len() {
+        return false;
+    }
+    buf[*len..*len + s.len()].copy_from_slice(s);
+    *len += s.len();
+    true
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn push_i64_slice(buf: &mut [u8], len: &mut usize, v: i64) -> bool {
+    if v < 0 {
+        if *len >= buf.len() {
+            return false;
+        }
+        buf[*len] = b'-';
+        *len += 1;
+    }
+    let mut n = v.unsigned_abs();
+    if n < 10 {
+        if *len >= buf.len() {
+            return false;
+        }
+        buf[*len] = b'0' + (n as u8);
+        *len += 1;
+        return true;
+    }
+    let mut tmp = [0u8; 20];
+    let mut pos = tmp.len();
+    while n >= 100 {
+        let idx = ((n % 100) as usize) * 2;
+        n /= 100;
+        pos -= 2;
+        tmp[pos] = DIGIT_PAIRS[idx];
+        tmp[pos + 1] = DIGIT_PAIRS[idx + 1];
+    }
+    if n >= 10 {
+        let idx = (n as usize) * 2;
+        pos -= 2;
+        tmp[pos] = DIGIT_PAIRS[idx];
+        tmp[pos + 1] = DIGIT_PAIRS[idx + 1];
+    } else {
+        pos -= 1;
+        tmp[pos] = b'0' + (n as u8);
+    }
+    push_bytes_slice(buf, len, &tmp[pos..])
+}
+
 impl<const N: usize> StackBuf<N> {
     #[inline]
     const fn new() -> Self {
@@ -44,43 +92,12 @@ impl<const N: usize> StackBuf<N> {
 
     #[inline]
     fn push_bytes(&mut self, s: &[u8]) -> bool {
-        if self.len + s.len() > N {
-            return false;
-        }
-        self.buf[self.len..self.len + s.len()].copy_from_slice(s);
-        self.len += s.len();
-        true
+        push_bytes_slice(&mut self.buf, &mut self.len, s)
     }
 
     #[inline]
-    #[allow(clippy::cast_possible_truncation)]
     fn push_i64(&mut self, v: i64) -> bool {
-        if v < 0 && !self.push_byte(b'-') {
-            return false;
-        }
-        let mut n = v.unsigned_abs();
-        if n < 10 {
-            return self.push_byte(b'0' + (n as u8));
-        }
-        let mut tmp = [0u8; 20];
-        let mut pos = tmp.len();
-        while n >= 100 {
-            let idx = ((n % 100) as usize) * 2;
-            n /= 100;
-            pos -= 2;
-            tmp[pos] = DIGIT_PAIRS[idx];
-            tmp[pos + 1] = DIGIT_PAIRS[idx + 1];
-        }
-        if n >= 10 {
-            let idx = (n as usize) * 2;
-            pos -= 2;
-            tmp[pos] = DIGIT_PAIRS[idx];
-            tmp[pos + 1] = DIGIT_PAIRS[idx + 1];
-        } else {
-            pos -= 1;
-            tmp[pos] = b'0' + (n as u8);
-        }
-        self.push_bytes(&tmp[pos..])
+        push_i64_slice(&mut self.buf, &mut self.len, v)
     }
 
     #[inline]

@@ -541,6 +541,9 @@ pub struct GridModel {
     all_rows_selected: bool,
     /// Cached fast-path flag: `true` iff `visible_map.is_some()` or an active `line_filter` applies.
     has_visible_subset: bool,
+    /// Cached fast-path flag: `true` only when `selected_count == 1`, `active_row == Some(r)`,
+    /// and `selected_bits` has exclusively bit `r` set.
+    single_is_active: bool,
     line_filter: LineFilter,
     selected_count: usize,
     active_row: Option<usize>,
@@ -570,11 +573,13 @@ impl GridModel {
         self.selected_bits.clear();
         self.selected_bits.resize(words, 0);
         self.selected_count = 0;
+        self.single_is_active = false;
         self.all_rows_selected = false;
         if n > 0 {
             self.set_bit(0, true);
             self.active_row = Some(0);
             self.anchor_row = Some(0);
+            self.single_is_active = true;
         } else {
             self.active_row = None;
             self.anchor_row = None;
@@ -859,6 +864,7 @@ impl GridModel {
                 self.selected_bits[wi] &= !cleared;
             }
         }
+        self.single_is_active = false;
         self.all_rows_selected = false;
     }
 
@@ -1377,13 +1383,13 @@ impl GridModel {
         if row >= self.row_count() {
             return;
         }
-        if self.selected_count == 1
+        if self.single_is_active
             && let Some(prev) = self.active_row
         {
             let prev_w = prev >> 6;
             let row_w = row >> 6;
             let bits = self.selected_bits.as_mut_slice();
-            if prev_w.max(row_w) < bits.len() && (bits[prev_w] & (1u64 << (prev & 63))) != 0 {
+            if prev_w.max(row_w) < bits.len() {
                 bits[prev_w] = 0;
                 bits[row_w] = 1u64 << (row & 63);
                 self.active_row = Some(row);
@@ -1401,6 +1407,7 @@ impl GridModel {
         self.set_bit(row, true);
         self.active_row = Some(row);
         self.anchor_row = Some(row);
+        self.single_is_active = true;
     }
 
     /// Shift+click: selects inclusive visible range `[anchor..=row]`.
@@ -1503,6 +1510,7 @@ impl GridModel {
             self.selected_bits[full_words] = (1u64 << rem) - 1;
         }
         self.selected_count = n;
+        self.single_is_active = false;
         if self.active_row.is_none() {
             self.active_row = Some(0);
         }
@@ -1526,6 +1534,7 @@ impl GridModel {
                 self.selected_bits[r >> 6] |= 1u64 << (r & 63);
             }
             self.selected_count = vis.len();
+            self.single_is_active = false;
             if self.active_row.is_none() {
                 self.active_row = vis.first().copied();
             }
@@ -1887,10 +1896,12 @@ impl GridModel {
         if val && !had {
             *word |= mask;
             self.selected_count += 1;
+            self.single_is_active = false;
         } else if !val && had {
             *word &= !mask;
             self.selected_count -= 1;
             self.all_rows_selected = false;
+            self.single_is_active = false;
         }
     }
 
@@ -1899,11 +1910,13 @@ impl GridModel {
             return;
         }
         self.all_rows_selected = false;
-        if self.selected_count == 1
+        let was_single = self.single_is_active;
+        self.single_is_active = false;
+        if was_single
             && let Some(r) = self.active_row
-            && self.is_selected(r)
+            && (r >> 6) < self.selected_bits.len()
         {
-            self.selected_bits[r >> 6] &= !(1u64 << (r & 63));
+            self.selected_bits[r >> 6] = 0;
             self.selected_count = 0;
             return;
         }

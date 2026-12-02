@@ -139,3 +139,68 @@ fn equivalence_visible_rows_sorted_fast_path_matches_unsorted_path() {
         assert_eq!(vis_a, vis_b, "mismatch at video_time_cs={vt}");
     }
 }
+
+#[test]
+fn equivalence_single_selected_click_fast_path_all_transitions() {
+    // Empty grid: clicks are no-ops.
+    let mut empty = GridModel::new();
+    empty.click(0);
+    assert_eq!(empty.selected_count(), 0);
+    assert_eq!(empty.active_row(), None);
+
+    // 1-row grid: select_all + click.
+    let one_row = [RowTiming {
+        start_cs: 0,
+        end_cs: 100,
+        is_comment: false,
+    }];
+    let mut m1 = GridModel::new();
+    m1.load_rows(&one_row);
+    m1.select_all();
+    m1.click(0);
+    assert_eq!(m1.selected_indices(), vec![0]);
+    assert_eq!(m1.selected_count(), 1);
+
+    // Multi-word grid (200 rows) covering ctrl_click deselecting active_row, shift_click,
+    // select_all, fold pruning, out-of-bounds clicks, and rapid consecutive clicks.
+    let rows: Vec<RowTiming> = (0..200u32)
+        .map(|i| RowTiming {
+            start_cs: i * 10,
+            end_cs: i * 10 + 8,
+            is_comment: false,
+        })
+        .collect();
+    let mut m = GridModel::new();
+    m.load_rows(&rows);
+    m.click(10);
+    assert_eq!(m.selected_indices(), vec![10]);
+    // Multi-select via ctrl_click, then deselect active row so selected_count == 1 with
+    // active_row != previously clicked row, then plain click another row.
+    m.ctrl_click(130);
+    assert_eq!(m.selected_indices(), vec![10, 130]);
+    m.ctrl_click(130);
+    assert_eq!(m.selected_indices(), vec![10]);
+    m.click(199);
+    assert_eq!(m.selected_indices(), vec![199]);
+    assert_eq!(m.selected_count(), 1);
+    assert_eq!(m.active_row(), Some(199));
+
+    // Out-of-bounds click does not corrupt selection.
+    m.click(200);
+    assert_eq!(m.selected_indices(), vec![199]);
+
+    // Shift-click range then plain click clears entire range.
+    m.click(5);
+    m.shift_click(75);
+    assert_eq!(m.selected_count(), 71);
+    m.click(150);
+    assert_eq!(m.selected_indices(), vec![150]);
+    assert_eq!(m.selected_count(), 1);
+
+    // Select all then plain click clears all 200 rows cleanly.
+    m.select_all();
+    assert_eq!(m.selected_count(), 200);
+    m.click(42);
+    assert_eq!(m.selected_indices(), vec![42]);
+    assert_eq!(m.selected_count(), 1);
+}
