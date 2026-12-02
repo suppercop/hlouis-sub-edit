@@ -42,11 +42,11 @@ function Get-MedianDouble {
 $allRows = @()
 $mediansMap = @{}
 $crateTimesLists = @{}
-$shardDirs = if (Test-Path $ShardsRoot) {
-    @(Get-ChildItem -Path $ShardsRoot -Directory | Sort-Object Name)
-} else {
-    @()
-}
+# Wrap the whole `if` in @(): an `if` statement unrolls a one-element array into a scalar, and under
+# StrictMode a single DirectoryInfo has no .Count (a PR that benches only one shard failed here).
+$shardDirs = @(if (Test-Path $ShardsRoot) {
+        Get-ChildItem -Path $ShardsRoot -Directory | Sort-Object Name
+    })
 
 foreach ($sd in $shardDirs) {
     $resPath = Join-Path $sd.FullName "bench-results/results.json"
