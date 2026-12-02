@@ -12,7 +12,9 @@ mod tracks;
 
 use thiserror::Error;
 
-pub use extract::{ExtractedTrack, extract_tracks, preview_track};
+pub use extract::{
+    ExtractedTrack, extract_tracks, extract_tracks_with_text_transform, preview_track,
+};
 pub use tracks::{
     CompressionAlgo, ContentEncodingInfo, SubtitleCodec, TrackInfo, TrackType, list_tracks,
 };

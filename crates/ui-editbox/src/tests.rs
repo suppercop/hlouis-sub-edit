@@ -1,0 +1,882 @@
+use super::*;
+use ass_core::ScriptFile;
+use egui_kittest::Harness;
+use i18n_catalog::Locale;
+use syntax_highlight::tokenize;
+use theme::ThemeSpec;
+
+#[test]
+fn edit_box_renders_with_kittest_and_amends_document() {
+    let mut script = ScriptFile::new_default();
+    script.ensure_events_section_mut().insert_event(
+        0,
+        AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(250),
+            r"{\an5\blur2}Hello\Nworld",
+        ),
+    );
+    let mut doc = DocumentController::new(script);
+    let mut state = EditBoxState::default();
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let fonts = ui_theme::build_font_definitions(&ui_theme::FontConfig::default());
+    let mut inited = false;
+
+    let builder = Harness::builder().with_accessibility_check(false);
+    let mut harness = builder.build_ui(move |ui| {
+        if !inited {
+            ui.ctx().set_fonts(fonts.clone());
+            inited = true;
+        }
+        let _ = show_edit_box(ui, &mut doc, &mut state, None, &pal, &cat);
+    });
+    harness.run();
+}
+
+/// Regression: the edit box (text layouter and the four "AB" colour buttons) must never
+/// paint galleys cached across a font-atlas rebuild.
+#[test]
+fn edit_box_galleys_are_fresh_after_atlas_rebuild() {
+    let mut script = ScriptFile::new_default();
+    script.ensure_events_section_mut().insert_event(
+        0,
+        AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(250), r"{\an5}Hello\Nworld"),
+    );
+    let mut doc = DocumentController::new(script);
+    let mut state = EditBoxState::default();
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let frame = |ctx: &egui::Context, doc: &mut DocumentController, state: &mut EditBoxState| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = show_edit_box(ui, doc, state, None, &pal, &cat);
+        });
+        out.textures_delta.clear();
+        let galleys = ui_theme::galley_check::text_galleys(&out.shapes);
+        assert!(
+            galleys.iter().any(|g| g.job.text == "AB"),
+            "AB buttons must be painted"
+        );
+        ui_theme::galley_check::count_stale(ctx, &out.shapes)
+    };
+    assert_eq!(frame(&ctx, &mut doc, &mut state), 0);
+    assert_eq!(frame(&ctx, &mut doc, &mut state), 0);
+    let _ = doc.amend_text(0, "test", "Tiếng Việt ắặẳẵ ứừửữự 日本語の字幕");
+    state.sync_active_line(&doc, None);
+    assert_eq!(frame(&ctx, &mut doc, &mut state), 0);
+    ctx.set_pixels_per_point(1.5);
+    assert_eq!(frame(&ctx, &mut doc, &mut state), 0);
+    assert_eq!(frame(&ctx, &mut doc, &mut state), 0);
+    // Rebuilt fonts (new atlas) invalidate every galley, including the cached AB buttons.
+    ctx.set_fonts(egui::FontDefinitions::default());
+    assert_eq!(frame(&ctx, &mut doc, &mut state), 0);
+    assert_eq!(frame(&ctx, &mut doc, &mut state), 0);
+}
+
+#[test]
+fn edit_box_renders_with_default_fonts_and_reuses_cached_event() {
+    let mut script = ScriptFile::new_default();
+    script.ensure_events_section_mut().insert_event(
+        0,
+        AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(250),
+            r"{\an5\blur2}Cached\Nevent",
+        ),
+    );
+    let mut doc = DocumentController::new(script);
+    let mut state = EditBoxState::default();
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let lookups = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let lookups_c = lookups.clone();
+
+    let mut harness = Harness::builder()
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let _ = show_edit_box(ui, &mut doc, &mut state, None, &pal, &cat);
+            lookups_c.set(state.event_lookups());
+        });
+    for _ in 0..5 {
+        harness.step();
+    }
+    assert_eq!(
+        lookups.get(),
+        1,
+        "edit-box active event should be looked up once across 5 unchanged frames"
+    );
+}
+
+#[test]
+fn edit_box_event_cache_refreshes_on_amend_undo_and_line_change_only() {
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    sec.insert_event(
+        0,
+        AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(200), "Original 0"),
+    );
+    sec.insert_event(
+        1,
+        AssEvent::dialogue(AssTime::from_cs(200), AssTime::from_cs(400), "Original 1"),
+    );
+    let mut doc = DocumentController::new(script);
+    let mut state = EditBoxState::default();
+
+    // Initial load fetches event 0 once.
+    state.sync_active_line(&doc, None);
+    assert_eq!(state.text_buf, "Original 0");
+    assert_eq!(state.event_cache_refreshes(), 1);
+    assert_eq!(state.event_lookups(), 1);
+
+    // Idle frames must not refresh or call get_event.
+    for _ in 0..5 {
+        state.sync_active_line(&doc, None);
+    }
+    assert_eq!(state.event_cache_refreshes(), 1);
+    assert_eq!(state.event_lookups(), 1);
+
+    // Same-line amend_text refreshes text_buf in O(1) without calling get_event.
+    doc.amend_text(0, "typing", "Amended 0").expect("amend");
+    state.sync_active_line(&doc, None);
+    assert_eq!(state.text_buf, "Amended 0");
+    assert_eq!(state.event_cache_refreshes(), 2);
+    assert_eq!(state.event_lookups(), 1);
+
+    // Undo refreshes cached event and restores original text.
+    doc.undo().expect("undo");
+    state.sync_active_line(&doc, None);
+    assert_eq!(state.text_buf, "Original 0");
+    assert_eq!(state.event_cache_refreshes(), 3);
+    assert_eq!(state.event_lookups(), 2);
+
+    // Active-line change refreshes cached event for line 1.
+    doc.set_selection(Some(1), &[1]);
+    state.sync_active_line(&doc, None);
+    assert_eq!(state.text_buf, "Original 1");
+    assert_eq!(state.event_cache_refreshes(), 4);
+    assert_eq!(state.event_lookups(), 3);
+
+    // Subsequent idle frames stay cached.
+    state.sync_active_line(&doc, None);
+    assert_eq!(state.event_cache_refreshes(), 4);
+    assert_eq!(state.event_lookups(), 3);
+}
+
+#[test]
+fn parse_ass_colour_and_sync_active_style_swatches() {
+    assert_eq!(
+        parse_ass_colour_rgb("&H00FFE080"),
+        Some(Color32::from_rgb(0x80, 0xE0, 0xFF))
+    );
+    assert_eq!(
+        parse_ass_colour_rgb("&H000000FF&"),
+        Some(Color32::from_rgb(0xFF, 0x00, 0x00))
+    );
+    let raw = "[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Sign,Arial,42,&H00FFE080,&H000000FF,&H00102030,&H00000000,-1,0,0,0,100,100,0,0,1,2,0,8,10,10,10,1
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:02.00,Sign,,0,0,0,,Test
+";
+    let doc = DocumentController::new(ass_core::parse_ass(raw).value);
+    let mut state = EditBoxState::default();
+    state.sync_active_line(&doc, None);
+    assert_eq!(
+        state.colour_swatches[0],
+        Color32::from_rgb(0x80, 0xE0, 0xFF)
+    );
+    assert_eq!(
+        state.colour_swatches[1],
+        Color32::from_rgb(0xFF, 0x00, 0x00)
+    );
+    assert_eq!(
+        state.colour_swatches[2],
+        Color32::from_rgb(0x30, 0x20, 0x10)
+    );
+    assert_eq!(
+        state.colour_swatches[3],
+        Color32::from_rgb(0x00, 0x00, 0x00)
+    );
+}
+
+#[test]
+fn manual_time_duration_frame_mode_and_invalid_revert() {
+    let mut script = ScriptFile::new_default();
+    script.ensure_events_section_mut().insert_event(
+        0,
+        AssEvent::dialogue(AssTime::from_cs(100), AssTime::from_cs(300), "Line 0"),
+    );
+    let mut doc = DocumentController::new(script);
+    let mut state = EditBoxState::default();
+    state.sync_active_line(&doc, None);
+    let ev0 = doc
+        .script()
+        .events_section()
+        .and_then(|s| s.get_event(0))
+        .expect("ev0")
+        .clone();
+
+    // 1. Typed Start time updates event and is undoable.
+    "0:00:01.50".clone_into(&mut state.start_buf);
+    assert!(commit_time_field(
+        &mut doc,
+        &mut state,
+        0,
+        &ev0,
+        TimeFieldKind::Start,
+        None
+    ));
+    let ev1 = doc
+        .script()
+        .events_section()
+        .and_then(|s| s.get_event(0))
+        .expect("ev1")
+        .clone();
+    assert_eq!(ev1.start().as_cs(), 150);
+    assert_eq!(ev1.end().as_cs(), 300);
+    // cached_event is refreshed after commit_time_field succeeds.
+    assert_eq!(
+        state.cached_event.as_ref().map(AssEvent::start),
+        Some(AssTime::from_cs(150))
+    );
+
+    // 2. Typed Duration recomputes End.
+    "0:00:02.50".clone_into(&mut state.dur_buf);
+    assert!(commit_time_field(
+        &mut doc,
+        &mut state,
+        0,
+        &ev1,
+        TimeFieldKind::Duration,
+        None
+    ));
+    let ev2 = doc
+        .script()
+        .events_section()
+        .and_then(|s| s.get_event(0))
+        .expect("ev2")
+        .clone();
+    assert_eq!(ev2.start().as_cs(), 150);
+    assert_eq!(ev2.end().as_cs(), 400);
+
+    // Undo restores previous end.
+    let _ = doc.undo().expect("undo");
+    let ev_undo = doc
+        .script()
+        .events_section()
+        .and_then(|s| s.get_event(0))
+        .expect("ev_undo")
+        .clone();
+    assert_eq!(ev_undo.end().as_cs(), 300);
+
+    // 3. Invalid input reverts without mutating document.
+    "not-a-time".clone_into(&mut state.start_buf);
+    assert!(!commit_time_field(
+        &mut doc,
+        &mut state,
+        0,
+        &ev_undo,
+        TimeFieldKind::Start,
+        None
+    ));
+    assert_eq!(state.start_buf, "0:00:01.50");
+}
+
+#[test]
+fn manual_frame_mode_with_and_without_video() {
+    let mut script = ScriptFile::new_default();
+    script.ensure_events_section_mut().insert_event(
+        0,
+        AssEvent::dialogue(AssTime::from_cs(150), AssTime::from_cs(300), "Line 0"),
+    );
+    let mut doc = DocumentController::new(script);
+    let mut state = EditBoxState::default();
+    state.sync_active_line(&doc, None);
+    let ev_undo = doc
+        .script()
+        .events_section()
+        .and_then(|s| s.get_event(0))
+        .expect("ev_undo")
+        .clone();
+
+    // 4. Frame mode with video timecodes (24000/1001).
+    let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+    state.frame_mode = true;
+    "48".clone_into(&mut state.start_buf);
+    assert!(commit_time_field(
+        &mut doc,
+        &mut state,
+        0,
+        &ev_undo,
+        TimeFieldKind::Start,
+        Some(&tc)
+    ));
+    let ev_f = doc
+        .script()
+        .events_section()
+        .and_then(|s| s.get_event(0))
+        .expect("ev_f")
+        .clone();
+    assert_eq!(
+        ev_f.start().as_cs(),
+        tc.frame_to_time_cs(48, TimeType::Start)
+    );
+
+    // 5. Frame mode without video uses default fallback fps.
+    "96".clone_into(&mut state.end_buf);
+    assert!(commit_time_field(
+        &mut doc,
+        &mut state,
+        0,
+        &ev_f,
+        TimeFieldKind::End,
+        None
+    ));
+    let ev_fb = doc
+        .script()
+        .events_section()
+        .and_then(|s| s.get_event(0))
+        .expect("ev_fb")
+        .clone();
+    let fb = default_fallback_timecodes();
+    assert_eq!(ev_fb.end().as_cs(), fb.frame_to_time_cs(96, TimeType::End));
+}
+
+#[test]
+fn effective_biu_flags_handles_mid_utf8_and_bare_reset_and_multiline_time_commit() {
+    let script = ass_core::parse_ass(
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line 1\nDialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,Line 2\n",
+    )
+    .value;
+    // Must not panic on any byte offset inside Vietnamese override text, and bare `\b` resets.
+    let vi = r"{\fnTiếng Việt\b1}foo{\b}bar";
+    for b in 0..=vi.len() {
+        let _ = effective_biu_flags_at(vi, "Default", &script, b);
+    }
+    assert!(!effective_biu_flags_at(vi, "Default", &script, vi.len())[0]);
+
+    // Multi-line commit_time_field updates all selected lines in one undo step.
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(0), &[0, 1]);
+    let ev0 = doc.script().events().next().expect("ev0").clone();
+    let mut state = EditBoxState::default();
+    "0:00:05.00".clone_into(&mut state.end_buf);
+    assert!(commit_time_field(
+        &mut doc,
+        &mut state,
+        0,
+        &ev0,
+        TimeFieldKind::End,
+        None
+    ));
+    let evs: Vec<&AssEvent> = doc.script().events().collect();
+    assert_eq!(evs[0].end().as_cs(), 500);
+    assert_eq!(evs[1].end().as_cs(), 500);
+    assert!(doc.undo().expect("undo").is_some());
+    let evs_u: Vec<&AssEvent> = doc.script().events().collect();
+    assert_eq!(evs_u[1].end().as_cs(), 400);
+}
+
+#[test]
+fn non_char_boundary_spell_span_never_duplicates_text() {
+    let text = "Xin chào thế giới";
+    let spans = tokenize(text);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let font = FontId::proportional(13.0);
+    // Byte 6 is inside multi-byte 'à' (bytes 5..7).
+    let bad_errors = vec![
+        SpellErrorInfo {
+            start: 4,
+            end: 6,
+            word: "chà".to_owned(),
+            suggestions: vec![],
+            soft: false,
+        },
+        SpellErrorInfo {
+            start: 6,
+            end: text.len(),
+            word: "o".to_owned(),
+            suggestions: vec![],
+            soft: true,
+        },
+    ];
+    let job =
+        build_highlighted_layout_job_with_spell(text, &spans, &bad_errors, &pal, &font, 400.0);
+    assert_eq!(job.text, text);
+    // Verify sections cover 0..text.len() contiguously with zero overlap or duplication.
+    let mut pos = 0usize;
+    for sec in &job.sections {
+        let s: usize = sec.byte_range.start.into();
+        let e: usize = sec.byte_range.end.into();
+        assert_eq!(s, pos);
+        assert!(e > s);
+        assert!(text.is_char_boundary(s));
+        assert!(text.is_char_boundary(e));
+        pos = e;
+    }
+    assert_eq!(pos, text.len());
+}
+
+#[test]
+fn overlapping_token_spans_never_produce_non_monotonic_layout_sections() {
+    let text = "Hello world";
+    let overlapping = vec![
+        TokenSpan {
+            start: 0,
+            end: 7,
+            kind: TokenKind::PlainText,
+            drawing_after: false,
+        },
+        TokenSpan {
+            start: 3,
+            end: 11,
+            kind: TokenKind::TagName,
+            drawing_after: false,
+        },
+    ];
+    let pal = theme::palette(ThemeSpec::Dark);
+    let font = FontId::monospace(13.0);
+
+    for errors in [
+        vec![],
+        vec![SpellErrorInfo {
+            start: 0,
+            end: 5,
+            word: "Hello".to_owned(),
+            suggestions: vec![],
+            soft: false,
+        }],
+    ] {
+        let job = build_highlighted_layout_job_with_spell(
+            text,
+            &overlapping,
+            &errors,
+            &pal,
+            &font,
+            400.0,
+        );
+        let mut pos = 0usize;
+        for sec in &job.sections {
+            let s: usize = sec.byte_range.start.into();
+            let e: usize = sec.byte_range.end.into();
+            assert_eq!(s, pos, "non-monotonic section start {s} != {pos}");
+            assert!(e > s);
+            pos = e;
+        }
+        assert_eq!(pos, text.len());
+    }
+}
+
+#[test]
+fn layout_job_merges_adjacent_identical_sections_and_uses_palette_escape() {
+    let mut pal = theme::palette(ThemeSpec::Dark);
+    pal.syntax_escape = theme::Rgba8::rgb(11, 22, 33);
+    assert_eq!(
+        token_color(TokenKind::Escape, &pal),
+        Color32::from_rgb(11, 22, 33)
+    );
+
+    let text = r"Hello\Nworld";
+    let spans = tokenize(text);
+    let font = FontId::monospace(14.0);
+    // Make Escape have the same colour as PlainText to verify adjacent section merging.
+    pal.syntax_escape = pal.syntax_plain;
+    let job = build_highlighted_layout_job(text, &spans, &pal, &font, 400.0);
+    assert_eq!(job.sections.len(), 1);
+    assert_eq!(
+        job.sections[0].byte_range,
+        ByteIndex(0)..ByteIndex(text.len())
+    );
+}
+
+#[test]
+fn active_spell_errors_gates_stale_spell_key() {
+    let mut state = EditBoxState::default();
+    "hello wrld".clone_into(&mut state.text_buf);
+    state.spell_errors = vec![SpellErrorInfo {
+        start: 6,
+        end: 10,
+        word: "wrld".to_owned(),
+        suggestions: vec!["world".to_owned()],
+        soft: false,
+    }];
+    state.spell_errors_key = Some((0, spell_text_hash("hello wrld")));
+    assert_eq!(
+        active_spell_errors(
+            state.spellcheck_enabled,
+            &state.spell_errors,
+            state.spell_errors_key,
+            0,
+            spell_text_hash(&state.text_buf),
+        )
+        .len(),
+        1
+    );
+    // Wrong line index -> gated off.
+    assert_eq!(
+        active_spell_errors(
+            state.spellcheck_enabled,
+            &state.spell_errors,
+            state.spell_errors_key,
+            1,
+            spell_text_hash(&state.text_buf),
+        ),
+        []
+    );
+    // Edited text -> hash mismatch -> gated off.
+    "hello world!".clone_into(&mut state.text_buf);
+    assert_eq!(
+        active_spell_errors(
+            state.spellcheck_enabled,
+            &state.spell_errors,
+            state.spell_errors_key,
+            0,
+            spell_text_hash(&state.text_buf),
+        ),
+        []
+    );
+}
+
+#[test]
+fn normalize_newlines_shifts_cursor_per_replaced_newline() {
+    // Single Enter at char 5 ("Hello\nWorld", cursor at 6 -> "Hello\NWorld", cursor at 7).
+    let (norm, p, s) = normalize_newlines_and_shift_cursors("Hello\nWorld", 6, 6);
+    assert_eq!(norm, r"Hello\NWorld");
+    assert_eq!((p, s), (7, 7));
+
+    // Multiline paste with two `\n` before cursor.
+    let (norm2, p2, s2) = normalize_newlines_and_shift_cursors("a\nb\nc", 5, 5);
+    assert_eq!(norm2, r"a\Nb\Nc");
+    assert_eq!((p2, s2), (7, 7));
+
+    // CRLF (`\r\n`, 2 chars -> `\N`, 2 chars) keeps cursor delta 0.
+    let (norm3, p3, s3) = normalize_newlines_and_shift_cursors("a\r\nb", 4, 4);
+    assert_eq!(norm3, r"a\Nb");
+    assert_eq!((p3, s3), (4, 4));
+}
+
+#[test]
+fn apply_time_overwrite_rejects_non_ascii_and_invalid_tens_digits() {
+    // Non-ASCII multi-byte character rejected without corrupting 10-char mask.
+    let mut buf = "0:00:ệ20.90".to_owned();
+    let next = apply_time_overwrite_edit("0:00:20.90", &mut buf);
+    assert_eq!(buf, "0:00:20.90");
+    assert_eq!(next, Some(5));
+
+    // Tens-of-minutes > '5' (slot 2) rejected cleanly.
+    let mut buf_m = "0:600:20.90".to_owned();
+    let next_m = apply_time_overwrite_edit("0:00:20.90", &mut buf_m);
+    assert_eq!(buf_m, "0:00:20.90");
+    assert_eq!(next_m, Some(2));
+
+    // Tens-of-seconds > '5' (slot 5) rejected cleanly.
+    let mut buf_s = "0:00:920.90".to_owned();
+    let next_s = apply_time_overwrite_edit("0:00:20.90", &mut buf_s);
+    assert_eq!(buf_s, "0:00:20.90");
+    assert_eq!(next_s, Some(5));
+
+    // Tens-of-seconds == '5' is valid.
+    let mut buf_ok = "0:00:520.90".to_owned();
+    let next_ok = apply_time_overwrite_edit("0:00:20.90", &mut buf_ok);
+    assert_eq!(buf_ok, "0:00:50.90");
+    assert_eq!(next_ok, Some(6));
+}
+
+#[test]
+fn count_visible_chars_counts_literal_backslashes() {
+    assert_eq!(count_visible_chars_and_cps(r"a\b", 100), (3, 3));
+    assert_eq!(count_visible_chars_and_cps(r"a\", 100), (2, 2));
+    assert_eq!(count_visible_chars_and_cps(r"a\\b", 100), (4, 4));
+    assert_eq!(count_visible_chars_and_cps(r"a\Nb", 100), (1, 2));
+    assert_eq!(count_visible_chars_and_cps(r"a\hb", 100), (3, 2));
+    assert_eq!(count_visible_chars_and_cps(r"a\{\b1}b", 100), (3, 3));
+}
+
+#[test]
+fn original_snapshot_and_cursor_preserved_across_non_text_edits_and_focus_loss() {
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    sec.insert_event(
+        0,
+        AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(200), "Initial text"),
+    );
+    sec.insert_event(
+        1,
+        AssEvent::dialogue(AssTime::from_cs(200), AssTime::from_cs(400), "Second line"),
+    );
+    let mut doc = DocumentController::new(script);
+    let mut state = EditBoxState::default();
+    state.sync_active_line(&doc, None);
+    assert_eq!(state.original_snapshot, "Initial text");
+
+    // Edit text, flush, then perform a non-text edit (layer change) on the same line.
+    doc.amend_text(0, "typing", "Edited text").expect("amend");
+    doc.flush_amend().expect("flush");
+    commit_field_for_selection(&mut doc, 0, "layer", |ev| ev.set_layer(2));
+    state.set_cursor_char_index(Some(4));
+    state.sync_active_line(&doc, None);
+    // original_snapshot must NOT be clobbered by the non-text edit!
+    assert_eq!(state.original_snapshot, "Initial text");
+    // cursor_char_index must be preserved while active_line stays 0.
+    assert_eq!(state.cursor_char_index(), Some(4));
+
+    // Rendering unfocused preserves cursor_char_index for menu-triggered "Split at cursor".
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = show_edit_box(ui, &mut doc, &mut state, None, &pal, &cat);
+    });
+    out.textures_delta.clear();
+    assert_eq!(state.cursor_char_index(), Some(4));
+
+    // Switching active line resets cursor_char_index and updates original_snapshot.
+    doc.set_selection(Some(1), &[1]);
+    state.sync_active_line(&doc, None);
+    assert_eq!(state.cursor_char_index(), None);
+    assert_eq!(state.original_snapshot, "Second line");
+}
+
+#[test]
+fn multiline_frame_mode_duration_computes_per_target_end_frame() {
+    let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    sec.insert_event(
+        0,
+        AssEvent::dialogue(
+            AssTime::from_cs(tc.frame_to_time_cs(10, TimeType::Start)),
+            AssTime::from_cs(tc.frame_to_time_cs(20, TimeType::End)),
+            "L0",
+        ),
+    );
+    sec.insert_event(
+        1,
+        AssEvent::dialogue(
+            AssTime::from_cs(tc.frame_to_time_cs(100, TimeType::Start)),
+            AssTime::from_cs(tc.frame_to_time_cs(110, TimeType::End)),
+            "L1",
+        ),
+    );
+    let mut doc = DocumentController::new(script);
+    // Unsorted + duplicate selection to also verify sort & dedup.
+    doc.set_selection(Some(0), &[1, 0, 1]);
+    let mut state = EditBoxState {
+        frame_mode: true,
+        ..EditBoxState::default()
+    };
+    state.sync_active_line(&doc, Some(&tc));
+    let ev0 = state.cached_event.clone().expect("ev0");
+    "24".clone_into(&mut state.dur_buf);
+    assert!(commit_time_field(
+        &mut doc,
+        &mut state,
+        0,
+        &ev0,
+        TimeFieldKind::Duration,
+        Some(&tc)
+    ));
+    let evs: Vec<&AssEvent> = doc.script().events().collect();
+    assert_eq!(
+        evs[0].end().as_cs(),
+        tc.frame_to_time_cs(10 + 24, TimeType::End)
+    );
+    assert_eq!(
+        evs[1].end().as_cs(),
+        tc.frame_to_time_cs(100 + 24, TimeType::End)
+    );
+}
+
+#[test]
+fn shift_enter_and_ctrl_enter_parity() {
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    sec.insert_event(
+        0,
+        AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(200), "HelloWorld"),
+    );
+    sec.insert_event(
+        1,
+        AssEvent::dialogue(AssTime::from_cs(200), AssTime::from_cs(400), "NextLine"),
+    );
+    let mut doc = DocumentController::new(script);
+    let mut state = EditBoxState {
+        shift_enter_mode: ShiftEnterMode::InsertSoftNewline,
+        request_focus: true,
+        ..EditBoxState::default()
+    };
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+
+    // Frame 1: focus the edit box.
+    let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let _ = show_edit_box(ui, &mut doc, &mut state, None, &pal, &cat);
+    });
+    out1.textures_delta.clear();
+    state.last_sel_start_byte = 5;
+    state.last_sel_end_byte = 5;
+    state.last_cursor_byte = 5;
+
+    // Frame 2: Shift+Enter in InsertSoftNewline mode inserts `\n`.
+    let mut input = egui::RawInput::default();
+    input.events.push(egui::Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::SHIFT,
+    });
+    let mut out2 = ctx.run_ui(input, |ui| {
+        let _ = show_edit_box(ui, &mut doc, &mut state, None, &pal, &cat);
+    });
+    out2.textures_delta.clear();
+    assert_eq!(state.text_buf, r"Hello\nWorld");
+
+    // Frame 3: Ctrl+Enter commits in place via flush_amend (creates undo entry).
+    let undo_before = doc.undo_len();
+    let mut input_ctrl = egui::RawInput::default();
+    input_ctrl.events.push(egui::Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::CTRL,
+    });
+    let mut out3 = ctx.run_ui(input_ctrl, |ui| {
+        let _ = show_edit_box(ui, &mut doc, &mut state, None, &pal, &cat);
+    });
+    out3.textures_delta.clear();
+    assert_eq!(doc.undo_len(), undo_before + 1);
+    assert_eq!(doc.active_line(), Some(0));
+
+    // Frame 4: Shift+Enter in CommitAndNextLine mode advances to line 1.
+    state.shift_enter_mode = ShiftEnterMode::CommitAndNextLine;
+    let mut input_adv = egui::RawInput::default();
+    input_adv.events.push(egui::Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::SHIFT,
+    });
+    let mut out4 = ctx.run_ui(input_adv, |ui| {
+        let _ = show_edit_box(ui, &mut doc, &mut state, None, &pal, &cat);
+    });
+    out4.textures_delta.clear();
+    assert_eq!(doc.active_line(), Some(1));
+}
+
+#[test]
+fn effective_biu_flags_does_not_panic_on_non_ascii_tag_start() {
+    let script = ScriptFile::new_default();
+    // Multi-byte UTF-8 character immediately after `\` must not panic on byte slice `ts + 1`.
+    let s = r"{\ệ\b1}hello";
+    for b in 0..=s.len() {
+        let _ = effective_biu_flags_at(s, "Default", &script, b);
+    }
+    assert!(effective_biu_flags_at(s, "Default", &script, s.len())[0]);
+    // Bare `{\ệ}` without subsequent tags must also be safe.
+    let bare = r"{\ệ}";
+    for b in 0..=bare.len() {
+        assert_eq!(
+            effective_biu_flags_at(bare, "Default", &script, b),
+            [false; 4]
+        );
+    }
+}
+
+#[test]
+fn accesskit_tree_exposes_editbox_text_and_controls() {
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    for i in 0..200u32 {
+        let mut ev = AssEvent::dialogue(
+            AssTime::from_cs(i * 100),
+            AssTime::from_cs(i * 100 + 250),
+            format!(r"{{\i1}}Editable subtitle line #{i}"),
+        );
+        ev.set_name(format!("Actor{i}"));
+        ev.set_effect("fx".to_owned());
+        sec.insert_event(i as usize, ev);
+    }
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(5), &[5]);
+    let mut state = EditBoxState::default();
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    ctx.enable_accesskit();
+
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(1024.0, 260.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = show_edit_box(ui, &mut doc, &mut state, None, &pal, &cat);
+            });
+        },
+    );
+    out.textures_delta.clear();
+
+    let update = out
+        .platform_output
+        .accesskit_update
+        .expect("AccessKit tree update must be emitted when enabled");
+
+    let text_node = update
+        .nodes
+        .iter()
+        .find(|(_, n)| {
+            n.role() == egui::accesskit::Role::MultilineTextInput
+                && n.label() == Some("Subtitle Text")
+        })
+        .map(|(_, n)| n)
+        .expect("expected MultilineTextInput labelled 'Subtitle Text'");
+    assert_eq!(
+        text_node.value(),
+        Some(r"{\i1}Editable subtitle line #5"),
+        "Subtitle Text node must expose current editable value"
+    );
+
+    let labels: Vec<&str> = update.nodes.iter().filter_map(|(_, n)| n.label()).collect();
+    for expected in [
+        "Start",
+        "End",
+        "Duration",
+        "Style",
+        "Actor",
+        "Effect",
+        "Layer",
+        "Left margin",
+        "Right margin",
+        "Vertical margin",
+        "Bold",
+        "Italic",
+        "Underline",
+        "Strikeout",
+        "Font",
+        "Primary colour (\\1c)",
+        "Secondary colour (\\2c)",
+        "Outline colour (\\3c)",
+        "Shadow colour (\\4c)",
+    ] {
+        assert!(
+            labels.contains(&expected),
+            "missing AccessKit control label {expected:?} in {labels:?}"
+        );
+    }
+}

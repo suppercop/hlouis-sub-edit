@@ -13,11 +13,13 @@ ass-tools = { path = "../ass-tools" }
 audio-peaks = { path = "../audio-peaks" }
 audio-view = { path = "../audio-view" }
 commands = { path = "../commands" }
+dialogs-model = { path = "../dialogs-model" }
 document = { path = "../document" }
 edit-ops = { path = "../edit-ops" }
 egui = { workspace = true, features = ["default_fonts"] }
 hlouis-tools = { path = "../hlouis-tools" }
 i18n-catalog = { path = "../i18n-catalog" }
+karaskel = { path = "../karaskel" }
 keyframes = { path = "../keyframes" }
 layout = { path = "../layout" }
 perf-metrics = { path = "../perf-metrics" }

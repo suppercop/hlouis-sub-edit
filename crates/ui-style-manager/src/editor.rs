@@ -3,12 +3,16 @@
 
 use crate::preview::{PreviewBackdrop, StylePreviewCache, StylePreviewTarget};
 use ass_core::{AssStyle, EditCommand, ScriptFile};
-use egui::{Color32, RichText, ScrollArea, Stroke, Ui, Vec2};
+use egui::{Color32, RichText, ScrollArea, Stroke, Ui, Vec2, WidgetInfo};
 use i18n_catalog::Catalog;
 use std::borrow::Cow;
 use style_editor::{AssColor, BorderStyle, StyleDraft, apply_style_edit};
 use theme::Palette;
 use ui_theme::rgba;
+
+pub use ui_theme::{
+    exact_color_edit_button_srgb, hsv_to_srgb, hue_pointer_to_h, srgb_to_hsv, sv_pointer_to_srgb,
+};
 
 /// Well-known ASS Windows charset encoding presets (including `-1` = Auto/Default).
 pub const ENCODING_PRESETS: &[(i32, &str)] = &[
@@ -35,6 +39,13 @@ const ALIGNMENT_GRID: [[(u8, &str); 3]; 3] = [
     [(4, "4"), (5, "5"), (6, "6")],
     [(1, "1"), (2, "2"), (3, "3")],
 ];
+
+#[inline]
+fn labeled_drag_info(enabled: bool, value: f64, label: &str) -> WidgetInfo {
+    let mut info = WidgetInfo::drag_value(enabled, value);
+    info.label = Some(label.to_owned());
+    info
+}
 
 /// Whether the Style Editor is editing a style in the active script or in a storage catalog.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,18 +232,27 @@ fn format_ass_color_stack(col: AssColor, buf: &mut [u8; 10]) -> &str {
 
 fn ass_color_row(ui: &mut Ui, label: &str, col: &mut AssColor, border: Color32) {
     ui.horizontal(|ui| {
-        ui.label(label);
+        let lbl = ui.label(label);
         let mut rgb = [col.r, col.g, col.b];
-        if ui.color_edit_button_srgb(&mut rgb).changed() {
+        if exact_color_edit_button_srgb(ui, label.trim(), &mut rgb)
+            .labelled_by(lbl.id)
+            .changed()
+        {
             col.r = rgb[0];
             col.g = rgb[1];
             col.b = rgb[2];
         }
-        ui.add(
+        let alpha_resp = ui.add(
             egui::DragValue::new(&mut col.alpha)
                 .prefix("Alpha: ")
                 .range(0..=255),
         );
+        let trimmed = label.trim().trim_end_matches(':');
+        alpha_resp.widget_info(|| {
+            let mut info = WidgetInfo::drag_value(ui.is_enabled(), f64::from(col.alpha));
+            info.label = Some(format!("{trimmed} Alpha"));
+            info
+        });
         let preview_alpha = 255u8.saturating_sub(col.alpha);
         let swatch = Color32::from_rgba_unmultiplied(col.r, col.g, col.b, preview_alpha);
         let (r, _) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), egui::Sense::hover());
@@ -270,13 +290,14 @@ pub fn show_style_editor(
 
     ScrollArea::vertical()
         .id_salt("hlouis_style_editor_scroll")
-        .auto_shrink([false, false])
-        .max_height(460.0)
+        .auto_shrink([false, true])
+        .max_height(340.0)
         .show(ui, |ui| {
             // 1. Style name & rename propagation
             ui.horizontal(|ui| {
-                ui.label("Style name:");
-                ui.text_edit_singleline(&mut state.draft.name);
+                let lbl = ui.label("Style name:");
+                ui.text_edit_singleline(&mut state.draft.name)
+                    .labelled_by(lbl.id);
                 if let StyleEditTarget::Storage {
                     ref catalog_name, ..
                 } = state.target
@@ -301,10 +322,11 @@ pub fn show_style_editor(
             ui.group(|ui| {
                 ui.label(RichText::new("Font").strong());
                 ui.horizontal(|ui| {
-                    ui.label("Family:");
+                    let fam_lbl = ui.label("Family:");
                     ui.add(
                         egui::TextEdit::singleline(&mut state.draft.fontname).desired_width(170.0),
-                    );
+                    )
+                    .labelled_by(fam_lbl.id);
                     if !available_fonts.is_empty() {
                         egui::ComboBox::from_id_salt("style_ed_font_picker")
                             .selected_text("Pick...")
@@ -317,14 +339,17 @@ pub fn show_style_editor(
                                         fam,
                                     );
                                 }
-                            });
+                            })
+                            .response
+                            .labelled_by(fam_lbl.id);
                     }
-                    ui.label("Size:");
+                    let sz_lbl = ui.label("Size:");
                     ui.add(
                         egui::DragValue::new(&mut state.draft.fontsize)
                             .speed(0.5)
                             .range(1.0..=1000.0),
-                    );
+                    )
+                    .labelled_by(sz_lbl.id);
                 });
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut state.draft.bold, "Bold");
@@ -356,21 +381,42 @@ pub fn show_style_editor(
                     ui.separator();
                     ui.label(RichText::new("Margins").strong());
                     ui.horizontal(|ui| {
-                        ui.add(
+                        let ml = ui.add(
                             egui::DragValue::new(&mut state.draft.margin_l)
                                 .prefix("L: ")
                                 .range(0..=9999),
                         );
-                        ui.add(
+                        ml.widget_info(|| {
+                            labeled_drag_info(
+                                ui.is_enabled(),
+                                f64::from(state.draft.margin_l),
+                                "Margin Left",
+                            )
+                        });
+                        let mr = ui.add(
                             egui::DragValue::new(&mut state.draft.margin_r)
                                 .prefix("R: ")
                                 .range(0..=9999),
                         );
-                        ui.add(
+                        mr.widget_info(|| {
+                            labeled_drag_info(
+                                ui.is_enabled(),
+                                f64::from(state.draft.margin_r),
+                                "Margin Right",
+                            )
+                        });
+                        let mv = ui.add(
                             egui::DragValue::new(&mut state.draft.margin_v)
                                 .prefix("V: ")
                                 .range(0..=9999),
                         );
+                        mv.widget_info(|| {
+                            labeled_drag_info(
+                                ui.is_enabled(),
+                                f64::from(state.draft.margin_v),
+                                "Margin Vertical",
+                            )
+                        });
                     });
                 });
             });
@@ -379,18 +425,24 @@ pub fn show_style_editor(
             ui.group(|ui| {
                 ui.label(RichText::new("Outline, Shadow & Border Style").strong());
                 ui.horizontal_wrapped(|ui| {
-                    ui.add(
+                    let outline_r = ui.add(
                         egui::DragValue::new(&mut state.draft.outline)
                             .prefix("Outline: ")
                             .speed(0.1)
                             .range(0.0..=500.0),
                     );
-                    ui.add(
+                    outline_r.widget_info(|| {
+                        labeled_drag_info(ui.is_enabled(), state.draft.outline, "Outline width")
+                    });
+                    let shadow_r = ui.add(
                         egui::DragValue::new(&mut state.draft.shadow)
                             .prefix("Shadow: ")
                             .speed(0.1)
                             .range(0.0..=500.0),
                     );
+                    shadow_r.widget_info(|| {
+                        labeled_drag_info(ui.is_enabled(), state.draft.shadow, "Shadow depth")
+                    });
                     ui.label("Border:");
                     ui.radio_value(
                         &mut state.draft.border_style,
@@ -409,31 +461,43 @@ pub fn show_style_editor(
                     );
                 });
                 ui.horizontal_wrapped(|ui| {
-                    ui.add(
+                    let sx = ui.add(
                         egui::DragValue::new(&mut state.draft.scale_x)
                             .prefix("Scale X%: ")
                             .range(0.0..=10_000.0),
                     );
-                    ui.add(
+                    sx.widget_info(|| {
+                        labeled_drag_info(ui.is_enabled(), state.draft.scale_x, "Scale X percent")
+                    });
+                    let sy = ui.add(
                         egui::DragValue::new(&mut state.draft.scale_y)
                             .prefix("Scale Y%: ")
                             .range(0.0..=10_000.0),
                     );
-                    ui.add(
+                    sy.widget_info(|| {
+                        labeled_drag_info(ui.is_enabled(), state.draft.scale_y, "Scale Y percent")
+                    });
+                    let rot = ui.add(
                         egui::DragValue::new(&mut state.draft.angle)
                             .prefix("Rotation: ")
                             .speed(0.5)
                             .range(-3600.0..=3600.0),
                     );
-                    ui.add(
+                    rot.widget_info(|| {
+                        labeled_drag_info(ui.is_enabled(), state.draft.angle, "Rotation angle")
+                    });
+                    let sp = ui.add(
                         egui::DragValue::new(&mut state.draft.spacing)
                             .prefix("Spacing: ")
                             .speed(0.1)
                             .range(-1000.0..=1000.0),
                     );
+                    sp.widget_info(|| {
+                        labeled_drag_info(ui.is_enabled(), state.draft.spacing, "Letter spacing")
+                    });
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Encoding:");
+                    let enc_lbl = ui.label("Encoding:");
                     let enc_label = encoding_label(state.draft.encoding);
                     egui::ComboBox::from_id_salt("style_ed_encoding_combo")
                         .selected_text(enc_label.as_ref())
@@ -442,20 +506,30 @@ pub fn show_style_editor(
                             for &(code, label) in ENCODING_PRESETS {
                                 ui.selectable_value(&mut state.draft.encoding, code, label);
                             }
-                        });
-                    ui.add(
+                        })
+                        .response
+                        .labelled_by(enc_lbl.id);
+                    let code_r = ui.add(
                         egui::DragValue::new(&mut state.draft.encoding)
                             .prefix("Code: ")
                             .range(-1..=255),
                     );
+                    code_r.widget_info(|| {
+                        labeled_drag_info(
+                            ui.is_enabled(),
+                            f64::from(state.draft.encoding),
+                            "Encoding code",
+                        )
+                    });
                 });
             });
 
             // 5. Live RGBA Preview rendered through SubtitleRenderer trait
             ui.group(|ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Live Preview").strong());
-                    ui.text_edit_singleline(&mut state.draft.preview_text);
+                    let prev_lbl = ui.label(RichText::new("Live Preview").strong());
+                    ui.text_edit_singleline(&mut state.draft.preview_text)
+                        .labelled_by(prev_lbl.id);
                     let mut use_solid = matches!(state.preview_backdrop, PreviewBackdrop::Solid(_));
                     if ui.checkbox(&mut use_solid, "Solid bg").changed() {
                         state.preview_backdrop = if use_solid {
@@ -464,7 +538,13 @@ pub fn show_style_editor(
                             PreviewBackdrop::Checkerboard
                         };
                     }
-                    if use_solid && ui.color_edit_button_srgb(&mut state.preview_solid_rgb).changed()
+                    if use_solid
+                        && exact_color_edit_button_srgb(
+                            ui,
+                            "preview_solid_bg",
+                            &mut state.preview_solid_rgb,
+                        )
+                        .changed()
                     {
                         state.preview_backdrop = PreviewBackdrop::Solid(state.preview_solid_rgb);
                     }
@@ -527,4 +607,155 @@ pub fn show_style_editor(
     });
 
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Pos2, Rect, Shape};
+    use ui_theme::color_picker::PICKER_SV_SIZE;
+
+    #[test]
+    fn exact_srgb_hsv_roundtrip_including_138_92_92() {
+        // Explicit regression for Bug #3: (138, 92, 92) must never quantize to (136, 91, 91).
+        let target = [138u8, 92, 92];
+        let (h, s, v) = srgb_to_hsv(target);
+        assert_eq!(hsv_to_srgb(h, s, v), target);
+
+        // Exhaustive greyscale & primary ramps.
+        for c in 0..=255u8 {
+            for rgb in [[c, c, c], [c, 0, 0], [0, c, 0], [0, 0, c]] {
+                let (h, s, v) = srgb_to_hsv(rgb);
+                assert_eq!(hsv_to_srgb(h, s, v), rgb, "roundtrip failed for {rgb:?}");
+            }
+        }
+
+        // Dense 3D RGB cube sweep (17^3 = 4913 + off-grid primes).
+        for r in (0..=255u8).step_by(15) {
+            for g in (0..=255u8).step_by(15) {
+                for b in (0..=255u8).step_by(15) {
+                    let rgb = [r, g, b];
+                    let (h, s, v) = srgb_to_hsv(rgb);
+                    assert_eq!(hsv_to_srgb(h, s, v), rgb, "roundtrip failed for {rgb:?}");
+                }
+            }
+        }
+        for rgb in [
+            [138, 92, 92],
+            [137, 91, 91],
+            [139, 93, 93],
+            [1, 2, 3],
+            [254, 253, 252],
+            [73, 149, 211],
+            [200, 100, 50],
+        ] {
+            let (h, s, v) = srgb_to_hsv(rgb);
+            assert_eq!(hsv_to_srgb(h, s, v), rgb, "roundtrip failed for {rgb:?}");
+        }
+    }
+
+    #[test]
+    fn color_picker_exact_across_dpi_scales_and_return_to_100() {
+        let target = [138u8, 92, 92];
+        let (target_h, target_s, target_v) = srgb_to_hsv(target);
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 520.0));
+        let mut rgb = target;
+
+        let click_events = |pos: Pos2| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+
+        let run_frame = |ctx: &egui::Context,
+                         ppp: f32,
+                         events: Vec<egui::Event>,
+                         rgb: &mut [u8; 3]|
+         -> (Rect, egui::FullOutput) {
+            ctx.set_pixels_per_point(ppp);
+            let mut btn_rect = Rect::NOTHING;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let resp = exact_color_edit_button_srgb(ui, "Primary:", rgb);
+                        btn_rect = resp.rect;
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            (btn_rect, out)
+        };
+
+        // Test at 100%, 125%, 150%, 200%, and back to 100%.
+        for &ppp in &[1.0_f32, 1.25, 1.5, 2.0, 1.0] {
+            // 1. Frame with closed popup: colour untouched.
+            let (btn_rect, _) = run_frame(&ctx, ppp, vec![], &mut rgb);
+            assert_eq!(rgb, target, "closed popup drifted at ppp={ppp}");
+
+            // 2. Click swatch to open popup.
+            let (_, _) = run_frame(&ctx, ppp, click_events(btn_rect.center()), &mut rgb);
+            assert_eq!(rgb, target, "opening popup drifted at ppp={ppp}");
+
+            // 3. Render open popup without dragging: must stay exact (138, 92, 92).
+            let (_, open_out) = run_frame(&ctx, ppp, vec![], &mut rgb);
+            assert_eq!(rgb, target, "open idle popup drifted at ppp={ppp}");
+
+            // 4. Find the 200x200 SV square rect in painted shapes and click at the exact
+            //    (target_s, target_v) coordinates after perturbing rgb to a different value.
+            let sv_rect = open_out
+                .shapes
+                .iter()
+                .find_map(|cs| match &cs.shape {
+                    Shape::Rect(r)
+                        if (r.rect.width() - PICKER_SV_SIZE).abs() < 0.5
+                            && (r.rect.height() - PICKER_SV_SIZE).abs() < 0.5 =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .expect("SV square rect must be painted when popup is open");
+
+            // Perturb to another colour with the same hue, then click target (s, v).
+            rgb = hsv_to_srgb(target_h, 0.8, 0.8);
+            let (_, _) = run_frame(&ctx, ppp, vec![], &mut rgb);
+
+            #[allow(clippy::cast_possible_truncation)]
+            let click_pos = Pos2::new(
+                sv_rect.left() + (target_s as f32) * sv_rect.width(),
+                sv_rect.bottom() - (target_v as f32) * sv_rect.height(),
+            );
+            let (_, _) = run_frame(&ctx, ppp, click_events(click_pos), &mut rgb);
+            assert_eq!(
+                rgb, target,
+                "SV pointer pick must return exact (138, 92, 92) at ppp={ppp}"
+            );
+
+            // Close popup by clicking outside.
+            let (_, _) = run_frame(&ctx, ppp, click_events(Pos2::new(600.0, 500.0)), &mut rgb);
+            assert_eq!(rgb, target, "closing popup drifted at ppp={ppp}");
+        }
+    }
 }

@@ -515,8 +515,9 @@ pub fn collect_head(script: &ScriptFile, video_aspect_override: Option<f64>) -> 
         (None, None) => (384.0, 288.0),
     };
     let script_aspect = res_x / res_y.max(1.0);
-    let video_x_correct_factor =
-        video_aspect_override.map_or(1.0, |va| (va / script_aspect).max(0.1));
+    let video_x_correct_factor = video_aspect_override
+        .filter(|va| va.is_finite() && *va > 0.0)
+        .map_or(1.0, |va| (va / script_aspect).max(0.1));
     ScriptMeta {
         res_x,
         res_y,
@@ -558,12 +559,12 @@ pub fn classify_template_effect(
             class = TemplateClass::Syl;
         } else if tok.eq_ignore_ascii_case("char") {
             mods.char_mode = true;
-            if class == TemplateClass::Line {
+            if !mods.line_mode && !mods.syl_mode {
                 class = TemplateClass::Char;
             }
         } else if tok.eq_ignore_ascii_case("furi") {
             mods.furi_mode = true;
-            if class == TemplateClass::Line {
+            if !mods.line_mode && !mods.syl_mode {
                 class = TemplateClass::Furi;
             }
         } else if tok.eq_ignore_ascii_case("pre-line") {
@@ -1189,16 +1190,13 @@ fn push_plain_text_escaped(out: &mut KaraskelOutput, s: &str) {
 }
 
 #[inline]
-fn whitespace_lens(s: &str) -> (u32, u32) {
-    let b = s.as_bytes();
+fn last_char_maybe_ws(b: &[u8]) -> bool {
     let len = b.len();
     if len == 0 {
-        return (0, 0);
+        return false;
     }
-    let first = b[0];
     let last = b[len - 1];
-    let first_maybe_ws = first <= b' ' || matches!(first, 0xC2 | 0xE1 | 0xE2 | 0xE3);
-    let last_maybe_ws = if last < 0x80 {
+    if last < 0x80 {
         last <= b' '
     } else {
         let mut lb_i = len - 1;
@@ -1206,7 +1204,19 @@ fn whitespace_lens(s: &str) -> (u32, u32) {
             lb_i -= 1;
         }
         matches!(b[lb_i], 0xC2 | 0xE1 | 0xE2 | 0xE3)
-    };
+    }
+}
+
+#[inline]
+fn whitespace_lens(s: &str) -> (u32, u32) {
+    let b = s.as_bytes();
+    let len = b.len();
+    if len == 0 {
+        return (0, 0);
+    }
+    let first = b[0];
+    let first_maybe_ws = first <= b' ' || matches!(first, 0xC2 | 0xE1 | 0xE2 | 0xE3);
+    let last_maybe_ws = last_char_maybe_ws(b);
     if !first_maybe_ws && !last_maybe_ws {
         return (0, 0);
     }
@@ -1297,7 +1307,7 @@ fn flush_syl(
     } else if rb.len() == 3 && rb == [0xEF, 0xBC, 0x83] {
         true
     } else if !rb.is_empty()
-        && (rb[0] <= b' ' || matches!(rb[0], 0xC2 | 0xE1 | 0xE2 | 0xE3) || rb[rb.len() - 1] <= b' ')
+        && (rb[0] <= b' ' || matches!(rb[0], 0xC2 | 0xE1 | 0xE2 | 0xE3) || last_char_maybe_ws(rb))
     {
         let t = raw_slice.trim();
         t == "#" || t == "＃"
@@ -1517,6 +1527,28 @@ fn parse_syllables_into(
                             pending_fx = Some(fx_name);
                             continue;
                         }
+                        if let Some(kt_cs) = parse_kt_tag(part) {
+                            if have_started {
+                                flush_syl(
+                                    out,
+                                    generate_furigana,
+                                    has_furi_style,
+                                    line_syl_base,
+                                    &mut syl_counter,
+                                    &mut cur_ms,
+                                    &mut cur_dur_ms,
+                                    &mut cur_has_k,
+                                    cur_tag,
+                                    &mut cur_fx_range,
+                                    &mut pending_fx,
+                                    &mut cur_hl_start,
+                                    &mut cur_text_start,
+                                );
+                                have_started = false;
+                            }
+                            cur_ms = i64::from(kt_cs) * 10;
+                            continue;
+                        }
                         if let Some((tag, cs)) = parse_k_tag(part) {
                             if have_started {
                                 flush_syl(
@@ -1607,17 +1639,7 @@ fn parse_syllables_into(
 }
 
 #[inline]
-fn parse_k_tag(part: &str) -> Option<(&'static str, u32)> {
-    let b = part.as_bytes();
-    let (canon, mut i) = match *b.first()? {
-        b'k' => match b.get(1) {
-            Some(b'f') => ("kf", 2),
-            Some(b'o') => ("ko", 2),
-            _ => ("k", 1),
-        },
-        b'K' => ("K", 1),
-        _ => return None,
-    };
+fn parse_signed_cs(b: &[u8], mut i: usize) -> Option<u32> {
     let len = b.len();
     while i < len && (b[i] == b' ' || b[i] == b'\t') {
         i += 1;
@@ -1644,10 +1666,35 @@ fn parse_k_tag(part: &str) -> Option<(&'static str, u32)> {
         return None;
     }
     if is_neg {
-        Some((canon, 0))
+        Some(0)
     } else {
-        Some((canon, u32::try_from(val).unwrap_or(u32::MAX)))
+        Some(u32::try_from(val).unwrap_or(u32::MAX))
     }
+}
+
+#[inline]
+fn parse_kt_tag(part: &str) -> Option<u32> {
+    let b = part.as_bytes();
+    if b.len() >= 2 && b[0] == b'k' && b[1] == b't' {
+        parse_signed_cs(b, 2)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn parse_k_tag(part: &str) -> Option<(&'static str, u32)> {
+    let b = part.as_bytes();
+    let (canon, i) = match *b.first()? {
+        b'k' => match b.get(1) {
+            Some(b'f') => ("kf", 2),
+            Some(b'o') => ("ko", 2),
+            _ => ("k", 1),
+        },
+        b'K' => ("K", 1),
+        _ => return None,
+    };
+    parse_signed_cs(b, i).map(|cs| (canon, cs))
 }
 
 #[cfg(test)]
@@ -1842,6 +1889,28 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\k50}東京|とう|!きょ�
         assert_eq!(furis[0].align, FuriganaAlign::Default);
         assert_eq!(out.furigana_text(&furis[1]), "きょう");
         assert_eq!(furis[1].align, FuriganaAlign::ForceCenter);
+
+        // Verify `code char`, `code furi`, and `template line char` classes.
+        let code_char = classify_template_effect("code char").expect("code char");
+        assert_eq!(
+            (code_char.0, code_char.1, code_char.2.char_mode),
+            (TemplateKind::Code, TemplateClass::Char, true)
+        );
+        let code_furi = classify_template_effect("code furi").expect("code furi");
+        assert_eq!(
+            (code_furi.0, code_furi.1, code_furi.2.furi_mode),
+            (TemplateKind::Code, TemplateClass::Furi, true)
+        );
+        let line_char = classify_template_effect("template line char").expect("template line char");
+        assert_eq!(
+            (
+                line_char.0,
+                line_char.1,
+                line_char.2.line_mode,
+                line_char.2.char_mode
+            ),
+            (TemplateKind::Template, TemplateClass::Line, true, true)
+        );
     }
 
     #[test]
@@ -1872,5 +1941,72 @@ Dialogue: 0,0:00:01.00,0:00:03.00,AB,,0,0,0,,{\\k50}a{\\k20\\-glow}#{\\k30}b
         assert_eq!(syls[0].duration, 700);
         assert_eq!(out.syllable_text(&syls[1]), "b");
         assert_eq!(out.syllable_fx(&syls[1]), "glow");
+    }
+
+    #[test]
+    fn kt_tag_trailing_unicode_ws_hash_rtl_empty_and_metric_cache_equivalence() {
+        let raw = "\
+[Script Info]
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,{\\k30}a{\\kt100\\k20}b{\\kt200}{\\kf40}c
+Dialogue: 0,0:00:05.00,0:00:08.00,Default,,0,0,0,,{\\k50}星{\\k30}#\u{3000}{\\k20}#\u{00A0}
+Dialogue: 0,0:00:08.00,0:00:10.00,Default,,0,0,0,,{\\k40}مرحبا{\\k40}שלום
+Dialogue: 0,0:00:10.00,0:00:12.00,Default,,0,0,0,,
+Dialogue: 0,0:00:12.00,0:00:15.00,Default,,0,0,0,,{\\k20}short{\\k20}exact_16_bytes!!{\\k20}seventeen_bytes_1{\\k20}twenty_four_bytes_exact!{\\k20}longer_than_twenty_four_bytes_text{\\k20}seventeen_bytes_1
+";
+        let script = ass_core::parse_ass(raw).value;
+        let out = preprocess_script(&script, &MonoExtents, true);
+
+        // 1. \kt sets absolute karaoke timer offset for subsequent syllables.
+        let s0 = out.line_syllables(&out.lines[0]);
+        assert_eq!(s0.len(), 3);
+        assert_eq!((s0[0].start_time, s0[0].end_time), (0, 300));
+        assert_eq!((s0[1].start_time, s0[1].end_time), (1000, 1200));
+        assert_eq!((s0[2].start_time, s0[2].end_time), (2000, 2400));
+        assert_eq!(s0[2].tag, "kf");
+
+        // 2. `#` followed by Japanese fullwidth space U+3000 or NBSP U+00A0 merges as highlight.
+        let s1 = out.line_syllables(&out.lines[1]);
+        assert_eq!(s1.len(), 1);
+        assert_eq!(out.syllable_text(&s1[0]), "星");
+        assert_eq!(s1[0].duration, 1000);
+        assert_eq!(out.syllable_highlights(&s1[0]).len(), 3);
+
+        // 3. RTL Arabic & Hebrew UTF-8 syllables preserve text & widths cleanly.
+        let s2 = out.line_syllables(&out.lines[2]);
+        assert_eq!(s2.len(), 2);
+        assert_eq!(out.syllable_text(&s2[0]), "مرحبا");
+        assert_eq!(out.syllable_text(&s2[1]), "שלום");
+        assert!((s2[0].width - 50.0).abs() < 1e-6);
+        assert!((s2[1].width - 40.0).abs() < 1e-6);
+
+        // 4. Empty dialogue line produces 0 syllables and 0 width without panicking.
+        let s3 = out.line_syllables(&out.lines[3]);
+        assert_eq!(s3, []);
+        assert_eq!(out.line_text(&out.lines[3]), "");
+        assert!((out.lines[3].width - 0.0).abs() < 1e-6);
+
+        // 5. Metric cache across <=16, 17..=24, and >24 byte strings matches direct measurement.
+        let style = script.styles().next().expect("style");
+        for syl in out.line_syllables(&out.lines[4]) {
+            let direct = MonoExtents.extents(style, out.syllable_text_spacestripped(syl));
+            assert!((syl.width - direct.width).abs() < 1e-9);
+            assert!((syl.height - direct.height).abs() < 1e-9);
+        }
+
+        // 6. Non-finite or non-positive video_aspect_override falls back to 1.0.
+        assert!((collect_head(&script, Some(f64::NAN)).video_x_correct_factor - 1.0).abs() < 1e-9);
+        assert!(
+            (collect_head(&script, Some(f64::INFINITY)).video_x_correct_factor - 1.0).abs() < 1e-9
+        );
+        assert!((collect_head(&script, Some(-1.0)).video_x_correct_factor - 1.0).abs() < 1e-9);
     }
 }

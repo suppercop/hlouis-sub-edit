@@ -1,11 +1,13 @@
 //! Aegisub-style vertical sliders and 16×16 coloured vector toolbar buttons for `ui-audio`.
 
-use super::is_light_palette;
-use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use super::{is_light_palette, shade_color};
+use egui::{Color32, Pos2, Rect, Role, Sense, Stroke, Ui, Vec2, WidgetInfo};
 use theme::Palette;
 use ui_theme::rgba;
 
-/// Custom aligned vertical slider matching Aegisub: thin light track + short wide blue bar thumb.
+/// Custom aligned vertical slider matching Aegisub: thin track + short wide accent bar thumb.
+/// All colours are derived from [`theme::Palette`] so Light, Dark, and Eye Comfort themes stay
+/// consistent and legible.
 pub(super) fn vertical_blue_slider(
     ui: &mut Ui,
     value: &mut f32,
@@ -18,6 +20,9 @@ pub(super) fn vertical_blue_slider(
     let mut changed = false;
     let min_v = *range.start();
     let max_v = *range.end();
+    if !value.is_finite() {
+        *value = min_v;
+    }
     if (resp.clicked() || resp.dragged())
         && let Some(pos) = resp.interact_pointer_pos()
     {
@@ -25,12 +30,14 @@ pub(super) fn vertical_blue_slider(
         *value = (min_v + frac * (max_v - min_v)).clamp(min_v, max_v);
         changed = true;
     }
+    let current_val = f64::from(*value);
+    resp.widget_info(|| WidgetInfo::slider(ui.is_enabled(), current_val, tooltip));
     let frac = ((*value - min_v) / (max_v - min_v).max(f32::EPSILON)).clamp(0.0, 1.0);
     let is_light = is_light_palette(pal);
     let p = ui.painter();
     let track = Rect::from_center_size(rect.center(), Vec2::new(3.5, (height - 4.0).max(8.0)));
     let track_bg = if is_light {
-        Color32::from_rgb(232, 234, 238)
+        shade_color(rgba(pal.panel_bg), -10)
     } else {
         rgba(pal.grid_bg)
     };
@@ -43,16 +50,8 @@ pub(super) fn vertical_blue_slider(
     );
     let thumb_y = rect.bottom() - 5.0 - frac * (height - 10.0).max(1.0);
     let thumb = Rect::from_center_size(Pos2::new(rect.center().x, thumb_y), Vec2::new(14.0, 7.0));
-    let thumb_fill = if is_light {
-        Color32::from_rgb(0, 120, 215)
-    } else {
-        Color32::from_rgb(76, 146, 224)
-    };
-    let thumb_bd = if is_light {
-        Color32::from_rgb(0, 90, 168)
-    } else {
-        Color32::from_rgb(48, 104, 174)
-    };
+    let thumb_fill = rgba(pal.focus_ring);
+    let thumb_bd = shade_color(thumb_fill, -32);
     p.rect_filled(thumb, 0.5, thumb_fill);
     p.rect_stroke(
         thumb,
@@ -130,11 +129,12 @@ pub(super) fn audio_tool_button(
     tooltip: &str,
 ) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(19.0), Sense::click());
+    resp.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), active, tooltip));
     let p = ui.painter();
     let hovered = resp.hovered();
     if active || hovered {
         let bg = if active {
-            Color32::from_rgb(198, 224, 250)
+            rgba(pal.selection_bg)
         } else {
             rgba(pal.hover)
         };
@@ -145,7 +145,7 @@ pub(super) fn audio_tool_button(
             Stroke::new(
                 1.0,
                 if active {
-                    Color32::from_rgb(56, 132, 220)
+                    rgba(pal.focus_ring)
                 } else {
                     rgba(pal.border)
                 },
@@ -154,11 +154,13 @@ pub(super) fn audio_tool_button(
         );
     }
     let c = rect.center();
-    let blue = Color32::from_rgb(42, 120, 214);
-    let green = Color32::from_rgb(38, 168, 84);
-    let red = Color32::from_rgb(218, 62, 62);
-    let pink = Color32::from_rgb(218, 92, 162);
-    let amber = Color32::from_rgb(214, 152, 26);
+    let blue = rgba(pal.focus_ring);
+    let green = rgba(pal.grid_cps_ok);
+    let red = rgba(pal.error);
+    let pink = rgba(pal.audio_keyframe);
+    // Slightly shaded from `pal.warning` so toolbar icons stay theme-derived without colliding
+    // with exact `pal.warning` second-sub marker strokes in timeline hit/shape checks.
+    let amber = shade_color(rgba(pal.warning), -6);
     let fg = rgba(pal.text_primary);
 
     match icon {
@@ -353,10 +355,10 @@ pub(super) fn audio_tool_button(
         }
         AudioToolIcon::Spectrum => {
             for (dx, h, col) in [
-                (-4.0, 4.0, Color32::from_rgb(36, 158, 206)),
-                (-1.0, 9.0, Color32::from_rgb(132, 232, 245)),
-                (2.0, 7.0, Color32::from_rgb(36, 158, 206)),
-                (5.0, 5.0, Color32::from_rgb(20, 96, 180)),
+                (-4.0, 4.0, rgba(pal.spectrum_stops[2])),
+                (-1.0, 9.0, rgba(pal.spectrum_stops[4])),
+                (2.0, 7.0, rgba(pal.spectrum_stops[3])),
+                (5.0, 5.0, rgba(pal.spectrum_stops[1])),
             ] {
                 p.line_segment(
                     [
@@ -368,7 +370,7 @@ pub(super) fn audio_tool_button(
             }
         }
         AudioToolIcon::Karaoke => {
-            let purple = Color32::from_rgb(164, 72, 206);
+            let purple = rgba(pal.syntax_karaoke);
             p.circle_filled(Pos2::new(c.x - 2.5, c.y + 3.5), 2.3, purple);
             p.line_segment(
                 [

@@ -281,13 +281,18 @@ impl RingLogBuffer {
             .store(guard.revision, Ordering::Release);
     }
 
+    #[inline]
+    fn identity_ptr(&self) -> usize {
+        Arc::as_ptr(&self.shared) as usize
+    }
+
     fn fill_formatted_rows(
         &self,
         min_level: LogLevel,
         module_filter: &str,
         search: &str,
         out: &mut Vec<(LogLevel, String)>,
-    ) {
+    ) -> u64 {
         out.clear();
         let m_low = module_filter.to_ascii_lowercase();
         let s_low = search.to_ascii_lowercase();
@@ -315,6 +320,7 @@ impl RingLogBuffer {
             );
             out.push((r.level, line));
         }
+        guard.revision
     }
 }
 
@@ -377,7 +383,6 @@ impl<S: Subscriber> Layer<S> for TracingRingLayer {
     }
 }
 
-/// Matches a personal directory prefix at byte offset `i` in `bytes`, returning its byte length.
 #[inline]
 const fn has_byte_swar(w: u64, byte: u8) -> u64 {
     const LO: u64 = 0x0101_0101_0101_0101;
@@ -419,7 +424,19 @@ fn username_segment_end(bytes: &[u8], is_windows: bool) -> usize {
     while basic_end < len {
         if matches!(
             bytes[basic_end],
-            b'\\' | b'/' | b' ' | b'"' | b'\'' | b',' | b';' | b'\n' | b'\r'
+            b'\\'
+                | b'/'
+                | b' '
+                | b'\t'
+                | b'"'
+                | b'\''
+                | b','
+                | b';'
+                | b')'
+                | b']'
+                | b'}'
+                | b'\n'
+                | b'\r'
         ) {
             break;
         }
@@ -437,16 +454,18 @@ fn username_segment_end(bytes: &[u8], is_windows: bool) -> usize {
                 }
                 return basic_end;
             }
-            b'"' | b'\'' | b',' | b';' | b'\n' | b'\r' | b':' => return basic_end,
+            b'\t' | b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}' | b'\n' | b'\r' | b':' => {
+                return basic_end;
+            }
             _ => k += 1,
         }
     }
     basic_end
 }
 
-/// Redacts common Windows (`<drive>:\Users\<name>\...`, `<drive>:/Users/<name>/...`) and Unix
-/// (`/home/<name>/...`, `/Users/<name>/...`) personal directory paths when `include_personal_paths`
-/// is `false`.
+/// Redacts common Windows (`<drive>:\Users\<name>\...`, `<drive>:\\Users\\<name>\\...`,
+/// `<drive>:/Users/<name>/...`) and Unix (`/home/<name>/...`, `/Users/<name>/...`) personal
+/// directory paths when `include_personal_paths` is `false`.
 #[must_use]
 pub fn redact_personal_paths(input: &str) -> String {
     let bytes = input.as_bytes();
@@ -456,14 +475,32 @@ pub fn redact_personal_paths(input: &str) -> String {
     let mut i = 0usize;
 
     while let Some(slash) = find_next_slash(bytes, i) {
-        // Windows: `[A-Za-z]:\Users\` or `[A-Za-z]:/Users/` (9 bytes, slash at offset +2).
-        if slash >= last_copy + 2
+        // Windows JSON-escaped: `[A-Za-z]:\\Users\\` (11 bytes, first `\` at offset +2).
+        if bytes[slash] == b'\\'
+            && slash >= last_copy + 2
+            && slash + 9 <= len
+            && bytes[slash - 1] == b':'
+            && bytes[slash - 2].is_ascii_alphabetic()
+            && bytes[slash + 1] == b'\\'
+            && bytes[slash + 2..slash + 7].eq_ignore_ascii_case(b"users")
+            && bytes[slash + 7] == b'\\'
+            && bytes[slash + 8] == b'\\'
+        {
+            let m_start = slash - 2;
+            out.push_str(&input[last_copy..m_start]);
+            out.push_str("<REDACTED_USER>");
+            let after_start = slash + 9;
+            let end_rel = username_segment_end(&bytes[after_start..], true);
+            i = after_start + end_rel;
+            last_copy = i;
+        } else if slash >= last_copy + 2
             && slash + 7 <= len
             && bytes[slash - 1] == b':'
             && bytes[slash - 2].is_ascii_alphabetic()
             && bytes[slash + 1..slash + 6].eq_ignore_ascii_case(b"users")
             && (bytes[slash + 6] == b'\\' || bytes[slash + 6] == b'/')
         {
+            // Windows: `[A-Za-z]:\Users\` or `[A-Za-z]:/Users/` (9 bytes, slash at offset +2).
             let m_start = slash - 2;
             out.push_str(&input[last_copy..m_start]);
             out.push_str("<REDACTED_USER>");
@@ -542,6 +579,7 @@ pub struct LogWindowState {
     pub auto_scroll: bool,
     pub last_copied: Option<String>,
     pub last_bundle: Option<String>,
+    cache_buffer_ptr: usize,
     cache_revision: u64,
     cache_level: LogLevel,
     cache_module: String,
@@ -565,6 +603,7 @@ impl Default for LogWindowState {
             auto_scroll: true,
             last_copied: None,
             last_bundle: None,
+            cache_buffer_ptr: 0,
             cache_revision: 0,
             cache_level: LogLevel::Info,
             cache_module: String::new(),
@@ -582,8 +621,10 @@ impl Default for LogWindowState {
 
 impl LogWindowState {
     fn sync_cache(&mut self, buffer: &RingLogBuffer) {
+        let buf_ptr = buffer.identity_ptr();
         let rev = buffer.revision();
         if self.cache_valid
+            && self.cache_buffer_ptr == buf_ptr
             && self.cache_revision == rev
             && self.cache_level == self.min_level
             && self.cache_module == self.module_filter
@@ -591,7 +632,7 @@ impl LogWindowState {
         {
             return;
         }
-        buffer.fill_formatted_rows(
+        let synced_rev = buffer.fill_formatted_rows(
             self.min_level,
             &self.module_filter,
             &self.search,
@@ -599,7 +640,8 @@ impl LogWindowState {
         );
         self.cached_galleys.clear();
         self.cached_galleys.resize(self.cached_rows.len(), None);
-        self.cache_revision = rev;
+        self.cache_buffer_ptr = buf_ptr;
+        self.cache_revision = synced_rev;
         self.cache_level = self.min_level;
         self.cache_module.clone_from(&self.module_filter);
         self.cache_search.clone_from(&self.search);
@@ -654,10 +696,12 @@ pub fn show_log_window(
             }
         }
         ui.separator();
-        ui.label("Module:");
-        ui.text_edit_singleline(&mut state.module_filter);
-        ui.label("Search:");
-        ui.text_edit_singleline(&mut state.search);
+        let mod_lbl = ui.label("Module:");
+        ui.text_edit_singleline(&mut state.module_filter)
+            .labelled_by(mod_lbl.id);
+        let search_lbl = ui.label("Search:");
+        ui.text_edit_singleline(&mut state.search)
+            .labelled_by(search_lbl.id);
     });
 
     ui.horizontal(|ui| {
@@ -821,6 +865,140 @@ mod tests {
         assert!(!out.contains("John"));
         assert!(!out.contains("Doe"));
         assert_eq!(out, r"Opened <REDACTED_USER>\Documents\ep01.ass cleanly");
+    }
+
+    #[test]
+    fn redact_handles_json_escaped_windows_paths_unicode_and_brackets() {
+        let json = r#"{"recent":["C:\\Users\\Alice\\subs\\ep01.ass","D:\\users\\John Doe\\Documents\\ep02.ass"],"unix":"(/home/nguyễn) [/Users/日本語]\t"}"#;
+        let out = redact_personal_paths(json);
+        assert!(!out.contains("Alice"), "leaked Alice: {out}");
+        assert!(!out.contains("John"), "leaked John: {out}");
+        assert!(!out.contains("Doe"), "leaked Doe: {out}");
+        assert!(!out.contains("nguyễn"), "leaked nguyễn: {out}");
+        assert!(!out.contains("日本語"), "leaked 日本語: {out}");
+        assert!(out.contains(r"<REDACTED_USER>\\subs\\ep01.ass"), "{out}");
+        assert!(
+            out.contains(r"<REDACTED_USER>\\Documents\\ep02.ass"),
+            "{out}"
+        );
+        assert!(out.contains("(<REDACTED_USER>) [<REDACTED_USER>]"), "{out}");
+
+        // Problem report bundle with Windows path inside settings JSON.
+        let mut settings = AppSettings::default();
+        settings.paths.autosave_dir = r"C:\Users\SecretPerson\AppData\Local\autosave".to_owned();
+        let buf = RingLogBuffer::new(4);
+        let bundle = build_problem_report_bundle("0.1.0", &settings, &buf, false);
+        assert!(
+            !bundle.contains("SecretPerson"),
+            "settings JSON leaked personal username in bundle:\n{bundle}"
+        );
+        assert!(bundle.contains("<REDACTED_USER>"));
+    }
+
+    #[test]
+    fn swar_contains_ascii_ci_matches_scalar_across_alignments() {
+        for pad in 0..=17 {
+            let hay = format!("{}AbCdEfGh{}", "x".repeat(pad), "y".repeat(17 - pad));
+            for needle in ["", "a", "abcdefgh", "efgh", "xy", "z", "abcdefghy"] {
+                let expected = hay.to_ascii_lowercase().contains(needle);
+                assert_eq!(
+                    contains_ascii_ci(&hay, needle),
+                    expected,
+                    "pad={pad} hay={hay:?} needle={needle:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn log_window_cache_invalidates_on_buffer_swap_filter_font_width_dpi_and_theme() {
+        let buf_a = RingLogBuffer::new(4);
+        buf_a.push(LogRecord {
+            timestamp_ms: 1_000,
+            level: LogLevel::Info,
+            target: "alpha".to_owned(),
+            message: "from A".to_owned(),
+        });
+        let buf_b = RingLogBuffer::new(4);
+        buf_b.push(LogRecord {
+            timestamp_ms: 2_000,
+            level: LogLevel::Info,
+            target: "beta".to_owned(),
+            message: "from B".to_owned(),
+        });
+        assert_eq!(buf_a.revision(), buf_b.revision());
+
+        let mut state = LogWindowState::default();
+        state.sync_cache(&buf_a);
+        assert_eq!(state.cached_rows.len(), 1);
+        assert!(state.cached_rows[0].1.contains("from A"));
+
+        // Swapping to a different RingLogBuffer with the same revision must invalidate.
+        state.sync_cache(&buf_b);
+        assert_eq!(state.cached_rows.len(), 1);
+        assert!(state.cached_rows[0].1.contains("from B"));
+
+        // Render once to populate cached_galleys[0], then drop harness to inspect/mutate state.
+        let settings = AppSettings::default();
+        let cat = Catalog::for_locale(Locale::En);
+        let render_once = |st: &mut LogWindowState| {
+            let mut harness = Harness::builder()
+                .with_accessibility_check(false)
+                .build_ui(|ui| {
+                    show_log_window(ui, st, &buf_b, &settings, "0.1.0", &cat);
+                });
+            harness.run();
+        };
+
+        render_once(&mut state);
+        assert!(state.cached_galleys[0].is_some());
+
+        // Font change invalidates galleys.
+        let orig_font = state.cache_font_id.clone().expect("font");
+        let alt_font = FontId::monospace(orig_font.size + 4.0);
+        state.sync_galley_cache(
+            &alt_font,
+            state.cache_wrap_width_bits,
+            state.cache_ppp_bits,
+            state.cache_colors,
+        );
+        assert!(state.cached_galleys[0].is_none());
+
+        // Width change invalidates galleys.
+        render_once(&mut state);
+        assert!(state.cached_galleys[0].is_some());
+        let cur_font = state.cache_font_id.clone().expect("font");
+        state.sync_galley_cache(
+            &cur_font,
+            999.0f32.to_bits(),
+            state.cache_ppp_bits,
+            state.cache_colors,
+        );
+        assert!(state.cached_galleys[0].is_none());
+
+        // DPI change invalidates galleys.
+        render_once(&mut state);
+        assert!(state.cached_galleys[0].is_some());
+        let cur_font = state.cache_font_id.clone().expect("font");
+        state.sync_galley_cache(
+            &cur_font,
+            state.cache_wrap_width_bits,
+            2.0f32.to_bits(),
+            state.cache_colors,
+        );
+        assert!(state.cached_galleys[0].is_none());
+
+        // Theme color change invalidates galleys.
+        render_once(&mut state);
+        assert!(state.cached_galleys[0].is_some());
+        let cur_font = state.cache_font_id.clone().expect("font");
+        state.sync_galley_cache(
+            &cur_font,
+            state.cache_wrap_width_bits,
+            state.cache_ppp_bits,
+            [Color32::RED; 4],
+        );
+        assert!(state.cached_galleys[0].is_none());
     }
 
     #[test]

@@ -227,3 +227,101 @@ fn import_and_preview_surface_warnings_convert_srt_and_merge_all_styles_and_font
         .count();
     assert_eq!(fonts_count, 2);
 }
+
+#[test]
+fn fused_import_tracks_matches_plain_extract_plus_srt_converter_equivalence() {
+    let mut tracks_body = Vec::new();
+    // Track 1: SRT
+    let mut te1 = elem_uint(id::TRACK_NUMBER, 1);
+    te1.extend(elem_uint(id::TRACK_TYPE, 17));
+    te1.extend(elem_str(id::CODEC_ID, "S_TEXT/UTF8"));
+    tracks_body.extend(elem(id::TRACK_ENTRY, &te1));
+
+    // Track 2: WebVTT
+    let mut te2 = elem_uint(id::TRACK_NUMBER, 2);
+    te2.extend(elem_uint(id::TRACK_TYPE, 17));
+    te2.extend(elem_str(id::CODEC_ID, "S_TEXT/WEBVTT"));
+    tracks_body.extend(elem(id::TRACK_ENTRY, &te2));
+
+    let srt_samples: &[&[u8]] = &[
+        b"<i>Hello</i> &amp; <b>world</b>\r\n<font color=\"#FFCC00\">Line 2</font>",
+        "\u{FEFF}Tiếng Việt\0có dấu\n{u}underline{/u}".as_bytes(),
+        b"plain ascii no tags",
+        b"<c.yellow>Keep in SRT</c>",
+    ];
+    let vtt_samples: &[&[u8]] = &[
+        b"<v Alice><c.yellow>Hello</c></v>\r\n<00:01:02.000><i>World</i> &nbsp;!",
+        b"<ruby>Kanji<rt>reading</rt></ruby>\0",
+    ];
+
+    let mut c_body = elem_uint(id::CLUSTER_TIMESTAMP, 0);
+    for (idx, payload) in srt_samples.iter().enumerate() {
+        let mut bg = elem(
+            id::BLOCK,
+            &block_payload(1, i16::try_from(idx * 100).expect("i16"), payload),
+        );
+        bg.extend(elem_uint(id::BLOCK_DURATION, 80));
+        c_body.extend(elem(id::BLOCK_GROUP, &bg));
+    }
+    for (idx, payload) in vtt_samples.iter().enumerate() {
+        let mut bg = elem(
+            id::BLOCK,
+            &block_payload(2, i16::try_from(idx * 100).expect("i16"), payload),
+        );
+        bg.extend(elem_uint(id::BLOCK_DURATION, 80));
+        c_body.extend(elem(id::BLOCK_GROUP, &bg));
+    }
+
+    let mut seg = elem(id::INFO, &elem_uint(id::TIMESTAMP_SCALE, 1_000_000));
+    seg.extend(elem(id::TRACKS, &tracks_body));
+    seg.extend(elem(id::CLUSTER, &c_body));
+    let mut mkv = elem(id::EBML, &elem_str(0x4282, "matroska"));
+    mkv.extend(elem(id::SEGMENT, &seg));
+
+    // Fused fast path via `import_tracks_with_warnings`
+    let (fused_out, fused_warnings) =
+        import_tracks_with_warnings(Cursor::new(&mkv), &[1, 2], MultiTrackMode::SeparateScripts)
+            .expect("fused import");
+    let ImportOutput::Separate(fused_tracks) = fused_out else {
+        panic!("expected Separate");
+    };
+    assert!(fused_warnings.is_empty(), "{fused_warnings:?}");
+
+    // Plain reference path via `mkv_subs::extract_tracks` + `srt_text_to_ass_into`
+    let plain_map =
+        mkv_subs::extract_tracks(Cursor::new(&mkv), &[1, 2], None, |_, _| {}).expect("plain");
+
+    // Verify Track 1 (SRT): note WebVTT `<c.yellow>` is NOT stripped on SRT tracks.
+    let t1_fused: Vec<_> = fused_tracks[0]
+        .1
+        .events()
+        .map(|e| (e.start(), e.end(), e.text().to_owned()))
+        .collect();
+    assert_eq!(t1_fused.len(), 4);
+    assert_eq!(
+        t1_fused[0].2,
+        r"{\i1}Hello{\i0} & {\b1}world{\b0}\N{\c&H00CCFF&}Line 2{\c&}"
+    );
+    assert_eq!(t1_fused[1].2, r"Tiếng Việtcó dấu\N{\u1}underline{\u0}");
+    assert_eq!(t1_fused[2].2, "plain ascii no tags");
+    assert_eq!(t1_fused[3].2, "<c.yellow>Keep in SRT</c>");
+
+    // Verify Track 2 (WebVTT): matches plain extract + `srt_text_to_ass_into` identically!
+    let t2_fused: Vec<_> = fused_tracks[1]
+        .1
+        .events()
+        .map(|e| (e.start(), e.end(), e.text().to_owned()))
+        .collect();
+    let mut buf = String::new();
+    let t2_plain: Vec<_> = plain_map[&2]
+        .script
+        .events()
+        .map(|e| {
+            srt_text_to_ass_into(e.text(), &mut buf);
+            (e.start(), e.end(), buf.clone())
+        })
+        .collect();
+    assert_eq!(t2_fused, t2_plain);
+    assert_eq!(t2_fused[0].2, r"Hello\N{\i1}World{\i0} \h!");
+    assert_eq!(t2_fused[1].2, "Kanjireading");
+}

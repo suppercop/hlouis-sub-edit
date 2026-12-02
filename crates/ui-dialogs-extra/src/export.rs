@@ -1,11 +1,15 @@
 //! Aegisub Export Subtitles dialog with Framerate Transform (CFR->CFR and VFR->CFR via
 //! loaded timecodes) and Clean Script Info filters.
 
-use ass_core::{EventKind, KeyValueEntry, ScriptFile, Section, serialize_ass, srt::write_srt};
+use ass_core::{
+    AssEvent, AssTime, EventEntry, EventKind, EventsSection, KeyValueEntry, KeyValueSection,
+    ScriptFile, Section, StyleEntry, serialize_ass, srt::write_srt,
+};
 use egui::{RichText, Ui};
-use frame_tools::transform_framerate_in_place;
+use frame_tools::{transform_framerate_in_place, transform_text_time_tags};
 use i18n_catalog::Catalog;
-use keyframes::Timecodes;
+use keyframes::timecodes::CfrFast;
+use keyframes::{TimeType, Timecodes};
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -140,109 +144,398 @@ fn fps_to_timecodes(fps: f64) -> Option<Timecodes> {
     None
 }
 
+#[inline]
+fn map_event_times_exact(
+    old_start: AssTime,
+    old_end: AssTime,
+    input: &Timecodes,
+    output: &Timecodes,
+) -> (AssTime, AssTime) {
+    let f_start = input.time_cs_to_frame(old_start.as_cs(), TimeType::Start);
+    let new_start = AssTime::from_cs(output.frame_to_time_cs(f_start, TimeType::Start));
+    if old_end <= old_start || old_end.as_cs() == 0 {
+        return (new_start, new_start);
+    }
+    let f_end = input.time_cs_to_frame(old_end.as_cs(), TimeType::End);
+    let new_end = AssTime::from_cs(output.frame_to_time_cs(f_end, TimeType::End)).max(new_start);
+    (new_start, new_end)
+}
+
+#[inline]
+fn parse_u64_ascii(bytes: &[u8]) -> Option<i64> {
+    if bytes.is_empty() || bytes.len() > 15 {
+        return None;
+    }
+    let mut val = 0i64;
+    for &b in bytes {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        val = val * 10 + i64::from(d);
+    }
+    Some(val)
+}
+
+#[inline]
+fn push_nonneg_i64(out: &mut String, v: i64) {
+    if v <= 0 {
+        out.push('0');
+        return;
+    }
+    let mut n = v.unsigned_abs();
+    let mut buf = [0u8; 20];
+    let mut idx = buf.len();
+    while n > 0 {
+        idx -= 1;
+        buf[idx] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[idx..]) {
+        out.push_str(s);
+    }
+}
+
+/// Fast path for the common single leading `{\fad(t1,t2)}` override block under CFR->CFR:
+/// avoids `core::fmt`, `StackBuf`, and repeated `fast_cfr()` dispatch while remaining bit-identical
+/// to [`transform_text_time_tags`]. Returns `None` to fall back to the general tag rewriter.
+enum FastFad {
+    Unchanged,
+    Rewritten(String),
+}
+
+#[inline]
+fn try_transform_leading_fad_cfr(
+    text: &str,
+    old_start_ms: i64,
+    old_end_ms: i64,
+    in_fc: CfrFast,
+    out_fc: CfrFast,
+) -> Option<FastFad> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 10 || !bytes.starts_with(b"{\\fad(") {
+        return None;
+    }
+    let mut i = 6usize;
+    let comma_rel = bytes[i..].iter().position(|&b| b == b',')?;
+    let t1 = parse_u64_ascii(&bytes[i..i + comma_rel])?;
+    i += comma_rel + 1;
+    let close_paren_rel = bytes[i..].iter().position(|&b| b == b')')?;
+    let t2 = parse_u64_ascii(&bytes[i..i + close_paren_rel])?;
+    let after_paren = i + close_paren_rel + 1;
+    if bytes.get(after_paren) != Some(&b'}') {
+        return None;
+    }
+    let rest = &bytes[after_paren + 1..];
+    if rest.contains(&b'{') {
+        return None;
+    }
+
+    let new_s = in_fc.convert_time_ms_fast(out_fc, old_start_ms)?;
+    let new_e = in_fc.convert_time_ms_fast(out_fc, old_end_ms)?;
+    let nt1 = in_fc
+        .convert_time_ms_fast(out_fc, old_start_ms.saturating_add(t1))?
+        .saturating_sub(new_s)
+        .max(0);
+    let nt2 = new_e
+        .saturating_sub(in_fc.convert_time_ms_fast(out_fc, old_end_ms.saturating_sub(t2))?)
+        .max(0);
+
+    if nt1 == t1 && nt2 == t2 {
+        return Some(FastFad::Unchanged);
+    }
+
+    let mut buf = String::with_capacity(text.len() + 4);
+    buf.push_str("{\\fad(");
+    push_nonneg_i64(&mut buf, nt1);
+    buf.push(',');
+    push_nonneg_i64(&mut buf, nt2);
+    buf.push_str(")}");
+    buf.push_str(&text[after_paren + 1..]);
+    Some(FastFad::Rewritten(buf))
+}
+
+/// Fused event clone + framerate transform: avoids both `raw_line` cloning and double `text`
+/// allocation when time tags change.
+#[inline]
+fn build_transformed_event(
+    ev: &AssEvent,
+    new_start: AssTime,
+    new_end: AssTime,
+    src: &Timecodes,
+    dst: &Timecodes,
+    fast_pair: Option<(CfrFast, CfrFast)>,
+) -> AssEvent {
+    let old_start = ev.start();
+    let old_end = ev.end();
+    let text = ev.text();
+    let new_text = if text.as_bytes().contains(&b'{') {
+        let old_start_ms = old_start.as_ms().cast_signed();
+        let old_end_ms = old_end.as_ms().cast_signed();
+        if let Some((in_fc, out_fc)) = fast_pair
+            && let Some(fast_res) =
+                try_transform_leading_fad_cfr(text, old_start_ms, old_end_ms, in_fc, out_fc)
+        {
+            match fast_res {
+                FastFad::Unchanged => None,
+                FastFad::Rewritten(s) => Some(s),
+            }
+        } else {
+            transform_text_time_tags(
+                text,
+                old_start_ms,
+                old_end_ms,
+                new_start.as_ms().cast_signed(),
+                new_end.as_ms().cast_signed(),
+                src,
+                dst,
+            )
+        }
+    } else {
+        None
+    };
+
+    if new_start == old_start && new_end == old_end && new_text.is_none() {
+        return ev.clone();
+    }
+
+    let owned_text = new_text.unwrap_or_else(|| text.to_owned());
+    let mut out = AssEvent::dialogue(new_start, new_end, owned_text);
+    if ev.kind() != EventKind::Dialogue {
+        out.set_kind(ev.kind());
+    }
+    if ev.layer() != 0 {
+        out.set_layer(ev.layer());
+    }
+    if ev.style() != "Default" {
+        out.set_style(ev.style());
+    }
+    if !ev.name().is_empty() {
+        out.set_name(ev.name());
+    }
+    if ev.margin_l() != 0 {
+        out.set_margin_l(ev.margin_l());
+    }
+    if ev.margin_r() != 0 {
+        out.set_margin_r(ev.margin_r());
+    }
+    if ev.margin_v() != 0 {
+        out.set_margin_v(ev.margin_v());
+    }
+    if !ev.effect().is_empty() {
+        out.set_effect(ev.effect());
+    }
+    out
+}
+
+#[allow(clippy::too_many_lines)]
 fn build_exported_script_inner(
     script: &ScriptFile,
     opts: &ExportOptions,
     timecodes: Option<&Timecodes>,
 ) -> (ScriptFile, ExportSummary, Option<String>) {
-    let mut out = script.clone();
-    let mut summary = ExportSummary::default();
+    let clean = opts.clean_info.enabled;
+    let strip_garbage = clean && opts.clean_info.strip_project_garbage;
+    let strip_extra_keys = clean && opts.clean_info.strip_extra_info_keys;
+    let strip_comments = clean && opts.clean_info.strip_comments;
+    let strip_unused_styles = clean && opts.clean_info.strip_unused_styles;
+
+    // Pre-resolve framerate transform timecodes before cloning events so we can fuse event
+    // cloning and framerate transformation into a single pass with zero wasted allocations.
     let mut transform_err: Option<String> = None;
-
-    // 1. Clean Script Info filter
-    if opts.clean_info.enabled {
-        if opts.clean_info.strip_project_garbage {
-            let before = out.sections.len();
-            out.sections
-                .retain(|s| !matches!(s, Section::AegisubGarbage(_)));
-            summary.stripped_garbage = out.sections.len() < before;
-        }
-        if opts.clean_info.strip_extra_info_keys
-            && let Some(info) = out.script_info_mut()
-        {
-            info.entries.retain(|entry| match entry {
-                KeyValueEntry::KeyValue { key, .. } => ESSENTIAL_INFO_KEYS
-                    .iter()
-                    .any(|k| k.eq_ignore_ascii_case(key)),
-                KeyValueEntry::Blank => true,
-                KeyValueEntry::Comment(_) | KeyValueEntry::Raw(_) => false,
-            });
-        }
-        if opts.clean_info.strip_comments
-            && let Some(ev_sec) = out.events_section_mut()
-        {
-            let before = ev_sec.event_count();
-            ev_sec.retain_entries(|entry| match entry {
-                ass_core::EventEntry::Event(ev) => ev.kind() != EventKind::Comment,
-                _ => true,
-            });
-            summary.removed_comments = before.saturating_sub(ev_sec.event_count());
-        }
-        if opts.clean_info.strip_unused_styles {
-            let unused: HashSet<String> = find_unused_styles(&out).into_iter().collect();
-            if !unused.is_empty()
-                && let Some(st_sec) = out.styles_section_mut()
-            {
-                let before = st_sec.style_count();
-                st_sec.entries.retain(|entry| match entry {
-                    ass_core::StyleEntry::Style(st) => !unused.contains(st.name()),
-                    _ => true,
-                });
-                summary.removed_unused_styles = before.saturating_sub(st_sec.style_count());
-            }
-        }
-    }
-
-    // 2. Framerate Transform filter (delegated to `frame_tools::transform_framerate_in_place`,
-    //    which applies Aegisub Start/End frame semantics and rewrites `\t`/`\move`/`\fad`/`\k` tags).
+    let mut owned_tc_pair: Option<(Timecodes, Option<Timecodes>)> = None;
     if opts.framerate.enabled {
-        let Some(output_tc) = fps_to_timecodes(opts.framerate.output_fps) else {
+        if let Some(output_tc) = fps_to_timecodes(opts.framerate.output_fps) {
+            match opts.framerate.mode {
+                FramerateTransformMode::VfrToCfr => {
+                    if timecodes.is_some() {
+                        owned_tc_pair = Some((output_tc, None));
+                    } else {
+                        transform_err = Some(
+                            "VFR framerate transform requires loaded video timecodes".to_owned(),
+                        );
+                    }
+                }
+                FramerateTransformMode::CfrToCfr => {
+                    if let Some(input_tc) = fps_to_timecodes(opts.framerate.input_fps) {
+                        owned_tc_pair = Some((output_tc, Some(input_tc)));
+                    } else {
+                        transform_err = Some(format!(
+                            "invalid input FPS for framerate transform: {}",
+                            opts.framerate.input_fps
+                        ));
+                    }
+                }
+            }
+        } else {
             transform_err = Some(format!(
                 "invalid output FPS for framerate transform: {}",
                 opts.framerate.output_fps
             ));
-            summary.output_events = out.events().count();
-            summary.output_styles = out.styles().count();
-            return (out, summary, transform_err);
-        };
-        match opts.framerate.mode {
-            FramerateTransformMode::VfrToCfr => {
-                if let Some(vfr_tc) = timecodes {
-                    let (src, dst) = if opts.framerate.reverse {
-                        (&output_tc, vfr_tc)
-                    } else {
-                        (vfr_tc, &output_tc)
-                    };
-                    if let Err(err) = transform_framerate_in_place(&mut out, src, dst) {
-                        transform_err = Some(format!("framerate transform failed: {err}"));
+        }
+    }
+
+    let tc_refs: Option<(&Timecodes, &Timecodes)> =
+        owned_tc_pair
+            .as_ref()
+            .and_then(|(output_tc, input_tc_opt)| {
+                match (opts.framerate.mode, input_tc_opt, timecodes) {
+                    (FramerateTransformMode::VfrToCfr, _, Some(vfr_tc)) => {
+                        Some(if opts.framerate.reverse {
+                            (output_tc, vfr_tc)
+                        } else {
+                            (vfr_tc, output_tc)
+                        })
                     }
-                } else {
-                    transform_err =
-                        Some("VFR framerate transform requires loaded video timecodes".to_owned());
+                    (FramerateTransformMode::CfrToCfr, Some(input_tc), _) => {
+                        Some(if opts.framerate.reverse {
+                            (output_tc, input_tc)
+                        } else {
+                            (input_tc, output_tc)
+                        })
+                    }
+                    _ => None,
                 }
+            });
+    let fast_pair = tc_refs.and_then(|(s, d)| s.fast_cfr().zip(d.fast_cfr()));
+
+    let mut summary = ExportSummary::default();
+    let mut sections = Vec::with_capacity(script.sections.len());
+    let mut fused_transformed = false;
+    let mut saw_events = false;
+
+    for sec in &script.sections {
+        match sec {
+            Section::AegisubGarbage(_) if strip_garbage => {
+                summary.stripped_garbage = true;
             }
-            FramerateTransformMode::CfrToCfr => {
-                if let Some(input_tc) = fps_to_timecodes(opts.framerate.input_fps) {
-                    let (src, dst) = if opts.framerate.reverse {
-                        (&output_tc, &input_tc)
-                    } else {
-                        (&input_tc, &output_tc)
+            Section::ScriptInfo(info) if strip_extra_keys => {
+                let mut filtered = Vec::with_capacity(info.entries.len());
+                for entry in &info.entries {
+                    let keep = match entry {
+                        KeyValueEntry::KeyValue { key, .. } => ESSENTIAL_INFO_KEYS
+                            .iter()
+                            .any(|k| k.eq_ignore_ascii_case(key)),
+                        KeyValueEntry::Blank => true,
+                        KeyValueEntry::Comment(_) | KeyValueEntry::Raw(_) => false,
                     };
-                    if let Err(err) = transform_framerate_in_place(&mut out, src, dst) {
-                        transform_err = Some(format!("framerate transform failed: {err}"));
+                    if keep {
+                        filtered.push(entry.clone());
                     }
-                } else {
-                    transform_err = Some(format!(
-                        "invalid input FPS for framerate transform: {}",
-                        opts.framerate.input_fps
-                    ));
                 }
+                sections.push(Section::ScriptInfo(KeyValueSection {
+                    header: info.header.clone(),
+                    entries: filtered,
+                }));
+            }
+            Section::Events(ev_sec)
+                if (strip_comments || tc_refs.is_some())
+                    && ev_sec.pre_format_entries().is_empty() =>
+            {
+                saw_events = true;
+                let before = ev_sec.event_count();
+                let mut new_sec = EventsSection::new(ev_sec.header.clone());
+                if new_sec.format != ev_sec.format {
+                    new_sec.format.clone_from(&ev_sec.format);
+                }
+                new_sec.raw_format_line.clone_from(&ev_sec.raw_format_line);
+                let mut entries = Vec::with_capacity(ev_sec.entries().len());
+                for entry in ev_sec.entries() {
+                    match entry {
+                        EventEntry::Event(ev) => {
+                            if strip_comments && ev.kind() == EventKind::Comment {
+                                continue;
+                            }
+                            if let Some((src, dst)) = tc_refs {
+                                let (new_start, new_end) = if let Some((in_fc, out_fc)) = fast_pair
+                                    && let Some((ns, ne)) = in_fc.map_pair_cs_fast(
+                                        out_fc,
+                                        ev.start().as_cs(),
+                                        ev.end().as_cs(),
+                                    ) {
+                                    (AssTime::from_cs(ns), AssTime::from_cs(ne))
+                                } else {
+                                    map_event_times_exact(ev.start(), ev.end(), src, dst)
+                                };
+                                entries.push(EventEntry::Event(build_transformed_event(
+                                    ev, new_start, new_end, src, dst, fast_pair,
+                                )));
+                            } else {
+                                entries.push(EventEntry::Event(ev.clone()));
+                            }
+                        }
+                        other => entries.push(other.clone()),
+                    }
+                }
+                new_sec.set_entries(entries);
+                if strip_comments {
+                    summary.removed_comments = before.saturating_sub(new_sec.event_count());
+                }
+                summary.output_events = new_sec.event_count();
+                if tc_refs.is_some() {
+                    fused_transformed = true;
+                }
+                sections.push(Section::Events(new_sec));
+            }
+            Section::Events(ev_sec) if strip_comments => {
+                saw_events = true;
+                let mut cloned = ev_sec.clone();
+                let before = cloned.event_count();
+                cloned.retain_entries(|entry| match entry {
+                    EventEntry::Event(ev) => ev.kind() != EventKind::Comment,
+                    _ => true,
+                });
+                summary.removed_comments = before.saturating_sub(cloned.event_count());
+                summary.output_events = cloned.event_count();
+                sections.push(Section::Events(cloned));
+            }
+            Section::Events(ev_sec) => {
+                saw_events = true;
+                summary.output_events = ev_sec.event_count();
+                sections.push(Section::Events(ev_sec.clone()));
+            }
+            Section::Styles(st_sec) => {
+                summary.output_styles = st_sec.style_count();
+                sections.push(Section::Styles(st_sec.clone()));
+            }
+            other => {
+                sections.push(other.clone());
             }
         }
     }
 
-    summary.output_events = out.events().count();
-    summary.output_styles = out.styles().count();
+    let mut out = ScriptFile {
+        has_bom: script.has_bom,
+        line_ending: script.line_ending,
+        line_endings: script.line_endings.clone(),
+        trailing_newline: script.trailing_newline,
+        sections,
+    };
+
+    if strip_unused_styles {
+        let unused: HashSet<String> = find_unused_styles(&out).into_iter().collect();
+        if !unused.is_empty()
+            && let Some(st_sec) = out.styles_section_mut()
+        {
+            let before = st_sec.style_count();
+            st_sec.entries.retain(|entry| match entry {
+                StyleEntry::Style(st) => !unused.contains(st.name()),
+                _ => true,
+            });
+            summary.removed_unused_styles = before.saturating_sub(st_sec.style_count());
+            summary.output_styles = st_sec.style_count();
+        }
+    }
+
+    // Fallback to `frame_tools::transform_framerate_in_place` when `[Events]` was missing or had
+    // pre-format entries (preserving exact `MissingEventsSection` error semantics).
+    if let Some((src, dst)) = tc_refs
+        && (!fused_transformed || !saw_events)
+        && let Err(err) = transform_framerate_in_place(&mut out, src, dst)
+    {
+        transform_err = Some(format!("framerate transform failed: {err}"));
+    }
+
     (out, summary, transform_err)
 }
 
@@ -452,19 +745,21 @@ pub fn show_export_dialog(
 
             ui.horizontal(|ui| {
                 if state.options.framerate.mode == FramerateTransformMode::CfrToCfr {
-                    ui.label("Input FPS:");
+                    let in_lbl = ui.label("Input FPS:");
                     ui.add(
                         egui::DragValue::new(&mut state.options.framerate.input_fps)
                             .speed(0.01)
                             .range(1.0..=240.0),
-                    );
+                    )
+                    .labelled_by(in_lbl.id);
                 }
-                ui.label("Output FPS:");
+                let out_lbl = ui.label("Output FPS:");
                 ui.add(
                     egui::DragValue::new(&mut state.options.framerate.output_fps)
                         .speed(0.01)
                         .range(1.0..=240.0),
-                );
+                )
+                .labelled_by(out_lbl.id);
             });
             ui.horizontal_wrapped(|ui| {
                 ui.small("Out presets:");
@@ -570,5 +865,78 @@ mod tests {
             .expect_err("invalid input FPS must fail export");
         assert!(err_path.contains("invalid input FPS"));
         assert!(!dest.exists());
+    }
+
+    #[test]
+    fn fused_export_matches_reference_transform_for_tags_comments_and_reverse() {
+        let script = ass_core::parse_ass(
+            "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\nExtra: drop\n\n\
+             [Aegisub Project Garbage]\nLast Style Storage: Default\n\n\
+             [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\
+             Style: Sign,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1\n\n\
+             [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 1,0:00:02.00,0:00:05.00,Sign,Alice,5,6,7,fx,{\\fad(100,200)\\t(0,500,\\fscx120)}Tiếng Việt\n\
+             Dialogue: 0,0:00:06.00,0:00:08.50,Default,,0,0,0,,{\\fad(100,100)}Fast path fade\n\
+             Dialogue: 0,0:00:09.00,0:00:10.00,Default,,0,0,0,,{\\fad(0,0)}Zero fade\n\
+             Comment: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,Note\n\
+             Dialogue: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,,Zero dur\n",
+        )
+        .value;
+
+        for reverse in [false, true] {
+            let opts = ExportOptions {
+                format: ExportFormat::Ass,
+                framerate: FramerateTransformConfig {
+                    enabled: true,
+                    mode: FramerateTransformMode::CfrToCfr,
+                    input_fps: 24_000.0 / 1_001.0,
+                    output_fps: 25.0,
+                    reverse,
+                },
+                clean_info: CleanScriptInfoConfig {
+                    enabled: true,
+                    strip_project_garbage: true,
+                    strip_extra_info_keys: true,
+                    strip_unused_styles: true,
+                    strip_comments: true,
+                },
+            };
+            let (fused, summary) = build_exported_script(&script, &opts);
+
+            // Reference: clone + filter + transform_framerate_in_place
+            let mut reference = script.clone();
+            reference
+                .sections
+                .retain(|s| !matches!(s, Section::AegisubGarbage(_)));
+            if let Some(info) = reference.script_info_mut() {
+                info.entries.retain(|e| match e {
+                    KeyValueEntry::KeyValue { key, .. } => ESSENTIAL_INFO_KEYS
+                        .iter()
+                        .any(|k| k.eq_ignore_ascii_case(key)),
+                    KeyValueEntry::Blank => true,
+                    _ => false,
+                });
+            }
+            if let Some(ev_sec) = reference.events_section_mut() {
+                ev_sec.retain_entries(|e| match e {
+                    EventEntry::Event(ev) => ev.kind() != EventKind::Comment,
+                    _ => true,
+                });
+            }
+            let in_tc = fps_to_timecodes(opts.framerate.input_fps).expect("in");
+            let out_tc = fps_to_timecodes(opts.framerate.output_fps).expect("out");
+            let (src, dst) = if reverse {
+                (&out_tc, &in_tc)
+            } else {
+                (&in_tc, &out_tc)
+            };
+            transform_framerate_in_place(&mut reference, src, dst).expect("ref transform");
+
+            assert_eq!(serialize_ass(&fused), serialize_ass(&reference));
+            assert_eq!(summary.removed_comments, 1);
+            assert_eq!(summary.output_events, 4);
+            assert!(summary.stripped_garbage);
+        }
     }
 }

@@ -1,8 +1,11 @@
 //! Dialog action handlers extracted from `AppShell` to keep `lib.rs` focused.
 
 use crate::AppShell;
+use ass_core::{EventKind, ScriptFile};
+use dialogs_model::StyleManagerAction;
 use hlouis_tools::clean_whitespace;
 use i18n_catalog::Locale;
+use karaskel::{TemplateKind, classify_template_effect};
 use std::collections::BTreeSet;
 use template_doctor::{fix_all_safe, lint_script};
 use ui_dialogs::{ActiveDialog, DialogAction};
@@ -11,6 +14,26 @@ use ui_dialogs_extra::{
     build_attach_command, build_delete_attachment_command,
 };
 use ui_style_manager::{StyleEditorAction, StyleEditorState, StyleManagerUiAction};
+
+/// Counts karaoke template/mixin comment lines and code comment lines in `script`.
+pub(crate) fn count_karaoke_templates(script: &ScriptFile) -> (usize, usize) {
+    let mut templates = 0usize;
+    let mut codes = 0usize;
+    if let Some(ev_sec) = script.events_section() {
+        for ev in ev_sec.events() {
+            if ev.kind() != EventKind::Comment {
+                continue;
+            }
+            if let Some((kind, _, _)) = classify_template_effect(ev.effect()) {
+                match kind {
+                    TemplateKind::Code => codes += 1,
+                    TemplateKind::Template | TemplateKind::Mixin => templates += 1,
+                }
+            }
+        }
+    }
+    (templates, codes)
+}
 
 impl AppShell {
     pub(crate) fn sync_script_style_names(&mut self) {
@@ -25,6 +48,11 @@ impl AppShell {
         }
     }
 
+    pub(crate) fn record_dialog_error(&mut self, msg: String) {
+        self.status_message.clone_from(&msg);
+        self.pending_error = Some(msg);
+    }
+
     pub(crate) fn handle_style_manager_action(&mut self, act: StyleManagerUiAction) {
         match act {
             StyleManagerUiAction::None => {}
@@ -36,10 +64,11 @@ impl AppShell {
                     self.doc
                         .commit(description, command, document::CommitType::STYLES)
                 {
-                    self.status_message = format!("Style update failed: {err}");
+                    self.record_dialog_error(format!("Style update failed: {err}"));
                 } else {
                     self.grid.sync_from_script(self.doc.script());
                     self.sync_script_style_names();
+                    self.pending_error = None;
                 }
             }
             StyleManagerUiAction::OpenScriptStyleEditor(name) => {
@@ -79,9 +108,11 @@ impl AppShell {
                         .commit(description, command, document::CommitType::STYLES)
                 {
                     self.style_editor.error_message = Some(err.to_string());
+                    self.record_dialog_error(format!("Style update failed: {err}"));
                 } else {
                     self.grid.sync_from_script(self.doc.script());
                     self.sync_script_style_names();
+                    self.pending_error = None;
                     self.status_message = format!("Updated style '{updated_name}'");
                     if close {
                         self.dialogs.open = if self.style_editor.return_to_manager {
@@ -116,14 +147,7 @@ impl AppShell {
         }
     }
 
-    pub(crate) fn handle_extra_dialog_actions(
-        &mut self,
-        att: AttachmentsAction,
-        fonts: &FontsCheckAction,
-        enc: ChooseEncodingAction,
-        paste_over: PasteOverAction,
-        sort: SortDialogAction,
-    ) {
+    fn handle_attachments_action(&mut self, att: AttachmentsAction) {
         match att {
             AttachmentsAction::None => {}
             AttachmentsAction::AttachFile {
@@ -135,10 +159,11 @@ impl AppShell {
                 if let Err(err) = self.doc.commit(
                     format!("attach {filename}"),
                     cmd,
-                    document::CommitType::EVERYTHING,
+                    document::CommitType::ATTACHMENTS,
                 ) {
-                    self.status_message = format!("Attach failed: {err}");
+                    self.record_dialog_error(format!("Attach failed: {err}"));
                 } else {
+                    self.pending_error = None;
                     self.status_message = format!("Attached '{filename}'");
                 }
             }
@@ -149,21 +174,39 @@ impl AppShell {
                     if let Err(err) = self.doc.commit(
                         format!("delete attachment {filename}"),
                         cmd,
-                        document::CommitType::EVERYTHING,
+                        document::CommitType::ATTACHMENTS,
                     ) {
-                        self.status_message = format!("Delete attachment failed: {err}");
+                        self.record_dialog_error(format!("Delete attachment failed: {err}"));
                     } else {
+                        self.pending_error = None;
                         self.status_message = format!("Deleted attachment '{filename}'");
                     }
+                } else {
+                    self.record_dialog_error(format!(
+                        "Attachment '{filename}' not found in script."
+                    ));
                 }
             }
             AttachmentsAction::Close => self.dialogs.open = None,
         }
+    }
+
+    pub(crate) fn handle_extra_dialog_actions(
+        &mut self,
+        att: AttachmentsAction,
+        fonts: &FontsCheckAction,
+        enc: ChooseEncodingAction,
+        paste_over: PasteOverAction,
+        sort: SortDialogAction,
+    ) {
+        self.handle_attachments_action(att);
         match fonts {
             FontsCheckAction::None => {}
             &FontsCheckAction::JumpToLine(idx) => {
                 self.doc.set_selection(Some(idx), &[idx]);
+                self.grid.model.set_selection(Some(idx), &[idx]);
                 self.editbox.active_line = None;
+                self.grid.scroll_to_active();
                 self.status_message = format!("Jumped to line {}", idx + 1);
             }
             FontsCheckAction::Close => self.dialogs.open = None,
@@ -205,152 +248,190 @@ impl AppShell {
                             self.doc
                                 .commit("sort lines", cmd, document::CommitType::ORDER)
                         {
-                            self.status_message = format!("Sort failed: {err}");
+                            self.record_dialog_error(format!("Sort failed: {err}"));
                         } else {
                             self.grid.sync_from_script(self.doc.script());
+                            self.editbox.active_line = None;
+                            self.pending_error = None;
                             "Sorted subtitle lines.".clone_into(&mut self.status_message);
                             self.dialogs.open = None;
                         }
                     }
-                    Err(err) => self.status_message = format!("Sort failed: {err}"),
+                    Err(err) => self.record_dialog_error(format!("Sort failed: {err}")),
                 }
             }
             SortDialogAction::Cancel => self.dialogs.open = None,
         }
     }
 
+    fn handle_template_doctor_fix_all_safe(&mut self) {
+        let fixed = fix_all_safe(self.doc.script());
+        if fixed.fixed_lines > 0 {
+            if let Err(err) = self.doc.commit(
+                "Template Doctor: fix all safe",
+                fixed.command,
+                document::CommitType::TEXT,
+            ) {
+                self.record_dialog_error(format!("Template Doctor fix failed: {err}"));
+                return;
+            }
+            self.grid.sync_from_script(self.doc.script());
+            self.editbox.active_line = None;
+            self.dialogs.template_diags = lint_script(self.doc.script());
+            self.pending_error = None;
+            self.status_message = format!(
+                "Template Doctor: fixed {} line(s) ({} fix(es)).",
+                fixed.fixed_lines, fixed.applied_fixes
+            );
+        } else {
+            self.pending_error = None;
+            "Template Doctor: no safe auto-fixes available.".clone_into(&mut self.status_message);
+        }
+    }
+
+    fn handle_hlouis_clean(&mut self, opts: hlouis_tools::CleanOptions) {
+        let sel: BTreeSet<usize> = self.doc.selection().iter().copied().collect();
+        let report = clean_whitespace(self.doc.script(), &sel, opts);
+        if report.changed_count > 0 {
+            if let Err(err) = self.doc.commit(
+                "HLouis clean whitespace",
+                report.command,
+                document::CommitType::TEXT,
+            ) {
+                self.record_dialog_error(format!("Clean whitespace failed: {err}"));
+                return;
+            }
+            self.grid.sync_from_script(self.doc.script());
+            self.editbox.active_line = None;
+        }
+        self.pending_error = None;
+        self.status_message = if self.catalog.locale() == Locale::Vi {
+            report.message_vi
+        } else {
+            report.message_en
+        };
+        self.dialogs.open = None;
+    }
+
+    /// Forwards a dialog action to its app-core command (owner decision 2026-12-02: the document logic lives in
+    /// app-core `dialogs_exec.rs`; ui-shell only dispatches). `close` closes the dialog after queuing.
+    fn forward_dialog_command(&mut self, command: &str, close: bool) {
+        self.pending_commands.push(command.to_owned());
+        if close {
+            self.dialogs.open = None;
+        }
+    }
+
+    // One exhaustive match over every DialogAction (no wildcard) so a new action cannot be forgotten.
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn handle_dialog_action(&mut self, act: &DialogAction) {
         match act {
+            DialogAction::Close => self.dialogs.open = None,
+            DialogAction::ApplyShiftTimes => {
+                self.forward_dialog_command("dialog/shift_times/apply", true);
+            }
+            DialogAction::ApplyTpp => self.forward_dialog_command("dialog/tpp/apply", true),
+            DialogAction::FindNext => self.forward_dialog_command("dialog/find/next", false),
+            DialogAction::ReplaceOne => {
+                self.forward_dialog_command("dialog/find/replace_one", false);
+            }
+            DialogAction::ReplaceAll => {
+                self.forward_dialog_command("dialog/find/replace_all", false);
+            }
+            DialogAction::ApplySelectLines => {
+                self.forward_dialog_command("dialog/select_lines/apply", true);
+            }
+            DialogAction::ApplyResample => {
+                self.forward_dialog_command("dialog/resample/apply", true);
+            }
+            DialogAction::StyleManager(sm_act) => match sm_act {
+                StyleManagerAction::Edit => {
+                    if let Some(name) = self
+                        .dialogs
+                        .models
+                        .style_manager
+                        .selected_script_style
+                        .clone()
+                    {
+                        self.style_editor.load_from_script(
+                            self.doc.script(),
+                            Some(name.as_str()),
+                            true,
+                        );
+                        self.dialogs.open = Some(ActiveDialog::StyleEditor);
+                    }
+                }
+                StyleManagerAction::ImportFromScript => {
+                    self.pending_commands
+                        .push("tool/styles_manager/import".to_owned());
+                    "Requested style import from script.".clone_into(&mut self.status_message);
+                }
+                other => {
+                    self.sync_script_style_names();
+                    self.status_message = format!("Styles Manager: {other:?}");
+                }
+            },
+            DialogAction::ApplyStyleEditor => {
+                self.forward_dialog_command("dialog/style_editor/apply", true);
+            }
+            DialogAction::ApplyProperties => {
+                self.forward_dialog_command("dialog/properties/apply", true);
+            }
+            DialogAction::RunFontsCheck => {
+                self.fonts_check.report = None;
+                "Checking fonts...".clone_into(&mut self.status_message);
+            }
+            DialogAction::ApplyJumpTo => self.forward_dialog_command("dialog/jump_to/apply", true),
             DialogAction::SavePreferences => {
                 self.theme
                     .sync_from_prefs(&self.settings.appearance, self.system_is_dark, 12 * 60);
                 self.grid
                     .apply_interface_prefs(&self.settings.interface, self.doc.script());
+                self.pending_error = None;
                 self.dialogs.open = None;
             }
-            DialogAction::ApplyStyleEditor => {
-                self.status_message = format!("Updated style '{}'", self.dialogs.style_editor.name);
-                self.dialogs.open = None;
-            }
-            DialogAction::RunKaraokeTemplater => {
-                self.pending_commands
-                    .push("automation/kara_templater/apply".to_owned());
-            }
-            DialogAction::ApplyHlouisClean(opts) => {
-                let sel: BTreeSet<usize> = self.doc.selection().iter().copied().collect();
-                let report = clean_whitespace(self.doc.script(), &sel, *opts);
-                if report.changed_count > 0 {
-                    let _ = self.doc.commit(
-                        "HLouis clean whitespace",
-                        report.command,
-                        document::CommitType::TEXT,
-                    );
-                    self.grid.sync_from_script(self.doc.script());
-                }
-                self.status_message = if self.catalog.locale() == Locale::Vi {
-                    report.message_vi
-                } else {
-                    report.message_en
-                };
-                self.dialogs.open = None;
-            }
-            DialogAction::TemplateDoctorFixAllSafe => {
-                let fixed = fix_all_safe(self.doc.script());
-                if fixed.fixed_lines > 0 {
-                    let _ = self.doc.commit(
-                        "Template Doctor: fix all safe",
-                        fixed.command,
-                        document::CommitType::TEXT,
-                    );
-                    self.grid.sync_from_script(self.doc.script());
-                    self.dialogs.template_diags = lint_script(self.doc.script());
-                }
-            }
-            DialogAction::AudioEqChanged => {
-                // Live EQ updates apply immediately while keeping the window open.
-            }
-            other => self.handle_extended_dialog_action(other),
-        }
-    }
-
-    /// Dispatches dialog actions that execute via `app-core` commands.
-    fn handle_extended_dialog_action(&mut self, act: &DialogAction) {
-        match act {
-            DialogAction::ApplyShiftTimes => {
-                self.pending_commands
-                    .push("dialog/shift_times/apply".to_owned());
-                self.dialogs.open = None;
-            }
-            DialogAction::ApplyTpp => {
-                self.pending_commands.push("dialog/tpp/apply".to_owned());
-                self.dialogs.open = None;
-            }
-            DialogAction::FindNext => {
-                self.pending_commands.push("dialog/find/next".to_owned());
-            }
-            DialogAction::ReplaceOne => {
-                self.pending_commands
-                    .push("dialog/find/replace_one".to_owned());
-            }
-            DialogAction::ReplaceAll => {
-                self.pending_commands
-                    .push("dialog/find/replace_all".to_owned());
-            }
-            DialogAction::ApplySelectLines => {
-                self.pending_commands
-                    .push("dialog/select_lines/apply".to_owned());
-                self.dialogs.open = None;
-            }
-            DialogAction::ApplyResample => {
-                self.pending_commands
-                    .push("dialog/resample/apply".to_owned());
-                self.dialogs.open = None;
-            }
-            DialogAction::ApplyProperties => {
-                self.pending_commands
-                    .push("dialog/properties/apply".to_owned());
-                self.dialogs.open = None;
-            }
-            DialogAction::ApplyJumpTo => {
-                self.pending_commands
-                    .push("dialog/jump_to/apply".to_owned());
-                self.dialogs.open = None;
-            }
-            DialogAction::ImportMkvTracks { .. } => {
+            DialogAction::ImportMkvTracks { tracks, .. } => {
+                self.status_message = format!("Requested import of {} MKV track(s).", tracks.len());
                 self.pending_commands.push("mkv/import".to_owned());
                 self.dialogs.open = None;
             }
             DialogAction::RecoverCrashFiles => {
                 self.pending_commands
                     .push("dialog/recovery/recover".to_owned());
+                "Requested crash recovery.".clone_into(&mut self.status_message);
                 self.dialogs.open = None;
             }
             DialogAction::DiscardCrashFiles => {
+                self.dialogs.recovery_files.clear();
                 self.pending_commands
                     .push("dialog/recovery/discard".to_owned());
+                "Discarded crash recovery snapshots.".clone_into(&mut self.status_message);
                 self.dialogs.open = None;
             }
             DialogAction::ResolveMismatchResample => {
-                self.pending_commands
-                    .push("dialog/mismatch/resample".to_owned());
-                self.dialogs.open = None;
+                self.forward_dialog_command("dialog/mismatch/resample", true);
             }
             DialogAction::ResolveMismatchHeaderOnly => {
-                self.pending_commands
-                    .push("dialog/mismatch/header_only".to_owned());
+                self.forward_dialog_command("dialog/mismatch/header_only", true);
+            }
+            DialogAction::ResolveMismatchIgnore => {
+                self.pending_error = None;
+                "Kept current script resolution and matrix.".clone_into(&mut self.status_message);
                 self.dialogs.open = None;
             }
             DialogAction::ApplyHlouisSelectByStyle { .. } => {
-                self.pending_commands
-                    .push("dialog/hlouis_select_by_style/apply".to_owned());
-                self.dialogs.open = None;
+                self.forward_dialog_command("dialog/hlouis_select_by_style/apply", true);
             }
-            DialogAction::TemplateDoctorFixOne(idx) => {
-                self.pending_commands
-                    .push(format!("dialog/template_doctor/fix_one/{idx}"));
+            DialogAction::ApplyHlouisClean(opts) => self.handle_hlouis_clean(*opts),
+            DialogAction::RunKaraokeTemplater => {
+                self.forward_dialog_command("automation/kara_templater/apply", false);
             }
-            _ => {
-                self.dialogs.open = None;
+            DialogAction::TemplateDoctorFixOne(idx) => self
+                .pending_commands
+                .push(format!("dialog/template_doctor/fix_one/{idx}")),
+            DialogAction::TemplateDoctorFixAllSafe => self.handle_template_doctor_fix_all_safe(),
+            DialogAction::AudioEqChanged => {
+                // Live EQ updates apply immediately while keeping the window open.
             }
         }
     }
