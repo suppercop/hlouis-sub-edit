@@ -517,12 +517,12 @@ fn event_heap_bytes(ev: &AssEvent) -> usize {
 }
 
 fn style_heap_bytes(st: &AssStyle) -> usize {
-    st.name.heap_bytes()
-        + st.fontname.heap_bytes()
-        + st.primary_colour.heap_bytes()
-        + st.secondary_colour.heap_bytes()
-        + st.outline_colour.heap_bytes()
-        + st.back_colour.heap_bytes()
+    st.name.capacity()
+        + st.fontname.capacity()
+        + st.primary_colour.capacity()
+        + st.secondary_colour.capacity()
+        + st.outline_colour.capacity()
+        + st.back_colour.capacity()
         + st.raw_line.as_ref().map_or(0, String::capacity)
 }
 
@@ -812,7 +812,7 @@ mod tests {
         let mut history = UndoHistory::new(2048);
 
         let custom = AssStyle {
-            name: crate::model::SmallStr::from_str_slice("Sign"),
+            name: "Sign".to_owned(),
             fontsize: 64.0,
             ..AssStyle::default()
         };

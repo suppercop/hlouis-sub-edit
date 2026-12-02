@@ -266,7 +266,7 @@ impl IndexStore {
     pub fn remove_entries_for(&self, video: &Path) -> io::Result<usize> {
         let mut removed = 0;
         for p in self.entries_for(video)? {
-            if fs::remove_file(&p).is_ok() {
+            if remove_file_retrying(&p) {
                 removed += 1;
             }
         }
@@ -300,7 +300,7 @@ impl IndexStore {
             if protected {
                 continue;
             }
-            if fs::remove_file(&p).is_ok() {
+            if remove_file_retrying(&p) {
                 total = total.saturating_sub(len);
                 removed += len;
             }
@@ -326,6 +326,20 @@ impl IndexStore {
         }
         Ok(out)
     }
+}
+
+fn remove_file_retrying(path: &Path) -> bool {
+    for attempt in 0..8u32 {
+        match fs::remove_file(path) {
+            Ok(()) => return true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return true,
+            Err(e) if retry_sweep(&e) && attempt < 7 => {
+                std::thread::sleep(Duration::from_millis(10 * u64::from(attempt + 1)));
+            }
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 fn retry_sweep(error: &io::Error) -> bool {

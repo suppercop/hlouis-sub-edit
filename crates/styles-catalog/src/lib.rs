@@ -709,31 +709,6 @@ where
     }
 }
 
-/// Fast 8-byte SWAR search for a single ASCII byte (`{` or `}`), returning its offset or `None`.
-#[inline]
-fn find_byte_swar(bytes: &[u8], needle: u8, mask: u64) -> Option<usize> {
-    let (chunks, remainder) = bytes.as_chunks::<8>();
-    let mut offset = 0usize;
-    for chunk in chunks {
-        let w = u64::from_ne_bytes(*chunk) ^ mask;
-        let hit = w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080;
-        if hit != 0 {
-            #[cfg(target_endian = "little")]
-            let lane = (hit.trailing_zeros() >> 3) as usize;
-            #[cfg(target_endian = "big")]
-            let lane = (hit.leading_zeros() >> 3) as usize;
-            return Some(offset + lane);
-        }
-        offset += 8;
-    }
-    for (i, &b) in remainder.iter().enumerate() {
-        if b == needle {
-            return Some(offset + i);
-        }
-    }
-    None
-}
-
 /// Returns `true` if `bytes[after_r..block_end]` starts a `VSFilterMod` `\rnd` / `\rndx` / `\rndy`
 /// / `\rndz` / `\rnds` override tag rather than a `\r<style>` reset tag.
 #[inline]
@@ -766,16 +741,19 @@ where
     F: FnMut(usize, usize) -> bool,
 {
     let bytes = text.as_bytes();
+    // Ultra-fast SIMD-friendly rejection when no override block exists.
+    if !bytes.contains(&b'{') {
+        return;
+    }
     let len = bytes.len();
     let mut pos = 0usize;
 
     while pos < len {
-        let Some(rel_open) = find_byte_swar(&bytes[pos..], b'{', 0x7B7B_7B7B_7B7B_7B7B) else {
+        let Some(rel_open) = bytes[pos..].iter().position(|&b| b == b'{') else {
             return;
         };
         let block_start = pos + rel_open + 1;
-        let Some(rel_close) = find_byte_swar(&bytes[block_start..], b'}', 0x7D7D_7D7D_7D7D_7D7D)
-        else {
+        let Some(rel_close) = bytes[block_start..].iter().position(|&b| b == b'}') else {
             return;
         };
         let block_end = block_start + rel_close;
