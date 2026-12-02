@@ -44,6 +44,15 @@ const REPEAT_NEAREST: TextureOptions = TextureOptions {
     mipmap_mode: None,
 };
 
+#[inline]
+fn sanitize_ppp(ppp: f32) -> f32 {
+    if ppp.is_finite() {
+        ppp.clamp(0.5, 16.0)
+    } else {
+        1.0
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn ensure_ruler_tile_texture(
     state: &mut AudioPanelState,
@@ -53,11 +62,17 @@ fn ensure_ruler_tile_texture(
     palette: &Palette,
     palette_rev: u64,
 ) {
+    let safe_ppp = sanitize_ppp(ppp);
+    let ms_per_px = if state.viewport.ms_per_px.is_finite() {
+        state.viewport.ms_per_px.max(1e-6)
+    } else {
+        10.0
+    };
     let key = RulerCacheKey {
-        ms_per_px_bits: state.viewport.ms_per_px.to_bits(),
+        ms_per_px_bits: ms_per_px.to_bits(),
         phys_h,
         palette_rev,
-        ppp_bits: ppp.to_bits(),
+        ppp_bits: safe_ppp.to_bits(),
     };
     if state.ruler_cache_key == Some(key) && state.ruler_texture.is_some() {
         return;
@@ -67,11 +82,10 @@ fn ensure_ruler_tile_texture(
         state.max_texture_side = ctx.input(|i| i.max_texture_side).max(1);
     }
     let max_side = state.max_texture_side;
-    let spec = compute_ruler_ticks(state.viewport.ms_per_px);
-    let ms_per_px = state.viewport.ms_per_px.max(1e-6);
+    let spec = compute_ruler_ticks(ms_per_px);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let tile_w =
-        (((spec.major_ms as f64 / ms_per_px) * f64::from(ppp)).round() as usize).clamp(4, max_side);
+    let tile_w = (((spec.major_ms as f64 / ms_per_px) * f64::from(safe_ppp)).round() as usize)
+        .clamp(4, max_side);
     let tile_h = phys_h.min(max_side).max(1);
 
     let bg = shade_color(rgba(palette.panel_bg), -8);
@@ -88,7 +102,7 @@ fn ensure_ruler_tile_texture(
     }
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let tick_w = (ppp.round() as usize).clamp(1, 4);
+    let tick_w = (safe_ppp.round() as usize).clamp(1, 4);
 
     // Bottom horizontal baseline.
     let base_y0 = tile_h.saturating_sub(tick_w);
@@ -155,11 +169,27 @@ pub(super) fn paint_time_ruler(
     palette: &Palette,
     palette_rev: u64,
 ) {
+    if !ruler_rect.is_finite() || ruler_rect.width() <= 0.0 || ruler_rect.height() <= 0.0 {
+        return;
+    }
+    let safe_ppp = sanitize_ppp(ppp);
+    let ms_per_px = if state.viewport.ms_per_px.is_finite() {
+        state.viewport.ms_per_px.max(1e-6)
+    } else {
+        10.0
+    };
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let ruler_phys_h = ((ruler_rect.height() * ppp).round() as usize).clamp(1, 128);
-    ensure_ruler_tile_texture(state, ui.ctx(), ruler_phys_h, ppp, palette, palette_rev);
+    let ruler_phys_h = ((ruler_rect.height() * safe_ppp).round() as usize).clamp(1, 128);
+    ensure_ruler_tile_texture(
+        state,
+        ui.ctx(),
+        ruler_phys_h,
+        safe_ppp,
+        palette,
+        palette_rev,
+    );
 
-    let spec = compute_ruler_ticks(state.viewport.ms_per_px);
+    let spec = compute_ruler_ticks(ms_per_px);
     let rp = ui.painter_at(ruler_rect);
     if let Some(ref rtex) = state.ruler_texture {
         let major_f = spec.major_ms.max(1) as f64;
@@ -183,9 +213,9 @@ pub(super) fn paint_time_ruler(
     let rkey = RulerLabelKey {
         start_ms,
         end_ms,
-        ms_per_px_bits: state.viewport.ms_per_px.to_bits(),
+        ms_per_px_bits: ms_per_px.to_bits(),
         width_bits: canvas_w.to_bits(),
-        ppp_bits: ppp.to_bits(),
+        ppp_bits: safe_ppp.to_bits(),
         generation,
     };
     if state.ruler_key != Some(rkey) {
@@ -199,7 +229,11 @@ pub(super) fn paint_time_ruler(
             state.ruler_sec_key = sk;
         }
         let step_ms = spec.major_ms.max(1);
-        let first_label = align_up_ms(start_ms, step_ms);
+        let first_label = if start_ms > i64::MAX - step_ms {
+            start_ms
+        } else {
+            align_up_ms(start_ms, step_ms)
+        };
         let mut t_ms = first_label;
         let mut tick_idx = 0usize;
         let mut last_label_right = -100.0f32;
@@ -258,7 +292,7 @@ pub(super) fn paint_time_ruler(
         state.ruler_key = Some(rkey);
     }
     for (rel_x, g) in &state.ruler_ticks {
-        let tx = snap_px(ruler_rect.left() + *rel_x, ppp);
+        let tx = snap_px(ruler_rect.left() + *rel_x, safe_ppp);
         rp.galley(
             Pos2::new(tx + 2.0, ruler_rect.top() + 1.0),
             Arc::clone(g),

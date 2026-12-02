@@ -151,15 +151,23 @@ foreach ($benchDir in $benchDirs) {
         }
         if ($null -ne $effectiveMax) {
             $ciMaxNs = $effectiveMax
-            # Owner rule 2026-12-01: CI runners differ 2-3x in speed. When the reference (main) build measured
-            # on this same runner is itself over the ceiling, the runner is slower than the calibration runners:
-            # warn instead of failing. The +$MaxRegressionPct% same-runner gate above still catches real slowdowns.
-            $slowRunner = (-not $Strict) -and $compareMode -and ($null -ne $baseMedianNs) -and ($baseMedianNs -gt $ciMaxNs)
-            if ($curMedianNs -gt $ciMaxNs -and $slowRunner) {
-                $statuses += "OVER_CEILING_SLOW_RUNNER"
-                $slowRunnerWarnings += "$relName (main $(Format-DurationNs $baseMedianNs), $CurrentBaseline $(Format-DurationNs $curMedianNs) > $(Format-DurationNs $ciMaxNs))"
+            # Owner rules 2026-12-01 / 2026-12-02: CI runners differ 2-3x in speed. The ceiling is calibrated for a
+            # typical runner (ci_median_ns). When main, measured on THIS runner, is slower than its calibrated median,
+            # the runner is slower than typical: scale the ceiling by that factor (never below the calibrated value).
+            # A PR then fails a ceiling only for a real slowdown relative to this runner's speed; on a typical or fast
+            # runner the ceiling stays absolute. The +$MaxRegressionPct% same-runner gate above is unchanged.
+            $ciMedianVal = Get-OptionalProperty $cEntry "ci_median_ns"
+            $runnerFactor = 1.0
+            if ((-not $Strict) -and $compareMode -and ($null -ne $baseMedianNs) -and ($null -ne $ciMedianVal) -and ([double]$ciMedianVal -gt 0.0)) {
+                $runnerFactor = [Math]::Max(1.0, $baseMedianNs / [double]$ciMedianVal)
             }
-            elseif ($curMedianNs -gt $ciMaxNs) {
+            $scaledMaxNs = $ciMaxNs * $runnerFactor
+            if ($curMedianNs -gt $ciMaxNs -and $curMedianNs -le $scaledMaxNs) {
+                $statuses += "OVER_CEILING_SLOW_RUNNER"
+                $slowRunnerWarnings += "$relName ($CurrentBaseline $(Format-DurationNs $curMedianNs) > $(Format-DurationNs $ciMaxNs), runner x$([string]::Format($inv, '{0:F2}', $runnerFactor)) -> ceiling $(Format-DurationNs $scaledMaxNs))"
+            }
+            elseif ($curMedianNs -gt $scaledMaxNs) {
+                $ciMaxNs = $scaledMaxNs
                 $statuses += "OVER_CEILING"
                 if ($FailOnCeiling) {
                     $mode = if ($Strict) { "owner" } else { "CI" }
@@ -240,7 +248,7 @@ if (-not $NoStepSummary -and -not [string]::IsNullOrWhiteSpace($env:GITHUB_STEP_
 }
 
 if ($slowRunnerWarnings.Count -gt 0) {
-    Write-Host "::warning::Slow runner: main itself is over these CI ceilings on this runner (not failing; +$MaxRegressionPct% gate still applies): $($slowRunnerWarnings -join ', ')"
+    Write-Host "::warning::Slow runner: over the calibrated CI ceiling but within the ceiling scaled by this runner's speed (not failing; +$MaxRegressionPct% gate still applies): $($slowRunnerWarnings -join ', ')"
 }
 
 $errors = @()

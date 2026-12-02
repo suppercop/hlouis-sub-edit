@@ -4,6 +4,8 @@
 use ass_core::{EditCommand, RawSection, ScriptFile, Section};
 use egui::{RichText, ScrollArea, Ui};
 use i18n_catalog::Catalog;
+use std::cell::RefCell;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
@@ -177,6 +179,12 @@ fn parse_section_slices(raw: &RawSection, kind: AttachmentKind) -> Vec<(&str, Ve
 #[must_use]
 pub fn list_attachments(script: &ScriptFile) -> Vec<AttachmentEntry> {
     let mut out = Vec::new();
+    list_attachments_into(script, &mut out);
+    out
+}
+
+fn list_attachments_into(script: &ScriptFile, out: &mut Vec<AttachmentEntry>) {
+    out.clear();
     for sec in &script.sections {
         let (kind, raw) = match sec {
             Section::Fonts(r) => (AttachmentKind::Font, r),
@@ -210,7 +218,6 @@ pub fn list_attachments(script: &ScriptFile) -> Vec<AttachmentEntry> {
             out.push(entry);
         }
     }
-    out
 }
 
 /// Attaches raw bytes under `[Fonts]` or `[Graphics]` inside `script`.
@@ -411,13 +418,118 @@ pub struct AttachmentsDialogState {
     pub headless_no_rfd: bool,
 }
 
-fn format_size(bytes: usize) -> String {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AttachmentsFingerprint {
+    section_count: usize,
+    total_lines: usize,
+    hash_a: u64,
+    hash_b: u64,
+}
+
+#[derive(Default)]
+struct AttachmentsUiCache {
+    fp: Option<AttachmentsFingerprint>,
+    entries: Vec<AttachmentEntry>,
+    header: String,
+    rows: Vec<String>,
+}
+
+thread_local! {
+    static ATTACHMENTS_UI_CACHE: RefCell<AttachmentsUiCache> = RefCell::new(AttachmentsUiCache::default());
+}
+
+#[inline]
+fn mix_u64(h: u64, v: u64) -> u64 {
+    h.rotate_left(7)
+        .wrapping_add(v)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+#[inline]
+fn mix_sample_str(mut h: u64, s: &str) -> u64 {
+    h = mix_u64(h, s.as_ptr() as usize as u64);
+    h = mix_u64(h, s.len() as u64);
+    let bytes = s.as_bytes();
+    let sample = &bytes[..bytes.len().min(32)];
+    for &b in sample {
+        h = mix_u64(h, u64::from(b));
+    }
+    h
+}
+
+/// Computes an O(#sections), zero-allocation fingerprint of the `[Fonts]` and `[Graphics]`
+/// sections so steady-state UI frames avoid re-scanning hundreds of uuencoded lines.
+#[inline]
+fn compute_attachments_fingerprint(script: &ScriptFile) -> AttachmentsFingerprint {
+    let mut section_count = 0usize;
+    let mut total_lines = 0usize;
+    let mut hash_a = 0x517C_C1B7_2722_0A95u64;
+    let mut hash_b = 0xA076_1D64_78BD_642Fu64;
+    for sec in &script.sections {
+        let (tag, raw) = match sec {
+            Section::Fonts(r) => (1u64, r),
+            Section::Graphics(r) => (2u64, r),
+            _ => continue,
+        };
+        section_count += 1;
+        let len = raw.lines.len();
+        total_lines += len;
+        hash_a = mix_u64(hash_a, tag);
+        hash_a = mix_u64(hash_a, raw.lines.as_ptr() as usize as u64);
+        hash_a = mix_u64(hash_a, len as u64);
+        if let Some(first) = raw.lines.first() {
+            hash_b = mix_sample_str(hash_b, first);
+        }
+        if len > 2 {
+            hash_b = mix_sample_str(hash_b, &raw.lines[len / 2]);
+        }
+        if len > 1
+            && let Some(last) = raw.lines.last()
+        {
+            hash_b = mix_sample_str(hash_b, last);
+        }
+    }
+    AttachmentsFingerprint {
+        section_count,
+        total_lines,
+        hash_a,
+        hash_b,
+    }
+}
+
+fn write_size(out: &mut String, bytes: usize) {
     if bytes >= 1024 * 1024 {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+        let _ = write!(out, "{:.1} MB", bytes as f64 / (1024.0 * 1024.0));
     } else if bytes >= 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
+        let _ = write!(out, "{:.1} KB", bytes as f64 / 1024.0);
     } else {
-        format!("{bytes} B")
+        let _ = write!(out, "{bytes} B");
+    }
+}
+
+impl AttachmentsUiCache {
+    fn sync(&mut self, script: &ScriptFile) {
+        let fp = compute_attachments_fingerprint(script);
+        if self.fp == Some(fp) {
+            return;
+        }
+        list_attachments_into(script, &mut self.entries);
+        self.header.clear();
+        let _ = write!(
+            &mut self.header,
+            "Embedded Fonts & Graphics ({} attachment(s))",
+            self.entries.len()
+        );
+        self.rows.clear();
+        self.rows.reserve(self.entries.len());
+        for entry in &self.entries {
+            let mut row = String::with_capacity(entry.filename.len() + 24);
+            let _ = write!(&mut row, "[{}]  {}  (", entry.kind.label(), entry.filename);
+            write_size(&mut row, entry.decoded_bytes);
+            row.push(')');
+            self.rows.push(row);
+        }
+        self.fp = Some(fp);
     }
 }
 
@@ -429,144 +541,142 @@ pub fn show_attachments_manager(
     script: &ScriptFile,
     catalog: &Catalog,
 ) -> AttachmentsAction {
-    let mut action = AttachmentsAction::None;
-    let entries = list_attachments(script);
-    if let Some(idx) = state.selected
-        && idx >= entries.len()
-    {
-        state.selected = if entries.is_empty() {
-            None
-        } else {
-            Some(entries.len() - 1)
-        };
-    }
+    ATTACHMENTS_UI_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        cache.sync(script);
 
-    ui.label(
-        RichText::new(format!(
-            "Embedded Fonts & Graphics ({} attachment(s))",
-            entries.len()
-        ))
-        .strong(),
-    );
-
-    ScrollArea::vertical()
-        .id_salt("hlouis_attachments_list")
-        .max_height(220.0)
-        .show(ui, |ui| {
-            if entries.is_empty() {
-                ui.weak("No embedded fonts or graphics in this script.");
+        let mut action = AttachmentsAction::None;
+        let entry_count = cache.entries.len();
+        if let Some(idx) = state.selected
+            && idx >= entry_count
+        {
+            state.selected = if entry_count == 0 {
+                None
             } else {
-                for (i, entry) in entries.iter().enumerate() {
-                    let sel = state.selected == Some(i);
-                    let row = format!(
-                        "[{}]  {}  ({})",
-                        entry.kind.label(),
-                        entry.filename,
-                        format_size(entry.decoded_bytes)
-                    );
-                    if ui.selectable_label(sel, row).clicked() {
-                        state.selected = Some(i);
-                    }
-                }
-            }
-        });
-
-    ui.separator();
-    ui.horizontal_wrapped(|ui| {
-        if ui.button("Attach Font...").clicked()
-            && !state.headless_no_rfd
-            && let Some(path) = rfd::FileDialog::new()
-                .set_title("Attach Font")
-                .add_filter("Fonts", &["ttf", "otf", "ttc", "woff", "woff2"])
-                .pick_file()
-        {
-            match read_attachment_file(&path) {
-                Ok((filename, bytes)) => {
-                    state.status_message = Some(format!("Attached font '{filename}'."));
-                    action = AttachmentsAction::AttachFile {
-                        kind: AttachmentKind::Font,
-                        filename,
-                        bytes,
-                    };
-                }
-                Err(err) => state.status_message = Some(err),
-            }
-        }
-        if ui.button("Attach Graphic...").clicked()
-            && !state.headless_no_rfd
-            && let Some(path) = rfd::FileDialog::new()
-                .set_title("Attach Graphic")
-                .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "gif", "ico"])
-                .pick_file()
-        {
-            match read_attachment_file(&path) {
-                Ok((filename, bytes)) => {
-                    state.status_message = Some(format!("Attached graphic '{filename}'."));
-                    action = AttachmentsAction::AttachFile {
-                        kind: AttachmentKind::Graphic,
-                        filename,
-                        bytes,
-                    };
-                }
-                Err(err) => state.status_message = Some(err),
-            }
-        }
-
-        let has_sel = state.selected.is_some_and(|i| i < entries.len());
-        if ui
-            .add_enabled(has_sel, egui::Button::new("Extract..."))
-            .clicked()
-            && let Some(i) = state.selected
-            && let Some(entry) = entries.get(i)
-            && !state.headless_no_rfd
-            && let Some(dest) = rfd::FileDialog::new()
-                .set_title("Extract Attachment")
-                .set_file_name(&entry.filename)
-                .save_file()
-        {
-            match extract_attachment_bytes(script, entry.kind, &entry.filename)
-                .and_then(|bytes| fs::write(&dest, bytes).map_err(|e| e.to_string()))
-            {
-                Ok(()) => {
-                    state.status_message = Some(format!(
-                        "Extracted '{}' to {}",
-                        entry.filename,
-                        dest.display()
-                    ));
-                }
-                Err(err) => state.status_message = Some(format!("Extract failed: {err}")),
-            }
-        }
-
-        if ui
-            .add_enabled(
-                has_sel,
-                egui::Button::new(catalog.get("btn-delete").unwrap_or("Delete")),
-            )
-            .clicked()
-            && let Some(i) = state.selected
-            && let Some(entry) = entries.get(i)
-        {
-            state.status_message = Some(format!("Deleted '{}'.", entry.filename));
-            action = AttachmentsAction::Delete {
-                kind: entry.kind,
-                filename: entry.filename.clone(),
+                Some(entry_count - 1)
             };
         }
 
-        if ui
-            .button(catalog.get("btn-close").unwrap_or("Close"))
-            .clicked()
-        {
-            action = AttachmentsAction::Close;
+        ui.label(RichText::new(cache.header.as_str()).strong());
+
+        ScrollArea::vertical()
+            .id_salt("hlouis_attachments_list")
+            .max_height(220.0)
+            .show(ui, |ui| {
+                if cache.rows.is_empty() {
+                    ui.weak("No embedded fonts or graphics in this script.");
+                } else {
+                    for (i, row) in cache.rows.iter().enumerate() {
+                        let sel = state.selected == Some(i);
+                        if ui.selectable_label(sel, row.as_str()).clicked() {
+                            state.selected = Some(i);
+                        }
+                    }
+                }
+            });
+
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Attach Font...").clicked()
+                && !state.headless_no_rfd
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_title("Attach Font")
+                    .add_filter("Fonts", &["ttf", "otf", "ttc", "woff", "woff2"])
+                    .pick_file()
+            {
+                match read_attachment_file(&path) {
+                    Ok((filename, bytes)) => {
+                        state.status_message = Some(format!("Attached font '{filename}'."));
+                        cache.fp = None;
+                        action = AttachmentsAction::AttachFile {
+                            kind: AttachmentKind::Font,
+                            filename,
+                            bytes,
+                        };
+                    }
+                    Err(err) => state.status_message = Some(err),
+                }
+            }
+            if ui.button("Attach Graphic...").clicked()
+                && !state.headless_no_rfd
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_title("Attach Graphic")
+                    .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "gif", "ico"])
+                    .pick_file()
+            {
+                match read_attachment_file(&path) {
+                    Ok((filename, bytes)) => {
+                        state.status_message = Some(format!("Attached graphic '{filename}'."));
+                        cache.fp = None;
+                        action = AttachmentsAction::AttachFile {
+                            kind: AttachmentKind::Graphic,
+                            filename,
+                            bytes,
+                        };
+                    }
+                    Err(err) => state.status_message = Some(err),
+                }
+            }
+
+            let has_sel = state.selected.is_some_and(|i| i < entry_count);
+            if ui
+                .add_enabled(has_sel, egui::Button::new("Extract..."))
+                .clicked()
+                && let Some(i) = state.selected
+                && let Some(entry) = cache.entries.get(i)
+                && !state.headless_no_rfd
+                && let Some(dest) = rfd::FileDialog::new()
+                    .set_title("Extract Attachment")
+                    .set_file_name(&entry.filename)
+                    .save_file()
+            {
+                match extract_attachment_bytes(script, entry.kind, &entry.filename)
+                    .and_then(|bytes| fs::write(&dest, bytes).map_err(|e| e.to_string()))
+                {
+                    Ok(()) => {
+                        state.status_message = Some(format!(
+                            "Extracted '{}' to {}",
+                            entry.filename,
+                            dest.display()
+                        ));
+                    }
+                    Err(err) => state.status_message = Some(format!("Extract failed: {err}")),
+                }
+            }
+
+            if ui
+                .add_enabled(
+                    has_sel,
+                    egui::Button::new(catalog.get("btn-delete").unwrap_or("Delete")),
+                )
+                .clicked()
+                && let Some(i) = state.selected
+                && let Some(entry) = cache.entries.get(i)
+            {
+                state.status_message = Some(format!("Deleted '{}'.", entry.filename));
+                let del_kind = entry.kind;
+                let del_name = entry.filename.clone();
+                cache.fp = None;
+                action = AttachmentsAction::Delete {
+                    kind: del_kind,
+                    filename: del_name,
+                };
+            }
+
+            if ui
+                .button(catalog.get("btn-close").unwrap_or("Close"))
+                .clicked()
+            {
+                action = AttachmentsAction::Close;
+            }
+        });
+
+        if let Some(ref msg) = state.status_message {
+            ui.small(msg);
         }
-    });
 
-    if let Some(ref msg) = state.status_message {
-        ui.small(msg);
-    }
-
-    action
+        action
+    })
 }
 
 fn read_attachment_file(path: &Path) -> Result<(String, Vec<u8>), String> {

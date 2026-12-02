@@ -3,7 +3,7 @@
 //! [`style_editor`] (duplicate, delete with in-use warning, sort, reorder top/up/down/bottom).
 
 use ass_core::{AssStyle, EditCommand, ScriptFile};
-use egui::{Color32, Pos2, RichText, ScrollArea, Sense, Stroke, Ui, Vec2};
+use egui::{Color32, Pos2, RichText, Role, ScrollArea, Sense, Stroke, Ui, Vec2, WidgetInfo};
 use i18n_catalog::Catalog;
 use std::collections::HashMap;
 use std::fs;
@@ -369,6 +369,7 @@ fn move_icon_button(ui: &mut Ui, icon: MoveIcon, enabled: bool, tooltip: &str) -
         Sense::hover()
     };
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(18.0), sense);
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, tooltip));
     let visuals = if enabled {
         ui.style().interact(&resp)
     } else {
@@ -513,9 +514,9 @@ pub fn show_styles_manager(
 
     // 1. Catalog selector & Conflict policy bar
     ui.horizontal_wrapped(|ui| {
-        ui.label("Catalog:");
+        let cat_lbl = ui.label("Catalog:");
         let mut switched_catalog: Option<String> = None;
-        egui::ComboBox::from_id_salt("hlouis_style_mgr_catalog")
+        let cat_cb = egui::ComboBox::from_id_salt("hlouis_style_mgr_catalog")
             .selected_text(&state.active_catalog)
             .show_ui(ui, |ui| {
                 for cat in &state.catalogs {
@@ -525,6 +526,7 @@ pub fn show_styles_manager(
                     }
                 }
             });
+        cat_cb.response.labelled_by(cat_lbl.id);
         if let Some(new_active) = switched_catalog {
             state.active_catalog = new_active;
             state.selected_storage = state
@@ -536,7 +538,8 @@ pub fn show_styles_manager(
             egui::TextEdit::singleline(&mut state.new_catalog_name)
                 .hint_text("New catalog...")
                 .desired_width(110.0),
-        );
+        )
+        .widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "New catalog name"));
         if ui.button("New Catalog").clicked() {
             let name = if state.new_catalog_name.trim().is_empty() {
                 format!("Catalog {}", state.catalogs.len() + 1)
@@ -551,8 +554,8 @@ pub fn show_styles_manager(
             let _ = state.delete_active_catalog();
         }
         ui.separator();
-        ui.label("On conflict:");
-        egui::ComboBox::from_id_salt("hlouis_style_mgr_conflict")
+        let conflict_lbl = ui.label("On conflict:");
+        let conflict_cb = egui::ComboBox::from_id_salt("hlouis_style_mgr_conflict")
             .selected_text(conflict_policy_label(state.conflict_policy))
             .width(120.0)
             .show_ui(ui, |ui| {
@@ -564,6 +567,7 @@ pub fn show_styles_manager(
                     ui.selectable_value(&mut state.conflict_policy, p, conflict_policy_label(p));
                 }
             });
+        conflict_cb.response.labelled_by(conflict_lbl.id);
     });
 
     ui.separator();
@@ -623,11 +627,12 @@ pub fn show_styles_manager(
             });
             if state.headless_import_fallback {
                 ui.horizontal(|ui| {
-                    ui.label("Script path:");
+                    let path_lbl = ui.label("Script path:");
                     ui.add(
                         egui::TextEdit::singleline(&mut state.import_panel.source_path)
                             .desired_width(260.0),
-                    );
+                    )
+                    .labelled_by(path_lbl.id);
                     if ui.button("Load").clicked() {
                         let path = PathBuf::from(state.import_panel.source_path.trim());
                         if let Err(err) = state.load_import_script_file(&path) {

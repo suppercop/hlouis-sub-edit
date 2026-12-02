@@ -3,7 +3,7 @@
 
 use crate::DialogAction;
 use dialogs_model::{AUDIO_EQ_FREQUENCIES_HZ, AudioEqDialog, AudioEqPreset, ValidationError};
-use egui::{Align2, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2};
+use egui::{Align2, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2, WidgetInfo};
 use i18n_catalog::Catalog;
 use settings::{AUDIO_EQ_MAX_DB, AUDIO_EQ_MIN_DB, AppSettings};
 use std::f64::consts::{FRAC_1_SQRT_2, PI, SQRT_2};
@@ -419,7 +419,7 @@ pub fn show_audio_eq_dialog(
         ui.colored_label(status_col, status_txt);
         ui.separator();
 
-        ui.label(catalog.get("dlg-eq-preset").unwrap_or("Preset:"));
+        let preset_lbl_resp = ui.label(catalog.get("dlg-eq-preset").unwrap_or("Preset:"));
         let active_label = AudioEqPreset::from_id(&eq.active_preset).map_or_else(
             || {
                 if eq.active_preset == "custom" {
@@ -452,7 +452,9 @@ pub fn show_audio_eq_dialog(
                         }
                     }
                 }
-            });
+            })
+            .response
+            .labelled_by(preset_lbl_resp.id);
 
         if let Some(preset) = picked_preset {
             eq.apply_builtin_preset(preset);
@@ -543,6 +545,9 @@ pub fn show_audio_eq_dialog(
                         .step_by(0.5)
                         .show_value(false),
                 );
+                resp.widget_info(|| {
+                    WidgetInfo::slider(ui.is_enabled(), f64::from(cur_db), BAND_LABELS[i])
+                });
                 if resp.double_clicked() {
                     if eq.set_band_db(i, 0.0).is_ok() {
                         ui_state.validation_error = None;
@@ -582,12 +587,13 @@ pub fn show_audio_eq_dialog(
 
     // 4. User profiles (Save / Rename / Delete with explicit validation errors)
     ui.horizontal_wrapped(|ui| {
-        ui.label(
+        let prof_lbl = ui.label(
             catalog
                 .get("dlg-eq-profile-name")
                 .unwrap_or("Profile name:"),
         );
-        ui.add(egui::TextEdit::singleline(&mut ui_state.profile_name_input).desired_width(160.0));
+        ui.add(egui::TextEdit::singleline(&mut ui_state.profile_name_input).desired_width(160.0))
+            .labelled_by(prof_lbl.id);
 
         let save_lbl = catalog.get("dlg-eq-save-profile").unwrap_or("Save Profile");
         if ui.button(save_lbl).clicked() {
@@ -853,5 +859,43 @@ mod tests {
         harness.run();
         assert_eq!(state.borrow().0.models.audio_eq.bands_db, [0.0; 10]);
         assert_eq!(state.borrow().0.models.audio_eq.active_preset, "flat");
+
+        // 5. Close button emits DialogAction::Close and closes the dialog
+        harness.get_by_label("Close").click();
+        harness.run();
+        {
+            let guard = state.borrow();
+            assert_eq!(guard.0.open, None);
+            assert_eq!(guard.2.last(), Some(&DialogAction::Close));
+        }
+    }
+
+    #[test]
+    fn audio_eq_settings_save_restart_restored() {
+        let mut host = DialogHostState::new();
+        let mut settings = AppSettings::default();
+        host.models.audio_eq.set_enabled(true);
+        host.models
+            .audio_eq
+            .apply_builtin_preset(AudioEqPreset::DialogueClarity);
+        host.models.audio_eq.set_band_db(2, -3.5).expect("band 2");
+        host.models.audio_eq.set_band_db(6, 5.0).expect("band 6");
+        host.models
+            .audio_eq
+            .save_profile("Late Night")
+            .expect("save profile");
+        sync_eq_to_settings(&host.models.audio_eq, &mut settings);
+
+        let json = settings.save_json().expect("serialize settings");
+        let reloaded = AppSettings::load_json(&json).expect("reload settings");
+
+        let mut fresh_host = DialogHostState::new();
+        fresh_host.models.sync_from_settings(&reloaded);
+        assert!(fresh_host.models.audio_eq.enabled);
+        assert_eq!(fresh_host.models.audio_eq.active_preset, "Late Night");
+        assert!((fresh_host.models.audio_eq.bands_db[2] - (-3.5)).abs() < f32::EPSILON);
+        assert!((fresh_host.models.audio_eq.bands_db[6] - 5.0).abs() < f32::EPSILON);
+        assert_eq!(fresh_host.models.audio_eq.profiles.len(), 1);
+        assert_eq!(fresh_host.models.audio_eq.profiles[0].name, "Late Night");
     }
 }

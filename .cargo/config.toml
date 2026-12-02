@@ -1,2 +1,5 @@
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-cpu=x86-64-v2"]
+# x86-64-v2 baseline. Every function starts on a 64-byte boundary so that an unrelated change elsewhere in the
+# binary cannot shift a hot function across a 32/64-byte fetch / uop-cache line (LTO=fat + codegen-units=1 pack
+# all crates into one .text). Without this, unchanged benches swung 10-60% between builds on CI (W5 #64 / #66).
+rustflags = ["-C", "target-cpu=x86-64-v2", "-C", "llvm-args=-align-all-functions=6"]

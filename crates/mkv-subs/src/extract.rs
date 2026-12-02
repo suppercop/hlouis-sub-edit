@@ -44,9 +44,11 @@ struct TrackPacketTable {
     overflow: HashMap<u64, usize>,
     tracks: Vec<TrackInfo>,
     default_durations_ns: Vec<Option<u64>>,
+    has_frame_encodings: Vec<bool>,
     packets: Vec<Vec<RawSubPacket>>,
     truncated_blocks: Vec<usize>,
     negative_ts_blocks: Vec<usize>,
+    overflow_ts_blocks: Vec<usize>,
     global_truncated_blocks: usize,
 }
 
@@ -57,12 +59,14 @@ impl TrackPacketTable {
         let mut fast_idx = [u16::MAX; 64];
         let mut overflow = HashMap::new();
         let mut default_durations_ns = Vec::with_capacity(count);
+        let mut has_frame_encodings = Vec::with_capacity(count);
         let mut packets = Vec::with_capacity(count);
 
         for (slot, info) in selected.iter().enumerate() {
             let track_num = info.number;
             default_durations_ns.push(default_durations.get(&track_num).copied());
-            packets.push(Vec::new());
+            has_frame_encodings.push(info.encodings.iter().any(|e| (e.scope & 1) != 0));
+            packets.push(Vec::with_capacity(16));
             if track_num < 64
                 && let Ok(slot_u16) = u16::try_from(slot)
             {
@@ -80,9 +84,11 @@ impl TrackPacketTable {
             overflow,
             tracks: selected,
             default_durations_ns,
+            has_frame_encodings,
             packets,
             truncated_blocks: vec![0; count],
             negative_ts_blocks: vec![0; count],
+            overflow_ts_blocks: vec![0; count],
             global_truncated_blocks: 0,
         }
     }
@@ -119,11 +125,52 @@ pub fn extract_tracks<R: Read + Seek>(
     reader: R,
     track_numbers: &[u64],
     cancel: Option<&AtomicBool>,
+    on_progress: impl FnMut(u64, u64),
+) -> Result<HashMap<u64, ExtractedTrack>, MkvError> {
+    extract_tracks_inner(
+        reader,
+        track_numbers,
+        cancel,
+        on_progress,
+        None::<fn(&str, &SubtitleCodec, &mut String)>,
+    )
+}
+
+/// Extracts one or more selected subtitle tracks in a single streaming pass, applying
+/// `text_transform` in place to each non-empty `Srt` / `WebVTT` cue text (avoiding an extra
+/// post-extraction pass and intermediate string allocations).
+///
+/// # Errors
+/// Returns [`MkvError`] if the Matroska stream is malformed, cancelled, or fails I/O.
+pub fn extract_tracks_with_text_transform<R: Read + Seek>(
+    reader: R,
+    track_numbers: &[u64],
+    cancel: Option<&AtomicBool>,
+    on_progress: impl FnMut(u64, u64),
+    text_transform: impl FnMut(&str, &SubtitleCodec, &mut String),
+) -> Result<HashMap<u64, ExtractedTrack>, MkvError> {
+    extract_tracks_inner(
+        reader,
+        track_numbers,
+        cancel,
+        on_progress,
+        Some(text_transform),
+    )
+}
+
+fn extract_tracks_inner<R: Read + Seek, F: FnMut(&str, &SubtitleCodec, &mut String)>(
+    reader: R,
+    track_numbers: &[u64],
+    cancel: Option<&AtomicBool>,
     mut on_progress: impl FnMut(u64, u64),
+    text_transform: Option<F>,
 ) -> Result<HashMap<u64, ExtractedTrack>, MkvError> {
     let mut ebml = EbmlReader::new(reader)?;
-    let meta = read_metadata(&mut ebml, false)?;
-    let selected = validate_selected_tracks(&meta, track_numbers)?;
+    let mut meta = read_metadata(&mut ebml, false)?;
+    let selected = validate_selected_tracks(&mut meta, track_numbers)?;
+    if selected.is_empty() {
+        return Ok(HashMap::new());
+    }
     let mut table = TrackPacketTable::new(selected, &meta.default_durations_ns);
     let total_len = ebml.len();
 
@@ -158,7 +205,7 @@ pub fn extract_tracks<R: Read + Seek>(
     }
 
     on_progress(total_len, total_len);
-    build_extracted_scripts(table)
+    build_extracted_scripts(table, text_transform)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -227,8 +274,8 @@ pub fn preview_track<R: Read + Seek>(
     cancel: Option<&AtomicBool>,
 ) -> Result<ExtractedTrack, MkvError> {
     let mut ebml = EbmlReader::new(reader)?;
-    let meta = read_metadata(&mut ebml, true)?;
-    let selected = validate_selected_tracks(&meta, &[track_number])?;
+    let mut meta = read_metadata(&mut ebml, true)?;
+    let selected = validate_selected_tracks(&mut meta, &[track_number])?;
     let mut table = TrackPacketTable::new(selected, &meta.default_durations_ns);
     let limit = max_events.max(1);
     let mut visited_clusters = HashSet::new();
@@ -264,6 +311,7 @@ pub fn preview_track<R: Read + Seek>(
 
     // Fall back to sequential cluster scan if Cues were absent or yielded fewer than `limit`.
     let total_len = ebml.len();
+    let used_fallback_after_cues = !table.all_reached(limit) && !visited_clusters.is_empty();
     if !table.all_reached(limit) {
         let scan_start = meta.first_cluster_pos.unwrap_or(meta.segment_data_start);
         let skip_ref = (!visited_clusters.is_empty()).then_some(&visited_clusters);
@@ -301,30 +349,41 @@ pub fn preview_track<R: Read + Seek>(
     }
 
     if let Some(list) = table.packets.first_mut() {
+        if used_fallback_after_cues {
+            // Preserve chronological order when a Cues jump visited later clusters before the
+            // sequential fallback scanned earlier uncued clusters.
+            list.sort_by_key(|p| p.start_ns);
+        }
         list.truncate(limit);
     }
 
-    let mut map = build_extracted_scripts(table)?;
+    let mut map = build_extracted_scripts(table, None::<fn(&str, &SubtitleCodec, &mut String)>)?;
     map.remove(&track_number)
         .ok_or(MkvError::TrackNotFound(track_number))
 }
 
 fn validate_selected_tracks(
-    meta: &MkvMetadata,
+    meta: &mut MkvMetadata,
     track_numbers: &[u64],
 ) -> Result<Vec<TrackInfo>, MkvError> {
-    let mut by_num: HashMap<u64, &TrackInfo> = HashMap::with_capacity(meta.tracks.len());
-    for t in &meta.tracks {
-        by_num.insert(t.number, t);
+    if track_numbers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut tracks_opt: Vec<Option<TrackInfo>> = meta.tracks.drain(..).map(Some).collect();
+    let mut idx_by_num: HashMap<u64, usize> = HashMap::with_capacity(tracks_opt.len());
+    for (idx, t_opt) in tracks_opt.iter().enumerate() {
+        if let Some(t) = t_opt {
+            idx_by_num.insert(t.number, idx);
+        }
     }
 
     let mut selected = Vec::with_capacity(track_numbers.len());
-    let mut seen = HashSet::with_capacity(track_numbers.len());
     for &num in track_numbers {
-        if !seen.insert(num) {
+        let &idx = idx_by_num.get(&num).ok_or(MkvError::TrackNotFound(num))?;
+        let Some(info) = tracks_opt[idx].take() else {
+            // Duplicate track number in `track_numbers`: already moved into `selected`.
             continue;
-        }
-        let info = by_num.get(&num).ok_or(MkvError::TrackNotFound(num))?;
+        };
         if meta.encrypted_tracks.contains(&num) {
             return Err(MkvError::InvalidFormat(format!(
                 "track {num} uses Matroska encryption which is not supported"
@@ -333,10 +392,10 @@ fn validate_selected_tracks(
         if !info.subtitle_codec.is_supported_text() {
             return Err(MkvError::UnsupportedCodec {
                 track: num,
-                codec: info.codec_id.clone(),
+                codec: info.codec_id,
             });
         }
-        selected.push((*info).clone());
+        selected.push(info);
     }
     Ok(selected)
 }
@@ -376,6 +435,12 @@ fn scan_cluster<R: Read + Seek>(
                     skip_unknown_size_element(reader, limit)?;
                     continue;
                 };
+                if hdr.data_pos.checked_add(sz).is_none_or(|e| e > limit) {
+                    return Err(MkvError::MalformedEbml(format!(
+                        "SimpleBlock at offset {} (size {sz}) exceeds cluster limit {limit}",
+                        hdr.header_pos
+                    )));
+                }
                 read_or_skip_block(reader, sz, cluster_ts, None, timestamp_scale_ns, table)?;
             }
             id::BLOCK_GROUP => {
@@ -447,7 +512,13 @@ fn parse_block_group<R: Read + Seek>(
                 hdr.id, hdr.header_pos
             )));
         };
-        let elem_end = hdr.data_pos.saturating_add(sz).min(bg_end);
+        if hdr.data_pos.checked_add(sz).is_none_or(|e| e > bg_end) {
+            return Err(MkvError::MalformedEbml(format!(
+                "BlockGroup child 0x{:X} at offset {} (size {sz}) exceeds BlockGroup end {bg_end}",
+                hdr.id, hdr.header_pos
+            )));
+        }
+        let elem_end = hdr.data_pos + sz;
         match hdr.id {
             id::BLOCK => {
                 pending = read_block_in_place(reader, sz, table)?;
@@ -481,6 +552,7 @@ fn parse_block_group<R: Read + Seek>(
 
 /// Single-pass `Block` reader: peeks track number, skips unselected tracks with zero allocation,
 /// and reads selected track header + payload in place without seeking backward.
+#[inline]
 fn read_block_in_place<R: Read + Seek>(
     reader: &mut EbmlReader<R>,
     block_size: u64,
@@ -526,6 +598,7 @@ fn read_block_in_place<R: Read + Seek>(
     }))
 }
 
+#[inline]
 fn read_or_skip_block<R: Read + Seek>(
     reader: &mut EbmlReader<R>,
     block_size: u64,
@@ -563,7 +636,13 @@ fn push_block_payload(
     table: &mut TrackPacketTable,
 ) -> Result<(), MkvError> {
     let abs_ticks = if rel_ts >= 0 {
-        cluster_ts.saturating_add(u64::from(rel_ts.cast_unsigned()))
+        let rel = u64::from(rel_ts.cast_unsigned());
+        if let Some(v) = cluster_ts.checked_add(rel) {
+            v
+        } else {
+            table.overflow_ts_blocks[slot] += 1;
+            u64::MAX
+        }
     } else {
         let abs_rel = u64::from(rel_ts.unsigned_abs());
         if abs_rel > cluster_ts {
@@ -571,13 +650,19 @@ fn push_block_payload(
         }
         cluster_ts.saturating_sub(abs_rel)
     };
-    let start_ns = u128::from(abs_ticks).saturating_mul(u128::from(timestamp_scale_ns));
+    let start_ns =
+        if let Some(v) = u128::from(abs_ticks).checked_mul(u128::from(timestamp_scale_ns)) {
+            v
+        } else {
+            table.overflow_ts_blocks[slot] += 1;
+            u128::MAX
+        };
     let default_dur_ns = table.default_durations_ns[slot].map(u128::from);
-    let encodings = &table.tracks[slot].encodings;
+    let has_frame_enc = table.has_frame_encodings[slot];
     let list = &mut table.packets[slot];
 
     // Common unlaced, unencoded subtitle block: move `raw_payload` directly with zero extra allocs.
-    if lacing == 0 && encodings.is_empty() {
+    if lacing == 0 && !has_frame_enc {
         list.push(RawSubPacket {
             start_ns,
             duration_ns: duration_ns.or(default_dur_ns),
@@ -586,12 +671,13 @@ fn push_block_payload(
         return Ok(());
     }
 
+    let encodings = &table.tracks[slot].encodings;
     let frames = unlace_frames(&raw_payload, lacing)?;
     let frame_count = frames.len() as u128;
     let per_frame_dur = duration_ns
         .map(|d| d / frame_count.max(1))
         .or(default_dur_ns);
-    let frame_step = default_dur_ns.or(per_frame_dur);
+    let frame_step = per_frame_dur;
 
     for (idx, frame) in frames.into_iter().enumerate() {
         let decoded = apply_content_encodings(track_num, frame, encodings)?;
@@ -798,6 +884,7 @@ fn ns_to_ass_time(ns: u128) -> AssTime {
     AssTime::from_cs(u32::try_from(cs).unwrap_or(u32::MAX))
 }
 
+#[inline]
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|c| c.load(Ordering::Relaxed))
 }
@@ -825,8 +912,9 @@ fn fill_missing_durations(raw_list: &mut [RawSubPacket]) {
     }
 }
 
-fn build_extracted_scripts(
+fn build_extracted_scripts<F: FnMut(&str, &SubtitleCodec, &mut String)>(
     mut table: TrackPacketTable,
+    mut text_transform: Option<F>,
 ) -> Result<HashMap<u64, ExtractedTrack>, MkvError> {
     let mut out = HashMap::with_capacity(table.tracks.len());
     let global_trunc = table.global_truncated_blocks;
@@ -835,12 +923,14 @@ fn build_extracted_scripts(
     let packets_vec = std::mem::take(&mut table.packets);
     let trunc_vec = std::mem::take(&mut table.truncated_blocks);
     let neg_vec = std::mem::take(&mut table.negative_ts_blocks);
+    let ovf_vec = std::mem::take(&mut table.overflow_ts_blocks);
 
-    for (((info, mut raw_list), trunc), neg) in tracks
+    for ((((info, mut raw_list), trunc), neg), ovf) in tracks
         .into_iter()
         .zip(packets_vec)
         .zip(trunc_vec)
         .zip(neg_vec)
+        .zip(ovf_vec)
     {
         let track_num = info.number;
         if raw_list.is_empty() {
@@ -864,14 +954,22 @@ fn build_extracted_scripts(
                 "{neg} block(s) had negative effective timestamps and were clamped to 0:00:00.00"
             ));
         }
+        if ovf > 0 {
+            warnings.push(format!(
+                "{ovf} block(s) had overflowing timestamps and were clamped"
+            ));
+        }
 
         let script = match &info.subtitle_codec {
             SubtitleCodec::Ass | SubtitleCodec::Ssa => {
                 build_ass_script(&info, &raw_list, &mut warnings)
             }
-            SubtitleCodec::Srt | SubtitleCodec::WebVtt => {
-                build_text_script(raw_list, &mut warnings)
-            }
+            SubtitleCodec::Srt | SubtitleCodec::WebVtt => build_text_script(
+                raw_list,
+                &info.subtitle_codec,
+                text_transform.as_mut(),
+                &mut warnings,
+            ),
             SubtitleCodec::UnsupportedImage(c) | SubtitleCodec::Other(c) => {
                 return Err(MkvError::UnsupportedCodec {
                     track: track_num,
@@ -880,7 +978,9 @@ fn build_extracted_scripts(
             }
         };
 
-        let event_count = script.events().count();
+        let event_count = script
+            .events_section()
+            .map_or(0, ass_core::EventsSection::event_count);
         if event_count == 0 {
             return Err(MkvError::EmptyTrack {
                 track: track_num,
@@ -900,6 +1000,50 @@ fn build_extracted_scripts(
     }
 
     Ok(out)
+}
+
+/// Single-pass replacement of `\r\n` / `\r` / `\n` with `\N` and stripping of `\0`.
+fn clean_text_newlines_and_nuls(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(bytes.len() + 8);
+    let mut i = 0;
+    let mut run_start = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' => {
+                if i > run_start {
+                    out.push_str(&s[run_start..i]);
+                }
+                out.push_str(r"\N");
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                run_start = i;
+            }
+            b'\n' => {
+                if i > run_start {
+                    out.push_str(&s[run_start..i]);
+                }
+                out.push_str(r"\N");
+                i += 1;
+                run_start = i;
+            }
+            0 => {
+                if i > run_start {
+                    out.push_str(&s[run_start..i]);
+                }
+                i += 1;
+                run_start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if run_start < bytes.len() {
+        out.push_str(&s[run_start..]);
+    }
+    out
 }
 
 #[allow(clippy::too_many_lines)]
@@ -946,9 +1090,9 @@ fn build_ass_script(
     // ReadOrder,Layer(or Marked=0),Style,Name,MarginL,MarginR,MarginV,Effect,Text
     let mut indexed_events: Vec<(i64, usize, AssEvent)> = Vec::with_capacity(packets.len());
     let mut malformed = 0usize;
+    let mut first_malformed: Option<usize> = None;
     let mut bad_numbers = 0usize;
     let mut bad_utf8 = 0usize;
-    let mut first_bad: Option<usize> = None;
     for (seq, pkt) in packets.iter().enumerate() {
         let line = String::from_utf8_lossy(&pkt.payload);
         if matches!(line, std::borrow::Cow::Owned(_)) {
@@ -1021,10 +1165,9 @@ fn build_ass_script(
             });
             if !numeric_ok {
                 bad_numbers += 1;
-                first_bad.get_or_insert(seq);
             }
-            let text = if f8.bytes().any(|b| b == b'\r' || b == b'\n') {
-                f8.replace("\r\n", r"\N").replace(['\r', '\n'], r"\N")
+            let text = if f8.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+                clean_text_newlines_and_nuls(f8)
             } else {
                 f8.to_owned()
             };
@@ -1039,10 +1182,15 @@ fn build_ass_script(
             (ro, ev)
         } else {
             malformed += 1;
-            first_bad.get_or_insert(seq);
+            first_malformed.get_or_insert(seq);
+            let text = if trimmed.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+                clean_text_newlines_and_nuls(trimmed)
+            } else {
+                trimmed.to_owned()
+            };
             (
                 i64::try_from(seq).unwrap_or(0),
-                AssEvent::dialogue(start, end, trimmed),
+                AssEvent::dialogue(start, end, text),
             )
         };
         indexed_events.push((read_order, seq, ev));
@@ -1051,7 +1199,7 @@ fn build_ass_script(
     if malformed > 0 {
         warnings.push(format!(
             "{malformed} block(s) did not have the 9 ASS fields and were imported as plain text (first at block {})",
-            first_bad.map_or(0, |i| i + 1)
+            first_malformed.map_or(0, |i| i + 1)
         ));
     }
     if bad_numbers > 0 {
@@ -1074,9 +1222,17 @@ fn build_ass_script(
     script
 }
 
-/// Converts raw SRT / `WebVTT` packets into an `ass_core::ScriptFile` without running HTML->ASS
-/// tag conversion (which is handled by `mkv-import` to avoid double-decoding).
-fn build_text_script(packets: Vec<RawSubPacket>, warnings: &mut Vec<String>) -> ScriptFile {
+/// Converts raw SRT / `WebVTT` packets into an `ass_core::ScriptFile`.
+///
+/// When `text_transform` is `None`, preserves raw cue text (only normalizing line breaks to `\N`
+/// and stripping NUL bytes). When `text_transform` is `Some`, invokes it directly on the trimmed
+/// UTF-8 cue text so callers like `mkv-import` can convert HTML->ASS tags in a single pass.
+fn build_text_script<F: FnMut(&str, &SubtitleCodec, &mut String)>(
+    packets: Vec<RawSubPacket>,
+    codec: &SubtitleCodec,
+    mut text_transform: Option<&mut F>,
+    warnings: &mut Vec<String>,
+) -> ScriptFile {
     let mut script = ScriptFile::new_default();
     let events_sec = script.ensure_events_section_mut();
     events_sec.reserve_entries(packets.len());
@@ -1108,14 +1264,15 @@ fn build_text_script(packets: Vec<RawSubPacket>, warnings: &mut Vec<String>) -> 
         let start = ns_to_ass_time(pkt.start_ns);
         let end = ns_to_ass_time(pkt.start_ns.saturating_add(pkt.duration_ns.unwrap_or(0)));
 
-        // Zero-copy fast path: move `s` directly when no `\r`, `\n`, or `\0` is present.
-        if s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
-            let cleaned = s
-                .replace("\r\n", r"\N")
-                .replace(['\r', '\n'], r"\N")
-                .replace('\0', "");
+        if let Some(transform) = text_transform.as_deref_mut() {
+            let mut out = String::with_capacity(s.len() + 16);
+            transform(&s, codec, &mut out);
+            events_sec.push_event(AssEvent::dialogue(start, end, out));
+        } else if s.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            let cleaned = clean_text_newlines_and_nuls(&s);
             events_sec.push_event(AssEvent::dialogue(start, end, cleaned));
         } else {
+            // Zero-copy fast path: move `s` directly when no `\r`, `\n`, or `\0` is present.
             events_sec.push_event(AssEvent::dialogue(start, end, s));
         }
     }
@@ -1172,7 +1329,12 @@ mod tests {
         assert_eq!(script.events().count(), 4);
         let joined = warnings.join("\n");
         assert!(joined.contains("no CodecPrivate"), "{joined}");
-        assert!(joined.contains("did not have the 9 ASS fields"), "{joined}");
+        assert!(
+            joined.contains(
+                "did not have the 9 ASS fields and were imported as plain text (first at block 3)"
+            ),
+            "{joined}"
+        );
         assert!(joined.contains("non-numeric"), "{joined}");
         assert!(joined.contains("invalid UTF-8"), "{joined}");
     }
@@ -1193,7 +1355,12 @@ mod tests {
     fn empty_text_blocks_are_counted_not_dropped_silently() {
         let packets = vec![pkt(0, b"hello"), pkt(1000, b""), pkt(2000, b"\n")];
         let mut warnings = Vec::new();
-        let script = build_text_script(packets, &mut warnings);
+        let script = build_text_script(
+            packets,
+            &SubtitleCodec::Srt,
+            None::<&mut fn(&str, &SubtitleCodec, &mut String)>,
+            &mut warnings,
+        );
         assert_eq!(script.events().count(), 1);
         assert_eq!(warnings, vec!["2 empty subtitle block(s) were skipped"]);
     }
@@ -1205,7 +1372,12 @@ mod tests {
             pkt(1000, "\u{FEFF}".as_bytes()),
         ];
         let mut warnings = Vec::new();
-        let script = build_text_script(packets, &mut warnings);
+        let script = build_text_script(
+            packets,
+            &SubtitleCodec::Srt,
+            None::<&mut fn(&str, &SubtitleCodec, &mut String)>,
+            &mut warnings,
+        );
         assert_eq!(script.events().count(), 1);
         assert_eq!(script.events().next().expect("ev").text(), "<i>Hello</i>");
         assert_eq!(warnings, vec!["1 empty subtitle block(s) were skipped"]);
@@ -1233,5 +1405,22 @@ mod tests {
         fill_missing_durations(&mut packets);
         assert_eq!(packets[0].duration_ns, Some(500_000_000));
         assert_eq!(packets[1].duration_ns, Some(1_000_000_000));
+    }
+
+    #[test]
+    fn ass_strips_interior_nuls_and_normalizes_malformed_newlines() {
+        let mut info = track(SubtitleCodec::Ass);
+        info.codec_private = Some(
+            b"[Script Info]\nScriptType: v4.00+\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+                .to_vec(),
+        );
+        let packets = [
+            pkt(0, b"0,0,Default,,0,0,0,,hel\0lo\r\nworld"),
+            pkt(1000, b"malformed\r\nline\0here"),
+        ];
+        let mut warnings = Vec::new();
+        let script = build_ass_script(&info, &packets, &mut warnings);
+        let texts: Vec<_> = script.events().map(AssEvent::text).collect();
+        assert_eq!(texts, vec![r"hello\Nworld", r"malformed\Nlinehere"]);
     }
 }

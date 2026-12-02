@@ -312,3 +312,7 @@ recovery-warning-prefix = Cảnh báo
 recovery-empty = Không tìm thấy tệp tự động lưu nào để khôi phục.
 recovery-lines-label = dòng
 recovery-unknown-time = thời gian không xác định
+# Nhãn xem trước nhập MKV
+mkv-import-preview-heading = Xem trước (5 dòng đầu)
+mkv-import-preview-empty = (Chưa tải bản xem trước)
+mkv-import-preview-select = Chọn một track để xem trước.

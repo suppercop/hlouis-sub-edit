@@ -405,3 +405,209 @@ fn default_duration_lacing_negative_ts_and_single_rounding() {
     enc.write_all(b"test").expect("write");
     assert_ne!(enc.finish().expect("finish"), [] as [u8; 0]);
 }
+
+#[test]
+fn rejects_child_elements_exceeding_parent_bounds() {
+    // 1. TrackEntry child declaring size larger than TrackEntry end
+    let mut bad_te_payload = Vec::new();
+    encode_id(ebml_id::NAME, &mut bad_te_payload);
+    encode_vint(100, &mut bad_te_payload); // claims 100 bytes
+    bad_te_payload.extend_from_slice(b"short");
+    let mut seg = elem(
+        ebml_id::TRACKS,
+        &elem(ebml_id::TRACK_ENTRY, &bad_te_payload),
+    );
+    seg.extend(vec![0u8; 128]); // trailing bytes so EOF is not hit first
+    let mkv = wrap_mkv(&seg);
+    let err = list_tracks(Cursor::new(&mkv)).unwrap_err();
+    assert!(matches!(err, MkvError::MalformedEbml(_)), "{err:?}");
+
+    // 2. SimpleBlock declaring size larger than Cluster end
+    let mut te = elem_uint(ebml_id::TRACK_NUMBER, 1);
+    te.extend(elem_uint(ebml_id::TRACK_TYPE, 17));
+    te.extend(elem_str(ebml_id::CODEC_ID, "S_TEXT/UTF8"));
+    let mut cl_body = elem_uint(ebml_id::CLUSTER_TIMESTAMP, 0);
+    encode_id(ebml_id::SIMPLE_BLOCK, &mut cl_body);
+    encode_vint(80, &mut cl_body); // claims 80 bytes
+    cl_body.extend_from_slice(&block_payload(1, 0, 0, b"hi"));
+    let mut seg2 = elem(ebml_id::TRACKS, &elem(ebml_id::TRACK_ENTRY, &te));
+    seg2.extend(elem(ebml_id::CLUSTER, &cl_body));
+    seg2.extend(vec![0u8; 128]);
+    let mkv2 = wrap_mkv(&seg2);
+    let err2 = extract_tracks(Cursor::new(&mkv2), &[1], None, |_, _| {}).unwrap_err();
+    assert!(matches!(err2, MkvError::MalformedEbml(_)), "{err2:?}");
+
+    // 3. Block inside BlockGroup declaring size larger than BlockGroup end
+    let mut bg_body = Vec::new();
+    encode_id(ebml_id::BLOCK, &mut bg_body);
+    encode_vint(80, &mut bg_body);
+    bg_body.extend_from_slice(&block_payload(1, 0, 0, b"hi"));
+    let mut cl_body3 = elem_uint(ebml_id::CLUSTER_TIMESTAMP, 0);
+    cl_body3.extend(elem(ebml_id::BLOCK_GROUP, &bg_body));
+    let mut seg3 = elem(ebml_id::TRACKS, &elem(ebml_id::TRACK_ENTRY, &te));
+    seg3.extend(elem(ebml_id::CLUSTER, &cl_body3));
+    seg3.extend(vec![0u8; 128]);
+    let mkv3 = wrap_mkv(&seg3);
+    let err3 = extract_tracks(Cursor::new(&mkv3), &[1], None, |_, _| {}).unwrap_err();
+    assert!(matches!(err3, MkvError::MalformedEbml(_)), "{err3:?}");
+}
+
+#[test]
+fn unknown_content_encoding_type_is_never_silently_dropped() {
+    let mut te = elem_uint(ebml_id::TRACK_NUMBER, 1);
+    te.extend(elem_uint(ebml_id::TRACK_TYPE, 17));
+    te.extend(elem_str(ebml_id::CODEC_ID, "S_TEXT/UTF8"));
+    let ce = elem(
+        ebml_id::CONTENT_ENCODING,
+        &elem_uint(ebml_id::CONTENT_ENCODING_TYPE, 2),
+    );
+    te.extend(elem(ebml_id::CONTENT_ENCODINGS, &ce));
+
+    let mut cl = elem_uint(ebml_id::CLUSTER_TIMESTAMP, 0);
+    cl.extend(elem(
+        ebml_id::SIMPLE_BLOCK,
+        &block_payload(1, 0, 0, b"Hello"),
+    ));
+    let mut seg = elem(ebml_id::TRACKS, &elem(ebml_id::TRACK_ENTRY, &te));
+    seg.extend(elem(ebml_id::CLUSTER, &cl));
+    let mkv = wrap_mkv(&seg);
+
+    let err = extract_tracks(Cursor::new(&mkv), &[1], None, |_, _| {}).unwrap_err();
+    assert!(matches!(err, MkvError::InvalidFormat(_)), "{err:?}");
+}
+
+#[test]
+fn laced_block_duration_takes_precedence_over_default_duration() {
+    let mut te = elem_uint(ebml_id::TRACK_NUMBER, 1);
+    te.extend(elem_uint(ebml_id::TRACK_TYPE, 17));
+    te.extend(elem_str(ebml_id::CODEC_ID, "S_TEXT/UTF8"));
+    // DefaultDuration = 5s, but BlockGroup specifies BlockDuration = 2s for 2 laced frames (1s each).
+    te.extend(elem_uint(ebml_id::DEFAULT_DURATION, 5_000_000_000));
+
+    let mut laced = vec![1u8, 1];
+    laced.extend_from_slice(b"AB");
+    let mut bg = elem(ebml_id::BLOCK, &block_payload(1, 0, 0x02, &laced));
+    bg.extend(elem_uint(ebml_id::BLOCK_DURATION, 2000));
+
+    let mut cl = elem_uint(ebml_id::CLUSTER_TIMESTAMP, 0);
+    cl.extend(elem(ebml_id::BLOCK_GROUP, &bg));
+
+    let mut seg = elem(
+        ebml_id::INFO,
+        &elem_uint(ebml_id::TIMESTAMP_SCALE, 1_000_000),
+    );
+    seg.extend(elem(ebml_id::TRACKS, &elem(ebml_id::TRACK_ENTRY, &te)));
+    seg.extend(elem(ebml_id::CLUSTER, &cl));
+    let mkv = wrap_mkv(&seg);
+
+    let extracted = extract_tracks(Cursor::new(&mkv), &[1], None, |_, _| {}).expect("extract");
+    let evs: Vec<_> = extracted[&1].script.events().collect();
+    assert_eq!(evs.len(), 2);
+    assert_eq!(evs[0].start(), AssTime::from_cs(0));
+    assert_eq!(evs[0].end(), AssTime::from_cs(100));
+    assert_eq!(evs[1].start(), AssTime::from_cs(100));
+    assert_eq!(evs[1].end(), AssTime::from_cs(200));
+}
+
+#[test]
+fn overflowing_timestamp_warns_and_empty_selection_returns_empty_map() {
+    let mut te = elem_uint(ebml_id::TRACK_NUMBER, 1);
+    te.extend(elem_uint(ebml_id::TRACK_TYPE, 17));
+    te.extend(elem_str(ebml_id::CODEC_ID, "S_TEXT/UTF8"));
+
+    let mut cl = elem_uint(ebml_id::CLUSTER_TIMESTAMP, u64::MAX - 5);
+    cl.extend(elem(
+        ebml_id::SIMPLE_BLOCK,
+        &block_payload(1, 100, 0, b"Overflow"),
+    ));
+
+    let mut seg = elem(
+        ebml_id::INFO,
+        &elem_uint(ebml_id::TIMESTAMP_SCALE, 1_000_000),
+    );
+    seg.extend(elem(ebml_id::TRACKS, &elem(ebml_id::TRACK_ENTRY, &te)));
+    seg.extend(elem(ebml_id::CLUSTER, &cl));
+    let mkv = wrap_mkv(&seg);
+
+    let empty = extract_tracks(Cursor::new(&mkv), &[], None, |_, _| {}).expect("empty selection");
+    assert!(empty.is_empty());
+
+    let extracted = extract_tracks(Cursor::new(&mkv), &[1], None, |_, _| {}).expect("extract");
+    assert!(
+        extracted[&1]
+            .warnings
+            .iter()
+            .any(|w| w.contains("overflowing timestamps")),
+        "{:?}",
+        extracted[&1].warnings
+    );
+}
+
+#[test]
+fn preview_fallback_after_late_cues_preserves_chronological_order() {
+    let mut te = elem_uint(ebml_id::TRACK_NUMBER, 1);
+    te.extend(elem_uint(ebml_id::TRACK_TYPE, 17));
+    te.extend(elem_str(ebml_id::CODEC_ID, "S_TEXT/UTF8"));
+    let tracks_el = elem(ebml_id::TRACKS, &elem(ebml_id::TRACK_ENTRY, &te));
+
+    let mut cl1_body = elem_uint(ebml_id::CLUSTER_TIMESTAMP, 0);
+    cl1_body.extend(elem(
+        ebml_id::SIMPLE_BLOCK,
+        &block_payload(1, 0, 0, b"Earlier uncued"),
+    ));
+    let cl1 = elem(ebml_id::CLUSTER, &cl1_body);
+
+    let mut cl2_body = elem_uint(ebml_id::CLUSTER_TIMESTAMP, 5000);
+    cl2_body.extend(elem(
+        ebml_id::SIMPLE_BLOCK,
+        &block_payload(1, 0, 0, b"Later cued"),
+    ));
+    let cl2 = elem(ebml_id::CLUSTER, &cl2_body);
+
+    // Put Cues BEFORE Cluster 1 pointing ONLY to Cluster 2, so preview visits Cluster 2 first and
+    // falls back to sequential scan for Cluster 1.
+    let cl2_rel_without_cues = tracks_el.len() as u64 + cl1.len() as u64;
+    let mut dummy_ctp = elem_uint(ebml_id::CUE_TRACK, 1);
+    encode_id(ebml_id::CUE_CLUSTER_POSITION, &mut dummy_ctp);
+    encode_vint(4, &mut dummy_ctp);
+    dummy_ctp.extend_from_slice(&0u32.to_be_bytes());
+    let cues_len = elem(
+        ebml_id::CUES,
+        &elem(
+            ebml_id::CUE_POINT,
+            &elem(ebml_id::CUE_TRACK_POSITIONS, &dummy_ctp),
+        ),
+    )
+    .len() as u64;
+
+    let mut real_ctp = elem_uint(ebml_id::CUE_TRACK, 1);
+    encode_id(ebml_id::CUE_CLUSTER_POSITION, &mut real_ctp);
+    encode_vint(4, &mut real_ctp);
+    real_ctp.extend_from_slice(
+        &u32::try_from(cl2_rel_without_cues + cues_len)
+            .expect("u32")
+            .to_be_bytes(),
+    );
+    let cues_el = elem(
+        ebml_id::CUES,
+        &elem(
+            ebml_id::CUE_POINT,
+            &elem(ebml_id::CUE_TRACK_POSITIONS, &real_ctp),
+        ),
+    );
+
+    let mut seg = Vec::new();
+    seg.extend(&cues_el);
+    seg.extend(&tracks_el);
+    seg.extend(&cl1);
+    seg.extend(&cl2);
+    let mkv = wrap_mkv(&seg);
+
+    let preview = preview_track(Cursor::new(&mkv), 1, 2, None).expect("preview");
+    let texts: Vec<_> = preview
+        .script
+        .events()
+        .map(ass_core::AssEvent::text)
+        .collect();
+    assert_eq!(texts, vec!["Earlier uncued", "Later cued"]);
+}

@@ -363,5 +363,101 @@ fn bench_ui_audio_timing_drag(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_ui_audio, bench_ui_audio_timing_drag);
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn bench_ui_audio_scroll_24min_60_frames(c: &mut Criterion) {
+    struct Episode24MinProvider;
+    impl AudioColumnProvider for Episode24MinProvider {
+        fn duration_ms(&self) -> i64 {
+            1_440_000 // 24 minutes
+        }
+        fn query_columns_into(
+            &self,
+            start_ms: i64,
+            end_ms: i64,
+            width_px: usize,
+            out: &mut Vec<PeakBucket>,
+        ) {
+            out.clear();
+            let span = (end_ms - start_ms).max(1);
+            for i in 0..width_px {
+                let t = start_ms
+                    + (span * i64::try_from(i).unwrap_or(0))
+                        / i64::try_from(width_px.max(1)).unwrap_or(1);
+                let v = (((t / 7) & 63) * 400) as i16;
+                out.push(PeakBucket {
+                    min: -v,
+                    max: v,
+                    rms: v.unsigned_abs() / 2,
+                });
+            }
+        }
+    }
+
+    let provider = Episode24MinProvider;
+    let kfs: Vec<i64> = (0..480).map(|i| i * 3_000).collect();
+    let bounds: Vec<i64> = (0..1_200).map(|i| i * 1_200).collect();
+    let markers = TimelineMarkerIndex::new(kfs, bounds);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let raw_input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::Vec2::new(1920.0, 240.0),
+        )),
+        ..Default::default()
+    };
+
+    let mut state = AudioPanelState::new(1_440_000);
+    state.spectrum_mode = false;
+    state.viewport.ms_per_px = 5.0; // ~9.3 s viewport across 24-min episode
+    let mut warm = ctx.run_ui(raw_input.clone(), |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            let _ = show_audio_panel(
+                ui, &mut state, &provider, &markers, None, None, &pal, 1, &cat,
+            );
+        });
+    });
+    warm.textures_delta.clear();
+
+    let mut base_pos = 0i64;
+    c.bench_function("ui_audio_scroll_24min_60_frames", |b| {
+        b.iter(|| {
+            // Sweep 60 consecutive horizontal scroll frames (12 px = 60 ms per frame) across the
+            // 24-minute episode, wrapping cleanly within 0..1_400_000 ms.
+            let mut total_shapes = 0usize;
+            for f in 0..60i64 {
+                let pos = (base_pos + f * 60) % 1_400_000;
+                state.viewport.scroll_ms = pos as f64;
+                state.viewport.target_scroll_ms = pos as f64;
+                let mut out = ctx.run_ui(raw_input.clone(), |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let act = show_audio_panel(
+                            ui, &mut state, &provider, &markers, None, None, &pal, 1, &cat,
+                        );
+                        let _ = black_box(act);
+                    });
+                });
+                out.textures_delta.clear();
+                total_shapes += out.shapes.len();
+            }
+            base_pos = (base_pos + 60 * 60) % 1_400_000;
+            black_box(total_shapes);
+        });
+    });
+}
+
+criterion_group!(
+    benches,
+    bench_ui_audio,
+    bench_ui_audio_timing_drag,
+    bench_ui_audio_scroll_24min_60_frames
+);
 criterion_main!(benches);
