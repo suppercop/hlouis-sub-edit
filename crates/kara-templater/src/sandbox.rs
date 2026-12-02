@@ -10,6 +10,119 @@ use mlua::{HookTriggers, Lua, Table, Value, VmState};
 
 use crate::{EngineConfig, KaraError, LineControl, RetimeMode, apply_retime_ctl};
 
+/// Pure-Lua Aegisub 3.5.1 `kara-templater.lua` & `utils.lua` helper definitions installed once
+/// per sandbox VM.
+const AEGISUB_HELPERS_LUA: &str = r#"
+local _remember = {}
+local _floor = math.floor
+local _format = string.format
+local _match = string.match
+local _tonumber = tonumber
+
+function remember(name, value, default)
+    if value ~= nil then
+        if name ~= nil then _remember[name] = value end
+        return value
+    elseif default ~= nil then
+        if name ~= nil then _remember[name] = default end
+        return default
+    end
+    return nil
+end
+
+function recall(name, default)
+    if name ~= nil and _remember[name] ~= nil then
+        return _remember[name]
+    end
+    return default
+end
+
+function set_temp(name, value)
+    if name ~= nil then
+        tenv[name] = value
+    end
+    return ""
+end
+
+function clamp(val, min, max)
+    if val < min then
+        return min
+    elseif val > max then
+        return max
+    else
+        return val
+    end
+end
+
+function interpolate(pct, min, max)
+    if pct <= 0 then
+        return min
+    elseif pct >= 1 then
+        return max
+    else
+        return pct * (max - min) + min
+    end
+end
+
+function ass_color(r, g, b)
+    r = _floor(clamp(r, 0, 255) + 0.5)
+    g = _floor(clamp(g, 0, 255) + 0.5)
+    b = _floor(clamp(b, 0, 255) + 0.5)
+    return _format("&H%02X%02X%02X&", b, g, r)
+end
+
+function ass_alpha(a)
+    a = _floor(clamp(a, 0, 255) + 0.5)
+    return _format("&H%02X&", a)
+end
+
+local function _parse_color(c)
+    if type(c) ~= "string" then
+        return 0, 0, 0
+    end
+    local _, b, g, r = _match(c, "&[Hh](%x%x)(%x%x)(%x%x)(%x%x)&?")
+    if r then
+        return _tonumber(r, 16), _tonumber(g, 16), _tonumber(b, 16)
+    end
+    local b6, g6, r6 = _match(c, "&[Hh](%x%x)(%x%x)(%x%x)&?")
+    if r6 then
+        return _tonumber(r6, 16), _tonumber(g6, 16), _tonumber(b6, 16)
+    end
+    return 0, 0, 0
+end
+
+local function _parse_alpha(a)
+    if type(a) ~= "string" then
+        return 0
+    end
+    local aa = _match(a, "&[Hh](%x%x)%x%x%x%x%x%x&?")
+    if aa then
+        return _tonumber(aa, 16)
+    end
+    aa = _match(a, "&[Hh](%x%x)&?")
+    if aa then
+        return _tonumber(aa, 16)
+    end
+    return 0
+end
+
+function interpolate_color(pct, color1, color2)
+    local r1, g1, b1 = _parse_color(color1)
+    local r2, g2, b2 = _parse_color(color2)
+    return ass_color(
+        interpolate(pct, r1, r2),
+        interpolate(pct, g1, g2),
+        interpolate(pct, b1, b2)
+    )
+end
+
+function interpolate_alpha(pct, alpha1, alpha2)
+    local a1 = _parse_alpha(alpha1)
+    local a2 = _parse_alpha(alpha2)
+    return ass_alpha(interpolate(pct, a1, a2))
+end
+"#;
+
 #[derive(Clone)]
 pub(crate) struct LuaEnvTables {
     pub(crate) line: Table,
@@ -49,12 +162,12 @@ pub(crate) fn create_sandbox(config: &EngineConfig) -> Result<Lua, KaraError> {
         "loadstring",
         "collectgarbage",
     ] {
-        let _ = globals.set(forbidden, Value::Nil);
+        let _ = globals.raw_set(forbidden, Value::Nil);
     }
     #[cfg(feature = "luajit")]
-    let _ = globals.set("jit", Value::Nil);
+    let _ = globals.raw_set("jit", Value::Nil);
 
-    if let Ok(pkg) = globals.get::<Table>("package") {
+    if let Ok(pkg) = globals.raw_get::<Table>("package") {
         for field in [
             "loadlib",
             "loaders",
@@ -63,7 +176,7 @@ pub(crate) fn create_sandbox(config: &EngineConfig) -> Result<Lua, KaraError> {
             "path",
             "cpath",
         ] {
-            let _ = pkg.set(field, Value::Nil);
+            let _ = pkg.raw_set(field, Value::Nil);
         }
     }
 
@@ -96,37 +209,37 @@ pub(crate) fn install_tenv_helpers(
     ctl_state: &Rc<RefCell<LineControl>>,
 ) -> Result<LuaEnvTables, KaraError> {
     let globals = lua.globals();
-    let _ = globals.set("tenv", globals.clone());
+    let _ = globals.raw_set("tenv", globals.clone());
 
     let meta_tbl = lua
-        .create_table()
+        .create_table_with_capacity(0, 3)
         .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let _ = meta_tbl.set("res_x", meta.res_x);
-    let _ = meta_tbl.set("res_y", meta.res_y);
-    let _ = meta_tbl.set("video_x_correct_factor", meta.video_x_correct_factor);
-    let _ = globals.set("meta", meta_tbl);
+    let _ = meta_tbl.raw_set("res_x", meta.res_x);
+    let _ = meta_tbl.raw_set("res_y", meta.res_y);
+    let _ = meta_tbl.raw_set("video_x_correct_factor", meta.video_x_correct_factor);
+    let _ = globals.raw_set("meta", meta_tbl);
 
     let fxgroup_tbl = lua
         .create_table()
         .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let _ = globals.set("fxgroup", fxgroup_tbl);
+    let _ = globals.raw_set("fxgroup", fxgroup_tbl);
 
     let line_tbl = lua
-        .create_table()
+        .create_table_with_capacity(0, 24)
         .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
     let orgline_tbl = lua
-        .create_table()
+        .create_table_with_capacity(0, 24)
         .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
     let syl_tbl = lua
-        .create_table()
+        .create_table_with_capacity(0, 20)
         .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
     let basesyl_tbl = lua
-        .create_table()
+        .create_table_with_capacity(0, 20)
         .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let _ = globals.set("line", line_tbl.clone());
-    let _ = globals.set("orgline", orgline_tbl.clone());
-    let _ = globals.set("syl", syl_tbl.clone());
-    let _ = globals.set("basesyl", basesyl_tbl.clone());
+    let _ = globals.raw_set("line", line_tbl.clone());
+    let _ = globals.raw_set("orgline", orgline_tbl.clone());
+    let _ = globals.raw_set("syl", syl_tbl.clone());
+    let _ = globals.raw_set("basesyl", basesyl_tbl.clone());
 
     // `retime(mode, start_adj, end_adj)`
     let ctl_retime = Rc::clone(ctl_state);
@@ -137,17 +250,17 @@ pub(crate) fn install_tenv_helpers(
                 let mut ctl = ctl_retime.borrow_mut();
                 if let Some(m) = RetimeMode::from_str(&mode) {
                     apply_retime_ctl(&mut ctl, m, s_adj.unwrap_or(0.0), e_adj.unwrap_or(0.0));
-                    let _ = line_for_retime.set("start_time", ctl.start_ms);
-                    let _ = line_for_retime.set("end_time", ctl.end_ms);
-                    let _ =
-                        line_for_retime.set("duration", ctl.end_ms.saturating_sub(ctl.start_ms));
+                    let _ = line_for_retime.raw_set("start_time", ctl.start_ms);
+                    let _ = line_for_retime.raw_set("end_time", ctl.end_ms);
+                    let _ = line_for_retime
+                        .raw_set("duration", ctl.end_ms.saturating_sub(ctl.start_ms));
                     ctl.line_tbl_dirty_from_ctl = true;
                 }
                 Ok("")
             },
         )
         .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let _ = globals.set("retime", retime_fn);
+    let _ = globals.raw_set("retime", retime_fn);
 
     // `relayer(layer)`
     let ctl_relayer = Rc::clone(ctl_state);
@@ -157,25 +270,25 @@ pub(crate) fn install_tenv_helpers(
             let mut ctl = ctl_relayer.borrow_mut();
             ctl.layer = layer;
             ctl.line_tbl_dirty_from_ctl = true;
-            let _ = line_for_relayer.set("layer", layer);
+            let _ = line_for_relayer.raw_set("layer", layer);
             Ok("")
         })
         .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let _ = globals.set("relayer", relayer_fn);
+    let _ = globals.raw_set("relayer", relayer_fn);
 
     // `restyle(style)`
     let ctl_restyle = Rc::clone(ctl_state);
     let line_for_restyle = line_tbl.clone();
     let restyle_fn = lua
         .create_function(move |_, style: String| {
-            let _ = line_for_restyle.set("style", style.as_str());
+            let _ = line_for_restyle.raw_set("style", style.as_str());
             let mut ctl = ctl_restyle.borrow_mut();
             ctl.style = style;
             ctl.line_tbl_dirty_from_ctl = true;
             Ok("")
         })
         .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let _ = globals.set("restyle", restyle_fn);
+    let _ = globals.raw_set("restyle", restyle_fn);
 
     // `maxloop(n)` (supports `0` to skip emission, and updates `maxj` immediately)
     let ctl_maxloop = Rc::clone(ctl_state);
@@ -184,11 +297,11 @@ pub(crate) fn install_tenv_helpers(
             let mut ctl = ctl_maxloop.borrow_mut();
             ctl.max_loops = n;
             ctl.loop_globals_dirty = true;
-            let _ = lua.globals().set("maxj", n);
+            let _ = lua.globals().raw_set("maxj", n);
             Ok("")
         })
         .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let _ = globals.set("maxloop", maxloop_fn);
+    let _ = globals.raw_set("maxloop", maxloop_fn);
 
     // `loopctl(new_j, new_maxj)`
     let ctl_loopctl = Rc::clone(ctl_state);
@@ -199,17 +312,22 @@ pub(crate) fn install_tenv_helpers(
             ctl.max_loops = new_maxj;
             ctl.loop_globals_dirty = true;
             let g = lua.globals();
-            let _ = g.set("j", new_j);
-            let _ = g.set("maxj", new_maxj);
+            let _ = g.raw_set("j", new_j);
+            let _ = g.raw_set("maxj", new_maxj);
             Ok("")
         })
         .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let _ = globals.set("loopctl", loopctl_fn);
+    let _ = globals.raw_set("loopctl", loopctl_fn);
+
+    // Install Aegisub 3.5.1 `kara-templater.lua` / `utils.lua` helpers in one pure-Lua chunk.
+    lua.load(AEGISUB_HELPERS_LUA)
+        .exec()
+        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
 
     // Install LuaJIT-compatible `bit` library when running under vendored PUC Lua 5.1.
-    if globals.get::<Table>("bit").is_err() {
+    if globals.raw_get::<Table>("bit").is_err() {
         let bit_tbl = lua
-            .create_table()
+            .create_table_with_capacity(0, 12)
             .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
         let tobit = lua
             .create_function(|_, x: f64| Ok(lua_f64_to_i32(x)))
@@ -296,19 +414,19 @@ pub(crate) fn install_tenv_helpers(
                 Ok(full[8 - digits..].to_owned())
             })
             .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-        let _ = bit_tbl.set("tobit", tobit);
-        let _ = bit_tbl.set("bnot", bnot);
-        let _ = bit_tbl.set("band", band);
-        let _ = bit_tbl.set("bor", bor);
-        let _ = bit_tbl.set("bxor", bxor);
-        let _ = bit_tbl.set("lshift", lshift);
-        let _ = bit_tbl.set("rshift", rshift);
-        let _ = bit_tbl.set("arshift", arshift);
-        let _ = bit_tbl.set("rol", rol);
-        let _ = bit_tbl.set("ror", ror);
-        let _ = bit_tbl.set("bswap", bswap);
-        let _ = bit_tbl.set("tohex", tohex);
-        let _ = globals.set("bit", bit_tbl);
+        let _ = bit_tbl.raw_set("tobit", tobit);
+        let _ = bit_tbl.raw_set("bnot", bnot);
+        let _ = bit_tbl.raw_set("band", band);
+        let _ = bit_tbl.raw_set("bor", bor);
+        let _ = bit_tbl.raw_set("bxor", bxor);
+        let _ = bit_tbl.raw_set("lshift", lshift);
+        let _ = bit_tbl.raw_set("rshift", rshift);
+        let _ = bit_tbl.raw_set("arshift", arshift);
+        let _ = bit_tbl.raw_set("rol", rol);
+        let _ = bit_tbl.raw_set("ror", ror);
+        let _ = bit_tbl.raw_set("bswap", bswap);
+        let _ = bit_tbl.raw_set("tohex", tohex);
+        let _ = globals.raw_set("bit", bit_tbl);
     }
 
     Ok(LuaEnvTables {
@@ -325,29 +443,29 @@ fn populate_line_table(
     orig_ev: &AssEvent,
     karaskel_out: &KaraskelOutput,
 ) {
-    let _ = tbl.set("i", line.line_index + 1);
-    let _ = tbl.set("start_time", line.start_ms);
-    let _ = tbl.set("end_time", line.end_ms);
-    let _ = tbl.set("duration", line.duration_ms);
-    let _ = tbl.set("left", line.left);
-    let _ = tbl.set("center", line.center);
-    let _ = tbl.set("right", line.right);
-    let _ = tbl.set("top", line.top);
-    let _ = tbl.set("middle", line.middle);
-    let _ = tbl.set("bottom", line.bottom);
-    let _ = tbl.set("width", line.width);
-    let _ = tbl.set("height", line.height);
-    let _ = tbl.set("x", line.x);
-    let _ = tbl.set("y", line.y);
-    let _ = tbl.set("style", orig_ev.style());
-    let _ = tbl.set("actor", orig_ev.name());
-    let _ = tbl.set("effect", orig_ev.effect());
-    let _ = tbl.set("margin_l", orig_ev.margin_l());
-    let _ = tbl.set("margin_r", orig_ev.margin_r());
-    let _ = tbl.set("margin_v", orig_ev.margin_v());
-    let _ = tbl.set("text", orig_ev.text());
-    let _ = tbl.set("text_stripped", karaskel_out.line_text(line));
-    let _ = tbl.set("layer", orig_ev.layer());
+    let _ = tbl.raw_set("i", line.line_index + 1);
+    let _ = tbl.raw_set("start_time", line.start_ms);
+    let _ = tbl.raw_set("end_time", line.end_ms);
+    let _ = tbl.raw_set("duration", line.duration_ms);
+    let _ = tbl.raw_set("left", line.left);
+    let _ = tbl.raw_set("center", line.center);
+    let _ = tbl.raw_set("right", line.right);
+    let _ = tbl.raw_set("top", line.top);
+    let _ = tbl.raw_set("middle", line.middle);
+    let _ = tbl.raw_set("bottom", line.bottom);
+    let _ = tbl.raw_set("width", line.width);
+    let _ = tbl.raw_set("height", line.height);
+    let _ = tbl.raw_set("x", line.x);
+    let _ = tbl.raw_set("y", line.y);
+    let _ = tbl.raw_set("style", orig_ev.style());
+    let _ = tbl.raw_set("actor", orig_ev.name());
+    let _ = tbl.raw_set("effect", orig_ev.effect());
+    let _ = tbl.raw_set("margin_l", orig_ev.margin_l());
+    let _ = tbl.raw_set("margin_r", orig_ev.margin_r());
+    let _ = tbl.raw_set("margin_v", orig_ev.margin_v());
+    let _ = tbl.raw_set("text", orig_ev.text());
+    let _ = tbl.raw_set("text_stripped", karaskel_out.line_text(line));
+    let _ = tbl.raw_set("layer", orig_ev.layer());
 }
 
 pub(crate) fn set_line_globals(
@@ -371,26 +489,26 @@ fn populate_syl_table(
     let prespace = karaskel_out.syllable_prespace(syl);
     let postspace = karaskel_out.syllable_postspace(syl);
     let text_spacestripped = karaskel_out.syllable_text_spacestripped(syl);
-    let _ = tbl.set("i", syl.i);
-    let _ = tbl.set("start_time", syl.start_time);
-    let _ = tbl.set("end_time", syl.end_time);
-    let _ = tbl.set("duration", syl.duration);
-    let _ = tbl.set("mid_time", syl.mid_time);
-    let _ = tbl.set("kdur", syl.kdur);
-    let _ = tbl.set("tag", syl.tag);
-    let _ = tbl.set("inline_fx", syl_fx);
-    let _ = tbl.set("left", syl.left);
-    let _ = tbl.set("center", syl.center);
-    let _ = tbl.set("right", syl.right);
-    let _ = tbl.set("width", syl.width);
-    let _ = tbl.set("height", syl.height);
-    let _ = tbl.set("x", line.left + syl.center);
-    let _ = tbl.set("y", line.middle);
-    let _ = tbl.set("text", syl_text);
-    let _ = tbl.set("text_stripped", syl_text);
-    let _ = tbl.set("prespace", prespace);
-    let _ = tbl.set("postspace", postspace);
-    let _ = tbl.set("text_spacestripped", text_spacestripped);
+    let _ = tbl.raw_set("i", syl.i);
+    let _ = tbl.raw_set("start_time", syl.start_time);
+    let _ = tbl.raw_set("end_time", syl.end_time);
+    let _ = tbl.raw_set("duration", syl.duration);
+    let _ = tbl.raw_set("mid_time", syl.mid_time);
+    let _ = tbl.raw_set("kdur", syl.kdur);
+    let _ = tbl.raw_set("tag", syl.tag);
+    let _ = tbl.raw_set("inline_fx", syl_fx);
+    let _ = tbl.raw_set("left", syl.left);
+    let _ = tbl.raw_set("center", syl.center);
+    let _ = tbl.raw_set("right", syl.right);
+    let _ = tbl.raw_set("width", syl.width);
+    let _ = tbl.raw_set("height", syl.height);
+    let _ = tbl.raw_set("x", line.left + syl.center);
+    let _ = tbl.raw_set("y", line.middle);
+    let _ = tbl.raw_set("text", syl_text);
+    let _ = tbl.raw_set("text_stripped", syl_text);
+    let _ = tbl.raw_set("prespace", prespace);
+    let _ = tbl.raw_set("postspace", postspace);
+    let _ = tbl.raw_set("text_spacestripped", text_spacestripped);
 }
 
 pub(crate) fn set_syl_globals(
@@ -412,24 +530,24 @@ fn populate_furi_table(
     furi: &FuriganaEntry,
     furi_text: &str,
 ) {
-    let _ = tbl.set("i", syl_i);
-    let _ = tbl.set("start_time", furi.start_time);
-    let _ = tbl.set("end_time", furi.end_time);
-    let _ = tbl.set("duration", furi.duration);
-    let _ = tbl.set("mid_time", furi.start_time + furi.duration / 2);
-    let _ = tbl.set("kdur", furi.duration / 10);
-    let _ = tbl.set("left", furi.left);
-    let _ = tbl.set("center", furi.center);
-    let _ = tbl.set("right", furi.right);
-    let _ = tbl.set("top", furi.top);
-    let _ = tbl.set("middle", furi.middle);
-    let _ = tbl.set("bottom", furi.bottom);
-    let _ = tbl.set("width", furi.width);
-    let _ = tbl.set("height", furi.height);
-    let _ = tbl.set("x", line.left + furi.center);
-    let _ = tbl.set("y", furi.middle);
-    let _ = tbl.set("text", furi_text);
-    let _ = tbl.set("text_stripped", furi_text);
+    let _ = tbl.raw_set("i", syl_i);
+    let _ = tbl.raw_set("start_time", furi.start_time);
+    let _ = tbl.raw_set("end_time", furi.end_time);
+    let _ = tbl.raw_set("duration", furi.duration);
+    let _ = tbl.raw_set("mid_time", furi.start_time + furi.duration / 2);
+    let _ = tbl.raw_set("kdur", furi.duration / 10);
+    let _ = tbl.raw_set("left", furi.left);
+    let _ = tbl.raw_set("center", furi.center);
+    let _ = tbl.raw_set("right", furi.right);
+    let _ = tbl.raw_set("top", furi.top);
+    let _ = tbl.raw_set("middle", furi.middle);
+    let _ = tbl.raw_set("bottom", furi.bottom);
+    let _ = tbl.raw_set("width", furi.width);
+    let _ = tbl.raw_set("height", furi.height);
+    let _ = tbl.raw_set("x", line.left + furi.center);
+    let _ = tbl.raw_set("y", furi.middle);
+    let _ = tbl.raw_set("text", furi_text);
+    let _ = tbl.raw_set("text_stripped", furi_text);
 }
 
 pub(crate) fn set_furi_globals(

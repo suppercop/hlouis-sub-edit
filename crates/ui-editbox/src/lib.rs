@@ -15,6 +15,8 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod a11y;
+
 use ass_core::{AssEvent, AssTime, EditCommand, EventKind, ScriptFile};
 use document::{CommitType, DocumentController};
 use edit_box_ops::{
@@ -1117,8 +1119,12 @@ fn paint_ab_colour_button(
     generation: u64,
     pal: &Palette,
     tooltip: &str,
+    a11y_enabled: bool,
 ) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::click());
+    if a11y_enabled {
+        a11y::emit_button(ui.ctx(), resp.id, tooltip, rect);
+    }
     let is_light = is_light_palette(pal);
     let bg = if resp.hovered() {
         if is_light {
@@ -1175,8 +1181,11 @@ fn paint_ab_colour_button(
 }
 
 /// Paints a vector green checkmark commit button (avoids Unicode `"✓"` glyph lookup).
-fn paint_commit_check_button(ui: &mut Ui, pal: &Palette) -> bool {
+fn paint_commit_check_button(ui: &mut Ui, pal: &Palette, a11y_enabled: bool) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::click());
+    if a11y_enabled {
+        a11y::emit_button(ui.ctx(), resp.id, "Commit changes", rect);
+    }
     let p = ui.painter();
     let bg = if resp.hovered() {
         rgba(pal.hover)
@@ -1210,23 +1219,30 @@ fn paint_commit_check_button(ui: &mut Ui, pal: &Palette) -> bool {
 }
 
 /// Paints a spin box with compact up/down arrows (no text prefix, matching Aegisub Layer).
-fn layer_spin_box(ui: &mut Ui, value: &mut i32, pal: &Palette) -> bool {
+fn layer_spin_box(ui: &mut Ui, value: &mut i32, pal: &Palette, a11y_enabled: bool) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 1.0;
-        changed |= ui
+        let drag_resp = ui
             .add(
                 egui::DragValue::new(value)
                     .speed(1)
                     .range(0..=9999)
                     .fixed_decimals(0),
             )
-            .on_hover_text("Layer")
-            .changed();
+            .on_hover_text("Layer");
+        if a11y_enabled {
+            a11y::set_label(ui.ctx(), drag_resp.id, "Layer");
+        }
+        changed |= drag_resp.changed();
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let (up_r, up_resp) = ui.allocate_exact_size(Vec2::new(11.0, 11.0), Sense::click());
             let (dn_r, dn_resp) = ui.allocate_exact_size(Vec2::new(11.0, 11.0), Sense::click());
+            if a11y_enabled {
+                a11y::emit_button(ui.ctx(), up_resp.id, "Increment Layer", up_r);
+                a11y::emit_button(ui.ctx(), dn_resp.id, "Decrement Layer", dn_r);
+            }
             let p = ui.painter();
             let fg = rgba(pal.text_primary);
             let bd = Stroke::new(0.8, rgba(pal.border));
@@ -1296,6 +1312,7 @@ fn layer_spin_box(ui: &mut Ui, value: &mut i32, pal: &Palette) -> bool {
 
 /// Renders an editable combo (`TextEdit` + compact dropdown arrow whose suggestions are computed
 /// lazily ONLY when the popup is open, avoiding 200k-line script scans per frame).
+#[allow(clippy::too_many_arguments)]
 fn editable_combo(
     ui: &mut Ui,
     id_salt: &str,
@@ -1304,6 +1321,7 @@ fn editable_combo(
     width: f32,
     script: &ScriptFile,
     suggest_fn: fn(&ScriptFile, &str, usize) -> Vec<String>,
+    a11y_enabled: bool,
 ) -> bool {
     let mut changed = false;
     ui.horizontal(|ui| {
@@ -1314,6 +1332,9 @@ fn editable_combo(
                 .hint_text(hint)
                 .id_salt(id_salt),
         );
+        if a11y_enabled {
+            a11y::set_label_and_value(ui.ctx(), resp.id, hint, buf.as_str());
+        }
         if resp.changed() {
             changed = true;
         }
@@ -1418,6 +1439,7 @@ pub fn show_edit_box(
     let Some(ev_ref) = state.cached_event.as_ref() else {
         return false;
     };
+    let a11y_enabled = ui.ctx().has_accesskit_node(egui::accesskit_root_id());
     let mut is_comment = ev_ref.kind() == EventKind::Comment;
     let mut layer = ev_ref.layer();
     let mut ml = ev_ref.margin_l();
@@ -1478,7 +1500,7 @@ pub fn show_edit_box(
 
             let style_w = (ui.available_width() * 0.24).clamp(100.0, 160.0);
             let mut style_changed = false;
-            egui::ComboBox::from_id_salt("edit_style_combo")
+            let style_combo_resp = egui::ComboBox::from_id_salt("edit_style_combo")
                 .width(style_w)
                 .selected_text(&state.style_buf)
                 .show_ui(ui, |ui| {
@@ -1504,7 +1526,16 @@ pub fn show_edit_box(
                         state.style_buf.push_str("Default");
                         style_changed = true;
                     }
-                });
+                })
+                .response;
+            if a11y_enabled {
+                a11y::set_label_and_value(
+                    ui.ctx(),
+                    style_combo_resp.id,
+                    catalog.get("grid-col-style").unwrap_or("Style"),
+                    &state.style_buf,
+                );
+            }
             if style_changed {
                 let new_style = state.style_buf.clone();
                 commit_field_for_selection(doc, line_idx, "change style", |ev| {
@@ -1537,6 +1568,7 @@ pub fn show_edit_box(
                 actor_w,
                 doc.script(),
                 autocomplete_actors,
+                a11y_enabled,
             ) {
                 let new_actor = state.actor_buf.clone();
                 commit_field_for_selection(doc, line_idx, "change actor", |ev| {
@@ -1553,6 +1585,7 @@ pub fn show_edit_box(
                 effect_w,
                 doc.script(),
                 autocomplete_effects,
+                a11y_enabled,
             ) {
                 let new_effect = state.effect_buf.clone();
                 commit_field_for_selection(doc, line_idx, "change effect", |ev| {
@@ -1569,6 +1602,15 @@ pub fn show_edit_box(
             }
             let (box_rect, box_resp) =
                 ui.allocate_exact_size(Vec2::new(len_box_w, 22.0), egui::Sense::hover());
+            if a11y_enabled {
+                a11y::emit_readout(
+                    ui.ctx(),
+                    box_resp.id,
+                    "Maximum line length",
+                    &state.max_len_buf,
+                    box_rect,
+                );
+            }
             let bp = ui.painter();
             bp.rect_filled(box_rect, 2.0, rgba(palette.panel_bg));
             bp.rect_stroke(
@@ -1616,13 +1658,14 @@ pub fn show_edit_box(
         |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             ui.spacing_mut().interact_size.y = 22.0;
-            if layer_spin_box(ui, &mut layer, palette) {
+            if layer_spin_box(ui, &mut layer, palette, a11y_enabled) {
                 commit_field_for_selection(doc, line_idx, "change layer", |ev| {
                     ev.set_layer(layer);
                 });
                 changed = true;
             }
             let enter_pressed = ui.input(|i| i.key_pressed(Key::Enter));
+            let start_lbl = catalog.get("grid-col-start").unwrap_or("Start");
             let start_resp = show_overwrite_time_edit(
                 ui,
                 &mut state.start_buf,
@@ -1630,7 +1673,10 @@ pub fn show_edit_box(
                 ("edit_start", line_idx),
                 !state.frame_mode,
             )
-            .on_hover_text(catalog.get("grid-col-start").unwrap_or("Start"));
+            .on_hover_text(start_lbl);
+            if a11y_enabled {
+                a11y::set_label_and_value(ui.ctx(), start_resp.id, start_lbl, &state.start_buf);
+            }
             if (start_resp.lost_focus() || (start_resp.has_focus() && enter_pressed))
                 && let Some(ev_snap) = state.cached_event.clone()
                 && commit_time_field(
@@ -1644,6 +1690,7 @@ pub fn show_edit_box(
             {
                 changed = true;
             }
+            let end_lbl = catalog.get("grid-col-end").unwrap_or("End");
             let end_resp = show_overwrite_time_edit(
                 ui,
                 &mut state.end_buf,
@@ -1651,7 +1698,10 @@ pub fn show_edit_box(
                 ("edit_end", line_idx),
                 !state.frame_mode,
             )
-            .on_hover_text(catalog.get("grid-col-end").unwrap_or("End"));
+            .on_hover_text(end_lbl);
+            if a11y_enabled {
+                a11y::set_label_and_value(ui.ctx(), end_resp.id, end_lbl, &state.end_buf);
+            }
             if (end_resp.lost_focus() || (end_resp.has_focus() && enter_pressed))
                 && let Some(ev_snap) = state.cached_event.clone()
                 && commit_time_field(
@@ -1673,6 +1723,9 @@ pub fn show_edit_box(
                 !state.frame_mode,
             )
             .on_hover_text("Duration");
+            if a11y_enabled {
+                a11y::set_label_and_value(ui.ctx(), dur_resp.id, "Duration", &state.dur_buf);
+            }
             if (dur_resp.lost_focus() || (dur_resp.has_focus() && enter_pressed))
                 && let Some(ev_snap) = state.cached_event.clone()
                 && commit_time_field(
@@ -1688,18 +1741,23 @@ pub fn show_edit_box(
             }
 
             // Plain margin number boxes (no "L:", "R:", "V:" prefixes).
-            let left_changed = ui
+            let left_resp = ui
                 .add(egui::DragValue::new(&mut ml).range(0..=9999))
-                .on_hover_text("Left margin")
-                .changed();
-            let right_changed = ui
+                .on_hover_text("Left margin");
+            let right_resp = ui
                 .add(egui::DragValue::new(&mut mr).range(0..=9999))
-                .on_hover_text("Right margin")
-                .changed();
-            let vert_changed = ui
+                .on_hover_text("Right margin");
+            let vert_resp = ui
                 .add(egui::DragValue::new(&mut mv).range(0..=9999))
-                .on_hover_text("Vertical margin")
-                .changed();
+                .on_hover_text("Vertical margin");
+            if a11y_enabled {
+                a11y::set_label(ui.ctx(), left_resp.id, "Left margin");
+                a11y::set_label(ui.ctx(), right_resp.id, "Right margin");
+                a11y::set_label(ui.ctx(), vert_resp.id, "Vertical margin");
+            }
+            let left_changed = left_resp.changed();
+            let right_changed = right_resp.changed();
+            let vert_changed = vert_resp.changed();
             if left_changed || right_changed || vert_changed {
                 commit_field_for_selection(doc, line_idx, "change margins", |ev| {
                     if left_changed {
@@ -1745,6 +1803,8 @@ pub fn show_edit_box(
                 eff_flags[0],
                 palette,
                 "Bold (\\b1)",
+                "Bold",
+                a11y_enabled,
             ) {
                 let styles: Vec<_> = doc.script().styles().cloned().collect();
                 let res = toggle_bold(&state.text_buf, sel, &state.style_buf, &styles);
@@ -1758,6 +1818,8 @@ pub fn show_edit_box(
                 eff_flags[1],
                 palette,
                 "Italic (\\i1)",
+                "Italic",
+                a11y_enabled,
             ) {
                 let styles: Vec<_> = doc.script().styles().cloned().collect();
                 let res = toggle_italic(&state.text_buf, sel, &state.style_buf, &styles);
@@ -1771,6 +1833,8 @@ pub fn show_edit_box(
                 eff_flags[2],
                 palette,
                 "Underline (\\u1)",
+                "Underline",
+                a11y_enabled,
             ) {
                 let styles: Vec<_> = doc.script().styles().cloned().collect();
                 let res = toggle_underline(&state.text_buf, sel, &state.style_buf, &styles);
@@ -1785,6 +1849,8 @@ pub fn show_edit_box(
                 eff_flags[3],
                 palette,
                 "Strikeout (\\s1)",
+                "Strikeout",
+                a11y_enabled,
             ) {
                 let styles: Vec<_> = doc.script().styles().cloned().collect();
                 let res = toggle_strikeout(&state.text_buf, sel, &state.style_buf, &styles);
@@ -1793,14 +1859,16 @@ pub fn show_edit_box(
                 state.request_focus = true;
                 changed = true;
             }
-            if ui
+            let fn_resp = ui
                 .add_sized(
                     Vec2::new(24.0, 22.0),
                     egui::Button::new(RichText::new("fn").italics()),
                 )
-                .on_hover_text("Insert font override (\\fn)")
-                .clicked()
-            {
+                .on_hover_text("Insert font override (\\fn)");
+            if a11y_enabled {
+                a11y::set_label(ui.ctx(), fn_resp.id, "Font");
+            }
+            if fn_resp.clicked() {
                 let res = set_font_name(&state.text_buf, sel, "Arial");
                 pending_cursor_sync = Some(apply_edit_result(state, doc, line_idx, "font", res));
                 state.request_focus = true;
@@ -1822,6 +1890,7 @@ pub fn show_edit_box(
                     generation,
                     palette,
                     tip,
+                    a11y_enabled,
                 ) {
                     let sw = state.colour_swatches[idx];
                     if let Ok(res) = set_color(&state.text_buf, sel, chan, sw.r(), sw.g(), sw.b()) {
@@ -1834,7 +1903,7 @@ pub fn show_edit_box(
             }
 
             ui.add_space(4.0);
-            if paint_commit_check_button(ui, palette) {
+            if paint_commit_check_button(ui, palette, a11y_enabled) {
                 let _ = doc.flush_amend();
                 changed = true;
             }
@@ -1988,6 +2057,15 @@ pub fn show_edit_box(
     state.galley_cache = galley_cache;
     state.tokenizer = tokenizer;
     state.tokenizer_sig = tokenizer_sig;
+
+    if a11y_enabled {
+        a11y::set_label_and_value(
+            ui.ctx(),
+            output.response.id,
+            "Subtitle Text",
+            &state.text_buf,
+        );
+    }
 
     if state.request_focus {
         output.response.request_focus();
@@ -2376,12 +2454,15 @@ pub fn effective_biu_flags_at(
     flags
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tag_toggle_button(
     ui: &mut Ui,
     label: RichText,
     active: bool,
     pal: &Palette,
     tooltip: &str,
+    a11y_label: &str,
+    a11y_enabled: bool,
 ) -> bool {
     let mut btn = egui::Button::new(label);
     if active {
@@ -2394,9 +2475,13 @@ fn tag_toggle_button(
             .fill(fill)
             .stroke(Stroke::new(1.2, rgba(pal.focus_ring)));
     }
-    ui.add_sized(Vec2::new(24.0, 22.0), btn)
-        .on_hover_text(tooltip)
-        .clicked()
+    let resp = ui
+        .add_sized(Vec2::new(24.0, 22.0), btn)
+        .on_hover_text(tooltip);
+    if a11y_enabled {
+        a11y::set_label(ui.ctx(), resp.id, a11y_label);
+    }
+    resp.clicked()
 }
 
 #[cfg(test)]

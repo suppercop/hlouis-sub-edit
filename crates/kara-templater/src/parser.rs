@@ -296,6 +296,14 @@ fn try_parse_fast_loop_var(raw: &str) -> Option<InlineVar> {
     }
 }
 
+fn push_literal_segment(segs: &mut Vec<TemplateSegment>, s: &str) {
+    if let Some(TemplateSegment::Literal(prev)) = segs.last_mut() {
+        prev.push_str(s);
+    } else {
+        segs.push(TemplateSegment::Literal(s.to_owned()));
+    }
+}
+
 fn parse_template_segments<const FAST: bool>(
     text: &str,
     line_index: usize,
@@ -310,11 +318,11 @@ fn parse_template_segments<const FAST: bool>(
         if bytes[i] == b'!' {
             if let Some(rel_end) = find_closing_bang(&text[i + 1..]) {
                 if i > lit_start {
-                    segs.push(TemplateSegment::Literal(text[lit_start..i].to_owned()));
+                    push_literal_segment(&mut segs, &text[lit_start..i]);
                 }
                 let raw = text[i + 1..i + 1 + rel_end].to_owned();
                 if FAST && let Some(v) = try_parse_const_int_expr(&raw) {
-                    segs.push(TemplateSegment::Literal(v.to_string()));
+                    push_literal_segment(&mut segs, &v.to_string());
                     i = i + 2 + rel_end;
                     lit_start = i;
                     continue;
@@ -348,7 +356,7 @@ fn parse_template_segments<const FAST: bool>(
             }
             if end > i + 1 {
                 if i > lit_start {
-                    segs.push(TemplateSegment::Literal(text[lit_start..i].to_owned()));
+                    push_literal_segment(&mut segs, &text[lit_start..i]);
                 }
                 let name = &text[i + 1..end];
                 if let Some(var) = InlineVar::from_str_ci(name) {
@@ -365,7 +373,7 @@ fn parse_template_segments<const FAST: bool>(
     }
 
     if lit_start < bytes.len() {
-        segs.push(TemplateSegment::Literal(text[lit_start..].to_owned()));
+        push_literal_segment(&mut segs, &text[lit_start..]);
     }
     segs
 }

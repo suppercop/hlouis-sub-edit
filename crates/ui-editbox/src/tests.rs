@@ -790,3 +790,93 @@ fn effective_biu_flags_does_not_panic_on_non_ascii_tag_start() {
         );
     }
 }
+
+#[test]
+fn accesskit_tree_exposes_editbox_text_and_controls() {
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    for i in 0..200u32 {
+        let mut ev = AssEvent::dialogue(
+            AssTime::from_cs(i * 100),
+            AssTime::from_cs(i * 100 + 250),
+            format!(r"{{\i1}}Editable subtitle line #{i}"),
+        );
+        ev.set_name(format!("Actor{i}"));
+        ev.set_effect("fx".to_owned());
+        sec.insert_event(i as usize, ev);
+    }
+    let mut doc = DocumentController::new(script);
+    doc.set_selection(Some(5), &[5]);
+    let mut state = EditBoxState::default();
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    ctx.enable_accesskit();
+
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(1024.0, 260.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let _ = show_edit_box(ui, &mut doc, &mut state, None, &pal, &cat);
+            });
+        },
+    );
+    out.textures_delta.clear();
+
+    let update = out
+        .platform_output
+        .accesskit_update
+        .expect("AccessKit tree update must be emitted when enabled");
+
+    let text_node = update
+        .nodes
+        .iter()
+        .find(|(_, n)| {
+            n.role() == egui::accesskit::Role::MultilineTextInput
+                && n.label() == Some("Subtitle Text")
+        })
+        .map(|(_, n)| n)
+        .expect("expected MultilineTextInput labelled 'Subtitle Text'");
+    assert_eq!(
+        text_node.value(),
+        Some(r"{\i1}Editable subtitle line #5"),
+        "Subtitle Text node must expose current editable value"
+    );
+
+    let labels: Vec<&str> = update.nodes.iter().filter_map(|(_, n)| n.label()).collect();
+    for expected in [
+        "Start",
+        "End",
+        "Duration",
+        "Style",
+        "Actor",
+        "Effect",
+        "Layer",
+        "Left margin",
+        "Right margin",
+        "Vertical margin",
+        "Bold",
+        "Italic",
+        "Underline",
+        "Strikeout",
+        "Font",
+        "Primary colour (\\1c)",
+        "Secondary colour (\\2c)",
+        "Outline colour (\\3c)",
+        "Shadow colour (\\4c)",
+    ] {
+        assert!(
+            labels.contains(&expected),
+            "missing AccessKit control label {expected:?} in {labels:?}"
+        );
+    }
+}

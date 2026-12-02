@@ -16,8 +16,8 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use egui::{
-    Color32, ColorImage, FontId, Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, TextureHandle,
-    TextureId, TextureOptions, Ui, Vec2,
+    Color32, ColorImage, FontId, Mesh, Pos2, Rect, RichText, Role, Sense, Shape, Stroke,
+    TextureHandle, TextureId, TextureOptions, Ui, Vec2, WidgetInfo,
 };
 use i18n_catalog::Catalog;
 use playback::{Clock, PlaybackController};
@@ -527,6 +527,7 @@ fn visual_atlas_button(
     tooltip: &str,
 ) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+    resp.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), selected, tooltip));
     let p = ui.painter();
     let bg = if selected {
         rgba(pal.selection_bg)
@@ -574,6 +575,7 @@ fn playback_atlas_button(
     tooltip: &str,
 ) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(19.0, 18.0), Sense::click());
+    resp.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), active, tooltip));
     let p = ui.painter();
     if active {
         p.rect_filled(rect, 2.0, rgba(pal.selection_bg));
@@ -832,6 +834,14 @@ pub fn show_video_panel(
             {
                 let active = state.active_tool == ActiveVisualTool::Perspective;
                 let (pr, presp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                presp.widget_info(|| {
+                    WidgetInfo::selected(
+                        Role::Button,
+                        ui.is_enabled(),
+                        active,
+                        r"Perspective quad (\frx/\fry/\frz/\fax/\fscx/\fscy/\org)",
+                    )
+                });
                 let pp = ui.painter();
                 let bg = if active {
                     rgba(palette.selection_bg)
@@ -1007,6 +1017,8 @@ pub fn show_video_panel(
     let seek_w = (ui.available_width() - 4.0).max(80.0);
     let (seek_rect, seek_resp) =
         ui.allocate_exact_size(Vec2::new(seek_w, 16.0), Sense::click_and_drag());
+    seek_resp
+        .widget_info(|| WidgetInfo::slider(ui.is_enabled(), f64::from(frame), "Video seek bar"));
     let sp = ui.painter_at(seek_rect);
     let track_rect = Rect::from_min_max(
         Pos2::new(seek_rect.left() + 2.0, seek_rect.center().y - 3.5),
@@ -1196,6 +1208,8 @@ pub fn show_video_panel(
                 .font(FontId::proportional(11.0))
                 .desired_width(time_w),
         );
+        tf_resp
+            .widget_info(|| WidgetInfo::labeled(Role::TextInput, can_seek, "Video time and frame"));
         let tf_resp = if state.is_approximate() {
             tf_resp.on_hover_text(
                 catalog
@@ -1223,7 +1237,14 @@ pub fn show_video_panel(
                 .font(FontId::proportional(11.0))
                 .desired_width(offset_w),
         )
-        .on_hover_text("Offset from active line start / end");
+        .on_hover_text("Offset from active line start / end")
+        .widget_info(|| {
+            WidgetInfo::labeled(
+                Role::TextInput,
+                false,
+                "Offset from active line start / end",
+            )
+        });
 
         if show_speed {
             let (badge_rect, badge_resp) =

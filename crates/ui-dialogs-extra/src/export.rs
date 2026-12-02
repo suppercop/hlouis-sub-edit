@@ -8,6 +8,7 @@ use ass_core::{
 use egui::{RichText, Ui};
 use frame_tools::{transform_framerate_in_place, transform_text_time_tags};
 use i18n_catalog::Catalog;
+use keyframes::timecodes::CfrFast;
 use keyframes::{TimeType, Timecodes};
 use std::collections::HashSet;
 use std::fs;
@@ -160,6 +161,100 @@ fn map_event_times_exact(
     (new_start, new_end)
 }
 
+#[inline]
+fn parse_u64_ascii(bytes: &[u8]) -> Option<i64> {
+    if bytes.is_empty() || bytes.len() > 15 {
+        return None;
+    }
+    let mut val = 0i64;
+    for &b in bytes {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        val = val * 10 + i64::from(d);
+    }
+    Some(val)
+}
+
+#[inline]
+fn push_nonneg_i64(out: &mut String, v: i64) {
+    if v <= 0 {
+        out.push('0');
+        return;
+    }
+    let mut n = v.unsigned_abs();
+    let mut buf = [0u8; 20];
+    let mut idx = buf.len();
+    while n > 0 {
+        idx -= 1;
+        buf[idx] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    if let Ok(s) = std::str::from_utf8(&buf[idx..]) {
+        out.push_str(s);
+    }
+}
+
+/// Fast path for the common single leading `{\fad(t1,t2)}` override block under CFR->CFR:
+/// avoids `core::fmt`, `StackBuf`, and repeated `fast_cfr()` dispatch while remaining bit-identical
+/// to [`transform_text_time_tags`]. Returns `None` to fall back to the general tag rewriter.
+enum FastFad {
+    Unchanged,
+    Rewritten(String),
+}
+
+#[inline]
+fn try_transform_leading_fad_cfr(
+    text: &str,
+    old_start_ms: i64,
+    old_end_ms: i64,
+    in_fc: CfrFast,
+    out_fc: CfrFast,
+) -> Option<FastFad> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 10 || !bytes.starts_with(b"{\\fad(") {
+        return None;
+    }
+    let mut i = 6usize;
+    let comma_rel = bytes[i..].iter().position(|&b| b == b',')?;
+    let t1 = parse_u64_ascii(&bytes[i..i + comma_rel])?;
+    i += comma_rel + 1;
+    let close_paren_rel = bytes[i..].iter().position(|&b| b == b')')?;
+    let t2 = parse_u64_ascii(&bytes[i..i + close_paren_rel])?;
+    let after_paren = i + close_paren_rel + 1;
+    if bytes.get(after_paren) != Some(&b'}') {
+        return None;
+    }
+    let rest = &bytes[after_paren + 1..];
+    if rest.contains(&b'{') {
+        return None;
+    }
+
+    let new_s = in_fc.convert_time_ms_fast(out_fc, old_start_ms)?;
+    let new_e = in_fc.convert_time_ms_fast(out_fc, old_end_ms)?;
+    let nt1 = in_fc
+        .convert_time_ms_fast(out_fc, old_start_ms.saturating_add(t1))?
+        .saturating_sub(new_s)
+        .max(0);
+    let nt2 = new_e
+        .saturating_sub(in_fc.convert_time_ms_fast(out_fc, old_end_ms.saturating_sub(t2))?)
+        .max(0);
+
+    if nt1 == t1 && nt2 == t2 {
+        return Some(FastFad::Unchanged);
+    }
+
+    let mut buf = String::with_capacity(text.len() + 4);
+    buf.push_str("{\\fad(");
+    push_nonneg_i64(&mut buf, nt1);
+    buf.push(',');
+    push_nonneg_i64(&mut buf, nt2);
+    buf.push_str(")}");
+    buf.push_str(&text[after_paren + 1..]);
+    Some(FastFad::Rewritten(buf))
+}
+
 /// Fused event clone + framerate transform: avoids both `raw_line` cloning and double `text`
 /// allocation when time tags change.
 #[inline]
@@ -169,20 +264,33 @@ fn build_transformed_event(
     new_end: AssTime,
     src: &Timecodes,
     dst: &Timecodes,
+    fast_pair: Option<(CfrFast, CfrFast)>,
 ) -> AssEvent {
     let old_start = ev.start();
     let old_end = ev.end();
     let text = ev.text();
     let new_text = if text.as_bytes().contains(&b'{') {
-        transform_text_time_tags(
-            text,
-            old_start.as_ms().cast_signed(),
-            old_end.as_ms().cast_signed(),
-            new_start.as_ms().cast_signed(),
-            new_end.as_ms().cast_signed(),
-            src,
-            dst,
-        )
+        let old_start_ms = old_start.as_ms().cast_signed();
+        let old_end_ms = old_end.as_ms().cast_signed();
+        if let Some((in_fc, out_fc)) = fast_pair
+            && let Some(fast_res) =
+                try_transform_leading_fad_cfr(text, old_start_ms, old_end_ms, in_fc, out_fc)
+        {
+            match fast_res {
+                FastFad::Unchanged => None,
+                FastFad::Rewritten(s) => Some(s),
+            }
+        } else {
+            transform_text_time_tags(
+                text,
+                old_start_ms,
+                old_end_ms,
+                new_start.as_ms().cast_signed(),
+                new_end.as_ms().cast_signed(),
+                src,
+                dst,
+            )
+        }
     } else {
         None
     };
@@ -350,7 +458,7 @@ fn build_exported_script_inner(
                                     map_event_times_exact(ev.start(), ev.end(), src, dst)
                                 };
                                 entries.push(EventEntry::Event(build_transformed_event(
-                                    ev, new_start, new_end, src, dst,
+                                    ev, new_start, new_end, src, dst, fast_pair,
                                 )));
                             } else {
                                 entries.push(EventEntry::Event(ev.clone()));
@@ -637,19 +745,21 @@ pub fn show_export_dialog(
 
             ui.horizontal(|ui| {
                 if state.options.framerate.mode == FramerateTransformMode::CfrToCfr {
-                    ui.label("Input FPS:");
+                    let in_lbl = ui.label("Input FPS:");
                     ui.add(
                         egui::DragValue::new(&mut state.options.framerate.input_fps)
                             .speed(0.01)
                             .range(1.0..=240.0),
-                    );
+                    )
+                    .labelled_by(in_lbl.id);
                 }
-                ui.label("Output FPS:");
+                let out_lbl = ui.label("Output FPS:");
                 ui.add(
                     egui::DragValue::new(&mut state.options.framerate.output_fps)
                         .speed(0.01)
                         .range(1.0..=240.0),
-                );
+                )
+                .labelled_by(out_lbl.id);
             });
             ui.horizontal_wrapped(|ui| {
                 ui.small("Out presets:");
@@ -767,6 +877,8 @@ mod tests {
              Style: Sign,Arial,36,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1\n\n\
              [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
              Dialogue: 1,0:00:02.00,0:00:05.00,Sign,Alice,5,6,7,fx,{\\fad(100,200)\\t(0,500,\\fscx120)}Tiếng Việt\n\
+             Dialogue: 0,0:00:06.00,0:00:08.50,Default,,0,0,0,,{\\fad(100,100)}Fast path fade\n\
+             Dialogue: 0,0:00:09.00,0:00:10.00,Default,,0,0,0,,{\\fad(0,0)}Zero fade\n\
              Comment: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,Note\n\
              Dialogue: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,,Zero dur\n",
         )
@@ -823,7 +935,7 @@ mod tests {
 
             assert_eq!(serialize_ass(&fused), serialize_ass(&reference));
             assert_eq!(summary.removed_comments, 1);
-            assert_eq!(summary.output_events, 2);
+            assert_eq!(summary.output_events, 4);
             assert!(summary.stripped_garbage);
         }
     }

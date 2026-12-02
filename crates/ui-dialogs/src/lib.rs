@@ -30,14 +30,21 @@ use dialogs_model::{
     SelectMatchKind, ShiftAffectKind, ShiftDirectionKind, ShiftModeKind, ShiftTargetKind,
     StyleManagerAction,
 };
-use egui::{Color32, RichText, ScrollArea, Stroke, Ui, Vec2};
+use egui::{Color32, RichText, ScrollArea, Stroke, Ui, Vec2, WidgetInfo};
 use hlouis_tools::{CleanOptions, CleanPreview, StyleCountEntry};
 use i18n_catalog::Catalog;
 use mkv_import::{MultiTrackMode, TrackPickerModel};
 use settings::{AppSettings, ThemeMode};
 use template_doctor::{Diagnostic, Severity};
 use theme::Palette;
-use ui_theme::rgba;
+use ui_theme::{exact_color_edit_button_srgb, rgba};
+
+#[inline]
+fn labeled_drag_info(enabled: bool, value: f64, label: &str) -> WidgetInfo {
+    let mut info = WidgetInfo::drag_value(enabled, value);
+    info.label = Some(label.to_owned());
+    info
+}
 
 /// Trait for rendering a live style preview in the Style Editor (implemented by `libass` in the
 /// Windows app crate, mocked on Linux/tests).
@@ -339,8 +346,8 @@ impl DialogHostState {
             hlouis_include_comments: true,
             hlouis_clean_opts: CleanOptions::default(),
             hlouis_clean_preview: None,
-            kara_template_count: 3,
-            kara_code_count: 1,
+            kara_template_count: 0,
+            kara_code_count: 0,
             kara_keep_templates: true,
             kara_run_doctor_first: true,
             kara_last_log: "Ready to execute karaoke templates.".to_owned(),
@@ -352,9 +359,12 @@ impl DialogHostState {
 
 fn color_swatch_row(ui: &mut Ui, label: &str, rgba_arr: &mut [u8; 4], border: Color32) {
     ui.horizontal(|ui| {
-        ui.label(label);
+        let lbl = ui.label(label);
         let mut rgb = [rgba_arr[0], rgba_arr[1], rgba_arr[2]];
-        if ui.color_edit_button_srgb(&mut rgb).changed() {
+        if exact_color_edit_button_srgb(ui, label.trim(), &mut rgb)
+            .labelled_by(lbl.id)
+            .changed()
+        {
             rgba_arr[0] = rgb[0];
             rgba_arr[1] = rgb[1];
             rgba_arr[2] = rgb[2];
@@ -362,11 +372,17 @@ fn color_swatch_row(ui: &mut Ui, label: &str, rgba_arr: &mut [u8; 4], border: Co
         let (r, _) = ui.allocate_exact_size(Vec2::new(10.0, 14.0), egui::Sense::hover());
         ui.painter()
             .rect_stroke(r, 1.0, Stroke::new(0.5, border), egui::StrokeKind::Inside);
-        ui.add(
+        let alpha_resp = ui.add(
             egui::DragValue::new(&mut rgba_arr[3])
                 .prefix("α:")
                 .range(0..=255),
         );
+        let trimmed = label.trim().trim_end_matches(':');
+        alpha_resp.widget_info(|| {
+            let mut info = WidgetInfo::drag_value(ui.is_enabled(), f64::from(rgba_arr[3]));
+            info.label = Some(format!("{trimmed} Alpha"));
+            info
+        });
     });
 }
 
@@ -399,9 +415,15 @@ pub fn show_active_dialog(
             let d = &mut host.models.shift_times;
             ui.horizontal(|ui| {
                 ui.radio_value(&mut d.mode, ShiftModeKind::Time, "Time (cs)");
-                ui.add(egui::DragValue::new(&mut d.time_cs));
+                let t_resp = ui.add(egui::DragValue::new(&mut d.time_cs));
+                t_resp.widget_info(|| {
+                    labeled_drag_info(ui.is_enabled(), f64::from(d.time_cs), "Shift time (cs)")
+                });
                 ui.radio_value(&mut d.mode, ShiftModeKind::Frames, "Frames");
-                ui.add(egui::DragValue::new(&mut d.frames));
+                let f_resp = ui.add(egui::DragValue::new(&mut d.frames));
+                f_resp.widget_info(|| {
+                    labeled_drag_info(ui.is_enabled(), f64::from(d.frames), "Shift frames")
+                });
             });
             ui.horizontal(|ui| {
                 ui.radio_value(&mut d.direction, ShiftDirectionKind::Forward, "Forward");
@@ -476,14 +498,31 @@ pub fn show_active_dialog(
             let d = &mut host.models.tpp;
             ui.horizontal(|ui| {
                 ui.checkbox(&mut d.enable_lead_in, "Add lead-in (ms)");
-                ui.add(egui::DragValue::new(&mut d.lead_in_ms));
+                let li = ui.add(egui::DragValue::new(&mut d.lead_in_ms));
+                li.widget_info(|| {
+                    labeled_drag_info(ui.is_enabled(), f64::from(d.lead_in_ms), "Lead-in (ms)")
+                });
                 ui.checkbox(&mut d.enable_lead_out, "Add lead-out (ms)");
-                ui.add(egui::DragValue::new(&mut d.lead_out_ms));
+                let lo = ui.add(egui::DragValue::new(&mut d.lead_out_ms));
+                lo.widget_info(|| {
+                    labeled_drag_info(ui.is_enabled(), f64::from(d.lead_out_ms), "Lead-out (ms)")
+                });
             });
             ui.horizontal(|ui| {
                 ui.checkbox(&mut d.enable_adjacent, "Make adjacent continuous (ms)");
-                ui.add(egui::DragValue::new(&mut d.adjacent_threshold_ms));
-                ui.add(egui::Slider::new(&mut d.adjacent_bias, 0.0..=1.0).show_value(false));
+                let thr = ui.add(egui::DragValue::new(&mut d.adjacent_threshold_ms));
+                thr.widget_info(|| {
+                    labeled_drag_info(
+                        ui.is_enabled(),
+                        f64::from(d.adjacent_threshold_ms),
+                        "Adjacent threshold (ms)",
+                    )
+                });
+                let bias =
+                    ui.add(egui::Slider::new(&mut d.adjacent_bias, 0.0..=1.0).show_value(false));
+                bias.widget_info(|| {
+                    WidgetInfo::slider(ui.is_enabled(), d.adjacent_bias, "Adjacent bias")
+                });
             });
             ui.horizontal(|ui| {
                 ui.checkbox(&mut d.enable_keyframes, "Keyframe snapping");
@@ -498,28 +537,56 @@ pub fn show_active_dialog(
             if host.tpp_show_advanced {
                 ui.checkbox(&mut d.prevent_overlap, "Prevent adjacent line overlap");
                 ui.horizontal(|ui| {
-                    ui.add(
+                    let sb = ui.add(
                         egui::DragValue::new(&mut d.kf_start_before_ms)
                             .prefix("Start before: ")
                             .suffix(" ms"),
                     );
-                    ui.add(
+                    sb.widget_info(|| {
+                        labeled_drag_info(
+                            ui.is_enabled(),
+                            f64::from(d.kf_start_before_ms),
+                            "Keyframe start before (ms)",
+                        )
+                    });
+                    let sa = ui.add(
                         egui::DragValue::new(&mut d.kf_start_after_ms)
                             .prefix("Start after: ")
                             .suffix(" ms"),
                     );
+                    sa.widget_info(|| {
+                        labeled_drag_info(
+                            ui.is_enabled(),
+                            f64::from(d.kf_start_after_ms),
+                            "Keyframe start after (ms)",
+                        )
+                    });
                 });
                 ui.horizontal(|ui| {
-                    ui.add(
+                    let eb = ui.add(
                         egui::DragValue::new(&mut d.kf_end_before_ms)
                             .prefix("End before: ")
                             .suffix(" ms"),
                     );
-                    ui.add(
+                    eb.widget_info(|| {
+                        labeled_drag_info(
+                            ui.is_enabled(),
+                            f64::from(d.kf_end_before_ms),
+                            "Keyframe end before (ms)",
+                        )
+                    });
+                    let ea = ui.add(
                         egui::DragValue::new(&mut d.kf_end_after_ms)
                             .prefix("End after: ")
                             .suffix(" ms"),
                     );
+                    ea.widget_info(|| {
+                        labeled_drag_info(
+                            ui.is_enabled(),
+                            f64::from(d.kf_end_after_ms),
+                            "Keyframe end after (ms)",
+                        )
+                    });
                 });
             }
             ui.horizontal(|ui| {
@@ -537,12 +604,13 @@ pub fn show_active_dialog(
         ActiveDialog::FindReplace => {
             let d = &mut host.models.find_replace;
             ui.horizontal(|ui| {
-                ui.label("Find:");
-                ui.text_edit_singleline(&mut d.query);
+                let lbl = ui.label("Find:");
+                ui.text_edit_singleline(&mut d.query).labelled_by(lbl.id);
             });
             ui.horizontal(|ui| {
-                ui.label("Replace:");
-                ui.text_edit_singleline(&mut d.replacement);
+                let lbl = ui.label("Replace:");
+                ui.text_edit_singleline(&mut d.replacement)
+                    .labelled_by(lbl.id);
             });
             field_kind_radios(ui, &mut d.field);
             ui.horizontal(|ui| {
@@ -592,8 +660,8 @@ pub fn show_active_dialog(
         ActiveDialog::SelectLines => {
             let d = &mut host.models.select_lines;
             ui.horizontal(|ui| {
-                ui.label("Match text:");
-                ui.text_edit_singleline(&mut d.pattern);
+                let lbl = ui.label("Match text:");
+                ui.text_edit_singleline(&mut d.pattern).labelled_by(lbl.id);
             });
             ui.horizontal(|ui| {
                 ui.label("Mode:");
@@ -642,9 +710,15 @@ pub fn show_active_dialog(
             let d = &mut host.models.resample;
             ui.horizontal(|ui| {
                 ui.label("Destination resolution:");
-                ui.add(egui::DragValue::new(&mut d.dest_x).range(1..=16384));
+                let dx = ui.add(egui::DragValue::new(&mut d.dest_x).range(1..=16384));
+                dx.widget_info(|| {
+                    labeled_drag_info(ui.is_enabled(), f64::from(d.dest_x), "Destination width")
+                });
                 ui.label("×");
-                ui.add(egui::DragValue::new(&mut d.dest_y).range(1..=16384));
+                let dy = ui.add(egui::DragValue::new(&mut d.dest_y).range(1..=16384));
+                dy.widget_info(|| {
+                    labeled_drag_info(ui.is_enabled(), f64::from(d.dest_y), "Destination height")
+                });
             });
             ui.horizontal(|ui| {
                 ui.radio_value(&mut d.ar_mode, ArModeKind::Stretch, "Stretch");
@@ -653,10 +727,22 @@ pub fn show_active_dialog(
             });
             ui.horizontal(|ui| {
                 ui.label("Margins:");
-                ui.add(egui::DragValue::new(&mut d.margin_left).prefix("L:"));
-                ui.add(egui::DragValue::new(&mut d.margin_right).prefix("R:"));
-                ui.add(egui::DragValue::new(&mut d.margin_top).prefix("T:"));
-                ui.add(egui::DragValue::new(&mut d.margin_bottom).prefix("B:"));
+                let ml = ui.add(egui::DragValue::new(&mut d.margin_left).prefix("L:"));
+                ml.widget_info(|| {
+                    labeled_drag_info(ui.is_enabled(), f64::from(d.margin_left), "Margin Left")
+                });
+                let mr = ui.add(egui::DragValue::new(&mut d.margin_right).prefix("R:"));
+                mr.widget_info(|| {
+                    labeled_drag_info(ui.is_enabled(), f64::from(d.margin_right), "Margin Right")
+                });
+                let mt = ui.add(egui::DragValue::new(&mut d.margin_top).prefix("T:"));
+                mt.widget_info(|| {
+                    labeled_drag_info(ui.is_enabled(), f64::from(d.margin_top), "Margin Top")
+                });
+                let mb = ui.add(egui::DragValue::new(&mut d.margin_bottom).prefix("B:"));
+                mb.widget_info(|| {
+                    labeled_drag_info(ui.is_enabled(), f64::from(d.margin_bottom), "Margin Bottom")
+                });
             });
             let valid = d.validate().is_ok();
             if let Err(err) = d.validate() {
@@ -684,7 +770,7 @@ pub fn show_active_dialog(
         ActiveDialog::StyleManager => {
             // Catalog selector row
             ui.horizontal(|ui| {
-                ui.label("Catalog:");
+                let cat_lbl = ui.label("Catalog:");
                 egui::ComboBox::from_id_salt("style_mgr_catalog")
                     .selected_text(&host.models.style_manager.active_storage)
                     .show_ui(ui, |ui| {
@@ -695,7 +781,9 @@ pub fn show_active_dialog(
                                 cat_name,
                             );
                         }
-                    });
+                    })
+                    .response
+                    .labelled_by(cat_lbl.id);
                 if ui.button("New Catalog").clicked() {
                     let n = format!("Catalog {}", host.style_catalogs.len() + 1);
                     host.style_catalogs.push(n.clone());
@@ -868,16 +956,18 @@ pub fn show_active_dialog(
         ActiveDialog::StyleEditor => {
             let st = &mut host.style_editor;
             ui.horizontal(|ui| {
-                ui.label("Style name:");
-                ui.text_edit_singleline(&mut st.name);
+                let lbl = ui.label("Style name:");
+                ui.text_edit_singleline(&mut st.name).labelled_by(lbl.id);
             });
             ui.group(|ui| {
                 ui.label(RichText::new("Font").strong());
                 ui.horizontal(|ui| {
-                    ui.label("Family:");
-                    ui.text_edit_singleline(&mut st.font_name);
-                    ui.label("Size:");
-                    ui.add(egui::DragValue::new(&mut st.font_size).range(4.0..=300.0));
+                    let fam_lbl = ui.label("Family:");
+                    ui.text_edit_singleline(&mut st.font_name)
+                        .labelled_by(fam_lbl.id);
+                    let sz_lbl = ui.label("Size:");
+                    ui.add(egui::DragValue::new(&mut st.font_size).range(4.0..=300.0))
+                        .labelled_by(sz_lbl.id);
                 });
                 ui.horizontal(|ui| {
                     ui.checkbox(&mut st.bold, "Bold");
@@ -908,9 +998,30 @@ pub fn show_active_dialog(
                     }
                     ui.separator();
                     ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(&mut st.margin_l).prefix("L:"));
-                        ui.add(egui::DragValue::new(&mut st.margin_r).prefix("R:"));
-                        ui.add(egui::DragValue::new(&mut st.margin_v).prefix("V:"));
+                        let ml = ui.add(egui::DragValue::new(&mut st.margin_l).prefix("L:"));
+                        ml.widget_info(|| {
+                            labeled_drag_info(
+                                ui.is_enabled(),
+                                f64::from(st.margin_l),
+                                "Margin Left",
+                            )
+                        });
+                        let mr = ui.add(egui::DragValue::new(&mut st.margin_r).prefix("R:"));
+                        mr.widget_info(|| {
+                            labeled_drag_info(
+                                ui.is_enabled(),
+                                f64::from(st.margin_r),
+                                "Margin Right",
+                            )
+                        });
+                        let mv = ui.add(egui::DragValue::new(&mut st.margin_v).prefix("V:"));
+                        mv.widget_info(|| {
+                            labeled_drag_info(
+                                ui.is_enabled(),
+                                f64::from(st.margin_v),
+                                "Margin Vertical",
+                            )
+                        });
                     });
                 });
             });
@@ -918,49 +1029,68 @@ pub fn show_active_dialog(
             ui.group(|ui| {
                 ui.label(RichText::new("Outline, Shadow & Transform").strong());
                 ui.horizontal(|ui| {
-                    ui.add(
+                    let ol = ui.add(
                         egui::DragValue::new(&mut st.outline)
                             .prefix("Outline: ")
                             .speed(0.1)
                             .range(0.0..=20.0),
                     );
-                    ui.add(
+                    ol.widget_info(|| {
+                        labeled_drag_info(ui.is_enabled(), f64::from(st.outline), "Outline width")
+                    });
+                    let sh = ui.add(
                         egui::DragValue::new(&mut st.shadow)
                             .prefix("Shadow: ")
                             .speed(0.1)
                             .range(0.0..=20.0),
                     );
+                    sh.widget_info(|| {
+                        labeled_drag_info(ui.is_enabled(), f64::from(st.shadow), "Shadow depth")
+                    });
                     ui.checkbox(&mut st.opaque_box, "Opaque box");
                 });
                 ui.horizontal(|ui| {
-                    ui.add(
+                    let sx = ui.add(
                         egui::DragValue::new(&mut st.scale_x)
                             .prefix("Scale X%: ")
                             .range(1.0..=1000.0),
                     );
-                    ui.add(
+                    sx.widget_info(|| {
+                        labeled_drag_info(ui.is_enabled(), f64::from(st.scale_x), "Scale X percent")
+                    });
+                    let sy = ui.add(
                         egui::DragValue::new(&mut st.scale_y)
                             .prefix("Scale Y%: ")
                             .range(1.0..=1000.0),
                     );
-                    ui.add(
+                    sy.widget_info(|| {
+                        labeled_drag_info(ui.is_enabled(), f64::from(st.scale_y), "Scale Y percent")
+                    });
+                    let rot = ui.add(
                         egui::DragValue::new(&mut st.rotation)
                             .prefix("Rot: ")
                             .range(-360.0..=360.0),
                     );
-                    ui.add(
+                    rot.widget_info(|| {
+                        labeled_drag_info(ui.is_enabled(), f64::from(st.rotation), "Rotation angle")
+                    });
+                    let sp = ui.add(
                         egui::DragValue::new(&mut st.spacing)
                             .prefix("Spacing: ")
                             .speed(0.1),
                     );
+                    sp.widget_info(|| {
+                        labeled_drag_info(ui.is_enabled(), f64::from(st.spacing), "Letter spacing")
+                    });
                 });
             });
 
             // Live style preview box
             ui.group(|ui| {
                 ui.horizontal(|ui| {
-                    ui.label("Preview:");
-                    ui.text_edit_singleline(&mut st.sample_text);
+                    let lbl = ui.label("Preview:");
+                    ui.text_edit_singleline(&mut st.sample_text)
+                        .labelled_by(lbl.id);
                 });
                 let preview_txt = style_preview.map_or_else(
                     || {
@@ -1020,17 +1150,23 @@ pub fn show_active_dialog(
         ActiveDialog::Properties => {
             let d = &mut host.models.properties;
             ui.horizontal(|ui| {
-                ui.label("Title:");
-                ui.text_edit_singleline(&mut d.title);
+                let lbl = ui.label("Title:");
+                ui.text_edit_singleline(&mut d.title).labelled_by(lbl.id);
             });
             ui.horizontal(|ui| {
                 ui.label("Resolution:");
-                ui.add(egui::DragValue::new(&mut d.play_res_x).range(1..=16384));
+                let rx = ui.add(egui::DragValue::new(&mut d.play_res_x).range(1..=16384));
+                rx.widget_info(|| {
+                    labeled_drag_info(ui.is_enabled(), f64::from(d.play_res_x), "PlayResX")
+                });
                 ui.label("×");
-                ui.add(egui::DragValue::new(&mut d.play_res_y).range(1..=16384));
+                let ry = ui.add(egui::DragValue::new(&mut d.play_res_y).range(1..=16384));
+                ry.widget_info(|| {
+                    labeled_drag_info(ui.is_enabled(), f64::from(d.play_res_y), "PlayResY")
+                });
             });
             ui.horizontal(|ui| {
-                ui.label("Wrap style:");
+                let wrap_lbl = ui.label("Wrap style:");
                 let wrap_label = match d.wrap_style {
                     1 => "1: End-of-line",
                     2 => "2: No word wrapping",
@@ -1044,10 +1180,12 @@ pub fn show_active_dialog(
                         ui.selectable_value(&mut d.wrap_style, 1, "1: End-of-line");
                         ui.selectable_value(&mut d.wrap_style, 2, "2: No word wrapping");
                         ui.selectable_value(&mut d.wrap_style, 3, "3: Smart (bottom wider)");
-                    });
+                    })
+                    .response
+                    .labelled_by(wrap_lbl.id);
             });
             ui.horizontal(|ui| {
-                ui.label("YCbCr Matrix:");
+                let ycbcr_lbl = ui.label("YCbCr Matrix:");
                 egui::ComboBox::from_id_salt("props_ycbcr_matrix")
                     .selected_text(if d.ycbcr_matrix.is_empty() {
                         "None"
@@ -1061,7 +1199,9 @@ pub fn show_active_dialog(
                         ] {
                             ui.selectable_value(&mut d.ycbcr_matrix, m.to_owned(), m);
                         }
-                    });
+                    })
+                    .response
+                    .labelled_by(ycbcr_lbl.id);
             });
             ui.checkbox(&mut d.scaled_border_and_shadow, "Scale Border and Shadow");
             let valid = d.validate().is_ok();
@@ -1105,8 +1245,9 @@ pub fn show_active_dialog(
                 "Create zipped archive",
             );
             ui.horizontal(|ui| {
-                ui.label("Destination:");
-                ui.text_edit_singleline(&mut d.destination_dir);
+                let lbl = ui.label("Destination:");
+                ui.text_edit_singleline(&mut d.destination_dir)
+                    .labelled_by(lbl.id);
             });
             let valid = d.validate().is_ok();
             if let Err(err) = d.validate() {
@@ -1129,9 +1270,15 @@ pub fn show_active_dialog(
             let d = &mut host.models.jump_to;
             ui.horizontal(|ui| {
                 ui.radio_value(&mut d.mode, JumpToMode::Frame, "Frame");
-                ui.add(egui::DragValue::new(&mut d.frame));
+                let fr = ui.add(egui::DragValue::new(&mut d.frame));
+                fr.widget_info(|| {
+                    labeled_drag_info(ui.is_enabled(), f64::from(d.frame), "Target frame")
+                });
                 ui.radio_value(&mut d.mode, JumpToMode::Time, "Time (ms)");
-                ui.add(egui::DragValue::new(&mut d.time_ms));
+                let tm = ui.add(egui::DragValue::new(&mut d.time_ms));
+                tm.widget_info(|| {
+                    labeled_drag_info(ui.is_enabled(), d.time_ms as f64, "Target time (ms)")
+                });
             });
             let valid = d.validate().is_ok();
             if let Err(err) = d.validate() {
@@ -1191,12 +1338,20 @@ pub fn show_active_dialog(
                 }
                 PrefsPage::General => {
                     ui.horizontal(|ui| {
-                        ui.label("Language:");
-                        ui.text_edit_singleline(&mut settings.general.language);
+                        let lbl = ui.label("Language:");
+                        ui.text_edit_singleline(&mut settings.general.language)
+                            .labelled_by(lbl.id);
                     });
-                    ui.add(
+                    let undo = ui.add(
                         egui::DragValue::new(&mut settings.general.undo_levels).prefix("Undo: "),
                     );
+                    undo.widget_info(|| {
+                        labeled_drag_info(
+                            ui.is_enabled(),
+                            f64::from(settings.general.undo_levels),
+                            "Undo levels",
+                        )
+                    });
                 }
                 _ => {
                     ui.label(format!("Page: {:?}", host.prefs_page));
@@ -1311,6 +1466,12 @@ pub fn show_active_dialog(
                 }
                 if ui.button("Discard").clicked() {
                     out = Some(DialogAction::DiscardCrashFiles);
+                }
+                if ui
+                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
+                    .clicked()
+                {
+                    out = Some(DialogAction::Close);
                 }
             });
         }
@@ -1537,10 +1698,63 @@ pub fn show_active_dialog(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::{Pos2, Rect};
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
     use i18n_catalog::Locale;
     use theme::{BaseTheme, ThemeSpec};
+
+    #[test]
+    fn dialog_host_new_has_zero_karaoke_counts() {
+        let host = DialogHostState::new();
+        assert_eq!(host.kara_template_count, 0);
+        assert_eq!(host.kara_code_count, 0);
+    }
+
+    #[test]
+    fn dialog_style_editor_color_picker_is_dpi_invariant() {
+        let target = [138u8, 92, 92, 0];
+        let mut host = DialogHostState::new();
+        host.open = Some(ActiveDialog::StyleEditor);
+        host.style_editor.primary_color = target;
+        let mut settings = AppSettings::default();
+        let cmds = CommandRegistry::new_default();
+        let pal = theme::palette(ThemeSpec::Dark);
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(
+            &ui_theme::FontConfig::default(),
+        ));
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+
+        for &ppp in &[1.0_f32, 1.25, 1.5, 2.0, 1.0] {
+            ctx.set_pixels_per_point(ppp);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let _ = show_active_dialog(
+                            ui,
+                            &mut host,
+                            &mut settings,
+                            &cmds,
+                            None,
+                            &pal,
+                            &cat,
+                        );
+                    });
+                },
+            );
+            out.textures_delta.clear();
+            assert_eq!(
+                host.style_editor.primary_color, target,
+                "dialog color swatch drifted at ppp={ppp}"
+            );
+        }
+    }
 
     #[test]
     fn all_dialogs_render_cleanly_in_light_dark_and_eye_comfort() {

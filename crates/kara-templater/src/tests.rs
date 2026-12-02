@@ -603,3 +603,112 @@ fn w5_fast_path_equivalence_globals_shadowing_syntax_and_edge_cases() {
     let _ = run_ass_both(&ass_times);
     let _ = run_ass_both(base_header());
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn aegisub_sandbox_helpers_all_9_and_fast_plain_equivalence() {
+    // 1. `remember(name, value, default)` & `recall(name, default)`:
+    //    covers non-nil value, nil+default fallback, `false` value preservation, and missing recall.
+    let ass_mem = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,\
+         remember(\"k1\", 42); remember(\"k2\", nil, 99); remember(\"flag\", false, true)\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,\
+         !remember(\"s\"..syl.i, syl.i*10)!,!recall(\"k1\",0)!,!recall(\"k2\",0)!,\
+         !tostring(recall(\"flag\",true))!,!recall(\"missing\",77)!,!tostring(recall(\"none\"))!,\
+         !tostring(remember(\"nilonly\",nil))!,!recall(\"s\"..syl.i,0)!:\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a{{\\k50}}b\n",
+        base_header()
+    );
+    let (smem, _) = run_ass_both(&ass_mem);
+    let fmem = fx_lines(&smem);
+    assert_eq!(fmem.len(), 2);
+    assert_eq!(fmem[0].text(), "10,42,99,false,77,nil,nil,10:a");
+    assert_eq!(fmem[1].text(), "20,42,99,false,77,nil,nil,20:b");
+
+    // 2. `set_temp(name, value)`: emits empty string inside `!set_temp(...)!`, sets `tenv[name]`
+    //    and global `name`, and even if used to shadow `retime`, fast path matches plain path.
+    let ass_temp = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,\
+         !set_temp(\"offset\", syl.i * 5)!{{\\pos(!offset!,!tenv.offset!)}}\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}x{{\\k50}}y\n",
+        base_header()
+    );
+    let (stemp, _) = run_ass_both(&ass_temp);
+    let ftemp = fx_lines(&stemp);
+    assert_eq!(ftemp.len(), 2);
+    assert_eq!(ftemp[0].text(), "{\\pos(5,5)}x");
+    assert_eq!(ftemp[1].text(), "{\\pos(10,10)}y");
+
+    // `set_temp("retime", ...)` must defeat FastRetime optimization so FAST == PLAIN.
+    let ass_temp_retime = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,\
+         local orig = retime; set_temp(\"retime\", function(m, a, b) return orig(\"abs\", 300, 900) end)\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,!retime(\"syl\",0,0)!ok\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}z\n",
+        base_header()
+    );
+    let (strt, _) = run_ass_both(&ass_temp_retime);
+    let ftrt = fx_lines(&strt);
+    assert_eq!(ftrt.len(), 1);
+    assert_eq!(ftrt[0].start().as_cs(), 30);
+    assert_eq!(ftrt[0].end().as_cs(), 90);
+
+    // 3. `clamp(val, min, max)` and `interpolate(pct, min, max)` including pct < 0, pct > 1,
+    //    exact bounds, midpoint, and descending range.
+    let ass_math = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,\
+         !clamp(-5,0,10)!,!clamp(0,0,10)!,!clamp(5,0,10)!,!clamp(10,0,10)!,!clamp(25,0,10)!|\
+         !interpolate(-0.5,10,20)!,!interpolate(0,10,20)!,!interpolate(0.5,10,20)!,\
+         !interpolate(1,10,20)!,!interpolate(1.5,10,20)!,!interpolate(0.25,100,0)!:\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}m\n",
+        base_header()
+    );
+    let (smath, _) = run_ass_both(&ass_math);
+    assert_eq!(
+        fx_lines(&smath)[0].text(),
+        "0,0,5,10,10|10,10,15,20,20,75:m"
+    );
+
+    // 4. `ass_color(r, g, b)` and `ass_alpha(a)`: BGR ordering, uppercase 2-digit hex, clamping,
+    //    and float rounding.
+    let ass_fmt = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,\
+         !ass_color(255,0,0)!,!ass_color(0,255,0)!,!ass_color(0,0,255)!,\
+         !ass_color(-10,300,127.6)!|!ass_alpha(0)!,!ass_alpha(128)!,!ass_alpha(255)!,\
+         !ass_alpha(-5)!,!ass_alpha(300)!:\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}c\n",
+        base_header()
+    );
+    let (sfmt, _) = run_ass_both(&ass_fmt);
+    assert_eq!(
+        fx_lines(&sfmt)[0].text(),
+        "&H0000FF&,&H00FF00&,&HFF0000&,&H80FF00&|&H00&,&H80&,&HFF&,&H00&,&HFF&:c"
+    );
+
+    // 5. `interpolate_color(pct, c1, c2)` and `interpolate_alpha(pct, a1, a2)`:
+    //    6-digit `&HBBGGRR&`, 8-digit `&HAABBGGRR&`, lowercase hex, missing trailing `&`,
+    //    clamped `pct < 0` and `pct > 1`, and round-trip with `ass_color` / `ass_alpha`.
+    let ass_interp = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,\
+         !interpolate_color(-0.5,\"&H102030&\",\"&H405060&\")!,\
+         !interpolate_color(0,\"&h12ab34&\",\"&HFFFFFF&\")!,\
+         !interpolate_color(0.5,\"&H000000&\",\"&HFEFEFE&\")!,\
+         !interpolate_color(1,ass_color(10,20,30),ass_color(40,50,60))!,\
+         !interpolate_color(1.5,\"&H80000000&\",\"&H00112233&\")!,\
+         !interpolate_color(0.5,\"&H80000000\",\"&H00FEFEFE\")!|\
+         !interpolate_alpha(-1,\"&H20&\",\"&H80&\")!,\
+         !interpolate_alpha(0,\"&h4a&\",\"&HFF&\")!,\
+         !interpolate_alpha(0.5,\"&H00&\",\"&HFE&\")!,\
+         !interpolate_alpha(1,ass_alpha(16),ass_alpha(240))!,\
+         !interpolate_alpha(2,\"&H20&\",\"&H80&\")!,\
+         !interpolate_alpha(0.5,\"&H00112233&\",\"&HFE445566&\")!:\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}g\n",
+        base_header()
+    );
+    let (sinterp, _) = run_ass_both(&ass_interp);
+    assert_eq!(
+        fx_lines(&sinterp)[0].text(),
+        "&H102030&,&H12AB34&,&H7F7F7F&,&H3C3228&,&H112233&,&H7F7F7F&|\
+         &H20&,&H4A&,&H7F&,&HF0&,&H80&,&H7F&:g"
+    );
+}

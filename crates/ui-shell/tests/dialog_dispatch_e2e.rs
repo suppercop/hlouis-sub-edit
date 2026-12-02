@@ -67,7 +67,9 @@ fn click_dialog_button(shell: &Rc<RefCell<AppShell>>, button_label: &str) {
         });
     harness.run();
     harness
-        .get_by_role_and_label(egui::accesskit::Role::Button, button_label)
+        .get_all_by_role_and_label(egui::accesskit::Role::Button, button_label)
+        .last()
+        .expect("dialog button")
         .click();
     harness.run();
 }

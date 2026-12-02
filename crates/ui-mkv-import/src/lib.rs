@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Action emitted by [`show_mkv_import_dialog`].
+/// Action emitted by [`show_mkv_import_dialog`] and [`show_mkv_import_window`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MkvImportAction {
     None,
@@ -149,14 +149,20 @@ impl MkvImportDialogState {
         self.cached_filter.clone_from(&self.filter_text);
         self.cached_filter_indices.clear();
         if !self.filter_text.is_empty() {
-            let filter_lower = if self.filter_text.is_ascii() {
-                self.filter_text.to_ascii_lowercase()
+            if self.filter_text.is_ascii() {
+                let filter_lower = self.filter_text.to_ascii_lowercase();
+                let needle = filter_lower.as_bytes();
+                for (idx, row) in rows.iter().enumerate() {
+                    if row_matches_filter_ascii(row, needle) {
+                        self.cached_filter_indices.push(idx);
+                    }
+                }
             } else {
-                self.filter_text.to_lowercase()
-            };
-            for (idx, row) in rows.iter().enumerate() {
-                if row_matches_filter(row, &filter_lower) {
-                    self.cached_filter_indices.push(idx);
+                let filter_lower = self.filter_text.to_lowercase();
+                for (idx, row) in rows.iter().enumerate() {
+                    if row_matches_filter_unicode(row, &filter_lower) {
+                        self.cached_filter_indices.push(idx);
+                    }
                 }
             }
         }
@@ -206,55 +212,155 @@ fn format_track_row_label(row: &TrackPickerRow) -> String {
     out
 }
 
-/// Zero-allocation ASCII case-insensitive substring check (`needle_lower` must be ASCII lowercase).
+/// Zero-allocation ASCII case-insensitive substring check where `n` is non-empty ASCII lowercase
+/// and `n[0]` is an ASCII lowercase letter (`b'a'..=b'z'`).
 #[inline]
-fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
-    let h = haystack.as_bytes();
-    let n = needle_lower.as_bytes();
-    if n.is_empty() {
-        return true;
-    }
-    if n.len() > h.len() {
+fn contains_ascii_ci_alpha(h: &[u8], n: &[u8], first: u8) -> bool {
+    let nlen = n.len();
+    let hlen = h.len();
+    if nlen > hlen {
         return false;
     }
-    let first = n[0];
-    let limit = h.len() - n.len();
-    let mut i = 0;
-    while i <= limit {
-        if h[i].to_ascii_lowercase() == first {
-            let mut matched = true;
-            let mut j = 1;
-            while j < n.len() {
-                if h[i + j].to_ascii_lowercase() != n[j] {
-                    matched = false;
-                    break;
-                }
-                j += 1;
-            }
-            if matched {
-                return true;
-            }
+    let tail = &n[1..];
+    let limit = hlen - nlen;
+    let mut start = 0;
+    while start <= limit {
+        let Some(rel) = h[start..=limit].iter().position(|&b| (b | 0x20) == first) else {
+            return false;
+        };
+        let pos = start + rel;
+        if tail.is_empty()
+            || h[pos + 1..pos + nlen]
+                .iter()
+                .zip(tail.iter())
+                .all(|(&hb, &nb)| hb.to_ascii_lowercase() == nb)
+        {
+            return true;
         }
-        i += 1;
+        start = pos + 1;
     }
     false
 }
 
-/// Returns `true` when `row` matches the case-insensitive `filter_lower` (0 heap allocations for
-/// ASCII queries, with Unicode case-folding fallback for non-ASCII queries such as Vietnamese).
-#[must_use]
-pub fn row_matches_filter(row: &TrackPickerRow, filter_lower: &str) -> bool {
-    if filter_lower.is_empty() {
-        return true;
+/// Zero-allocation ASCII case-insensitive substring check where `n` is non-empty ASCII lowercase
+/// and `n[0]` is NOT an ASCII lowercase letter.
+#[inline]
+fn contains_ascii_ci_nonalpha(h: &[u8], n: &[u8], first: u8) -> bool {
+    let nlen = n.len();
+    let hlen = h.len();
+    if nlen > hlen {
+        return false;
     }
-    if filter_lower.is_ascii() {
-        return contains_ascii_ci(&row.language, filter_lower)
-            || contains_ascii_ci(&row.name, filter_lower)
-            || contains_ascii_ci(&row.codec_id, filter_lower);
+    let tail = &n[1..];
+    let limit = hlen - nlen;
+    let mut start = 0;
+    while start <= limit {
+        let Some(rel) = h[start..=limit].iter().position(|&b| b == first) else {
+            return false;
+        };
+        let pos = start + rel;
+        if tail.is_empty()
+            || h[pos + 1..pos + nlen]
+                .iter()
+                .zip(tail.iter())
+                .all(|(&hb, &nb)| hb.to_ascii_lowercase() == nb)
+        {
+            return true;
+        }
+        start = pos + 1;
     }
+    false
+}
+
+#[inline]
+fn row_matches_filter_ascii(row: &TrackPickerRow, needle_lower: &[u8]) -> bool {
+    let first = needle_lower[0];
+    if first.is_ascii_lowercase() {
+        contains_ascii_ci_alpha(row.language.as_bytes(), needle_lower, first)
+            || contains_ascii_ci_alpha(row.name.as_bytes(), needle_lower, first)
+            || contains_ascii_ci_alpha(row.codec_id.as_bytes(), needle_lower, first)
+    } else {
+        contains_ascii_ci_nonalpha(row.language.as_bytes(), needle_lower, first)
+            || contains_ascii_ci_nonalpha(row.name.as_bytes(), needle_lower, first)
+            || contains_ascii_ci_nonalpha(row.codec_id.as_bytes(), needle_lower, first)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn row_matches_filter_unicode(row: &TrackPickerRow, filter_lower: &str) -> bool {
     row.name.to_lowercase().contains(filter_lower)
         || row.language.to_lowercase().contains(filter_lower)
         || row.codec_id.to_lowercase().contains(filter_lower)
+}
+
+#[inline]
+fn bytes_are_ascii(bytes: &[u8]) -> bool {
+    if bytes.len() <= 8 {
+        let mut or = 0u8;
+        for &b in bytes {
+            or |= b;
+        }
+        or < 0x80
+    } else {
+        bytes.is_ascii()
+    }
+}
+
+/// Returns `true` when `row` matches the case-insensitive `filter_lower` (0 heap allocations for
+/// ASCII queries, with Unicode case-folding fallback for non-ASCII queries such as Vietnamese).
+#[inline]
+#[must_use]
+pub fn row_matches_filter(row: &TrackPickerRow, filter_lower: &str) -> bool {
+    let nb = filter_lower.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if bytes_are_ascii(nb) {
+        row_matches_filter_ascii(row, nb)
+    } else {
+        row_matches_filter_unicode(row, filter_lower)
+    }
+}
+
+/// Renders the egui "Open subtitles from video (MKV)" dialog inside an [`egui::Window`] that
+/// closes cleanly via the window X button, the Cancel button, or the `Esc` key.
+pub fn show_mkv_import_window(
+    ctx: &egui::Context,
+    open: &mut bool,
+    state: &mut MkvImportDialogState,
+    catalog: &Catalog,
+) -> MkvImportAction {
+    if !*open {
+        return MkvImportAction::None;
+    }
+    let title = catalog
+        .get("mkv-import-title")
+        .unwrap_or("Open Subtitles from Video (MKV)");
+    let mut action = MkvImportAction::None;
+    let mut still_open = *open;
+    egui::Window::new(title)
+        .open(&mut still_open)
+        .collapsible(false)
+        .resizable(true)
+        .show(ctx, |ui| {
+            action = show_mkv_import_dialog(ui, state, catalog);
+        });
+    if !still_open {
+        *open = false;
+        if state.in_progress {
+            state.cancel_flag.store(true, Ordering::Relaxed);
+        }
+        if action == MkvImportAction::None {
+            action = MkvImportAction::Close;
+        }
+    } else if matches!(
+        action,
+        MkvImportAction::Close | MkvImportAction::ImportSelected { .. }
+    ) {
+        *open = false;
+    }
+    action
 }
 
 /// Renders the egui "Open subtitles from video (MKV)" dialog.
@@ -273,20 +379,31 @@ pub fn show_mkv_import_dialog(
     );
 
     // Filter bar
+    let filter_label = catalog
+        .get("mkv-import-filter")
+        .unwrap_or("Filter by language or title...");
     ui.horizontal(|ui| {
-        ui.label(
-            catalog
-                .get("mkv-import-filter")
-                .unwrap_or("Filter by language or title..."),
-        );
-        ui.text_edit_singleline(&mut state.filter_text);
+        let label_resp = ui.label(filter_label);
+        let edit_resp = ui.text_edit_singleline(&mut state.filter_text);
+        ui.ctx().accesskit_node_builder(edit_resp.id, |builder| {
+            builder.set_label(filter_label);
+            builder.push_labelled_by(label_resp.id.accesskit_id());
+        });
         ui.label(state.track_count_text());
     });
 
     // Progress + Cancel bar when reading
     if state.in_progress {
         ui.horizontal(|ui| {
-            ui.add(ProgressBar::new(state.progress.clamp(0.0, 1.0)).show_percentage());
+            let pb_resp =
+                ui.add(ProgressBar::new(state.progress.clamp(0.0, 1.0)).show_percentage());
+            ui.ctx().accesskit_node_builder(pb_resp.id, |builder| {
+                builder.set_label(
+                    catalog
+                        .get("mkv-import-title")
+                        .unwrap_or("Open Subtitles from Video (MKV)"),
+                );
+            });
             if ui
                 .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
                 .clicked()
@@ -353,13 +470,28 @@ pub fn show_mkv_import_dialog(
                             if resp.double_clicked() && row.selectable && !state.in_progress {
                                 double_click_import = Some(row.track_number);
                             }
-                            if !row.selectable {
+                            let disabled_reason = if row.selectable {
+                                None
+                            } else {
                                 let reason = row
                                     .unselectable_reason
                                     .as_deref()
                                     .unwrap_or(bitmap_fallback);
                                 ui.weak("—");
                                 ui.weak(reason);
+                                Some(reason)
+                            };
+                            // Zero-cost when AccessKit is disabled: closure only runs when enabled.
+                            ui.ctx().accesskit_node_builder(cb.id, |builder| {
+                                builder.set_label(format!("Select {label}"));
+                                if let Some(reason) = disabled_reason {
+                                    builder.set_description(reason);
+                                }
+                            });
+                            if let Some(reason) = disabled_reason {
+                                ui.ctx().accesskit_node_builder(resp.id, |builder| {
+                                    builder.set_description(reason);
+                                });
                             }
                         });
                     }
@@ -476,9 +608,21 @@ pub fn show_mkv_import_dialog(
             .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
             .clicked()
         {
+            if state.in_progress {
+                state.cancel_flag.store(true, Ordering::Relaxed);
+            }
             action = MkvImportAction::Close;
         }
     });
+
+    if action == MkvImportAction::None
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        if state.in_progress {
+            state.cancel_flag.store(true, Ordering::Relaxed);
+        }
+        action = MkvImportAction::Close;
+    }
 
     action
 }
@@ -487,10 +631,13 @@ pub fn show_mkv_import_dialog(
 mod tests {
     use super::*;
     use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
     use i18n_catalog::Locale;
     use mkv_import::import_tracks;
     use mkv_subs::list_tracks;
+    use std::cell::RefCell;
     use std::io::Cursor;
+    use std::rc::Rc;
     use theme::{BaseTheme, ThemeSpec};
     use ui_theme::{FontConfig, ThemeController};
 
@@ -657,5 +804,142 @@ mod tests {
         assert!(row_matches_filter(&row, "tiếng"));
         assert!(row_matches_filter(&row, "việt"));
         assert!(!row_matches_filter(&row, "jpn"));
+    }
+
+    #[test]
+    fn dialog_closes_cleanly_via_window_x_cancel_button_and_esc() {
+        let mkv = build_synthetic_mkv_with_68_sub_tracks();
+        let tracks = list_tracks(Cursor::new(&mkv)).expect("list_tracks");
+        let base_state = MkvImportDialogState::from_picker(TrackPickerModel::from_tracks(&tracks));
+
+        // (a) Window X button
+        {
+            let open = Rc::new(RefCell::new(true));
+            let last_action = Rc::new(RefCell::new(MkvImportAction::None));
+            let open_c = Rc::clone(&open);
+            let act_c = Rc::clone(&last_action);
+            let mut st = base_state.clone();
+            let cat = Catalog::for_locale(Locale::En);
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(820.0, 540.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    let mut is_open = *open_c.borrow();
+                    let act = show_mkv_import_window(ui.ctx(), &mut is_open, &mut st, &cat);
+                    *open_c.borrow_mut() = is_open;
+                    if act != MkvImportAction::None {
+                        *act_c.borrow_mut() = act;
+                    }
+                });
+            harness.run();
+            assert!(*open.borrow(), "dialog should start open");
+            harness
+                .get_by_role_and_label(egui::accesskit::Role::Button, "Close window")
+                .click();
+            harness.run();
+            assert!(!*open.borrow(), "Window X button must close the dialog");
+            assert_eq!(*last_action.borrow(), MkvImportAction::Close);
+        }
+
+        // (b) Close/Cancel button
+        {
+            let open = Rc::new(RefCell::new(true));
+            let last_action = Rc::new(RefCell::new(MkvImportAction::None));
+            let open_c = Rc::clone(&open);
+            let act_c = Rc::clone(&last_action);
+            let mut st = base_state.clone();
+            let cat = Catalog::for_locale(Locale::En);
+            let cancel_label = cat.get("btn-cancel").unwrap_or("Cancel").to_owned();
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(820.0, 540.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    let mut is_open = *open_c.borrow();
+                    let act = show_mkv_import_window(ui.ctx(), &mut is_open, &mut st, &cat);
+                    *open_c.borrow_mut() = is_open;
+                    if act != MkvImportAction::None {
+                        *act_c.borrow_mut() = act;
+                    }
+                });
+            harness.run();
+            harness
+                .get_by_role_and_label(egui::accesskit::Role::Button, &cancel_label)
+                .click();
+            harness.run();
+            assert!(!*open.borrow(), "Cancel button must close the dialog");
+            assert_eq!(*last_action.borrow(), MkvImportAction::Close);
+        }
+
+        // (c) Esc key
+        {
+            let open = Rc::new(RefCell::new(true));
+            let last_action = Rc::new(RefCell::new(MkvImportAction::None));
+            let open_c = Rc::clone(&open);
+            let act_c = Rc::clone(&last_action);
+            let mut st = base_state;
+            let cat = Catalog::for_locale(Locale::En);
+            let mut harness = Harness::builder()
+                .with_size(egui::vec2(820.0, 540.0))
+                .with_accessibility_check(false)
+                .build_ui(move |ui| {
+                    let mut is_open = *open_c.borrow();
+                    let act = show_mkv_import_window(ui.ctx(), &mut is_open, &mut st, &cat);
+                    *open_c.borrow_mut() = is_open;
+                    if act != MkvImportAction::None {
+                        *act_c.borrow_mut() = act;
+                    }
+                });
+            harness.run();
+            harness.key_press(egui::Key::Escape);
+            harness.run();
+            assert!(!*open.borrow(), "Esc key must close the dialog");
+            assert_eq!(*last_action.borrow(), MkvImportAction::Close);
+        }
+    }
+
+    #[test]
+    fn accesskit_labels_and_roles_present_for_fields_buttons_checkboxes_and_rows() {
+        let mkv = build_synthetic_mkv_with_68_sub_tracks();
+        let tracks = list_tracks(Cursor::new(&mkv)).expect("list_tracks");
+        let mut st = MkvImportDialogState::from_picker(TrackPickerModel::from_tracks(&tracks));
+        let cat = Catalog::for_locale(Locale::En);
+        let filter_label = cat
+            .get("mkv-import-filter")
+            .unwrap_or("Filter by language or title...")
+            .to_owned();
+        let cancel_label = cat.get("btn-cancel").unwrap_or("Cancel").to_owned();
+        let separate_label = cat
+            .get("mkv-import-separate")
+            .unwrap_or("Open each selected track as a separate document")
+            .to_owned();
+        let merge_label = cat
+            .get("mkv-import-merge")
+            .unwrap_or("Merge selected tracks into one script")
+            .to_owned();
+        let ok_prefix = cat.get("btn-ok").unwrap_or("OK").to_owned();
+        let ok_label = format!("{ok_prefix} (1)");
+
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(820.0, 540.0))
+            .with_accessibility_check(false)
+            .build_ui(move |ui| {
+                let _ = show_mkv_import_dialog(ui, &mut st, &cat);
+            });
+        harness.run();
+
+        // Filter text input
+        let _ = harness.get_by_role_and_label(egui::accesskit::Role::TextInput, &filter_label);
+        // Track checkbox and track row label
+        let _ = harness.get_by_role_and_label(
+            egui::accesskit::Role::CheckBox,
+            "Select #1 S_TEXT/UTF8 | eng | Track 1 [Default]",
+        );
+        let _ = harness.get_by_label("#1 S_TEXT/UTF8 | eng | Track 1 [Default]");
+        // Mode radio buttons
+        let _ = harness.get_by_role_and_label(egui::accesskit::Role::RadioButton, &separate_label);
+        let _ = harness.get_by_role_and_label(egui::accesskit::Role::RadioButton, &merge_label);
+        // OK and Cancel buttons
+        let _ = harness.get_by_role_and_label(egui::accesskit::Role::Button, &ok_label);
+        let _ = harness.get_by_role_and_label(egui::accesskit::Role::Button, &cancel_label);
     }
 }

@@ -77,6 +77,12 @@ pub struct TrackPickerModel {
     preview_warnings: Option<Box<[Vec<String>]>>,
 }
 
+#[cold]
+#[inline(never)]
+fn build_unselectable_codec(other: &SubtitleCodec) -> (SubtitleCodec, bool, Option<String>) {
+    (other.clone(), false, unselectable_reason_for(other))
+}
+
 impl TrackPickerModel {
     /// Builds a picker model from Matroska [`TrackInfo`] metadata (no 32-track cap).
     ///
@@ -85,35 +91,42 @@ impl TrackPickerModel {
     /// the first selectable track if none is marked default).
     #[must_use]
     pub fn from_tracks(tracks: &[TrackInfo]) -> Self {
-        let mut first_default_idx: Option<usize> = None;
-        let mut first_selectable_idx: Option<usize> = None;
+        let mut rows = Vec::with_capacity(tracks.len());
+        let mut first_default = usize::MAX;
+        let mut first_selectable = usize::MAX;
 
-        let build_row = |row_idx: usize,
-                         t: &TrackInfo,
-                         first_default: &mut Option<usize>,
-                         first_selectable: &mut Option<usize>|
-         -> TrackPickerRow {
+        for t in tracks {
+            if t.track_type != TrackType::Subtitle {
+                continue;
+            }
+            let row_idx = rows.len();
             let (codec, selectable, unselectable_reason) = match &t.subtitle_codec {
                 SubtitleCodec::Ass => (SubtitleCodec::Ass, true, None),
                 SubtitleCodec::Ssa => (SubtitleCodec::Ssa, true, None),
                 SubtitleCodec::Srt => (SubtitleCodec::Srt, true, None),
                 SubtitleCodec::WebVtt => (SubtitleCodec::WebVtt, true, None),
-                other => (other.clone(), false, unselectable_reason_for(other)),
+                other => build_unselectable_codec(other),
             };
             if selectable {
-                if first_selectable.is_none() {
-                    *first_selectable = Some(row_idx);
+                if first_selectable == usize::MAX {
+                    first_selectable = row_idx;
                 }
-                if t.is_default && first_default.is_none() {
-                    *first_default = Some(row_idx);
+                if t.is_default && first_default == usize::MAX {
+                    first_default = row_idx;
                 }
             }
-            let language = t.display_language().unwrap_or("eng").to_owned();
-            let name = match t.name.as_deref() {
-                Some(s) => s.to_owned(),
+            let language = match &t.language_bcp47 {
+                Some(s) => s.clone(),
+                None => match &t.language {
+                    Some(s) => s.clone(),
+                    None => String::from("eng"),
+                },
+            };
+            let name = match &t.name {
+                Some(s) => s.clone(),
                 None => String::new(),
             };
-            TrackPickerRow {
+            rows.push(TrackPickerRow {
                 display_index: row_idx + 1,
                 track_number: t.number,
                 codec_id: t.codec_id.clone(),
@@ -127,42 +140,16 @@ impl TrackPickerModel {
                 selectable,
                 unselectable_reason,
                 selected: false,
-            }
+            });
+        }
+
+        let selected_idx = if first_default == usize::MAX {
+            first_selectable
+        } else {
+            first_default
         };
-
-        let mut rows: Vec<TrackPickerRow> =
-            if tracks.iter().all(|t| t.track_type == TrackType::Subtitle) {
-                tracks
-                    .iter()
-                    .enumerate()
-                    .map(|(row_idx, t)| {
-                        build_row(
-                            row_idx,
-                            t,
-                            &mut first_default_idx,
-                            &mut first_selectable_idx,
-                        )
-                    })
-                    .collect()
-            } else {
-                let mut v = Vec::with_capacity(tracks.len());
-                for t in tracks {
-                    if t.track_type != TrackType::Subtitle {
-                        continue;
-                    }
-                    let row_idx = v.len();
-                    v.push(build_row(
-                        row_idx,
-                        t,
-                        &mut first_default_idx,
-                        &mut first_selectable_idx,
-                    ));
-                }
-                v
-            };
-
-        if let Some(idx) = first_default_idx.or(first_selectable_idx) {
-            rows[idx].selected = true;
+        if let Some(row) = rows.get_mut(selected_idx) {
+            row.selected = true;
         }
         Self {
             rows,

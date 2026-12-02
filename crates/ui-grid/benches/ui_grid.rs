@@ -265,10 +265,74 @@ fn bench_ui_grid_second_column_scrolling(c: &mut Criterion) {
     });
 }
 
+fn bench_ui_grid_end_jump(c: &mut Criterion) {
+    let script = make_200k_script();
+    let mut state = SubtitleGridState::default();
+    state.sync_from_script(&script);
+    state.model.click(0);
+
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1280.0, 420.0));
+    let end_input = egui::RawInput {
+        screen_rect: Some(screen),
+        events: vec![egui::Event::Key {
+            key: egui::Key::End,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+    let home_input = egui::RawInput {
+        screen_rect: Some(screen),
+        events: vec![egui::Event::Key {
+            key: egui::Key::Home,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        ..Default::default()
+    };
+
+    // Warm up at row 0.
+    let _ = ctx.run_ui(home_input.clone(), |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            let _ = show_subtitle_grid(ui, &script, &mut state, Some(0), &pal, &cat);
+        });
+    });
+
+    c.bench_function("ui_grid_frame_200k_key_end_jump", |b| {
+        b.iter(|| {
+            // Reset to top via Home, then measure a full 200k Key::End jump (top -> bottom).
+            let _ = ctx.run_ui(home_input.clone(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = show_subtitle_grid(ui, &script, &mut state, Some(0), &pal, &cat);
+                });
+            });
+            let out = ctx.run_ui(end_input.clone(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let act =
+                        show_subtitle_grid(ui, &script, &mut state, Some(999_995), &pal, &cat);
+                    let _ = black_box(act);
+                });
+            });
+            black_box(out.shapes.len());
+        });
+    });
+}
+
 criterion_group!(
     benches,
     bench_ui_grid,
     bench_ui_grid_second_column,
-    bench_ui_grid_second_column_scrolling
+    bench_ui_grid_second_column_scrolling,
+    bench_ui_grid_end_jump
 );
 criterion_main!(benches);

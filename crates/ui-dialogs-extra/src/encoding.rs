@@ -273,7 +273,7 @@ pub fn show_choose_encoding(
 
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label("Character encoding:");
+        let enc_lbl = ui.label("Character encoding:");
         egui::ComboBox::from_id_salt("hlouis_choose_encoding_combo")
             .selected_text(choice_label(&state.selected_encoding).as_ref())
             .width(240.0)
@@ -286,7 +286,9 @@ pub fn show_choose_encoding(
                         changed = true;
                     }
                 }
-            });
+            })
+            .response
+            .labelled_by(enc_lbl.id);
     });
     if changed {
         state.refresh_preview();

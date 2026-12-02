@@ -14,14 +14,17 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod a11y;
+mod fast_ascii;
 mod quick_filter;
 mod render;
 
 use ass_core::{AssEvent, AssTime, EventKind, ScriptFile};
 use egui::{
     Align, Color32, FontId, Galley, Key, Layout, Popup, PopupAnchor, PopupKind, Pos2, Rect,
-    ScrollArea, Sense, SetOpenCommand, Stroke, Ui, Vec2,
+    ScrollArea, Sense, SetOpenCommand, Shape, Stroke, Ui, Vec2,
 };
+use fast_ascii::AsciiGalleyCache;
 use grid_model::{ColumnVisibility, GridModel, KeyNav, LineClassIndex, RowTiming};
 pub use grid_model::{GridColumn, LineClass, LineFilter, StyleClassOverride};
 use i18n_catalog::Catalog;
@@ -556,9 +559,12 @@ pub struct SubtitleGridState {
     cps_galley_cache: Vec<Option<Arc<Galley>>>,
     cps_galley_key: (u32, u64),
     time_galley_cache: Vec<CachedTimeGalley>,
-    /// Pre-shaped single-char galleys for `'0'..='9'`, `':'`, `'.'`, `'-'` (0 layout calls on jumps!).
-    digit_galleys: [Option<(Arc<Galley>, f32)>; 13],
-    digit_galleys_key: (u32, u64),
+    /// Pre-shaped single-char galleys for printable ASCII `0x20..=0x7E` (0 layout calls on jumps!).
+    ascii_galleys: AsciiGalleyCache,
+    /// Previous frame's first visible row index (`usize::MAX` before first frame).
+    last_vis_start: usize,
+    /// Reusable shape batch buffer flushed once per frame via `Painter::extend` (1 lock vs 1000+).
+    paint_scratch: Vec<Shape>,
     second_header_galley: Option<CachedHeaderGalley>,
     second_row_galley_cache: Vec<CachedSecondRowGalley>,
     second_unmatched_galley: Option<(u32, u64, Arc<Galley>)>,
@@ -634,8 +640,9 @@ impl Default for SubtitleGridState {
             cps_galley_cache: vec![None; 64],
             cps_galley_key: (0, 0),
             time_galley_cache: vec![CachedTimeGalley::default(); 256],
-            digit_galleys: std::array::from_fn(|_| None),
-            digit_galleys_key: (0, 0),
+            ascii_galleys: AsciiGalleyCache::default(),
+            last_vis_start: usize::MAX,
+            paint_scratch: Vec::with_capacity(1024),
             second_header_galley: None,
             second_row_galley_cache: Vec::new(),
             second_unmatched_galley: None,
@@ -738,6 +745,7 @@ impl SubtitleGridState {
         self.hydrated_rows.clear();
         self.hydrated_rows.reserve(count.min(64));
         self.non_default_cols = 0;
+        self.last_vis_start = usize::MAX;
         for (idx, ev) in script.events().enumerate() {
             self.non_default_cols |= Self::event_non_default_bits(ev);
             let is_comment = ev.kind() == EventKind::Comment;
@@ -1420,6 +1428,47 @@ fn paint_tag_marker(
                     ],
                     st,
                 );
+            }
+        }
+        HiddenTagMarker::None => {}
+    }
+}
+
+/// Pushes vector hidden-tag marker shapes into `out` without acquiring a `Painter` lock.
+fn push_tag_marker_shapes(
+    out: &mut Vec<Shape>,
+    center: Pos2,
+    marker: HiddenTagMarker,
+    diameter: f32,
+    color: Color32,
+) {
+    match marker {
+        HiddenTagMarker::AegisubCircle => {
+            out.push(Shape::circle_stroke(
+                center,
+                diameter * 0.48,
+                Stroke::new(1.1, color),
+            ));
+        }
+        HiddenTagMarker::SmallDot => {
+            out.push(Shape::circle_filled(center, diameter * 0.40, color));
+        }
+        HiddenTagMarker::AegisubSun => {
+            let core_r = diameter * 0.22;
+            let r0 = diameter * 0.30;
+            let r1 = diameter * 0.52;
+            out.push(Shape::circle_filled(center, core_r, color));
+            let st = Stroke::new(0.85, color);
+            for i in 0..8u8 {
+                let a = f32::from(i) * std::f32::consts::FRAC_PI_4;
+                let (sa, ca) = a.sin_cos();
+                out.push(Shape::line_segment(
+                    [
+                        Pos2::new(center.x + ca * r0, center.y + sa * r0),
+                        Pos2::new(center.x + ca * r1, center.y + sa * r1),
+                    ],
+                    st,
+                ));
             }
         }
         HiddenTagMarker::None => {}

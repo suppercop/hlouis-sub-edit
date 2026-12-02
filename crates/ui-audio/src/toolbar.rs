@@ -1,7 +1,7 @@
 //! Aegisub-style vertical sliders and 16×16 coloured vector toolbar buttons for `ui-audio`.
 
 use super::{is_light_palette, shade_color};
-use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, Vec2};
+use egui::{Color32, Pos2, Rect, Role, Sense, Stroke, Ui, Vec2, WidgetInfo};
 use theme::Palette;
 use ui_theme::rgba;
 
@@ -30,6 +30,8 @@ pub(super) fn vertical_blue_slider(
         *value = (min_v + frac * (max_v - min_v)).clamp(min_v, max_v);
         changed = true;
     }
+    let current_val = f64::from(*value);
+    resp.widget_info(|| WidgetInfo::slider(ui.is_enabled(), current_val, tooltip));
     let frac = ((*value - min_v) / (max_v - min_v).max(f32::EPSILON)).clamp(0.0, 1.0);
     let is_light = is_light_palette(pal);
     let p = ui.painter();
@@ -127,6 +129,7 @@ pub(super) fn audio_tool_button(
     tooltip: &str,
 ) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(19.0), Sense::click());
+    resp.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), active, tooltip));
     let p = ui.painter();
     let hovered = resp.hovered();
     if active || hovered {

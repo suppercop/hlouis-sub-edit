@@ -4,10 +4,10 @@ use super::{
     Align, Arc, CachedHeaderGalley, CachedSecondRowGalley, CachedTimeGalley, Catalog, Color32,
     FontId, GridAction, GridColumn, HiddenTagMarker, Key, KeyNav, Layout, Palette, Popup,
     PopupAnchor, PopupKind, Pos2, Rect, SPELL_ERROR_COLOUR, ScriptFile, ScrollArea, Sense,
-    SetOpenCommand, Stroke, StyleClassOverride, SubtitleGridState, Ui, Vec2, fill_spell_underlines,
-    format_ass_time_bytes, format_i32_bytes, format_u32_bytes, is_light_palette, marker_advance,
-    marker_diameter, marker_text_job, one_px_stroke, paint_tag_marker, populate_marker_xs, rgba,
-    snap_px,
+    SetOpenCommand, Shape, Stroke, StyleClassOverride, SubtitleGridState, Ui, Vec2, a11y,
+    fast_ascii::is_printable_ascii, fill_spell_underlines, format_ass_time_bytes, format_i32_bytes,
+    format_u32_bytes, is_light_palette, marker_advance, marker_diameter, marker_text_job,
+    one_px_stroke, paint_tag_marker, populate_marker_xs, push_tag_marker_shapes, rgba, snap_px,
 };
 
 /// Renders the virtualised subtitle grid into `ui`, returning any user-triggered [`GridAction`].
@@ -238,15 +238,17 @@ pub fn show_subtitle_grid_with_second_sub(
     } else {
         rgba(palette.text_secondary)
     };
-    painter.rect_filled(header_rect, 0.0, header_bg);
+    let mut header_shapes = std::mem::take(&mut state.paint_scratch);
+    header_shapes.clear();
+    header_shapes.push(Shape::rect_filled(header_rect, 0.0, header_bg));
     let y_bot = snap_px(header_rect.bottom(), ppp);
-    painter.line_segment(
+    header_shapes.push(Shape::line_segment(
         [
             Pos2::new(header_rect.left(), y_bot),
             Pos2::new(header_rect.right(), y_bot),
         ],
         border_stroke,
-    );
+    ));
 
     // Cached galleys are only reused while egui has not invalidated its layouts (atlas reset,
     // new fonts / pixels-per-point); see `GalleyEpoch`.
@@ -299,20 +301,22 @@ pub fn show_subtitle_grid_with_second_sub(
         } else {
             hx + 6.0
         };
-        painter.galley(
+        header_shapes.push(Shape::galley(
             Pos2::new(label_x, header_rect.center().y - gh * 0.5),
             hgalley,
             header_text_col,
-        );
+        ));
         let sx = snap_px(hx + col_w, ppp);
-        painter.line_segment(
+        header_shapes.push(Shape::line_segment(
             [
                 Pos2::new(sx, header_rect.top()),
                 Pos2::new(sx, header_rect.bottom()),
             ],
             border_stroke,
-        );
+        ));
     }
+    painter.extend(header_shapes.drain(..));
+    state.paint_scratch = header_shapes;
 
     if header_resp.secondary_clicked()
         || Popup::is_id_open(&ctx, Popup::default_response_id(&header_resp))
@@ -387,19 +391,9 @@ pub fn show_subtitle_grid_with_second_sub(
         state.scroll_to_active_requested = false;
     }
 
-    if state.digit_galleys_key != (font_bits, generation) {
-        const CHARS: [&str; 13] = [
-            "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ":", ".", "-",
-        ];
-        ctx.fonts_mut(|f| {
-            for (i, ch) in CHARS.iter().enumerate() {
-                let g = f.layout_no_wrap((*ch).to_owned(), font_body.clone(), Color32::PLACEHOLDER);
-                let adv = g.size().x;
-                state.digit_galleys[i] = Some((g, adv));
-            }
-        });
-        state.digit_galleys_key = (font_bits, generation);
-    }
+    state
+        .ascii_galleys
+        .ensure_ready(&ctx, &font_body, font_bits, generation);
 
     if total_rows == 0 {
         state.spell.last_visible_range = 0..0;
@@ -419,10 +413,33 @@ pub fn show_subtitle_grid_with_second_sub(
     let second_unmatched_col = rgba(palette.text_disabled);
     let active_stroke = Stroke::new(1.0, Color32::from_rgb(51, 130, 224));
 
+    let a11y_enabled = ctx.has_accesskit_node(egui::accesskit_root_id());
+    let mut a11y_grid_id: Option<egui::Id> = None;
+    let mut a11y_active_node: Option<egui::accesskit::NodeId> = None;
+
     let mut ctx_menu_opened_row: Option<usize> = None;
     let mut ctx_menu_close = false;
 
     let out_scroll = scroll_area.show_rows(ui, row_height, total_rows, |ui, vis_range| {
+        let viewport_scrolled =
+            state.last_vis_start != usize::MAX && vis_range.start != state.last_vis_start;
+        state.last_vis_start = vis_range.start;
+
+        if a11y_enabled {
+            let gid = ui.unique_id();
+            a11y_grid_id = Some(gid);
+            #[allow(clippy::cast_precision_loss)]
+            let max_scroll = ((total_rows as f32) * row_height - body_h).max(0.0);
+            a11y::emit_grid_container(
+                &ctx,
+                gid,
+                total_rows,
+                state.model.scroll_y,
+                max_scroll,
+                ui.clip_rect(),
+            );
+        }
+
         // Derive `spell.last_visible_range` directly from `vis_range` (zero 1-frame lag).
         if vis_range.is_empty() {
             state.spell.last_visible_range = 0..0;
@@ -470,6 +487,7 @@ pub fn show_subtitle_grid_with_second_sub(
             }
             state.cps_galley_key = cps_key;
         }
+        let has_spell_rows = state.spell.enabled && !state.spell.rows.is_empty();
 
         let rev = state.grid_rev;
         for &(vis_idx, row_idx) in vis_rows {
@@ -580,20 +598,27 @@ pub fn show_subtitle_grid_with_second_sub(
                         continue;
                     }
                 }
-                if !cache_slot.warm
-                    && matches!(
-                        col,
+                if !cache_slot.warm || viewport_scrolled {
+                    let can_fast_ascii = match col {
                         GridColumn::LineNumber
-                            | GridColumn::Layer
-                            | GridColumn::Cps
-                            | GridColumn::Start
-                            | GridColumn::End
-                            | GridColumn::MarginL
-                            | GridColumn::MarginR
-                            | GridColumn::MarginV
-                    )
-                {
-                    continue;
+                        | GridColumn::Layer
+                        | GridColumn::Cps
+                        | GridColumn::Start
+                        | GridColumn::End
+                        | GridColumn::MarginL
+                        | GridColumn::MarginR
+                        | GridColumn::MarginV => true,
+                        GridColumn::Text if viewport_scrolled => {
+                            (!has_spell_rows || !state.spell.rows.contains_key(&row_idx))
+                                && is_printable_ascii(&row.display_text)
+                        }
+                        GridColumn::Actor if viewport_scrolled => is_printable_ascii(&row.actor),
+                        GridColumn::Effect if viewport_scrolled => is_printable_ascii(&row.effect),
+                        _ => false,
+                    };
+                    if can_fast_ascii {
+                        continue;
+                    }
                 }
                 needs_shaping = true;
             }
@@ -700,20 +725,31 @@ pub fn show_subtitle_grid_with_second_sub(
                         if is_empty {
                             continue;
                         }
-                        if !cache_slot.warm
-                            && matches!(
-                                col,
+                        if !cache_slot.warm || viewport_scrolled {
+                            let can_fast_ascii = match col {
                                 GridColumn::LineNumber
-                                    | GridColumn::Layer
-                                    | GridColumn::Cps
-                                    | GridColumn::Start
-                                    | GridColumn::End
-                                    | GridColumn::MarginL
-                                    | GridColumn::MarginR
-                                    | GridColumn::MarginV
-                            )
-                        {
-                            continue;
+                                | GridColumn::Layer
+                                | GridColumn::Cps
+                                | GridColumn::Start
+                                | GridColumn::End
+                                | GridColumn::MarginL
+                                | GridColumn::MarginR
+                                | GridColumn::MarginV => true,
+                                GridColumn::Text if viewport_scrolled => {
+                                    (!has_spell_rows || !state.spell.rows.contains_key(&row_idx))
+                                        && is_printable_ascii(&row.display_text)
+                                }
+                                GridColumn::Actor if viewport_scrolled => {
+                                    is_printable_ascii(&row.actor)
+                                }
+                                GridColumn::Effect if viewport_scrolled => {
+                                    is_printable_ascii(&row.effect)
+                                }
+                                _ => false,
+                            };
+                            if can_fast_ascii {
+                                continue;
+                            }
                         }
                         let built = match col {
                             GridColumn::Style => {
@@ -933,8 +969,11 @@ pub fn show_subtitle_grid_with_second_sub(
             });
         }
 
-        // Pass 3: Paint visible rows without font locks, per-cell dividers, or per-row popups.
+        // Pass 3: Batch all unclipped shapes into `shapes` and flush once via `Painter::extend`
+        // (replaces ~150-1200 per-shape `Context` RwLock acquisitions with 1 lock per frame!).
         let body_painter = ui.painter().clone();
+        let mut shapes = std::mem::take(&mut state.paint_scratch);
+        shapes.clear();
         let mut first_row_top = f32::NAN;
         let mut last_row_bottom = f32::NAN;
         let mut body_left = 0.0_f32;
@@ -966,6 +1005,25 @@ pub fn show_subtitle_grid_with_second_sub(
             }
             last_row_bottom = row_rect.bottom();
 
+            if a11y_enabled {
+                a11y::emit_grid_row(
+                    &ctx,
+                    resp.id,
+                    vis_idx,
+                    row_idx,
+                    row.start_cs,
+                    row.end_cs,
+                    row.style.as_ref(),
+                    &row.display_text,
+                    is_selected,
+                    is_active,
+                    row_rect,
+                );
+                if is_active {
+                    a11y_active_node = Some(resp.id.accesskit_id());
+                }
+            }
+
             let bg = if use_classic_light {
                 if is_active || is_selected {
                     Color32::from_rgb(206, 255, 231)
@@ -986,7 +1044,7 @@ pub fn show_subtitle_grid_with_second_sub(
                 rgba(palette.grid_bg)
             };
 
-            body_painter.rect_filled(row_rect, 0.0, bg);
+            shapes.push(Shape::rect_filled(row_rect, 0.0, bg));
 
             let text_col = if use_classic_light {
                 if is_comment {
@@ -1026,17 +1084,20 @@ pub fn show_subtitle_grid_with_second_sub(
                             second_unmatched_col
                         };
                         if gsize.x + 4.0 > col_w {
+                            if !shapes.is_empty() {
+                                body_painter.extend(shapes.drain(..));
+                            }
                             body_painter.with_clip_rect(cell_rect).galley(
                                 Pos2::new(cx + 4.0, cy - gsize.y * 0.5),
                                 Arc::clone(cell_galley),
                                 sec_col,
                             );
                         } else {
-                            body_painter.galley(
+                            shapes.push(Shape::galley(
                                 Pos2::new(cx + 4.0, cy - gsize.y * 0.5),
                                 Arc::clone(cell_galley),
                                 sec_col,
-                            );
+                            ));
                         }
                     }
                     continue;
@@ -1049,7 +1110,7 @@ pub fn show_subtitle_grid_with_second_sub(
                         } else {
                             Color32::from_rgb(196, 236, 201)
                         };
-                        body_painter.rect_filled(cell_rect, 0.0, num_bg);
+                        shapes.push(Shape::rect_filled(cell_rect, 0.0, num_bg));
                     }
                     if let Some((collapsed, _cnt)) = state.model.fold_header_at(row_idx) {
                         let mx = cell_rect.left() + 6.0;
@@ -1067,7 +1128,7 @@ pub fn show_subtitle_grid_with_second_sub(
                                 Pos2::new(mx, my + 3.0),
                             ]
                         };
-                        body_painter.add(egui::Shape::convex_polygon(tri, text_col, Stroke::NONE));
+                        shapes.push(Shape::convex_polygon(tri, text_col, Stroke::NONE));
                     }
                 } else if col == GridColumn::Cps && !row.cps_exempt {
                     let cps = row.cps;
@@ -1077,111 +1138,155 @@ pub fn show_subtitle_grid_with_second_sub(
                         } else {
                             Color32::from_rgba_unmultiplied(215, 55, 55, 110)
                         };
-                        body_painter.rect_filled(cell_rect, 0.0, tint);
+                        shapes.push(Shape::rect_filled(cell_rect, 0.0, tint));
                     } else if cps >= state.cps_warn_threshold {
                         let tint = if use_classic_light {
                             Color32::from_rgb(255, 214, 214)
                         } else {
                             Color32::from_rgba_unmultiplied(215, 85, 85, 62)
                         };
-                        body_painter.rect_filled(cell_rect, 0.0, tint);
+                        shapes.push(Shape::rect_filled(cell_rect, 0.0, tint));
                     }
-                }
-
-                let is_empty_text_col = match col {
-                    GridColumn::Style => row.style.is_empty(),
-                    GridColumn::Actor => row.actor.is_empty(),
-                    GridColumn::Effect => row.effect.is_empty(),
-                    GridColumn::Text => {
-                        row.display_text.is_empty() && row.marker_offsets.is_empty()
-                    }
-                    _ => false,
-                };
-                if is_empty_text_col {
-                    continue;
                 }
 
                 if let Some(ref cell_galley) = cache_slot.cols[col_idx] {
                     let gsize = cell_galley.size();
                     match col {
                         GridColumn::LineNumber | GridColumn::Layer | GridColumn::Cps => {
-                            body_painter.galley(
+                            shapes.push(Shape::galley(
                                 Pos2::new(cx + (col_w - gsize.x) * 0.5, cy - gsize.y * 0.5),
                                 Arc::clone(cell_galley),
                                 text_col,
-                            );
+                            ));
                         }
                         GridColumn::Text => {
                             let gx = cx + 4.0;
                             let gy = cy - gsize.y * 0.5;
                             let text_x = gx + cache_slot.text_x_offset;
                             let overflows = gsize.x + 4.0 + cache_slot.text_x_offset > col_w;
-                            let clip_p;
-                            let p: &egui::Painter = if overflows {
-                                clip_p = body_painter.with_clip_rect(cell_rect);
-                                &clip_p
-                            } else {
-                                &body_painter
-                            };
                             let mxs = cache_slot.marker_xs.as_slice();
-                            if !mxs.is_empty() {
-                                let marker_col = Color32::from_rgba_unmultiplied(
-                                    text_col.r(),
-                                    text_col.g(),
-                                    text_col.b(),
-                                    marker_alpha,
-                                );
-                                for &x_rel_m in mxs {
-                                    paint_tag_marker(
-                                        p,
-                                        Pos2::new(gx + x_rel_m, cy),
-                                        state.tag_marker,
-                                        marker_d,
-                                        marker_col,
-                                    );
+                            if overflows {
+                                if !shapes.is_empty() {
+                                    body_painter.extend(shapes.drain(..));
                                 }
+                                let p = body_painter.with_clip_rect(cell_rect);
+                                if !mxs.is_empty() {
+                                    let marker_col = Color32::from_rgba_unmultiplied(
+                                        text_col.r(),
+                                        text_col.g(),
+                                        text_col.b(),
+                                        marker_alpha,
+                                    );
+                                    for &x_rel_m in mxs {
+                                        paint_tag_marker(
+                                            &p,
+                                            Pos2::new(gx + x_rel_m, cy),
+                                            state.tag_marker,
+                                            marker_d,
+                                            marker_col,
+                                        );
+                                    }
+                                }
+                                if has_spell_rows
+                                    && let Some(rs) = state.spell.rows.get_mut(&row_idx)
+                                {
+                                    let gptr = Arc::as_ptr(cell_galley) as usize;
+                                    if rs.galley_ptr != gptr {
+                                        fill_spell_underlines(
+                                            &row.display_text,
+                                            &rs.spans,
+                                            cell_galley,
+                                            &mut rs.underlines,
+                                        );
+                                        rs.galley_ptr = gptr;
+                                    }
+                                    let uy = snap_px(row_rect.bottom() - 3.0, ppp);
+                                    for &(x0, x1, soft) in &rs.underlines {
+                                        let stroke = if soft {
+                                            Stroke::new(1.0, soft_col)
+                                        } else {
+                                            Stroke::new(1.5, SPELL_ERROR_COLOUR)
+                                        };
+                                        p.line_segment(
+                                            [
+                                                Pos2::new(text_x + x0, uy),
+                                                Pos2::new(text_x + x1, uy),
+                                            ],
+                                            stroke,
+                                        );
+                                    }
+                                }
+                                p.galley(Pos2::new(text_x, gy), Arc::clone(cell_galley), text_col);
+                            } else {
+                                if !mxs.is_empty() {
+                                    let marker_col = Color32::from_rgba_unmultiplied(
+                                        text_col.r(),
+                                        text_col.g(),
+                                        text_col.b(),
+                                        marker_alpha,
+                                    );
+                                    for &x_rel_m in mxs {
+                                        push_tag_marker_shapes(
+                                            &mut shapes,
+                                            Pos2::new(gx + x_rel_m, cy),
+                                            state.tag_marker,
+                                            marker_d,
+                                            marker_col,
+                                        );
+                                    }
+                                }
+                                if has_spell_rows
+                                    && let Some(rs) = state.spell.rows.get_mut(&row_idx)
+                                {
+                                    let gptr = Arc::as_ptr(cell_galley) as usize;
+                                    if rs.galley_ptr != gptr {
+                                        fill_spell_underlines(
+                                            &row.display_text,
+                                            &rs.spans,
+                                            cell_galley,
+                                            &mut rs.underlines,
+                                        );
+                                        rs.galley_ptr = gptr;
+                                    }
+                                    let uy = snap_px(row_rect.bottom() - 3.0, ppp);
+                                    for &(x0, x1, soft) in &rs.underlines {
+                                        let stroke = if soft {
+                                            Stroke::new(1.0, soft_col)
+                                        } else {
+                                            Stroke::new(1.5, SPELL_ERROR_COLOUR)
+                                        };
+                                        shapes.push(Shape::line_segment(
+                                            [
+                                                Pos2::new(text_x + x0, uy),
+                                                Pos2::new(text_x + x1, uy),
+                                            ],
+                                            stroke,
+                                        ));
+                                    }
+                                }
+                                shapes.push(Shape::galley(
+                                    Pos2::new(text_x, gy),
+                                    Arc::clone(cell_galley),
+                                    text_col,
+                                ));
                             }
-                            if state.spell.enabled
-                                && let Some(rs) = state.spell.rows.get_mut(&row_idx)
-                            {
-                                let gptr = Arc::as_ptr(cell_galley) as usize;
-                                if rs.galley_ptr != gptr {
-                                    fill_spell_underlines(
-                                        &row.display_text,
-                                        &rs.spans,
-                                        cell_galley,
-                                        &mut rs.underlines,
-                                    );
-                                    rs.galley_ptr = gptr;
-                                }
-                                let uy = snap_px(row_rect.bottom() - 3.0, ppp);
-                                for &(x0, x1, soft) in &rs.underlines {
-                                    let stroke = if soft {
-                                        Stroke::new(1.0, soft_col)
-                                    } else {
-                                        Stroke::new(1.5, SPELL_ERROR_COLOUR)
-                                    };
-                                    p.line_segment(
-                                        [Pos2::new(text_x + x0, uy), Pos2::new(text_x + x1, uy)],
-                                        stroke,
-                                    );
-                                }
-                            }
-                            p.galley(Pos2::new(text_x, gy), Arc::clone(cell_galley), text_col);
                         }
                         GridColumn::Style | GridColumn::Actor | GridColumn::Effect => {
                             if gsize.x + 4.0 > col_w {
+                                if !shapes.is_empty() {
+                                    body_painter.extend(shapes.drain(..));
+                                }
                                 body_painter.with_clip_rect(cell_rect).galley(
                                     Pos2::new(cx + 4.0, cy - gsize.y * 0.5),
                                     Arc::clone(cell_galley),
                                     text_col,
                                 );
                             } else {
-                                body_painter.galley(
+                                shapes.push(Shape::galley(
                                     Pos2::new(cx + 4.0, cy - gsize.y * 0.5),
                                     Arc::clone(cell_galley),
                                     text_col,
-                                );
+                                ));
                             }
                         }
                         GridColumn::Start
@@ -1189,74 +1294,119 @@ pub fn show_subtitle_grid_with_second_sub(
                         | GridColumn::MarginL
                         | GridColumn::MarginR
                         | GridColumn::MarginV => {
-                            body_painter.galley(
+                            shapes.push(Shape::galley(
                                 Pos2::new(cx + 4.0, cy - gsize.y * 0.5),
                                 Arc::clone(cell_galley),
                                 text_col,
-                            );
+                            ));
                         }
                         GridColumn::Second => {}
                     }
                 } else {
-                    // Cold numeric/time cell: paint directly via pre-shaped digit galleys.
-                    let bytes: &[u8] = match col {
-                        GridColumn::LineNumber =>
-                        {
-                            #[allow(clippy::cast_possible_truncation)]
-                            format_u32_bytes((row_idx + 1) as u32, &mut digit_buf)
-                        }
-                        GridColumn::Layer => format_i32_bytes(row.layer, &mut digit_buf),
-                        GridColumn::Cps => format_u32_bytes(row.cps, &mut digit_buf),
-                        GridColumn::Start => format_ass_time_bytes(row.start_cs, &mut digit_buf),
-                        GridColumn::End => format_ass_time_bytes(row.end_cs, &mut digit_buf),
-                        GridColumn::MarginL => format_i32_bytes(row.margin_l, &mut digit_buf),
-                        GridColumn::MarginR => format_i32_bytes(row.margin_r, &mut digit_buf),
-                        GridColumn::MarginV => format_i32_bytes(row.margin_v, &mut digit_buf),
-                        _ => b"",
-                    };
-                    let mut total_w = 0.0_f32;
-                    let mut gh = 12.0_f32;
-                    let mut all_ok = !bytes.is_empty();
-                    for &b in bytes {
-                        let di = match b {
-                            b'0'..=b'9' => (b - b'0') as usize,
-                            b':' => 10,
-                            b'.' => 11,
-                            b'-' => 12,
-                            _ => {
-                                all_ok = false;
-                                break;
+                    // Cold cell (or empty text cell): push shapes directly via pre-shaped ASCII galleys.
+                    match col {
+                        GridColumn::Text => {
+                            if (!row.display_text.is_empty() || !row.marker_offsets.is_empty())
+                                && let Some((pos, g)) = state.ascii_galleys.push_text_with_markers(
+                                    &mut shapes,
+                                    &row.display_text,
+                                    row.marker_offsets.as_slice(),
+                                    state.tag_marker,
+                                    marker_d,
+                                    marker_adv,
+                                    marker_alpha,
+                                    cx,
+                                    cy,
+                                    col_w,
+                                    text_col,
+                                )
+                            {
+                                if !shapes.is_empty() {
+                                    body_painter.extend(shapes.drain(..));
+                                }
+                                body_painter
+                                    .with_clip_rect(cell_rect)
+                                    .galley(pos, g, text_col);
                             }
-                        };
-                        if let Some((ref g, adv)) = state.digit_galleys[di] {
-                            total_w += adv;
-                            gh = g.size().y;
-                        } else {
-                            all_ok = false;
-                            break;
                         }
-                    }
-                    if all_ok {
-                        let mut dx = if matches!(
-                            col,
-                            GridColumn::LineNumber | GridColumn::Layer | GridColumn::Cps
-                        ) {
-                            cx + (col_w - total_w) * 0.5
-                        } else {
-                            cx + 4.0
-                        };
-                        let dy = cy - gh * 0.5;
-                        for &b in bytes {
-                            let di = match b {
-                                b'0'..=b'9' => (b - b'0') as usize,
-                                b':' => 10,
-                                b'.' => 11,
-                                _ => 12,
+                        GridColumn::Actor => {
+                            if !row.actor.is_empty()
+                                && let Some((pos, g)) = state.ascii_galleys.push_plain_ascii(
+                                    &mut shapes,
+                                    &row.actor,
+                                    cx,
+                                    cy,
+                                    col_w,
+                                    text_col,
+                                )
+                            {
+                                if !shapes.is_empty() {
+                                    body_painter.extend(shapes.drain(..));
+                                }
+                                body_painter
+                                    .with_clip_rect(cell_rect)
+                                    .galley(pos, g, text_col);
+                            }
+                        }
+                        GridColumn::Effect => {
+                            if !row.effect.is_empty()
+                                && let Some((pos, g)) = state.ascii_galleys.push_plain_ascii(
+                                    &mut shapes,
+                                    &row.effect,
+                                    cx,
+                                    cy,
+                                    col_w,
+                                    text_col,
+                                )
+                            {
+                                if !shapes.is_empty() {
+                                    body_painter.extend(shapes.drain(..));
+                                }
+                                body_painter
+                                    .with_clip_rect(cell_rect)
+                                    .galley(pos, g, text_col);
+                            }
+                        }
+                        GridColumn::Style | GridColumn::Second => {}
+                        _ => {
+                            let bytes: &[u8] = match col {
+                                GridColumn::LineNumber =>
+                                {
+                                    #[allow(clippy::cast_possible_truncation)]
+                                    format_u32_bytes((row_idx + 1) as u32, &mut digit_buf)
+                                }
+                                GridColumn::Layer => format_i32_bytes(row.layer, &mut digit_buf),
+                                GridColumn::Cps => format_u32_bytes(row.cps, &mut digit_buf),
+                                GridColumn::Start => {
+                                    format_ass_time_bytes(row.start_cs, &mut digit_buf)
+                                }
+                                GridColumn::End => {
+                                    format_ass_time_bytes(row.end_cs, &mut digit_buf)
+                                }
+                                GridColumn::MarginL => {
+                                    format_i32_bytes(row.margin_l, &mut digit_buf)
+                                }
+                                GridColumn::MarginR => {
+                                    format_i32_bytes(row.margin_r, &mut digit_buf)
+                                }
+                                GridColumn::MarginV => {
+                                    format_i32_bytes(row.margin_v, &mut digit_buf)
+                                }
+                                _ => b"",
                             };
-                            if let Some((ref g, adv)) = state.digit_galleys[di] {
-                                body_painter.galley(Pos2::new(dx, dy), Arc::clone(g), text_col);
-                                dx += adv;
-                            }
+                            let centered = matches!(
+                                col,
+                                GridColumn::LineNumber | GridColumn::Layer | GridColumn::Cps
+                            );
+                            state.ascii_galleys.push_numeric(
+                                &mut shapes,
+                                bytes,
+                                cx,
+                                cy,
+                                col_w,
+                                centered,
+                                text_col,
+                            );
                         }
                     }
                 }
@@ -1266,31 +1416,36 @@ pub fn show_subtitle_grid_with_second_sub(
             // overwrites them, and overlap + video-frame indicators render side-by-side when both apply.
             if is_overlap && is_vis_frame {
                 let bar1 = Rect::from_min_size(row_rect.min, Vec2::new(2.5, row_height));
-                body_painter.rect_filled(bar1, 0.0, overlap_col);
+                shapes.push(Shape::rect_filled(bar1, 0.0, overlap_col));
                 let bar2 = Rect::from_min_size(
                     Pos2::new(row_rect.left() + 2.5, row_rect.top()),
                     Vec2::new(2.5, row_height),
                 );
-                body_painter.rect_filled(bar2, 0.0, focus_col);
+                shapes.push(Shape::rect_filled(bar2, 0.0, focus_col));
             } else if is_overlap {
                 let bar = Rect::from_min_size(row_rect.min, Vec2::new(2.5, row_height));
-                body_painter.rect_filled(bar, 0.0, overlap_col);
+                shapes.push(Shape::rect_filled(bar, 0.0, overlap_col));
             } else if is_vis_frame {
                 let bar = Rect::from_min_size(row_rect.min, Vec2::new(2.5, row_height));
-                body_painter.rect_filled(bar, 0.0, focus_col);
+                shapes.push(Shape::rect_filled(bar, 0.0, focus_col));
             }
 
             // Crisp 1-px row divider (or Aegisub blue focus frame on active row).
             let ry = snap_px(row_rect.bottom(), ppp);
-            body_painter.line_segment(
+            shapes.push(Shape::line_segment(
                 [
                     Pos2::new(row_rect.left(), ry),
                     Pos2::new(row_rect.right(), ry),
                 ],
                 border_stroke,
-            );
+            ));
             if is_active {
-                body_painter.rect_stroke(row_rect, 0.0, active_stroke, egui::StrokeKind::Inside);
+                shapes.push(Shape::rect_stroke(
+                    row_rect,
+                    0.0,
+                    active_stroke,
+                    egui::StrokeKind::Inside,
+                ));
             }
 
             // Click selection (or fold toggle when clicking the left fold marker).
@@ -1334,13 +1489,22 @@ pub fn show_subtitle_grid_with_second_sub(
         if !first_row_top.is_nan() {
             for &(_, _, x_rel, col_w) in active_cols {
                 let sx = snap_px(body_left + x_rel + col_w, ppp);
-                body_painter.line_segment(
+                shapes.push(Shape::line_segment(
                     [Pos2::new(sx, first_row_top), Pos2::new(sx, last_row_bottom)],
                     border_stroke,
-                );
+                ));
             }
         }
+        if !shapes.is_empty() {
+            body_painter.extend(shapes.drain(..));
+        }
+        state.paint_scratch = shapes;
     });
+
+    state.model.scroll_y = out_scroll.state.clamped_offset().y;
+    if a11y_enabled && let Some(gid) = a11y_grid_id {
+        a11y::finish_grid_container(&ctx, gid, a11y_active_node, state.model.scroll_y);
+    }
 
     // Single grid-level context menu popup (avoids 20 per-row `resp.context_menu` checks per frame).
     // Aegisub 3.5.1: right-clicking any row preserves the current selection untouched.
@@ -1562,6 +1726,5 @@ pub fn show_subtitle_grid_with_second_sub(
         state.context_menu_row = None;
     }
 
-    state.model.scroll_y = out_scroll.state.clamped_offset().y;
     action
 }

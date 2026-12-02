@@ -256,11 +256,12 @@ pub fn show_preferences_dialog(
                         "Native Rust tools & Karaoke Templater sandbox limits (no legacy Automation).",
                     );
                     ui.horizontal(|ui| {
-                        ui.label("Audio cache RAM (MiB):");
+                        let lbl = ui.label("Audio cache RAM (MiB):");
                         ui.add(
                             egui::DragValue::new(&mut settings.audio.cache_ram_mb)
                                 .range(32..=4096),
-                        );
+                        )
+                        .labelled_by(lbl.id);
                     });
                 }
             }
@@ -296,10 +297,16 @@ fn show_general_page(ui: &mut Ui, state: &mut PreferencesDialogState, settings: 
         ui.label(Arc::clone(heading));
     }
     ui.horizontal(|ui| {
-        if let Some(ref lbl) = state.chrome_cache.undo_label {
-            ui.label(Arc::clone(lbl));
+        let lbl_id = state
+            .chrome_cache
+            .undo_label
+            .as_ref()
+            .map(|lbl| ui.label(Arc::clone(lbl)).id);
+        let resp =
+            ui.add(egui::DragValue::new(&mut settings.general.undo_levels).range(10..=10_000));
+        if let Some(id) = lbl_id {
+            resp.labelled_by(id);
         }
-        ui.add(egui::DragValue::new(&mut settings.general.undo_levels).range(10..=10_000));
     });
     if let Some(ref chk) = state.chrome_cache.update_check {
         ui.checkbox(&mut settings.general.check_for_updates, Arc::clone(chk));
@@ -324,12 +331,14 @@ fn show_general_page(ui: &mut Ui, state: &mut PreferencesDialogState, settings: 
 fn show_audio_page(ui: &mut Ui, settings: &mut AppSettings, catalog: &Catalog) {
     ui.heading(catalog.get("prefs-page-audio").unwrap_or("Audio"));
     ui.horizontal(|ui| {
-        ui.label("Lead-in (ms):");
-        ui.add(egui::DragValue::new(&mut settings.audio.lead_in_ms).range(0..=5_000));
+        let lbl = ui.label("Lead-in (ms):");
+        ui.add(egui::DragValue::new(&mut settings.audio.lead_in_ms).range(0..=5_000))
+            .labelled_by(lbl.id);
     });
     ui.horizontal(|ui| {
-        ui.label("Lead-out (ms):");
-        ui.add(egui::DragValue::new(&mut settings.audio.lead_out_ms).range(0..=5_000));
+        let lbl = ui.label("Lead-out (ms):");
+        ui.add(egui::DragValue::new(&mut settings.audio.lead_out_ms).range(0..=5_000))
+            .labelled_by(lbl.id);
     });
     ui.checkbox(&mut settings.audio.spectrum, "Default to Spectrum mode");
     ui.checkbox(
@@ -354,8 +363,9 @@ fn show_audio_page(ui: &mut Ui, settings: &mut AppSettings, catalog: &Catalog) {
         "Auto-snap to neighbouring line boundaries",
     );
     ui.horizontal(|ui| {
-        ui.label("Snap distance (px):");
-        ui.add(egui::DragValue::new(&mut settings.audio.snap_distance_px).range(1..=64));
+        let lbl = ui.label("Snap distance (px):");
+        ui.add(egui::DragValue::new(&mut settings.audio.snap_distance_px).range(1..=64))
+            .labelled_by(lbl.id);
     });
 }
 
@@ -363,16 +373,18 @@ fn show_video_page(ui: &mut Ui, settings: &mut AppSettings, catalog: &Catalog) {
     ui.heading(catalog.get("prefs-page-video").unwrap_or("Video"));
     ui.checkbox(&mut settings.video.detached_video, "Detached video window");
     ui.horizontal(|ui| {
-        ui.label("Fast jump step (frames):");
-        ui.add(egui::DragValue::new(&mut settings.video.fast_jump_step).range(1..=1000));
+        let lbl = ui.label("Fast jump step (frames):");
+        ui.add(egui::DragValue::new(&mut settings.video.fast_jump_step).range(1..=1000))
+            .labelled_by(lbl.id);
     });
     ui.checkbox(
         &mut settings.video.scene_detection,
         "Background scene detection (auto-detect keyframes)",
     );
     ui.horizontal(|ui| {
-        ui.label("Video frame cache (MiB):");
-        ui.add(egui::DragValue::new(&mut settings.video.frame_cache_max_mb).range(32..=4096));
+        let lbl = ui.label("Video frame cache (MiB):");
+        ui.add(egui::DragValue::new(&mut settings.video.frame_cache_max_mb).range(32..=4096))
+            .labelled_by(lbl.id);
     });
 }
 
@@ -436,7 +448,7 @@ fn show_interface_page(
     ui.separator();
     ui.strong("Grid");
     ui.horizontal(|ui| {
-        ui.label("Hidden tag marker:");
+        let marker_lbl = ui.label("Hidden tag marker:");
         let current_label = match settings.interface.hidden_tag_marker {
             HiddenTagMarker::AegisubCircle => "Aegisub circle",
             HiddenTagMarker::SmallDot => "Small dot",
@@ -466,7 +478,9 @@ fn show_interface_page(
                     HiddenTagMarker::None,
                     "None",
                 );
-            });
+            })
+            .response
+            .labelled_by(marker_lbl.id);
     });
     ui.checkbox(
         &mut settings.interface.hide_karaoke_only_markers,
@@ -489,7 +503,13 @@ const TONE_STYLES: [(&str, &str); 3] = [
     ("both", "Accept both"),
 ];
 
-fn code_combo(ui: &mut Ui, id: &str, value: &mut String, choices: &[(&str, &str)]) {
+fn code_combo(
+    ui: &mut Ui,
+    id: &str,
+    label_id: egui::Id,
+    value: &mut String,
+    choices: &[(&str, &str)],
+) {
     let selected = choices
         .iter()
         .find(|(code, _)| code.eq_ignore_ascii_case(value))
@@ -506,7 +526,9 @@ fn code_combo(ui: &mut Ui, id: &str, value: &mut String, choices: &[(&str, &str)
                     (*code).clone_into(value);
                 }
             }
-        });
+        })
+        .response
+        .labelled_by(label_id);
 }
 
 fn show_spelling_page(ui: &mut Ui, settings: &mut AppSettings, catalog: &Catalog) {
@@ -516,19 +538,21 @@ fn show_spelling_page(ui: &mut Ui, settings: &mut AppSettings, catalog: &Catalog
         "Check spelling while typing",
     );
     ui.horizontal(|ui| {
-        ui.label("Language:");
+        let lbl = ui.label("Language:");
         code_combo(
             ui,
             "prefs_spell_language",
+            lbl.id,
             &mut settings.spellcheck.language,
             &SPELL_LANGUAGES,
         );
     });
     ui.horizontal(|ui| {
-        ui.label("Vietnamese tone mark style:");
+        let lbl = ui.label("Vietnamese tone mark style:");
         code_combo(
             ui,
             "prefs_spell_tone_style",
+            lbl.id,
             &mut settings.spellcheck.tone_style,
             &TONE_STYLES,
         );
@@ -550,6 +574,64 @@ mod tests {
     use egui_kittest::Harness;
     use theme::ThemeSpec;
     use ui_theme::FontConfig;
+
+    #[test]
+    fn preferences_settings_save_restart_restored() {
+        let mut settings = AppSettings::default();
+        settings.general.undo_levels = 500;
+        settings.general.check_for_updates = true;
+        settings.audio.lead_in_ms = 180;
+        settings.audio.lead_out_ms = 240;
+        settings.audio.snap_distance_px = 14;
+        settings.video.fast_jump_step = 48;
+        settings.appearance.theme_mode = ThemeMode::EyeComfortDark;
+        settings.appearance.eye_comfort_strength = 75;
+        settings.appearance.eye_comfort_schedule_enabled = true;
+        settings.interface.hidden_tag_marker = HiddenTagMarker::SmallDot;
+        settings.spellcheck.language = "vi".to_owned();
+        settings.spellcheck.tone_style = "modern".to_owned();
+
+        let json = settings.save_json().expect("serialize settings");
+        let mut restored = AppSettings::load_json(&json).expect("reload settings");
+
+        assert_eq!(restored.general.undo_levels, 500);
+        assert!(restored.general.check_for_updates);
+        assert_eq!(restored.audio.lead_in_ms, 180);
+        assert_eq!(restored.audio.lead_out_ms, 240);
+        assert_eq!(restored.audio.snap_distance_px, 14);
+        assert_eq!(restored.video.fast_jump_step, 48);
+        assert_eq!(restored.appearance.theme_mode, ThemeMode::EyeComfortDark);
+        assert_eq!(restored.appearance.eye_comfort_strength, 75);
+        assert!(restored.appearance.eye_comfort_schedule_enabled);
+        assert_eq!(
+            restored.interface.hidden_tag_marker,
+            HiddenTagMarker::SmallDot
+        );
+        assert_eq!(restored.spellcheck.language, "vi");
+        assert_eq!(restored.spellcheck.tone_style, "modern");
+
+        // Render Preferences dialog on fresh state with restored settings to confirm live sync.
+        let mut state = PreferencesDialogState {
+            active_page: PrefsPage::InterfaceColours,
+            ..Default::default()
+        };
+        let mut theme_ctl = ThemeController::new(ThemeSpec::Dark, FontConfig::default());
+        let mut commands = CommandRegistry::new_default();
+        let cat = Catalog::for_locale(Locale::En);
+        let mut harness = Harness::builder()
+            .with_accessibility_check(false)
+            .build_ui(|ui| {
+                let _ = show_preferences_dialog(
+                    ui,
+                    &mut state,
+                    &mut restored,
+                    &mut theme_ctl,
+                    &mut commands,
+                    &cat,
+                );
+            });
+        harness.run();
+    }
 
     #[test]
     fn import_aegisub_config_and_render_all_7_pages() {

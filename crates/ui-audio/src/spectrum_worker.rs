@@ -14,6 +14,7 @@ pub(super) struct Job {
 }
 
 pub(super) struct SpectrumResult {
+    pub key: TextureCacheKey,
     pub image: ColorImage,
     pub current: bool,
 }
@@ -50,31 +51,48 @@ impl SpectrumWorker {
         self.displayed == Some(key)
     }
 
+    pub fn displayed_key(&self) -> Option<TextureCacheKey> {
+        self.displayed
+    }
+
     pub fn busy(&self) -> bool {
         self.pending
     }
 
-    pub fn poll(&mut self, key: TextureCacheKey) -> Option<SpectrumResult> {
-        match self.connection.as_ref()?.rx.try_recv() {
-            Ok((revision, rendered_key, image)) => {
-                self.pending = false;
-                if key != rendered_key {
-                    return None;
+    /// Drains any completed results from the background worker, returning the most recent one
+    /// even if the viewport has scrolled slightly in the meantime so the UI can slide the
+    /// rendered texture smoothly instead of flashing blank.
+    pub fn poll_latest(&mut self) -> Option<SpectrumResult> {
+        let rx = &self.connection.as_ref()?.rx;
+        let mut latest: Option<(u64, TextureCacheKey, ColorImage)> = None;
+        loop {
+            match rx.try_recv() {
+                Ok(item) => {
+                    self.pending = false;
+                    latest = Some(item);
                 }
-                self.displayed = Some(key);
-                Some(SpectrumResult {
-                    image,
-                    current: revision == self.revision,
-                })
-            }
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => {
-                self.pending = false;
-                self.connection = None;
-                self.failed = true;
-                None
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.pending = false;
+                    self.connection = None;
+                    self.failed = true;
+                    break;
+                }
             }
         }
+        let (revision, rendered_key, image) = latest?;
+        self.displayed = Some(rendered_key);
+        Some(SpectrumResult {
+            key: rendered_key,
+            image,
+            current: revision == self.revision,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn poll(&mut self, key: TextureCacheKey) -> Option<SpectrumResult> {
+        let res = self.poll_latest()?;
+        (res.key == key).then_some(res)
     }
 
     pub fn request(&mut self, job: Job, ctx: &egui::Context) {

@@ -696,10 +696,12 @@ pub fn show_log_window(
             }
         }
         ui.separator();
-        ui.label("Module:");
-        ui.text_edit_singleline(&mut state.module_filter);
-        ui.label("Search:");
-        ui.text_edit_singleline(&mut state.search);
+        let mod_lbl = ui.label("Module:");
+        ui.text_edit_singleline(&mut state.module_filter)
+            .labelled_by(mod_lbl.id);
+        let search_lbl = ui.label("Search:");
+        ui.text_edit_singleline(&mut state.search)
+            .labelled_by(search_lbl.id);
     });
 
     ui.horizontal(|ui| {

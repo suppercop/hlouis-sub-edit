@@ -901,3 +901,89 @@ fn key_end_jumps_to_bottom_in_single_frame_on_large_script() {
         state.spell.last_visible_range
     );
 }
+
+#[test]
+fn accesskit_tree_exposes_grid_table_and_visible_rows() {
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    for i in 0..200u32 {
+        let mut ev = AssEvent::dialogue(
+            AssTime::from_cs(i * 100),
+            AssTime::from_cs(i * 100 + 150),
+            format!("Subtitle line #{i}"),
+        );
+        if i == 2 {
+            ev.set_style("SignStyle".to_owned());
+        }
+        sec.insert_event(i as usize, ev);
+    }
+
+    let mut state = SubtitleGridState::default();
+    state.sync_from_script(&script);
+    state.model.click(2);
+
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    ctx.enable_accesskit();
+
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 320.0));
+    let (out, _) = run_grid_frame(&ctx, screen, vec![], &script, &mut state, None, &pal, &cat);
+    let update = out
+        .platform_output
+        .accesskit_update
+        .expect("AccessKit tree update must be emitted when enabled");
+
+    let table_node = update
+        .nodes
+        .iter()
+        .find(|(_, n)| n.role() == egui::accesskit::Role::Table)
+        .map(|(_, n)| n)
+        .expect("expected Role::Table container for subtitle grid");
+    assert_eq!(table_node.label(), Some("Subtitle Grid"));
+    assert_eq!(table_node.row_count(), Some(200));
+    assert!(table_node.scroll_y().is_some());
+    assert!(
+        !table_node.children().is_empty(),
+        "Table node must expose visible row children"
+    );
+
+    let row_nodes: Vec<&egui::accesskit::Node> = update
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.role() == egui::accesskit::Role::Row)
+        .map(|(_, n)| n)
+        .collect();
+    assert!(
+        row_nodes.len() >= 5 && row_nodes.len() < 200,
+        "expected only visible rows in AccessKit tree, got {}",
+        row_nodes.len()
+    );
+
+    let selected_row = row_nodes
+        .iter()
+        .find(|n| n.label().is_some_and(|l| l.contains("Subtitle line #2")))
+        .expect("expected visible row #2 node");
+    let label = selected_row.label().unwrap_or("");
+    assert!(
+        label.contains("Line 3"),
+        "missing 1-based line number: {label}"
+    );
+    assert!(label.contains("0:00:02.00"), "missing start time: {label}");
+    assert!(label.contains("0:00:03.50"), "missing end time: {label}");
+    assert!(label.contains("SignStyle"), "missing style: {label}");
+    assert_eq!(
+        selected_row.is_selected(),
+        Some(true),
+        "active/selected row must report selected=true"
+    );
+
+    let unselected_row = row_nodes
+        .iter()
+        .find(|n| n.label().is_some_and(|l| l.contains("Subtitle line #0")))
+        .expect("expected visible row #0 node");
+    assert_eq!(unselected_row.is_selected(), Some(false));
+}
