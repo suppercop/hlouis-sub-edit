@@ -31,7 +31,7 @@ on:
       calibrate_shards:
         description: "Parallel measurement shards per calibration run (default: 4)"
         type: string
-        default: "4"
+        default: "8"
       calibrate_allow_raise:
         description: "Comma-separated benchmark names approved to raise ci_max_ns"
         type: string
@@ -110,7 +110,7 @@ jobs:
           if ($isMain) {
               $baseSha = "${{ github.sha }}"
               $cacheBaseSha = $baseSha
-              $matrixJson = ./scripts/select-bench-crates.ps1 -All -ShardCount 4 -TimesPath $timesPath
+              $matrixJson = ./scripts/select-bench-crates.ps1 -All -ShardCount 8 -TimesPath $timesPath
           } else {
               $baseSha = (git merge-base "origin/$baseRef" HEAD 2>$null | Select-Object -First 1)
               if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($baseSha)) {
@@ -122,7 +122,7 @@ jobs:
               if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($cacheBaseSha)) {
                   $cacheBaseSha = $baseSha
               }
-              $matrixJson = ./scripts/select-bench-crates.ps1 -BaseSha $baseSha -BaseRef $baseRef -ShardCount 4 -MinShardSeconds 120 -TimesPath $timesPath
+              $matrixJson = ./scripts/select-bench-crates.ps1 -BaseSha $baseSha -BaseRef $baseRef -ShardCount 8 -MinShardSeconds 120 -TimesPath $timesPath
           }
 
           Write-Host "is_main=$isMain base_ref=$baseRef base_sha=$baseSha cache_base_sha=$cacheBaseSha"
@@ -273,7 +273,7 @@ jobs:
           CAL_PACKAGES: ${{ inputs.calibrate_packages || '--workspace' }}
           CAL_RUNS: ${{ inputs.calibrate_runs || '[1,2,3,4,5]' }}
           CAL_INCREMENTAL: ${{ inputs.calibrate_incremental }}
-          CAL_SHARDS: ${{ inputs.calibrate_shards || '4' }}
+          CAL_SHARDS: ${{ inputs.calibrate_shards || '8' }}
           GITHUB_REPO: ${{ github.repository }}
         run: |
           $ErrorActionPreference = "Stop"
