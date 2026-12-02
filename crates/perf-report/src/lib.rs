@@ -41,6 +41,7 @@ impl RowStatus {
     /// Classifies `measured_us` against `ceiling_us` (0 heap allocations).
     ///
     /// Non-finite (`NaN`/`inf`) or negative measurements always classify as [`Self::Fail`].
+    #[inline]
     #[must_use]
     pub fn classify(measured_us: f64, ceiling_us: Option<f64>) -> Self {
         if !measured_us.is_finite() || measured_us < 0.0 {
@@ -59,6 +60,7 @@ impl RowStatus {
     }
 
     /// Colour-coded Markdown badge.
+    #[inline]
     #[must_use]
     pub const fn badge(self) -> &'static str {
         match self {
@@ -100,10 +102,14 @@ fn walk_criterion(
 ) -> Result<(), PerfReportError> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
+        let file_type = entry.file_type()?;
         let path = entry.path();
-        if path.is_dir() {
+        // Use `file_type.is_dir()` (does not follow symlinks) to prevent symlink cycles and
+        // avoid extra stat syscalls.
+        if file_type.is_dir() {
             walk_criterion(root, &path, out)?;
-        } else if path.file_name().and_then(|n| n.to_str()) == Some("estimates.json")
+        } else if file_type.is_file()
+            && path.file_name().and_then(|n| n.to_str()) == Some("estimates.json")
             && path
                 .parent()
                 .and_then(|p| p.file_name())
@@ -138,12 +144,57 @@ pub struct BenchUiSummary {
     pub seek_p95_us: Option<f64>,
 }
 
+/// Fast zero-allocation parser for non-negative integer/decimal numbers emitted by `--bench-ui`,
+/// falling back to `str::parse::<f64>` for signs or scientific notation.
+#[inline]
+fn parse_fast_f64(raw: &str) -> Option<f64> {
+    let bytes = raw.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes.len() <= 15 && bytes[0].is_ascii_digit() {
+        let mut int_val = 0u64;
+        let mut pos = 0usize;
+        while pos < bytes.len() {
+            let digit = bytes[pos].wrapping_sub(b'0');
+            if digit > 9 {
+                break;
+            }
+            int_val = int_val * 10 + u64::from(digit);
+            pos += 1;
+        }
+        if pos == bytes.len() {
+            return Some(int_val as f64);
+        }
+        if bytes[pos] == b'.' && pos + 1 < bytes.len() {
+            let mut frac = 0u64;
+            let mut scale = 1u64;
+            let mut frac_pos = pos + 1;
+            let mut ok = true;
+            while frac_pos < bytes.len() {
+                let digit = bytes[frac_pos].wrapping_sub(b'0');
+                if digit > 9 {
+                    ok = false;
+                    break;
+                }
+                frac = frac * 10 + u64::from(digit);
+                scale *= 10;
+                frac_pos += 1;
+            }
+            if ok {
+                return Some((int_val as f64) + (frac as f64) / (scale as f64));
+            }
+        }
+    }
+    raw.parse::<f64>().ok()
+}
+
 /// Parses the text table emitted by `hlouis-ui-demo --bench-ui` with zero heap allocations.
 #[must_use]
 pub fn parse_bench_ui_output(text: &str) -> BenchUiSummary {
     let mut summary = BenchUiSummary::default();
     for line in text.lines() {
-        let mut cols = line.split_whitespace();
+        let mut cols = line.split_ascii_whitespace();
         let Some(name) = cols.next() else {
             continue;
         };
@@ -154,16 +205,16 @@ pub fn parse_bench_ui_output(text: &str) -> BenchUiSummary {
         let Some(c5) = cols.next() else { continue };
         match name {
             "frame_time" => {
-                summary.frame_p50_us = c2.parse().ok();
-                summary.frame_p95_us = c3.parse().ok();
-                summary.frame_p99_us = c4.parse().ok();
-                summary.frame_worst_us = c5.parse().ok();
+                summary.frame_p50_us = parse_fast_f64(c2);
+                summary.frame_p95_us = parse_fast_f64(c3);
+                summary.frame_p99_us = parse_fast_f64(c4);
+                summary.frame_worst_us = parse_fast_f64(c5);
             }
             "keystroke_to_present" => {
-                summary.keystroke_p95_us = c3.parse().ok();
+                summary.keystroke_p95_us = parse_fast_f64(c3);
             }
             "seek_latency" => {
-                summary.seek_p95_us = c3.parse().ok();
+                summary.seek_p95_us = parse_fast_f64(c3);
             }
             _ => {}
         }
@@ -187,42 +238,70 @@ pub fn known_reference(name: &str) -> (Option<f64>, Option<f64>) {
     }
 }
 
+/// Two-digit ASCII decimal lookup table (`"00"`..`"99"`) avoiding UTF-8 re-validation.
+const DIGITS_2: &str = concat!(
+    "0001020304050607080910111213141516171819",
+    "2021222324252627282930313233343536373839",
+    "4041424344454647484950515253545556575859",
+    "6061626364656667686970717273747576777879",
+    "8081828384858687888990919293949596979899",
+);
+
 #[inline]
+#[allow(clippy::cast_possible_truncation)]
 fn push_u64(out: &mut String, mut n: u64) {
-    let mut buf = [0u8; 20];
-    let mut i = buf.len();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
+    if n < 10 {
+        out.push(char::from(b'0' + (n as u8)));
+        return;
     }
-    if let Ok(s) = std::str::from_utf8(&buf[i..]) {
-        out.push_str(s);
+    if n < 100 {
+        let idx = (n as usize) * 2;
+        out.push_str(&DIGITS_2[idx..idx + 2]);
+        return;
+    }
+    if n < 1_000 {
+        let hi = (n / 100) as u8;
+        let lo = ((n % 100) as usize) * 2;
+        out.push(char::from(b'0' + hi));
+        out.push_str(&DIGITS_2[lo..lo + 2]);
+        return;
+    }
+    let mut pairs = [0usize; 10];
+    let mut len = 0usize;
+    while n >= 100 {
+        pairs[len] = ((n % 100) as usize) * 2;
+        n /= 100;
+        len += 1;
+    }
+    if n < 10 {
+        out.push(char::from(b'0' + (n as u8)));
+    } else {
+        let idx = (n as usize) * 2;
+        out.push_str(&DIGITS_2[idx..idx + 2]);
+    }
+    while len > 0 {
+        len -= 1;
+        let idx = pairs[len];
+        out.push_str(&DIGITS_2[idx..idx + 2]);
     }
 }
 
 #[inline]
+#[allow(clippy::cast_possible_truncation)]
 fn push_fixed_2(out: &mut String, scaled: u64, suffix: &str) {
     push_u64(out, scaled / 100);
-    let frac = (scaled % 100) as u8;
-    let frac_bytes = [b'.', b'0' + (frac / 10), b'0' + (frac % 10)];
-    if let Ok(s) = std::str::from_utf8(&frac_bytes) {
-        out.push_str(s);
-    }
+    out.push('.');
+    let frac_idx = ((scaled % 100) as usize) * 2;
+    out.push_str(&DIGITS_2[frac_idx..frac_idx + 2]);
     out.push_str(suffix);
 }
 
 #[inline]
+#[allow(clippy::cast_possible_truncation)]
 fn push_fixed_1(out: &mut String, scaled: u64, suffix: &str) {
     push_u64(out, scaled / 10);
-    let frac = (scaled % 10) as u8;
-    let frac_bytes = [b'.', b'0' + frac];
-    if let Ok(s) = std::str::from_utf8(&frac_bytes) {
-        out.push_str(s);
-    }
+    out.push('.');
+    out.push(char::from(b'0' + (scaled % 10) as u8));
     out.push_str(suffix);
 }
 
@@ -236,16 +315,16 @@ fn write_us(out: &mut String, v: f64) {
     }
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     if v >= 1_000_000.0 {
-        let scaled = (v / 10_000.0).round() as u64;
+        let scaled = (v * 1e-4 + 0.5) as u64;
         push_fixed_2(out, scaled, " s");
     } else if v >= 1_000.0 {
-        let scaled = (v / 10.0).round() as u64;
+        let scaled = (v * 0.1 + 0.5) as u64;
         push_fixed_2(out, scaled, " ms");
     } else if v >= 1.0 {
-        let scaled = (v * 10.0).round() as u64;
+        let scaled = (v * 10.0 + 0.5) as u64;
         push_fixed_1(out, scaled, " µs");
     } else {
-        let scaled = (v * 10_000.0).round() as u64;
+        let scaled = (v * 10_000.0 + 0.5) as u64;
         push_fixed_1(out, scaled, " ns");
     }
 }
@@ -256,7 +335,8 @@ pub fn render_markdown_report(rows: &[BenchmarkRow], ui: Option<&BenchUiSummary>
     let header = "# HLouis Sub Edit — Performance Report\n\n\
          | Benchmark | Measured | Target Ceiling | Aegisub 3.5.1 Ref | Status |\n\
          |---|---:|---:|---:|---|\n";
-    let cap = header.len() + rows.len() * 88 + if ui.is_some() { 384 } else { 0 };
+    let name_bytes: usize = rows.iter().map(|r| r.name.len()).sum();
+    let cap = header.len() + name_bytes + rows.len() * 68 + if ui.is_some() { 384 } else { 0 };
     let mut md = String::with_capacity(cap);
     md.push_str(header);
 
@@ -266,15 +346,19 @@ pub fn render_markdown_report(rows: &[BenchmarkRow], ui: Option<&BenchUiSummary>
         md.push_str(&r.name);
         md.push_str("` | **");
         write_us(&mut md, r.measured_us);
-        md.push_str("** | ");
         match r.ceiling_us {
-            Some(c) => write_us(&mut md, c),
-            None => md.push('—'),
+            Some(c) => {
+                md.push_str("** | ");
+                write_us(&mut md, c);
+            }
+            None => md.push_str("** | —"),
         }
-        md.push_str(" | ");
         match r.aegisub_us {
-            Some(a) => write_us(&mut md, a),
-            None => md.push('—'),
+            Some(a) => {
+                md.push_str(" | ");
+                write_us(&mut md, a);
+            }
+            None => md.push_str(" | —"),
         }
         md.push_str(" | ");
         md.push_str(status.badge());
@@ -383,5 +467,15 @@ mod tests {
         s.clear();
         write_us(&mut s, 1_500_000.0);
         assert_eq!(s, "1.50 s");
+        s.clear();
+        write_us(&mut s, 0.0);
+        assert_eq!(s, "0.0 ns");
+    }
+
+    #[test]
+    fn parse_fast_f64_matches_std_on_integers_decimals_and_scientific() {
+        for s in ["0", "460", "1824", "12.345", "1.5e3", "-2.5", "bad", ""] {
+            assert_eq!(parse_fast_f64(s), s.parse::<f64>().ok(), "input={s}");
+        }
     }
 }

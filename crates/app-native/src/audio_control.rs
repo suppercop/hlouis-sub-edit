@@ -1,9 +1,10 @@
-//! Shared control bridge for playback speed, 10-band graphic EQ, and volume between the app
-//! shell (`crates/app`) and the active [`crate::NativeAudio`] / [`audio_out::AudioOutput`] stream.
+//! Shared control bridge for playback speed, 10-band graphic EQ, volume, and Windows spatial
+//! audio between the app shell (`crates/app`) and the active [`crate::NativeAudio`] /
+//! [`audio_out::AudioOutput`] stream.
 
 use audio_eq::BAND_COUNT;
 use playback::{DEFAULT_PLAYBACK_SPEED, snap_playback_speed};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -26,11 +27,12 @@ struct Inner {
     volume_bits: AtomicU32,
     eq_version: AtomicU64,
     eq: Mutex<EqSnapshot>,
+    spatial_audio: AtomicBool,
 }
 
 /// Thread-safe handle shared between [`crate::NativeFactory`], [`crate::NativeAudio`], and the
-/// application shell so live changes to playback speed, equalizer settings, and volume take
-/// effect immediately on the WASAPI output stream.
+/// application shell so live changes to playback speed, equalizer settings, volume, and spatial
+/// audio preference take effect on the WASAPI output stream.
 #[derive(Clone)]
 pub struct NativeAudioControl {
     inner: Arc<Inner>,
@@ -47,12 +49,14 @@ impl std::fmt::Debug for NativeAudioControl {
         f.debug_struct("NativeAudioControl")
             .field("speed", &self.playback_speed())
             .field("volume", &self.volume())
+            .field("spatial_audio", &self.spatial_audio())
             .finish_non_exhaustive()
     }
 }
 
 impl NativeAudioControl {
-    /// Creates a control handle initialized to `1.0x` speed, unity volume, and EQ off.
+    /// Creates a control handle initialized to `1.0x` speed, unity volume, EQ off, and spatial
+    /// audio enabled.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -61,6 +65,7 @@ impl NativeAudioControl {
                 volume_bits: AtomicU32::new(1.0f32.to_bits()),
                 eq_version: AtomicU64::new(0),
                 eq: Mutex::new(EqSnapshot::default()),
+                spatial_audio: AtomicBool::new(true),
             }),
         }
     }
@@ -95,6 +100,18 @@ impl NativeAudioControl {
     #[must_use]
     pub fn volume(&self) -> f32 {
         f32::from_bits(self.inner.volume_bits.load(Ordering::Relaxed))
+    }
+
+    /// Enables or disables Windows Spatial Audio (`ISpatialAudioClient`) for newly opened
+    /// surround streams (default: `true`).
+    pub fn set_spatial_audio(&self, enabled: bool) {
+        self.inner.spatial_audio.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Whether Windows Spatial Audio is enabled for surround playback.
+    #[must_use]
+    pub fn spatial_audio(&self) -> bool {
+        self.inner.spatial_audio.load(Ordering::Relaxed)
     }
 
     /// Updates the 10-band graphic EQ state (only bumps the version when changed).

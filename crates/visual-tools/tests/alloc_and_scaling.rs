@@ -62,32 +62,61 @@ fn hot_path_hit_test_drag_and_write_zero_alloc() {
     );
 }
 
-fn measure_min_ns(mut f: impl FnMut()) -> u128 {
-    f();
-    (0..5)
-        .map(|_| {
-            let t = Instant::now();
-            f();
-            t.elapsed().as_nanos().max(1)
-        })
-        .min()
-        .unwrap_or(1)
+fn measure_interleaved_min_ns(
+    rounds: usize,
+    mut f1: impl FnMut(),
+    mut f2: impl FnMut(),
+) -> (u128, u128) {
+    // Warm up both paths so caches and branch predictors settle before timing.
+    f1();
+    f2();
+
+    let mut min1 = u128::MAX;
+    let mut min2 = u128::MAX;
+    for r in 0..rounds {
+        if r % 2 == 0 {
+            let t1 = Instant::now();
+            f1();
+            min1 = min1.min(t1.elapsed().as_nanos().max(1));
+
+            let t2 = Instant::now();
+            f2();
+            min2 = min2.min(t2.elapsed().as_nanos().max(1));
+        } else {
+            let t2 = Instant::now();
+            f2();
+            min2 = min2.min(t2.elapsed().as_nanos().max(1));
+
+            let t1 = Instant::now();
+            f1();
+            min1 = min1.min(t1.elapsed().as_nanos().max(1));
+        }
+    }
+    (min1, min2)
 }
 
 fn scaling_n_vs_2n_hit_test() {
-    let p1 = make_path(1_000);
-    let p2 = make_path(2_000);
+    const N1: usize = 4_000;
+    const N2: usize = 8_000;
+    const ITERS: usize = 300;
+    const ROUNDS: usize = 9;
 
-    let d1 = measure_min_ns(|| {
-        for _ in 0..200 {
-            let _ = std::hint::black_box(p1.hit_test_vertex(Vec2::new(1500.0, 10.0), 5.0));
-        }
-    });
-    let d2 = measure_min_ns(|| {
-        for _ in 0..200 {
-            let _ = std::hint::black_box(p2.hit_test_vertex(Vec2::new(3000.0, 10.0), 5.0));
-        }
-    });
+    let p1 = make_path(N1);
+    let p2 = make_path(N2);
+
+    let (d1, d2) = measure_interleaved_min_ns(
+        ROUNDS,
+        || {
+            for _ in 0..ITERS {
+                let _ = std::hint::black_box(p1.hit_test_vertex(Vec2::new(6_000.0, 10.0), 5.0));
+            }
+        },
+        || {
+            for _ in 0..ITERS {
+                let _ = std::hint::black_box(p2.hit_test_vertex(Vec2::new(12_000.0, 10.0), 5.0));
+            }
+        },
+    );
 
     assert!(
         d2 <= d1 * 4,

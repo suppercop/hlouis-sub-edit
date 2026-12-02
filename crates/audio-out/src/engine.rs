@@ -6,6 +6,7 @@
 //! into atomics/seqlocks and the audio callback reads them wait-free at the start of its next
 //! buffer. The clock is published by the callback through a single-writer seqlock.
 
+use crate::layout::{ChannelLayout, ChannelMixer};
 use crate::source::PcmSource;
 use audio_eq::{AudioEqProcessor, BAND_COUNT, DEFAULT_MAX_CHANNELS, GraphicEq};
 use playback::{
@@ -259,11 +260,11 @@ impl Shared {
         self.eq_version.store(v.wrapping_add(2), Ordering::Release);
     }
 
-    /// Wait-free read of the latest command on the audio thread. Returns `None` if a write is
-    /// currently in progress (will be picked up on the next callback).
-    fn try_read_command(&self) -> Option<(u64, u64, u64, bool)> {
+    /// Wait-free read of the latest command on the audio thread. Returns `None` if nothing
+    /// changed since `last_version` or a write is currently in progress.
+    fn try_read_command(&self, last_version: u64) -> Option<(u64, u64, u64, u64, bool)> {
         let v1 = self.cmd_version.load(Ordering::Acquire);
-        if (v1 & 1) == 1 {
+        if v1 == last_version || (v1 & 1) == 1 {
             return None;
         }
         let seq = self.cmd_seq.load(Ordering::Relaxed);
@@ -272,7 +273,7 @@ impl Shared {
         let play = self.cmd_play.load(Ordering::Relaxed);
         fence(Ordering::Acquire);
         if self.cmd_version.load(Ordering::Relaxed) == v1 {
-            Some((seq, start, end, play))
+            Some((v1, seq, start, end, play))
         } else {
             None
         }
@@ -443,6 +444,7 @@ pub(crate) struct Engine {
     source: Arc<dyn PcmSource>,
     src_ch: usize,
     dev_ch: usize,
+    mixer: ChannelMixer,
     src_rate: u32,
     dev_rate: u32,
     src_per_dev: f64,
@@ -457,6 +459,7 @@ pub(crate) struct Engine {
     eq: GraphicEq,
     eq_version: u64,
     eq_pending_disable: bool,
+    cmd_version: u64,
     in_buf: Vec<f32>,
     rs_out: Vec<f32>,
     rs_pos: usize,
@@ -485,10 +488,23 @@ impl Engine {
         dev_rate: u32,
         dev_channels: u16,
     ) -> Result<Self, rubato::ResamplerConstructionError> {
+        let src_layout = source.channel_layout();
+        let dev_layout = ChannelLayout::from_channel_count(dev_channels.max(1));
+        Self::new_with_layouts(source, dev_rate, dev_channels, src_layout, dev_layout)
+    }
+
+    pub(crate) fn new_with_layouts(
+        source: Arc<dyn PcmSource>,
+        dev_rate: u32,
+        dev_channels: u16,
+        src_layout: ChannelLayout,
+        dev_layout: ChannelLayout,
+    ) -> Result<Self, rubato::ResamplerConstructionError> {
         let src_rate = source.sample_rate().max(1);
         let dev_rate = dev_rate.max(1);
         let src_ch = usize::from(source.channels().max(1));
         let dev_ch = usize::from(dev_channels.max(1));
+        let mixer = ChannelMixer::new(src_layout, dev_layout);
         let resampler = if src_rate == dev_rate {
             None
         } else {
@@ -519,6 +535,7 @@ impl Engine {
             source,
             src_ch,
             dev_ch,
+            mixer,
             src_rate,
             dev_rate,
             src_per_dev: f64::from(src_rate) / f64::from(dev_rate),
@@ -532,6 +549,7 @@ impl Engine {
             eq,
             eq_version: 0,
             eq_pending_disable: false,
+            cmd_version: 0,
             in_buf: vec![0.0; in_max * src_ch],
             rs_out: vec![0.0; out_max.max(RESAMPLER_CHUNK) * src_ch],
             rs_pos: 0,
@@ -612,10 +630,17 @@ impl Engine {
             self.eq.set_auto_headroom(params.auto_headroom);
             if params.enabled {
                 self.eq_pending_disable = false;
-                if self.eq.is_enabled() {
+                if !self.playing {
+                    // Stopped: snap immediately so the first rendered sample after `play()` uses
+                    // the exact EQ settings with no ramp or residual from prior state.
+                    self.eq.set_enabled(true);
+                    self.eq.set_all_gains_db(params.bands_db);
+                    self.eq.snap_smoothing();
+                    self.eq.reset_states();
+                } else if self.eq.is_enabled() {
                     self.eq.set_all_gains_db(params.bands_db);
                 } else {
-                    // Click-free enable: start from flat unity and ramp over SMOOTHING_MS.
+                    // Click-free live enable: start from flat unity and ramp over SMOOTHING_MS.
                     self.eq.set_all_gains_db([0.0; BAND_COUNT]);
                     self.eq.snap_smoothing();
                     self.eq.reset_states();
@@ -624,21 +649,21 @@ impl Engine {
                 }
             } else if self.eq.is_enabled() {
                 if self.playing {
-                    // Click-free disable: ramp smoothly to flat unity, then bypass once settled.
+                    // Click-free live disable: ramp smoothly to flat unity, then bypass once settled.
                     self.eq.set_all_gains_db([0.0; BAND_COUNT]);
                     self.eq_pending_disable = true;
                 } else {
                     // Stopped: bypass immediately so the next `play()` starts bit-identical.
                     self.eq.set_all_gains_db([0.0; BAND_COUNT]);
                     self.eq.snap_smoothing();
+                    self.eq.reset_states();
                     self.eq.set_enabled(false);
                     self.eq_pending_disable = false;
                 }
             }
         }
-        if self.eq_pending_disable && self.eq.is_bit_identical_bypass() {
-            self.eq.set_enabled(false);
-            self.eq_pending_disable = false;
+        if self.eq_pending_disable && (!self.playing || self.eq.is_bit_identical_bypass()) {
+            self.finish_pending_eq_disable();
         }
     }
 
@@ -757,8 +782,12 @@ impl Engine {
     }
 
     fn apply_commands(&mut self, shared: &Shared, cb_ns: u64, latency_ns: u64) {
+        // Apply EQ changes BEFORE Play/Stop so changes made while stopped snap immediately
+        // before `restart()` sets `self.playing = true`.
+        self.apply_eq_params(shared);
         let target_speed = shared.playback_speed();
-        if let Some((seq, start, end, play)) = shared.try_read_command() {
+        if let Some((ver, seq, start, end, play)) = shared.try_read_command(self.cmd_version) {
+            self.cmd_version = ver;
             if seq != self.applied_seq {
                 self.applied_seq = seq;
                 if play {
@@ -787,7 +816,6 @@ impl Engine {
             }
         }
         self.apply_speed_change(target_speed, cb_ns, latency_ns);
-        self.apply_eq_params(shared);
     }
 
     /// Reads and (if needed) resamples one chunk into `self.rs_out`, updating `rs_pos`/`rs_len`.
@@ -808,7 +836,9 @@ impl Engine {
             } else {
                 0
             };
-            dst[got * ch..].fill(0.0);
+            if got < n {
+                dst[got * ch..].fill(0.0);
+            }
             self.cursor += n as u64;
             self.rs_len = n;
             return true;
@@ -825,7 +855,9 @@ impl Engine {
         } else {
             0
         };
-        input[got * ch..].fill(0.0);
+        if got < need {
+            input[got * ch..].fill(0.0);
+        }
         self.cursor += need as u64;
         let out_frames = self.rs_out.len() / ch;
         let (Ok(inp), Ok(mut out)) = (
@@ -865,7 +897,9 @@ impl Engine {
                 } else {
                     0
                 };
-                dst[got * ch..].fill(0.0);
+                if got < n {
+                    dst[got * ch..].fill(0.0);
+                }
                 self.cursor += n as u64;
                 self.fifo_len = n;
                 return true;
@@ -931,7 +965,9 @@ impl Engine {
         } else {
             0
         };
-        dst[got * ch..].fill(0.0);
+        if got < n {
+            dst[got * ch..].fill(0.0);
+        }
         if !unity_gain {
             apply_gain_in_place(dst, ch, self.gain, step);
         }
@@ -978,11 +1014,11 @@ impl Engine {
             let dst = &mut out[written * self.dev_ch..(written + n) * self.dev_ch];
             if eq_bypassed {
                 let mut gain = self.gain + step * written as f32;
-                mix_frames(src, self.src_ch, dst, self.dev_ch, &mut gain, step);
+                self.mixer.mix_frames(src, dst, &mut gain, step);
             } else {
                 // Map channels at unity gain first so EQ runs before user volume scaling.
                 let mut unity = 1.0f32;
-                mix_frames(src, self.src_ch, dst, self.dev_ch, &mut unity, 0.0);
+                self.mixer.mix_frames(src, dst, &mut unity, 0.0);
             }
             written += n;
             self.emitted += n as u64;
@@ -1016,7 +1052,7 @@ impl Engine {
             && !self.stretch_active
             && self.crossfade_len == 0
             && self.fifo_len == 0
-            && self.src_ch == self.dev_ch
+            && self.mixer.is_identity()
             && eq_bypassed
         {
             self.render_passthrough_fast(out, frames, step, unity_gain)
@@ -1024,7 +1060,9 @@ impl Engine {
             self.render_buffered(out, frames, step, eq_bypassed)
         };
 
-        out[written * self.dev_ch..].fill(0.0);
+        if written < frames {
+            out[written * self.dev_ch..].fill(0.0);
+        }
 
         // Apply 10-band graphic EQ at device rate & channel count, then user volume ramp.
         if !eq_bypassed && written > 0 {
@@ -1114,62 +1152,6 @@ fn apply_gain_in_place(buf: &mut [f32], ch: usize, start_gain: f32, step: f32) {
             *s *= g;
         }
         g += step;
-    }
-}
-
-/// Maps `src_ch` interleaved frames onto `dst_ch` with a gain ramp.
-///
-/// Equal counts copy; mono fans out to every channel; more source than device channels
-/// downmixes by averaging source channels that fold onto the same device channel.
-fn mix_frames(
-    src: &[f32],
-    src_ch: usize,
-    dst: &mut [f32],
-    dst_ch: usize,
-    gain: &mut f32,
-    step: f32,
-) {
-    if src_ch == dst_ch {
-        if step == 0.0 {
-            let g = *gain;
-            if g.to_bits() == 1.0f32.to_bits() {
-                dst.copy_from_slice(src);
-            } else {
-                for (o, &i) in dst.iter_mut().zip(src) {
-                    *o = i * g;
-                }
-            }
-            return;
-        }
-        for (s, d) in src.chunks_exact(src_ch).zip(dst.chunks_exact_mut(dst_ch)) {
-            let g = *gain;
-            for (o, &i) in d.iter_mut().zip(s) {
-                *o = i * g;
-            }
-            *gain += step;
-        }
-        return;
-    }
-    for (s, d) in src.chunks_exact(src_ch).zip(dst.chunks_exact_mut(dst_ch)) {
-        let g = *gain;
-        if src_ch == 1 {
-            d.fill(s[0] * g);
-        } else if src_ch > dst_ch {
-            d.fill(0.0);
-            for (i, v) in s.iter().enumerate() {
-                d[i % dst_ch] += v;
-            }
-            let folds = src_ch.div_ceil(dst_ch) as f32;
-            let scale = g / folds;
-            for o in d.iter_mut() {
-                *o *= scale;
-            }
-        } else {
-            for (i, o) in d.iter_mut().enumerate() {
-                *o = if i < src_ch { s[i] * g } else { 0.0 };
-            }
-        }
-        *gain += step;
     }
 }
 
@@ -1343,12 +1325,18 @@ mod tests {
 
     #[test]
     fn downmix_and_upmix() {
+        let c = std::f32::consts::FRAC_1_SQRT_2;
         let mut g = 1.0;
         let mut out = [0.0f32; 2];
-        mix_frames(&[0.2, 0.4, 0.6, 0.8], 4, &mut out, 2, &mut g, 0.0);
-        assert!((out[0] - 0.4).abs() < 1e-6 && (out[1] - 0.6).abs() < 1e-6);
+        let quad_to_stereo = ChannelMixer::new(ChannelLayout::Quad, ChannelLayout::Stereo);
+        quad_to_stereo.mix_frames(&[0.2, 0.4, 0.6, 0.8], &mut out, &mut g, 0.0);
+        let exp_l = (0.2 + c * 0.6) / (1.0 + c);
+        let exp_r = (0.4 + c * 0.8) / (1.0 + c);
+        assert!((out[0] - exp_l).abs() < 1e-6 && (out[1] - exp_r).abs() < 1e-6);
+
         let mut out6 = [9.0f32; 6];
-        mix_frames(&[0.1, 0.2], 2, &mut out6, 6, &mut g, 0.0);
+        let stereo_to_51 = ChannelMixer::new(ChannelLayout::Stereo, ChannelLayout::Layout5Point1);
+        stereo_to_51.mix_frames(&[0.1, 0.2], &mut out6, &mut g, 0.0);
         assert_eq!(out6, [0.1, 0.2, 0.0, 0.0, 0.0, 0.0]);
     }
 
@@ -1410,6 +1398,39 @@ mod tests {
                 prev = frame[0];
             }
         }
+        assert!(eng.eq.is_bit_identical_bypass());
+    }
+
+    #[test]
+    fn eq_disabled_while_stopped_then_play_is_bit_identical() {
+        let src = tone_cache(48_000, 2, 96_000, 1_000.0);
+        let shared = Shared::new();
+        let mut eng = Engine::new(src.clone(), 48_000, 2).unwrap();
+        let mut buf = vec![0.0f32; 480 * 2];
+
+        let mut bands = [0.0f32; BAND_COUNT];
+        bands[5] = 12.0;
+        shared.set_eq(true, bands);
+        shared.play(0, 96_000);
+        for _ in 0..20 {
+            eng.render(&shared, &mut buf, 0, 0);
+        }
+
+        shared.stop();
+        eng.render(&shared, &mut buf, 0, 0);
+
+        // Disable EQ while stopped, then immediately Play before any stopped callback runs.
+        shared.set_eq(false, bands);
+        shared.play(0, 96_000);
+
+        let mut rendered = Vec::new();
+        for _ in 0..10 {
+            eng.render(&shared, &mut buf, 0, 0);
+            rendered.extend_from_slice(&buf);
+        }
+        let mut dry = vec![0.0f32; rendered.len()];
+        src.read_frames(0, &mut dry).unwrap();
+        assert_eq!(rendered, dry);
         assert!(eng.eq.is_bit_identical_bypass());
     }
 

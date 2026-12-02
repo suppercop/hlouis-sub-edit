@@ -1,6 +1,8 @@
 //! Incremental Hann-windowed STFT spectrogram (`rustfft` + optional `rayon`) with dB
 //! quantization to `u8`, log-frequency sampling, and Aegisub-style color maps.
 
+#![forbid(unsafe_code)]
+
 use crate::AudioPeaksError;
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
@@ -88,16 +90,16 @@ impl SpectrumConfig {
     }
 }
 
-/// Fast IEEE-754 `10 * log10(p)` for positive `p` (accurate to `< 0.01 dB`, zero libm calls).
+/// Fast IEEE-754 `log2(p.max(1e-12))` (accurate to `< 0.03 dB`, zero libm calls).
 #[inline]
-fn fast_power_db(p: f32) -> f32 {
+fn fast_log2_clamped(p: f32) -> f32 {
     let clamped = p.max(1e-12);
     let bits = clamped.to_bits();
     let exp = (bits >> 23).cast_signed() - 127;
     let m = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
     let x = m - 1.0;
     let log2_m = x * (std::f32::consts::LOG2_E + x * (-0.721_347_5 + x * 0.278_652_5));
-    (exp as f32 + log2_m) * (10.0 * std::f32::consts::LOG10_2)
+    exp as f32 + log2_m
 }
 
 /// Incremental Hann-windowed STFT spectrogram builder producing `u8`-quantized spectrum columns.
@@ -105,6 +107,8 @@ pub struct SpectrumBuilder {
     config: SpectrumConfig,
     bins_per_col: usize,
     hann: Vec<f32>,
+    /// Pre-scaled Hann window (`hann[i] / (32768.0 * channels)`) for direct `i16` ingestion.
+    hann_i16_scaled: Vec<f32>,
     fft: Arc<dyn Fft<f32>>,
     /// Carry-over mono `f32` samples across incremental chunks.
     carry: Vec<f32>,
@@ -146,6 +150,8 @@ impl SpectrumBuilder {
         let hann: Vec<f32> = (0..n)
             .map(|i| 0.5 * (1.0 - (TAU * (i as f32) / denom).cos()))
             .collect();
+        let i16_ch_scale = (1.0 / 32_768.0_f32) / f32::from(config.channels);
+        let hann_i16_scaled: Vec<f32> = hann.iter().map(|&h| h * i16_ch_scale).collect();
 
         let mut planner = FftPlanner::<f32>::new();
         let fft = planner.plan_fft_forward(n);
@@ -154,6 +160,7 @@ impl SpectrumBuilder {
             config,
             bins_per_col: n / 2 + 1,
             hann,
+            hann_i16_scaled,
             fft,
             carry: Vec::with_capacity(n * 2),
             data: Vec::new(),
@@ -198,9 +205,20 @@ impl SpectrumBuilder {
         let hop = self.config.hop_size;
         let scale = 1.0 / 32_768.0_f32;
 
-        // If the incoming slice has enough frames for at least one column and carry is small,
-        // drain carry up to the first aligned boundary, then fuse i16->f32*hann directly from
-        // `samples` without allocating a giant intermediate `carry` Vec<f32>.
+        // Fast direct i16 path when carry is empty and we have at least one full FFT window:
+        // avoids copying any samples into `self.carry` before direct processing.
+        if self.carry.is_empty() && frames >= n {
+            let direct_cols = (frames - n) / hop + 1;
+            self.process_direct_i16(&samples[..frames * ch], ch, direct_cols);
+            let direct_consumed = direct_cols * hop;
+            if direct_consumed < frames {
+                self.append_i16_to_carry(&samples[direct_consumed * ch..frames * ch], ch, scale);
+            }
+            return;
+        }
+
+        // If the incoming slice has enough frames and carry is non-empty, drain carry up to the
+        // first aligned boundary, then fuse i16->f32*hann directly from `samples`.
         if frames >= n * 2 {
             // Complete any carry-over columns that straddle the boundary into `samples`.
             let carry_len = self.carry.len();
@@ -331,9 +349,11 @@ impl SpectrumBuilder {
 
         let norm = 4.0 / (n as f32);
         let norm_sq = norm * norm;
-        let min_db = self.config.min_db;
-        let db_scale = 255.0 / (self.config.max_db - min_db);
-        let hann = &self.hann;
+        let db_per_log2 = 10.0 * std::f32::consts::LOG10_2;
+        let db_scale = 255.0 / (self.config.max_db - self.config.min_db);
+        let log2_scale = db_per_log2 * db_scale;
+        let min_log2 = self.config.min_db / db_per_log2;
+        let hann_scaled = &self.hann_i16_scaled;
         let fft = &self.fft;
         let out_slice = &mut self.data[old_len..];
 
@@ -362,13 +382,13 @@ impl SpectrumBuilder {
                                 n,
                                 cols_in_chunk,
                                 bins,
-                                hann,
+                                hann_scaled,
                                 fft.as_ref(),
                                 buf,
                                 scratch,
                                 norm_sq,
-                                min_db,
-                                db_scale,
+                                min_log2,
+                                log2_scale,
                                 out_chunk,
                             );
                         },
@@ -388,13 +408,13 @@ impl SpectrumBuilder {
             n,
             new_cols,
             bins,
-            hann,
+            hann_scaled,
             fft.as_ref(),
             &mut buf,
             &mut scratch,
             norm_sq,
-            min_db,
-            db_scale,
+            min_log2,
+            log2_scale,
             out_slice,
         );
         self.num_columns += new_cols;
@@ -414,8 +434,10 @@ impl SpectrumBuilder {
 
         let norm = 4.0 / (n as f32);
         let norm_sq = norm * norm;
-        let min_db = self.config.min_db;
-        let db_scale = 255.0 / (self.config.max_db - min_db);
+        let db_per_log2 = 10.0 * std::f32::consts::LOG10_2;
+        let db_scale = 255.0 / (self.config.max_db - self.config.min_db);
+        let log2_scale = db_per_log2 * db_scale;
+        let min_log2 = self.config.min_db / db_per_log2;
         let hann = &self.hann;
         let fft = &self.fft;
         let carry = &self.carry;
@@ -449,8 +471,8 @@ impl SpectrumBuilder {
                                 buf,
                                 scratch,
                                 norm_sq,
-                                min_db,
-                                db_scale,
+                                min_log2,
+                                log2_scale,
                                 out_chunk,
                             );
                         },
@@ -469,8 +491,8 @@ impl SpectrumBuilder {
                     &mut buf,
                     &mut scratch,
                     norm_sq,
-                    min_db,
-                    db_scale,
+                    min_log2,
+                    log2_scale,
                     out_slice,
                 );
             }
@@ -491,8 +513,8 @@ impl SpectrumBuilder {
                 &mut buf,
                 &mut scratch,
                 norm_sq,
-                min_db,
-                db_scale,
+                min_log2,
+                log2_scale,
                 out_slice,
             );
         }
@@ -506,9 +528,8 @@ impl SpectrumBuilder {
 }
 
 #[inline]
-fn quantize_power(power: f32, min_db: f32, db_scale: f32) -> u8 {
-    let db = fast_power_db(power);
-    let norm = ((db - min_db) * db_scale).clamp(0.0, 255.0);
+fn quantize_power(power: f32, min_log2: f32, log2_scale: f32) -> u8 {
+    let norm = ((fast_log2_clamped(power) - min_log2) * log2_scale).clamp(0.0, 255.0);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     {
         norm as u8
@@ -521,8 +542,8 @@ fn unpack_two_real_cols(
     buf: &[Complex<f32>],
     n: usize,
     norm_sq: f32,
-    min_db: f32,
-    db_scale: f32,
+    min_log2: f32,
+    log2_scale: f32,
     out0: &mut [u8],
     out1: &mut [u8],
 ) {
@@ -531,12 +552,12 @@ fn unpack_two_real_cols(
 
     // Bin 0 (DC) and Bin N/2 (Nyquist) are purely real for both signals.
     let z0 = buf[0];
-    out0[0] = quantize_power(z0.re * z0.re * norm_sq, min_db, db_scale);
-    out1[0] = quantize_power(z0.im * z0.im * norm_sq, min_db, db_scale);
+    out0[0] = quantize_power(z0.re * z0.re * norm_sq, min_log2, log2_scale);
+    out1[0] = quantize_power(z0.im * z0.im * norm_sq, min_log2, log2_scale);
 
     let zn = buf[half];
-    out0[half] = quantize_power(zn.re * zn.re * norm_sq, min_db, db_scale);
-    out1[half] = quantize_power(zn.im * zn.im * norm_sq, min_db, db_scale);
+    out0[half] = quantize_power(zn.re * zn.re * norm_sq, min_log2, log2_scale);
+    out1[half] = quantize_power(zn.im * zn.im * norm_sq, min_log2, log2_scale);
 
     let (head, tail) = buf.split_at(half + 1);
     let forward = &head[1..half];
@@ -551,8 +572,16 @@ fn unpack_two_real_cols(
         let im0 = a.im - b.im;
         let re1 = a.re - b.re;
         let im1 = a.im + b.im;
-        *d0 = quantize_power((re0 * re0 + im0 * im0) * quarter_norm_sq, min_db, db_scale);
-        *d1 = quantize_power((re1 * re1 + im1 * im1) * quarter_norm_sq, min_db, db_scale);
+        *d0 = quantize_power(
+            (re0 * re0 + im0 * im0) * quarter_norm_sq,
+            min_log2,
+            log2_scale,
+        );
+        *d1 = quantize_power(
+            (re1 * re1 + im1 * im1) * quarter_norm_sq,
+            min_log2,
+            log2_scale,
+        );
     }
 }
 
@@ -568,8 +597,8 @@ fn run_serial_cols(
     buf: &mut [Complex<f32>],
     scratch: &mut [Complex<f32>],
     norm_sq: f32,
-    min_db: f32,
-    db_scale: f32,
+    min_log2: f32,
+    log2_scale: f32,
     out_slice: &mut [u8],
 ) {
     let pairs = new_cols / 2;
@@ -589,7 +618,7 @@ fn run_serial_cols(
         fft.process_with_scratch(buf, scratch);
         let base = p * 2 * bins;
         let (out0, rest) = out_slice[base..base + 2 * bins].split_at_mut(bins);
-        unpack_two_real_cols(buf, n, norm_sq, min_db, db_scale, out0, rest);
+        unpack_two_real_cols(buf, n, norm_sq, min_log2, log2_scale, out0, rest);
     }
     if new_cols % 2 == 1 {
         let c = new_cols - 1;
@@ -601,8 +630,8 @@ fn run_serial_cols(
             buf,
             scratch,
             norm_sq,
-            min_db,
-            db_scale,
+            min_log2,
+            log2_scale,
             &mut out_slice[c * bins..(c + 1) * bins],
         );
     }
@@ -617,51 +646,44 @@ fn run_direct_i16_cols(
     n: usize,
     cols_in_chunk: usize,
     bins: usize,
-    hann: &[f32],
+    hann_scaled: &[f32],
     fft: &dyn Fft<f32>,
     buf: &mut [Complex<f32>],
     scratch: &mut [Complex<f32>],
     norm_sq: f32,
-    min_db: f32,
-    db_scale: f32,
+    min_log2: f32,
+    log2_scale: f32,
     out_slice: &mut [u8],
 ) {
-    let scale = 1.0 / 32_768.0_f32;
-    let half_scale = 0.5 * scale;
-    let inv_ch = scale / (ch as f32);
-
     let load_pair = |buf: &mut [Complex<f32>], off0: usize, off1: usize| match ch {
         1 => {
             let s0 = &samples[off0..off0 + n];
             let s1 = &samples[off1..off1 + n];
-            for (((dst, &v0), &v1), &h) in buf
+            for (((dst, &v0), &v1), &w) in buf
                 .iter_mut()
                 .zip(s0.iter())
                 .zip(s1.iter())
-                .zip(hann.iter())
+                .zip(hann_scaled.iter())
             {
-                let w = h * scale;
                 *dst = Complex::new(f32::from(v0) * w, f32::from(v1) * w);
             }
         }
         2 => {
             let s0 = samples[off0 * 2..(off0 + n) * 2].as_chunks::<2>().0;
             let s1 = samples[off1 * 2..(off1 + n) * 2].as_chunks::<2>().0;
-            for (((dst, p0), p1), &h) in buf
+            for (((dst, p0), p1), &w) in buf
                 .iter_mut()
                 .zip(s0.iter())
                 .zip(s1.iter())
-                .zip(hann.iter())
+                .zip(hann_scaled.iter())
             {
-                let w = h * half_scale;
                 let a = (f32::from(p0[0]) + f32::from(p0[1])) * w;
                 let b = (f32::from(p1[0]) + f32::from(p1[1])) * w;
                 *dst = Complex::new(a, b);
             }
         }
         _ => {
-            for i in 0..n {
-                let w = hann[i] * inv_ch;
+            for (i, &w) in hann_scaled.iter().enumerate() {
                 let f0 = &samples[(off0 + i) * ch..(off0 + i + 1) * ch];
                 let f1 = &samples[(off1 + i) * ch..(off1 + i + 1) * ch];
                 let a: f32 = f0.iter().map(|&s| f32::from(s)).sum();
@@ -679,7 +701,7 @@ fn run_direct_i16_cols(
         fft.process_with_scratch(buf, scratch);
         let base = p * 2 * bins;
         let (out0, rest) = out_slice[base..base + 2 * bins].split_at_mut(bins);
-        unpack_two_real_cols(buf, n, norm_sq, min_db, db_scale, out0, rest);
+        unpack_two_real_cols(buf, n, norm_sq, min_log2, log2_scale, out0, rest);
     }
 
     if cols_in_chunk % 2 == 1 {
@@ -688,29 +710,29 @@ fn run_direct_i16_cols(
         match ch {
             1 => {
                 let s = &samples[off..off + n];
-                for ((dst, &v), &h) in buf.iter_mut().zip(s.iter()).zip(hann.iter()) {
-                    *dst = Complex::new(f32::from(v) * h * scale, 0.0);
+                for ((dst, &v), &w) in buf.iter_mut().zip(s.iter()).zip(hann_scaled.iter()) {
+                    *dst = Complex::new(f32::from(v) * w, 0.0);
                 }
             }
             2 => {
                 let s = samples[off * 2..(off + n) * 2].as_chunks::<2>().0;
-                for ((dst, p), &h) in buf.iter_mut().zip(s.iter()).zip(hann.iter()) {
-                    let v = (f32::from(p[0]) + f32::from(p[1])) * half_scale;
-                    *dst = Complex::new(v * h, 0.0);
+                for ((dst, p), &w) in buf.iter_mut().zip(s.iter()).zip(hann_scaled.iter()) {
+                    let v = (f32::from(p[0]) + f32::from(p[1])) * w;
+                    *dst = Complex::new(v, 0.0);
                 }
             }
             _ => {
-                for i in 0..n {
+                for (i, &w) in hann_scaled.iter().enumerate() {
                     let f = &samples[(off + i) * ch..(off + i + 1) * ch];
                     let v: f32 = f.iter().map(|&s| f32::from(s)).sum();
-                    buf[i] = Complex::new(v * inv_ch * hann[i], 0.0);
+                    buf[i] = Complex::new(v * w, 0.0);
                 }
             }
         }
         fft.process_with_scratch(buf, scratch);
         let out = &mut out_slice[c * bins..(c + 1) * bins];
         for (dst, c_val) in out.iter_mut().zip(buf.iter()) {
-            *dst = quantize_power(c_val.norm_sqr() * norm_sq, min_db, db_scale);
+            *dst = quantize_power(c_val.norm_sqr() * norm_sq, min_log2, log2_scale);
         }
     }
 }
@@ -724,8 +746,8 @@ fn compute_one_col(
     buf: &mut [Complex<f32>],
     scratch: &mut [Complex<f32>],
     norm_sq: f32,
-    min_db: f32,
-    db_scale: f32,
+    min_log2: f32,
+    log2_scale: f32,
     out_bins: &mut [u8],
 ) {
     for ((dst, &src), &w) in buf.iter_mut().zip(windowed_src.iter()).zip(hann.iter()) {
@@ -734,7 +756,7 @@ fn compute_one_col(
     fft.process_with_scratch(buf, scratch);
 
     for (dst, c) in out_bins.iter_mut().zip(buf.iter()) {
-        *dst = quantize_power(c.norm_sqr() * norm_sq, min_db, db_scale);
+        *dst = quantize_power(c.norm_sqr() * norm_sq, min_log2, log2_scale);
     }
 }
 
@@ -843,7 +865,11 @@ mod tests {
                 }
             }
 
-            // Fast path: seed 700 carry frames (< fft_size) then push remaining >= 2*fft_size.
+            // Fast path A: empty carry direct push of full buffer.
+            let mut fast_empty = SpectrumBuilder::new(SpectrumConfig::new(sr, ch)).expect("empty");
+            fast_empty.push_interleaved_i16(&pcm);
+
+            // Fast path B: seed 700 carry frames (< fft_size) then push remaining >= 2*fft_size.
             let mut fast = SpectrumBuilder::new(SpectrumConfig::new(sr, ch)).expect("fast");
             fast.push_interleaved_i16(&pcm[..700 * ch_us]);
             fast.push_interleaved_i16(&pcm[700 * ch_us..]);
@@ -854,14 +880,16 @@ mod tests {
                 plain.push_interleaved_i16(chunk);
             }
 
+            assert_eq!(fast_empty.num_columns(), plain.num_columns(), "ch={ch}");
             assert_eq!(fast.num_columns(), plain.num_columns(), "ch={ch}");
             for col in 0..fast.num_columns() {
+                let ae = fast_empty.column(col).expect("fast_empty col");
                 let a = fast.column(col).expect("fast col");
                 let b = plain.column(col).expect("plain col");
-                for (bin, (&va, &vb)) in a.iter().zip(b.iter()).enumerate() {
+                for (bin, ((&ve, &va), &vb)) in ae.iter().zip(a.iter()).zip(b.iter()).enumerate() {
                     assert!(
-                        va.abs_diff(vb) <= 1,
-                        "ch={ch} col={col} bin={bin} diverged: fast={va} vs plain={vb}"
+                        ve.abs_diff(vb) <= 1 && va.abs_diff(vb) <= 1,
+                        "ch={ch} col={col} bin={bin} diverged: empty={ve} fast={va} vs plain={vb}"
                     );
                 }
             }

@@ -12,6 +12,25 @@ pub const fn is_combining_mark(ch: char) -> bool {
     matches!(ch, '\u{0300}'..='\u{036F}')
 }
 
+/// Safe SWAR check for whether `bytes` contains `0xCC` or `0xCD` (lead bytes of `U+0300..=U+036F`).
+#[inline]
+fn has_combining_lead_byte(bytes: &[u8]) -> bool {
+    let s1 = u64::from_ne_bytes([0xCC; 8]);
+    let s2 = u64::from_ne_bytes([0xCD; 8]);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let w = u64::from_ne_bytes(*chunk);
+        let x1 = w ^ s1;
+        let x2 = w ^ s2;
+        let m1 = x1.wrapping_sub(0x0101_0101_0101_0101) & !x1 & 0x8080_8080_8080_8080;
+        let m2 = x2.wrapping_sub(0x0101_0101_0101_0101) & !x2 & 0x8080_8080_8080_8080;
+        if (m1 | m2) != 0 {
+            return true;
+        }
+    }
+    rem.iter().any(|&b| b == 0xCC || b == 0xCD)
+}
+
 /// Normalizes Latin and Vietnamese combining sequences in `input` to NFC.
 ///
 /// Fast path: if `input` is pure ASCII or contains no combining marks (`U+0300..=U+036F`),
@@ -20,9 +39,7 @@ pub const fn is_combining_mark(ch: char) -> bool {
 #[must_use]
 pub fn to_nfc(input: &str) -> Cow<'_, str> {
     // Every UTF-8 encoding of U+0300..=U+036F starts with lead byte 0xCC or 0xCD.
-    if !input.as_bytes().iter().any(|&b| b == 0xCC || b == 0xCD)
-        || !input.chars().any(is_combining_mark)
-    {
+    if !has_combining_lead_byte(input.as_bytes()) || !input.chars().any(is_combining_mark) {
         return Cow::Borrowed(input);
     }
     to_nfc_slow(input)

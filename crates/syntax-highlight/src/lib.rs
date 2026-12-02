@@ -90,7 +90,6 @@ impl IncrementalTokenizer {
 
     /// Incrementally updates tokens after `text[edit_start..old_end]` was replaced with
     /// `new_text[edit_start..new_end]`.
-    #[allow(clippy::too_many_lines)]
     pub fn re_tokenize_edit(
         &mut self,
         new_text: &str,
@@ -110,7 +109,56 @@ impl IncrementalTokenizer {
         let delta: isize = new_end.cast_signed() - old_end.cast_signed();
 
         // 1. Find the first token whose `end > edit_start` (binary search: O(log T)).
-        let mut first_tok = self.tokens.partition_point(|t| t.end <= edit_start);
+        let first_tok = self.tokens.partition_point(|t| t.end <= edit_start);
+
+        // Fast path: edit stays inside a single `PlainText` token without introducing `{`, `}`,
+        // `\`, creating an `\N`/`\n`/`\h` escape, or emptying the token.
+        if let Some(&tok) = self.tokens.get(first_tok)
+            && tok.kind == TokenKind::PlainText
+            && tok.start <= edit_start
+            && old_end <= tok.end
+        {
+            let new_tok_end = tok.end.wrapping_add(delta.cast_unsigned());
+            let new_bytes = new_text.as_bytes();
+            let inserted = &new_bytes[edit_start..new_end];
+            let has_special = inserted
+                .iter()
+                .any(|&b| b == b'{' || b == b'}' || b == b'\\');
+            let creates_escape = edit_start > tok.start
+                && new_bytes[edit_start - 1] == b'\\'
+                && edit_start < new_bytes.len()
+                && matches!(new_bytes[edit_start], b'N' | b'n' | b'h');
+            if !has_special
+                && !creates_escape
+                && new_tok_end > tok.start
+                && new_tok_end <= new_bytes.len()
+                && new_text.is_char_boundary(tok.start)
+                && new_text.is_char_boundary(new_tok_end)
+            {
+                let old_last_end = self.tokens[self.tokens.len() - 1].end;
+                if old_last_end.wrapping_add(delta.cast_unsigned()) == new_bytes.len() {
+                    self.tokens[first_tok].end = new_tok_end;
+                    if delta != 0 {
+                        shift_token_spans(&mut self.tokens[first_tok + 1..], delta);
+                    }
+                    return;
+                }
+            }
+        }
+
+        self.re_tokenize_edit_slow(new_text, old_end, delta, first_tok);
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_lines)]
+    fn re_tokenize_edit_slow(
+        &mut self,
+        new_text: &str,
+        old_end: usize,
+        delta: isize,
+        mut first_tok: usize,
+    ) {
         // Step back one token if the edit is adjacent to a PlainText/Escape (e.g. `\` + `N`),
         // but NEVER start re-lexing on a closing `}` without its matching `{`.
         if first_tok > 0 && self.tokens[first_tok - 1].kind != TokenKind::OverrideBrace {
@@ -149,7 +197,8 @@ impl IncrementalTokenizer {
 
         // 2. Find the first untouched token strictly after `old_end` at a safe top-level boundary
         // (PlainText / Escape / top-level DrawingCommand / opening `{`).
-        let mut after_tok = self.tokens.partition_point(|t| t.start <= old_end);
+        let mut after_tok =
+            first_tok + self.tokens[first_tok..].partition_point(|t| t.start <= old_end);
         while after_tok < self.tokens.len()
             && !is_safe_sync_start(new_text, &self.tokens, after_tok, delta)
         {
@@ -218,18 +267,8 @@ impl IncrementalTokenizer {
         }
 
         // 5. Shift offsets of untouched trailing tokens and splice `scratch` in place.
-        if delta > 0 {
-            let d = delta.cast_unsigned();
-            for tok in &mut self.tokens[after_tok..] {
-                tok.start += d;
-                tok.end += d;
-            }
-        } else if delta < 0 {
-            let d = delta.unsigned_abs();
-            for tok in &mut self.tokens[after_tok..] {
-                tok.start = tok.start.saturating_sub(d);
-                tok.end = tok.end.saturating_sub(d);
-            }
+        if delta != 0 {
+            shift_token_spans(&mut self.tokens[after_tok..], delta);
         }
         if self.scratch.len() == after_tok - first_tok {
             self.tokens[first_tok..after_tok].copy_from_slice(&self.scratch);
@@ -237,6 +276,25 @@ impl IncrementalTokenizer {
             self.tokens
                 .splice(first_tok..after_tok, self.scratch.iter().copied());
         }
+    }
+}
+
+#[inline]
+fn shift_token_spans(tokens: &mut [TokenSpan], delta: isize) {
+    let d = delta.cast_unsigned();
+    if delta < 0 {
+        let abs_d = delta.unsigned_abs();
+        if tokens.first().is_some_and(|t| t.start < abs_d) {
+            for tok in tokens {
+                tok.start = tok.start.saturating_sub(abs_d);
+                tok.end = tok.end.saturating_sub(abs_d);
+            }
+            return;
+        }
+    }
+    for tok in tokens {
+        tok.start = tok.start.wrapping_add(d);
+        tok.end = tok.end.wrapping_add(d);
     }
 }
 
@@ -491,6 +549,14 @@ fn tokenize_slice_with_state(
     in_drawing
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TagSpecial {
+    None,
+    DrawingP,
+    Clip,
+    Transform,
+}
+
 #[allow(clippy::too_many_lines)]
 fn tokenize_override_body(
     body: &[u8],
@@ -503,31 +569,30 @@ fn tokenize_override_body(
     let mut pos = 0usize;
 
     while pos < len {
-        if body[pos] == b'{' {
-            out.push(TokenSpan {
-                start: base + pos,
-                end: base + pos + 1,
-                kind: TokenKind::Error,
-                drawing_after: *in_drawing,
-            });
-            pos += 1;
-            continue;
-        }
-
         if body[pos] != b'\\' {
-            // Comment text before next `\` or `{`.
-            let start = pos;
-            if let Some(rel) = find_byte2(&body[pos..], b'\\', b'{') {
-                pos += rel;
+            if body[pos] == b'{' {
+                out.push(TokenSpan {
+                    start: base + pos,
+                    end: base + pos + 1,
+                    kind: TokenKind::Error,
+                    drawing_after: *in_drawing,
+                });
+                pos += 1;
             } else {
-                pos = len;
+                // Comment text before next `\` or `{`.
+                let start = pos;
+                if let Some(rel) = find_byte2(&body[pos..], b'\\', b'{') {
+                    pos += rel;
+                } else {
+                    pos = len;
+                }
+                out.push(TokenSpan {
+                    start: base + start,
+                    end: base + pos,
+                    kind: TokenKind::Comment,
+                    drawing_after: *in_drawing,
+                });
             }
-            out.push(TokenSpan {
-                start: base + start,
-                end: base + pos,
-                kind: TokenKind::Comment,
-                drawing_after: *in_drawing,
-            });
             continue;
         }
 
@@ -565,9 +630,9 @@ fn tokenize_override_body(
         let tag_end = scan;
         let raw_tag = &body[tag_start + 1..tag_end];
 
-        if let Some((name_len, kind, is_p_tag, is_clip_tag)) = match_ass_tag(raw_tag) {
+        if let Some((name_len, kind, special)) = match_ass_tag(raw_tag) {
             let name_end = tag_start + 1 + name_len;
-            if is_p_tag && allow_drawing_toggle {
+            if special == TagSpecial::DrawingP && allow_drawing_toggle {
                 // Parse drawing level digits (skipping optional leading whitespace per libass).
                 let mut val = 0u32;
                 let mut k = name_end;
@@ -593,8 +658,10 @@ fn tokenize_override_body(
 
             if name_end < tag_end {
                 let arg_slice = &body[name_end..tag_end];
-                let is_t_tag = name_len == 1 && raw_tag[0] == b't';
-                if is_t_tag && arg_slice.starts_with(b"(") && arg_slice.ends_with(b")") {
+                if special == TagSpecial::Transform
+                    && arg_slice.starts_with(b"(")
+                    && arg_slice.ends_with(b")")
+                {
                     // Recursively tokenize tags inside `\t([t1,t2,[accel,]]\tag1\tag2...)`.
                     let inner = &arg_slice[1..arg_slice.len() - 1];
                     let inner_base = base + name_end + 1;
@@ -630,10 +697,10 @@ fn tokenize_override_body(
                             drawing_after: *in_drawing,
                         });
                     }
-                } else if is_clip_tag
-                    && is_vector_clip_arg(arg_slice)
+                } else if special == TagSpecial::Clip
                     && arg_slice.starts_with(b"(")
                     && arg_slice.ends_with(b")")
+                    && is_vector_clip_arg(arg_slice)
                 {
                     // Emit `(` (plus optional `scale,`) as TagValue, drawing payload as DrawingCommand, `)` as TagValue.
                     let inner = &arg_slice[1..arg_slice.len() - 1];
@@ -687,39 +754,39 @@ const fn boundary_ok(raw: &[u8], tag_len: usize) -> bool {
 
 /// Matches a known ASS tag prefix (longest match first, matching libass / Aegisub) using O(1)
 /// first-byte dispatch.
-/// Returns `(name_len_without_backslash, TokenKind, is_drawing_p_tag, is_clip_tag)`.
+/// Returns `(name_len_without_backslash, TokenKind, TagSpecial)`.
 #[inline]
 #[allow(clippy::too_many_lines)]
-fn match_ass_tag(raw: &[u8]) -> Option<(usize, TokenKind, bool, bool)> {
+fn match_ass_tag(raw: &[u8]) -> Option<(usize, TokenKind, TagSpecial)> {
     let &first = raw.first()?;
     match first {
         b'a' => {
             if raw.starts_with(b"alpha") && boundary_ok(raw, 5) {
-                Some((5, TokenKind::TagName, false, false))
+                Some((5, TokenKind::TagName, TagSpecial::None))
             } else if raw.starts_with(b"an") && boundary_ok(raw, 2) {
-                Some((2, TokenKind::TagName, false, false))
+                Some((2, TokenKind::TagName, TagSpecial::None))
             } else if boundary_ok(raw, 1) {
-                Some((1, TokenKind::TagName, false, false))
+                Some((1, TokenKind::TagName, TagSpecial::None))
             } else {
                 None
             }
         }
         b'b' => {
             if (raw.starts_with(b"blur") || raw.starts_with(b"bord")) && boundary_ok(raw, 4) {
-                Some((4, TokenKind::TagName, false, false))
+                Some((4, TokenKind::TagName, TagSpecial::None))
             } else if raw.starts_with(b"be") && boundary_ok(raw, 2) {
-                Some((2, TokenKind::TagName, false, false))
+                Some((2, TokenKind::TagName, TagSpecial::None))
             } else if boundary_ok(raw, 1) {
-                Some((1, TokenKind::TagName, false, false))
+                Some((1, TokenKind::TagName, TagSpecial::None))
             } else {
                 None
             }
         }
         b'c' => {
             if raw.starts_with(b"clip") && boundary_ok(raw, 4) {
-                Some((4, TokenKind::TagName, false, true))
+                Some((4, TokenKind::TagName, TagSpecial::Clip))
             } else if boundary_ok(raw, 1) {
-                Some((1, TokenKind::TagName, false, false))
+                Some((1, TokenKind::TagName, TagSpecial::None))
             } else {
                 None
             }
@@ -727,26 +794,26 @@ fn match_ass_tag(raw: &[u8]) -> Option<(usize, TokenKind, bool, bool)> {
         b'f' => match raw.get(1).copied()? {
             b'a' => {
                 if raw.starts_with(b"fade") && boundary_ok(raw, 4) {
-                    Some((4, TokenKind::TagName, false, false))
+                    Some((4, TokenKind::TagName, TagSpecial::None))
                 } else if (raw.starts_with(b"fad")
                     || raw.starts_with(b"fax")
                     || raw.starts_with(b"fay"))
                     && boundary_ok(raw, 3)
                 {
-                    Some((3, TokenKind::TagName, false, false))
+                    Some((3, TokenKind::TagName, TagSpecial::None))
                 } else {
                     None
                 }
             }
             b's' => {
                 if (raw.starts_with(b"fscx") || raw.starts_with(b"fscy")) && boundary_ok(raw, 4) {
-                    Some((4, TokenKind::TagName, false, false))
+                    Some((4, TokenKind::TagName, TagSpecial::None))
                 } else if (raw.starts_with(b"fsp") || raw.starts_with(b"fsc"))
                     && boundary_ok(raw, 3)
                 {
-                    Some((3, TokenKind::TagName, false, false))
+                    Some((3, TokenKind::TagName, TagSpecial::None))
                 } else if boundary_ok(raw, 2) {
-                    Some((2, TokenKind::TagName, false, false))
+                    Some((2, TokenKind::TagName, TagSpecial::None))
                 } else {
                     None
                 }
@@ -755,22 +822,22 @@ fn match_ass_tag(raw: &[u8]) -> Option<(usize, TokenKind, bool, bool)> {
                 if (raw.starts_with(b"frx") || raw.starts_with(b"fry") || raw.starts_with(b"frz"))
                     && boundary_ok(raw, 3)
                 {
-                    Some((3, TokenKind::TagName, false, false))
+                    Some((3, TokenKind::TagName, TagSpecial::None))
                 } else if boundary_ok(raw, 2) {
-                    Some((2, TokenKind::TagName, false, false))
+                    Some((2, TokenKind::TagName, TagSpecial::None))
                 } else {
                     None
                 }
             }
-            b'e' => boundary_ok(raw, 2).then_some((2, TokenKind::TagName, false, false)),
-            b'n' => Some((2, TokenKind::TagName, false, false)), // `\fn` takes arbitrary text
+            b'e' => boundary_ok(raw, 2).then_some((2, TokenKind::TagName, TagSpecial::None)),
+            b'n' => Some((2, TokenKind::TagName, TagSpecial::None)), // `\fn` takes arbitrary text
             _ => None,
         },
         b'i' => {
             if raw.starts_with(b"iclip") && boundary_ok(raw, 5) {
-                Some((5, TokenKind::TagName, false, true))
+                Some((5, TokenKind::TagName, TagSpecial::Clip))
             } else if boundary_ok(raw, 1) {
-                Some((1, TokenKind::TagName, false, false))
+                Some((1, TokenKind::TagName, TagSpecial::None))
             } else {
                 None
             }
@@ -779,57 +846,55 @@ fn match_ass_tag(raw: &[u8]) -> Option<(usize, TokenKind, bool, bool)> {
             if (raw.starts_with(b"kf") || raw.starts_with(b"ko") || raw.starts_with(b"kt"))
                 && boundary_ok(raw, 2)
             {
-                Some((2, TokenKind::KaraokeTag, false, false))
+                Some((2, TokenKind::KaraokeTag, TagSpecial::None))
             } else if boundary_ok(raw, 1) {
-                Some((1, TokenKind::KaraokeTag, false, false))
+                Some((1, TokenKind::KaraokeTag, TagSpecial::None))
             } else {
                 None
             }
         }
-        b'K' => boundary_ok(raw, 1).then_some((1, TokenKind::KaraokeTag, false, false)),
+        b'K' => boundary_ok(raw, 1).then_some((1, TokenKind::KaraokeTag, TagSpecial::None)),
         b'm' => (raw.starts_with(b"move") && boundary_ok(raw, 4)).then_some((
             4,
             TokenKind::TagName,
-            false,
-            false,
+            TagSpecial::None,
         )),
         b'o' => (raw.starts_with(b"org") && boundary_ok(raw, 3)).then_some((
             3,
             TokenKind::TagName,
-            false,
-            false,
+            TagSpecial::None,
         )),
         b'p' => {
             if (raw.starts_with(b"pos") || raw.starts_with(b"pbo")) && boundary_ok(raw, 3) {
-                Some((3, TokenKind::TagName, false, false))
+                Some((3, TokenKind::TagName, TagSpecial::None))
             } else if boundary_ok(raw, 1) {
-                Some((1, TokenKind::TagName, true, false))
+                Some((1, TokenKind::TagName, TagSpecial::DrawingP))
             } else {
                 None
             }
         }
-        b'q' | b't' | b'u' => boundary_ok(raw, 1).then_some((1, TokenKind::TagName, false, false)),
-        b'r' => Some((1, TokenKind::TagName, false, false)), // `\r` takes arbitrary style name
+        b't' => boundary_ok(raw, 1).then_some((1, TokenKind::TagName, TagSpecial::Transform)),
+        b'q' | b'u' => boundary_ok(raw, 1).then_some((1, TokenKind::TagName, TagSpecial::None)),
+        b'r' => Some((1, TokenKind::TagName, TagSpecial::None)), // `\r` takes arbitrary style name
         b's' => {
             if raw.starts_with(b"shad") && boundary_ok(raw, 4) {
-                Some((4, TokenKind::TagName, false, false))
+                Some((4, TokenKind::TagName, TagSpecial::None))
             } else if boundary_ok(raw, 1) {
-                Some((1, TokenKind::TagName, false, false))
+                Some((1, TokenKind::TagName, TagSpecial::None))
             } else {
                 None
             }
         }
         b'x' => ((raw.starts_with(b"xbord") || raw.starts_with(b"xshad")) && boundary_ok(raw, 5))
-            .then_some((5, TokenKind::TagName, false, false)),
+            .then_some((5, TokenKind::TagName, TagSpecial::None)),
         b'y' => ((raw.starts_with(b"ybord") || raw.starts_with(b"yshad")) && boundary_ok(raw, 5))
-            .then_some((5, TokenKind::TagName, false, false)),
+            .then_some((5, TokenKind::TagName, TagSpecial::None)),
         b'1'..=b'4' => {
             let second = raw.get(1).copied()?;
             ((second == b'a' || second == b'c') && boundary_ok(raw, 2)).then_some((
                 2,
                 TokenKind::TagName,
-                false,
-                false,
+                TagSpecial::None,
             ))
         }
         _ => None,
@@ -838,9 +903,13 @@ fn match_ass_tag(raw: &[u8]) -> Option<(usize, TokenKind, bool, bool)> {
 
 #[inline]
 fn is_vector_clip_arg(arg: &[u8]) -> bool {
-    // Vector clip contains drawing command letters like `m`, `l`, `b`, `s`, `n` inside `(...)`.
-    arg.iter()
-        .any(|&c| matches!(c, b'm' | b'M' | b'n' | b'N' | b'b' | b'B'))
+    // Vector clip contains drawing command letters (`m`, `n`, `l`, `b`, `s`) inside `(...)`.
+    arg.iter().any(|&c| {
+        matches!(
+            c,
+            b'm' | b'M' | b'n' | b'N' | b'l' | b'L' | b'b' | b'B' | b's' | b'S'
+        )
+    })
 }
 
 /// Grid override-tag display mode (mirrors Aegisub `Subtitle/Grid/Hide Overrides`).
@@ -897,18 +966,33 @@ pub fn format_grid_text_into(raw: &str, cfg: &GridDisplayConfig, out: &mut Strin
             let bytes = raw.as_bytes();
             let len = bytes.len();
             let simplify = cfg.mode == TagDisplayMode::Simplify;
-            let mut marker_buf = [0u8; 4];
-            let marker_str: &str = if simplify {
-                cfg.simplify_marker.encode_utf8(&mut marker_buf)
-            } else {
-                ""
-            };
 
             // Fast path: output char count can never exceed `raw.len()` (every char >= 1 byte,
             // and every `{...}` block is >= 2 bytes -> 0 or 1 char). Skip all truncation / ASCII
             // checks completely when `len <= max_chars`.
             if len <= max_chars {
-                let mut pos = 0usize;
+                let Some(first_open) = find_byte(bytes, b'{') else {
+                    out.push_str(raw);
+                    return;
+                };
+                let mut marker_buf = [0u8; 4];
+                let marker_str: &str = if simplify {
+                    cfg.simplify_marker.encode_utf8(&mut marker_buf)
+                } else {
+                    ""
+                };
+                if first_open > 0 {
+                    out.push_str(&raw[..first_open]);
+                }
+                let mut pos = if let Some(rel_close) = find_byte(&bytes[first_open + 1..], b'}') {
+                    if simplify {
+                        out.push_str(marker_str);
+                    }
+                    first_open + rel_close + 2
+                } else {
+                    out.push_str(&raw[first_open..]);
+                    return;
+                };
                 while pos < len {
                     let Some(rel_open) = find_byte(&bytes[pos..], b'{') else {
                         out.push_str(&raw[pos..]);
@@ -932,57 +1016,94 @@ pub fn format_grid_text_into(raw: &str, cfg: &GridDisplayConfig, out: &mut Strin
                 return;
             }
 
-            let mut pos = 0usize;
-            let mut emitted_chars = 0usize;
-            let mut truncated = false;
+            let mut marker_buf = [0u8; 4];
+            let marker_str: &str = if simplify {
+                cfg.simplify_marker.encode_utf8(&mut marker_buf)
+            } else {
+                ""
+            };
+            format_grid_text_truncated(raw, simplify, marker_str, max_chars, cfg.ellipsis, out);
+        }
+    }
+}
 
-            while pos < len {
-                if bytes[pos] == b'{'
-                    && let Some(rel_close) = find_byte(&bytes[pos + 1..], b'}')
-                {
-                    if simplify {
-                        if emitted_chars >= max_chars {
-                            truncated = true;
-                            break;
-                        }
-                        out.push_str(marker_str);
-                        emitted_chars += 1;
-                    }
-                    pos += rel_close + 2;
-                    continue;
-                }
+#[inline]
+fn format_grid_text_truncated(
+    raw: &str,
+    simplify: bool,
+    marker_str: &str,
+    max_chars: usize,
+    ellipsis: &str,
+    out: &mut String,
+) {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+    let mut emitted_chars = 0usize;
+    let mut truncated = false;
 
-                // Find next `{` (or end of string) and copy plain segment with char-limit check.
-                let seg_start = pos;
-                let next_brace = find_byte(&bytes[pos + 1..], b'{').map_or(len, |r| pos + 1 + r);
-                let seg = &raw[seg_start..next_brace];
-
-                // Fast path when remaining budget exceeds byte length (cannot truncate).
-                if seg.len() <= max_chars - emitted_chars && seg.is_ascii() {
-                    out.push_str(seg);
-                    emitted_chars += seg.len();
-                    pos = next_brace;
-                    continue;
-                }
-
-                for ch in seg.chars() {
-                    if emitted_chars >= max_chars {
-                        truncated = true;
-                        break;
-                    }
-                    out.push(ch);
-                    emitted_chars += 1;
-                }
-                if truncated {
+    while pos < len {
+        if bytes[pos] == b'{'
+            && let Some(rel_close) = find_byte(&bytes[pos + 1..], b'}')
+        {
+            if simplify {
+                if emitted_chars >= max_chars {
+                    truncated = true;
                     break;
                 }
-                pos = next_brace;
+                out.push_str(marker_str);
+                emitted_chars += 1;
             }
-
-            if truncated {
-                out.push_str(cfg.ellipsis);
-            }
+            pos += rel_close + 2;
+            continue;
         }
+
+        // Find next `{` (or end of string) and copy plain segment with char-limit check.
+        let seg_start = pos;
+        let next_brace = find_byte(&bytes[pos + 1..], b'{').map_or(len, |r| pos + 1 + r);
+        let seg = &raw[seg_start..next_brace];
+        let rem = max_chars - emitted_chars;
+
+        if rem == 0 {
+            truncated = true;
+            break;
+        }
+
+        // Single-slice copy for ASCII segments (both fitting and truncated).
+        if seg.is_ascii() {
+            if seg.len() <= rem {
+                out.push_str(seg);
+                emitted_chars += seg.len();
+                pos = next_brace;
+                continue;
+            }
+            out.push_str(&seg[..rem]);
+            truncated = true;
+            break;
+        }
+
+        // Multi-byte UTF-8 segment: copy prefix in a single slice without char-by-char push.
+        let mut count = 0usize;
+        let mut cut = None;
+        for (byte_idx, _) in seg.char_indices() {
+            if count == rem {
+                cut = Some(byte_idx);
+                break;
+            }
+            count += 1;
+        }
+        if let Some(byte_idx) = cut {
+            out.push_str(&seg[..byte_idx]);
+            truncated = true;
+            break;
+        }
+        out.push_str(seg);
+        emitted_chars += count;
+        pos = next_brace;
+    }
+
+    if truncated {
+        out.push_str(ellipsis);
     }
 }
 

@@ -14,6 +14,64 @@ pub struct WordToken<'a> {
     pub text: &'a str,
 }
 
+/// Safe SWAR (8-byte parallel) single-byte search.
+#[inline]
+fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
+    let splat = u64::from_ne_bytes([needle; 8]);
+    let mut offset = 0usize;
+    let (chunks, rem) = haystack.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_ne_bytes(*chunk);
+        let x = word ^ splat;
+        let mask = x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080;
+        if mask != 0 {
+            #[cfg(target_endian = "little")]
+            let idx = (mask.trailing_zeros() >> 3) as usize;
+            #[cfg(target_endian = "big")]
+            let idx = (mask.leading_zeros() >> 3) as usize;
+            return Some(offset + idx);
+        }
+        offset += 8;
+    }
+    for (j, &b) in rem.iter().enumerate() {
+        if b == needle {
+            return Some(offset + j);
+        }
+    }
+    None
+}
+
+/// Safe SWAR (8-byte parallel) search for either of two bytes.
+#[inline]
+fn find_byte2(haystack: &[u8], a: u8, b: u8) -> Option<usize> {
+    let sa = u64::from_ne_bytes([a; 8]);
+    let sb = u64::from_ne_bytes([b; 8]);
+    let mut offset = 0usize;
+    let (chunks, rem) = haystack.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_ne_bytes(*chunk);
+        let xa = word ^ sa;
+        let xb = word ^ sb;
+        let ma = xa.wrapping_sub(0x0101_0101_0101_0101) & !xa & 0x8080_8080_8080_8080;
+        let mb = xb.wrapping_sub(0x0101_0101_0101_0101) & !xb & 0x8080_8080_8080_8080;
+        let mask = ma | mb;
+        if mask != 0 {
+            #[cfg(target_endian = "little")]
+            let idx = (mask.trailing_zeros() >> 3) as usize;
+            #[cfg(target_endian = "big")]
+            let idx = (mask.leading_zeros() >> 3) as usize;
+            return Some(offset + idx);
+        }
+        offset += 8;
+    }
+    for (j, &c) in rem.iter().enumerate() {
+        if c == a || c == b {
+            return Some(offset + j);
+        }
+    }
+    None
+}
+
 /// Calls `f(start, end)` for every byte range of plain dialogue text: everything outside `{...}`
 /// override blocks, vector drawing runs (`\p1`..`\p0`), and `\N` / `\n` / `\h` escapes.
 /// Zero heap allocations.
@@ -23,49 +81,44 @@ pub(crate) fn for_each_plain_segment(ass_text: &str, mut f: impl FnMut(usize, us
     let len = bytes.len();
     let mut i = 0usize;
     let mut drawing_level: u32 = 0;
-    let mut seg_start: Option<usize> = None;
 
     while i < len {
-        let b = bytes[i];
-        if b == b'{' {
-            if let Some(s) = seg_start.take()
-                && s < i
-            {
-                f(s, i);
-            }
+        if drawing_level > 0 {
+            let Some(rel) = find_byte(&bytes[i..], b'{') else {
+                break;
+            };
+            i += rel;
+        }
+        if bytes[i] == b'{' {
             let block_start = i + 1;
-            let mut j = block_start;
-            while j < len && bytes[j] != b'}' {
-                j += 1;
-            }
-            let block = &ass_text[block_start..j];
-            update_drawing_level(block, &mut drawing_level);
+            let j = find_byte(&bytes[block_start..], b'}').map_or(len, |r| block_start + r);
+            update_drawing_level(&ass_text[block_start..j], &mut drawing_level);
             i = if j < len { j + 1 } else { len };
             continue;
         }
-        if drawing_level > 0 {
-            i += 1;
-            continue;
-        }
-        if b == b'\\' && i + 1 < len && matches!(bytes[i + 1], b'N' | b'n' | b'h') {
-            if let Some(s) = seg_start.take()
-                && s < i
-            {
-                f(s, i);
-            }
+        if bytes[i] == b'\\' && i + 1 < len && matches!(bytes[i + 1], b'N' | b'n' | b'h') {
             i += 2;
             continue;
         }
-        if seg_start.is_none() {
-            seg_start = Some(i);
-        }
-        // `{` and `\` are ASCII (< 0x80) and cannot appear inside multi-byte UTF-8 sequences.
+        let seg_start = i;
         i += 1;
-    }
-    if let Some(s) = seg_start
-        && s < len
-    {
-        f(s, len);
+        while i < len {
+            let Some(rel) = find_byte2(&bytes[i..], b'{', b'\\') else {
+                i = len;
+                break;
+            };
+            i += rel;
+            if bytes[i] == b'{' {
+                break;
+            }
+            if i + 1 < len && matches!(bytes[i + 1], b'N' | b'n' | b'h') {
+                break;
+            }
+            i += 1;
+        }
+        if seg_start < i {
+            f(seg_start, i);
+        }
     }
 }
 
@@ -95,7 +148,7 @@ pub(crate) fn for_each_ws_chunk<'a>(seg: &'a str, seg_s: usize, mut f: impl FnMu
             }
             i += 2;
         } else if b == 0xE1 && i + 1 < len && bytes[i + 1] >= 0xB8 {
-            // 3-byte Latin Extended Additional / Vietnamese (U+1E00..=U+1EFF): never whitespace.
+            // 3-byte Latin Extended Additional / Greek Extended (U+1E00..=U+1FFF): never whitespace.
             if chunk_start.is_none() {
                 chunk_start = Some(i);
             }
@@ -143,7 +196,7 @@ pub fn extract_words(ass_text: &str) -> Vec<WordToken<'_>> {
 
 fn update_drawing_level(block: &str, level: &mut u32) {
     let bytes = block.as_bytes();
-    if !bytes.contains(&b'p') {
+    if find_byte(bytes, b'p').is_none() {
         return;
     }
     let mut i = 0usize;
@@ -211,7 +264,7 @@ pub(crate) fn is_url_or_email(chunk: &str) -> bool {
     {
         return true;
     }
-    if b.contains(&b'@')
+    if find_byte(b, b'@').is_some()
         && let Some((user, dom)) = chunk.split_once('@')
         && !user.is_empty()
         && dom.contains('.')
@@ -222,17 +275,18 @@ pub(crate) fn is_url_or_email(chunk: &str) -> bool {
 }
 
 #[inline]
-const fn is_ascii_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'\'' || b == b'-'
-}
-
-#[inline]
 fn is_word_char(ch: char) -> bool {
     ch.is_alphabetic()
         || ch.is_numeric()
         || is_combining_mark(ch)
         || matches!(ch, '\'' | '\u{2019}' | '-')
 }
+
+/// Bitflags accumulated during a single scan of a word token, avoiding a second UTF-8 decode pass.
+const FLAG_HAS_ALPHA: u8 = 1;
+const FLAG_IGNORE: u8 = 2;
+const FLAG_NON_ASCII: u8 = 4;
+const FLAG_HAS_NON_UPPER: u8 = 8;
 
 #[inline]
 fn for_each_word_in_chunk<'a>(
@@ -245,23 +299,43 @@ fn for_each_word_in_chunk<'a>(
     let len = bytes.len();
     let mut i = 0usize;
     let mut start: Option<usize> = None;
+    let mut flags: u8 = 0;
 
     while i < len {
         let b = bytes[i];
         if b < 0x80 {
-            if is_ascii_word_byte(b) {
+            if b.is_ascii_alphabetic() {
                 if start.is_none() {
                     start = Some(i);
+                    flags = 0;
                 }
+                flags |= FLAG_HAS_ALPHA;
+                if !b.is_ascii_uppercase() {
+                    flags |= FLAG_HAS_NON_UPPER;
+                }
+            } else if b.is_ascii_digit() {
+                if start.is_none() {
+                    start = Some(i);
+                    flags = 0;
+                }
+                flags |= FLAG_IGNORE;
+            } else if b == b'\'' || b == b'-' {
+                if start.is_none() {
+                    start = Some(i);
+                    flags = 0;
+                }
+                flags |= FLAG_HAS_NON_UPPER;
             } else if let Some(s) = start.take() {
-                emit_cleaned_token(full, chunk_abs + s, chunk_abs + i, f);
+                emit_cleaned_token(full, chunk_abs + s, chunk_abs + i, flags, f);
             }
             i += 1;
         } else if b == 0xE1 && i + 1 < len && (bytes[i + 1] == 0xBA || bytes[i + 1] == 0xBB) {
             // U+1E80..=U+1EFF (includes all 3-byte Vietnamese vowels U+1EA0..=U+1EF9): alphabetic.
             if start.is_none() {
                 start = Some(i);
+                flags = 0;
             }
+            flags |= FLAG_HAS_ALPHA | FLAG_NON_ASCII;
             i += 3;
         } else if (0xC3..=0xC6).contains(&b)
             && i + 1 < len
@@ -270,7 +344,9 @@ fn for_each_word_in_chunk<'a>(
             // 2-byte Latin / Vietnamese letters (excluding × U+00D7 and ÷ U+00F7).
             if start.is_none() {
                 start = Some(i);
+                flags = 0;
             }
+            flags |= FLAG_HAS_ALPHA | FLAG_NON_ASCII;
             i += 2;
         } else {
             let Some(ch) = chunk[i..].chars().next() else {
@@ -279,15 +355,22 @@ fn for_each_word_in_chunk<'a>(
             if is_word_char(ch) {
                 if start.is_none() {
                     start = Some(i);
+                    flags = 0;
+                }
+                flags |= FLAG_NON_ASCII;
+                if (ch as u32) >= 0x3040 && is_cjk_char(ch) || ch.is_numeric() {
+                    flags |= FLAG_IGNORE;
+                } else if ch.is_alphabetic() {
+                    flags |= FLAG_HAS_ALPHA;
                 }
             } else if let Some(s) = start.take() {
-                emit_cleaned_token(full, chunk_abs + s, chunk_abs + i, f);
+                emit_cleaned_token(full, chunk_abs + s, chunk_abs + i, flags, f);
             }
             i += ch.len_utf8();
         }
     }
     if let Some(s) = start {
-        emit_cleaned_token(full, chunk_abs + s, chunk_abs + len, f);
+        emit_cleaned_token(full, chunk_abs + s, chunk_abs + len, flags, f);
     }
 }
 
@@ -296,8 +379,14 @@ fn emit_cleaned_token<'a>(
     full: &'a str,
     mut start: usize,
     mut end: usize,
+    flags: u8,
     f: &mut impl FnMut(WordToken<'a>),
 ) {
+    if (flags & FLAG_IGNORE) != 0 || (flags & FLAG_HAS_ALPHA) == 0 {
+        return;
+    }
+    let orig_start = start;
+    let orig_end = end;
     let bytes = full.as_bytes();
     while start < end {
         let b = bytes[start];
@@ -323,48 +412,29 @@ fn emit_cleaned_token<'a>(
         return;
     }
     let word = &full[start..end];
-    if should_ignore_word(word) {
-        return;
+    // Skip short ALL-CAPS ASCII acronyms (2..=5 letters). If leading/trailing `'`/`-` were
+    // trimmed (e.g. `'OK'`), re-verify ASCII uppercase on the trimmed slice.
+    let wlen = end - start;
+    if (2..=5).contains(&wlen) {
+        if (flags & FLAG_NON_ASCII) == 0 {
+            if (flags & FLAG_HAS_NON_UPPER) == 0
+                || ((start != orig_start || end != orig_end)
+                    && word.as_bytes().iter().all(u8::is_ascii_uppercase))
+            {
+                return;
+            }
+        } else if (start != orig_start || end != orig_end)
+            && word.as_bytes().iter().all(u8::is_ascii_uppercase)
+        {
+            // E.g. `’OK’` had non-ASCII curly quotes trimmed, leaving pure ALL-CAPS ASCII.
+            return;
+        }
     }
     f(WordToken {
         start,
         end,
         text: word,
     });
-}
-
-#[inline]
-fn should_ignore_word(word: &str) -> bool {
-    let bytes = word.as_bytes();
-    if word.is_ascii() {
-        let mut has_alpha = false;
-        let mut all_upper = true;
-        for &b in bytes {
-            if b.is_ascii_digit() {
-                return true;
-            }
-            if b.is_ascii_alphabetic() {
-                has_alpha = true;
-            }
-            if !b.is_ascii_uppercase() {
-                all_upper = false;
-            }
-        }
-        return !has_alpha || (all_upper && (2..=5).contains(&bytes.len()));
-    }
-    let mut has_alpha = false;
-    for ch in word.chars() {
-        if (ch as u32) >= 0x3040 && is_cjk_char(ch) {
-            return true;
-        }
-        if ch.is_numeric() {
-            return true;
-        }
-        if ch.is_alphabetic() {
-            has_alpha = true;
-        }
-    }
-    !has_alpha
 }
 
 #[inline]

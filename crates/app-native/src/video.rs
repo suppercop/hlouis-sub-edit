@@ -50,6 +50,7 @@ pub struct NativeVideo {
     gpu: Option<GpuPreview>,
     revision: u64,
     frame_request: u64,
+    min_accepted_request: u64,
     playing: bool,
     last_pct: i64,
     last_ass_error: Option<String>,
@@ -130,6 +131,7 @@ impl NativeVideo {
             gpu,
             revision: 0,
             frame_request: 0,
+            min_accepted_request: 0,
             playing: false,
             last_pct: -100,
             last_ass_error: None,
@@ -169,7 +171,12 @@ impl NativeVideo {
     }
 
     fn queue_frame(&mut self, frame: ReadyFrame) {
-        if frame.request != self.frame_request {
+        if frame.request < self.min_accepted_request
+            || self
+                .latest
+                .as_ref()
+                .is_some_and(|cur| frame.request < cur.request)
+        {
             self.finish_frame(frame, false);
         } else if frame.yuv.is_some()
             && let Some(gpu) = &mut self.gpu
@@ -187,25 +194,35 @@ impl NativeVideo {
         if let Some((frame, current)) = self
             .gpu
             .as_mut()
-            .and_then(|gpu| gpu.take_completed(self.frame_request))
+            .and_then(|gpu| gpu.take_completed(self.min_accepted_request))
         {
-            self.finish_frame(frame, current);
+            let show = current
+                && self
+                    .latest
+                    .as_ref()
+                    .is_none_or(|cur| frame.request >= cur.request);
+            self.finish_frame(frame, show);
         }
     }
 
-    fn send_frame_request(&mut self, target: u32, playback: bool) {
+    fn send_frame_request(&mut self, target: u32, is_playback_tick: bool, worker_playback: bool) {
         let request = self.frame_request.wrapping_add(1);
         if self
             .handle
             .send(PlayerCmd::RequestFrame {
                 target: target as usize,
-                playback,
+                playback: worker_playback,
                 request,
             })
             .is_ok()
         {
             self.frame_request = request;
-            self.invalidate_gpu_frames(false);
+            // Only explicit seeks advance the discontinuity floor and invalidate in-flight GPU
+            // uploads; continuous playback clock ticks must let in-flight uploads be adopted.
+            if !is_playback_tick {
+                self.min_accepted_request = request;
+                self.invalidate_gpu_frames(false);
+            }
         }
     }
 
@@ -313,10 +330,10 @@ impl VideoProvider for NativeVideo {
         self.revision
     }
     fn request_frame(&mut self, frame: u32) {
-        self.send_frame_request(frame, false);
+        self.send_frame_request(frame, false, false);
     }
     fn request_playback_frame(&mut self, frame: u32) {
-        self.send_frame_request(frame, self.gpu.is_some());
+        self.send_frame_request(frame, true, self.gpu.is_some());
     }
     fn set_subtitles(&mut self, ass_text: String) {
         if self.handle.send(PlayerCmd::LoadAssMemory(ass_text)).is_ok() {
@@ -443,7 +460,7 @@ impl VideoProvider for NativeVideo {
                     {
                         self.refine(&info, Some(position), false, out);
                     }
-                    if matches!(events.peek(), Some(PlayerEvent::Frame(next)) if next.request == frame.request)
+                    if matches!(events.peek(), Some(PlayerEvent::Frame(next)) if next.request >= frame.request)
                     {
                         self.finish_frame(frame, false);
                     } else {
@@ -586,10 +603,17 @@ mod tests {
         provider.queue_frame(decoded(2, 0));
         assert!(provider.presented_frame_exact(1));
         provider.request_playback_frame(51);
+        // Post-seek playback frame 50 (request 1) is adopted even after clock advances to 51.
         provider.queue_frame(decoded(50, 1));
-        assert!(provider.presented_frame_exact(1));
+        assert!(provider.presented_frame_exact(50));
         provider.queue_frame(decoded(51, 2));
         assert!(provider.presented_frame_exact(51));
+        // A new explicit seek drops any pre-seek playback frame.
+        provider.request_frame(100);
+        provider.queue_frame(decoded(52, 2));
+        assert!(provider.presented_frame_exact(51));
+        provider.queue_frame(decoded(100, 3));
+        assert!(provider.presented_frame_exact(100));
     }
 
     #[test]

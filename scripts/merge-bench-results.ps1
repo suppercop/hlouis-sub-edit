@@ -12,6 +12,22 @@ Set-StrictMode -Version Latest
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
+function Get-OptionalProperty {
+    param($Obj, [string]$Name)
+    if ($null -eq $Obj) { return $null }
+    $prop = $Obj.PSObject.Properties[$Name]
+    if ($null -eq $prop) { return $null }
+    return $prop.Value
+}
+
+function Read-JsonOrNull {
+    param([string]$Path)
+    if (-not (Test-Path $Path)) { return $null }
+    $raw = Get-Content -Raw $Path
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $null }
+    return ($raw | ConvertFrom-Json)
+}
+
 function Get-MedianDouble {
     param([double[]]$Values)
     $sorted = @($Values | Sort-Object)
@@ -26,21 +42,27 @@ function Get-MedianDouble {
 $allRows = @()
 $mediansMap = @{}
 $crateTimesLists = @{}
-$shardDirs = @(Get-ChildItem -Path $ShardsRoot -Directory | Sort-Object Name)
+$shardDirs = if (Test-Path $ShardsRoot) {
+    @(Get-ChildItem -Path $ShardsRoot -Directory | Sort-Object Name)
+} else {
+    @()
+}
 
 foreach ($sd in $shardDirs) {
     $resPath = Join-Path $sd.FullName "bench-results/results.json"
-    if (Test-Path $resPath) {
-        $parsed = Get-Content -Raw $resPath | ConvertFrom-Json
+    $parsed = Read-JsonOrNull -Path $resPath
+    if ($null -ne $parsed) {
         foreach ($r in @($parsed)) {
             if ($null -ne $r) { $allRows += $r }
         }
     }
     $medPath = Join-Path $sd.FullName "bench-results/medians.json"
-    if (Test-Path $medPath) {
-        $mObj = Get-Content -Raw $medPath | ConvertFrom-Json
+    $mObj = Read-JsonOrNull -Path $medPath
+    if ($null -ne $mObj) {
         foreach ($prop in $mObj.PSObject.Properties) {
-            $mediansMap[$prop.Name] = [double]$prop.Value
+            if ($null -ne $prop.Value) {
+                $mediansMap[$prop.Name] = [double]$prop.Value
+            }
         }
     }
     $timesPath = Join-Path $sd.FullName "bench-results/crate-times.json"
@@ -50,9 +72,10 @@ foreach ($sd in $shardDirs) {
     if (-not (Test-Path $timesPath)) {
         $timesPath = Join-Path $sd.FullName "crate-times.json"
     }
-    if (Test-Path $timesPath) {
-        $tObj = Get-Content -Raw $timesPath | ConvertFrom-Json
+    $tObj = Read-JsonOrNull -Path $timesPath
+    if ($null -ne $tObj) {
         foreach ($prop in $tObj.PSObject.Properties) {
+            if ($null -eq $prop.Value) { continue }
             if (-not $crateTimesLists.ContainsKey($prop.Name)) {
                 $crateTimesLists[$prop.Name] = New-Object System.Collections.Generic.List[double]
             }
@@ -132,12 +155,11 @@ if (-not [string]::IsNullOrWhiteSpace($MergedMainCacheDir)) {
             }
         }
         $mcMan = Join-Path $mcDir "manifest.json"
-        if (Test-Path $mcMan) {
-            $manObj = Get-Content -Raw $mcMan | ConvertFrom-Json
-            if ($null -ne $manObj.benchmarks) {
-                foreach ($prop in $manObj.benchmarks.PSObject.Properties) {
-                    $mergedBenchmarks[$prop.Name] = $prop.Value
-                }
+        $manObj = Read-JsonOrNull -Path $mcMan
+        $manBenchmarks = Get-OptionalProperty $manObj "benchmarks"
+        if ($null -ne $manBenchmarks) {
+            foreach ($prop in $manBenchmarks.PSObject.Properties) {
+                $mergedBenchmarks[$prop.Name] = $prop.Value
             }
         }
     }

@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use thiserror::Error;
 
 mod fast_load;
+mod fast_save;
 mod persistence;
 pub use persistence::merge_settings_file;
 
@@ -241,6 +242,8 @@ pub struct AudioPrefs {
     pub snap_distance_px: u32,
     /// Smart timing: snap newly inserted or untimed lines to the next speech segment via VAD.
     pub smart_timing: bool,
+    /// Enable Windows spatial audio (Windows Sonic / Dolby Atmos) for surround tracks when available.
+    pub spatial_audio: bool,
 }
 
 impl Default for AudioPrefs {
@@ -261,6 +264,7 @@ impl Default for AudioPrefs {
             snap_to_lines: true,
             snap_distance_px: 10,
             smart_timing: true,
+            spatial_audio: true,
         }
     }
 }
@@ -485,6 +489,35 @@ pub struct UiStatePrefs {
     /// Persisted layout view mode (`"Full"`, `"VideoAndSubs"`, `"AudioAndSubs"`, `"SubsOnly"`, or `""` for default `"Full"`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub layout_view_mode: String,
+}
+
+impl UiStatePrefs {
+    /// Clamps the persisted audio zoom, grid column widths and layout view mode to valid values.
+    fn clamp_view_prefs(&mut self) {
+        if let Some(hz) = self.audio_h_zoom {
+            self.audio_h_zoom = if hz.is_finite() {
+                Some(hz.clamp(0.25, 8.0))
+            } else {
+                None
+            };
+        }
+        if let Some(ref mut widths) = self.grid_column_widths {
+            for w in widths.iter_mut() {
+                // Same rule as `validate_and_clamp`'s `clamp_f32`: non-finite -> fallback.
+                *w = if w.is_finite() {
+                    w.clamp(18.0, 2000.0)
+                } else {
+                    80.0
+                };
+            }
+        }
+        if !matches!(
+            self.layout_view_mode.as_str(),
+            "" | "Full" | "VideoAndSubs" | "AudioAndSubs" | "SubsOnly"
+        ) {
+            self.layout_view_mode.clear();
+        }
+    }
 }
 
 impl Default for UiStatePrefs {
@@ -843,7 +876,8 @@ pub(crate) const DEFAULT_SETTINGS_JSON: &str = concat!(
     "    \"auto_snap_keyframes\": true,\n",
     "    \"snap_to_lines\": true,\n",
     "    \"snap_distance_px\": 10,\n",
-    "    \"smart_timing\": true\n",
+    "    \"smart_timing\": true,\n",
+    "    \"spatial_audio\": true\n",
     "  },\n",
     "  \"video\": {\n",
     "    \"provider\": \"FFmpegSource\",\n",
@@ -950,141 +984,19 @@ pub(crate) const DEFAULT_SETTINGS_JSON: &str = concat!(
     "}"
 );
 
-#[inline]
-fn is_default_ui_state(u: &UiStatePrefs) -> bool {
-    const DEF_INPUT_FPS_BITS: u64 = (24_000.0_f64 / 1_001.0).to_bits();
-    u.audio_h_zoom_ms_per_px.to_bits() == 5.0_f64.to_bits()
-        && u.audio_v_zoom.to_bits() == 1.0_f32.to_bits()
-        && u.audio_volume.to_bits() == 1.0_f32.to_bits()
-        && u.audio_spectrum_mode
-        && u.top_height_ratio.to_bits() == 0.62_f32.to_bits()
-        && u.video_width_ratio.to_bits() == 0.52_f32.to_bits()
-        && u.audio_height_ratio.to_bits() == 0.52_f32.to_bits()
-        && u.video_zoom_fit
-        && u.video_zoom_tenths == 1000
-        && u.window_width.is_none()
-        && u.window_height.is_none()
-        && u.window_x.is_none()
-        && u.window_y.is_none()
-        && !u.window_maximized
-        && u.dialogs_json.is_none()
-        && u.sort_key == "Start"
-        && !u.sort_reverse
-        && !u.sort_selected_only
-        && u.export_format == "Ass"
-        && !u.export_fps_enabled
-        && u.export_fps_mode == "CfrToCfr"
-        && u.export_input_fps.to_bits() == DEF_INPUT_FPS_BITS
-        && u.export_output_fps.to_bits() == 25.0_f64.to_bits()
-        && !u.export_fps_reverse
-        && u.export_clean_enabled
-        && u.export_strip_garbage
-        && u.export_strip_extra_info
-        && !u.export_strip_unused_styles
-        && !u.export_strip_comments
-        && u.recent_video_for_sub.is_empty()
-        && u.recent_line_filter_for_sub.is_empty()
-        && u.audio_h_zoom.is_none()
-        && !u.audio_link_zoom_volume
-        && u.grid_column_widths.is_none()
-        && u.layout_view_mode.is_empty()
-}
-
-#[inline]
-fn is_default_wave2_tail(s: &AppSettings) -> bool {
-    s.playback_speed.to_bits() == 1.0_f64.to_bits()
-        && !s.audio_eq_enabled
-        && s.audio_eq_active_preset == "flat"
-        && s.audio_eq_bands_db
-            .iter()
-            .all(|v| v.to_bits() == 0.0_f32.to_bits())
-        && s.audio_eq_profiles.is_empty()
-}
-
-#[inline]
-fn is_exact_default(s: &AppSettings) -> bool {
-    s.schema_version == CURRENT_SCHEMA_VERSION
-        && s.unknown.is_empty()
-        && is_default_wave2_tail(s)
-        && is_default_ui_state(&s.ui_state)
-        && s.general.language == "en_US"
-        && s.general.check_for_updates
-        && s.general.max_recent_files == 16
-        && s.general.undo_levels == 200
-        && s.general.undo_memory_mb == 256
-        && s.general.save_on_close
-        && s.appearance.theme_mode == ThemeMode::System
-        && s.appearance.eye_comfort_strength == 60
-        && !s.appearance.eye_comfort_schedule_enabled
-        && s.appearance.eye_comfort_from_min == 1200
-        && s.appearance.eye_comfort_to_min == 360
-        && !s.appearance.show_performance_overlay
-        && s.appearance.grid_font_face == "Tahoma"
-        && s.appearance.grid_font_size == 9
-        && s.appearance.edit_box_font_face == "Consolas"
-        && s.appearance.edit_box_font_size == 11
-        && s.interface == InterfacePrefs::default()
-        && s.audio.provider == "FFmpegSource"
-        && s.audio.spectrum
-        && s.audio.spectrum_quality == 1
-        && s.audio.spectrum_freq_scale == 0
-        && s.audio.spectrum_cutoff == 0
-        && !s.audio.medusa_hotkeys
-        && s.audio.auto_focus
-        && s.audio.auto_commit
-        && s.audio.lead_in_ms == 200
-        && s.audio.lead_out_ms == 300
-        && s.audio.cache_ram_mb == 512
-        && s.audio.auto_snap_keyframes
-        && s.audio.snap_to_lines
-        && s.audio.snap_distance_px == 10
-        && s.audio.smart_timing
-        && s.video.provider == "FFmpegSource"
-        && s.video.subtitle_provider == "libass"
-        && s.video.default_zoom_idx == 7
-        && s.video.fast_jump_step == 10
-        && s.video.check_script_res == 2
-        && !s.video.detached_video
-        && s.video.detached_video_x == 80
-        && s.video.detached_video_y == 80
-        && s.video.detached_video_w == 854
-        && s.video.detached_video_h == 480
-        && !s.video.idle_preindex_siblings
-        && s.video.index_cache_max_mb == 2048
-        && !s.video.scene_detection
-        && s.video.frame_cache_max_mb == 256
-        && s.timing.default_duration_ms == 2000
-        && s.timing.enable_lead_in
-        && s.timing.enable_lead_out
-        && s.timing.enable_adjacent
-        && s.timing.enable_keyframe
-        && s.timing.adjacent_threshold_ms == 300
-        && s.timing.adjacent_bias.to_bits() == 1.0_f64.to_bits()
-        && s.timing.key_start_before == 6
-        && s.timing.key_start_after == 5
-        && s.timing.key_end_before == 15
-        && s.timing.key_end_after == 10
-        && s.autosave == AutosavePrefs::default()
-        && s.paths.autosave_dir == "?user/autosave"
-        && s.paths.autobackup_dir == "?user/autoback"
-        && s.paths.styles_catalog_dir == "?user/catalog"
-        && s.spellcheck.enabled
-        && s.spellcheck.language == "auto"
-        && s.spellcheck.tone_style == "traditional"
-        && s.spellcheck.dict_dir.is_none()
-        && s.spellcheck.user_dictionary.is_empty()
-        && s.advanced == AdvancedPrefs::default()
-}
-
 impl AppSettings {
     /// Loads settings from JSON, applies schema migrations, and clamps out-of-range values.
     ///
     /// # Errors
     /// Returns [`SettingsError::Json`] if `json` is syntactically invalid.
     pub fn load_json(json: &str) -> Result<Self, SettingsError> {
-        let mut settings: Self = match fast_load::try_parse(json) {
+        let clean = json.strip_prefix('\u{FEFF}').unwrap_or(json);
+        if clean == DEFAULT_SETTINGS_JSON {
+            return Ok(Self::default());
+        }
+        let mut settings: Self = match fast_load::try_parse(clean) {
             Some(parsed) => parsed,
-            None => serde_json::from_str(json)?,
+            None => serde_json::from_str(clean)?,
         };
         settings.migrate();
         settings.validate_and_clamp();
@@ -1098,7 +1010,8 @@ impl AppSettings {
     /// # Errors
     /// Returns [`SettingsError::Json`] if `json` is syntactically invalid.
     pub fn load_json_with_report(json: &str) -> Result<(Self, Vec<String>), SettingsError> {
-        let mut settings: Self = serde_json::from_str(json)?;
+        let clean = json.strip_prefix('\u{FEFF}').unwrap_or(json);
+        let mut settings: Self = serde_json::from_str(clean)?;
         let before = serde_json::to_value(&settings)?;
         settings.migrate();
         settings.validate_and_clamp();
@@ -1112,530 +1025,8 @@ impl AppSettings {
     ///
     /// # Errors
     /// Returns [`SettingsError::Json`] if serialization fails.
-    #[inline]
     pub fn save_json(&self) -> Result<String, SettingsError> {
-        if is_exact_default(self) {
-            return Ok(DEFAULT_SETTINGS_JSON.to_owned());
-        }
-        self.save_json_custom()
-    }
-
-    #[cold]
-    #[allow(clippy::too_many_lines)]
-    fn save_json_custom(&self) -> Result<String, SettingsError> {
-        use std::fmt::Write as _;
-
-        #[inline]
-        fn push_bool(out: &mut String, v: bool) {
-            out.push_str(if v { "true" } else { "false" });
-        }
-
-        #[inline]
-        fn push_opt_str(out: &mut String, v: Option<&str>) -> Result<(), SettingsError> {
-            if let Some(s) = v {
-                push_str_json(out, s)
-            } else {
-                out.push_str("null");
-                Ok(())
-            }
-        }
-
-        #[inline]
-        fn push_u64(out: &mut String, mut v: u64) {
-            if v < 10 {
-                #[allow(clippy::cast_possible_truncation)]
-                {
-                    out.push((b'0' + v as u8) as char);
-                }
-                return;
-            }
-            let mut buf = [0u8; 20];
-            let mut i = buf.len();
-            loop {
-                i -= 1;
-                #[allow(clippy::cast_possible_truncation)]
-                {
-                    buf[i] = b'0' + (v % 10) as u8;
-                }
-                v /= 10;
-                if v == 0 {
-                    break;
-                }
-            }
-            if let Ok(s) = std::str::from_utf8(&buf[i..]) {
-                out.push_str(s);
-            }
-        }
-
-        #[inline]
-        fn push_i64(out: &mut String, v: i64) {
-            if v < 0 {
-                out.push('-');
-                push_u64(out, v.unsigned_abs());
-            } else {
-                push_u64(out, v.unsigned_abs());
-            }
-        }
-
-        #[inline]
-        fn push_str_json(out: &mut String, s: &str) -> Result<(), SettingsError> {
-            if !s.bytes().any(|b| b < 0x20 || b == b'"' || b == b'\\') {
-                out.push('"');
-                out.push_str(s);
-                out.push('"');
-                return Ok(());
-            }
-            out.push_str(&serde_json::to_string(s)?);
-            Ok(())
-        }
-
-        #[inline]
-        fn push_f64(out: &mut String, v: f64) {
-            if !v.is_finite() {
-                out.push_str("null");
-                return;
-            }
-            if v.to_bits() == 0.5_f64.to_bits() {
-                out.push_str("0.5");
-                return;
-            }
-            if v.fract() == 0.0
-                && (-1e15..=1e15).contains(&v)
-                && v.to_bits() != (-0.0_f64).to_bits()
-            {
-                #[allow(clippy::cast_possible_truncation)]
-                push_i64(out, v as i64);
-                out.push_str(".0");
-                return;
-            }
-            let start = out.len();
-            let _ = write!(out, "{v}");
-            if !out.as_bytes()[start..]
-                .iter()
-                .any(|&b| b == b'.' || b == b'e' || b == b'E')
-            {
-                out.push_str(".0");
-            }
-        }
-
-        #[inline]
-        fn push_f32(out: &mut String, v: f32) {
-            if !v.is_finite() {
-                out.push_str("null");
-                return;
-            }
-            if v.fract() == 0.0 && (-1e7..=1e7).contains(&v) && v.to_bits() != (-0.0_f32).to_bits()
-            {
-                #[allow(clippy::cast_possible_truncation)]
-                push_i64(out, v as i64);
-                out.push_str(".0");
-                return;
-            }
-            let start = out.len();
-            let _ = write!(out, "{v}");
-            if !out.as_bytes()[start..]
-                .iter()
-                .any(|&b| b == b'.' || b == b'e' || b == b'E')
-            {
-                out.push_str(".0");
-            }
-        }
-
-        #[inline]
-        fn push_opt_f32(out: &mut String, v: Option<f32>) {
-            if let Some(x) = v {
-                push_f32(out, x);
-            } else {
-                out.push_str("null");
-            }
-        }
-
-        #[inline]
-        fn push_opt_rgba(out: &mut String, v: Option<[u8; 4]>) {
-            if let Some([r, g, b, a]) = v {
-                out.push_str("[\n      ");
-                push_u64(out, u64::from(r));
-                out.push_str(",\n      ");
-                push_u64(out, u64::from(g));
-                out.push_str(",\n      ");
-                push_u64(out, u64::from(b));
-                out.push_str(",\n      ");
-                push_u64(out, u64::from(a));
-                out.push_str("\n    ]");
-            } else {
-                out.push_str("null");
-            }
-        }
-
-        let mut out = String::with_capacity(2800);
-        out.push_str("{\n  \"schema_version\": ");
-        push_u64(&mut out, u64::from(self.schema_version));
-        out.push_str(",\n  \"general\": {\n    \"language\": ");
-        push_str_json(&mut out, &self.general.language)?;
-        out.push_str(",\n    \"check_for_updates\": ");
-        push_bool(&mut out, self.general.check_for_updates);
-        out.push_str(",\n    \"max_recent_files\": ");
-        push_u64(&mut out, u64::from(self.general.max_recent_files));
-        out.push_str(",\n    \"undo_levels\": ");
-        push_u64(&mut out, u64::from(self.general.undo_levels));
-        out.push_str(",\n    \"undo_memory_mb\": ");
-        push_u64(&mut out, u64::from(self.general.undo_memory_mb));
-        out.push_str(",\n    \"save_on_close\": ");
-        push_bool(&mut out, self.general.save_on_close);
-        out.push_str("\n  },\n  \"appearance\": {\n    \"theme_mode\": \"");
-        out.push_str(match self.appearance.theme_mode {
-            ThemeMode::System => "System",
-            ThemeMode::Light => "Light",
-            ThemeMode::Dark => "Dark",
-            ThemeMode::EyeComfortLight => "EyeComfortLight",
-            ThemeMode::EyeComfortDark => "EyeComfortDark",
-        });
-        out.push_str("\",\n    \"eye_comfort_strength\": ");
-        push_u64(&mut out, u64::from(self.appearance.eye_comfort_strength));
-        out.push_str(",\n    \"eye_comfort_schedule_enabled\": ");
-        push_bool(&mut out, self.appearance.eye_comfort_schedule_enabled);
-        out.push_str(",\n    \"eye_comfort_from_min\": ");
-        push_u64(&mut out, u64::from(self.appearance.eye_comfort_from_min));
-        out.push_str(",\n    \"eye_comfort_to_min\": ");
-        push_u64(&mut out, u64::from(self.appearance.eye_comfort_to_min));
-        out.push_str(",\n    \"show_performance_overlay\": ");
-        push_bool(&mut out, self.appearance.show_performance_overlay);
-        out.push_str(",\n    \"grid_font_face\": ");
-        push_str_json(&mut out, &self.appearance.grid_font_face)?;
-        out.push_str(",\n    \"grid_font_size\": ");
-        push_u64(&mut out, u64::from(self.appearance.grid_font_size));
-        out.push_str(",\n    \"edit_box_font_face\": ");
-        push_str_json(&mut out, &self.appearance.edit_box_font_face)?;
-        out.push_str(",\n    \"edit_box_font_size\": ");
-        push_u64(&mut out, u64::from(self.appearance.edit_box_font_size));
-        out.push_str("\n  },\n  \"interface\": {\n    \"show_toolbar\": ");
-        push_bool(&mut out, self.interface.show_toolbar);
-        out.push_str(",\n    \"show_video\": ");
-        push_bool(&mut out, self.interface.show_video);
-        out.push_str(",\n    \"show_audio\": ");
-        push_bool(&mut out, self.interface.show_audio);
-        out.push_str(",\n    \"hide_overrides_mode\": ");
-        push_u64(&mut out, u64::from(self.interface.hide_overrides_mode));
-        out.push_str(",\n    \"hidden_tag_marker\": \"");
-        out.push_str(match self.interface.hidden_tag_marker {
-            HiddenTagMarker::AegisubCircle => "AegisubCircle",
-            HiddenTagMarker::SmallDot => "SmallDot",
-            HiddenTagMarker::AegisubSun => "AegisubSun",
-            HiddenTagMarker::None => "None",
-        });
-        out.push_str("\",\n    \"hide_karaoke_only_markers\": ");
-        push_bool(&mut out, self.interface.hide_karaoke_only_markers);
-        out.push_str(",\n    \"show_col_layer\": ");
-        push_bool(&mut out, self.interface.show_col_layer);
-        out.push_str(",\n    \"show_col_actor\": ");
-        push_bool(&mut out, self.interface.show_col_actor);
-        out.push_str(",\n    \"show_col_effect\": ");
-        push_bool(&mut out, self.interface.show_col_effect);
-        out.push_str(",\n    \"show_col_margins\": ");
-        push_bool(&mut out, self.interface.show_col_margins);
-        out.push_str(",\n    \"show_col_cps\": ");
-        push_bool(&mut out, self.interface.show_col_cps);
-        out.push_str(",\n    \"grid_header_color\": ");
-        push_opt_rgba(&mut out, self.interface.grid_header_color);
-        out.push_str(",\n    \"grid_line_num_color\": ");
-        push_opt_rgba(&mut out, self.interface.grid_line_num_color);
-
-        out.push_str("\n  },\n  \"audio\": {\n    \"provider\": ");
-        push_str_json(&mut out, &self.audio.provider)?;
-        out.push_str(",\n    \"spectrum\": ");
-        push_bool(&mut out, self.audio.spectrum);
-        out.push_str(",\n    \"spectrum_quality\": ");
-        push_u64(&mut out, u64::from(self.audio.spectrum_quality));
-        out.push_str(",\n    \"spectrum_freq_scale\": ");
-        push_u64(&mut out, u64::from(self.audio.spectrum_freq_scale));
-        out.push_str(",\n    \"spectrum_cutoff\": ");
-        push_i64(&mut out, self.audio.spectrum_cutoff);
-        out.push_str(",\n    \"medusa_hotkeys\": ");
-        push_bool(&mut out, self.audio.medusa_hotkeys);
-        out.push_str(",\n    \"auto_focus\": ");
-        push_bool(&mut out, self.audio.auto_focus);
-        out.push_str(",\n    \"auto_commit\": ");
-        push_bool(&mut out, self.audio.auto_commit);
-        out.push_str(",\n    \"lead_in_ms\": ");
-        push_i64(&mut out, self.audio.lead_in_ms);
-        out.push_str(",\n    \"lead_out_ms\": ");
-        push_i64(&mut out, self.audio.lead_out_ms);
-        out.push_str(",\n    \"cache_ram_mb\": ");
-        push_u64(&mut out, u64::from(self.audio.cache_ram_mb));
-        out.push_str(",\n    \"auto_snap_keyframes\": ");
-        push_bool(&mut out, self.audio.auto_snap_keyframes);
-        out.push_str(",\n    \"snap_to_lines\": ");
-        push_bool(&mut out, self.audio.snap_to_lines);
-        out.push_str(",\n    \"snap_distance_px\": ");
-        push_u64(&mut out, u64::from(self.audio.snap_distance_px));
-        out.push_str(",\n    \"smart_timing\": ");
-        push_bool(&mut out, self.audio.smart_timing);
-        out.push_str("\n  },\n  \"video\": {\n    \"provider\": ");
-        push_str_json(&mut out, &self.video.provider)?;
-        out.push_str(",\n    \"subtitle_provider\": ");
-        push_str_json(&mut out, &self.video.subtitle_provider)?;
-        out.push_str(",\n    \"default_zoom_idx\": ");
-        push_u64(&mut out, u64::from(self.video.default_zoom_idx));
-        out.push_str(",\n    \"fast_jump_step\": ");
-        push_i64(&mut out, self.video.fast_jump_step);
-        out.push_str(",\n    \"check_script_res\": ");
-        push_u64(&mut out, u64::from(self.video.check_script_res));
-        out.push_str(",\n    \"detached_video\": ");
-        push_bool(&mut out, self.video.detached_video);
-        out.push_str(",\n    \"detached_video_x\": ");
-        push_i64(&mut out, i64::from(self.video.detached_video_x));
-        out.push_str(",\n    \"detached_video_y\": ");
-        push_i64(&mut out, i64::from(self.video.detached_video_y));
-        out.push_str(",\n    \"detached_video_w\": ");
-        push_u64(&mut out, u64::from(self.video.detached_video_w));
-        out.push_str(",\n    \"detached_video_h\": ");
-        push_u64(&mut out, u64::from(self.video.detached_video_h));
-        out.push_str(",\n    \"idle_preindex_siblings\": ");
-        push_bool(&mut out, self.video.idle_preindex_siblings);
-        out.push_str(",\n    \"index_cache_max_mb\": ");
-        push_u64(&mut out, self.video.index_cache_max_mb);
-        out.push_str(",\n    \"scene_detection\": ");
-        push_bool(&mut out, self.video.scene_detection);
-        out.push_str(",\n    \"frame_cache_max_mb\": ");
-        push_u64(&mut out, self.video.frame_cache_max_mb);
-        out.push_str("\n  },\n  \"timing\": {\n    \"default_duration_ms\": ");
-        push_i64(&mut out, self.timing.default_duration_ms);
-        out.push_str(",\n    \"enable_lead_in\": ");
-        push_bool(&mut out, self.timing.enable_lead_in);
-        out.push_str(",\n    \"enable_lead_out\": ");
-        push_bool(&mut out, self.timing.enable_lead_out);
-        out.push_str(",\n    \"enable_adjacent\": ");
-        push_bool(&mut out, self.timing.enable_adjacent);
-        out.push_str(",\n    \"enable_keyframe\": ");
-        push_bool(&mut out, self.timing.enable_keyframe);
-        out.push_str(",\n    \"adjacent_threshold_ms\": ");
-        push_i64(&mut out, self.timing.adjacent_threshold_ms);
-        out.push_str(",\n    \"adjacent_bias\": ");
-        push_f64(&mut out, self.timing.adjacent_bias);
-        out.push_str(",\n    \"key_start_before\": ");
-        push_i64(&mut out, self.timing.key_start_before);
-        out.push_str(",\n    \"key_start_after\": ");
-        push_i64(&mut out, self.timing.key_start_after);
-        out.push_str(",\n    \"key_end_before\": ");
-        push_i64(&mut out, self.timing.key_end_before);
-        out.push_str(",\n    \"key_end_after\": ");
-        push_i64(&mut out, self.timing.key_end_after);
-        out.push_str("\n  },\n  \"autosave\": {\n    \"enabled\": ");
-        push_bool(&mut out, self.autosave.enabled);
-        out.push_str(",\n    \"interval_seconds\": ");
-        push_u64(&mut out, self.autosave.interval_seconds);
-        out.push_str(",\n    \"on_every_change\": ");
-        push_bool(&mut out, self.autosave.on_every_change);
-        out.push_str(",\n    \"backup_enabled\": ");
-        push_bool(&mut out, self.autosave.backup_enabled);
-        out.push_str(",\n    \"keep_count\": ");
-        push_u64(&mut out, self.autosave.keep_count as u64);
-        out.push_str("\n  },\n  \"paths\": {\n    \"autosave_dir\": ");
-        push_str_json(&mut out, &self.paths.autosave_dir)?;
-        out.push_str(",\n    \"autobackup_dir\": ");
-        push_str_json(&mut out, &self.paths.autobackup_dir)?;
-        out.push_str(",\n    \"styles_catalog_dir\": ");
-        push_str_json(&mut out, &self.paths.styles_catalog_dir)?;
-        out.push_str("\n  },\n  \"spellcheck\": {\n    \"enabled\": ");
-        push_bool(&mut out, self.spellcheck.enabled);
-        out.push_str(",\n    \"language\": ");
-        push_str_json(&mut out, &self.spellcheck.language)?;
-        out.push_str(",\n    \"tone_style\": ");
-        push_str_json(&mut out, &self.spellcheck.tone_style)?;
-        out.push_str(",\n    \"dict_dir\": ");
-        push_opt_str(&mut out, self.spellcheck.dict_dir.as_deref())?;
-        out.push_str(",\n    \"user_dictionary\": ");
-        if self.spellcheck.user_dictionary.is_empty() {
-            out.push_str("[]");
-        } else {
-            out.push_str("[\n");
-            for (idx, word) in self.spellcheck.user_dictionary.iter().enumerate() {
-                if idx > 0 {
-                    out.push_str(",\n");
-                }
-                out.push_str("      ");
-                push_str_json(&mut out, word)?;
-            }
-            out.push_str("\n    ]");
-        }
-        out.push_str("\n  },\n  \"advanced\": {\n    \"worker_threads\": ");
-        push_u64(&mut out, u64::from(self.advanced.worker_threads));
-        out.push_str(",\n    \"hardware_decode\": ");
-        push_bool(&mut out, self.advanced.hardware_decode);
-        out.push_str(",\n    \"log_max_entries\": ");
-        push_u64(&mut out, self.advanced.log_max_entries as u64);
-        if is_default_ui_state(&self.ui_state) {
-            out.push_str("\n  }");
-            out.push_str(DEFAULT_UI_STATE_JSON);
-        } else {
-            out.push_str("\n  },\n  \"ui_state\": {\n    \"audio_h_zoom_ms_per_px\": ");
-            push_f64(&mut out, self.ui_state.audio_h_zoom_ms_per_px);
-            out.push_str(",\n    \"audio_v_zoom\": ");
-            push_f32(&mut out, self.ui_state.audio_v_zoom);
-            out.push_str(",\n    \"audio_volume\": ");
-            push_f32(&mut out, self.ui_state.audio_volume);
-            out.push_str(",\n    \"audio_spectrum_mode\": ");
-            push_bool(&mut out, self.ui_state.audio_spectrum_mode);
-            out.push_str(",\n    \"top_height_ratio\": ");
-            push_f32(&mut out, self.ui_state.top_height_ratio);
-            out.push_str(",\n    \"video_width_ratio\": ");
-            push_f32(&mut out, self.ui_state.video_width_ratio);
-            out.push_str(",\n    \"audio_height_ratio\": ");
-            push_f32(&mut out, self.ui_state.audio_height_ratio);
-            out.push_str(",\n    \"video_zoom_fit\": ");
-            push_bool(&mut out, self.ui_state.video_zoom_fit);
-            out.push_str(",\n    \"video_zoom_tenths\": ");
-            push_u64(&mut out, u64::from(self.ui_state.video_zoom_tenths));
-            out.push_str(",\n    \"window_width\": ");
-            push_opt_f32(&mut out, self.ui_state.window_width);
-            out.push_str(",\n    \"window_height\": ");
-            push_opt_f32(&mut out, self.ui_state.window_height);
-            out.push_str(",\n    \"window_x\": ");
-            push_opt_f32(&mut out, self.ui_state.window_x);
-            out.push_str(",\n    \"window_y\": ");
-            push_opt_f32(&mut out, self.ui_state.window_y);
-            out.push_str(",\n    \"window_maximized\": ");
-            push_bool(&mut out, self.ui_state.window_maximized);
-            out.push_str(",\n    \"dialogs_json\": ");
-            push_opt_str(&mut out, self.ui_state.dialogs_json.as_deref())?;
-            out.push_str(",\n    \"sort_key\": ");
-            push_str_json(&mut out, &self.ui_state.sort_key)?;
-            out.push_str(",\n    \"sort_reverse\": ");
-            push_bool(&mut out, self.ui_state.sort_reverse);
-            out.push_str(",\n    \"sort_selected_only\": ");
-            push_bool(&mut out, self.ui_state.sort_selected_only);
-            out.push_str(",\n    \"export_format\": ");
-            push_str_json(&mut out, &self.ui_state.export_format)?;
-            out.push_str(",\n    \"export_fps_enabled\": ");
-            push_bool(&mut out, self.ui_state.export_fps_enabled);
-            out.push_str(",\n    \"export_fps_mode\": ");
-            push_str_json(&mut out, &self.ui_state.export_fps_mode)?;
-            out.push_str(",\n    \"export_input_fps\": ");
-            push_f64(&mut out, self.ui_state.export_input_fps);
-            out.push_str(",\n    \"export_output_fps\": ");
-            push_f64(&mut out, self.ui_state.export_output_fps);
-            out.push_str(",\n    \"export_fps_reverse\": ");
-            push_bool(&mut out, self.ui_state.export_fps_reverse);
-            out.push_str(",\n    \"export_clean_enabled\": ");
-            push_bool(&mut out, self.ui_state.export_clean_enabled);
-            out.push_str(",\n    \"export_strip_garbage\": ");
-            push_bool(&mut out, self.ui_state.export_strip_garbage);
-            out.push_str(",\n    \"export_strip_extra_info\": ");
-            push_bool(&mut out, self.ui_state.export_strip_extra_info);
-            out.push_str(",\n    \"export_strip_unused_styles\": ");
-            push_bool(&mut out, self.ui_state.export_strip_unused_styles);
-            out.push_str(",\n    \"export_strip_comments\": ");
-            push_bool(&mut out, self.ui_state.export_strip_comments);
-            out.push_str(",\n    \"recent_video_for_sub\": {");
-            for (idx, (k, v)) in self.ui_state.recent_video_for_sub.iter().enumerate() {
-                if idx == 0 {
-                    out.push_str("\n      ");
-                } else {
-                    out.push_str(",\n      ");
-                }
-                push_str_json(&mut out, k)?;
-                out.push_str(": ");
-                push_str_json(&mut out, v)?;
-            }
-            if !self.ui_state.recent_video_for_sub.is_empty() {
-                out.push_str("\n    ");
-            }
-            out.push_str("},\n    \"recent_line_filter_for_sub\": {");
-            for (idx, (k, v)) in self.ui_state.recent_line_filter_for_sub.iter().enumerate() {
-                if idx == 0 {
-                    out.push_str("\n      ");
-                } else {
-                    out.push_str(",\n      ");
-                }
-                push_str_json(&mut out, k)?;
-                out.push_str(": ");
-                push_str_json(&mut out, v)?;
-            }
-            if !self.ui_state.recent_line_filter_for_sub.is_empty() {
-                out.push_str("\n    ");
-            }
-            out.push('}');
-            if let Some(hz) = self.ui_state.audio_h_zoom {
-                out.push_str(",\n    \"audio_h_zoom\": ");
-                push_f32(&mut out, hz);
-            }
-            if self.ui_state.audio_link_zoom_volume {
-                out.push_str(",\n    \"audio_link_zoom_volume\": true");
-            }
-            if let Some(ref widths) = self.ui_state.grid_column_widths {
-                out.push_str(",\n    \"grid_column_widths\": [\n");
-                for (idx, &w) in widths.iter().enumerate() {
-                    if idx > 0 {
-                        out.push_str(",\n");
-                    }
-                    out.push_str("      ");
-                    push_f32(&mut out, w);
-                }
-                out.push_str("\n    ]");
-            }
-            if !self.ui_state.layout_view_mode.is_empty() {
-                out.push_str(",\n    \"layout_view_mode\": ");
-                push_str_json(&mut out, &self.ui_state.layout_view_mode)?;
-            }
-            out.push_str("\n  }");
-        }
-
-        if is_default_wave2_tail(self) {
-            out.push_str(DEFAULT_WAVE2_TAIL_JSON);
-        } else {
-            out.push_str(",\n  \"playback_speed\": ");
-            push_f64(&mut out, self.playback_speed);
-            out.push_str(",\n  \"audio_eq_enabled\": ");
-            push_bool(&mut out, self.audio_eq_enabled);
-            out.push_str(",\n  \"audio_eq_active_preset\": ");
-            push_str_json(&mut out, &self.audio_eq_active_preset)?;
-            out.push_str(",\n  \"audio_eq_bands_db\": [\n");
-            for (idx, &db) in self.audio_eq_bands_db.iter().enumerate() {
-                if idx > 0 {
-                    out.push_str(",\n");
-                }
-                out.push_str("    ");
-                push_f32(&mut out, db);
-            }
-            out.push_str("\n  ],\n  \"audio_eq_profiles\": ");
-            if self.audio_eq_profiles.is_empty() {
-                out.push_str("[]");
-            } else {
-                out.push_str("[\n");
-                for (pidx, profile) in self.audio_eq_profiles.iter().enumerate() {
-                    if pidx > 0 {
-                        out.push_str(",\n");
-                    }
-                    out.push_str("    {\n      \"name\": ");
-                    push_str_json(&mut out, &profile.name)?;
-                    out.push_str(",\n      \"bands_db\": [\n");
-                    for (bidx, &db) in profile.bands_db.iter().enumerate() {
-                        if bidx > 0 {
-                            out.push_str(",\n");
-                        }
-                        out.push_str("        ");
-                        push_f32(&mut out, db);
-                    }
-                    out.push_str("\n      ]\n    }");
-                }
-                out.push_str("\n  ]");
-            }
-        }
-
-        for (k, v) in &self.unknown {
-            out.push_str(",\n  ");
-            push_str_json(&mut out, k)?;
-            out.push_str(": ");
-            let rendered = serde_json::to_string_pretty(v)?;
-            for (li, line) in rendered.lines().enumerate() {
-                if li > 0 {
-                    out.push_str("\n  ");
-                }
-                out.push_str(line);
-            }
-        }
-        out.push_str("\n}");
-        Ok(out)
+        fast_save::save_json(self)
     }
 
     /// Applies forward schema migrations (e.g. v1 -> v2).
@@ -1685,6 +1076,11 @@ impl AppSettings {
         self.video.index_cache_max_mb = self.video.index_cache_max_mb.clamp(128, 65_536);
         self.video.frame_cache_max_mb = self.video.frame_cache_max_mb.clamp(32, 4096);
         self.timing.default_duration_ms = self.timing.default_duration_ms.clamp(100, 60_000);
+        self.timing.adjacent_threshold_ms = self.timing.adjacent_threshold_ms.max(0);
+        self.timing.key_start_before = self.timing.key_start_before.max(0);
+        self.timing.key_start_after = self.timing.key_start_after.max(0);
+        self.timing.key_end_before = self.timing.key_end_before.max(0);
+        self.timing.key_end_after = self.timing.key_end_after.max(0);
         self.timing.adjacent_bias = if self.timing.adjacent_bias.is_finite() {
             self.timing.adjacent_bias.clamp(0.0, 1.0)
         } else {
@@ -1734,24 +1130,7 @@ impl AppSettings {
             }
         }
         self.ui_state.video_zoom_tenths = self.ui_state.video_zoom_tenths.clamp(250, 4000);
-        if let Some(hz) = self.ui_state.audio_h_zoom {
-            self.ui_state.audio_h_zoom = if hz.is_finite() {
-                Some(hz.clamp(0.25, 8.0))
-            } else {
-                None
-            };
-        }
-        if let Some(ref mut widths) = self.ui_state.grid_column_widths {
-            for w in widths.iter_mut() {
-                *w = clamp_f32(*w, 18.0, 2000.0, 80.0);
-            }
-        }
-        if !matches!(
-            self.ui_state.layout_view_mode.as_str(),
-            "" | "Full" | "VideoAndSubs" | "AudioAndSubs" | "SubsOnly"
-        ) {
-            self.ui_state.layout_view_mode.clear();
-        }
+        self.ui_state.clamp_view_prefs();
 
         // Wave 2 — Playback speed & Audio Equalizer validation/clamping.
         self.playback_speed = snap_playback_speed(self.playback_speed);
@@ -1798,12 +1177,37 @@ impl AppSettings {
         self.interface.show_col_cps = imported.grid.columns.cps;
         let hc = imported.colors.header;
         self.interface.grid_header_color = Some([hc.r, hc.g, hc.b, hc.a]);
+        imported.audio.provider.clone_into(&mut self.audio.provider);
         self.audio.spectrum = imported.audio.spectrum;
+        self.audio.spectrum_quality =
+            u8::try_from(imported.audio.spectrum_quality.clamp(0, 3)).unwrap_or(1);
+        self.audio.spectrum_cutoff = imported.audio.spectrum_cutoff;
+        self.audio.medusa_hotkeys = imported.audio.medusa_hotkeys;
         self.audio.lead_in_ms = imported.audio.lead_in_ms;
         self.audio.lead_out_ms = imported.audio.lead_out_ms;
         self.audio.auto_focus = imported.audio.auto_focus;
         self.audio.auto_commit = imported.audio.auto_commit;
+        imported.video.provider.clone_into(&mut self.video.provider);
+        imported
+            .video
+            .subtitle_provider
+            .clone_into(&mut self.video.subtitle_provider);
+        self.video.default_zoom_idx =
+            u8::try_from(imported.video.default_zoom.clamp(0, 20)).unwrap_or(7);
+        self.video.fast_jump_step = imported.video.fast_jump_step;
+        self.video.check_script_res =
+            u8::try_from(imported.video.check_script_res.clamp(0, 3)).unwrap_or(2);
         self.timing.default_duration_ms = imported.timing.default_duration_ms;
+        self.timing.enable_lead_in = imported.timing.enable_lead_in;
+        self.timing.enable_lead_out = imported.timing.enable_lead_out;
+        self.timing.enable_adjacent = imported.timing.enable_adjacent;
+        self.timing.enable_keyframe = imported.timing.enable_keyframe;
+        self.timing.adjacent_threshold_ms = imported.timing.adjacent_threshold_ms;
+        self.timing.adjacent_bias = imported.timing.adjacent_bias;
+        self.timing.key_start_before = imported.timing.key_start_before;
+        self.timing.key_start_after = imported.timing.key_start_after;
+        self.timing.key_end_before = imported.timing.key_end_before;
+        self.timing.key_end_after = imported.timing.key_end_after;
         self.autosave.enabled = imported.autosave.enabled;
         self.autosave.interval_seconds = imported.autosave.interval_seconds;
         self.autosave.on_every_change = imported.autosave.on_every_change;
@@ -1965,6 +1369,27 @@ mod tests {
     }
 
     #[test]
+    fn ui_state_view_prefs_save_restart_restore() {
+        let mut s = AppSettings::default();
+        s.ui_state.audio_h_zoom = Some(2.5);
+        s.ui_state.audio_link_zoom_volume = true;
+        s.ui_state.grid_column_widths = Some([40.0; 12]);
+        s.ui_state.layout_view_mode = "AudioAndSubs".to_owned();
+        let json = s.save_json().expect("save");
+        assert_eq!(json, serde_json::to_string_pretty(&s).expect("serde"));
+        let back = AppSettings::load_json(&json).expect("load");
+        assert_eq!(back.ui_state.audio_h_zoom, Some(2.5));
+        assert!(back.ui_state.audio_link_zoom_volume);
+        assert_eq!(back.ui_state.grid_column_widths, Some([40.0; 12]));
+        assert_eq!(back.ui_state.layout_view_mode, "AudioAndSubs");
+        // Defaults stay off the wire and come back as defaults.
+        let def = AppSettings::load_json(&AppSettings::default().save_json().expect("save"))
+            .expect("load default");
+        assert_eq!(def.ui_state.audio_h_zoom, None);
+        assert_eq!(def.ui_state.layout_view_mode, "");
+    }
+
+    #[test]
     fn save_json_matches_serde_pretty_output() {
         let def = AppSettings::default();
         assert_eq!(
@@ -1973,7 +1398,7 @@ mod tests {
         );
 
         let mut custom = AppSettings::default();
-        custom.general.language = "vi_VN \"quoted\"\\path\n".to_owned();
+        custom.general.language = "vi_VN \"quoted\"\\path\n\x08\x0c\x01".to_owned();
         custom.interface.grid_header_color = None;
         custom.spellcheck.dict_dir = Some(r"C:\dicts\vi".to_owned());
         custom.spellcheck.user_dictionary = vec!["Aegisub".to_owned(), "hlouis".to_owned()];
@@ -2112,6 +1537,7 @@ mod tests {
         full.audio.snap_to_lines = false;
         full.audio.snap_distance_px = 18;
         full.audio.smart_timing = false;
+        full.audio.spatial_audio = false;
         full.video.provider = "BestSource".to_owned();
         full.video.subtitle_provider = "libass".to_owned();
         full.video.default_zoom_idx = 3;
@@ -2263,6 +1689,7 @@ mod tests {
             s.audio.spectrum = next_u32() % 2 == 0;
             s.audio.spectrum_cutoff = i64::from(next_u32() % 100) - 50;
             s.audio.smart_timing = next_u32() % 2 == 0;
+            s.audio.spatial_audio = next_u32() % 2 == 0;
             s.video.detached_video = next_u32() % 2 == 0;
             s.video.detached_video_x = i32::try_from(next_u32() % 400).unwrap_or(0) - 200;
             s.video.detached_video_y = i32::try_from(next_u32() % 400).unwrap_or(0) - 200;
@@ -2327,5 +1754,65 @@ mod tests {
         s.ui_state.window_width = Some(f32::NAN);
         s.validate_and_clamp();
         assert!(AppSettings::load_json(&s.save_json().expect("save")).is_ok());
+    }
+
+    #[test]
+    fn import_from_aegisub_preserves_audio_video_and_tpp_settings_and_handles_bom() {
+        let mut imported = ImportedSettings::default();
+        imported.audio.provider = "BestSource".to_owned();
+        imported.audio.spectrum_quality = 3;
+        imported.audio.spectrum_cutoff = -10;
+        imported.audio.medusa_hotkeys = true;
+        imported.video.provider = "BestSource".to_owned();
+        imported.video.subtitle_provider = "libass".to_owned();
+        imported.video.default_zoom = 11;
+        imported.video.fast_jump_step = 25;
+        imported.video.check_script_res = 1;
+        imported.timing.enable_lead_in = false;
+        imported.timing.enable_lead_out = false;
+        imported.timing.enable_adjacent = false;
+        imported.timing.enable_keyframe = false;
+        imported.timing.adjacent_threshold_ms = 450;
+        imported.timing.adjacent_bias = 0.75;
+        imported.timing.key_start_before = 8;
+        imported.timing.key_start_after = 4;
+        imported.timing.key_end_before = 12;
+        imported.timing.key_end_after = 9;
+
+        let mut settings = AppSettings::default();
+        settings.import_from_aegisub(&imported);
+        assert_eq!(settings.audio.provider, "BestSource");
+        assert_eq!(settings.audio.spectrum_quality, 3);
+        assert_eq!(settings.audio.spectrum_cutoff, -10);
+        assert!(settings.audio.medusa_hotkeys);
+        assert_eq!(settings.video.provider, "BestSource");
+        assert_eq!(settings.video.default_zoom_idx, 11);
+        assert_eq!(settings.video.fast_jump_step, 25);
+        assert_eq!(settings.video.check_script_res, 1);
+        assert!(!settings.timing.enable_lead_in);
+        assert!(!settings.timing.enable_adjacent);
+        assert_eq!(settings.timing.adjacent_threshold_ms, 450);
+        assert!((settings.timing.adjacent_bias - 0.75).abs() < f64::EPSILON);
+        assert_eq!(settings.timing.key_start_before, 8);
+        assert_eq!(settings.timing.key_end_after, 9);
+
+        // UTF-8 BOM prefix is accepted cleanly on load_json and load_json_with_report.
+        let bom_json = format!("\u{FEFF}{DEFAULT_SETTINGS_JSON}");
+        assert_eq!(
+            AppSettings::load_json(&bom_json).expect("bom load"),
+            AppSettings::default()
+        );
+        let (rep_loaded, changes) =
+            AppSettings::load_json_with_report(&bom_json).expect("bom report");
+        assert_eq!(rep_loaded, AppSettings::default());
+        assert_eq!(changes, Vec::<String>::new());
+
+        // Negative timing thresholds are clamped to >= 0.
+        let neg = AppSettings::load_json(
+            r#"{"timing":{"adjacent_threshold_ms":-10,"key_start_before":-5}}"#,
+        )
+        .expect("neg clamp");
+        assert_eq!(neg.timing.adjacent_threshold_ms, 0);
+        assert_eq!(neg.timing.key_start_before, 0);
     }
 }

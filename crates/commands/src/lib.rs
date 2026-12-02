@@ -210,6 +210,11 @@ fn encode_key_name(name: &str) -> Option<u16> {
         "period" => Some(u16::from(b'.')),
         "slash" => Some(u16::from(b'/')),
         "backslash" => Some(u16::from(b'\\')),
+        "semicolon" => Some(u16::from(b';')),
+        "bracketleft" => Some(u16::from(b'[')),
+        "bracketright" => Some(u16::from(b']')),
+        "grave" | "backquote" => Some(u16::from(b'`')),
+        "apostrophe" => Some(u16::from(b'\'')),
         "f1" => Some(281),
         "f2" => Some(282),
         "f3" => Some(283),
@@ -239,6 +244,14 @@ fn encode_key_name(name: &str) -> Option<u16> {
         "kp_divide" | "numpaddivide" => Some(314),
         "kp_decimal" | "numpaddecimal" => Some(315),
         _ => None,
+    }
+}
+
+fn canonicalize_aegisub_command(name: &str) -> &str {
+    match name {
+        "subtitle/save_as" => "subtitle/save/as",
+        "tool/style_manager" => "tool/styles_manager",
+        other => other,
     }
 }
 
@@ -895,9 +908,10 @@ impl CommandRegistry {
                 continue;
             };
             for entry in entries {
+                let cmd_id = canonicalize_aegisub_command(&entry.aegisub_name);
                 for combo in &entry.combos {
                     if let Some(chord) = KeyChord::from_aegisub(&combo.modifiers, &combo.key) {
-                        self.bind(ctx, chord, &entry.aegisub_name);
+                        self.bind(ctx, chord, cmd_id);
                         applied += 1;
                     }
                 }
@@ -907,7 +921,8 @@ impl CommandRegistry {
         // but ARE registered in this crate's full 120+ command catalog.
         let catalog = commands_by_id();
         for entry in &hotkeys.unmapped {
-            if !catalog.contains_key(entry.aegisub_name.as_str()) {
+            let cmd_id = canonicalize_aegisub_command(&entry.aegisub_name);
+            if !catalog.contains_key(cmd_id) {
                 continue;
             }
             let Some(ctx) = HotkeyContext::from_aegisub_name(&entry.context) else {
@@ -915,7 +930,7 @@ impl CommandRegistry {
             };
             for combo in &entry.combos {
                 if let Some(chord) = KeyChord::from_aegisub(&combo.modifiers, &combo.key) {
-                    self.bind(ctx, chord, &entry.aegisub_name);
+                    self.bind(ctx, chord, cmd_id);
                     applied += 1;
                 }
             }
@@ -1466,5 +1481,56 @@ mod tests {
         let matching: Vec<_> = r2.conflicts().iter().filter(|c| c.chord == k).collect();
         assert_eq!(matching.len(), 1);
         assert_eq!(matching[0].commands, vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn aegisub_import_canonicalizes_aliases_and_named_punctuation_keys() {
+        let json = r#"{
+            "Default": {
+                "subtitle/save_as": [{"modifiers": ["Ctrl"], "key": "Semicolon"}],
+                "tool/style_manager": [{"modifiers": ["Alt"], "key": "BracketLeft"}],
+                "playback/speed_up": [{"modifiers": ["Ctrl"], "key": "BracketRight"}],
+                "video/jump": [{"modifiers": ["Alt"], "key": "Grave"}],
+                "edit/undo": [{"modifiers": ["Alt"], "key": "Apostrophe"}]
+            }
+        }"#;
+        let mut reg = CommandRegistry::new_default();
+        let count = reg.import_aegisub_hotkey_json(json).expect("import");
+        assert_eq!(count, 5);
+        assert_eq!(
+            reg.lookup(
+                HotkeyContext::Default,
+                KeyChord::from_parts(KeyChord::CTRL, ";").expect(";")
+            ),
+            Some("subtitle/save/as")
+        );
+        assert_eq!(
+            reg.lookup(
+                HotkeyContext::Default,
+                KeyChord::from_parts(KeyChord::ALT, "[").expect("[")
+            ),
+            Some("tool/styles_manager")
+        );
+        assert_eq!(
+            reg.lookup(
+                HotkeyContext::Default,
+                KeyChord::from_parts(KeyChord::CTRL, "]").expect("]")
+            ),
+            Some("playback/speed_up")
+        );
+        assert_eq!(
+            reg.lookup(
+                HotkeyContext::Default,
+                KeyChord::from_parts(KeyChord::ALT, "`").expect("`")
+            ),
+            Some("video/jump")
+        );
+        assert_eq!(
+            reg.lookup(
+                HotkeyContext::Default,
+                KeyChord::from_parts(KeyChord::ALT, "'").expect("'")
+            ),
+            Some("edit/undo")
+        );
     }
 }

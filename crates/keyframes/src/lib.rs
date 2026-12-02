@@ -177,93 +177,32 @@ mod tests {
         assert_eq!(lines[3], "83.416667");
 
         // Case-insensitive Assume with tab separator.
-        let tc = parse_timecodes(
-            "# timecode format v1
-ASSUME	23.976
-",
-        )
-        .expect("assume tab");
+        let tc = parse_timecodes("# timecode format v1\nASSUME\t23.976\n").expect("assume tab");
         assert_eq!(tc, cfr);
 
         // Reject non-finite / subnormal fps in parse_v1 and sanitize in write_aegisub_keyframes.
-        assert!(
-            parse_timecodes(
-                "# timecode format v1
-Assume NaN
-"
-            )
-            .is_err()
-        );
-        assert!(
-            parse_timecodes(
-                "# timecode format v1
-Assume inf
-"
-            )
-            .is_err()
-        );
-        assert!(
-            parse_timecodes(
-                "# timecode format v1
-Assume 1e-320
-"
-            )
-            .is_err()
-        );
-        assert!(write_aegisub_keyframes(&[0, 24], Some(f64::NAN)).contains(
-            "fps 0
-"
-        ));
-        assert!(write_aegisub_keyframes(&[0, 24], Some(1e-320)).contains(
-            "fps 0
-"
-        ));
+        assert!(parse_timecodes("# timecode format v1\nAssume NaN\n").is_err());
+        assert!(parse_timecodes("# timecode format v1\nAssume inf\n").is_err());
+        assert!(parse_timecodes("# timecode format v1\nAssume 1e-320\n").is_err());
+        assert!(write_aegisub_keyframes(&[0, 24], Some(f64::NAN)).contains("fps 0\n"));
+        assert!(write_aegisub_keyframes(&[0, 24], Some(1e-320)).contains("fps 0\n"));
     }
 
     #[test]
-    fn keyframe_io_never_silently_ignores_malformed_lines() {
-        assert!(
-            parse_keyframes(
-                "# XviD 2pass stat file
-i 2 0 0
-badline
-"
-            )
-            .is_err()
-        );
-        assert!(
-            parse_keyframes(
-                "0 I -1
-24 X -1
-"
-            )
-            .is_err()
-        );
-        assert!(
-            parse_keyframes(
-                "# keyframe format v1
-fps bad
-0
-"
-            )
-            .is_err()
-        );
-        assert!(
-            parse_keyframes(
-                "# keyframe format v1
-fps 24
-0 trailing
-"
-            )
-            .is_err()
-        );
-        assert!(
-            parse_keyframes(
-                "in:0 out:0 type:I
-malformed line
-"
-            )
-            .is_err()
-        );
+    fn keyframe_io_never_silently_ignores_malformed_lines_and_handles_unicode() {
+        assert!(parse_keyframes("# XviD 2pass stat file\ni 2 0 0\nbadline\n").is_err());
+        assert!(parse_keyframes("0 I -1\n24 X -1\n").is_err());
+        assert!(parse_keyframes("# keyframe format v1\nfps bad\n0\n").is_err());
+        assert!(parse_keyframes("# keyframe format v1\nfps 24\n0 trailing\n").is_err());
+        assert!(parse_keyframes("in:0 out:0 type:I\nmalformed line\n").is_err());
+        // Regression: multi-byte UTF-8 lines must return Err instead of panicking on byte slice [..3].
+        assert!(parse_keyframes("# keyframe format v1\n😀\n0\n").is_err());
+        assert!(parse_keyframes("# keyframe format v1\néé\n0\n").is_err());
+        // Unsorted + duplicate Aegisub v1 still sorts and deduplicates identically.
+        let (kfs, fmt) =
+            parse_keyframes("# keyframe format v1\r\nfps 23.976\r\n48\r\n0\r\n48\r\n24\r\n")
+                .expect("unsorted crlf");
+        assert_eq!(fmt, KeyframeFormat::AegisubV1);
+        assert_eq!(kfs, vec![0, 24, 48]);
     }
 }
