@@ -63,6 +63,7 @@ struct ChromeGalleyCache {
     epoch: GalleyEpoch,
     generation: u64,
     locale: Option<Locale>,
+    font_sizes: (u32, u32, u32),
     sidebar: Option<[Arc<Galley>; 7]>,
     general_heading: Option<Arc<Galley>>,
     undo_label: Option<Arc<Galley>>,
@@ -85,13 +86,22 @@ impl ChromeGalleyCache {
     fn sync(&mut self, ui: &Ui, catalog: &Catalog) {
         let epoch_gen = self.epoch.sync(ui.ctx());
         let loc = catalog.locale();
-        if self.generation == epoch_gen && self.locale == Some(loc) && self.sidebar.is_some() {
-            return;
-        }
         let style = ui.style();
         let body_font = TextStyle::Body.resolve(style);
         let button_font = TextStyle::Button.resolve(style);
         let heading_font = TextStyle::Heading.resolve(style);
+        let sizes = (
+            body_font.size.to_bits(),
+            button_font.size.to_bits(),
+            heading_font.size.to_bits(),
+        );
+        if self.generation == epoch_gen
+            && self.locale == Some(loc)
+            && self.font_sizes == sizes
+            && self.sidebar.is_some()
+        {
+            return;
+        }
 
         ui.ctx().fonts_mut(|f| {
             let mut layout = |text: &str, font: &egui::FontId| {
@@ -121,6 +131,7 @@ impl ChromeGalleyCache {
         });
         self.generation = epoch_gen;
         self.locale = Some(loc);
+        self.font_sizes = sizes;
     }
 }
 
@@ -617,5 +628,72 @@ mod tests {
             assert_eq!(ui_theme::galley_check::count_stale(&ctx, &out.shapes), 0);
             out.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn chrome_galley_cache_rebuilds_when_font_size_changes() {
+        let mut state = PreferencesDialogState::default();
+        let mut settings = AppSettings::default();
+        let mut theme_ctl = ThemeController::new(ThemeSpec::Dark, FontConfig::default());
+        let mut commands = CommandRegistry::new_default();
+        let cat = Catalog::for_locale(Locale::En);
+        let ctx = egui::Context::default();
+        ctx.set_fonts(ui_theme::build_font_definitions(&FontConfig::default()));
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(720.0, 520.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut out1 = ctx.run_ui(raw.clone(), |ui| {
+            let _ = show_preferences_dialog(
+                ui,
+                &mut state,
+                &mut settings,
+                &mut theme_ctl,
+                &mut commands,
+                &cat,
+            );
+        });
+        out1.textures_delta.clear();
+        let h1 = state
+            .chrome_cache
+            .undo_label
+            .as_ref()
+            .expect("cached undo label")
+            .size()
+            .y;
+
+        let bigger = FontConfig {
+            ui_size: 20.0,
+            ..FontConfig::default()
+        };
+        theme_ctl.set_fonts(bigger);
+        theme_ctl.apply_style(&ctx);
+
+        let mut out2 = ctx.run_ui(raw, |ui| {
+            let _ = show_preferences_dialog(
+                ui,
+                &mut state,
+                &mut settings,
+                &mut theme_ctl,
+                &mut commands,
+                &cat,
+            );
+        });
+        out2.textures_delta.clear();
+        let h2 = state
+            .chrome_cache
+            .undo_label
+            .as_ref()
+            .expect("rebuilt undo label")
+            .size()
+            .y;
+        assert!(
+            h2 > h1,
+            "expected larger galley height after font size bump: {h1} -> {h2}"
+        );
     }
 }

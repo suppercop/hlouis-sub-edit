@@ -3,7 +3,7 @@
 use ass_core::{AssEvent, AssTime, ScriptFile};
 use second_sub::{SecondSubController, SecondSubFormat, SecondSubMode};
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 use std::time::Instant;
 use syntax_highlight::{TokenKind, tokenize_into};
 use theme::ThemeSpec;
@@ -13,7 +13,9 @@ use ui_editbox::{
 
 struct CountingAlloc;
 
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static THREAD_ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+}
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
@@ -21,7 +23,7 @@ static GLOBAL: CountingAlloc = CountingAlloc;
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        let _ = THREAD_ALLOC_COUNT.try_with(|c| c.set(c.get().wrapping_add(1)));
         unsafe { System.alloc(layout) }
     }
 
@@ -31,7 +33,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
 }
 
 fn allocs() -> usize {
-    ALLOC_COUNT.load(Ordering::Relaxed)
+    THREAD_ALLOC_COUNT.with(Cell::get)
 }
 
 fn hot_path_zero_alloc() {
@@ -110,34 +112,53 @@ fn second_sub_panel_steady_state_zero_alloc() {
     );
 }
 
-fn measure_min_ns(mut f: impl FnMut()) -> u128 {
-    f();
-    (0..5)
-        .map(|_| {
-            let t = Instant::now();
-            f();
-            t.elapsed().as_nanos().max(1)
-        })
-        .min()
-        .unwrap_or(1)
+/// Measures interleaved `(f1, f2)` over `rounds` after 2 warm-up rounds and returns `(min1, min2)`.
+/// Interleaving eliminates bias from CPU frequency ramp-up or transient background load.
+fn measure_interleaved_min_ns(
+    rounds: usize,
+    mut f1: impl FnMut(),
+    mut f2: impl FnMut(),
+) -> (u128, u128) {
+    for _ in 0..2 {
+        f1();
+        f2();
+    }
+    let mut min1 = u128::MAX;
+    let mut min2 = u128::MAX;
+    for _ in 0..rounds {
+        let t1 = Instant::now();
+        f1();
+        min1 = min1.min(t1.elapsed().as_nanos().max(1));
+
+        let t2 = Instant::now();
+        f2();
+        min2 = min2.min(t2.elapsed().as_nanos().max(1));
+    }
+    (min1, min2)
 }
 
 fn scaling_n_vs_2n() {
     let chunk = r"{\pos(100,200)\blur2\c&HFFFFFF&}Hello ";
-    let s1 = chunk.repeat(30);
-    let s2 = chunk.repeat(60);
-    let mut spans = Vec::with_capacity(1024);
+    let s1 = chunk.repeat(60);
+    let s2 = chunk.repeat(120);
+    let mut spans1 = Vec::with_capacity(2048);
+    let mut spans2 = Vec::with_capacity(2048);
 
-    let d1 = measure_min_ns(|| {
-        for _ in 0..500 {
-            tokenize_into(&s1, &mut spans);
-        }
-    });
-    let d2 = measure_min_ns(|| {
-        for _ in 0..500 {
-            tokenize_into(&s2, &mut spans);
-        }
-    });
+    let (d1, d2) = measure_interleaved_min_ns(
+        9,
+        || {
+            for _ in 0..1_000 {
+                tokenize_into(&s1, &mut spans1);
+                std::hint::black_box(spans1.len());
+            }
+        },
+        || {
+            for _ in 0..1_000 {
+                tokenize_into(&s2, &mut spans2);
+                std::hint::black_box(spans2.len());
+            }
+        },
+    );
 
     assert!(d2 <= d1 * 4, "expected O(n) scaling: n={d1}ns, 2n={d2}ns");
 }

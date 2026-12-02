@@ -37,11 +37,23 @@ pub fn rgba(c: Rgba8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a)
 }
 
+#[inline]
+fn sanitize_ppp(pixels_per_point: f32) -> f32 {
+    if pixels_per_point.is_finite() {
+        pixels_per_point.clamp(0.5, 16.0)
+    } else {
+        1.0
+    }
+}
+
 /// Snaps a logical coordinate to the nearest physical pixel center for crisp 1-px lines at any DPI.
 #[inline]
 #[must_use]
 pub fn snap_px(coord: f32, pixels_per_point: f32) -> f32 {
-    let ppp = pixels_per_point.max(0.5);
+    if !coord.is_finite() {
+        return 0.0;
+    }
+    let ppp = sanitize_ppp(pixels_per_point);
     (coord * ppp).round() / ppp
 }
 
@@ -49,7 +61,7 @@ pub fn snap_px(coord: f32, pixels_per_point: f32) -> f32 {
 #[inline]
 #[must_use]
 pub fn one_px_stroke(color: Rgba8, pixels_per_point: f32) -> Stroke {
-    let ppp = pixels_per_point.max(0.5);
+    let ppp = sanitize_ppp(pixels_per_point);
     Stroke::new(1.0 / ppp, rgba(color))
 }
 
@@ -604,6 +616,26 @@ mod tests {
         };
         assert!(ctrl.set_fonts(updated));
         assert_eq!(ctrl.revision(), rev0 + 1);
+    }
+
+    #[test]
+    fn snap_px_and_one_px_stroke_guard_nan_inf_and_zero_dpi() {
+        for bad_ppp in [0.0_f32, -2.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let s = snap_px(12.3, bad_ppp);
+            assert!(
+                s.is_finite(),
+                "snap_px returned non-finite for ppp={bad_ppp}"
+            );
+            let st = one_px_stroke(Rgba8::rgb(200, 180, 160), bad_ppp);
+            assert!(
+                st.width.is_finite() && st.width > 0.0,
+                "one_px_stroke width invalid for ppp={bad_ppp}: {}",
+                st.width
+            );
+        }
+        assert_eq!(snap_px(f32::NAN, 1.5), 0.0);
+        assert_eq!(snap_px(f32::INFINITY, 1.5), 0.0);
+        assert_eq!(snap_px(f32::NEG_INFINITY, 1.5), 0.0);
     }
 }
 

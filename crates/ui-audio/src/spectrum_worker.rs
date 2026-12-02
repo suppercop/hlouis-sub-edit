@@ -120,7 +120,12 @@ fn run(
     let mut renderer = RealtimeSpectrumRenderer::new(512);
     let mut pixels = Vec::new();
     let mut pcm = Vec::new();
-    while let Ok((revision, job)) = jobs.recv() {
+    while let Ok(mut current) = jobs.recv() {
+        // Coalesce any queued viewport updates so only the latest job is rendered.
+        while let Ok(newer) = jobs.try_recv() {
+            current = newer;
+        }
+        let (revision, job) = current;
         let _trace = perf_metrics::frame_trace::span("worker.spectrum_fft");
         let spec = job.spec;
         let Some(pixel_count) = spec.width_px.checked_mul(spec.height_px) else {
@@ -152,10 +157,12 @@ fn run(
                     pcm_start = sample;
                     (job.reader)(sample, count.max(8_192), &mut pcm);
                 }
-                let offset = sample - pcm_start;
-                let end = offset.saturating_add(count).min(pcm.len());
+                let offset = sample.saturating_sub(pcm_start);
                 out.clear();
-                out.extend_from_slice(&pcm[offset..end]);
+                if offset < pcm.len() {
+                    let end = offset.saturating_add(count).min(pcm.len());
+                    out.extend_from_slice(&pcm[offset..end]);
+                }
             },
             &mut pixels,
         );

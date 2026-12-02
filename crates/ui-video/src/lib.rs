@@ -24,7 +24,7 @@ use playback::{Clock, PlaybackController};
 use std::fmt::Write as _;
 use theme::{Palette, Rgba8};
 use ui_theme::icon_atlas::{IconAtlasBuilder, slot_uv};
-use ui_theme::{rgba, snap_px};
+use ui_theme::{one_px_stroke, rgba, snap_px};
 pub use video_geometry::AspectRatioMode;
 use video_geometry::{Rotation, VideoDisplayState};
 pub mod overlay;
@@ -299,8 +299,18 @@ impl VideoPanelState {
     #[inline]
     #[must_use]
     pub fn video_to_screen(video_rect: Rect, video_w: f32, video_h: f32, vx: f64, vy: f64) -> Pos2 {
-        let sx = video_rect.left() + (vx as f32 / video_w.max(1.0)) * video_rect.width();
-        let sy = video_rect.top() + (vy as f32 / video_h.max(1.0)) * video_rect.height();
+        let vw = if video_w.is_finite() {
+            video_w.max(1.0)
+        } else {
+            1.0
+        };
+        let vh = if video_h.is_finite() {
+            video_h.max(1.0)
+        } else {
+            1.0
+        };
+        let sx = video_rect.left() + (vx as f32 / vw) * video_rect.width();
+        let sy = video_rect.top() + (vy as f32 / vh) * video_rect.height();
         Pos2::new(sx, sy)
     }
 
@@ -313,10 +323,28 @@ impl VideoPanelState {
         video_h: f32,
         p: Pos2,
     ) -> visual_tools::Vec2 {
-        let vx =
-            f64::from((p.x - video_rect.left()) / video_rect.width().max(1.0)) * f64::from(video_w);
-        let vy =
-            f64::from((p.y - video_rect.top()) / video_rect.height().max(1.0)) * f64::from(video_h);
+        let vw = if video_w.is_finite() {
+            video_w.max(1.0)
+        } else {
+            1.0
+        };
+        let vh = if video_h.is_finite() {
+            video_h.max(1.0)
+        } else {
+            1.0
+        };
+        let rw = if video_rect.width().is_finite() {
+            video_rect.width().max(1.0)
+        } else {
+            1.0
+        };
+        let rh = if video_rect.height().is_finite() {
+            video_rect.height().max(1.0)
+        } else {
+            1.0
+        };
+        let vx = f64::from((p.x - video_rect.left()) / rw) * f64::from(vw);
+        let vy = f64::from((p.y - video_rect.top()) / rh) * f64::from(vh);
         visual_tools::Vec2::new(vx, vy)
     }
 }
@@ -865,8 +893,16 @@ pub fn show_video_panel(
         // Main true-colour video canvas filling the panel cleanly at aspect ratio.
         let (rect, resp) =
             ui.allocate_exact_size(Vec2::new(canvas_w, canvas_h), Sense::click_and_drag());
-        let vw = state.display.video_w.max(1.0) as f32;
-        let vh = state.display.video_h.max(1.0) as f32;
+        let vw = if state.display.video_w.is_finite() {
+            state.display.video_w.max(1.0) as f32
+        } else {
+            1.0
+        };
+        let vh = if state.display.video_h.is_finite() {
+            state.display.video_h.max(1.0) as f32
+        } else {
+            1.0
+        };
         let video_aspect = if state.display.aspect_mode != AspectRatioMode::Default
             || state.display.rotation != Rotation::Deg0
         {
@@ -987,8 +1023,7 @@ pub fn show_video_panel(
     // Draw keyframe tick marks across the seek track (external loaded keyframes take
     // precedence via `pb.keyframes()`, falling back to `supplier.keyframes()`).
     let max_f = total.saturating_sub(1).max(1);
-    let tick_col = rgba(palette.audio_keyframe);
-    let tick_stroke = Stroke::new(1.0 / ppp.max(0.5), tick_col);
+    let tick_stroke = one_px_stroke(palette.audio_keyframe, ppp);
     let pb_kfs = pb.keyframes();
     let kfs_slice: Option<&[u32]> = if pb_kfs.is_empty() {
         supplier.keyframes()
@@ -1148,8 +1183,8 @@ pub fn show_video_panel(
                 );
             }
 
-            let from_start = cur_ms - state.active_line_start_ms;
-            let to_end = cur_ms - state.active_line_end_ms;
+            let from_start = cur_ms.saturating_sub(state.active_line_start_ms);
+            let to_end = cur_ms.saturating_sub(state.active_line_end_ms);
             state.offset_buf.clear();
             let _ = write!(state.offset_buf, "{from_start:+}ms; {to_end:+}ms");
             state.last_readout_key = Some(rkey);
@@ -1298,7 +1333,10 @@ pub fn parse_video_seek_input(
     pb: &PlaybackController,
     total_frames: u32,
 ) -> Option<u32> {
-    let max_f = total_frames.saturating_sub(1);
+    if total_frames == 0 {
+        return None;
+    }
+    let max_f = total_frames - 1;
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return None;
@@ -1445,6 +1483,7 @@ mod tests {
             parse_video_seek_input("9999999999999999:00:00.000", 0, &pb, 240),
             None
         );
+        assert_eq!(parse_video_seek_input("10", 0, &pb, 0), None);
     }
 
     #[test]
@@ -1474,6 +1513,42 @@ mod tests {
                     assert!(
                         (back.x - 480.0).abs() < 1e-3 && (back.y - 270.0).abs() < 1e-3,
                         "roundtrip failed for {rot:?} fh={flip_h} fv={flip_v}: {back:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn affine_vclip_transform_matches_script_to_screen_all_orientations() {
+        let mut state = VideoPanelState::new(1920, 1080);
+        state.vclip_path.scale = 3;
+        let vr = Rect::from_min_size(Pos2::new(40.0, 20.0), Vec2::new(360.0, 640.0));
+        let sample_clip = V2::new(1920.0, 1080.0); // clip coords (scale 3 -> script 480, 270)
+        for rot in [
+            Rotation::Deg0,
+            Rotation::Deg90,
+            Rotation::Deg180,
+            Rotation::Deg270,
+        ] {
+            for flip_h in [false, true] {
+                for flip_v in [false, true] {
+                    state.display.rotation = rot;
+                    state.display.flip_h = flip_h;
+                    state.display.flip_v = flip_v;
+                    let script = state.vclip_path.clip_to_script(sample_clip);
+                    let expected = state.overlay.script_to_screen_transformed(
+                        &state.display,
+                        vr,
+                        script.x,
+                        script.y,
+                    );
+                    let affine = overlay::ClipToScreenAffine::from_state(&state, vr);
+                    let actual = affine.map(sample_clip);
+                    assert!(
+                        (actual.x - expected.x).abs() < 1e-3
+                            && (actual.y - expected.y).abs() < 1e-3,
+                        "affine mismatch for {rot:?} fh={flip_h} fv={flip_v}: actual={actual:?} expected={expected:?}"
                     );
                 }
             }
@@ -1816,5 +1891,75 @@ mod tests {
             "hotkey must not fire while text field is focused"
         );
         assert_eq!(state.active_tool, ActiveVisualTool::RotateZ);
+    }
+
+    #[test]
+    fn freehand_tool_switch_does_not_emit_stray_drag_end() {
+        let mut state = VideoPanelState::new(1280, 720);
+        state.active_tool = ActiveVisualTool::VectorClip;
+        state.vclip_mode = VectorClipMode::Freehand;
+        state.overlay.set_freehand_active_for_test();
+
+        state.set_active_tool(ActiveVisualTool::Cross);
+        assert!(!state.overlay.is_dragging());
+        assert!(
+            state.overlay.pending_events.is_empty(),
+            "freehand never emitted DragBegin, so cancelling must not emit stray DragEnd"
+        );
+    }
+
+    #[test]
+    fn zero_size_viewport_inf_ppp_and_extreme_timestamps_do_not_panic() {
+        let mut state = VideoPanelState::new(1280, 720);
+        state.active_line_start_ms = i64::MIN;
+        state.active_line_end_ms = i64::MAX;
+        state.active_tool = ActiveVisualTool::Perspective;
+        let pal = theme::palette(ThemeSpec::Dark);
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 360.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let painter =
+                    ui.painter_at(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 360.0)));
+                paint_visual_overlay(
+                    &painter,
+                    Rect::NOTHING,
+                    1280.0,
+                    720.0,
+                    &mut state,
+                    &pal,
+                    f32::INFINITY,
+                );
+                paint_visual_overlay(
+                    &painter,
+                    Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 360.0)),
+                    1280.0,
+                    720.0,
+                    &mut state,
+                    &pal,
+                    f32::INFINITY,
+                );
+            },
+        );
+        out.textures_delta.clear();
+
+        // Render full video panel with extreme timestamps (must not overflow on cur_ms - start_ms).
+        let sup = DummySupplier::new();
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+        let mut pb = PlaybackController::new(tc, 240, vec![0], PlaybackConfig::default());
+        let cat = Catalog::for_locale(Locale::En);
+        let mut out2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 360.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = show_video_panel(ui, &mut state, &sup, &mut pb, &ZeroClock, &pal, &cat);
+            },
+        );
+        out2.textures_delta.clear();
     }
 }

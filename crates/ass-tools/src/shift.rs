@@ -219,11 +219,18 @@ fn push_shifted_event(
         ShiftTarget::Start => end,
     };
 
-    // Ensure end never precedes start when shifting only one endpoint (matches Aegisub clamping).
+    // Ensure end never precedes start when shifting one endpoint or when frame-midpoint
+    // rounding on Both endpoints would invert a non-inverted (e.g. 0-duration) line.
     let (final_start, final_end) = match target {
         ShiftTarget::Start => (new_start, new_end.max(new_start)),
         ShiftTarget::End => (new_start.min(new_end), new_end),
-        ShiftTarget::Both => (new_start, new_end),
+        ShiftTarget::Both => {
+            if start <= end && new_end < new_start {
+                (new_start, new_start)
+            } else {
+                (new_start, new_end)
+            }
+        }
     };
 
     if final_start != start || final_end != end {
@@ -403,9 +410,7 @@ mod tests {
         .expect("empty script");
         assert_eq!(empty_cmd, EditCommand::ModifyEventTimes(Vec::new()));
 
-        // Unsorted frame table + midpoint ties (42 is midpoint of 40..44; 82 is midpoint of 80..84):
-        // START tie prefers later frame (44 -> +1 = 48? wait: table is [0,40,80,120,160],
-        // 42 is closer to 40, 82 is closer to 80). Test exact midpoint of [0, 40, 80]: 20 & 60.
+        // Exact midpoint of [0, 40, 80]: 20 & 60.
         let sorted_frames = [0u32, 40, 80, 120, 160];
         let mut mid_script = make_script(&[(20, 60)]);
         let cmd = shift_times(
@@ -427,6 +432,32 @@ mod tests {
         // End 60 is midpoint of 40..80 -> END picks frame 1 (40) -> +1 = frame 2 (80).
         assert_eq!(ev.start(), AssTime::from_cs(80));
         assert_eq!(ev.end(), AssTime::from_cs(80));
+
+        // 0-duration event at frame midpoint (20, 20) must NOT invert when shifted by frames.
+        let mut zero_dur = make_script(&[(20, 20)]);
+        let cmd_zero = shift_times(
+            &zero_dur,
+            ShiftOptions {
+                amount: ShiftAmount::Frames {
+                    frames: 1,
+                    frame_times_cs: &sorted_frames,
+                },
+                direction: ShiftDirection::Forward,
+                target: ShiftTarget::Both,
+                affect: ShiftAffect::All,
+            },
+        )
+        .expect("zero dur midpoint");
+        cmd_zero.apply(&mut zero_dur).expect("apply zero dur");
+        let zev = zero_dur.events().next().unwrap();
+        assert!(
+            zev.start() <= zev.end(),
+            "inverted: {:?}..{:?}",
+            zev.start(),
+            zev.end()
+        );
+        assert_eq!(zev.start(), AssTime::from_cs(80));
+        assert_eq!(zev.end(), AssTime::from_cs(80));
 
         // Unsorted table does not panic or underflow.
         let cmd_unsorted = shift_times(

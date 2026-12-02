@@ -1,0 +1,605 @@
+use super::*;
+use ass_core::{AssStyle, parse_ass};
+use karaskel::TextMetric;
+
+struct MonoExtents;
+impl TextExtents for MonoExtents {
+    fn extents(&self, _style: &AssStyle, text: &str) -> TextMetric {
+        #[allow(clippy::cast_precision_loss)]
+        let width = (text.chars().count() as f64) * 20.0;
+        TextMetric {
+            width,
+            height: 40.0,
+            descent: 8.0,
+            ext_lead: 0.0,
+        }
+    }
+}
+
+fn run_ass(ass: &str) -> (ScriptFile, RunReport) {
+    let mut script = parse_ass(ass).value;
+    let engine = KaraTemplater::new(EngineConfig::default());
+    let report = engine
+        .apply(&mut script, &MonoExtents)
+        .expect("kara-templater apply");
+    (script, report)
+}
+
+fn run_ass_both(ass: &str) -> (ScriptFile, RunReport) {
+    let mut fast_script = parse_ass(ass).value;
+    let mut plain_script = fast_script.clone();
+    let engine = KaraTemplater::new(EngineConfig::default());
+    let fast_res = engine.apply_impl::<true>(&mut fast_script, &MonoExtents);
+    let plain_res = engine.apply_impl::<false>(&mut plain_script, &MonoExtents);
+    match (fast_res, plain_res) {
+        (Ok(fr), Ok(pr)) => {
+            assert_eq!(fr.generated_fx_lines, pr.generated_fx_lines);
+            assert_eq!(fr.processed_karaoke_lines, pr.processed_karaoke_lines);
+            assert_eq!(fr.stripped_fx_lines, pr.stripped_fx_lines);
+            let fast_evs: Vec<_> = fast_script.events().collect();
+            let plain_evs: Vec<_> = plain_script.events().collect();
+            assert_eq!(
+                fast_evs, plain_evs,
+                "fast path diverged from plain Lua path"
+            );
+            (fast_script, fr)
+        }
+        (Err(fe), Err(pe)) => {
+            panic!("expected Ok but both failed: fast={fe}, plain={pe}");
+        }
+        (fast_r, plain_r) => {
+            panic!("fast vs plain mismatch: fast={fast_r:?}, plain={plain_r:?}");
+        }
+    }
+}
+
+fn fx_lines(script: &ScriptFile) -> Vec<&AssEvent> {
+    script
+        .events()
+        .filter(|e| e.kind() == EventKind::Dialogue && e.effect() == "fx")
+        .collect()
+}
+
+fn base_header() -> &'static str {
+    "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n\
+     [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+     Style: Default,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\
+     Style: Romaji,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,40,45,50,1\n\
+     Style: Romaji-furigana,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,1,2,10,10,10,1\n\n\
+     [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+}
+
+#[test]
+#[allow(clippy::similar_names, clippy::too_many_lines)]
+fn corpus_of_16_classic_karaoke_templates() {
+    // 1. Classic syl position + inline vars (verify no double `line.left` offset!)
+    let ass1 = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,{{\\an5\\pos($x,$y)\\t($sstart,$send,\\fscx120)}}\n\
+         Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{{\\k50}}ka{{\\k50}}ra\n",
+        base_header()
+    );
+    let (s1, r1) = run_ass_both(&ass1);
+    assert_eq!(r1.generated_fx_lines, 2);
+    assert!(fx_lines(&s1)[0].text().contains("\\pos(940,1050)"));
+    assert!(fx_lines(&s1)[0].text().contains("\\t(0,500,\\fscx120)}ka"));
+    assert!(fx_lines(&s1)[1].text().contains("\\pos(980,1050)"));
+    assert!(
+        fx_lines(&s1)[1]
+            .text()
+            .contains("\\t(500,1000,\\fscx120)}ra")
+    );
+
+    // 2. retime("syl", 0, 0) + fade
+    let ass2 = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,!retime(\"syl\",0,0)!{{\\fad(50,50)}}\n\
+         Dialogue: 0,0:00:02.00,0:00:04.00,Default,,0,0,0,karaoke,{{\\k60}}A{{\\k40}}B\n",
+        base_header()
+    );
+    let (s2, _) = run_ass_both(&ass2);
+    let f2 = fx_lines(&s2);
+    assert_eq!(f2[0].start().as_cs(), 200);
+    assert_eq!(f2[0].end().as_cs(), 260);
+    assert_eq!(f2[1].start().as_cs(), 260);
+    assert_eq!(f2[1].end().as_cs(), 300);
+
+    // 3. retime("preline", -300, 0) + retime("postline", 0, 300)
+    let ass3 = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template line,!retime(\"preline\",-300,0)!{{\\fad(300,0)}}\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template line,!retime(\"postline\",0,300)!{{\\fad(0,300)}}\n\
+         Dialogue: 0,0:00:05.00,0:00:08.00,Default,,0,0,0,karaoke,{{\\k100}}Hello\n",
+        base_header()
+    );
+    let (s3, r3) = run_ass_both(&ass3);
+    assert_eq!(r3.generated_fx_lines, 2);
+    assert_eq!(fx_lines(&s3)[0].start().as_cs(), 470);
+    assert_eq!(fx_lines(&s3)[0].end().as_cs(), 500);
+    assert_eq!(fx_lines(&s3)[1].start().as_cs(), 800);
+    assert_eq!(fx_lines(&s3)[1].end().as_cs(), 830);
+
+    // 4. char-by-char wave with $ci / $cn and advancing per-char $left
+    let ass4 = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template char,{{\\pos($left,$y)\\bord!$ci*2!}}\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}abc\n",
+        base_header()
+    );
+    let (s4, r4) = run_ass_both(&ass4);
+    assert_eq!(r4.generated_fx_lines, 3);
+    assert_eq!(fx_lines(&s4)[0].text(), "{\\pos(930,1050)\\bord2}a");
+    assert_eq!(fx_lines(&s4)[1].text(), "{\\pos(950,1050)\\bord4}b");
+    assert_eq!(fx_lines(&s4)[2].text(), "{\\pos(970,1050)\\bord6}c");
+
+    // 5. loop 4 particles with !j! and !maxj!
+    let ass5 = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl loop 4,{{\\blur!j!}}\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}hi\n",
+        base_header()
+    );
+    let (s5, r5) = run_ass_both(&ass5);
+    assert_eq!(r5.generated_fx_lines, 4);
+    assert_eq!(fx_lines(&s5)[3].text(), "{\\blur4}hi");
+
+    // 6. maxloop(3) dynamic loop count
+    let ass6 = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,!maxloop(3)!{{\\frz!j*10!}}\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}yo\n",
+        base_header()
+    );
+    let (_, r6) = run_ass_both(&ass6);
+    assert_eq!(r6.generated_fx_lines, 3);
+
+    // 7. code once helper function + expression call
+    let ass7 = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,function dbl(v) return v * 2 end\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,{{\\fs!dbl(24)!}}\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}ok\n",
+        base_header()
+    );
+    let (s7, _) = run_ass_both(&ass7);
+    assert_eq!(fx_lines(&s7)[0].text(), "{\\fs48}ok");
+
+    // 8. relayer + restyle
+    let ass8 = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,!relayer(5)!!restyle(\"Romaji\")!{{\\b1}}\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}x\n",
+        base_header()
+    );
+    let (s8, _) = run_ass_both(&ass8);
+    assert_eq!(fx_lines(&s8)[0].layer(), 5);
+    assert_eq!(fx_lines(&s8)[0].style(), "Romaji");
+
+    // 9. fxgroup conditional gating
+    let ass9 = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,fxgroup.off = false; fxgroup.on = true\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl fxgroup off,{{\\b1}}\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl fxgroup on,{{\\i1}}\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}z\n",
+        base_header()
+    );
+    let (s9, r9) = run_ass_both(&ass9);
+    assert_eq!(r9.generated_fx_lines, 1);
+    assert_eq!(fx_lines(&s9)[0].text(), "{\\i1}z");
+
+    // 10. noblank skips whitespace syllables
+    let ass10 = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl noblank,{{\\b1}}\n\
+         Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{{\\k30}}a{{\\k20}} {{\\k30}}b\n",
+        base_header()
+    );
+    let (_, r10) = run_ass_both(&ass10);
+    assert_eq!(r10.generated_fx_lines, 2);
+
+    // 11. notext for vector drawing particles
+    let ass11 = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl notext,{{\\p1}}m 0 0 l 10 0 10 10 0 10\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}hidden\n",
+        base_header()
+    );
+    let (s11, _) = run_ass_both(&ass11);
+    assert!(!fx_lines(&s11)[0].text().contains("hidden"));
+
+    // 12. mixin appends extra tags to template syl
+    let ass12 = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,{{\\an5}}\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,mixin syl,{{\\blur2}}\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}m\n",
+        base_header()
+    );
+    let (s12, _) = run_ass_both(&ass12);
+    assert_eq!(fx_lines(&s12)[0].text(), "{\\an5}{\\blur2}m");
+
+    // 13. template all matches any style
+    let ass13 = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template line all,{{\\fad(100,100)}}\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Romaji,,0,0,0,karaoke,{{\\k50}}r\n",
+        base_header()
+    );
+    let (_, r13) = run_ass_both(&ass13);
+    assert_eq!(r13.generated_fx_lines, 1);
+
+    // 14. keeptags preserves original line tags
+    let ass14 = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template line keeptags,{{\\an8}}\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\i1\\k50}}hi\n",
+        base_header()
+    );
+    let (s14, _) = run_ass_both(&ass14);
+    assert!(fx_lines(&s14)[0].text().contains("\\i1"));
+
+    // 15. retime("start2syl", 0, 0) + retime("syl2end", 0, 0)
+    let ass15 = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,!retime(\"start2syl\",0,0)!{{\\1c&HFFFFFF&}}\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,!retime(\"syl2end\",0,0)!{{\\1c&H00FFFF&}}\n\
+         Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{{\\k50}}a{{\\k50}}b\n",
+        base_header()
+    );
+    let (s15, r15) = run_ass_both(&ass15);
+    assert_eq!(r15.generated_fx_lines, 4);
+    assert_eq!(fx_lines(&s15)[3].end().as_cs(), 300);
+
+    // 16. Idempotent regeneration (strip old fx + restore karaoke + re-apply)
+    let mut s16 = s1;
+    let engine = KaraTemplater::new(EngineConfig::default());
+    let r16 = engine.apply(&mut s16, &MonoExtents).expect("regen");
+    assert_eq!(r16.stripped_fx_lines, 2);
+    assert_eq!(r16.generated_fx_lines, 2);
+    assert_eq!(fx_lines(&s16).len(), 2);
+}
+
+#[test]
+fn code_syl_runs_once_per_syllable_and_controls_fxgroup() {
+    let ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code syl,n = (n or 0) + 1; fxgroup.even = (syl.i % 2 == 0)\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,{{\\t(!n!,!n!,\\b1)}}\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl fxgroup even,{{\\i1}}\n\
+         Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{{\\k50}}a{{\\k50}}b\n",
+        base_header()
+    );
+    let (script, report) = run_ass_both(&ass);
+    let fxs = fx_lines(&script);
+    assert_eq!(report.generated_fx_lines, 3);
+    assert_eq!(fxs[0].text(), r"{\t(1,1,\b1)}a");
+    assert_eq!(fxs[1].text(), r"{\t(2,2,\b1)}b");
+    assert_eq!(fxs[2].text(), r"{\i1}b");
+}
+
+#[test]
+fn furi_preline_multi_retime_and_error_atomicity() {
+    let ass_furi = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Romaji,,0,0,0,template furi,{{\\pos($left,$y)}}\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Romaji,,0,0,0,karaoke,{{\\k50}}夢|<ゆめ\n",
+        base_header()
+    );
+    let (sf, _) = run_ass_both(&ass_furi);
+    let ff = fx_lines(&sf);
+    assert_eq!(ff.len(), 1);
+    assert_eq!(ff[0].style(), "Romaji-furigana");
+    // Romaji has MarginL=40, MarginR=45, MarginV=50 -> center = (40 + 1875)/2 = 957.5,
+    // left = 957.5 - 10 = 947.5, top = 1080 - 50 - 40 = 990, furi middle = 990 - 20 = 970.
+    assert_eq!(ff[0].text(), r"{\pos(947.5,970)}ゆめ");
+
+    let ass_pre = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template pre-line,{{\\fad(200,200)}}\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}ka{{\\k50}}ra\n",
+        base_header()
+    );
+    let (sp, _) = run_ass_both(&ass_pre);
+    assert_eq!(fx_lines(&sp)[0].text(), r"{\fad(200,200)}{\k50}ka{\k50}ra");
+
+    let ass_multi = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl multi,!retime(\"syl\",0,0)!{{\\b1}}\n\
+         Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{{\\k50}}星{{\\k40}}#\n",
+        base_header()
+    );
+    let (sm, rm) = run_ass_both(&ass_multi);
+    assert_eq!(rm.generated_fx_lines, 2);
+    let fm = fx_lines(&sm);
+    assert_eq!((fm[0].start().as_cs(), fm[0].end().as_cs()), (100, 150));
+    assert_eq!((fm[1].start().as_cs(), fm[1].end().as_cs()), (150, 190));
+
+    let ass_rt = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template line,!retime(\"syl\",0,0)!$sstart,$send,\n\
+         Dialogue: 0,0:00:05.00,0:00:07.00,Default,,0,0,0,karaoke,{{\\k200}}hi\n",
+        base_header()
+    );
+    let (sr, _) = run_ass_both(&ass_rt);
+    let fr = fx_lines(&sr);
+    assert_eq!((fr[0].start().as_cs(), fr[0].end().as_cs()), (500, 700));
+    assert_eq!(fr[0].text(), "0,2000,hi");
+
+    let ass_err = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,error(\"boom\")\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,fx,existing_fx\n",
+        base_header()
+    );
+    let mut s_err = parse_ass(&ass_err).value;
+    assert!(
+        KaraTemplater::new(EngineConfig::default())
+            .apply(&mut s_err, &MonoExtents)
+            .is_err()
+    );
+    assert_eq!(fx_lines(&s_err).len(), 1);
+    assert_eq!(fx_lines(&s_err)[0].text(), "existing_fx");
+}
+
+#[test]
+fn sandbox_blocks_io_os_loadlib_require_and_infinite_loops() {
+    let ass_io = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,io.open(\"secret\")\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let mut s = parse_ass(&ass_io).value;
+    let err = KaraTemplater::new(EngineConfig::default())
+        .apply(&mut s, &MonoExtents)
+        .expect_err("io must be blocked");
+    assert!(matches!(err, KaraError::LuaError { line_index: 0, .. }));
+
+    let ass_req = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,assert(require == nil and load == nil and loadstring == nil and collectgarbage == nil)\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    run_ass(&ass_req);
+
+    let ass_loop = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,while true do end\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let mut s2 = parse_ass(&ass_loop).value;
+    let cfg = EngineConfig {
+        max_instructions: 50_000,
+        ..EngineConfig::default()
+    };
+    let err2 = KaraTemplater::new(cfg)
+        .apply(&mut s2, &MonoExtents)
+        .expect_err("infinite loop must time out");
+    assert!(matches!(err2, KaraError::LuaError { line_index: 0, .. }));
+}
+
+#[test]
+fn bit_library_compat_works_under_lua51_and_luajit() {
+    let ass = format!(
+        "{}{}",
+        base_header(),
+        r"Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,{\1c&H!bit.tohex(bit.bor(bit.lshift(0x12,8),0x34), -4)!&\2c&H!bit.tohex(bit.band(0xFF0000AB, 0xFF), -2)!&\r!bit.rol(1,4)!,!bit.ror(16,4)!,!bit.tohex(bit.bswap(0x12345678),-8)!}
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\k50}bit
+"
+    );
+    let (script, report) = run_ass_both(&ass);
+    assert_eq!(report.generated_fx_lines, 1);
+    assert_eq!(
+        fx_lines(&script)[0].text(),
+        r"{\1c&H1234&\2c&HAB&\r16,1,78563412}bit"
+    );
+}
+
+#[test]
+fn parity_fixes_fxgroup_default_retime_delta_maxloop0_distinct_tables_and_vars() {
+    let ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code,g_ran = (g_ran or 0) + 1\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template line,L:$li/$ln/$actor/$lstyle/$xres/$yres\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template pre-line,P:\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl fxgroup unset_grp repeat 2,!retime(\"delta\",100,200)!$start,$end,$lstart,$lend,!\"hello!\"!,$J,\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,!maxloop(0)!SKIP\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code syl,line.start_time = 99999; assert(orgline.start_time ~= 99999); syl.i = 99; assert(basesyl.i ~= 99)\n\
+         Dialogue: 0,0:00:01.00,0:00:03.00,Default,Lead,5,6,7,karaoke,{{\\k50}}yo\n",
+        base_header()
+    );
+    let (script, report) = run_ass_both(&ass);
+    let fxs = fx_lines(&script);
+    assert_eq!(report.generated_fx_lines, 4);
+    assert!(fxs[0].text().starts_with("P:"));
+    assert!(fxs[1].text().starts_with("L:1/1/Lead/Default/1920/1080"));
+    assert_eq!(fxs[1].name(), "Lead");
+    assert_eq!(
+        (fxs[1].margin_l(), fxs[1].margin_r(), fxs[1].margin_v()),
+        (5, 6, 7)
+    );
+    assert_eq!(fxs[2].text(), "1100,3200,1000,3000,hello!,1,yo");
+    assert_eq!(fxs[3].text(), "1100,3200,1000,3000,hello!,2,yo");
+}
+
+#[test]
+fn syl_relative_times_full_float_precision_and_expr_var_expansion() {
+    let ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,$start,$end,$dur,$mid,!1/4!,!\"$si\"!\n\
+         Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{{\\k50}}a{{\\k30}}b\n",
+        base_header()
+    );
+    let (script, _) = run_ass_both(&ass);
+    let fxs = fx_lines(&script);
+    assert_eq!(fxs[0].text(), "0,500,500,250,0.25,1a");
+    assert_eq!(fxs[1].text(), "500,800,300,650,0.25,2b");
+}
+
+#[test]
+fn ensure_main_subtitle_target_rejects_second_subtitle() {
+    assert!(ensure_main_subtitle_target(false).is_ok());
+    let err =
+        ensure_main_subtitle_target(true).expect_err("second subtitle target must be rejected");
+    assert!(matches!(err, KaraError::DisabledForSecondSubtitle));
+    assert_eq!(
+        err.to_string(),
+        "Karaoke Templater Apply is only available on the main subtitle and is disabled for the second subtitle"
+    );
+
+    let ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,{{\\b1}}\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let mut script = parse_ass(&ass).value;
+    let engine = KaraTemplater::new(EngineConfig::default());
+    let checked_err = engine
+        .apply_checked(&mut script, true, &MonoExtents)
+        .expect_err("apply_checked must reject second subtitle");
+    assert!(matches!(checked_err, KaraError::DisabledForSecondSubtitle));
+    assert_eq!(fx_lines(&script), [] as [&AssEvent; 0]);
+    assert!(
+        engine
+            .apply_checked(&mut script, false, &MonoExtents)
+            .is_ok()
+    );
+}
+
+#[test]
+fn keeptags_unclosed_brace_does_not_hang() {
+    let ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl keeptags,{{\\an5}}\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50\\i1}}hi {{unclosed\n",
+        base_header()
+    );
+    let (script, report) = run_ass_both(&ass);
+    assert_eq!(report.generated_fx_lines, 1);
+    assert_eq!(fx_lines(&script)[0].text(), r"{\an5}{\i1}hi {unclosed");
+}
+
+#[test]
+fn loopctl_j_j_terminates_and_excessive_loop_count_returns_error() {
+    let ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl loop 5,!j == 2 and loopctl(j, j) or \"\"!J=!j!:\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let (script, report) = run_ass_both(&ass);
+    assert_eq!(report.generated_fx_lines, 2);
+    let fxs = fx_lines(&script);
+    assert_eq!(fxs[0].text(), "J=1:a");
+    assert_eq!(fxs[1].text(), "J=2:a");
+
+    let ass_big = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl loop 999999,{{\\b1}}\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let mut s_big = parse_ass(&ass_big).value;
+    let err = KaraTemplater::new(EngineConfig::default())
+        .apply(&mut s_big, &MonoExtents)
+        .expect_err("loop 999999 must be rejected");
+    assert!(matches!(err, KaraError::LuaError { line_index: 0, .. }));
+    assert!(err.to_string().contains("exceeds limit"));
+}
+
+#[test]
+fn fast_retime_updates_lua_line_table_for_subsequent_expressions() {
+    let ass = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,!retime(\"syl\",0,0)!!line.start_time!,!line.end_time!,!line.duration!:\n\
+         Dialogue: 0,0:00:02.00,0:00:05.00,Default,,0,0,0,karaoke,{{\\k60}}A{{\\k40}}B\n",
+        base_header()
+    );
+    let (script, report) = run_ass_both(&ass);
+    assert_eq!(report.generated_fx_lines, 2);
+    let fxs = fx_lines(&script);
+    assert_eq!(fxs[0].text(), "2000,2600,600:A");
+    assert_eq!(fxs[1].text(), "2600,3000,400:B");
+}
+
+#[test]
+fn w5_fast_path_equivalence_globals_shadowing_syntax_and_edge_cases() {
+    // 1. `code char` populates `syl` even when templates have no `!expr!`.
+    let ass_code_char = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code char,fxgroup.show = (syl.text ~= \"b\")\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl fxgroup show,{{\\b1}}\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}ab{{\\k50}}c\n",
+        base_header()
+    );
+    let (scc, _) = run_ass_both(&ass_code_char);
+    assert_eq!(fx_lines(&scc).len(), 1);
+    assert_eq!(fx_lines(&scc)[0].text(), "{\\b1}c");
+
+    // 2. Dynamic reassignment of `retime` via `_G` and `tenv` disables FastRetime.
+    let ass_retime_override = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,local orig = tenv[\"re\" .. \"time\"]; _G[\"re\" .. \"time\"] = function(m, a, b) return orig(m, (a or 0) + 100, (b or 0) + 200) end\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,!retime(\"syl\",0,0)!{{\\b1}}\n\
+         Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let (sro, _) = run_ass_both(&ass_retime_override);
+    assert_eq!(fx_lines(&sro)[0].start().as_cs(), 110);
+    assert_eq!(fx_lines(&sro)[0].end().as_cs(), 170);
+
+    // 3. Aliased `L = line` sees `FastRetime` update AND second template does NOT see stale `line`.
+    let ass_alias = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,L = line\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,!retime(\"syl\",0,0)!!L.start_time!:\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,!L.start_time!:\n\
+         Dialogue: 0,0:00:02.00,0:00:05.00,Default,,0,0,0,karaoke,{{\\k50}}a{{\\k50}}b\n",
+        base_header()
+    );
+    let (sal, _) = run_ass_both(&ass_alias);
+    let fal = fx_lines(&sal);
+    assert_eq!(fal[0].text(), "2000:a");
+    assert_eq!(fal[1].text(), "2000:a");
+    assert_eq!(fal[2].text(), "2500:b");
+    assert_eq!(fal[3].text(), "2000:b");
+
+    // 4. `maxloop(0)` followed by another template must reset Lua `maxj` back to 1.
+    let ass_maxloop_reset = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,!maxloop(0)!SKIP\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,!maxj!:$maxj:\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}x\n",
+        base_header()
+    );
+    let (smr, _) = run_ass_both(&ass_maxloop_reset);
+    assert_eq!(fx_lines(&smr).len(), 1);
+    assert_eq!(fx_lines(&smr)[0].text(), "1:1:x");
+
+    // 5. `loop 0` / `repeat 0` emits 0 lines; `nobase` keeps source Dialogue; `$margin_l` uses
+    //    line's own style (Romaji MarginL=40, not Default MarginL=10).
+    let ass_misc = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Romaji,,0,0,0,template syl nobase loop 0,NEVER\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Romaji,,0,0,0,template syl nobase,$margin_l,$margin_r,$margin_v:\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Romaji,,0,0,0,karaoke,{{\\k50}}Tiếng\n",
+        base_header()
+    );
+    let (smisc, _) = run_ass_both(&ass_misc);
+    assert_eq!(fx_lines(&smisc).len(), 1);
+    assert_eq!(fx_lines(&smisc)[0].text(), "40,45,50:Tiếng");
+    assert!(
+        smisc
+            .events()
+            .any(|e| e.kind() == EventKind::Dialogue && e.effect() == "karaoke")
+    );
+
+    // 6. `code` lines respect `fxgroup` gating.
+    let ass_code_fxgroup = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,fxgroup.skip = false; cnt = 0\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code syl fxgroup skip,cnt = cnt + 1\n\
+         Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,!cnt!:\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let (scfg, _) = run_ass_both(&ass_code_fxgroup);
+    assert_eq!(fx_lines(&scfg)[0].text(), "0:a");
+
+    // 7. Lua 5.1 syntax errors (`!+5!`, `!1--2!`, `!retime("syl",100,)!`, `!$start!`) MUST
+    //    return Err on BOTH fast path and plain path (never silently folded!).
+    for bad_expr in ["!+5!", "!1--2!", "!retime(\"syl\",100,)!", "!$start!"] {
+        let ass_bad = format!(
+            "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,{bad_expr}\n\
+             Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+            base_header()
+        );
+        let engine = KaraTemplater::new(EngineConfig::default());
+        let mut sf = parse_ass(&ass_bad).value;
+        let mut sp = sf.clone();
+        assert!(
+            engine.apply_impl::<true>(&mut sf, &MonoExtents).is_err(),
+            "fast path must reject invalid Lua 5.1 expr {bad_expr}"
+        );
+        assert!(
+            engine.apply_impl::<false>(&mut sp, &MonoExtents).is_err(),
+            "plain path must reject invalid Lua 5.1 expr {bad_expr}"
+        );
+    }
+
+    // 8. Negative/huge times and empty script must never panic and must match plain path.
+    let ass_times = format!(
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,!retime(\"abs\",-500,1e19)!ok\n\
+         Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
+        base_header()
+    );
+    let _ = run_ass_both(&ass_times);
+    let _ = run_ass_both(base_header());
+}

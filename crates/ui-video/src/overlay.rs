@@ -20,6 +20,70 @@ const fn has_view_transform(display: &VideoDisplayState) -> bool {
     !matches!(display.rotation, Rotation::Deg0) || display.flip_h || display.flip_v
 }
 
+/// Precomputed 2D affine map from vector-clip coordinates directly to screen coordinates.
+#[derive(Clone, Copy)]
+pub(crate) struct ClipToScreenAffine {
+    ox: f32,
+    oy: f32,
+    m00: f32,
+    m01: f32,
+    m10: f32,
+    m11: f32,
+}
+
+impl ClipToScreenAffine {
+    #[inline]
+    pub(crate) fn from_state(state: &VideoPanelState, video_rect: Rect) -> Self {
+        let inv_clip_scale = 1.0 / state.vclip_path.coord_scale().max(1e-9);
+        let rx = if state.overlay.play_res_x.is_finite() && state.overlay.play_res_x > 0.0 {
+            state.overlay.play_res_x
+        } else {
+            1.0
+        };
+        let ry = if state.overlay.play_res_y.is_finite() && state.overlay.play_res_y > 0.0 {
+            state.overlay.play_res_y
+        } else {
+            1.0
+        };
+        if !has_view_transform(&state.display) {
+            let sx = (inv_clip_scale / rx) as f32 * video_rect.width();
+            let sy = (inv_clip_scale / ry) as f32 * video_rect.height();
+            return Self {
+                ox: video_rect.left(),
+                oy: video_rect.top(),
+                m00: sx,
+                m01: 0.0,
+                m10: 0.0,
+                m11: sy,
+            };
+        }
+        let aligned = display_aligned_to_rect(&state.display, video_rect);
+        let p0 = aligned.video_to_screen(V2::new(0.0, 0.0));
+        let px = aligned.video_to_screen(V2::new(aligned.video_w, 0.0));
+        let py = aligned.video_to_screen(V2::new(0.0, aligned.video_h));
+        let sx = inv_clip_scale / rx;
+        let sy = inv_clip_scale / ry;
+        Self {
+            ox: p0.x as f32,
+            oy: p0.y as f32,
+            m00: ((px.x - p0.x) * sx) as f32,
+            m01: ((py.x - p0.x) * sy) as f32,
+            m10: ((px.y - p0.y) * sx) as f32,
+            m11: ((py.y - p0.y) * sy) as f32,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn map(self, pos: V2) -> Pos2 {
+        let x = pos.x as f32;
+        let y = pos.y as f32;
+        Pos2::new(
+            self.ox + x * self.m00 + y * self.m01,
+            self.oy + x * self.m10 + y * self.m11,
+        )
+    }
+}
+
 /// Builds a [`VideoDisplayState`] whose rendered `video_rect` matches `video_rect` exactly so
 /// [`VideoDisplayState::video_to_screen`] and [`VideoDisplayState::screen_to_video`] map
 /// video coordinates into `video_rect` with full rotation and horizontal/vertical flip support.
@@ -177,8 +241,16 @@ impl VisualOverlayState {
     /// Creates an overlay state initialized for `play_res_x x play_res_y`.
     #[must_use]
     pub fn new(play_res_x: f64, play_res_y: f64) -> Self {
-        let rx = play_res_x.max(1.0);
-        let ry = play_res_y.max(1.0);
+        let rx = if play_res_x.is_finite() && play_res_x > 0.0 {
+            play_res_x.max(1.0)
+        } else {
+            1.0
+        };
+        let ry = if play_res_y.is_finite() && play_res_y > 0.0 {
+            play_res_y.max(1.0)
+        } else {
+            1.0
+        };
         Self {
             play_res_x: rx,
             play_res_y: ry,
@@ -229,15 +301,19 @@ impl VisualOverlayState {
     }
 
     /// Cancels/finalizes an active drag gesture when switching tools mid-drag, emitting
-    /// [`VisualOverlayEvent::DragEnd`] for `prev_tool`.
+    /// [`VisualOverlayEvent::DragEnd`] for `prev_tool` (skipped for freehand strokes which
+    /// commit discretely and never emit `DragBegin`).
     pub(crate) fn end_active_drag(&mut self, prev_tool: ActiveVisualTool) {
+        let was_freehand = !self.freehand_scratch.is_empty();
         self.drag_active = false;
         self.drag_origin_mode = false;
         self.drag_rect_handle = OverlayRectHandle::None;
         self.drag_persp_corner = None;
         self.freehand_scratch.clear();
-        self.pending_events
-            .push(VisualOverlayEvent::DragEnd { tool: prev_tool });
+        if !was_freehand {
+            self.pending_events
+                .push(VisualOverlayEvent::DragEnd { tool: prev_tool });
+        }
     }
 
     #[cfg(test)]
@@ -245,12 +321,28 @@ impl VisualOverlayState {
         self.drag_active = active;
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_freehand_active_for_test(&mut self) {
+        self.drag_active = true;
+        self.freehand_scratch.push(V2::new(10.0, 10.0));
+    }
+
     /// Maps script `(sx, sy)` into screen coordinates inside `video_rect` (0 allocations).
     #[inline]
     #[must_use]
     pub fn script_to_screen(&self, video_rect: Rect, sx: f64, sy: f64) -> Pos2 {
-        let px = video_rect.left() + (sx / self.play_res_x.max(1.0)) as f32 * video_rect.width();
-        let py = video_rect.top() + (sy / self.play_res_y.max(1.0)) as f32 * video_rect.height();
+        let rx = if self.play_res_x.is_finite() && self.play_res_x > 0.0 {
+            self.play_res_x.max(1.0)
+        } else {
+            1.0
+        };
+        let ry = if self.play_res_y.is_finite() && self.play_res_y > 0.0 {
+            self.play_res_y.max(1.0)
+        } else {
+            1.0
+        };
+        let px = video_rect.left() + (sx / rx) as f32 * video_rect.width();
+        let py = video_rect.top() + (sy / ry) as f32 * video_rect.height();
         Pos2::new(px, py)
     }
 
@@ -258,10 +350,18 @@ impl VisualOverlayState {
     #[inline]
     #[must_use]
     pub fn screen_to_script(&self, video_rect: Rect, pos: Pos2) -> V2 {
-        let sx = f64::from((pos.x - video_rect.left()) / video_rect.width().max(1.0))
-            * self.play_res_x.max(1.0);
-        let sy = f64::from((pos.y - video_rect.top()) / video_rect.height().max(1.0))
-            * self.play_res_y.max(1.0);
+        let rx = if self.play_res_x.is_finite() && self.play_res_x > 0.0 {
+            self.play_res_x.max(1.0)
+        } else {
+            1.0
+        };
+        let ry = if self.play_res_y.is_finite() && self.play_res_y > 0.0 {
+            self.play_res_y.max(1.0)
+        } else {
+            1.0
+        };
+        let sx = f64::from((pos.x - video_rect.left()) / video_rect.width().max(1.0)) * rx;
+        let sy = f64::from((pos.y - video_rect.top()) / video_rect.height().max(1.0)) * ry;
         V2::new(sx, sy)
     }
 
@@ -940,31 +1040,13 @@ fn hit_test_vclip_screen(
 ) -> Option<usize> {
     let mut best_d2 = 14.0_f32 * 14.0_f32;
     let mut best_idx = None;
-    let inv_clip_scale = 1.0 / state.vclip_path.coord_scale();
-    let rx = state.overlay.play_res_x.max(1.0);
-    let ry = state.overlay.play_res_y.max(1.0);
-    let transformed = has_view_transform(&state.display);
-    let aligned = transformed.then(|| display_aligned_to_rect(&state.display, video_rect));
-    let scale_x = (inv_clip_scale / rx) as f32 * video_rect.width();
-    let scale_y = (inv_clip_scale / ry) as f32 * video_rect.height();
-    let ox = video_rect.left();
-    let oy = video_rect.top();
+    let affine = ClipToScreenAffine::from_state(state, video_rect);
 
     for (i, v) in state.vclip_path.vertices.iter().enumerate() {
         if v.kind == VectorVertexKind::SplineClose {
             continue;
         }
-        let sp = if let Some(ref d) = aligned {
-            let script = state.vclip_path.clip_to_script(v.pos);
-            let vp = V2::new((script.x / rx) * d.video_w, (script.y / ry) * d.video_h);
-            let mapped = d.video_to_screen(vp);
-            Pos2::new(mapped.x as f32, mapped.y as f32)
-        } else {
-            Pos2::new(
-                ox + (v.pos.x as f32) * scale_x,
-                oy + (v.pos.y as f32) * scale_y,
-            )
-        };
+        let sp = affine.map(v.pos);
         let d2 = sp.distance_sq(screen_pos);
         if d2 <= best_d2 {
             best_d2 = d2;
@@ -1430,26 +1512,7 @@ fn paint_vector_clip_overlay(
     if !verts.is_empty() {
         let ctrl_col = rgba(palette.warning);
         let tangent_stroke = Stroke::new(1.0 * inv_ppp, with_alpha(ctrl_col, 140));
-        let inv_clip_scale = 1.0 / state.vclip_path.coord_scale();
-        let rx = state.overlay.play_res_x.max(1.0);
-        let ry = state.overlay.play_res_y.max(1.0);
-        let transformed = has_view_transform(&state.display);
-        let aligned = transformed.then(|| display_aligned_to_rect(&state.display, video_rect));
-        let scale_x = (inv_clip_scale / rx) as f32 * video_rect.width();
-        let scale_y = (inv_clip_scale / ry) as f32 * video_rect.height();
-        let ox = video_rect.left();
-        let oy = video_rect.top();
-
-        let map_pt = |pos: V2| -> Pos2 {
-            if let Some(ref d) = aligned {
-                let script = state.vclip_path.clip_to_script(pos);
-                let vp = V2::new((script.x / rx) * d.video_w, (script.y / ry) * d.video_h);
-                let mapped = d.video_to_screen(vp);
-                Pos2::new(mapped.x as f32, mapped.y as f32)
-            } else {
-                Pos2::new(ox + (pos.x as f32) * scale_x, oy + (pos.y as f32) * scale_y)
-            }
-        };
+        let affine = ClipToScreenAffine::from_state(state, video_rect);
 
         let mut handles_mesh = Mesh::default();
         handles_mesh.vertices.reserve(verts.len() * 4);
@@ -1464,7 +1527,7 @@ fn paint_vector_clip_overlay(
             if v.kind == VectorVertexKind::SplineClose {
                 continue;
             }
-            let sp = map_pt(v.pos);
+            let sp = affine.map(v.pos);
             let col = match v.kind {
                 VectorVertexKind::BezierCtrl1 | VectorVertexKind::BezierCtrl2 => ctrl_col,
                 _ => handle_col,
@@ -1551,7 +1614,15 @@ pub(crate) fn paint_visual_overlay_impl(
     palette: &Palette,
     pixels_per_point: f32,
 ) {
-    let inv_ppp = 1.0 / pixels_per_point.max(0.5);
+    if !video_rect.is_finite() || video_rect.width() <= 0.0 || video_rect.height() <= 0.0 {
+        return;
+    }
+    let ppp = if pixels_per_point.is_finite() {
+        pixels_per_point.clamp(0.5, 16.0)
+    } else {
+        1.0
+    };
+    let inv_ppp = 1.0 / ppp;
     let outline_stroke = Stroke::new(1.5 * inv_ppp, rgba(palette.overlay_clip_outline));
     let handle_col = rgba(palette.overlay_handle);
     let cross_stroke = Stroke::new(1.0 * inv_ppp, rgba(palette.overlay_cross));
@@ -1570,8 +1641,8 @@ pub(crate) fn paint_visual_overlay_impl(
                         .overlay
                         .script_to_screen_transformed(&state.display, video_rect, sx, sy);
                 if video_rect.contains(center) {
-                    let cx = snap_px(center.x, pixels_per_point);
-                    let cy = snap_px(center.y, pixels_per_point);
+                    let cx = snap_px(center.x, ppp);
+                    let cy = snap_px(center.y, ppp);
                     painter.line_segment(
                         [
                             Pos2::new(video_rect.left(), cy),
@@ -1740,7 +1811,7 @@ pub(crate) fn paint_visual_overlay_impl(
                     .script_to_screen_transformed(&state.display, video_rect, q[0], q[1])
             });
             // Draw 4x4 interior grid inside the quad.
-            let grid_stroke = Stroke::new(1.0, with_alpha(rgba(palette.focus_ring), 110));
+            let grid_stroke = Stroke::new(1.0 * inv_ppp, with_alpha(rgba(palette.focus_ring), 110));
             let lerp2 =
                 |a: Pos2, b: Pos2, t: f32| Pos2::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
             for step in 1..4 {
