@@ -532,35 +532,25 @@ fn tokenize_override_body(
         }
 
         // Starts with `\`: find end of this tag (next `\` or `{`, respecting balanced `(...)`).
+        // Most ASS tags are 3..12 bytes, so a direct byte loop avoids SWAR splat setup per tag.
         let tag_start = pos;
         let mut scan = pos + 1;
         let mut paren_depth = 0usize;
         while scan < len {
+            let c = body[scan];
             if paren_depth == 0 {
-                let Some(rel) = find_byte3(&body[scan..], b'\\', b'{', b'(') else {
-                    scan = len;
+                if c == b'\\' || c == b'{' {
                     break;
-                };
-                scan += rel;
-                if body[scan] == b'(' {
+                }
+                if c == b'(' {
                     paren_depth = 1;
-                    scan += 1;
-                } else {
-                    break;
                 }
-            } else {
-                let Some(rel) = find_byte2(&body[scan..], b'(', b')') else {
-                    scan = len;
-                    break;
-                };
-                scan += rel;
-                if body[scan] == b'(' {
-                    paren_depth += 1;
-                } else {
-                    paren_depth -= 1;
-                }
-                scan += 1;
+            } else if c == b'(' {
+                paren_depth += 1;
+            } else if c == b')' {
+                paren_depth -= 1;
             }
+            scan += 1;
         }
         let tag_end = scan;
         let raw_tag = &body[tag_start + 1..tag_end];
@@ -838,9 +828,13 @@ fn match_ass_tag(raw: &[u8]) -> Option<(usize, TokenKind, bool, bool)> {
 
 #[inline]
 fn is_vector_clip_arg(arg: &[u8]) -> bool {
-    // Vector clip contains drawing command letters like `m`, `l`, `b`, `s`, `n` inside `(...)`.
-    arg.iter()
-        .any(|&c| matches!(c, b'm' | b'M' | b'n' | b'N' | b'b' | b'B'))
+    // Vector clip contains drawing command letters (`m`, `n`, `l`, `b`, `s`) inside `(...)`.
+    arg.iter().any(|&c| {
+        matches!(
+            c,
+            b'm' | b'M' | b'n' | b'N' | b'l' | b'L' | b'b' | b'B' | b's' | b'S'
+        )
+    })
 }
 
 /// Grid override-tag display mode (mirrors Aegisub `Subtitle/Grid/Hide Overrides`).
@@ -932,57 +926,88 @@ pub fn format_grid_text_into(raw: &str, cfg: &GridDisplayConfig, out: &mut Strin
                 return;
             }
 
-            let mut pos = 0usize;
-            let mut emitted_chars = 0usize;
-            let mut truncated = false;
+            format_grid_text_truncated(raw, simplify, marker_str, max_chars, cfg.ellipsis, out);
+        }
+    }
+}
 
-            while pos < len {
-                if bytes[pos] == b'{'
-                    && let Some(rel_close) = find_byte(&bytes[pos + 1..], b'}')
-                {
-                    if simplify {
-                        if emitted_chars >= max_chars {
-                            truncated = true;
-                            break;
-                        }
-                        out.push_str(marker_str);
-                        emitted_chars += 1;
-                    }
-                    pos += rel_close + 2;
-                    continue;
-                }
+#[inline]
+fn format_grid_text_truncated(
+    raw: &str,
+    simplify: bool,
+    marker_str: &str,
+    max_chars: usize,
+    ellipsis: &str,
+    out: &mut String,
+) {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+    let mut emitted_chars = 0usize;
+    let mut truncated = false;
 
-                // Find next `{` (or end of string) and copy plain segment with char-limit check.
-                let seg_start = pos;
-                let next_brace = find_byte(&bytes[pos + 1..], b'{').map_or(len, |r| pos + 1 + r);
-                let seg = &raw[seg_start..next_brace];
-
-                // Fast path when remaining budget exceeds byte length (cannot truncate).
-                if seg.len() <= max_chars - emitted_chars && seg.is_ascii() {
-                    out.push_str(seg);
-                    emitted_chars += seg.len();
-                    pos = next_brace;
-                    continue;
-                }
-
-                for ch in seg.chars() {
-                    if emitted_chars >= max_chars {
-                        truncated = true;
-                        break;
-                    }
-                    out.push(ch);
-                    emitted_chars += 1;
-                }
-                if truncated {
+    while pos < len {
+        if bytes[pos] == b'{'
+            && let Some(rel_close) = find_byte(&bytes[pos + 1..], b'}')
+        {
+            if simplify {
+                if emitted_chars >= max_chars {
+                    truncated = true;
                     break;
                 }
-                pos = next_brace;
+                out.push_str(marker_str);
+                emitted_chars += 1;
             }
-
-            if truncated {
-                out.push_str(cfg.ellipsis);
-            }
+            pos += rel_close + 2;
+            continue;
         }
+
+        // Find next `{` (or end of string) and copy plain segment with char-limit check.
+        let seg_start = pos;
+        let next_brace = find_byte(&bytes[pos + 1..], b'{').map_or(len, |r| pos + 1 + r);
+        let seg = &raw[seg_start..next_brace];
+        let rem = max_chars - emitted_chars;
+
+        if rem == 0 {
+            truncated = true;
+            break;
+        }
+
+        // Single-slice copy for ASCII segments (both fitting and truncated).
+        if seg.is_ascii() {
+            if seg.len() <= rem {
+                out.push_str(seg);
+                emitted_chars += seg.len();
+                pos = next_brace;
+                continue;
+            }
+            out.push_str(&seg[..rem]);
+            truncated = true;
+            break;
+        }
+
+        // Multi-byte UTF-8 segment: copy prefix in a single slice without char-by-char push.
+        let mut count = 0usize;
+        let mut cut = None;
+        for (byte_idx, _) in seg.char_indices() {
+            if count == rem {
+                cut = Some(byte_idx);
+                break;
+            }
+            count += 1;
+        }
+        if let Some(byte_idx) = cut {
+            out.push_str(&seg[..byte_idx]);
+            truncated = true;
+            break;
+        }
+        out.push_str(seg);
+        emitted_chars += count;
+        pos = next_brace;
+    }
+
+    if truncated {
+        out.push_str(ellipsis);
     }
 }
 

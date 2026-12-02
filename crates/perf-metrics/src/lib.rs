@@ -20,6 +20,62 @@ const SUB_BUCKETS: usize = 1 << SUB_BUCKET_BITS;
 const OCTAVES: usize = 32;
 const TOTAL_BUCKETS: usize = SUB_BUCKETS * OCTAVES; // 512 buckets = 4 KiB fixed memory
 
+/// Two-digit ASCII decimal lookup table (`"00"`..`"99"`) for zero-UTF8-validation formatting.
+const DIGITS_2: &str = concat!(
+    "0001020304050607080910111213141516171819",
+    "2021222324252627282930313233343536373839",
+    "4041424344454647484950515253545556575859",
+    "6061626364656667686970717273747576777879",
+    "8081828384858687888990919293949596979899",
+);
+
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+fn push_u64(out: &mut String, mut n: u64) {
+    if n < 10 {
+        out.push(char::from(b'0' + (n as u8)));
+        return;
+    }
+    if n < 100 {
+        let idx = (n as usize) * 2;
+        out.push_str(&DIGITS_2[idx..idx + 2]);
+        return;
+    }
+    let mut pairs = [0usize; 10];
+    let mut len = 0usize;
+    while n >= 100 {
+        pairs[len] = ((n % 100) as usize) * 2;
+        n /= 100;
+        len += 1;
+    }
+    if n < 10 {
+        out.push(char::from(b'0' + (n as u8)));
+    } else {
+        let idx = (n as usize) * 2;
+        out.push_str(&DIGITS_2[idx..idx + 2]);
+    }
+    while len > 0 {
+        len -= 1;
+        let idx = pairs[len];
+        out.push_str(&DIGITS_2[idx..idx + 2]);
+    }
+}
+
+#[inline]
+fn push_f64_fixed_2(out: &mut String, v: f64) {
+    if !v.is_finite() || v < 0.0 || v >= 1e15 {
+        let _ = write!(out, "{v:.2}");
+        return;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let scaled = (v * 100.0 + 0.5) as u64;
+    push_u64(out, scaled / 100);
+    out.push('.');
+    #[allow(clippy::cast_possible_truncation)]
+    let frac_idx = ((scaled % 100) as usize) * 2;
+    out.push_str(&DIGITS_2[frac_idx..frac_idx + 2]);
+}
+
 /// Fixed-memory log-linear (HDR-style) latency histogram in microseconds (`0 .. ~3.4e10 µs`).
 ///
 /// Exact `1 µs` resolution for `0..31 µs` and `<= 6.25%` relative bucket width across 32 octaves.
@@ -158,6 +214,67 @@ impl HdrHistogram {
             }
             self.max_val
         }
+    }
+
+    /// Computes `(p50, p95, p99)` in a single backward scan over non-empty bucket bounds.
+    #[inline]
+    fn percentiles_50_95_99(&self) -> (u64, u64, u64) {
+        if self.count == 0 {
+            return (0, 0, 0);
+        }
+        let lo = Self::bucket_index(self.min_val);
+        let hi = Self::bucket_index(self.max_val);
+        if lo == hi {
+            let v = Self::bucket_value(lo).clamp(self.min_val, self.max_val);
+            return (v, v, v);
+        }
+        let cf = self.count as f64;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let t50 = (cf * 0.50).ceil().max(1.0) as u64;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let t95 = (cf * 0.95).ceil().max(1.0) as u64;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let t99 = (cf * 0.99).ceil().max(1.0) as u64;
+
+        let rem50 = self.count.saturating_sub(t50);
+        let rem95 = self.count.saturating_sub(t95);
+        let rem99 = self.count.saturating_sub(t99);
+
+        let mut p50 = self.min_val;
+        let mut p95 = self.max_val;
+        let mut p99 = self.max_val;
+        let mut got99 = t99 >= self.count;
+        let mut got95 = t95 >= self.count;
+        let got50 = t50 >= self.count;
+        if got50 {
+            p50 = self.max_val;
+        }
+        if got50 && got95 && got99 {
+            return (p50, p95, p99);
+        }
+
+        let mut acc = 0u64;
+        let mut i = hi;
+        loop {
+            acc += self.buckets[i];
+            if !got99 && acc > rem99 {
+                p99 = Self::bucket_value(i).clamp(self.min_val, self.max_val);
+                got99 = true;
+            }
+            if !got95 && acc > rem95 {
+                p95 = Self::bucket_value(i).clamp(self.min_val, self.max_val);
+                got95 = true;
+            }
+            if !got50 && acc > rem50 {
+                p50 = Self::bucket_value(i).clamp(self.min_val, self.max_val);
+                break;
+            }
+            if i == lo {
+                break;
+            }
+            i -= 1;
+        }
+        (p50, p95, p99)
     }
 
     #[inline]
@@ -467,14 +584,15 @@ impl PerfMetrics {
             ("keystroke_to_present", &self.keystroke_to_present.histogram),
             ("seek_latency", &self.seek_latency.histogram),
         ] {
+            let (p50, p95, p99) = h.percentiles_50_95_99();
             let _ = writeln!(
                 out,
                 "{:<22} {:>8} {:>10} {:>10} {:>10} {:>10}",
                 name,
                 h.count(),
-                h.p50(),
-                h.p95(),
-                h.p99(),
+                p50,
+                p95,
+                p99,
                 h.worst()
             );
         }
@@ -492,41 +610,47 @@ impl PerfMetrics {
 
     /// Formats a compact JSON report into `out` (zero external serde dependency).
     pub fn format_json(&self, out: &mut String) {
+        #[inline]
+        fn push_hist(out: &mut String, h: &HdrHistogram) {
+            let (p50, p95, p99) = h.percentiles_50_95_99();
+            out.push_str("{\"count\":");
+            push_u64(out, h.count());
+            out.push_str(",\"p50_us\":");
+            push_u64(out, p50);
+            out.push_str(",\"p95_us\":");
+            push_u64(out, p95);
+            out.push_str(",\"p99_us\":");
+            push_u64(out, p99);
+            out.push_str(",\"worst_us\":");
+            push_u64(out, h.worst());
+            out.push('}');
+        }
+
         out.clear();
         let allocs = self.alloc_delta();
-        let _ = write!(
-            out,
-            concat!(
-                "{{\"frame_time\":{{\"count\":{},\"p50_us\":{},\"p95_us\":{},\"p99_us\":{},\"worst_us\":{}}},",
-                "\"keystroke_to_present\":{{\"count\":{},\"p50_us\":{},\"p95_us\":{},\"p99_us\":{},\"worst_us\":{}}},",
-                "\"seek_latency\":{{\"count\":{},\"p50_us\":{},\"p95_us\":{},\"p99_us\":{},\"worst_us\":{}}},",
-                "\"counters\":{{\"frames\":{},\"repaints\":{},\"dropped\":{},\"allocs\":{},\"alloc_bytes\":{}}},",
-                "\"rolling_window\":{{\"len\":{},\"mean_us\":{:.2},\"max_us\":{}}}}}"
-            ),
-            self.frame_time.count(),
-            self.frame_time.p50(),
-            self.frame_time.p95(),
-            self.frame_time.p99(),
-            self.frame_time.worst(),
-            self.keystroke_to_present.histogram.count(),
-            self.keystroke_to_present.histogram.p50(),
-            self.keystroke_to_present.histogram.p95(),
-            self.keystroke_to_present.histogram.p99(),
-            self.keystroke_to_present.histogram.worst(),
-            self.seek_latency.histogram.count(),
-            self.seek_latency.histogram.p50(),
-            self.seek_latency.histogram.p95(),
-            self.seek_latency.histogram.p99(),
-            self.seek_latency.histogram.worst(),
-            self.counters.frames_presented,
-            self.counters.repaints,
-            self.counters.dropped_frames,
-            allocs.total_allocs,
-            allocs.total_bytes,
-            self.frame_window.len(),
-            self.frame_window.mean_us(),
-            self.frame_window.max_us(),
-        );
+        out.push_str("{\"frame_time\":");
+        push_hist(out, &self.frame_time);
+        out.push_str(",\"keystroke_to_present\":");
+        push_hist(out, &self.keystroke_to_present.histogram);
+        out.push_str(",\"seek_latency\":");
+        push_hist(out, &self.seek_latency.histogram);
+        out.push_str(",\"counters\":{\"frames\":");
+        push_u64(out, self.counters.frames_presented);
+        out.push_str(",\"repaints\":");
+        push_u64(out, self.counters.repaints);
+        out.push_str(",\"dropped\":");
+        push_u64(out, self.counters.dropped_frames);
+        out.push_str(",\"allocs\":");
+        push_u64(out, allocs.total_allocs);
+        out.push_str(",\"alloc_bytes\":");
+        push_u64(out, allocs.total_bytes);
+        out.push_str("},\"rolling_window\":{\"len\":");
+        push_u64(out, self.frame_window.len() as u64);
+        out.push_str(",\"mean_us\":");
+        push_f64_fixed_2(out, self.frame_window.mean_us());
+        out.push_str(",\"max_us\":");
+        push_u64(out, self.frame_window.max_us());
+        out.push_str("}}");
     }
 }
 
@@ -597,7 +721,7 @@ fn parse_json_string(b: &[u8], i: &mut usize) -> Option<String> {
     None
 }
 
-fn skip_nested_json_value(b: &[u8], i: &mut usize) {
+fn skip_nested_json_value(b: &[u8], i: &mut usize) -> Result<(), String> {
     let mut depth = 0usize;
     let mut in_str = false;
     while *i < b.len() {
@@ -626,12 +750,13 @@ fn skip_nested_json_value(b: &[u8], i: &mut usize) {
                 *i += 1;
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
-                    return;
+                    return Ok(());
                 }
             }
             _ => *i += 1,
         }
     }
+    Err("unterminated nested JSON value".to_owned())
 }
 
 /// Parses a top-level flat JSON object `{ "scenario": ceiling_us, ... }` without leaking keys
@@ -647,7 +772,8 @@ pub fn try_load_ceilings_json(path: &Path) -> Result<BTreeMap<String, u64>, Stri
 }
 
 fn parse_flat_ceilings_json(raw: &str) -> Result<BTreeMap<String, u64>, String> {
-    let b = raw.as_bytes();
+    let clean = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    let b = clean.as_bytes();
     let mut i = 0usize;
     skip_ws(b, &mut i);
     if i >= b.len() || b[i] != b'{' {
@@ -662,6 +788,7 @@ fn parse_flat_ceilings_json(raw: &str) -> Result<BTreeMap<String, u64>, String> 
             return Err("unterminated JSON object".to_owned());
         }
         if b[i] == b'}' {
+            i += 1;
             break;
         }
         if b[i] == b',' {
@@ -683,11 +810,13 @@ fn parse_flat_ceilings_json(raw: &str) -> Result<BTreeMap<String, u64>, String> 
         match b[i] {
             b'{' | b'[' => {
                 // Skip nested objects/arrays cleanly so their inner keys never pollute the map.
-                skip_nested_json_value(b, &mut i);
+                skip_nested_json_value(b, &mut i)?;
             }
             b'"' => {
-                if let Some(s) = parse_json_string(b, &mut i)
-                    && !key.is_empty()
+                let Some(s) = parse_json_string(b, &mut i) else {
+                    return Err(format!("unterminated JSON string value for key `{key}`"));
+                };
+                if !key.is_empty()
                     && let Ok(us) = s.trim().parse::<u64>()
                 {
                     map.insert(key, us);
@@ -706,6 +835,10 @@ fn parse_flat_ceilings_json(raw: &str) -> Result<BTreeMap<String, u64>, String> 
                 }
             }
         }
+    }
+    skip_ws(b, &mut i);
+    if i < b.len() {
+        return Err(format!("unexpected trailing content at byte {i}"));
     }
     Ok(map)
 }
@@ -784,6 +917,7 @@ mod tests {
         assert!((4500..=5500).contains(&p50), "p50={p50}");
         assert!((9000..=10_000).contains(&p95), "p95={p95}");
         assert!((9500..=10_000).contains(&p99), "p99={p99}");
+        assert_eq!(pm.frame_time.percentiles_50_95_99(), (p50, p95, p99));
 
         pm.keystroke_to_present.begin(100_000_000);
         pm.seek_latency.begin(100_000_000);
@@ -802,8 +936,40 @@ mod tests {
 
         let mut json = String::new();
         pm.format_json(&mut json);
-        assert!(json.starts_with('{') && json.ends_with('}'));
-        assert!(json.contains("\"p99_us\""));
+        let allocs = pm.alloc_delta();
+        let expected_json = format!(
+            concat!(
+                "{{\"frame_time\":{{\"count\":{},\"p50_us\":{},\"p95_us\":{},\"p99_us\":{},\"worst_us\":{}}},",
+                "\"keystroke_to_present\":{{\"count\":{},\"p50_us\":{},\"p95_us\":{},\"p99_us\":{},\"worst_us\":{}}},",
+                "\"seek_latency\":{{\"count\":{},\"p50_us\":{},\"p95_us\":{},\"p99_us\":{},\"worst_us\":{}}},",
+                "\"counters\":{{\"frames\":{},\"repaints\":{},\"dropped\":{},\"allocs\":{},\"alloc_bytes\":{}}},",
+                "\"rolling_window\":{{\"len\":{},\"mean_us\":{:.2},\"max_us\":{}}}}}"
+            ),
+            pm.frame_time.count(),
+            pm.frame_time.p50(),
+            pm.frame_time.p95(),
+            pm.frame_time.p99(),
+            pm.frame_time.worst(),
+            pm.keystroke_to_present.histogram.count(),
+            pm.keystroke_to_present.histogram.p50(),
+            pm.keystroke_to_present.histogram.p95(),
+            pm.keystroke_to_present.histogram.p99(),
+            pm.keystroke_to_present.histogram.worst(),
+            pm.seek_latency.histogram.count(),
+            pm.seek_latency.histogram.p50(),
+            pm.seek_latency.histogram.p95(),
+            pm.seek_latency.histogram.p99(),
+            pm.seek_latency.histogram.worst(),
+            pm.counters.frames_presented,
+            pm.counters.repaints,
+            pm.counters.dropped_frames,
+            allocs.total_allocs,
+            allocs.total_bytes,
+            pm.frame_window.len(),
+            pm.frame_window.mean_us(),
+            pm.frame_window.max_us(),
+        );
+        assert_eq!(json, expected_json);
     }
 
     #[test]
@@ -828,6 +994,7 @@ mod tests {
         assert_eq!(h.p50(), 1087);
         assert_eq!(h.p99(), 1087);
         assert_eq!(h.percentile(1.0), 1087);
+        assert_eq!(h.percentiles_50_95_99(), (1087, 1087, 1087));
 
         // Regression: backward scan matches forward scan across all quantiles.
         let mut h2 = HdrHistogram::new();
@@ -842,17 +1009,18 @@ mod tests {
             assert!(val >= h2.min() && val <= h2.worst());
             prev = val;
         }
+        assert_eq!(h2.percentiles_50_95_99(), (h2.p50(), h2.p95(), h2.p99()));
     }
 
     #[test]
     fn flat_ceilings_json_ignores_nested_objects_and_reports_errors() {
-        let json = r#"{
-            "_meta": { "calibration_runs": 3, "note": "a, b: {c}" },
-            "find_replace_all": 500000,
-            "benchmarks": { "foo": { "ci_max_ns": 999 } },
-            "scrub_audio": 50000,
-            "path\\Tiếng Việt": 12345
-        }"#;
+        let json = "\u{FEFF}{\r\n\
+            \"_meta\": { \"calibration_runs\": 3, \"note\": \"a, b: {c}\" },\r\n\
+            \"find_replace_all\": 500000,\r\n\
+            \"benchmarks\": { \"foo\": { \"ci_max_ns\": 999 } },\r\n\
+            \"scrub_audio\": 50000,\r\n\
+            \"path\\\\Tiếng Việt\": 12345\r\n\
+        }";
         let map = parse_flat_ceilings_json(json).expect("parse");
         assert_eq!(map.len(), 3);
         assert_eq!(map.get("find_replace_all"), Some(&500_000));
@@ -863,5 +1031,9 @@ mod tests {
         assert!(!map.contains_key("ci_max_ns"));
 
         assert!(parse_flat_ceilings_json("not json").is_err());
+        // Regression: trailing garbage, unterminated nested values, and unterminated strings error.
+        assert!(parse_flat_ceilings_json(r#"{"a": 1} trailing"#).is_err());
+        assert!(parse_flat_ceilings_json(r#"{"nested": {"a": 1}"#).is_err());
+        assert!(parse_flat_ceilings_json(r#"{"a": "unterminated}"#).is_err());
     }
 }

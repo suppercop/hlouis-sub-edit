@@ -1,6 +1,6 @@
 //! Equivalence tests verifying `scene-detect` fast paths (32-px vectorized 4x4 box filter,
-//! 4-bank 64-bit histogram, tiled vs strided copy, u16 direct shift, and interior `SCXvid`)
-//! match plain scalar reference computations.
+//! 8-bank 64-bin histogram, 2-bank 64×64 pair-histogram, tiled vs strided copy, u16 direct shift,
+//! and interior `SCXvid`) match plain scalar reference computations.
 
 use scene_detect::{DetectionMode, SceneDetectConfig, SceneDetector};
 
@@ -163,5 +163,36 @@ fn tiled_copy_matches_strided_copy_in_scxvid_and_wwxd() {
         assert_eq!(mt.sad_norm, ms.sad_norm);
         assert_eq!(mt.hist_diff, ms.hist_diff);
         assert_eq!(mt.intra_ratio, ms.intra_ratio);
+    }
+}
+
+#[test]
+fn large_pair_histogram_fast_path_matches_scalar_reference_even_and_odd() {
+    // Exercises `copy_tight_u8_large_pair_hist` (total >= 262_144) on both even (640x480)
+    // and odd (513x513 = 263_169) pixel counts, including flash-suppression anchor paths.
+    for &(w, h) in &[(640usize, 480usize), (513, 513)] {
+        let tight0 = make_frame(w, h, w, 7);
+        let tight1 = make_frame(w, h, w, 131);
+        let strided0 = make_frame(w, h, w + 16, 7);
+        let strided1 = make_frame(w, h, w + 16, 131);
+
+        let cfg = SceneDetectConfig {
+            quarter_res: false,
+            suppress_flashes: true,
+            ..SceneDetectConfig::wwxd()
+        };
+        let mut d_tight = SceneDetector::new(cfg);
+        let mut d_strided = SceneDetector::new(cfg);
+
+        d_tight.push_frame(&tight0, w, h, w).expect("t0");
+        let mt = d_tight.push_frame(&tight1, w, h, w).expect("t1");
+        d_strided.push_frame(&strided0, w, h, w + 16).expect("s0");
+        let ms = d_strided.push_frame(&strided1, w, h, w + 16).expect("s1");
+
+        let (want_sad, want_hist) = scalar_sad_and_hist(&tight0, &tight1);
+        assert_eq!(mt.sad_norm, ms.sad_norm);
+        assert_eq!(mt.hist_diff, ms.hist_diff);
+        assert_eq!(mt.sad_norm, want_sad);
+        assert_eq!(mt.hist_diff, want_hist);
     }
 }

@@ -46,6 +46,10 @@ impl Hasher for FastStemHasher {
 }
 
 type FastStemMap = HashMap<String, String, BuildHasherDefault<FastStemHasher>>;
+type SuggestBucketMap = HashMap<(char, u8), Vec<Box<str>>, BuildHasherDefault<FastStemHasher>>;
+
+/// Maximum stem character length indexed for edit-distance-2 suggestions (`24 + 2`).
+const MAX_SUGGEST_STEM_LEN: usize = 26;
 
 #[derive(Debug, Clone)]
 enum CondAtom {
@@ -67,6 +71,9 @@ struct AffixRule {
 #[derive(Debug, Clone)]
 pub struct HunspellDict {
     stems: FastStemMap,
+    /// Stems (length <= 26 chars) grouped by `(first_char, char_len)` for O(bucket) edit-distance-2
+    /// suggestion lookup instead of scanning all dictionary stems.
+    stems_by_first_len: SuggestBucketMap,
     prefixes: Vec<AffixRule>,
     suffixes: Vec<AffixRule>,
     /// Indices into `suffixes` grouped by the last byte of `rule.add` for O(1) dispatch.
@@ -249,10 +256,34 @@ impl HunspellDict {
                 .or_insert_with(|| flags.to_owned());
         }
 
+        let mut stems_by_first_len = SuggestBucketMap::with_capacity_and_hasher(
+            512,
+            BuildHasherDefault::<FastStemHasher>::default(),
+        );
+        for stem in stems.keys() {
+            let Some(first) = stem.chars().next() else {
+                continue;
+            };
+            let char_len = if stem.is_ascii() {
+                stem.len()
+            } else {
+                stem.chars().count()
+            };
+            if char_len <= MAX_SUGGEST_STEM_LEN {
+                #[allow(clippy::cast_possible_truncation)]
+                let key = (first, char_len as u8);
+                stems_by_first_len
+                    .entry(key)
+                    .or_default()
+                    .push(stem.as_str().into());
+            }
+        }
+
         let iconv_all_non_ascii = iconv.iter().all(|(from, _)| !from.is_ascii());
 
         Self {
             stems,
+            stems_by_first_len,
             prefixes,
             suffixes,
             suffixes_by_last_byte,
@@ -295,7 +326,7 @@ impl HunspellDict {
         if self.iconv.is_empty() {
             return s;
         }
-        let is_ascii = s.is_ascii();
+        let mut is_ascii = s.is_ascii();
         if is_ascii && self.iconv_all_non_ascii {
             return s;
         }
@@ -305,6 +336,7 @@ impl HunspellDict {
             }
             if s.contains(from.as_str()) {
                 let replaced = s.replace(from.as_str(), to.as_str());
+                is_ascii = replaced.is_ascii();
                 s = Cow::Owned(replaced);
             }
         }
@@ -625,37 +657,37 @@ impl HunspellDict {
             }
         }
 
-        // 5. Edit-distance <= 2 fallback over stems sharing the first character (zero inner allocs).
-        if out.len() < max_suggestions && chars.len() <= 24 {
+        // 5. Edit-distance <= 2 fallback over stems indexed by `(first_char, char_len)`.
+        if out.len() < max_suggestions
+            && chars.len() <= 24
+            && let Some(&first) = chars.first()
+        {
             let target_len = chars.len();
-            let first = chars.first().copied();
+            let lower_is_ascii = lower.is_ascii();
+            let lower_bytes = lower.as_bytes();
             let mut scored: Vec<(usize, &str)> = Vec::new();
             let mut sc: Vec<char> = Vec::with_capacity(32);
             let mut prev: Vec<usize> = Vec::with_capacity(32);
             let mut curr: Vec<usize> = Vec::with_capacity(32);
-            let min_bytes = target_len.saturating_sub(2);
-            let max_bytes = target_len.saturating_add(2).saturating_mul(4);
-            for stem in self.stems.keys() {
-                if let Some(f) = first
-                    && !stem.starts_with(f)
-                {
+            let min_len = target_len.saturating_sub(2).max(1);
+            let max_len = (target_len + 2).min(MAX_SUGGEST_STEM_LEN);
+            for cand_len in min_len..=max_len {
+                #[allow(clippy::cast_possible_truncation)]
+                let Some(bucket) = self.stems_by_first_len.get(&(first, cand_len as u8)) else {
                     continue;
-                }
-                let blen = stem.len();
-                if stem.is_ascii() {
-                    if blen.abs_diff(target_len) > 2 {
-                        continue;
+                };
+                for stem in bucket {
+                    let s: &str = stem;
+                    let dist = if lower_is_ascii && s.is_ascii() {
+                        levenshtein_bytes_max2(lower_bytes, s.as_bytes())
+                    } else {
+                        sc.clear();
+                        sc.extend(s.chars());
+                        levenshtein_reuse_max2(&chars, &sc, &mut prev, &mut curr)
+                    };
+                    if let Some(d) = dist {
+                        scored.push((d, s));
                     }
-                } else if blen < min_bytes || blen > max_bytes {
-                    continue;
-                }
-                sc.clear();
-                sc.extend(stem.chars());
-                if sc.len().abs_diff(target_len) > 2 {
-                    continue;
-                }
-                if let Some(d) = levenshtein_reuse_max2(&chars, &sc, &mut prev, &mut curr) {
-                    scored.push((d, stem.as_str()));
                 }
             }
             scored.sort_by_key(|&(d, s)| (d, s));
@@ -800,6 +832,41 @@ fn to_title_case(s: &str) -> String {
         out.push_str(it.as_str());
     }
     out
+}
+
+/// Stack-allocated ASCII Levenshtein edit distance with early exit when distance > 2.
+/// Caller guarantees `b.len() <= MAX_SUGGEST_STEM_LEN` (26).
+#[inline]
+fn levenshtein_bytes_max2(a: &[u8], b: &[u8]) -> Option<usize> {
+    let blen = b.len();
+    let mut prev = [0u8; MAX_SUGGEST_STEM_LEN + 1];
+    let mut curr = [0u8; MAX_SUGGEST_STEM_LEN + 1];
+    for (j, slot) in prev[..=blen].iter_mut().enumerate() {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            *slot = j as u8;
+        }
+    }
+    for (i, &ca) in a.iter().enumerate() {
+        #[allow(clippy::cast_possible_truncation)]
+        let row_init = (i + 1) as u8;
+        curr[0] = row_init;
+        let mut row_min = row_init;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = u8::from(ca != cb);
+            let v = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+            curr[j + 1] = v;
+            if v < row_min {
+                row_min = v;
+            }
+        }
+        if row_min > 2 {
+            return None;
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    let d = usize::from(prev[blen]);
+    (d <= 2).then_some(d)
 }
 
 /// Levenshtein edit distance with early exit when the distance strictly exceeds 2.

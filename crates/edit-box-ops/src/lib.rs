@@ -166,6 +166,7 @@ impl<'a> BorrowedStyleState<'a> {
     fn into_owned(mut self) -> EffectiveStyleState {
         if let Some(fs_str) = self.pending_font_size
             && let Ok(v) = fs_str.parse::<f64>()
+            && v.is_finite()
         {
             self.font_size = v;
         }
@@ -185,12 +186,12 @@ impl<'a> BorrowedStyleState<'a> {
     }
 }
 
-/// Returns `true` if `s` is a non-empty simple ASCII decimal (`[+-]?[0-9]+(\.[0-9]+)?`) guaranteed
-/// to parse via `str::parse::<f64>()`.
+/// Returns `true` if `s` is a non-empty short ASCII decimal (`[+-]?[0-9]+(\.[0-9]+)?`) guaranteed
+/// to parse as a finite `f64`.
 #[inline]
 fn is_simple_ascii_decimal(s: &str) -> bool {
     let mut b = s.as_bytes();
-    if b.is_empty() {
+    if b.is_empty() || b.len() > 20 {
         return false;
     }
     if b[0] == b'+' || b[0] == b'-' {
@@ -255,6 +256,39 @@ pub fn effective_state_at(
     state.into_owned()
 }
 
+/// Scans forward from `start` to the next top-level `\` (outside `(...)`) in `bytes`.
+#[inline]
+fn find_tag_end(bytes: &[u8], start: usize) -> usize {
+    let len = bytes.len();
+    let mut j = start;
+    let mut parens = 0usize;
+    while j < len {
+        if parens == 0 {
+            let Some(rel) = find_byte2(&bytes[j..], b'\\', b'(') else {
+                return len;
+            };
+            j += rel;
+            if bytes[j] == b'\\' {
+                return j;
+            }
+            parens = 1;
+            j += 1;
+        } else {
+            let Some(rel) = find_byte2(&bytes[j..], b'(', b')') else {
+                return len;
+            };
+            j += rel;
+            if bytes[j] == b'(' {
+                parens += 1;
+            } else {
+                parens -= 1;
+            }
+            j += 1;
+        }
+    }
+    len
+}
+
 #[allow(clippy::too_many_lines)]
 fn apply_override_block_to_state<'a>(
     block: &'a str,
@@ -275,122 +309,148 @@ fn apply_override_block_to_state<'a>(
             }
         }
         let tag_start = i + 1;
-        let mut j = tag_start;
-        let mut parens = 0usize;
-        while j < len {
-            let c = bytes[j];
-            if c == b'(' {
-                parens += 1;
-            } else if c == b')' && parens > 0 {
-                parens -= 1;
-            } else if parens == 0 && c == b'\\' {
-                break;
-            }
-            j += 1;
+        if tag_start >= len {
+            break;
         }
+        let j = find_tag_end(bytes, tag_start);
+        let first = bytes[tag_start];
         let tag = &block[tag_start..j];
-        if let Some(rest) = tag.strip_prefix("an") {
-            let trimmed = rest.trim();
-            let tb = trimmed.as_bytes();
-            if tb.len() == 1 && (b'1'..=b'9').contains(&tb[0]) {
-                state.alignment = tb[0] - b'0';
-            } else if let Ok(v) = trimmed.parse::<u8>()
-                && (1..=9).contains(&v)
-            {
-                state.alignment = v;
-            }
-        } else if let Some(rest) = tag.strip_prefix("fn") {
-            state.font_name = if rest.is_empty() {
-                cur_style.map_or("Arial", AssStyle::fontname)
-            } else {
-                rest
-            };
-        } else if let Some(rest) = tag.strip_prefix("fs") {
-            if rest.is_empty() {
-                state.font_size = cur_style.map_or(48.0, AssStyle::fontsize);
-                state.pending_font_size = None;
-            } else if !rest.starts_with('c') && !rest.starts_with('p') {
-                let trimmed = rest.trim();
-                if is_simple_ascii_decimal(trimmed) {
-                    state.pending_font_size = Some(trimmed);
-                } else if let Ok(v) = trimmed.parse::<f64>() {
-                    state.font_size = v;
-                    state.pending_font_size = None;
+        match first {
+            b'a' => {
+                if let Some(rest) = tag.strip_prefix("an") {
+                    let trimmed = rest.trim();
+                    let tb = trimmed.as_bytes();
+                    if tb.len() == 1 && (b'1'..=b'9').contains(&tb[0]) {
+                        state.alignment = tb[0] - b'0';
+                    } else if let Ok(v) = trimmed.parse::<u8>()
+                        && (1..=9).contains(&v)
+                    {
+                        state.alignment = v;
+                    }
                 }
             }
-        } else if let Some(rest) = tag.strip_prefix("1c") {
-            state.primary_color = if rest.is_empty() {
-                cur_style.map_or("&H00FFFFFF", AssStyle::primary_colour)
-            } else {
-                rest
-            };
-        } else if let Some(rest) = tag.strip_prefix("2c") {
-            state.secondary_color = if rest.is_empty() {
-                cur_style.map_or("&H000000FF", AssStyle::secondary_colour)
-            } else {
-                rest
-            };
-        } else if let Some(rest) = tag.strip_prefix("3c") {
-            state.outline_color = if rest.is_empty() {
-                cur_style.map_or("&H00000000", AssStyle::outline_colour)
-            } else {
-                rest
-            };
-        } else if let Some(rest) = tag.strip_prefix("4c") {
-            state.back_color = if rest.is_empty() {
-                cur_style.map_or("&H00000000", AssStyle::back_colour)
-            } else {
-                rest
-            };
-        } else if let Some(rest) = tag.strip_prefix('c') {
-            if rest.is_empty() {
-                state.primary_color = cur_style.map_or("&H00FFFFFF", AssStyle::primary_colour);
-            } else if rest.starts_with('&') {
-                state.primary_color = rest;
+            b'f' => {
+                if let Some(rest) = tag.strip_prefix("fn") {
+                    state.font_name = if rest.is_empty() {
+                        cur_style.map_or("Arial", AssStyle::fontname)
+                    } else {
+                        rest
+                    };
+                } else if let Some(rest) = tag.strip_prefix("fs") {
+                    if rest.is_empty() {
+                        state.font_size = cur_style.map_or(48.0, AssStyle::fontsize);
+                        state.pending_font_size = None;
+                    } else if !rest.starts_with('c') && !rest.starts_with('p') {
+                        let trimmed = rest.trim();
+                        if is_simple_ascii_decimal(trimmed) {
+                            state.pending_font_size = Some(trimmed);
+                        } else if let Ok(v) = trimmed.parse::<f64>()
+                            && v.is_finite()
+                        {
+                            state.font_size = v;
+                            state.pending_font_size = None;
+                        }
+                    }
+                }
             }
-        } else if let Some(rest) = tag.strip_prefix('b') {
-            if rest.is_empty() {
-                state.bold = cur_style.is_some_and(|s| s.bold() != 0);
-            } else if matches!(rest.as_bytes()[0], b'0'..=b'9' | b'-' | b'+')
-                && let Some(nz) = parse_ascii_i32_nonzero_checked(rest.as_bytes())
-            {
-                state.bold = nz;
+            b'1' => {
+                if let Some(rest) = tag.strip_prefix("1c") {
+                    state.primary_color = if rest.is_empty() {
+                        cur_style.map_or("&H00FFFFFF", AssStyle::primary_colour)
+                    } else {
+                        rest
+                    };
+                }
             }
-        } else if let Some(rest) = tag.strip_prefix('i') {
-            if rest.is_empty() {
-                state.italic = cur_style.is_some_and(|s| s.italic() != 0);
-            } else if matches!(rest.as_bytes()[0], b'0'..=b'9' | b'-' | b'+')
-                && let Some(nz) = parse_ascii_i32_nonzero_checked(rest.as_bytes())
-            {
-                state.italic = nz;
+            b'2' => {
+                if let Some(rest) = tag.strip_prefix("2c") {
+                    state.secondary_color = if rest.is_empty() {
+                        cur_style.map_or("&H000000FF", AssStyle::secondary_colour)
+                    } else {
+                        rest
+                    };
+                }
             }
-        } else if let Some(rest) = tag.strip_prefix('u') {
-            if rest.is_empty() {
-                state.underline = cur_style.is_some_and(|s| s.underline() != 0);
-            } else if matches!(rest.as_bytes()[0], b'0'..=b'9' | b'-' | b'+')
-                && let Some(nz) = parse_ascii_i32_nonzero_checked(rest.as_bytes())
-            {
-                state.underline = nz;
+            b'3' => {
+                if let Some(rest) = tag.strip_prefix("3c") {
+                    state.outline_color = if rest.is_empty() {
+                        cur_style.map_or("&H00000000", AssStyle::outline_colour)
+                    } else {
+                        rest
+                    };
+                }
             }
-        } else if let Some(rest) = tag.strip_prefix('s') {
-            if rest.is_empty() {
-                state.strikeout = cur_style.is_some_and(|s| s.strike_out() != 0);
-            } else if matches!(rest.as_bytes()[0], b'0'..=b'9' | b'-' | b'+')
-                && let Some(nz) = parse_ascii_i32_nonzero_checked(rest.as_bytes())
-            {
-                state.strikeout = nz;
+            b'4' => {
+                if let Some(rest) = tag.strip_prefix("4c") {
+                    state.back_color = if rest.is_empty() {
+                        cur_style.map_or("&H00000000", AssStyle::back_colour)
+                    } else {
+                        rest
+                    };
+                }
             }
-        } else if let Some(rest) = tag.strip_prefix('r') {
-            let target = if rest.is_empty() {
-                base_style
-            } else {
-                styles
-                    .iter()
-                    .find(|s| s.name().eq_ignore_ascii_case(rest))
-                    .or(base_style)
-            };
-            *cur_style = target;
-            *state = BorrowedStyleState::from_style(target);
+            b'c' => {
+                let rest = &tag[1..];
+                if rest.is_empty() {
+                    state.primary_color = cur_style.map_or("&H00FFFFFF", AssStyle::primary_colour);
+                } else if rest.starts_with('&') {
+                    state.primary_color = rest;
+                }
+            }
+            b'b' => {
+                let rest = &bytes[tag_start + 1..j];
+                if rest.is_empty() {
+                    state.bold = cur_style.is_some_and(|s| s.bold() != 0);
+                } else if matches!(rest[0], b'0'..=b'9' | b'-' | b'+')
+                    && let Some(nz) = parse_ascii_i32_nonzero_checked(rest)
+                {
+                    state.bold = nz;
+                }
+            }
+            b'i' => {
+                let rest = &bytes[tag_start + 1..j];
+                if rest.is_empty() {
+                    state.italic = cur_style.is_some_and(|s| s.italic() != 0);
+                } else if matches!(rest[0], b'0'..=b'9' | b'-' | b'+')
+                    && let Some(nz) = parse_ascii_i32_nonzero_checked(rest)
+                {
+                    state.italic = nz;
+                }
+            }
+            b'u' => {
+                let rest = &bytes[tag_start + 1..j];
+                if rest.is_empty() {
+                    state.underline = cur_style.is_some_and(|s| s.underline() != 0);
+                } else if matches!(rest[0], b'0'..=b'9' | b'-' | b'+')
+                    && let Some(nz) = parse_ascii_i32_nonzero_checked(rest)
+                {
+                    state.underline = nz;
+                }
+            }
+            b's' => {
+                let rest = &bytes[tag_start + 1..j];
+                if rest.is_empty() {
+                    state.strikeout = cur_style.is_some_and(|s| s.strike_out() != 0);
+                } else if matches!(rest[0], b'0'..=b'9' | b'-' | b'+')
+                    && let Some(nz) = parse_ascii_i32_nonzero_checked(rest)
+                {
+                    state.strikeout = nz;
+                }
+            }
+            b'r' => {
+                let rest = &tag[1..];
+                let target = if rest.is_empty() {
+                    base_style
+                } else {
+                    styles
+                        .iter()
+                        .find(|s| s.name().eq_ignore_ascii_case(rest))
+                        .or(base_style)
+                };
+                *cur_style = target;
+                *state = BorrowedStyleState::from_style(target);
+            }
+            _ => {}
         }
         i = j;
     }
@@ -487,7 +547,7 @@ pub fn set_font_name(text: &str, selection: TextSelection, font_name: &str) -> T
 pub fn set_font_size(text: &str, selection: TextSelection, size: f64) -> TextEditResult {
     let clamped = if size.is_finite() { size.max(0.0) } else { 0.0 };
     let mut val = String::with_capacity(16);
-    if (clamped - clamped.round()).abs() < 1e-6 {
+    if clamped <= 1e15 && (clamped - clamped.round()).abs() < 1e-6 {
         #[allow(clippy::cast_possible_truncation)]
         let _ = write!(val, "{}", clamped.round() as i64);
     } else {
@@ -607,24 +667,15 @@ pub fn set_color(
                 let delta = out.len().cast_signed() - text.len().cast_signed();
                 (out, delta)
             } else if let Some((s, e)) = first_span {
-                let mut out = String::with_capacity(text.len() - (e - s) + 12);
-                out.push_str(&text[..s]);
-                out.push_str(tag_str);
-                out.push_str(&text[e..]);
+                let out = [&text[..s], tag_str, &text[e..]].concat();
                 let delta = out.len().cast_signed() - text.len().cast_signed();
                 (out, delta)
             } else {
-                let mut out = String::with_capacity(text.len() + 12);
-                out.push_str(&text[..close_idx]);
-                out.push_str(tag_str);
-                out.push_str(&text[close_idx..]);
+                let out = [&text[..close_idx], tag_str, &text[close_idx..]].concat();
                 (out, 12isize)
             }
         } else {
-            let mut out = String::with_capacity(text.len() + 14);
-            out.push_str(&text[..pos]);
-            out.push_str(wrapped_str);
-            out.push_str(&text[pos..]);
+            let out = [&text[..pos], wrapped_str, &text[pos..]].concat();
             (out, 14isize)
         };
 
@@ -748,19 +799,7 @@ pub fn set_alignment(
                 }
             }
             let start = i;
-            let mut j = i + 1;
-            let mut parens = 0usize;
-            while j < close_idx {
-                let c = bytes[j];
-                if c == b'(' {
-                    parens += 1;
-                } else if c == b')' && parens > 0 {
-                    parens -= 1;
-                } else if parens == 0 && c == b'\\' {
-                    break;
-                }
-                j += 1;
-            }
+            let j = find_tag_end(&bytes[..close_idx], i + 1);
             let raw = &bytes[start + 1..j];
             if raw.starts_with(b"an") && (raw.len() == 2 || !raw[2].is_ascii_alphabetic()) {
                 if first_span.is_none() {
@@ -796,23 +835,15 @@ pub fn set_alignment(
                 });
             }
             let old_len = e - s;
-            let mut out = String::with_capacity(text.len() - old_len + 4);
-            out.push_str(&text[..s]);
-            out.push_str(tag_str);
-            out.push_str(&text[e..]);
+            let out = [&text[..s], tag_str, &text[e..]].concat();
             let d = 4isize - old_len.cast_signed();
             (out, d, s)
         } else {
-            let mut out = String::with_capacity(text.len() + 4);
-            out.push_str(&text[..close_idx]);
-            out.push_str(tag_str);
-            out.push_str(&text[close_idx..]);
+            let out = [&text[..close_idx], tag_str, &text[close_idx..]].concat();
             (out, 4isize, close_idx)
         }
     } else {
-        let mut out = String::with_capacity(text.len() + 6);
-        out.push_str(AN_WRAPPED[align_idx]);
-        out.push_str(text);
+        let out = [AN_WRAPPED[align_idx], text].concat();
         (out, 6isize, 0usize)
     };
 
@@ -1018,67 +1049,109 @@ fn find_byte(haystack: &[u8], needle: u8) -> Option<usize> {
     None
 }
 
-/// Single-pass 16-byte SWAR pre-check: returns `true` if `slice` contains any `\` immediately
-/// followed by `r` or by `tag_byte` (not followed by an ASCII letter). If `false`, no override
-/// block inside `slice` can possibly modify the boolean state of `tag_byte`.
+/// Safe SWAR (8-byte parallel) search for either of two bytes.
+#[inline]
+fn find_byte2(haystack: &[u8], a: u8, b: u8) -> Option<usize> {
+    let sa = u64::from_ne_bytes([a; 8]);
+    let sb = u64::from_ne_bytes([b; 8]);
+    let mut offset = 0usize;
+    let (chunks, rem) = haystack.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_ne_bytes(*chunk);
+        let xa = word ^ sa;
+        let xb = word ^ sb;
+        let ma = xa.wrapping_sub(0x0101_0101_0101_0101) & !xa & 0x8080_8080_8080_8080;
+        let mb = xb.wrapping_sub(0x0101_0101_0101_0101) & !xb & 0x8080_8080_8080_8080;
+        let mask = ma | mb;
+        if mask != 0 {
+            #[cfg(target_endian = "little")]
+            let idx = (mask.trailing_zeros() >> 3) as usize;
+            #[cfg(target_endian = "big")]
+            let idx = (mask.leading_zeros() >> 3) as usize;
+            return Some(offset + idx);
+        }
+        offset += 8;
+    }
+    for (j, &c) in rem.iter().enumerate() {
+        if c == a || c == b {
+            return Some(offset + j);
+        }
+    }
+    None
+}
+
+/// Single-pass branchless 8-byte SWAR pre-check: returns `true` if `slice` contains any `\`
+/// immediately followed by `r` or by `tag_byte` (not followed by an ASCII letter). If `false`,
+/// no override block inside `slice` can possibly modify the boolean state of `tag_byte`.
 #[inline]
 fn has_relevant_binary_tag(slice: &[u8], tag_byte: u8) -> bool {
-    #[inline]
-    fn check_mask(slice: &[u8], len: usize, offset: usize, mut mask: u64, tag_byte: u8) -> bool {
-        while mask != 0 {
-            #[cfg(target_endian = "little")]
-            let idx = {
-                let i = (mask.trailing_zeros() >> 3) as usize;
-                mask &= mask - 1;
-                i
-            };
-            #[cfg(target_endian = "big")]
-            let idx = {
-                let lz = mask.leading_zeros();
-                mask ^= 1u64 << (63 - lz);
-                (lz >> 3) as usize
-            };
-            let bs = offset + idx;
-            let next = slice[bs + 1];
-            if next == b'r'
-                || (next == tag_byte && (bs + 2 >= len || !slice[bs + 2].is_ascii_alphabetic()))
-            {
-                return true;
-            }
-        }
-        false
-    }
-
     let len = slice.len();
     if len < 2 {
         return false;
     }
-    let splat = u64::from_ne_bytes([b'\\'; 8]);
+    let splat_bs = u64::from_ne_bytes([b'\\'; 8]);
+    let splat_tag = u64::from_ne_bytes([tag_byte; 8]);
+    let splat_r = u64::from_ne_bytes([b'r'; 8]);
     let scan = &slice[..len - 1];
-    let (chunks16, rem16) = scan.as_chunks::<16>();
+    let (chunks, rem) = scan.as_chunks::<8>();
     let mut offset = 0usize;
-    for chunk in chunks16 {
-        let w0 = u64::from_ne_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
-        let w1 = u64::from_ne_bytes([
-            chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
-        ]);
-        let x0 = w0 ^ splat;
-        let x1 = w1 ^ splat;
-        let m0 = x0.wrapping_sub(0x0101_0101_0101_0101) & !x0 & 0x8080_8080_8080_8080;
-        let m1 = x1.wrapping_sub(0x0101_0101_0101_0101) & !x1 & 0x8080_8080_8080_8080;
-        if (m0 | m1) != 0 {
-            if m0 != 0 && check_mask(slice, len, offset, m0, tag_byte) {
-                return true;
-            }
-            if m1 != 0 && check_mask(slice, len, offset + 8, m1, tag_byte) {
-                return true;
+    let mut prev_bs = 0u64;
+
+    for chunk in chunks {
+        let w = u64::from_ne_bytes(*chunk);
+        let x_bs = w ^ splat_bs;
+        let m_bs = x_bs.wrapping_sub(0x0101_0101_0101_0101) & !x_bs & 0x8080_8080_8080_8080;
+        let x_tag = w ^ splat_tag;
+        let m_tag = x_tag.wrapping_sub(0x0101_0101_0101_0101) & !x_tag & 0x8080_8080_8080_8080;
+        let x_r = w ^ splat_r;
+        let m_r = x_r.wrapping_sub(0x0101_0101_0101_0101) & !x_r & 0x8080_8080_8080_8080;
+        #[cfg(target_endian = "little")]
+        let mut hit = ((m_bs << 8) | prev_bs) & (m_tag | m_r);
+        #[cfg(target_endian = "little")]
+        {
+            prev_bs = m_bs >> 56;
+        }
+        #[cfg(target_endian = "big")]
+        let mut hit = ((m_bs >> 8) | prev_bs) & (m_tag | m_r);
+        #[cfg(target_endian = "big")]
+        {
+            prev_bs = m_bs << 56;
+        }
+        if hit != 0 {
+            while hit != 0 {
+                #[cfg(target_endian = "little")]
+                let next_idx = {
+                    let i = (hit.trailing_zeros() >> 3) as usize;
+                    hit &= hit - 1;
+                    i
+                };
+                #[cfg(target_endian = "big")]
+                let next_idx = {
+                    let lz = hit.leading_zeros();
+                    hit ^= 1u64 << (63 - lz);
+                    (lz >> 3) as usize
+                };
+                let next_pos = offset + next_idx;
+                let next = slice[next_pos];
+                if next == b'r'
+                    || (next == tag_byte
+                        && (next_pos + 1 >= len || !slice[next_pos + 1].is_ascii_alphabetic()))
+                {
+                    return true;
+                }
             }
         }
-        offset += 16;
+        offset += 8;
     }
-    for (j, &b) in rem16.iter().enumerate() {
+    if prev_bs != 0 {
+        let next = slice[offset];
+        if next == b'r'
+            || (next == tag_byte && (offset + 1 >= len || !slice[offset + 1].is_ascii_alphabetic()))
+        {
+            return true;
+        }
+    }
+    for (j, &b) in rem.iter().enumerate() {
         if b == b'\\' {
             let bs = offset + j;
             let next = slice[bs + 1];
@@ -1205,19 +1278,7 @@ fn apply_block_binary_flag(
             break;
         }
         let first = bytes[tag_start];
-        let mut j = tag_start + 1;
-        let mut parens = 0usize;
-        while j < len {
-            let c = bytes[j];
-            if c == b'(' {
-                parens += 1;
-            } else if c == b')' && parens > 0 {
-                parens -= 1;
-            } else if parens == 0 && c == b'\\' {
-                break;
-            }
-            j += 1;
-        }
+        let j = find_tag_end(bytes, tag_start + 1);
         if !ignore_target_tag && first == tag_byte {
             let rest = &bytes[tag_start + 1..j];
             if rest.is_empty() {
@@ -1277,19 +1338,7 @@ fn apply_block_binary_dual(
             break;
         }
         let first = bytes[tag_start];
-        let mut j = tag_start + 1;
-        let mut parens = 0usize;
-        while j < len {
-            let c = bytes[j];
-            if c == b'(' {
-                parens += 1;
-            } else if c == b')' && parens > 0 {
-                parens -= 1;
-            } else if parens == 0 && c == b'\\' {
-                break;
-            }
-            j += 1;
-        }
+        let j = find_tag_end(bytes, tag_start + 1);
         if first == tag_byte {
             let rest = &bytes[tag_start + 1..j];
             if rest.is_empty() {
@@ -1434,7 +1483,7 @@ fn toggle_binary_tag(
     if end_block.is_none()
         && sel.end < bytes.len()
         && bytes[sel.end] == b'{'
-        && let Some(rel_close) = bytes[sel.end + 1..].iter().position(|&b| b == b'}')
+        && let Some(rel_close) = find_byte(&bytes[sel.end + 1..], b'}')
     {
         end_block = Some((sel.end, sel.end + 1 + rel_close));
     }
@@ -1442,7 +1491,7 @@ fn toggle_binary_tag(
     let mut after_sel_pos = sel.end;
     if after_sel_pos < bytes.len()
         && bytes[after_sel_pos] == b'{'
-        && let Some(rel_close) = bytes[after_sel_pos + 1..].iter().position(|&b| b == b'}')
+        && let Some(rel_close) = find_byte(&bytes[after_sel_pos + 1..], b'}')
     {
         after_sel_pos += rel_close + 2;
     }
@@ -1632,28 +1681,20 @@ fn write_block_with_tag(out: &mut String, block: &str, clean_name: &str, value: 
     let target = clean_name.as_bytes();
     let takes_text = target == b"fn" || target == b"r";
     let len = bytes.len();
-    // Preserve any tags appearing before the last `\r...` reset in the same block (unless editing `\r`).
+    // Preserve any tags appearing before the last `\r...` reset in the same block (unless editing
+    // `\r` itself or line-global `\an`).
     let mut scan_start = 0usize;
-    if target != b"r" {
+    if target != b"r" && target != b"an" && find_byte(bytes, b'r').is_some() {
         let mut k = 0usize;
         while k < len {
             if bytes[k] != b'\\' {
-                k += 1;
-                continue;
-            }
-            let mut m = k + 1;
-            let mut parens = 0usize;
-            while m < len {
-                let c = bytes[m];
-                if c == b'(' {
-                    parens += 1;
-                } else if c == b')' && parens > 0 {
-                    parens -= 1;
-                } else if parens == 0 && c == b'\\' {
+                if let Some(rel) = find_byte(&bytes[k..], b'\\') {
+                    k += rel;
+                } else {
                     break;
                 }
-                m += 1;
             }
+            let m = find_tag_end(bytes, k + 1);
             if bytes.get(k + 1) == Some(&b'r') {
                 scan_start = m;
             }
@@ -1666,23 +1707,14 @@ fn write_block_with_tag(out: &mut String, block: &str, clean_name: &str, value: 
 
     while i < len {
         if bytes[i] != b'\\' {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        let mut j = i + 1;
-        let mut parens = 0usize;
-        while j < len {
-            let c = bytes[j];
-            if c == b'(' {
-                parens += 1;
-            } else if c == b')' && parens > 0 {
-                parens -= 1;
-            } else if parens == 0 && c == b'\\' {
+            if let Some(rel) = find_byte(&bytes[i..], b'\\') {
+                i += rel;
+            } else {
                 break;
             }
-            j += 1;
         }
+        let start = i;
+        let j = find_tag_end(bytes, i + 1);
         let raw = &bytes[start + 1..j];
         let is_exact = raw.starts_with(target) && {
             let rest = &raw[target.len()..];
@@ -1720,10 +1752,7 @@ fn write_block_with_tag(out: &mut String, block: &str, clean_name: &str, value: 
 #[inline]
 fn replace_selection(text: &str, selection: TextSelection, insert: &str) -> TextEditResult {
     let sel = TextSelection::clamped(selection.start, selection.end, text);
-    let mut out = String::with_capacity(text.len() - (sel.end - sel.start) + insert.len());
-    out.push_str(&text[..sel.start]);
-    out.push_str(insert);
-    out.push_str(&text[sel.end..]);
+    let out = [&text[..sel.start], insert, &text[sel.end..]].concat();
     let caret = sel.start + insert.len();
     TextEditResult {
         text: out,
@@ -1760,14 +1789,16 @@ fn insert_or_merge_tag_at(
     }
 
     // Insert a brand-new `{\clean_name<value>}` at `pos`.
-    let mut out = String::with_capacity(text.len() + 3 + clean_name.len() + value.len());
-    out.push_str(&text[..pos]);
-    out.push('{');
-    out.push('\\');
-    out.push_str(clean_name);
-    out.push_str(value);
-    out.push('}');
-    out.push_str(&text[pos..]);
+    let out = [
+        &text[..pos],
+        "{",
+        "\\",
+        clean_name,
+        value,
+        "}",
+        &text[pos..],
+    ]
+    .concat();
     let delta = (3 + clean_name.len() + value.len()).cast_signed();
     (out, delta)
 }
@@ -1794,7 +1825,7 @@ fn find_enclosing_or_adjacent_block(bytes: &[u8], pos: usize) -> Option<(usize, 
         i -= 1;
         let c = bytes[i];
         if c == b'{' {
-            let rel_close = bytes[pos..].iter().position(|&b| b == b'}')?;
+            let rel_close = find_byte(&bytes[pos..], b'}')?;
             return Some((i, pos + rel_close));
         }
         if c == b'}' {
@@ -1804,7 +1835,7 @@ fn find_enclosing_or_adjacent_block(bytes: &[u8], pos: usize) -> Option<(usize, 
     // Case 3: immediately before `{` (e.g. `|{\an8}Hello`)
     if pos < bytes.len()
         && bytes[pos] == b'{'
-        && let Some(rel_close) = bytes[pos + 1..].iter().position(|&b| b == b'}')
+        && let Some(rel_close) = find_byte(&bytes[pos + 1..], b'}')
     {
         return Some((pos, pos + 1 + rel_close));
     }
@@ -2069,5 +2100,59 @@ mod tests {
             set_font_size("Hi", TextSelection::caret(0), f64::NAN).text,
             r"{\fs0}Hi"
         );
+    }
+
+    #[test]
+    fn swar_helpers_match_scalar_reference_across_all_alignments() {
+        fn scalar_has_relevant(slice: &[u8], tag_byte: u8) -> bool {
+            let len = slice.len();
+            for i in 0..len.saturating_sub(1) {
+                if slice[i] == b'\\' {
+                    let next = slice[i + 1];
+                    if next == b'r'
+                        || (next == tag_byte
+                            && (i + 2 >= len || !slice[i + 2].is_ascii_alphabetic()))
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        let patterns = [
+            "",
+            "\\",
+            r"\b",
+            r"\b1",
+            r"\b0",
+            r"\bord2",
+            r"\blur1",
+            r"\r",
+            r"\rStyle",
+            r"\an8\pos(10,20)\fs48\c&HFFFFFF&",
+        ];
+        for pad in 0..17usize {
+            let prefix = "x".repeat(pad);
+            for pat in patterns {
+                for suffix in ["", "x", "1", "o", "\\"] {
+                    let s = format!("{prefix}{pat}{suffix}");
+                    let b = s.as_bytes();
+                    for &tag in b"bius" {
+                        assert_eq!(
+                            has_relevant_binary_tag(b, tag),
+                            scalar_has_relevant(b, tag),
+                            "mismatch on {s:?} tag={}",
+                            tag as char
+                        );
+                    }
+                    assert_eq!(find_byte(b, b'\\'), b.iter().position(|&c| c == b'\\'));
+                    assert_eq!(
+                        find_byte2(b, b'\\', b'('),
+                        b.iter().position(|&c| c == b'\\' || c == b'(')
+                    );
+                }
+            }
+        }
     }
 }

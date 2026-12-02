@@ -15,8 +15,14 @@ const NUM_MIP_LEVELS: usize = 5;
 const MIP_RATIO: usize = 4;
 
 /// Minimum full L0 buckets in a single `push_interleaved_i16` call before using `rayon`.
+/// Kept high enough (~21.8 s @ 48 kHz) that 10 s first-screen builds run serially with zero
+/// thread-pool wake-up latency while full 24-minute episodes still parallelize across cores.
 #[cfg(feature = "rayon")]
-const PARALLEL_BUCKET_THRESHOLD: usize = 1024;
+const PARALLEL_BUCKET_THRESHOLD: usize = 4096;
+
+/// Number of L0 buckets per rayon work item to amortize task scheduling.
+#[cfg(feature = "rayon")]
+const PARALLEL_CHUNK_BUCKETS: usize = 256;
 
 /// Number of audio frames in one random-access pyramid block (`65,536` frames = `256` L0 buckets,
 /// `64` L1, `16` L2, `4` L3, `1` L4), matching `audio_cache::DEFAULT_BLOCK_FRAMES`.
@@ -31,7 +37,7 @@ pub struct PeakBucket {
 }
 
 impl PeakBucket {
-    /// Merges 4 child buckets into a parent mip bucket using bit-shift division.
+    /// Merges 4 child buckets into a parent mip bucket.
     #[inline]
     #[must_use]
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -274,31 +280,10 @@ impl WaveformPyramid {
                 let start_len = self.levels[0].len();
                 self.levels[0].resize(start_len + full_buckets, PeakBucket::default());
                 let dst = &mut self.levels[0][start_len..start_len + full_buckets];
-                match ch {
-                    1 => {
-                        let chunks = base_slice.as_chunks::<BASE_BUCKET_FRAMES>().0;
-                        dst.par_iter_mut()
-                            .zip(chunks.par_iter())
-                            .for_each(|(out, chunk)| *out = reduce_mono_i16_256(chunk));
-                    }
-                    2 => {
-                        let chunks = base_slice.as_chunks::<{ BASE_BUCKET_FRAMES * 2 }>().0;
-                        dst.par_iter_mut()
-                            .zip(chunks.par_iter())
-                            .for_each(|(out, chunk)| *out = reduce_stereo_i16_256(chunk));
-                    }
-                    6 => {
-                        let chunks = base_slice.as_chunks::<{ BASE_BUCKET_FRAMES * 6 }>().0;
-                        dst.par_iter_mut()
-                            .zip(chunks.par_iter())
-                            .for_each(|(out, chunk)| *out = reduce_6ch_i16_256(chunk));
-                    }
-                    _ => {
-                        dst.par_iter_mut()
-                            .zip(base_slice.par_chunks_exact(BASE_BUCKET_FRAMES * ch))
-                            .for_each(|(out, chunk)| *out = reduce_generic_i16(chunk, ch));
-                    }
-                }
+                let samples_per_chunk = PARALLEL_CHUNK_BUCKETS * BASE_BUCKET_FRAMES * ch;
+                dst.par_chunks_mut(PARALLEL_CHUNK_BUCKETS)
+                    .zip(base_slice.par_chunks(samples_per_chunk))
+                    .for_each(|(out_chunk, src_chunk)| fill_l0_buckets(out_chunk, src_chunk, ch));
                 frame_idx += full_buckets * BASE_BUCKET_FRAMES;
                 if frame_idx < frame_count {
                     self.accumulate_partial_i16(&samples[frame_idx * ch..frame_count * ch]);
@@ -309,24 +294,38 @@ impl WaveformPyramid {
 
             match ch {
                 1 => {
-                    for chunk in base_slice.as_chunks::<BASE_BUCKET_FRAMES>().0 {
-                        self.levels[0].push(reduce_mono_i16_256(chunk));
-                    }
+                    self.levels[0].extend(
+                        base_slice
+                            .as_chunks::<BASE_BUCKET_FRAMES>()
+                            .0
+                            .iter()
+                            .map(reduce_mono_i16_256),
+                    );
                 }
                 2 => {
-                    for chunk in base_slice.as_chunks::<{ BASE_BUCKET_FRAMES * 2 }>().0 {
-                        self.levels[0].push(reduce_stereo_i16_256(chunk));
-                    }
+                    self.levels[0].extend(
+                        base_slice
+                            .as_chunks::<{ BASE_BUCKET_FRAMES * 2 }>()
+                            .0
+                            .iter()
+                            .map(reduce_stereo_i16_256),
+                    );
                 }
                 6 => {
-                    for chunk in base_slice.as_chunks::<{ BASE_BUCKET_FRAMES * 6 }>().0 {
-                        self.levels[0].push(reduce_6ch_i16_256(chunk));
-                    }
+                    self.levels[0].extend(
+                        base_slice
+                            .as_chunks::<{ BASE_BUCKET_FRAMES * 6 }>()
+                            .0
+                            .iter()
+                            .map(reduce_6ch_i16_256),
+                    );
                 }
                 _ => {
-                    for chunk in base_slice.chunks_exact(BASE_BUCKET_FRAMES * ch) {
-                        self.levels[0].push(reduce_generic_i16(chunk, ch));
-                    }
+                    self.levels[0].extend(
+                        base_slice
+                            .chunks_exact(BASE_BUCKET_FRAMES * ch)
+                            .map(|chunk| reduce_generic_i16(chunk, ch)),
+                    );
                 }
             }
             frame_idx += full_buckets * BASE_BUCKET_FRAMES;
@@ -352,15 +351,19 @@ impl WaveformPyramid {
         if frame_count == 0 {
             return;
         }
+        let Some(base_start) = block_index.checked_mul(256) else {
+            return;
+        };
+        let num_l0 = frame_count.div_ceil(BASE_BUCKET_FRAMES);
+        let Some(base_end) = base_start.checked_add(num_l0) else {
+            return;
+        };
         let block_start_frame = (block_index as u64).saturating_mul(PYRAMID_BLOCK_FRAMES as u64);
         let block_end_frame = block_start_frame.saturating_add(frame_count as u64);
         if block_end_frame > self.total_frames {
             self.total_frames = block_end_frame;
         }
 
-        let base_start = block_index.saturating_mul(256);
-        let num_l0 = frame_count.div_ceil(BASE_BUCKET_FRAMES);
-        let base_end = base_start.saturating_add(num_l0);
         if self.levels[0].len() < base_end {
             self.levels[0].resize(base_end, PeakBucket::default());
         }
@@ -530,14 +533,20 @@ impl WaveformPyramid {
 
         let span = end_frame - start_frame;
         let frames_per_col = (span / (num_columns as u64)).max(1);
+        let needed_end = end_frame.min(self.total_frames);
 
-        // Pick the coarsest mip level whose bucket size <= frames_per_col (or level 0).
+        // Pick the coarsest mip level whose bucket size <= frames_per_col AND whose stored buckets
+        // cover the queried portion of `total_frames` (so unfinished pyramids do not drop trailing
+        // frames that have not yet been folded into higher mip levels).
         let mut level_idx = 0usize;
         let mut bucket_shift = BASE_BUCKET_SHIFT;
         for (lvl, level_buckets) in self.levels.iter().enumerate().skip(1) {
             let next_shift = bucket_shift + 2;
             let next_stride = 1u64 << next_shift;
-            if next_stride <= frames_per_col && !level_buckets.is_empty() {
+            let level_covers = (level_buckets.len() as u64)
+                .checked_mul(next_stride)
+                .is_some_and(|cov| cov >= needed_end);
+            if next_stride <= frames_per_col && !level_buckets.is_empty() && level_covers {
                 level_idx = lvl;
                 bucket_shift = next_shift;
             } else {
@@ -559,13 +568,14 @@ impl WaveformPyramid {
         let stored_len = buckets.len();
         let max_b = stored_len + usize::from(include_partial);
         let full_bucket_frames = 1u64 << bucket_shift;
-        let last_stored_frames = if self.total_frames > 0 {
-            let rem = self.total_frames & (full_bucket_frames - 1);
-            if rem == 0 || include_partial {
-                full_bucket_frames
-            } else {
-                rem
-            }
+        let last_stored_frames = if !include_partial
+            && stored_len > 0
+            && (stored_len as u64)
+                .checked_mul(full_bucket_frames)
+                .is_some_and(|cov| cov > self.total_frames)
+        {
+            let prev_frames = ((stored_len - 1) as u64).saturating_mul(full_bucket_frames);
+            self.total_frames.saturating_sub(prev_frames).max(1)
         } else {
             full_bucket_frames
         };
@@ -581,7 +591,50 @@ impl WaveformPyramid {
             out.resize(num_columns, PeakBucket::default());
             let dst_slice = &mut out[..num_columns];
             let has_partial_tail = last_stored_frames != full_bucket_frames;
-            if step >= 1 {
+            if step >= 1 && !has_partial_tail {
+                if rem == 0 {
+                    for dst in dst_slice {
+                        let c1 = c0 + step;
+                        #[allow(clippy::cast_possible_truncation)]
+                        let b0 = (c0 >> bucket_shift) as usize;
+                        #[allow(clippy::cast_possible_truncation)]
+                        let b1 = ((c1 - 1) >> bucket_shift) as usize + 1;
+                        *dst = if b1 <= b0 + 1 {
+                            buckets[b0]
+                        } else if b1 == b0 + 2 {
+                            PeakBucket::merge_2(buckets[b0], buckets[b0 + 1])
+                        } else if b1 == b0 + 3 {
+                            PeakBucket::merge_3(buckets[b0], buckets[b0 + 1], buckets[b0 + 2])
+                        } else {
+                            PeakBucket::merge_slice(&buckets[b0..b1])
+                        };
+                        c0 = c1;
+                    }
+                } else {
+                    for dst in dst_slice {
+                        let mut c1 = c0 + step;
+                        acc += rem;
+                        if acc >= cols_u64 {
+                            c1 += 1;
+                            acc -= cols_u64;
+                        }
+                        #[allow(clippy::cast_possible_truncation)]
+                        let b0 = (c0 >> bucket_shift) as usize;
+                        #[allow(clippy::cast_possible_truncation)]
+                        let b1 = ((c1 - 1) >> bucket_shift) as usize + 1;
+                        *dst = if b1 <= b0 + 1 {
+                            buckets[b0]
+                        } else if b1 == b0 + 2 {
+                            PeakBucket::merge_2(buckets[b0], buckets[b0 + 1])
+                        } else if b1 == b0 + 3 {
+                            PeakBucket::merge_3(buckets[b0], buckets[b0 + 1], buckets[b0 + 2])
+                        } else {
+                            PeakBucket::merge_slice(&buckets[b0..b1])
+                        };
+                        c0 = c1;
+                    }
+                }
+            } else if step >= 1 {
                 for dst in dst_slice {
                     let mut c1 = c0 + step;
                     acc += rem;
@@ -595,7 +648,7 @@ impl WaveformPyramid {
                     let b1 = ((c1 - 1) >> bucket_shift) as usize + 1;
                     *dst = if b1 <= b0 + 1 {
                         buckets[b0]
-                    } else if b1 == stored_len && has_partial_tail {
+                    } else if b1 == stored_len {
                         PeakBucket::merge_slice_weighted(
                             &buckets[b0..b1],
                             full_bucket_frames,
@@ -792,10 +845,7 @@ fn mix_frame_i16(frame: &[i16]) -> i16 {
     if frame.len() == 1 {
         frame[0]
     } else if frame.len() == 2 {
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            ((i32::from(frame[0]) + i32::from(frame[1])) >> 1) as i16
-        }
+        (frame[0] & frame[1]) + ((frame[0] ^ frame[1]) >> 1)
     } else {
         let sum: i32 = frame.iter().map(|&s| i32::from(s)).sum();
         let len = i32::try_from(frame.len()).unwrap_or(1);
@@ -806,144 +856,132 @@ fn mix_frame_i16(frame: &[i16]) -> i16 {
     }
 }
 
-/// Auto-vectorizable 256-frame mono reduction.
+/// Exact auto-vectorizable 256-frame mono reduction (bit-identical to `reduce_generic_i16`).
 #[inline]
 fn reduce_mono_i16_256(chunk: &[i16; BASE_BUCKET_FRAMES]) -> PeakBucket {
-    let mut min0 = i16::MAX;
-    let mut min1 = i16::MAX;
-    let mut min2 = i16::MAX;
-    let mut min3 = i16::MAX;
-    let mut max0 = i16::MIN;
-    let mut max1 = i16::MIN;
-    let mut max2 = i16::MIN;
-    let mut max3 = i16::MIN;
-    let mut sum0 = 0.0_f32;
-    let mut sum1 = 0.0_f32;
-    let mut sum2 = 0.0_f32;
-    let mut sum3 = 0.0_f32;
-    for g in chunk.as_chunks::<4>().0 {
-        let m0 = g[0];
-        let m1 = g[1];
-        let m2 = g[2];
-        let m3 = g[3];
-        min0 = min0.min(m0);
-        min1 = min1.min(m1);
-        min2 = min2.min(m2);
-        min3 = min3.min(m3);
-        max0 = max0.max(m0);
-        max1 = max1.max(m1);
-        max2 = max2.max(m2);
-        max3 = max3.max(m3);
-        let f0 = f32::from(m0);
-        let f1 = f32::from(m1);
-        let f2 = f32::from(m2);
-        let f3 = f32::from(m3);
-        sum0 += f0 * f0;
-        sum1 += f1 * f1;
-        sum2 += f2 * f2;
-        sum3 += f3 * f3;
+    let mut min_v = [i16::MAX; 8];
+    let mut max_v = [i16::MIN; 8];
+    let mut sum_sq = [0u64; 4];
+    for g in chunk.as_chunks::<8>().0 {
+        for k in 0..8 {
+            min_v[k] = min_v[k].min(g[k]);
+            max_v[k] = max_v[k].max(g[k]);
+        }
+        let s0 = i32::from(g[0]);
+        let s1 = i32::from(g[1]);
+        let s2 = i32::from(g[2]);
+        let s3 = i32::from(g[3]);
+        let s4 = i32::from(g[4]);
+        let s5 = i32::from(g[5]);
+        let s6 = i32::from(g[6]);
+        let s7 = i32::from(g[7]);
+        // Max of two i16 squares is 2 * 32768^2 = 2^31 <= u32::MAX (exact, no overflow).
+        let q0 = (s0 * s0).cast_unsigned() + (s4 * s4).cast_unsigned();
+        let q1 = (s1 * s1).cast_unsigned() + (s5 * s5).cast_unsigned();
+        let q2 = (s2 * s2).cast_unsigned() + (s6 * s6).cast_unsigned();
+        let q3 = (s3 * s3).cast_unsigned() + (s7 * s7).cast_unsigned();
+        sum_sq[0] += u64::from(q0);
+        sum_sq[1] += u64::from(q1);
+        sum_sq[2] += u64::from(q2);
+        sum_sq[3] += u64::from(q3);
     }
-    let sum_sq = (sum0 + sum1) + (sum2 + sum3);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let min_all = min_v[0]
+        .min(min_v[1])
+        .min(min_v[2].min(min_v[3]))
+        .min(min_v[4].min(min_v[5]).min(min_v[6].min(min_v[7])));
+    let max_all = max_v[0]
+        .max(max_v[1])
+        .max(max_v[2].max(max_v[3]))
+        .max(max_v[4].max(max_v[5]).max(max_v[6].max(max_v[7])));
+    let total_sq = (sum_sq[0] + sum_sq[1]) + (sum_sq[2] + sum_sq[3]);
     PeakBucket {
-        min: min0.min(min1).min(min2).min(min3),
-        max: max0.max(max1).max(max2).max(max3),
-        rms: (sum_sq * (1.0 / 256.0)).sqrt().min(f32::from(u16::MAX)) as u16,
+        min: min_all,
+        max: max_all,
+        rms: integer_sqrt_u64(total_sq >> 8),
     }
 }
 
-/// Auto-vectorizable 256-frame stereo reduction (512 interleaved `i16` samples).
+/// Exact auto-vectorizable 256-frame stereo reduction (512 interleaved `i16` samples,
+/// bit-identical to `reduce_generic_i16` using branchless `i16` floor-average).
 #[inline]
 fn reduce_stereo_i16_256(chunk: &[i16; BASE_BUCKET_FRAMES * 2]) -> PeakBucket {
-    let mut min0 = i16::MAX;
-    let mut min1 = i16::MAX;
-    let mut min2 = i16::MAX;
-    let mut min3 = i16::MAX;
-    let mut max0 = i16::MIN;
-    let mut max1 = i16::MIN;
-    let mut max2 = i16::MIN;
-    let mut max3 = i16::MIN;
-    let mut sum0 = 0.0_f32;
-    let mut sum1 = 0.0_f32;
-    let mut sum2 = 0.0_f32;
-    let mut sum3 = 0.0_f32;
-    for g in chunk.as_chunks::<8>().0 {
-        #[allow(clippy::cast_possible_truncation)]
-        let m0 = ((i32::from(g[0]) + i32::from(g[1])) >> 1) as i16;
-        #[allow(clippy::cast_possible_truncation)]
-        let m1 = ((i32::from(g[2]) + i32::from(g[3])) >> 1) as i16;
-        #[allow(clippy::cast_possible_truncation)]
-        let m2 = ((i32::from(g[4]) + i32::from(g[5])) >> 1) as i16;
-        #[allow(clippy::cast_possible_truncation)]
-        let m3 = ((i32::from(g[6]) + i32::from(g[7])) >> 1) as i16;
-        min0 = min0.min(m0);
-        min1 = min1.min(m1);
-        min2 = min2.min(m2);
-        min3 = min3.min(m3);
-        max0 = max0.max(m0);
-        max1 = max1.max(m1);
-        max2 = max2.max(m2);
-        max3 = max3.max(m3);
-        let f0 = f32::from(m0);
-        let f1 = f32::from(m1);
-        let f2 = f32::from(m2);
-        let f3 = f32::from(m3);
-        sum0 += f0 * f0;
-        sum1 += f1 * f1;
-        sum2 += f2 * f2;
-        sum3 += f3 * f3;
+    let mut min_v = [i16::MAX; 8];
+    let mut max_v = [i16::MIN; 8];
+    let mut sum_sq = [0u64; 4];
+    for g in chunk.as_chunks::<16>().0 {
+        // Deinterleave L/R into 8-wide arrays so LLVM vectorizes (l & r) + ((l ^ r) >> 1),
+        // min, max, and squaring into SSE2/AVX2 instructions with zero i32 widening for average.
+        let l = [g[0], g[2], g[4], g[6], g[8], g[10], g[12], g[14]];
+        let r = [g[1], g[3], g[5], g[7], g[9], g[11], g[13], g[15]];
+        let mut m = [0i16; 8];
+        for k in 0..8 {
+            let mk = (l[k] & r[k]) + ((l[k] ^ r[k]) >> 1);
+            m[k] = mk;
+            min_v[k] = min_v[k].min(mk);
+            max_v[k] = max_v[k].max(mk);
+        }
+        let s0 = i32::from(m[0]);
+        let s1 = i32::from(m[1]);
+        let s2 = i32::from(m[2]);
+        let s3 = i32::from(m[3]);
+        let s4 = i32::from(m[4]);
+        let s5 = i32::from(m[5]);
+        let s6 = i32::from(m[6]);
+        let s7 = i32::from(m[7]);
+        let q0 = (s0 * s0).cast_unsigned() + (s4 * s4).cast_unsigned();
+        let q1 = (s1 * s1).cast_unsigned() + (s5 * s5).cast_unsigned();
+        let q2 = (s2 * s2).cast_unsigned() + (s6 * s6).cast_unsigned();
+        let q3 = (s3 * s3).cast_unsigned() + (s7 * s7).cast_unsigned();
+        sum_sq[0] += u64::from(q0);
+        sum_sq[1] += u64::from(q1);
+        sum_sq[2] += u64::from(q2);
+        sum_sq[3] += u64::from(q3);
     }
-    let sum_sq = (sum0 + sum1) + (sum2 + sum3);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let min_all = min_v[0]
+        .min(min_v[1])
+        .min(min_v[2].min(min_v[3]))
+        .min(min_v[4].min(min_v[5]).min(min_v[6].min(min_v[7])));
+    let max_all = max_v[0]
+        .max(max_v[1])
+        .max(max_v[2].max(max_v[3]))
+        .max(max_v[4].max(max_v[5]).max(max_v[6].max(max_v[7])));
+    let total_sq = (sum_sq[0] + sum_sq[1]) + (sum_sq[2] + sum_sq[3]);
     PeakBucket {
-        min: min0.min(min1).min(min2).min(min3),
-        max: max0.max(max1).max(max2).max(max3),
-        rms: (sum_sq * (1.0 / 256.0)).sqrt().min(f32::from(u16::MAX)) as u16,
+        min: min_all,
+        max: max_all,
+        rms: integer_sqrt_u64(total_sq >> 8),
     }
 }
 
-/// Auto-vectorizable 256-frame 5.1 surround reduction (1,536 interleaved `i16` samples).
+/// Exact auto-vectorizable 256-frame 5.1 surround reduction (1,536 interleaved `i16` samples,
+/// bit-identical to `reduce_generic_i16`).
 #[inline]
 fn reduce_6ch_i16_256(chunk: &[i16; BASE_BUCKET_FRAMES * 6]) -> PeakBucket {
-    let mut min0 = i16::MAX;
-    let mut min1 = i16::MAX;
-    let mut max0 = i16::MIN;
-    let mut max1 = i16::MIN;
-    let mut sum0 = 0.0_f32;
-    let mut sum1 = 0.0_f32;
-    for g in chunk.as_chunks::<12>().0 {
-        #[allow(clippy::cast_possible_truncation)]
-        let m0 = ((i32::from(g[0])
-            + i32::from(g[1])
-            + i32::from(g[2])
-            + i32::from(g[3])
-            + i32::from(g[4])
-            + i32::from(g[5]))
-            / 6) as i16;
-        #[allow(clippy::cast_possible_truncation)]
-        let m1 = ((i32::from(g[6])
-            + i32::from(g[7])
-            + i32::from(g[8])
-            + i32::from(g[9])
-            + i32::from(g[10])
-            + i32::from(g[11]))
-            / 6) as i16;
-        min0 = min0.min(m0);
-        min1 = min1.min(m1);
-        max0 = max0.max(m0);
-        max1 = max1.max(m1);
-        let f0 = f32::from(m0);
-        let f1 = f32::from(m1);
-        sum0 += f0 * f0;
-        sum1 += f1 * f1;
+    let mut min_v = [i16::MAX; 4];
+    let mut max_v = [i16::MIN; 4];
+    let mut sum_sq = [0u64; 4];
+    for g in chunk.as_chunks::<24>().0 {
+        for k in 0..4 {
+            let base = k * 6;
+            #[allow(clippy::cast_possible_truncation)]
+            let mk = ((i32::from(g[base])
+                + i32::from(g[base + 1])
+                + i32::from(g[base + 2])
+                + i32::from(g[base + 3])
+                + i32::from(g[base + 4])
+                + i32::from(g[base + 5]))
+                / 6) as i16;
+            min_v[k] = min_v[k].min(mk);
+            max_v[k] = max_v[k].max(mk);
+            let s = i32::from(mk);
+            sum_sq[k] += u64::from((s * s).cast_unsigned());
+        }
     }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let total_sq = (sum_sq[0] + sum_sq[1]) + (sum_sq[2] + sum_sq[3]);
     PeakBucket {
-        min: min0.min(min1),
-        max: max0.max(max1),
-        rms: ((sum0 + sum1) * (1.0 / 256.0))
-            .sqrt()
-            .min(f32::from(u16::MAX)) as u16,
+        min: min_v[0].min(min_v[1]).min(min_v[2].min(min_v[3])),
+        max: max_v[0].max(max_v[1]).max(max_v[2].max(max_v[3])),
+        rms: integer_sqrt_u64(total_sq >> 8),
     }
 }
 
@@ -990,14 +1028,11 @@ fn reduce_partial_i16(slice: &[i16], channels: usize) -> PeakBucket {
     }
 }
 
+/// Branchless hardware square root; `f64` represents all `u16::MAX^2` (`<= 4.29e9 < 2^53`) exactly.
 #[inline]
 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn integer_sqrt_u64(v: u64) -> u16 {
-    if i32::try_from(v).is_ok() {
-        ((v as i32) as f32).sqrt() as u16
-    } else {
-        (v as f64).sqrt().min(f64::from(u16::MAX)) as u16
-    }
+    (v as f64).sqrt().min(f64::from(u16::MAX)) as u16
 }
 
 #[cfg(test)]
@@ -1118,5 +1153,94 @@ mod tests {
                 "fast vs slow mismatch for {start}..{end} px={px}"
             );
         }
+    }
+
+    #[test]
+    fn specialized_reducers_match_generic_path_bit_identically_including_extremes() {
+        let mut seed = 0x1234_5678u32;
+        let mut next_i16 = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            {
+                (seed >> 16) as i16
+            }
+        };
+
+        // Mono: random, all i16::MIN, all i16::MAX, alternating extremes.
+        let mono_cases: [[i16; BASE_BUCKET_FRAMES]; 4] = [
+            std::array::from_fn(|_| next_i16()),
+            [i16::MIN; BASE_BUCKET_FRAMES],
+            [i16::MAX; BASE_BUCKET_FRAMES],
+            std::array::from_fn(|i| if i % 2 == 0 { i16::MIN } else { i16::MAX }),
+        ];
+        for case in &mono_cases {
+            assert_eq!(reduce_mono_i16_256(case), reduce_generic_i16(case, 1));
+        }
+
+        // Stereo: random, all i16::MIN, mixed i16::MIN/i16::MAX, -1/0 rounding edge.
+        let stereo_cases: [[i16; BASE_BUCKET_FRAMES * 2]; 4] = [
+            std::array::from_fn(|_| next_i16()),
+            [i16::MIN; BASE_BUCKET_FRAMES * 2],
+            std::array::from_fn(|i| if i % 2 == 0 { i16::MIN } else { i16::MAX }),
+            std::array::from_fn(|i| if i % 2 == 0 { -1 } else { 0 }),
+        ];
+        for case in &stereo_cases {
+            assert_eq!(reduce_stereo_i16_256(case), reduce_generic_i16(case, 2));
+        }
+
+        // 5.1 (6-channel): random, all i16::MIN, all i16::MAX, mixed signs.
+        let ch6_cases: [[i16; BASE_BUCKET_FRAMES * 6]; 4] = [
+            std::array::from_fn(|_| next_i16()),
+            [i16::MIN; BASE_BUCKET_FRAMES * 6],
+            [i16::MAX; BASE_BUCKET_FRAMES * 6],
+            std::array::from_fn(|i| if i % 3 == 0 { i16::MIN } else { i16::MAX }),
+        ];
+        for case in &ch6_cases {
+            assert_eq!(reduce_6ch_i16_256(case), reduce_generic_i16(case, 6));
+        }
+
+        // Also verify parallel rayon push matches chunked serial push for 1, 2, 6, 8 channels.
+        for ch in [1u16, 2, 6, 8] {
+            let ch_us = usize::from(ch);
+            let frames = BASE_BUCKET_FRAMES * 4_200 + 73;
+            let pcm: Vec<i16> = (0..frames * ch_us).map(|_| next_i16()).collect();
+            let mut par_pyr = WaveformPyramid::new(48_000, ch).expect("par");
+            par_pyr.push_interleaved_i16(&pcm);
+            par_pyr.finish();
+
+            let mut ser_pyr = WaveformPyramid::new(48_000, ch).expect("ser");
+            for chunk in pcm.chunks(BASE_BUCKET_FRAMES * 128 * ch_us) {
+                ser_pyr.push_interleaved_i16(chunk);
+            }
+            ser_pyr.finish();
+
+            assert_eq!(
+                par_pyr.levels, ser_pyr.levels,
+                "par vs ser mismatch ch={ch}"
+            );
+        }
+    }
+
+    #[test]
+    fn unfinished_pyramid_query_includes_unfolded_tail_and_write_block_guards_overflow() {
+        // 5 L0 buckets (1280 frames): L1 has only 1 bucket (0..1024) before finish().
+        // Put silence in 0..1024 and a loud spike in 1024..1280.
+        let mut pyr = WaveformPyramid::new(48_000, 1).expect("pyr");
+        let mut pcm = vec![0i16; 1024];
+        pcm.extend_from_slice(&[20_000i16; 256]);
+        pyr.push_interleaved_i16(&pcm);
+
+        // Query full 0..1280 into 1 column BEFORE finish(): must still see the 20_000 spike!
+        let mut cols = Vec::new();
+        pyr.query_columns(0, 1280, 1, &mut cols);
+        assert_eq!(cols.len(), 1);
+        assert_eq!(
+            cols[0].max, 20_000,
+            "unfinished pyramid dropped unfolded L0 tail"
+        );
+
+        // Huge block_index must not overflow or panic.
+        pyr.write_block_i16(usize::MAX, &[100i16; 256]);
+        assert_eq!(pyr.total_frames(), 1280);
     }
 }

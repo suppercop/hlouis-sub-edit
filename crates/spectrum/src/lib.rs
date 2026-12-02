@@ -15,7 +15,7 @@
 use rayon::prelude::*;
 use rustfft::{FftPlanner, num_complex::Complex};
 use std::collections::HashMap;
-use std::f32::consts::PI;
+use std::f32::consts::{LN_10, PI};
 use std::sync::Arc;
 use theme::{Palette, Rgba8};
 
@@ -231,10 +231,23 @@ pub(crate) fn fast_log10(v: f32) -> f32 {
     (exp as f32 + log2_m) * std::f32::consts::LOG10_2
 }
 
-/// Fast IEEE-754 `10 * log10(p)` for positive `p` (accurate to `< 0.01 dB`, zero libm calls).
+/// Fast IEEE-754 `10 * log10(p)` for positive `p` (accurate to `< 0.03 dB`, zero libm calls).
 #[inline]
 fn fast_power_db(p: f32) -> f32 {
     10.0 * fast_log10(p)
+}
+
+/// Fast quantized `(fast_log10(1.0 + m) * 96.0).clamp(0.0, 255.0) as u8` with folded constant.
+#[inline]
+fn fast_log1p_to_u8(m: f32) -> u8 {
+    const LOG2_TO_U8: f32 = 96.0 * std::f32::consts::LOG10_2;
+    let v = (1.0 + m).max(1.0);
+    let bits = v.to_bits();
+    let exp = (bits >> 23).cast_signed() - 127;
+    let mant = f32::from_bits((bits & 0x007f_ffff) | 0x3f80_0000);
+    let x = mant - 1.0;
+    let log2_m = x * (std::f32::consts::LOG2_E + x * (-0.721_347_5 + x * 0.278_652_5));
+    ((exp as f32 + log2_m) * LOG2_TO_U8).min(255.0) as u8
 }
 
 /// Key uniquely identifying a cached spectrum tile.
@@ -298,74 +311,103 @@ impl SpectrumCache {
         };
         let gain = 256.0 * scale * inv_fft_sq;
         let quarter_gain = 0.25 * gain;
+        // Pre-scale window by sqrt(gain) so the FFT output already includes `gain` and unpack
+        // avoids a per-bin multiply (`quarter_gain` becomes `0.25`).
+        let gain_sqrt = gain.sqrt();
+        let scaled_window: Vec<f32> = window.iter().map(|&w| w * gain_sqrt).collect();
+        // Batch multiple FFTs per `process_with_scratch` call to amortize virtual dispatch while
+        // keeping the working set inside L1 cache (16 * 256 * 8B = 32 KiB for Regular).
+        let batch_pairs = (4096 / fft_size).clamp(1, 16);
 
         let built_tiles: Vec<(TileKey, SpectrumTile)> = (0..tile_count)
             .into_par_iter()
             .map_init(
                 || {
                     (
-                        vec![Complex::new(0.0f32, 0.0f32); fft_size],
+                        vec![Complex::new(0.0f32, 0.0f32); fft_size * batch_pairs],
                         vec![Complex::new(0.0f32, 0.0f32); fft.get_inplace_scratch_len()],
                     )
                 },
-                |(buf, scratch), tile_idx| {
+                |(batch_buf, scratch), tile_idx| {
                     let col_start = tile_idx * TILE_WIDTH;
                     let width = (total_cols - col_start).min(TILE_WIDTH);
                     let mut intensities = vec![0u8; width * bins];
 
                     let pairs = width / 2;
-                    for p in 0..pairs {
-                        let s0 = (col_start + p * 2) * hop;
-                        let s1 = s0 + hop;
-                        let x0 = &samples[s0..s0 + fft_size];
-                        let x1 = &samples[s1..s1 + fft_size];
-                        for i in 0..fft_size {
-                            let w = window[i];
-                            buf[i] = Complex::new(x0[i] * w, x1[i] * w);
-                        }
-                        fft.process_with_scratch(buf, scratch);
+                    let mut p = 0usize;
+                    while p < pairs {
+                        let count = (pairs - p).min(batch_pairs);
+                        let active_buf = &mut batch_buf[..count * fft_size];
 
-                        let base0 = p * 2 * bins;
-                        let base1 = base0 + bins;
-                        let z0 = buf[0];
-                        intensities[base0] =
-                            (fast_log10(1.0 + z0.re * z0.re * gain) * 96.0).clamp(0.0, 255.0) as u8;
-                        intensities[base1] =
-                            (fast_log10(1.0 + z0.im * z0.im * gain) * 96.0).clamp(0.0, 255.0) as u8;
-
-                        for bin in 1..bins {
-                            let a = buf[bin];
-                            let b = buf[fft_size - bin];
-                            let re0 = a.re + b.re;
-                            let im0 = a.im - b.im;
-                            let re1 = a.re - b.re;
-                            let im1 = a.im + b.im;
-                            let m0 = (re0 * re0 + im0 * im0) * quarter_gain;
-                            let m1 = (re1 * re1 + im1 * im1) * quarter_gain;
-                            intensities[base0 + bin] =
-                                (fast_log10(1.0 + m0) * 96.0).clamp(0.0, 255.0) as u8;
-                            intensities[base1 + bin] =
-                                (fast_log10(1.0 + m1) * 96.0).clamp(0.0, 255.0) as u8;
+                        for (b_idx, slot) in active_buf.chunks_exact_mut(fft_size).enumerate() {
+                            let pair_idx = p + b_idx;
+                            let s0 = (col_start + pair_idx * 2) * hop;
+                            let s1 = s0 + hop;
+                            let x0 = &samples[s0..s0 + fft_size];
+                            let x1 = &samples[s1..s1 + fft_size];
+                            for (((dst, &v0), &v1), &w) in slot
+                                .iter_mut()
+                                .zip(x0.iter())
+                                .zip(x1.iter())
+                                .zip(scaled_window.iter())
+                            {
+                                *dst = Complex::new(v0 * w, v1 * w);
+                            }
                         }
+
+                        fft.process_with_scratch(active_buf, scratch);
+
+                        for (b_idx, slot) in active_buf.chunks_exact(fft_size).enumerate() {
+                            let pair_idx = p + b_idx;
+                            let base0 = pair_idx * 2 * bins;
+                            let (out0, out1) =
+                                intensities[base0..base0 + 2 * bins].split_at_mut(bins);
+                            let z0 = slot[0];
+                            out0[0] = fast_log1p_to_u8(z0.re * z0.re);
+                            out1[0] = fast_log1p_to_u8(z0.im * z0.im);
+
+                            let (head, tail) = slot.split_at(bins);
+                            let forward = &head[1..bins];
+                            let backward = &tail[1..bins];
+                            for (((&a, &b), d0), d1) in forward
+                                .iter()
+                                .zip(backward.iter().rev())
+                                .zip(out0[1..bins].iter_mut())
+                                .zip(out1[1..bins].iter_mut())
+                            {
+                                let re0 = a.re + b.re;
+                                let im0 = a.im - b.im;
+                                let re1 = a.re - b.re;
+                                let im1 = a.im + b.im;
+                                *d0 = fast_log1p_to_u8((re0 * re0 + im0 * im0) * 0.25);
+                                *d1 = fast_log1p_to_u8((re1 * re1 + im1 * im1) * 0.25);
+                            }
+                        }
+
+                        p += count;
                     }
 
                     if width % 2 == 1 {
                         let local_col = width - 1;
                         let s0 = (col_start + local_col) * hop;
-                        for i in 0..fft_size {
-                            buf[i] = Complex::new(samples[s0 + i] * window[i], 0.0);
+                        let buf = &mut batch_buf[..fft_size];
+                        for ((dst, &v), &w) in buf
+                            .iter_mut()
+                            .zip(samples[s0..s0 + fft_size].iter())
+                            .zip(scaled_window.iter())
+                        {
+                            *dst = Complex::new(v * w, 0.0);
                         }
                         fft.process_with_scratch(buf, scratch);
 
                         let base = local_col * bins;
-                        for bin in 0..bins {
-                            let c = buf[bin];
-                            let mag2 = (c.re * c.re + c.im * c.im) * gain;
-                            let db = fast_log10(1.0 + mag2) * 96.0;
-                            intensities[base + bin] = db.clamp(0.0, 255.0) as u8;
+                        let out = &mut intensities[base..base + bins];
+                        for (dst, c) in out.iter_mut().zip(buf[..bins].iter()) {
+                            *dst = fast_log1p_to_u8(c.re * c.re + c.im * c.im);
                         }
                     }
 
+                    let _ = quarter_gain;
                     (
                         TileKey {
                             zoom_level: 0,
@@ -688,12 +730,12 @@ pub(crate) fn map_freq_scale_norm(
     match freq_scale {
         SpectrumFreqScale::Linear => frac.clamp(0.0, 1.0),
         SpectrumFreqScale::Log => {
-            let hz = f_min * ratio.powf(frac);
+            let hz = f_min * (frac * ratio.ln()).exp();
             (hz / nyquist).clamp(0.0, 1.0)
         }
         SpectrumFreqScale::Mel => {
             let mel = frac * mel_max;
-            let hz = 700.0_f32 * (10.0_f32.powf(mel / 2595.0) - 1.0);
+            let hz = 700.0_f32 * ((mel * (LN_10 / 2595.0)).exp() - 1.0);
             (hz / nyquist).clamp(0.0, 1.0)
         }
     }
@@ -777,11 +819,13 @@ pub struct RealtimeSpectrumRenderer {
     pub(crate) fft_size: usize,
     pub(crate) bins: usize,
     pub(crate) fft: Arc<dyn rustfft::Fft<f32>>,
-    pub(crate) window: Vec<f32>,
+    /// Pre-scaled Hann window (`hann[i] / 32768.0`) for direct `i16` loading.
+    pub(crate) window_i16: Vec<f32>,
     pub(crate) fft_buf: Vec<Complex<f32>>,
     pub(crate) fft_scratch: Vec<Complex<f32>>,
     pub(crate) sample_scratch: Vec<i16>,
     pub(crate) bin_db: Vec<f32>,
+    pub(crate) bin_db_second: Vec<f32>,
     pub(crate) prev_bin_db: Vec<f32>,
     pub(crate) speech_sort_scratch: Vec<f32>,
     auto_samples_scratch: Vec<f32>,
@@ -803,16 +847,18 @@ impl RealtimeSpectrumRenderer {
         let mut planner = FftPlanner::<f32>::new();
         let fft = planner.plan_fft_forward(size);
         let scratch_len = fft.get_inplace_scratch_len();
-        let window = hann_window(size);
+        let inv_i16 = 1.0 / 32_768.0f32;
+        let window_i16 = hann_window(size).into_iter().map(|w| w * inv_i16).collect();
         Self {
             fft_size: size,
             bins,
             fft,
-            window,
+            window_i16,
             fft_buf: vec![Complex::new(0.0, 0.0); size],
             fft_scratch: vec![Complex::new(0.0, 0.0); scratch_len],
             sample_scratch: Vec::with_capacity(size),
             bin_db: vec![SPECTRUM_MIN_DBFS; bins],
+            bin_db_second: vec![SPECTRUM_MIN_DBFS; bins],
             prev_bin_db: vec![SPECTRUM_MIN_DBFS; bins],
             speech_sort_scratch: Vec::with_capacity(bins),
             auto_samples_scratch: Vec::with_capacity(4096),
@@ -897,37 +943,106 @@ impl RealtimeSpectrumRenderer {
         self.cached_row_key = (height_px, sample_rate, freq_scale, cutoff_bits);
     }
 
+    pub(crate) fn load_windowed_real<F>(
+        &mut self,
+        center_sample: usize,
+        read_samples: &mut F,
+        write_imag: bool,
+    ) where
+        F: FnMut(usize, usize, &mut Vec<i16>),
+    {
+        let n = self.fft_size;
+        let half = n / 2;
+        let left_pad = half.saturating_sub(center_sample);
+        let s0 = center_sample.saturating_sub(half);
+        let read_len = n - left_pad;
+        read_samples(s0, read_len, &mut self.sample_scratch);
+        let avail = self.sample_scratch.len().min(read_len);
+
+        if write_imag {
+            for c in &mut self.fft_buf[..left_pad] {
+                c.im = 0.0;
+            }
+            for ((dst, &s), &w) in self.fft_buf[left_pad..left_pad + avail]
+                .iter_mut()
+                .zip(self.sample_scratch[..avail].iter())
+                .zip(self.window_i16[left_pad..left_pad + avail].iter())
+            {
+                dst.im = f32::from(s) * w;
+            }
+            for c in &mut self.fft_buf[left_pad + avail..n] {
+                c.im = 0.0;
+            }
+        } else {
+            if left_pad > 0 {
+                self.fft_buf[..left_pad].fill(Complex::new(0.0, 0.0));
+            }
+            for ((dst, &s), &w) in self.fft_buf[left_pad..left_pad + avail]
+                .iter_mut()
+                .zip(self.sample_scratch[..avail].iter())
+                .zip(self.window_i16[left_pad..left_pad + avail].iter())
+            {
+                *dst = Complex::new(f32::from(s) * w, 0.0);
+            }
+            self.fft_buf[left_pad + avail..n].fill(Complex::new(0.0, 0.0));
+        }
+    }
+
     pub(crate) fn compute_column_db<F>(&mut self, center_sample: usize, read_samples: &mut F)
     where
         F: FnMut(usize, usize, &mut Vec<i16>),
     {
-        let half = self.fft_size / 2;
-        let left_pad = half.saturating_sub(center_sample);
-        let s0 = center_sample.saturating_sub(half);
-        let read_len = self.fft_size - left_pad;
-        read_samples(s0, read_len, &mut self.sample_scratch);
-
-        if left_pad > 0 {
-            self.fft_buf[..left_pad].fill(Complex::new(0.0, 0.0));
-        }
-        let avail = self.sample_scratch.len().min(read_len);
-        let inv_i16 = 1.0 / 32_768.0f32;
-        for i in 0..avail {
-            let s = f32::from(self.sample_scratch[i]) * inv_i16;
-            let buf_idx = left_pad + i;
-            self.fft_buf[buf_idx] = Complex::new(s * self.window[buf_idx], 0.0);
-        }
-        self.fft_buf[left_pad + avail..self.fft_size].fill(Complex::new(0.0, 0.0));
+        self.load_windowed_real(center_sample, read_samples, false);
         self.fft
             .process_with_scratch(&mut self.fft_buf, &mut self.fft_scratch);
 
         // Single-sided Hann-compensated amplitude normalization -> dBFS.
         let norm = 4.0 / (self.fft_size as f32);
         let norm_sq = norm * norm;
-        for bin in 0..self.bins {
-            let c = self.fft_buf[bin];
+        for (dst, c) in self.bin_db.iter_mut().zip(self.fft_buf[..self.bins].iter()) {
             let p = (c.re * c.re + c.im * c.im) * norm_sq;
-            self.bin_db[bin] = fast_power_db(p);
+            *dst = fast_power_db(p);
+        }
+    }
+
+    /// Computes two real STFT columns in one complex FFT into `self.bin_db` and `self.bin_db_second`.
+    pub(crate) fn compute_two_columns_db<F>(
+        &mut self,
+        center0: usize,
+        center1: usize,
+        read_samples: &mut F,
+    ) where
+        F: FnMut(usize, usize, &mut Vec<i16>),
+    {
+        self.load_windowed_real(center0, read_samples, false);
+        self.load_windowed_real(center1, read_samples, true);
+        self.fft
+            .process_with_scratch(&mut self.fft_buf, &mut self.fft_scratch);
+
+        let bins = self.bins;
+        let norm = 4.0 / (self.fft_size as f32);
+        let norm_sq = norm * norm;
+        let quarter_norm_sq = norm_sq * 0.25;
+
+        let z0 = self.fft_buf[0];
+        self.bin_db[0] = fast_power_db(z0.re * z0.re * norm_sq);
+        self.bin_db_second[0] = fast_power_db(z0.im * z0.im * norm_sq);
+
+        let (head, tail) = self.fft_buf.split_at(bins);
+        let forward = &head[1..bins];
+        let backward = &tail[1..bins];
+        for (((&a, &b), d0), d1) in forward
+            .iter()
+            .zip(backward.iter().rev())
+            .zip(self.bin_db[1..bins].iter_mut())
+            .zip(self.bin_db_second[1..bins].iter_mut())
+        {
+            let re0 = a.re + b.re;
+            let im0 = a.im - b.im;
+            let re1 = a.re - b.re;
+            let im1 = a.im + b.im;
+            *d0 = fast_power_db((re0 * re0 + im0 * im0) * quarter_norm_sq);
+            *d1 = fast_power_db((re1 * re1 + im1 * im1) * quarter_norm_sq);
         }
     }
 
@@ -940,8 +1055,26 @@ impl RealtimeSpectrumRenderer {
         let span_ms = spec.end_ms.saturating_sub(spec.start_ms).max(1) as f64;
         let sr_f = f64::from(spec.sample_rate.max(1));
 
-        for p in 0..probes {
-            let frac = (p as f64 + 0.5) / (probes as f64);
+        let pairs = probes / 2;
+        for p in 0..pairs {
+            let f0 = ((p * 2) as f64 + 0.5) / (probes as f64);
+            let f1 = ((p * 2 + 1) as f64 + 0.5) / (probes as f64);
+            let c0 = (((spec.start_ms as f64 + f0 * span_ms).max(0.0) * sr_f) / 1_000.0) as usize;
+            let c1 = (((spec.start_ms as f64 + f1 * span_ms).max(0.0) * sr_f) / 1_000.0) as usize;
+            self.compute_two_columns_db(c0, c1, read_samples);
+            for &db in &self.bin_db[1..] {
+                if db > -110.0 {
+                    self.auto_samples_scratch.push(db);
+                }
+            }
+            for &db in &self.bin_db_second[1..] {
+                if db > -110.0 {
+                    self.auto_samples_scratch.push(db);
+                }
+            }
+        }
+        if probes % 2 == 1 {
+            let frac = ((probes - 1) as f64 + 0.5) / (probes as f64);
             let t_ms = spec.start_ms as f64 + frac * span_ms;
             let center_s = ((t_ms.max(0.0) * sr_f) / 1_000.0) as usize;
             self.compute_column_db(center_s, read_samples);
@@ -974,6 +1107,7 @@ impl RealtimeSpectrumRenderer {
     /// On a full-screen render (`col_range == 0..width_px`), auto-calibrates the dynamic range
     /// inside `[-90, -4]` dBFS; on partial scroll updates, reuses the calibrated range so only
     /// `col_range.len()` FFTs are computed with zero flicker.
+    #[allow(clippy::too_many_lines)]
     pub fn render_columns_range_with<F>(
         &mut self,
         spec: SpectrumViewportSpec,
@@ -1025,11 +1159,63 @@ impl RealtimeSpectrumRenderer {
             self.prev_bin_db.fill(SPECTRUM_MIN_DBFS);
         }
 
-        for x in c0..c1 {
+        let center_for_x = |x: usize| -> usize {
             let t_ms = spec.start_ms as f64 + ((x as f64 + 0.5) / width_f) * span_ms;
-            let center_s = ((t_ms.max(0.0) * sr_f) / 1_000.0) as usize;
-            self.compute_column_db(center_s, &mut read_samples);
+            ((t_ms.max(0.0) * sr_f) / 1_000.0) as usize
+        };
 
+        let mut x = c0;
+        while x + 1 < c1 {
+            let center0 = center_for_x(x);
+            let center1 = center_for_x(x + 1);
+            self.compute_two_columns_db(center0, center1, &mut read_samples);
+
+            let speech_l0 = compute_speech_likelihood(
+                &self.bin_db,
+                &self.prev_bin_db,
+                &mut self.speech_sort_scratch,
+                sp_lo,
+                sp_hi,
+                hi_lo,
+                x > 0,
+            );
+            let col_speech_db0 = -9.0 + speech_l0 * 13.0;
+            self.prev_bin_db.copy_from_slice(&self.bin_db);
+
+            let speech_l1 = compute_speech_likelihood(
+                &self.bin_db_second,
+                &self.prev_bin_db,
+                &mut self.speech_sort_scratch,
+                sp_lo,
+                sp_hi,
+                hi_lo,
+                true,
+            );
+            let col_speech_db1 = -9.0 + speech_l1 * 13.0;
+            self.prev_bin_db.copy_from_slice(&self.bin_db_second);
+
+            for y in 0..spec.height_px {
+                let (b0, b1, alpha, v_bin) = self.row_bins[y];
+                let row_off = y * spec.width_px + x;
+
+                let db0 = self.bin_db[b0] + (self.bin_db[b1] - self.bin_db[b0]) * alpha;
+                let adj0 = speech_band_adjustment(col_speech_db0, v_bin, sp_lo_norm, sp_hi_norm);
+                let lin0 = ((db0 + boost_db + adj0 - floor_db) * inv_span).clamp(0.0, 1.0);
+                out_rgba[row_off] =
+                    lut.normal[usize::from(self.gamma_lut[(lin0 * 1023.0) as usize])];
+
+                let db1 = self.bin_db_second[b0]
+                    + (self.bin_db_second[b1] - self.bin_db_second[b0]) * alpha;
+                let adj1 = speech_band_adjustment(col_speech_db1, v_bin, sp_lo_norm, sp_hi_norm);
+                let lin1 = ((db1 + boost_db + adj1 - floor_db) * inv_span).clamp(0.0, 1.0);
+                out_rgba[row_off + 1] =
+                    lut.normal[usize::from(self.gamma_lut[(lin1 * 1023.0) as usize])];
+            }
+            x += 2;
+        }
+
+        if x < c1 {
+            self.compute_column_db(center_for_x(x), &mut read_samples);
             let speech_likelihood = compute_speech_likelihood(
                 &self.bin_db,
                 &self.prev_bin_db,

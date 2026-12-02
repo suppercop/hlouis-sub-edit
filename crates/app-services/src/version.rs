@@ -35,20 +35,43 @@ pub struct SemVer {
     pub pre: Option<String>,
 }
 
-fn parse_strict_u64(s: &str) -> Option<u64> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+#[inline]
+fn parse_u64_prefix(bytes: &[u8], pos: &mut usize) -> Option<u64> {
+    let start = *pos;
+    let mut val = 0u64;
+    while *pos < bytes.len() {
+        let d = bytes[*pos].wrapping_sub(b'0');
+        if d > 9 {
+            break;
+        }
+        val = val.checked_mul(10)?.checked_add(u64::from(d))?;
+        *pos += 1;
     }
-    s.parse::<u64>().ok()
+    (*pos > start).then_some(val)
 }
 
-fn is_valid_prerelease(pre: &str) -> bool {
-    !pre.is_empty()
-        && pre
-            .split('.')
-            .all(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+#[inline]
+fn is_valid_dot_identifiers_bytes(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut id_len = 0usize;
+    for &b in bytes {
+        if b == b'.' {
+            if id_len == 0 {
+                return false;
+            }
+            id_len = 0;
+        } else if b.is_ascii_alphanumeric() || b == b'-' {
+            id_len += 1;
+        } else {
+            return false;
+        }
+    }
+    id_len > 0
 }
 
+#[inline]
 fn cmp_numeric_str(a: &str, b: &str) -> Ordering {
     let a_trim = a.trim_start_matches('0');
     let b_trim = b.trim_start_matches('0');
@@ -90,49 +113,68 @@ impl SemVer {
     /// Returns [`VersionError::InvalidSemVer`] if the string is not a valid semver triple.
     pub fn parse(raw: &str) -> Result<Self, VersionError> {
         let trimmed = raw.trim();
-        let s = trimmed
-            .strip_prefix('v')
-            .or_else(|| trimmed.strip_prefix('V'))
-            .unwrap_or(trimmed);
+        let bytes = trimmed.as_bytes();
+        let mut pos = usize::from(matches!(bytes.first(), Some(b'v' | b'V')));
 
-        // Strip build metadata (+...) first per SemVer 2.0.0 §10 so '-' inside build
-        // metadata is never misread as a pre-release separator.
-        let without_build = match s.split_once('+') {
-            Some((before, build)) => {
-                if build.is_empty() {
-                    return Err(VersionError::InvalidSemVer(raw.to_owned()));
-                }
-                before
-            }
-            None => s,
-        };
-
-        let (core, pre) = match without_build.split_once('-') {
-            Some((c, p)) => {
-                if !is_valid_prerelease(p) {
-                    return Err(VersionError::InvalidSemVer(raw.to_owned()));
-                }
-                (c, Some(p.to_owned()))
-            }
-            None => (without_build, None),
-        };
-
-        let mut parts = core.split('.');
-        let major = parts
-            .next()
-            .and_then(parse_strict_u64)
+        let major = parse_u64_prefix(bytes, &mut pos)
             .ok_or_else(|| VersionError::InvalidSemVer(raw.to_owned()))?;
-        let minor = parts
-            .next()
-            .and_then(parse_strict_u64)
-            .ok_or_else(|| VersionError::InvalidSemVer(raw.to_owned()))?;
-        let patch = parts
-            .next()
-            .and_then(parse_strict_u64)
-            .ok_or_else(|| VersionError::InvalidSemVer(raw.to_owned()))?;
-        if parts.next().is_some() {
+        if bytes.get(pos) != Some(&b'.') {
             return Err(VersionError::InvalidSemVer(raw.to_owned()));
         }
+        pos += 1;
+        let minor = parse_u64_prefix(bytes, &mut pos)
+            .ok_or_else(|| VersionError::InvalidSemVer(raw.to_owned()))?;
+        if bytes.get(pos) != Some(&b'.') {
+            return Err(VersionError::InvalidSemVer(raw.to_owned()));
+        }
+        pos += 1;
+        let patch = parse_u64_prefix(bytes, &mut pos)
+            .ok_or_else(|| VersionError::InvalidSemVer(raw.to_owned()))?;
+
+        if pos == bytes.len() {
+            return Ok(Self {
+                major,
+                minor,
+                patch,
+                pre: None,
+            });
+        }
+
+        let mut pre = None;
+        if bytes[pos] == b'-' {
+            pos += 1;
+            let pre_start = pos;
+            let mut id_len = 0usize;
+            while pos < bytes.len() && bytes[pos] != b'+' {
+                let b = bytes[pos];
+                if b == b'.' {
+                    if id_len == 0 {
+                        return Err(VersionError::InvalidSemVer(raw.to_owned()));
+                    }
+                    id_len = 0;
+                } else if b.is_ascii_alphanumeric() || b == b'-' {
+                    id_len += 1;
+                } else {
+                    return Err(VersionError::InvalidSemVer(raw.to_owned()));
+                }
+                pos += 1;
+            }
+            if id_len == 0 {
+                return Err(VersionError::InvalidSemVer(raw.to_owned()));
+            }
+            pre = Some(trimmed[pre_start..pos].to_owned());
+        }
+
+        if pos < bytes.len() {
+            if bytes[pos] != b'+' {
+                return Err(VersionError::InvalidSemVer(raw.to_owned()));
+            }
+            // Validate build metadata (+...) per SemVer 2.0.0 §10.
+            if !is_valid_dot_identifiers_bytes(&bytes[pos + 1..]) {
+                return Err(VersionError::InvalidSemVer(raw.to_owned()));
+            }
+        }
+
         Ok(Self {
             major,
             minor,
@@ -209,7 +251,8 @@ pub fn parse_github_releases_json(json: &str) -> Result<Vec<ReleaseInfo>, Versio
 pub fn parse_github_releases_with_skipped(
     json: &str,
 ) -> Result<(Vec<ReleaseInfo>, Vec<String>), VersionError> {
-    let val: Value = serde_json::from_str(json)?;
+    let clean = json.strip_prefix('\u{FEFF}').unwrap_or(json);
+    let val: Value = serde_json::from_str(clean)?;
     let items: &[Value] = match &val {
         Value::Array(arr) => arr.as_slice(),
         Value::Object(_) => std::slice::from_ref(&val),
@@ -318,5 +361,25 @@ impl UpdateCheckState {
             .filter(|r| &r.version > current)
             .filter(|r| self.skipped_version.as_ref().is_none_or(|s| &r.version > s))
             .max_by(|a, b| a.version.cmp(&b.version))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_validates_build_metadata_and_releases_accepts_bom() {
+        assert!(SemVer::parse("1.2.3+build.42-sha").is_ok());
+        assert!(SemVer::parse("1.2.3+").is_err());
+        assert!(SemVer::parse("1.2.3+bad..build").is_err());
+        assert!(SemVer::parse("1.2.3+bad build").is_err());
+        assert!(SemVer::parse("1.2.3+a+b").is_err());
+
+        let bom_json = "\u{FEFF}{\"tag_name\":\"v2.0.0\",\"name\":\"v2.0.0\"}";
+        let (releases, skipped) = parse_github_releases_with_skipped(bom_json).expect("bom parse");
+        assert_eq!(skipped, Vec::<String>::new());
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].version, SemVer::parse("2.0.0").expect("semver"));
     }
 }

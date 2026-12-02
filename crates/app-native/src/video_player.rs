@@ -724,6 +724,7 @@ impl WorkerState {
                 .subtitle_overlay(frame.pts_ms, frame.width, frame.height);
         }
         frame.generation = self.generation;
+        frame.request = self.frame_request;
         frame.render_ms = start.elapsed().as_secs_f32() * 1000.0;
         Ok(frame)
     }
@@ -1237,6 +1238,8 @@ fn step_playback(
 }
 
 #[allow(clippy::too_many_arguments)]
+// Open + parallel subtitle renderer setup + first-frame handoff kept in one sequence; splitting it would hide the ordering.
+#[allow(clippy::too_many_lines)]
 fn handle_open_video(
     path: &Path,
     open_id: u64,
@@ -1274,15 +1277,42 @@ fn handle_open_video(
         ..HybridOptions::default()
     };
     let mut last_report = Instant::now();
-    let res = HybridVideo::open(path, &opts, cancel, |current, total| {
-        if open_id == latest_open_id.load(Ordering::Acquire)
-            && (last_report.elapsed() >= Duration::from_millis(50) || current == total)
-        {
-            last_report = Instant::now();
-            let _ = evt_tx.send(PlayerEvent::IndexingProgress { current, total });
-            ctx.request_repaint();
-        }
-    });
+    let (res, prebuilt_renderer) = if state.renderer.is_none() {
+        let ass_script = &mut state.ass_script;
+        std::thread::scope(|scope| {
+            // Overlap libass + DirectWrite font provider initialization with opening the video
+            // index so first-frame latency on indexed episodes does not pay both sequentially.
+            let renderer_job = scope.spawn(move || {
+                let mut r = AssSubRenderer::new(1920, 1080).map_err(|e| e.to_string())?;
+                apply_ass_content(&mut r, ass_script)?;
+                Ok::<AssSubRenderer, String>(r)
+            });
+            let open_res = HybridVideo::open(path, &opts, cancel, |current, total| {
+                if open_id == latest_open_id.load(Ordering::Acquire)
+                    && (last_report.elapsed() >= Duration::from_millis(50) || current == total)
+                {
+                    last_report = Instant::now();
+                    let _ = evt_tx.send(PlayerEvent::IndexingProgress { current, total });
+                    ctx.request_repaint();
+                }
+            });
+            (open_res, renderer_job.join().ok().and_then(Result::ok))
+        })
+    } else {
+        let open_res = HybridVideo::open(path, &opts, cancel, |current, total| {
+            if open_id == latest_open_id.load(Ordering::Acquire)
+                && (last_report.elapsed() >= Duration::from_millis(50) || current == total)
+            {
+                last_report = Instant::now();
+                let _ = evt_tx.send(PlayerEvent::IndexingProgress { current, total });
+                ctx.request_repaint();
+            }
+        });
+        (open_res, None)
+    };
+    if let Some(renderer) = prebuilt_renderer {
+        state.renderer = Some(renderer);
+    }
     match res {
         Ok(mut video) => {
             if open_id != latest_open_id.load(Ordering::Acquire) {
@@ -1306,6 +1336,7 @@ fn handle_open_video(
             state.current_frame = 0;
             state.preindex_attempted = false;
             let _ = evt_tx.send(PlayerEvent::VideoReady { info, file_name });
+            ctx.request_repaint();
             if let Some(msg) = notice {
                 let _ = evt_tx.send(PlayerEvent::ProviderNotice(msg));
             }

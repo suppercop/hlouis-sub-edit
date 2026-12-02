@@ -91,7 +91,7 @@ impl WsolaTimeStretcher {
     #[must_use]
     pub fn new(sample_rate: u32, channels: usize) -> Self {
         let sr = sample_rate.clamp(8_000, 384_000);
-        let ch = channels.max(1);
+        let ch = channels.clamp(1, 32);
         // 20 ms analysis window (even frame count), 10 ms synthesis hop, 5 ms search radius.
         let raw_win = ((sr as usize) * 20 / 1_000).max(64);
         let win_frames = raw_win + (raw_win & 1);
@@ -435,8 +435,9 @@ mod tests {
 
     #[test]
     fn extreme_sample_rate_and_nan_inf_inputs_are_safe() {
-        let s = WsolaTimeStretcher::new(u32::MAX, 2);
+        let s = WsolaTimeStretcher::new(u32::MAX, usize::MAX);
         assert_eq!(s.sample_rate(), 384_000);
+        assert_eq!(s.channels(), 32);
         let mut s_low = WsolaTimeStretcher::new(0, 0);
         assert_eq!(s_low.sample_rate(), 8_000);
         assert_eq!(s_low.channels(), 1);

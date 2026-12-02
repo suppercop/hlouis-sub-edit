@@ -3,15 +3,14 @@
 use perf_metrics::{HdrHistogram, PerfMetrics};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::hint::black_box;
 use std::time::Instant;
 
 struct CountingAlloc;
 
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
-
 thread_local! {
     static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
 }
 
 #[global_allocator]
@@ -21,7 +20,7 @@ static GLOBAL: CountingAlloc = CountingAlloc;
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if COUNTING.try_with(Cell::get).unwrap_or(false) {
-            ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+            let _ = ALLOC_COUNT.try_with(|c| c.set(c.get() + 1));
         }
         unsafe { System.alloc(layout) }
     }
@@ -32,7 +31,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
 }
 
 fn allocs() -> usize {
-    ALLOC_COUNT.load(Ordering::Relaxed)
+    ALLOC_COUNT.with(Cell::get)
 }
 
 fn hot_path_record_and_percentile_zero_alloc() {
@@ -45,10 +44,10 @@ fn hot_path_record_and_percentile_zero_alloc() {
     for i in 1..=2_000u64 {
         pm.keystroke_to_present.begin(i * 10_000_000);
         pm.record_frame_us((i * 37) % 50_000, i * 10_000_000 + 4_000_000);
-        let _ = std::hint::black_box(pm.frame_time.p50());
-        let _ = std::hint::black_box(pm.frame_time.p95());
-        let _ = std::hint::black_box(pm.frame_time.p99());
-        let _ = std::hint::black_box(pm.frame_time.worst());
+        let _ = black_box(pm.frame_time.p50());
+        let _ = black_box(pm.frame_time.p95());
+        let _ = black_box(pm.frame_time.p99());
+        let _ = black_box(pm.frame_time.worst());
     }
     pm.format_text_table(&mut table_buf);
     pm.format_json(&mut json_buf);
@@ -64,34 +63,45 @@ fn hot_path_record_and_percentile_zero_alloc() {
     );
 }
 
-fn measure_min_ns(mut f: impl FnMut()) -> u128 {
-    f();
-    (0..5)
-        .map(|_| {
-            let t = Instant::now();
-            f();
-            t.elapsed().as_nanos().max(1)
-        })
-        .min()
-        .unwrap_or(1)
+fn run_record_batch(h: &mut HdrHistogram, n: u64) {
+    h.reset();
+    let mut v = black_box(123u64);
+    for _ in 0..n {
+        v = v.wrapping_mul(1_664_525).wrapping_add(1_013_904_223) & 0x7FFF;
+        h.record(v);
+    }
+    black_box(h.count());
 }
 
 fn scaling_n_vs_2n_record() {
+    const N: u64 = 200_000;
+    const ROUNDS: usize = 11;
+
     let mut h1 = HdrHistogram::new();
     let mut h2 = HdrHistogram::new();
 
-    let d1 = measure_min_ns(|| {
-        for i in 0..50_000u64 {
-            h1.record(i % 20_000);
-        }
-    });
-    let d2 = measure_min_ns(|| {
-        for i in 0..100_000u64 {
-            h2.record(i % 20_000);
-        }
-    });
+    // Warm up both histograms and CPU frequency state.
+    run_record_batch(&mut h1, N);
+    run_record_batch(&mut h2, N * 2);
 
-    assert!(d2 <= d1 * 4, "expected O(n) scaling: n={d1}ns, 2n={d2}ns");
+    // Interleave N and 2N across ROUNDS and take the minimum of each to filter out
+    // OS preemption and frequency-scaling jitter without loosening the O(n) bound.
+    let mut min_d1 = u128::MAX;
+    let mut min_d2 = u128::MAX;
+    for _ in 0..ROUNDS {
+        let t1 = Instant::now();
+        run_record_batch(&mut h1, N);
+        min_d1 = min_d1.min(t1.elapsed().as_nanos().max(1));
+
+        let t2 = Instant::now();
+        run_record_batch(&mut h2, N * 2);
+        min_d2 = min_d2.min(t2.elapsed().as_nanos().max(1));
+    }
+
+    assert!(
+        min_d2 <= min_d1 * 4,
+        "expected O(n) scaling: n={min_d1}ns, 2n={min_d2}ns"
+    );
 }
 
 #[test]

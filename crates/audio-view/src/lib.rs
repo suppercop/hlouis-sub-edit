@@ -346,8 +346,11 @@ impl AudioViewport {
     pub fn auto_scroll_for_selection(&mut self, sel: TimeRangeMs) {
         let vis_span = self.safe_width_px() * self.safe_ms_per_px();
         let scroll = self.safe_scroll_ms();
-        let s = sel.start_ms as f64;
-        let e = sel.end_ms as f64;
+        let (s, e) = if sel.start_ms <= sel.end_ms {
+            (sel.start_ms as f64, sel.end_ms as f64)
+        } else {
+            (sel.end_ms as f64, sel.start_ms as f64)
+        };
         let fits_or_start_vis = if e - s > vis_span {
             s >= scroll && s <= scroll + vis_span * 0.85
         } else {
@@ -835,7 +838,7 @@ pub fn build_frame_layout(
     // 8. Optional waveform peak query via `audio-peaks`
     if let Some(pyr) = pyramid {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let num_cols = max_w.round() as usize;
+        let num_cols = max_w.min(65_536.0).round() as usize;
         let sr = u128::from(pyr.sample_rate());
         let ms_to_frame = |ms: i64| -> u64 {
             let f = u128::from(u64::try_from(ms.max(0)).unwrap_or(0)) * sr / 1000;
@@ -1115,6 +1118,29 @@ mod tests {
         // Extreme negative target_ms must not overflow in nearest_sorted_ms.
         let idx = TimelineMarkerIndex::new(vec![i64::MAX], vec![]);
         assert_eq!(idx.snap_target(i64::MIN, 10, true, false), None);
+
+        // Inverted selection with lower end off-screen to the left must trigger auto-scroll.
+        let mut vp3 = AudioViewport::new(1000.0, 100.0, 60_000); // visible 10_000 ms
+        vp3.scroll_to_ms(20_000.0, true);
+        vp3.auto_scroll_for_selection(TimeRangeMs {
+            start_ms: 25_000,
+            end_ms: 5_000,
+        });
+        assert!(
+            vp3.target_scroll_ms < 5_000.0,
+            "inverted selection off-screen left must scroll into view, got {}",
+            vp3.target_scroll_ms
+        );
+
+        // Huge finite viewport width must clamp column count and not OOM-panic.
+        let pyr = WaveformPyramid::new(48_000, 1).expect("pyr");
+        let huge_vp = AudioViewport::new(f32::MAX, 100.0, 10_000);
+        let huge_input = AudioFrameInput {
+            viewport: huge_vp,
+            ..input2
+        };
+        build_frame_layout(&huge_input, Some(&pyr), &mut layout);
+        assert!(layout.waveform_columns.len() <= 65_536);
     }
 
     #[test]

@@ -39,7 +39,9 @@ impl PcmSource for AudioCache<f32> {
 }
 
 /// Stack scratch size (samples) used to convert `i16` blocks without heap allocation.
-const I16_SCRATCH: usize = 4096;
+/// Sized to `RESAMPLER_CHUNK * 2` (1024 stereo frames = 4 KiB) to stay L1-friendly and halve
+/// per-call stack zeroing.
+const I16_SCRATCH: usize = 2048;
 
 /// Reciprocal of `32768.0` for `i16 -> f32` conversion.
 const INV_I16_SCALE: f32 = 1.0 / 32_768.0;
