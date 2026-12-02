@@ -475,7 +475,7 @@ impl ScriptProperties {
             push_u32_if_changed(&mut changes, existing[11], "LayoutResY", ly, &mut num_buf);
         }
         if let Some(ws) = self.wrap_style
-            && existing[12].map(WrapStyle::from_str_ass) != Some(ws)
+            && existing[12].and_then(WrapStyle::try_from_str_ass) != Some(ws)
         {
             changes.push(ScriptInfoChange {
                 key: "WrapStyle",
@@ -493,7 +493,7 @@ impl ScriptProperties {
             });
         }
         if let Some(matrix) = self.ycbcr_matrix
-            && existing[14].map(YCbCrMatrix::from_ass) != Some(matrix)
+            && existing[14].and_then(YCbCrMatrix::try_from_ass) != Some(matrix)
         {
             changes.push(ScriptInfoChange {
                 key: "YCbCr Matrix",

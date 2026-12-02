@@ -510,13 +510,20 @@ impl Xxh3State {
     /// Creates a new `XXH3_64bits` state with explicit AVX2 selection (used by scalar fallback tests).
     #[must_use]
     pub(crate) fn with_avx2(use_avx2: bool) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        let allowed = use_avx2 && std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let allowed = {
+            let _ = use_avx2;
+            false
+        };
         Self {
             acc: INIT_ACC,
             buffer: [0; INTERNAL_BUFFER_SIZE],
             buffered_size: 0,
             nb_stripes_so_far: 0,
             total_len: 0,
-            use_avx2,
+            use_avx2: allowed,
         }
     }
 
@@ -560,7 +567,9 @@ impl Xxh3State {
         if row_bytes == 0 || rows == 0 {
             return;
         }
-        let total_bytes = row_bytes.saturating_mul(rows);
+        let Some(total_bytes) = row_bytes.checked_mul(rows) else {
+            return;
+        };
         if stride > 0 && stride.cast_unsigned() == row_bytes {
             // SAFETY: Contiguous plane with `total_bytes` readable bytes; AVX2 is active.
             let slice = unsafe { std::slice::from_raw_parts(data, total_bytes) };

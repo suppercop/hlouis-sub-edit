@@ -20,7 +20,7 @@ pub mod time;
 
 use thiserror::Error;
 
-pub use charset::{DetectedEncoding, decode_bytes};
+pub use charset::{DetectedEncoding, decode_bytes, decode_bytes_cow};
 pub use extradata::{
     EXTRADATA_HEADER, ExtradataEntry, FOLD_DATA_KEY, FoldRange, extract_folds, parse_extradata,
     write_folds,

@@ -116,9 +116,10 @@ pub fn open_subtitle_with_charset_check(
     path: &Path,
 ) -> Result<bool, AppError> {
     let mut file = fs::File::open(path)?;
-    let mut bytes = Vec::new();
+    let meta = file.metadata()?;
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
     file.read_to_end(&mut bytes)?;
-    let stamp = DiskStamp::from_metadata(&file.metadata()?);
+    let stamp = DiskStamp::from_metadata(&meta);
     app.pending_encoding_stamp = None;
     // Fast zero-copy path for valid UTF-8 (with or without UTF-8 BOM): avoids re-copying multi-MB
     // scripts and avoids scanning every byte twice for non-ASCII counts.

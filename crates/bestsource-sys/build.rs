@@ -196,6 +196,8 @@ fn patch_videosource(src_path: &Path, out_dir: &Path) -> PathBuf {
     out
 }
 
+// One ordered list of textual patches to upstream BestSource; splitting it would scatter the patch order.
+#[allow(clippy::too_many_lines)]
 fn patch_d3d11(text: &mut String) {
     patch_once(
         text,
@@ -264,6 +266,11 @@ fn patch_d3d11(text: &mut String) {
         r#"    if (!F) {
         F.reset(Linear ? GetFrameLinearInternal(N) : GetFrameInternal(N));
     } else if (bs_shim_hooks::D3D11Device() && !bs_shim_hooks::IsSequentialDisplayFrame(N) &&
+               !(TrackIndex.Frames[N].PTS != AV_NOPTS_VALUE &&
+                 F->GetAVFrame()->pts == TrackIndex.Frames[N].PTS &&
+                 (N == 0 || TrackIndex.Frames[N - 1].PTS < TrackIndex.Frames[N].PTS) &&
+                 (N + 1 == static_cast<int64_t>(TrackIndex.Frames.size()) ||
+                  TrackIndex.Frames[N].PTS < TrackIndex.Frames[N + 1].PTS)) &&
                TrackIndex.Frames[N].Hash != HashDecodedFrame(nullptr, F->GetAVFrame())) {
         throw BestSourceHWDecoderException("D3D11VA cached frame does not match the software index");
     }"#,
@@ -286,7 +293,14 @@ fn patch_d3d11(text: &mut String) {
     patch_once(
         text,
         "            if (!Frame || TrackIndex.Frames[FrameNumber].Hash != HashDecodedFrame(Decoder.get(), Frame)) {",
-        r"            if (!Frame || (!(SequentialDisplay && Frame->pts == TrackIndex.Frames[FrameNumber].PTS) &&
+        r"            const bool UniqueTargetPts = bs_shim_hooks::D3D11Device() && Frame &&
+                FrameNumber == N &&
+                TrackIndex.Frames[FrameNumber].PTS != AV_NOPTS_VALUE &&
+                Frame->pts == TrackIndex.Frames[FrameNumber].PTS &&
+                (FrameNumber == 0 || TrackIndex.Frames[FrameNumber - 1].PTS < Frame->pts) &&
+                (FrameNumber + 1 == static_cast<int64_t>(TrackIndex.Frames.size()) ||
+                 Frame->pts < TrackIndex.Frames[FrameNumber + 1].PTS);
+            if (!Frame || (!((SequentialDisplay && Frame->pts == TrackIndex.Frames[FrameNumber].PTS) || UniqueTargetPts) &&
                            TrackIndex.Frames[FrameNumber].Hash != HashDecodedFrame(Decoder.get(), Frame))) {",
         "D3D11VA skip the hash on timestamp-matched sequential playback",
     );

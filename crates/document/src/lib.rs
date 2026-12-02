@@ -20,7 +20,7 @@ use ass_core::{
     AssError, AssTime, DEFAULT_MAX_HISTORY_BYTES, DEFAULT_MIN_HISTORY_STEPS, EditCommand,
     EventTimeChange, ParseWarning, ScriptFile, UndoHistory, serialize_ass_bytes,
 };
-use autosave::{AutosaveError, write_atomic};
+use autosave::{AutosaveError, write_atomic_fast};
 use std::collections::VecDeque;
 use std::fmt;
 use std::fs;
@@ -671,10 +671,10 @@ impl DocumentController {
         }
         self.undo.break_coalescing();
         let prev_len = self.undo.undo_len();
+        self.undo.execute(&mut self.script, cmd)?;
         if self.saved_undo_depth.is_some_and(|d| d > prev_len) {
             self.saved_undo_depth = None;
         }
-        self.undo.execute(&mut self.script, cmd)?;
         let new_len = self.undo.undo_len();
         if self.desc_cursor < self.descs.len() {
             self.descs.truncate(self.desc_cursor);
@@ -1008,16 +1008,14 @@ impl DocumentController {
     pub fn save_as(&mut self, dest: &Path) -> Result<(), DocumentError> {
         self.flush_amend()?;
         let bytes = serialize_ass_bytes(&self.script);
-        write_atomic(dest, &bytes)?;
+        let meta = write_atomic_fast(dest, &bytes)?;
         self.path = Some(dest.to_path_buf());
         "UTF-8".clone_into(&mut self.encoding);
         self.has_bom = self.script.has_bom;
         self.saved_undo_depth = Some(self.undo.undo_len());
         self.dirty = false;
         self.autosave_dirty = false;
-        if let Ok(stamp) = DiskStamp::from_path(dest) {
-            self.last_disk_stamp = Some(stamp);
-        }
+        self.last_disk_stamp = Some(DiskStamp::from_metadata(&meta));
         Ok(())
     }
 

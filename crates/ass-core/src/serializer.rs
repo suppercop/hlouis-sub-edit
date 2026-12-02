@@ -300,13 +300,19 @@ fn write_style_line(out: &mut String, style: &AssStyle, cols: &[StyleCol]) {
             out.push(',');
         }
         match col {
-            StyleCol::Name => write_sanitized_csv_field(out, &style.name),
-            StyleCol::Fontname => write_sanitized_csv_field(out, &style.fontname),
+            StyleCol::Name => write_sanitized_csv_field(out, style.name.as_str()),
+            StyleCol::Fontname => write_sanitized_csv_field(out, style.fontname.as_str()),
             StyleCol::Fontsize => write_ass_number(out, style.fontsize),
-            StyleCol::PrimaryColour => write_sanitized_csv_field(out, &style.primary_colour),
-            StyleCol::SecondaryColour => write_sanitized_csv_field(out, &style.secondary_colour),
-            StyleCol::OutlineColour => write_sanitized_csv_field(out, &style.outline_colour),
-            StyleCol::BackColour => write_sanitized_csv_field(out, &style.back_colour),
+            StyleCol::PrimaryColour => {
+                write_sanitized_csv_field(out, style.primary_colour.as_str());
+            }
+            StyleCol::SecondaryColour => {
+                write_sanitized_csv_field(out, style.secondary_colour.as_str());
+            }
+            StyleCol::OutlineColour => {
+                write_sanitized_csv_field(out, style.outline_colour.as_str());
+            }
+            StyleCol::BackColour => write_sanitized_csv_field(out, style.back_colour.as_str()),
             StyleCol::Bold => write_i32_ascii(out, style.bold),
             StyleCol::Italic => write_i32_ascii(out, style.italic),
             StyleCol::Underline => write_i32_ascii(out, style.underline),

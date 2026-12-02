@@ -446,6 +446,7 @@ pub fn write_project_links(script: &mut ScriptFile, links: &ProjectLinks) {
         script
             .sections
             .retain(|s| !matches!(s, Section::AegisubGarbage(_)));
+        script.line_endings = None;
     }
 }
 
@@ -784,18 +785,19 @@ pub fn make_relative_to_script(script_dir: &str, target_path: &str) -> String {
 /// Preserves Aegisub virtual markers (`?video`, `?audio`, `?dummy:...`) and absolute paths unchanged.
 #[must_use]
 pub fn resolve_project_path(script_dir: &str, stored: &str) -> String {
-    if stored.is_empty() {
+    let trimmed = stored.trim();
+    if trimmed.is_empty() {
         return String::new();
     }
-    let effective = if stored.len() >= 8
-        && stored.as_bytes()[..7].eq_ignore_ascii_case(b"?script")
-        && matches!(stored.as_bytes()[7], b'/' | b'\\')
+    let effective = if trimmed.len() >= 8
+        && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"?script")
+        && matches!(trimmed.as_bytes()[7], b'/' | b'\\')
     {
-        &stored[8..]
-    } else if stored.eq_ignore_ascii_case("?script") {
+        &trimmed[8..]
+    } else if trimmed.eq_ignore_ascii_case("?script") {
         return script_dir.to_owned();
-    } else if is_aegisub_marker(stored) || parse_path_root(stored).is_some() {
-        return stored.to_owned();
+    } else if is_aegisub_marker(trimmed) || parse_path_root(trimmed).is_some() {
+        return trimmed.to_owned();
     } else {
         stored
     };

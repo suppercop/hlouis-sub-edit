@@ -263,11 +263,15 @@ fn srt_html_to_ass(input: &str) -> String {
             {
                 let color = extract_font_color_bgr(tag_content);
                 let face = extract_html_attr(tag_content, "face")
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
+                    .map(|s| s.replace(['{', '}', '\\'], ""))
+                    .filter(|s| !s.is_empty());
                 let size = extract_html_attr(tag_content, "size")
                     .map(str::trim)
-                    .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+                    .filter(|s| {
+                        !s.is_empty()
+                            && s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                            && s.parse::<f64>().is_ok_and(|v| v.is_finite() && v > 0.0)
+                    })
                     .map(str::to_owned);
                 let mut tags = String::new();
                 if let Some(ref bgr) = color {

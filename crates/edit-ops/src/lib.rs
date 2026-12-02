@@ -600,7 +600,9 @@ pub fn stable_sort_in_place(
         }
     };
 
-    let _ = sec.permute_events(&full_order);
+    sec.permute_events(&full_order)
+        .map_err(|_| EditOpsError::MissingEventsSection)?;
+    script.line_endings = None;
     Ok(full_order)
 }
 

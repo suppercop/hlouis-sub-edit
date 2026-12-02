@@ -8,6 +8,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod bench_scenarios;
+mod dialogs_exec;
 pub mod dialogs_extra_bridge;
 pub mod media;
 pub mod owner_defaults;
@@ -51,7 +52,7 @@ use mkv_import::{ImportOutput, TrackPickerModel, import_tracks, srt_text_to_ass_
 use mkv_subs::list_tracks;
 use playback::Clock;
 use settings::AppSettings;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -106,6 +107,7 @@ pub struct EditorApp {
     autosave_worker_cfg: Option<(PathBuf, usize)>,
     autosave_in_flight: usize,
     autosave_enqueued_commit: Option<u64>,
+    pub(crate) autosave_queue: VecDeque<(bool, u64)>,
     session_lock: Option<autosave::SessionLock>,
     /// Non-blocking notice shown when the currently open file is also open in another window.
     pub open_in_other_window_notice: Option<String>,
@@ -159,6 +161,7 @@ pub struct EditorApp {
     pub second_sub_close_prompt_open: bool,
     pub(crate) second_sub_last_autosave_ns: u64,
     pub(crate) second_sub_range_sync_key: Option<(Option<usize>, u64, u64)>,
+    pub(crate) last_open_dialog: Option<ActiveDialog>,
 }
 
 impl EditorApp {
@@ -196,6 +199,7 @@ impl EditorApp {
             autosave_worker_cfg: None,
             autosave_in_flight: 0,
             autosave_enqueued_commit: None,
+            autosave_queue: VecDeque::new(),
             session_lock: None,
             open_in_other_window_notice: None,
             settings_path: None,
@@ -234,6 +238,7 @@ impl EditorApp {
             second_sub_close_prompt_open: false,
             second_sub_last_autosave_ns: 0,
             second_sub_range_sync_key: None,
+            last_open_dialog: None,
         };
         dialogs_extra_bridge::sync_video_details_from_provider(&mut app);
         app.rebuild_markers();
@@ -262,6 +267,7 @@ impl EditorApp {
             autosave_worker_cfg: None,
             autosave_in_flight: 0,
             autosave_enqueued_commit: None,
+            autosave_queue: VecDeque::new(),
             session_lock: None,
             open_in_other_window_notice: None,
             settings_path: None,
@@ -300,6 +306,7 @@ impl EditorApp {
             second_sub_close_prompt_open: false,
             second_sub_last_autosave_ns: 0,
             second_sub_range_sync_key: None,
+            last_open_dialog: None,
         };
         app.init_ui_state_fingerprint();
         app
@@ -534,6 +541,7 @@ impl EditorApp {
             self.autosave_worker_cfg = Some(desired);
             self.autosave_in_flight = 0;
             self.autosave_enqueued_commit = None;
+            self.autosave_queue.clear();
         }
         self.autosave_worker
             .as_ref()
@@ -545,19 +553,28 @@ impl EditorApp {
         res: Result<PathBuf, autosave::AutosaveError>,
     ) -> Result<PathBuf, AppError> {
         self.autosave_in_flight = self.autosave_in_flight.saturating_sub(1);
+        let queued = self.autosave_queue.pop_front();
         match res {
             Ok(path) => {
-                let is_second = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|n| n.contains(".second."));
+                let (is_second, enqueued_cid) = match queued {
+                    Some((sec, cid)) => (sec, Some(cid)),
+                    None => (
+                        path.file_name()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|n| n.contains(".second.")),
+                        None,
+                    ),
+                };
                 if is_second {
                     if let Some(ref mut sec) = self.second_sub
-                        && sec.autosave_enqueued_commit == Some(sec.doc.commit_id())
+                        && enqueued_cid.or(sec.autosave_enqueued_commit)
+                            == Some(sec.doc.commit_id())
                     {
                         sec.doc.mark_autosaved();
                     }
-                } else if self.autosave_enqueued_commit == Some(self.shell.doc.commit_id()) {
+                } else if enqueued_cid.or(self.autosave_enqueued_commit)
+                    == Some(self.shell.doc.commit_id())
+                {
                     self.shell.doc.mark_autosaved();
                 }
                 Ok(path)
@@ -663,6 +680,7 @@ impl EditorApp {
                 .map_err(|e| AppError::Autosave(e.to_string()))?;
             self.autosave_in_flight = self.autosave_in_flight.saturating_add(1);
             self.autosave_enqueued_commit = Some(commit);
+            self.autosave_queue.push_back((false, commit));
             self.shell.last_autosave_ns = now_ns;
         }
 
@@ -1520,18 +1538,42 @@ impl EditorApp {
                 )
                 .map_err(|e| AppError::Edit(e.to_string()))?;
                 let mut clone = self.shell.doc.script().clone();
-                let engine = KaraTemplater::new(EngineConfig::default());
+                let cfg = EngineConfig {
+                    abort_on_lint_errors: self.shell.dialogs.kara_run_doctor_first,
+                    ..EngineConfig::default()
+                };
+                let engine = KaraTemplater::new(cfg);
                 let metrics = FallbackTextExtents;
                 let report = engine
                     .apply(&mut clone, &metrics)
                     .map_err(|e| AppError::Edit(e.to_string()))?;
+                if !self.shell.dialogs.kara_keep_templates
+                    && let Some(sec) = clone.events_section_mut()
+                {
+                    let mut to_remove: Vec<usize> = sec
+                        .events()
+                        .enumerate()
+                        .filter_map(|(i, ev)| {
+                            (ev.kind() == EventKind::Comment
+                                && template_doctor::is_template_or_code_line(ev))
+                            .then_some(i)
+                        })
+                        .collect();
+                    for idx in to_remove.drain(..).rev() {
+                        let _ = sec.remove_event(idx);
+                    }
+                }
                 if let Some(cmd) = diff_events_command(self.shell.doc.script(), &clone) {
                     self.commit_and_sync("Karaoke Templater", cmd, CommitType::ORDER)?;
                 }
-                self.shell.status_message = format!(
-                    "Karaoke Templater: {} lines generated",
-                    report.generated_fx_lines
+                let summary = format!(
+                    "Karaoke Templater: {} fx line(s) generated ({} karaoke line(s) processed, {} old fx stripped)",
+                    report.generated_fx_lines,
+                    report.processed_karaoke_lines,
+                    report.stripped_fx_lines
                 );
+                self.shell.dialogs.kara_last_log = summary.clone();
+                self.shell.status_message = summary;
             }
             "automation/kara_templater/strip_fx" => {
                 let mut clone = self.shell.doc.script().clone();
@@ -1660,7 +1702,8 @@ impl EditorApp {
                 self.revert_audio_timing_drag();
             }
             _ => {
-                if !second_sub_bridge::try_run_second_sub_command(self, cmd_id)?
+                if !dialogs_exec::try_run_dialog_command(self, cmd_id)?
+                    && !second_sub_bridge::try_run_second_sub_command(self, cmd_id)?
                     && !visual_tools_bridge::try_run_visual_command(self, cmd_id)
                 {
                     self.shell.execute_command(cmd_id);
@@ -1769,6 +1812,9 @@ impl EditorApp {
     /// `KeyframeSnapped` for boundaries that snapped onto a keyframe during Stage 1.
     pub fn apply_tpp(&mut self, opts: TppOptions<'_>) -> Result<(), AppError> {
         let cmd = timing_post_process(self.shell.doc.script(), opts);
+        if matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
+            return Ok(());
+        }
         let kf_cs_list = opts.keyframes.map(|k| k.keyframes_cs);
         let tc = self.active_video_timecodes();
         let kfs = self.active_video_keyframes();
@@ -2145,6 +2191,7 @@ impl EditorApp {
         self.sync_spellcheck(active_idx, frame_now_ns);
         visual_tools_bridge::sync_video_overlay_from_doc(self);
         second_sub_bridge::sync_pre_show(self);
+        dialogs_exec::sync_dialog_on_open(self);
         let vid_adapter = VideoSupplierAdapter(self.video.as_ref());
         let aud_adapter = self.audio.as_deref().map(AudioColumnAdapter);
         let aud_ref: Option<&dyn ui_audio::AudioColumnProvider> = aud_adapter
@@ -2570,7 +2617,11 @@ pub fn parse_srt_to_script(raw: &str) -> Result<ScriptFile, AppError> {
     let mut script = ScriptFile::new_default();
     let sec = script.ensure_events_section_mut();
     let stripped = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
-    let normalized = stripped.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized: std::borrow::Cow<'_, str> = if stripped.contains('\r') {
+        std::borrow::Cow::Owned(stripped.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(stripped)
+    };
     let mut text_buf = String::with_capacity(128);
     let mut idx = 0usize;
     let mut block_lines: Vec<&str> = Vec::new();
@@ -2582,21 +2633,24 @@ pub fn parse_srt_to_script(raw: &str) -> Result<ScriptFile, AppError> {
         let time_pos = lines.iter().position(|l| l.contains("-->"));
         if let Some(tp) = time_pos {
             let parts: Vec<&str> = lines[tp].split("-->").collect();
-            if parts.len() == 2 {
-                let start = parse_srt_ts(parts[0].trim()).ok_or_else(|| {
-                    AppError::Document(format!("invalid SRT start: {}", parts[0]))
-                })?;
-                let end = parse_srt_ts(parts[1].trim())
-                    .ok_or_else(|| AppError::Document(format!("invalid SRT end: {}", parts[1])))?
-                    .max(start);
-                let body = lines[tp + 1..].join("\n");
-                text_buf.clear();
-                srt_text_to_ass_into(&body, &mut text_buf);
-                let mut ev = AssEvent::dialogue(start, end, text_buf.as_str());
-                ev.set_kind(EventKind::Dialogue);
-                sec.push_event(ev);
-                idx += 1;
+            if parts.len() != 2 {
+                return Err(AppError::Document(format!(
+                    "malformed SRT timing line: {}",
+                    lines[tp]
+                )));
             }
+            let start = parse_srt_ts(parts[0].trim())
+                .ok_or_else(|| AppError::Document(format!("invalid SRT start: {}", parts[0])))?;
+            let end = parse_srt_ts(parts[1].trim())
+                .ok_or_else(|| AppError::Document(format!("invalid SRT end: {}", parts[1])))?
+                .max(start);
+            let body = lines[tp + 1..].join("\n");
+            text_buf.clear();
+            srt_text_to_ass_into(&body, &mut text_buf);
+            let mut ev = AssEvent::dialogue(start, end, text_buf.as_str());
+            ev.set_kind(EventKind::Dialogue);
+            sec.push_event(ev);
+            idx += 1;
         }
         lines.clear();
         Ok(())

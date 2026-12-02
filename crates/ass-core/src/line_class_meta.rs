@@ -204,13 +204,27 @@ pub fn write_style_class_overrides(
         sec
     };
 
-    for entry in &mut sec.entries {
+    let mut updated_first = false;
+    let mut removed_dup = false;
+    sec.entries.retain_mut(|entry| {
         if let KeyValueEntry::KeyValue { key, value, .. } = entry
             && key.trim().eq_ignore_ascii_case(LINE_CLASS_INFO_KEY)
         {
-            *value = formatted;
-            return;
+            if !updated_first {
+                value.clone_from(&formatted);
+                updated_first = true;
+                return true;
+            }
+            removed_dup = true;
+            return false;
         }
+        true
+    });
+    if updated_first {
+        if removed_dup {
+            script.line_endings = None;
+        }
+        return;
     }
 
     let insert_pos = sec

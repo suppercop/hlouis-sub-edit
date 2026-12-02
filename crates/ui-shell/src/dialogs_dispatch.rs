@@ -233,7 +233,8 @@ impl AppShell {
                 self.dialogs.open = None;
             }
             DialogAction::RunKaraokeTemplater => {
-                "Karaoke templates applied.".clone_into(&mut self.status_message);
+                self.pending_commands
+                    .push("automation/kara_templater/apply".to_owned());
             }
             DialogAction::ApplyHlouisClean(opts) => {
                 let sel: BTreeSet<usize> = self.doc.selection().iter().copied().collect();
@@ -267,6 +268,86 @@ impl AppShell {
             }
             DialogAction::AudioEqChanged => {
                 // Live EQ updates apply immediately while keeping the window open.
+            }
+            other => self.handle_extended_dialog_action(other),
+        }
+    }
+
+    /// Dispatches dialog actions that execute via `app-core` commands.
+    fn handle_extended_dialog_action(&mut self, act: &DialogAction) {
+        match act {
+            DialogAction::ApplyShiftTimes => {
+                self.pending_commands
+                    .push("dialog/shift_times/apply".to_owned());
+                self.dialogs.open = None;
+            }
+            DialogAction::ApplyTpp => {
+                self.pending_commands.push("dialog/tpp/apply".to_owned());
+                self.dialogs.open = None;
+            }
+            DialogAction::FindNext => {
+                self.pending_commands.push("dialog/find/next".to_owned());
+            }
+            DialogAction::ReplaceOne => {
+                self.pending_commands
+                    .push("dialog/find/replace_one".to_owned());
+            }
+            DialogAction::ReplaceAll => {
+                self.pending_commands
+                    .push("dialog/find/replace_all".to_owned());
+            }
+            DialogAction::ApplySelectLines => {
+                self.pending_commands
+                    .push("dialog/select_lines/apply".to_owned());
+                self.dialogs.open = None;
+            }
+            DialogAction::ApplyResample => {
+                self.pending_commands
+                    .push("dialog/resample/apply".to_owned());
+                self.dialogs.open = None;
+            }
+            DialogAction::ApplyProperties => {
+                self.pending_commands
+                    .push("dialog/properties/apply".to_owned());
+                self.dialogs.open = None;
+            }
+            DialogAction::ApplyJumpTo => {
+                self.pending_commands
+                    .push("dialog/jump_to/apply".to_owned());
+                self.dialogs.open = None;
+            }
+            DialogAction::ImportMkvTracks { .. } => {
+                self.pending_commands.push("mkv/import".to_owned());
+                self.dialogs.open = None;
+            }
+            DialogAction::RecoverCrashFiles => {
+                self.pending_commands
+                    .push("dialog/recovery/recover".to_owned());
+                self.dialogs.open = None;
+            }
+            DialogAction::DiscardCrashFiles => {
+                self.pending_commands
+                    .push("dialog/recovery/discard".to_owned());
+                self.dialogs.open = None;
+            }
+            DialogAction::ResolveMismatchResample => {
+                self.pending_commands
+                    .push("dialog/mismatch/resample".to_owned());
+                self.dialogs.open = None;
+            }
+            DialogAction::ResolveMismatchHeaderOnly => {
+                self.pending_commands
+                    .push("dialog/mismatch/header_only".to_owned());
+                self.dialogs.open = None;
+            }
+            DialogAction::ApplyHlouisSelectByStyle { .. } => {
+                self.pending_commands
+                    .push("dialog/hlouis_select_by_style/apply".to_owned());
+                self.dialogs.open = None;
+            }
+            DialogAction::TemplateDoctorFixOne(idx) => {
+                self.pending_commands
+                    .push(format!("dialog/template_doctor/fix_one/{idx}"));
             }
             _ => {
                 self.dialogs.open = None;

@@ -682,11 +682,15 @@ static void WriteDisplayFrame(const AVFrame *F, uint64_t Budget, bs_display_fram
 
 extern "C" int bs_video_get_frame_d3d11(bs_video *v, int64_t n, int playback, bs_display_frame *out,
                                          char *err, size_t err_len) {
+    if (!v || !out) {
+        SetErr(err, err_len, "null D3D11VA argument");
+        return BS_ERR;
+    }
+    if (n < 0 || n >= v->Src->GetVideoProperties().NumFrames) {
+        SetErr(err, err_len, "D3D11VA frame index out of range");
+        return BS_ERR;
+    }
     const int rc = Guard(err, err_len, [&]() -> int {
-        if (!v || !out)
-            throw BestSourceException("null D3D11VA argument");
-        if (n < 0 || n >= v->Src->GetVideoProperties().NumFrames)
-            throw BestSourceHWDecoderException("D3D11VA frame index out of range");
         if (!v->D3D11) {
             if (v->TriedD3D11)
                 throw BestSourceHWDecoderException("D3D11VA is disabled for this file");
@@ -724,7 +728,7 @@ extern "C" int bs_video_get_frame_d3d11(bs_video *v, int64_t n, int playback, bs
 
 extern "C" int bs_video_get_frame_planar(bs_video *v, int64_t n, uint8_t *const dst[3], const ptrdiff_t stride[3],
                                          char *err, size_t err_len) {
-    if (!v || !dst || !stride) {
+    if (!v || !dst || !stride || !dst[0] || stride[0] < 0 || stride[1] < 0 || stride[2] < 0) {
         SetErr(err, err_len, "null argument");
         return BS_ERR;
     }

@@ -1,6 +1,6 @@
 //! Lossless, fault-tolerant ASS parser.
 
-use crate::charset::{DetectedEncoding, decode_bytes};
+use crate::charset::{DetectedEncoding, decode_bytes_cow};
 use crate::model::{
     AssEvent, AssStyle, CLEAN_CSV_FIELDS, CLEAN_TEXT_NO_CRLF, EventEntry, EventKind, EventsSection,
     KeyValueEntry, KeyValueSection, LineEnding, RawSection, ScriptFile, Section, SmallStr,
@@ -12,7 +12,7 @@ use crate::{ParseOutcome, ParseWarning};
 /// Decodes raw bytes with charset detection and parses them as an ASS script.
 #[must_use]
 pub fn parse_ass_bytes(bytes: &[u8]) -> (ParseOutcome<ScriptFile>, DetectedEncoding) {
-    let (text, encoding) = decode_bytes(bytes);
+    let (text, encoding) = decode_bytes_cow(bytes);
     let mut outcome = parse_ass_inner(&text, !encoding.has_bom);
     outcome.value.has_bom = encoding.has_bom;
     if encoding.had_errors {
@@ -122,7 +122,7 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
                 }
                 let mut next_sec = start_section(raw_line, trimmed);
                 if let Section::Events(ref mut ev) = next_sec {
-                    let est = (body.len() / 100).saturating_add(8);
+                    let est = (body.len() / 80).saturating_add(8);
                     ev.reserve_entries(est);
                     ev_default_fmt = true;
                 }
@@ -146,7 +146,7 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
                     &mut id_batch,
                 );
             }
-            Some(sec) => push_section_line(sec, raw_line, line_no, &mut warnings, &mut id_batch),
+            Some(sec) => push_section_line(sec, raw_line, line_no, &mut warnings),
             None => {}
         }
     }
@@ -259,7 +259,6 @@ fn push_section_line(
     raw_line: &str,
     line_no: usize,
     warnings: &mut Vec<ParseWarning>,
-    id_batch: &mut EventIdBatch,
 ) {
     match section {
         Section::Preamble(lines) => lines.push(raw_line.to_owned()),
@@ -267,9 +266,8 @@ fn push_section_line(
             kv.entries.push(parse_kv_entry(raw_line));
         }
         Section::Styles(sec) => parse_style_line(sec, raw_line, line_no, warnings),
-        Section::Events(sec) => {
-            let mut default_fmt = is_default_event_format(&sec.format);
-            parse_event_line(sec, raw_line, line_no, warnings, &mut default_fmt, id_batch);
+        Section::Events(_) => {
+            unreachable!("Section::Events is dispatched directly in parse_ass_inner")
         }
         Section::Fonts(raw) | Section::Graphics(raw) | Section::Unknown(raw) => {
             raw.lines.push(raw_line.to_owned());
@@ -396,13 +394,13 @@ fn apply_style_field(
     warnings: &mut Vec<ParseWarning>,
 ) {
     match col_name.to_ascii_lowercase().as_str() {
-        "name" => raw_val.clone_into(&mut style.name),
-        "fontname" => raw_val.clone_into(&mut style.fontname),
+        "name" => style.name = SmallStr::from_str_slice(raw_val),
+        "fontname" => style.fontname = SmallStr::from_str_slice(raw_val),
         "fontsize" => parse_f64_field(val, &mut style.fontsize, "Fontsize", line_no, warnings),
-        "primarycolour" => val.clone_into(&mut style.primary_colour),
-        "secondarycolour" => val.clone_into(&mut style.secondary_colour),
-        "outlinecolour" => val.clone_into(&mut style.outline_colour),
-        "backcolour" => val.clone_into(&mut style.back_colour),
+        "primarycolour" => style.primary_colour = SmallStr::from_str_slice(val),
+        "secondarycolour" => style.secondary_colour = SmallStr::from_str_slice(val),
+        "outlinecolour" => style.outline_colour = SmallStr::from_str_slice(val),
+        "backcolour" => style.back_colour = SmallStr::from_str_slice(val),
         "bold" => parse_i32_field(val, &mut style.bold, "Bold", line_no, warnings),
         "italic" => parse_i32_field(val, &mut style.italic, "Italic", line_no, warnings),
         "underline" => parse_i32_field(val, &mut style.underline, "Underline", line_no, warnings),
@@ -524,7 +522,12 @@ fn parse_event_slow(
     let col_count = sec.format.len().max(1);
     // Only set `CLEAN_CSV_FIELDS` for the default column order where `Text` is last; on custom
     // `Format:` lines, `Style`/`Name`/`Effect` could be the last column and hold commas via `splitn`.
-    let clean_flags = CLEAN_TEXT_NO_CRLF | if default_fmt { CLEAN_CSV_FIELDS } else { 0 };
+    let has_cr = payload.as_bytes().contains(&b'\r');
+    let clean_flags = if has_cr {
+        0
+    } else {
+        CLEAN_TEXT_NO_CRLF | if default_fmt { CLEAN_CSV_FIELDS } else { 0 }
+    };
     let mut event = AssEvent {
         stable_id: id_batch.alloc(),
         kind,
@@ -587,7 +590,7 @@ fn parse_canonical_event_fast(
 ) -> Option<AssEvent> {
     let bytes = payload.as_bytes();
     if bytes.len() < 24
-        || bytes[0] != b'0'
+        || !bytes[0].is_ascii_digit()
         || bytes[1] != b','
         || bytes[12] != b','
         || bytes[23] != b','
@@ -603,12 +606,17 @@ fn parse_canonical_event_fast(
     let (f_style, rest) = rest.split_once(',')?;
     let (f_name, rest) = rest.split_once(',')?;
     let f_text = rest.strip_prefix("0,0,0,,")?;
+    let clean_flags = if bytes.contains(&b'\r') {
+        0
+    } else {
+        CLEAN_TEXT_NO_CRLF | CLEAN_CSV_FIELDS
+    };
 
     Some(AssEvent {
         stable_id: id_batch.alloc(),
         kind,
-        clean_flags: CLEAN_TEXT_NO_CRLF | CLEAN_CSV_FIELDS,
-        layer: 0,
+        clean_flags,
+        layer: i32::from(bytes[0] - b'0'),
         start,
         end,
         style: SmallStr::from_str_slice(f_style),

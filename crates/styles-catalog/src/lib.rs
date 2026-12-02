@@ -315,6 +315,20 @@ pub fn list_catalogs(catalog_dir: &Path) -> Result<Vec<String>, StylesCatalogErr
     Ok(names)
 }
 
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.as_bytes();
+    matches!(
+        upper.len(),
+        3 if upper.eq_ignore_ascii_case(b"CON")
+            || upper.eq_ignore_ascii_case(b"PRN")
+            || upper.eq_ignore_ascii_case(b"AUX")
+            || upper.eq_ignore_ascii_case(b"NUL")
+    ) || (upper.len() == 4
+        && (upper[..3].eq_ignore_ascii_case(b"COM") || upper[..3].eq_ignore_ascii_case(b"LPT"))
+        && matches!(upper[3], b'1'..=b'9'))
+}
+
 fn validate_catalog_name(name: &str) -> Result<(), StylesCatalogError> {
     if name.trim().is_empty()
         || name == "."
@@ -322,6 +336,7 @@ fn validate_catalog_name(name: &str) -> Result<(), StylesCatalogError> {
         || name.contains("..")
         || name.ends_with('.')
         || name.ends_with(' ')
+        || is_windows_reserved_device_name(name.trim())
         || name.chars().any(|c| {
             c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
         })
@@ -369,7 +384,6 @@ pub fn save_catalog(catalog_dir: &Path, catalog: &StyleCatalog) -> Result<(), St
             .create_new(true)
             .open(&tmp)?;
         f.write_all(bytes.as_bytes())?;
-        f.flush()?;
         f.sync_all()?;
         Ok(())
     })();

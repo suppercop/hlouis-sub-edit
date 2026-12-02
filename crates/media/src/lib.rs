@@ -203,9 +203,9 @@ mod ffi {
 
     fn ensure_init() {
         FFMS_INIT.call_once(|| {
-            // SAFETY: `FFMS_Init(0, 0)` initializes FFMS2/FFmpeg globals once at startup.
+            // SAFETY: `FFMS_Init(0, 1)` initializes FFMS2/FFmpeg globals with UTF-8 paths on Windows.
             unsafe {
-                FFMS_Init(0, 0);
+                FFMS_Init(0, 1);
                 FFMS_SetLogLevel(FFMS_LOG_WARNING);
             }
         });

@@ -135,6 +135,9 @@ impl IntrinsicClass {
 #[must_use]
 pub fn has_karaoke_override_tag(text: &str) -> bool {
     let bytes = text.as_bytes();
+    if !bytes.contains(&b'{') {
+        return false;
+    }
     let len = bytes.len();
     let mut i = 0usize;
     let mut in_brace = false;
@@ -177,7 +180,7 @@ pub fn has_karaoke_override_tag(text: &str) -> bool {
 const fn is_karaoke_arg_start(next: Option<u8>) -> bool {
     matches!(
         next,
-        None | Some(b'0'..=b'9' | b'-' | b'+' | b'\\' | b'}' | b' ' | b'\t')
+        None | Some(b'0'..=b'9' | b'-' | b'+' | b'\\' | b'}' | b')' | b' ' | b'\t')
     )
 }
 
@@ -913,8 +916,9 @@ impl LineClassIndex {
                 && (is_kara_timed || self.is_potential_candidate_style(sid)));
 
         if needs_translation_recompute {
-            let _ = self.recompute_all_after_structural_change();
-            self.rebuild_filter_lists_in_place();
+            if !self.recompute_all_after_structural_change() {
+                self.rebuild_filter_lists_in_place();
+            }
         } else {
             shift_rows_on_insert(&mut self.dialogue_rows, pos);
             shift_rows_on_insert(&mut self.karaoke_rows, pos);
@@ -956,8 +960,9 @@ impl LineClassIndex {
                 && (was_kara_timed || self.is_potential_candidate_style(old_sid)));
 
         if needs_translation_recompute {
-            let _ = self.recompute_all_after_structural_change();
-            self.rebuild_filter_lists_in_place();
+            if !self.recompute_all_after_structural_change() {
+                self.rebuild_filter_lists_in_place();
+            }
         } else {
             if old_cls.is_karaoke_group() {
                 remove_sorted_row(&mut self.karaoke_rows, row);

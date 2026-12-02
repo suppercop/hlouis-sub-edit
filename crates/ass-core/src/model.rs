@@ -293,6 +293,7 @@ impl ScriptFile {
                     entries: Vec::new(),
                 }),
             );
+            self.line_endings = None;
             insert_at
         };
         match &mut self.sections[idx] {
@@ -355,6 +356,7 @@ impl ScriptFile {
         } else {
             self.sections
                 .push(Section::Events(EventsSection::new("[Events]".to_owned())));
+            self.line_endings = None;
             self.sections.len() - 1
         };
         match &mut self.sections[idx] {
@@ -383,6 +385,7 @@ impl ScriptFile {
                 entries: Vec::new(),
                 emit_format_if_missing: true,
             }));
+            self.line_endings = None;
             self.sections.len() - 1
         };
         match &mut self.sections[idx] {
@@ -650,13 +653,13 @@ pub enum StyleEntry {
 /// preserving exact original numeric formatting on untouched styles.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AssStyle {
-    pub(crate) name: String,
-    pub(crate) fontname: String,
+    pub(crate) name: SmallStr,
+    pub(crate) fontname: SmallStr,
     pub(crate) fontsize: f64,
-    pub(crate) primary_colour: String,
-    pub(crate) secondary_colour: String,
-    pub(crate) outline_colour: String,
-    pub(crate) back_colour: String,
+    pub(crate) primary_colour: SmallStr,
+    pub(crate) secondary_colour: SmallStr,
+    pub(crate) outline_colour: SmallStr,
+    pub(crate) back_colour: SmallStr,
     pub(crate) bold: i32,
     pub(crate) italic: i32,
     pub(crate) underline: i32,
@@ -679,13 +682,13 @@ pub struct AssStyle {
 impl Default for AssStyle {
     fn default() -> Self {
         Self {
-            name: "Default".to_owned(),
-            fontname: "Arial".to_owned(),
+            name: SmallStr::DEFAULT_STYLE,
+            fontname: SmallStr::from_str_slice("Arial"),
             fontsize: 48.0,
-            primary_colour: "&H00FFFFFF".to_owned(),
-            secondary_colour: "&H000000FF".to_owned(),
-            outline_colour: "&H00000000".to_owned(),
-            back_colour: "&H00000000".to_owned(),
+            primary_colour: SmallStr::from_str_slice("&H00FFFFFF"),
+            secondary_colour: SmallStr::from_str_slice("&H000000FF"),
+            outline_colour: SmallStr::from_str_slice("&H00000000"),
+            back_colour: SmallStr::from_str_slice("&H00000000"),
             bold: 0,
             italic: 0,
             underline: 0,
@@ -707,27 +710,26 @@ impl Default for AssStyle {
     }
 }
 
-#[allow(missing_docs)]
 impl AssStyle {
     #[inline]
     #[must_use]
     pub fn name(&self) -> &str {
-        &self.name
+        self.name.as_str()
     }
     #[inline]
     pub fn set_name(&mut self, value: impl Into<String>) {
-        self.name = value.into();
+        self.name = SmallStr::from_string(value.into());
         self.raw_line = None;
     }
 
     #[inline]
     #[must_use]
     pub fn fontname(&self) -> &str {
-        &self.fontname
+        self.fontname.as_str()
     }
     #[inline]
     pub fn set_fontname(&mut self, value: impl Into<String>) {
-        self.fontname = value.into();
+        self.fontname = SmallStr::from_string(value.into());
         self.raw_line = None;
     }
 
@@ -745,44 +747,44 @@ impl AssStyle {
     #[inline]
     #[must_use]
     pub fn primary_colour(&self) -> &str {
-        &self.primary_colour
+        self.primary_colour.as_str()
     }
     #[inline]
     pub fn set_primary_colour(&mut self, value: impl Into<String>) {
-        self.primary_colour = value.into();
+        self.primary_colour = SmallStr::from_string(value.into());
         self.raw_line = None;
     }
 
     #[inline]
     #[must_use]
     pub fn secondary_colour(&self) -> &str {
-        &self.secondary_colour
+        self.secondary_colour.as_str()
     }
     #[inline]
     pub fn set_secondary_colour(&mut self, value: impl Into<String>) {
-        self.secondary_colour = value.into();
+        self.secondary_colour = SmallStr::from_string(value.into());
         self.raw_line = None;
     }
 
     #[inline]
     #[must_use]
     pub fn outline_colour(&self) -> &str {
-        &self.outline_colour
+        self.outline_colour.as_str()
     }
     #[inline]
     pub fn set_outline_colour(&mut self, value: impl Into<String>) {
-        self.outline_colour = value.into();
+        self.outline_colour = SmallStr::from_string(value.into());
         self.raw_line = None;
     }
 
     #[inline]
     #[must_use]
     pub fn back_colour(&self) -> &str {
-        &self.back_colour
+        self.back_colour.as_str()
     }
     #[inline]
     pub fn set_back_colour(&mut self, value: impl Into<String>) {
-        self.back_colour = value.into();
+        self.back_colour = SmallStr::from_string(value.into());
         self.raw_line = None;
     }
 
@@ -984,8 +986,10 @@ pub struct EventsSection {
     /// Comments, blank lines, or raw lines that appeared before the `Format:` line.
     pre_format_entries: Vec<EventEntry>,
     entries: Vec<EventEntry>,
-    /// Strictly-ascending entry indices of every `EventEntry::Event(_)` in `entries` (32-bit for L2 cache density).
-    event_positions: Vec<u32>,
+    /// Lazily materialized mapping from logical event index to `entries` index.
+    /// `None` means every element of `entries` is `EventEntry::Event(_)` in 1:1 order (`0..entries.len()`),
+    /// avoiding a 20k+ `Vec<u32>` allocation on clean scripts.
+    event_positions: Option<Vec<u32>>,
     emit_format_if_missing: bool,
 }
 
@@ -1019,7 +1023,7 @@ impl EventsSection {
             raw_format_line: None,
             pre_format_entries: Vec::new(),
             entries: Vec::new(),
-            event_positions: Vec::new(),
+            event_positions: None,
             emit_format_if_missing: true,
         }
     }
@@ -1034,7 +1038,7 @@ impl EventsSection {
             raw_format_line: None,
             pre_format_entries: Vec::new(),
             entries: Vec::new(),
-            event_positions: Vec::new(),
+            event_positions: None,
             emit_format_if_missing: false,
         }
     }
@@ -1055,29 +1059,51 @@ impl EventsSection {
 
     pub(crate) fn move_entries_to_pre_format(&mut self) {
         self.pre_format_entries = std::mem::take(&mut self.entries);
-        self.event_positions.clear();
+        self.event_positions = None;
+    }
+
+    #[cold]
+    fn materialize_event_positions(&mut self) -> &mut Vec<u32> {
+        let n = self.entries.len();
+        self.event_positions
+            .get_or_insert_with(|| (0..n).map(to_u32_pos).collect())
     }
 
     #[inline]
     pub(crate) fn push_entry_parsed(&mut self, entry: EventEntry) {
         if matches!(entry, EventEntry::Event(_)) {
-            self.event_positions.push(to_u32_pos(self.entries.len()));
+            if let Some(ref mut pos) = self.event_positions {
+                pos.push(to_u32_pos(self.entries.len()));
+            }
+        } else if self.event_positions.is_none() {
+            self.materialize_event_positions();
         }
         self.entries.push(entry);
     }
 
     #[inline]
     pub(crate) fn push_event_parsed(&mut self, event: AssEvent) {
-        self.event_positions.push(to_u32_pos(self.entries.len()));
+        if let Some(ref mut pos) = self.event_positions {
+            pos.push(to_u32_pos(self.entries.len()));
+        }
         self.entries.push(EventEntry::Event(event));
     }
 
     fn rebuild_event_positions(&mut self) {
-        self.event_positions.clear();
-        for (i, entry) in self.entries.iter().enumerate() {
-            if matches!(entry, EventEntry::Event(_)) {
-                self.event_positions.push(to_u32_pos(i));
+        let all_events = self
+            .entries
+            .iter()
+            .all(|e| matches!(e, EventEntry::Event(_)));
+        if all_events {
+            self.event_positions = None;
+        } else {
+            let mut pos = Vec::with_capacity(self.entries.len());
+            for (i, entry) in self.entries.iter().enumerate() {
+                if matches!(entry, EventEntry::Event(_)) {
+                    pos.push(to_u32_pos(i));
+                }
             }
+            self.event_positions = Some(pos);
         }
     }
 
@@ -1098,7 +1124,9 @@ impl EventsSection {
     /// Reserves capacity for at least `additional` more entries.
     pub fn reserve_entries(&mut self, additional: usize) {
         self.entries.reserve(additional);
-        self.event_positions.reserve(additional);
+        if let Some(ref mut pos) = self.event_positions {
+            pos.reserve(additional);
+        }
     }
 
     /// Appends a single entry (event, comment, blank, or raw line), keeping the O(1) index valid.
@@ -1106,7 +1134,11 @@ impl EventsSection {
     pub fn push_entry(&mut self, entry: EventEntry) {
         self.emit_format_if_missing = true;
         if matches!(entry, EventEntry::Event(_)) {
-            self.event_positions.push(to_u32_pos(self.entries.len()));
+            if let Some(ref mut pos) = self.event_positions {
+                pos.push(to_u32_pos(self.entries.len()));
+            }
+        } else if self.event_positions.is_none() {
+            self.materialize_event_positions();
         }
         self.entries.push(entry);
     }
@@ -1115,7 +1147,9 @@ impl EventsSection {
     #[inline]
     pub fn push_event(&mut self, event: AssEvent) {
         self.emit_format_if_missing = true;
-        self.event_positions.push(to_u32_pos(self.entries.len()));
+        if let Some(ref mut pos) = self.event_positions {
+            pos.push(to_u32_pos(self.entries.len()));
+        }
         self.entries.push(EventEntry::Event(event));
     }
 
@@ -1123,7 +1157,7 @@ impl EventsSection {
     pub fn clear(&mut self) {
         self.emit_format_if_missing = true;
         self.entries.clear();
-        self.event_positions.clear();
+        self.event_positions = None;
     }
 
     /// Replaces all entries and rebuilds the O(1) event index.
@@ -1164,21 +1198,26 @@ impl EventsSection {
     #[inline]
     #[must_use]
     pub fn event_count(&self) -> usize {
-        self.event_positions.len()
+        self.event_positions
+            .as_ref()
+            .map_or(self.entries.len(), Vec::len)
     }
 
     /// Maps logical event index `idx` to its position in `entries()` in O(1).
     #[inline]
     #[must_use]
     pub fn entry_index_of_event(&self, idx: usize) -> Option<usize> {
-        self.event_positions.get(idx).map(|&p| p as usize)
+        match self.event_positions.as_ref() {
+            Some(pos) => pos.get(idx).map(|&p| p as usize),
+            None => (idx < self.entries.len()).then_some(idx),
+        }
     }
 
     /// Gets an event by logical event index in O(1).
     #[inline]
     #[must_use]
     pub fn get_event(&self, idx: usize) -> Option<&AssEvent> {
-        let entry_idx = *self.event_positions.get(idx)? as usize;
+        let entry_idx = self.entry_index_of_event(idx)?;
         match self.entries.get(entry_idx)? {
             EventEntry::Event(ev) => Some(ev),
             _ => None,
@@ -1188,7 +1227,7 @@ impl EventsSection {
     /// Gets a mutable event by logical event index in O(1).
     #[inline]
     pub fn get_event_mut(&mut self, idx: usize) -> Option<&mut AssEvent> {
-        let entry_idx = *self.event_positions.get(idx)? as usize;
+        let entry_idx = self.entry_index_of_event(idx)?;
         self.emit_format_if_missing = true;
         match self.entries.get_mut(entry_idx)? {
             EventEntry::Event(ev) => Some(ev),
@@ -1200,8 +1239,13 @@ impl EventsSection {
     /// line order and keeping the O(1) index valid.
     pub fn insert_event(&mut self, idx: usize, event: AssEvent) {
         self.emit_format_if_missing = true;
-        let clamped_idx = idx.min(self.event_positions.len());
-        let entry_pos = if let Some(&pos) = self.event_positions.get(clamped_idx) {
+        let Some(ref mut positions) = self.event_positions else {
+            let clamped = idx.min(self.entries.len());
+            self.entries.insert(clamped, EventEntry::Event(event));
+            return;
+        };
+        let clamped_idx = idx.min(positions.len());
+        let entry_pos = if let Some(&pos) = positions.get(clamped_idx) {
             pos as usize
         } else {
             self.entries
@@ -1210,9 +1254,8 @@ impl EventsSection {
                 .map_or(0, |i| i + 1)
         };
         self.entries.insert(entry_pos, EventEntry::Event(event));
-        self.event_positions
-            .insert(clamped_idx, to_u32_pos(entry_pos));
-        for pos in &mut self.event_positions[clamped_idx + 1..] {
+        positions.insert(clamped_idx, to_u32_pos(entry_pos));
+        for pos in &mut positions[clamped_idx + 1..] {
             *pos += 1;
         }
     }
@@ -1220,14 +1263,24 @@ impl EventsSection {
     /// Removes and returns the event at logical index `idx`, preserving raw/comment lines and
     /// keeping the O(1) index valid.
     pub fn remove_event(&mut self, idx: usize) -> Option<AssEvent> {
-        let entry_pos = *self.event_positions.get(idx)? as usize;
+        let Some(ref mut positions) = self.event_positions else {
+            if idx >= self.entries.len() {
+                return None;
+            }
+            self.emit_format_if_missing = true;
+            return match self.entries.remove(idx) {
+                EventEntry::Event(ev) => Some(ev),
+                _ => None,
+            };
+        };
+        let entry_pos = *positions.get(idx)? as usize;
         self.emit_format_if_missing = true;
         let removed = match self.entries.remove(entry_pos) {
             EventEntry::Event(ev) => Some(ev),
             _ => None,
         };
-        self.event_positions.remove(idx);
-        for pos in &mut self.event_positions[idx..] {
+        positions.remove(idx);
+        for pos in &mut positions[idx..] {
             *pos -= 1;
         }
         removed
@@ -1240,7 +1293,7 @@ impl EventsSection {
     /// Returns [`crate::AssError::InvalidPermutation`] if `order` does not match the event count or is not a valid permutation.
     pub fn permute_events(&mut self, order: &[usize]) -> Result<(), crate::AssError> {
         let n = order.len();
-        if self.event_positions.len() != n {
+        if self.event_count() != n {
             return Err(crate::AssError::InvalidPermutation(n));
         }
 
@@ -1262,17 +1315,26 @@ impl EventsSection {
             if order[start] == start {
                 continue;
             }
-            let start_entry_idx = self.event_positions[start] as usize;
+            let start_entry_idx = self
+                .event_positions
+                .as_ref()
+                .map_or(start, |p| p[start] as usize);
             let saved = std::mem::replace(&mut self.entries[start_entry_idx], EventEntry::Blank);
             let mut cur = start;
             loop {
                 let src = order[cur];
-                let cur_entry_idx = self.event_positions[cur] as usize;
+                let cur_entry_idx = self
+                    .event_positions
+                    .as_ref()
+                    .map_or(cur, |p| p[cur] as usize);
                 if src == start {
                     self.entries[cur_entry_idx] = saved;
                     break;
                 }
-                let src_entry_idx = self.event_positions[src] as usize;
+                let src_entry_idx = self
+                    .event_positions
+                    .as_ref()
+                    .map_or(src, |p| p[src] as usize);
                 let moved = std::mem::replace(&mut self.entries[src_entry_idx], EventEntry::Blank);
                 self.entries[cur_entry_idx] = moved;
                 unvisited[src] = false;
@@ -1303,7 +1365,7 @@ impl EventsSection {
             prev = Some(idx);
         }
 
-        let ev_count = self.event_positions.len();
+        let ev_count = self.event_count();
         if let Some(&last) = sorted_indices.last()
             && last >= ev_count
         {
@@ -1314,7 +1376,9 @@ impl EventsSection {
         let mut k = 0usize;
         let mut w = 0usize;
         let mut ev_idx = 0usize;
-        self.event_positions.clear();
+        if let Some(ref mut pos) = self.event_positions {
+            pos.clear();
+        }
         for r in 0..self.entries.len() {
             let is_event = matches!(self.entries[r], EventEntry::Event(_));
             if is_event {
@@ -1324,7 +1388,9 @@ impl EventsSection {
                     k += 1;
                     continue;
                 }
-                self.event_positions.push(to_u32_pos(w));
+                if let Some(ref mut pos) = self.event_positions {
+                    pos.push(to_u32_pos(w));
+                }
             }
             if w != r {
                 self.entries.swap(w, r);
@@ -1346,7 +1412,7 @@ impl EventsSection {
         if items.is_empty() {
             return Ok(());
         }
-        let total_after = self.event_positions.len() + items.len();
+        let total_after = self.event_count() + items.len();
         let mut prev = None;
         for (idx, _) in items {
             if *idx >= total_after {
@@ -1367,15 +1433,19 @@ impl EventsSection {
             .rposition(|e| !matches!(e, EventEntry::Blank))
             .map_or(0, |i| i + 1);
         let mut merged = Vec::with_capacity(old.len() + items.len());
-        self.event_positions.clear();
-        self.event_positions.reserve(total_after);
+        if let Some(ref mut pos) = self.event_positions {
+            pos.clear();
+            pos.reserve(total_after);
+        }
         let mut k = 0usize;
         let mut out_ev_idx = 0usize;
 
         for (pos, entry) in old.into_iter().enumerate() {
             if pos >= trailing_blanks_start {
                 while k < items.len() {
-                    self.event_positions.push(to_u32_pos(merged.len()));
+                    if let Some(ref mut ep) = self.event_positions {
+                        ep.push(to_u32_pos(merged.len()));
+                    }
                     merged.push(EventEntry::Event(items[k].1.clone()));
                     k += 1;
                 }
@@ -1385,18 +1455,24 @@ impl EventsSection {
             let is_event = matches!(entry, EventEntry::Event(_));
             if is_event {
                 while k < items.len() && items[k].0 == out_ev_idx {
-                    self.event_positions.push(to_u32_pos(merged.len()));
+                    if let Some(ref mut ep) = self.event_positions {
+                        ep.push(to_u32_pos(merged.len()));
+                    }
                     merged.push(EventEntry::Event(items[k].1.clone()));
                     out_ev_idx += 1;
                     k += 1;
                 }
-                self.event_positions.push(to_u32_pos(merged.len()));
+                if let Some(ref mut ep) = self.event_positions {
+                    ep.push(to_u32_pos(merged.len()));
+                }
                 out_ev_idx += 1;
             }
             merged.push(entry);
         }
         while k < items.len() {
-            self.event_positions.push(to_u32_pos(merged.len()));
+            if let Some(ref mut ep) = self.event_positions {
+                ep.push(to_u32_pos(merged.len()));
+            }
             merged.push(EventEntry::Event(items[k].1.clone()));
             k += 1;
         }
