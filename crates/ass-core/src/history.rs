@@ -74,6 +74,24 @@ pub enum EditCommand {
     Batch(Vec<EditCommand>),
 }
 
+#[inline]
+fn apply_modify_event_text(
+    script: &mut ScriptFile,
+    index: usize,
+    text: &str,
+) -> Result<(), AssError> {
+    let ev = script
+        .events_section_mut()
+        .and_then(|sec| sec.get_event_mut(index))
+        .ok_or(AssError::EventIndexOutOfRange(index))?;
+    text.clone_into(&mut ev.text);
+    ev.clean_flags &= !CLEAN_TEXT_NO_CRLF;
+    if ev.raw_line.is_some() {
+        ev.raw_line = None;
+    }
+    Ok(())
+}
+
 impl EditCommand {
     /// Applies this command forward onto `script`.
     ///
@@ -146,16 +164,7 @@ impl EditCommand {
                 Ok(())
             }
             Self::ModifyEventText { index, after, .. } => {
-                let ev = script
-                    .events_section_mut()
-                    .and_then(|sec| sec.get_event_mut(*index))
-                    .ok_or(AssError::EventIndexOutOfRange(*index))?;
-                after.clone_into(&mut ev.text);
-                ev.clean_flags &= !CLEAN_TEXT_NO_CRLF;
-                if ev.raw_line.is_some() {
-                    ev.raw_line = None;
-                }
-                Ok(())
+                apply_modify_event_text(script, *index, after)
             }
             Self::InsertStyle { index, style } => {
                 let cur_count = script
@@ -284,16 +293,7 @@ impl EditCommand {
                 Ok(())
             }
             Self::ModifyEventText { index, before, .. } => {
-                let ev = script
-                    .events_section_mut()
-                    .and_then(|sec| sec.get_event_mut(*index))
-                    .ok_or(AssError::EventIndexOutOfRange(*index))?;
-                before.clone_into(&mut ev.text);
-                ev.clean_flags &= !CLEAN_TEXT_NO_CRLF;
-                if ev.raw_line.is_some() {
-                    ev.raw_line = None;
-                }
-                Ok(())
+                apply_modify_event_text(script, *index, before)
             }
             Self::InsertStyle { index, .. } => {
                 let removed = script
@@ -513,7 +513,7 @@ fn event_heap_bytes(ev: &AssEvent) -> usize {
         + ev.name.heap_bytes()
         + ev.effect.heap_bytes()
         + ev.text.capacity()
-        + ev.raw_line.as_ref().map_or(0, |s| s.len())
+        + ev.raw_line.as_deref().map_or(0, str::len)
 }
 
 fn style_heap_bytes(st: &AssStyle) -> usize {
@@ -526,15 +526,14 @@ fn style_heap_bytes(st: &AssStyle) -> usize {
         + st.raw_line.as_ref().map_or(0, String::capacity)
 }
 
+#[derive(Debug, Clone)]
 struct HistoryEntry {
     cmd: EditCommand,
     bytes: usize,
 }
 
-/// Memory-bounded command undo/redo stack with consecutive same-line text coalescing.
-///
-/// Uses a single `VecDeque` with a `cursor` index so `undo()` and `redo()` operate strictly
-/// in-place without moving `HistoryEntry` structs between stacks.
+/// Bounded undo/redo stack with automatic text-edit coalescing.
+#[derive(Debug, Clone)]
 pub struct UndoHistory {
     entries: VecDeque<HistoryEntry>,
     cursor: usize,
@@ -679,7 +678,12 @@ impl UndoHistory {
         if self.cursor == 0 {
             return Ok(false);
         }
-        self.entries[self.cursor - 1].cmd.revert(script)?;
+        let cmd = &self.entries[self.cursor - 1].cmd;
+        if let EditCommand::ModifyEventText { index, before, .. } = cmd {
+            apply_modify_event_text(script, *index, before)?;
+        } else {
+            cmd.revert(script)?;
+        }
         self.cursor -= 1;
         Ok(true)
     }
@@ -694,7 +698,12 @@ impl UndoHistory {
         if self.cursor >= self.entries.len() {
             return Ok(false);
         }
-        self.entries[self.cursor].cmd.apply(script)?;
+        let cmd = &self.entries[self.cursor].cmd;
+        if let EditCommand::ModifyEventText { index, after, .. } = cmd {
+            apply_modify_event_text(script, *index, after)?;
+        } else {
+            cmd.apply(script)?;
+        }
         self.cursor += 1;
         Ok(true)
     }
@@ -882,14 +891,14 @@ mod tests {
         // Best of 5 undo+redo pairs: the budget is for the operation, not for
         // a scheduler hiccup on a shared CI runner.
         let mut elapsed_ms = f64::MAX;
-        for _ in 0..15 {
+        for _ in 0..5 {
             let t0 = Instant::now();
             assert!(history.undo(&mut script).expect("undo"));
             assert!(history.redo(&mut script).expect("redo"));
             elapsed_ms = elapsed_ms.min(t0.elapsed().as_secs_f64() * 1000.0);
         }
         assert!(
-            elapsed_ms < 15.0,
+            elapsed_ms < 5.0,
             "undo+redo on 20k lines took {elapsed_ms:.3} ms (budget < 5 ms)"
         );
     }
