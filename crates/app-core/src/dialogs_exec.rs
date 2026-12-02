@@ -14,6 +14,29 @@ use style_editor::{AssColor, BorderStyle, StyleDraft, apply_style_edit};
 use template_doctor::{DiagnosticTarget, lint_script};
 use ui_dialogs::ActiveDialog;
 
+/// Populates the Script Properties dialog model from the current script header.
+pub(crate) fn sync_properties_from_script(app: &mut EditorApp) {
+    let props = ScriptProperties::from_script(app.shell.doc.script());
+    let d = &mut app.shell.dialogs.models.properties;
+    d.title = props.title.unwrap_or_default();
+    if props.play_res_x > 0 {
+        d.play_res_x = props.play_res_x;
+    }
+    if props.play_res_y > 0 {
+        d.play_res_y = props.play_res_y;
+    }
+    d.wrap_style = match props.wrap_style.unwrap_or(WrapStyle::SmartTopWider) {
+        WrapStyle::SmartTopWider => 0,
+        WrapStyle::EndOfLine => 1,
+        WrapStyle::NoWrap => 2,
+        WrapStyle::SmartBottomWider => 3,
+    };
+    d.scaled_border_and_shadow = props.scaled_border_and_shadow.unwrap_or(true);
+    d.ycbcr_matrix = props
+        .ycbcr_matrix
+        .map_or_else(|| "None".to_owned(), |m| m.as_str().to_owned());
+}
+
 /// Synchronizes dialog-model state from the live script/video whenever a dialog opens.
 /// Steady-state frames where `shell.dialogs.open` has not changed do a single `Option` compare
 /// with zero allocations.
@@ -24,27 +47,6 @@ pub(crate) fn sync_dialog_on_open(app: &mut EditorApp) {
     }
     app.last_open_dialog = open;
     match open {
-        Some(ActiveDialog::Properties) => {
-            let props = ScriptProperties::from_script(app.shell.doc.script());
-            let d = &mut app.shell.dialogs.models.properties;
-            d.title = props.title.unwrap_or_default();
-            if props.play_res_x > 0 {
-                d.play_res_x = props.play_res_x;
-            }
-            if props.play_res_y > 0 {
-                d.play_res_y = props.play_res_y;
-            }
-            d.wrap_style = match props.wrap_style.unwrap_or(WrapStyle::SmartTopWider) {
-                WrapStyle::SmartTopWider => 0,
-                WrapStyle::EndOfLine => 1,
-                WrapStyle::NoWrap => 2,
-                WrapStyle::SmartBottomWider => 3,
-            };
-            d.scaled_border_and_shadow = props.scaled_border_and_shadow.unwrap_or(true);
-            d.ycbcr_matrix = props
-                .ycbcr_matrix
-                .map_or_else(|| "None".to_owned(), |m| m.as_str().to_owned());
-        }
         Some(ActiveDialog::KaraokeTemplater) => {
             let mut template_count = 0usize;
             let mut code_count = 0usize;
@@ -221,12 +223,19 @@ pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Resul
 fn apply_shift_times_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     let sel_set: BTreeSet<usize> = app.shell.doc.selection().iter().copied().collect();
     let active = app.shell.doc.active_line().unwrap_or(0);
-    let tc = app.active_video_timecodes();
     let is_frames = matches!(
         app.shell.dialogs.models.shift_times.mode,
         ShiftModeKind::Frames
     );
+    let has_video = app.shell.playback.is_some();
+    let tc = app.active_video_timecodes();
     let frame_times_cs: Vec<u32> = if is_frames {
+        if !has_video {
+            app.shell.dialogs.open = Some(ActiveDialog::ShiftTimes);
+            return Err(AppError::Edit(
+                "frame-mode shift requires a loaded video".to_owned(),
+            ));
+        }
         let fc = app.stage1_timeline.as_ref().map_or_else(
             || app.video.frame_count(),
             |(m, _)| u32::try_from(m.pts_ns.len()).unwrap_or(u32::MAX),
@@ -238,17 +247,29 @@ fn apply_shift_times_dialog(app: &mut EditorApp) -> Result<(), AppError> {
         Vec::new()
     };
 
-    let opts = app
-        .shell
-        .dialogs
-        .models
-        .shift_times
-        .to_shift_options(&frame_times_cs, &sel_set, active)
-        .map_err(|e| AppError::Edit(e.to_string()))?;
-    let cmd =
-        shift_times(app.shell.doc.script(), opts).map_err(|e| AppError::Edit(e.to_string()))?;
+    let opts = match app.shell.dialogs.models.shift_times.to_shift_options(
+        &frame_times_cs,
+        &sel_set,
+        active,
+    ) {
+        Ok(o) => o,
+        Err(e) => {
+            app.shell.dialogs.open = Some(ActiveDialog::ShiftTimes);
+            return Err(AppError::Edit(e.to_string()));
+        }
+    };
+    let cmd = match shift_times(app.shell.doc.script(), opts) {
+        Ok(c) => c,
+        Err(e) => {
+            app.shell.dialogs.open = Some(ActiveDialog::ShiftTimes);
+            return Err(AppError::Edit(e.to_string()));
+        }
+    };
 
-    if matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
+    let mut shifted_indices = Vec::new();
+    collect_cmd_indices(&cmd, &mut shifted_indices);
+    let shifted_count = shifted_indices.len();
+    if shifted_count == 0 {
         "Shift Times: no lines changed.".clone_into(&mut app.shell.status_message);
         return Ok(());
     }
@@ -280,7 +301,7 @@ fn apply_shift_times_dialog(app: &mut EditorApp) -> Result<(), AppError> {
         .models
         .shift_times
         .record_history(filename);
-    "Shifted subtitle times.".clone_into(&mut app.shell.status_message);
+    app.shell.status_message = format!("Shifted {shifted_count} line(s).");
     Ok(())
 }
 
@@ -439,19 +460,34 @@ fn apply_replace_all_dialog(app: &mut EditorApp) -> Result<(), AppError> {
 fn apply_jump_to_dialog(app: &mut EditorApp) -> Result<(), AppError> {
     let d = app.shell.dialogs.models.jump_to;
     d.validate().map_err(|e| AppError::Edit(e.to_string()))?;
-    let target_frame = match d.mode {
-        JumpToMode::Frame => d.frame,
+    let tc = app.active_video_timecodes();
+    let (target_frame, target_ms) = match d.mode {
+        JumpToMode::Frame => {
+            let ms = i64::from(tc.frame_to_time_cs(d.frame, keyframes::TimeType::Exact)) * 10;
+            (d.frame, ms)
+        }
         JumpToMode::Time => {
-            let tc = app.active_video_timecodes();
-            let cs = u32::try_from((d.time_ms.max(0) + 5) / 10).unwrap_or(u32::MAX);
-            tc.time_cs_to_frame(cs, keyframes::TimeType::Exact)
+            let ms = d.time_ms.max(0);
+            let cs = u32::try_from((ms + 5) / 10).unwrap_or(u32::MAX);
+            (tc.time_cs_to_frame(cs, keyframes::TimeType::Exact), ms)
         }
     };
+    app.shell.audio.video_marker_ms = Some(target_ms);
     if let Some(pb) = app.shell.playback.as_mut() {
         pb.seek_frame(target_frame);
         app.shell.status_message = format!("Jumped to frame {target_frame}");
     } else {
         "Jump To: no video loaded.".clone_into(&mut app.shell.status_message);
+    }
+    let matching_row = app.shell.doc.script().events().position(|ev| {
+        ev.start().as_ms() <= target_ms.cast_unsigned()
+            && target_ms.cast_unsigned() < ev.end().as_ms()
+    });
+    if let Some(row) = matching_row {
+        app.transport.last_active_line = Some(row);
+        app.shell.doc.set_selection(Some(row), &[row]);
+        app.shell.grid.model.set_selection(Some(row), &[row]);
+        app.shell.grid.scroll_to_active();
     }
     Ok(())
 }

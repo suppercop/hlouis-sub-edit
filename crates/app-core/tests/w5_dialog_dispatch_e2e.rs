@@ -66,8 +66,12 @@ fn click_button_and_pump(app: EditorApp, button_label: &str) -> EditorApp {
             app,
         );
     harness.step();
+    // The dialog is drawn last, so its button is the last match (AccessKit also exposes
+    // toolbar / menu entries with the same label).
     harness
-        .get_by_role_and_label(egui::accesskit::Role::Button, button_label)
+        .get_all_by_role_and_label(egui::accesskit::Role::Button, button_label)
+        .last()
+        .expect("dialog button")
         .click();
     // Frame 1: egui registers button click -> ui-shell queues pending_commands -> app-core executes.
     harness.step();
@@ -448,6 +452,8 @@ fn e2e_touched_dialogs_close_via_x_cancel_and_esc() {
         (ActiveDialog::JumpTo, "Cancel"),
         (ActiveDialog::KaraokeTemplater, "Close"),
         (ActiveDialog::StyleEditor, "Cancel"),
+        (ActiveDialog::TemplateDoctor, "Close"),
+        (ActiveDialog::HlouisSelectByStyle, "Cancel"),
     ];
 
     for &(dlg, cancel_label) in dialogs {

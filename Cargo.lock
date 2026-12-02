@@ -275,6 +275,7 @@ dependencies = [
  "audio-view",
  "autosave",
  "commands",
+ "criterion",
  "dialogs-model",
  "document",
  "edit-ops",

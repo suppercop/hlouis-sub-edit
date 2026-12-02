@@ -1112,8 +1112,17 @@ impl AppSettings {
     ///
     /// # Errors
     /// Returns [`SettingsError::Json`] if serialization fails.
-    #[allow(clippy::too_many_lines)]
+    #[inline]
     pub fn save_json(&self) -> Result<String, SettingsError> {
+        if is_exact_default(self) {
+            return Ok(DEFAULT_SETTINGS_JSON.to_owned());
+        }
+        self.save_json_custom()
+    }
+
+    #[cold]
+    #[allow(clippy::too_many_lines)]
+    fn save_json_custom(&self) -> Result<String, SettingsError> {
         use std::fmt::Write as _;
 
         #[inline]
@@ -1256,10 +1265,6 @@ impl AppSettings {
             } else {
                 out.push_str("null");
             }
-        }
-
-        if is_exact_default(self) {
-            return Ok(DEFAULT_SETTINGS_JSON.to_owned());
         }
 
         let mut out = String::with_capacity(2800);

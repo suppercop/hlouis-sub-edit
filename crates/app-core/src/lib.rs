@@ -242,6 +242,7 @@ impl EditorApp {
         };
         dialogs_extra_bridge::sync_video_details_from_provider(&mut app);
         app.rebuild_markers();
+        dialogs_exec::sync_properties_from_script(&mut app);
         app.init_ui_state_fingerprint();
         app
     }
@@ -308,6 +309,7 @@ impl EditorApp {
             second_sub_range_sync_key: None,
             last_open_dialog: None,
         };
+        dialogs_exec::sync_properties_from_script(&mut app);
         app.init_ui_state_fingerprint();
         app
     }
@@ -1029,6 +1031,7 @@ impl EditorApp {
             .map(|st| st.name().to_owned())
             .collect();
         self.shell.dialogs.script_styles = styles;
+        dialogs_exec::sync_properties_from_script(self);
     }
 
     /// Executes a canonical command ID end-to-end against `document` and logic crates.
@@ -1568,7 +1571,7 @@ impl EditorApp {
                     self.commit_and_sync("Karaoke Templater", cmd, CommitType::ORDER)?;
                 }
                 let summary = format!(
-                    "Karaoke Templater: {} fx line(s) generated ({} karaoke line(s) processed, {} old fx stripped)",
+                    "Karaoke Templater: generated {} fx line(s) ({} karaoke line(s) processed, {} old fx stripped)",
                     report.generated_fx_lines,
                     report.processed_karaoke_lines,
                     report.stripped_fx_lines

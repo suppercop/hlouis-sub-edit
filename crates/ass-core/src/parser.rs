@@ -69,6 +69,24 @@ fn is_known_section_header(trimmed: &str) -> bool {
         || trimmed.eq_ignore_ascii_case("[Aegisub Extradata]")
 }
 
+#[inline]
+fn has_cr(bytes: &[u8]) -> bool {
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    let mut acc = 0u64;
+    for chunk in chunks {
+        let w = u64::from_ne_bytes(*chunk) ^ 0x0D0D_0D0D_0D0D_0D0D;
+        acc |= w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080;
+    }
+    if acc != 0 {
+        return true;
+    }
+    let mut rem_hit = false;
+    for &b in remainder {
+        rem_hit |= b == b'\r';
+    }
+    rem_hit
+}
+
 fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
     let (has_bom, body) = if strip_bom {
         match input.strip_prefix('\u{FEFF}') {
@@ -81,7 +99,7 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
 
     let line_ending = detect_line_ending(body);
     let trailing_newline = body.ends_with('\n');
-    let no_cr_in_file = line_ending == LineEnding::Lf && body.find('\r').is_none();
+    let no_cr_in_file = line_ending == LineEnding::Lf && !has_cr(body.as_bytes());
 
     let mut warnings = Vec::new();
     let mut sections: Vec<Section> = Vec::new();
@@ -123,7 +141,7 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
                 }
                 let mut next_sec = start_section(raw_line, trimmed);
                 if let Section::Events(ref mut ev) = next_sec {
-                    let est = (body.len() / 80).saturating_add(8);
+                    let est = (body.len() / 100).saturating_add(8);
                     ev.reserve_entries(est);
                     ev_default_fmt = true;
                 }
@@ -525,8 +543,7 @@ fn parse_event_slow(
     let col_count = sec.format.len().max(1);
     // Only set `CLEAN_CSV_FIELDS` for the default column order where `Text` is last; on custom
     // `Format:` lines, `Style`/`Name`/`Effect` could be the last column and hold commas via `splitn`.
-    let has_cr = payload.as_bytes().contains(&b'\r');
-    let clean_flags = if has_cr {
+    let clean_flags = if has_cr(payload.as_bytes()) {
         0
     } else {
         CLEAN_TEXT_NO_CRLF | if default_fmt { CLEAN_CSV_FIELDS } else { 0 }
@@ -607,7 +624,7 @@ fn parse_canonical_event_fast(
         return None;
     }
     let rest = &payload[24..];
-    let clean_flags = if no_cr_in_file || rest.find('\r').is_none() {
+    let clean_flags = if no_cr_in_file || !has_cr(rest.as_bytes()) {
         CLEAN_TEXT_NO_CRLF | CLEAN_CSV_FIELDS
     } else {
         0
