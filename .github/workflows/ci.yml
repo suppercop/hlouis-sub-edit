@@ -102,6 +102,7 @@ jobs:
         id: plan
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $isMain = ("${{ github.ref }}" -eq "refs/heads/main") -or ("${{ github.event_name }}" -eq "workflow_dispatch")
           $baseRef = "${{ github.event.pull_request.base.ref }}"
           if ([string]::IsNullOrWhiteSpace($baseRef)) { $baseRef = "main" }
@@ -123,6 +124,14 @@ jobs:
                   $cacheBaseSha = $baseSha
               }
               $matrixJson = ./scripts/select-bench-crates.ps1 -BaseSha $baseSha -BaseRef $baseRef -ShardCount 8 -MinShardSeconds 120 -TimesPath $timesPath
+          }
+
+          if ([string]::IsNullOrWhiteSpace($matrixJson)) {
+              throw "select-bench-crates.ps1 returned an empty benchmark matrix"
+          }
+          $parsedMatrix = @($matrixJson | ConvertFrom-Json)
+          if ($parsedMatrix.Count -eq 0) {
+              throw "select-bench-crates.ps1 returned an empty benchmark matrix: $matrixJson"
           }
 
           Write-Host "is_main=$isMain base_ref=$baseRef base_sha=$baseSha cache_base_sha=$cacheBaseSha"
@@ -177,7 +186,7 @@ jobs:
               CeilingsPath     = "ci/bench-ceilings.json"
               MaxRegressionPct = 10.0
               OutDir           = $shardOut
-              RecheckRounds    = 3
+              RecheckRounds    = 5
           }
           if ("${{ needs.bench-plan.outputs.is_main }}" -eq "true") {
               $argsList["IsMain"] = $true
@@ -212,7 +221,7 @@ jobs:
               ShardsRoot = "dist/shards"
               OutDir     = "dist/bench-results"
           }
-          if ("${{ needs.bench-plan.outputs.is_main }}" -eq "true" -and "${{ needs.bench-shard.result }}" -eq "success") {
+          if ("${{ github.ref }}" -eq "refs/heads/main" -and "${{ needs.bench-plan.outputs.is_main }}" -eq "true" -and "${{ needs.bench-shard.result }}" -eq "success") {
               $mergeArgs["MergedMainCacheDir"] = ".bench-main-cache"
               $mergeArgs["MergedCrateTimesOutPath"] = ".bench-crate-times/crate-times.json"
           }
@@ -224,14 +233,14 @@ jobs:
           name: bench-results-windows-x64
           path: dist/bench-results/
       - name: Save main bench baseline and executables to cache
-        if: ${{ needs.bench-plan.outputs.is_main == 'true' && needs.bench-shard.result == 'success' }}
+        if: ${{ github.ref == 'refs/heads/main' && needs.bench-plan.outputs.is_main == 'true' && needs.bench-shard.result == 'success' }}
         uses: actions/cache/save@v4
         with:
           path: .bench-main-cache
           key: bench-main-v2-windows-x64-${{ github.sha }}
           enableCrossOsArchive: true
       - name: Save main crate bench runtimes to cache
-        if: ${{ needs.bench-plan.outputs.is_main == 'true' && needs.bench-shard.result == 'success' }}
+        if: ${{ github.ref == 'refs/heads/main' && needs.bench-plan.outputs.is_main == 'true' && needs.bench-shard.result == 'success' }}
         uses: actions/cache/save@v4
         with:
           path: .bench-crate-times
@@ -389,7 +398,7 @@ jobs:
               $man = Get-Content -Raw $cacheManifest | ConvertFrom-Json
               $exeByKey = [ordered]@{}
               $covered = New-Object System.Collections.Generic.HashSet[string]
-              if ($null -ne $man.benchmarks) {
+              if ($null -ne $man -and $null -ne $man.PSObject.Properties['benchmarks'] -and $null -ne $man.benchmarks) {
                   foreach ($prop in $man.benchmarks.PSObject.Properties) {
                       $c = [string]$prop.Value.crate
                       $t = [string]$prop.Value.target

@@ -20,6 +20,9 @@ use windows::core::{BOOL, HRESULT, HSTRING, Interface, PCWSTR, Result};
 /// `HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)` returned by `GetUnicodeRanges(None, &mut count)`.
 const E_NOT_SUFFICIENT_BUFFER: HRESULT = HRESULT(0x8007_007A_u32.cast_signed());
 
+/// Retries for transient DirectWrite shared-factory / `FontCache` contention errors under load.
+const DWRITE_TRANSIENT_RETRIES: usize = 3;
+
 /// Style of a DirectWrite font face.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Slant {
@@ -273,27 +276,40 @@ fn file_key_from_face(face: &IDWriteFontFace) -> Option<(String, u32)> {
 
 fn unicode_ranges_from_face(face: &IDWriteFontFace) -> Option<Vec<(u32, u32)>> {
     let face1 = face.cast::<IDWriteFontFace1>().ok()?;
-    // SAFETY: live interface; first call queries the count (expecting `Ok(())` or
-    // `E_NOT_SUFFICIENT_BUFFER`), the second fills a buffer of that exact size.
-    unsafe {
-        let mut count = 0u32;
-        match face1.GetUnicodeRanges(None, &raw mut count) {
-            Ok(()) => {}
-            Err(e) if e.code() == E_NOT_SUFFICIENT_BUFFER => {}
-            Err(_) => return None,
+    for attempt in 0..DWRITE_TRANSIENT_RETRIES {
+        // SAFETY: live interface; first call queries the count (expecting `Ok(())` or
+        // `E_NOT_SUFFICIENT_BUFFER`), the second fills a buffer of that exact size.
+        let result = unsafe {
+            let mut count = 0u32;
+            match face1.GetUnicodeRanges(None, &raw mut count) {
+                Ok(()) => {}
+                Err(e) if e.code() == E_NOT_SUFFICIENT_BUFFER => {}
+                Err(_) => return None,
+            }
+            if count == 0 {
+                None
+            } else {
+                let mut ranges = vec![DWRITE_UNICODE_RANGE::default(); count as usize];
+                match face1.GetUnicodeRanges(Some(&mut ranges), &raw mut count) {
+                    Ok(()) => {
+                        ranges.truncate(count as usize);
+                        let mut out: Vec<(u32, u32)> =
+                            ranges.iter().map(|r| (r.first, r.last)).collect();
+                        out.sort_unstable();
+                        Some(out)
+                    }
+                    Err(_) => None,
+                }
+            }
+        };
+        if let Some(out) = result {
+            return Some(out);
         }
-        if count == 0 {
-            return Some(Vec::new());
+        if attempt + 1 < DWRITE_TRANSIENT_RETRIES {
+            std::thread::yield_now();
         }
-        let mut ranges = vec![DWRITE_UNICODE_RANGE::default(); count as usize];
-        face1
-            .GetUnicodeRanges(Some(&mut ranges), &raw mut count)
-            .ok()?;
-        ranges.truncate(count as usize);
-        let mut out: Vec<(u32, u32)> = ranges.iter().map(|r| (r.first, r.last)).collect();
-        out.sort_unstable();
-        Some(out)
     }
+    None
 }
 
 impl Font {
@@ -308,10 +324,17 @@ impl Font {
         }
     }
 
-    /// `IDWriteFont::HasCharacter`.
+    /// `IDWriteFont::HasCharacter` with retries on transient DirectWrite errors under load.
     pub fn has_character(&self, ch: char) -> bool {
-        // SAFETY: `self.font` is live.
-        unsafe { self.font.HasCharacter(u32::from(ch)) }.is_ok_and(BOOL::as_bool)
+        for attempt in 0..DWRITE_TRANSIENT_RETRIES {
+            // SAFETY: `self.font` is live.
+            match unsafe { self.font.HasCharacter(u32::from(ch)) } {
+                Ok(b) => return b.as_bool(),
+                Err(_) if attempt + 1 < DWRITE_TRANSIENT_RETRIES => std::thread::yield_now(),
+                Err(_) => return false,
+            }
+        }
+        false
     }
 
     fn face(&self) -> Option<IDWriteFontFace> {

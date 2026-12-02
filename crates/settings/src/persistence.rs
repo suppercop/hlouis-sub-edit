@@ -38,16 +38,17 @@ pub fn merge_settings_file(
     let json = sanitized.save_json()?;
     let merged = match fs::read_to_string(path) {
         Ok(raw) => {
+            let clean = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
             // Validate on-disk JSON first so malformed files report an error without overwrite.
-            let _ = AppSettings::load_json(&raw)?;
+            let _ = AppSettings::load_json(clean)?;
             if current == baseline {
                 return Ok(());
             }
-            let mut disk: Value = serde_json::from_str(&raw)?;
+            let mut disk: Value = serde_json::from_str(clean)?;
             let old: Value = serde_json::from_str(&baseline.save_json()?)?;
             let new: Value = serde_json::from_str(&json)?;
             merge_fields(&mut disk, &old, &new);
-            cap_recent_video_for_sub(&mut disk);
+            cap_recent_sub_maps(&mut disk);
             serde_json::to_string_pretty(&disk)?
         }
         Err(e) if e.kind() == ErrorKind::NotFound => json,
@@ -144,21 +145,22 @@ fn merge_fields(disk: &mut Value, old: &Value, new: &Value) {
     }
 }
 
-fn cap_recent_video_for_sub(disk: &mut Value) {
-    let Some(map) = disk
-        .get_mut("ui_state")
-        .and_then(|u| u.get_mut("recent_video_for_sub"))
-        .and_then(Value::as_object_mut)
-    else {
+fn cap_recent_sub_maps(disk: &mut Value) {
+    let Some(ui_state) = disk.get_mut("ui_state") else {
         return;
     };
-    if map.len() <= MAX_RECENT_VIDEO_FOR_SUB {
-        return;
-    }
-    let excess = map.len() - MAX_RECENT_VIDEO_FOR_SUB;
-    let to_remove: Vec<String> = map.keys().take(excess).cloned().collect();
-    for key in to_remove {
-        map.remove(&key);
+    for field in ["recent_video_for_sub", "recent_line_filter_for_sub"] {
+        let Some(map) = ui_state.get_mut(field).and_then(Value::as_object_mut) else {
+            continue;
+        };
+        if map.len() <= MAX_RECENT_VIDEO_FOR_SUB {
+            continue;
+        }
+        let excess = map.len() - MAX_RECENT_VIDEO_FOR_SUB;
+        let to_remove: Vec<String> = map.keys().take(excess).cloned().collect();
+        for key in to_remove {
+            map.remove(&key);
+        }
     }
 }
 

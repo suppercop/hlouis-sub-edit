@@ -32,7 +32,7 @@ use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::UNIX_EPOCH;
 use thiserror::Error;
 
@@ -217,21 +217,45 @@ fn coverage_cache() -> &'static Mutex<HashMap<CoverageKey, Arc<Coverage>>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Serializes DirectWrite `GetUnicodeRanges` cache misses across threads so concurrent queries on
+/// `DWRITE_FACTORY_TYPE_SHARED` never race on the same font file's cmap mapping.
+fn cmap_read_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
 fn coverage_for(
     face: &windows::Win32::Graphics::DirectWrite::IDWriteFontFace,
     key: Option<&CoverageKey>,
 ) -> Option<Arc<Coverage>> {
     if let Some(key) = key
-        && let Ok(cache) = coverage_cache().lock()
-        && let Some(c) = cache.get(key)
+        && let Some(c) = coverage_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+    {
+        return Some(Arc::clone(c));
+    }
+    let _read_guard = cmap_read_lock()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some(key) = key
+        && let Some(c) = coverage_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
     {
         return Some(Arc::clone(c));
     }
     let ranges = ffi::Font::unicode_ranges_for_face(face)?;
+    if ranges.is_empty() {
+        return None;
+    }
     let cov = Arc::new(Coverage::from_ranges(&ranges));
-    if let Some(key) = key
-        && let Ok(mut cache) = coverage_cache().lock()
-    {
+    if let Some(key) = key {
+        let mut cache = coverage_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if cache.len() >= MAX_COVERAGE_CACHE_ENTRIES {
             cache.clear();
         }

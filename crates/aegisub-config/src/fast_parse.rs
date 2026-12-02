@@ -4,14 +4,24 @@
 //! to `serde_json` with 100% identical semantics and error reporting.
 
 use crate::{
-    AudioSettings, AutosaveSettings, GridColors, HotkeySettings, ImportedSettings, KeyCombo,
-    MappedHotkey, RgbaColor, TimingSettings, UnmappedHotkey, VideoSettings, map_aegisub_command,
+    AudioSettings, AutosaveSettings, GridColors, GridColumns, GridSettings, HotkeySettings,
+    ImportedSettings, KeyCombo, LayoutSettings, MappedHotkey, RgbaColor, TimingSettings,
+    UnmappedHotkey, VideoSettings, map_aegisub_command,
 };
 
 enum Parsed<T> {
     Value(T),
     Mismatch,
 }
+
+const SEEN_LANGUAGE: u8 = 1 << 0;
+const SEEN_EDIT_FONT: u8 = 1 << 1;
+const SEEN_GRID_FONT: u8 = 1 << 2;
+const SEEN_VIDEO_PROVIDER: u8 = 1 << 3;
+const SEEN_SUB_PROVIDER: u8 = 1 << 4;
+const SEEN_AUDIO_PROVIDER: u8 = 1 << 5;
+const SEEN_AUTOSAVE_DIR: u8 = 1 << 6;
+const SEEN_AUTOBACKUP_DIR: u8 = 1 << 7;
 
 #[inline]
 const fn hex_nibble(b: u8) -> Option<u8> {
@@ -66,9 +76,28 @@ fn parse_ascii_u8(bytes: &[u8], idx: &mut usize) -> Option<u8> {
 }
 
 #[inline]
+const fn is_rgba_prefix(bytes: &[u8]) -> bool {
+    bytes.len() >= 6
+        && (bytes[0] | 0x20) == b'r'
+        && (bytes[1] | 0x20) == b'g'
+        && (bytes[2] | 0x20) == b'b'
+        && (bytes[3] | 0x20) == b'a'
+        && bytes[4] == b'('
+}
+
+#[inline]
+const fn is_rgb_prefix(bytes: &[u8]) -> bool {
+    bytes.len() >= 5
+        && (bytes[0] | 0x20) == b'r'
+        && (bytes[1] | 0x20) == b'g'
+        && (bytes[2] | 0x20) == b'b'
+        && bytes[3] == b'('
+}
+
+#[inline]
 fn parse_rgb_func(bytes: &[u8]) -> Option<RgbaColor> {
     let len = bytes.len();
-    if bytes.starts_with(b"rgba(") {
+    if is_rgba_prefix(bytes) {
         let inner = &bytes[5..len - 1];
         let mut idx = 0usize;
         let red = parse_ascii_u8(inner, &mut idx)?;
@@ -92,7 +121,7 @@ fn parse_rgb_func(bytes: &[u8]) -> Option<RgbaColor> {
             end -= 1;
         }
         let a_bytes = &inner[idx..end];
-        if a_bytes.is_empty() || a_bytes.contains(&b',') {
+        if a_bytes.is_empty() {
             return None;
         }
         let alpha = parse_alpha_component(a_bytes)?;
@@ -103,7 +132,7 @@ fn parse_rgb_func(bytes: &[u8]) -> Option<RgbaColor> {
             a: alpha,
         });
     }
-    if bytes.starts_with(b"rgb(") {
+    if is_rgb_prefix(bytes) {
         let inner = &bytes[4..len - 1];
         let mut idx = 0usize;
         let red = parse_ascii_u8(inner, &mut idx)?;
@@ -176,39 +205,20 @@ pub(crate) fn parse_aegisub_color(raw: &str) -> Option<RgbaColor> {
             }
             None
         }
-        b'r' if bytes[len - 1] == b')' => parse_rgb_func(bytes),
+        b'r' | b'R' if bytes[len - 1] == b')' => parse_rgb_func(bytes),
         _ => None,
     }
 }
 
+/// Precomputed `255.0 / 10^k` factors for `k = 0..=6` so fractional alpha parsing avoids division.
+const INV_SCALE_255: [f32; 7] = [255.0, 25.5, 2.55, 0.255, 0.0255, 0.002_55, 0.000_255];
+
 #[inline]
 fn parse_alpha_component(a_bytes: &[u8]) -> Option<u8> {
-    let mut int_val = 0u16;
-    let mut all_digits = true;
-    for &ch in a_bytes {
-        let d = ch.wrapping_sub(b'0');
-        if d > 9 {
-            all_digits = false;
-            break;
-        }
-        int_val = int_val * 10 + u16::from(d);
-        if int_val > 255 {
-            all_digits = false;
-            break;
-        }
-    }
-    if all_digits {
-        #[allow(clippy::cast_possible_truncation)]
-        return Some(int_val as u8);
-    }
-
-    if a_bytes.len() >= 3
-        && a_bytes.len() <= 8
-        && a_bytes[1] == b'.'
-        && matches!(a_bytes[0], b'0' | b'1')
-    {
+    let n = a_bytes.len();
+    // Fast path for fractional alpha `0.xx` / `1.xx` (up to 6 fractional digits, no division).
+    if (3..=8).contains(&n) && a_bytes[1] == b'.' && matches!(a_bytes[0], b'0' | b'1') {
         let mut frac_int = u32::from(a_bytes[0] - b'0');
-        let mut scale = 1u32;
         let mut ok = true;
         for &ch in &a_bytes[2..] {
             let d = ch.wrapping_sub(b'0');
@@ -217,15 +227,41 @@ fn parse_alpha_component(a_bytes: &[u8]) -> Option<u8> {
                 break;
             }
             frac_int = frac_int * 10 + u32::from(d);
-            scale *= 10;
         }
         if ok {
-            let frac = (frac_int as f32) / (scale as f32);
+            let scaled = (frac_int as f32) * INV_SCALE_255[n - 2];
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            return Some((frac.clamp(0.0, 1.0) * 255.0).round() as u8);
+            return Some(scaled.min(255.0).round() as u8);
         }
     }
 
+    // Pure integer alpha must be in 0..=255; out-of-range integer alphas (e.g. 256) are rejected.
+    let mut int_val = 0u16;
+    let mut all_digits = true;
+    for &ch in a_bytes {
+        let d = ch.wrapping_sub(b'0');
+        if d > 9 {
+            all_digits = false;
+            break;
+        }
+        int_val = int_val.saturating_mul(10).saturating_add(u16::from(d));
+    }
+    if all_digits {
+        if int_val > 255 {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        return Some(int_val as u8);
+    }
+
+    parse_alpha_fallback(a_bytes)
+}
+
+#[cold]
+fn parse_alpha_fallback(a_bytes: &[u8]) -> Option<u8> {
+    if a_bytes.contains(&b',') {
+        return None;
+    }
     let a_str = std::str::from_utf8(a_bytes).ok()?;
     let frac = a_str.parse::<f32>().ok()?;
     if !frac.is_finite() {
@@ -452,44 +488,126 @@ impl<'a> JsonScanner<'a> {
 
     #[inline]
     fn tolerant_i64(&mut self) -> Option<Parsed<i64>> {
-        match self.peek()? {
-            b'-' | b'0'..=b'9' => {
-                let s = self.number_slice()?;
-                if s.as_bytes()
-                    .iter()
-                    .any(|&c| matches!(c, b'.' | b'e' | b'E'))
-                {
-                    Some(Parsed::Mismatch)
-                } else {
-                    Some(s.parse::<i64>().map_or(Parsed::Mismatch, Parsed::Value))
+        let first = self.peek()?;
+        if !matches!(first, b'-' | b'0'..=b'9') {
+            self.skip_value()?;
+            return Some(Parsed::Mismatch);
+        }
+        let b = self.b;
+        let saved = self.pos;
+        let mut p = saved;
+        let neg = if first == b'-' {
+            p += 1;
+            true
+        } else {
+            false
+        };
+        if p >= b.len() {
+            return None;
+        }
+        let mut val: u64 = 0;
+        let mut overflow = false;
+        match b[p] {
+            b'0' => {
+                p += 1;
+                if p < b.len() && b[p].is_ascii_digit() {
+                    return None;
                 }
             }
-            _ => {
-                self.skip_value()?;
+            b'1'..=b'9' => {
+                while p < b.len() {
+                    let d = b[p].wrapping_sub(b'0');
+                    if d > 9 {
+                        break;
+                    }
+                    if let Some(next) = val
+                        .checked_mul(10)
+                        .and_then(|v| v.checked_add(u64::from(d)))
+                    {
+                        val = next;
+                    } else {
+                        overflow = true;
+                    }
+                    p += 1;
+                }
+            }
+            _ => return None,
+        }
+        if p < b.len() && matches!(b[p], b'.' | b'e' | b'E') {
+            self.pos = saved;
+            let _ = self.number_slice()?;
+            return Some(Parsed::Mismatch);
+        }
+        self.pos = p;
+        if overflow {
+            return Some(Parsed::Mismatch);
+        }
+        if neg {
+            if let Ok(pos_i64) = i64::try_from(val) {
+                Some(Parsed::Value(-pos_i64))
+            } else if val == i64::MIN.unsigned_abs() {
+                Some(Parsed::Value(i64::MIN))
+            } else {
                 Some(Parsed::Mismatch)
             }
+        } else {
+            Some(i64::try_from(val).map_or(Parsed::Mismatch, Parsed::Value))
         }
     }
 
     #[inline]
     fn tolerant_u64(&mut self) -> Option<Parsed<u64>> {
-        match self.peek()? {
-            b'-' | b'0'..=b'9' => {
-                let s = self.number_slice()?;
-                if s.as_bytes()
-                    .iter()
-                    .any(|&c| matches!(c, b'-' | b'.' | b'e' | b'E'))
-                {
-                    Some(Parsed::Mismatch)
-                } else {
-                    Some(s.parse::<u64>().map_or(Parsed::Mismatch, Parsed::Value))
+        let first = self.peek()?;
+        if !matches!(first, b'-' | b'0'..=b'9') {
+            self.skip_value()?;
+            return Some(Parsed::Mismatch);
+        }
+        if first == b'-' {
+            let _ = self.number_slice()?;
+            return Some(Parsed::Mismatch);
+        }
+        let b = self.b;
+        let saved = self.pos;
+        let mut p = saved;
+        let mut val: u64 = 0;
+        let mut overflow = false;
+        match b[p] {
+            b'0' => {
+                p += 1;
+                if p < b.len() && b[p].is_ascii_digit() {
+                    return None;
                 }
             }
-            _ => {
-                self.skip_value()?;
-                Some(Parsed::Mismatch)
+            b'1'..=b'9' => {
+                while p < b.len() {
+                    let d = b[p].wrapping_sub(b'0');
+                    if d > 9 {
+                        break;
+                    }
+                    if let Some(next) = val
+                        .checked_mul(10)
+                        .and_then(|v| v.checked_add(u64::from(d)))
+                    {
+                        val = next;
+                    } else {
+                        overflow = true;
+                    }
+                    p += 1;
+                }
             }
+            _ => return None,
         }
+        if p < b.len() && matches!(b[p], b'.' | b'e' | b'E') {
+            self.pos = saved;
+            let _ = self.number_slice()?;
+            return Some(Parsed::Mismatch);
+        }
+        self.pos = p;
+        Some(if overflow {
+            Parsed::Mismatch
+        } else {
+            Parsed::Value(val)
+        })
     }
 
     #[inline]
@@ -511,9 +629,10 @@ impl<'a> JsonScanner<'a> {
     }
 
     #[inline]
-    fn set_str(&mut self, target: &mut String) -> Option<()> {
+    fn set_str_tracked(&mut self, target: &mut String, seen: &mut u8, bit: u8) -> Option<()> {
         if let Parsed::Value(v) = self.tolerant_str()? {
             v.clone_into(target);
+            *seen |= bit;
         }
         Some(())
     }
@@ -588,9 +707,93 @@ impl<'a> JsonScanner<'a> {
     }
 }
 
-fn parse_app_section(s: &mut JsonScanner<'_>, out: &mut ImportedSettings) -> Option<()> {
+fn new_empty_strings_settings() -> ImportedSettings {
+    ImportedSettings {
+        layout: LayoutSettings {
+            language: String::new(),
+            show_toolbar: true,
+            show_video: true,
+            show_audio: true,
+            edit_box_font_face: String::new(),
+            edit_box_font_size: 11,
+        },
+        grid: GridSettings {
+            font_face: String::new(),
+            font_size: 9,
+            hide_overrides_mode: 1,
+            columns: GridColumns::default(),
+        },
+        colors: GridColors::default(),
+        video: VideoSettings {
+            provider: String::new(),
+            subtitle_provider: String::new(),
+            default_zoom: 7,
+            fast_jump_step: 10,
+            check_script_res: 2,
+        },
+        audio: AudioSettings {
+            provider: String::new(),
+            spectrum: true,
+            spectrum_quality: 1,
+            spectrum_cutoff: 0,
+            medusa_hotkeys: false,
+            auto_focus: true,
+            auto_commit: true,
+            lead_in_ms: 200,
+            lead_out_ms: 300,
+        },
+        timing: TimingSettings::default(),
+        autosave: AutosaveSettings {
+            enabled: true,
+            interval_seconds: 60,
+            on_every_change: false,
+            backup_enabled: true,
+            autosave_dir: String::new(),
+            autobackup_dir: String::new(),
+        },
+        hotkeys: HotkeySettings::default(),
+        unknown_top_level_keys: Vec::new(),
+    }
+}
+
+#[inline]
+fn populate_missing_string_defaults(out: &mut ImportedSettings, seen: u8) {
+    if seen == 0xFF {
+        return;
+    }
+    if seen & SEEN_LANGUAGE == 0 {
+        "en_US".clone_into(&mut out.layout.language);
+    }
+    if seen & SEEN_EDIT_FONT == 0 {
+        "Consolas".clone_into(&mut out.layout.edit_box_font_face);
+    }
+    if seen & SEEN_GRID_FONT == 0 {
+        "Tahoma".clone_into(&mut out.grid.font_face);
+    }
+    if seen & SEEN_VIDEO_PROVIDER == 0 {
+        "FFmpegSource".clone_into(&mut out.video.provider);
+    }
+    if seen & SEEN_SUB_PROVIDER == 0 {
+        "libass".clone_into(&mut out.video.subtitle_provider);
+    }
+    if seen & SEEN_AUDIO_PROVIDER == 0 {
+        "FFmpegSource".clone_into(&mut out.audio.provider);
+    }
+    if seen & SEEN_AUTOSAVE_DIR == 0 {
+        "?user/autosave".clone_into(&mut out.autosave.autosave_dir);
+    }
+    if seen & SEEN_AUTOBACKUP_DIR == 0 {
+        "?user/autoback".clone_into(&mut out.autosave.autobackup_dir);
+    }
+}
+
+fn parse_app_section(
+    s: &mut JsonScanner<'_>,
+    out: &mut ImportedSettings,
+    seen: &mut u8,
+) -> Option<()> {
     s.visit_tolerant_object(|s, k| match k {
-        "Language" => s.set_str(&mut out.layout.language),
+        "Language" => s.set_str_tracked(&mut out.layout.language, seen, SEEN_LANGUAGE),
         "Show Toolbar" => s.set_bool(&mut out.layout.show_toolbar),
         "Show Video" => s.set_bool(&mut out.layout.show_video),
         "Show Audio" => s.set_bool(&mut out.layout.show_audio),
@@ -605,9 +808,13 @@ fn parse_app_section(s: &mut JsonScanner<'_>, out: &mut ImportedSettings) -> Opt
     })
 }
 
-fn parse_audio_section(s: &mut JsonScanner<'_>, out: &mut AudioSettings) -> Option<()> {
+fn parse_audio_section(
+    s: &mut JsonScanner<'_>,
+    out: &mut AudioSettings,
+    seen: &mut u8,
+) -> Option<()> {
     s.visit_tolerant_object(|s, k| match k {
-        "Provider" => s.set_str(&mut out.provider),
+        "Provider" => s.set_str_tracked(&mut out.provider, seen, SEEN_AUDIO_PROVIDER),
         "Spectrum" => s.set_bool(&mut out.spectrum),
         "Spectrum Quality" => s.set_i64(&mut out.spectrum_quality),
         "Spectrum Cutoff" => s.set_i64(&mut out.spectrum_cutoff),
@@ -647,26 +854,36 @@ fn parse_colour_section(s: &mut JsonScanner<'_>, out: &mut GridColors) -> Option
     })
 }
 
-fn parse_path_section(s: &mut JsonScanner<'_>, out: &mut AutosaveSettings) -> Option<()> {
+fn parse_path_section(
+    s: &mut JsonScanner<'_>,
+    out: &mut AutosaveSettings,
+    seen: &mut u8,
+) -> Option<()> {
     s.visit_tolerant_object(|s, k| match k {
         "Auto" => s.visit_tolerant_object(|s, k| match k {
-            "Save" => s.set_str(&mut out.autosave_dir),
-            "Backup" => s.set_str(&mut out.autobackup_dir),
+            "Save" => s.set_str_tracked(&mut out.autosave_dir, seen, SEEN_AUTOSAVE_DIR),
+            "Backup" => s.set_str_tracked(&mut out.autobackup_dir, seen, SEEN_AUTOBACKUP_DIR),
             _ => s.skip_value(),
         }),
         _ => s.skip_value(),
     })
 }
 
-fn parse_subtitle_section(s: &mut JsonScanner<'_>, out: &mut ImportedSettings) -> Option<()> {
+fn parse_subtitle_section(
+    s: &mut JsonScanner<'_>,
+    out: &mut ImportedSettings,
+    seen: &mut u8,
+) -> Option<()> {
     s.visit_tolerant_object(|s, k| match k {
         "Edit Box" => s.visit_tolerant_object(|s, k| match k {
-            "Font Face" => s.set_str(&mut out.layout.edit_box_font_face),
+            "Font Face" => {
+                s.set_str_tracked(&mut out.layout.edit_box_font_face, seen, SEEN_EDIT_FONT)
+            }
             "Font Size" => s.set_u32(&mut out.layout.edit_box_font_size),
             _ => s.skip_value(),
         }),
         "Grid" => s.visit_tolerant_object(|s, k| match k {
-            "Font Face" => s.set_str(&mut out.grid.font_face),
+            "Font Face" => s.set_str_tracked(&mut out.grid.font_face, seen, SEEN_GRID_FONT),
             "Font Size" => s.set_u32(&mut out.grid.font_size),
             "Hide Overrides" => s.set_i64(&mut out.grid.hide_overrides_mode),
             "Column" => s.visit_tolerant_object(|s, k| match k {
@@ -684,7 +901,7 @@ fn parse_subtitle_section(s: &mut JsonScanner<'_>, out: &mut ImportedSettings) -
             }),
             _ => s.skip_value(),
         }),
-        "Provider" => s.set_str(&mut out.video.subtitle_provider),
+        "Provider" => s.set_str_tracked(&mut out.video.subtitle_provider, seen, SEEN_SUB_PROVIDER),
         _ => s.skip_value(),
     })
 }
@@ -722,9 +939,13 @@ fn parse_tool_section(s: &mut JsonScanner<'_>, out: &mut TimingSettings) -> Opti
     })
 }
 
-fn parse_video_section(s: &mut JsonScanner<'_>, out: &mut VideoSettings) -> Option<()> {
+fn parse_video_section(
+    s: &mut JsonScanner<'_>,
+    out: &mut VideoSettings,
+    seen: &mut u8,
+) -> Option<()> {
     s.visit_tolerant_object(|s, k| match k {
-        "Provider" => s.set_str(&mut out.provider),
+        "Provider" => s.set_str_tracked(&mut out.provider, seen, SEEN_VIDEO_PROVIDER),
         "Default Zoom" => s.set_i64(&mut out.default_zoom),
         "Check Script Res" => s.set_i64(&mut out.check_script_res),
         "Slider" => s.visit_tolerant_object(|s, k| match k {
@@ -741,27 +962,28 @@ pub(crate) fn try_parse_config(raw: &str) -> Option<ImportedSettings> {
     if !s.eat(b'{') {
         return None;
     }
-    let mut out = ImportedSettings::default();
     if s.eat(b'}') {
-        return s.at_end().then_some(out);
+        return s.at_end().then(ImportedSettings::default);
     }
+    let mut out = new_empty_strings_settings();
+    let mut seen = 0u8;
     loop {
         let key = s.str_slice()?;
         if !s.eat(b':') {
             return None;
         }
         match key {
-            "App" => parse_app_section(&mut s, &mut out)?,
-            "Audio" => parse_audio_section(&mut s, &mut out.audio)?,
+            "App" => parse_app_section(&mut s, &mut out, &mut seen)?,
+            "Audio" => parse_audio_section(&mut s, &mut out.audio, &mut seen)?,
             "Colour" => parse_colour_section(&mut s, &mut out.colors)?,
-            "Path" => parse_path_section(&mut s, &mut out.autosave)?,
-            "Subtitle" => parse_subtitle_section(&mut s, &mut out)?,
+            "Path" => parse_path_section(&mut s, &mut out.autosave, &mut seen)?,
+            "Subtitle" => parse_subtitle_section(&mut s, &mut out, &mut seen)?,
             "Timing" => s.visit_tolerant_object(|s, k| match k {
                 "Default Duration" => s.set_i64(&mut out.timing.default_duration_ms),
                 _ => s.skip_value(),
             })?,
             "Tool" => parse_tool_section(&mut s, &mut out.timing)?,
-            "Video" => parse_video_section(&mut s, &mut out.video)?,
+            "Video" => parse_video_section(&mut s, &mut out.video, &mut seen)?,
             _ => {
                 out.unknown_top_level_keys.push(key.to_owned());
                 s.skip_value()?;
@@ -773,7 +995,11 @@ pub(crate) fn try_parse_config(raw: &str) -> Option<ImportedSettings> {
         if !s.eat(b'}') {
             return None;
         }
-        return s.at_end().then_some(out);
+        if !s.at_end() {
+            return None;
+        }
+        populate_missing_string_defaults(&mut out, seen);
+        return Some(out);
     }
 }
 
@@ -829,10 +1055,10 @@ fn parse_combos(s: &mut JsonScanner<'_>) -> Option<Vec<KeyCombo>> {
         return Some(Vec::new());
     }
     s.pos += 1;
-    let mut out = Vec::with_capacity(1);
     if s.eat(b']') {
-        return Some(out);
+        return Some(Vec::new());
     }
+    let mut out = Vec::with_capacity(1);
     loop {
         if let Parsed::Value(combo) = parse_single_combo(s)? {
             out.push(combo);
@@ -854,7 +1080,8 @@ fn parse_single_combo(s: &mut JsonScanner<'_>) -> Option<Parsed<KeyCombo>> {
     s.visit_tolerant_object(|s, k| match k {
         "key" => {
             if let Parsed::Value(v) = s.tolerant_str()?
-                && !v.trim().is_empty()
+                && !v.is_empty()
+                && (v.as_bytes()[0] > b' ' || !v.trim().is_empty())
             {
                 key = Some(v);
             }
@@ -880,10 +1107,10 @@ fn parse_modifiers(s: &mut JsonScanner<'_>) -> Option<Vec<String>> {
         return Some(Vec::new());
     }
     s.pos += 1;
-    let mut out = Vec::new();
     if s.eat(b']') {
-        return Some(out);
+        return Some(Vec::new());
     }
+    let mut out = Vec::with_capacity(1);
     loop {
         if let Parsed::Value(v) = s.tolerant_str()? {
             out.push(v.to_owned());
@@ -892,5 +1119,30 @@ fn parse_modifiers(s: &mut JsonScanner<'_>) -> Option<Vec<String>> {
             continue;
         }
         return s.eat(b']').then_some(out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn color_parser_accepts_uppercase_rgb_and_rejects_out_of_range_integer_alpha() {
+        assert_eq!(
+            parse_aegisub_color("RGB(10, 20, 30)"),
+            Some(RgbaColor::rgb(10, 20, 30))
+        );
+        assert_eq!(
+            parse_aegisub_color("RGBA(10, 20, 30, 0.5)"),
+            Some(RgbaColor {
+                r: 10,
+                g: 20,
+                b: 30,
+                a: 128,
+            })
+        );
+        // Out-of-range integer alpha (> 255) must be rejected, not silently clamped to 255.
+        assert_eq!(parse_aegisub_color("rgba(10, 20, 30, 256)"), None);
+        assert_eq!(parse_aegisub_color("rgba(10, 20, 30, 9999)"), None);
     }
 }

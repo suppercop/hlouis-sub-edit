@@ -1,0 +1,129 @@
+//! W5 regression and edge-case tests for `edit-box-ops`.
+
+use edit_box_ops::{
+    EditBoxError, TextSelection, effective_state_at, insert_hard_newline, set_alignment, set_color,
+    set_font_size, toggle_bold,
+};
+
+#[test]
+fn regression_non_finite_fs_tags_do_not_corrupt_effective_state() {
+    for bad in [
+        r"{\fs60\fsNaN}Hi",
+        r"{\fs60\fsinf}Hi",
+        r"{\fs60\fs-inf}Hi",
+        r"{\fs60\fs1e500}Hi",
+    ] {
+        let st = effective_state_at(bad, "Default", &[], bad.len());
+        assert!(
+            st.font_size.is_finite() && (st.font_size - 60.0).abs() < 1e-6,
+            "non-finite \\fs in {bad:?} corrupted font_size to {}",
+            st.font_size
+        );
+    }
+
+    let huge = format!(r"{{\fs60\fs{}}}Hi", "9".repeat(400));
+    let st = effective_state_at(&huge, "Default", &[], huge.len());
+    assert!(
+        st.font_size.is_finite() && (st.font_size - 60.0).abs() < 1e-6,
+        "400-digit \\fs corrupted font_size to {}",
+        st.font_size
+    );
+}
+
+#[test]
+fn regression_set_alignment_replaces_duplicate_an_across_r_reset() {
+    let res = set_alignment(r"{\an2\r\an5}Hello", TextSelection::caret(12), 8).expect("an8");
+    assert_eq!(res.text, r"{\an8\r}Hello");
+}
+
+#[test]
+fn regression_set_font_size_huge_finite_does_not_saturate_i64() {
+    let res = set_font_size("Hi", TextSelection::caret(0), 1e20);
+    assert!(!res.text.contains("9223372036854775807"));
+    assert!(res.text.starts_with(r"{\fs100000000000000000000}"));
+}
+
+#[test]
+fn equivalence_set_color_and_ops_edge_cases() {
+    // Error paths.
+    assert_eq!(
+        set_color("Hi", TextSelection::caret(0), 0, 0, 255, 0),
+        Err(EditBoxError::InvalidColorChannel(0))
+    );
+    assert_eq!(
+        set_color("Hi", TextSelection::caret(0), 5, 0, 255, 0),
+        Err(EditBoxError::InvalidColorChannel(5))
+    );
+    assert_eq!(
+        set_alignment("Hi", TextSelection::caret(0), 0),
+        Err(EditBoxError::InvalidAlignment(0))
+    );
+    assert_eq!(
+        set_alignment("Hi", TextSelection::caret(0), 10),
+        Err(EditBoxError::InvalidAlignment(10))
+    );
+
+    // Empty input.
+    let empty_c = set_color("", TextSelection::caret(0), 1, 255, 255, 0).expect("empty");
+    assert_eq!(empty_c.text, r"{\1c&H00FFFF&}");
+    let empty_nl = insert_hard_newline("", TextSelection::caret(0));
+    assert_eq!(empty_nl.text, r"\N");
+
+    // Unicode / multi-byte UTF-8 (Vietnamese + emoji) with caret and range selection.
+    let uni = r"{\1c&HFFFFFF&}Tiếng Việt 🎵";
+    let start = uni.find("Việt").expect("Việt");
+    let end = start + "Việt".len();
+    let res = set_color(uni, TextSelection::caret(start), 1, 0, 255, 0).expect("uni caret");
+    assert!(res.text.is_char_boundary(res.selection.start));
+    assert!(res.text.contains(r"\1c&H00FF00&"));
+    let bold = toggle_bold(uni, TextSelection { start, end }, "Default", &[]);
+    assert!(bold.text.contains(r"{\b1}Việt{\b0}"));
+
+    // Unclosed `{`, stray `}` without `{`, and adjacent override blocks.
+    let unclosed = "Hello {unclosed";
+    let r_unclosed = set_color(
+        unclosed,
+        TextSelection::caret(unclosed.len()),
+        1,
+        0x33,
+        0x22,
+        0x11,
+    )
+    .expect("unclosed");
+    assert!(r_unclosed.text.contains(r"\1c&H112233&"));
+
+    let stray = "Hello }world";
+    let r_stray = set_color(
+        stray,
+        TextSelection::caret(stray.len()),
+        1,
+        0x33,
+        0x22,
+        0x11,
+    )
+    .expect("stray");
+    assert!(r_stray.text.ends_with(r"{\1c&H112233&}"));
+
+    let adj = r"{\b1}{\c&H0000FF&}Hi";
+    let r_adj = set_color(
+        adj,
+        TextSelection::caret(adj.find("Hi").expect("Hi")),
+        1,
+        0,
+        255,
+        0,
+    )
+    .expect("adj");
+    assert_eq!(r_adj.text, r"{\b1}{\1c&H00FF00&}Hi");
+
+    // Huge 20,000-char input.
+    let unit = r"{\pos(960,540)\t(0,250,\fscx120\fscy120\blur2)\c&H00FFFF&}Typeset ";
+    let huge = unit.repeat(300);
+    let mid = huge[10_000..].find("Typeset").expect("Typeset") + 10_000;
+    let r_huge = set_color(&huge, TextSelection::caret(mid), 1, 0x56, 0x34, 0x12).expect("huge");
+    assert!(r_huge.text.contains(r"\1c&H123456&"));
+    assert_eq!(
+        effective_state_at(&r_huge.text, "Default", &[], r_huge.selection.start).primary_color,
+        "&H123456&"
+    );
+}

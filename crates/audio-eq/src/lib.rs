@@ -59,6 +59,10 @@ const LOW_SHELF_CORNER_MULT: f64 = 2.25;
 /// gain within ±0.5 dB at 16 kHz at 44.1/48 kHz sample rates.
 const HIGH_SHELF_CORNER_DIV: f64 = 1.55;
 
+/// Threshold below which biquad delay state is flushed to `0.0` (`-400 dBFS`) to prevent
+/// x86-64 subnormal/denormal stalls during silence.
+const DENORMAL_FLUSH_THRESHOLD: f32 = 1e-20;
+
 /// Hook trait for `audio-out` (e.g. WASAPI real-time callback) to apply playback EQ in place.
 ///
 /// Implementations must be allocation-free and real-time safe inside [`Self::process`] after
@@ -289,6 +293,18 @@ fn sanitize_sample(x: f32) -> f32 {
     if x.is_finite() { x } else { 0.0 }
 }
 
+/// Sanitizes a biquad delay state: replaces non-finite values and flushes subnormal/near-zero
+/// tails (`< 1e-20`, `-400 dBFS`) to exact `0.0` so silence never incurs denormal CPU penalties.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn sanitize_state(x: f32) -> f32 {
+    if x.is_finite() && x.abs() >= DENORMAL_FLUSH_THRESHOLD {
+        x
+    } else {
+        0.0
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn soft_limit_knee(x: f32) -> f32 {
@@ -439,6 +455,8 @@ impl GraphicEq {
                 self.ramp_remaining = 0;
             } else if !self.all_target_zero {
                 self.schedule_ramp();
+            } else {
+                self.ramp_remaining = 0;
             }
             self.sync_bypass();
         }
@@ -544,21 +562,44 @@ impl GraphicEq {
 
     fn schedule_ramp(&mut self) {
         self.all_target_zero = self.target_gains_db.iter().all(|&g| g.abs() < 1e-6);
+        self.target_pre_gain_lin = db_to_linear(self.pre_gain_db());
+
+        if !self.enabled {
+            for band in 0..BAND_COUNT {
+                let target = design_band_coeffs(band, self.sample_rate, self.target_gains_db[band]);
+                self.target_coeffs[band] = target;
+                self.step_coeffs[band] = BiquadCoeffs::ZERO;
+                self.active_band[band] = target != BiquadCoeffs::UNITY;
+            }
+            self.step_pre_gain_lin = 0.0;
+            self.ramp_remaining = 0;
+            self.sync_bypass();
+            return;
+        }
+
         let ramp_frames = self.smoothing_frames();
         let inv_steps = 1.0 / (ramp_frames as f32);
+        let mut any_diff = (self.target_pre_gain_lin - self.cur_pre_gain_lin).abs() > 1e-7;
 
         for band in 0..BAND_COUNT {
             let target = design_band_coeffs(band, self.sample_rate, self.target_gains_db[band]);
             self.target_coeffs[band] = target;
+            if target != self.cur_coeffs[band] {
+                any_diff = true;
+            }
             self.step_coeffs[band] =
                 BiquadCoeffs::step_toward(self.cur_coeffs[band], target, inv_steps);
             self.active_band[band] =
                 target != BiquadCoeffs::UNITY || self.cur_coeffs[band] != BiquadCoeffs::UNITY;
         }
 
-        self.target_pre_gain_lin = db_to_linear(self.pre_gain_db());
-        self.step_pre_gain_lin = (self.target_pre_gain_lin - self.cur_pre_gain_lin) * inv_steps;
-        self.ramp_remaining = ramp_frames;
+        if any_diff {
+            self.step_pre_gain_lin = (self.target_pre_gain_lin - self.cur_pre_gain_lin) * inv_steps;
+            self.ramp_remaining = ramp_frames;
+        } else {
+            self.step_pre_gain_lin = 0.0;
+            self.ramp_remaining = 0;
+        }
         self.sync_bypass();
     }
 
@@ -715,14 +756,14 @@ impl GraphicEq {
                     }
                 }
 
-                self.states[base0].z1 = sanitize_sample(left0.z1);
-                self.states[base0].z2 = sanitize_sample(left0.z2);
-                self.states[base0 + 1].z1 = sanitize_sample(right0.z1);
-                self.states[base0 + 1].z2 = sanitize_sample(right0.z2);
-                self.states[base1].z1 = sanitize_sample(left1.z1);
-                self.states[base1].z2 = sanitize_sample(left1.z2);
-                self.states[base1 + 1].z1 = sanitize_sample(right1.z1);
-                self.states[base1 + 1].z2 = sanitize_sample(right1.z2);
+                self.states[base0].z1 = sanitize_state(left0.z1);
+                self.states[base0].z2 = sanitize_state(left0.z2);
+                self.states[base0 + 1].z1 = sanitize_state(right0.z1);
+                self.states[base0 + 1].z2 = sanitize_state(right0.z2);
+                self.states[base1].z1 = sanitize_state(left1.z1);
+                self.states[base1].z2 = sanitize_state(left1.z2);
+                self.states[base1 + 1].z1 = sanitize_state(right1.z1);
+                self.states[base1 + 1].z2 = sanitize_state(right1.z2);
                 idx += 2;
             } else {
                 // Odd trailing active band (always the last pass).
@@ -762,10 +803,10 @@ impl GraphicEq {
                     }
                 }
 
-                self.states[base].z1 = sanitize_sample(left.z1);
-                self.states[base].z2 = sanitize_sample(left.z2);
-                self.states[base + 1].z1 = sanitize_sample(right.z1);
-                self.states[base + 1].z2 = sanitize_sample(right.z2);
+                self.states[base].z1 = sanitize_state(left.z1);
+                self.states[base].z2 = sanitize_state(left.z2);
+                self.states[base + 1].z1 = sanitize_state(right.z1);
+                self.states[base + 1].z2 = sanitize_state(right.z2);
                 idx += 1;
             }
         }
@@ -800,8 +841,8 @@ impl GraphicEq {
             }
             for ch in 0..channels {
                 let st = &mut self.states[base + ch];
-                st.z1 = sanitize_sample(st.z1);
-                st.z2 = sanitize_sample(st.z2);
+                st.z1 = sanitize_state(st.z1);
+                st.z2 = sanitize_state(st.z2);
             }
         }
 
@@ -826,6 +867,10 @@ impl GraphicEq {
                         self.active_band[band] = self.target_coeffs[band] != BiquadCoeffs::UNITY;
                     }
                     self.sync_bypass();
+                    if self.all_target_zero {
+                        self.reset_states();
+                        return;
+                    }
                 } else {
                     self.cur_pre_gain_lin += self.step_pre_gain_lin;
                     for band in 0..BAND_COUNT {
@@ -854,8 +899,16 @@ impl GraphicEq {
             }
         }
 
-        if self.ramp_remaining == 0 && self.all_target_zero {
-            self.reset_states();
+        for band in 0..BAND_COUNT {
+            if !self.active_band[band] {
+                continue;
+            }
+            let base = band * max_ch;
+            for ch in 0..channels {
+                let st = &mut self.states[base + ch];
+                st.z1 = sanitize_state(st.z1);
+                st.z2 = sanitize_state(st.z2);
+            }
         }
     }
 
@@ -1210,5 +1263,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn disabled_gain_roundtrip_to_flat_stays_bit_identical_bypass_when_enabled() {
+        let mut eq = GraphicEq::new(48_000, 2);
+        // Modify gains while disabled, then return to 0.0 dB before enabling.
+        eq.set_band_gain_db(5, 6.0);
+        eq.set_band_gain_db(5, 0.0);
+        eq.set_enabled(true);
+        assert!(
+            eq.is_bit_identical_bypass(),
+            "enabling flat EQ after disabled edits must stay bit-identical bypass"
+        );
+        // Samples above 0.9 knee must not be touched by soft_limit on bypass.
+        let orig = [0.98f32, -0.97, 0.99, -0.99];
+        let mut buf = orig;
+        eq.process(&mut buf, 2, 48_000);
+        for (a, b) in orig.iter().zip(buf.iter()) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+    }
+
+    #[test]
+    fn denormal_states_flush_to_zero_and_ramping_sanitizes_states() {
+        let sr = 48_000u32;
+        let mut eq = GraphicEq::new(sr, 2);
+        eq.set_enabled(true);
+        eq.apply_preset(EqPreset::DialogueClarity);
+        eq.snap_smoothing();
+
+        // Feed tiny impulse then long silence: delay states must flush to exact 0.0 (no subnormals).
+        let mut impulse = vec![0.0f32; 480 * 2];
+        impulse[0] = 1e-18;
+        impulse[1] = -1e-18;
+        eq.process(&mut impulse, 2, sr);
+        let mut silence = vec![0.0f32; 4_800 * 2];
+        for _ in 0..10 {
+            eq.process(&mut silence, 2, sr);
+        }
+        for st in &eq.states {
+            assert!(
+                !st.z1.is_subnormal() && !st.z2.is_subnormal(),
+                "subnormal state leaked: z1={} z2={}",
+                st.z1,
+                st.z2
+            );
+        }
+
+        // Ramping path must also sanitize states after NaN/Inf input and handle 0-len / 0-ch safely.
+        eq.apply_preset(EqPreset::ActionDramatic);
+        let mut bad = vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.5];
+        eq.process(&mut bad, 2, sr);
+        assert!(bad.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        eq.process(&mut [], 2, sr);
+        eq.process(&mut bad, 0, sr);
     }
 }

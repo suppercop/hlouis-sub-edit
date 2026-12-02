@@ -5,10 +5,8 @@
 
 use crate::{
     ColorLut, RealtimeSpectrumRenderer, SPECTRUM_MAX_DBFS, SPECTRUM_MIN_DBFS, SPECTRUM_MIN_HZ,
-    SpectrumFreqScale, compute_speech_likelihood, fast_log10, map_freq_scale_norm,
-    speech_band_adjustment,
+    SpectrumFreqScale, compute_speech_likelihood, map_freq_scale_norm, speech_band_adjustment,
 };
-use rustfft::num_complex::Complex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -94,12 +92,24 @@ impl SpectrumShaderUniforms {
         } else {
             1.0
         };
+        let clean_u_start = if u_start.is_finite() { u_start } else { 0.0 };
+        let clean_u_span = if u_span.is_finite() { u_span } else { 1.0 };
+        let clean_floor = if floor_db.is_finite() {
+            floor_db
+        } else {
+            SPECTRUM_MIN_DBFS
+        };
+        let clean_ceil = if ceil_db.is_finite() {
+            ceil_db
+        } else {
+            SPECTRUM_MAX_DBFS
+        };
         Self {
-            u_start,
-            u_span,
+            u_start: clean_u_start,
+            u_span: clean_u_span,
             boost_db: 20.0 * clean_vzoom.log10(),
-            floor_db,
-            inv_span_db: 1.0 / (ceil_db - floor_db).max(1.0),
+            floor_db: clean_floor,
+            inv_span_db: 1.0 / (clean_ceil - clean_floor).max(1.0),
             gamma: 1.05,
             freq_scale: u32::from(freq_scale.as_u8()),
             sample_rate: sr,
@@ -254,8 +264,8 @@ fn sample_rg8_bilinear(tile: &GpuSpectrumTile, u: f32, v: f32) -> (f32, f32) {
     let read = |x: usize, y: usize| -> (f32, f32) {
         let idx = (y * w + x) * 2;
         (
-            f32::from(tile.rg8[idx]) / 255.0,
-            f32::from(tile.rg8[idx + 1]) / 255.0,
+            f32::from(tile.rg8[idx]) * (1.0 / 255.0),
+            f32::from(tile.rg8[idx + 1]) * (1.0 / 255.0),
         )
     };
     let (r00, g00) = read(x0, y0);
@@ -281,7 +291,9 @@ pub fn eval_spectrum_pixel_cpu(
     uv_y: f32,
     u: &SpectrumShaderUniforms,
 ) -> Rgba8 {
-    let frac = (1.0 - uv_y).clamp(0.0, 1.0);
+    let clean_uv_x = if uv_x.is_finite() { uv_x } else { 0.0 };
+    let clean_uv_y = if uv_y.is_finite() { uv_y } else { 1.0 };
+    let frac = (1.0 - clean_uv_y).clamp(0.0, 1.0);
     let full_nyquist = (u.sample_rate * 0.5).max(u.min_hz * 2.0);
     let cutoff_scale = if u.pad > 0.0 {
         u.pad.clamp(0.01, 1.0)
@@ -302,13 +314,20 @@ pub fn eval_spectrum_pixel_cpu(
     );
     let v_bin = (eff_norm * (eff_nyquist / full_nyquist)).clamp(0.0, 1.0);
 
-    let tex_u = (u.u_start + uv_x * u.u_span).clamp(0.0, 1.0);
+    let tex_u = (u.u_start + clean_uv_x * u.u_span).clamp(0.0, 1.0);
     let (db_norm, speech_l) = sample_rg8_bilinear(tile, tex_u, v_bin);
     let db = SPECTRUM_MIN_DBFS + (SPECTRUM_MAX_DBFS - SPECTRUM_MIN_DBFS) * db_norm;
     let col_speech_db = -9.0 + speech_l * 13.0;
     let band_adj = speech_band_adjustment(col_speech_db, v_bin, u.sp_lo_norm, u.sp_hi_norm);
     let lin = ((db + u.boost_db + band_adj - u.floor_db) * u.inv_span_db).clamp(0.0, 1.0);
-    let g = lin.powf(u.gamma).clamp(0.0, 1.0);
+    if lin <= 0.0 {
+        return lut.normal[0];
+    }
+    let g = if lin >= 1.0 {
+        1.0
+    } else {
+        (lin.ln() * u.gamma).exp().clamp(0.0, 1.0)
+    };
     // Match GPU 256x1 textureSample half-texel linear interpolation (`g * 256.0 - 0.5`).
     let pos = (g * 256.0 - 0.5).clamp(0.0, 255.0);
     let i0 = (pos.floor() as usize).min(255);
@@ -338,49 +357,6 @@ pub fn zoom_bucket_for(ms_per_px: f64, sample_rate: u32) -> u8 {
 pub const fn hop_samples_for_bucket(zoom_bucket: u8) -> usize {
     let b = if zoom_bucket > 12 { 12 } else { zoom_bucket };
     GPU_BASE_HOP_SAMPLES << (b as usize)
-}
-
-/// Loads one window centered at `center_sample` into `dst` (with left-zero-padding) and returns
-/// `true` if `fft_buf` real part was populated.
-#[inline]
-fn load_windowed_real<F>(
-    renderer: &mut RealtimeSpectrumRenderer,
-    center_sample: usize,
-    read_samples: &mut F,
-    write_imag: bool,
-) where
-    F: FnMut(usize, usize, &mut Vec<i16>),
-{
-    let n = renderer.fft_size;
-    let half = n / 2;
-    let left_pad = half.saturating_sub(center_sample);
-    let s0 = center_sample.saturating_sub(half);
-    let read_len = n - left_pad;
-    read_samples(s0, read_len, &mut renderer.sample_scratch);
-    let avail = renderer.sample_scratch.len().min(read_len);
-    let inv_i16 = 1.0 / 32_768.0f32;
-
-    if write_imag {
-        for c in renderer.fft_buf.iter_mut().take(left_pad) {
-            c.im = 0.0;
-        }
-        for i in 0..avail {
-            let idx = left_pad + i;
-            renderer.fft_buf[idx].im =
-                f32::from(renderer.sample_scratch[i]) * inv_i16 * renderer.window[idx];
-        }
-        for c in renderer.fft_buf.iter_mut().take(n).skip(left_pad + avail) {
-            c.im = 0.0;
-        }
-    } else {
-        renderer.fft_buf[..left_pad].fill(Complex::new(0.0, 0.0));
-        for i in 0..avail {
-            let idx = left_pad + i;
-            let v = f32::from(renderer.sample_scratch[i]) * inv_i16 * renderer.window[idx];
-            renderer.fft_buf[idx] = Complex::new(v, 0.0);
-        }
-        renderer.fft_buf[left_pad + avail..n].fill(Complex::new(0.0, 0.0));
-    }
 }
 
 /// Computes one `256 × 256` `Rg8Unorm` tile (`R = norm_db`, `G = speech_likelihood`) using a
@@ -436,9 +412,6 @@ where
     let sp_hi = ((3_400.0 / hz_per_bin).ceil() as usize).clamp(sp_lo + 1, bins);
     let hi_lo = ((4_500.0 / hz_per_bin).floor() as usize).clamp(sp_hi, bins);
     let inv_db_range = 1.0 / (SPECTRUM_MAX_DBFS - SPECTRUM_MIN_DBFS).max(1.0);
-    let norm = 4.0 / (n as f32);
-    let norm_sq = norm * norm;
-    let quarter_norm_sq = norm_sq * 0.25;
 
     // Seed prev_bin_db from base_col - 1 so tile boundaries have zero flux seam.
     if base_col > 0 {
@@ -449,7 +422,6 @@ where
         renderer.prev_bin_db.fill(SPECTRUM_MIN_DBFS);
     }
 
-    let mut bin_db_second = vec![SPECTRUM_MIN_DBFS; bins];
     let pairs = cols / 2;
 
     for p in 0..pairs {
@@ -463,26 +435,7 @@ where
         let x1 = x0 + 1;
         let c0 = (base_col + x0).saturating_mul(hop);
         let c1 = (base_col + x1).saturating_mul(hop);
-        load_windowed_real(renderer, c0, read_samples, false);
-        load_windowed_real(renderer, c1, read_samples, true);
-        renderer
-            .fft
-            .process_with_scratch(&mut renderer.fft_buf, &mut renderer.fft_scratch);
-
-        // Unpack bin 0 (DC) and 1..bins using conjugate symmetry.
-        let z0 = renderer.fft_buf[0];
-        renderer.bin_db[0] = 10.0 * fast_log10(z0.re * z0.re * norm_sq);
-        bin_db_second[0] = 10.0 * fast_log10(z0.im * z0.im * norm_sq);
-        for b in 1..bins {
-            let a = renderer.fft_buf[b];
-            let b_sym = renderer.fft_buf[n - b];
-            let re0 = a.re + b_sym.re;
-            let im0 = a.im - b_sym.im;
-            let re1 = a.re - b_sym.re;
-            let im1 = a.im + b_sym.im;
-            renderer.bin_db[b] = 10.0 * fast_log10((re0 * re0 + im0 * im0) * quarter_norm_sq);
-            bin_db_second[b] = 10.0 * fast_log10((re1 * re1 + im1 * im1) * quarter_norm_sq);
-        }
+        renderer.compute_two_columns_db(c0, c1, read_samples);
 
         // Score & store column x0.
         let speech_l0 = compute_speech_likelihood(
@@ -499,7 +452,7 @@ where
 
         // Score & store column x1.
         let speech_l1 = compute_speech_likelihood(
-            &bin_db_second[..bins],
+            &renderer.bin_db_second[..bins],
             &renderer.prev_bin_db[..bins],
             &mut renderer.speech_sort_scratch,
             sp_lo,
@@ -508,15 +461,20 @@ where
             true,
         );
         let speech_u8_1 = (speech_l1 * 255.0).round().clamp(0.0, 255.0) as u8;
-        renderer.prev_bin_db[..bins].copy_from_slice(&bin_db_second[..bins]);
+        renderer.prev_bin_db[..bins].copy_from_slice(&renderer.bin_db_second[..bins]);
 
+        let db_scale_255 = inv_db_range * 255.0;
         for b in 0..bins {
-            let norm0 = ((renderer.bin_db[b] - SPECTRUM_MIN_DBFS) * inv_db_range).clamp(0.0, 1.0);
-            let norm1 = ((bin_db_second[b] - SPECTRUM_MIN_DBFS) * inv_db_range).clamp(0.0, 1.0);
+            let v0 = ((renderer.bin_db[b] - SPECTRUM_MIN_DBFS) * db_scale_255)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let v1 = ((renderer.bin_db_second[b] - SPECTRUM_MIN_DBFS) * db_scale_255)
+                .round()
+                .clamp(0.0, 255.0) as u8;
             let idx = (b * cols + x0) * 2;
-            rg8[idx] = (norm0 * 255.0).round().clamp(0.0, 255.0) as u8;
+            rg8[idx] = v0;
             rg8[idx + 1] = speech_u8_0;
-            rg8[idx + 2] = (norm1 * 255.0).round().clamp(0.0, 255.0) as u8;
+            rg8[idx + 2] = v1;
             rg8[idx + 3] = speech_u8_1;
         }
     }
@@ -889,12 +847,15 @@ impl AsyncSpectrumTileWorker {
         if !self.hi_in_flight.insert(key) {
             return;
         }
-        self.bg_in_flight.remove(&key);
+        let was_bg = self.bg_in_flight.remove(&key);
         let ep = self.epoch.load(Ordering::Relaxed);
         let (lock, cvar) = &*self.shared;
         let mut st = lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if was_bg {
+            st.bg_queue.retain(|j| j.key != key);
+        }
         st.hi_queue.push_back(TileJob {
             epoch: ep,
             key,
@@ -1205,15 +1166,19 @@ mod tests {
     #[test]
     fn packed_two_in_one_gpu_tile_matches_single_column_fft_and_uniforms_sanitize_inf() {
         let u_inf = SpectrumShaderUniforms::from_params(
-            0.0,
-            1.0,
+            f32::NAN,
             f32::INFINITY,
-            -72.0,
-            -12.0,
+            f32::INFINITY,
+            f32::NAN,
+            f32::INFINITY,
             SpectrumFreqScale::Linear,
             48_000,
         );
         assert!(u_inf.boost_db.is_finite());
+        assert!(u_inf.floor_db.is_finite());
+        assert!(u_inf.inv_span_db.is_finite());
+        assert_eq!(u_inf.u_start, 0.0);
+        assert_eq!(u_inf.u_span, 1.0);
         let u_nan = SpectrumShaderUniforms::from_params(
             0.0,
             1.0,
@@ -1239,6 +1204,13 @@ mod tests {
                 buf.extend_from_slice(&pcm[s0..s1]);
             }
         });
+
+        let lut = ColorLut::build(
+            SpectrumColorScheme::Perceptual,
+            &theme::palette(ThemeSpec::Dark),
+        );
+        // Non-finite UV coordinates must evaluate cleanly without panicking.
+        let _ = eval_spectrum_pixel_cpu(&tile, &lut, f32::NAN, f32::INFINITY, &u_nan);
 
         let hop = hop_samples_for_bucket(key.zoom_bucket);
         let inv_db_range = 1.0 / (SPECTRUM_MAX_DBFS - SPECTRUM_MIN_DBFS);

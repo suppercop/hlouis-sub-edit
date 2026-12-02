@@ -511,6 +511,7 @@ impl BestSourceAudio {
             is_float: p.is_float != 0,
             num_samples: u64::try_from(p.num_samples).map_err(|_| MediaError::InvalidMetadata)?,
             start_time_s: p.start_time,
+            channel_layout: p.channel_layout,
         };
         if info.sample_rate == 0 || info.channels == 0 || info.bytes_per_sample == 0 {
             return Err(MediaError::InvalidMetadata);

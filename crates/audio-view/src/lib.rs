@@ -346,8 +346,11 @@ impl AudioViewport {
     pub fn auto_scroll_for_selection(&mut self, sel: TimeRangeMs) {
         let vis_span = self.safe_width_px() * self.safe_ms_per_px();
         let scroll = self.safe_scroll_ms();
-        let s = sel.start_ms as f64;
-        let e = sel.end_ms as f64;
+        let (s, e) = if sel.start_ms <= sel.end_ms {
+            (sel.start_ms as f64, sel.end_ms as f64)
+        } else {
+            (sel.end_ms as f64, sel.start_ms as f64)
+        };
         let fits_or_start_vis = if e - s > vis_span {
             s >= scroll && s <= scroll + vis_span * 0.85
         } else {
@@ -368,34 +371,50 @@ pub struct TimelineMarkerIndex {
     pub line_boundaries_ms: Vec<i64>,
 }
 
-/// Sorts and deduplicates `v` in place, using a single read-only pass when `v` is already
-/// strictly ascending (the common case for subtitle timelines and keyframe lists).
+/// Returns `true` if `slice` is already strictly ascending (`slice[i] < slice[i + 1]`).
+///
+/// Uses fixed 8-element chunks without inner early exits so LLVM auto-vectorizes the scan
+/// (`pcmpgtq` on x86-64-v2 / unrolled branchless compares on baseline SSE2).
 #[inline]
-fn sort_and_dedup_i64(v: &mut Vec<i64>) {
-    let slice = v.as_slice();
+fn is_strictly_ascending_i64(slice: &[i64]) -> bool {
     if slice.len() <= 1 {
-        return;
+        return true;
     }
-    let mut prev = slice[0];
-    let mut has_dup = false;
-    let mut unsorted = false;
-    for &x in &slice[1..] {
-        if x <= prev {
-            if x < prev {
-                unsorted = true;
-                break;
-            }
-            has_dup = true;
+    let (a_chunks, a_rem) = slice[..slice.len() - 1].as_chunks::<8>();
+    let (b_chunks, b_rem) = slice[1..].as_chunks::<8>();
+    for (a, b) in a_chunks.iter().zip(b_chunks.iter()) {
+        let mut ok = true;
+        for i in 0..8 {
+            ok &= a[i] < b[i];
         }
-        prev = x;
+        if !ok {
+            return false;
+        }
     }
-    if !unsorted && !has_dup {
-        return;
+    for (&a, &b) in a_rem.iter().zip(b_rem.iter()) {
+        if a >= b {
+            return false;
+        }
     }
-    if unsorted {
+    true
+}
+
+#[cold]
+fn sort_and_dedup_i64_slow(v: &mut Vec<i64>) {
+    if !v.is_sorted() {
         v.sort_unstable();
     }
     v.dedup();
+}
+
+/// Sorts and deduplicates `v` in place, using a single read-only vectorized pass when `v` is
+/// already strictly ascending (the common case for subtitle timelines and keyframe lists).
+#[inline]
+fn sort_and_dedup_i64(v: &mut Vec<i64>) {
+    if is_strictly_ascending_i64(v) {
+        return;
+    }
+    sort_and_dedup_i64_slow(v);
 }
 
 impl TimelineMarkerIndex {
@@ -835,7 +854,7 @@ pub fn build_frame_layout(
     // 8. Optional waveform peak query via `audio-peaks`
     if let Some(pyr) = pyramid {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let num_cols = max_w.round() as usize;
+        let num_cols = max_w.min(65_536.0).round() as usize;
         let sr = u128::from(pyr.sample_rate());
         let ms_to_frame = |ms: i64| -> u64 {
             let f = u128::from(u64::try_from(ms.max(0)).unwrap_or(0)) * sr / 1000;
@@ -1060,6 +1079,32 @@ mod tests {
     }
 
     #[test]
+    fn marker_index_sort_and_dedup_chunk_boundaries() {
+        for n in [0usize, 1, 2, 7, 8, 9, 15, 16, 17, 33] {
+            let asc: Vec<i64> = (0..n)
+                .map(|i| i64::try_from(i).expect("small index") * 10)
+                .collect();
+            let idx = TimelineMarkerIndex::new(asc.clone(), asc.clone());
+            assert_eq!(idx.keyframes_ms, asc);
+            assert_eq!(idx.line_boundaries_ms, asc);
+
+            if n >= 2 {
+                // Duplicate at the last element (tests remainder path).
+                let mut dup_end = asc.clone();
+                dup_end[n - 1] = dup_end[n - 2];
+                let idx_dup = TimelineMarkerIndex::new(dup_end, vec![]);
+                assert_eq!(idx_dup.keyframes_ms, asc[..n - 1]);
+
+                // Inversion at the last element.
+                let mut inv = asc.clone();
+                inv.swap(n - 2, n - 1);
+                let idx_inv = TimelineMarkerIndex::new(vec![], inv);
+                assert_eq!(idx_inv.line_boundaries_ms, asc);
+            }
+        }
+    }
+
+    #[test]
     fn edge_cases_negative_nan_overflow_and_closest_hit_test() {
         let mut vp = AudioViewport::new(-10.0, f32::NAN, 10_000);
         vp.ms_per_px = 0.0;
@@ -1115,6 +1160,29 @@ mod tests {
         // Extreme negative target_ms must not overflow in nearest_sorted_ms.
         let idx = TimelineMarkerIndex::new(vec![i64::MAX], vec![]);
         assert_eq!(idx.snap_target(i64::MIN, 10, true, false), None);
+
+        // Inverted selection with lower end off-screen to the left must trigger auto-scroll.
+        let mut vp3 = AudioViewport::new(1000.0, 100.0, 60_000); // visible 10_000 ms
+        vp3.scroll_to_ms(20_000.0, true);
+        vp3.auto_scroll_for_selection(TimeRangeMs {
+            start_ms: 25_000,
+            end_ms: 5_000,
+        });
+        assert!(
+            vp3.target_scroll_ms < 5_000.0,
+            "inverted selection off-screen left must scroll into view, got {}",
+            vp3.target_scroll_ms
+        );
+
+        // Huge finite viewport width must clamp column count and not OOM-panic.
+        let pyr = WaveformPyramid::new(48_000, 1).expect("pyr");
+        let huge_vp = AudioViewport::new(f32::MAX, 100.0, 10_000);
+        let huge_input = AudioFrameInput {
+            viewport: huge_vp,
+            ..input2
+        };
+        build_frame_layout(&huge_input, Some(&pyr), &mut layout);
+        assert!(layout.waveform_columns.len() <= 65_536);
     }
 
     #[test]

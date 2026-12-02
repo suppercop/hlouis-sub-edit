@@ -55,10 +55,19 @@ impl SubtitleRenderer for LibassRenderer {
     ) -> Vec<SubtitleBBox> {
         let text = serialize_ass(script);
         let mut slot = self.inner.borrow_mut();
-        let stale = slot
-            .as_ref()
-            .is_none_or(|c| c.text != text || c.width != width || c.height != height);
-        if stale {
+        if let Some(cached) = slot.as_mut() {
+            if cached.width != width || cached.height != height {
+                cached.renderer.resize(width, height);
+                cached.width = width;
+                cached.height = height;
+            }
+            if cached.text != text {
+                if cached.renderer.load_ass_memory(&text).is_err() {
+                    return Vec::new();
+                }
+                cached.text = text;
+            }
+        } else {
             let Ok(mut renderer) = AssSubRenderer::new(width, height) else {
                 return Vec::new();
             };

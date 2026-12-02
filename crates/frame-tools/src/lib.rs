@@ -359,6 +359,7 @@ pub fn make_times_continuous(
     }
 
     let mut cmds = Vec::with_capacity(idxs.len() - 1);
+    let all_selected = idxs.len() == total;
     let mut sel_cursor = 0usize;
     match mode {
         ContinuousMode::ChangeStart => {
@@ -389,30 +390,49 @@ pub fn make_times_continuous(
         }
         ContinuousMode::ChangeEnd => {
             let mut prev: Option<(usize, &AssEvent)> = None;
-            sec.events().enumerate().for_each(|(idx, cur)| {
-                if sel_cursor < idxs.len() && idxs[sel_cursor] == idx {
-                    sel_cursor += 1;
+            if all_selected {
+                for (idx, cur) in sec.events().enumerate() {
                     if let Some((prev_idx, prev_ev)) = prev {
-                        let new_end = cur.start();
-                        let new_start = prev_ev.start().min(new_end);
-                        if prev_ev.start() != new_start || prev_ev.end() != new_end {
-                            let before = prev_ev.clone();
-                            let mut after = before.clone();
-                            after.set_start(new_start);
-                            after.set_end(new_end);
-                            cmds.push(EditCommand::ModifyEvent {
-                                index: prev_idx,
-                                before: Box::new(before),
-                                after: Box::new(after),
-                            });
-                        }
+                        push_change_end(&mut cmds, prev_idx, prev_ev, cur);
                     }
                     prev = Some((idx, cur));
                 }
-            });
+            } else {
+                for (idx, cur) in sec.events().enumerate() {
+                    if sel_cursor < idxs.len() && idxs[sel_cursor] == idx {
+                        sel_cursor += 1;
+                        if let Some((prev_idx, prev_ev)) = prev {
+                            push_change_end(&mut cmds, prev_idx, prev_ev, cur);
+                        }
+                        prev = Some((idx, cur));
+                    }
+                }
+            }
         }
     }
     Ok(EditCommand::Batch(cmds))
+}
+
+#[inline]
+fn push_change_end(
+    cmds: &mut Vec<EditCommand>,
+    prev_idx: usize,
+    prev_ev: &AssEvent,
+    cur: &AssEvent,
+) {
+    let new_end = cur.start();
+    let new_start = prev_ev.start().min(new_end);
+    if prev_ev.start() != new_start || prev_ev.end() != new_end {
+        let before = prev_ev.clone();
+        let mut after = before.clone();
+        after.set_start(new_start);
+        after.set_end(new_end);
+        cmds.push(EditCommand::ModifyEvent {
+            index: prev_idx,
+            before: Box::new(before),
+            after: Box::new(after),
+        });
+    }
 }
 
 /// Recombines split adjacent/overlapping subtitle lines (mirrors Aegisub `src/command/edit.cpp`

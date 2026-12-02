@@ -157,6 +157,8 @@ pub struct AudioInfo {
     pub is_float: bool,
     pub num_samples: u64,
     pub start_time_s: f64,
+    /// `FFmpeg` native channel layout bitmask (`AVChannelLayout.u.mask`), or `0` if unknown.
+    pub channel_layout: u64,
 }
 
 impl AudioInfo {

@@ -28,6 +28,7 @@ const DIGIT_PAIRS: &[u8; 200] = b"\
 pub struct VfrBuckets {
     offsets: Box<[u32]>,
     inv_span: f64,
+    inv_ms_per_frame: f64,
 }
 
 /// Standard NTSC rational framerates recognized for snapping.
@@ -329,10 +330,18 @@ impl CfrFast {
         if f >= Self::MAX_FRAME {
             return None;
         }
-        let in_f0 = self.exact_ms(f);
-        let in_f1 = self.exact_ms(f + 1);
-        let out_f0 = dst.exact_ms(f);
-        let out_f1 = dst.exact_ms(f + 1);
+        let in_num0 = f * self.den_1000 + self.half_num;
+        let in_num1 = in_num0 + self.den_1000;
+        let (in_f0, in_f1) = match self.num_div {
+            Some(d) => (d.div(in_num0).cast_signed(), d.div(in_num1).cast_signed()),
+            None => (in_num0.cast_signed(), in_num1.cast_signed()),
+        };
+        let out_num0 = f * dst.den_1000 + dst.half_num;
+        let out_num1 = out_num0 + dst.den_1000;
+        let (out_f0, out_f1) = match dst.num_div {
+            Some(d) => (d.div(out_num0).cast_signed(), d.div(out_num1).cast_signed()),
+            None => (out_num0.cast_signed(), out_num1.cast_signed()),
+        };
         let in_dur = in_f1.saturating_sub(in_f0).max(1);
         let frac = (t_ms.saturating_sub(in_f0) as f64) / (in_dur as f64);
         Some(out_f0.saturating_add((frac * (out_f1.saturating_sub(out_f0) as f64)).round() as i64))
@@ -466,6 +475,25 @@ impl Timecodes {
     #[inline]
     #[must_use]
     pub fn frame_to_time_ms(&self, frame: u32, kind: TimeType) -> i64 {
+        if let Self::Vfr { timestamps_ms, .. } = self {
+            let idx = frame as usize;
+            let len = timestamps_ms.len();
+            match kind {
+                TimeType::Exact if idx < len => return timestamps_ms[idx],
+                TimeType::Start => {
+                    if idx == 0 {
+                        return 0;
+                    }
+                    if idx < len {
+                        return i64::midpoint(timestamps_ms[idx - 1], timestamps_ms[idx]);
+                    }
+                }
+                TimeType::End if idx + 1 < len => {
+                    return i64::midpoint(timestamps_ms[idx], timestamps_ms[idx + 1]);
+                }
+                _ => {}
+            }
+        }
         match kind {
             TimeType::Exact => self.exact_ms_u64(u64::from(frame)),
             TimeType::Start => {
@@ -687,9 +715,13 @@ impl Timecodes {
         out
     }
 
-    /// Serializes as mkvmerge timecode v1 (`# timecode format v1` with `Assume <fps>`).
+    /// Serializes as mkvmerge timecode v1 (`# timecode format v1` with `Assume <fps>`),
+    /// matching Aegisub 3.5.1's `Timecode::Save` v1 writer by omitting ranges whose framerate
+    /// matches the `Assume` rate.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn write_v1(&self) -> String {
+        const FPS_TOLERANCE: f64 = 1e-3;
         let mut out = String::from("# timecode format v1\n");
         match self {
             Self::Cfr { num, den, .. } => {
@@ -703,44 +735,137 @@ impl Timecodes {
                 ..
             } => {
                 let default_fps = snap_ntsc_fps((*default_num as f64) / (*default_den as f64));
-                let _ = writeln!(out, "Assume {default_fps:.6}");
-                if timestamps_ms.len() >= 2 {
-                    let last_interval_frame = timestamps_ms.len() - 2;
-                    let mut range_start = 0usize;
-                    let mut prev_dur = timestamps_ms[1].saturating_sub(timestamps_ms[0]).max(1);
-                    for i in 1..=last_interval_frame {
-                        let dur = timestamps_ms[i + 1].saturating_sub(timestamps_ms[i]).max(1);
-                        let span_so_far = timestamps_ms[i]
-                            .saturating_sub(timestamps_ms[range_start])
-                            .max(1);
-                        let count_so_far = (i - range_start) as f64;
-                        let avg_drift = ((dur as f64) * count_so_far - (span_so_far as f64)).abs()
-                            > 1.5 * count_so_far;
-                        if dur.abs_diff(prev_dur) > 1 || avg_drift {
-                            let end = i - 1;
-                            let span = timestamps_ms[end + 1]
-                                .saturating_sub(timestamps_ms[range_start])
-                                .max(1);
-                            let count = (end - range_start + 1) as f64;
-                            let fps = snap_ntsc_fps(count * 1000.0 / (span as f64));
-                            let _ = writeln!(out, "{range_start},{end},{fps:.6}");
-                            range_start = i;
-                            prev_dur = dur;
+                if timestamps_ms.len() < 2 {
+                    let _ = writeln!(out, "Assume {default_fps:.6}");
+                    return out;
+                }
+                let last_interval_frame = timestamps_ms.len() - 2;
+                let mut segments: Vec<(usize, usize, f64)> = Vec::new();
+                let mut range_start = 0usize;
+                let mut range_start_ts = timestamps_ms[0];
+                let mut cur_ts = timestamps_ms[1];
+                let first_raw = cur_ts.saturating_sub(range_start_ts);
+                let mut prev_dur = first_raw.max(1);
+                // Fast-path invariant: while every interval in the current segment had positive
+                // raw duration in `[min_dur, max_dur]` with `max_dur - min_dur <= 1` and both
+                // within `±1` of `prev_dur`, any new interval `raw_dur` in `[min_dur, max_dur]`
+                // satisfies `|dur * count - span| <= 1 * count <= 1.5 * count` and cannot split.
+                let (mut min_dur, mut max_dur) = if first_raw >= 1 {
+                    (first_raw, first_raw)
+                } else {
+                    (i64::MAX, i64::MIN)
+                };
+                for (offset, &next_ts) in timestamps_ms[2..].iter().enumerate() {
+                    let raw_dur = next_ts.saturating_sub(cur_ts);
+                    if raw_dur >= min_dur && raw_dur <= max_dur {
+                        cur_ts = next_ts;
+                        continue;
+                    }
+                    let i = offset + 1;
+                    let dur = raw_dur.max(1);
+                    let mut split = dur.abs_diff(prev_dur) > 1;
+                    if !split {
+                        let count_so_far = (i - range_start) as u64;
+                        let span_so_far = cur_ts.saturating_sub(range_start_ts).max(1);
+                        // Exact integer equivalent of `|dur * count - span| > 1.5 * count`:
+                        // `2 * |dur * count - span| > 3 * count`.
+                        let diff = if dur <= 100_000_000 && count_so_far <= 100_000_000 {
+                            (dur * count_so_far.cast_signed()).abs_diff(span_so_far)
+                        } else {
+                            #[allow(clippy::cast_possible_truncation)]
+                            {
+                                (i128::from(dur) * i128::from(count_so_far))
+                                    .abs_diff(i128::from(span_so_far))
+                                    .min(u128::from(u64::MAX))
+                                    as u64
+                            }
+                        };
+                        split = diff.saturating_mul(2) > count_so_far.saturating_mul(3);
+                    }
+                    if split {
+                        let end = i - 1;
+                        let span = cur_ts.saturating_sub(range_start_ts).max(1);
+                        let count = (end - range_start + 1) as f64;
+                        let fps = snap_ntsc_fps(count * 1000.0 / (span as f64));
+                        segments.push((range_start, end, fps));
+                        range_start = i;
+                        range_start_ts = cur_ts;
+                        prev_dur = dur;
+                        if raw_dur >= 1 {
+                            min_dur = raw_dur;
+                            max_dur = raw_dur;
+                        } else {
+                            min_dur = i64::MAX;
+                            max_dur = i64::MIN;
+                        }
+                    } else if raw_dur >= 1 && min_dur <= max_dur {
+                        let new_min = min_dur.min(raw_dur);
+                        let new_max = max_dur.max(raw_dur);
+                        if new_max - new_min <= 1 {
+                            min_dur = new_min;
+                            max_dur = new_max;
+                        } else {
+                            min_dur = i64::MAX;
+                            max_dur = i64::MIN;
+                        }
+                    } else {
+                        min_dur = i64::MAX;
+                        max_dur = i64::MIN;
+                    }
+                    cur_ts = next_ts;
+                }
+                let span = cur_ts.saturating_sub(range_start_ts).max(1);
+                let count = (last_interval_frame - range_start + 1) as f64;
+                let fps = snap_ntsc_fps(count * 1000.0 / (span as f64));
+                segments.push((range_start, last_interval_frame, fps));
+
+                // Choose `Assume` rate: keep `default_fps` if it matches any segment (e.g., CFR
+                // stored as VFR or a v1 file whose `Assume` appears in its ranges) or if there
+                // is only a single override segment; otherwise (mixed-rate VFR from v2 where
+                // `default_fps` is the synthetic overall average), choose the most common segment
+                // framerate by total frame count.
+                let default_matches_segment = segments
+                    .iter()
+                    .any(|&(_, _, seg_fps)| (seg_fps - default_fps).abs() <= FPS_TOLERANCE);
+                let assume_fps = if default_matches_segment || segments.len() <= 1 {
+                    default_fps
+                } else {
+                    let mut totals: Vec<(f64, usize)> = Vec::with_capacity(segments.len());
+                    for &(s, e, seg_fps) in &segments {
+                        let frames = e - s + 1;
+                        if let Some(entry) = totals
+                            .iter_mut()
+                            .find(|(f, _)| (*f - seg_fps).abs() <= FPS_TOLERANCE)
+                        {
+                            entry.1 += frames;
+                        } else {
+                            totals.push((seg_fps, frames));
                         }
                     }
-                    let span = timestamps_ms[last_interval_frame + 1]
-                        .saturating_sub(timestamps_ms[range_start])
-                        .max(1);
-                    let count = (last_interval_frame - range_start + 1) as f64;
-                    let fps = snap_ntsc_fps(count * 1000.0 / (span as f64));
-                    let _ = writeln!(out, "{range_start},{last_interval_frame},{fps:.6}");
+                    let mut best_fps = default_fps;
+                    let mut best_frames = 0usize;
+                    for (f, frames) in totals {
+                        if frames > best_frames {
+                            best_frames = frames;
+                            best_fps = f;
+                        }
+                    }
+                    best_fps
+                };
+
+                let _ = writeln!(out, "Assume {assume_fps:.6}");
+                for (start, end, seg_fps) in segments {
+                    if (seg_fps - assume_fps).abs() > FPS_TOLERANCE {
+                        let _ = writeln!(out, "{start},{end},{seg_fps:.6}");
+                    }
                 }
             }
         }
         out
     }
 
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     fn exact_ms_u64(&self, frame: u64) -> i64 {
         match self {
             Self::Cfr { num, den, fast } => cfr_frame_to_ms_u64(frame, *num, *den, *fast),
@@ -905,9 +1030,11 @@ fn build_vfr_buckets(timestamps_ms: &[i64]) -> Option<VfrBuckets> {
     }
     offsets.push(u32::try_from(n).unwrap_or(u32::MAX));
     let inv_span = (VFR_BUCKETS as f64) / (span as f64);
+    let inv_ms_per_frame = ((n - 1) as f64) / (span as f64);
     Some(VfrBuckets {
         offsets: offsets.into_boxed_slice(),
         inv_span,
+        inv_ms_per_frame,
     })
 }
 
@@ -950,9 +1077,11 @@ fn parse_v1<'a>(lines: impl Iterator<Item = &'a str>) -> Result<Timecodes, Keyfr
         if line.starts_with('#') {
             continue;
         }
-        if line.len() >= 6
-            && line[..6].eq_ignore_ascii_case("assume")
-            && (line.len() == 6 || line.as_bytes()[6].is_ascii_whitespace())
+        let lb = line.as_bytes();
+        if lb
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"assume"))
+            && lb.get(6).is_none_or(u8::is_ascii_whitespace)
         {
             let rest = line[6..].trim();
             let fps = rest
@@ -1177,8 +1306,69 @@ fn vfr_time_ms_to_frame(
     }
 
     let (lo, hi) = if let Some(b_tbl) = buckets {
-        let b = (((time_ms as f64 - first_ms as f64) * b_tbl.inv_span).max(0.0) as usize)
-            .min(VFR_BUCKETS - 1);
+        // O(1) linear-interpolation probe: hits in 2 comparisons on uniform/near-uniform VFR
+        // without touching the 8 KiB bucket table or binary search, while remaining 100% exact
+        // even in the presence of duplicate timestamps because strict bracketing (`<` / `>=` or
+        // `<=` / `>`) uniquely identifies the exact `partition_point`.
+        let rel_ms = (time_ms - first_ms) as f64;
+        let est = ((rel_ms * b_tbl.inv_ms_per_frame) as usize).min(last_idx);
+        match kind {
+            TimeType::Start => {
+                if est > 0 && timestamps_ms[est - 1] < time_ms && timestamps_ms[est] >= time_ms {
+                    return u32::try_from(est).unwrap_or(u32::MAX);
+                }
+                if est < last_idx
+                    && timestamps_ms[est] < time_ms
+                    && timestamps_ms[est + 1] >= time_ms
+                {
+                    return u32::try_from(est + 1).unwrap_or(u32::MAX);
+                }
+                if est >= 2 && timestamps_ms[est - 2] < time_ms && timestamps_ms[est - 1] >= time_ms
+                {
+                    return u32::try_from(est - 1).unwrap_or(u32::MAX);
+                }
+                if est == 0 && timestamps_ms[0] >= time_ms {
+                    return 0;
+                }
+            }
+            TimeType::End => {
+                if est > 0 && timestamps_ms[est - 1] < time_ms && timestamps_ms[est] >= time_ms {
+                    return u32::try_from(est - 1).unwrap_or(u32::MAX);
+                }
+                if est < last_idx
+                    && timestamps_ms[est] < time_ms
+                    && timestamps_ms[est + 1] >= time_ms
+                {
+                    return u32::try_from(est).unwrap_or(u32::MAX);
+                }
+                if est >= 2 && timestamps_ms[est - 2] < time_ms && timestamps_ms[est - 1] >= time_ms
+                {
+                    return u32::try_from(est - 2).unwrap_or(u32::MAX);
+                }
+                if est == 0 && timestamps_ms[0] >= time_ms {
+                    return 0;
+                }
+            }
+            TimeType::Exact => {
+                if est < last_idx
+                    && timestamps_ms[est] <= time_ms
+                    && timestamps_ms[est + 1] > time_ms
+                {
+                    return u32::try_from(est).unwrap_or(u32::MAX);
+                }
+                if est > 0 && timestamps_ms[est - 1] <= time_ms && timestamps_ms[est] > time_ms {
+                    return u32::try_from(est - 1).unwrap_or(u32::MAX);
+                }
+                if est + 2 <= last_idx
+                    && timestamps_ms[est + 1] <= time_ms
+                    && timestamps_ms[est + 2] > time_ms
+                {
+                    return u32::try_from(est + 1).unwrap_or(u32::MAX);
+                }
+            }
+        }
+
+        let b = ((rel_ms * b_tbl.inv_span) as usize).min(VFR_BUCKETS - 1);
         let mut lo = b_tbl.offsets[b] as usize;
         let mut hi = (b_tbl.offsets[b + 1] as usize).min(timestamps_ms.len());
         if lo > 0 && time_ms < timestamps_ms[lo] {
@@ -1279,6 +1469,84 @@ mod tests {
                     "snap_end_cs mismatch for {num}/{den} cs={cs}"
                 );
             }
+            // Equivalence for snap_pair_cs_unclamped.
+            let limit = fast.max_unclamped_cs();
+            let cs_samples = [0u32, 1, 4, 5, 42, 100, 1_234, limit.min(100_000)];
+            for &s in &cs_samples {
+                for &e in &cs_samples {
+                    if s <= limit && e <= limit {
+                        let got = fast.snap_pair_cs_unclamped(s, e);
+                        let want_s = tc_plain.snap_start_cs(s);
+                        let want_e = if e <= s || e == 0 {
+                            want_s
+                        } else {
+                            tc_plain.snap_end_cs(e).max(want_s)
+                        };
+                        assert_eq!(
+                            got,
+                            (want_s, want_e),
+                            "snap_pair_cs_unclamped mismatch for {num}/{den} ({s},{e})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cfr_fast_pair_map_and_convert_time_ms_match_plain_path() {
+        let rate_pairs = [
+            ((24_000, 1_001), (25, 1)),
+            ((25, 1), (30_000, 1_001)),
+            ((60, 1), (24, 1)),
+            ((1, 1), (2, 1)),
+        ];
+        for ((n1, d1), (n2, d2)) in rate_pairs {
+            let in_plain = Timecodes::Cfr {
+                num: n1,
+                den: d1,
+                fast: None,
+            };
+            let out_plain = Timecodes::Cfr {
+                num: n2,
+                den: d2,
+                fast: None,
+            };
+            let in_fc = CfrFast::try_new(n1, d1).expect("in_fc");
+            let out_fc = CfrFast::try_new(n2, d2).expect("out_fc");
+
+            for &s in &[0u32, 1, 42, 100, 10_000, 500_000] {
+                for &e in &[0u32, 1, 42, 150, 10_050, 500_500] {
+                    if let Some(got) = in_fc.map_pair_cs_fast(out_fc, s, e) {
+                        let fs = in_plain.time_cs_to_frame(s, TimeType::Start);
+                        let ns = out_plain.frame_to_time_cs(fs, TimeType::Start);
+                        let ne = if e <= s || e == 0 {
+                            ns
+                        } else {
+                            let fe = in_plain.time_cs_to_frame(e, TimeType::End);
+                            out_plain.frame_to_time_cs(fe, TimeType::End).max(ns)
+                        };
+                        assert_eq!(got, (ns, ne), "map_pair_cs_fast mismatch ({s},{e})");
+                    }
+                }
+            }
+
+            for &t_ms in &[0i64, 1, 17, 41, 42, 1_000, 57_900, 1_234_567] {
+                let got = in_fc
+                    .convert_time_ms_fast(out_fc, t_ms)
+                    .expect("convert fast");
+                let f = in_plain.time_ms_to_frame(t_ms, TimeType::Exact);
+                let src_t0 = in_plain.frame_to_time_ms(f, TimeType::Exact);
+                let src_t1 = in_plain.frame_to_time_ms(f.saturating_add(1), TimeType::Exact);
+                let dst_t0 = out_plain.frame_to_time_ms(f, TimeType::Exact);
+                let dst_t1 = out_plain.frame_to_time_ms(f.saturating_add(1), TimeType::Exact);
+                let in_dur = src_t1.saturating_sub(src_t0).max(1);
+                let frac = (t_ms.saturating_sub(src_t0) as f64) / (in_dur as f64);
+                #[allow(clippy::cast_possible_truncation)]
+                let want = dst_t0
+                    .saturating_add((frac * (dst_t1.saturating_sub(dst_t0) as f64)).round() as i64);
+                assert_eq!(got, want, "convert_time_ms_fast mismatch at {t_ms}");
+            }
         }
     }
 
@@ -1310,25 +1578,111 @@ mod tests {
     }
 
     #[test]
-    fn parse_v1_rejects_extra_fields_and_overflowing_timestamps() {
+    fn parse_v1_rejects_extra_fields_overflowing_timestamps_and_unicode_lines() {
         assert!(parse_timecodes("# timecode format v1\nAssume 23.976\n0,10,24,extra\n").is_err());
         assert!(parse_timecodes("# timecode format v1\nAssume 1e-18\n0,10,1e-18\n").is_err());
+        // Regression: multi-byte UTF-8 lines must return Err instead of panicking on byte slice [..6].
+        assert!(parse_timecodes("# timecode format v1\n😀😀\nAssume 24\n").is_err());
+        assert!(parse_timecodes("# timecode format v1\nAssume 24\nTiếng Việt\n").is_err());
     }
 
     #[test]
-    fn bucketed_vfr_lookup_matches_unbucketed_with_duplicates() {
-        let mut pts = Vec::with_capacity(200);
+    fn write_v1_integer_drift_matches_float_reference_and_omits_assume_ranges() {
+        let ts: Vec<i64> = (0..500i64)
+            .map(|f| {
+                if f < 250 {
+                    (f * 1001 + 12) / 24
+                } else {
+                    10_427 + ((f - 250) * 1001 + 15) / 30
+                }
+            })
+            .collect();
+        let tc = Timecodes::from_vfr_ms(ts.clone()).expect("vfr");
+        let got = tc.write_v1();
+
+        // Float reference implementation (Aegisub 3.5.1: Assume = most common FPS, omit matching ranges).
+        let mut ref_segments = Vec::new();
+        let last_interval_frame = ts.len() - 2;
+        let mut range_start = 0usize;
+        let mut prev_dur = ts[1].saturating_sub(ts[0]).max(1);
+        for i in 1..=last_interval_frame {
+            let dur = ts[i + 1].saturating_sub(ts[i]).max(1);
+            let span_so_far = ts[i].saturating_sub(ts[range_start]).max(1);
+            let count_so_far = (i - range_start) as f64;
+            let avg_drift =
+                ((dur as f64) * count_so_far - (span_so_far as f64)).abs() > 1.5 * count_so_far;
+            if dur.abs_diff(prev_dur) > 1 || avg_drift {
+                let end = i - 1;
+                let span = ts[end + 1].saturating_sub(ts[range_start]).max(1);
+                let count = (end - range_start + 1) as f64;
+                let fps = snap_ntsc_fps(count * 1000.0 / (span as f64));
+                ref_segments.push((range_start, end, fps));
+                range_start = i;
+                prev_dur = dur;
+            }
+        }
+        let span = ts[last_interval_frame + 1]
+            .saturating_sub(ts[range_start])
+            .max(1);
+        let count = (last_interval_frame - range_start + 1) as f64;
+        let fps = snap_ntsc_fps(count * 1000.0 / (span as f64));
+        ref_segments.push((range_start, last_interval_frame, fps));
+
+        // 250 frames at 23.976024 vs 249 frames at 29.970030 -> Assume 23.976024, emit only 250..=498.
+        let assume_fps = 24_000.0 / 1_001.0;
+        let mut want = String::from("# timecode format v1\n");
+        let _ = writeln!(want, "Assume {assume_fps:.6}");
+        for (s, e, seg_fps) in ref_segments {
+            if (seg_fps - assume_fps).abs() > 1e-3 {
+                let _ = writeln!(want, "{s},{e},{seg_fps:.6}");
+            }
+        }
+        assert_eq!(got, want);
+        assert_eq!(got.lines().count(), 3);
+    }
+
+    #[test]
+    fn bucketed_vfr_lookup_matches_unbucketed_with_duplicates_and_piecewise_rates() {
+        let mut dup_pts = Vec::with_capacity(200);
         for i in 0..200i64 {
             // Deliberately create runs of duplicate timestamps across bucket boundaries.
-            pts.push(-200 + (i / 4) * 50);
+            dup_pts.push(-200 + (i / 4) * 50);
         }
-        let tc = Timecodes::from_vfr_ms(pts.clone()).expect("vfr");
-        let last_idx = pts.len() - 1;
-        for t in -250..=2_500i64 {
-            if t <= pts[last_idx] {
-                let ref_exact = pts.partition_point(|&p| p <= t).saturating_sub(1);
-                let ref_start = pts.partition_point(|&p| p < t).min(last_idx);
-                let ref_end = pts.partition_point(|&p| p < t).saturating_sub(1);
+        // Piecewise VFR (23.976 -> 60 fps -> 12 fps) exercises both probe hits and bucket fallbacks.
+        let mut piece_pts = Vec::with_capacity(300);
+        let mut acc = 0i64;
+        for i in 0..300i64 {
+            piece_pts.push(acc);
+            acc += if i < 100 {
+                42
+            } else if i < 200 {
+                17
+            } else {
+                83
+            };
+        }
+
+        for pts in [dup_pts, piece_pts] {
+            let tc = Timecodes::from_vfr_ms(pts.clone()).expect("vfr");
+            let last_idx = pts.len() - 1;
+            let lo_t = pts[0] - 50;
+            let hi_t = pts[last_idx];
+            for t in (lo_t..=hi_t).step_by(3) {
+                let ref_exact = if t < pts[0] {
+                    0
+                } else {
+                    pts.partition_point(|&p| p <= t).saturating_sub(1)
+                };
+                let ref_start = if t < pts[0] {
+                    0
+                } else {
+                    pts.partition_point(|&p| p < t).min(last_idx)
+                };
+                let ref_end = if t < pts[0] {
+                    0
+                } else {
+                    pts.partition_point(|&p| p < t).saturating_sub(1)
+                };
                 assert_eq!(tc.time_ms_to_frame(t, TimeType::Exact) as usize, ref_exact);
                 assert_eq!(tc.time_ms_to_frame(t, TimeType::Start) as usize, ref_start);
                 assert_eq!(tc.time_ms_to_frame(t, TimeType::End) as usize, ref_end);

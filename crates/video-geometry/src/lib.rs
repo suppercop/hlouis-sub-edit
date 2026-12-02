@@ -229,16 +229,15 @@ impl VideoDisplayState {
         let y = (vp_h - draw_h) * 0.5 + self.pan.y;
 
         // Combine all domain checks with bitwise `&` so there is only one predicted-taken branch.
-        // Include `vw`, `vh`, and `self.dpi_scale` in the finiteness check so `dpi_scale = NaN`
-        // (which `f64::max(0.25)` turns into `0.25`) or `video_w = Inf` under a non-Default AR
-        // override always fall back to `video_rect_sanitized`.
+        // Tree-reduce the finiteness sum to minimize FP add latency.
+        let finite_sum = ((draw_w + draw_h) + (x + y)) + ((vw + vh) + self.dpi_scale);
         let valid = custom_ok
             & (vw > 0.0)
             & (vh > 0.0)
             & (self.zoom > 0.0)
             & (vp_w >= 0.0)
             & (vp_h >= 0.0)
-            & (draw_w + draw_h + x + y + vw + vh + self.dpi_scale).is_finite();
+            & finite_sum.is_finite();
         if valid {
             (
                 DisplayRect {
@@ -339,14 +338,9 @@ impl VideoDisplayState {
         }
     }
 
-    /// Zooms to `new_zoom` while keeping `anchor_screen` stationary (Aegisub 3.4+ mouse-wheel
-    /// zoom around cursor).
-    #[inline]
-    pub fn zoom_around_point(&mut self, new_zoom: f64, anchor_screen: Vec2) {
-        if !new_zoom.is_finite() || new_zoom <= 0.0 {
-            return;
-        }
-        let clamped = new_zoom.clamp(0.125, 8.0);
+    #[cold]
+    #[inline(never)]
+    fn zoom_around_point_slow(&mut self, clamped: f64, anchor_screen: Vec2) {
         let old_rect = self.video_rect();
         if old_rect.w <= 1e-6 || old_rect.h <= 1e-6 {
             self.zoom = clamped;
@@ -360,6 +354,41 @@ impl VideoDisplayState {
         let target_y = anchor_screen.y - v * new_rect.h;
         self.pan.x += target_x - new_rect.x;
         self.pan.y += target_y - new_rect.y;
+    }
+
+    /// Zooms to `new_zoom` while keeping `anchor_screen` stationary (Aegisub 3.4+ mouse-wheel
+    /// zoom around cursor).
+    #[inline]
+    #[allow(clippy::needless_bitwise_bool)]
+    pub fn zoom_around_point(&mut self, new_zoom: f64, anchor_screen: Vec2) {
+        if !((new_zoom > 0.0) & (new_zoom + anchor_screen.x + anchor_screen.y).is_finite()) {
+            return;
+        }
+        let clamped = new_zoom.clamp(0.125, 8.0);
+        let old_zoom = self.zoom;
+        // Fast algebraic path: when display dimensions are finite and in normal bounds,
+        // `new_rect.w / old_rect.w == clamped / old_zoom` cancels `base_w` and `dpi` symbolically:
+        //   pan' = pan * ratio + (anchor - viewport * 0.5) * (1.0 - ratio)
+        // reducing 4 FP divisions and 2 `video_rect_fast()` calls to a single division and
+        // breaking any branch dependency on `self.pan`.
+        let fast_ok = (1e-3..=1e6).contains(&old_zoom)
+            & (self.video_w >= 1.0)
+            & (self.video_h >= 1.0)
+            & (self.viewport_w >= 0.0)
+            & (self.viewport_h >= 0.0)
+            & (0.25..=64.0).contains(&self.dpi_scale)
+            & ((self.video_w + self.video_h) + (self.viewport_w + self.viewport_h)).is_finite();
+        if fast_ok {
+            let ratio = clamped / old_zoom;
+            let one_minus_ratio = 1.0 - ratio;
+            self.pan.x =
+                self.pan.x * ratio + (anchor_screen.x - self.viewport_w * 0.5) * one_minus_ratio;
+            self.pan.y =
+                self.pan.y * ratio + (anchor_screen.y - self.viewport_h * 0.5) * one_minus_ratio;
+            self.zoom = clamped;
+            return;
+        }
+        self.zoom_around_point_slow(clamped, anchor_screen);
     }
 
     /// Pans the video by `delta` logical pixels.
@@ -484,6 +513,67 @@ mod tests {
         let tf = st.to_visual_coord_transform(1920.0, 1080.0);
         let sc = tf.screen_to_script(anchor);
         assert!((sc.x - before.x).abs() < 1e-3);
+    }
+
+    #[test]
+    fn zoom_around_point_fast_path_matches_slow_reference_and_guards_non_finite_anchor() {
+        // Regression: non-finite anchor_screen must be ignored without poisoning pan.
+        let mut guard = VideoDisplayState::new(1920.0, 1080.0, 1280.0, 800.0);
+        guard.pan = Vec2::new(12.0, -8.0);
+        let orig = guard;
+        for bad in [
+            Vec2::new(f64::NAN, 400.0),
+            Vec2::new(640.0, f64::INFINITY),
+            Vec2::new(f64::NEG_INFINITY, 0.0),
+        ] {
+            guard.zoom_around_point(2.0, bad);
+            assert_eq!(guard, orig, "non-finite anchor {bad:?} mutated state");
+        }
+
+        // Equivalence across aspect modes, rotations, SAR, DPI scales, and pan offsets.
+        let modes = [
+            AspectRatioMode::Default,
+            AspectRatioMode::Fullscreen4x3,
+            AspectRatioMode::Widescreen16x9,
+            AspectRatioMode::Cinematic235,
+            AspectRatioMode::Custom(1.85),
+        ];
+        let rots = [
+            Rotation::Deg0,
+            Rotation::Deg90,
+            Rotation::Deg180,
+            Rotation::Deg270,
+        ];
+        let anchor = Vec2::new(317.5, 511.25);
+        for mode in modes {
+            for rot in rots {
+                let mut fast =
+                    VideoDisplayState::new(1920.0, 1080.0, 1280.0, 800.0).with_sar(4.0, 3.0);
+                fast.aspect_mode = mode;
+                fast.rotation = rot;
+                fast.dpi_scale = 1.5;
+                fast.zoom = 0.75;
+                fast.pan = Vec2::new(-43.25, 29.5);
+                let mut slow = fast;
+
+                fast.zoom_around_point(2.25, anchor);
+                slow.zoom_around_point_slow(2.25f64.clamp(0.125, 8.0), anchor);
+
+                assert_eq!(fast.zoom, slow.zoom);
+                assert!(
+                    (fast.pan.x - slow.pan.x).abs() < 1e-9,
+                    "pan.x mismatch for {mode:?}/{rot:?}: {} vs {}",
+                    fast.pan.x,
+                    slow.pan.x
+                );
+                assert!(
+                    (fast.pan.y - slow.pan.y).abs() < 1e-9,
+                    "pan.y mismatch for {mode:?}/{rot:?}: {} vs {}",
+                    fast.pan.y,
+                    slow.pan.y
+                );
+            }
+        }
     }
 
     #[test]

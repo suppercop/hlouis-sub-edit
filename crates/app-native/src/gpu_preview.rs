@@ -214,14 +214,14 @@ impl GpuPreview {
         state.pending.take().map(|(_, frame)| frame)
     }
 
-    pub(crate) fn take_completed(&mut self, request: u64) -> Option<(ReadyFrame, bool)> {
+    pub(crate) fn take_completed(&mut self, min_request: u64) -> Option<(ReadyFrame, bool)> {
         let Some(Upload::Worker(worker)) = &self.upload else {
             return None;
         };
         let (state, ready) = &*worker.shared;
         let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
         let ((generation, frame), id) = state.completed.take()?;
-        let current = generation == self.generation && frame.request == request && id.is_some();
+        let current = generation == self.generation && frame.request >= min_request && id.is_some();
         if current {
             self.visible = id;
             state.visible = id;

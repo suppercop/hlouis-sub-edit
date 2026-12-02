@@ -2,26 +2,35 @@
 //!
 //! Reference behaviour (Aegisub 3.5.1 `src/audio_renderer_waveform.cpp` &
 //! `src/audio_renderer_spectrum.cpp`):
-//! - Incremental multi-resolution min/max/RMS waveform peak pyramid (< 2.5 MB for 24 min 48 kHz).
+//! - Incremental multi-resolution min/max/RMS waveform peak pyramid (< 2.5 MB for 24 min 48 kHz),
+//!   including Aegisub 3.5.1 / ITU-R BS.775 layout-aware multichannel downmix and per-channel
+//!   peak extraction.
 //! - Incremental Hann-windowed STFT spectrum (`rustfft`, optional `rayon` parallelism) with
 //!   dB quantization to `u8`, log-frequency mapping, and Aegisub-style color palettes.
 
-#![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod ffi;
 pub mod spectrum;
 pub mod waveform;
 
 use thiserror::Error;
 
 pub use spectrum::{ColorScheme, SpectrumBuilder, SpectrumConfig, bin_to_rgba};
-pub use waveform::{PYRAMID_BLOCK_FRAMES, PeakBucket, WaveformPyramid};
+pub use waveform::{
+    ChannelLayout, DownmixMode, MultiChannelWaveformPyramid, PYRAMID_BLOCK_FRAMES, PeakBucket,
+    WaveformPyramid,
+};
 
 /// Errors returned by `audio-peaks`.
 #[derive(Debug, Error)]
 pub enum AudioPeaksError {
     #[error("invalid channel count {0} (must be >= 1)")]
     InvalidChannels(u16),
+    #[error("invalid channel index {channel} for {channels}-channel audio")]
+    InvalidChannelIndex { channel: u16, channels: u16 },
+    #[error("channel layout expects {layout_channels} channels, got {channels}")]
+    LayoutChannelMismatch { layout_channels: u16, channels: u16 },
     #[error("invalid sample rate {0} Hz (must be in 8000..=192000)")]
     InvalidSampleRate(u32),
     #[error("invalid FFT size {0} (must be a power of two in 256..=4096)")]

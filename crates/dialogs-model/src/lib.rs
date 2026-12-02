@@ -705,7 +705,9 @@ impl FontsCheckDialog {
     /// Returns [`ValidationError::MissingDestinationFolder`] when copying/zipping without a path.
     #[inline]
     pub const fn validate(&self) -> Result<(), ValidationError> {
-        if !matches!(self.action, FontsCheckAction::CheckOnly) && self.destination_dir.is_empty() {
+        if !matches!(self.action, FontsCheckAction::CheckOnly)
+            && self.destination_dir.as_bytes().trim_ascii().is_empty()
+        {
             return Err(ValidationError::MissingDestinationFolder);
         }
         Ok(())
@@ -805,11 +807,18 @@ impl PropertiesDialog {
     /// Returns [`ValidationError::InvalidResolution`].
     pub fn to_script_properties(&self) -> Result<ScriptProperties, ValidationError> {
         self.validate()?;
+        let wrap_str = match self.wrap_style {
+            0 => "0",
+            1 => "1",
+            2 => "2",
+            3 => "3",
+            _ => "",
+        };
         Ok(ScriptProperties {
             title: Some(self.title.clone()),
             play_res_x: self.play_res_x,
             play_res_y: self.play_res_y,
-            wrap_style: Some(WrapStyle::from_str_ass(&self.wrap_style.to_string())),
+            wrap_style: Some(WrapStyle::from_str_ass(wrap_str)),
             scaled_border_and_shadow: Some(self.scaled_border_and_shadow),
             ycbcr_matrix: if self.ycbcr_matrix.trim().is_empty() {
                 None
@@ -864,7 +873,8 @@ impl DialogsState {
     /// # Errors
     /// Returns [`DialogPersistError::Json`] on invalid JSON.
     pub fn load_json(json: &str) -> Result<Self, DialogPersistError> {
-        Ok(serde_json::from_str(json)?)
+        let clean = json.strip_prefix('\u{FEFF}').unwrap_or(json);
+        Ok(serde_json::from_str(clean)?)
     }
 
     /// Synchronizes default TPP flags, adjacent threshold/bias, keyframe-snap thresholds, and
@@ -1018,5 +1028,23 @@ mod tests {
         assert_eq!(state.tpp.adjacent_threshold_ms, u32::MAX);
         assert_eq!(state.tpp.kf_start_before_ms, 0);
         assert_eq!(state.tpp.kf_end_after_ms, u32::MAX);
+    }
+
+    #[test]
+    fn fonts_check_rejects_whitespace_destination_and_load_handles_bom() {
+        let mut dlg = FontsCheckDialog {
+            action: FontsCheckAction::CopyToFolder,
+            destination_dir: "   \t ".to_owned(),
+        };
+        assert_eq!(
+            dlg.validate(),
+            Err(ValidationError::MissingDestinationFolder)
+        );
+        dlg.destination_dir = "/tmp/fonts".to_owned();
+        assert!(dlg.validate().is_ok());
+
+        let bom = "\u{FEFF}{}";
+        let loaded = DialogsState::load_json(bom).expect("bom load");
+        assert_eq!(loaded.properties.play_res_x, 1920);
     }
 }

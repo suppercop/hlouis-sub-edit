@@ -1053,6 +1053,7 @@ extern "C" int bs_stream_audio_open(const char *path, bs_stream_audio **out, bs_
         props->bits_per_sample = props->bytes_per_sample * 8;
         props->is_float = packed == AV_SAMPLE_FMT_FLT || packed == AV_SAMPLE_FMT_DBL;
         props->num_samples = stream.NumSamples;
+        props->channel_layout = (f->ch_layout.order == AV_CHANNEL_ORDER_NATIVE) ? f->ch_layout.u.mask : 0;
         *out = audio.release();
         return BS_OK;
     });
