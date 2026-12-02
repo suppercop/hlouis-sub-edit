@@ -154,7 +154,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .bench-main-cache
-          key: bench-main-v1-windows-x64-${{ needs.bench-plan.outputs.base_sha }}
+          key: bench-main-v2-windows-x64-${{ needs.bench-plan.outputs.base_sha }}
           # Saved by the ubuntu `bench` job; restoring a Linux-made cache on Windows needs this on both sides.
           enableCrossOsArchive: true
       - name: Restore cached main bench executables from last code-touching base commit
@@ -163,7 +163,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .bench-main-cache
-          key: bench-main-v1-windows-x64-${{ needs.bench-plan.outputs.cache_base_sha }}
+          key: bench-main-v2-windows-x64-${{ needs.bench-plan.outputs.cache_base_sha }}
           enableCrossOsArchive: true
       - name: Run shard ${{ matrix.shard }} benchmarks
         shell: pwsh
@@ -228,7 +228,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: .bench-main-cache
-          key: bench-main-v1-windows-x64-${{ github.sha }}
+          key: bench-main-v2-windows-x64-${{ github.sha }}
           enableCrossOsArchive: true
       - name: Save main crate bench runtimes to cache
         if: ${{ needs.bench-plan.outputs.is_main == 'true' && needs.bench-shard.result == 'success' }}
@@ -364,7 +364,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .bench-main-cache
-          key: bench-main-v1-windows-x64-${{ github.sha }}
+          key: bench-main-v2-windows-x64-${{ github.sha }}
           enableCrossOsArchive: true
       - name: Restore cached main bench executables (last code-touching commit)
         id: restore-main-bins-codebase
@@ -372,7 +372,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .bench-main-cache
-          key: bench-main-v1-windows-x64-${{ needs.calibrate-plan.outputs.cache_sha }}
+          key: bench-main-v2-windows-x64-${{ needs.calibrate-plan.outputs.cache_sha }}
           enableCrossOsArchive: true
       - name: Check whether cached main bench executables cover all selected crates
         id: check-cache
