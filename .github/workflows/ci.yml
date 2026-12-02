@@ -31,7 +31,7 @@ on:
       calibrate_shards:
         description: "Parallel measurement shards per calibration run (default: 4)"
         type: string
-        default: "4"
+        default: "8"
       calibrate_allow_raise:
         description: "Comma-separated benchmark names approved to raise ci_max_ns"
         type: string
@@ -110,7 +110,7 @@ jobs:
           if ($isMain) {
               $baseSha = "${{ github.sha }}"
               $cacheBaseSha = $baseSha
-              $matrixJson = ./scripts/select-bench-crates.ps1 -All -ShardCount 4 -TimesPath $timesPath
+              $matrixJson = ./scripts/select-bench-crates.ps1 -All -ShardCount 8 -TimesPath $timesPath
           } else {
               $baseSha = (git merge-base "origin/$baseRef" HEAD 2>$null | Select-Object -First 1)
               if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($baseSha)) {
@@ -122,7 +122,7 @@ jobs:
               if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($cacheBaseSha)) {
                   $cacheBaseSha = $baseSha
               }
-              $matrixJson = ./scripts/select-bench-crates.ps1 -BaseSha $baseSha -BaseRef $baseRef -ShardCount 4 -MinShardSeconds 120 -TimesPath $timesPath
+              $matrixJson = ./scripts/select-bench-crates.ps1 -BaseSha $baseSha -BaseRef $baseRef -ShardCount 8 -MinShardSeconds 120 -TimesPath $timesPath
           }
 
           Write-Host "is_main=$isMain base_ref=$baseRef base_sha=$baseSha cache_base_sha=$cacheBaseSha"
@@ -154,7 +154,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .bench-main-cache
-          key: bench-main-v1-windows-x64-${{ needs.bench-plan.outputs.base_sha }}
+          key: bench-main-v2-windows-x64-${{ needs.bench-plan.outputs.base_sha }}
           # Saved by the ubuntu `bench` job; restoring a Linux-made cache on Windows needs this on both sides.
           enableCrossOsArchive: true
       - name: Restore cached main bench executables from last code-touching base commit
@@ -163,7 +163,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .bench-main-cache
-          key: bench-main-v1-windows-x64-${{ needs.bench-plan.outputs.cache_base_sha }}
+          key: bench-main-v2-windows-x64-${{ needs.bench-plan.outputs.cache_base_sha }}
           enableCrossOsArchive: true
       - name: Run shard ${{ matrix.shard }} benchmarks
         shell: pwsh
@@ -228,7 +228,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: .bench-main-cache
-          key: bench-main-v1-windows-x64-${{ github.sha }}
+          key: bench-main-v2-windows-x64-${{ github.sha }}
           enableCrossOsArchive: true
       - name: Save main crate bench runtimes to cache
         if: ${{ needs.bench-plan.outputs.is_main == 'true' && needs.bench-shard.result == 'success' }}
@@ -273,7 +273,7 @@ jobs:
           CAL_PACKAGES: ${{ inputs.calibrate_packages || '--workspace' }}
           CAL_RUNS: ${{ inputs.calibrate_runs || '[1,2,3,4,5]' }}
           CAL_INCREMENTAL: ${{ inputs.calibrate_incremental }}
-          CAL_SHARDS: ${{ inputs.calibrate_shards || '4' }}
+          CAL_SHARDS: ${{ inputs.calibrate_shards || '8' }}
           GITHUB_REPO: ${{ github.repository }}
         run: |
           $ErrorActionPreference = "Stop"
@@ -364,7 +364,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .bench-main-cache
-          key: bench-main-v1-windows-x64-${{ github.sha }}
+          key: bench-main-v2-windows-x64-${{ github.sha }}
           enableCrossOsArchive: true
       - name: Restore cached main bench executables (last code-touching commit)
         id: restore-main-bins-codebase
@@ -372,7 +372,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .bench-main-cache
-          key: bench-main-v1-windows-x64-${{ needs.calibrate-plan.outputs.cache_sha }}
+          key: bench-main-v2-windows-x64-${{ needs.calibrate-plan.outputs.cache_sha }}
           enableCrossOsArchive: true
       - name: Check whether cached main bench executables cover all selected crates
         id: check-cache
