@@ -81,6 +81,35 @@ pub struct BestSourceProvider {
     planar: PlanarFormat,
     track: i32,
     cancel: Arc<AtomicBool>,
+    last_d3d11_frame: Option<usize>,
+}
+
+/// Planning metadata for a D3D11VA frame request against the indexed keyframe table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct D3d11SeekPlan {
+    /// True when `target` immediately follows `last_frame` (`last_frame + 1 == target`).
+    pub is_sequential: bool,
+    /// Nearest indexed keyframe at or before `target`.
+    pub nearest_keyframe: usize,
+    /// Number of frames from `nearest_keyframe` to `target` within the GOP.
+    pub gop_offset: usize,
+}
+
+/// Plans a D3D11VA decode/seek using binary search over sorted keyframe indices.
+#[must_use]
+pub(crate) fn plan_d3d11_seek(
+    keyframes: &[usize],
+    last_frame: Option<usize>,
+    target: usize,
+) -> D3d11SeekPlan {
+    let is_sequential = last_frame.is_some_and(|prev| prev.checked_add(1) == Some(target));
+    let pos = keyframes.partition_point(|&kf| kf <= target);
+    let nearest_keyframe = pos.checked_sub(1).map_or(0, |i| keyframes[i]);
+    D3d11SeekPlan {
+        is_sequential,
+        nearest_keyframe,
+        gop_offset: target.saturating_sub(nearest_keyframe),
+    }
 }
 
 /// A D3D11VA readback in NV12 (8-bit) or P010 (10-bit, high bits).
@@ -321,6 +350,7 @@ impl BestSourceProvider {
             planar,
             track: p.track,
             cancel: flag,
+            last_d3d11_frame: None,
         })
     }
 
@@ -377,9 +407,14 @@ impl BestSourceProvider {
         playback: bool,
     ) -> Result<DisplayFrame<'_>, MediaError> {
         self.check_range(frame_index)?;
+        let plan = plan_d3d11_seek(&self.info.keyframes, self.last_d3d11_frame, frame_index);
+        let effective_playback = playback || plan.is_sequential;
         let n = i64::try_from(frame_index).map_err(|_| MediaError::InvalidMetadata)?;
-        self.raw
-            .frame_d3d11(n, self.info.frame_pts_ms[frame_index], playback)
+        let res = self
+            .raw
+            .frame_d3d11(n, self.info.frame_pts_ms[frame_index], effective_playback);
+        self.last_d3d11_frame = if res.is_ok() { Some(frame_index) } else { None };
+        res
     }
 
     fn check_range(&self, frame_index: usize) -> Result<(), MediaError> {
@@ -598,5 +633,17 @@ mod tests {
             compute_planar_layout([(u32::MAX, u32::MAX), (0, 0), (0, 0)], usize::MAX),
             Err(MediaError::InvalidMetadata)
         ));
+    }
+
+    #[test]
+    fn plan_d3d11_seek_detects_sequential_and_nearest_keyframe() {
+        let kfs = [0, 48, 120, 240];
+        let p0 = plan_d3d11_seek(&kfs, None, 135);
+        assert!(!p0.is_sequential);
+        assert_eq!(p0.nearest_keyframe, 120);
+        assert_eq!(p0.gop_offset, 15);
+        let p1 = plan_d3d11_seek(&kfs, Some(135), 136);
+        assert!(p1.is_sequential);
+        assert_eq!(p1.nearest_keyframe, 120);
     }
 }

@@ -171,7 +171,7 @@ impl EditorApp {
                     self.audio = Some(audio);
                     self.audio_path = Some(path.to_path_buf());
                     self.vad_cache.clear();
-                    self.shell.detach_audio();
+                    self.detach_audio_preserving_view_prefs();
                 }
                 Some(Err(e)) => self.notify_error(format!("Audio: {e}")),
                 None => {}
@@ -188,7 +188,7 @@ impl EditorApp {
             self.audio = Some(audio);
             self.audio_path = Some(path.to_path_buf());
             self.vad_cache.clear();
-            self.shell.detach_audio();
+            self.detach_audio_preserving_view_prefs();
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                 self.notify_status(format!("Decoding audio {name} ..."));
             }
@@ -1056,7 +1056,7 @@ impl EditorApp {
                 self.audio = None;
                 self.audio_path = None;
                 self.vad_cache.clear();
-                self.shell.detach_audio();
+                self.detach_audio_preserving_view_prefs();
             }
             "audio/play/selection" => {
                 self.handle_audio_action(AudioPanelAction::Play(PlayRangeKind::Selection), clock);

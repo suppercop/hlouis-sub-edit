@@ -173,24 +173,142 @@ struct PartialIndexData {
     std::vector<int64_t> Keyframes;
 };
 
+// Persistent reusable D3D11 staging texture for zero-reallocation NV12/P010 readbacks.
+class D3D11StagingReadback {
+    template <class T> using ComPtr = Microsoft::WRL::ComPtr<T>;
+    ComPtr<ID3D11Texture2D> Staging;
+    UINT Width = 0;
+    UINT Height = 0;
+    DXGI_FORMAT Format = DXGI_FORMAT_UNKNOWN;
+
+    struct LockGuard {
+        const AVD3D11VADeviceContext *Ctx;
+        explicit LockGuard(const AVD3D11VADeviceContext *C) : Ctx(C) {
+            if (Ctx && Ctx->lock)
+                Ctx->lock(Ctx->lock_ctx);
+        }
+        ~LockGuard() {
+            if (Ctx && Ctx->unlock)
+                Ctx->unlock(Ctx->lock_ctx);
+        }
+    };
+
+public:
+    void Reset() {
+        Staging.Reset();
+        Width = 0;
+        Height = 0;
+        Format = DXGI_FORMAT_UNKNOWN;
+    }
+
+    int Transfer(AVBufferRef *Device, AVFrame *Dst, const AVFrame *HWFrame) noexcept {
+        if (!Device || !Device->data || !Dst || !HWFrame || HWFrame->format != AV_PIX_FMT_D3D11 ||
+            !HWFrame->data[0] || HWFrame->width <= 0 || HWFrame->height <= 0)
+            return av_hwframe_transfer_data(Dst, HWFrame, 0);
+        const auto *DevCtx = reinterpret_cast<const AVHWDeviceContext *>(Device->data);
+        const auto *D3D11 = static_cast<const AVD3D11VADeviceContext *>(DevCtx->hwctx);
+        if (!D3D11 || !D3D11->device || !D3D11->device_context)
+            return av_hwframe_transfer_data(Dst, HWFrame, 0);
+        auto *SrcTex = reinterpret_cast<ID3D11Texture2D *>(HWFrame->data[0]);
+        const UINT Subresource = static_cast<UINT>(reinterpret_cast<uintptr_t>(HWFrame->data[1]));
+        D3D11_TEXTURE2D_DESC SrcDesc{};
+        SrcTex->GetDesc(&SrcDesc);
+        AVPixelFormat SwFmt = AV_PIX_FMT_NONE;
+        size_t Bpp = 1;
+        if (SrcDesc.Format == DXGI_FORMAT_NV12) {
+            SwFmt = AV_PIX_FMT_NV12;
+            Bpp = 1;
+        } else if (SrcDesc.Format == DXGI_FORMAT_P010) {
+            SwFmt = AV_PIX_FMT_P010LE;
+            Bpp = 2;
+        } else {
+            return av_hwframe_transfer_data(Dst, HWFrame, 0);
+        }
+        if (static_cast<UINT>(HWFrame->width) > SrcDesc.Width ||
+            static_cast<UINT>(HWFrame->height) > SrcDesc.Height)
+            return av_hwframe_transfer_data(Dst, HWFrame, 0);
+
+        LockGuard Lock(D3D11);
+        if (!Staging || Width != SrcDesc.Width || Height != SrcDesc.Height || Format != SrcDesc.Format) {
+            Staging.Reset();
+            D3D11_TEXTURE2D_DESC StageDesc{};
+            StageDesc.Width = SrcDesc.Width;
+            StageDesc.Height = SrcDesc.Height;
+            StageDesc.MipLevels = 1;
+            StageDesc.ArraySize = 1;
+            StageDesc.Format = SrcDesc.Format;
+            StageDesc.SampleDesc.Count = 1;
+            StageDesc.Usage = D3D11_USAGE_STAGING;
+            StageDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(D3D11->device->CreateTexture2D(&StageDesc, nullptr, &Staging))) {
+                Reset();
+                return av_hwframe_transfer_data(Dst, HWFrame, 0);
+            }
+            Width = SrcDesc.Width;
+            Height = SrcDesc.Height;
+            Format = SrcDesc.Format;
+        }
+
+        av_frame_unref(Dst);
+        Dst->format = SwFmt;
+        Dst->width = HWFrame->width;
+        Dst->height = HWFrame->height;
+        if (av_frame_get_buffer(Dst, 0) < 0)
+            return AVERROR(ENOMEM);
+
+        D3D11->device_context->CopySubresourceRegion(Staging.Get(), 0, 0, 0, 0, SrcTex, Subresource, nullptr);
+        D3D11_MAPPED_SUBRESOURCE Mapped{};
+        if (FAILED(D3D11->device_context->Map(Staging.Get(), 0, D3D11_MAP_READ, 0, &Mapped))) {
+            av_frame_unref(Dst);
+            return AVERROR(EIO);
+        }
+        const auto *SrcBase = static_cast<const uint8_t *>(Mapped.pData);
+        const size_t RowBytes = static_cast<size_t>(HWFrame->width) * Bpp;
+        for (int y = 0; y < HWFrame->height; ++y)
+            std::memcpy(Dst->data[0] + static_cast<size_t>(y) * Dst->linesize[0],
+                        SrcBase + static_cast<size_t>(y) * Mapped.RowPitch, RowBytes);
+        const auto *SrcUv = SrcBase + static_cast<size_t>(SrcDesc.Height) * Mapped.RowPitch;
+        const int UvHeight = HWFrame->height / 2;
+        for (int y = 0; y < UvHeight; ++y)
+            std::memcpy(Dst->data[1] + static_cast<size_t>(y) * Dst->linesize[1],
+                        SrcUv + static_cast<size_t>(y) * Mapped.RowPitch, RowBytes);
+        D3D11->device_context->Unmap(Staging.Get(), 0);
+        return 0;
+    }
+};
+
 thread_local AVBufferRef *g_d3d11_device = nullptr;
 thread_local bool *g_decoder_reset = nullptr;
 thread_local int64_t g_previous_playback_frame = -1;
+thread_local D3D11StagingReadback *g_d3d11_staging = nullptr;
+thread_local int64_t g_target_display_pts = AV_NOPTS_VALUE;
+thread_local bool g_target_display_pts_unique = false;
 
 struct ScopedDisplayDecoder {
     AVBufferRef *PreviousDevice = g_d3d11_device;
     bool *PreviousReset = g_decoder_reset;
     int64_t PreviousFrame = g_previous_playback_frame;
+    D3D11StagingReadback *PreviousStaging = g_d3d11_staging;
+    int64_t PreviousTargetPts = g_target_display_pts;
+    bool PreviousTargetUnique = g_target_display_pts_unique;
 
-    ScopedDisplayDecoder(AVBufferRef *Device, bool &Reset, int64_t PreviousPlaybackFrame = -1) {
+    ScopedDisplayDecoder(AVBufferRef *Device, bool &Reset, int64_t PreviousPlaybackFrame = -1,
+                         D3D11StagingReadback *Staging = nullptr,
+                         int64_t TargetPts = AV_NOPTS_VALUE, bool TargetPtsUnique = false) {
         g_d3d11_device = Device;
         g_decoder_reset = &Reset;
         g_previous_playback_frame = PreviousPlaybackFrame;
+        g_d3d11_staging = Staging;
+        g_target_display_pts = TargetPts;
+        g_target_display_pts_unique = TargetPtsUnique;
     }
     ~ScopedDisplayDecoder() {
         g_d3d11_device = PreviousDevice;
         g_decoder_reset = PreviousReset;
         g_previous_playback_frame = PreviousFrame;
+        g_d3d11_staging = PreviousStaging;
+        g_target_display_pts = PreviousTargetPts;
+        g_target_display_pts_unique = PreviousTargetUnique;
     }
 };
 
@@ -331,7 +449,20 @@ bool IsSequentialDisplayFrame(int64_t N) noexcept {
     return bs_rust_is_sequential_display_frame(g_previous_playback_frame, N) != 0;
 }
 
+bool ShouldSkipD3D11Readback(int64_t FramePts) noexcept {
+    return g_d3d11_device && g_target_display_pts_unique &&
+           FramePts != AV_NOPTS_VALUE && FramePts != g_target_display_pts;
+}
+
+int TransferD3D11Frame(AVFrame *Dst, const AVFrame *HWFrame) noexcept {
+    if (g_d3d11_staging && g_d3d11_device)
+        return g_d3d11_staging->Transfer(g_d3d11_device, Dst, HWFrame);
+    return av_hwframe_transfer_data(Dst, HWFrame, 0);
+}
+
 uint64_t HashD3D11Readback(const AVFrame *F) {
+    if (!F || !F->data[0] || !F->data[1])
+        return 0;
     return bs_rust_hash_display_planes(F->data[0], F->linesize[0], F->data[1], F->linesize[1],
                                        F->width, F->height,
                                        F->format == AV_PIX_FMT_P010LE ? 1 : 0);
@@ -417,12 +548,14 @@ struct bs_video {
     bool TriedD3D11 = false;
     int64_t LastDisplayFrame = -1;
     DisplayMemoryBudget DisplayBudget;
+    D3D11StagingReadback Staging;
     std::unique_ptr<BestVideoFrame> DisplayFrame;
     bs_cancel_cb CancelCb = nullptr;
     void *CancelUser = nullptr;
 
     void CloseDisplay() {
         DisplayFrame.reset();
+        Staging.Reset();
         av_buffer_unref(&D3D11);
         DisplayBudget.Reset();
         ResetDecoder = true;
@@ -701,9 +834,15 @@ extern "C" int bs_video_get_frame_d3d11(bs_video *v, int64_t n, int playback, bs
             v->LastDisplayFrame = -1;
             v->ResetDecoder = true;
         }
+        const int64_t NumFrames = v->Src->GetVideoProperties().NumFrames;
+        const auto &TargetInfo = v->Src->GetFrameInfo(n);
+        const bool TargetPtsUnique = TargetInfo.PTS != AV_NOPTS_VALUE &&
+            (n == 0 || v->Src->GetFrameInfo(n - 1).PTS < TargetInfo.PTS) &&
+            (n + 1 == NumFrames || TargetInfo.PTS < v->Src->GetFrameInfo(n + 1).PTS);
         const auto Previous = playback ? v->LastDisplayFrame : -1;
         v->LastDisplayFrame = -1;
-        ScopedDisplayDecoder Scope(v->D3D11, v->ResetDecoder, Previous);
+        ScopedDisplayDecoder Scope(v->D3D11, v->ResetDecoder, Previous,
+                                   &v->Staging, TargetInfo.PTS, TargetPtsUnique);
         v->DisplayFrame.reset();
         v->DisplayFrame.reset(v->Src->GetFrame(n));
         if (!v->DisplayFrame)

@@ -368,3 +368,218 @@ fn malformed_srt_timing_line_with_extra_arrow_returns_error() {
     let err = parse_srt_to_script(raw).expect_err("malformed SRT timing line must fail");
     assert!(err.to_string().contains("malformed SRT timing line"));
 }
+
+#[test]
+fn e2e_style_editor_apply_rename_propagation_and_undo() {
+    let raw = "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n\
+[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n\
+[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\rDefault}Hello world\n";
+    let mut app = EditorApp::new_without_demo_media(ass_core::parse_ass(raw).value);
+    let commits = attach_commit_recorder(&mut app);
+
+    app.shell.style_editor.target = ui_style_manager::StyleEditTarget::Script {
+        original_name: "Default".to_owned(),
+    };
+    app.shell.style_editor.propagate_rename = true;
+    app.shell.dialogs.style_editor.name = "MainSub".to_owned();
+    app.shell.dialogs.style_editor.font_name = "Noto Sans".to_owned();
+    app.shell.dialogs.style_editor.font_size = 56.0;
+
+    app.execute_command("dialog/style_editor/apply")
+        .expect("apply style editor");
+
+    let style = app
+        .shell
+        .doc
+        .script()
+        .styles()
+        .next()
+        .expect("style exists");
+    assert_eq!(style.name(), "MainSub");
+    assert_eq!(style.fontname(), "Noto Sans");
+    assert!((style.fontsize() - 56.0).abs() < 1e-6);
+
+    let ev = app
+        .shell
+        .doc
+        .script()
+        .events()
+        .next()
+        .expect("event exists");
+    assert_eq!(ev.style(), "MainSub");
+    assert_eq!(ev.text(), "{\\rMainSub}Hello world");
+    assert_eq!(
+        commits.lock().expect("lock").last().copied(),
+        Some(CommitType::STYLES.union(CommitType::TEXT))
+    );
+
+    app.execute_command("edit/undo").expect("undo");
+    let style_after = app
+        .shell
+        .doc
+        .script()
+        .styles()
+        .next()
+        .expect("style exists");
+    let ev_after = app
+        .shell
+        .doc
+        .script()
+        .events()
+        .next()
+        .expect("event exists");
+    assert_eq!(style_after.name(), "Default");
+    assert_eq!(style_after.fontname(), "Arial");
+    assert_eq!(ev_after.style(), "Default");
+    assert_eq!(ev_after.text(), "{\\rDefault}Hello world");
+}
+
+#[test]
+fn e2e_touched_dialogs_close_via_x_cancel_and_esc() {
+    let dialogs: &[(ActiveDialog, &str)] = &[
+        (ActiveDialog::ShiftTimes, "Cancel"),
+        (ActiveDialog::TimingPostProcessor, "Cancel"),
+        (ActiveDialog::FindReplace, "Close"),
+        (ActiveDialog::SelectLines, "Cancel"),
+        (ActiveDialog::Resample, "Cancel"),
+        (ActiveDialog::Properties, "Cancel"),
+        (ActiveDialog::JumpTo, "Cancel"),
+        (ActiveDialog::KaraokeTemplater, "Close"),
+        (ActiveDialog::StyleEditor, "Cancel"),
+    ];
+
+    for &(dlg, cancel_label) in dialogs {
+        // 1. Close via Cancel / Close button.
+        let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+        let rev_before = app.shell.doc.revision();
+        app.shell.dialogs.open = Some(dlg);
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .with_accessibility_check(false)
+            .build_ui_state(|ui, s: &mut EditorApp| s.show(ui, &ZeroClock), app);
+        harness.step();
+        harness.get_by_label(cancel_label).click();
+        harness.step();
+        harness.step();
+        let app = harness.into_state();
+        assert!(
+            app.shell.dialogs.open.is_none(),
+            "{dlg:?} failed to close via {cancel_label} button"
+        );
+        assert_eq!(app.shell.doc.revision(), rev_before);
+
+        // 2. Close via Esc key.
+        let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+        app.shell.dialogs.open = Some(dlg);
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .with_accessibility_check(false)
+            .build_ui_state(|ui, s: &mut EditorApp| s.show(ui, &ZeroClock), app);
+        harness.step();
+        harness.key_press(egui::Key::Escape);
+        harness.step();
+        harness.step();
+        let app = harness.into_state();
+        assert!(
+            app.shell.dialogs.open.is_none(),
+            "{dlg:?} failed to close via Esc"
+        );
+        assert_eq!(app.shell.doc.revision(), rev_before);
+
+        // 3. Close via window X button ("Close window" in egui).
+        let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+        app.shell.dialogs.open = Some(dlg);
+        let mut harness = egui_kittest::Harness::builder()
+            .with_size(egui::vec2(1280.0, 800.0))
+            .with_accessibility_check(false)
+            .build_ui_state(|ui, s: &mut EditorApp| s.show(ui, &ZeroClock), app);
+        harness.step();
+        harness.step();
+        harness.get_by_label("Close window").click();
+        harness.step();
+        harness.step();
+        let app = harness.into_state();
+        assert!(
+            app.shell.dialogs.open.is_none(),
+            "{dlg:?} failed to close via X button"
+        );
+        assert_eq!(app.shell.doc.revision(), rev_before);
+    }
+}
+
+#[test]
+fn e2e_audio_sliders_and_view_settings_persist_across_restart_and_media_detach() {
+    let tmp = std::env::temp_dir().join(format!(
+        "hlouis_w5_view_settings_{}.json",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp);
+
+    let mut app = EditorApp::new_without_demo_media(ScriptFile::new_default());
+    app.settings_path = Some(tmp.clone());
+
+    // Adjust all 3 audio sliders, link toggle, spectrum mode, panel ratios, video zoom,
+    // grid column widths, and layout view mode.
+    app.shell.audio.h_zoom = 5.5;
+    app.shell.audio.viewport.ms_per_px = 12.0 / 5.5;
+    app.shell.audio.v_zoom = 2.75;
+    app.shell.audio.volume = 0.45;
+    app.shell.audio.link_zoom_volume = true;
+    app.shell.audio.spectrum_mode = false;
+    app.shell.layout_state.top_height_ratio = 0.48;
+    app.shell.layout_state.video_width_ratio = 0.41;
+    app.shell.layout_state.audio_height_ratio = 0.61;
+    app.shell.layout_state.mode = layout::ViewMode::AudioAndSubs;
+    app.shell.video.zoom_mode = ui_video::ZoomMode::Fixed;
+    app.shell.video.zoom_tenths = 1500;
+    app.shell.grid.column_widths[0] = 54.0;
+    app.shell.grid.column_widths[9] = 144.0;
+
+    // save_settings must snapshot live UI state automatically.
+    app.save_settings(&tmp).expect("save_settings");
+
+    // Restart into a brand-new app model and load settings from disk.
+    let mut app2 = EditorApp::new_without_demo_media(ScriptFile::new_default());
+    app2.load_settings(&tmp).expect("load_settings");
+
+    assert!((app2.shell.audio.h_zoom - 5.5).abs() < 1e-4);
+    assert!((app2.shell.audio.viewport.ms_per_px - (12.0 / 5.5)).abs() < 1e-4);
+    assert!((app2.shell.audio.v_zoom - 2.75).abs() < 1e-5);
+    assert!((app2.shell.audio.volume - 0.45).abs() < 1e-5);
+    assert!(app2.shell.audio.link_zoom_volume);
+    assert!(!app2.shell.audio.spectrum_mode);
+    assert!((app2.shell.layout_state.top_height_ratio - 0.48).abs() < 1e-5);
+    assert!((app2.shell.layout_state.video_width_ratio - 0.41).abs() < 1e-5);
+    assert!((app2.shell.layout_state.audio_height_ratio - 0.61).abs() < 1e-5);
+    assert_eq!(app2.shell.layout_state.mode, layout::ViewMode::AudioAndSubs);
+    assert_eq!(app2.shell.video.zoom_mode, ui_video::ZoomMode::Fixed);
+    assert_eq!(app2.shell.video.zoom_tenths, 1500);
+    assert!((app2.shell.grid.column_widths[0] - 54.0).abs() < 1e-4);
+    assert!((app2.shell.grid.column_widths[9] - 144.0).abs() < 1e-4);
+
+    // Detaching audio (e.g. during video/audio open or audio/close) must never reset sliders.
+    app2.execute_command("audio/close").expect("audio/close");
+    assert!((app2.shell.audio.h_zoom - 5.5).abs() < 1e-4);
+    assert!((app2.shell.audio.viewport.ms_per_px - (12.0 / 5.5)).abs() < 1e-4);
+    assert!((app2.shell.audio.v_zoom - 2.75).abs() < 1e-5);
+    assert!((app2.shell.audio.volume - 0.45).abs() < 1e-5);
+    assert!(app2.shell.audio.link_zoom_volume);
+    assert!(!app2.shell.audio.spectrum_mode);
+
+    // Migration of old settings JSON (missing the 4 newly appended UiStatePrefs fields).
+    let old_json = r#"{"schema_version":1,"ui_state":{"audio_h_zoom_ms_per_px":4.0,"audio_v_zoom":1.8,"audio_volume":0.8}}"#;
+    std::fs::write(&tmp, old_json).expect("write old json");
+    let mut app3 = EditorApp::new_without_demo_media(ScriptFile::new_default());
+    app3.load_settings(&tmp).expect("load old json");
+    assert!((app3.shell.audio.viewport.ms_per_px - 4.0).abs() < 1e-5);
+    assert!((app3.shell.audio.h_zoom - 3.0).abs() < 1e-3);
+    assert!((app3.shell.audio.v_zoom - 1.8).abs() < 1e-5);
+    assert!((app3.shell.audio.volume - 0.8).abs() < 1e-5);
+    assert!(!app3.shell.audio.link_zoom_volume);
+    assert_eq!(app3.shell.layout_state.mode, layout::ViewMode::Full);
+
+    let _ = std::fs::remove_file(&tmp);
+    let _ = std::fs::remove_file(tmp.with_extension("json.lock"));
+}

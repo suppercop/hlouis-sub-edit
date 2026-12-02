@@ -4,12 +4,13 @@
 //! single-fix).
 
 use crate::{AppError, EditorApp};
-use ass_core::{EditCommand, EventKind};
+use ass_core::{AssStyle, EditCommand, EventKind};
 use ass_tools::{AspectRatioMode, ResampleOptions, SearchScope, find_and_replace, shift_times};
 use dialogs_model::{JumpToMode, ShiftModeKind};
 use document::CommitType;
 use script_props::{ScriptProperties, WrapStyle};
 use std::collections::BTreeSet;
+use style_editor::{AssColor, BorderStyle, StyleDraft, apply_style_edit};
 use template_doctor::{DiagnosticTarget, lint_script};
 use ui_dialogs::ActiveDialog;
 
@@ -198,6 +199,10 @@ pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Resul
         }
         "dialog/hlouis_select_by_style/apply" => {
             apply_hlouis_select_by_style(app);
+            Ok(true)
+        }
+        "dialog/style_editor/apply" => {
+            apply_style_editor_dialog(app)?;
             Ok(true)
         }
         _ => {
@@ -552,5 +557,97 @@ fn apply_template_doctor_fix_one(app: &mut EditorApp, diag_idx: usize) -> Result
         "Applied Template Doctor fix on line {}",
         diag.line_index + 1
     );
+    Ok(())
+}
+
+fn style_draft_from_dialog(d: &ui_dialogs::StyleEditorDraft) -> StyleDraft {
+    let color = |rgba: [u8; 4]| AssColor {
+        r: rgba[0],
+        g: rgba[1],
+        b: rgba[2],
+        alpha: rgba[3],
+    };
+    StyleDraft {
+        name: d.name.clone(),
+        fontname: d.font_name.clone(),
+        fontsize: f64::from(d.font_size),
+        primary_color: color(d.primary_color),
+        secondary_color: color(d.secondary_color),
+        outline_color: color(d.outline_color),
+        back_color: color(d.shadow_color),
+        bold: d.bold,
+        italic: d.italic,
+        underline: d.underline,
+        strike_out: d.strikeout,
+        scale_x: f64::from(d.scale_x),
+        scale_y: f64::from(d.scale_y),
+        spacing: f64::from(d.spacing),
+        angle: f64::from(d.rotation),
+        border_style: if d.opaque_box {
+            BorderStyle::OpaqueBox
+        } else {
+            BorderStyle::OutlineAndShadow
+        },
+        outline: f64::from(d.outline),
+        shadow: f64::from(d.shadow),
+        alignment: d.alignment,
+        margin_l: d.margin_l,
+        margin_r: d.margin_r,
+        margin_v: d.margin_v,
+        encoding: i32::from(d.encoding),
+        preview_text: d.sample_text.clone(),
+    }
+}
+
+fn apply_style_editor_dialog(app: &mut EditorApp) -> Result<(), AppError> {
+    let mut draft = style_draft_from_dialog(&app.shell.dialogs.style_editor);
+    let script = app.shell.doc.script();
+    let orig_candidate = match &app.shell.style_editor.target {
+        ui_style_manager::StyleEditTarget::Script { original_name } => original_name.as_str(),
+        ui_style_manager::StyleEditTarget::Storage { .. } => "",
+    };
+    let has_orig = !orig_candidate.is_empty()
+        && script
+            .styles()
+            .any(|s| s.name().eq_ignore_ascii_case(orig_candidate));
+    let has_draft_name = script
+        .styles()
+        .any(|s| s.name().eq_ignore_ascii_case(&draft.name));
+
+    let (cmd, commit_type, label) = if has_orig || has_draft_name {
+        let target_name = if has_orig {
+            orig_candidate.to_owned()
+        } else {
+            draft.name.clone()
+        };
+        let propagate = !has_orig || app.shell.style_editor.propagate_rename;
+        let cmd = apply_style_edit(script, &target_name, &mut draft, propagate)
+            .map_err(|e| AppError::Edit(e.to_string()))?;
+        let propagated_events = matches!(&cmd, EditCommand::Batch(v) if v.len() > 1);
+        let ctype = if propagated_events {
+            CommitType::STYLES.union(CommitType::TEXT)
+        } else {
+            CommitType::STYLES
+        };
+        (cmd, ctype, format!("Updated style '{}'", draft.name))
+    } else {
+        draft
+            .validate_and_clamp()
+            .map_err(|e| AppError::Edit(e.to_string()))?;
+        let mut style = AssStyle::default();
+        draft.write_into(&mut style);
+        let insert_idx = script.styles().count();
+        let cmd = EditCommand::InsertStyle {
+            index: insert_idx,
+            style: Box::new(style),
+        };
+        (
+            cmd,
+            CommitType::STYLES,
+            format!("Added style '{}'", draft.name),
+        )
+    };
+    app.commit_and_sync("apply style editor", cmd, commit_type)?;
+    app.shell.status_message = label;
     Ok(())
 }

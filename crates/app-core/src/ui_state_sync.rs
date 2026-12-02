@@ -7,6 +7,7 @@
 use crate::EditorApp;
 use dialogs_model::DialogsState;
 use edit_ops::SortKey;
+use layout::ViewMode;
 use settings::{AppSettings, SettingsError, merge_settings_file};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
@@ -292,7 +293,53 @@ fn sort_key_from_str(s: &str) -> SortKey {
     }
 }
 
+fn view_mode_to_str(m: ViewMode) -> &'static str {
+    match m {
+        ViewMode::Full => "",
+        ViewMode::VideoAndSubs => "VideoAndSubs",
+        ViewMode::AudioAndSubs => "AudioAndSubs",
+        ViewMode::SubsOnly => "SubsOnly",
+    }
+}
+
+fn view_mode_from_str(s: &str) -> ViewMode {
+    match s {
+        "VideoAndSubs" => ViewMode::VideoAndSubs,
+        "AudioAndSubs" => ViewMode::AudioAndSubs,
+        "SubsOnly" => ViewMode::SubsOnly,
+        _ => ViewMode::Full,
+    }
+}
+
 impl EditorApp {
+    /// Detaches the active audio source without resetting the user's audio zoom sliders,
+    /// volume, spectrum/waveform mode, GPU spectrum flag, or snap preferences.
+    pub(crate) fn detach_audio_preserving_view_prefs(&mut self) {
+        let prev_ms_per_px = self.shell.audio.viewport.ms_per_px;
+        let prev_horiz_zoom = self.shell.audio.h_zoom;
+        let prev_vert_zoom = self.shell.audio.v_zoom;
+        let prev_volume = self.shell.audio.volume;
+        let prev_link = self.shell.audio.link_zoom_volume;
+        let prev_spectrum = self.shell.audio.spectrum_mode;
+        let prev_gpu_spectrum = self.shell.audio.use_gpu_spectrum;
+        let prev_auto_commit = self.shell.audio.auto_commit;
+        let prev_auto_snap = self.shell.audio.auto_snap_keyframes;
+        let prev_snap_lines = self.shell.audio.snap_to_lines;
+        let prev_snap_px = self.shell.audio.snap_distance_px;
+        self.shell.detach_audio();
+        self.shell.audio.viewport.ms_per_px = prev_ms_per_px;
+        self.shell.audio.h_zoom = prev_horiz_zoom;
+        self.shell.audio.v_zoom = prev_vert_zoom;
+        self.shell.audio.volume = prev_volume;
+        self.shell.audio.link_zoom_volume = prev_link;
+        self.shell.audio.spectrum_mode = prev_spectrum;
+        self.shell.audio.use_gpu_spectrum = prev_gpu_spectrum;
+        self.shell.audio.auto_commit = prev_auto_commit;
+        self.shell.audio.auto_snap_keyframes = prev_auto_snap;
+        self.shell.audio.snap_to_lines = prev_snap_lines;
+        self.shell.audio.snap_distance_px = prev_snap_px;
+    }
+
     /// Initializes the baseline UI-state fingerprint right after constructing [`EditorApp`].
     pub(crate) fn init_ui_state_fingerprint(&mut self) {
         self.ui_state_persist.last_fingerprint = Some(self.compute_ui_state_fingerprint());
@@ -303,8 +350,10 @@ impl EditorApp {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let aud = &self.shell.audio;
         h = hash_u64(h, aud.viewport.ms_per_px.to_bits());
+        h = hash_f32(h, aud.h_zoom);
         h = hash_f32(h, aud.v_zoom);
         h = hash_f32(h, aud.volume);
+        h = hash_u64(h, u64::from(aud.link_zoom_volume));
         h = hash_u64(h, u64::from(aud.spectrum_mode));
         h = hash_u64(h, u64::from(self.shell.editbox.auto_save));
 
@@ -312,6 +361,10 @@ impl EditorApp {
         h = hash_f32(h, lay.top_height_ratio);
         h = hash_f32(h, lay.video_width_ratio);
         h = hash_f32(h, lay.audio_height_ratio);
+        h = hash_str(h, view_mode_to_str(lay.mode));
+        for &w in &self.shell.grid.column_widths {
+            h = hash_f32(h, w);
+        }
 
         let vid = &self.shell.video;
         h = hash_u64(h, u64::from(vid.zoom_mode == ZoomMode::Fit));
@@ -383,18 +436,34 @@ impl EditorApp {
         let u = &self.shell.settings.ui_state;
         let ms_per_px = u.audio_h_zoom_ms_per_px.clamp(0.25, 200.0);
         self.shell.audio.viewport.ms_per_px = ms_per_px;
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            self.shell.audio.h_zoom = (12.0 / ms_per_px).clamp(0.06, 24.0) as f32;
-        }
+        self.shell.audio.h_zoom = u.audio_h_zoom.map_or_else(
+            || {
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    (12.0 / ms_per_px).clamp(0.25, 8.0) as f32
+                }
+            },
+            |hz| hz.clamp(0.25, 8.0),
+        );
         self.shell.audio.v_zoom = u.audio_v_zoom.clamp(0.1, 8.0);
         self.shell.audio.volume = u.audio_volume.clamp(0.0, 2.0);
+        self.shell.audio.link_zoom_volume = u.audio_link_zoom_volume;
         self.shell.audio.spectrum_mode = u.audio_spectrum_mode;
         self.shell.editbox.auto_save = self.shell.settings.general.save_on_close;
 
         self.shell.layout_state.top_height_ratio = u.top_height_ratio.clamp(0.15, 0.88);
         self.shell.layout_state.video_width_ratio = u.video_width_ratio.clamp(0.15, 0.88);
         self.shell.layout_state.audio_height_ratio = u.audio_height_ratio.clamp(0.15, 0.88);
+        self.shell.layout_state.mode = view_mode_from_str(&u.layout_view_mode);
+        if let Some(widths) = u.grid_column_widths {
+            self.shell.grid.column_widths = widths.map(|w| {
+                if w.is_finite() {
+                    w.clamp(18.0, 2000.0)
+                } else {
+                    80.0
+                }
+            });
+        }
 
         self.shell.video.zoom_mode = if u.video_zoom_fit {
             ZoomMode::Fit
@@ -445,10 +514,13 @@ impl EditorApp {
     /// Snapshots live UI state into `self.shell.settings.ui_state`.
     pub fn snapshot_ui_state_into_settings(&mut self) {
         let dialogs_val = self.shell.dialogs.models.save_json().ok();
+        let default_col_widths = ui_grid::SubtitleGridState::default().column_widths;
         let u = &mut self.shell.settings.ui_state;
         u.audio_h_zoom_ms_per_px = self.shell.audio.viewport.ms_per_px;
+        u.audio_h_zoom = Some(self.shell.audio.h_zoom.clamp(0.25, 8.0));
         u.audio_v_zoom = self.shell.audio.v_zoom;
         u.audio_volume = self.shell.audio.volume;
+        u.audio_link_zoom_volume = self.shell.audio.link_zoom_volume;
         u.audio_spectrum_mode = self.shell.audio.spectrum_mode;
         self.shell.settings.audio.spectrum = self.shell.audio.spectrum_mode;
         self.shell.settings.general.save_on_close = self.shell.editbox.auto_save;
@@ -456,6 +528,13 @@ impl EditorApp {
         u.top_height_ratio = self.shell.layout_state.top_height_ratio;
         u.video_width_ratio = self.shell.layout_state.video_width_ratio;
         u.audio_height_ratio = self.shell.layout_state.audio_height_ratio;
+        view_mode_to_str(self.shell.layout_state.mode).clone_into(&mut u.layout_view_mode);
+        let cur_widths = self.shell.grid.column_widths;
+        if u.grid_column_widths.is_some()
+            || cur_widths.map(f32::to_bits) != default_col_widths.map(f32::to_bits)
+        {
+            u.grid_column_widths = Some(cur_widths);
+        }
 
         u.video_zoom_fit = self.shell.video.zoom_mode == ZoomMode::Fit;
         u.video_zoom_tenths = self.shell.video.zoom_tenths.clamp(250, 4000);

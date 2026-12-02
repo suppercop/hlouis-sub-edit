@@ -473,6 +473,18 @@ pub struct UiStatePrefs {
     pub recent_video_for_sub: std::collections::BTreeMap<String, String>,
     /// Map of subtitle file path -> last grid line filter (`"all"` / `"dialogue"` / `"karaoke"`).
     pub recent_line_filter_for_sub: std::collections::BTreeMap<String, String>,
+    /// Persisted audio horizontal zoom slider value (`0.25..=8.0`); `None` migrates from `audio_h_zoom_ms_per_px`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_h_zoom: Option<f32>,
+    /// Persisted audio link vertical-zoom-to-volume toggle.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub audio_link_zoom_volume: bool,
+    /// Persisted subtitle grid column widths (`12` columns); `None` uses default widths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_column_widths: Option<[f32; 12]>,
+    /// Persisted layout view mode (`"Full"`, `"VideoAndSubs"`, `"AudioAndSubs"`, `"SubsOnly"`, or `""` for default `"Full"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub layout_view_mode: String,
 }
 
 impl Default for UiStatePrefs {
@@ -509,6 +521,10 @@ impl Default for UiStatePrefs {
             export_strip_comments: false,
             recent_video_for_sub: std::collections::BTreeMap::new(),
             recent_line_filter_for_sub: std::collections::BTreeMap::new(),
+            audio_h_zoom: None,
+            audio_link_zoom_volume: false,
+            grid_column_widths: None,
+            layout_view_mode: String::new(),
         }
     }
 }
@@ -968,6 +984,10 @@ fn is_default_ui_state(u: &UiStatePrefs) -> bool {
         && !u.export_strip_comments
         && u.recent_video_for_sub.is_empty()
         && u.recent_line_filter_for_sub.is_empty()
+        && u.audio_h_zoom.is_none()
+        && !u.audio_link_zoom_volume
+        && u.grid_column_widths.is_none()
+        && u.layout_view_mode.is_empty()
 }
 
 #[inline]
@@ -1529,7 +1549,30 @@ impl AppSettings {
             if !self.ui_state.recent_line_filter_for_sub.is_empty() {
                 out.push_str("\n    ");
             }
-            out.push_str("}\n  }");
+            out.push('}');
+            if let Some(hz) = self.ui_state.audio_h_zoom {
+                out.push_str(",\n    \"audio_h_zoom\": ");
+                push_f32(&mut out, hz);
+            }
+            if self.ui_state.audio_link_zoom_volume {
+                out.push_str(",\n    \"audio_link_zoom_volume\": true");
+            }
+            if let Some(ref widths) = self.ui_state.grid_column_widths {
+                out.push_str(",\n    \"grid_column_widths\": [\n");
+                for (idx, &w) in widths.iter().enumerate() {
+                    if idx > 0 {
+                        out.push_str(",\n");
+                    }
+                    out.push_str("      ");
+                    push_f32(&mut out, w);
+                }
+                out.push_str("\n    ]");
+            }
+            if !self.ui_state.layout_view_mode.is_empty() {
+                out.push_str(",\n    \"layout_view_mode\": ");
+                push_str_json(&mut out, &self.ui_state.layout_view_mode)?;
+            }
+            out.push_str("\n  }");
         }
 
         if is_default_wave2_tail(self) {
@@ -1686,6 +1729,24 @@ impl AppSettings {
             }
         }
         self.ui_state.video_zoom_tenths = self.ui_state.video_zoom_tenths.clamp(250, 4000);
+        if let Some(hz) = self.ui_state.audio_h_zoom {
+            self.ui_state.audio_h_zoom = if hz.is_finite() {
+                Some(hz.clamp(0.25, 8.0))
+            } else {
+                None
+            };
+        }
+        if let Some(ref mut widths) = self.ui_state.grid_column_widths {
+            for w in widths.iter_mut() {
+                *w = clamp_f32(*w, 18.0, 2000.0, 80.0);
+            }
+        }
+        if !matches!(
+            self.ui_state.layout_view_mode.as_str(),
+            "" | "Full" | "VideoAndSubs" | "AudioAndSubs" | "SubsOnly"
+        ) {
+            self.ui_state.layout_view_mode.clear();
+        }
 
         // Wave 2 — Playback speed & Audio Equalizer validation/clamping.
         self.playback_speed = snap_playback_speed(self.playback_speed);

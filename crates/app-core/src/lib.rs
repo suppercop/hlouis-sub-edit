@@ -481,9 +481,9 @@ impl EditorApp {
                 .backup_dir
                 .join(format!("{stem}.ORIGINAL.ass"));
             if !backup.exists()
-                && let Err(err) = fs::read(dest)
-                    .map_err(|e| e.to_string())
-                    .and_then(|bytes| write_atomic(&backup, &bytes).map_err(|e| e.to_string()))
+                && let Err(err) = fs::read(dest).map_err(|e| e.to_string()).and_then(|bytes| {
+                    autosave::write_atomic_fast(&backup, &bytes).map_err(|e| e.to_string())
+                })
             {
                 self.notify_error(format!("Autobackup failed: {err}"));
             }
@@ -905,6 +905,7 @@ impl EditorApp {
 
     /// Saves [`AppSettings`] to `path` atomically.
     pub fn save_settings(&mut self, path: &Path) -> Result<(), AppError> {
+        self.snapshot_ui_state_into_settings();
         if self.settings_path.as_deref() == Some(path) {
             self.ui_state_persist
                 .save(path, &self.shell.settings, true)
@@ -2212,6 +2213,12 @@ impl EditorApp {
         second_sub_bridge::process_post_show(self);
         visual_tools_bridge::process_pending_visual_events(self);
         dialogs_extra_bridge::process_pending_extra_actions(self);
+        if self.shell.dialogs.open.is_some()
+            && !egui::Popup::is_any_open(ui.ctx())
+            && ui.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.shell.dialogs.open = None;
+        }
         self.shell.settings.general.save_on_close = self.shell.editbox.auto_save;
         self.poll_persist_ui_state(frame_now_ns);
 

@@ -81,6 +81,7 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
 
     let line_ending = detect_line_ending(body);
     let trailing_newline = body.ends_with('\n');
+    let no_cr_in_file = line_ending == LineEnding::Lf && body.find('\r').is_none();
 
     let mut warnings = Vec::new();
     let mut sections: Vec<Section> = Vec::new();
@@ -144,6 +145,7 @@ fn parse_ass_inner(input: &str, strip_bom: bool) -> ParseOutcome<ScriptFile> {
                     &mut warnings,
                     &mut ev_default_fmt,
                     &mut id_batch,
+                    no_cr_in_file,
                 );
             }
             Some(sec) => push_section_line(sec, raw_line, line_no, &mut warnings),
@@ -436,6 +438,7 @@ fn parse_event_line(
     warnings: &mut Vec<ParseWarning>,
     default_fmt: &mut bool,
     id_batch: &mut EventIdBatch,
+    no_cr_in_file: bool,
 ) {
     if raw_line.is_empty() {
         sec.push_entry_parsed(EventEntry::Blank);
@@ -487,7 +490,7 @@ fn parse_event_line(
 
     if *default_fmt
         && is_canonical
-        && let Some(ev) = parse_canonical_event_fast(kind, payload, id_batch)
+        && let Some(ev) = parse_canonical_event_fast(kind, payload, id_batch, no_cr_in_file)
     {
         sec.push_event_parsed(ev);
         return;
@@ -587,6 +590,7 @@ fn parse_canonical_event_fast(
     kind: EventKind,
     payload: &str,
     id_batch: &mut EventIdBatch,
+    no_cr_in_file: bool,
 ) -> Option<AssEvent> {
     let bytes = payload.as_bytes();
     if bytes.len() < 24
@@ -603,14 +607,14 @@ fn parse_canonical_event_fast(
         return None;
     }
     let rest = &payload[24..];
+    let clean_flags = if no_cr_in_file || rest.find('\r').is_none() {
+        CLEAN_TEXT_NO_CRLF | CLEAN_CSV_FIELDS
+    } else {
+        0
+    };
     let (f_style, rest) = rest.split_once(',')?;
     let (f_name, rest) = rest.split_once(',')?;
     let f_text = rest.strip_prefix("0,0,0,,")?;
-    let clean_flags = if bytes.contains(&b'\r') {
-        0
-    } else {
-        CLEAN_TEXT_NO_CRLF | CLEAN_CSV_FIELDS
-    };
 
     Some(AssEvent {
         stable_id: id_batch.alloc(),

@@ -74,6 +74,8 @@ impl SmallStr {
                 let n = usize::from(*len);
                 if n == 0 {
                     ""
+                } else if n == 7 && &buf[..7] == b"Default" {
+                    "Default"
                 } else {
                     std::str::from_utf8(&buf[..n]).unwrap_or("")
                 }
@@ -395,17 +397,27 @@ impl ScriptFile {
     }
 
     /// Iterates over all parsed `AssEvent`s in document order.
+    #[inline]
     pub fn events(&self) -> impl Iterator<Item = &AssEvent> {
-        self.events_section()
-            .into_iter()
-            .flat_map(EventsSection::events)
+        let entries = self
+            .events_section()
+            .map_or(&[][..], |sec| sec.entries.as_slice());
+        entries.iter().filter_map(|e| match e {
+            EventEntry::Event(ev) => Some(ev),
+            _ => None,
+        })
     }
 
     /// Iterates over all parsed `AssStyle`s in document order.
+    #[inline]
     pub fn styles(&self) -> impl Iterator<Item = &AssStyle> {
-        self.styles_section()
-            .into_iter()
-            .flat_map(StylesSection::styles)
+        let entries = self
+            .styles_section()
+            .map_or(&[][..], |sec| sec.entries.as_slice());
+        entries.iter().filter_map(|e| match e {
+            StyleEntry::Style(st) => Some(st.as_ref()),
+            _ => None,
+        })
     }
 }
 
@@ -1178,6 +1190,7 @@ impl EventsSection {
     }
 
     /// Iterates over parsed `AssEvent` items.
+    #[inline]
     pub fn events(&self) -> impl Iterator<Item = &AssEvent> {
         self.entries.iter().filter_map(|e| match e {
             EventEntry::Event(ev) => Some(ev),
