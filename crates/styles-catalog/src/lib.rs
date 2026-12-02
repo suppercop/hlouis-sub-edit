@@ -498,6 +498,23 @@ pub fn import_styles_from_ass_file(
     import_styles(target, &styles, policy)
 }
 
+#[inline(never)]
+fn push_renamed_event(
+    cmds: &mut Vec<EditCommand>,
+    idx: usize,
+    ev: &ass_core::AssEvent,
+    new_style: Option<&str>,
+    replaced_text: Option<String>,
+) {
+    let before = ev.clone();
+    let after = ev.clone_with_edits(new_style, replaced_text);
+    cmds.push(EditCommand::ModifyEvent {
+        index: idx,
+        before: Box::new(before),
+        after: Box::new(after),
+    });
+}
+
 /// Appends [`EditCommand::ModifyEvent`] commands to `cmds` for every event in `script` whose
 /// `Style` field or `\rOldName` override tag references `old_name`, replacing it with `new_name`.
 pub fn propagate_style_rename_events(
@@ -522,13 +539,13 @@ pub fn propagate_style_rename_events(
         let style_matches = ev.style_matches_ignore_ascii_case(old_trimmed);
         let replaced_text = replace_r_tag_style(ev.text(), old_trimmed, new_name);
         if style_matches || replaced_text.is_some() {
-            let before = ev.clone();
-            let after = ev.clone_with_edits(style_matches.then_some(new_name), replaced_text);
-            cmds.push(EditCommand::ModifyEvent {
-                index: idx,
-                before: Box::new(before),
-                after: Box::new(after),
-            });
+            push_renamed_event(
+                cmds,
+                idx,
+                ev,
+                style_matches.then_some(new_name),
+                replaced_text,
+            );
         }
         idx += 1;
     }
@@ -709,6 +726,31 @@ where
     }
 }
 
+/// Fast 8-byte SWAR search for a single ASCII byte (`{` or `}`), returning its offset or `None`.
+#[inline]
+fn find_byte_swar(bytes: &[u8], needle: u8, mask: u64) -> Option<usize> {
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    let mut offset = 0usize;
+    for chunk in chunks {
+        let w = u64::from_ne_bytes(*chunk) ^ mask;
+        let hit = w.wrapping_sub(0x0101_0101_0101_0101) & !w & 0x8080_8080_8080_8080;
+        if hit != 0 {
+            #[cfg(target_endian = "little")]
+            let lane = (hit.trailing_zeros() >> 3) as usize;
+            #[cfg(target_endian = "big")]
+            let lane = (hit.leading_zeros() >> 3) as usize;
+            return Some(offset + lane);
+        }
+        offset += 8;
+    }
+    for (i, &b) in remainder.iter().enumerate() {
+        if b == needle {
+            return Some(offset + i);
+        }
+    }
+    None
+}
+
 /// Returns `true` if `bytes[after_r..block_end]` starts a `VSFilterMod` `\rnd` / `\rndx` / `\rndy`
 /// / `\rndz` / `\rnds` override tag rather than a `\r<style>` reset tag.
 #[inline]
@@ -728,7 +770,8 @@ fn is_rnd_tag(bytes: &[u8], after_r: usize, block_end: usize, in_t: bool) -> boo
     }
 }
 
-/// Visits every non-empty `\r<style>` name span `(name_start, name_end)` inside `{...}` blocks.
+/// Visits every non-empty `\r<style>` name span `(name_start, name_end)` inside `{...}` blocks
+/// starting from `first_open` (which must point to a `{` byte).
 ///
 /// Tracks `\t(...)` parenthesis nesting depth (including nested `(` from tags like `\clip(...)`
 /// and balanced parentheses inside style names like `{\t(\rDefault (1))}`) so the closing `)` of
@@ -736,24 +779,21 @@ fn is_rnd_tag(bytes: &[u8], after_r: usize, block_end: usize, in_t: bool) -> boo
 /// (e.g. `{\rDefault (1)}`). Skips `\rnd` / `\rnd[xyzs]` override tags so `\rnd5` is never
 /// misread as `\r` with style `"nd5"`. Returning `false` from `visit` stops scanning early.
 #[inline]
-fn visit_r_tag_spans<F>(text: &str, mut visit: F)
+fn visit_r_tag_spans_from<F>(text: &str, first_open: usize, mut visit: F)
 where
     F: FnMut(usize, usize) -> bool,
 {
     let bytes = text.as_bytes();
-    // Ultra-fast SIMD-friendly rejection when no override block exists.
-    if !bytes.contains(&b'{') {
-        return;
-    }
     let len = bytes.len();
-    let mut pos = 0usize;
+    let mut pos = first_open;
 
     while pos < len {
-        let Some(rel_open) = bytes[pos..].iter().position(|&b| b == b'{') else {
+        let Some(rel_open) = find_byte_swar(&bytes[pos..], b'{', 0x7B7B_7B7B_7B7B_7B7B) else {
             return;
         };
         let block_start = pos + rel_open + 1;
-        let Some(rel_close) = bytes[block_start..].iter().position(|&b| b == b'}') else {
+        let Some(rel_close) = find_byte_swar(&bytes[block_start..], b'}', 0x7D7D_7D7D_7D7D_7D7D)
+        else {
             return;
         };
         let block_end = block_start + rel_close;
@@ -822,14 +862,36 @@ where
     }
 }
 
+#[inline]
+fn visit_r_tag_spans<F>(text: &str, visit: F)
+where
+    F: FnMut(usize, usize) -> bool,
+{
+    let Some(first_open) = find_byte_swar(text.as_bytes(), b'{', 0x7B7B_7B7B_7B7B_7B7B) else {
+        return;
+    };
+    visit_r_tag_spans_from(text, first_open, visit);
+}
+
 /// Zero-allocation fast path: returns `None` when `text` contains no `\r<old_name>` inside `{...}`.
 /// Only allocates a new `String` when at least one `\r<old_name>` is actually replaced.
 #[inline]
 fn replace_r_tag_style(text: &str, old_trimmed: &str, new_name: &str) -> Option<String> {
+    let first_open = find_byte_swar(text.as_bytes(), b'{', 0x7B7B_7B7B_7B7B_7B7B)?;
+    replace_r_tag_style_slow(text, first_open, old_trimmed, new_name)
+}
+
+#[inline(never)]
+fn replace_r_tag_style_slow(
+    text: &str,
+    first_open: usize,
+    old_trimmed: &str,
+    new_name: &str,
+) -> Option<String> {
     let mut out: Option<String> = None;
     let mut last_copied = 0usize;
 
-    visit_r_tag_spans(text, |name_start, name_end| {
+    visit_r_tag_spans_from(text, first_open, |name_start, name_end| {
         if strip_star(&text[name_start..name_end]).eq_ignore_ascii_case(old_trimmed) {
             let extra = new_name.len().saturating_sub(old_trimmed.len());
             let buf = out.get_or_insert_with(|| String::with_capacity(text.len() + extra));
@@ -1020,6 +1082,46 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Ghost,,0,0,0,,{\\rGhost}a{\\rghost}b
             vec![(0, "Ghost".to_owned())]
         );
         assert!(rename_style(&script, "Default", "***", true).is_err());
+    }
+
+    #[test]
+    fn find_byte_swar_matches_linear_position() {
+        let samples = [
+            "",
+            "{",
+            "}",
+            "abcdefg",
+            "abcdefgh",
+            "Tiếng Việt không có ngoặc nhọn ở đây",
+            "Tiếng Việt {\\rSign} kết thúc",
+            "01234567{89abcdef}",
+            "0123456789abcdef{",
+        ];
+        for s in samples {
+            let b = s.as_bytes();
+            assert_eq!(
+                find_byte_swar(b, b'{', 0x7B7B_7B7B_7B7B_7B7B),
+                b.iter().position(|&c| c == b'{'),
+                "mismatch for '{{' in {s:?}"
+            );
+            assert_eq!(
+                find_byte_swar(b, b'}', 0x7D7D_7D7D_7D7D_7D7D),
+                b.iter().position(|&c| c == b'}'),
+                "mismatch for '}}' in {s:?}"
+            );
+        }
+        for len in 0..=24 {
+            for hit in 0..=len {
+                let mut buf = vec![b'a'; len];
+                if hit < len {
+                    buf[hit] = b'{';
+                }
+                assert_eq!(
+                    find_byte_swar(&buf, b'{', 0x7B7B_7B7B_7B7B_7B7B),
+                    buf.iter().position(|&c| c == b'{')
+                );
+            }
+        }
     }
 
     #[test]

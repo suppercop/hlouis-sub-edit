@@ -2799,7 +2799,12 @@ fn collect_cmd_time_edits(
     )>,
 ) {
     match cmd {
-        EditCommand::ModifyEventTimes(changes) => {
+        EditCommand::ModifyEventTimes(_) | EditCommand::ModifyEventTime(_) => {
+            let changes: &[ass_core::EventTimeChange] = match cmd {
+                EditCommand::ModifyEventTimes(changes) => changes,
+                EditCommand::ModifyEventTime(change) => std::slice::from_ref(change),
+                _ => &[],
+            };
             for ch in changes {
                 let Some(ev) = sec.get_event(ch.index) else {
                     continue;

@@ -22,7 +22,7 @@ pub(crate) const CLEAN_TEXT_NO_CRLF: u8 = 1 << 0;
 pub(crate) const CLEAN_CSV_FIELDS: u8 = 1 << 1;
 
 /// Compact inline string (24 bytes, stores up to 22 UTF-8 bytes inline with zero heap allocations).
-#[derive(Clone, Eq)]
+#[derive(Eq)]
 pub(crate) enum SmallStr {
     Inline { len: u8, buf: [u8; 22] },
     Heap(Box<str>),
@@ -92,6 +92,19 @@ impl SmallStr {
         match self {
             Self::Inline { .. } => 0,
             Self::Heap(s) => s.len(),
+        }
+    }
+}
+
+impl Clone for SmallStr {
+    #[inline]
+    fn clone(&self) -> Self {
+        match self {
+            Self::Inline { len, buf } => Self::Inline {
+                len: *len,
+                buf: *buf,
+            },
+            Self::Heap(s) => Self::Heap(s.clone()),
         }
     }
 }
@@ -1437,7 +1450,7 @@ impl EventKind {
 ///
 /// All fields are mutated exclusively through setters (or `EditCommand`), which automatically
 /// invalidate the private `raw_line` cache.
-#[derive(Debug, Clone, Eq)]
+#[derive(Debug, Eq)]
 pub struct AssEvent {
     pub(crate) stable_id: u64,
     pub(crate) kind: EventKind,
@@ -1453,6 +1466,28 @@ pub struct AssEvent {
     pub(crate) effect: SmallStr,
     pub(crate) text: String,
     pub(crate) raw_line: Option<Box<str>>,
+}
+
+impl Clone for AssEvent {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            stable_id: self.stable_id,
+            kind: self.kind,
+            clean_flags: self.clean_flags,
+            layer: self.layer,
+            start: self.start,
+            end: self.end,
+            style: self.style.clone(),
+            name: self.name.clone(),
+            margin_l: self.margin_l,
+            margin_r: self.margin_r,
+            margin_v: self.margin_v,
+            effect: self.effect.clone(),
+            text: self.text.clone(),
+            raw_line: self.raw_line.clone(),
+        }
+    }
 }
 
 impl PartialEq for AssEvent {

@@ -379,6 +379,9 @@ fn collect_cmd_indices(cmd: &EditCommand, out: &mut Vec<usize>) {
         EditCommand::ModifyEventTimes(changes) => {
             out.extend(changes.iter().map(|c| c.index));
         }
+        EditCommand::ModifyEventTime(change) => {
+            out.push(change.index);
+        }
         EditCommand::Batch(items) => {
             for item in items {
                 collect_cmd_indices(item, out);
