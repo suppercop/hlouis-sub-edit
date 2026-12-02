@@ -6,6 +6,7 @@
 //! into atomics/seqlocks and the audio callback reads them wait-free at the start of its next
 //! buffer. The clock is published by the callback through a single-writer seqlock.
 
+use crate::layout::{ChannelLayout, ChannelMixer};
 use crate::source::PcmSource;
 use audio_eq::{AudioEqProcessor, BAND_COUNT, DEFAULT_MAX_CHANNELS, GraphicEq};
 use playback::{
@@ -443,6 +444,7 @@ pub(crate) struct Engine {
     source: Arc<dyn PcmSource>,
     src_ch: usize,
     dev_ch: usize,
+    mixer: ChannelMixer,
     src_rate: u32,
     dev_rate: u32,
     src_per_dev: f64,
@@ -486,10 +488,23 @@ impl Engine {
         dev_rate: u32,
         dev_channels: u16,
     ) -> Result<Self, rubato::ResamplerConstructionError> {
+        let src_layout = source.channel_layout();
+        let dev_layout = ChannelLayout::from_channel_count(dev_channels.max(1));
+        Self::new_with_layouts(source, dev_rate, dev_channels, src_layout, dev_layout)
+    }
+
+    pub(crate) fn new_with_layouts(
+        source: Arc<dyn PcmSource>,
+        dev_rate: u32,
+        dev_channels: u16,
+        src_layout: ChannelLayout,
+        dev_layout: ChannelLayout,
+    ) -> Result<Self, rubato::ResamplerConstructionError> {
         let src_rate = source.sample_rate().max(1);
         let dev_rate = dev_rate.max(1);
         let src_ch = usize::from(source.channels().max(1));
         let dev_ch = usize::from(dev_channels.max(1));
+        let mixer = ChannelMixer::new(src_layout, dev_layout);
         let resampler = if src_rate == dev_rate {
             None
         } else {
@@ -520,6 +535,7 @@ impl Engine {
             source,
             src_ch,
             dev_ch,
+            mixer,
             src_rate,
             dev_rate,
             src_per_dev: f64::from(src_rate) / f64::from(dev_rate),
@@ -998,11 +1014,11 @@ impl Engine {
             let dst = &mut out[written * self.dev_ch..(written + n) * self.dev_ch];
             if eq_bypassed {
                 let mut gain = self.gain + step * written as f32;
-                mix_frames(src, self.src_ch, dst, self.dev_ch, &mut gain, step);
+                self.mixer.mix_frames(src, dst, &mut gain, step);
             } else {
                 // Map channels at unity gain first so EQ runs before user volume scaling.
                 let mut unity = 1.0f32;
-                mix_frames(src, self.src_ch, dst, self.dev_ch, &mut unity, 0.0);
+                self.mixer.mix_frames(src, dst, &mut unity, 0.0);
             }
             written += n;
             self.emitted += n as u64;
@@ -1036,7 +1052,7 @@ impl Engine {
             && !self.stretch_active
             && self.crossfade_len == 0
             && self.fifo_len == 0
-            && self.src_ch == self.dev_ch
+            && self.mixer.is_identity()
             && eq_bypassed
         {
             self.render_passthrough_fast(out, frames, step, unity_gain)
@@ -1136,63 +1152,6 @@ fn apply_gain_in_place(buf: &mut [f32], ch: usize, start_gain: f32, step: f32) {
             *s *= g;
         }
         g += step;
-    }
-}
-
-/// Maps `src_ch` interleaved frames onto `dst_ch` with a gain ramp.
-///
-/// Equal counts copy; mono fans out to every channel; more source than device channels
-/// downmixes by averaging source channels that fold onto the same device channel.
-#[inline]
-fn mix_frames(
-    src: &[f32],
-    src_ch: usize,
-    dst: &mut [f32],
-    dst_ch: usize,
-    gain: &mut f32,
-    step: f32,
-) {
-    if src_ch == dst_ch {
-        if step == 0.0 {
-            let g = *gain;
-            if g.to_bits() == 1.0f32.to_bits() {
-                dst.copy_from_slice(src);
-            } else {
-                for (o, &i) in dst.iter_mut().zip(src) {
-                    *o = i * g;
-                }
-            }
-            return;
-        }
-        for (s, d) in src.chunks_exact(src_ch).zip(dst.chunks_exact_mut(dst_ch)) {
-            let g = *gain;
-            for (o, &i) in d.iter_mut().zip(s) {
-                *o = i * g;
-            }
-            *gain += step;
-        }
-        return;
-    }
-    for (s, d) in src.chunks_exact(src_ch).zip(dst.chunks_exact_mut(dst_ch)) {
-        let g = *gain;
-        if src_ch == 1 {
-            d.fill(s[0] * g);
-        } else if src_ch > dst_ch {
-            d.fill(0.0);
-            for (i, v) in s.iter().enumerate() {
-                d[i % dst_ch] += v;
-            }
-            let folds = src_ch.div_ceil(dst_ch) as f32;
-            let scale = g / folds;
-            for o in d.iter_mut() {
-                *o *= scale;
-            }
-        } else {
-            for (i, o) in d.iter_mut().enumerate() {
-                *o = if i < src_ch { s[i] * g } else { 0.0 };
-            }
-        }
-        *gain += step;
     }
 }
 
@@ -1366,12 +1325,18 @@ mod tests {
 
     #[test]
     fn downmix_and_upmix() {
+        let c = std::f32::consts::FRAC_1_SQRT_2;
         let mut g = 1.0;
         let mut out = [0.0f32; 2];
-        mix_frames(&[0.2, 0.4, 0.6, 0.8], 4, &mut out, 2, &mut g, 0.0);
-        assert!((out[0] - 0.4).abs() < 1e-6 && (out[1] - 0.6).abs() < 1e-6);
+        let quad_to_stereo = ChannelMixer::new(ChannelLayout::Quad, ChannelLayout::Stereo);
+        quad_to_stereo.mix_frames(&[0.2, 0.4, 0.6, 0.8], &mut out, &mut g, 0.0);
+        let exp_l = (0.2 + c * 0.6) / (1.0 + c);
+        let exp_r = (0.4 + c * 0.8) / (1.0 + c);
+        assert!((out[0] - exp_l).abs() < 1e-6 && (out[1] - exp_r).abs() < 1e-6);
+
         let mut out6 = [9.0f32; 6];
-        mix_frames(&[0.1, 0.2], 2, &mut out6, 6, &mut g, 0.0);
+        let stereo_to_51 = ChannelMixer::new(ChannelLayout::Stereo, ChannelLayout::Layout5Point1);
+        stereo_to_51.mix_frames(&[0.1, 0.2], &mut out6, &mut g, 0.0);
         assert_eq!(out6, [0.1, 0.2, 0.0, 0.0, 0.0, 0.0]);
     }
 

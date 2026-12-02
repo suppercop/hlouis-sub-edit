@@ -491,6 +491,14 @@ fn tokenize_slice_with_state(
     in_drawing
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TagSpecial {
+    None,
+    DrawingP,
+    Clip,
+    Transform,
+}
+
 #[allow(clippy::too_many_lines)]
 fn tokenize_override_body(
     body: &[u8],
@@ -503,61 +511,70 @@ fn tokenize_override_body(
     let mut pos = 0usize;
 
     while pos < len {
-        if body[pos] == b'{' {
-            out.push(TokenSpan {
-                start: base + pos,
-                end: base + pos + 1,
-                kind: TokenKind::Error,
-                drawing_after: *in_drawing,
-            });
-            pos += 1;
-            continue;
-        }
-
         if body[pos] != b'\\' {
-            // Comment text before next `\` or `{`.
-            let start = pos;
-            if let Some(rel) = find_byte2(&body[pos..], b'\\', b'{') {
-                pos += rel;
+            if body[pos] == b'{' {
+                out.push(TokenSpan {
+                    start: base + pos,
+                    end: base + pos + 1,
+                    kind: TokenKind::Error,
+                    drawing_after: *in_drawing,
+                });
+                pos += 1;
             } else {
-                pos = len;
+                // Comment text before next `\` or `{`.
+                let start = pos;
+                if let Some(rel) = find_byte2(&body[pos..], b'\\', b'{') {
+                    pos += rel;
+                } else {
+                    pos = len;
+                }
+                out.push(TokenSpan {
+                    start: base + start,
+                    end: base + pos,
+                    kind: TokenKind::Comment,
+                    drawing_after: *in_drawing,
+                });
             }
-            out.push(TokenSpan {
-                start: base + start,
-                end: base + pos,
-                kind: TokenKind::Comment,
-                drawing_after: *in_drawing,
-            });
             continue;
         }
 
         // Starts with `\`: find end of this tag (next `\` or `{`, respecting balanced `(...)`).
-        // Most ASS tags are 3..12 bytes, so a direct byte loop avoids SWAR splat setup per tag.
         let tag_start = pos;
         let mut scan = pos + 1;
         let mut paren_depth = 0usize;
         while scan < len {
-            let c = body[scan];
             if paren_depth == 0 {
-                if c == b'\\' || c == b'{' {
+                let Some(rel) = find_byte3(&body[scan..], b'\\', b'{', b'(') else {
+                    scan = len;
+                    break;
+                };
+                scan += rel;
+                if body[scan] == b'(' {
+                    paren_depth = 1;
+                    scan += 1;
+                } else {
                     break;
                 }
-                if c == b'(' {
-                    paren_depth = 1;
+            } else {
+                let Some(rel) = find_byte2(&body[scan..], b'(', b')') else {
+                    scan = len;
+                    break;
+                };
+                scan += rel;
+                if body[scan] == b'(' {
+                    paren_depth += 1;
+                } else {
+                    paren_depth -= 1;
                 }
-            } else if c == b'(' {
-                paren_depth += 1;
-            } else if c == b')' {
-                paren_depth -= 1;
+                scan += 1;
             }
-            scan += 1;
         }
         let tag_end = scan;
         let raw_tag = &body[tag_start + 1..tag_end];
 
-        if let Some((name_len, kind, is_p_tag, is_clip_tag)) = match_ass_tag(raw_tag) {
+        if let Some((name_len, kind, special)) = match_ass_tag(raw_tag) {
             let name_end = tag_start + 1 + name_len;
-            if is_p_tag && allow_drawing_toggle {
+            if special == TagSpecial::DrawingP && allow_drawing_toggle {
                 // Parse drawing level digits (skipping optional leading whitespace per libass).
                 let mut val = 0u32;
                 let mut k = name_end;
@@ -582,30 +599,76 @@ fn tokenize_override_body(
             });
 
             if name_end < tag_end {
-                let arg_slice = &body[name_end..tag_end];
-                let is_t_tag = name_len == 1 && raw_tag[0] == b't';
-                if is_t_tag && arg_slice.starts_with(b"(") && arg_slice.ends_with(b")") {
-                    // Recursively tokenize tags inside `\t([t1,t2,[accel,]]\tag1\tag2...)`.
-                    let inner = &arg_slice[1..arg_slice.len() - 1];
-                    let inner_base = base + name_end + 1;
-                    if let Some(first_bs) = find_byte(inner, b'\\') {
-                        // Emit `(` + timing/accel prefix up to first `\` as TagValue.
+                if special == TagSpecial::None || special == TagSpecial::DrawingP {
+                    out.push(TokenSpan {
+                        start: base + name_end,
+                        end: base + tag_end,
+                        kind: TokenKind::TagValue,
+                        drawing_after: *in_drawing,
+                    });
+                } else {
+                    let arg_slice = &body[name_end..tag_end];
+                    if special == TagSpecial::Transform
+                        && arg_slice.starts_with(b"(")
+                        && arg_slice.ends_with(b")")
+                    {
+                        // Recursively tokenize tags inside `\t([t1,t2,[accel,]]\tag1\tag2...)`.
+                        let inner = &arg_slice[1..arg_slice.len() - 1];
+                        let inner_base = base + name_end + 1;
+                        if let Some(first_bs) = find_byte(inner, b'\\') {
+                            // Emit `(` + timing/accel prefix up to first `\` as TagValue.
+                            out.push(TokenSpan {
+                                start: base + name_end,
+                                end: inner_base + first_bs,
+                                kind: TokenKind::TagValue,
+                                drawing_after: *in_drawing,
+                            });
+                            // `\p` inside `\t(...)` does not toggle top-level drawing mode.
+                            let mut local_drawing = *in_drawing;
+                            tokenize_override_body(
+                                &inner[first_bs..],
+                                inner_base + first_bs,
+                                &mut local_drawing,
+                                false,
+                                out,
+                            );
+                            // Closing `)` as TagValue.
+                            out.push(TokenSpan {
+                                start: base + tag_end - 1,
+                                end: base + tag_end,
+                                kind: TokenKind::TagValue,
+                                drawing_after: *in_drawing,
+                            });
+                        } else {
+                            out.push(TokenSpan {
+                                start: base + name_end,
+                                end: base + tag_end,
+                                kind: TokenKind::TagValue,
+                                drawing_after: *in_drawing,
+                            });
+                        }
+                    } else if special == TagSpecial::Clip
+                        && arg_slice.starts_with(b"(")
+                        && arg_slice.ends_with(b")")
+                        && is_vector_clip_arg(arg_slice)
+                    {
+                        // Emit `(` (plus optional `scale,`) as TagValue, drawing payload as DrawingCommand, `)` as TagValue.
+                        let inner = &arg_slice[1..arg_slice.len() - 1];
+                        let draw_rel = find_byte(inner, b',').map_or(0, |c| c + 1);
                         out.push(TokenSpan {
                             start: base + name_end,
-                            end: inner_base + first_bs,
+                            end: base + name_end + 1 + draw_rel,
                             kind: TokenKind::TagValue,
                             drawing_after: *in_drawing,
                         });
-                        // `\p` inside `\t(...)` does not toggle top-level drawing mode.
-                        let mut local_drawing = *in_drawing;
-                        tokenize_override_body(
-                            &inner[first_bs..],
-                            inner_base + first_bs,
-                            &mut local_drawing,
-                            false,
-                            out,
-                        );
-                        // Closing `)` as TagValue.
+                        if 1 + draw_rel < arg_slice.len() - 1 {
+                            out.push(TokenSpan {
+                                start: base + name_end + 1 + draw_rel,
+                                end: base + tag_end - 1,
+                                kind: TokenKind::DrawingCommand,
+                                drawing_after: *in_drawing,
+                            });
+                        }
                         out.push(TokenSpan {
                             start: base + tag_end - 1,
                             end: base + tag_end,
@@ -620,41 +683,6 @@ fn tokenize_override_body(
                             drawing_after: *in_drawing,
                         });
                     }
-                } else if is_clip_tag
-                    && is_vector_clip_arg(arg_slice)
-                    && arg_slice.starts_with(b"(")
-                    && arg_slice.ends_with(b")")
-                {
-                    // Emit `(` (plus optional `scale,`) as TagValue, drawing payload as DrawingCommand, `)` as TagValue.
-                    let inner = &arg_slice[1..arg_slice.len() - 1];
-                    let draw_rel = find_byte(inner, b',').map_or(0, |c| c + 1);
-                    out.push(TokenSpan {
-                        start: base + name_end,
-                        end: base + name_end + 1 + draw_rel,
-                        kind: TokenKind::TagValue,
-                        drawing_after: *in_drawing,
-                    });
-                    if 1 + draw_rel < arg_slice.len() - 1 {
-                        out.push(TokenSpan {
-                            start: base + name_end + 1 + draw_rel,
-                            end: base + tag_end - 1,
-                            kind: TokenKind::DrawingCommand,
-                            drawing_after: *in_drawing,
-                        });
-                    }
-                    out.push(TokenSpan {
-                        start: base + tag_end - 1,
-                        end: base + tag_end,
-                        kind: TokenKind::TagValue,
-                        drawing_after: *in_drawing,
-                    });
-                } else {
-                    out.push(TokenSpan {
-                        start: base + name_end,
-                        end: base + tag_end,
-                        kind: TokenKind::TagValue,
-                        drawing_after: *in_drawing,
-                    });
                 }
             }
         } else {
@@ -677,39 +705,39 @@ const fn boundary_ok(raw: &[u8], tag_len: usize) -> bool {
 
 /// Matches a known ASS tag prefix (longest match first, matching libass / Aegisub) using O(1)
 /// first-byte dispatch.
-/// Returns `(name_len_without_backslash, TokenKind, is_drawing_p_tag, is_clip_tag)`.
+/// Returns `(name_len_without_backslash, TokenKind, TagSpecial)`.
 #[inline]
 #[allow(clippy::too_many_lines)]
-fn match_ass_tag(raw: &[u8]) -> Option<(usize, TokenKind, bool, bool)> {
+fn match_ass_tag(raw: &[u8]) -> Option<(usize, TokenKind, TagSpecial)> {
     let &first = raw.first()?;
     match first {
         b'a' => {
             if raw.starts_with(b"alpha") && boundary_ok(raw, 5) {
-                Some((5, TokenKind::TagName, false, false))
+                Some((5, TokenKind::TagName, TagSpecial::None))
             } else if raw.starts_with(b"an") && boundary_ok(raw, 2) {
-                Some((2, TokenKind::TagName, false, false))
+                Some((2, TokenKind::TagName, TagSpecial::None))
             } else if boundary_ok(raw, 1) {
-                Some((1, TokenKind::TagName, false, false))
+                Some((1, TokenKind::TagName, TagSpecial::None))
             } else {
                 None
             }
         }
         b'b' => {
             if (raw.starts_with(b"blur") || raw.starts_with(b"bord")) && boundary_ok(raw, 4) {
-                Some((4, TokenKind::TagName, false, false))
+                Some((4, TokenKind::TagName, TagSpecial::None))
             } else if raw.starts_with(b"be") && boundary_ok(raw, 2) {
-                Some((2, TokenKind::TagName, false, false))
+                Some((2, TokenKind::TagName, TagSpecial::None))
             } else if boundary_ok(raw, 1) {
-                Some((1, TokenKind::TagName, false, false))
+                Some((1, TokenKind::TagName, TagSpecial::None))
             } else {
                 None
             }
         }
         b'c' => {
             if raw.starts_with(b"clip") && boundary_ok(raw, 4) {
-                Some((4, TokenKind::TagName, false, true))
+                Some((4, TokenKind::TagName, TagSpecial::Clip))
             } else if boundary_ok(raw, 1) {
-                Some((1, TokenKind::TagName, false, false))
+                Some((1, TokenKind::TagName, TagSpecial::None))
             } else {
                 None
             }
@@ -717,26 +745,26 @@ fn match_ass_tag(raw: &[u8]) -> Option<(usize, TokenKind, bool, bool)> {
         b'f' => match raw.get(1).copied()? {
             b'a' => {
                 if raw.starts_with(b"fade") && boundary_ok(raw, 4) {
-                    Some((4, TokenKind::TagName, false, false))
+                    Some((4, TokenKind::TagName, TagSpecial::None))
                 } else if (raw.starts_with(b"fad")
                     || raw.starts_with(b"fax")
                     || raw.starts_with(b"fay"))
                     && boundary_ok(raw, 3)
                 {
-                    Some((3, TokenKind::TagName, false, false))
+                    Some((3, TokenKind::TagName, TagSpecial::None))
                 } else {
                     None
                 }
             }
             b's' => {
                 if (raw.starts_with(b"fscx") || raw.starts_with(b"fscy")) && boundary_ok(raw, 4) {
-                    Some((4, TokenKind::TagName, false, false))
+                    Some((4, TokenKind::TagName, TagSpecial::None))
                 } else if (raw.starts_with(b"fsp") || raw.starts_with(b"fsc"))
                     && boundary_ok(raw, 3)
                 {
-                    Some((3, TokenKind::TagName, false, false))
+                    Some((3, TokenKind::TagName, TagSpecial::None))
                 } else if boundary_ok(raw, 2) {
-                    Some((2, TokenKind::TagName, false, false))
+                    Some((2, TokenKind::TagName, TagSpecial::None))
                 } else {
                     None
                 }
@@ -745,22 +773,22 @@ fn match_ass_tag(raw: &[u8]) -> Option<(usize, TokenKind, bool, bool)> {
                 if (raw.starts_with(b"frx") || raw.starts_with(b"fry") || raw.starts_with(b"frz"))
                     && boundary_ok(raw, 3)
                 {
-                    Some((3, TokenKind::TagName, false, false))
+                    Some((3, TokenKind::TagName, TagSpecial::None))
                 } else if boundary_ok(raw, 2) {
-                    Some((2, TokenKind::TagName, false, false))
+                    Some((2, TokenKind::TagName, TagSpecial::None))
                 } else {
                     None
                 }
             }
-            b'e' => boundary_ok(raw, 2).then_some((2, TokenKind::TagName, false, false)),
-            b'n' => Some((2, TokenKind::TagName, false, false)), // `\fn` takes arbitrary text
+            b'e' => boundary_ok(raw, 2).then_some((2, TokenKind::TagName, TagSpecial::None)),
+            b'n' => Some((2, TokenKind::TagName, TagSpecial::None)), // `\fn` takes arbitrary text
             _ => None,
         },
         b'i' => {
             if raw.starts_with(b"iclip") && boundary_ok(raw, 5) {
-                Some((5, TokenKind::TagName, false, true))
+                Some((5, TokenKind::TagName, TagSpecial::Clip))
             } else if boundary_ok(raw, 1) {
-                Some((1, TokenKind::TagName, false, false))
+                Some((1, TokenKind::TagName, TagSpecial::None))
             } else {
                 None
             }
@@ -769,57 +797,55 @@ fn match_ass_tag(raw: &[u8]) -> Option<(usize, TokenKind, bool, bool)> {
             if (raw.starts_with(b"kf") || raw.starts_with(b"ko") || raw.starts_with(b"kt"))
                 && boundary_ok(raw, 2)
             {
-                Some((2, TokenKind::KaraokeTag, false, false))
+                Some((2, TokenKind::KaraokeTag, TagSpecial::None))
             } else if boundary_ok(raw, 1) {
-                Some((1, TokenKind::KaraokeTag, false, false))
+                Some((1, TokenKind::KaraokeTag, TagSpecial::None))
             } else {
                 None
             }
         }
-        b'K' => boundary_ok(raw, 1).then_some((1, TokenKind::KaraokeTag, false, false)),
+        b'K' => boundary_ok(raw, 1).then_some((1, TokenKind::KaraokeTag, TagSpecial::None)),
         b'm' => (raw.starts_with(b"move") && boundary_ok(raw, 4)).then_some((
             4,
             TokenKind::TagName,
-            false,
-            false,
+            TagSpecial::None,
         )),
         b'o' => (raw.starts_with(b"org") && boundary_ok(raw, 3)).then_some((
             3,
             TokenKind::TagName,
-            false,
-            false,
+            TagSpecial::None,
         )),
         b'p' => {
             if (raw.starts_with(b"pos") || raw.starts_with(b"pbo")) && boundary_ok(raw, 3) {
-                Some((3, TokenKind::TagName, false, false))
+                Some((3, TokenKind::TagName, TagSpecial::None))
             } else if boundary_ok(raw, 1) {
-                Some((1, TokenKind::TagName, true, false))
+                Some((1, TokenKind::TagName, TagSpecial::DrawingP))
             } else {
                 None
             }
         }
-        b'q' | b't' | b'u' => boundary_ok(raw, 1).then_some((1, TokenKind::TagName, false, false)),
-        b'r' => Some((1, TokenKind::TagName, false, false)), // `\r` takes arbitrary style name
+        b't' => boundary_ok(raw, 1).then_some((1, TokenKind::TagName, TagSpecial::Transform)),
+        b'q' | b'u' => boundary_ok(raw, 1).then_some((1, TokenKind::TagName, TagSpecial::None)),
+        b'r' => Some((1, TokenKind::TagName, TagSpecial::None)), // `\r` takes arbitrary style name
         b's' => {
             if raw.starts_with(b"shad") && boundary_ok(raw, 4) {
-                Some((4, TokenKind::TagName, false, false))
+                Some((4, TokenKind::TagName, TagSpecial::None))
             } else if boundary_ok(raw, 1) {
-                Some((1, TokenKind::TagName, false, false))
+                Some((1, TokenKind::TagName, TagSpecial::None))
             } else {
                 None
             }
         }
         b'x' => ((raw.starts_with(b"xbord") || raw.starts_with(b"xshad")) && boundary_ok(raw, 5))
-            .then_some((5, TokenKind::TagName, false, false)),
+            .then_some((5, TokenKind::TagName, TagSpecial::None)),
         b'y' => ((raw.starts_with(b"ybord") || raw.starts_with(b"yshad")) && boundary_ok(raw, 5))
-            .then_some((5, TokenKind::TagName, false, false)),
+            .then_some((5, TokenKind::TagName, TagSpecial::None)),
         b'1'..=b'4' => {
             let second = raw.get(1).copied()?;
             ((second == b'a' || second == b'c') && boundary_ok(raw, 2)).then_some((
                 2,
                 TokenKind::TagName,
-                false,
-                false,
+                TagSpecial::None,
             ))
         }
         _ => None,

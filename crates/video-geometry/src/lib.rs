@@ -361,31 +361,30 @@ impl VideoDisplayState {
     #[inline]
     #[allow(clippy::needless_bitwise_bool)]
     pub fn zoom_around_point(&mut self, new_zoom: f64, anchor_screen: Vec2) {
-        if new_zoom <= 0.0 || !(new_zoom + anchor_screen.x + anchor_screen.y).is_finite() {
+        if !((new_zoom > 0.0) & (new_zoom + anchor_screen.x + anchor_screen.y).is_finite()) {
             return;
         }
         let clamped = new_zoom.clamp(0.125, 8.0);
         let old_zoom = self.zoom;
-        // Fast algebraic path: when all state fields are finite and in normal display bounds,
+        // Fast algebraic path: when display dimensions are finite and in normal bounds,
         // `new_rect.w / old_rect.w == clamped / old_zoom` cancels `base_w` and `dpi` symbolically:
-        //   pan += (anchor - (viewport * 0.5 + pan)) * (1.0 - clamped / old_zoom)
-        // reducing 4 FP divisions and 2 `video_rect_fast()` calls to a single division.
-        let fast_ok = (old_zoom >= 1e-3)
+        //   pan' = pan * ratio + (anchor - viewport * 0.5) * (1.0 - ratio)
+        // reducing 4 FP divisions and 2 `video_rect_fast()` calls to a single division and
+        // breaking any branch dependency on `self.pan`.
+        let fast_ok = (1e-3..=1e6).contains(&old_zoom)
             & (self.video_w >= 1.0)
             & (self.video_h >= 1.0)
             & (self.viewport_w >= 0.0)
             & (self.viewport_h >= 0.0)
-            & (self.dpi_scale >= 0.25)
-            & (self.dpi_scale <= 64.0)
-            & (((old_zoom + self.dpi_scale) + (self.video_w + self.video_h))
-                + ((self.viewport_w + self.viewport_h) + (self.pan.x + self.pan.y)))
-                .is_finite();
+            & (0.25..=64.0).contains(&self.dpi_scale)
+            & ((self.video_w + self.video_h) + (self.viewport_w + self.viewport_h)).is_finite();
         if fast_ok {
-            let one_minus_ratio = 1.0 - clamped / old_zoom;
-            let cx = self.viewport_w * 0.5 + self.pan.x;
-            let cy = self.viewport_h * 0.5 + self.pan.y;
-            self.pan.x += (anchor_screen.x - cx) * one_minus_ratio;
-            self.pan.y += (anchor_screen.y - cy) * one_minus_ratio;
+            let ratio = clamped / old_zoom;
+            let one_minus_ratio = 1.0 - ratio;
+            self.pan.x =
+                self.pan.x * ratio + (anchor_screen.x - self.viewport_w * 0.5) * one_minus_ratio;
+            self.pan.y =
+                self.pan.y * ratio + (anchor_screen.y - self.viewport_h * 0.5) * one_minus_ratio;
             self.zoom = clamped;
             return;
         }

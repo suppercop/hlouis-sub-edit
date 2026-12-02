@@ -15,10 +15,8 @@ const NUM_MIP_LEVELS: usize = 5;
 const MIP_RATIO: usize = 4;
 
 /// Minimum full L0 buckets in a single `push_interleaved_i16` call before using `rayon`.
-/// Kept high enough (~21.8 s @ 48 kHz) that 10 s first-screen builds run serially with zero
-/// thread-pool wake-up latency while full 24-minute episodes still parallelize across cores.
 #[cfg(feature = "rayon")]
-const PARALLEL_BUCKET_THRESHOLD: usize = 4096;
+const PARALLEL_BUCKET_THRESHOLD: usize = 1024;
 
 /// Number of L0 buckets per rayon work item to amortize task scheduling.
 #[cfg(feature = "rayon")]
@@ -27,6 +25,108 @@ const PARALLEL_CHUNK_BUCKETS: usize = 256;
 /// Number of audio frames in one random-access pyramid block (`65,536` frames = `256` L0 buckets,
 /// `64` L1, `16` L2, `4` L3, `1` L4), matching `audio_cache::DEFAULT_BLOCK_FRAMES`.
 pub const PYRAMID_BLOCK_FRAMES: usize = BASE_BUCKET_FRAMES * 256;
+
+/// Standard SMPTE / `FFmpeg` multichannel audio layouts for ITU-R BS.775 mono downmixing
+/// (matching Aegisub 3.5.1 `DownmixingAudioProvider` / `libswresample` defaults).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelLayout {
+    /// 1.0: `FC`
+    Mono,
+    /// 2.0: `FL, FR`
+    Stereo,
+    /// 2.1: `FL, FR, LFE`
+    Surround21,
+    /// 3.0: `FL, FR, FC`
+    Surround30,
+    /// 4.0: `FL, FR, BL, BR`
+    Quad,
+    /// 5.0: `FL, FR, FC, BL, BR`
+    Surround50,
+    /// 5.1: `FL, FR, FC, LFE, BL/SL, BR/SR`
+    Surround51,
+    /// 7.1: `FL, FR, FC, LFE, BL, BR, SL, SR`
+    Surround71,
+    /// Arbitrary channel count (uses equal channel weighting).
+    Generic(u16),
+}
+
+impl ChannelLayout {
+    /// Selects the standard SMPTE / `FFmpeg` channel layout for a given channel count.
+    ///
+    /// # Errors
+    /// Returns [`AudioPeaksError::InvalidChannels`] when `channels == 0`.
+    pub const fn default_for_channels(channels: u16) -> Result<Self, AudioPeaksError> {
+        match channels {
+            0 => Err(AudioPeaksError::InvalidChannels(0)),
+            1 => Ok(Self::Mono),
+            2 => Ok(Self::Stereo),
+            3 => Ok(Self::Surround30),
+            4 => Ok(Self::Quad),
+            5 => Ok(Self::Surround50),
+            6 => Ok(Self::Surround51),
+            8 => Ok(Self::Surround71),
+            n => Ok(Self::Generic(n)),
+        }
+    }
+
+    /// Number of channels in this layout.
+    #[inline]
+    #[must_use]
+    pub const fn channels(self) -> u16 {
+        match self {
+            Self::Mono => 1,
+            Self::Stereo => 2,
+            Self::Surround21 | Self::Surround30 => 3,
+            Self::Quad => 4,
+            Self::Surround50 => 5,
+            Self::Surround51 => 6,
+            Self::Surround71 => 8,
+            Self::Generic(n) => n,
+        }
+    }
+
+    /// Fixed-point Q15 (`sum == 32768`) ITU-R BS.775 / `FFmpeg` `swr` mono downmix weights.
+    ///
+    /// Center dialogue is weighted by `sqrt(2)` relative to L/R, surrounds by `1/sqrt(2)`,
+    /// and LFE is excluded (`0`) per `FFmpeg` `swr` default so subwoofer rumble does not mask
+    /// speech transients. Returns `None` for [`Self::Generic`].
+    #[inline]
+    #[must_use]
+    pub const fn itu_mono_weights_q15(self) -> Option<&'static [i32]> {
+        const W_MONO: [i32; 1] = [32_768];
+        const W_STEREO: [i32; 2] = [16_384, 16_384];
+        const W_21: [i32; 3] = [16_384, 16_384, 0];
+        const W_30: [i32; 3] = [9_598, 9_598, 13_572];
+        const W_QUAD: [i32; 4] = [9_598, 9_598, 6_786, 6_786];
+        const W_50: [i32; 5] = [6_786, 6_786, 9_598, 4_799, 4_799];
+        const W_51: [i32; 6] = [6_786, 6_786, 9_598, 0, 4_799, 4_799];
+        const W_71: [i32; 8] = [5_249, 5_249, 7_424, 0, 3_712, 3_712, 3_711, 3_711];
+
+        match self {
+            Self::Mono => Some(&W_MONO),
+            Self::Stereo => Some(&W_STEREO),
+            Self::Surround21 => Some(&W_21),
+            Self::Surround30 => Some(&W_30),
+            Self::Quad => Some(&W_QUAD),
+            Self::Surround50 => Some(&W_50),
+            Self::Surround51 => Some(&W_51),
+            Self::Surround71 => Some(&W_71),
+            Self::Generic(_) => None,
+        }
+    }
+}
+
+/// Strategy used by [`WaveformPyramid`] to collapse multichannel frames to a mono peak stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DownmixMode {
+    /// Equal-weight integer average across all channels.
+    #[default]
+    Equal,
+    /// Layout-aware ITU-R BS.775 / `FFmpeg` `swr` mono downmix (Aegisub 3.5.1 reference).
+    ItuRBs775(ChannelLayout),
+    /// Extract a single channel (`0..channels`) without mixing other channels.
+    SingleChannel(u16),
+}
 
 /// Compact 6-byte peak summary for a contiguous span of audio frames.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -161,6 +261,7 @@ impl PeakBucket {
 pub struct WaveformPyramid {
     sample_rate: u32,
     channels: usize,
+    downmix: DownmixMode,
     total_frames: u64,
     /// Mip levels: level `k` covers `BASE_BUCKET_FRAMES * 4^k` frames per bucket.
     levels: [Vec<PeakBucket>; NUM_MIP_LEVELS],
@@ -174,20 +275,55 @@ pub struct WaveformPyramid {
 }
 
 impl WaveformPyramid {
-    /// Creates an empty incremental waveform pyramid.
+    /// Creates an empty incremental waveform pyramid using equal-weight channel averaging.
     ///
     /// # Errors
     /// Returns [`AudioPeaksError`] if `sample_rate` is outside `8_000..=192_000` or `channels == 0`.
     pub fn new(sample_rate: u32, channels: u16) -> Result<Self, AudioPeaksError> {
+        Self::with_downmix(sample_rate, channels, DownmixMode::Equal)
+    }
+
+    /// Creates an empty incremental waveform pyramid with an explicit [`DownmixMode`]
+    /// (e.g. [`DownmixMode::ItuRBs775`] for Aegisub 3.5.1 / `FFmpeg` 5.1/7.1 downmix, or
+    /// [`DownmixMode::SingleChannel`] to inspect a single channel such as Center dialogue).
+    ///
+    /// # Errors
+    /// Returns [`AudioPeaksError`] if `sample_rate` is outside `8_000..=192_000`, `channels == 0`,
+    /// a `SingleChannel` index is out of range, or a `ChannelLayout` does not match `channels`.
+    pub fn with_downmix(
+        sample_rate: u32,
+        channels: u16,
+        downmix: DownmixMode,
+    ) -> Result<Self, AudioPeaksError> {
         if !(8_000..=192_000).contains(&sample_rate) {
             return Err(AudioPeaksError::InvalidSampleRate(sample_rate));
         }
         if channels == 0 {
             return Err(AudioPeaksError::InvalidChannels(channels));
         }
+        match downmix {
+            DownmixMode::Equal => {}
+            DownmixMode::ItuRBs775(layout) => {
+                if layout.channels() != channels {
+                    return Err(AudioPeaksError::LayoutChannelMismatch {
+                        layout_channels: layout.channels(),
+                        channels,
+                    });
+                }
+            }
+            DownmixMode::SingleChannel(ch_idx) => {
+                if ch_idx >= channels {
+                    return Err(AudioPeaksError::InvalidChannelIndex {
+                        channel: ch_idx,
+                        channels,
+                    });
+                }
+            }
+        }
         Ok(Self {
             sample_rate,
             channels: usize::from(channels),
+            downmix,
             total_frames: 0,
             levels: std::array::from_fn(|_| Vec::new()),
             partial_min: i16::MAX,
@@ -230,6 +366,21 @@ impl WaveformPyramid {
         self.sample_rate
     }
 
+    /// Number of input channels configured for this pyramid.
+    #[inline]
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub const fn channels(&self) -> u16 {
+        self.channels as u16
+    }
+
+    /// Active downmix strategy.
+    #[inline]
+    #[must_use]
+    pub const fn downmix_mode(&self) -> DownmixMode {
+        self.downmix
+    }
+
     /// Total frames ingested so far.
     #[inline]
     #[must_use]
@@ -249,6 +400,7 @@ impl WaveformPyramid {
     /// Pushes interleaved `i16` PCM samples incrementally (zero heap allocation in hot loop).
     pub fn push_interleaved_i16(&mut self, samples: &[i16]) {
         let ch = self.channels;
+        let downmix = self.downmix;
         let frame_count = samples.len() / ch;
         if frame_count == 0 {
             return;
@@ -283,7 +435,9 @@ impl WaveformPyramid {
                 let samples_per_chunk = PARALLEL_CHUNK_BUCKETS * BASE_BUCKET_FRAMES * ch;
                 dst.par_chunks_mut(PARALLEL_CHUNK_BUCKETS)
                     .zip(base_slice.par_chunks(samples_per_chunk))
-                    .for_each(|(out_chunk, src_chunk)| fill_l0_buckets(out_chunk, src_chunk, ch));
+                    .for_each(|(out_chunk, src_chunk)| {
+                        fill_l0_buckets(out_chunk, src_chunk, ch, downmix);
+                    });
                 frame_idx += full_buckets * BASE_BUCKET_FRAMES;
                 if frame_idx < frame_count {
                     self.accumulate_partial_i16(&samples[frame_idx * ch..frame_count * ch]);
@@ -292,42 +446,14 @@ impl WaveformPyramid {
                 return;
             }
 
-            match ch {
-                1 => {
-                    self.levels[0].extend(
-                        base_slice
-                            .as_chunks::<BASE_BUCKET_FRAMES>()
-                            .0
-                            .iter()
-                            .map(reduce_mono_i16_256),
-                    );
-                }
-                2 => {
-                    self.levels[0].extend(
-                        base_slice
-                            .as_chunks::<{ BASE_BUCKET_FRAMES * 2 }>()
-                            .0
-                            .iter()
-                            .map(reduce_stereo_i16_256),
-                    );
-                }
-                6 => {
-                    self.levels[0].extend(
-                        base_slice
-                            .as_chunks::<{ BASE_BUCKET_FRAMES * 6 }>()
-                            .0
-                            .iter()
-                            .map(reduce_6ch_i16_256),
-                    );
-                }
-                _ => {
-                    self.levels[0].extend(
-                        base_slice
-                            .chunks_exact(BASE_BUCKET_FRAMES * ch)
-                            .map(|chunk| reduce_generic_i16(chunk, ch)),
-                    );
-                }
-            }
+            let start_len = self.levels[0].len();
+            self.levels[0].resize(start_len + full_buckets, PeakBucket::default());
+            fill_l0_buckets(
+                &mut self.levels[0][start_len..start_len + full_buckets],
+                base_slice,
+                ch,
+                downmix,
+            );
             frame_idx += full_buckets * BASE_BUCKET_FRAMES;
         }
 
@@ -347,6 +473,7 @@ impl WaveformPyramid {
     /// Zero heap allocations when pre-sized via [`Self::resize_for_frames`].
     pub fn write_block_i16(&mut self, block_index: usize, samples: &[i16]) {
         let ch = self.channels;
+        let downmix = self.downmix;
         let frame_count = (samples.len() / ch).min(PYRAMID_BLOCK_FRAMES);
         if frame_count == 0 {
             return;
@@ -374,13 +501,14 @@ impl WaveformPyramid {
             &mut self.levels[0][base_start..base_start + full_buckets],
             full_slice,
             ch,
+            downmix,
         );
 
         let rem_start = full_buckets * BASE_BUCKET_FRAMES;
         let tail_frames = frame_count - rem_start;
         if rem_start < frame_count {
             let tail = &samples[rem_start * ch..frame_count * ch];
-            self.levels[0][base_start + full_buckets] = reduce_partial_i16(tail, ch);
+            self.levels[0][base_start + full_buckets] = reduce_partial_i16(tail, ch, downmix);
         }
 
         // Fold L0 -> L1 -> L2 -> L3 -> L4 strictly within this block's exact written slice.
@@ -449,10 +577,18 @@ impl WaveformPyramid {
             // Large channel counts exceed the 1024-sample stack buffer: mix each frame directly.
             self.total_frames = self.total_frames.saturating_add(frame_count as u64);
             let inv_ch = 1.0 / (ch as f32);
+            let single_ch = match self.downmix {
+                DownmixMode::SingleChannel(c) => Some(usize::from(c)),
+                DownmixMode::Equal | DownmixMode::ItuRBs775(_) => None,
+            };
             for frame in samples[..frame_count * ch].chunks_exact(ch) {
-                let sum: f32 = frame.iter().copied().sum();
+                let mixed = if let Some(idx) = single_ch {
+                    frame[idx]
+                } else {
+                    frame.iter().copied().sum::<f32>() * inv_ch
+                };
                 #[allow(clippy::cast_possible_truncation)]
-                let sample = ((sum * inv_ch).clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+                let sample = (mixed.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
                 self.partial_min = self.partial_min.min(sample);
                 self.partial_max = self.partial_max.max(sample);
                 let s = i64::from(sample);
@@ -761,8 +897,9 @@ impl WaveformPyramid {
 
     fn accumulate_partial_i16(&mut self, slice: &[i16]) {
         let ch = self.channels;
+        let downmix = self.downmix;
         for frame in slice.chunks_exact(ch) {
-            let sample = mix_frame_i16(frame);
+            let sample = mix_frame_i16(frame, downmix);
             self.partial_min = self.partial_min.min(sample);
             self.partial_max = self.partial_max.max(sample);
             let s = i64::from(sample);
@@ -802,50 +939,247 @@ impl WaveformPyramid {
     }
 }
 
+/// Per-channel multi-resolution waveform pyramid storing an independent [`WaveformPyramid`]
+/// for each audio channel (enabling multichannel waveform display and per-channel inspection).
+#[derive(Debug, Clone)]
+pub struct MultiChannelWaveformPyramid {
+    sample_rate: u32,
+    channels: Vec<WaveformPyramid>,
+}
+
+impl MultiChannelWaveformPyramid {
+    /// Creates a per-channel pyramid for `channels` interleaved channels.
+    ///
+    /// # Errors
+    /// Returns [`AudioPeaksError`] if `sample_rate` is outside `8_000..=192_000` or `channels == 0`.
+    pub fn new(sample_rate: u32, channels: u16) -> Result<Self, AudioPeaksError> {
+        if !(8_000..=192_000).contains(&sample_rate) {
+            return Err(AudioPeaksError::InvalidSampleRate(sample_rate));
+        }
+        if channels == 0 {
+            return Err(AudioPeaksError::InvalidChannels(channels));
+        }
+        let mut per_ch = Vec::with_capacity(usize::from(channels));
+        for ch_idx in 0..channels {
+            per_ch.push(WaveformPyramid::with_downmix(
+                sample_rate,
+                channels,
+                DownmixMode::SingleChannel(ch_idx),
+            )?);
+        }
+        Ok(Self {
+            sample_rate,
+            channels: per_ch,
+        })
+    }
+
+    /// Sample rate in Hz.
+    #[inline]
+    #[must_use]
+    pub const fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Number of tracked channels.
+    #[inline]
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub const fn channels(&self) -> u16 {
+        self.channels.len() as u16
+    }
+
+    /// Total frames ingested so far.
+    #[inline]
+    #[must_use]
+    pub fn total_frames(&self) -> u64 {
+        self.channels
+            .first()
+            .map_or(0, WaveformPyramid::total_frames)
+    }
+
+    /// Approximate heap memory used across all channel pyramids in bytes.
+    #[must_use]
+    pub fn heap_bytes(&self) -> usize {
+        self.channels.iter().map(WaveformPyramid::heap_bytes).sum()
+    }
+
+    /// Pre-allocates all per-channel pyramids for `expected_frames`.
+    pub fn reserve_frames(&mut self, expected_frames: u64) {
+        for pyr in &mut self.channels {
+            pyr.reserve_frames(expected_frames);
+        }
+    }
+
+    /// Pre-sizes all per-channel pyramids for random-access [`Self::write_block_i16`] writes.
+    pub fn resize_for_frames(&mut self, expected_frames: u64) {
+        for pyr in &mut self.channels {
+            pyr.resize_for_frames(expected_frames);
+        }
+    }
+
+    /// Pushes interleaved `i16` PCM samples into every channel pyramid.
+    pub fn push_interleaved_i16(&mut self, samples: &[i16]) {
+        for pyr in &mut self.channels {
+            pyr.push_interleaved_i16(samples);
+        }
+    }
+
+    /// Pushes interleaved `f32` PCM samples into every channel pyramid.
+    pub fn push_interleaved_f32(&mut self, samples: &[f32]) {
+        for pyr in &mut self.channels {
+            pyr.push_interleaved_f32(samples);
+        }
+    }
+
+    /// Writes a block-aligned interleaved `i16` chunk into every channel pyramid.
+    pub fn write_block_i16(&mut self, block_index: usize, samples: &[i16]) {
+        for pyr in &mut self.channels {
+            pyr.write_block_i16(block_index, samples);
+        }
+    }
+
+    /// Flushes any trailing partial buckets across all channels.
+    pub fn finish(&mut self) {
+        for pyr in &mut self.channels {
+            pyr.finish();
+        }
+    }
+
+    /// Returns a reference to the pyramid for `channel_index`.
+    #[inline]
+    #[must_use]
+    pub fn channel(&self, channel_index: usize) -> Option<&WaveformPyramid> {
+        self.channels.get(channel_index)
+    }
+
+    /// Queries `[start_frame, end_frame)` for a single channel into `out`.
+    /// Returns `false` (and clears `out`) if `channel_index >= channels()`.
+    pub fn query_channel_columns(
+        &self,
+        channel_index: usize,
+        start_frame: u64,
+        end_frame: u64,
+        num_columns: usize,
+        out: &mut Vec<PeakBucket>,
+    ) -> bool {
+        let Some(pyr) = self.channels.get(channel_index) else {
+            out.clear();
+            return false;
+        };
+        pyr.query_columns(start_frame, end_frame, num_columns, out);
+        true
+    }
+}
+
 #[inline]
-fn fill_l0_buckets(dst: &mut [PeakBucket], full_slice: &[i16], ch: usize) {
-    match ch {
-        1 => {
-            for (out, chunk) in dst
-                .iter_mut()
-                .zip(full_slice.as_chunks::<BASE_BUCKET_FRAMES>().0)
-            {
-                *out = reduce_mono_i16_256(chunk);
+fn fill_l0_buckets(dst: &mut [PeakBucket], full_slice: &[i16], ch: usize, downmix: DownmixMode) {
+    match downmix {
+        DownmixMode::Equal => match ch {
+            1 => {
+                for (out, chunk) in dst
+                    .iter_mut()
+                    .zip(full_slice.as_chunks::<BASE_BUCKET_FRAMES>().0)
+                {
+                    *out = reduce_mono_i16_256(chunk);
+                }
             }
-        }
-        2 => {
-            for (out, chunk) in dst
-                .iter_mut()
-                .zip(full_slice.as_chunks::<{ BASE_BUCKET_FRAMES * 2 }>().0)
-            {
-                *out = reduce_stereo_i16_256(chunk);
+            2 => {
+                for (out, chunk) in dst
+                    .iter_mut()
+                    .zip(full_slice.as_chunks::<{ BASE_BUCKET_FRAMES * 2 }>().0)
+                {
+                    *out = reduce_stereo_i16_256(chunk);
+                }
             }
-        }
-        6 => {
-            for (out, chunk) in dst
-                .iter_mut()
-                .zip(full_slice.as_chunks::<{ BASE_BUCKET_FRAMES * 6 }>().0)
-            {
-                *out = reduce_6ch_i16_256(chunk);
+            6 => {
+                for (out, chunk) in dst
+                    .iter_mut()
+                    .zip(full_slice.as_chunks::<{ BASE_BUCKET_FRAMES * 6 }>().0)
+                {
+                    *out = reduce_6ch_i16_256(chunk);
+                }
             }
-        }
-        _ => {
-            for (out, chunk) in dst
-                .iter_mut()
-                .zip(full_slice.chunks_exact(BASE_BUCKET_FRAMES * ch))
-            {
-                *out = reduce_generic_i16(chunk, ch);
+            _ => {
+                for (out, chunk) in dst
+                    .iter_mut()
+                    .zip(full_slice.chunks_exact(BASE_BUCKET_FRAMES * ch))
+                {
+                    *out = reduce_generic_i16(chunk, ch);
+                }
+            }
+        },
+        DownmixMode::ItuRBs775(layout) => match layout {
+            ChannelLayout::Mono => {
+                for (out, chunk) in dst
+                    .iter_mut()
+                    .zip(full_slice.as_chunks::<BASE_BUCKET_FRAMES>().0)
+                {
+                    *out = reduce_mono_i16_256(chunk);
+                }
+            }
+            ChannelLayout::Stereo => {
+                for (out, chunk) in dst
+                    .iter_mut()
+                    .zip(full_slice.as_chunks::<{ BASE_BUCKET_FRAMES * 2 }>().0)
+                {
+                    *out = reduce_stereo_i16_256(chunk);
+                }
+            }
+            ChannelLayout::Surround51 => {
+                for (out, chunk) in dst
+                    .iter_mut()
+                    .zip(full_slice.as_chunks::<{ BASE_BUCKET_FRAMES * 6 }>().0)
+                {
+                    *out = reduce_6ch_itu_i16_256(chunk);
+                }
+            }
+            ChannelLayout::Surround71 => {
+                for (out, chunk) in dst
+                    .iter_mut()
+                    .zip(full_slice.as_chunks::<{ BASE_BUCKET_FRAMES * 8 }>().0)
+                {
+                    *out = reduce_8ch_itu_i16_256(chunk);
+                }
+            }
+            _ => {
+                for (out, chunk) in dst
+                    .iter_mut()
+                    .zip(full_slice.chunks_exact(BASE_BUCKET_FRAMES * ch))
+                {
+                    *out = reduce_downmix_generic_i16(chunk, ch, downmix);
+                }
+            }
+        },
+        DownmixMode::SingleChannel(ch_idx) => {
+            if ch == 1 {
+                for (out, chunk) in dst
+                    .iter_mut()
+                    .zip(full_slice.as_chunks::<BASE_BUCKET_FRAMES>().0)
+                {
+                    *out = reduce_mono_i16_256(chunk);
+                }
+            } else {
+                let target = usize::from(ch_idx);
+                for (out, chunk) in dst
+                    .iter_mut()
+                    .zip(full_slice.chunks_exact(BASE_BUCKET_FRAMES * ch))
+                {
+                    *out = reduce_single_channel_i16_256(chunk, ch, target);
+                }
             }
         }
     }
 }
 
 #[inline]
-fn mix_frame_i16(frame: &[i16]) -> i16 {
+fn mix_frame_equal_i16(frame: &[i16]) -> i16 {
     if frame.len() == 1 {
         frame[0]
     } else if frame.len() == 2 {
-        (frame[0] & frame[1]) + ((frame[0] ^ frame[1]) >> 1)
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            ((i32::from(frame[0]) + i32::from(frame[1])) >> 1) as i16
+        }
     } else {
         let sum: i32 = frame.iter().map(|&s| i32::from(s)).sum();
         let len = i32::try_from(frame.len()).unwrap_or(1);
@@ -856,7 +1190,32 @@ fn mix_frame_i16(frame: &[i16]) -> i16 {
     }
 }
 
+#[inline]
+fn mix_frame_i16(frame: &[i16], downmix: DownmixMode) -> i16 {
+    match downmix {
+        DownmixMode::Equal => mix_frame_equal_i16(frame),
+        DownmixMode::SingleChannel(ch_idx) => frame[usize::from(ch_idx)],
+        DownmixMode::ItuRBs775(layout) => match layout.itu_mono_weights_q15() {
+            Some(weights) if weights.len() == frame.len() => {
+                let mut acc = 0i32;
+                for (&s, &w) in frame.iter().zip(weights) {
+                    acc += i32::from(s) * w;
+                }
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    (acc >> 15) as i16
+                }
+            }
+            _ => mix_frame_equal_i16(frame),
+        },
+    }
+}
+
 /// Exact auto-vectorizable 256-frame mono reduction (bit-identical to `reduce_generic_i16`).
+///
+/// Uses adjacent-pair integer squaring (`a*a + b*b`) so LLVM lowers the hot loop to SSE2
+/// `pminsw`, `pmaxsw`, `pmaddwd`, and `paddq` with zero per-sample `u64` scalar work and
+/// zero floating-point drift.
 #[inline]
 fn reduce_mono_i16_256(chunk: &[i16; BASE_BUCKET_FRAMES]) -> PeakBucket {
     let mut min_v = [i16::MAX; 8];
@@ -867,23 +1226,14 @@ fn reduce_mono_i16_256(chunk: &[i16; BASE_BUCKET_FRAMES]) -> PeakBucket {
             min_v[k] = min_v[k].min(g[k]);
             max_v[k] = max_v[k].max(g[k]);
         }
-        let s0 = i32::from(g[0]);
-        let s1 = i32::from(g[1]);
-        let s2 = i32::from(g[2]);
-        let s3 = i32::from(g[3]);
-        let s4 = i32::from(g[4]);
-        let s5 = i32::from(g[5]);
-        let s6 = i32::from(g[6]);
-        let s7 = i32::from(g[7]);
-        // Max of two i16 squares is 2 * 32768^2 = 2^31 <= u32::MAX (exact, no overflow).
-        let q0 = (s0 * s0).cast_unsigned() + (s4 * s4).cast_unsigned();
-        let q1 = (s1 * s1).cast_unsigned() + (s5 * s5).cast_unsigned();
-        let q2 = (s2 * s2).cast_unsigned() + (s6 * s6).cast_unsigned();
-        let q3 = (s3 * s3).cast_unsigned() + (s7 * s7).cast_unsigned();
-        sum_sq[0] += u64::from(q0);
-        sum_sq[1] += u64::from(q1);
-        sum_sq[2] += u64::from(q2);
-        sum_sq[3] += u64::from(q3);
+        // Max of two i16 squares is 2 * (-32768)^2 = 2^31 = 0x8000_0000: wraps to i32::MIN in
+        // signed i32 and reinterprets bit-identically as 2^31 in u32 (exact, no overflow).
+        for k in 0..4 {
+            let a = i32::from(g[2 * k]);
+            let b = i32::from(g[2 * k + 1]);
+            let pair_sq = (a * a).wrapping_add(b * b).cast_unsigned();
+            sum_sq[k] += u64::from(pair_sq);
+        }
     }
     let min_all = min_v[0]
         .min(min_v[1])
@@ -902,96 +1252,99 @@ fn reduce_mono_i16_256(chunk: &[i16; BASE_BUCKET_FRAMES]) -> PeakBucket {
 }
 
 /// Exact auto-vectorizable 256-frame stereo reduction (512 interleaved `i16` samples,
-/// bit-identical to `reduce_generic_i16` using branchless `i16` floor-average).
+/// bit-identical to `reduce_generic_i16`).
+///
+/// Downmixing into an L1-resident `[i16; 256]` buffer lets LLVM auto-vectorize both the
+/// stereo floor-average pass and the SSE2 `pmaddwd` mono reduction independently at full width.
 #[inline]
 fn reduce_stereo_i16_256(chunk: &[i16; BASE_BUCKET_FRAMES * 2]) -> PeakBucket {
-    let mut min_v = [i16::MAX; 8];
-    let mut max_v = [i16::MIN; 8];
-    let mut sum_sq = [0u64; 4];
-    for g in chunk.as_chunks::<16>().0 {
-        // Deinterleave L/R into 8-wide arrays so LLVM vectorizes (l & r) + ((l ^ r) >> 1),
-        // min, max, and squaring into SSE2/AVX2 instructions with zero i32 widening for average.
-        let l = [g[0], g[2], g[4], g[6], g[8], g[10], g[12], g[14]];
-        let r = [g[1], g[3], g[5], g[7], g[9], g[11], g[13], g[15]];
-        let mut m = [0i16; 8];
-        for k in 0..8 {
-            let mk = (l[k] & r[k]) + ((l[k] ^ r[k]) >> 1);
-            m[k] = mk;
-            min_v[k] = min_v[k].min(mk);
-            max_v[k] = max_v[k].max(mk);
+    let mut mono = [0i16; BASE_BUCKET_FRAMES];
+    for (dst, pair) in mono.iter_mut().zip(chunk.as_chunks::<2>().0) {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            *dst = ((i32::from(pair[0]) + i32::from(pair[1])) >> 1) as i16;
         }
-        let s0 = i32::from(m[0]);
-        let s1 = i32::from(m[1]);
-        let s2 = i32::from(m[2]);
-        let s3 = i32::from(m[3]);
-        let s4 = i32::from(m[4]);
-        let s5 = i32::from(m[5]);
-        let s6 = i32::from(m[6]);
-        let s7 = i32::from(m[7]);
-        let q0 = (s0 * s0).cast_unsigned() + (s4 * s4).cast_unsigned();
-        let q1 = (s1 * s1).cast_unsigned() + (s5 * s5).cast_unsigned();
-        let q2 = (s2 * s2).cast_unsigned() + (s6 * s6).cast_unsigned();
-        let q3 = (s3 * s3).cast_unsigned() + (s7 * s7).cast_unsigned();
-        sum_sq[0] += u64::from(q0);
-        sum_sq[1] += u64::from(q1);
-        sum_sq[2] += u64::from(q2);
-        sum_sq[3] += u64::from(q3);
     }
-    let min_all = min_v[0]
-        .min(min_v[1])
-        .min(min_v[2].min(min_v[3]))
-        .min(min_v[4].min(min_v[5]).min(min_v[6].min(min_v[7])));
-    let max_all = max_v[0]
-        .max(max_v[1])
-        .max(max_v[2].max(max_v[3]))
-        .max(max_v[4].max(max_v[5]).max(max_v[6].max(max_v[7])));
-    let total_sq = (sum_sq[0] + sum_sq[1]) + (sum_sq[2] + sum_sq[3]);
-    PeakBucket {
-        min: min_all,
-        max: max_all,
-        rms: integer_sqrt_u64(total_sq >> 8),
-    }
+    reduce_mono_i16_256(&mono)
 }
 
-/// Exact auto-vectorizable 256-frame 5.1 surround reduction (1,536 interleaved `i16` samples,
+/// Exact auto-vectorizable 256-frame 5.1 equal-average reduction (1,536 interleaved `i16` samples,
 /// bit-identical to `reduce_generic_i16`).
 #[inline]
 fn reduce_6ch_i16_256(chunk: &[i16; BASE_BUCKET_FRAMES * 6]) -> PeakBucket {
-    let mut min_v = [i16::MAX; 4];
-    let mut max_v = [i16::MIN; 4];
-    let mut sum_sq = [0u64; 4];
-    for g in chunk.as_chunks::<24>().0 {
-        for k in 0..4 {
-            let base = k * 6;
-            #[allow(clippy::cast_possible_truncation)]
-            let mk = ((i32::from(g[base])
-                + i32::from(g[base + 1])
-                + i32::from(g[base + 2])
-                + i32::from(g[base + 3])
-                + i32::from(g[base + 4])
-                + i32::from(g[base + 5]))
-                / 6) as i16;
-            min_v[k] = min_v[k].min(mk);
-            max_v[k] = max_v[k].max(mk);
-            let s = i32::from(mk);
-            sum_sq[k] += u64::from((s * s).cast_unsigned());
+    let mut mono = [0i16; BASE_BUCKET_FRAMES];
+    for (dst, frame) in mono.iter_mut().zip(chunk.as_chunks::<6>().0) {
+        let sum = i32::from(frame[0])
+            + i32::from(frame[1])
+            + i32::from(frame[2])
+            + i32::from(frame[3])
+            + i32::from(frame[4])
+            + i32::from(frame[5]);
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            *dst = (sum / 6) as i16;
         }
     }
-    let total_sq = (sum_sq[0] + sum_sq[1]) + (sum_sq[2] + sum_sq[3]);
-    PeakBucket {
-        min: min_v[0].min(min_v[1]).min(min_v[2].min(min_v[3])),
-        max: max_v[0].max(max_v[1]).max(max_v[2].max(max_v[3])),
-        rms: integer_sqrt_u64(total_sq >> 8),
+    reduce_mono_i16_256(&mono)
+}
+
+/// Exact auto-vectorizable 256-frame 5.1 ITU-R BS.775 / `FFmpeg` `swr` mono reduction
+/// (FL=6786, FR=6786, FC=9598, LFE=0, BL=4799, BR=4799 in Q15).
+#[inline]
+fn reduce_6ch_itu_i16_256(chunk: &[i16; BASE_BUCKET_FRAMES * 6]) -> PeakBucket {
+    let mut mono = [0i16; BASE_BUCKET_FRAMES];
+    for (dst, frame) in mono.iter_mut().zip(chunk.as_chunks::<6>().0) {
+        let acc = (i32::from(frame[0]) + i32::from(frame[1])) * 6_786
+            + i32::from(frame[2]) * 9_598
+            + (i32::from(frame[4]) + i32::from(frame[5])) * 4_799;
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            *dst = (acc >> 15) as i16;
+        }
     }
+    reduce_mono_i16_256(&mono)
+}
+
+/// Exact auto-vectorizable 256-frame 7.1 ITU-R BS.775 / `FFmpeg` `swr` mono reduction
+/// (FL/FR=5249, FC=7424, LFE=0, BL/BR=3712, SL/SR=3711 in Q15).
+#[inline]
+fn reduce_8ch_itu_i16_256(chunk: &[i16; BASE_BUCKET_FRAMES * 8]) -> PeakBucket {
+    let mut mono = [0i16; BASE_BUCKET_FRAMES];
+    for (dst, frame) in mono.iter_mut().zip(chunk.as_chunks::<8>().0) {
+        let acc = (i32::from(frame[0]) + i32::from(frame[1])) * 5_249
+            + i32::from(frame[2]) * 7_424
+            + (i32::from(frame[4]) + i32::from(frame[5])) * 3_712
+            + (i32::from(frame[6]) + i32::from(frame[7])) * 3_711;
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            *dst = (acc >> 15) as i16;
+        }
+    }
+    reduce_mono_i16_256(&mono)
+}
+
+/// Exact auto-vectorizable 256-frame single-channel extraction.
+#[inline]
+fn reduce_single_channel_i16_256(chunk: &[i16], channels: usize, target: usize) -> PeakBucket {
+    let mut mono = [0i16; BASE_BUCKET_FRAMES];
+    for (dst, frame) in mono.iter_mut().zip(chunk.chunks_exact(channels)) {
+        *dst = frame[target];
+    }
+    reduce_mono_i16_256(&mono)
 }
 
 #[inline]
 fn reduce_generic_i16(chunk: &[i16], channels: usize) -> PeakBucket {
+    reduce_downmix_generic_i16(chunk, channels, DownmixMode::Equal)
+}
+
+#[inline]
+fn reduce_downmix_generic_i16(chunk: &[i16], channels: usize, downmix: DownmixMode) -> PeakBucket {
     let mut min_v = i16::MAX;
     let mut max_v = i16::MIN;
     let mut sum_sq = 0u64;
     for frame in chunk.chunks_exact(channels) {
-        let m = mix_frame_i16(frame);
+        let m = mix_frame_i16(frame, downmix);
         min_v = min_v.min(m);
         max_v = max_v.max(m);
         let v = i64::from(m);
@@ -1005,13 +1358,13 @@ fn reduce_generic_i16(chunk: &[i16], channels: usize) -> PeakBucket {
 }
 
 #[inline]
-fn reduce_partial_i16(slice: &[i16], channels: usize) -> PeakBucket {
+fn reduce_partial_i16(slice: &[i16], channels: usize, downmix: DownmixMode) -> PeakBucket {
     let mut min_v = i16::MAX;
     let mut max_v = i16::MIN;
     let mut sum_sq = 0u64;
     let mut count = 0u64;
     for frame in slice.chunks_exact(channels) {
-        let m = mix_frame_i16(frame);
+        let m = mix_frame_i16(frame, downmix);
         min_v = min_v.min(m);
         max_v = max_v.max(m);
         let v = i64::from(m);
@@ -1197,12 +1550,37 @@ mod tests {
         ];
         for case in &ch6_cases {
             assert_eq!(reduce_6ch_i16_256(case), reduce_generic_i16(case, 6));
+            assert_eq!(
+                reduce_6ch_itu_i16_256(case),
+                reduce_downmix_generic_i16(
+                    case,
+                    6,
+                    DownmixMode::ItuRBs775(ChannelLayout::Surround51)
+                )
+            );
+        }
+
+        // 7.1 (8-channel) ITU-R BS.775: random, all i16::MIN, all i16::MAX.
+        let ch8_cases: [[i16; BASE_BUCKET_FRAMES * 8]; 3] = [
+            std::array::from_fn(|_| next_i16()),
+            [i16::MIN; BASE_BUCKET_FRAMES * 8],
+            [i16::MAX; BASE_BUCKET_FRAMES * 8],
+        ];
+        for case in &ch8_cases {
+            assert_eq!(
+                reduce_8ch_itu_i16_256(case),
+                reduce_downmix_generic_i16(
+                    case,
+                    8,
+                    DownmixMode::ItuRBs775(ChannelLayout::Surround71)
+                )
+            );
         }
 
         // Also verify parallel rayon push matches chunked serial push for 1, 2, 6, 8 channels.
         for ch in [1u16, 2, 6, 8] {
             let ch_us = usize::from(ch);
-            let frames = BASE_BUCKET_FRAMES * 4_200 + 73;
+            let frames = BASE_BUCKET_FRAMES * 1_200 + 73;
             let pcm: Vec<i16> = (0..frames * ch_us).map(|_| next_i16()).collect();
             let mut par_pyr = WaveformPyramid::new(48_000, ch).expect("par");
             par_pyr.push_interleaved_i16(&pcm);
@@ -1219,6 +1597,103 @@ mod tests {
                 "par vs ser mismatch ch={ch}"
             );
         }
+    }
+
+    #[test]
+    fn itu_downmix_weights_sum_to_q15_and_prioritize_center_while_excluding_lfe() {
+        for layout in [
+            ChannelLayout::Mono,
+            ChannelLayout::Stereo,
+            ChannelLayout::Surround21,
+            ChannelLayout::Surround30,
+            ChannelLayout::Quad,
+            ChannelLayout::Surround50,
+            ChannelLayout::Surround51,
+            ChannelLayout::Surround71,
+        ] {
+            let w = layout.itu_mono_weights_q15().expect("weights");
+            assert_eq!(w.len(), usize::from(layout.channels()));
+            assert_eq!(w.iter().sum::<i32>(), 32_768, "layout={layout:?}");
+        }
+
+        // 5.1 with LFE-only signal produces silence under ITU-R BS.775 downmix.
+        let mut lfe_only = vec![0i16; BASE_BUCKET_FRAMES * 6];
+        for frame in lfe_only.as_chunks_mut::<6>().0 {
+            frame[3] = 28_000;
+        }
+        let mut itu = WaveformPyramid::with_downmix(
+            48_000,
+            6,
+            DownmixMode::ItuRBs775(ChannelLayout::Surround51),
+        )
+        .expect("itu");
+        itu.push_interleaved_i16(&lfe_only);
+        itu.finish();
+        let mut cols = Vec::new();
+        itu.query_columns(0, BASE_BUCKET_FRAMES as u64, 1, &mut cols);
+        assert_eq!(cols[0], PeakBucket::default());
+
+        // 5.1 with Center-only dialogue produces stronger peaks under ITU (~0.293) than Equal (1/6 ~= 0.167).
+        let mut center_only = vec![0i16; BASE_BUCKET_FRAMES * 6];
+        for frame in center_only.as_chunks_mut::<6>().0 {
+            frame[2] = 24_000;
+        }
+        let mut itu_c = WaveformPyramid::with_downmix(
+            48_000,
+            6,
+            DownmixMode::ItuRBs775(ChannelLayout::Surround51),
+        )
+        .expect("itu_c");
+        itu_c.push_interleaved_i16(&center_only);
+        itu_c.finish();
+        let mut eq_c = WaveformPyramid::new(48_000, 6).expect("eq_c");
+        eq_c.push_interleaved_i16(&center_only);
+        eq_c.finish();
+
+        let mut cols_itu = Vec::new();
+        let mut cols_eq = Vec::new();
+        itu_c.query_columns(0, BASE_BUCKET_FRAMES as u64, 1, &mut cols_itu);
+        eq_c.query_columns(0, BASE_BUCKET_FRAMES as u64, 1, &mut cols_eq);
+        assert!(
+            cols_itu[0].max > cols_eq[0].max * 3 / 2,
+            "expected ITU center peak ({}) > 1.5x Equal ({})",
+            cols_itu[0].max,
+            cols_eq[0].max
+        );
+
+        // Validation errors on mismatched layout or out-of-range SingleChannel.
+        assert!(
+            WaveformPyramid::with_downmix(
+                48_000,
+                2,
+                DownmixMode::ItuRBs775(ChannelLayout::Surround51),
+            )
+            .is_err()
+        );
+        assert!(WaveformPyramid::with_downmix(48_000, 2, DownmixMode::SingleChannel(2)).is_err());
+    }
+
+    #[test]
+    fn multichannel_pyramid_extracts_independent_per_channel_peaks() {
+        let frames = BASE_BUCKET_FRAMES * 2 + 50;
+        let mut pcm = Vec::with_capacity(frames * 6);
+        for _ in 0..frames {
+            pcm.extend_from_slice(&[1_000, -2_000, 15_000, 3_000, 4_000, -5_000]);
+        }
+        let mut multi = MultiChannelWaveformPyramid::new(48_000, 6).expect("multi");
+        multi.reserve_frames(frames as u64);
+        multi.push_interleaved_i16(&pcm);
+        multi.finish();
+
+        assert_eq!(multi.channels(), 6);
+        assert_eq!(multi.total_frames(), frames as u64);
+        let mut cols = Vec::new();
+        assert!(multi.query_channel_columns(2, 0, frames as u64, 4, &mut cols));
+        assert!(cols.iter().all(|b| b.max == 15_000 && b.rms == 15_000));
+        assert!(multi.query_channel_columns(5, 0, frames as u64, 4, &mut cols));
+        assert!(cols.iter().all(|b| b.min == -5_000 && b.rms == 5_000));
+        assert!(!multi.query_channel_columns(6, 0, frames as u64, 4, &mut cols));
+        assert_eq!(cols.len(), 0);
     }
 
     #[test]

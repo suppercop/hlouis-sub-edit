@@ -704,6 +704,10 @@ fn parse_audio(sc: &mut Scanner<'_>, dst: &mut AudioPrefs) -> Option<()> {
                 mark_seen(&mut seen, 14)?;
                 dst.smart_timing = s.bool_val()?;
             }
+            "spatial_audio" => {
+                mark_seen(&mut seen, 15)?;
+                dst.spatial_audio = s.bool_val()?;
+            }
             _ => return None,
         }
         Some(())
@@ -1165,6 +1169,7 @@ fn empty_strings_default() -> AppSettings {
             snap_to_lines: true,
             snap_distance_px: 10,
             smart_timing: true,
+            spatial_audio: true,
         },
         video: VideoPrefs {
             provider: String::new(),
@@ -1459,6 +1464,10 @@ fn try_parse_canonical(json: &str) -> Option<AppSettings> {
         return None;
     }
     out.audio.smart_timing = s.bool_val()?;
+    if !s.comma_key_colon(br#""spatial_audio""#) {
+        return None;
+    }
+    out.audio.spatial_audio = s.bool_val()?;
     if !s.eat(b'}') {
         return None;
     }

@@ -771,15 +771,17 @@ impl PlaybackController {
     #[inline(always)]
     #[allow(clippy::inline_always)]
     fn elapsed_ms_from_ns(delta_ns: u64, speed: f64, speed_quarters: u32) -> i64 {
+        if speed_quarters == 4 {
+            return (delta_ns / 1_000_000).cast_signed();
+        }
         if speed_quarters != 0 && delta_ns <= u64::MAX / 8 {
             return ((delta_ns * u64::from(speed_quarters)) / 4_000_000).cast_signed();
         }
         Self::elapsed_ms_from_ns_cold(delta_ns, speed, speed_quarters)
     }
 
-    #[cold]
-    #[inline(never)]
-    fn apply_pending_scrub_cold(&mut self, playing: bool, now_ns: u64) -> bool {
+    #[inline]
+    fn apply_pending_scrub(&mut self, playing: bool, now_ns: u64) -> bool {
         let Some(target) = self.take_pending_scrub() else {
             return false;
         };
@@ -805,9 +807,9 @@ impl PlaybackController {
         present
     }
 
-    #[cold]
-    #[inline(never)]
-    fn apply_audio_drift_cold(&mut self, now_ns: u64, mut target_ms: i64) -> i64 {
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn apply_audio_drift(&mut self, now_ns: u64, mut target_ms: i64) -> i64 {
         let audio_wall_delta = now_ns.saturating_sub(self.audio_clock_wall_ns);
         let audio_age_ms = if audio_wall_delta == 0 {
             0
@@ -816,7 +818,7 @@ impl PlaybackController {
         };
         let expected_audio_ms = self.audio_clock_ms.saturating_add(audio_age_ms);
         let drift = expected_audio_ms.saturating_sub(target_ms);
-        let max_step = self.config.max_drift_step_ms.max(0);
+        let max_step = self.config.max_drift_step_ms;
         let deadband = self.config.drift_deadband_ms.max(0);
         if max_step > 0 && drift.saturating_abs() > deadband {
             let step = drift.clamp(-max_step, max_step);
@@ -931,7 +933,7 @@ impl PlaybackController {
 
         // 1. Apply any coalesced scrub target first.
         if self.scrub.pending_kind != SCRUB_NONE {
-            present_frame = self.apply_pending_scrub_cold(playing, now_ns);
+            present_frame = self.apply_pending_scrub(playing, now_ns);
         }
 
         // 2. Advance media clock if playing.
@@ -949,7 +951,7 @@ impl PlaybackController {
 
             // A/V sync drift correction against audio master clock when active.
             if self.audio_master_active {
-                target_ms = self.apply_audio_drift_cold(now_ns, target_ms);
+                target_ms = self.apply_audio_drift(now_ns, target_ms);
             }
 
             // Handle range end / looping (re-anchoring wall clock cleanly on wrap).

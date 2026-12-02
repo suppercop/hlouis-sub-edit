@@ -229,6 +229,7 @@ impl StreamingAudio {
                 is_float: p.is_float != 0,
                 num_samples: 0,
                 start_time_s: 0.0,
+                channel_layout: p.channel_layout,
             },
         };
         audio.info.sample_rate =

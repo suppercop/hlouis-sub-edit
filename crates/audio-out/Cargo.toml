@@ -11,7 +11,11 @@ cpal = "0.18"
 playback = { path = "../playback" }
 rubato = "5"
 thiserror.workspace = true
-windows-sys = { workspace = true, features = ["Win32_System_WindowsProgramming"] }
+windows-sys = { workspace = true, features = [
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_WindowsProgramming",
+] }
 
 [dev-dependencies]
 criterion.workspace = true

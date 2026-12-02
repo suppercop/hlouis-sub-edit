@@ -76,9 +76,28 @@ fn parse_ascii_u8(bytes: &[u8], idx: &mut usize) -> Option<u8> {
 }
 
 #[inline]
+const fn is_rgba_prefix(bytes: &[u8]) -> bool {
+    bytes.len() >= 6
+        && (bytes[0] | 0x20) == b'r'
+        && (bytes[1] | 0x20) == b'g'
+        && (bytes[2] | 0x20) == b'b'
+        && (bytes[3] | 0x20) == b'a'
+        && bytes[4] == b'('
+}
+
+#[inline]
+const fn is_rgb_prefix(bytes: &[u8]) -> bool {
+    bytes.len() >= 5
+        && (bytes[0] | 0x20) == b'r'
+        && (bytes[1] | 0x20) == b'g'
+        && (bytes[2] | 0x20) == b'b'
+        && bytes[3] == b'('
+}
+
+#[inline]
 fn parse_rgb_func(bytes: &[u8]) -> Option<RgbaColor> {
     let len = bytes.len();
-    if len >= 6 && bytes[..5].eq_ignore_ascii_case(b"rgba(") {
+    if is_rgba_prefix(bytes) {
         let inner = &bytes[5..len - 1];
         let mut idx = 0usize;
         let red = parse_ascii_u8(inner, &mut idx)?;
@@ -102,7 +121,7 @@ fn parse_rgb_func(bytes: &[u8]) -> Option<RgbaColor> {
             end -= 1;
         }
         let a_bytes = &inner[idx..end];
-        if a_bytes.is_empty() || a_bytes.contains(&b',') {
+        if a_bytes.is_empty() {
             return None;
         }
         let alpha = parse_alpha_component(a_bytes)?;
@@ -113,7 +132,7 @@ fn parse_rgb_func(bytes: &[u8]) -> Option<RgbaColor> {
             a: alpha,
         });
     }
-    if len >= 5 && bytes[..4].eq_ignore_ascii_case(b"rgb(") {
+    if is_rgb_prefix(bytes) {
         let inner = &bytes[4..len - 1];
         let mut idx = 0usize;
         let red = parse_ascii_u8(inner, &mut idx)?;
@@ -191,40 +210,15 @@ pub(crate) fn parse_aegisub_color(raw: &str) -> Option<RgbaColor> {
     }
 }
 
+/// Precomputed `255.0 / 10^k` factors for `k = 0..=6` so fractional alpha parsing avoids division.
+const INV_SCALE_255: [f32; 7] = [255.0, 25.5, 2.55, 0.255, 0.0255, 0.002_55, 0.000_255];
+
 #[inline]
 fn parse_alpha_component(a_bytes: &[u8]) -> Option<u8> {
-    // Pure integer alpha must be in 0..=255; out-of-range integer alphas (e.g. 300) are rejected.
-    let mut int_val = 0u16;
-    let mut all_digits = true;
-    let mut overflowed = false;
-    for &ch in a_bytes {
-        let d = ch.wrapping_sub(b'0');
-        if d > 9 {
-            all_digits = false;
-            break;
-        }
-        if !overflowed {
-            int_val = int_val * 10 + u16::from(d);
-            if int_val > 255 {
-                overflowed = true;
-            }
-        }
-    }
-    if all_digits {
-        if overflowed {
-            return None;
-        }
-        #[allow(clippy::cast_possible_truncation)]
-        return Some(int_val as u8);
-    }
-
-    if a_bytes.len() >= 3
-        && a_bytes.len() <= 8
-        && a_bytes[1] == b'.'
-        && matches!(a_bytes[0], b'0' | b'1')
-    {
+    let n = a_bytes.len();
+    // Fast path for fractional alpha `0.xx` / `1.xx` (up to 6 fractional digits, no division).
+    if (3..=8).contains(&n) && a_bytes[1] == b'.' && matches!(a_bytes[0], b'0' | b'1') {
         let mut frac_int = u32::from(a_bytes[0] - b'0');
-        let mut scale = 1u32;
         let mut ok = true;
         for &ch in &a_bytes[2..] {
             let d = ch.wrapping_sub(b'0');
@@ -233,15 +227,41 @@ fn parse_alpha_component(a_bytes: &[u8]) -> Option<u8> {
                 break;
             }
             frac_int = frac_int * 10 + u32::from(d);
-            scale *= 10;
         }
         if ok {
-            let scaled = (u64::from(frac_int) * 255 + u64::from(scale) / 2) / u64::from(scale);
-            #[allow(clippy::cast_possible_truncation)]
-            return Some(scaled.min(255) as u8);
+            let scaled = (frac_int as f32) * INV_SCALE_255[n - 2];
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            return Some(scaled.min(255.0).round() as u8);
         }
     }
 
+    // Pure integer alpha must be in 0..=255; out-of-range integer alphas (e.g. 256) are rejected.
+    let mut int_val = 0u16;
+    let mut all_digits = true;
+    for &ch in a_bytes {
+        let d = ch.wrapping_sub(b'0');
+        if d > 9 {
+            all_digits = false;
+            break;
+        }
+        int_val = int_val.saturating_mul(10).saturating_add(u16::from(d));
+    }
+    if all_digits {
+        if int_val > 255 {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        return Some(int_val as u8);
+    }
+
+    parse_alpha_fallback(a_bytes)
+}
+
+#[cold]
+fn parse_alpha_fallback(a_bytes: &[u8]) -> Option<u8> {
+    if a_bytes.contains(&b',') {
+        return None;
+    }
     let a_str = std::str::from_utf8(a_bytes).ok()?;
     let frac = a_str.parse::<f32>().ok()?;
     if !frac.is_finite() {
@@ -275,14 +295,7 @@ impl<'a> JsonScanner<'a> {
     fn skip_ws(&mut self) {
         let b = self.b;
         let mut p = self.pos;
-        while p < b.len() {
-            let c = b[p];
-            if c > b' ' {
-                break;
-            }
-            if !matches!(c, b' ' | b'\n' | b'\r' | b'\t') {
-                break;
-            }
+        while p < b.len() && matches!(b[p], b' ' | b'\n' | b'\r' | b'\t') {
             p += 1;
         }
         self.pos = p;
@@ -1005,7 +1018,7 @@ pub(crate) fn try_parse_hotkey(raw: &str) -> Option<HotkeySettings> {
         if !s.eat(b':') {
             return None;
         }
-        let mut mapped_list = Vec::with_capacity(8);
+        let mut mapped_list = Vec::new();
         s.visit_tolerant_object(|s, cmd_name| {
             let combos = parse_combos(s)?;
             if let Some(command) = map_aegisub_command(cmd_name) {
@@ -1067,7 +1080,8 @@ fn parse_single_combo(s: &mut JsonScanner<'_>) -> Option<Parsed<KeyCombo>> {
     s.visit_tolerant_object(|s, k| match k {
         "key" => {
             if let Parsed::Value(v) = s.tolerant_str()?
-                && !v.trim().is_empty()
+                && !v.is_empty()
+                && (v.as_bytes()[0] > b' ' || !v.trim().is_empty())
             {
                 key = Some(v);
             }
@@ -1096,7 +1110,7 @@ fn parse_modifiers(s: &mut JsonScanner<'_>) -> Option<Vec<String>> {
     if s.eat(b']') {
         return Some(Vec::new());
     }
-    let mut out = Vec::with_capacity(2);
+    let mut out = Vec::with_capacity(1);
     loop {
         if let Parsed::Value(v) = s.tolerant_str()? {
             out.push(v.to_owned());

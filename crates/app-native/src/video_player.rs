@@ -1237,9 +1237,8 @@ fn step_playback(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-// Open + parallel subtitle renderer setup + first-frame handoff kept in one sequence; splitting it would hide the ordering.
-#[allow(clippy::too_many_lines)]
+// Reason: orchestrates sequential open, cancel, probe, fallback, and preindex transitions.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn handle_open_video(
     path: &Path,
     open_id: u64,

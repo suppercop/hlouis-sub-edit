@@ -67,6 +67,19 @@ struct AffixRule {
     cond: Vec<CondAtom>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompoundQuant {
+    One,
+    ZeroOrMore,
+    ZeroOrOne,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CompoundTerm {
+    flag: char,
+    quant: CompoundQuant,
+}
+
 /// Pure-Rust Hunspell dictionary loaded from `.aff` and `.dic` files or embedded strings.
 #[derive(Debug, Clone)]
 pub struct HunspellDict {
@@ -87,6 +100,8 @@ pub struct HunspellDict {
     iconv: Vec<(String, String)>,
     iconv_all_non_ascii: bool,
     rep: Vec<(String, String)>,
+    maps: Vec<Vec<String>>,
+    compound_rules: Vec<Vec<CompoundTerm>>,
     try_chars: Vec<char>,
     nosuggest_flag: Option<char>,
     onlyincompound_flag: Option<char>,
@@ -104,6 +119,10 @@ impl HunspellDict {
         let mut suffixes = Vec::new();
         let mut iconv = Vec::new();
         let mut rep = Vec::new();
+        let mut maps = Vec::new();
+        let mut compound_rules = Vec::new();
+        let mut map_header_seen = false;
+        let mut compound_rule_header_seen = false;
         let mut try_chars: Vec<char> = Vec::new();
         let mut nosuggest_flag = None;
         let mut onlyincompound_flag = None;
@@ -140,6 +159,36 @@ impl HunspellDict {
                 "REP" => {
                     if let (Some(a), Some(b)) = (parts.next(), parts.next()) {
                         rep.push((a.replace('_', " "), b.replace('_', " ")));
+                    }
+                }
+                "MAP" => {
+                    if let Some(arg) = parts.next() {
+                        if !map_header_seen
+                            && maps.is_empty()
+                            && arg.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            map_header_seen = true;
+                        } else {
+                            let group = parse_map_group(arg);
+                            if group.len() >= 2 {
+                                maps.push(group);
+                            }
+                        }
+                    }
+                }
+                "COMPOUNDRULE" => {
+                    if let Some(arg) = parts.next() {
+                        if !compound_rule_header_seen
+                            && compound_rules.is_empty()
+                            && arg.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            compound_rule_header_seen = true;
+                        } else {
+                            let parsed = parse_compound_rule(arg);
+                            if !parsed.is_empty() {
+                                compound_rules.push(parsed);
+                            }
+                        }
                     }
                 }
                 "PFX" | "SFX" => {
@@ -293,6 +342,8 @@ impl HunspellDict {
             iconv,
             iconv_all_non_ascii,
             rep,
+            maps,
+            compound_rules,
             try_chars,
             nosuggest_flag,
             onlyincompound_flag,
@@ -417,26 +468,143 @@ impl HunspellDict {
         if self.is_valid_stem(word, None) {
             return true;
         }
-        if self.suffixes.is_empty() && self.prefixes.is_empty() {
+        if !self.suffixes.is_empty() || !self.prefixes.is_empty() {
+            let mut stem_buf = String::new();
+            let mut base_buf = String::new();
+
+            if let Some(&last_b) = word.as_bytes().last() {
+                let bucket = &self.suffixes_by_last_byte[usize::from(last_b)];
+                for &idx in bucket.iter().chain(self.empty_add_suffixes.iter()) {
+                    let sfx = &self.suffixes[idx];
+                    if self.check_suffix_rule(word, sfx, &mut stem_buf, &mut base_buf) {
+                        return true;
+                    }
+                }
+            }
+            if let Some(&first_b) = word.as_bytes().first() {
+                let bucket = &self.prefixes_by_first_byte[usize::from(first_b)];
+                for &idx in bucket.iter().chain(self.empty_add_prefixes.iter()) {
+                    let pfx = &self.prefixes[idx];
+                    if self.check_prefix_rule(word, pfx, &mut stem_buf) {
+                        return true;
+                    }
+                }
+            }
+        }
+        !self.compound_rules.is_empty() && self.check_compound_rules(word)
+    }
+
+    #[cold]
+    fn check_compound_rules(&self, word: &str) -> bool {
+        if word.len() < 2 {
             return false;
         }
-        let mut stem_buf = String::new();
-        let mut base_buf = String::new();
+        for rule in &self.compound_rules {
+            if self.match_compound_rule(word, 0, rule, 0, 0) {
+                return true;
+            }
+        }
+        false
+    }
 
-        if let Some(&last_b) = word.as_bytes().last() {
-            let bucket = &self.suffixes_by_last_byte[usize::from(last_b)];
-            for &idx in bucket.iter().chain(self.empty_add_suffixes.iter()) {
-                let sfx = &self.suffixes[idx];
-                if self.check_suffix_rule(word, sfx, &mut stem_buf, &mut base_buf) {
+    fn match_compound_rule(
+        &self,
+        word: &str,
+        byte_pos: usize,
+        rule: &[CompoundTerm],
+        rule_idx: usize,
+        parts: usize,
+    ) -> bool {
+        if byte_pos == word.len() {
+            return parts >= 2
+                && rule[rule_idx..]
+                    .iter()
+                    .all(|t| t.quant != CompoundQuant::One);
+        }
+        if rule_idx >= rule.len() || parts >= 16 {
+            return false;
+        }
+        let term = rule[rule_idx];
+        if term.quant != CompoundQuant::One
+            && self.match_compound_rule(word, byte_pos, rule, rule_idx + 1, parts)
+        {
+            return true;
+        }
+        let rest = &word[byte_pos..];
+        for (rel_idx, ch) in rest.char_indices() {
+            let end = byte_pos + rel_idx + ch.len_utf8();
+            if parts == 0 && end == word.len() {
+                continue;
+            }
+            let part = &word[byte_pos..end];
+            if self.part_matches_compound_flag(part, term.flag) {
+                let next_idx = if term.quant == CompoundQuant::ZeroOrMore {
+                    rule_idx
+                } else {
+                    rule_idx + 1
+                };
+                if self.match_compound_rule(word, end, rule, next_idx, parts + 1) {
                     return true;
                 }
             }
         }
-        if let Some(&first_b) = word.as_bytes().first() {
+        false
+    }
+
+    fn part_matches_compound_flag(&self, part: &str, flag: char) -> bool {
+        if let Some(flags) = self.stems.get(part)
+            && flags.contains(flag)
+        {
+            return true;
+        }
+        if self.suffixes.is_empty() && self.prefixes.is_empty() {
+            return false;
+        }
+        let mut stem_buf = String::new();
+        if let Some(&last_b) = part.as_bytes().last() {
+            let bucket = &self.suffixes_by_last_byte[usize::from(last_b)];
+            for &idx in bucket.iter().chain(self.empty_add_suffixes.iter()) {
+                let sfx = &self.suffixes[idx];
+                let Some(base) = part.strip_suffix(sfx.add.as_str()) else {
+                    continue;
+                };
+                let stem: &str = if sfx.strip.is_empty() {
+                    base
+                } else {
+                    stem_buf.clear();
+                    stem_buf.push_str(base);
+                    stem_buf.push_str(&sfx.strip);
+                    stem_buf.as_str()
+                };
+                if matches_suffix_cond(stem, &sfx.cond)
+                    && let Some(flags) = self.stems.get(stem)
+                    && flags.contains(sfx.flag)
+                    && flags.contains(flag)
+                {
+                    return true;
+                }
+            }
+        }
+        if let Some(&first_b) = part.as_bytes().first() {
             let bucket = &self.prefixes_by_first_byte[usize::from(first_b)];
             for &idx in bucket.iter().chain(self.empty_add_prefixes.iter()) {
                 let pfx = &self.prefixes[idx];
-                if self.check_prefix_rule(word, pfx, &mut stem_buf) {
+                let Some(base) = part.strip_prefix(pfx.add.as_str()) else {
+                    continue;
+                };
+                let stem: &str = if pfx.strip.is_empty() {
+                    base
+                } else {
+                    stem_buf.clear();
+                    stem_buf.push_str(&pfx.strip);
+                    stem_buf.push_str(base);
+                    stem_buf.as_str()
+                };
+                if matches_prefix_cond(stem, &pfx.cond)
+                    && let Some(flags) = self.stems.get(stem)
+                    && flags.contains(pfx.flag)
+                    && flags.contains(flag)
+                {
                     return true;
                 }
             }
@@ -539,6 +707,117 @@ impl HunspellDict {
         true
     }
 
+    #[cold]
+    fn suggest_via_maps(
+        &self,
+        lower: &str,
+        push_if_valid: &mut impl FnMut(&str, &mut Vec<String>) -> bool,
+        out: &mut Vec<String>,
+    ) -> bool {
+        // Collect all non-overlapping positions in `lower` that match an element of a MAP group.
+        let mut sites: Vec<(usize, usize, usize, usize)> = Vec::new();
+        for (g_idx, group) in self.maps.iter().enumerate() {
+            for (e_idx, elem) in group.iter().enumerate() {
+                if elem.is_empty() {
+                    continue;
+                }
+                let mut offset = 0usize;
+                while let Some(rel) = lower[offset..].find(elem.as_str()) {
+                    let start = offset + rel;
+                    let end = start + elem.len();
+                    sites.push((start, end, g_idx, e_idx));
+                    offset = start + elem.chars().next().map_or(1, char::len_utf8);
+                }
+            }
+        }
+        if sites.is_empty() {
+            return false;
+        }
+        sites.sort_unstable_by_key(|&(start, end, _, _)| (start, std::cmp::Reverse(end)));
+
+        let mut cand = String::with_capacity(lower.len() + 8);
+        let mut budget = 256usize;
+        let max_depth = sites.len().min(3);
+        for target_subs in 1..=max_depth {
+            if self.emit_map_combos(
+                lower,
+                &sites,
+                0,
+                0,
+                target_subs,
+                &mut cand,
+                &mut budget,
+                push_if_valid,
+                out,
+            ) {
+                return true;
+            }
+            if budget == 0 {
+                break;
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_map_combos(
+        &self,
+        lower: &str,
+        sites: &[(usize, usize, usize, usize)],
+        site_idx: usize,
+        prev_end: usize,
+        remaining: usize,
+        cand: &mut String,
+        budget: &mut usize,
+        push_if_valid: &mut impl FnMut(&str, &mut Vec<String>) -> bool,
+        out: &mut Vec<String>,
+    ) -> bool {
+        if *budget == 0 {
+            return false;
+        }
+        if remaining == 0 {
+            let saved_len = cand.len();
+            cand.push_str(&lower[prev_end..]);
+            *budget = budget.saturating_sub(1);
+            let done = push_if_valid(cand, out);
+            cand.truncate(saved_len);
+            return done;
+        }
+        for i in site_idx..sites.len() {
+            let (start, end, g_idx, e_idx) = sites[i];
+            if start < prev_end {
+                continue;
+            }
+            let saved_len = cand.len();
+            cand.push_str(&lower[prev_end..start]);
+            for (alt_idx, alt) in self.maps[g_idx].iter().enumerate() {
+                if alt_idx == e_idx {
+                    continue;
+                }
+                let before_alt = cand.len();
+                cand.push_str(alt);
+                let done = self.emit_map_combos(
+                    lower,
+                    sites,
+                    i + 1,
+                    end,
+                    remaining - 1,
+                    cand,
+                    budget,
+                    push_if_valid,
+                    out,
+                );
+                cand.truncate(before_alt);
+                if done || *budget == 0 {
+                    cand.truncate(saved_len);
+                    return done;
+                }
+            }
+            cand.truncate(saved_len);
+        }
+        false
+    }
+
     /// Produces up to `max_suggestions` spelling suggestions for `word`.
     #[must_use]
     #[allow(clippy::too_many_lines)]
@@ -581,6 +860,10 @@ impl HunspellDict {
                     return out;
                 }
             }
+        }
+
+        if !self.maps.is_empty() && self.suggest_via_maps(&lower, &mut push_if_valid, &mut out) {
+            return out;
         }
 
         let chars: Vec<char> = lower.chars().collect();
@@ -700,6 +983,71 @@ impl HunspellDict {
 
         out
     }
+}
+
+fn parse_compound_rule(spec: &str) -> Vec<CompoundTerm> {
+    let mut terms = Vec::new();
+    let mut it = spec.chars().peekable();
+    while let Some(ch) = it.next() {
+        let flag = if ch == '(' {
+            let mut inner = None;
+            for c in it.by_ref() {
+                if c == ')' {
+                    break;
+                }
+                if inner.is_none() {
+                    inner = Some(c);
+                }
+            }
+            let Some(f) = inner else {
+                continue;
+            };
+            f
+        } else if ch == '*' || ch == '?' {
+            continue;
+        } else {
+            ch
+        };
+        let quant = match it.peek().copied() {
+            Some('*') => {
+                it.next();
+                CompoundQuant::ZeroOrMore
+            }
+            Some('?') => {
+                it.next();
+                CompoundQuant::ZeroOrOne
+            }
+            _ => CompoundQuant::One,
+        };
+        terms.push(CompoundTerm { flag, quant });
+    }
+    terms
+}
+
+fn parse_map_group(spec: &str) -> Vec<String> {
+    let mut group: Vec<String> = Vec::new();
+    let mut it = spec.chars();
+    while let Some(ch) = it.next() {
+        let item = if ch == '(' {
+            let mut multi = String::new();
+            for c in it.by_ref() {
+                if c == ')' {
+                    break;
+                }
+                multi.push(c);
+            }
+            if multi.is_empty() {
+                continue;
+            }
+            multi
+        } else {
+            ch.to_string()
+        };
+        if !group.contains(&item) {
+            group.push(item);
+        }
+    }
+    group
 }
 
 fn parse_condition(cond: &str) -> Vec<CondAtom> {

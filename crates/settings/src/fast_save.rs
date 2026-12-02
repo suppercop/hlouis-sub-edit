@@ -18,39 +18,37 @@ const DIGITS_2: &str = concat!(
 #[inline]
 fn is_default_ui_state(u: &UiStatePrefs) -> bool {
     const DEF_INPUT_FPS_BITS: u64 = (24_000.0_f64 / 1_001.0).to_bits();
-    let mismatch = u8::from(u.audio_h_zoom_ms_per_px.to_bits() != 5.0_f64.to_bits())
-        | u8::from(u.audio_v_zoom.to_bits() != 1.0_f32.to_bits())
-        | u8::from(u.audio_volume.to_bits() != 1.0_f32.to_bits())
-        | u8::from(!u.audio_spectrum_mode)
-        | u8::from(u.top_height_ratio.to_bits() != 0.62_f32.to_bits())
-        | u8::from(u.video_width_ratio.to_bits() != 0.52_f32.to_bits())
-        | u8::from(u.audio_height_ratio.to_bits() != 0.52_f32.to_bits())
-        | u8::from(!u.video_zoom_fit)
-        | u8::from(u.video_zoom_tenths != 1000)
-        | u8::from(u.window_width.is_some())
-        | u8::from(u.window_height.is_some())
-        | u8::from(u.window_x.is_some())
-        | u8::from(u.window_y.is_some())
-        | u8::from(u.window_maximized)
-        | u8::from(u.dialogs_json.is_some())
-        | u8::from(u.sort_reverse)
-        | u8::from(u.sort_selected_only)
-        | u8::from(u.export_fps_enabled)
-        | u8::from(u.export_input_fps.to_bits() != DEF_INPUT_FPS_BITS)
-        | u8::from(u.export_output_fps.to_bits() != 25.0_f64.to_bits())
-        | u8::from(u.export_fps_reverse)
-        | u8::from(!u.export_clean_enabled)
-        | u8::from(!u.export_strip_garbage)
-        | u8::from(!u.export_strip_extra_info)
-        | u8::from(u.export_strip_unused_styles)
-        | u8::from(u.export_strip_comments)
-        | u8::from(!u.recent_video_for_sub.is_empty())
-        | u8::from(!u.recent_line_filter_for_sub.is_empty());
-
-    mismatch == 0
+    u.audio_h_zoom_ms_per_px.to_bits() == 5.0_f64.to_bits()
+        && u.audio_v_zoom.to_bits() == 1.0_f32.to_bits()
+        && u.audio_volume.to_bits() == 1.0_f32.to_bits()
+        && u.audio_spectrum_mode
+        && u.top_height_ratio.to_bits() == 0.62_f32.to_bits()
+        && u.video_width_ratio.to_bits() == 0.52_f32.to_bits()
+        && u.audio_height_ratio.to_bits() == 0.52_f32.to_bits()
+        && u.video_zoom_fit
+        && u.video_zoom_tenths == 1000
+        && u.window_width.is_none()
+        && u.window_height.is_none()
+        && u.window_x.is_none()
+        && u.window_y.is_none()
+        && !u.window_maximized
+        && u.dialogs_json.is_none()
         && u.sort_key.as_bytes() == b"Start"
+        && !u.sort_reverse
+        && !u.sort_selected_only
         && u.export_format.as_bytes() == b"Ass"
+        && !u.export_fps_enabled
         && u.export_fps_mode.as_bytes() == b"CfrToCfr"
+        && u.export_input_fps.to_bits() == DEF_INPUT_FPS_BITS
+        && u.export_output_fps.to_bits() == 25.0_f64.to_bits()
+        && !u.export_fps_reverse
+        && u.export_clean_enabled
+        && u.export_strip_garbage
+        && u.export_strip_extra_info
+        && !u.export_strip_unused_styles
+        && !u.export_strip_comments
+        && u.recent_video_for_sub.is_empty()
+        && u.recent_line_filter_for_sub.is_empty()
 }
 
 #[inline]
@@ -66,107 +64,103 @@ fn is_default_wave2_tail(s: &AppSettings) -> bool {
         | b[7].to_bits()
         | b[8].to_bits()
         | b[9].to_bits();
-    let mismatch = u8::from(s.playback_speed.to_bits() != 1.0_f64.to_bits())
-        | u8::from(s.audio_eq_enabled)
-        | u8::from(bands_or != 0)
-        | u8::from(!s.audio_eq_profiles.is_empty());
-    mismatch == 0 && s.audio_eq_active_preset.as_bytes() == b"flat"
+    s.playback_speed.to_bits() == 1.0_f64.to_bits()
+        && !s.audio_eq_enabled
+        && bands_or == 0
+        && s.audio_eq_profiles.is_empty()
+        && s.audio_eq_active_preset.as_bytes() == b"flat"
 }
 
 #[inline]
 fn is_exact_default(s: &AppSettings) -> bool {
-    // Collapse all fixed-size scalar, bool, enum, and Option<[u8; 4]> checks into a
-    // single branchless u8 bitwise-OR accumulator before touching heap-allocated Strings.
-    let mut mismatch = u8::from(s.schema_version != CURRENT_SCHEMA_VERSION)
-        | u8::from(!s.unknown.is_empty())
+    s.schema_version == CURRENT_SCHEMA_VERSION
+        && s.unknown.is_empty()
         // general
-        | u8::from(!s.general.check_for_updates)
-        | u8::from(s.general.max_recent_files != 16)
-        | u8::from(s.general.undo_levels != 200)
-        | u8::from(s.general.undo_memory_mb != 256)
-        | u8::from(!s.general.save_on_close)
+        && s.general.check_for_updates
+        && s.general.max_recent_files == 16
+        && s.general.undo_levels == 200
+        && s.general.undo_memory_mb == 256
+        && s.general.save_on_close
         // appearance
-        | u8::from(s.appearance.theme_mode != ThemeMode::System)
-        | u8::from(s.appearance.eye_comfort_strength != 60)
-        | u8::from(s.appearance.eye_comfort_schedule_enabled)
-        | u8::from(s.appearance.eye_comfort_from_min != 1200)
-        | u8::from(s.appearance.eye_comfort_to_min != 360)
-        | u8::from(s.appearance.show_performance_overlay)
-        | u8::from(s.appearance.grid_font_size != 9)
-        | u8::from(s.appearance.edit_box_font_size != 11)
+        && s.appearance.theme_mode == ThemeMode::System
+        && s.appearance.eye_comfort_strength == 60
+        && !s.appearance.eye_comfort_schedule_enabled
+        && s.appearance.eye_comfort_from_min == 1200
+        && s.appearance.eye_comfort_to_min == 360
+        && !s.appearance.show_performance_overlay
+        && s.appearance.grid_font_size == 9
+        && s.appearance.edit_box_font_size == 11
         // interface
-        | u8::from(!s.interface.show_toolbar)
-        | u8::from(!s.interface.show_video)
-        | u8::from(!s.interface.show_audio)
-        | u8::from(s.interface.hide_overrides_mode != 1)
-        | u8::from(s.interface.hidden_tag_marker != HiddenTagMarker::AegisubCircle)
-        | u8::from(s.interface.hide_karaoke_only_markers)
-        | u8::from(!s.interface.show_col_layer)
-        | u8::from(!s.interface.show_col_actor)
-        | u8::from(!s.interface.show_col_effect)
-        | u8::from(!s.interface.show_col_margins)
-        | u8::from(!s.interface.show_col_cps)
-        | u8::from(s.interface.grid_header_color != Some([165, 207, 231, 255]))
-        | u8::from(s.interface.grid_line_num_color != Some([196, 236, 201, 255]))
+        && s.interface.show_toolbar
+        && s.interface.show_video
+        && s.interface.show_audio
+        && s.interface.hide_overrides_mode == 1
+        && s.interface.hidden_tag_marker == HiddenTagMarker::AegisubCircle
+        && !s.interface.hide_karaoke_only_markers
+        && s.interface.show_col_layer
+        && s.interface.show_col_actor
+        && s.interface.show_col_effect
+        && s.interface.show_col_margins
+        && s.interface.show_col_cps
+        && s.interface.grid_header_color == Some([165, 207, 231, 255])
+        && s.interface.grid_line_num_color == Some([196, 236, 201, 255])
         // audio
-        | u8::from(!s.audio.spectrum)
-        | u8::from(s.audio.spectrum_quality != 1)
-        | u8::from(s.audio.spectrum_freq_scale != 0)
-        | u8::from(s.audio.spectrum_cutoff != 0)
-        | u8::from(s.audio.medusa_hotkeys)
-        | u8::from(!s.audio.auto_focus)
-        | u8::from(!s.audio.auto_commit)
-        | u8::from(s.audio.lead_in_ms != 200)
-        | u8::from(s.audio.lead_out_ms != 300)
-        | u8::from(s.audio.cache_ram_mb != 512)
-        | u8::from(!s.audio.auto_snap_keyframes)
-        | u8::from(!s.audio.snap_to_lines)
-        | u8::from(s.audio.snap_distance_px != 10)
-        | u8::from(!s.audio.smart_timing);
-
-    mismatch |= u8::from(s.video.default_zoom_idx != 7)
-        | u8::from(s.video.fast_jump_step != 10)
-        | u8::from(s.video.check_script_res != 2)
-        | u8::from(s.video.detached_video)
-        | u8::from(s.video.detached_video_x != 80)
-        | u8::from(s.video.detached_video_y != 80)
-        | u8::from(s.video.detached_video_w != 854)
-        | u8::from(s.video.detached_video_h != 480)
-        | u8::from(s.video.idle_preindex_siblings)
-        | u8::from(s.video.index_cache_max_mb != 2048)
-        | u8::from(s.video.scene_detection)
-        | u8::from(s.video.frame_cache_max_mb != 256)
+        && s.audio.spectrum
+        && s.audio.spectrum_quality == 1
+        && s.audio.spectrum_freq_scale == 0
+        && s.audio.spectrum_cutoff == 0
+        && !s.audio.medusa_hotkeys
+        && s.audio.auto_focus
+        && s.audio.auto_commit
+        && s.audio.lead_in_ms == 200
+        && s.audio.lead_out_ms == 300
+        && s.audio.cache_ram_mb == 512
+        && s.audio.auto_snap_keyframes
+        && s.audio.snap_to_lines
+        && s.audio.snap_distance_px == 10
+        && s.audio.smart_timing
+        && s.audio.spatial_audio
+        // video
+        && s.video.default_zoom_idx == 7
+        && s.video.fast_jump_step == 10
+        && s.video.check_script_res == 2
+        && !s.video.detached_video
+        && s.video.detached_video_x == 80
+        && s.video.detached_video_y == 80
+        && s.video.detached_video_w == 854
+        && s.video.detached_video_h == 480
+        && !s.video.idle_preindex_siblings
+        && s.video.index_cache_max_mb == 2048
+        && !s.video.scene_detection
+        && s.video.frame_cache_max_mb == 256
         // timing
-        | u8::from(s.timing.default_duration_ms != 2000)
-        | u8::from(!s.timing.enable_lead_in)
-        | u8::from(!s.timing.enable_lead_out)
-        | u8::from(!s.timing.enable_adjacent)
-        | u8::from(!s.timing.enable_keyframe)
-        | u8::from(s.timing.adjacent_threshold_ms != 300)
-        | u8::from(s.timing.adjacent_bias.to_bits() != 1.0_f64.to_bits())
-        | u8::from(s.timing.key_start_before != 6)
-        | u8::from(s.timing.key_start_after != 5)
-        | u8::from(s.timing.key_end_before != 15)
-        | u8::from(s.timing.key_end_after != 10)
+        && s.timing.default_duration_ms == 2000
+        && s.timing.enable_lead_in
+        && s.timing.enable_lead_out
+        && s.timing.enable_adjacent
+        && s.timing.enable_keyframe
+        && s.timing.adjacent_threshold_ms == 300
+        && s.timing.adjacent_bias.to_bits() == 1.0_f64.to_bits()
+        && s.timing.key_start_before == 6
+        && s.timing.key_start_after == 5
+        && s.timing.key_end_before == 15
+        && s.timing.key_end_after == 10
         // autosave
-        | u8::from(!s.autosave.enabled)
-        | u8::from(s.autosave.interval_seconds != 60)
-        | u8::from(s.autosave.on_every_change)
-        | u8::from(!s.autosave.backup_enabled)
-        | u8::from(s.autosave.keep_count != 10)
+        && s.autosave.enabled
+        && s.autosave.interval_seconds == 60
+        && !s.autosave.on_every_change
+        && s.autosave.backup_enabled
+        && s.autosave.keep_count == 10
         // spellcheck + advanced
-        | u8::from(!s.spellcheck.enabled)
-        | u8::from(s.spellcheck.dict_dir.is_some())
-        | u8::from(!s.spellcheck.user_dictionary.is_empty())
-        | u8::from(s.advanced.worker_threads != 0)
-        | u8::from(!s.advanced.hardware_decode)
-        | u8::from(s.advanced.log_max_entries != 10_000);
-
-    if mismatch != 0 || !is_default_wave2_tail(s) || !is_default_ui_state(&s.ui_state) {
-        return false;
-    }
-
-    s.general.language.as_bytes() == b"en_US"
+        && s.spellcheck.enabled
+        && s.spellcheck.dict_dir.is_none()
+        && s.spellcheck.user_dictionary.is_empty()
+        && s.advanced.worker_threads == 0
+        && s.advanced.hardware_decode
+        && s.advanced.log_max_entries == 10_000
+        && is_default_wave2_tail(s)
+        && is_default_ui_state(&s.ui_state)
+        && s.general.language.as_bytes() == b"en_US"
         && s.appearance.grid_font_face.as_bytes() == b"Tahoma"
         && s.appearance.edit_box_font_face.as_bytes() == b"Consolas"
         && s.audio.provider.as_bytes() == b"FFmpegSource"
@@ -345,12 +339,18 @@ fn push_opt_rgba(out: &mut String, v: Option<[u8; 4]>) {
 }
 
 /// Fast pretty-JSON serializer matching `serde_json::to_string_pretty` byte-for-byte.
-#[allow(clippy::too_many_lines)]
+#[inline]
 pub(crate) fn save_json(s: &AppSettings) -> Result<String, SettingsError> {
     if is_exact_default(s) {
         return Ok(DEFAULT_SETTINGS_JSON.to_owned());
     }
+    save_json_non_default(s)
+}
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_lines)]
+fn save_json_non_default(s: &AppSettings) -> Result<String, SettingsError> {
     let mut out = String::with_capacity(DEFAULT_SETTINGS_JSON.len() + 256);
     out.push_str("{\n  \"schema_version\": ");
     push_u64(&mut out, u64::from(s.schema_version));
@@ -454,6 +454,8 @@ pub(crate) fn save_json(s: &AppSettings) -> Result<String, SettingsError> {
     push_u64(&mut out, u64::from(s.audio.snap_distance_px));
     out.push_str(",\n    \"smart_timing\": ");
     push_bool(&mut out, s.audio.smart_timing);
+    out.push_str(",\n    \"spatial_audio\": ");
+    push_bool(&mut out, s.audio.spatial_audio);
     out.push_str("\n  },\n  \"video\": {\n    \"provider\": ");
     push_str_json(&mut out, &s.video.provider);
     out.push_str(",\n    \"subtitle_provider\": ");

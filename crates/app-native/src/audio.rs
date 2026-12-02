@@ -8,7 +8,7 @@ use audio_cache::{
     AudioCache, AudioCacheConfig, BlockState, PlayStartDecision, PlayStartWaitPolicy,
     PriorityCoalescer, PriorityRequest,
 };
-use audio_out::{AudioOutput, PcmSource};
+use audio_out::{AudioOutput, ChannelLayout, LayoutPcmSource, OutputOptions, PcmSource};
 use audio_peaks::{PeakBucket, WaveformPyramid};
 use media::StreamingAudio;
 use media::{
@@ -230,10 +230,22 @@ fn decode_thread(
     cancel: &AtomicBool,
     tx: &Sender<Msg>,
     ctx: &egui::Context,
+    spatial_audio: bool,
 ) -> Result<(), String> {
     if stream {
         match StreamingAudio::open(path) {
-            Ok(audio) => return decode_stream(path, audio, &DecodeProgress { cancel, tx, ctx }),
+            Ok(audio) => {
+                return decode_stream(
+                    path,
+                    audio,
+                    &DecodeProgress {
+                        cancel,
+                        tx,
+                        ctx,
+                        spatial_audio,
+                    },
+                );
+            }
             Err(error) => match track_types(path) {
                 Ok(types) if !types.contains(&bestsource_audio_type()) => {
                     let _ = tx.send(Msg::NoAudio);
@@ -308,7 +320,12 @@ fn decode_thread(
         &info,
         &blocks,
         None,
-        &DecodeProgress { cancel, tx, ctx },
+        &DecodeProgress {
+            cancel,
+            tx,
+            ctx,
+            spatial_audio,
+        },
         |frame, count, bytes| {
             audio
                 .samples_into(frame, count, bytes)
@@ -371,6 +388,7 @@ struct DecodeProgress<'a> {
     cancel: &'a AtomicBool,
     tx: &'a Sender<Msg>,
     ctx: &'a egui::Context,
+    spatial_audio: bool,
 }
 
 impl DecodeProgress<'_> {
@@ -533,21 +551,27 @@ fn fill(
             decode.ctx.request_repaint();
             // Open WASAPI output asynchronously so the first waveform paints immediately and
             // sequential PCM decoding continues without stalling on device initialization.
-            let out_cache = Arc::clone(&blocks.cache);
+            let src_layout = ChannelLayout::from_ffmpeg_mask(info.channel_layout, channels);
+            let out_source: Arc<dyn PcmSource> =
+                Arc::new(LayoutPcmSource::new(Arc::clone(&blocks.cache), src_layout));
+            let out_opts = OutputOptions {
+                spatial_audio: decode.spatial_audio,
+            };
             let out_tx = decode.tx.clone();
             let out_ctx = decode.ctx.clone();
             if let Err(err) = std::thread::Builder::new()
                 .name("hlouis-audio-out-init".into())
                 .spawn(move || {
-                    let output = AudioOutput::open_default(out_cache as Arc<dyn PcmSource>)
+                    let output = AudioOutput::open_default_with_options(out_source, out_opts)
                         .map_err(|e| e.to_string());
                     let _ = out_tx.send(Msg::OutputReady(Box::new(output)));
                     out_ctx.request_repaint();
                 })
             {
-                let output =
-                    AudioOutput::open_default(Arc::clone(&blocks.cache) as Arc<dyn PcmSource>)
-                        .map_err(|e| format!("{e} (async init unavailable: {err})"));
+                let fallback_source: Arc<dyn PcmSource> =
+                    Arc::new(LayoutPcmSource::new(Arc::clone(&blocks.cache), src_layout));
+                let output = AudioOutput::open_default_with_options(fallback_source, out_opts)
+                    .map_err(|e| format!("{e} (async init unavailable: {err})"));
                 let _ = decode.tx.send(Msg::OutputReady(Box::new(output)));
                 decode.ctx.request_repaint();
             }
@@ -607,10 +631,13 @@ impl NativeAudio {
         let p: PathBuf = path.to_path_buf();
         let c = Arc::clone(&cancel);
         let ctx2 = ctx.clone();
+        let spatial_audio = control.spatial_audio();
         let thread = std::thread::Builder::new()
             .name("hlouis-audio-decode".to_owned())
             .spawn(move || {
-                if let Err(e) = decode_thread(&p, gate.as_deref(), stream, &c, &tx, &ctx2) {
+                if let Err(e) =
+                    decode_thread(&p, gate.as_deref(), stream, &c, &tx, &ctx2, spatial_audio)
+                {
                     let _ = tx.send(Msg::Error(e));
                     ctx2.request_repaint();
                 }
@@ -1243,6 +1270,7 @@ mod tests {
             is_float: false,
             num_samples: 3 * BLOCK_FRAMES as u64,
             start_time_s: 0.0,
+            channel_layout: 0,
         };
         let blocks = prepare_cache(&info).expect("PCM cache");
         let a = vec![1_000; BLOCK_FRAMES];

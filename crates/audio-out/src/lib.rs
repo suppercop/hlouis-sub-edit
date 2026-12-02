@@ -1,10 +1,12 @@
-//! Audio output through `cpal` (WASAPI shared mode on Windows).
+//! Audio output through `cpal` (WASAPI shared mode on Windows) and Windows Spatial Audio
+//! (`ISpatialAudioClient` for Windows Sonic / Dolby Atmos).
 //!
 //! [`AudioOutput`] pulls interleaved PCM from a [`PcmSource`] (implemented for
 //! [`audio_cache::AudioCache`]) on the device's real-time callback, converts the sample rate with
 //! `rubato` when the device rate differs, applies pitch-preserving WSOLA time-stretching when
-//! `playback_speed != 1.0`, maps channels, applies the 10-band graphic EQ when enabled, scales
-//! volume and plays a range `[start, end)` of source frames. Its playback clock
+//! `playback_speed != 1.0`, applies layout-aware channel downmix or WASAPI
+//! `WAVEFORMATEXTENSIBLE` pass-through mapping, applies the 10-band graphic EQ when enabled,
+//! scales volume and plays a range `[start, end)` of source frames. Its playback clock
 //! ([`AudioOutput::position`]) reports the source frame that is audible *now*, compensating for
 //! playback speed and the device latency reported by WASAPI, so the playback controller can use
 //! it as the master clock.
@@ -18,11 +20,13 @@
 mod engine;
 #[allow(unsafe_code)]
 mod ffi;
+mod layout;
 mod source;
 
 pub use audio_eq::BAND_COUNT as EQ_BAND_COUNT;
 pub use ffi::{cycles_per_second, process_cpu_cycles, process_cpu_time};
-pub use source::PcmSource;
+pub use layout::{ChannelLayout, ChannelMixer, SpatialAudioDecision, select_spatial_bed};
+pub use source::{LayoutPcmSource, PcmSource};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use engine::{Engine, Shared, position_at};
@@ -51,6 +55,23 @@ pub enum AudioOutError {
     Stream(String),
 }
 
+/// Options controlling how [`AudioOutput`] opens the output device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutputOptions {
+    /// Use Windows Spatial Audio (`ISpatialAudioClient` — Windows Sonic / Dolby Atmos) for
+    /// surround sources when enabled in Windows Sound settings, falling back gracefully to
+    /// standard WASAPI pass-through or layout-aware downmix when unavailable.
+    pub spatial_audio: bool,
+}
+
+impl Default for OutputOptions {
+    fn default() -> Self {
+        Self {
+            spatial_audio: true,
+        }
+    }
+}
+
 /// Description of the opened device stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputInfo {
@@ -66,6 +87,8 @@ pub struct OutputInfo {
     pub source_rate: u32,
     /// `true` when `rubato` converts the source rate to the device rate.
     pub resampling: bool,
+    /// `true` when rendering through Windows Spatial Audio (`ISpatialAudioClient`).
+    pub spatial_audio: bool,
 }
 
 /// Callback statistics, for latency / CPU reporting.
@@ -91,12 +114,18 @@ impl PlaybackStats {
     }
 }
 
+enum OutputBackend {
+    Cpal(cpal::Stream),
+    // Held only to keep the spatial render thread alive; dropping it stops the stream.
+    Spatial(#[allow(dead_code)] ffi::SpatialAudioStream),
+}
+
 /// An open output stream playing from a [`PcmSource`].
 ///
 /// The stream runs continuously while this value lives (silence when stopped) so that `play`
 /// starts with no device start-up delay; drop it to release the device.
 pub struct AudioOutput {
-    stream: cpal::Stream,
+    backend: OutputBackend,
     shared: Arc<Shared>,
     info: OutputInfo,
     src_rate: u32,
@@ -114,17 +143,60 @@ impl std::fmt::Debug for AudioOutput {
 
 impl AudioOutput {
     /// Opens the default output device of the default host (WASAPI on Windows) in shared mode
-    /// with its mix format and the smallest shared-mode buffer.
+    /// with its mix format and the smallest shared-mode buffer (with default [`OutputOptions`]).
     ///
     /// # Errors
     /// [`AudioOutError::NoDevice`] if there is no output device; other variants if the stream
     /// cannot be created.
     pub fn open_default(source: Arc<dyn PcmSource>) -> Result<Self, AudioOutError> {
+        Self::open_default_with_options(source, OutputOptions::default())
+    }
+
+    /// Opens the default output device with explicit [`OutputOptions`].
+    ///
+    /// When `options.spatial_audio` is `true` and `source` has a surround layout (`5.0`..`7.1`),
+    /// attempts Windows Spatial Audio (`ISpatialAudioClient`) first and falls back transparently
+    /// to standard WASAPI (multichannel pass-through or layout-aware stereo/mono downmix) if
+    /// spatial audio is unavailable or disabled in Windows.
+    ///
+    /// # Errors
+    /// See [`AudioOutput::open_default`].
+    pub fn open_default_with_options(
+        source: Arc<dyn PcmSource>,
+        options: OutputOptions,
+    ) -> Result<Self, AudioOutError> {
+        if options.spatial_audio && source.channel_layout().is_surround() {
+            let shared = Arc::new(Shared::new());
+            if let Some((spatial, sinfo)) =
+                ffi::SpatialAudioStream::try_open(Arc::clone(&source), Arc::clone(&shared))
+            {
+                let src_rate = source.sample_rate().max(1);
+                let info = OutputInfo {
+                    device_name: "Windows Spatial Audio".to_owned(),
+                    device_rate: sinfo.device_rate,
+                    device_channels: sinfo.device_channels,
+                    sample_format: "f32".to_owned(),
+                    source_rate: src_rate,
+                    resampling: src_rate != sinfo.device_rate,
+                    spatial_audio: true,
+                };
+                return Ok(Self {
+                    backend: OutputBackend::Spatial(spatial),
+                    shared,
+                    info,
+                    src_rate,
+                    dev_rate: sinfo.device_rate,
+                    stopped_at: std::sync::atomic::AtomicU64::new(0),
+                });
+            }
+        }
+
         let host = cpal::default_host();
         let device = host
             .default_output_device()
             .ok_or(AudioOutError::NoDevice)?;
-        Self::open_device(&device, source)
+        let dev_mask = ffi::default_device_channel_mask();
+        Self::open_device_inner(&device, source, dev_mask)
     }
 
     /// Opens `device` (see [`AudioOutput::open_default`]).
@@ -134,6 +206,14 @@ impl AudioOutput {
     pub fn open_device(
         device: &cpal::Device,
         source: Arc<dyn PcmSource>,
+    ) -> Result<Self, AudioOutError> {
+        Self::open_device_inner(device, source, None)
+    }
+
+    fn open_device_inner(
+        device: &cpal::Device,
+        source: Arc<dyn PcmSource>,
+        dev_channel_mask: Option<u32>,
     ) -> Result<Self, AudioOutError> {
         let supported = device
             .default_output_config()
@@ -148,8 +228,14 @@ impl AudioOutput {
 
         let src_rate = source.sample_rate().max(1);
         let dev_rate = config.sample_rate;
-        let engine = Engine::new(source, dev_rate, config.channels)
-            .map_err(|e| AudioOutError::Resampler(e.to_string()))?;
+        let src_layout = source.channel_layout();
+        let dev_layout = dev_channel_mask.map_or_else(
+            || ChannelLayout::from_channel_count(config.channels),
+            |mask| ChannelLayout::from_wasapi_mask(mask, config.channels),
+        );
+        let engine =
+            Engine::new_with_layouts(source, dev_rate, config.channels, src_layout, dev_layout)
+                .map_err(|e| AudioOutError::Resampler(e.to_string()))?;
         let shared = Arc::new(Shared::new());
         let info = OutputInfo {
             device_name,
@@ -158,6 +244,7 @@ impl AudioOutput {
             sample_format: format.to_string(),
             source_rate: engine.source_rate(),
             resampling: engine.source_rate() != engine.device_rate(),
+            spatial_audio: false,
         };
 
         let stream = match format {
@@ -177,7 +264,7 @@ impl AudioOutput {
             .play()
             .map_err(|e| AudioOutError::Stream(e.to_string()))?;
         Ok(Self {
-            stream,
+            backend: OutputBackend::Cpal(stream),
             shared,
             info,
             src_rate,
@@ -323,9 +410,15 @@ impl AudioOutput {
     /// # Errors
     /// [`AudioOutError::Stream`] if the device refuses.
     pub fn suspend(&self) -> Result<(), AudioOutError> {
-        self.stream
-            .pause()
-            .map_err(|e| AudioOutError::Stream(e.to_string()))
+        match &self.backend {
+            OutputBackend::Cpal(stream) => stream
+                .pause()
+                .map_err(|e| AudioOutError::Stream(e.to_string())),
+            OutputBackend::Spatial(_) => {
+                self.shared.stop();
+                Ok(())
+            }
+        }
     }
 }
 
@@ -356,6 +449,31 @@ impl OfflineRenderer {
         Ok(Self {
             engine: Engine::new(source, device_rate.max(1), device_channels)
                 .map_err(|e| AudioOutError::Resampler(e.to_string()))?,
+            shared: Shared::new(),
+        })
+    }
+
+    /// Renderer with explicit source and destination [`ChannelLayout`]s (for testing and offline
+    /// downmix/pass-through rendering).
+    ///
+    /// # Errors
+    /// [`AudioOutError::Resampler`] if the rate pair is unsupported.
+    pub fn new_with_layouts(
+        source: Arc<dyn PcmSource>,
+        device_rate: u32,
+        device_channels: u16,
+        src_layout: ChannelLayout,
+        dev_layout: ChannelLayout,
+    ) -> Result<Self, AudioOutError> {
+        Ok(Self {
+            engine: Engine::new_with_layouts(
+                source,
+                device_rate.max(1),
+                device_channels,
+                src_layout,
+                dev_layout,
+            )
+            .map_err(|e| AudioOutError::Resampler(e.to_string()))?,
             shared: Shared::new(),
         })
     }

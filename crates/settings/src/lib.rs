@@ -242,6 +242,8 @@ pub struct AudioPrefs {
     pub snap_distance_px: u32,
     /// Smart timing: snap newly inserted or untimed lines to the next speech segment via VAD.
     pub smart_timing: bool,
+    /// Enable Windows spatial audio (Windows Sonic / Dolby Atmos) for surround tracks when available.
+    pub spatial_audio: bool,
 }
 
 impl Default for AudioPrefs {
@@ -262,6 +264,7 @@ impl Default for AudioPrefs {
             snap_to_lines: true,
             snap_distance_px: 10,
             smart_timing: true,
+            spatial_audio: true,
         }
     }
 }
@@ -828,7 +831,8 @@ pub(crate) const DEFAULT_SETTINGS_JSON: &str = concat!(
     "    \"auto_snap_keyframes\": true,\n",
     "    \"snap_to_lines\": true,\n",
     "    \"snap_distance_px\": 10,\n",
-    "    \"smart_timing\": true\n",
+    "    \"smart_timing\": true,\n",
+    "    \"spatial_audio\": true\n",
     "  },\n",
     "  \"video\": {\n",
     "    \"provider\": \"FFmpegSource\",\n",
@@ -1466,6 +1470,7 @@ mod tests {
         full.audio.snap_to_lines = false;
         full.audio.snap_distance_px = 18;
         full.audio.smart_timing = false;
+        full.audio.spatial_audio = false;
         full.video.provider = "BestSource".to_owned();
         full.video.subtitle_provider = "libass".to_owned();
         full.video.default_zoom_idx = 3;
@@ -1617,6 +1622,7 @@ mod tests {
             s.audio.spectrum = next_u32() % 2 == 0;
             s.audio.spectrum_cutoff = i64::from(next_u32() % 100) - 50;
             s.audio.smart_timing = next_u32() % 2 == 0;
+            s.audio.spatial_audio = next_u32() % 2 == 0;
             s.video.detached_video = next_u32() % 2 == 0;
             s.video.detached_video_x = i32::try_from(next_u32() % 400).unwrap_or(0) - 200;
             s.video.detached_video_y = i32::try_from(next_u32() % 400).unwrap_or(0) - 200;

@@ -86,6 +86,89 @@ fn parses_and_writes_mkvmerge_timecodes_v1_and_v2() {
 }
 
 #[test]
+fn aegisub_351_write_v1_omits_assume_rate_ranges_and_roundtrips() {
+    // 1. CFR emits header + Assume only (0 range lines).
+    let cfr = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
+    let cfr_v1 = cfr.write_v1();
+    assert_eq!(cfr_v1, "# timecode format v1\nAssume 23.976024\n");
+    assert_eq!(parse_timecodes(&cfr_v1).expect("reparse cfr"), cfr);
+
+    // 2. VFR table that is actually CFR (all frames at 23.976 fps) also emits 0 range lines.
+    let cfr_as_vfr_ts: Vec<i64> = (0..120i64).map(|f| (f * 1_001 + 12) / 24).collect();
+    let cfr_as_vfr = Timecodes::from_vfr_ms(cfr_as_vfr_ts).expect("vfr");
+    let cfr_as_vfr_v1 = cfr_as_vfr.write_v1();
+    assert_eq!(cfr_as_vfr_v1, "# timecode format v1\nAssume 23.976024\n");
+    assert_eq!(
+        parse_timecodes(&cfr_as_vfr_v1).expect("reparse cfr_as_vfr"),
+        cfr
+    );
+
+    // 3. Fixture with Assume 23.976024 and two ranges (0..23 @ 29.97, 24..47 @ 23.976)
+    //    omits the 24..47 range matching Assume and round-trips identically.
+    let v1_raw = std::fs::read_to_string(Path::new(FIXTURES).join("timecodes_v1.txt")).expect("v1");
+    let tc_fixture = parse_timecodes(&v1_raw).expect("parse v1");
+    let fixture_written = tc_fixture.write_v1();
+    let fixture_lines: Vec<&str> = fixture_written.lines().collect();
+    assert_eq!(
+        fixture_lines.len(),
+        3,
+        "expected Assume-matching 24..47 range omitted: {fixture_written}"
+    );
+    assert_eq!(fixture_lines[0], "# timecode format v1");
+    assert_eq!(fixture_lines[1], "Assume 23.976024");
+    assert!(
+        fixture_lines[2].starts_with("0,23,"),
+        "unexpected range line: {}",
+        fixture_lines[2]
+    );
+    let fixture_rt = parse_timecodes(&fixture_written).expect("reparse fixture");
+    for f in 0..=60u32 {
+        let orig = tc_fixture.frame_to_time_ms(f, TimeType::Exact);
+        let rt = fixture_rt.frame_to_time_ms(f, TimeType::Exact);
+        assert!(
+            (orig - rt).abs() <= 1,
+            "fixture round-trip mismatch at frame {f}: {orig} vs {rt}"
+        );
+    }
+
+    // 4. Mixed VFR (200 frames @ 23.976, 60 frames @ 29.97, 200 frames @ 23.976):
+    //    Assume = 23.976024 (most common), only the middle 29.97 segment is emitted!
+    let mut mixed_ts = Vec::with_capacity(461);
+    for f in 0..200i64 {
+        mixed_ts.push((f * 1_001 + 12) / 24);
+    }
+    let t200 = (200 * 1_001 + 12) / 24;
+    for f in 0..60i64 {
+        mixed_ts.push(t200 + (f * 1_001 + 15) / 30);
+    }
+    let t260 = t200 + (60 * 1_001 + 15) / 30;
+    for f in 0..=200i64 {
+        mixed_ts.push(t260 + (f * 1_001 + 12) / 24);
+    }
+    let mixed = Timecodes::from_vfr_ms(mixed_ts).expect("mixed vfr");
+    let mixed_v1 = mixed.write_v1();
+    let lines: Vec<&str> = mixed_v1.lines().collect();
+    assert_eq!(
+        lines.len(),
+        3,
+        "expected header + Assume + 1 override: {mixed_v1}"
+    );
+    assert_eq!(lines[0], "# timecode format v1");
+    assert_eq!(lines[1], "Assume 23.976024");
+    assert_eq!(lines[2], "200,259,29.970030");
+
+    let mixed_rt = parse_timecodes(&mixed_v1).expect("reparse mixed");
+    for f in 0..=460u32 {
+        let orig = mixed.frame_to_time_ms(f, TimeType::Exact);
+        let rt = mixed_rt.frame_to_time_ms(f, TimeType::Exact);
+        assert!(
+            (orig - rt).abs() <= 1,
+            "mixed round-trip mismatch at frame {f}: {orig} vs {rt}"
+        );
+    }
+}
+
+#[test]
 fn vfr_v2_extrapolates_past_end_with_average_frame_duration() {
     // 5 listed frames spanning 0..200 ms: average duration 50 ms (20 fps), not 24000/1001.
     let tc = keyframes::parse_timecodes("# timecode format v2\n0\n30\n80\n120\n200\n").expect("v2");

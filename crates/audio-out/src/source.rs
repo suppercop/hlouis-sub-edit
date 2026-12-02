@@ -1,5 +1,6 @@
 //! PCM sources the output engine pulls from.
 
+use crate::layout::ChannelLayout;
 use audio_cache::AudioCache;
 
 /// Interleaved PCM the audio callback pulls from.
@@ -18,6 +19,70 @@ pub trait PcmSource: Send + Sync + 'static {
     /// `out.len()` is a multiple of [`PcmSource::channels`]. Returns the number of frames
     /// written; frames past the end (or not available) are left to the caller to zero.
     fn read_f32(&self, start_frame: u64, out: &mut [f32]) -> usize;
+
+    /// Source channel layout (defaults to inferring a standard layout from [`Self::channels`]).
+    fn channel_layout(&self) -> ChannelLayout {
+        ChannelLayout::from_channel_count(self.channels())
+    }
+}
+
+/// Wraps any [`PcmSource`] (or `Arc<S>`) with an explicit [`ChannelLayout`] such as the `FFmpeg`
+/// `AVChannelLayout.u.mask` reported by `BestSource` / `StreamingAudio`.
+pub struct LayoutPcmSource<S> {
+    inner: S,
+    layout: ChannelLayout,
+}
+
+impl<S> LayoutPcmSource<S> {
+    /// Attaches `layout` to `inner` without copying PCM data.
+    #[must_use]
+    pub const fn new(inner: S, layout: ChannelLayout) -> Self {
+        Self { inner, layout }
+    }
+}
+
+impl<S: PcmSource> PcmSource for LayoutPcmSource<S> {
+    fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate()
+    }
+
+    fn channels(&self) -> u16 {
+        self.inner.channels()
+    }
+
+    fn total_frames(&self) -> u64 {
+        self.inner.total_frames()
+    }
+
+    fn read_f32(&self, start_frame: u64, out: &mut [f32]) -> usize {
+        self.inner.read_f32(start_frame, out)
+    }
+
+    fn channel_layout(&self) -> ChannelLayout {
+        self.layout
+    }
+}
+
+impl<S: PcmSource> PcmSource for std::sync::Arc<S> {
+    fn sample_rate(&self) -> u32 {
+        (**self).sample_rate()
+    }
+
+    fn channels(&self) -> u16 {
+        (**self).channels()
+    }
+
+    fn total_frames(&self) -> u64 {
+        (**self).total_frames()
+    }
+
+    fn read_f32(&self, start_frame: u64, out: &mut [f32]) -> usize {
+        (**self).read_f32(start_frame, out)
+    }
+
+    fn channel_layout(&self) -> ChannelLayout {
+        (**self).channel_layout()
+    }
 }
 
 impl PcmSource for AudioCache<f32> {

@@ -8,7 +8,11 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod command_id;
 mod fast_parse;
+
+pub use command_id::CommandId;
+pub(crate) use command_id::map_aegisub_command;
 
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use std::borrow::Cow;
@@ -277,54 +281,6 @@ impl Default for AutosaveSettings {
             autobackup_dir: "?user/autoback".to_owned(),
         }
     }
-}
-
-/// Canonical `hlouis-sub-edit` command IDs mapped from Aegisub `hotkey.json` command strings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CommandId {
-    AppExit,
-    FileNew,
-    FileOpen,
-    FileSave,
-    FileSaveAs,
-    EditUndo,
-    EditRedo,
-    EditFindReplace,
-    EditLineCopy,
-    EditLineCut,
-    EditLinePaste,
-    EditLinePasteOver,
-    EditLineDelete,
-    EditLineDuplicate,
-    EditLineSplitByKaraoke,
-    EditLineSplitByVideo,
-    EditLineJoinConcat,
-    EditLineJoinKeepFirst,
-    SubtitleSelectAll,
-    SubtitleSelectVisible,
-    TimeShift,
-    TimeSnapStartVideo,
-    TimeSnapEndVideo,
-    TimeSnapScene,
-    AudioPlaySelection,
-    AudioPlayLine,
-    AudioPlayBefore,
-    AudioPlayAfter,
-    AudioStop,
-    AudioCommit,
-    AudioCommitStay,
-    AudioCommitNext,
-    AudioCommitPrev,
-    AudioGoTo,
-    VideoPlay,
-    VideoPlayLine,
-    VideoJump,
-    VideoDetach,
-    VideoFocusSeek,
-    VideoFrameNext,
-    VideoFramePrev,
-    ToolStyleManager,
-    ToolFontsCollector,
 }
 
 /// Key combination from `hotkey.json`.
@@ -1202,55 +1158,6 @@ impl<'de> DeserializeSeed<'de> for RootHotkeySeed<'_> {
             }
         }
         d.deserialize_any(V(self.0))
-    }
-}
-
-pub(crate) fn map_aegisub_command(name: &str) -> Option<CommandId> {
-    match name {
-        "app/exit" => Some(CommandId::AppExit),
-        "subtitle/new" => Some(CommandId::FileNew),
-        "subtitle/open" => Some(CommandId::FileOpen),
-        "subtitle/save" => Some(CommandId::FileSave),
-        "subtitle/save_as" | "subtitle/save/as" => Some(CommandId::FileSaveAs),
-        "subtitle/select/all" => Some(CommandId::SubtitleSelectAll),
-        "subtitle/select/visible" => Some(CommandId::SubtitleSelectVisible),
-        "edit/undo" => Some(CommandId::EditUndo),
-        "edit/redo" => Some(CommandId::EditRedo),
-        "edit/find_replace" => Some(CommandId::EditFindReplace),
-        "edit/line/copy" => Some(CommandId::EditLineCopy),
-        "edit/line/cut" => Some(CommandId::EditLineCut),
-        "edit/line/paste" => Some(CommandId::EditLinePaste),
-        "edit/line/paste/over" => Some(CommandId::EditLinePasteOver),
-        "edit/line/delete" => Some(CommandId::EditLineDelete),
-        "edit/line/duplicate" => Some(CommandId::EditLineDuplicate),
-        "edit/line/split/by_karaoke" => Some(CommandId::EditLineSplitByKaraoke),
-        "edit/line/split/before" | "edit/line/split/after" => Some(CommandId::EditLineSplitByVideo),
-        "edit/line/join/concatenate" => Some(CommandId::EditLineJoinConcat),
-        "edit/line/join/keep_first" => Some(CommandId::EditLineJoinKeepFirst),
-        "time/shift" => Some(CommandId::TimeShift),
-        "time/snap/start_video" => Some(CommandId::TimeSnapStartVideo),
-        "time/snap/end_video" => Some(CommandId::TimeSnapEndVideo),
-        "time/snap/scene" => Some(CommandId::TimeSnapScene),
-        "audio/play/selection" => Some(CommandId::AudioPlaySelection),
-        "audio/play/line" => Some(CommandId::AudioPlayLine),
-        "audio/play/selection/before" => Some(CommandId::AudioPlayBefore),
-        "audio/play/selection/after" => Some(CommandId::AudioPlayAfter),
-        "audio/stop" => Some(CommandId::AudioStop),
-        "audio/commit" => Some(CommandId::AudioCommit),
-        "audio/commit/stay" => Some(CommandId::AudioCommitStay),
-        "audio/commit/next" => Some(CommandId::AudioCommitNext),
-        "audio/commit/prev" => Some(CommandId::AudioCommitPrev),
-        "audio/go_to" => Some(CommandId::AudioGoTo),
-        "video/play" => Some(CommandId::VideoPlay),
-        "video/play/line" => Some(CommandId::VideoPlayLine),
-        "video/jump" => Some(CommandId::VideoJump),
-        "video/detach" => Some(CommandId::VideoDetach),
-        "video/focus_seek" => Some(CommandId::VideoFocusSeek),
-        "video/frame/next" => Some(CommandId::VideoFrameNext),
-        "video/frame/prev" => Some(CommandId::VideoFramePrev),
-        "tool/style_manager" => Some(CommandId::ToolStyleManager),
-        "tool/fonts_collector" => Some(CommandId::ToolFontsCollector),
-        _ => None,
     }
 }
 

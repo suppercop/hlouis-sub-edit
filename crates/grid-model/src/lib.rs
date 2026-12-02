@@ -180,32 +180,26 @@ impl OverlapIndex {
         let mut any_overlap = false;
         let mut unsorted_at: Option<(usize, u32)> = None;
 
-        {
-            let overlaps = self.overlaps.as_mut_slice();
-            let sorted_starts = &mut self.sorted_starts;
-            let prefix_max_end = &mut self.prefix_max_end;
-
-            for (i, r) in rows.iter().enumerate() {
-                if !r.is_comment && r.end_cs > r.start_cs {
-                    #[allow(clippy::cast_possible_truncation)]
-                    let packed = (u64::from(r.start_cs) << 32) | (i as u64);
-                    sorted_starts.push(packed);
-                    if r.start_cs < prev_start {
-                        unsorted_at = Some((i, r.start_cs));
-                        break;
-                    }
-                    prev_start = r.start_cs;
-                    if max_end_row != usize::MAX && r.start_cs < max_end {
-                        overlaps[i] = 1;
-                        overlaps[max_end_row] = 1;
-                        any_overlap = true;
-                    }
-                    if r.end_cs > max_end {
-                        max_end = r.end_cs;
-                        max_end_row = i;
-                    }
-                    prefix_max_end.push(max_end);
+        for (i, r) in rows.iter().enumerate() {
+            if !r.is_comment && r.end_cs > r.start_cs {
+                #[allow(clippy::cast_possible_truncation)]
+                let packed = (u64::from(r.start_cs) << 32) | (i as u64);
+                self.sorted_starts.push(packed);
+                if r.start_cs < prev_start {
+                    unsorted_at = Some((i, r.start_cs));
+                    break;
                 }
+                prev_start = r.start_cs;
+                if max_end_row != usize::MAX && r.start_cs < max_end {
+                    self.overlaps[i] = 1;
+                    self.overlaps[max_end_row] = 1;
+                    any_overlap = true;
+                }
+                if r.end_cs > max_end {
+                    max_end = r.end_cs;
+                    max_end_row = i;
+                }
+                self.prefix_max_end.push(max_end);
             }
         }
 
@@ -1543,57 +1537,52 @@ impl GridModel {
         if let Some(vt) = video_time_cs {
             if self.overlap.active_starts_sorted {
                 let mut i = 0usize;
-                for (slot, (&rt, &ov)) in dst.iter_mut().zip(rows.iter().zip(overlaps.iter())) {
+                while i < len {
+                    let rt = rows[i];
                     if !rt.is_comment && rt.end_cs > rt.start_cs {
                         if rt.start_cs > vt {
                             break;
                         }
-                        *slot = RowFlags {
+                        dst[i] = RowFlags {
                             row_index: start + i,
                             is_comment: false,
                             is_selected: false,
                             is_active: false,
-                            is_overlapping: ov != 0,
+                            is_overlapping: overlaps[i] != 0,
                             is_visible_on_video_frame: vt < rt.end_cs,
                         };
                     } else {
-                        *slot = RowFlags {
+                        dst[i] = RowFlags {
                             row_index: start + i,
                             is_comment: rt.is_comment,
                             is_selected: false,
                             is_active: false,
-                            is_overlapping: ov != 0,
+                            is_overlapping: overlaps[i] != 0,
                             is_visible_on_video_frame: false,
                         };
                     }
                     i += 1;
                 }
-                for (offset, (slot, (&rt, &ov))) in dst[i..]
-                    .iter_mut()
-                    .zip(rows[i..].iter().zip(overlaps[i..].iter()))
-                    .enumerate()
-                {
-                    *slot = RowFlags {
-                        row_index: start + i + offset,
-                        is_comment: rt.is_comment,
+                while i < len {
+                    dst[i] = RowFlags {
+                        row_index: start + i,
+                        is_comment: rows[i].is_comment,
                         is_selected: false,
                         is_active: false,
-                        is_overlapping: ov != 0,
+                        is_overlapping: overlaps[i] != 0,
                         is_visible_on_video_frame: false,
                     };
+                    i += 1;
                 }
             } else {
-                for (i, (slot, (&rt, &ov))) in dst
-                    .iter_mut()
-                    .zip(rows.iter().zip(overlaps.iter()))
-                    .enumerate()
-                {
-                    *slot = RowFlags {
+                for i in 0..len {
+                    let rt = rows[i];
+                    dst[i] = RowFlags {
                         row_index: start + i,
                         is_comment: rt.is_comment,
                         is_selected: false,
                         is_active: false,
-                        is_overlapping: ov != 0,
+                        is_overlapping: overlaps[i] != 0,
                         is_visible_on_video_frame: !rt.is_comment
                             && vt >= rt.start_cs
                             && vt < rt.end_cs,
@@ -1601,17 +1590,13 @@ impl GridModel {
                 }
             }
         } else {
-            for (i, (slot, (&rt, &ov))) in dst
-                .iter_mut()
-                .zip(rows.iter().zip(overlaps.iter()))
-                .enumerate()
-            {
-                *slot = RowFlags {
+            for i in 0..len {
+                dst[i] = RowFlags {
                     row_index: start + i,
-                    is_comment: rt.is_comment,
+                    is_comment: rows[i].is_comment,
                     is_selected: false,
                     is_active: false,
-                    is_overlapping: ov != 0,
+                    is_overlapping: overlaps[i] != 0,
                     is_visible_on_video_frame: false,
                 };
             }

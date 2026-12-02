@@ -216,7 +216,8 @@ fn is_simple_ascii_decimal(s: &str) -> bool {
 
 /// Computes the effective style state at `byte_pos`, resolving both bare `\r` (back to
 /// `active_style_name`) and named `\rStyleName` against the script's full `styles` table
-/// (mirrors Aegisub `SubsEditBox` / `AssDialogueBlockOverride`).
+/// (mirrors Aegisub `SubsEditBox` / `AssDialogueBlockOverride`), including animated `\t(...)`
+/// end states.
 #[must_use]
 pub fn effective_state_at(
     text: &str,
@@ -249,6 +250,7 @@ pub fn effective_state_at(
             &mut cur_style,
             styles,
             &mut state,
+            0,
         );
         pos = block_end + 1;
     }
@@ -289,6 +291,31 @@ fn find_tag_end(bytes: &[u8], start: usize) -> usize {
     len
 }
 
+/// Extracts the inner tag substring from `\t([t1,t2,][accel,]<tags>)` (returns `None` if unclosed
+/// or containing no `\` tags).
+#[inline]
+fn extract_t_inner_tags(rest: &str) -> Option<&str> {
+    let trimmed = rest.trim_start();
+    if !trimmed.starts_with('(') {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut depth = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth -= 1;
+            if depth == 0 {
+                let inner = &trimmed[1..idx];
+                let first_bs = find_byte(inner.as_bytes(), b'\\')?;
+                return Some(&inner[first_bs..]);
+            }
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_lines)]
 fn apply_override_block_to_state<'a>(
     block: &'a str,
@@ -296,6 +323,7 @@ fn apply_override_block_to_state<'a>(
     cur_style: &mut Option<&'a AssStyle>,
     styles: &'a [AssStyle],
     state: &mut BorrowedStyleState<'a>,
+    depth: u8,
 ) {
     let bytes = block.as_bytes();
     let len = bytes.len();
@@ -435,6 +463,20 @@ fn apply_override_block_to_state<'a>(
                     && let Some(nz) = parse_ascii_i32_nonzero_checked(rest)
                 {
                     state.strikeout = nz;
+                }
+            }
+            b't' => {
+                if depth < 16
+                    && let Some(inner_tags) = extract_t_inner_tags(&tag[1..])
+                {
+                    apply_override_block_to_state(
+                        inner_tags,
+                        base_style,
+                        cur_style,
+                        styles,
+                        state,
+                        depth + 1,
+                    );
                 }
             }
             b'r' => {
