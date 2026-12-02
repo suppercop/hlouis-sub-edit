@@ -55,6 +55,11 @@ pub struct KaraokeTimingController {
     dirty: bool,
 }
 
+#[inline]
+fn ms_diff_to_cs(diff_ms: i64) -> u32 {
+    u32::try_from(diff_ms.max(0) / 10).unwrap_or(u32::MAX)
+}
+
 impl KaraokeTimingController {
     /// Loads an [`AssEvent`] into karaoke timing mode.
     ///
@@ -214,18 +219,18 @@ impl KaraokeTimingController {
             let left = &mut self.syllables[b - 1];
             match left.kind {
                 Some(KaraokeKind::Kt) => {
-                    let abs_cs = u32::try_from(final_ms - self.line_start_ms).unwrap_or(0) / 10;
+                    let abs_cs = ms_diff_to_cs(final_ms - self.line_start_ms);
                     left.set_duration_cs(abs_cs);
                 }
                 None => {
-                    let left_cs = u32::try_from(final_ms - min_ms).unwrap_or(0) / 10;
+                    let left_cs = ms_diff_to_cs(final_ms - min_ms);
                     if left_cs > 0 {
                         left.kind = Some(KaraokeKind::K);
                     }
                     left.set_duration_cs(left_cs);
                 }
                 Some(_) => {
-                    let left_cs = u32::try_from(final_ms - min_ms).unwrap_or(0) / 10;
+                    let left_cs = ms_diff_to_cs(final_ms - min_ms);
                     left.set_duration_cs(left_cs);
                 }
             }
@@ -235,32 +240,32 @@ impl KaraokeTimingController {
             let right = &mut tail[0];
             match left.kind {
                 Some(KaraokeKind::Kt) => {
-                    let abs_cs = u32::try_from(final_ms - self.line_start_ms).unwrap_or(0) / 10;
+                    let abs_cs = ms_diff_to_cs(final_ms - self.line_start_ms);
                     left.set_duration_cs(abs_cs);
                 }
                 None => {
-                    let left_cs = u32::try_from(final_ms - min_ms).unwrap_or(0) / 10;
+                    let left_cs = ms_diff_to_cs(final_ms - min_ms);
                     if left_cs > 0 {
                         left.kind = Some(KaraokeKind::K);
                     }
                     left.set_duration_cs(left_cs);
                 }
                 Some(_) => {
-                    let left_cs = u32::try_from(final_ms - min_ms).unwrap_or(0) / 10;
+                    let left_cs = ms_diff_to_cs(final_ms - min_ms);
                     left.set_duration_cs(left_cs);
                 }
             }
             match right.kind {
                 Some(KaraokeKind::Kt) => {}
                 None => {
-                    let right_cs = u32::try_from(max_ms - final_ms).unwrap_or(0) / 10;
+                    let right_cs = ms_diff_to_cs(max_ms - final_ms);
                     if right_cs > 0 {
                         right.kind = Some(KaraokeKind::K);
                     }
                     right.set_duration_cs(right_cs);
                 }
                 Some(_) => {
-                    let right_cs = u32::try_from(max_ms - final_ms).unwrap_or(0) / 10;
+                    let right_cs = ms_diff_to_cs(max_ms - final_ms);
                     right.set_duration_cs(right_cs);
                 }
             }
@@ -545,6 +550,16 @@ mod tests {
     use super::*;
     use ass_core::AssTime;
 
+    fn assert_matches_full_rebuild(ctrl: &KaraokeTimingController) {
+        let mut rebuilt = ctrl.clone();
+        rebuilt.rebuild_boundaries();
+        assert_eq!(
+            ctrl.boundaries_ms(),
+            rebuilt.boundaries_ms(),
+            "incremental boundaries diverged from full rebuild"
+        );
+    }
+
     #[test]
     fn drag_split_join_tag_switch_and_commit() {
         let ev = AssEvent::dialogue(
@@ -562,12 +577,14 @@ mod tests {
             .update_drag_boundary(1505, &[1500], 20, false)
             .expect("drag");
         assert_eq!(snapped, 1500);
+        assert_matches_full_rebuild(&ctrl);
         ctrl.end_drag_boundary();
         assert_eq!(ctrl.syllable(0).expect("s0").duration_cs, 50);
         assert_eq!(ctrl.syllable(1).expect("s1").duration_cs, 50);
 
         // Split "raoke" at char offset 2 -> "ra" + "oke"
         ctrl.split_at(1, 2).expect("split");
+        assert_matches_full_rebuild(&ctrl);
         assert_eq!(ctrl.syllable_count(), 3);
         assert_eq!(ctrl.syllable(1).expect("s1").text, "ra");
         assert_eq!(ctrl.syllable(2).expect("s2").text, "oke");
@@ -581,9 +598,11 @@ mod tests {
         // Switch all tags to \kf
         ctrl.set_tag_type(KaraokeKind::Kf, None).expect("tag");
         assert!(ctrl.is_dirty());
+        assert_matches_full_rebuild(&ctrl);
 
         // Join syllables 1 and 2 back together
         ctrl.join_range(1, 2).expect("join");
+        assert_matches_full_rebuild(&ctrl);
         assert_eq!(ctrl.syllable_count(), 2);
 
         let cmd = ctrl.commit(ev.text()).expect("dirty commit");
@@ -607,6 +626,7 @@ mod tests {
         // (absolute from line_start_ms) and updates `\k20` -> `\k30`.
         ctrl.begin_drag_boundary(2).expect("begin 2");
         assert_eq!(ctrl.update_drag_boundary(700, &[], 0, true), Some(700));
+        assert_matches_full_rebuild(&ctrl);
         ctrl.end_drag_boundary();
         assert_eq!(ctrl.syllable(1).expect("s1").duration_cs, 70);
         assert_eq!(ctrl.syllable(2).expect("s2").duration_cs, 30);
@@ -615,6 +635,7 @@ mod tests {
         // without corrupting `\kt70`.
         ctrl.begin_drag_boundary(1).expect("begin 1");
         assert_eq!(ctrl.update_drag_boundary(400, &[], 0, true), Some(400));
+        assert_matches_full_rebuild(&ctrl);
         ctrl.end_drag_boundary();
         assert_eq!(ctrl.syllable(0).expect("s0").duration_cs, 40);
         assert_eq!(ctrl.syllable(1).expect("s1").duration_cs, 70);
@@ -642,6 +663,7 @@ mod tests {
         let ev = AssEvent::dialogue(AssTime::from_cs(0), AssTime::from_cs(60), r"{\k60}さくら");
         let mut ctrl = KaraokeTimingController::from_event(0, &ev);
         ctrl.split_at(0, 1).expect("split cjk");
+        assert_matches_full_rebuild(&ctrl);
         assert_eq!(ctrl.syllable(0).expect("s0").text, "さ");
         assert_eq!(ctrl.syllable(1).expect("s1").text, "くら");
 
@@ -652,6 +674,7 @@ mod tests {
         );
         let mut ctrl2 = KaraokeTimingController::from_event(0, &ev2);
         ctrl2.split_at(0, 3).expect("split 5-char cjk");
+        assert_matches_full_rebuild(&ctrl2);
         assert_eq!(ctrl2.syllable(0).expect("s0").text, "ありが");
         assert_eq!(ctrl2.syllable(1).expect("s1").text, "とう");
     }
@@ -667,6 +690,7 @@ mod tests {
         ctrl.begin_drag_boundary(1).expect("begin");
         let pos = ctrl.update_drag_boundary(200, &[], 0, true).expect("drag");
         assert_eq!(pos, 200);
+        assert_matches_full_rebuild(&ctrl);
         ctrl.end_drag_boundary();
         let cmd = ctrl.commit(ev.text()).expect("commit");
         let EditCommand::ModifyEventText { after, .. } = cmd else {
@@ -685,6 +709,7 @@ mod tests {
         let mut ctrl = KaraokeTimingController::from_event(0, &ev);
         ctrl.begin_drag_boundary(2).expect("begin");
         ctrl.join_range(1, 2).expect("join");
+        assert_matches_full_rebuild(&ctrl);
         assert_eq!(ctrl.update_drag_boundary(400, &[], 0, true), None);
     }
 
@@ -712,6 +737,7 @@ mod tests {
             .update_drag_boundary(900, &[], 0, true)
             .expect("drag last");
         assert_eq!(pos, 900);
+        assert_matches_full_rebuild(&ctrl_last);
         assert_eq!(ctrl_last.syllable(1).expect("s1").duration_cs, 60);
 
         // split_at refuses to split inside \N, combining dakuten, or ZWJ emoji sequence.
@@ -726,5 +752,63 @@ mod tests {
         );
         let mut ctrl_dak = KaraokeTimingController::from_event(0, &ev_dakuten);
         assert!(ctrl_dak.split_at(0, 1).is_err());
+    }
+
+    #[test]
+    fn incremental_boundary_updates_match_full_rebuild_across_edge_cases() {
+        // 1. Zero-duration syllables, negative pointer_ms, past-end pointer_ms, snapping.
+        let ev = AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(250),
+            r"{\k0}a{\k50}bc{\k0}de{\k50}fg",
+        );
+        let mut ctrl = KaraokeTimingController::from_event(0, &ev);
+        assert_matches_full_rebuild(&ctrl);
+        let snaps = [900, 1000, 1200, 1200, 1500, 2200, 2500];
+
+        for b in 1..=ctrl.syllable_count() {
+            ctrl.begin_drag_boundary(b).expect("begin");
+            for &ptr in &[-500, 0, 1000, 1195, 1347, 1500, 2204, 99999] {
+                let _ = ctrl.update_drag_boundary(ptr, &snaps, 20, false);
+                assert_matches_full_rebuild(&ctrl);
+                let _ = ctrl.update_drag_boundary(ptr, &[], 0, true);
+                assert_matches_full_rebuild(&ctrl);
+            }
+            ctrl.end_drag_boundary();
+        }
+
+        // 2. Split & join sequence including Unicode Vietnamese + rejected single-element join.
+        let ev_uni = AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(120),
+            r"{\k40}Tiếng{\k40}Việt{\k40}Nam",
+        );
+        let mut ctrl_uni = KaraokeTimingController::from_event(0, &ev_uni);
+        ctrl_uni.split_at(0, 2).expect("split vn");
+        assert_matches_full_rebuild(&ctrl_uni);
+        ctrl_uni.split_at(2, 2).expect("split vn 2");
+        assert_matches_full_rebuild(&ctrl_uni);
+        ctrl_uni.join_range(1, 3).expect("join middle");
+        assert_matches_full_rebuild(&ctrl_uni);
+        assert!(ctrl_uni.join_range(0, 0).is_err());
+        assert_matches_full_rebuild(&ctrl_uni);
+
+        // 3. Large duration where diff_ms exceeds u32::MAX must not truncate to 0 cs.
+        let ev_huge = AssEvent::dialogue(
+            AssTime::from_cs(0),
+            AssTime::from_cs(100),
+            r"{\k500000000}a{\k500000000}b",
+        );
+        let mut ctrl_huge = KaraokeTimingController::from_event(0, &ev_huge);
+        assert_matches_full_rebuild(&ctrl_huge);
+        ctrl_huge.begin_drag_boundary(1).expect("begin huge");
+        // Drag to 4_500_000_000 ms (450_000_000 cs, > u32::MAX ms = 4_294_967_295)
+        let moved = ctrl_huge
+            .update_drag_boundary(4_500_000_000, &[], 0, true)
+            .expect("drag huge");
+        assert_eq!(moved, 4_500_000_000);
+        assert_eq!(ctrl_huge.syllable(0).expect("s0").duration_cs, 450_000_000);
+        assert_eq!(ctrl_huge.syllable(1).expect("s1").duration_cs, 550_000_000);
+        assert_matches_full_rebuild(&ctrl_huge);
     }
 }

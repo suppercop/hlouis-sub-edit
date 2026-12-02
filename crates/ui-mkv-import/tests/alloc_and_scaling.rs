@@ -3,22 +3,28 @@
 use mkv_import::TrackPickerRow;
 use mkv_subs::SubtitleCodec;
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 use ui_mkv_import::row_matches_filter;
 
 struct CountingAlloc;
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static THREAD_ALLOCS: Cell<usize> = const { Cell::new(0) };
+}
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
+// SAFETY: Delegates directly to the system global allocator after bumping a thread-local counter.
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        let _ = THREAD_ALLOCS.try_with(|c| c.set(c.get().wrapping_add(1)));
+        // SAFETY: Forwarding `layout` directly to `System::alloc` satisfies `GlobalAlloc`.
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: Forwarding `ptr` and `layout` directly to `System::dealloc` satisfies `GlobalAlloc`.
         unsafe { System.dealloc(ptr, layout) }
     }
 }
@@ -40,10 +46,11 @@ fn empty_filter_zero_alloc() {
         unselectable_reason: None,
         selected: true,
     };
-    let before = ALLOC_COUNT.load(Ordering::Relaxed);
+    let before = THREAD_ALLOCS.with(Cell::get);
     for _ in 0..10_000 {
         assert!(std::hint::black_box(row_matches_filter(&row, "")));
+        assert!(std::hint::black_box(row_matches_filter(&row, "vie")));
     }
-    let after = ALLOC_COUNT.load(Ordering::Relaxed);
+    let after = THREAD_ALLOCS.with(Cell::get);
     assert_eq!(after - before, 0);
 }

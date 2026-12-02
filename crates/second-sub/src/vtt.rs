@@ -19,10 +19,22 @@ fn parse_vtt_time(raw: &str) -> Option<AssTime> {
     }
 
     let mut parts = hms.split(':');
-    let first = parts.next()?.parse::<u64>().ok()?;
-    let second = parts.next()?.parse::<u64>().ok()?;
+    let first_s = parts.next()?;
+    let second_s = parts.next()?;
+    if first_s.is_empty()
+        || second_s.is_empty()
+        || !first_s.bytes().all(|b| b.is_ascii_digit())
+        || !second_s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let first = first_s.parse::<u64>().ok()?;
+    let second = second_s.parse::<u64>().ok()?;
     let (h, m, sec) = if let Some(third_s) = parts.next() {
-        if parts.next().is_some() {
+        if parts.next().is_some()
+            || third_s.is_empty()
+            || !third_s.bytes().all(|b| b.is_ascii_digit())
+        {
             return None;
         }
         let third = third_s.parse::<u64>().ok()?;
@@ -184,8 +196,12 @@ fn write_vtt_cue_text(text: &str, out: &mut String) {
                 emitted_any_line = true;
                 pending_newline = true;
             } else {
-                // Drop empty/whitespace-only line so we never emit `\n\n` inside a cue.
+                // Drop empty/whitespace-only line so we never emit `\n\n` inside a cue,
+                // and restore `pending_newline` if we already emitted an earlier line.
                 out.truncate(cur_line_start);
+                if emitted_any_line {
+                    pending_newline = true;
+                }
             }
             cur_line_has_non_ws = false;
             let is_crlf = bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n';
@@ -258,7 +274,9 @@ mod tests {
         assert_eq!(parse_vtt_time("18446744073709551615:00:00.000"), None);
         // Extra ':' parts must be rejected.
         assert_eq!(parse_vtt_time("01:02:03:04.500"), None);
-        // Trailing junk after fractional digits must be rejected.
+        // Signed timestamps and trailing junk after fractional digits must be rejected.
+        assert_eq!(parse_vtt_time("-00:00:01.000"), None);
+        assert_eq!(parse_vtt_time("+00:00:01.000"), None);
         assert_eq!(parse_vtt_time("00:00:01.200abc"), None);
         assert_eq!(parse_vtt_time("00:00:01."), None);
         // Valid timestamps still work.
@@ -288,23 +306,49 @@ mod tests {
     }
 
     #[test]
-    fn write_vtt_guards_empty_lines_from_double_hard_newlines() {
+    fn write_vtt_guards_empty_and_whitespace_only_lines_from_double_newlines() {
         let mut script = ScriptFile::new_default();
-        script
-            .ensure_events_section_mut()
-            .push_event(AssEvent::dialogue(
-                AssTime::from_cs(100),
-                AssTime::from_cs(300),
-                r"Line 1\N\NLine 2\N".to_owned(),
-            ));
+        let sec = script.ensure_events_section_mut();
+        sec.push_event(AssEvent::dialogue(
+            AssTime::from_cs(100),
+            AssTime::from_cs(300),
+            r"Line 1\N\NLine 2\N".to_owned(),
+        ));
+        sec.push_event(AssEvent::dialogue(
+            AssTime::from_cs(400),
+            AssTime::from_cs(600),
+            r"Alpha\N   \NBeta".to_owned(),
+        ));
         let vtt = write_vtt(&script);
         let (reparsed, warnings) = parse_vtt(&vtt);
         assert!(warnings.is_empty(), "warnings: {warnings:?}");
-        assert_eq!(reparsed.events().count(), 1);
-        assert_eq!(
-            reparsed.events().next().expect("ev").text(),
-            r"Line 1\NLine 2"
-        );
+        let texts: Vec<&str> = reparsed.events().map(AssEvent::text).collect();
+        assert_eq!(texts, vec![r"Line 1\NLine 2", r"Alpha\NBeta"]);
+    }
+
+    #[test]
+    fn parse_vtt_handles_bom_crlf_cue_settings_mmss_inverted_overlapping_and_empty_cues() {
+        let vtt = "\u{feff}WEBVTT - Demo\r\nKind: captions\r\n\r\n\
+            00:01.250 --> 00:03.500 align:start position:10%\r\n\
+            First cue\r\n\r\n\
+            00:00:05.000 --> 00:00:02.000 line:80%\r\n\
+            Inverted clamped\r\n\r\n\
+            00:00:02.000 --> 00:00:04.000\r\n\r\n\
+            00:00:02.500 --> 00:00:04.500\r\n\
+            Overlapping cue\r\n";
+        let (script, warnings) = parse_vtt(vtt);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        let evs: Vec<&AssEvent> = script.events().collect();
+        assert_eq!(evs.len(), 4);
+        assert_eq!(evs[0].start().as_cs(), 125);
+        assert_eq!(evs[0].end().as_cs(), 350);
+        assert_eq!(evs[0].text(), "First cue");
+        // Inverted end < start is clamped to start.
+        assert_eq!(evs[1].start().as_cs(), 500);
+        assert_eq!(evs[1].end().as_cs(), 500);
+        // Empty cue body is preserved cleanly without swallowing next cue.
+        assert_eq!(evs[2].text(), "");
+        assert_eq!(evs[3].text(), "Overlapping cue");
     }
 
     #[test]

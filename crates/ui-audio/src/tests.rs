@@ -1386,3 +1386,30 @@ fn second_sub_dashed_markers_grab_handle_drag_and_karaoke_hide() {
         "second-sub markers and handles must be hidden when karaoke is active"
     );
 }
+
+#[test]
+fn align_up_ms_and_is_on_keyframe_handle_extreme_i64_without_overflow() {
+    assert_eq!(align_up_ms(0, 1_000), 0);
+    assert_eq!(align_up_ms(1, 1_000), 1_000);
+    assert_eq!(align_up_ms(1_000, 1_000), 1_000);
+    assert_eq!(align_up_ms(-1, 1_000), 0);
+    assert_eq!(align_up_ms(-1_000, 1_000), -1_000);
+    assert_eq!(align_up_ms(-1_001, 1_000), -1_000);
+    assert_eq!(align_up_ms(i64::MAX, 1_000), i64::MAX);
+    assert_eq!(align_up_ms(i64::MAX - 5, 1_000), i64::MAX);
+    assert_eq!(align_up_ms(i64::MIN, 1_000), i64::MIN + 808);
+    assert_eq!(align_up_ms(i64::MIN, 1), i64::MIN);
+    assert_eq!(align_up_ms(i64::MIN, -1), i64::MIN);
+    assert_eq!(align_up_ms(i64::MAX, 0), i64::MAX);
+    assert_eq!(align_up_ms(i64::MIN, i64::MAX), i64::MIN + 1);
+
+    let extreme_kfs = [i64::MIN, 0, i64::MAX];
+    assert!(is_on_keyframe(&extreme_kfs, i64::MIN));
+    assert!(is_on_keyframe(&extreme_kfs, i64::MIN + 15));
+    assert!(!is_on_keyframe(&extreme_kfs, i64::MIN + 16));
+    assert!(is_on_keyframe(&extreme_kfs, i64::MAX));
+    assert!(is_on_keyframe(&extreme_kfs, i64::MAX - 15));
+    assert!(!is_on_keyframe(&extreme_kfs, i64::MAX - 16));
+    assert!(!is_on_keyframe(&[i64::MIN], i64::MAX));
+    assert!(!is_on_keyframe(&[i64::MAX], i64::MIN));
+}

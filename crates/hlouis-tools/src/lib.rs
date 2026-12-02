@@ -630,6 +630,7 @@ fn clean_line_single_pass(
 
     let mut has_content = false;
     let mut prev_was_drawing = false;
+    let mut after_newline = false;
     let mut last_content_out_len = 0usize;
     let mut has_tags_after_last_content = false;
 
@@ -712,6 +713,7 @@ fn clean_line_single_pass(
             out.push_str(&input[start..end]);
             has_content = true;
             prev_was_drawing = true;
+            after_newline = false;
             last_content_out_len = out.len();
             has_tags_after_last_content = false;
             i = end;
@@ -738,6 +740,7 @@ fn clean_line_single_pass(
                         );
                     }
                     prev_was_drawing = false;
+                    after_newline = true;
                     if pending_nl_count == 0 {
                         pending_nl_first = nl;
                     }
@@ -759,6 +762,7 @@ fn clean_line_single_pass(
                     out.push_str(r"\h");
                     has_content = true;
                     prev_was_drawing = false;
+                    after_newline = false;
                     last_content_out_len = out.len();
                     has_tags_after_last_content = false;
                     i += 2;
@@ -783,7 +787,7 @@ fn clean_line_single_pass(
                     i += n;
                 }
             }
-            if has_content && pending_nl_count == 0 && !prev_was_drawing {
+            if has_content && pending_nl_count == 0 && !after_newline && !prev_was_drawing {
                 pending_sp = Some(&input[start..i]);
             }
             continue;
@@ -800,7 +804,7 @@ fn clean_line_single_pass(
                     }
                     i += n;
                 }
-                if has_content && pending_nl_count == 0 && !prev_was_drawing {
+                if has_content && pending_nl_count == 0 && !after_newline && !prev_was_drawing {
                     pending_sp = Some(&input[start..i]);
                 }
                 continue;
@@ -849,6 +853,7 @@ fn clean_line_single_pass(
         out.push_str(&input[start..i]);
         has_content = true;
         prev_was_drawing = false;
+        after_newline = false;
         last_content_out_len = out.len();
         has_tags_after_last_content = false;
     }
@@ -1117,11 +1122,12 @@ mod tests {
             r"{\t(0,500,\p1)}Hello"
         );
 
-        // 9. Karaoke tags preserved, spaces around \N cleaned
+        // 9. Karaoke tags preserved, spaces around \N (including across tags) cleaned
         assert_eq!(
             clean_one(r"{\k20}  Ka{\k30}ra  \N  {\k25}oke  ", def),
             r"{\k20}Ka{\k30}ra\N{\k25}oke"
         );
+        assert_eq!(clean_one(r"A  {\i1}  \N  {\i0}  B", def), r"A{\i1}\N{\i0}B");
 
         // 10. Empty lines and lines that become empty
         assert_eq!(clean_one("", def), "");

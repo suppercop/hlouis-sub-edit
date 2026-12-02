@@ -110,6 +110,7 @@ pub struct TrackInfo {
 
 impl TrackInfo {
     /// Returns the preferred language tag (`LanguageBCP47` if present, otherwise ISO 639-2 `Language`).
+    #[inline]
     #[must_use]
     pub fn display_language(&self) -> Option<&str> {
         self.language_bcp47.as_deref().or(self.language.as_deref())
@@ -580,6 +581,12 @@ fn parse_tracks<R: Read + Seek>(
     encrypted_tracks: &mut HashSet<u64>,
     default_durations_ns: &mut HashMap<u64, u64>,
 ) -> Result<(), MkvError> {
+    if !unknown_size {
+        let est = usize::try_from(end.saturating_sub(reader.pos()) / 48)
+            .unwrap_or(64)
+            .clamp(4, 128);
+        tracks.reserve(est);
+    }
     while let Some(hdr) = reader.read_header(end)? {
         if unknown_size && is_segment_top_level_id(hdr.id) {
             reader.seek_to(hdr.header_pos)?;
@@ -602,6 +609,7 @@ fn parse_tracks<R: Read + Seek>(
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_track_entry<R: Read + Seek>(
     reader: &mut EbmlReader<R>,
     end: u64,
@@ -620,6 +628,14 @@ fn parse_track_entry<R: Read + Seek>(
     let mut is_encrypted = false;
 
     while let Some(hdr) = reader.read_header(end)? {
+        if let Some(sz) = hdr.size
+            && hdr.data_pos.checked_add(sz).is_none_or(|e| e > end)
+        {
+            return Err(MkvError::MalformedEbml(format!(
+                "TrackEntry child 0x{:X} at offset {} exceeds TrackEntry end {}",
+                hdr.id, hdr.header_pos, end
+            )));
+        }
         let elem_end = hdr.end_pos().map_or(end, |e| e.min(end));
         match hdr.id {
             id::TRACK_NUMBER => {
@@ -684,7 +700,9 @@ fn parse_track_entry<R: Read + Seek>(
     }
 
     // Sort by ContentEncodingOrder so decoding reverses them in descending order.
-    encodings.sort_by_key(|e| e.order);
+    if encodings.len() > 1 {
+        encodings.sort_by_key(|e| e.order);
+    }
 
     let Some(track_num) = number else {
         return Ok(None);
@@ -758,6 +776,13 @@ fn parse_content_encodings<R: Read + Seek>(
                     order,
                     scope,
                     algo: algo.unwrap_or(CompressionAlgo::Zlib),
+                });
+            } else {
+                // Unknown ContentEncodingType: record explicitly so extraction never silently drops it.
+                out.push(ContentEncodingInfo {
+                    order,
+                    scope,
+                    algo: CompressionAlgo::Unsupported(enc_type),
                 });
             }
         }

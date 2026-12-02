@@ -309,6 +309,14 @@ pub fn is_template_or_code_line(event: &AssEvent) -> bool {
     event.kind() == EventKind::Comment && classify_template_effect(event.effect()).is_some()
 }
 
+#[inline]
+fn is_lua_string_start(bytes: &[u8], i: usize) -> bool {
+    let b = bytes[i];
+    b == b'\''
+        || b == b'"'
+        || (b == b'[' && i + 1 < bytes.len() && (bytes[i + 1] == b'[' || bytes[i + 1] == b'='))
+}
+
 /// Fast O(N) check whether a single Lua `code` line has balanced strings/comments, delimiters,
 /// and block keywords so it cannot accidentally cancel a syntax error in a neighbouring line
 /// when combined into `batch_lua`.
@@ -327,6 +335,9 @@ fn is_lua_chunk_self_contained(code: &str) -> bool {
             i += 1;
             let mut closed = false;
             while i < len {
+                if bytes[i] == b'\n' || bytes[i] == b'\r' {
+                    return false;
+                }
                 if bytes[i] == b'\\' {
                     i += 2;
                     continue;
@@ -416,18 +427,38 @@ pub fn lint_script(script: &ScriptFile) -> Vec<Diagnostic> {
 
 /// Lints `script` into a reusable `out` vector (0 allocations when no diagnostics are produced).
 pub fn lint_script_into(script: &ScriptFile, out: &mut Vec<Diagnostic>) {
+    lint_script_into_impl::<true>(script, out);
+}
+
+fn push_batch_lua_chunk(batch_lua: &mut String, text: &str) {
+    if text.contains("return") {
+        batch_lua.push_str("do\n");
+        batch_lua.push_str(text);
+        batch_lua.push_str("\nend;\n");
+    } else {
+        batch_lua.push_str(text);
+        batch_lua.push_str("\n;\n");
+    }
+}
+
+fn lint_script_into_impl<const FAST: bool>(script: &ScriptFile, out: &mut Vec<Diagnostic>) {
     out.clear();
     let Some(ev_sec) = script.events_section() else {
         return;
     };
 
-    // Pass 1: Collect user-defined globals/functions from `code` lines and batch-parse all
-    // `code` lines in one `full_moon::parse` call (only falling back per-line on syntax error).
-    // Each `code` line must be individually self-contained (balanced blocks/delimiters/strings)
+    // Pass 1: Collect user-defined globals/functions from `code` lines and (when `FAST`)
+    // batch-parse all self-contained `code` lines in one `full_moon::parse` call by wrapping
+    // each chunk in `function _(...)\n<chunk>\nend\n` so top-level `return` / `...` are valid
+    // and chunks stay completely isolated from one another.
     let mut user_defined: HashSet<&str> = HashSet::new();
     let mut seen_batch_code: HashSet<&str> = HashSet::new();
-    let mut batch_lua = String::with_capacity(512);
-    let mut all_chunks_balanced = true;
+    let mut batch_lua = if FAST {
+        String::with_capacity(512)
+    } else {
+        String::new()
+    };
+    let mut all_chunks_balanced = FAST;
     let mut any_code = false;
 
     for ev in ev_sec.events() {
@@ -441,19 +472,20 @@ pub fn lint_script_into(script: &ScriptFile, out: &mut Vec<Diagnostic>) {
                 let text = ev.text();
                 if seen_batch_code.insert(text) {
                     collect_defined_functions(text, &mut user_defined);
-                    if all_chunks_balanced && !is_lua_chunk_self_contained(text) {
+                    if FAST && all_chunks_balanced && !is_lua_chunk_self_contained(text) {
                         all_chunks_balanced = false;
                     }
-                    if all_chunks_balanced {
-                        batch_lua.push_str(text);
-                        batch_lua.push_str("\n;\n");
+                    if FAST && all_chunks_balanced {
+                        push_batch_lua_chunk(&mut batch_lua, text);
                     }
                 }
             }
         }
     }
 
-    let batch_lua_ok = if !any_code {
+    let batch_lua_ok = if !FAST {
+        false
+    } else if !any_code {
         true
     } else if !all_chunks_balanced {
         false
@@ -474,15 +506,15 @@ pub fn lint_script_into(script: &ScriptFile, out: &mut Vec<Diagnostic>) {
         {
             let is_code = kind == TemplateKind::Code;
             let eff = ev.effect();
-            if !clean_effects.contains(&(eff, is_code)) {
+            if !FAST || !clean_effects.contains(&(eff, is_code)) {
                 let before_len = out.len();
                 lint_effect_modifiers(idx, eff, is_code, out);
-                if out.len() == before_len {
+                if FAST && out.len() == before_len {
                     clean_effects.insert((eff, is_code));
                 }
             }
             if is_code {
-                lint_lua_code(
+                lint_lua_code::<FAST>(
                     idx,
                     ev.text(),
                     0,
@@ -495,9 +527,9 @@ pub fn lint_script_into(script: &ScriptFile, out: &mut Vec<Diagnostic>) {
                 );
             } else {
                 let text = ev.text();
-                if !clean_template_texts.contains(text) {
+                if !FAST || !clean_template_texts.contains(text) {
                     let before_len = out.len();
-                    lint_template_text(
+                    lint_template_text::<FAST>(
                         idx,
                         text,
                         &user_defined,
@@ -505,7 +537,7 @@ pub fn lint_script_into(script: &ScriptFile, out: &mut Vec<Diagnostic>) {
                         &mut wrapped_buf,
                         out,
                     );
-                    if out.len() == before_len {
+                    if FAST && out.len() == before_len {
                         clean_template_texts.insert(text);
                     }
                 }
@@ -902,7 +934,7 @@ fn skip_lua_string(bytes: &[u8], mut i: usize) -> usize {
 /// Fused single-pass scanner for `{...}` override blocks, `!expr!` inline Lua expressions,
 /// and `$var` inline variables.
 #[allow(clippy::too_many_lines)]
-fn lint_template_text<'a>(
+fn lint_template_text<'a, const FAST: bool>(
     line_index: usize,
     text: &'a str,
     user_defined: &HashSet<&str>,
@@ -935,7 +967,7 @@ fn lint_template_text<'a>(
                             fix: None,
                         });
                     } else {
-                        lint_lua_code(
+                        lint_lua_code::<FAST>(
                             line_index,
                             expr,
                             b_start + 1,
@@ -950,10 +982,7 @@ fn lint_template_text<'a>(
                     bang_start = None;
                     i += 1;
                 }
-                b'\'' | b'"' => {
-                    i = skip_lua_string(bytes, i);
-                }
-                b'[' if i + 1 < len && (bytes[i + 1] == b'[' || bytes[i + 1] == b'=') => {
+                _ if is_lua_string_start(bytes, i) => {
                     i = skip_lua_string(bytes, i);
                 }
                 _ => i += 1,
@@ -1166,10 +1195,7 @@ fn lint_override_block(
             if b == b'!' {
                 in_bang = false;
                 i += 1;
-            } else if b == b'\''
-                || b == b'"'
-                || (b == b'[' && i + 1 < len && (bytes[i + 1] == b'[' || bytes[i + 1] == b'='))
-            {
+            } else if is_lua_string_start(bytes, i) {
                 i = skip_lua_string(bytes, i);
             } else {
                 i += 1;
@@ -1239,7 +1265,7 @@ fn lint_override_block(
                         if arg_bang {
                             if bytes[k] == b'!' {
                                 arg_bang = false;
-                            } else if bytes[k] == b'\'' || bytes[k] == b'"' {
+                            } else if is_lua_string_start(bytes, k) {
                                 k = skip_lua_string(bytes, k);
                                 continue;
                             }
@@ -1327,7 +1353,7 @@ fn lint_override_block(
                 if scan_bang {
                     if bytes[scan] == b'!' {
                         scan_bang = false;
-                    } else if bytes[scan] == b'\'' || bytes[scan] == b'"' {
+                    } else if is_lua_string_start(bytes, scan) {
                         scan = skip_lua_string(bytes, scan);
                         continue;
                     }
@@ -1378,7 +1404,7 @@ fn find_tag_arg_end(inner: &str, start: usize) -> usize {
         if in_bang {
             if bytes[i] == b'!' {
                 in_bang = false;
-            } else if bytes[i] == b'\'' || bytes[i] == b'"' {
+            } else if is_lua_string_start(bytes, i) {
                 i = skip_lua_string(bytes, i);
                 continue;
             }
@@ -1693,21 +1719,35 @@ fn split_top_level_commas(s: &str) -> SmallParts<'_> {
     let mut stack_len = 0usize;
     let mut heap: Option<Vec<&str>> = None;
     let bytes = s.as_bytes();
+    let len = bytes.len();
     let mut start = 0usize;
     let mut paren = 0i32;
     let mut in_bang = false;
+    let mut i = 0usize;
 
-    for (i, &b) in bytes.iter().enumerate() {
-        match b {
-            b'!' => in_bang = !in_bang,
-            b'(' if !in_bang => paren += 1,
-            b')' if !in_bang => paren = (paren - 1).max(0),
-            b',' if !in_bang && paren == 0 => {
+    while i < len {
+        if in_bang {
+            if bytes[i] == b'!' {
+                in_bang = false;
+                i += 1;
+            } else if is_lua_string_start(bytes, i) {
+                i = skip_lua_string(bytes, i);
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        match bytes[i] {
+            b'!' => in_bang = true,
+            b'(' => paren += 1,
+            b')' => paren = (paren - 1).max(0),
+            b',' if paren == 0 => {
                 push_part(&s[start..i], &mut stack, &mut stack_len, &mut heap);
                 start = i + 1;
             }
             _ => {}
         }
+        i += 1;
     }
     if !s.is_empty() || stack_len > 0 || heap.is_some() {
         push_part(&s[start..], &mut stack, &mut stack_len, &mut heap);
@@ -1783,8 +1823,45 @@ fn normalize_inline_expr_vars_for_parse(expr: &str) -> String {
     out
 }
 
+fn parse_lua_errors(
+    code: &str,
+    is_inline_expr: bool,
+    wrapped_buf: &mut String,
+) -> Vec<(usize, String)> {
+    let parse_res = if is_inline_expr {
+        wrapped_buf.clear();
+        wrapped_buf.push_str("return (");
+        if code.as_bytes().contains(&b'$') {
+            wrapped_buf.push_str(&normalize_inline_expr_vars_for_parse(code));
+        } else {
+            wrapped_buf.push_str(code);
+        }
+        wrapped_buf.push(')');
+        full_moon::parse(wrapped_buf).err()
+    } else {
+        full_moon::parse(code).err()
+    };
+    let Some(errors) = parse_res else {
+        return Vec::new();
+    };
+    let prefix_len = if is_inline_expr { 8 } else { 0 };
+    errors
+        .iter()
+        .take(2)
+        .map(|err| {
+            let err_msg = err.to_string();
+            let raw_col = match err {
+                full_moon::Error::AstError(ae) => ae.token().start_position().character(),
+                full_moon::Error::TokenizerError(te) => te.position().character(),
+            };
+            let adj_col = raw_col.saturating_sub(prefix_len).max(1);
+            (adj_col, err_msg)
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-fn lint_lua_code<'a>(
+fn lint_lua_code<'a, const FAST: bool>(
     line_index: usize,
     code: &'a str,
     base_offset: usize,
@@ -1795,35 +1872,23 @@ fn lint_lua_code<'a>(
     wrapped_buf: &mut String,
     out: &mut Vec<Diagnostic>,
 ) {
-    //    plus top-level `local` (including mid-line `; local x = 1`) in `code` lines.
+    // 1. Scan for C-style operators (`!=`, `&&`, `||`) and top-level `local` in `code` lines.
     let bytes = code.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut block_depth = 0usize;
-    let mut at_stmt_start = true;
 
     while i < len {
         let b = bytes[i];
-        if b == b'\'' || b == b'"' {
+        if is_lua_string_start(bytes, i) {
             i = skip_lua_string(bytes, i);
-            at_stmt_start = false;
-            continue;
-        }
-        if b == b'[' && i + 1 < len && (bytes[i + 1] == b'[' || bytes[i + 1] == b'=') {
-            i = skip_lua_string(bytes, i);
-            at_stmt_start = false;
             continue;
         }
         if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
             i = skip_lua_comment(bytes, i);
             continue;
         }
-        if b == b';' || b == b'\n' {
-            at_stmt_start = true;
-            i += 1;
-            continue;
-        }
-        if b.is_ascii_whitespace() {
+        if b.is_ascii_whitespace() || b == b';' {
             i += 1;
             continue;
         }
@@ -1867,7 +1932,6 @@ fn lint_lua_code<'a>(
                         is_safe: true,
                     }),
                 });
-                at_stmt_start = false;
                 i += 2;
                 continue;
             }
@@ -1877,8 +1941,9 @@ fn lint_lua_code<'a>(
             while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
+            let preceded_by_dot = start > 0 && matches!(bytes[start - 1], b'.' | b':');
             let ident = &code[start..i];
-            if !is_inline_expr && block_depth == 0 && at_stmt_start && ident == "local" {
+            if !is_inline_expr && block_depth == 0 && !preceded_by_dot && ident == "local" {
                 out.push(Diagnostic {
                     line_index,
                     column: base_offset + start + 1,
@@ -1893,67 +1958,42 @@ fn lint_lua_code<'a>(
             // Note: `for` and `while` always pair with `do ... end`, so counting `do` (and NOT
             // `for`/`while`) avoids double-incrementing `block_depth`. `repeat ... until` pairs
             // without `end`.
-            if matches!(ident, "function" | "if" | "do" | "repeat") {
-                block_depth += 1;
-            } else if matches!(ident, "end" | "until") {
-                block_depth = block_depth.saturating_sub(1);
+            if !preceded_by_dot {
+                if matches!(ident, "function" | "if" | "do" | "repeat") {
+                    block_depth += 1;
+                } else if matches!(ident, "end" | "until") {
+                    block_depth = block_depth.saturating_sub(1);
+                }
             }
-            at_stmt_start = false;
             continue;
         }
-        at_stmt_start = false;
         i += 1;
     }
 
     // 2. Real Lua 5.1 syntax parse with `full_moon` (never hidden when `found_c_op` is true).
     if !skip_full_moon {
-        let cached = lua_parse_cache
-            .entry((code, is_inline_expr))
-            .or_insert_with(|| {
-                let parse_res = if is_inline_expr {
-                    wrapped_buf.clear();
-                    wrapped_buf.push_str("return (");
-                    if code.as_bytes().contains(&b'$') {
-                        wrapped_buf.push_str(&normalize_inline_expr_vars_for_parse(code));
-                    } else {
-                        wrapped_buf.push_str(code);
-                    }
-                    wrapped_buf.push(')');
-                    full_moon::parse(wrapped_buf).err()
-                } else {
-                    full_moon::parse(code).err()
-                };
-                let Some(errors) = parse_res else {
-                    return Vec::new();
-                };
-                let prefix_len = if is_inline_expr { 8 } else { 0 };
-                errors
-                    .iter()
-                    .take(2)
-                    .map(|err| {
-                        let err_msg = err.to_string();
-                        let raw_col = match err {
-                            full_moon::Error::AstError(ae) => {
-                                ae.token().start_position().character()
-                            }
-                            full_moon::Error::TokenizerError(te) => te.position().character(),
-                        };
-                        let adj_col = raw_col.saturating_sub(prefix_len).max(1);
-                        (adj_col, err_msg)
-                    })
-                    .collect()
-            });
-        for (adj_col, err_msg) in cached.iter() {
-            out.push(Diagnostic {
-                line_index,
-                column: base_offset + *adj_col,
-                severity: Severity::Error,
-                code: "E_LUA_SYNTAX",
-                target: DiagnosticTarget::Text,
-                message_en: format!("Lua syntax error: {err_msg}"),
-                message_vi: format!("Lỗi cú pháp Lua: {err_msg}"),
-                fix: None,
-            });
+        let emit_errs = |errs: &[(usize, String)], out: &mut Vec<Diagnostic>| {
+            for (adj_col, err_msg) in errs {
+                out.push(Diagnostic {
+                    line_index,
+                    column: base_offset + *adj_col,
+                    severity: Severity::Error,
+                    code: "E_LUA_SYNTAX",
+                    target: DiagnosticTarget::Text,
+                    message_en: format!("Lua syntax error: {err_msg}"),
+                    message_vi: format!("Lỗi cú pháp Lua: {err_msg}"),
+                    fix: None,
+                });
+            }
+        };
+        if FAST {
+            let cached = lua_parse_cache
+                .entry((code, is_inline_expr))
+                .or_insert_with(|| parse_lua_errors(code, is_inline_expr, wrapped_buf));
+            emit_errs(cached, out);
+        } else {
+            let errs = parse_lua_errors(code, is_inline_expr, wrapped_buf);
+            emit_errs(&errs, out);
         }
     }
     check_unknown_lua_calls(line_index, code, base_offset, user_defined, out);
@@ -1965,10 +2005,7 @@ fn collect_defined_functions<'a>(code: &'a str, out: &mut HashSet<&'a str>) {
     let mut i = 0usize;
     while i < len {
         let b = bytes[i];
-        if b == b'\''
-            || b == b'"'
-            || (b == b'[' && i + 1 < len && (bytes[i + 1] == b'[' || bytes[i + 1] == b'='))
-        {
+        if is_lua_string_start(bytes, i) {
             i = skip_lua_string(bytes, i);
             continue;
         }
@@ -2028,10 +2065,7 @@ fn check_unknown_lua_calls(
 
     while i < len {
         let b = bytes[i];
-        if b == b'\''
-            || b == b'"'
-            || (b == b'[' && i + 1 < len && (bytes[i + 1] == b'[' || bytes[i + 1] == b'='))
-        {
+        if is_lua_string_start(bytes, i) {
             i = skip_lua_string(bytes, i);
             after_local = false;
             continue;
@@ -2171,7 +2205,10 @@ fn lint_karaoke_line(line_index: usize, text: &str, out: &mut Vec<Diagnostic>) {
             while j + 1 < blk.len() {
                 if blk[j] == b'\\' && matches!(blk[j + 1], b'k' | b'K') {
                     let mut arg_start = j + 2;
-                    if arg_start < blk.len() && matches!(blk[arg_start], b'f' | b'o' | b't') {
+                    if blk[j + 1] == b'k'
+                        && arg_start < blk.len()
+                        && matches!(blk[arg_start], b'f' | b'o' | b't')
+                    {
                         arg_start += 1;
                     }
                     let arg_end = block[arg_start..]
@@ -2322,6 +2359,12 @@ mod tests {
             );
         }
         parse_ass(&s).value
+    }
+
+    fn lint_script_plain(script: &ScriptFile) -> Vec<Diagnostic> {
+        let mut out = Vec::new();
+        lint_script_into_impl::<false>(script, &mut out);
+        out
     }
 
     #[test]
@@ -2540,6 +2583,11 @@ mod tests {
             broken.iter().map(|&(k, e, t, _)| (k, e, t)).collect();
         let mut script = script_from_events(&ev_tuples);
         let diags = lint_script(&script);
+        assert_eq!(
+            diags,
+            lint_script_plain(&script),
+            "batched/cached fast path must equal plain path on corpus"
+        );
 
         for (idx, &(_, _, _, expected_code)) in broken.iter().enumerate() {
             assert!(
@@ -2736,6 +2784,86 @@ mod tests {
                 .iter()
                 .any(|d| d.line_index == 1 && d.code == "E_INVALID_MOD_ARG"),
             "missing fxgroup arg must emit E_INVALID_MOD_ARG: {tr_diags:?}"
+        );
+    }
+
+    #[test]
+    fn fast_path_batch_and_cache_match_plain_path_across_edge_cases() {
+        let cases: &[Vec<(&str, &str, &str)>] = &[
+            // 1. Multiple `return` code lines + normal code lines (function-wrapped batching).
+            vec![
+                ("Comment", "code once", "return 1"),
+                ("Comment", "code syl", "x = 2; return x"),
+                ("Comment", "code syl", "y = 3"),
+            ],
+            // 2. Syntax error in one statement must not mask syntax error in another.
+            vec![
+                ("Comment", "code once", "a = 1 +"),
+                ("Comment", "code once", "b = 2"),
+                ("Comment", "code once", "c = (1 + 2"),
+                ("Comment", "code once", "a = 1 +"), // duplicate broken line tests parse cache
+            ],
+            // 3. Multiline strings & comments `--[[ ... ]]` and `[=[ ... ]=]`.
+            vec![
+                (
+                    "Comment",
+                    "code once",
+                    "s = [[hello\nworld]] --[[ comment ]]",
+                ),
+                ("Comment", "code once", "t = [=[a != b]=]"),
+                ("Comment", "code once", "u = [[unclosed"),
+            ],
+            // 4. Top-level `local` without semicolon (`x = 1 local y = 2`).
+            vec![("Comment", "code syl", "x = 1 local y = 2")],
+            // 5. Inline `!expr!` with `!` and `,` inside Lua strings inside `\pos(...)`.
+            vec![
+                (
+                    "Comment",
+                    "template syl",
+                    r#"{\pos(!("1,2!")!, !([[3,4!]])!)}"#,
+                ),
+                (
+                    "Comment",
+                    "template syl",
+                    r#"{\pos(!("1,2!")!, !([[3,4!]])!)}"#,
+                ),
+            ],
+            // 6. Uppercase `\Kf50` is invalid karaoke tag; lowercase `\kf50` is valid.
+            vec![("Dialogue", "karaoke", r"{\Kf50}bad{\kf50}ok")],
+        ];
+
+        for (case_idx, evs) in cases.iter().enumerate() {
+            let script = script_from_events(evs);
+            let fast = lint_script(&script);
+            let plain = lint_script_plain(&script);
+            assert_eq!(
+                fast, plain,
+                "case {case_idx}: fast path diverged from plain path"
+            );
+        }
+
+        // Verify specific targeted diagnostics:
+        // Case 0: valid `return` lines produce 0 diagnostics.
+        assert_eq!(
+            lint_script(&script_from_events(&cases[0])),
+            [] as [Diagnostic; 0]
+        );
+        // Case 3: `x = 1 local y = 2` flags W_LUA_TOP_LOCAL.
+        assert!(
+            lint_script(&script_from_events(&cases[3]))
+                .iter()
+                .any(|d| d.code == "W_LUA_TOP_LOCAL")
+        );
+        // Case 4: `!` and `,` inside Lua string literals in `\pos(...)` produce 0 diagnostics.
+        assert_eq!(
+            lint_script(&script_from_events(&cases[4])),
+            [] as [Diagnostic; 0]
+        );
+        // Case 5: `\Kf50` flags E_KARA_BAD_K.
+        assert!(
+            lint_script(&script_from_events(&cases[5]))
+                .iter()
+                .any(|d| d.code == "E_KARA_BAD_K")
         );
     }
 }

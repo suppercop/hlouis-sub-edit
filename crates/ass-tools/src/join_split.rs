@@ -484,7 +484,7 @@ fn split_by_karaoke(ev: &AssEvent) -> Vec<(AssTime, AssTime, String)> {
             }
         } else {
             let s = cursor;
-            let e = s.saturating_add_cs(dur_cs).min(ev.end());
+            let e = s.saturating_add_cs(dur_cs).min(ev.end().max(s));
             out.push((s, e, text));
             cursor = e;
         }

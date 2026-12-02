@@ -25,6 +25,8 @@ ass-core = { path = "../ass-core" }
 criterion.workspace = true
 egui_kittest = "0.37.0"
 keyframes = { path = "../keyframes" }
+settings = { path = "../settings" }
+tempfile = "3"
 
 [[bench]]
 name = "ui_audio"

@@ -1,0 +1,379 @@
+use ass_core::{AssEvent, EventKind};
+use karaskel::{TemplateClass, TemplateKind, classify_template_effect};
+
+use crate::{InlineVar, ParsedTemplate, RetimeMode, TemplateSegment};
+
+pub(crate) fn parse_template_line<const FAST: bool>(
+    line_index: usize,
+    ev: &AssEvent,
+    expr_sources: &mut Vec<(usize, String)>,
+) -> Option<ParsedTemplate> {
+    if ev.kind() != EventKind::Comment {
+        return None;
+    }
+    let (kind, mut class, mods) = classify_template_effect(ev.effect())?;
+    let has_explicit_class = mods.line_mode
+        || mods.syl_mode
+        || mods.char_mode
+        || mods.furi_mode
+        || class == TemplateClass::PreLine
+        || class == TemplateClass::Once;
+    if kind == TemplateKind::Template && !has_explicit_class {
+        class = TemplateClass::Syl;
+    }
+    let compiled_segments = if kind == TemplateKind::Code {
+        Vec::new()
+    } else {
+        parse_template_segments::<FAST>(ev.text(), line_index, expr_sources)
+    };
+    Some(ParsedTemplate {
+        line_index,
+        kind,
+        class,
+        style: ev.style().to_owned(),
+        layer: ev.layer(),
+        start_ms: ev.start().as_ms().cast_signed(),
+        end_ms: ev.end().as_ms().cast_signed(),
+        text: ev.text().to_owned(),
+        is_line_mode: mods.line_mode,
+        is_syl_mode: mods.syl_mode,
+        is_char: mods.char_mode,
+        is_furi: mods.furi_mode,
+        is_multi: mods.multi,
+        noblank: mods.noblank,
+        notext: mods.notext,
+        keeptags: mods.keeptags,
+        nobase: mods.nobase,
+        notime: mods.notime,
+        nokeepbreak: mods.nokeepbreak,
+        all: mods.all,
+        loops: mods.loop_count.unwrap_or(1) as usize,
+        fx: mods.fx,
+        fxgroup: mods.fxgroup,
+        compiled_segments,
+    })
+}
+
+/// Finds the closing `!` of an inline `!expr!` while skipping Lua string literals.
+fn find_closing_bang(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let len = b.len();
+    let mut i = 0usize;
+    while i < len {
+        match b[i] {
+            b'!' => return Some(i),
+            b'\'' | b'"' => {
+                let q = b[i];
+                i += 1;
+                while i < len {
+                    if b[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if b[i] == q {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'[' if i + 1 < len && (b[i + 1] == b'[' || b[i + 1] == b'=') => {
+                let mut eqs = 0usize;
+                let mut eq_idx = i + 1;
+                while eq_idx < len && b[eq_idx] == b'=' {
+                    eqs += 1;
+                    eq_idx += 1;
+                }
+                if eq_idx < len && b[eq_idx] == b'[' {
+                    i = eq_idx + 1;
+                    while i < len {
+                        if b[i] == b']' {
+                            let mut close_idx = i + 1;
+                            let mut close_eqs = 0usize;
+                            while close_idx < len && b[close_idx] == b'=' && close_eqs < eqs {
+                                close_eqs += 1;
+                                close_idx += 1;
+                            }
+                            if close_eqs == eqs && close_idx < len && b[close_idx] == b']' {
+                                i = close_idx + 1;
+                                break;
+                            }
+                        }
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Replaces `$ci`, `$cn`, `$j`, `$maxj` outside Lua string literals without corrupting `$j2`.
+pub(crate) fn normalize_expr_vars(expr: &str) -> String {
+    let b = expr.as_bytes();
+    let len = b.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+    let mut last = 0usize;
+    while i < len {
+        match b[i] {
+            b'\'' | b'"' => {
+                let q = b[i];
+                i += 1;
+                while i < len {
+                    if b[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if b[i] == q {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            b'[' if i + 1 < len && (b[i + 1] == b'[' || b[i + 1] == b'=') => {
+                let mut eqs = 0usize;
+                let mut j = i + 1;
+                while j < len && b[j] == b'=' {
+                    eqs += 1;
+                    j += 1;
+                }
+                if j < len && b[j] == b'[' {
+                    i = j + 1;
+                    while i < len {
+                        if b[i] == b']' {
+                            let mut k = i + 1;
+                            let mut close_eqs = 0usize;
+                            while k < len && b[k] == b'=' && close_eqs < eqs {
+                                close_eqs += 1;
+                                k += 1;
+                            }
+                            if close_eqs == eqs && k < len && b[k] == b']' {
+                                i = k + 1;
+                                break;
+                            }
+                        }
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            b'$' => {
+                let mut end = i + 1;
+                while end < len && (b[end].is_ascii_alphanumeric() || b[end] == b'_') {
+                    end += 1;
+                }
+                let ident = &expr[i + 1..end];
+                if matches!(ident, "ci" | "cn" | "j" | "maxj") {
+                    out.push_str(&expr[last..i]);
+                    out.push_str(ident);
+                    last = end;
+                }
+                i = end;
+            }
+            _ => i += 1,
+        }
+    }
+    out.push_str(&expr[last..]);
+    out
+}
+
+/// Attempts to parse a literal `retime("mode", a, b)` call for Rust fast-path execution.
+/// Rejects unary `+`, non-finite floats (`inf`/`NaN`), and trailing commas so every invalid
+/// Lua 5.1 call falls back to the Lua VM and produces the exact same error/result.
+fn try_parse_literal_retime(raw: &str) -> Option<(RetimeMode, f64, f64)> {
+    let s = raw.trim();
+    let rest = s.strip_prefix("retime")?.trim_start();
+    let inner = rest.strip_prefix('(')?.strip_suffix(')')?.trim();
+    let quote = inner.as_bytes().first().copied()?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let after_q = &inner[1..];
+    let q_end = after_q.find(char::from(quote))?;
+    let mode = RetimeMode::from_str(&after_q[..q_end])?;
+    let rem = after_q[q_end + 1..].trim();
+    if rem.is_empty() {
+        return Some((mode, 0.0, 0.0));
+    }
+    let rem = rem.strip_prefix(',')?.trim();
+    let (a_str, b_opt) = match rem.find(',') {
+        Some(c) => {
+            let b_str = rem[c + 1..].trim();
+            if b_str.is_empty() {
+                return None;
+            }
+            (rem[..c].trim(), Some(b_str))
+        }
+        None => (rem, None),
+    };
+    if a_str.starts_with('+') {
+        return None;
+    }
+    let s_adj = a_str.parse::<f64>().ok()?;
+    let e_adj = match b_opt {
+        None => 0.0,
+        Some(b_str) => {
+            if b_str.starts_with('+') {
+                return None;
+            }
+            b_str.parse::<f64>().ok()?
+        }
+    };
+    if !s_adj.is_finite() || !e_adj.is_finite() {
+        return None;
+    }
+    Some((mode, s_adj, e_adj))
+}
+
+/// Folds constant integer arithmetic expressions (`N`, `A + B`, `A - B`, `A * B`) strictly
+/// matching Lua 5.1 syntax: rejects unary `+` (syntax error in Lua 5.1) and `--` (Lua comment).
+fn try_parse_const_int_expr(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with('+') {
+        return None;
+    }
+    if let Ok(v) = s.parse::<i64>() {
+        return (v.abs() <= (1i64 << 53)).then_some(v);
+    }
+    let b = s.as_bytes();
+    let mut i = usize::from(b[0] == b'-');
+    let lhs_start = 0;
+    let mut any_lhs = false;
+    while i < b.len() && b[i].is_ascii_digit() {
+        any_lhs = true;
+        i += 1;
+    }
+    if !any_lhs {
+        return None;
+    }
+    let lhs = s[lhs_start..i].parse::<i64>().ok()?;
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= b.len() {
+        return None;
+    }
+    let op = b[i];
+    if !matches!(op, b'+' | b'-' | b'*') {
+        return None;
+    }
+    i += 1;
+    // In Lua, `--` starts a line comment, so `1--2` is a syntax error, not `1 - (-2)`.
+    if op == b'-' && b.get(i) == Some(&b'-') {
+        return None;
+    }
+    let rhs_str = s[i..].trim();
+    if rhs_str.is_empty() || rhs_str.starts_with('+') {
+        return None;
+    }
+    let rhs = rhs_str.parse::<i64>().ok()?;
+    let res = match op {
+        b'+' => lhs.checked_add(rhs)?,
+        b'-' => lhs.checked_sub(rhs)?,
+        b'*' => lhs.checked_mul(rhs)?,
+        _ => return None,
+    };
+    (res.abs() <= (1i64 << 53)).then_some(res)
+}
+
+/// Matches the four loop/char variables (`ci`, `cn`, `j`, `maxj`, with or without `$`)
+/// for zero-Lua-call evaluation when no `code` or expression can mutate them.
+fn try_parse_fast_loop_var(raw: &str) -> Option<InlineVar> {
+    let s = raw.trim();
+    let name = s.strip_prefix('$').unwrap_or(s);
+    match name {
+        "ci" => Some(InlineVar::Ci),
+        "cn" => Some(InlineVar::Cn),
+        "j" => Some(InlineVar::J),
+        "maxj" => Some(InlineVar::MaxJ),
+        _ => None,
+    }
+}
+
+fn push_literal_segment(segs: &mut Vec<TemplateSegment>, s: &str) {
+    if let Some(TemplateSegment::Literal(prev)) = segs.last_mut() {
+        prev.push_str(s);
+    } else {
+        segs.push(TemplateSegment::Literal(s.to_owned()));
+    }
+}
+
+fn parse_template_segments<const FAST: bool>(
+    text: &str,
+    line_index: usize,
+    expr_sources: &mut Vec<(usize, String)>,
+) -> Vec<TemplateSegment> {
+    let mut segs = Vec::new();
+    let bytes = text.as_bytes();
+    let mut lit_start = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'!' {
+            if let Some(rel_end) = find_closing_bang(&text[i + 1..]) {
+                if i > lit_start {
+                    push_literal_segment(&mut segs, &text[lit_start..i]);
+                }
+                let raw = text[i + 1..i + 1 + rel_end].to_owned();
+                if FAST && let Some(v) = try_parse_const_int_expr(&raw) {
+                    push_literal_segment(&mut segs, &v.to_string());
+                    i = i + 2 + rel_end;
+                    lit_start = i;
+                    continue;
+                }
+                let expr_index = expr_sources.len();
+                expr_sources.push((line_index, raw.clone()));
+                if FAST && let Some(var) = try_parse_fast_loop_var(&raw) {
+                    segs.push(TemplateSegment::FastLoopVar {
+                        expr_index,
+                        var,
+                        raw,
+                    });
+                } else if FAST && let Some((mode, s_adj, e_adj)) = try_parse_literal_retime(&raw) {
+                    segs.push(TemplateSegment::FastRetime {
+                        expr_index,
+                        mode,
+                        s_adj,
+                        e_adj,
+                    });
+                } else {
+                    segs.push(TemplateSegment::Expr { expr_index, raw });
+                }
+                i = i + 2 + rel_end;
+                lit_start = i;
+                continue;
+            }
+        } else if bytes[i] == b'$' {
+            let mut end = i + 1;
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+                end += 1;
+            }
+            if end > i + 1 {
+                if i > lit_start {
+                    push_literal_segment(&mut segs, &text[lit_start..i]);
+                }
+                let name = &text[i + 1..end];
+                if let Some(var) = InlineVar::from_str_ci(name) {
+                    segs.push(TemplateSegment::Var(var));
+                } else {
+                    segs.push(TemplateSegment::UnknownVar(name.to_owned()));
+                }
+                i = end;
+                lit_start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    if lit_start < bytes.len() {
+        push_literal_segment(&mut segs, &text[lit_start..]);
+    }
+    segs
+}

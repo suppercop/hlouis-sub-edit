@@ -4,7 +4,7 @@
 
 use commands::{CommandRegistry, HotkeyContext, KeyChord};
 use egui::{Event, Key, Modifiers, RichText, ScrollArea, Ui};
-use i18n_catalog::Catalog;
+use i18n_catalog::{Catalog, Locale};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
@@ -116,12 +116,18 @@ pub struct HotkeyEditorState {
     /// When `true`, the next key press is captured into `(mod_ctrl, mod_alt, mod_shift, key_name)`.
     pub capturing: bool,
     pub status_message: Option<String>,
-    // Per-frame render cache (rebuilt only on context/filter/binding changes).
+    // Per-frame render cache (rebuilt only on context/filter/locale/binding changes).
     cache_valid: bool,
     cache_context: HotkeyContext,
+    cache_locale: Option<Locale>,
     cache_filter: String,
     cached_rows: Vec<CachedCommandRow>,
     cached_conflict_count: usize,
+    // Scratch buffers avoiding per-frame format! allocations on steady-state Hotkeys frames.
+    edit_header_buf: String,
+    edit_header_key: Option<String>,
+    capture_btn_buf: String,
+    capture_btn_key: Option<(bool, bool, bool, String)>,
 }
 
 impl Default for HotkeyEditorState {
@@ -137,9 +143,14 @@ impl Default for HotkeyEditorState {
             status_message: None,
             cache_valid: false,
             cache_context: HotkeyContext::Default,
+            cache_locale: None,
             cache_filter: String::new(),
             cached_rows: Vec::new(),
             cached_conflict_count: 0,
+            edit_header_buf: String::with_capacity(48),
+            edit_header_key: None,
+            capture_btn_buf: String::with_capacity(48),
+            capture_btn_key: None,
         }
     }
 }
@@ -227,10 +238,16 @@ impl HotkeyEditorState {
     }
 
     fn sync_cache(&mut self, filter: &str, commands: &CommandRegistry, catalog: &Catalog) {
-        if self.cache_valid && self.cache_context == self.context && self.cache_filter == filter {
+        let loc = catalog.locale();
+        if self.cache_valid
+            && self.cache_context == self.context
+            && self.cache_locale == Some(loc)
+            && self.cache_filter == filter
+        {
             return;
         }
         self.cache_context = self.context;
+        self.cache_locale = Some(loc);
         self.cache_filter.clear();
         self.cache_filter.push_str(filter);
         self.cached_conflict_count = commands.conflicts().len();
@@ -276,6 +293,50 @@ impl HotkeyEditorState {
             });
         }
         self.cache_valid = true;
+    }
+
+    fn edit_header_text(&mut self) -> &str {
+        if self.edit_header_key.as_deref() != self.selected_command.as_deref()
+            || self.edit_header_buf.is_empty()
+        {
+            self.edit_header_buf.clear();
+            let sel_label = self
+                .selected_command
+                .as_deref()
+                .unwrap_or("(click a command above)");
+            let _ = write!(self.edit_header_buf, "Edit binding for: {sel_label}");
+            self.edit_header_key = self.selected_command.clone();
+        }
+        &self.edit_header_buf
+    }
+
+    fn capture_button_text(&mut self) -> &str {
+        if self.capturing {
+            return "Press a key combination (Esc to cancel)...";
+        }
+        let matches = self.capture_btn_key.as_ref().is_some_and(|(c, a, s, k)| {
+            *c == self.mod_ctrl && *a == self.mod_alt && *s == self.mod_shift && k == &self.key_name
+        });
+        if !matches || self.capture_btn_buf.is_empty() {
+            self.capture_btn_buf.clear();
+            if let Some(chord) = self.build_chord() {
+                let _ = write!(
+                    self.capture_btn_buf,
+                    "Press new key...  [Current: {}]",
+                    chord.display_en()
+                );
+            } else {
+                self.capture_btn_buf
+                    .push_str("Press new key...  [Current: None]");
+            }
+            self.capture_btn_key = Some((
+                self.mod_ctrl,
+                self.mod_alt,
+                self.mod_shift,
+                self.key_name.clone(),
+            ));
+        }
+        &self.capture_btn_buf
     }
 }
 
@@ -518,22 +579,12 @@ pub fn show_hotkeys_editor_page(
 
     // 3. Inline Aegisub-style "Press the new key" capture field + manual chord builder
     ui.group(|ui| {
-        let sel_label = editor
-            .selected_command
-            .as_deref()
-            .unwrap_or("(click a command above)");
-        ui.label(RichText::new(format!("Edit binding for: {sel_label}")).strong());
+        ui.label(RichText::new(editor.edit_header_text()).strong());
 
         ui.horizontal(|ui| {
-            let cap_label = if editor.capturing {
-                "Press a key combination (Esc to cancel)...".to_owned()
-            } else {
-                let cur = editor
-                    .build_chord()
-                    .map_or_else(|| "None".to_owned(), KeyChord::display_en);
-                format!("Press new key...  [Current: {cur}]")
-            };
-            let btn = if editor.capturing {
+            let capturing = editor.capturing;
+            let cap_label = editor.capture_button_text();
+            let btn = if capturing {
                 egui::Button::new(RichText::new(cap_label).strong())
                     .fill(ui.visuals().selection.bg_fill)
             } else {
@@ -628,5 +679,33 @@ mod tests {
         st.key_name = "F9".to_owned();
         assert!(st.apply_binding(&mut reg));
         assert!(!st.cache_valid);
+    }
+
+    #[test]
+    fn hotkey_cache_invalidates_on_locale_change() {
+        let reg = CommandRegistry::new_default();
+        let cat_en = Catalog::for_locale(Locale::En);
+        let cat_vi = Catalog::for_locale(Locale::Vi);
+        let mut st = HotkeyEditorState::default();
+
+        // Pick a command whose English and Vietnamese localized names differ.
+        let sample = commands::COMMANDS
+            .iter()
+            .find_map(|cmd| {
+                let en = cat_en.get(cmd.ftl_name)?;
+                let vi = cat_vi.get(cmd.ftl_name)?;
+                (en != vi && !vi.is_empty()).then_some((cmd.id, vi))
+            })
+            .expect("at least one localized command name");
+
+        st.sync_cache(sample.1, &reg, &cat_en);
+        let en_matched = st.cached_rows.iter().any(|r| r.id == sample.0);
+        st.sync_cache(sample.1, &reg, &cat_vi);
+        let vi_matched = st.cached_rows.iter().any(|r| r.id == sample.0);
+        assert!(
+            vi_matched,
+            "Vietnamese query '{}' must match {} after locale switch (en_matched={en_matched})",
+            sample.1, sample.0
+        );
     }
 }

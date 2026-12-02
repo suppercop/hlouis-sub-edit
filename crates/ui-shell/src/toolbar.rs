@@ -1,6 +1,8 @@
 //! Cached 29-icon duotone toolbar atlas and single-widget cached-mesh toolbar strip.
 
-use egui::{Color32, Mesh, Pos2, Rect, Sense, Shape, Stroke, TextureId, Ui, Vec2};
+use egui::{
+    Color32, Mesh, Pos2, Rect, Role, Sense, Shape, Stroke, TextureId, Ui, Vec2, WidgetInfo,
+};
 use std::sync::Arc;
 use theme::Palette;
 use ui_theme::icon_atlas::{IconAtlasBuilder, slot_uv};
@@ -261,7 +263,32 @@ pub(crate) struct ToolbarStripCache {
 
 impl ToolbarStripCache {
     /// Renders all 29 toolbar icons + 7 separators using a single egui interactive widget and a
+    fn expose_toolbar_accesskit(
+        ui: &mut Ui,
+        strip_id: egui::Id,
+        strip_rect: Rect,
+        btn_xs: &[f32; TOOLBAR_ICON_COUNT],
+    ) -> Option<usize> {
+        let mut clicked = None;
+        for (i, &bx) in btn_xs.iter().enumerate() {
+            let btn_rect = Rect::from_min_size(
+                Pos2::new(strip_rect.left() + bx, strip_rect.top()),
+                Vec2::splat(BTN_SIZE),
+            );
+            let btn_resp = ui.interact(btn_rect, strip_id.with(("tb_btn", i)), Sense::click());
+            let label = TOOLBAR_BUTTONS[i].tooltip;
+            btn_resp.widget_info(|| WidgetInfo::labeled(Role::Button, ui.is_enabled(), label));
+            if btn_resp.clicked() {
+                clicked = Some(i);
+            }
+        }
+        clicked
+    }
+
     /// single cached `Arc<Mesh>` (zero per-frame heap allocations in steady state).
+    ///
+    /// When AccessKit is enabled on the context, exposes each of the 29 toolbar buttons with its
+    /// accessible button role and label at zero cost when AccessKit is disabled.
     pub(crate) fn show(
         &mut self,
         ui: &mut Ui,
@@ -349,20 +376,29 @@ impl ToolbarStripCache {
             p.add(Shape::Mesh(Arc::clone(mesh)));
         }
 
-        let clicked = resp.clicked();
-        let clicked_idx = if clicked {
-            hovered_idx.or_else(|| {
-                let pos = resp.interact_pointer_pos()?;
-                let local_x = pos.x - strip_rect.left();
-                let idx = btn_xs.partition_point(|&bx| bx + BTN_SIZE < local_x);
-                (idx < TOOLBAR_ICON_COUNT
-                    && local_x >= btn_xs[idx]
-                    && local_x <= btn_xs[idx] + BTN_SIZE)
-                    .then_some(idx)
-            })
+        // Zero-cost AccessKit exposure: only creates per-button nodes when AccessKit is enabled.
+        let a11y_clicked_idx = if ui.ctx().has_accesskit_node(resp.id) {
+            Self::expose_toolbar_accesskit(ui, resp.id, strip_rect, btn_xs)
         } else {
             None
         };
+
+        let clicked = resp.clicked();
+        let clicked_idx = a11y_clicked_idx.or_else(|| {
+            if clicked {
+                hovered_idx.or_else(|| {
+                    let pos = resp.interact_pointer_pos()?;
+                    let local_x = pos.x - strip_rect.left();
+                    let idx = btn_xs.partition_point(|&bx| bx + BTN_SIZE < local_x);
+                    (idx < TOOLBAR_ICON_COUNT
+                        && local_x >= btn_xs[idx]
+                        && local_x <= btn_xs[idx] + BTN_SIZE)
+                        .then_some(idx)
+                })
+            } else {
+                None
+            }
+        });
 
         if let Some(idx) = hovered_idx {
             let _ = resp.on_hover_text(TOOLBAR_BUTTONS[idx].tooltip);

@@ -3,7 +3,7 @@
 use ass_core::{AssEvent, AssTime, ScriptFile};
 use i18n_catalog::{Catalog, Locale};
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 use std::time::Instant;
 use theme::ThemeSpec;
 use ui_grid::{
@@ -12,7 +12,9 @@ use ui_grid::{
 
 struct CountingAlloc;
 
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static THREAD_ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+}
 
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
@@ -20,7 +22,7 @@ static GLOBAL: CountingAlloc = CountingAlloc;
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        let _ = THREAD_ALLOC_COUNT.try_with(|c| c.set(c.get().wrapping_add(1)));
         unsafe { System.alloc(layout) }
     }
 
@@ -30,7 +32,7 @@ unsafe impl GlobalAlloc for CountingAlloc {
 }
 
 fn allocs() -> usize {
-    ALLOC_COUNT.load(Ordering::Relaxed)
+    THREAD_ALLOC_COUNT.with(Cell::get)
 }
 
 fn hot_path_zero_alloc() {
@@ -157,16 +159,27 @@ fn second_column_cached_steady_state_zero_alloc() {
     );
 }
 
-fn measure_min_ns(mut f: impl FnMut()) -> u128 {
-    f();
-    (0..5)
-        .map(|_| {
-            let t = Instant::now();
-            f();
-            t.elapsed().as_nanos().max(1)
-        })
-        .min()
-        .unwrap_or(1)
+fn measure_interleaved_min_ns(
+    rounds: usize,
+    mut f1: impl FnMut(),
+    mut f2: impl FnMut(),
+) -> (u128, u128) {
+    for _ in 0..2 {
+        f1();
+        f2();
+    }
+    let mut min1 = u128::MAX;
+    let mut min2 = u128::MAX;
+    for _ in 0..rounds {
+        let t1 = Instant::now();
+        f1();
+        min1 = min1.min(t1.elapsed().as_nanos().max(1));
+
+        let t2 = Instant::now();
+        f2();
+        min2 = min2.min(t2.elapsed().as_nanos().max(1));
+    }
+    (min1, min2)
 }
 
 fn scaling_n_vs_2n() {
@@ -175,16 +188,19 @@ fn scaling_n_vs_2n() {
         AssTime::from_cs(300),
         r"{\i1}Sample subtitle line{\i0}",
     );
-    let d1 = measure_min_ns(|| {
-        for _ in 0..20_000 {
-            let _ = std::hint::black_box(compute_event_cps(&ev));
-        }
-    });
-    let d2 = measure_min_ns(|| {
-        for _ in 0..40_000 {
-            let _ = std::hint::black_box(compute_event_cps(&ev));
-        }
-    });
+    let (d1, d2) = measure_interleaved_min_ns(
+        9,
+        || {
+            for _ in 0..20_000 {
+                let _ = std::hint::black_box(compute_event_cps(&ev));
+            }
+        },
+        || {
+            for _ in 0..40_000 {
+                let _ = std::hint::black_box(compute_event_cps(&ev));
+            }
+        },
+    );
 
     assert!(d2 <= d1 * 4, "expected O(n) scaling: n={d1}ns, 2n={d2}ns");
 }

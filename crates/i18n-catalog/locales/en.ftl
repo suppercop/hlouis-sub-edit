@@ -312,3 +312,7 @@ recovery-warning-prefix = Warning
 recovery-empty = No recoverable autosaves found.
 recovery-lines-label = lines
 recovery-unknown-time = unknown time
+# MKV Import preview labels
+mkv-import-preview-heading = Preview (first 5 lines)
+mkv-import-preview-empty = (No preview loaded yet)
+mkv-import-preview-select = Select a track to preview.

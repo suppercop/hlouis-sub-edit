@@ -1,0 +1,1730 @@
+//! Virtualised rendering for [`SubtitleGridState`].
+
+use super::{
+    Align, Arc, CachedHeaderGalley, CachedSecondRowGalley, CachedTimeGalley, Catalog, Color32,
+    FontId, GridAction, GridColumn, HiddenTagMarker, Key, KeyNav, Layout, Palette, Popup,
+    PopupAnchor, PopupKind, Pos2, Rect, SPELL_ERROR_COLOUR, ScriptFile, ScrollArea, Sense,
+    SetOpenCommand, Shape, Stroke, StyleClassOverride, SubtitleGridState, Ui, Vec2, a11y,
+    fast_ascii::is_printable_ascii, fill_spell_underlines, format_ass_time_bytes, format_i32_bytes,
+    format_u32_bytes, is_light_palette, marker_advance, marker_diameter, marker_text_job,
+    one_px_stroke, paint_tag_marker, populate_marker_xs, push_tag_marker_shapes, rgba, snap_px,
+};
+
+/// Renders the virtualised subtitle grid into `ui`, returning any user-triggered [`GridAction`].
+pub fn show_subtitle_grid(
+    ui: &mut Ui,
+    script: &ScriptFile,
+    state: &mut SubtitleGridState,
+    video_time_cs: Option<u32>,
+    palette: &Palette,
+    catalog: &Catalog,
+) -> Option<GridAction> {
+    show_subtitle_grid_with_second_sub(ui, script, state, video_time_cs, None, palette, catalog)
+}
+
+/// Renders the virtualised subtitle grid into `ui` with an optional second subtitle controller
+/// backing the toggleable [`GridColumn::Second`] column.
+#[allow(clippy::too_many_lines)]
+pub fn show_subtitle_grid_with_second_sub(
+    ui: &mut Ui,
+    script: &ScriptFile,
+    state: &mut SubtitleGridState,
+    video_time_cs: Option<u32>,
+    second_sub: Option<&second_sub::SecondSubController>,
+    palette: &Palette,
+    catalog: &Catalog,
+) -> Option<GridAction> {
+    let mut action: Option<GridAction> = None;
+    if state.filter.open {
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(egui::RichText::new("Filter:").small().strong());
+            changed |= ui
+                .add(
+                    egui::TextEdit::singleline(&mut state.filter.style)
+                        .desired_width(72.0)
+                        .hint_text("Style"),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::TextEdit::singleline(&mut state.filter.actor)
+                        .desired_width(72.0)
+                        .hint_text("Actor"),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::TextEdit::singleline(&mut state.filter.effect)
+                        .desired_width(72.0)
+                        .hint_text("Effect"),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::TextEdit::singleline(&mut state.filter.text)
+                        .desired_width(130.0)
+                        .hint_text("Text"),
+                )
+                .changed();
+            if ui
+                .selectable_label(state.filter.overlaps_only, "Overlaps")
+                .on_hover_text("Show only overlapping lines")
+                .clicked()
+            {
+                state.filter.overlaps_only = !state.filter.overlaps_only;
+                changed = true;
+            }
+            if ui
+                .add_enabled(state.filter.is_active(), egui::Button::new("Clear").small())
+                .clicked()
+            {
+                state.filter.clear();
+                changed = true;
+            }
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}/{}",
+                    state.model.visible_row_count(),
+                    state.model.row_count()
+                ))
+                .small()
+                .weak(),
+            );
+            if ui
+                .small_button("×")
+                .on_hover_text("Close filter bar")
+                .clicked()
+            {
+                state.filter.open = false;
+            }
+        });
+        if changed {
+            state.apply_quick_filter(script);
+            action = Some(GridAction::SelectionChanged {
+                active: state.model.active_row(),
+            });
+        }
+    }
+    let total_rows = state.model.visible_row_count();
+    let ctx = ui.ctx().clone();
+    let ppp = ctx.pixels_per_point();
+    let border_stroke = one_px_stroke(palette.border, ppp);
+    // Aegisub 3.5.1 uses ~12 pt proportional UI font with ~21 px row height.
+    let font_body = FontId::proportional(12.0);
+    let use_classic_light = state.classic_light_colors && is_light_palette(palette);
+
+    // 1. Read keyboard modifiers & navigation in a single `input` lock acquisition.
+    let wants_kb = ctx.egui_wants_keyboard_input();
+    let (shift_down, ctrl_down, nav) = ui.input(|i| {
+        let shift = i.modifiers.shift;
+        let ctrl = i.modifiers.command || i.modifiers.ctrl;
+        let nav = if wants_kb
+            || total_rows == 0
+            || i.modifiers.ctrl
+            || i.modifiers.alt
+            || i.modifiers.command
+        {
+            None
+        } else if i.key_pressed(Key::ArrowUp) {
+            Some(KeyNav::Up)
+        } else if i.key_pressed(Key::ArrowDown) {
+            Some(KeyNav::Down)
+        } else if i.key_pressed(Key::PageUp) {
+            Some(KeyNav::PageUp)
+        } else if i.key_pressed(Key::PageDown) {
+            Some(KeyNav::PageDown)
+        } else if i.key_pressed(Key::Home) {
+            Some(KeyNav::Home)
+        } else if i.key_pressed(Key::End) {
+            Some(KeyNav::End)
+        } else {
+            None
+        };
+        (shift, ctrl, nav)
+    });
+    if let Some(dir) = nav {
+        let row_stride = state.row_height;
+        let body_h = (ui.available_height() - state.row_height).max(row_stride);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let visible_rows = ((body_h / row_stride).floor().max(1.0)) as usize;
+        let page = visible_rows.saturating_sub(1).max(1);
+        state.model.key_move(dir, shift_down, page);
+        state.scroll_to_active_requested = true;
+        action = Some(GridAction::SelectionChanged {
+            active: state.model.active_row(),
+        });
+    }
+
+    // Hoist visible column layout once per frame into a stack array.
+    let avail_w = ui.available_width().max(100.0);
+    let show_second_col = second_sub.is_some() && state.is_column_shown(GridColumn::Second);
+    let second_sub_active = if show_second_col { second_sub } else { None };
+    if show_second_col && state.second_row_galley_cache.len() < 256 {
+        state
+            .second_row_galley_cache
+            .resize_with(256, CachedSecondRowGalley::default);
+    }
+    let mut vis_cols: [(GridColumn, usize, f32, f32); 13] =
+        [(GridColumn::LineNumber, 0, 0.0, 0.0); 13];
+    let mut vis_col_count = 0usize;
+    let mut rel_x = 0.0_f32;
+    if show_second_col {
+        let mut fixed_w = 0.0_f32;
+        let mut has_text = false;
+        for &col in &state.column_order {
+            if !state.is_column_shown(col) {
+                continue;
+            }
+            if col == GridColumn::Text {
+                has_text = true;
+            } else if col != GridColumn::Second {
+                let col_idx = SubtitleGridState::column_index(col);
+                fixed_w += state.column_widths[col_idx];
+            }
+        }
+        let remaining = (avail_w - fixed_w).max(240.0);
+        let (text_w, second_w) = if has_text {
+            let half = (remaining * 0.5).max(120.0);
+            (half, (remaining - half).max(120.0))
+        } else {
+            (0.0, remaining.max(120.0))
+        };
+        for &col in &state.column_order {
+            if !state.is_column_shown(col) {
+                continue;
+            }
+            let col_idx = SubtitleGridState::column_index(col);
+            let col_w = match col {
+                GridColumn::Text => text_w,
+                GridColumn::Second => second_w,
+                _ => state.column_widths[col_idx],
+            };
+            vis_cols[vis_col_count] = (col, col_idx, rel_x, col_w);
+            vis_col_count += 1;
+            rel_x += col_w;
+        }
+    } else {
+        for &col in &state.column_order {
+            if col == GridColumn::Second || !state.is_column_shown(col) {
+                continue;
+            }
+            let col_idx = SubtitleGridState::column_index(col);
+            let col_w = if col == GridColumn::Text {
+                (avail_w - rel_x).max(120.0)
+            } else {
+                state.column_widths[col_idx]
+            };
+            vis_cols[vis_col_count] = (col, col_idx, rel_x, col_w);
+            vis_col_count += 1;
+            rel_x += col_w;
+        }
+    }
+    let active_cols = &vis_cols[..vis_col_count];
+
+    // 2. Column header row (light blue in classic Light mode, matching Aegisub).
+    let header_h = state.row_height;
+    let (header_rect, header_resp) =
+        ui.allocate_exact_size(Vec2::new(avail_w, header_h), Sense::click());
+    let painter = ui.painter_at(header_rect);
+    let header_bg = if use_classic_light {
+        Color32::from_rgb(165, 207, 231)
+    } else {
+        rgba(palette.toolbar_bg)
+    };
+    let header_text_col = if use_classic_light {
+        Color32::from_rgb(20, 24, 30)
+    } else {
+        rgba(palette.text_secondary)
+    };
+    let mut header_shapes = std::mem::take(&mut state.paint_scratch);
+    header_shapes.clear();
+    header_shapes.push(Shape::rect_filled(header_rect, 0.0, header_bg));
+    let y_bot = snap_px(header_rect.bottom(), ppp);
+    header_shapes.push(Shape::line_segment(
+        [
+            Pos2::new(header_rect.left(), y_bot),
+            Pos2::new(header_rect.right(), y_bot),
+        ],
+        border_stroke,
+    ));
+
+    // Cached galleys are only reused while egui has not invalidated its layouts (atlas reset,
+    // new fonts / pixels-per-point); see `GalleyEpoch`.
+    let generation = state.galley_epoch.sync(&ctx);
+    let font_bits = font_body.size.to_bits();
+    for &(col, col_idx, x_rel, col_w) in active_cols {
+        let hx = header_rect.left() + x_rel;
+        let label = catalog
+            .get(SubtitleGridState::column_header_key(col))
+            .unwrap_or(if col == GridColumn::Second {
+                "Second"
+            } else {
+                "?"
+            });
+        let header_slot = if col == GridColumn::Second {
+            &mut state.second_header_galley
+        } else {
+            &mut state.header_galleys[col_idx]
+        };
+        let hgalley = match header_slot {
+            Some(c)
+                if c.generation == generation
+                    && c.font_bits == font_bits
+                    && c.color == header_text_col
+                    && c.label == label =>
+            {
+                Arc::clone(&c.galley)
+            }
+            slot => {
+                let built = ctx.fonts_mut(|f| {
+                    f.layout_no_wrap(label.to_owned(), font_body.clone(), header_text_col)
+                });
+                *slot = Some(CachedHeaderGalley {
+                    label: label.to_owned(),
+                    font_bits,
+                    color: header_text_col,
+                    generation,
+                    galley: Arc::clone(&built),
+                });
+                built
+            }
+        };
+        let gh = hgalley.size().y;
+        let gw = hgalley.size().x;
+        let label_x = if matches!(
+            col,
+            GridColumn::LineNumber | GridColumn::Layer | GridColumn::Cps
+        ) {
+            hx + (col_w - gw) * 0.5
+        } else {
+            hx + 6.0
+        };
+        header_shapes.push(Shape::galley(
+            Pos2::new(label_x, header_rect.center().y - gh * 0.5),
+            hgalley,
+            header_text_col,
+        ));
+        let sx = snap_px(hx + col_w, ppp);
+        header_shapes.push(Shape::line_segment(
+            [
+                Pos2::new(sx, header_rect.top()),
+                Pos2::new(sx, header_rect.bottom()),
+            ],
+            border_stroke,
+        ));
+    }
+    painter.extend(header_shapes.drain(..));
+    state.paint_scratch = header_shapes;
+
+    if header_resp.secondary_clicked()
+        || Popup::is_id_open(&ctx, Popup::default_response_id(&header_resp))
+    {
+        header_resp.context_menu(|ui| {
+            ui.checkbox(
+                &mut state.model.columns.layer,
+                catalog.get("grid-col-layer").unwrap_or("Layer"),
+            );
+            ui.checkbox(
+                &mut state.model.columns.cps,
+                catalog.get("grid-col-cps").unwrap_or("CPS"),
+            );
+            ui.checkbox(
+                &mut state.model.columns.style,
+                catalog.get("grid-col-style").unwrap_or("Style"),
+            );
+            ui.checkbox(
+                &mut state.model.columns.actor,
+                catalog.get("grid-col-actor").unwrap_or("Actor"),
+            );
+            ui.checkbox(
+                &mut state.model.columns.effect,
+                catalog.get("grid-col-effect").unwrap_or("Effect"),
+            );
+            ui.checkbox(
+                &mut state.model.columns.margin_l,
+                catalog.get("grid-col-margin-l").unwrap_or("L"),
+            );
+            ui.checkbox(
+                &mut state.model.columns.margin_r,
+                catalog.get("grid-col-margin-r").unwrap_or("R"),
+            );
+            ui.checkbox(
+                &mut state.model.columns.margin_v,
+                catalog.get("grid-col-margin-v").unwrap_or("V"),
+            );
+            if second_sub.is_some() {
+                ui.checkbox(
+                    &mut state.model.columns.second,
+                    catalog.get("grid-col-second").unwrap_or("Second"),
+                );
+            }
+        });
+    }
+
+    // 3. Virtualised scrollable row area (zero vertical row gap so selection highlight sits tight).
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let row_height = state.row_height;
+    let row_stride = row_height;
+    let body_h = ui.available_height().max(row_stride);
+    let mut scroll_area = ScrollArea::vertical()
+        .id_salt("hlouis_subtitle_grid_scroll")
+        .animated(false)
+        .auto_shrink([false, false]);
+    if state.scroll_to_active_requested
+        && let Some(active) = state.model.active_row()
+        && let Some(vis_active) = state.model.visible_index_of(active)
+    {
+        // Aegisub MakeRowVisible: only scroll when active row would leave the viewport, and
+        // then by the exact minimum amount using egui's true `row_stride`.
+        #[allow(clippy::cast_precision_loss)]
+        let active_y = (vis_active as f32) * row_stride;
+        let cur_y = state.model.scroll_y;
+        let bottom_y = cur_y + body_h - row_stride;
+        if active_y < cur_y {
+            scroll_area = scroll_area.vertical_scroll_offset(active_y.max(0.0));
+        } else if active_y > bottom_y {
+            let target_y = (active_y + row_stride - body_h).max(0.0);
+            scroll_area = scroll_area.vertical_scroll_offset(target_y);
+        }
+        state.scroll_to_active_requested = false;
+    }
+
+    state
+        .ascii_galleys
+        .ensure_ready(&ctx, &font_body, font_bits, generation);
+
+    if total_rows == 0 {
+        state.spell.last_visible_range = 0..0;
+    }
+
+    let marker_d = marker_diameter(font_body.size);
+    let marker_adv = marker_advance(font_body.size);
+    let marker_alpha = if state.tag_marker == HiddenTagMarker::AegisubCircle {
+        178
+    } else {
+        115
+    };
+    let soft_col = rgba(palette.warning);
+    let overlap_col = rgba(palette.grid_overlap);
+    let focus_col = rgba(palette.focus_ring);
+    let second_matched_col = rgba(palette.text_secondary);
+    let second_unmatched_col = rgba(palette.text_disabled);
+    let active_stroke = Stroke::new(1.0, Color32::from_rgb(51, 130, 224));
+
+    let a11y_enabled = ctx.has_accesskit_node(egui::accesskit_root_id());
+    let mut a11y_grid_id: Option<egui::Id> = None;
+    let mut a11y_active_node: Option<egui::accesskit::NodeId> = None;
+
+    let mut ctx_menu_opened_row: Option<usize> = None;
+    let mut ctx_menu_close = false;
+
+    let out_scroll = scroll_area.show_rows(ui, row_height, total_rows, |ui, vis_range| {
+        let viewport_scrolled =
+            state.last_vis_start != usize::MAX && vis_range.start != state.last_vis_start;
+        state.last_vis_start = vis_range.start;
+
+        if a11y_enabled {
+            let gid = ui.unique_id();
+            a11y_grid_id = Some(gid);
+            #[allow(clippy::cast_precision_loss)]
+            let max_scroll = ((total_rows as f32) * row_height - body_h).max(0.0);
+            a11y::emit_grid_container(
+                &ctx,
+                gid,
+                total_rows,
+                state.model.scroll_y,
+                max_scroll,
+                ui.clip_rect(),
+            );
+        }
+
+        // Derive `spell.last_visible_range` directly from `vis_range` (zero 1-frame lag).
+        if vis_range.is_empty() {
+            state.spell.last_visible_range = 0..0;
+        } else {
+            let first_l = state.model.logical_row_at_visible(vis_range.start);
+            let last_l = state.model.logical_row_at_visible(vis_range.end - 1);
+            state.spell.last_visible_range = first_l.zip(last_l).map_or(0..0, |(f, l)| f..(l + 1));
+        }
+
+        // Collect `(vis_idx, row_idx)` pairs into a stack array (spill only if > 64 visible rows).
+        // Indexing the 256-slot row caches by `vis_idx & 255` prevents collisions when filtered or
+        // folded logical row indices are sparse (e.g. multiples of 256).
+        let mut vis_rows_stack = [(0usize, 0usize); 64];
+        let mut vis_rows_spill: Vec<(usize, usize)> = Vec::new();
+        let mut vis_len = 0usize;
+        for vis_idx in vis_range {
+            if let Some(row_idx) = state.model.logical_row_at_visible(vis_idx) {
+                let pair = (vis_idx, row_idx);
+                if vis_len < 64 {
+                    vis_rows_stack[vis_len] = pair;
+                } else {
+                    if vis_len == 64 {
+                        vis_rows_spill.reserve(96);
+                        vis_rows_spill.extend_from_slice(&vis_rows_stack);
+                    }
+                    vis_rows_spill.push(pair);
+                }
+                vis_len += 1;
+            }
+        }
+        let vis_rows: &[(usize, usize)] = if vis_len <= 64 {
+            &vis_rows_stack[..vis_len]
+        } else {
+            &vis_rows_spill
+        };
+
+        // Pass 1: Lazy-hydrate unhydrated visible rows in a single pass per row, validate galley
+        // cache entries, and determine whether any missing galleys require a `fonts_mut` batch.
+        let events_sec = script.events_section();
+        let mut needs_shaping = false;
+        let cps_key = (font_bits, generation);
+        if state.cps_galley_key != cps_key {
+            for s in &mut state.cps_galley_cache {
+                *s = None;
+            }
+            state.cps_galley_key = cps_key;
+        }
+        let has_spell_rows = state.spell.enabled && !state.spell.rows.is_empty();
+
+        let rev = state.grid_rev;
+        for &(vis_idx, row_idx) in vis_rows {
+            if state.row_cache_idx.get(row_idx).copied() == Some(u32::MAX)
+                && let Some(ev) = events_sec.and_then(|s| s.get_event(row_idx))
+            {
+                state.hydrate_row_from_event(row_idx, ev, rev);
+            }
+            let Some(&row_slot_u32) = state.row_cache_idx.get(row_idx) else {
+                continue;
+            };
+            if row_slot_u32 == u32::MAX {
+                continue;
+            }
+            let Some(row) = state.hydrated_rows.get(row_slot_u32 as usize) else {
+                continue;
+            };
+            let slot_idx = vis_idx & 255;
+            let cache_slot = &mut state.row_galley_cache[slot_idx];
+            if cache_slot.row_idx != row_idx
+                || cache_slot.meta_rev != row.meta_rev
+                || cache_slot.font_bits != font_bits
+                || cache_slot.generation != generation
+            {
+                cache_slot.row_idx = row_idx;
+                cache_slot.meta_rev = row.meta_rev;
+                cache_slot.cps_rev = row.cps_rev;
+                cache_slot.text_rev = row.text_rev;
+                cache_slot.font_bits = font_bits;
+                cache_slot.generation = generation;
+                cache_slot.warm = false;
+                cache_slot.marker_xs.clear();
+                cache_slot.text_x_offset = 0.0;
+                for c in &mut cache_slot.cols {
+                    *c = None;
+                }
+            } else {
+                cache_slot.warm = true;
+                if cache_slot.cps_rev != row.cps_rev {
+                    cache_slot.cps_rev = row.cps_rev;
+                    cache_slot.cols[SubtitleGridState::column_index(GridColumn::Cps)] = None;
+                }
+                if cache_slot.text_rev != row.text_rev {
+                    cache_slot.text_rev = row.text_rev;
+                    cache_slot.cols[SubtitleGridState::column_index(GridColumn::Text)] = None;
+                    cache_slot.marker_xs.clear();
+                    cache_slot.text_x_offset = 0.0;
+                }
+            }
+
+            // Serve shared-cache hits immediately (even on cold rows) without taking `fonts_mut`.
+            for &(col, col_idx, _, _) in active_cols {
+                if col == GridColumn::Second {
+                    if let Some(sec) = second_sub_active
+                        && !state
+                            .second_row_galley_cache
+                            .get(slot_idx)
+                            .is_some_and(|s| {
+                                s.matches_key(row_idx, row, sec, font_bits, generation)
+                            })
+                    {
+                        needs_shaping = true;
+                    }
+                    continue;
+                }
+                if cache_slot.cols[col_idx].is_some() {
+                    continue;
+                }
+                let is_empty = match col {
+                    GridColumn::Style => row.style.is_empty(),
+                    GridColumn::Actor => row.actor.is_empty(),
+                    GridColumn::Effect => row.effect.is_empty(),
+                    GridColumn::Text => {
+                        row.display_text.is_empty() && row.marker_offsets.is_empty()
+                    }
+                    _ => false,
+                };
+                if is_empty {
+                    continue;
+                }
+                if col == GridColumn::Style
+                    && let Some(entry) = state.style_galley_cache.iter().find(|e| {
+                        e.0.as_ref() == row.style.as_ref() && e.1 == font_bits && e.2 == generation
+                    })
+                {
+                    cache_slot.cols[col_idx] = Some(Arc::clone(&entry.3));
+                    continue;
+                }
+                if col == GridColumn::Cps
+                    && let Some(Some(g)) = state.cps_galley_cache.get(row.cps as usize)
+                {
+                    cache_slot.cols[col_idx] = Some(Arc::clone(g));
+                    continue;
+                }
+                if col == GridColumn::Start || col == GridColumn::End {
+                    let cs = if col == GridColumn::Start {
+                        row.start_cs
+                    } else {
+                        row.end_cs
+                    };
+                    let tslot = &state.time_galley_cache[(cs as usize) & 255];
+                    if tslot.cs == cs
+                        && tslot.font_bits == font_bits
+                        && tslot.generation == generation
+                        && let Some(ref g) = tslot.galley
+                    {
+                        cache_slot.cols[col_idx] = Some(Arc::clone(g));
+                        continue;
+                    }
+                }
+                if !cache_slot.warm || viewport_scrolled {
+                    let can_fast_ascii = match col {
+                        GridColumn::LineNumber
+                        | GridColumn::Layer
+                        | GridColumn::Cps
+                        | GridColumn::Start
+                        | GridColumn::End
+                        | GridColumn::MarginL
+                        | GridColumn::MarginR
+                        | GridColumn::MarginV => true,
+                        GridColumn::Text if viewport_scrolled => {
+                            (!has_spell_rows || !state.spell.rows.contains_key(&row_idx))
+                                && is_printable_ascii(&row.display_text)
+                        }
+                        GridColumn::Actor if viewport_scrolled => is_printable_ascii(&row.actor),
+                        GridColumn::Effect if viewport_scrolled => is_printable_ascii(&row.effect),
+                        _ => false,
+                    };
+                    if can_fast_ascii {
+                        continue;
+                    }
+                }
+                needs_shaping = true;
+            }
+        }
+
+        // Pass 2: Acquire `ctx.fonts_mut` at most ONCE per frame to shape all missing galleys.
+        if needs_shaping {
+            let mut stack_buf = [0u8; 16];
+            ctx.fonts_mut(|f| {
+                for &(vis_idx, row_idx) in vis_rows {
+                    let Some(&slot_u32) = state.row_cache_idx.get(row_idx) else {
+                        continue;
+                    };
+                    if slot_u32 == u32::MAX {
+                        continue;
+                    }
+                    let Some(row) = state.hydrated_rows.get(slot_u32 as usize) else {
+                        continue;
+                    };
+                    let slot_idx = vis_idx & 255;
+                    let cache_slot = &mut state.row_galley_cache[slot_idx];
+                    if cache_slot.row_idx != row_idx {
+                        continue;
+                    }
+                    for &(col, col_idx, _, _) in active_cols {
+                        if col == GridColumn::Second {
+                            if let Some(sec) = second_sub_active {
+                                let sec_index_rev = sec.index.revision();
+                                let sec_commit_id = sec.doc.commit_id();
+                                let sec_slot = &mut state.second_row_galley_cache[slot_idx];
+                                if sec_slot.row_idx != row_idx
+                                    || sec_slot.row_start_cs != row.start_cs
+                                    || sec_slot.row_end_cs != row.end_cs
+                                    || sec_slot.row_is_comment != row.is_comment
+                                    || sec_slot.second_index_rev != sec_index_rev
+                                    || sec_slot.second_commit_id != sec_commit_id
+                                    || sec_slot.font_bits != font_bits
+                                    || sec_slot.generation != generation
+                                {
+                                    let matched_text =
+                                        events_sec.and_then(|s| s.get_event(row_idx)).and_then(
+                                            |ev| sec.best_match_text_for_main_event(row_idx, ev),
+                                        );
+                                    let (matched, galley) = if let Some((_, txt)) = matched_text {
+                                        let g = if txt.is_empty() {
+                                            None
+                                        } else {
+                                            Some(f.layout_no_wrap(
+                                                txt.to_owned(),
+                                                font_body.clone(),
+                                                Color32::PLACEHOLDER,
+                                            ))
+                                        };
+                                        (true, g)
+                                    } else {
+                                        let dash = match &mut state.second_unmatched_galley {
+                                            Some((fb, cached_gen, g))
+                                                if *fb == font_bits
+                                                    && *cached_gen == generation =>
+                                            {
+                                                Arc::clone(g)
+                                            }
+                                            slot => {
+                                                let g = f.layout_no_wrap(
+                                                    "—".to_owned(),
+                                                    font_body.clone(),
+                                                    Color32::PLACEHOLDER,
+                                                );
+                                                *slot =
+                                                    Some((font_bits, generation, Arc::clone(&g)));
+                                                g
+                                            }
+                                        };
+                                        (false, Some(dash))
+                                    };
+                                    *sec_slot = CachedSecondRowGalley {
+                                        row_idx,
+                                        row_start_cs: row.start_cs,
+                                        row_end_cs: row.end_cs,
+                                        row_is_comment: row.is_comment,
+                                        second_index_rev: sec_index_rev,
+                                        second_commit_id: sec_commit_id,
+                                        font_bits,
+                                        generation,
+                                        matched,
+                                        galley,
+                                    };
+                                }
+                            }
+                            continue;
+                        }
+                        if cache_slot.cols[col_idx].is_some() {
+                            continue;
+                        }
+                        let is_empty = match col {
+                            GridColumn::Style => row.style.is_empty(),
+                            GridColumn::Actor => row.actor.is_empty(),
+                            GridColumn::Effect => row.effect.is_empty(),
+                            GridColumn::Text => {
+                                row.display_text.is_empty() && row.marker_offsets.is_empty()
+                            }
+                            _ => false,
+                        };
+                        if is_empty {
+                            continue;
+                        }
+                        if !cache_slot.warm || viewport_scrolled {
+                            let can_fast_ascii = match col {
+                                GridColumn::LineNumber
+                                | GridColumn::Layer
+                                | GridColumn::Cps
+                                | GridColumn::Start
+                                | GridColumn::End
+                                | GridColumn::MarginL
+                                | GridColumn::MarginR
+                                | GridColumn::MarginV => true,
+                                GridColumn::Text if viewport_scrolled => {
+                                    (!has_spell_rows || !state.spell.rows.contains_key(&row_idx))
+                                        && is_printable_ascii(&row.display_text)
+                                }
+                                GridColumn::Actor if viewport_scrolled => {
+                                    is_printable_ascii(&row.actor)
+                                }
+                                GridColumn::Effect if viewport_scrolled => {
+                                    is_printable_ascii(&row.effect)
+                                }
+                                _ => false,
+                            };
+                            if can_fast_ascii {
+                                continue;
+                            }
+                        }
+                        let built = match col {
+                            GridColumn::Style => {
+                                if let Some(entry) = state.style_galley_cache.iter().find(|e| {
+                                    e.0.as_ref() == row.style.as_ref()
+                                        && e.1 == font_bits
+                                        && e.2 == generation
+                                }) {
+                                    Arc::clone(&entry.3)
+                                } else {
+                                    let g = f.layout_no_wrap(
+                                        row.style.to_string(),
+                                        font_body.clone(),
+                                        Color32::PLACEHOLDER,
+                                    );
+                                    if state.style_galley_cache.len() >= 64 {
+                                        state.style_galley_cache.clear();
+                                    }
+                                    state.style_galley_cache.push((
+                                        Arc::clone(&row.style),
+                                        font_bits,
+                                        generation,
+                                        Arc::clone(&g),
+                                    ));
+                                    g
+                                }
+                            }
+                            GridColumn::Cps => {
+                                let idx = row.cps as usize;
+                                if idx < state.cps_galley_cache.len() {
+                                    if let Some(ref g) = state.cps_galley_cache[idx] {
+                                        Arc::clone(g)
+                                    } else {
+                                        let s = std::str::from_utf8(format_u32_bytes(
+                                            row.cps,
+                                            &mut stack_buf,
+                                        ))
+                                        .unwrap_or("");
+                                        let g = f.layout_no_wrap(
+                                            s.to_owned(),
+                                            font_body.clone(),
+                                            Color32::PLACEHOLDER,
+                                        );
+                                        state.cps_galley_cache[idx] = Some(Arc::clone(&g));
+                                        g
+                                    }
+                                } else {
+                                    let s = std::str::from_utf8(format_u32_bytes(
+                                        row.cps,
+                                        &mut stack_buf,
+                                    ))
+                                    .unwrap_or("");
+                                    f.layout_no_wrap(
+                                        s.to_owned(),
+                                        font_body.clone(),
+                                        Color32::PLACEHOLDER,
+                                    )
+                                }
+                            }
+                            GridColumn::Start | GridColumn::End => {
+                                let cs = if col == GridColumn::Start {
+                                    row.start_cs
+                                } else {
+                                    row.end_cs
+                                };
+                                let tslot = &mut state.time_galley_cache[(cs as usize) & 255];
+                                if tslot.cs == cs
+                                    && tslot.font_bits == font_bits
+                                    && tslot.generation == generation
+                                    && let Some(ref g) = tslot.galley
+                                {
+                                    Arc::clone(g)
+                                } else {
+                                    let s = std::str::from_utf8(format_ass_time_bytes(
+                                        cs,
+                                        &mut stack_buf,
+                                    ))
+                                    .unwrap_or("");
+                                    let g = f.layout_no_wrap(
+                                        s.to_owned(),
+                                        font_body.clone(),
+                                        Color32::PLACEHOLDER,
+                                    );
+                                    *tslot = CachedTimeGalley {
+                                        cs,
+                                        font_bits,
+                                        generation,
+                                        galley: Some(Arc::clone(&g)),
+                                    };
+                                    g
+                                }
+                            }
+                            GridColumn::Text => {
+                                let offsets = row.marker_offsets.as_slice();
+                                if offsets.is_empty() {
+                                    cache_slot.text_x_offset = 0.0;
+                                    cache_slot.marker_xs.clear();
+                                    f.layout_no_wrap(
+                                        row.display_text.clone(),
+                                        font_body.clone(),
+                                        Color32::PLACEHOLDER,
+                                    )
+                                } else if offsets.iter().all(|&o| o == 0) {
+                                    // Leading-only marker fast path: avoid LayoutJob completely!
+                                    let g = f.layout_no_wrap(
+                                        row.display_text.clone(),
+                                        font_body.clone(),
+                                        Color32::PLACEHOLDER,
+                                    );
+                                    #[allow(clippy::cast_precision_loss)]
+                                    {
+                                        cache_slot.text_x_offset =
+                                            (offsets.len() as f32) * marker_adv;
+                                    }
+                                    cache_slot.marker_xs.clear();
+                                    for k in 0..offsets.len() {
+                                        #[allow(clippy::cast_precision_loss)]
+                                        cache_slot.marker_xs.push((k as f32 + 0.5) * marker_adv);
+                                    }
+                                    g
+                                } else {
+                                    let job = marker_text_job(
+                                        &row.display_text,
+                                        offsets,
+                                        marker_adv,
+                                        &font_body,
+                                        Color32::PLACEHOLDER,
+                                    );
+                                    let g = f.layout_job(job);
+                                    cache_slot.text_x_offset = 0.0;
+                                    populate_marker_xs(
+                                        &row.display_text,
+                                        offsets,
+                                        marker_adv,
+                                        &g,
+                                        &mut cache_slot.marker_xs,
+                                    );
+                                    g
+                                }
+                            }
+                            GridColumn::LineNumber => {
+                                #[allow(clippy::cast_possible_truncation)]
+                                let s = std::str::from_utf8(format_u32_bytes(
+                                    (row_idx + 1) as u32,
+                                    &mut stack_buf,
+                                ))
+                                .unwrap_or("");
+                                f.layout_no_wrap(
+                                    s.to_owned(),
+                                    font_body.clone(),
+                                    Color32::PLACEHOLDER,
+                                )
+                            }
+                            GridColumn::Layer => {
+                                let s = std::str::from_utf8(format_i32_bytes(
+                                    row.layer,
+                                    &mut stack_buf,
+                                ))
+                                .unwrap_or("");
+                                f.layout_no_wrap(
+                                    s.to_owned(),
+                                    font_body.clone(),
+                                    Color32::PLACEHOLDER,
+                                )
+                            }
+                            GridColumn::Actor => f.layout_no_wrap(
+                                row.actor.clone(),
+                                font_body.clone(),
+                                Color32::PLACEHOLDER,
+                            ),
+                            GridColumn::Effect => f.layout_no_wrap(
+                                row.effect.clone(),
+                                font_body.clone(),
+                                Color32::PLACEHOLDER,
+                            ),
+                            GridColumn::MarginL => {
+                                let s = std::str::from_utf8(format_i32_bytes(
+                                    row.margin_l,
+                                    &mut stack_buf,
+                                ))
+                                .unwrap_or("");
+                                f.layout_no_wrap(
+                                    s.to_owned(),
+                                    font_body.clone(),
+                                    Color32::PLACEHOLDER,
+                                )
+                            }
+                            GridColumn::MarginR => {
+                                let s = std::str::from_utf8(format_i32_bytes(
+                                    row.margin_r,
+                                    &mut stack_buf,
+                                ))
+                                .unwrap_or("");
+                                f.layout_no_wrap(
+                                    s.to_owned(),
+                                    font_body.clone(),
+                                    Color32::PLACEHOLDER,
+                                )
+                            }
+                            GridColumn::MarginV => {
+                                let s = std::str::from_utf8(format_i32_bytes(
+                                    row.margin_v,
+                                    &mut stack_buf,
+                                ))
+                                .unwrap_or("");
+                                f.layout_no_wrap(
+                                    s.to_owned(),
+                                    font_body.clone(),
+                                    Color32::PLACEHOLDER,
+                                )
+                            }
+                            GridColumn::Second => continue,
+                        };
+                        cache_slot.cols[col_idx] = Some(built);
+                    }
+                }
+            });
+        }
+
+        // Pass 3: Batch all unclipped shapes into `shapes` and flush once via `Painter::extend`
+        // (replaces ~150-1200 per-shape `Context` RwLock acquisitions with 1 lock per frame!).
+        let body_painter = ui.painter().clone();
+        let mut shapes = std::mem::take(&mut state.paint_scratch);
+        shapes.clear();
+        let mut first_row_top = f32::NAN;
+        let mut last_row_bottom = f32::NAN;
+        let mut body_left = 0.0_f32;
+        let mut digit_buf = [0u8; 16];
+        let active_row = state.model.active_row();
+
+        for &(vis_idx, row_idx) in vis_rows {
+            let Some(&row_slot_u32) = state.row_cache_idx.get(row_idx) else {
+                continue;
+            };
+            if row_slot_u32 == u32::MAX {
+                continue;
+            }
+            let Some(row) = state.hydrated_rows.get(row_slot_u32 as usize) else {
+                continue;
+            };
+            let is_comment = row.is_comment;
+            let is_selected = state.model.is_selected(row_idx);
+            let is_active = active_row == Some(row_idx);
+            let is_overlap = state.model.is_overlapping(row_idx);
+            let is_vis_frame =
+                video_time_cs.is_some_and(|t| !is_comment && row.start_cs <= t && t < row.end_cs);
+
+            let (row_rect, resp) =
+                ui.allocate_exact_size(Vec2::new(avail_w, row_height), Sense::click());
+            if first_row_top.is_nan() {
+                first_row_top = row_rect.top();
+                body_left = row_rect.left();
+            }
+            last_row_bottom = row_rect.bottom();
+
+            if a11y_enabled {
+                a11y::emit_grid_row(
+                    &ctx,
+                    resp.id,
+                    vis_idx,
+                    row_idx,
+                    row.start_cs,
+                    row.end_cs,
+                    row.style.as_ref(),
+                    &row.display_text,
+                    is_selected,
+                    is_active,
+                    row_rect,
+                );
+                if is_active {
+                    a11y_active_node = Some(resp.id.accesskit_id());
+                }
+            }
+
+            let bg = if use_classic_light {
+                if is_active || is_selected {
+                    Color32::from_rgb(206, 255, 231)
+                } else if is_comment {
+                    Color32::from_rgb(216, 222, 245)
+                } else {
+                    Color32::WHITE
+                }
+            } else if is_active {
+                rgba(palette.grid_active_bg)
+            } else if is_selected {
+                rgba(palette.grid_selected_bg)
+            } else if is_comment {
+                rgba(palette.grid_comment_bg)
+            } else if row_idx % 2 == 1 {
+                rgba(palette.grid_zebra_bg)
+            } else {
+                rgba(palette.grid_bg)
+            };
+
+            shapes.push(Shape::rect_filled(row_rect, 0.0, bg));
+
+            let text_col = if use_classic_light {
+                if is_comment {
+                    Color32::from_rgb(56, 70, 110)
+                } else {
+                    Color32::from_rgb(16, 16, 16)
+                }
+            } else if is_selected || is_active {
+                rgba(palette.selection_text)
+            } else if is_comment {
+                rgba(palette.text_secondary)
+            } else {
+                rgba(palette.text_primary)
+            };
+
+            let cy = row_rect.center().y;
+            let slot_idx = vis_idx & 255;
+            let cache_slot = &state.row_galley_cache[slot_idx];
+
+            for &(col, col_idx, x_rel, col_w) in active_cols {
+                let cx = row_rect.left() + x_rel;
+                let cell_rect = Rect::from_min_size(
+                    Pos2::new(cx, row_rect.top()),
+                    Vec2::new(col_w, row_height),
+                );
+
+                if col == GridColumn::Second {
+                    if let Some(sec) = second_sub_active
+                        && let Some(sec_slot) = state.second_row_galley_cache.get(slot_idx)
+                        && sec_slot.matches_key(row_idx, row, sec, font_bits, generation)
+                        && let Some(ref cell_galley) = sec_slot.galley
+                    {
+                        let gsize = cell_galley.size();
+                        let sec_col = if sec_slot.matched {
+                            second_matched_col
+                        } else {
+                            second_unmatched_col
+                        };
+                        if gsize.x + 4.0 > col_w {
+                            if !shapes.is_empty() {
+                                body_painter.extend(shapes.drain(..));
+                            }
+                            body_painter.with_clip_rect(cell_rect).galley(
+                                Pos2::new(cx + 4.0, cy - gsize.y * 0.5),
+                                Arc::clone(cell_galley),
+                                sec_col,
+                            );
+                        } else {
+                            shapes.push(Shape::galley(
+                                Pos2::new(cx + 4.0, cy - gsize.y * 0.5),
+                                Arc::clone(cell_galley),
+                                sec_col,
+                            ));
+                        }
+                    }
+                    continue;
+                }
+
+                if col == GridColumn::LineNumber {
+                    if use_classic_light {
+                        let num_bg = if is_active || is_selected {
+                            Color32::from_rgb(156, 226, 180)
+                        } else {
+                            Color32::from_rgb(196, 236, 201)
+                        };
+                        shapes.push(Shape::rect_filled(cell_rect, 0.0, num_bg));
+                    }
+                    if let Some((collapsed, _cnt)) = state.model.fold_header_at(row_idx) {
+                        let mx = cell_rect.left() + 6.0;
+                        let my = cell_rect.center().y;
+                        let tri = if collapsed {
+                            vec![
+                                Pos2::new(mx - 2.5, my - 3.5),
+                                Pos2::new(mx + 3.0, my),
+                                Pos2::new(mx - 2.5, my + 3.5),
+                            ]
+                        } else {
+                            vec![
+                                Pos2::new(mx - 3.5, my - 2.0),
+                                Pos2::new(mx + 3.5, my - 2.0),
+                                Pos2::new(mx, my + 3.0),
+                            ]
+                        };
+                        shapes.push(Shape::convex_polygon(tri, text_col, Stroke::NONE));
+                    }
+                } else if col == GridColumn::Cps && !row.cps_exempt {
+                    let cps = row.cps;
+                    if cps >= state.cps_error_threshold {
+                        let tint = if use_classic_light {
+                            Color32::from_rgb(248, 166, 166)
+                        } else {
+                            Color32::from_rgba_unmultiplied(215, 55, 55, 110)
+                        };
+                        shapes.push(Shape::rect_filled(cell_rect, 0.0, tint));
+                    } else if cps >= state.cps_warn_threshold {
+                        let tint = if use_classic_light {
+                            Color32::from_rgb(255, 214, 214)
+                        } else {
+                            Color32::from_rgba_unmultiplied(215, 85, 85, 62)
+                        };
+                        shapes.push(Shape::rect_filled(cell_rect, 0.0, tint));
+                    }
+                }
+
+                if let Some(ref cell_galley) = cache_slot.cols[col_idx] {
+                    let gsize = cell_galley.size();
+                    match col {
+                        GridColumn::LineNumber | GridColumn::Layer | GridColumn::Cps => {
+                            shapes.push(Shape::galley(
+                                Pos2::new(cx + (col_w - gsize.x) * 0.5, cy - gsize.y * 0.5),
+                                Arc::clone(cell_galley),
+                                text_col,
+                            ));
+                        }
+                        GridColumn::Text => {
+                            let gx = cx + 4.0;
+                            let gy = cy - gsize.y * 0.5;
+                            let text_x = gx + cache_slot.text_x_offset;
+                            let overflows = gsize.x + 4.0 + cache_slot.text_x_offset > col_w;
+                            let mxs = cache_slot.marker_xs.as_slice();
+                            if overflows {
+                                if !shapes.is_empty() {
+                                    body_painter.extend(shapes.drain(..));
+                                }
+                                let p = body_painter.with_clip_rect(cell_rect);
+                                if !mxs.is_empty() {
+                                    let marker_col = Color32::from_rgba_unmultiplied(
+                                        text_col.r(),
+                                        text_col.g(),
+                                        text_col.b(),
+                                        marker_alpha,
+                                    );
+                                    for &x_rel_m in mxs {
+                                        paint_tag_marker(
+                                            &p,
+                                            Pos2::new(gx + x_rel_m, cy),
+                                            state.tag_marker,
+                                            marker_d,
+                                            marker_col,
+                                        );
+                                    }
+                                }
+                                if has_spell_rows
+                                    && let Some(rs) = state.spell.rows.get_mut(&row_idx)
+                                {
+                                    let gptr = Arc::as_ptr(cell_galley) as usize;
+                                    if rs.galley_ptr != gptr {
+                                        fill_spell_underlines(
+                                            &row.display_text,
+                                            &rs.spans,
+                                            cell_galley,
+                                            &mut rs.underlines,
+                                        );
+                                        rs.galley_ptr = gptr;
+                                    }
+                                    let uy = snap_px(row_rect.bottom() - 3.0, ppp);
+                                    for &(x0, x1, soft) in &rs.underlines {
+                                        let stroke = if soft {
+                                            Stroke::new(1.0, soft_col)
+                                        } else {
+                                            Stroke::new(1.5, SPELL_ERROR_COLOUR)
+                                        };
+                                        p.line_segment(
+                                            [
+                                                Pos2::new(text_x + x0, uy),
+                                                Pos2::new(text_x + x1, uy),
+                                            ],
+                                            stroke,
+                                        );
+                                    }
+                                }
+                                p.galley(Pos2::new(text_x, gy), Arc::clone(cell_galley), text_col);
+                            } else {
+                                if !mxs.is_empty() {
+                                    let marker_col = Color32::from_rgba_unmultiplied(
+                                        text_col.r(),
+                                        text_col.g(),
+                                        text_col.b(),
+                                        marker_alpha,
+                                    );
+                                    for &x_rel_m in mxs {
+                                        push_tag_marker_shapes(
+                                            &mut shapes,
+                                            Pos2::new(gx + x_rel_m, cy),
+                                            state.tag_marker,
+                                            marker_d,
+                                            marker_col,
+                                        );
+                                    }
+                                }
+                                if has_spell_rows
+                                    && let Some(rs) = state.spell.rows.get_mut(&row_idx)
+                                {
+                                    let gptr = Arc::as_ptr(cell_galley) as usize;
+                                    if rs.galley_ptr != gptr {
+                                        fill_spell_underlines(
+                                            &row.display_text,
+                                            &rs.spans,
+                                            cell_galley,
+                                            &mut rs.underlines,
+                                        );
+                                        rs.galley_ptr = gptr;
+                                    }
+                                    let uy = snap_px(row_rect.bottom() - 3.0, ppp);
+                                    for &(x0, x1, soft) in &rs.underlines {
+                                        let stroke = if soft {
+                                            Stroke::new(1.0, soft_col)
+                                        } else {
+                                            Stroke::new(1.5, SPELL_ERROR_COLOUR)
+                                        };
+                                        shapes.push(Shape::line_segment(
+                                            [
+                                                Pos2::new(text_x + x0, uy),
+                                                Pos2::new(text_x + x1, uy),
+                                            ],
+                                            stroke,
+                                        ));
+                                    }
+                                }
+                                shapes.push(Shape::galley(
+                                    Pos2::new(text_x, gy),
+                                    Arc::clone(cell_galley),
+                                    text_col,
+                                ));
+                            }
+                        }
+                        GridColumn::Style | GridColumn::Actor | GridColumn::Effect => {
+                            if gsize.x + 4.0 > col_w {
+                                if !shapes.is_empty() {
+                                    body_painter.extend(shapes.drain(..));
+                                }
+                                body_painter.with_clip_rect(cell_rect).galley(
+                                    Pos2::new(cx + 4.0, cy - gsize.y * 0.5),
+                                    Arc::clone(cell_galley),
+                                    text_col,
+                                );
+                            } else {
+                                shapes.push(Shape::galley(
+                                    Pos2::new(cx + 4.0, cy - gsize.y * 0.5),
+                                    Arc::clone(cell_galley),
+                                    text_col,
+                                ));
+                            }
+                        }
+                        GridColumn::Start
+                        | GridColumn::End
+                        | GridColumn::MarginL
+                        | GridColumn::MarginR
+                        | GridColumn::MarginV => {
+                            shapes.push(Shape::galley(
+                                Pos2::new(cx + 4.0, cy - gsize.y * 0.5),
+                                Arc::clone(cell_galley),
+                                text_col,
+                            ));
+                        }
+                        GridColumn::Second => {}
+                    }
+                } else {
+                    // Cold cell (or empty text cell): push shapes directly via pre-shaped ASCII galleys.
+                    match col {
+                        GridColumn::Text => {
+                            if (!row.display_text.is_empty() || !row.marker_offsets.is_empty())
+                                && let Some((pos, g)) = state.ascii_galleys.push_text_with_markers(
+                                    &mut shapes,
+                                    &row.display_text,
+                                    row.marker_offsets.as_slice(),
+                                    state.tag_marker,
+                                    marker_d,
+                                    marker_adv,
+                                    marker_alpha,
+                                    cx,
+                                    cy,
+                                    col_w,
+                                    text_col,
+                                )
+                            {
+                                if !shapes.is_empty() {
+                                    body_painter.extend(shapes.drain(..));
+                                }
+                                body_painter
+                                    .with_clip_rect(cell_rect)
+                                    .galley(pos, g, text_col);
+                            }
+                        }
+                        GridColumn::Actor => {
+                            if !row.actor.is_empty()
+                                && let Some((pos, g)) = state.ascii_galleys.push_plain_ascii(
+                                    &mut shapes,
+                                    &row.actor,
+                                    cx,
+                                    cy,
+                                    col_w,
+                                    text_col,
+                                )
+                            {
+                                if !shapes.is_empty() {
+                                    body_painter.extend(shapes.drain(..));
+                                }
+                                body_painter
+                                    .with_clip_rect(cell_rect)
+                                    .galley(pos, g, text_col);
+                            }
+                        }
+                        GridColumn::Effect => {
+                            if !row.effect.is_empty()
+                                && let Some((pos, g)) = state.ascii_galleys.push_plain_ascii(
+                                    &mut shapes,
+                                    &row.effect,
+                                    cx,
+                                    cy,
+                                    col_w,
+                                    text_col,
+                                )
+                            {
+                                if !shapes.is_empty() {
+                                    body_painter.extend(shapes.drain(..));
+                                }
+                                body_painter
+                                    .with_clip_rect(cell_rect)
+                                    .galley(pos, g, text_col);
+                            }
+                        }
+                        GridColumn::Style | GridColumn::Second => {}
+                        _ => {
+                            let bytes: &[u8] = match col {
+                                GridColumn::LineNumber =>
+                                {
+                                    #[allow(clippy::cast_possible_truncation)]
+                                    format_u32_bytes((row_idx + 1) as u32, &mut digit_buf)
+                                }
+                                GridColumn::Layer => format_i32_bytes(row.layer, &mut digit_buf),
+                                GridColumn::Cps => format_u32_bytes(row.cps, &mut digit_buf),
+                                GridColumn::Start => {
+                                    format_ass_time_bytes(row.start_cs, &mut digit_buf)
+                                }
+                                GridColumn::End => {
+                                    format_ass_time_bytes(row.end_cs, &mut digit_buf)
+                                }
+                                GridColumn::MarginL => {
+                                    format_i32_bytes(row.margin_l, &mut digit_buf)
+                                }
+                                GridColumn::MarginR => {
+                                    format_i32_bytes(row.margin_r, &mut digit_buf)
+                                }
+                                GridColumn::MarginV => {
+                                    format_i32_bytes(row.margin_v, &mut digit_buf)
+                                }
+                                _ => b"",
+                            };
+                            let centered = matches!(
+                                col,
+                                GridColumn::LineNumber | GridColumn::Layer | GridColumn::Cps
+                            );
+                            state.ascii_galleys.push_numeric(
+                                &mut shapes,
+                                bytes,
+                                cx,
+                                cy,
+                                col_w,
+                                centered,
+                                text_col,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Left indicator bars painted AFTER `LineNumber` `num_bg` so Classic Light fill never
+            // overwrites them, and overlap + video-frame indicators render side-by-side when both apply.
+            if is_overlap && is_vis_frame {
+                let bar1 = Rect::from_min_size(row_rect.min, Vec2::new(2.5, row_height));
+                shapes.push(Shape::rect_filled(bar1, 0.0, overlap_col));
+                let bar2 = Rect::from_min_size(
+                    Pos2::new(row_rect.left() + 2.5, row_rect.top()),
+                    Vec2::new(2.5, row_height),
+                );
+                shapes.push(Shape::rect_filled(bar2, 0.0, focus_col));
+            } else if is_overlap {
+                let bar = Rect::from_min_size(row_rect.min, Vec2::new(2.5, row_height));
+                shapes.push(Shape::rect_filled(bar, 0.0, overlap_col));
+            } else if is_vis_frame {
+                let bar = Rect::from_min_size(row_rect.min, Vec2::new(2.5, row_height));
+                shapes.push(Shape::rect_filled(bar, 0.0, focus_col));
+            }
+
+            // Crisp 1-px row divider (or Aegisub blue focus frame on active row).
+            let ry = snap_px(row_rect.bottom(), ppp);
+            shapes.push(Shape::line_segment(
+                [
+                    Pos2::new(row_rect.left(), ry),
+                    Pos2::new(row_rect.right(), ry),
+                ],
+                border_stroke,
+            ));
+            if is_active {
+                shapes.push(Shape::rect_stroke(
+                    row_rect,
+                    0.0,
+                    active_stroke,
+                    egui::StrokeKind::Inside,
+                ));
+            }
+
+            // Click selection (or fold toggle when clicking the left fold marker).
+            if resp.clicked() {
+                ctx_menu_close = true;
+                let clicked_fold = state.model.fold_header_at(row_idx).is_some()
+                    && resp
+                        .interact_pointer_pos()
+                        .is_some_and(|p| p.x <= row_rect.left() + 14.0);
+                if clicked_fold {
+                    if state.model.toggle_fold_at(row_idx) {
+                        action = Some(GridAction::FoldChanged);
+                    }
+                } else {
+                    if shift_down {
+                        state.model.shift_click(row_idx);
+                    } else if ctrl_down {
+                        state.model.ctrl_click(row_idx);
+                    } else {
+                        state.model.click(row_idx);
+                    }
+                    // Aegisub MakeRowVisible: if the clicked row is partly clipped at the top or
+                    // bottom of the viewport, scroll by the minimum amount to show it fully.
+                    let clip = ui.clip_rect();
+                    if row_rect.top() < clip.top() - 0.5 || row_rect.bottom() > clip.bottom() + 0.5
+                    {
+                        state.scroll_to_active_requested = true;
+                        ui.ctx().request_repaint();
+                    }
+                    action = Some(GridAction::SelectionChanged {
+                        active: state.model.active_row(),
+                    });
+                }
+            }
+            if resp.secondary_clicked() {
+                ctx_menu_opened_row = Some(row_idx);
+            }
+        }
+
+        // Draw full-height snapped vertical column dividers ONCE across the grid body.
+        if !first_row_top.is_nan() {
+            for &(_, _, x_rel, col_w) in active_cols {
+                let sx = snap_px(body_left + x_rel + col_w, ppp);
+                shapes.push(Shape::line_segment(
+                    [Pos2::new(sx, first_row_top), Pos2::new(sx, last_row_bottom)],
+                    border_stroke,
+                ));
+            }
+        }
+        if !shapes.is_empty() {
+            body_painter.extend(shapes.drain(..));
+        }
+        state.paint_scratch = shapes;
+    });
+
+    state.model.scroll_y = out_scroll.state.clamped_offset().y;
+    if a11y_enabled && let Some(gid) = a11y_grid_id {
+        a11y::finish_grid_container(&ctx, gid, a11y_active_node, state.model.scroll_y);
+    }
+
+    // Single grid-level context menu popup (avoids 20 per-row `resp.context_menu` checks per frame).
+    // Aegisub 3.5.1: right-clicking any row preserves the current selection untouched.
+    let popup_id = ui.make_persistent_id("hlouis_subtitle_grid_ctx_menu");
+    let open_cmd = if let Some(r) = ctx_menu_opened_row {
+        state.context_menu_row = Some(r);
+        Some(SetOpenCommand::Bool(true))
+    } else if ctx_menu_close {
+        state.context_menu_row = None;
+        Some(SetOpenCommand::Bool(false))
+    } else {
+        None
+    };
+    if open_cmd.is_some() || Popup::is_id_open(&ctx, popup_id) {
+        let sel_count = state.model.selected_count();
+        Popup::new(popup_id, ctx, PopupAnchor::PointerFixed, ui.layer_id())
+            .kind(PopupKind::Menu)
+            .layout(Layout::top_down_justified(Align::LEFT))
+            .gap(0.0)
+            .open_memory(open_cmd)
+            .show(|ui| {
+                if ui.button("Insert (before)").clicked() {
+                    action = Some(GridAction::Command("subtitle/insert/before"));
+                    ui.close();
+                }
+                if ui.button("Insert (after)").clicked() {
+                    action = Some(GridAction::Command("subtitle/insert/after"));
+                    ui.close();
+                }
+                if ui.button("Duplicate").clicked() {
+                    action = Some(GridAction::Command("edit/line/duplicate"));
+                    ui.close();
+                }
+                ui.separator();
+                ui.menu_button("Folding", |ui| {
+                    if ui
+                        .add_enabled(
+                            sel_count >= 2,
+                            egui::Button::new("Create Fold from Selection"),
+                        )
+                        .clicked()
+                    {
+                        action = Some(GridAction::Command("grid/fold/create"));
+                        ui.close();
+                    }
+                    if ui.button("Toggle Fold").clicked() {
+                        action = Some(GridAction::Command("grid/fold/toggle"));
+                        ui.close();
+                    }
+                    if ui.button("Remove Fold").clicked() {
+                        action = Some(GridAction::Command("grid/fold/remove"));
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Expand All Folds").clicked() {
+                        action = Some(GridAction::Command("grid/fold/expand_all"));
+                        ui.close();
+                    }
+                    if ui.button("Collapse All Folds").clicked() {
+                        action = Some(GridAction::Command("grid/fold/collapse_all"));
+                        ui.close();
+                    }
+                });
+                if ui.button("Quick Filter...").clicked() {
+                    action = Some(GridAction::Command("grid/filter/toggle"));
+                    ui.close();
+                }
+                if let Some(ctx_row) = state.context_menu_row {
+                    let cur_override = state.model.style_class_override_for_row(ctx_row);
+                    let style_cls_lbl = catalog
+                        .get("grid-ctx-style-class")
+                        .unwrap_or("This style is");
+                    ui.menu_button(style_cls_lbl, |ui| {
+                        let auto_lbl = catalog.get("grid-ctx-style-class-auto").unwrap_or("Auto");
+                        if ui
+                            .selectable_label(cur_override == StyleClassOverride::Auto, auto_lbl)
+                            .clicked()
+                        {
+                            action = Some(GridAction::SetStyleClassOverride {
+                                row: ctx_row,
+                                mode: StyleClassOverride::Auto,
+                            });
+                            ui.close();
+                        }
+                        let dlg_lbl = catalog
+                            .get("grid-ctx-style-class-dialogue")
+                            .unwrap_or("Dialogue");
+                        if ui
+                            .selectable_label(cur_override == StyleClassOverride::Dialogue, dlg_lbl)
+                            .clicked()
+                        {
+                            action = Some(GridAction::SetStyleClassOverride {
+                                row: ctx_row,
+                                mode: StyleClassOverride::Dialogue,
+                            });
+                            ui.close();
+                        }
+                        let kara_lbl = catalog
+                            .get("grid-ctx-style-class-karaoke")
+                            .unwrap_or("Karaoke");
+                        if ui
+                            .selectable_label(cur_override == StyleClassOverride::Karaoke, kara_lbl)
+                            .clicked()
+                        {
+                            action = Some(GridAction::SetStyleClassOverride {
+                                row: ctx_row,
+                                mode: StyleClassOverride::Karaoke,
+                            });
+                            ui.close();
+                        }
+                    });
+                }
+                ui.separator();
+                if ui.button("Cut").clicked() {
+                    action = Some(GridAction::Command("edit/line/cut"));
+                    ui.close();
+                }
+                if ui.button("Copy").clicked() {
+                    action = Some(GridAction::Command("edit/line/copy"));
+                    ui.close();
+                }
+                if ui.button("Paste").clicked() {
+                    action = Some(GridAction::Command("edit/line/paste"));
+                    ui.close();
+                }
+                if ui.button("Paste Over...").clicked() {
+                    action = Some(GridAction::Command("edit/line/paste/over"));
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(
+                        sel_count >= 2,
+                        egui::Button::new("Make Times Continuous (Change Start)"),
+                    )
+                    .clicked()
+                {
+                    action = Some(GridAction::Command("time/continuous/start"));
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(
+                        sel_count >= 2,
+                        egui::Button::new("Make Times Continuous (Change End)"),
+                    )
+                    .clicked()
+                {
+                    action = Some(GridAction::Command("time/continuous/end"));
+                    ui.close();
+                }
+                if ui.button("Snap to Scene").clicked() {
+                    action = Some(GridAction::Command("time/snap/scene"));
+                    ui.close();
+                }
+                if ui
+                    .button(
+                        catalog
+                            .get("grid-ctx-jump-next-speech")
+                            .unwrap_or("Jump to next speech"),
+                    )
+                    .clicked()
+                {
+                    action = Some(GridAction::Command("timing/jump_to_next_speech"));
+                    ui.close();
+                }
+                ui.separator();
+                ui.menu_button("HLouis", |ui| {
+                    if ui.button("Select Lines by Style (Quick)").clicked() {
+                        action = Some(GridAction::Command("hlouis/select_by_style"));
+                        ui.close();
+                    }
+                    if ui.button("Select Lines by Style...").clicked() {
+                        action = Some(GridAction::Command("hlouis/select_by_style_dialog"));
+                        ui.close();
+                    }
+                    if ui.button("Clean Whitespace & Line Breaks...").clicked() {
+                        action = Some(GridAction::Command("hlouis/clean_whitespace"));
+                        ui.close();
+                    }
+                });
+                ui.separator();
+                if ui
+                    .add_enabled(sel_count == 2, egui::Button::new("Swap Lines"))
+                    .clicked()
+                {
+                    action = Some(GridAction::Command("grid/swap"));
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(sel_count >= 2, egui::Button::new("Join (concatenate)"))
+                    .clicked()
+                {
+                    action = Some(GridAction::Command("edit/line/join/concatenate"));
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(sel_count >= 2, egui::Button::new("Join (keep first)"))
+                    .clicked()
+                {
+                    action = Some(GridAction::Command("edit/line/join/keep_first"));
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(sel_count >= 2, egui::Button::new("Join (as Karaoke)"))
+                    .clicked()
+                {
+                    action = Some(GridAction::Command("edit/line/join/as_karaoke"));
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(sel_count >= 1, egui::Button::new("Delete Lines"))
+                    .clicked()
+                {
+                    action = Some(GridAction::Command("edit/line/delete"));
+                    ui.close();
+                }
+            });
+    } else if state.context_menu_row.is_some() {
+        state.context_menu_row = None;
+    }
+
+    action
+}

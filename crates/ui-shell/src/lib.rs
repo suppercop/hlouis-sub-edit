@@ -756,7 +756,19 @@ impl AppShell {
                 );
                 self.dialogs.open = Some(ActiveDialog::StyleEditor);
             }
-            "subtitle/properties" => self.dialogs.open = Some(ActiveDialog::Properties),
+            "subtitle/properties" => {
+                let props = script_props::ScriptProperties::from_script(self.doc.script());
+                let d = &mut self.dialogs.models.properties;
+                d.title = props.title.unwrap_or_default();
+                d.play_res_x = props.play_res_x;
+                d.play_res_y = props.play_res_y;
+                d.wrap_style = props.wrap_style.map_or(0, |w| w as u8);
+                d.scaled_border_and_shadow = props.scaled_border_and_shadow.unwrap_or(true);
+                d.ycbcr_matrix = props
+                    .ycbcr_matrix
+                    .map_or_else(|| "None".to_owned(), |m| m.as_str().to_owned());
+                self.dialogs.open = Some(ActiveDialog::Properties);
+            }
             "tool/fonts_collector" => {
                 self.fonts_check.report = None;
                 self.dialogs.open = Some(ActiveDialog::FontsCheck);
@@ -825,7 +837,23 @@ impl AppShell {
                     self.grid.sync_from_script(self.doc.script());
                 }
             }
-            "video/jump" => self.dialogs.open = Some(ActiveDialog::JumpTo),
+            "video/jump" => {
+                let total_frames = if self.loaded_video_frames > 0 {
+                    self.loaded_video_frames
+                } else if self.playback.is_some() {
+                    self.video_details.frame_count
+                } else {
+                    0
+                };
+                self.dialogs.models.jump_to.total_frames = total_frames;
+                if let Some(pb) = self.playback.as_ref() {
+                    self.dialogs.models.jump_to.frame = pb.current_frame();
+                    self.dialogs.models.jump_to.time_ms = pb.current_time_ms();
+                } else if let Some(ms) = self.audio.video_marker_ms {
+                    self.dialogs.models.jump_to.time_ms = ms;
+                }
+                self.dialogs.open = Some(ActiveDialog::JumpTo);
+            }
             "app/options" => self.dialogs.open = Some(ActiveDialog::Preferences),
             "app/hotkeys" => {
                 self.prefs_dialog.active_page = PrefsPage::Hotkeys;
@@ -926,6 +954,10 @@ impl AppShell {
             "app/about" => self.dialogs.open = Some(ActiveDialog::About),
             "app/log" => self.dialogs.open = Some(ActiveDialog::LogWindow),
             "automation/kara_templater" => {
+                let (tpl_cnt, code_cnt) =
+                    dialogs_dispatch::count_karaoke_templates(self.doc.script());
+                self.dialogs.kara_template_count = tpl_cnt;
+                self.dialogs.kara_code_count = code_cnt;
                 self.dialogs.open = Some(ActiveDialog::KaraokeTemplater);
             }
             "app/display/full" => self.layout_state.mode = ViewMode::Full,
@@ -993,7 +1025,6 @@ impl AppShell {
                     msg = format!("Playback speed: {trimmed}x");
                 }
                 self.status_message = msg;
-                self.pending_commands.push(cmd_id.to_owned());
             }
             "playback/speed_down" => {
                 let next = settings::step_playback_speed_down(self.settings.playback_speed);
@@ -1009,7 +1040,6 @@ impl AppShell {
                     msg = format!("Playback speed: {trimmed}x");
                 }
                 self.status_message = msg;
-                self.pending_commands.push(cmd_id.to_owned());
             }
             "playback/speed_reset" => {
                 self.settings.playback_speed = 1.0;
@@ -1021,7 +1051,6 @@ impl AppShell {
                     "Playback speed: 1.0x".clone_into(&mut msg);
                 }
                 self.status_message = msg;
-                self.pending_commands.push(cmd_id.to_owned());
             }
             "audio/equalizer" => {
                 self.dialogs.models.sync_from_settings(&self.settings);
@@ -1031,7 +1060,6 @@ impl AppShell {
                     .get("dlg-eq-title")
                     .unwrap_or("Audio Equalizer")
                     .to_owned();
-                self.pending_commands.push(cmd_id.to_owned());
             }
             _ => {
                 self.status_message = format!("Command: {cmd_id}");
@@ -1832,6 +1860,9 @@ impl AppShell {
 
         // 4. Active modal dialog window (localized title, centered, opaque foreground frame).
         if let Some(active_dlg) = self.dialogs.open {
+            let popup_was_open = egui::Popup::is_any_open(ui.ctx());
+            let was_capturing_hotkey = active_dlg == ActiveDialog::Preferences
+                && self.prefs_dialog.hotkey_editor.capturing;
             let title = active_dlg.title(&self.catalog);
             let def_size = active_dlg.default_size();
             let screen_center = ui.ctx().content_rect().center();
@@ -2067,36 +2098,79 @@ impl AppShell {
                 }
                 ExportDialogAction::Close => self.dialogs.open = None,
             }
+            if self.dialogs.open.is_some()
+                && !popup_was_open
+                && !was_capturing_hotkey
+                && ui
+                    .ctx()
+                    .input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+            {
+                if active_dlg == ActiveDialog::StyleEditor && self.style_editor.return_to_manager {
+                    self.dialogs.open = Some(ActiveDialog::StyleManager);
+                } else {
+                    self.dialogs.open = None;
+                }
+            }
         }
 
         // 5. Command Palette (Ctrl+Shift+P) incl. HLouis & Template Doctor commands.
         if self.command_palette_open {
+            let popup_was_open = egui::Popup::is_any_open(ui.ctx());
+            let mut palette_open = true;
             let mut chosen: Option<&'static str> = None;
             egui::Window::new("Command Palette")
+                .open(&mut palette_open)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .order(Order::Foreground)
                 .collapsible(false)
                 .show(ui.ctx(), |ui| {
-                    ui.text_edit_singleline(&mut self.command_palette_query);
+                    let search_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.command_palette_query)
+                            .hint_text("Search commands"),
+                    );
+                    search_resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::Role::TextInput,
+                            ui.is_enabled(),
+                            "Search commands",
+                        )
+                    });
                     let q = self.command_palette_query.to_ascii_lowercase();
-                    for cmd in commands::COMMANDS
-                        .iter()
-                        .filter(|cmd| q.is_empty() || cmd.id.to_ascii_lowercase().contains(&q))
-                        .take(180)
-                    {
-                        if ui.button(cmd.id).clicked() {
-                            chosen = Some(cmd.id);
-                        }
-                    }
-                    if (q.is_empty() || "automation/template_doctor".contains(&q))
-                        && ui.button("automation/template_doctor").clicked()
-                    {
-                        chosen = Some("automation/template_doctor");
-                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("hlouis_cmd_palette_scroll")
+                        .max_height(320.0)
+                        .show(ui, |ui| {
+                            for cmd in commands::COMMANDS
+                                .iter()
+                                .filter(|cmd| {
+                                    q.is_empty() || cmd.id.to_ascii_lowercase().contains(&q)
+                                })
+                                .take(180)
+                            {
+                                if ui.button(cmd.id).clicked() {
+                                    chosen = Some(cmd.id);
+                                }
+                            }
+                            if (q.is_empty() || "automation/template_doctor".contains(&q))
+                                && ui.button("automation/template_doctor").clicked()
+                            {
+                                chosen = Some("automation/template_doctor");
+                            }
+                        });
                 });
+            if !palette_open {
+                self.command_palette_open = false;
+            }
             if let Some(id) = chosen {
                 self.command_palette_open = false;
                 self.execute_command(id);
+            } else if self.command_palette_open
+                && !popup_was_open
+                && ui
+                    .ctx()
+                    .input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+            {
+                self.command_palette_open = false;
             }
         }
     }
