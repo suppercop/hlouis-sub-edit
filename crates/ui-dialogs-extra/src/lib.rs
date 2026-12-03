@@ -1,6 +1,7 @@
 //! Extra Aegisub 3.5.1 tool dialogs (`egui 0.37`) for Patch 68b:
 //! - Attachments Manager (embedded `[Fonts]` and `[Graphics]`: attach, extract, delete)
-//! - Missing Fonts Check (missing fonts only, via [`FontAvailability`] / `FontProvider`)
+//! - Fonts Collector (availability check, copy to folder/script folder/zip, attach)
+//! - Export Subtitles (filter pipeline, encodings, multi-format)
 //! - Charset Detection + Choose Encoding dialog
 //! - Paste-Over dialog (`edit_ops::PasteOverMask`)
 //! - Sort Lines dialog (`edit_ops::SortKey`)
@@ -19,22 +20,27 @@ pub mod video_details;
 pub mod ycbcr_mismatch;
 
 pub use attachments::{
-    AttachmentEntry, AttachmentKind, AttachmentsAction, AttachmentsDialogState, ass_uudecode,
-    ass_uuencode, attach_bytes, build_attach_command, build_delete_attachment_command,
-    delete_attachment, extract_attachment_bytes, list_attachments, show_attachments_manager,
+    AttachmentEntry, AttachmentKind, AttachmentsAction, AttachmentsDialogState, FONT_EXTENSIONS,
+    GRAPHIC_EXTENSIONS, ass_uudecode, ass_uuencode, attach_bytes, build_attach_command,
+    build_delete_attachment_command, delete_attachment, extract_attachment_bytes, list_attachments,
+    show_attachments_manager,
 };
 pub use encoding::{
     CharsetInspection, ChooseEncodingAction, ChooseEncodingState, ENCODING_CHOICES, decode_viscii,
     decode_with_encoding, inspect_charset, show_choose_encoding,
 };
 pub use export::{
-    CleanScriptInfoConfig, ExportDialogAction, ExportDialogState, ExportFormat, ExportOptions,
-    ExportSummary, FramerateTransformConfig, FramerateTransformMode, build_exported_script,
-    build_exported_script_with_timecodes, export_script_to_path,
-    export_script_to_path_with_timecodes, export_script_to_string,
-    export_script_to_string_with_timecodes, show_export_dialog,
+    CleanScriptInfoConfig, EXPORT_ENCODINGS, ExportDialogAction, ExportDialogState,
+    ExportFilterItem, ExportFilterKind, ExportFormat, ExportOptions, ExportSummary,
+    FramerateTransformConfig, FramerateTransformMode, apply_export_filters, build_exported_script,
+    build_exported_script_with_timecodes, clean_tags_in_place, clean_tags_text, encode_export_text,
+    export_script_to_path, export_script_to_path_with_timecodes, export_script_to_string,
+    export_script_to_string_with_timecodes, fix_styles_in_place, show_export_dialog,
 };
-pub use fonts_check::{FontAvailability, FontsCheckAction, FontsCheckState, show_fonts_check};
+pub use fonts_check::{
+    FontAvailability, FontsCheckAction, FontsCheckState, FontsCollectorMode, FontsLogLine,
+    show_fonts_check,
+};
 pub use paste_over::{PasteOverAction, PasteOverState, show_paste_over};
 pub use sort::{SortDialogAction, SortDialogState, show_sort_dialog};
 pub use split_cursor::resolve_split_byte_offset;
@@ -286,7 +292,6 @@ mod tests {
         assert!(
             detect_ycbcr_mismatch(&script, script_props::YCbCrMatrix::Tv709, 1920, 1080).is_none()
         );
-        // Explicit `YCbCr Matrix: None` opts out (delegated to script_props::check_ycbcr_mismatch).
         let cmd_none = build_set_ycbcr_command(&script, script_props::YCbCrMatrix::None);
         cmd_none.apply(&mut script).expect("apply ycbcr none");
         assert!(
@@ -316,9 +321,6 @@ mod tests {
         assert_eq!(summary.removed_comments, 1);
         assert_eq!(summary.output_events, 1);
         assert_eq!(summary.output_styles, 1);
-        // 25 -> 50 fps via frame_tools::transform_framerate_in_place:
-        // Frame 250 Start midpoint at 50 fps = 499 cs, Frame 499 End midpoint at 50 fps = 999 cs,
-        // and inline `\fad(200,400)` is also scaled to `\fad(100,200)`!
         let ev = exported.events().next().expect("ev");
         assert_eq!(ev.start().as_cs(), 499);
         assert_eq!(ev.end().as_cs(), 999);
@@ -381,32 +383,27 @@ mod tests {
 
     #[test]
     fn split_cursor_handles_vietnamese_diacritics_tag_blocks_and_no_cursor_word_boundary() {
-        // 1. Cursor in middle of Vietnamese word with diacritics ("Tiếng Việt")
         let vi = "Tiếng Việt";
         let pos_vi = resolve_split_byte_offset(vi, Some(3));
         assert!(vi.is_char_boundary(pos_vi));
         assert_eq!(&vi[..pos_vi], "Tiế");
         assert_eq!(&vi[pos_vi..], "ng Việt");
 
-        // 2. Cursor right after an override tag block
         let tagged = r"{\b1\i1}Xin chào bạn";
         let after_tag_chars = r"{\b1\i1}".chars().count();
         let pos_after = resolve_split_byte_offset(tagged, Some(after_tag_chars));
         assert_eq!(&tagged[..pos_after], r"{\b1\i1}");
         assert_eq!(&tagged[pos_after..], "Xin chào bạn");
 
-        // Cursor strictly inside `{...}` snaps safely right after `}`
         let pos_inside = resolve_split_byte_offset(tagged, Some(3));
         assert_eq!(&tagged[..pos_inside], r"{\b1\i1}");
 
-        // 3. No cursor (invoked from grid): nearest word boundary to visible middle, outside `{...}`
         let grid_line = r"{\an8\pos(960,80)}Một hai ba bốn năm";
         let pos_none = resolve_split_byte_offset(grid_line, None);
         assert!(grid_line.is_char_boundary(pos_none));
         assert!(pos_none >= r"{\an8\pos(960,80)}".len());
         assert!(grid_line[pos_none..].starts_with(' '));
 
-        // Regression: long leading override tag must not skew midpoint to the first word.
         let long_tag =
             r"{\an8\pos(960,80)\fad(200,200)\c&H00FFFFFF&\3c&H000000&}one two three four";
         let pos_long = resolve_split_byte_offset(long_tag, None);
@@ -437,7 +434,6 @@ mod tests {
                 .is_none()
         );
 
-        // VFR (loaded timecodes) -> CFR 25 fps via frame_tools::transform_framerate_in_place
         let tc = keyframes::Timecodes::from_cfr(24, 1).expect("cfr 24");
         let vfr_opts = ExportOptions {
             format: ExportFormat::Ass,
@@ -452,7 +448,6 @@ mod tests {
         };
         let (vfr_out, _) = build_exported_script_with_timecodes(&script, &vfr_opts, Some(&tc));
         let ev0 = vfr_out.events().next().expect("ev0");
-        // Frame 24 Start midpoint at 25 fps = (920 + 960)/2 = 940 ms = 94 cs
         assert_eq!(ev0.start().as_cs(), 94);
     }
 }

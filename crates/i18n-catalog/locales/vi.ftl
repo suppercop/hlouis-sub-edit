@@ -316,3 +316,111 @@ recovery-unknown-time = thời gian không xác định
 mkv-import-preview-heading = Xem trước (5 dòng đầu)
 mkv-import-preview-empty = (Chưa tải bản xem trước)
 mkv-import-preview-select = Chọn một track để xem trước.
+
+# Làm lại trình đơn Tệp (File menu rework)
+menu-file-open-video = Mở phụ đề từ video
+menu-file-open-autosave = Mở phụ đề tự động lưu...
+menu-file-export = Xuất phụ đề...
+menu-file-recent = Tệp gần đây
+menu-file-recent-empty = (Chưa có tệp gần đây)
+menu-file-recent-missing = Không tìm thấy tệp trên đĩa: { $path }
+menu-file-attachments = Tệp đính kèm...
+menu-file-fonts-collector = Kiểm tra & gom phông...
+menu-file-new-window = Cửa sổ mới
+menu-file-open-charset-tooltip = Dùng mục này khi Mở phụ đề hiển thị chữ bị lỗi font hoặc ký tự lạ do tệp cũ không dùng Unicode hoặc bị nhận diện sai bảng mã. Chọn đúng bảng mã tại đây để mở lại chuẩn xác.
+
+# Hộp thoại Mở phụ đề tự động lưu
+dlg-autosave-title = Mở tệp tự động lưu
+dlg-autosave-files = Tệp
+dlg-autosave-versions = Phiên bản
+dlg-autosave-open = Mở
+dlg-autosave-empty = Không tìm thấy tệp phụ đề tự động lưu nào.
+
+# Hộp thoại Xuất phụ đề
+dlg-export-title = Xuất phụ đề
+dlg-export-filters = Bộ lọc
+dlg-export-filter-karaoke = Mẫu Karaoke (Karaoke template)
+dlg-export-filter-framerate = Chuyển đổi tốc độ khung hình
+dlg-export-filter-clean-tags = Dọn dẹp thẻ override
+dlg-export-filter-fix-styles = Sửa lỗi Style
+dlg-export-filter-karaoke-desc = Chạy các dòng mẫu karaoke trong kịch bản để tạo hiệu ứng karaoke theo thời gian trong tệp xuất ra.
+dlg-export-filter-framerate-desc = Quy đổi mốc thời gian phụ đề từ tốc độ khung hình nguồn sang tốc độ khung hình đích khi xuất tệp.
+dlg-export-filter-clean-tags-desc = Xóa các khối thẻ override thừa, rỗng hoặc sai cú pháp và gộp gọn các khối thẻ nằm liền kề.
+dlg-export-filter-fix-styles-desc = Khắc phục các tham chiếu style bị thiếu hoặc chưa khai báo bằng cách ánh xạ lại sang style hợp lệ trong kịch bản.
+dlg-export-move-up = Đưa lên
+dlg-export-move-down = Đưa xuống
+dlg-export-select-all = Chọn tất cả
+dlg-export-select-none = Bỏ chọn tất cả
+dlg-export-encoding = Bảng mã văn bản:
+dlg-export-btn = Xuất...
+
+# Hộp thoại Thuộc tính kịch bản (mở rộng)
+dlg-props-script-group = Kịch bản
+dlg-props-original-script = Kịch bản gốc:
+dlg-props-translation = Dịch thuật:
+dlg-props-editing = Biên tập:
+dlg-props-timing = Căn thời gian (Timing):
+dlg-props-synch-point = Mốc đồng bộ:
+dlg-props-updated-by = Cập nhật bởi:
+dlg-props-update-details = Chi tiết cập nhật:
+dlg-props-resolution-group = Độ phân giải
+dlg-props-script-res = Kịch bản:
+dlg-props-layout-res = Bố cục (Layout):
+dlg-props-from-video = Lấy từ video
+dlg-props-options-group = Tùy chọn
+dlg-props-mismatch-warn = Cảnh báo: Độ phân giải kịch bản không khớp với độ phân giải video đang mở.
+
+# Hộp thoại Danh sách tệp đính kèm
+dlg-attach-title = Danh sách tệp đính kèm
+dlg-attach-col-name = Tên tệp đính kèm
+dlg-attach-col-size = Kích thước
+dlg-attach-col-group = Nhóm
+dlg-attach-font = Đính kèm phông
+dlg-attach-graphics = Đính kèm hình ảnh
+dlg-attach-extract = Giải nén
+dlg-attach-delete = Xóa
+
+# Hộp thoại Kiểm tra & gom phông (làm lại)
+dlg-fc-title = Kiểm tra & gom phông
+dlg-fc-action = Thao tác
+dlg-fc-check = Kiểm tra tình trạng phông chữ
+dlg-fc-copy-folder = Chép phông vào thư mục
+dlg-fc-copy-script-folder = Chép phông vào thư mục chứa tệp phụ đề
+dlg-fc-copy-zip = Nén phông thành tệp ZIP
+dlg-fc-attach = Đính kèm phông vào tệp phụ đề
+dlg-fc-destination = Đích đến
+dlg-fc-browse = Chọn...
+dlg-fc-log = Nhật ký
+dlg-fc-start = Bắt đầu!
+
+# [OWN] Hộp thoại Trợ giúp trong ứng dụng
+help-properties-title = Trợ giúp Thuộc tính kịch bản
+help-properties-body = Thuộc tính kịch bản lưu thông tin mô tả và thiết lập hiển thị trong mục [Script Info] của tệp ASS. Mục Kịch bản: Tiêu đề đặt tên kịch bản; Kịch bản gốc, Dịch thuật, Biên tập và Căn thời gian ghi nhận người thực hiện; Mốc đồng bộ ghi bản phát hành video dùng để căn giờ; Cập nhật bởi và Chi tiết cập nhật lưu lại các lần chỉnh sửa sau. Mục Độ phân giải: Kịch bản đặt PlayResX và PlayResY (hệ tọa độ vị trí và cỡ chữ); Bố cục đặt LayoutResX và LayoutResY để co giãn theo tỷ lệ khung hình; Hệ màu YCbCr ghi không gian màu giúp màu phụ đề khớp với video; nhấn Lấy từ video ở từng dòng để lấy trực tiếp từ video đang mở. Mục Tùy chọn: Kiểu xuống dòng điều khiển cách tự động ngắt dòng dài; Co giãn viền và bóng theo độ phân giải giúp độ dày viền và bóng tự điều chỉnh tỷ lệ theo video. Nhấn Đồng ý để lưu thay đổi hoặc Hủy để bỏ qua.
+help-attachments-title = Trợ giúp Danh sách tệp đính kèm
+help-attachments-body = Danh sách tệp đính kèm cho phép nhúng trực tiếp tệp phông chữ và hình ảnh vào bên trong tệp phụ đề ASS để mang theo khi chia sẻ. Bảng hiển thị Tên tệp đính kèm, Kích thước sau giải mã và Nhóm (Phông chữ hoặc Hình ảnh) của từng mục. Nhấn Đính kèm phông để nhúng tệp phông TrueType hoặc OpenType dùng trong các style; nhấn Đính kèm hình ảnh để nhúng ảnh dùng trong phụ đề. Chọn một hoặc nhiều dòng rồi nhấn Giải nén để lưu bản sao ra đĩa, hoặc nhấn Xóa để gỡ bỏ tệp đính kèm khỏi kịch bản. Nhấn Đóng khi hoàn tất.
+help-fonts-collector-title = Trợ giúp Kiểm tra & gom phông
+help-fonts-collector-body = Kiểm tra & gom phông quét toàn bộ style và thẻ \fn trong kịch bản phụ đề để xác minh phông chữ đã được cài đặt hay chưa và đóng gói để chia sẻ. Thao tác: chọn Kiểm tra tình trạng phông chữ để chỉ báo cáo phông hoặc ký tự bị thiếu; Chép phông vào thư mục để sao chép các tệp phông khớp vào thư mục tự chọn; Chép phông vào thư mục chứa tệp phụ đề để đặt cạnh tệp kịch bản đã lưu; Nén phông thành tệp ZIP để đóng gói vào một tệp .zip duy nhất; hoặc Đính kèm phông vào tệp phụ đề để nhúng trực tiếp vào tệp ASS. Đích đến: nhập đường dẫn thư mục hoặc tệp nén đích, hay nhấn Chọn... để duyệt (mục này bị tắt khi chỉ kiểm tra hoặc đính kèm trực tiếp). Nhật ký: hiển thị các phông đã tìm thấy, phông bị thiếu cùng mọi cảnh báo hoặc lỗi trong quá trình gom phông. Nhấn Bắt đầu! để chạy thao tác đã chọn, hoặc Hủy để đóng hộp thoại.
+
+# Hộp thoại xác nhận thay đổi chưa lưu & nút dùng chung
+dlg-unsaved-title = Thay đổi chưa được lưu
+dlg-unsaved-body = Bạn có muốn lưu các thay đổi cho "{ $file }" trước khi tiếp tục không?
+btn-save = Lưu
+btn-dont-save = Không lưu
+btn-help = Trợ giúp
+btn-open = Mở
+btn-start = Bắt đầu!
+open-autosave-files = Tệp
+open-autosave-versions = Phiên bản
+dlg-attachments-col-size = Kích thước
+dlg-attachments-col-group = Nhóm
+dlg-attachments-extract = Giải nén
+dlg-fonts-action-group = Thao tác
+dlg-fonts-log-group = Nhật ký
+dlg-props-section-script = Kịch bản
+dlg-props-section-options = Tùy chọn
+
+# W6 File menu (coordinator: keys used by the new dialogs)
+dlg-unsaved-message = Tệp phụ đề hiện tại có thay đổi chưa lưu. Lưu thay đổi trước khi tiếp tục?
+prefs-undo-levels = Số bước hoàn tác:
+prefs-autosave-heading = Tự động lưu
+prefs-autosave-retention = Mỗi tệp giữ tối đa số bản chụp đã đặt (File > Open Autosaved Subtitles).

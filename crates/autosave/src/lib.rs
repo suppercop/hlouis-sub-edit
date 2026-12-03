@@ -20,6 +20,12 @@ use std::borrow::Cow;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod ffi;
+mod policy;
+
+pub use policy::{
+    AutosaveFileGroup, AutosaveScheduler, AutosaveVersionEntry, format_autosave_timestamp,
+    list_autosave_groups, prune_expired_autosaves,
+};
 
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -88,7 +94,7 @@ pub enum AutosaveError {
     ClockBeforeEpoch,
 }
 
-fn classify_io_err(path: PathBuf, err: std::io::Error) -> AutosaveError {
+pub(crate) fn classify_io_err(path: PathBuf, err: std::io::Error) -> AutosaveError {
     match err.kind() {
         ErrorKind::PermissionDenied => AutosaveError::ReadOnlyTarget { path, source: err },
         ErrorKind::StorageFull => AutosaveError::DiskFull { path, source: err },
@@ -110,10 +116,12 @@ pub struct AutosaveConfig {
     pub autosave_dir: PathBuf,
     /// Directory where `<stem>.ORIGINAL.ass` autobackups are stored.
     pub backup_dir: PathBuf,
-    /// Autosave interval in seconds (used by UI schedulers / worker timers).
+    /// Autosave interval in seconds (used by UI schedulers / worker timers; default 30s).
     pub interval: Duration,
-    /// Maximum number of autosave files retained per document stem (`>= 1`).
+    /// Maximum number of autosave files retained per document stem (`>= 1`; default 20).
     pub max_keep: usize,
+    /// Maximum age in days for retained autosave files (`0` = no age limit; default 14 days).
+    pub max_age_days: u32,
 }
 
 impl AutosaveConfig {
@@ -123,8 +131,9 @@ impl AutosaveConfig {
         Self {
             autosave_dir: base_dir.join("autosave"),
             backup_dir: base_dir.join("autoback"),
-            interval: Duration::from_secs(60),
-            max_keep: 10,
+            interval: Duration::from_secs(30),
+            max_keep: 20,
+            max_age_days: 14,
         }
     }
 }
@@ -825,12 +834,12 @@ pub struct RecoveryReport {
     pub warnings: Vec<String>,
 }
 
-fn has_ass_extension(name: &str) -> bool {
+pub(crate) fn has_ass_extension(name: &str) -> bool {
     name.len() > 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".ass")
 }
 
 /// Returns `true` if `tag` looks like an Aegisub timestamp (`YYYY-MM-DD-HH-MM-SS`, digits + `-`).
-fn is_aegisub_timestamp(tag: &str) -> bool {
+pub(crate) fn is_aegisub_timestamp(tag: &str) -> bool {
     !tag.is_empty() && tag.contains('-') && tag.bytes().all(|b| b.is_ascii_digit() || b == b'-')
 }
 
@@ -866,7 +875,7 @@ fn matches_autosave_stem(file_name: &str, base_stem: &str) -> bool {
     false
 }
 
-fn is_instance_tag(tag: &str) -> bool {
+pub(crate) fn is_instance_tag(tag: &str) -> bool {
     !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_digit() || b == b'-')
 }
 
@@ -879,7 +888,7 @@ fn has_instance_suffix(stem: &str) -> bool {
 
 /// Parses `(epoch_ms, seq)` from a `<stem>.AUTOSAVE.<epoch_ms>-<seq>.ass` filename when present,
 /// so ordering remains exact even if `seq` crosses a digit-width boundary.
-fn parse_autosave_order_key(name: &str) -> Option<(u64, u64)> {
+pub(crate) fn parse_autosave_order_key(name: &str) -> Option<(u64, u64)> {
     let (_, after) = name.rsplit_once(".AUTOSAVE.")?;
     let stem = after.get(..after.len().checked_sub(4)?)?;
     let (ts_str, seq_str) = stem.split_once('-')?;
@@ -888,7 +897,7 @@ fn parse_autosave_order_key(name: &str) -> Option<(u64, u64)> {
     Some((ts, seq))
 }
 
-fn cmp_autosave_paths(a: &Path, b: &Path) -> CmpOrdering {
+pub(crate) fn cmp_autosave_paths(a: &Path, b: &Path) -> CmpOrdering {
     let a_key = a
         .file_name()
         .and_then(|n| n.to_str())
@@ -960,7 +969,7 @@ fn snapshot_mtime(
     }
 }
 
-fn is_regular_entry(entry: &fs::DirEntry, path: &Path) -> bool {
+pub(crate) fn is_regular_entry(entry: &fs::DirEntry, path: &Path) -> bool {
     match entry.file_type() {
         Ok(ft) if ft.is_file() => true,
         Ok(ft) if ft.is_symlink() => path.is_file(),
@@ -1160,6 +1169,82 @@ impl Drop for WorkerExitGuard<'_> {
     }
 }
 
+fn execute_worker_job(
+    config: &AutosaveConfig,
+    shared: &WorkerShared,
+    stem: &str,
+    job: PendingJob,
+) -> Result<PathBuf, AutosaveError> {
+    if shared.cancel_gen.0.load(Ordering::Acquire) > job.enqueued_gen {
+        return Err(AutosaveError::Cancelled);
+    }
+    let path = match job.payload {
+        PendingPayload::Bytes(bytes) => {
+            write_autosave_now(&config.autosave_dir, stem, &bytes, config.max_keep, None)?
+        }
+        PendingPayload::Closure(produce) => {
+            let bytes = produce();
+            if shared.cancel_gen.0.load(Ordering::Acquire) > job.enqueued_gen {
+                return Err(AutosaveError::Cancelled);
+            }
+            write_autosave_now(&config.autosave_dir, stem, &bytes, config.max_keep, None)?
+        }
+    };
+    if config.max_age_days > 0 {
+        let _ =
+            prune_expired_autosaves(&config.autosave_dir, config.max_age_days, SystemTime::now())?;
+    }
+    Ok(path)
+}
+
+fn run_worker_thread(
+    config: &AutosaveConfig,
+    shared: &WorkerShared,
+    res_tx: &mpsc::Sender<Result<PathBuf, AutosaveError>>,
+) {
+    let _exit_guard = WorkerExitGuard(&shared.queue);
+    if config.max_age_days > 0
+        && let Err(err) =
+            prune_expired_autosaves(&config.autosave_dir, config.max_age_days, SystemTime::now())
+    {
+        eprintln!("autosave: startup age-based prune failed: {err}");
+    }
+    let mut stem_buf = String::new();
+    loop {
+        let next = {
+            let mut q = shared
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while q.active_job.is_none() && q.order.is_empty() && !q.shutdown {
+                q.waiting = true;
+                q = shared
+                    .cvar
+                    .wait(q)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                q.waiting = false;
+            }
+            if let Some(job) = q.active_job.take() {
+                stem_buf.clear();
+                stem_buf.push_str(&q.active_stem);
+                Some(job)
+            } else if let Some(stem) = q.order.pop_front() {
+                stem_buf = stem;
+                q.pending.remove(&stem_buf)
+            } else {
+                None
+            }
+        };
+        let Some(job) = next else {
+            break;
+        };
+        let res = execute_worker_job(config, shared, &stem_buf, job);
+        if res_tx.send(res).is_ok() {
+            shared.results_ready.0.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 impl AutosaveWorker {
     /// Spawns the background autosave worker thread.
     ///
@@ -1185,72 +1270,7 @@ impl AutosaveWorker {
 
         let handle = thread::Builder::new()
             .name("hlouis-autosave".to_owned())
-            .spawn(move || {
-                let _exit_guard = WorkerExitGuard(&shared_clone.queue);
-                let mut stem_buf = String::new();
-                loop {
-                    let next = {
-                        let mut q = shared_clone
-                            .queue
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        while q.active_job.is_none() && q.order.is_empty() && !q.shutdown {
-                            q.waiting = true;
-                            q = shared_clone
-                                .cvar
-                                .wait(q)
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            q.waiting = false;
-                        }
-                        if let Some(job) = q.active_job.take() {
-                            stem_buf.clear();
-                            stem_buf.push_str(&q.active_stem);
-                            Some(job)
-                        } else if let Some(stem) = q.order.pop_front() {
-                            stem_buf = stem;
-                            q.pending.remove(&stem_buf)
-                        } else {
-                            None
-                        }
-                    };
-                    let Some(job) = next else {
-                        break;
-                    };
-                    let res =
-                        if shared_clone.cancel_gen.0.load(Ordering::Acquire) > job.enqueued_gen {
-                            Err(AutosaveError::Cancelled)
-                        } else {
-                            match job.payload {
-                                PendingPayload::Bytes(bytes) => write_autosave_now(
-                                    &config.autosave_dir,
-                                    &stem_buf,
-                                    &bytes,
-                                    config.max_keep,
-                                    None,
-                                ),
-                                PendingPayload::Closure(produce) => {
-                                    let bytes = produce();
-                                    if shared_clone.cancel_gen.0.load(Ordering::Acquire)
-                                        > job.enqueued_gen
-                                    {
-                                        Err(AutosaveError::Cancelled)
-                                    } else {
-                                        write_autosave_now(
-                                            &config.autosave_dir,
-                                            &stem_buf,
-                                            &bytes,
-                                            config.max_keep,
-                                            None,
-                                        )
-                                    }
-                                }
-                            }
-                        };
-                    if res_tx.send(res).is_ok() {
-                        shared_clone.results_ready.0.store(true, Ordering::SeqCst);
-                    }
-                }
-            })
+            .spawn(move || run_worker_thread(&config, &shared_clone, &res_tx))
             .map_err(AutosaveError::WorkerSpawn)?;
 
         Ok(Self {

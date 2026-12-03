@@ -1312,3 +1312,10 @@ Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Hi
         assert_eq!(fast_usages, ref_usages);
     }
 }
+
+mod collector;
+pub use collector::{
+    CheckOnlyFontFileProvider, CollectorAction, CollectorLogEntry, CollectorLogSeverity,
+    CollectorResult, FontFileProvider, FontsCollectorError, MockFontFileProvider,
+    run_fonts_collector,
+};

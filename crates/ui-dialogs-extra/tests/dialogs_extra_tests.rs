@@ -1,0 +1,310 @@
+//! Headless egui tests for Export, Attachment List, and Fonts Collector dialogs.
+
+use ass_core::ScriptFile;
+use egui::Vec2;
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use fonts::FontSpec;
+use i18n_catalog::{Catalog, Locale};
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::rc::Rc;
+use ui_dialogs_extra::{
+    AttachmentKind, AttachmentsAction, AttachmentsDialogState, ExportDialogAction,
+    ExportDialogState, ExportFilterKind, ExportFormat, ExportOptions, FONT_EXTENSIONS,
+    FontAvailability, FontsCheckAction, FontsCheckState, FontsCollectorMode, GRAPHIC_EXTENSIONS,
+    attach_bytes, export_script_to_string, show_attachments_manager, show_export_dialog,
+    show_fonts_check,
+};
+
+fn sample_script() -> ScriptFile {
+    ass_core::parse_ass(
+        "[Script Info]\nScriptType: v4.00+\n\n\
+         [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+         Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\
+         Style: Sign,MissingFontPro,42,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,10,10,10,1\n\n\
+         [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+         Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,Tiếng Việt\n\
+         Dialogue: 0,0:00:04.00,0:00:06.00,Sign,,0,0,0,,Sign text\n",
+    )
+    .value
+}
+
+struct MissingGlyphProvider;
+impl FontAvailability for MissingGlyphProvider {
+    fn has_font(&self, family: &str) -> bool {
+        family.eq_ignore_ascii_case("Arial")
+    }
+
+    fn missing_glyphs(&self, spec: &FontSpec, glyphs: &BTreeSet<char>) -> Vec<char> {
+        if spec.family.eq_ignore_ascii_case("Arial") {
+            glyphs.iter().copied().filter(|c| !c.is_ascii()).collect()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+#[test]
+fn export_dialog_move_up_down_select_all_none_descriptions_help_and_cancel() {
+    let script = sample_script();
+    let cat = Catalog::for_locale(Locale::En);
+    let state = Rc::new(RefCell::new((
+        ExportDialogState {
+            headless_no_rfd: true,
+            ..ExportDialogState::default()
+        },
+        ExportDialogAction::None,
+    )));
+    let state_ui = Rc::clone(&state);
+    let script_c = script.clone();
+    let cat_c = cat.clone();
+
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(560.0, 480.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = state_ui.borrow_mut();
+            let (ref mut st, ref mut last) = *g;
+            let act = show_export_dialog(ui, st, &script_c, None, &cat_c);
+            if act != ExportDialogAction::None {
+                *last = act;
+            }
+        });
+    harness.run();
+
+    // Verify default order & encoding
+    {
+        let g = state.borrow();
+        assert_eq!(g.0.filters.len(), 4);
+        assert_eq!(g.0.filters[0].kind, ExportFilterKind::KaraokeTemplate);
+        assert_eq!(g.0.filters[1].kind, ExportFilterKind::TransformFramerate);
+        assert_eq!(g.0.filters[2].kind, ExportFilterKind::CleanTags);
+        assert_eq!(g.0.filters[3].kind, ExportFilterKind::FixStyles);
+        assert_eq!(g.0.text_encoding, "Unicode (UTF-8)");
+    }
+
+    // Move Down moves KaraokeTemplate from 0 -> 1
+    harness.get_by_label("Move Down").click();
+    harness.run();
+    {
+        let g = state.borrow();
+        assert_eq!(g.0.selected_filter, 1);
+        assert_eq!(g.0.filters[0].kind, ExportFilterKind::TransformFramerate);
+        assert_eq!(g.0.filters[1].kind, ExportFilterKind::KaraokeTemplate);
+    }
+
+    // Move Up restores KaraokeTemplate to 0
+    harness.get_by_label("Move Up").click();
+    harness.run();
+    {
+        let g = state.borrow();
+        assert_eq!(g.0.selected_filter, 0);
+        assert_eq!(g.0.filters[0].kind, ExportFilterKind::KaraokeTemplate);
+    }
+
+    // Select All enables all 4 filters
+    harness.get_by_label("Select All").click();
+    harness.run();
+    assert!(state.borrow().0.filters.iter().all(|f| f.enabled));
+
+    // Select None disables all 4 filters
+    harness.get_by_label("Select None").click();
+    harness.run();
+    assert!(state.borrow().0.filters.iter().all(|f| !f.enabled));
+
+    // Clicking "Clean Tags" updates description box
+    harness.get_by_label("Clean Tags").click();
+    harness.run();
+    assert_eq!(state.borrow().0.selected_filter, 2);
+    assert!(
+        harness
+            .query_by_label_contains("Removes empty {} override blocks")
+            .is_some()
+    );
+
+    // Help emits ExportDialogAction::Help
+    harness.get_by_label("Help").click();
+    harness.run();
+    assert_eq!(state.borrow().1, ExportDialogAction::Help);
+
+    // Cancel emits ExportDialogAction::Close
+    harness.get_by_label("Cancel").click();
+    harness.run();
+    assert_eq!(state.borrow().1, ExportDialogAction::Close);
+
+    // Also verify all 7 ExportFormat variants serialize cleanly
+    for fmt in [
+        ExportFormat::Ass,
+        ExportFormat::Ssa,
+        ExportFormat::Srt,
+        ExportFormat::MicroDvd,
+        ExportFormat::PlainText,
+        ExportFormat::Ttxt,
+        ExportFormat::WebVtt,
+    ] {
+        let opts = ExportOptions {
+            format: fmt,
+            ..ExportOptions::default()
+        };
+        let (txt, _) = export_script_to_string(&script, &opts);
+        assert!(!txt.is_empty(), "{fmt:?} produced empty output");
+    }
+}
+
+#[test]
+fn attachments_dialog_selection_gates_extract_delete_and_emits_help_close() {
+    assert_eq!(FONT_EXTENSIONS, &["ttf", "otf", "ttc"]);
+    assert_eq!(
+        GRAPHIC_EXTENSIONS,
+        &["bmp", "jpg", "jpeg", "gif", "png", "ico"]
+    );
+
+    let mut script = sample_script();
+    attach_bytes(&mut script, AttachmentKind::Font, "MyFont.ttf", b"fontdata");
+    attach_bytes(&mut script, AttachmentKind::Graphic, "logo.png", b"pngdata");
+
+    let cat = Catalog::for_locale(Locale::En);
+    let state = Rc::new(RefCell::new((
+        AttachmentsDialogState {
+            headless_no_rfd: true,
+            ..AttachmentsDialogState::default()
+        },
+        AttachmentsAction::None,
+    )));
+    let state_ui = Rc::clone(&state);
+    let script_c = script.clone();
+    let cat_c = cat.clone();
+
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(620.0, 380.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            let mut g = state_ui.borrow_mut();
+            let (ref mut st, ref mut last) = *g;
+            let act = show_attachments_manager(ui, st, &script_c, &cat_c);
+            if act != AttachmentsAction::None {
+                *last = act;
+            }
+        });
+    harness.run();
+
+    // Without selection: clicking Delete does nothing
+    harness.get_by_label("Delete").click();
+    harness.run();
+    assert_eq!(state.borrow().1, AttachmentsAction::None);
+
+    // Select MyFont.ttf row -> Delete now emits AttachmentsAction::Delete
+    harness.get_by_label("MyFont.ttf").click();
+    harness.run();
+    assert_eq!(state.borrow().0.selected, Some(0));
+
+    harness.get_by_label("Delete").click();
+    harness.run();
+    assert_eq!(
+        state.borrow().1,
+        AttachmentsAction::Delete {
+            kind: AttachmentKind::Font,
+            filename: "MyFont.ttf".to_owned(),
+        }
+    );
+
+    // Help and Close emit their actions
+    harness.get_by_label("Help").click();
+    harness.run();
+    assert_eq!(state.borrow().1, AttachmentsAction::Help);
+
+    harness.get_by_label("Close").click();
+    harness.run();
+    assert_eq!(state.borrow().1, AttachmentsAction::Close);
+}
+
+#[test]
+fn fonts_collector_radios_untitled_disable_missing_glyph_log_help_cancel() {
+    let script = sample_script();
+    let cat = Catalog::for_locale(Locale::En);
+
+    let state = Rc::new(RefCell::new((
+        FontsCheckState {
+            is_untitled: true,
+            ..FontsCheckState::default()
+        },
+        FontsCheckAction::None,
+    )));
+    let state_ui = Rc::clone(&state);
+    let script_c = script.clone();
+    let cat_c = cat.clone();
+
+    let mut harness = Harness::builder()
+        .with_size(Vec2::new(560.0, 520.0))
+        .with_accessibility_check(false)
+        .build_ui(move |ui| {
+            ui.ctx()
+                .set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+            let mut g = state_ui.borrow_mut();
+            let (ref mut st, ref mut last) = *g;
+            let act = show_fonts_check(ui, st, &script_c, Some(&MissingGlyphProvider), &cat_c);
+            if act != FontsCheckAction::None {
+                *last = act;
+            }
+        });
+    harness.run();
+
+    // All 5 radio buttons are present
+    for label in [
+        "Check fonts for availability",
+        "Copy fonts to folder",
+        "Copy fonts to subtitle file's folder",
+        "Copy fonts to zipped archive",
+        "Attach fonts to current subtitles",
+    ] {
+        assert!(
+            harness.query_by_label(label).is_some(),
+            "missing Fonts Collector radio: {label}"
+        );
+    }
+
+    // Clicking disabled "Copy fonts to subtitle file's folder" on untitled keeps CheckOnly
+    harness
+        .get_by_label("Copy fonts to subtitle file's folder")
+        .click();
+    harness.run();
+    assert_eq!(state.borrow().0.mode, FontsCollectorMode::CheckOnly);
+
+    // Selecting "Copy fonts to folder" enables Browse...
+    harness.get_by_label("Copy fonts to folder").click();
+    harness.run();
+    assert_eq!(state.borrow().0.mode, FontsCollectorMode::CopyToFolder);
+    harness.get_by_label("Browse...").click();
+    harness.run();
+    assert_eq!(state.borrow().1, FontsCheckAction::BrowseDestination);
+
+    // Clicking Start! runs check and logs missing font + missing Vietnamese glyphs as errors
+    harness.get_by_label("Start!").click();
+    harness.run();
+    assert_eq!(state.borrow().1, FontsCheckAction::Start);
+    {
+        let g = state.borrow();
+        assert!(
+            g.0.log_lines
+                .iter()
+                .any(|l| l.is_error && l.text.contains("Missing font: MissingFontPro")),
+            "expected missing font error log line"
+        );
+        assert!(
+            g.0.log_lines
+                .iter()
+                .any(|l| l.is_error && l.text.contains("Missing glyphs in 'Arial'")),
+            "expected missing Vietnamese glyph error log line"
+        );
+    }
+
+    // Help and Cancel emit expected actions
+    harness.get_by_label("Help").click();
+    harness.run();
+    assert_eq!(state.borrow().1, FontsCheckAction::Help);
+
+    harness.get_by_label("Cancel").click();
+    harness.run();
+    assert_eq!(state.borrow().1, FontsCheckAction::Close);
+}

@@ -24,6 +24,7 @@ keyframes = { path = "../keyframes" }
 layout = { path = "../layout" }
 perf-metrics = { path = "../perf-metrics" }
 playback = { path = "../playback" }
+recovery = { path = "../recovery" }
 rfd = { workspace = true }
 script-props = { path = "../script-props" }
 second-sub = { path = "../second-sub" }
@@ -46,6 +47,7 @@ ui-video = { path = "../ui-video" }
 [dev-dependencies]
 criterion.workspace = true
 egui_kittest = "0.37.0"
+tempfile = "3"
 
 [[bench]]
 name = "ui_shell"

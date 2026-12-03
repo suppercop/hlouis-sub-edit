@@ -3413,3 +3413,5 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,karaoke,{\\k50}Ka{\\k50}ra
         assert_eq!(app.shell.doc.script().events().count(), before_len + 1);
     }
 }
+
+pub mod file_menu;

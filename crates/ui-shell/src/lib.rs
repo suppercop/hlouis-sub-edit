@@ -10,6 +10,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 mod dialogs_dispatch;
+pub mod file_menu_state;
 pub mod layout_presets;
 mod line_filter_ui;
 mod menus;
@@ -206,6 +207,7 @@ pub struct AppShell {
     toolbar_strip: ToolbarStripCache,
     pub second_sub_ui: SecondSubShellUi,
     cached_filter_status: line_filter_ui::CachedFilterStatus,
+    pub file_menu: file_menu_state::FileMenuState,
 }
 
 impl AppShell {
@@ -305,6 +307,7 @@ impl AppShell {
             toolbar_strip: ToolbarStripCache::default(),
             second_sub_ui: SecondSubShellUi::default(),
             cached_filter_status: line_filter_ui::CachedFilterStatus::default(),
+            file_menu: file_menu_state::FileMenuState::default(),
         }
     }
 
@@ -756,23 +759,8 @@ impl AppShell {
                 );
                 self.dialogs.open = Some(ActiveDialog::StyleEditor);
             }
-            "subtitle/properties" => {
-                let props = script_props::ScriptProperties::from_script(self.doc.script());
-                let d = &mut self.dialogs.models.properties;
-                d.title = props.title.unwrap_or_default();
-                d.play_res_x = props.play_res_x;
-                d.play_res_y = props.play_res_y;
-                d.wrap_style = props.wrap_style.map_or(0, |w| w as u8);
-                d.scaled_border_and_shadow = props.scaled_border_and_shadow.unwrap_or(true);
-                d.ycbcr_matrix = props
-                    .ycbcr_matrix
-                    .map_or_else(|| "None".to_owned(), |m| m.as_str().to_owned());
-                self.dialogs.open = Some(ActiveDialog::Properties);
-            }
-            "tool/fonts_collector" => {
-                self.fonts_check.report = None;
-                self.dialogs.open = Some(ActiveDialog::FontsCheck);
-            }
+            "subtitle/properties" => self.open_properties_dialog(),
+            "tool/fonts_collector" => self.open_fonts_collector_dialog(),
             "subtitle/attachment" => self.dialogs.open = Some(ActiveDialog::Attachments),
             "edit/line/paste/over" => self.dialogs.open = Some(ActiveDialog::PasteOver),
             "subtitle/sort/dialog" => self.dialogs.open = Some(ActiveDialog::SortLines),
@@ -1061,6 +1049,7 @@ impl AppShell {
                     .unwrap_or("Audio Equalizer")
                     .to_owned();
             }
+            cmd if self.try_handle_file_menu_command(cmd) => {}
             _ => {
                 self.status_message = format!("Command: {cmd_id}");
                 self.pending_commands.push(cmd_id.to_owned());
@@ -1880,6 +1869,7 @@ impl AppShell {
             let mut video_details_close = false;
             let mut ycbcr_action = YCbCrMismatchAction::None;
             let mut export_action = ExportDialogAction::None;
+            let mut open_autosave_action = recovery::OpenAutosaveAction::None;
 
             let frame = egui::Frame::window(ui.style())
                 .fill(rgba(pal.dialog_bg))
@@ -1992,6 +1982,9 @@ impl AppShell {
                             &self.catalog,
                         );
                     }
+                    ActiveDialog::OpenAutosave => {
+                        open_autosave_action = self.show_open_autosave_in_shell(ui);
+                    }
                     _ => {
                         dialog_action = show_active_dialog(
                             ui,
@@ -2087,17 +2080,8 @@ impl AppShell {
                 }
                 YCbCrMismatchAction::KeepScript => self.dialogs.open = None,
             }
-            match export_action {
-                ExportDialogAction::None => {}
-                ExportDialogAction::Exported {
-                    path_display,
-                    lines,
-                } => {
-                    self.status_message = format!("Exported {lines} line(s) to {path_display}");
-                    self.dialogs.open = None;
-                }
-                ExportDialogAction::Close => self.dialogs.open = None,
-            }
+            self.handle_export_dialog_action(export_action);
+            self.handle_open_autosave_action(open_autosave_action);
             if self.dialogs.open.is_some()
                 && !popup_was_open
                 && !was_capturing_hotkey

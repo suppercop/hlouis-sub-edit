@@ -118,5 +118,31 @@ fn bench_autosave(c: &mut Criterion) {
     let _ = std::fs::remove_dir_all(&extra_base);
 }
 
-criterion_group!(benches, bench_autosave);
+fn bench_autosave_write_20k_document(c: &mut Criterion) {
+    let bytes = generate_20k_bytes();
+    let doc_base = std::env::temp_dir().join(format!(
+        "hlouis_autosave_bench_20k_doc_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&doc_base);
+    let cfg = AutosaveConfig::from_base_dir(&doc_base);
+
+    c.bench_function("autosave_write_20k_document", |b| {
+        b.iter(|| {
+            let p = write_autosave_now(
+                &cfg.autosave_dir,
+                "doc20k",
+                black_box(&bytes),
+                cfg.max_keep,
+                None,
+            )
+            .expect("autosave 20k document");
+            black_box(p)
+        });
+    });
+
+    let _ = std::fs::remove_dir_all(&doc_base);
+}
+
+criterion_group!(benches, bench_autosave, bench_autosave_write_20k_document);
 criterion_main!(benches);

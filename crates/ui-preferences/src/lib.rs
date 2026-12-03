@@ -9,10 +9,11 @@ pub mod hotkeys_editor;
 
 use aegisub_config::import_config_json;
 use commands::CommandRegistry;
-use egui::{Color32, Galley, TextStyle, Ui};
+use egui::{Color32, Galley, Sense, TextStyle, Ui, Vec2};
 use i18n_catalog::{Catalog, Locale};
 use settings::{AppSettings, HiddenTagMarker, ThemeMode};
 use std::fs;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use ui_theme::{GalleyEpoch, ThemeController, resolve_theme_spec};
@@ -57,7 +58,7 @@ impl PrefsPage {
 }
 
 /// Cached text galleys for the Preferences shell & General page so steady-state frames avoid
-/// re-allocating `String` / `LayoutJob` for static labels and sidebar buttons.
+/// re-allocating `String` / `LayoutJob` for static labels, numeric values, and sidebar buttons.
 #[derive(Clone, Default)]
 struct ChromeGalleyCache {
     epoch: GalleyEpoch,
@@ -67,10 +68,19 @@ struct ChromeGalleyCache {
     sidebar: Option<[Arc<Galley>; 7]>,
     general_heading: Option<Arc<Galley>>,
     undo_label: Option<Arc<Galley>>,
+    max_recent_label: Option<Arc<Galley>>,
     update_check: Option<Arc<Galley>>,
+    autosave_heading: Option<Arc<Galley>>,
+    autosave_enabled: Option<Arc<Galley>>,
+    autosave_interval_label: Option<Arc<Galley>>,
+    autosave_keep_label: Option<Arc<Galley>>,
+    autosave_retention_info: Option<Arc<Galley>>,
     import_btn: Option<Arc<Galley>>,
     ok_btn: Option<Arc<Galley>>,
     cancel_btn: Option<Arc<Galley>>,
+    /// Cached numeric display galleys for the 4 General-page `DragValue` controls:
+    /// `[undo_levels, max_recent_files, autosave.interval_seconds, autosave.keep_count]`.
+    num_galleys: [Option<(u64, Arc<Galley>)>; 4],
 }
 
 impl std::fmt::Debug for ChromeGalleyCache {
@@ -115,8 +125,50 @@ impl ChromeGalleyCache {
                 catalog.get("prefs-page-general").unwrap_or("General"),
                 &heading_font,
             ));
-            self.undo_label = Some(layout("Undo levels:", &body_font));
-            self.update_check = Some(layout("Opt-in update check", &body_font));
+            self.undo_label = Some(layout(
+                catalog.get("prefs-undo-levels").unwrap_or("Undo levels:"),
+                &body_font,
+            ));
+            self.max_recent_label = Some(layout(
+                catalog
+                    .get("prefs-max-recent-files")
+                    .unwrap_or("Max recent files:"),
+                &body_font,
+            ));
+            self.update_check = Some(layout(
+                catalog
+                    .get("prefs-update-check")
+                    .unwrap_or("Opt-in update check"),
+                &body_font,
+            ));
+            self.autosave_heading = Some(layout(
+                catalog.get("prefs-autosave-heading").unwrap_or("Autosave"),
+                &heading_font,
+            ));
+            self.autosave_enabled = Some(layout(
+                catalog
+                    .get("prefs-autosave-enabled")
+                    .unwrap_or("Enable autosave"),
+                &body_font,
+            ));
+            self.autosave_interval_label = Some(layout(
+                catalog
+                    .get("prefs-autosave-interval")
+                    .unwrap_or("Autosave interval (seconds):"),
+                &body_font,
+            ));
+            self.autosave_keep_label = Some(layout(
+                catalog
+                    .get("prefs-autosave-keep-count")
+                    .unwrap_or("Keep versions per file:"),
+                &body_font,
+            ));
+            self.autosave_retention_info = Some(layout(
+                catalog.get("prefs-autosave-retention").unwrap_or(
+                    "Snapshots are kept per file up to keep count (File > Open Autosaved Subtitles).",
+                ),
+                &body_font,
+            ));
             self.import_btn = Some(layout(
                 catalog
                     .get("prefs-import-aegisub")
@@ -129,9 +181,25 @@ impl ChromeGalleyCache {
                 &button_font,
             ));
         });
+        self.num_galleys = [None, None, None, None];
         self.generation = epoch_gen;
         self.locale = Some(loc);
         self.font_sizes = sizes;
+    }
+
+    /// Returns a cached numeric galley for `slot`, re-shaping only when `value` changes.
+    fn numeric_galley(&mut self, ui: &Ui, slot: usize, value: u64) -> Arc<Galley> {
+        if let Some((cached_val, ref g)) = self.num_galleys[slot]
+            && cached_val == value
+        {
+            return Arc::clone(g);
+        }
+        let btn_font = TextStyle::Button.resolve(ui.style());
+        let g = ui
+            .ctx()
+            .fonts_mut(|f| f.layout_no_wrap(value.to_string(), btn_font, Color32::PLACEHOLDER));
+        self.num_galleys[slot] = Some((value, Arc::clone(&g)));
+        g
     }
 }
 
@@ -143,6 +211,7 @@ pub struct PreferencesDialogState {
     pub hotkey_filter: String,
     pub hotkey_editor: hotkeys_editor::HotkeyEditorState,
     pub import_status: Option<String>,
+    active_drag_slot: Option<usize>,
     chrome_cache: ChromeGalleyCache,
 }
 
@@ -154,6 +223,7 @@ impl Default for PreferencesDialogState {
             hotkey_filter: String::new(),
             hotkey_editor: hotkeys_editor::HotkeyEditorState::default(),
             import_status: None,
+            active_drag_slot: None,
             chrome_cache: ChromeGalleyCache::default(),
         }
     }
@@ -202,6 +272,137 @@ pub enum PrefsDialogAction {
     Cancel,
 }
 
+/// Renders a cached sidebar selectable row directly without `WidgetText` overhead.
+fn fast_sidebar_item(ui: &mut Ui, selected: bool, galley: &Arc<Galley>) -> bool {
+    let pad = ui.spacing().button_padding;
+    let size = Vec2::new(
+        (galley.size().x + pad.x * 2.0).max(142.0),
+        (galley.size().y + pad.y * 2.0).max(ui.spacing().interact_size.y),
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, true, selected, galley.text())
+    });
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact_selectable(&resp, selected);
+        let painter = ui.painter();
+        if selected || resp.hovered() || resp.has_focus() {
+            painter.rect(
+                rect,
+                visuals.corner_radius,
+                visuals.bg_fill,
+                visuals.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        let pos = egui::pos2(rect.min.x + pad.x, rect.center().y - galley.size().y * 0.5);
+        painter.galley(pos, Arc::clone(galley), visuals.text_color());
+    }
+    resp.clicked()
+}
+
+/// Renders a cached checkbox directly without `WidgetText` overhead.
+fn fast_checkbox(ui: &mut Ui, checked: &mut bool, galley: &Arc<Galley>) {
+    let icon_w = ui.spacing().icon_width;
+    let icon_gap = ui.spacing().icon_spacing;
+    let size = Vec2::new(
+        icon_w + icon_gap + galley.size().x,
+        galley
+            .size()
+            .y
+            .max(icon_w)
+            .max(ui.spacing().interact_size.y),
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if resp.clicked() {
+        *checked = !*checked;
+    }
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::Role::CheckBox,
+            ui.is_enabled(),
+            *checked,
+            galley.text(),
+        )
+    });
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact(&resp);
+        let painter = ui.painter();
+        let box_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.min.x + icon_w * 0.5, rect.center().y),
+            Vec2::splat(icon_w),
+        );
+        painter.rect(
+            box_rect,
+            visuals.corner_radius,
+            visuals.bg_fill,
+            visuals.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+        if *checked {
+            let s = box_rect.shrink(3.0);
+            painter.line_segment(
+                [
+                    egui::pos2(s.min.x, s.center().y),
+                    egui::pos2(s.center().x - 1.0, s.max.y),
+                ],
+                visuals.fg_stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(s.center().x - 1.0, s.max.y),
+                    egui::pos2(s.max.x, s.min.y),
+                ],
+                visuals.fg_stroke,
+            );
+        }
+        let text_pos = egui::pos2(
+            rect.min.x + icon_w + icon_gap,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, Arc::clone(galley), visuals.text_color());
+    }
+}
+
+/// Renders a cached label directly on `ui` without `WidgetText` overhead.
+fn paint_galley(ui: &mut Ui, galley: &Arc<Galley>) {
+    let (rect, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter()
+            .galley(rect.min, Arc::clone(galley), ui.visuals().text_color());
+    }
+}
+
+/// Renders a cached button directly on `ui` without `WidgetText` overhead.
+fn fast_button(ui: &mut Ui, galley: &Arc<Galley>) -> bool {
+    let pad = ui.spacing().button_padding;
+    let size = Vec2::new(
+        galley.size().x + pad.x * 2.0,
+        (galley.size().y + pad.y * 2.0).max(ui.spacing().interact_size.y),
+    );
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), galley.text())
+    });
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact(&resp);
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            visuals.corner_radius,
+            visuals.weak_bg_fill,
+            visuals.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+        let pos = egui::pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(pos, Arc::clone(galley), visuals.text_color());
+    }
+    resp.clicked()
+}
+
 /// Renders the full 7-page Preferences dialog into `ui`, applying live theme previews to `theme_ctl`.
 pub fn show_preferences_dialog(
     ui: &mut Ui,
@@ -219,10 +420,7 @@ pub fn show_preferences_dialog(
             ui.set_min_width(150.0);
             if let Some(ref sidebar) = state.chrome_cache.sidebar {
                 for (page, galley) in PrefsPage::ALL.iter().copied().zip(sidebar.iter()) {
-                    if ui
-                        .selectable_label(state.active_page == page, Arc::clone(galley))
-                        .clicked()
-                    {
+                    if fast_sidebar_item(ui, state.active_page == page, galley) {
                         state.active_page = page;
                     }
                 }
@@ -274,7 +472,7 @@ pub fn show_preferences_dialog(
             .chrome_cache
             .ok_btn
             .as_ref()
-            .is_some_and(|g| ui.button(Arc::clone(g)).clicked())
+            .is_some_and(|g| fast_button(ui, g))
         {
             settings.validate_and_clamp();
             action = PrefsDialogAction::ApplyAndClose;
@@ -283,7 +481,7 @@ pub fn show_preferences_dialog(
             .chrome_cache
             .cancel_btn
             .as_ref()
-            .is_some_and(|g| ui.button(Arc::clone(g)).clicked())
+            .is_some_and(|g| fast_button(ui, g))
         {
             action = PrefsDialogAction::Cancel;
         }
@@ -292,31 +490,171 @@ pub fn show_preferences_dialog(
     action
 }
 
+/// Renders a labeled numeric `DragValue` row with zero child `Ui` scopes and zero per-frame
+/// number formatting or text shaping while idle; seamlessly hands off to native `egui::DragValue`
+/// on hover, click, drag, or focus.
+#[allow(clippy::too_many_arguments)]
+fn show_labeled_cached_drag<T: egui::emath::Numeric>(
+    ui: &mut Ui,
+    cache: &mut ChromeGalleyCache,
+    active_slot: &mut Option<usize>,
+    slot: usize,
+    label_galley: Option<Arc<Galley>>,
+    value: &mut T,
+    value_u64: u64,
+    range: RangeInclusive<T>,
+) {
+    if *active_slot == Some(slot) {
+        ui.horizontal(|ui| {
+            let lbl_id = label_galley.map(|lbl| ui.label(lbl).id);
+            let resp = ui.add(egui::DragValue::new(value).range(range));
+            let resp = if let Some(id) = lbl_id {
+                resp.labelled_by(id)
+            } else {
+                resp
+            };
+            if !resp.hovered() && !resp.dragged() && !resp.has_focus() && !resp.gained_focus() {
+                *active_slot = None;
+            }
+        });
+        return;
+    }
+
+    let num_galley = cache.numeric_galley(ui, slot, value_u64);
+    let pad = ui.spacing().button_padding;
+    let gap = ui.spacing().item_spacing.x;
+    let lbl_size = label_galley.as_ref().map_or(Vec2::ZERO, |g| g.size());
+    let box_w = (num_galley.size().x + pad.x * 2.0).max(ui.spacing().interact_size.x);
+    let box_h = (num_galley.size().y + pad.y * 2.0).max(ui.spacing().interact_size.y);
+    let row_size = Vec2::new(lbl_size.x + gap + box_w, box_h.max(lbl_size.y));
+
+    let (row_rect, resp) = ui.allocate_exact_size(row_size, Sense::click_and_drag());
+    let val_f64 = value.to_f64();
+    resp.widget_info(|| egui::WidgetInfo::drag_value(ui.is_enabled(), val_f64));
+    if ui.is_rect_visible(row_rect) {
+        let painter = ui.painter();
+        if let Some(ref lbl) = label_galley {
+            let lbl_pos = egui::pos2(row_rect.min.x, row_rect.center().y - lbl.size().y * 0.5);
+            painter.galley(lbl_pos, Arc::clone(lbl), ui.visuals().text_color());
+        }
+        let box_rect = egui::Rect::from_min_size(
+            egui::pos2(
+                row_rect.min.x + lbl_size.x + gap,
+                row_rect.center().y - box_h * 0.5,
+            ),
+            Vec2::new(box_w, box_h),
+        );
+        let visuals = ui.style().interact(&resp);
+        painter.rect(
+            box_rect,
+            visuals.corner_radius,
+            visuals.weak_bg_fill,
+            visuals.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+        let text_pos = egui::pos2(
+            box_rect.center().x - num_galley.size().x * 0.5,
+            box_rect.center().y - num_galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, num_galley, visuals.text_color());
+    }
+    if resp.hovered() || resp.clicked() || resp.dragged() || resp.has_focus() {
+        *active_slot = Some(slot);
+    }
+}
+
+fn show_autosave_fields(
+    ui: &mut Ui,
+    state: &mut PreferencesDialogState,
+    settings: &mut AppSettings,
+) {
+    let interval_lbl = state.chrome_cache.autosave_interval_label.clone();
+    let v_int = settings.autosave.interval_seconds;
+    show_labeled_cached_drag(
+        ui,
+        &mut state.chrome_cache,
+        &mut state.active_drag_slot,
+        2,
+        interval_lbl,
+        &mut settings.autosave.interval_seconds,
+        v_int,
+        10..=3600,
+    );
+
+    let keep_lbl = state.chrome_cache.autosave_keep_label.clone();
+    let v_keep = settings.autosave.keep_count as u64;
+    show_labeled_cached_drag(
+        ui,
+        &mut state.chrome_cache,
+        &mut state.active_drag_slot,
+        3,
+        keep_lbl,
+        &mut settings.autosave.keep_count,
+        v_keep,
+        1..=100,
+    );
+
+    if let Some(ref info) = state.chrome_cache.autosave_retention_info {
+        paint_galley(ui, info);
+    }
+}
+
 fn show_general_page(ui: &mut Ui, state: &mut PreferencesDialogState, settings: &mut AppSettings) {
     if let Some(ref heading) = state.chrome_cache.general_heading {
-        ui.label(Arc::clone(heading));
+        paint_galley(ui, heading);
     }
-    ui.horizontal(|ui| {
-        let lbl_id = state
-            .chrome_cache
-            .undo_label
-            .as_ref()
-            .map(|lbl| ui.label(Arc::clone(lbl)).id);
-        let resp =
-            ui.add(egui::DragValue::new(&mut settings.general.undo_levels).range(10..=10_000));
-        if let Some(id) = lbl_id {
-            resp.labelled_by(id);
-        }
-    });
+
+    let undo_lbl = state.chrome_cache.undo_label.clone();
+    let v_undo = u64::from(settings.general.undo_levels);
+    show_labeled_cached_drag(
+        ui,
+        &mut state.chrome_cache,
+        &mut state.active_drag_slot,
+        0,
+        undo_lbl,
+        &mut settings.general.undo_levels,
+        v_undo,
+        10..=10_000,
+    );
+
+    let recent_lbl = state.chrome_cache.max_recent_label.clone();
+    let v_recent = u64::from(settings.general.max_recent_files);
+    show_labeled_cached_drag(
+        ui,
+        &mut state.chrome_cache,
+        &mut state.active_drag_slot,
+        1,
+        recent_lbl,
+        &mut settings.general.max_recent_files,
+        v_recent,
+        1..=64,
+    );
+
     if let Some(ref chk) = state.chrome_cache.update_check {
-        ui.checkbox(&mut settings.general.check_for_updates, Arc::clone(chk));
+        fast_checkbox(ui, &mut settings.general.check_for_updates, chk);
     }
+
+    ui.separator();
+    if let Some(ref heading) = state.chrome_cache.autosave_heading {
+        paint_galley(ui, heading);
+    }
+    if let Some(ref chk) = state.chrome_cache.autosave_enabled {
+        fast_checkbox(ui, &mut settings.autosave.enabled, chk);
+    }
+    if settings.autosave.enabled {
+        show_autosave_fields(ui, state, settings);
+    } else {
+        ui.add_enabled_ui(false, |ui| {
+            show_autosave_fields(ui, state, settings);
+        });
+    }
+
     ui.separator();
     let import_clicked = state
         .chrome_cache
         .import_btn
         .as_ref()
-        .is_some_and(|g| ui.button(Arc::clone(g)).clicked());
+        .is_some_and(|g| fast_button(ui, g));
     if import_clicked {
         match import_aegisub_settings_from_path(&state.aegisub_config_path, settings) {
             Ok(msg) => state.import_status = Some(msg),
@@ -579,7 +917,10 @@ mod tests {
     fn preferences_settings_save_restart_restored() {
         let mut settings = AppSettings::default();
         settings.general.undo_levels = 500;
+        settings.general.max_recent_files = 24;
         settings.general.check_for_updates = true;
+        settings.autosave.interval_seconds = 120;
+        settings.autosave.keep_count = 15;
         settings.audio.lead_in_ms = 180;
         settings.audio.lead_out_ms = 240;
         settings.audio.snap_distance_px = 14;
@@ -595,7 +936,10 @@ mod tests {
         let mut restored = AppSettings::load_json(&json).expect("reload settings");
 
         assert_eq!(restored.general.undo_levels, 500);
+        assert_eq!(restored.general.max_recent_files, 24);
         assert!(restored.general.check_for_updates);
+        assert_eq!(restored.autosave.interval_seconds, 120);
+        assert_eq!(restored.autosave.keep_count, 15);
         assert_eq!(restored.audio.lead_in_ms, 180);
         assert_eq!(restored.audio.lead_out_ms, 240);
         assert_eq!(restored.audio.snap_distance_px, 14);

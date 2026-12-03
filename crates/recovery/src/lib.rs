@@ -1185,3 +1185,8 @@ mod tests {
         sentinel.mark_clean_shutdown().expect("clean");
     }
 }
+
+mod open_autosave_dialog;
+pub use open_autosave_dialog::{
+    OpenAutosaveAction, OpenAutosaveDialogState, show_open_autosave_dialog,
+};

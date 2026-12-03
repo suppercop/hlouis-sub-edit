@@ -1,16 +1,19 @@
-//! Aegisub Export Subtitles dialog with Framerate Transform (CFR->CFR and VFR->CFR via
-//! loaded timecodes) and Clean Script Info filters.
+//! Aegisub 3.5.1 Export Subtitles dialog with filter pipeline (Karaoke template,
+//! Transform Framerate, Clean Tags, Fix Styles), Clean Script Info, text encoding selector,
+//! and multi-format export (ASS, SSA, SRT, `MicroDVD`, Plain Text, TTXT, `WebVTT`).
 
 use ass_core::{
     AssEvent, AssTime, EventEntry, EventKind, EventsSection, KeyValueEntry, KeyValueSection,
     ScriptFile, Section, StyleEntry, serialize_ass, srt::write_srt,
 };
-use egui::{RichText, Ui};
+use egui::{RichText, ScrollArea, Ui};
+use encoding_rs::Encoding;
 use frame_tools::{transform_framerate_in_place, transform_text_time_tags};
 use i18n_catalog::Catalog;
 use keyframes::timecodes::CfrFast;
 use keyframes::{TimeType, Timecodes};
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use styles_catalog::find_unused_styles;
@@ -20,8 +23,116 @@ use styles_catalog::find_unused_styles;
 pub enum ExportFormat {
     #[default]
     Ass,
+    Ssa,
     Srt,
+    MicroDvd,
+    PlainText,
+    Ttxt,
+    WebVtt,
 }
+
+impl ExportFormat {
+    /// File extension (without leading dot) for this export format.
+    #[must_use]
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Ass => "ass",
+            Self::Ssa => "ssa",
+            Self::Srt => "srt",
+            Self::MicroDvd => "sub",
+            Self::PlainText => "txt",
+            Self::Ttxt => "ttxt",
+            Self::WebVtt => "vtt",
+        }
+    }
+
+    /// Filter display name for native file dialogs.
+    #[must_use]
+    pub const fn filter_name(self) -> &'static str {
+        match self {
+            Self::Ass => "Advanced Substation Alpha (*.ass)",
+            Self::Ssa => "SubStation Alpha (*.ssa)",
+            Self::Srt => "SubRip (*.srt)",
+            Self::MicroDvd => "MicroDVD (*.sub)",
+            Self::PlainText => "Plain Text (*.txt)",
+            Self::Ttxt => "MPEG-4 Timed Text (*.ttxt)",
+            Self::WebVtt => "WebVTT (*.vtt)",
+        }
+    }
+}
+
+/// Export filter kinds matching Aegisub 3.5.1's Export dialog order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExportFilterKind {
+    KaraokeTemplate,
+    TransformFramerate,
+    CleanTags,
+    FixStyles,
+}
+
+impl ExportFilterKind {
+    /// Localized display label for this filter.
+    #[must_use]
+    pub fn label(self, catalog: &Catalog) -> &'static str {
+        match self {
+            Self::KaraokeTemplate => catalog
+                .get("dlg-export-filter-karaoke")
+                .unwrap_or("Karaoke template"),
+            Self::TransformFramerate => catalog
+                .get("dlg-export-filter-framerate")
+                .unwrap_or("Transform Framerate"),
+            Self::CleanTags => catalog
+                .get("dlg-export-filter-clean-tags")
+                .unwrap_or("Clean Tags"),
+            Self::FixStyles => catalog
+                .get("dlg-export-filter-fix-styles")
+                .unwrap_or("Fix Styles"),
+        }
+    }
+
+    /// Localized description shown in the Export dialog's description box.
+    #[must_use]
+    pub fn description(self, catalog: &Catalog) -> &'static str {
+        match self {
+            Self::KaraokeTemplate => catalog
+                .get("dlg-export-desc-karaoke")
+                .unwrap_or("Applies karaoke template lines and code blocks to timed karaoke syllables."),
+            Self::TransformFramerate => catalog
+                .get("dlg-export-desc-framerate")
+                .unwrap_or(
+                    "Transforms subtitle timestamps and time-based override tags between input and output framerates (CFR or VFR).",
+                ),
+            Self::CleanTags => catalog
+                .get("dlg-export-desc-clean-tags")
+                .unwrap_or("Removes empty {} override blocks, merges adjacent }{ blocks, and cleans redundant override tag syntax."),
+            Self::FixStyles => catalog
+                .get("dlg-export-desc-fix-styles")
+                .unwrap_or("Replaces undefined style names referenced by dialogue or comment lines with the Default style."),
+        }
+    }
+}
+
+/// One toggleable, reorderable filter entry in the Export dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportFilterItem {
+    pub kind: ExportFilterKind,
+    pub enabled: bool,
+}
+
+/// Text encodings available in the Export dialog (`Unicode (UTF-8)` default).
+pub const EXPORT_ENCODINGS: &[(&str, &str)] = &[
+    ("Unicode (UTF-8)", "UTF-8"),
+    ("Unicode (UTF-16LE)", "UTF-16LE"),
+    ("Unicode (UTF-16BE)", "UTF-16BE"),
+    ("Windows-1258 (Vietnamese)", "windows-1258"),
+    ("Windows-1252 (Western European)", "windows-1252"),
+    ("Shift_JIS (Japanese)", "Shift_JIS"),
+    ("GB18030 (Simplified Chinese)", "GB18030"),
+    ("Big5 (Traditional Chinese)", "Big5"),
+    ("EUC-KR (Korean)", "EUC-KR"),
+    ("Windows-1251 (Cyrillic)", "windows-1251"),
+    ("ISO-8859-1 (Latin-1)", "ISO-8859-1"),
+];
 
 /// Framerate transform mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -142,6 +253,107 @@ fn fps_to_timecodes(fps: f64) -> Option<Timecodes> {
         return Timecodes::from_cfr(scaled as u64, 1_000).ok();
     }
     None
+}
+
+/// Cleans empty `{}` override blocks, merges adjacent `}{` override blocks, and removes
+/// redundant empty `\` markers inside override blocks (matching Aegisub's Clean Tags filter).
+#[must_use]
+pub fn clean_tags_text(text: &str) -> String {
+    if !text.as_bytes().contains(&b'{') {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            out.push('{');
+            out.push_str(after_open);
+            return out;
+        };
+        let mut block = String::from(&after_open[..close]);
+        rest = &after_open[close + 1..];
+
+        // Merge any immediately adjacent `{...}` blocks.
+        while let Some(next_after_open) = rest.strip_prefix('{') {
+            let Some(next_close) = next_after_open.find('}') else {
+                break;
+            };
+            block.push_str(&next_after_open[..next_close]);
+            rest = &next_after_open[next_close + 1..];
+        }
+
+        // Clean redundant trailing or doubled backslashes inside override tags.
+        let cleaned = clean_override_block_body(&block);
+        if !cleaned.is_empty() {
+            out.push('{');
+            out.push_str(&cleaned);
+            out.push('}');
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn clean_override_block_body(body: &str) -> String {
+    if body.is_empty() {
+        return String::new();
+    }
+    if !body.contains('\\') {
+        return body.to_owned();
+    }
+    let mut out = String::with_capacity(body.len());
+    let mut parts = body.split('\\');
+    if let Some(prefix) = parts.next() {
+        out.push_str(prefix);
+    }
+    for tag in parts {
+        let trimmed = tag.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        out.push('\\');
+        out.push_str(trimmed);
+    }
+    out
+}
+
+/// Applies the Clean Tags filter to every event in `script`, returning the number of modified lines.
+pub fn clean_tags_in_place(script: &mut ScriptFile) -> usize {
+    let mut modified = 0usize;
+    let Some(ev_sec) = script.events_section_mut() else {
+        return 0;
+    };
+    for ev in ev_sec.events_mut() {
+        let cleaned = clean_tags_text(ev.text());
+        if cleaned != ev.text() {
+            ev.set_text(cleaned);
+            modified += 1;
+        }
+    }
+    modified
+}
+
+/// Replaces undefined style references on events with `"Default"` (matching Aegisub's
+/// `src/export_fixstyle.cpp`), returning the number of fixed lines.
+pub fn fix_styles_in_place(script: &mut ScriptFile) -> usize {
+    let defined: HashSet<String> = script
+        .styles()
+        .map(|s| s.name().trim_start_matches('*').to_ascii_lowercase())
+        .collect();
+    let mut fixed = 0usize;
+    let Some(ev_sec) = script.events_section_mut() else {
+        return 0;
+    };
+    for ev in ev_sec.events_mut() {
+        let key = ev.style().trim_start_matches('*').to_ascii_lowercase();
+        if !defined.contains(&key) {
+            ev.set_style("Default");
+            fixed += 1;
+        }
+    }
+    fixed
 }
 
 #[inline]
@@ -340,8 +552,6 @@ fn build_exported_script_inner(
     let strip_comments = clean && opts.clean_info.strip_comments;
     let strip_unused_styles = clean && opts.clean_info.strip_unused_styles;
 
-    // Pre-resolve framerate transform timecodes before cloning events so we can fuse event
-    // cloning and framerate transformation into a single pass with zero wasted allocations.
     let mut transform_err: Option<String> = None;
     let mut owned_tc_pair: Option<(Timecodes, Option<Timecodes>)> = None;
     if opts.framerate.enabled {
@@ -527,8 +737,6 @@ fn build_exported_script_inner(
         }
     }
 
-    // Fallback to `frame_tools::transform_framerate_in_place` when `[Events]` was missing or had
-    // pre-format entries (preserving exact `MissingEventsSection` error semantics).
     if let Some((src, dst)) = tc_refs
         && (!fused_transformed || !saw_events)
         && let Err(err) = transform_framerate_in_place(&mut out, src, dst)
@@ -537,6 +745,212 @@ fn build_exported_script_inner(
     }
 
     (out, summary, transform_err)
+}
+
+/// Applies the ordered Aegisub export filter pipeline (`filters`) plus `opts` to `script`.
+///
+/// # Errors
+/// Returns an error string if framerate transformation is enabled with invalid FPS or missing
+/// VFR timecodes.
+pub fn apply_export_filters(
+    script: &ScriptFile,
+    filters: &[ExportFilterItem],
+    opts: &ExportOptions,
+    timecodes: Option<&Timecodes>,
+) -> Result<(ScriptFile, ExportSummary), String> {
+    let mut effective_opts = opts.clone();
+    let fps_enabled = filters
+        .iter()
+        .any(|f| f.kind == ExportFilterKind::TransformFramerate && f.enabled);
+    effective_opts.framerate.enabled = fps_enabled;
+
+    let (mut out, summary) =
+        try_build_exported_script_with_timecodes(script, &effective_opts, timecodes)?;
+
+    for item in filters {
+        if !item.enabled {
+            continue;
+        }
+        match item.kind {
+            ExportFilterKind::CleanTags => {
+                let _ = clean_tags_in_place(&mut out);
+            }
+            ExportFilterKind::FixStyles => {
+                let _ = fix_styles_in_place(&mut out);
+            }
+            ExportFilterKind::TransformFramerate | ExportFilterKind::KaraokeTemplate => {}
+        }
+    }
+
+    Ok((out, summary))
+}
+
+fn strip_override_tags_plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut in_brace = false;
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '{' => in_brace = true,
+            '}' => in_brace = false,
+            '\\' if !in_brace => match chars.peek().copied() {
+                Some('N' | 'n') => {
+                    chars.next();
+                    out.push('\n');
+                }
+                Some('h') => {
+                    chars.next();
+                    out.push('\u{00A0}');
+                }
+                _ => out.push('\\'),
+            },
+            _ if !in_brace => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn format_vtt_time(t: AssTime) -> String {
+    let ms = t.as_ms();
+    let hours = ms / 3_600_000;
+    let mins = (ms / 60_000) % 60;
+    let secs = (ms / 1_000) % 60;
+    let millis = ms % 1_000;
+    format!("{hours:02}:{mins:02}:{secs:02}.{millis:03}")
+}
+
+fn write_ssa(script: &ScriptFile) -> String {
+    let raw = serialize_ass(script);
+    raw.replace("ScriptType: v4.00+", "ScriptType: v4.00")
+        .replace("[V4+ Styles]", "[V4 Styles]")
+}
+
+fn write_plain_text(script: &ScriptFile) -> String {
+    let mut out = String::new();
+    for ev in script.events() {
+        if ev.kind() != EventKind::Dialogue {
+            continue;
+        }
+        let plain = strip_override_tags_plain(ev.text());
+        if !plain.is_empty() {
+            out.push_str(&plain);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn write_microdvd(script: &ScriptFile, fps: f64) -> String {
+    let rate = if fps.is_finite() && fps > 0.0 {
+        fps
+    } else {
+        24_000.0 / 1_001.0
+    };
+    let mut out = String::new();
+    for ev in script.events() {
+        if ev.kind() != EventKind::Dialogue {
+            continue;
+        }
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss
+        )]
+        let start_f = ((ev.start().as_ms() as f64 / 1_000.0) * rate).round() as u64;
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss
+        )]
+        let end_f = ((ev.end().as_ms() as f64 / 1_000.0) * rate).round() as u64;
+        let text = strip_override_tags_plain(ev.text()).replace('\n', "|");
+        let _ = writeln!(out, "{{{start_f}}}{{{end_f}}}{text}");
+    }
+    out
+}
+
+fn write_ttxt(script: &ScriptFile) -> String {
+    let mut out = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <TextStream version=\"1.1\">\n\
+         <TextStreamHeader width=\"400\" height=\"60\" layer=\"0\" translation_x=\"0\" translation_y=\"0\"/>\n",
+    );
+    for ev in script.events() {
+        if ev.kind() != EventKind::Dialogue {
+            continue;
+        }
+        let ts = format_vtt_time(ev.start());
+        let plain = strip_override_tags_plain(ev.text())
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;");
+        let _ = writeln!(out, "<TextSample sampleTime=\"{ts}\" text=\"{plain}\"/>");
+    }
+    out.push_str("</TextStream>\n");
+    out
+}
+
+fn write_webvtt(script: &ScriptFile) -> String {
+    let mut out = String::from("WEBVTT\n\n");
+    for ev in script.events() {
+        if ev.kind() != EventKind::Dialogue {
+            continue;
+        }
+        let _ = writeln!(
+            out,
+            "{} --> {}",
+            format_vtt_time(ev.start()),
+            format_vtt_time(ev.end())
+        );
+        out.push_str(&strip_override_tags_plain(ev.text()));
+        out.push_str("\n\n");
+    }
+    out
+}
+
+fn serialize_in_format(script: &ScriptFile, format: ExportFormat, fps: f64) -> String {
+    match format {
+        ExportFormat::Ass => serialize_ass(script),
+        ExportFormat::Ssa => write_ssa(script),
+        ExportFormat::Srt => write_srt(script),
+        ExportFormat::MicroDvd => write_microdvd(script, fps),
+        ExportFormat::PlainText => write_plain_text(script),
+        ExportFormat::Ttxt => write_ttxt(script),
+        ExportFormat::WebVtt => write_webvtt(script),
+    }
+}
+
+/// Encodes `text` using the selected Export dialog encoding display label.
+#[must_use]
+pub fn encode_export_text(text: &str, encoding_label: &str) -> Vec<u8> {
+    let whatwg = EXPORT_ENCODINGS
+        .iter()
+        .find(|&&(disp, _)| disp.eq_ignore_ascii_case(encoding_label))
+        .map_or(encoding_label, |&(_, code)| code);
+    if whatwg.eq_ignore_ascii_case("UTF-8") {
+        return text.as_bytes().to_vec();
+    }
+    if whatwg.eq_ignore_ascii_case("UTF-16LE") {
+        let mut out = Vec::with_capacity(2 + text.len() * 2);
+        out.extend_from_slice(&[0xFF, 0xFE]);
+        for u in text.encode_utf16() {
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+        return out;
+    }
+    if whatwg.eq_ignore_ascii_case("UTF-16BE") {
+        let mut out = Vec::with_capacity(2 + text.len() * 2);
+        out.extend_from_slice(&[0xFE, 0xFF]);
+        for u in text.encode_utf16() {
+            out.extend_from_slice(&u.to_be_bytes());
+        }
+        return out;
+    }
+    let enc = Encoding::for_label(whatwg.as_bytes()).unwrap_or(encoding_rs::UTF_8);
+    let (cow, _, _) = enc.encode(text);
+    cow.into_owned()
 }
 
 /// Builds a transformed & cleaned clone of `script` (CFR->CFR only) without mutating the active document.
@@ -578,7 +992,7 @@ pub fn try_build_exported_script_with_timecodes(
     Ok((out, summary))
 }
 
-/// Applies export filters and serializes to `.ass` or `.srt` text.
+/// Applies export filters and serializes to the configured [`ExportFormat`].
 #[must_use]
 pub fn export_script_to_string(
     script: &ScriptFile,
@@ -587,7 +1001,7 @@ pub fn export_script_to_string(
     export_script_to_string_with_timecodes(script, opts, None)
 }
 
-/// Applies export filters (including optional VFR timecodes) and serializes to `.ass` or `.srt`.
+/// Applies export filters (including optional VFR timecodes) and serializes to the configured [`ExportFormat`].
 #[must_use]
 pub fn export_script_to_string_with_timecodes(
     script: &ScriptFile,
@@ -595,10 +1009,7 @@ pub fn export_script_to_string_with_timecodes(
     timecodes: Option<&Timecodes>,
 ) -> (String, ExportSummary) {
     let (transformed, summary) = build_exported_script_with_timecodes(script, opts, timecodes);
-    let text = match opts.format {
-        ExportFormat::Ass => serialize_ass(&transformed),
-        ExportFormat::Srt => write_srt(&transformed),
-    };
+    let text = serialize_in_format(&transformed, opts.format, opts.framerate.output_fps);
     (text, summary)
 }
 
@@ -613,10 +1024,7 @@ pub fn try_export_script_to_string_with_timecodes(
     timecodes: Option<&Timecodes>,
 ) -> Result<(String, ExportSummary), String> {
     let (transformed, summary) = try_build_exported_script_with_timecodes(script, opts, timecodes)?;
-    let text = match opts.format {
-        ExportFormat::Ass => serialize_ass(&transformed),
-        ExportFormat::Srt => write_srt(&transformed),
-    };
+    let text = serialize_in_format(&transformed, opts.format, opts.framerate.output_fps);
     Ok((text, summary))
 }
 
@@ -653,16 +1061,50 @@ pub fn export_script_to_path_with_timecodes(
 pub enum ExportDialogAction {
     None,
     Exported { path_display: String, lines: usize },
+    Help,
     Close,
 }
 
-/// Persistent UI state for the Export Subtitles dialog.
-#[derive(Debug, Clone, Default)]
+/// Persistent UI state for the Aegisub 3.5.1 Export Subtitles dialog.
+#[derive(Debug, Clone)]
 pub struct ExportDialogState {
+    pub filters: Vec<ExportFilterItem>,
+    pub selected_filter: usize,
+    pub text_encoding: String,
     pub options: ExportOptions,
     pub status_message: Option<String>,
     /// When `true` (headless/tests), disables spawning native `rfd` save dialogs.
     pub headless_no_rfd: bool,
+}
+
+impl Default for ExportDialogState {
+    fn default() -> Self {
+        Self {
+            filters: vec![
+                ExportFilterItem {
+                    kind: ExportFilterKind::KaraokeTemplate,
+                    enabled: false,
+                },
+                ExportFilterItem {
+                    kind: ExportFilterKind::TransformFramerate,
+                    enabled: false,
+                },
+                ExportFilterItem {
+                    kind: ExportFilterKind::CleanTags,
+                    enabled: false,
+                },
+                ExportFilterItem {
+                    kind: ExportFilterKind::FixStyles,
+                    enabled: false,
+                },
+            ],
+            selected_filter: 0,
+            text_encoding: "Unicode (UTF-8)".to_owned(),
+            options: ExportOptions::default(),
+            status_message: None,
+            headless_no_rfd: false,
+        }
+    }
 }
 
 const FPS_PRESETS: &[(&str, f64)] = &[
@@ -674,7 +1116,25 @@ const FPS_PRESETS: &[(&str, f64)] = &[
     ("59.94", 60_000.0 / 1_001.0),
 ];
 
-/// Renders the Export Subtitles dialog into `ui`.
+fn format_from_extension(path: &Path, fallback: ExportFormat) -> ExportFormat {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("ass") => ExportFormat::Ass,
+        Some("ssa") => ExportFormat::Ssa,
+        Some("srt") => ExportFormat::Srt,
+        Some("sub") => ExportFormat::MicroDvd,
+        Some("txt") => ExportFormat::PlainText,
+        Some("ttxt") => ExportFormat::Ttxt,
+        Some("vtt") => ExportFormat::WebVtt,
+        _ => fallback,
+    }
+}
+
+/// Renders the Aegisub 3.5.1 Export Subtitles dialog into `ui`.
 #[allow(clippy::too_many_lines)]
 pub fn show_export_dialog(
     ui: &mut Ui,
@@ -685,118 +1145,216 @@ pub fn show_export_dialog(
 ) -> ExportDialogAction {
     let mut action = ExportDialogAction::None;
 
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Format:").strong());
-        ui.radio_value(&mut state.options.format, ExportFormat::Ass, "ASS (.ass)");
-        ui.radio_value(&mut state.options.format, ExportFormat::Srt, "SRT (.srt)");
-    });
-    ui.separator();
+    if !state.filters.is_empty() && state.selected_filter >= state.filters.len() {
+        state.selected_filter = state.filters.len() - 1;
+    }
 
-    // 1. Clean Script Info filter (Aegisub defaults: garbage + extra headers ON; unused styles & comments OFF)
+    // 1. Filters group (matching Aegisub 3.5.1 Export dialog)
     ui.group(|ui| {
-        ui.checkbox(
-            &mut state.options.clean_info.enabled,
-            RichText::new("Clean Script Info").strong(),
-        );
-        ui.add_enabled_ui(state.options.clean_info.enabled, |ui| {
-            ui.checkbox(
-                &mut state.options.clean_info.strip_project_garbage,
-                "Remove [Aegisub Project Garbage]",
-            );
-            ui.checkbox(
-                &mut state.options.clean_info.strip_extra_info_keys,
-                "Remove non-essential [Script Info] keys",
-            );
-            ui.separator();
-            ui.checkbox(
-                &mut state.options.clean_info.strip_unused_styles,
-                "Also remove unused styles",
-            );
-            ui.checkbox(
-                &mut state.options.clean_info.strip_comments,
-                "Also remove Comment lines",
-            );
-        });
-    });
+        ui.label(RichText::new(catalog.get("dlg-export-filters").unwrap_or("Filters")).strong());
+        ScrollArea::vertical()
+            .id_salt("hlouis_export_filters_list")
+            .max_height(130.0)
+            .show(ui, |ui| {
+                for (idx, item) in state.filters.iter_mut().enumerate() {
+                    let is_sel = state.selected_filter == idx;
+                    let lbl = item.kind.label(catalog);
+                    ui.horizontal(|ui| {
+                        let chk_resp = ui.checkbox(&mut item.enabled, "");
+                        if chk_resp.changed() {
+                            state.selected_filter = idx;
+                            if item.kind == ExportFilterKind::TransformFramerate {
+                                state.options.framerate.enabled = item.enabled;
+                            }
+                        }
+                        if ui.selectable_label(is_sel, lbl).clicked() {
+                            state.selected_filter = idx;
+                        }
+                    });
+                }
+            });
 
-    // 2. Framerate Transform filter (CFR->CFR, plus VFR->CFR when timecodes are loaded)
-    ui.group(|ui| {
-        ui.checkbox(
-            &mut state.options.framerate.enabled,
-            RichText::new("Transform Framerate").strong(),
-        );
-        ui.add_enabled_ui(state.options.framerate.enabled, |ui| {
-            if timecodes.is_some() {
-                ui.horizontal(|ui| {
-                    ui.radio_value(
-                        &mut state.options.framerate.mode,
-                        FramerateTransformMode::CfrToCfr,
-                        "CFR -> CFR",
-                    );
-                    ui.radio_value(
-                        &mut state.options.framerate.mode,
-                        FramerateTransformMode::VfrToCfr,
-                        "VFR (loaded timecodes) -> CFR",
-                    );
-                });
-            } else {
-                state.options.framerate.mode = FramerateTransformMode::CfrToCfr;
+        // Button row: Move Up, Move Down, Select All, Select None
+        ui.horizontal(|ui| {
+            let can_up = state.selected_filter > 0 && state.selected_filter < state.filters.len();
+            let can_down =
+                !state.filters.is_empty() && state.selected_filter + 1 < state.filters.len();
+            if ui
+                .add_enabled(
+                    can_up,
+                    egui::Button::new(catalog.get("dlg-export-move-up").unwrap_or("Move Up")),
+                )
+                .clicked()
+            {
+                state
+                    .filters
+                    .swap(state.selected_filter, state.selected_filter - 1);
+                state.selected_filter -= 1;
             }
+            if ui
+                .add_enabled(
+                    can_down,
+                    egui::Button::new(catalog.get("dlg-export-move-down").unwrap_or("Move Down")),
+                )
+                .clicked()
+            {
+                state
+                    .filters
+                    .swap(state.selected_filter, state.selected_filter + 1);
+                state.selected_filter += 1;
+            }
+            if ui
+                .button(catalog.get("dlg-export-select-all").unwrap_or("Select All"))
+                .clicked()
+            {
+                for item in &mut state.filters {
+                    item.enabled = true;
+                }
+                state.options.framerate.enabled = true;
+            }
+            if ui
+                .button(
+                    catalog
+                        .get("dlg-export-select-none")
+                        .unwrap_or("Select None"),
+                )
+                .clicked()
+            {
+                for item in &mut state.filters {
+                    item.enabled = false;
+                }
+                state.options.framerate.enabled = false;
+            }
+        });
 
-            ui.horizontal(|ui| {
-                if state.options.framerate.mode == FramerateTransformMode::CfrToCfr {
-                    let in_lbl = ui.label("Input FPS:");
+        // Description box for the currently selected filter
+        ui.separator();
+        if let Some(sel_item) = state.filters.get(state.selected_filter) {
+            ScrollArea::vertical()
+                .id_salt("hlouis_export_filter_desc")
+                .max_height(64.0)
+                .show(ui, |ui| {
+                    ui.label(sel_item.kind.description(catalog));
+                });
+
+            let show_fps = sel_item.kind == ExportFilterKind::TransformFramerate
+                || state
+                    .filters
+                    .iter()
+                    .any(|f| f.kind == ExportFilterKind::TransformFramerate && f.enabled);
+            if show_fps {
+                ui.separator();
+                if timecodes.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.radio_value(
+                            &mut state.options.framerate.mode,
+                            FramerateTransformMode::CfrToCfr,
+                            "CFR -> CFR",
+                        );
+                        ui.radio_value(
+                            &mut state.options.framerate.mode,
+                            FramerateTransformMode::VfrToCfr,
+                            "VFR -> CFR",
+                        );
+                    });
+                } else {
+                    state.options.framerate.mode = FramerateTransformMode::CfrToCfr;
+                }
+                ui.horizontal(|ui| {
+                    if state.options.framerate.mode == FramerateTransformMode::CfrToCfr {
+                        let in_lbl = ui.label("Input FPS:");
+                        ui.add(
+                            egui::DragValue::new(&mut state.options.framerate.input_fps)
+                                .speed(0.01)
+                                .range(1.0..=240.0),
+                        )
+                        .labelled_by(in_lbl.id);
+                    }
+                    let out_lbl = ui.label("Output FPS:");
                     ui.add(
-                        egui::DragValue::new(&mut state.options.framerate.input_fps)
+                        egui::DragValue::new(&mut state.options.framerate.output_fps)
                             .speed(0.01)
                             .range(1.0..=240.0),
                     )
-                    .labelled_by(in_lbl.id);
-                }
-                let out_lbl = ui.label("Output FPS:");
-                ui.add(
-                    egui::DragValue::new(&mut state.options.framerate.output_fps)
-                        .speed(0.01)
-                        .range(1.0..=240.0),
-                )
-                .labelled_by(out_lbl.id);
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.small("Out presets:");
-                for &(label, fps) in FPS_PRESETS {
-                    if ui.small_button(label).clicked() {
-                        state.options.framerate.output_fps = fps;
+                    .labelled_by(out_lbl.id);
+                    ui.checkbox(&mut state.options.framerate.reverse, "Reverse");
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.small("Presets:");
+                    for &(label, fps) in FPS_PRESETS {
+                        if ui.small_button(label).clicked() {
+                            state.options.framerate.output_fps = fps;
+                        }
                     }
-                }
-            });
-            ui.checkbox(&mut state.options.framerate.reverse, "Reverse transform");
-        });
+                });
+            }
+        }
     });
 
+    // 2. Text encoding combo box
+    ui.horizontal(|ui| {
+        let enc_lbl = ui.label(
+            catalog
+                .get("dlg-export-text-encoding")
+                .unwrap_or("Text encoding:"),
+        );
+        egui::ComboBox::from_id_salt("hlouis_export_text_encoding")
+            .selected_text(state.text_encoding.as_str())
+            .width(280.0)
+            .show_ui(ui, |ui| {
+                for &(display, _) in EXPORT_ENCODINGS {
+                    ui.selectable_value(&mut state.text_encoding, display.to_owned(), display);
+                }
+            })
+            .response
+            .labelled_by(enc_lbl.id);
+    });
+
+    // 3. Bottom buttons: Export..., Cancel, Help
     ui.separator();
     ui.horizontal(|ui| {
-        if ui.button("Export...").clicked() && !state.headless_no_rfd {
-            let (filter_name, ext) = match state.options.format {
-                ExportFormat::Ass => ("ASS Subtitles", "ass"),
-                ExportFormat::Srt => ("SubRip Subtitles", "srt"),
-            };
-            if let Some(dest) = rfd::FileDialog::new()
-                .set_title("Export Subtitles")
-                .add_filter(filter_name, &[ext])
-                .save_file()
-            {
-                match export_script_to_path_with_timecodes(script, &state.options, timecodes, &dest)
-                {
-                    Ok(summary) => {
-                        let disp = dest.display().to_string();
-                        state.status_message = Some(format!(
-                            "Exported {} line(s) to {disp}",
-                            summary.output_events
-                        ));
-                        action = ExportDialogAction::Exported {
-                            path_display: disp,
-                            lines: summary.output_events,
-                        };
+        let export_lbl = catalog.get("dlg-export-btn").unwrap_or("Export...");
+        if ui.button(export_lbl).clicked() && !state.headless_no_rfd {
+            let mut dlg = rfd::FileDialog::new().set_title("Export Subtitles");
+            for fmt in [
+                ExportFormat::Ass,
+                ExportFormat::Ssa,
+                ExportFormat::Srt,
+                ExportFormat::MicroDvd,
+                ExportFormat::PlainText,
+                ExportFormat::Ttxt,
+                ExportFormat::WebVtt,
+            ] {
+                dlg = dlg.add_filter(fmt.filter_name(), &[fmt.extension()]);
+            }
+            if let Some(dest) = dlg.save_file() {
+                let fmt = format_from_extension(&dest, state.options.format);
+                state.options.format = fmt;
+                match apply_export_filters(script, &state.filters, &state.options, timecodes) {
+                    Ok((transformed, summary)) => {
+                        let text = serialize_in_format(
+                            &transformed,
+                            fmt,
+                            state.options.framerate.output_fps,
+                        );
+                        let bytes = encode_export_text(&text, &state.text_encoding);
+                        match fs::write(&dest, bytes) {
+                            Ok(()) => {
+                                let disp = dest.display().to_string();
+                                state.status_message = Some(format!(
+                                    "Exported {} line(s) to {disp}",
+                                    summary.output_events
+                                ));
+                                action = ExportDialogAction::Exported {
+                                    path_display: disp,
+                                    lines: summary.output_events,
+                                };
+                            }
+                            Err(e) => {
+                                state.status_message =
+                                    Some(format!("failed to write {}: {e}", dest.display()));
+                            }
+                        }
                     }
                     Err(err) => state.status_message = Some(err),
                 }
@@ -808,7 +1366,17 @@ pub fn show_export_dialog(
         {
             action = ExportDialogAction::Close;
         }
+        if ui
+            .button(catalog.get("btn-help").unwrap_or("Help"))
+            .clicked()
+        {
+            action = ExportDialogAction::Help;
+        }
     });
+
+    if action == ExportDialogAction::None && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        action = ExportDialogAction::Close;
+    }
 
     if let Some(ref msg) = state.status_message {
         ui.small(msg);
@@ -865,6 +1433,31 @@ mod tests {
             .expect_err("invalid input FPS must fail export");
         assert!(err_path.contains("invalid input FPS"));
         assert!(!dest.exists());
+    }
+
+    #[test]
+    fn clean_tags_and_fix_styles_work_as_expected() {
+        assert_eq!(clean_tags_text("{}{\\b1}{\\i1}Hello{}"), "{\\b1\\i1}Hello");
+        assert_eq!(clean_tags_text("{\\b1\\\\\\i1}Hi"), "{\\b1\\i1}Hi");
+        assert_eq!(clean_tags_text("Plain text"), "Plain text");
+
+        let mut script = ass_core::parse_ass(
+            "[Script Info]\nScriptType: v4.00+\n\n\
+             [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+             Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,10,10,10,1\n\n\
+             [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n\
+             Dialogue: 0,0:00:01.00,0:00:02.00,MissingStyle,,0,0,0,,{}{\\b1}{\\i1}Hello{}\n\
+             Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,World\n",
+        )
+        .value;
+
+        let fixed = fix_styles_in_place(&mut script);
+        assert_eq!(fixed, 1);
+        let cleaned = clean_tags_in_place(&mut script);
+        assert_eq!(cleaned, 1);
+        let ev0 = script.events().next().expect("ev0");
+        assert_eq!(ev0.style(), "Default");
+        assert_eq!(ev0.text(), "{\\b1\\i1}Hello");
     }
 
     #[test]

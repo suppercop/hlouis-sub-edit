@@ -14,6 +14,7 @@
 
 use ass_core::{AssEvent, AssTime, ScriptFile, Section};
 use mkv_subs::{ExtractedTrack, MkvError, SubtitleCodec, TrackInfo, TrackType};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 use thiserror::Error;
@@ -57,9 +58,9 @@ pub enum ImportOutput {
 pub struct TrackPickerRow {
     pub display_index: usize,
     pub track_number: u64,
-    pub codec_id: String,
+    pub codec_id: Cow<'static, str>,
     pub codec: SubtitleCodec,
-    pub language: String,
+    pub language: Cow<'static, str>,
     pub name: String,
     pub is_default: bool,
     pub is_forced: bool,
@@ -83,6 +84,78 @@ fn build_unselectable_codec(other: &SubtitleCodec) -> (SubtitleCodec, bool, Opti
     (other.clone(), false, unselectable_reason_for(other))
 }
 
+#[inline]
+fn intern_codec_id(s: &str) -> Cow<'static, str> {
+    match s {
+        "S_TEXT/UTF8" => Cow::Borrowed("S_TEXT/UTF8"),
+        "S_TEXT/ASS" => Cow::Borrowed("S_TEXT/ASS"),
+        "S_TEXT/SSA" => Cow::Borrowed("S_TEXT/SSA"),
+        "S_TEXT/WEBVTT" => Cow::Borrowed("S_TEXT/WEBVTT"),
+        "S_HDMV/PGS" => Cow::Borrowed("S_HDMV/PGS"),
+        "S_VOBSUB" => Cow::Borrowed("S_VOBSUB"),
+        "S_DVBSUB" => Cow::Borrowed("S_DVBSUB"),
+        "S_TEXT/USF" => Cow::Borrowed("S_TEXT/USF"),
+        other => Cow::Owned(other.to_owned()),
+    }
+}
+
+#[inline]
+fn intern_language(s: &str) -> Cow<'static, str> {
+    match s {
+        "eng" => Cow::Borrowed("eng"),
+        "vie" => Cow::Borrowed("vie"),
+        "jpn" => Cow::Borrowed("jpn"),
+        "und" => Cow::Borrowed("und"),
+        "chi" => Cow::Borrowed("chi"),
+        "zho" => Cow::Borrowed("zho"),
+        "kor" => Cow::Borrowed("kor"),
+        "fra" => Cow::Borrowed("fra"),
+        "fre" => Cow::Borrowed("fre"),
+        "deu" => Cow::Borrowed("deu"),
+        "ger" => Cow::Borrowed("ger"),
+        "spa" => Cow::Borrowed("spa"),
+        "rus" => Cow::Borrowed("rus"),
+        "ita" => Cow::Borrowed("ita"),
+        "por" => Cow::Borrowed("por"),
+        "ara" => Cow::Borrowed("ara"),
+        "tha" => Cow::Borrowed("tha"),
+        "ind" => Cow::Borrowed("ind"),
+        "msa" => Cow::Borrowed("msa"),
+        other => Cow::Owned(other.to_owned()),
+    }
+}
+
+#[inline]
+fn build_picker_row(row_idx: usize, t: &TrackInfo, selected: bool) -> TrackPickerRow {
+    let (codec, selectable, unselectable_reason) = match &t.subtitle_codec {
+        SubtitleCodec::Ass => (SubtitleCodec::Ass, true, None),
+        SubtitleCodec::Ssa => (SubtitleCodec::Ssa, true, None),
+        SubtitleCodec::Srt => (SubtitleCodec::Srt, true, None),
+        SubtitleCodec::WebVtt => (SubtitleCodec::WebVtt, true, None),
+        other => build_unselectable_codec(other),
+    };
+    let language = match t.language_bcp47.as_deref().or(t.language.as_deref()) {
+        Some(s) => intern_language(s),
+        None => Cow::Borrowed("eng"),
+    };
+    let name = t.name.as_deref().map_or_else(String::new, str::to_owned);
+    TrackPickerRow {
+        display_index: row_idx + 1,
+        track_number: t.number,
+        codec_id: intern_codec_id(&t.codec_id),
+        codec,
+        language,
+        name,
+        is_default: t.is_default,
+        is_forced: t.is_forced,
+        event_count: None,
+        preview_lines: Vec::new(),
+        selectable,
+        unselectable_reason,
+        selected,
+    }
+}
+
 impl TrackPickerModel {
     /// Builds a picker model from Matroska [`TrackInfo`] metadata (no 32-track cap).
     ///
@@ -91,6 +164,9 @@ impl TrackPickerModel {
     /// the first selectable track if none is marked default).
     #[must_use]
     pub fn from_tracks(tracks: &[TrackInfo]) -> Self {
+        if tracks.is_empty() {
+            return Self::default();
+        }
         let mut rows = Vec::with_capacity(tracks.len());
         let mut first_default = usize::MAX;
         let mut first_selectable = usize::MAX;
@@ -100,14 +176,8 @@ impl TrackPickerModel {
                 continue;
             }
             let row_idx = rows.len();
-            let (codec, selectable, unselectable_reason) = match &t.subtitle_codec {
-                SubtitleCodec::Ass => (SubtitleCodec::Ass, true, None),
-                SubtitleCodec::Ssa => (SubtitleCodec::Ssa, true, None),
-                SubtitleCodec::Srt => (SubtitleCodec::Srt, true, None),
-                SubtitleCodec::WebVtt => (SubtitleCodec::WebVtt, true, None),
-                other => build_unselectable_codec(other),
-            };
-            if selectable {
+            let row = build_picker_row(row_idx, t, false);
+            if row.selectable {
                 if first_selectable == usize::MAX {
                     first_selectable = row_idx;
                 }
@@ -115,32 +185,7 @@ impl TrackPickerModel {
                     first_default = row_idx;
                 }
             }
-            let language = match &t.language_bcp47 {
-                Some(s) => s.clone(),
-                None => match &t.language {
-                    Some(s) => s.clone(),
-                    None => String::from("eng"),
-                },
-            };
-            let name = match &t.name {
-                Some(s) => s.clone(),
-                None => String::new(),
-            };
-            rows.push(TrackPickerRow {
-                display_index: row_idx + 1,
-                track_number: t.number,
-                codec_id: t.codec_id.clone(),
-                codec,
-                language,
-                name,
-                is_default: t.is_default,
-                is_forced: t.is_forced,
-                event_count: None,
-                preview_lines: Vec::new(),
-                selectable,
-                unselectable_reason,
-                selected: false,
-            });
+            rows.push(row);
         }
 
         let selected_idx = if first_default == usize::MAX {
@@ -151,6 +196,7 @@ impl TrackPickerModel {
         if let Some(row) = rows.get_mut(selected_idx) {
             row.selected = true;
         }
+
         Self {
             rows,
             preview_warnings: None,
@@ -185,15 +231,15 @@ impl TrackPickerModel {
                 }
             }
 
-            let language = t
-                .language_bcp47
-                .or(t.language)
-                .unwrap_or_else(|| "eng".to_owned());
+            let language = match t.language_bcp47.or(t.language) {
+                Some(s) => Cow::Owned(s),
+                None => Cow::Borrowed("eng"),
+            };
 
             rows.push(TrackPickerRow {
                 display_index: row_idx + 1,
                 track_number: t.number,
-                codec_id: t.codec_id,
+                codec_id: Cow::Owned(t.codec_id),
                 codec: t.subtitle_codec,
                 language,
                 name: t.name.unwrap_or_default(),
@@ -332,11 +378,11 @@ impl TrackPickerModel {
             return Err(match &self.rows[pos].codec {
                 SubtitleCodec::UnsupportedImage(_) => ImportError::UnsupportedImageTrack {
                     track: track_number,
-                    codec: self.rows[pos].codec_id.clone(),
+                    codec: self.rows[pos].codec_id.clone().into_owned(),
                 },
                 _ => ImportError::UnsupportedTrack {
                     track: track_number,
-                    codec: self.rows[pos].codec_id.clone(),
+                    codec: self.rows[pos].codec_id.clone().into_owned(),
                 },
             });
         }
@@ -1334,6 +1380,69 @@ mod tests {
         assert!(!picker.toggle_select(1), "PGS cannot be selected");
         assert!(picker.toggle_select(6));
         assert_eq!(picker.selected_track_numbers(), vec![5, 6]);
+    }
+
+    #[test]
+    fn from_tracks_edge_cases_match_from_tracks_owned() {
+        // 1. Empty slice
+        assert_eq!(TrackPickerModel::from_tracks(&[]).rows(), []);
+
+        // 2. Non-subtitle tracks only (video + audio)
+        let mut video = fake_track(1, "V_MPEG4/ISO/AVC", "und", true);
+        video.track_type = TrackType::Video;
+        let mut audio = fake_track(2, "A_OPUS", "jpn", true);
+        audio.track_type = TrackType::Audio;
+        assert_eq!(
+            TrackPickerModel::from_tracks(&[video.clone(), audio.clone()]).rows(),
+            []
+        );
+
+        // 3. Mixed video/audio + unselectable image + selectable tracks with BCP47, missing lang/name,
+        //    and multiple defaults / no defaults.
+        let mut t_bcp = fake_track(10, "S_TEXT/ASS", "vie", false);
+        t_bcp.language_bcp47 = Some("vi-VN".to_owned());
+        t_bcp.name = None;
+
+        let mut t_fallback = fake_track(11, "S_TEXT/WEBVTT", "jpn", false);
+        t_fallback.language = None;
+        t_fallback.language_bcp47 = None;
+        t_fallback.is_forced = true;
+
+        let t_pgs_default = fake_track(12, "S_HDMV/PGS", "eng", true);
+        let t_ssa_default = fake_track(13, "S_TEXT/SSA", "eng", true);
+        let t_other = fake_track(14, "S_CUSTOM/FOO", "fra", false);
+
+        let mixed = vec![
+            video,
+            t_pgs_default.clone(),
+            t_bcp.clone(),
+            audio,
+            t_fallback.clone(),
+            t_ssa_default.clone(),
+            t_other.clone(),
+        ];
+        let from_ref = TrackPickerModel::from_tracks(&mixed);
+        let from_owned = TrackPickerModel::from_tracks_owned(mixed);
+        assert_eq!(from_ref.rows(), from_owned.rows());
+        assert_eq!(from_ref.rows().len(), 5);
+        assert_eq!(from_ref.rows()[1].language, "vi-VN");
+        assert_eq!(from_ref.rows()[1].name, "");
+        assert_eq!(from_ref.rows()[2].language, "eng");
+        assert!(from_ref.is_selected(13));
+
+        // 4. All-subtitle slice with no default -> first selectable (index 1) is selected
+        let no_default = vec![t_pgs_default, t_bcp, t_fallback, t_other];
+        let ref_nd = TrackPickerModel::from_tracks(&no_default);
+        let own_nd = TrackPickerModel::from_tracks_owned(no_default);
+        assert_eq!(ref_nd.rows(), own_nd.rows());
+        assert!(ref_nd.is_selected(10));
+
+        // 5. Only unselectable image tracks -> none selected
+        let only_img = vec![fake_track(20, "S_HDMV/PGS", "jpn", true)];
+        let ref_img = TrackPickerModel::from_tracks(&only_img);
+        assert_eq!(ref_img.rows().len(), 1);
+        assert!(!ref_img.rows()[0].selected);
+        assert_eq!(ref_img.selected_track_numbers(), [] as [u64; 0]);
     }
 
     #[test]

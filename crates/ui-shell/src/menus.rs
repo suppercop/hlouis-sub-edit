@@ -1,12 +1,15 @@
 //! Top-level menu bar with cached locale labels and pre-shaped galleys to avoid per-frame
 //! catalog lookups and text shaping.
 
+use crate::file_menu_state::FileMenuState;
 use crate::{AppShell, VideoSplit};
-use egui::{Galley, TextStyle, Ui, Vec2, WidgetText};
+use egui::{Galley, Image, TextStyle, TextureId, Ui, Vec2, WidgetText};
 use i18n_catalog::{Catalog, Locale};
 use settings::ThemeMode;
+use std::path::PathBuf;
 use std::sync::Arc;
 use theme::{BaseTheme, ThemeSpec};
+use ui_theme::FileMenuIcon;
 
 const MENU_KEYS: [(&str, &str); 9] = [
     ("menu-file", "File"),
@@ -82,6 +85,22 @@ impl CachedMenuLabels {
     }
 }
 
+fn file_menu_item(
+    ui: &mut Ui,
+    tex_id: TextureId,
+    icon: FileMenuIcon,
+    label: &str,
+    shortcut: &str,
+    enabled: bool,
+) -> egui::Response {
+    let img = Image::from_texture((tex_id, Vec2::splat(14.0))).uv(FileMenuState::icon_uv(icon));
+    let mut btn = egui::Button::image_and_text(img, label);
+    if !shortcut.is_empty() {
+        btn = btn.shortcut_text(shortcut);
+    }
+    ui.add_enabled(enabled, btn)
+}
+
 impl AppShell {
     #[allow(clippy::too_many_lines)]
     pub(crate) fn show_menu_bar(&mut self, ui: &mut Ui, theme_rev: u64) {
@@ -94,35 +113,268 @@ impl AppShell {
         ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
         egui::MenuBar::new().ui(ui, |ui| {
             let mut cmd_to_run: Option<&'static str> = None;
+            let mut recent_clicked: Option<(PathBuf, bool)> = None;
 
             ui.menu_button(self.cached_menu_labels.title(0), |ui| {
-                if ui.button("New Subtitles").clicked() {
+                ui.set_min_width(250.0);
+                let pal = Arc::clone(&self.cached_palette);
+                let tex_id = self.file_menu.ensure_icon_atlas(ui, theme_rev, &pal);
+                let can_open_from_video = self.can_open_subtitles_from_video();
+                let can_save = self.can_save_subtitles();
+
+                // 1. New Subtitles [Ctrl+N]
+                let lbl_new = self.catalog.get("menu-file-new").unwrap_or("New Subtitles");
+                if file_menu_item(
+                    ui,
+                    tex_id,
+                    FileMenuIcon::NewSubtitles,
+                    lbl_new,
+                    "Ctrl+N",
+                    true,
+                )
+                .clicked()
+                {
                     cmd_to_run = Some("subtitle/new");
                     ui.close();
                 }
-                if ui.button("Open Subtitles...").clicked() {
+
+                // 2. Open Subtitles... [Ctrl+O]
+                let lbl_open = self
+                    .catalog
+                    .get("menu-file-open")
+                    .unwrap_or("Open Subtitles...");
+                if file_menu_item(
+                    ui,
+                    tex_id,
+                    FileMenuIcon::OpenSubtitles,
+                    lbl_open,
+                    "Ctrl+O",
+                    true,
+                )
+                .clicked()
+                {
                     cmd_to_run = Some("subtitle/open");
                     ui.close();
                 }
-                if ui.button("Open Subtitles from Video...").clicked() {
+
+                // 3. Open Subtitles with Charset... (+ [OWN] hover tooltip en + vi)
+                let lbl_charset = self
+                    .catalog
+                    .get("menu-file-open-charset")
+                    .unwrap_or("Open Subtitles with Charset...");
+                let tip_charset = self
+                    .catalog
+                    .get("menu-file-open-charset-tooltip")
+                    .unwrap_or(
+                        "Use this when text looks broken or garbled after Open Subtitles \
+                         because an older file is not Unicode or was detected wrongly; \
+                         pick the right encoding here.",
+                    );
+                if file_menu_item(
+                    ui,
+                    tex_id,
+                    FileMenuIcon::OpenWithCharset,
+                    lbl_charset,
+                    "",
+                    true,
+                )
+                .on_hover_text(tip_charset)
+                .clicked()
+                {
+                    cmd_to_run = Some("subtitle/open/charset");
+                    ui.close();
+                }
+
+                // 4. Open Subtitles from Video (enabled ONLY when video is loaded AND has >= 1 sub stream)
+                let lbl_from_video = self
+                    .catalog
+                    .get("menu-file-open-video")
+                    .unwrap_or("Open Subtitles from Video");
+                if file_menu_item(
+                    ui,
+                    tex_id,
+                    FileMenuIcon::OpenFromVideo,
+                    lbl_from_video,
+                    "",
+                    can_open_from_video,
+                )
+                .clicked()
+                {
                     cmd_to_run = Some("subtitle/open/video");
                     ui.close();
                 }
-                ui.separator();
-                if ui.button("Save Subtitles").clicked() {
+
+                // 5. Open Autosaved Subtitles...
+                let lbl_autosave = self
+                    .catalog
+                    .get("menu-file-open-autosave")
+                    .unwrap_or("Open Autosaved Subtitles...");
+                if file_menu_item(
+                    ui,
+                    tex_id,
+                    FileMenuIcon::OpenAutosaved,
+                    lbl_autosave,
+                    "",
+                    true,
+                )
+                .clicked()
+                {
+                    cmd_to_run = Some("subtitle/open/autosave");
+                    ui.close();
+                }
+
+                // 6. Save Subtitles [Ctrl+S] (greyed out when clean or Untitled with no edits)
+                let lbl_save = self
+                    .catalog
+                    .get("menu-file-save")
+                    .unwrap_or("Save Subtitles");
+                if file_menu_item(
+                    ui,
+                    tex_id,
+                    FileMenuIcon::SaveSubtitles,
+                    lbl_save,
+                    "Ctrl+S",
+                    can_save,
+                )
+                .clicked()
+                {
                     cmd_to_run = Some("subtitle/save");
                     ui.close();
                 }
-                if ui.button("Properties...").clicked() {
+
+                // 7. Save Subtitles as... [Ctrl+Shift+S]
+                let lbl_save_as = self
+                    .catalog
+                    .get("menu-file-save-as")
+                    .unwrap_or("Save Subtitles as...");
+                if file_menu_item(
+                    ui,
+                    tex_id,
+                    FileMenuIcon::SaveSubtitlesAs,
+                    lbl_save_as,
+                    "Ctrl+Shift+S",
+                    true,
+                )
+                .clicked()
+                {
+                    cmd_to_run = Some("subtitle/save/as");
+                    ui.close();
+                }
+
+                // 8. Export Subtitles...
+                let lbl_export = self
+                    .catalog
+                    .get("menu-file-export")
+                    .unwrap_or("Export Subtitles...");
+                if file_menu_item(
+                    ui,
+                    tex_id,
+                    FileMenuIcon::ExportSubtitles,
+                    lbl_export,
+                    "",
+                    true,
+                )
+                .clicked()
+                {
+                    cmd_to_run = Some("subtitle/export");
+                    ui.close();
+                }
+
+                // 9. Recent > (10 most recently opened subtitle files, newest first)
+                let lbl_recent = self.catalog.get("menu-file-recent").unwrap_or("Recent");
+                ui.menu_button(lbl_recent, |ui| {
+                    let entries = self.file_menu.build_recent_entries();
+                    if entries.is_empty() {
+                        let empty_lbl = self
+                            .catalog
+                            .get("menu-file-recent-empty")
+                            .unwrap_or("(No recent files)");
+                        ui.add_enabled(false, egui::Button::new(empty_lbl));
+                    } else {
+                        for entry in entries {
+                            let text = if entry.exists {
+                                egui::RichText::new(&entry.label)
+                            } else {
+                                egui::RichText::new(&entry.label)
+                                    .color(ui.visuals().weak_text_color())
+                            };
+                            if ui
+                                .button(text)
+                                .on_hover_text(entry.path.to_string_lossy().as_ref())
+                                .clicked()
+                            {
+                                recent_clicked = Some((entry.path, entry.exists));
+                                ui.close();
+                            }
+                        }
+                    }
+                });
+
+                ui.separator();
+
+                // 10. Properties...
+                let lbl_props = self
+                    .catalog
+                    .get("menu-file-properties")
+                    .unwrap_or("Properties...");
+                if file_menu_item(ui, tex_id, FileMenuIcon::Properties, lbl_props, "", true)
+                    .clicked()
+                {
                     cmd_to_run = Some("subtitle/properties");
                     ui.close();
                 }
-                if ui.button("Attachment Manager...").clicked() {
+
+                // 11. Attachments...
+                let lbl_att = self
+                    .catalog
+                    .get("menu-file-attachments")
+                    .unwrap_or("Attachments...");
+                if file_menu_item(ui, tex_id, FileMenuIcon::Attachments, lbl_att, "", true)
+                    .clicked()
+                {
                     cmd_to_run = Some("subtitle/attachment");
                     ui.close();
                 }
-                if ui.button("Export Subtitles...").clicked() {
-                    cmd_to_run = Some("subtitle/export");
+
+                // 12. Fonts Collector...
+                let lbl_fonts = self
+                    .catalog
+                    .get("menu-file-fonts-collector")
+                    .unwrap_or("Fonts Collector...");
+                if file_menu_item(
+                    ui,
+                    tex_id,
+                    FileMenuIcon::FontsCollector,
+                    lbl_fonts,
+                    "",
+                    true,
+                )
+                .clicked()
+                {
+                    cmd_to_run = Some("tool/fonts_collector");
+                    ui.close();
+                }
+
+                ui.separator();
+
+                // 13. New Window
+                let lbl_new_win = self
+                    .catalog
+                    .get("menu-file-new-window")
+                    .unwrap_or("New Window");
+                if file_menu_item(ui, tex_id, FileMenuIcon::NewWindow, lbl_new_win, "", true)
+                    .clicked()
+                {
+                    cmd_to_run = Some("app/new_window");
+                    ui.close();
+                }
+
+                // 14. Exit [Ctrl+Q]
+                let lbl_exit = self.catalog.get("menu-file-exit").unwrap_or("Exit");
+                if file_menu_item(ui, tex_id, FileMenuIcon::Exit, lbl_exit, "Ctrl+Q", true)
+                    .clicked()
+                {
+                    cmd_to_run = Some("app/exit");
                     ui.close();
                 }
             });
@@ -655,6 +907,20 @@ impl AppShell {
             }
             if let Some(loc) = next_locale {
                 self.set_locale(loc);
+            }
+            if let Some((path, exists)) = recent_clicked {
+                if exists {
+                    self.file_menu.pending_recent_open = Some(path);
+                    self.pending_commands
+                        .push("subtitle/open/recent".to_owned());
+                } else {
+                    self.file_menu.remove_recent(&path);
+                    let msg = self
+                        .catalog
+                        .get("menu-file-recent-missing")
+                        .unwrap_or("File no longer exists and was removed from Recent.");
+                    self.status_message = format!("{msg} ({})", path.display());
+                }
             }
             if let Some(cmd) = cmd_to_run {
                 self.execute_command(cmd);

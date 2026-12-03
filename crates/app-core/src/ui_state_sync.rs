@@ -553,6 +553,11 @@ impl EditorApp {
         u.export_format = match ex.format {
             ExportFormat::Ass => "Ass".to_owned(),
             ExportFormat::Srt => "Srt".to_owned(),
+            ExportFormat::Ssa => "Ssa".to_owned(),
+            ExportFormat::MicroDvd => "MicroDvd".to_owned(),
+            ExportFormat::PlainText => "PlainText".to_owned(),
+            ExportFormat::Ttxt => "Ttxt".to_owned(),
+            ExportFormat::WebVtt => "WebVtt".to_owned(),
         };
         u.export_fps_enabled = ex.framerate.enabled;
         u.export_fps_mode = match ex.framerate.mode {

@@ -53,35 +53,52 @@ fn hot_path_zero_alloc() {
     );
 }
 
-fn measure_min_ns(mut f: impl FnMut()) -> u128 {
-    f();
-    (0..5)
-        .map(|_| {
-            let t = Instant::now();
-            f();
-            t.elapsed().as_nanos().max(1)
-        })
-        .min()
-        .unwrap_or(1)
+fn run_palette_batch(n: u32) {
+    for i in 0..n {
+        let _ = std::hint::black_box(theme::palette(ThemeSpec::EyeComfort {
+            base: BaseTheme::Dark,
+            strength: u8::try_from(i % 101).unwrap(),
+        }));
+    }
 }
 
 fn scaling_n_vs_2n() {
-    let d1 = measure_min_ns(|| {
-        for i in 0..200u32 {
-            let _ = std::hint::black_box(theme::palette(ThemeSpec::EyeComfort {
-                base: BaseTheme::Dark,
-                strength: u8::try_from(i % 101).unwrap(),
-            }));
+    // Warm up both sizes so caches and CPU frequency stabilize before timing.
+    run_palette_batch(200);
+    run_palette_batch(400);
+
+    let mut d1 = u128::MAX;
+    let mut d2 = u128::MAX;
+
+    // Take the minimum over 11 interleaved, alternating (n, 2n) / (2n, n) pairs so transient
+    // OS preemption spikes under full-workspace load cannot bias one series over the other.
+    for round in 0..11 {
+        let before = allocs();
+        if round % 2 == 0 {
+            let t1 = Instant::now();
+            run_palette_batch(200);
+            d1 = d1.min(t1.elapsed().as_nanos().max(1));
+
+            let t2 = Instant::now();
+            run_palette_batch(400);
+            d2 = d2.min(t2.elapsed().as_nanos().max(1));
+        } else {
+            let t2 = Instant::now();
+            run_palette_batch(400);
+            d2 = d2.min(t2.elapsed().as_nanos().max(1));
+
+            let t1 = Instant::now();
+            run_palette_batch(200);
+            d1 = d1.min(t1.elapsed().as_nanos().max(1));
         }
-    });
-    let d2 = measure_min_ns(|| {
-        for i in 0..400u32 {
-            let _ = std::hint::black_box(theme::palette(ThemeSpec::EyeComfort {
-                base: BaseTheme::Dark,
-                strength: u8::try_from(i % 101).unwrap(),
-            }));
-        }
-    });
+        let after = allocs();
+        assert_eq!(
+            after - before,
+            0,
+            "theme::palette scaling batch allocated {} times on round {round}",
+            after - before
+        );
+    }
 
     assert!(d2 <= d1 * 4, "expected O(n) scaling: n={d1}ns, 2n={d2}ns");
 }

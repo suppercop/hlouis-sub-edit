@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 ass-core = { path = "../ass-core" }
+thiserror.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true

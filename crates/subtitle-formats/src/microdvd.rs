@@ -1,0 +1,387 @@
+//! `MicroDVD` (`.sub`) subtitle reader and writer.
+//!
+//! Matches Aegisub 3.5.1 `src/subtitle_format_microdvd.cpp` (`{start}{end}text`, `[start][end]text`,
+//! `{1}{1}fps` header, `|` line breaks) and upgrades it with inline `MicroDVD` style tag support
+//! (`{Y:i}`/`{y:b}`/`{y:u}`/`{y:s}`, `{C:$BBGGRR}`/`{c:$BBGGRR}`, `{F:font}`, `{S:size}`).
+
+use crate::SubtitleFormatError;
+use ass_core::{AssEvent, AssTime, EventKind, ScriptFile};
+use std::fmt::Write as _;
+
+/// Default fallback framerate when a `MicroDVD` file has no `{1}{1}fps` header and none is supplied.
+pub const DEFAULT_MICRODVD_FPS: f64 = 23.976;
+
+#[inline]
+fn frame_to_ass_time(frame: u64, fps: f64) -> AssTime {
+    let ms = ((frame as f64) * 1000.0 / fps).round();
+    if ms <= 0.0 || !ms.is_finite() {
+        return AssTime::ZERO;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    AssTime::from_ms_rounded(ms as u64)
+}
+
+#[inline]
+fn ass_time_to_frame(time: AssTime, fps: f64) -> u64 {
+    let frame = ((time.as_ms() as f64) * fps / 1000.0).round();
+    if frame <= 0.0 || !frame.is_finite() {
+        return 0;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    {
+        frame as u64
+    }
+}
+
+/// Parses `{start}{end}text` or `[start][end]text` (matching Aegisub's `line_regex`).
+fn parse_microdvd_line(line: &str) -> Option<(u64, u64, &str)> {
+    let bytes = line.as_bytes();
+    if bytes.is_empty() || (bytes[0] != b'{' && bytes[0] != b'[') {
+        return None;
+    }
+    let close1 = bytes[1..]
+        .iter()
+        .position(|&b| b == b'}' || b == b']')
+        .map(|p| p + 1)?;
+    let f1_str = &line[1..close1];
+    if f1_str.is_empty() || !f1_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let f1 = f1_str.parse::<u64>().ok()?;
+
+    let open2 = close1 + 1;
+    if open2 >= bytes.len() || (bytes[open2] != b'{' && bytes[open2] != b'[') {
+        return None;
+    }
+    let close2 = bytes[open2 + 1..]
+        .iter()
+        .position(|&b| b == b'}' || b == b']')
+        .map(|p| open2 + 1 + p)?;
+    let f2_str = &line[open2 + 1..close2];
+    if f2_str.is_empty() || !f2_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let f2 = f2_str.parse::<u64>().ok()?;
+    Some((f1, f2, &line[close2 + 1..]))
+}
+
+#[derive(Default)]
+#[allow(clippy::struct_excessive_bools)]
+struct LineLocalTags {
+    italic: bool,
+    bold: bool,
+    underline: bool,
+    strike: bool,
+    color: bool,
+    font: bool,
+    size: bool,
+}
+
+impl LineLocalTags {
+    fn reset_into(&mut self, out: &mut String) {
+        if !(self.italic
+            || self.bold
+            || self.underline
+            || self.strike
+            || self.color
+            || self.font
+            || self.size)
+        {
+            return;
+        }
+        out.push('{');
+        if self.italic {
+            out.push_str(r"\i0");
+            self.italic = false;
+        }
+        if self.bold {
+            out.push_str(r"\b0");
+            self.bold = false;
+        }
+        if self.underline {
+            out.push_str(r"\u0");
+            self.underline = false;
+        }
+        if self.strike {
+            out.push_str(r"\s0");
+            self.strike = false;
+        }
+        if self.color {
+            out.push_str(r"\c");
+            self.color = false;
+        }
+        if self.font {
+            out.push_str(r"\fn");
+            self.font = false;
+        }
+        if self.size {
+            out.push_str(r"\fs");
+            self.size = false;
+        }
+        out.push('}');
+    }
+}
+
+/// Converts `MicroDVD` cue text (`|`, `{Y:i}`, `{y:b}`, `{c:$BBGGRR}`, `{f:Font}`, `{s:Size}`)
+/// into ASS dialogue text, reusing `out`.
+#[allow(clippy::too_many_lines)]
+fn microdvd_text_to_ass_into(input: &str, out: &mut String) {
+    out.clear();
+    let mut local = LineLocalTags::default();
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'|' => {
+                local.reset_into(out);
+                out.push_str(r"\N");
+                i += 1;
+            }
+            b'{' => {
+                if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == b'}') {
+                    let end = i + 1 + rel_end;
+                    let inner = &input[i + 1..end];
+                    if let Some((key, val)) = inner.split_once(':')
+                        && key.len() == 1
+                    {
+                        let k = key.as_bytes()[0];
+                        let is_local = k.is_ascii_lowercase();
+                        match k.to_ascii_lowercase() {
+                            b'y' => {
+                                let start_len = out.len();
+                                out.push('{');
+                                for b in val.bytes() {
+                                    match b.to_ascii_lowercase() {
+                                        b'i' => {
+                                            out.push_str(r"\i1");
+                                            if is_local {
+                                                local.italic = true;
+                                            }
+                                        }
+                                        b'b' => {
+                                            out.push_str(r"\b1");
+                                            if is_local {
+                                                local.bold = true;
+                                            }
+                                        }
+                                        b'u' => {
+                                            out.push_str(r"\u1");
+                                            if is_local {
+                                                local.underline = true;
+                                            }
+                                        }
+                                        b's' => {
+                                            out.push_str(r"\s1");
+                                            if is_local {
+                                                local.strike = true;
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if out.len() == start_len + 1 {
+                                    out.truncate(start_len);
+                                } else {
+                                    out.push('}');
+                                }
+                                i = end + 1;
+                                continue;
+                            }
+                            b'c' => {
+                                let hex = val.trim().trim_start_matches('$');
+                                if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                    out.push_str(r"{\c&H");
+                                    for b in hex.bytes() {
+                                        out.push(char::from(b.to_ascii_uppercase()));
+                                    }
+                                    out.push_str("&}");
+                                    if is_local {
+                                        local.color = true;
+                                    }
+                                    i = end + 1;
+                                    continue;
+                                }
+                            }
+                            b'f' => {
+                                let font = val.trim();
+                                if !font.is_empty() {
+                                    out.push_str(r"{\fn");
+                                    out.push_str(font);
+                                    out.push('}');
+                                    if is_local {
+                                        local.font = true;
+                                    }
+                                    i = end + 1;
+                                    continue;
+                                }
+                            }
+                            b's' => {
+                                let sz = val.trim();
+                                if !sz.is_empty() && sz.bytes().all(|b| b.is_ascii_digit()) {
+                                    out.push_str(r"{\fs");
+                                    out.push_str(sz);
+                                    out.push('}');
+                                    if is_local {
+                                        local.size = true;
+                                    }
+                                    i = end + 1;
+                                    continue;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                out.push('{');
+                i += 1;
+            }
+            _ => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'|' && bytes[i] != b'{' {
+                    i += 1;
+                }
+                out.push_str(&input[start..i]);
+            }
+        }
+    }
+}
+
+/// Parses a `MicroDVD` (`.sub`) file into an ASS [`ScriptFile`].
+pub fn open_microdvd(
+    text: &str,
+    fps_override: Option<f64>,
+) -> Result<(ScriptFile, Vec<String>), SubtitleFormatError> {
+    if text.is_empty() {
+        return Err(SubtitleFormatError::EmptyInput);
+    }
+    if let Some(fps) = fps_override
+        && (!fps.is_finite() || fps <= 0.0)
+    {
+        return Err(SubtitleFormatError::ParseError(format!(
+            "invalid MicroDVD framerate: {fps}"
+        )));
+    }
+
+    let body = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let mut script = ScriptFile::new_default();
+    let mut warnings = Vec::new();
+    let mut fps = fps_override.unwrap_or(DEFAULT_MICRODVD_FPS);
+    let mut is_first_valid = true;
+    let mut ass_buf = String::with_capacity(128);
+
+    let sec = script.ensure_events_section_mut();
+    for (idx, raw_line) in body.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((f1, f2, payload)) = parse_microdvd_line(line) else {
+            warnings.push(format!(
+                "line {line_no}: skipped non-MicroDVD line `{line}`"
+            ));
+            continue;
+        };
+
+        if is_first_valid {
+            is_first_valid = false;
+            if let Ok(parsed_fps) = payload.trim().parse::<f64>()
+                && parsed_fps.is_finite()
+                && parsed_fps > 0.0
+            {
+                if fps_override.is_none() {
+                    fps = parsed_fps;
+                }
+                continue;
+            }
+        }
+
+        let start = frame_to_ass_time(f1, fps);
+        let end_raw = frame_to_ass_time(f2, fps);
+        let end = if end_raw < start {
+            warnings.push(format!(
+                "line {line_no}: MicroDVD end frame ({f2}) is earlier than start frame ({f1})"
+            ));
+            start
+        } else {
+            end_raw
+        };
+
+        microdvd_text_to_ass_into(payload, &mut ass_buf);
+        sec.push_event(AssEvent::dialogue(start, end, ass_buf.as_str()));
+    }
+
+    if sec.event_count() == 0 {
+        warnings.push("MicroDVD file contains 0 subtitle events".to_owned());
+    }
+
+    Ok((script, warnings))
+}
+
+/// Strips ASS `{...}` override blocks and converts `\N`/`\n` to `|` for `MicroDVD` output.
+fn write_microdvd_text(text: &str, out: &mut String) {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut in_tag = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'{' {
+            in_tag = true;
+            i += 1;
+            continue;
+        }
+        if b == b'}' && in_tag {
+            in_tag = false;
+            i += 1;
+            continue;
+        }
+        if in_tag {
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() && matches!(bytes[i + 1], b'N' | b'n') {
+            out.push('|');
+            i += 2;
+            continue;
+        }
+        if b == b'\r' || b == b'\n' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < bytes.len() && !matches!(bytes[i], b'{' | b'}' | b'\\' | b'\r' | b'\n') {
+            i += 1;
+        }
+        out.push_str(&text[start..i]);
+    }
+}
+
+/// Serializes `script` to `MicroDVD` (`.sub`) format with `{1}{1}<fps>` header,
+/// matching Aegisub 3.5.1 `subtitle_format_microdvd.cpp`.
+pub fn write_microdvd(script: &ScriptFile, fps: f64) -> Result<String, SubtitleFormatError> {
+    if !fps.is_finite() || fps <= 0.0 {
+        return Err(SubtitleFormatError::ParseError(format!(
+            "invalid MicroDVD framerate: {fps}"
+        )));
+    }
+    let event_count = script
+        .events_section()
+        .map_or(0, ass_core::EventsSection::event_count);
+    let mut out = String::with_capacity(32 + event_count * 48);
+    let _ = writeln!(out, "{{1}}{{1}}{fps:.6}");
+
+    for ev in script.events() {
+        if ev.kind() != EventKind::Dialogue {
+            continue;
+        }
+        let start_f = ass_time_to_frame(ev.start(), fps);
+        let end_f = ass_time_to_frame(ev.end(), fps).max(start_f);
+        let _ = write!(out, "{{{start_f}}}{{{end_f}}}");
+        write_microdvd_text(ev.text(), &mut out);
+        out.push('\n');
+    }
+    Ok(out)
+}

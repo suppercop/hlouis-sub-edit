@@ -3,7 +3,8 @@
 use ass_core::{AssEvent, AssTime, EventEntry, ScriptFile};
 use criterion::{Criterion, criterion_group, criterion_main};
 use fonts::{
-    FontSpec, MockFontProvider, WEIGHT_BOLD, WEIGHT_NORMAL, check_fonts, collect_used_fonts,
+    CollectorAction, FontSpec, MockFontFileProvider, MockFontProvider, WEIGHT_BOLD, WEIGHT_NORMAL,
+    check_fonts, collect_used_fonts, run_fonts_collector,
 };
 use std::hint::black_box;
 
@@ -57,5 +58,42 @@ fn bench_fonts(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_fonts);
+fn bench_fonts_collector_20k(c: &mut Criterion) {
+    let mut script = ScriptFile::new_default();
+    script.ensure_events_section_mut().set_entries(
+        (0..20_000u32)
+            .map(|i| {
+                let start = AssTime::from_cs(i * 100);
+                let end = start.saturating_add_cs(90);
+                let text = match i % 3 {
+                    0 => format!(r"{{\fnSegoe UI\b1}}Tiếng Việt ắ ệ ữ #{i}{{\r}} plain"),
+                    1 => format!(r"{{\fnYu Gothic\i1}}日本語字幕 #{i}{{\r}}"),
+                    _ => format!("Regular dialogue line #{i}"),
+                };
+                EventEntry::Event(AssEvent::dialogue(start, end, text))
+            })
+            .collect(),
+    );
+
+    let mut provider = MockFontFileProvider::default();
+    provider.add_full_font(FontSpec::new("Arial", WEIGHT_NORMAL, false), Vec::new());
+    provider.add_full_font(FontSpec::new("Segoe UI", WEIGHT_BOLD, false), Vec::new());
+    provider.add_full_font(FontSpec::new("Yu Gothic", WEIGHT_NORMAL, true), Vec::new());
+
+    c.bench_function("fonts_collector_scan_20k_script", |b| {
+        b.iter(|| {
+            let res = run_fonts_collector(
+                black_box(&script),
+                &provider,
+                CollectorAction::CheckOnly,
+                None,
+                None,
+            )
+            .expect("collector scan");
+            black_box(res.log.len())
+        });
+    });
+}
+
+criterion_group!(benches, bench_fonts, bench_fonts_collector_20k);
 criterion_main!(benches);

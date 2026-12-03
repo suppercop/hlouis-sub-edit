@@ -9,10 +9,14 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod color_picker;
+pub mod file_icons;
 pub mod icon_atlas;
 
 pub use color_picker::{
     exact_color_edit_button_srgb, hsv_to_srgb, hue_pointer_to_h, srgb_to_hsv, sv_pointer_to_srgb,
+};
+pub use file_icons::{
+    FILE_MENU_ICON_COUNT, FileMenuIcon, build_file_menu_icon_atlas, draw_modern_toolbar_file_icon,
 };
 
 use egui::style::{Selection, TextCursorStyle, WidgetVisuals, Widgets};

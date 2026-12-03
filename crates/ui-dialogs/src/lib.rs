@@ -3,7 +3,7 @@
 //! [`mkv_import`], [`hlouis_tools`], [`template_doctor`], [`i18n_catalog`], and
 //! [`theme::Palette`].
 //!
-//! Includes all 28 dialog variants:
+//! Includes all dialog variants:
 //! Shift Times, Timing Post-Processor, Find & Replace, Select Lines, Resample Resolution,
 //! Style Manager (catalog + script lists, copy left/right, new/edit/copy/delete/sort/import),
 //! Style Editor (font, 4 colours + alpha, margins, outline/shadow, 3×3 alignment grid, preview),
@@ -11,17 +11,23 @@
 //! conflict highlighting), Open Subtitles from Video (`mkv-import`), Crash Recovery,
 //! Resolution / YCbCr Mismatch, About, Log Window, `HLouis` Select by Style / Clean Whitespace,
 //! Karaoke Templater, Automation > Template Doctor, Attachment Manager, Choose Encoding,
-//! Paste Lines Over, Sort Lines, Video Details, Export Subtitles, and Audio Equalizer.
+//! Paste Lines Over, Sort Lines, Video Details, Export Subtitles, Audio Equalizer,
+//! Open Autosave, Contextual Help, and Unsaved Changes Prompt.
 
 #![forbid(unsafe_code)]
 #![allow(clippy::cast_precision_loss)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod audio_eq;
+pub mod properties_help;
 
 pub use audio_eq::{
     AudioEqUiState, CURVE_SAMPLES, curve_frequency_hz, evaluate_response_curve,
     show_audio_eq_dialog,
+};
+pub use properties_help::{
+    HelpTopic, PropertiesExtraState, show_help_dialog, show_properties_dialog,
+    show_unsaved_changes_prompt,
 };
 
 use commands::CommandRegistry;
@@ -40,7 +46,7 @@ use theme::Palette;
 use ui_theme::{exact_color_edit_button_srgb, rgba};
 
 #[inline]
-fn labeled_drag_info(enabled: bool, value: f64, label: &str) -> WidgetInfo {
+pub(crate) fn labeled_drag_info(enabled: bool, value: f64, label: &str) -> WidgetInfo {
     let mut info = WidgetInfo::drag_value(enabled, value);
     info.label = Some(label.to_owned());
     info
@@ -84,6 +90,9 @@ pub enum ActiveDialog {
     VideoDetails,
     Export,
     AudioEqualizer,
+    OpenAutosave,
+    Help(HelpTopic),
+    UnsavedChangesPrompt,
 }
 
 impl ActiveDialog {
@@ -112,13 +121,24 @@ impl ActiveDialog {
             Self::HlouisCleanWhitespace => ("dlg-hlouis-clean-title", "HLouis · Clean Whitespace"),
             Self::KaraokeTemplater => ("dlg-kara-title", "Apply Karaoke Template"),
             Self::TemplateDoctor => ("dlg-doctor-title", "Automation · Template Doctor"),
-            Self::Attachments => ("dlg-attachments-title", "Attachment Manager"),
+            Self::Attachments => ("dlg-attachments-title", "Attachment List"),
             Self::ChooseEncoding => ("dlg-encoding-title", "Choose Encoding"),
             Self::PasteOver => ("dlg-paste-over-title", "Paste Lines Over"),
             Self::SortLines => ("dlg-sort-title", "Sort Lines"),
             Self::VideoDetails => ("dlg-video-details-title", "Video Details"),
-            Self::Export => ("dlg-export-title", "Export Subtitles"),
+            Self::Export => ("dlg-export-title", "Export"),
             Self::AudioEqualizer => ("dlg-eq-title", "Audio Equalizer"),
+            Self::OpenAutosave => ("dlg-open-autosave-title", "Open autosave file"),
+            Self::Help(HelpTopic::Properties) => {
+                ("dlg-help-properties-title", "Help · Script Properties")
+            }
+            Self::Help(HelpTopic::Attachments) => {
+                ("dlg-help-attachments-title", "Help · Attachment List")
+            }
+            Self::Help(HelpTopic::FontsCollector) => {
+                ("dlg-help-fonts-title", "Help · Fonts Collector")
+            }
+            Self::UnsavedChangesPrompt => ("dlg-unsaved-title", "Unsaved Changes"),
         };
         catalog.get(key).unwrap_or(fallback).to_owned()
     }
@@ -130,6 +150,10 @@ impl ActiveDialog {
             Self::StyleManager | Self::Preferences | Self::MkvImport => Vec2::new(768.0, 432.0),
             Self::StyleEditor => Vec2::new(720.0, 405.0),
             Self::AudioEqualizer => Vec2::new(720.0, 440.0),
+            Self::OpenAutosave => Vec2::new(680.0, 380.0),
+            Self::Properties => Vec2::new(500.0, 520.0),
+            Self::Help(_) => Vec2::new(520.0, 380.0),
+            Self::UnsavedChangesPrompt => Vec2::new(420.0, 160.0),
             Self::TemplateDoctor
             | Self::Hotkeys
             | Self::LogWindow
@@ -191,6 +215,10 @@ pub enum DialogAction {
     TemplateDoctorFixOne(usize),
     TemplateDoctorFixAllSafe,
     AudioEqChanged,
+    OpenHelp(HelpTopic),
+    UnsavedSave,
+    UnsavedDontSave,
+    UnsavedCancel,
 }
 
 /// Full editable fields for the Style Editor dialog (mirrors Aegisub `src/dialog_style_editor.cpp`).
@@ -260,6 +288,7 @@ impl Default for StyleEditorDraft {
 pub struct DialogHostState {
     pub open: Option<ActiveDialog>,
     pub models: DialogsState,
+    pub properties_extra: PropertiesExtraState,
     pub prefs_page: PrefsPage,
     pub tpp_show_advanced: bool,
     // Style Manager catalog & script lists
@@ -310,6 +339,7 @@ impl DialogHostState {
         Self {
             open: None,
             models,
+            properties_extra: PropertiesExtraState::default(),
             prefs_page: PrefsPage::General,
             tpp_show_advanced: false,
             style_catalogs: vec![
@@ -1148,84 +1178,13 @@ pub fn show_active_dialog(
             });
         }
         ActiveDialog::Properties => {
-            let d = &mut host.models.properties;
-            ui.horizontal(|ui| {
-                let lbl = ui.label("Title:");
-                ui.text_edit_singleline(&mut d.title).labelled_by(lbl.id);
-            });
-            ui.horizontal(|ui| {
-                ui.label("Resolution:");
-                let rx = ui.add(egui::DragValue::new(&mut d.play_res_x).range(1..=16384));
-                rx.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(d.play_res_x), "PlayResX")
-                });
-                ui.label("×");
-                let ry = ui.add(egui::DragValue::new(&mut d.play_res_y).range(1..=16384));
-                ry.widget_info(|| {
-                    labeled_drag_info(ui.is_enabled(), f64::from(d.play_res_y), "PlayResY")
-                });
-            });
-            ui.horizontal(|ui| {
-                let wrap_lbl = ui.label("Wrap style:");
-                let wrap_label = match d.wrap_style {
-                    1 => "1: End-of-line",
-                    2 => "2: No word wrapping",
-                    3 => "3: Smart (bottom wider)",
-                    _ => "0: Smart (top wider)",
-                };
-                egui::ComboBox::from_id_salt("props_wrap_style")
-                    .selected_text(wrap_label)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut d.wrap_style, 0, "0: Smart (top wider)");
-                        ui.selectable_value(&mut d.wrap_style, 1, "1: End-of-line");
-                        ui.selectable_value(&mut d.wrap_style, 2, "2: No word wrapping");
-                        ui.selectable_value(&mut d.wrap_style, 3, "3: Smart (bottom wider)");
-                    })
-                    .response
-                    .labelled_by(wrap_lbl.id);
-            });
-            ui.horizontal(|ui| {
-                let ycbcr_lbl = ui.label("YCbCr Matrix:");
-                egui::ComboBox::from_id_salt("props_ycbcr_matrix")
-                    .selected_text(if d.ycbcr_matrix.is_empty() {
-                        "None"
-                    } else {
-                        d.ycbcr_matrix.as_str()
-                    })
-                    .show_ui(ui, |ui| {
-                        for m in [
-                            "None", "TV.601", "PC.601", "TV.709", "PC.709", "TV.240M", "PC.240M",
-                            "TV.FCC", "PC.FCC",
-                        ] {
-                            ui.selectable_value(&mut d.ycbcr_matrix, m.to_owned(), m);
-                        }
-                    })
-                    .response
-                    .labelled_by(ycbcr_lbl.id);
-            });
-            ui.checkbox(&mut d.scaled_border_and_shadow, "Scale Border and Shadow");
-            let valid = d.validate().is_ok();
-            if let Err(err) = d.validate() {
-                ui.colored_label(rgba(palette.error), err.to_string());
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        valid,
-                        egui::Button::new(catalog.get("btn-ok").unwrap_or("OK")),
-                    )
-                    .clicked()
-                {
-                    out = Some(DialogAction::ApplyProperties);
-                }
-                if ui
-                    .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
-                    .clicked()
-                {
-                    out = Some(DialogAction::Close);
-                }
-            });
+            out = show_properties_dialog(
+                ui,
+                &mut host.models.properties,
+                &mut host.properties_extra,
+                palette,
+                catalog,
+            );
         }
         ActiveDialog::FontsCheck => {
             let d = &mut host.models.fonts_check;
@@ -1630,7 +1589,14 @@ pub fn show_active_dialog(
         | ActiveDialog::PasteOver
         | ActiveDialog::SortLines
         | ActiveDialog::VideoDetails
-        | ActiveDialog::Export => {}
+        | ActiveDialog::Export
+        | ActiveDialog::OpenAutosave => {}
+        ActiveDialog::Help(topic) => {
+            out = show_help_dialog(ui, topic, catalog);
+        }
+        ActiveDialog::UnsavedChangesPrompt => {
+            out = show_unsaved_changes_prompt(ui, catalog);
+        }
         ActiveDialog::TemplateDoctor => {
             let safe_count = host
                 .template_diags
@@ -1689,7 +1655,7 @@ pub fn show_active_dialog(
         }
     }
 
-    if matches!(out, Some(DialogAction::Close)) {
+    if matches!(out, Some(DialogAction::Close | DialogAction::UnsavedCancel)) {
         host.open = None;
     }
     out
@@ -1781,6 +1747,10 @@ mod tests {
             ActiveDialog::KaraokeTemplater,
             ActiveDialog::TemplateDoctor,
             ActiveDialog::AudioEqualizer,
+            ActiveDialog::Help(HelpTopic::Properties),
+            ActiveDialog::Help(HelpTopic::Attachments),
+            ActiveDialog::Help(HelpTopic::FontsCollector),
+            ActiveDialog::UnsavedChangesPrompt,
         ];
         let themes = [
             ThemeSpec::Light,
