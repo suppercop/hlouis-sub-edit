@@ -127,18 +127,9 @@ pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Resul
             Ok(true)
         }
         "dialog/properties/apply" => {
-            let props = app
-                .shell
-                .dialogs
-                .models
-                .properties
-                .to_script_properties()
-                .map_err(|e| AppError::Edit(e.to_string()))?;
-            let edit = props
-                .build_edit(app.shell.doc.script())
-                .map_err(|e| AppError::Edit(e.to_string()))?;
-            if let Some(cmd) = edit.to_command() {
-                app.commit_and_sync("script properties", cmd, CommitType::SCRIPT_INFO)?;
+            let undo_before = app.shell.doc.undo_len();
+            crate::file_menu::apply_extended_properties(app)?;
+            if app.shell.doc.undo_len() > undo_before {
                 "Updated script properties.".clone_into(&mut app.shell.status_message);
             } else {
                 "Script properties unchanged.".clone_into(&mut app.shell.status_message);
