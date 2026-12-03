@@ -25,7 +25,10 @@ mod source;
 
 pub use audio_eq::BAND_COUNT as EQ_BAND_COUNT;
 pub use ffi::{cycles_per_second, process_cpu_cycles, process_cpu_time};
-pub use layout::{ChannelLayout, ChannelMixer, SpatialAudioDecision, select_spatial_bed};
+pub use layout::{
+    ChannelLayout, ChannelMixer, SpatialAudioDecision, negotiate_endpoint_layout,
+    select_spatial_bed, select_spatial_bed_with_dynamic_count, soft_limit,
+};
 pub use source::{LayoutPcmSource, PcmSource};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -141,6 +144,37 @@ impl std::fmt::Debug for AudioOutput {
     }
 }
 
+/// Chooses the lowest-latency shared-mode buffer size supported by the endpoint (~5 ms target,
+/// clamped to the endpoint's reported `[min, max]` range).
+fn select_low_latency_buffer_size(
+    supported: cpal::SupportedBufferSize,
+    dev_rate: u32,
+) -> cpal::BufferSize {
+    match supported {
+        cpal::SupportedBufferSize::Range { min, max } if max >= min => {
+            let target = (dev_rate / 200).max(1);
+            cpal::BufferSize::Fixed(target.clamp(min, max))
+        }
+        _ => cpal::BufferSize::Default,
+    }
+}
+
+fn build_stream_for_format(
+    device: &cpal::Device,
+    format: cpal::SampleFormat,
+    config: &cpal::StreamConfig,
+    engine: Engine,
+    shared: Arc<Shared>,
+) -> Result<cpal::Stream, AudioOutError> {
+    match format {
+        cpal::SampleFormat::F32 => build_f32(device, config, engine, shared),
+        cpal::SampleFormat::I16 => build_converted::<i16>(device, config, engine, shared),
+        cpal::SampleFormat::I32 => build_converted::<i32>(device, config, engine, shared),
+        cpal::SampleFormat::U16 => build_converted::<u16>(device, config, engine, shared),
+        other => Err(AudioOutError::UnsupportedFormat(other.to_string())),
+    }
+}
+
 impl AudioOutput {
     /// Opens the default output device of the default host (WASAPI on Windows) in shared mode
     /// with its mix format and the smallest shared-mode buffer (with default [`OutputOptions`]).
@@ -222,20 +256,21 @@ impl AudioOutput {
             .description()
             .map_or_else(|_| "(unknown device)".to_owned(), |d| d.name().to_owned());
         let format = supported.sample_format();
+        let supported_buf = *supported.buffer_size();
         let mut config = supported.config();
-        // `Default` lets WASAPI pick its minimum shared-mode buffer (lowest latency).
-        config.buffer_size = cpal::BufferSize::Default;
 
         let src_rate = source.sample_rate().max(1);
         let dev_rate = config.sample_rate;
         let src_layout = source.channel_layout();
-        let dev_layout = dev_channel_mask.map_or_else(
-            || ChannelLayout::from_channel_count(config.channels),
-            |mask| ChannelLayout::from_wasapi_mask(mask, config.channels),
-        );
-        let engine =
-            Engine::new_with_layouts(source, dev_rate, config.channels, src_layout, dev_layout)
-                .map_err(|e| AudioOutError::Resampler(e.to_string()))?;
+        let dev_layout = negotiate_endpoint_layout(config.channels, dev_channel_mask);
+        let engine = Engine::new_with_layouts(
+            Arc::clone(&source),
+            dev_rate,
+            config.channels,
+            src_layout,
+            dev_layout,
+        )
+        .map_err(|e| AudioOutError::Resampler(e.to_string()))?;
         let shared = Arc::new(Shared::new());
         let info = OutputInfo {
             device_name,
@@ -247,19 +282,32 @@ impl AudioOutput {
             spatial_audio: false,
         };
 
-        let stream = match format {
-            cpal::SampleFormat::F32 => build_f32(device, &config, engine, Arc::clone(&shared))?,
-            cpal::SampleFormat::I16 => {
-                build_converted::<i16>(device, &config, engine, Arc::clone(&shared))?
-            }
-            cpal::SampleFormat::I32 => {
-                build_converted::<i32>(device, &config, engine, Arc::clone(&shared))?
-            }
-            cpal::SampleFormat::U16 => {
-                build_converted::<u16>(device, &config, engine, Arc::clone(&shared))?
-            }
-            other => return Err(AudioOutError::UnsupportedFormat(other.to_string())),
-        };
+        // Request the minimum low-latency shared-mode buffer (~5 ms) and fall back to WASAPI's
+        // default buffer if the driver rejects the fixed size.
+        config.buffer_size = select_low_latency_buffer_size(supported_buf, dev_rate);
+        let stream =
+            match build_stream_for_format(device, format, &config, engine, Arc::clone(&shared)) {
+                Ok(s) => s,
+                Err(_) if !matches!(config.buffer_size, cpal::BufferSize::Default) => {
+                    config.buffer_size = cpal::BufferSize::Default;
+                    let fallback_engine = Engine::new_with_layouts(
+                        source,
+                        dev_rate,
+                        config.channels,
+                        src_layout,
+                        dev_layout,
+                    )
+                    .map_err(|e| AudioOutError::Resampler(e.to_string()))?;
+                    build_stream_for_format(
+                        device,
+                        format,
+                        &config,
+                        fallback_engine,
+                        Arc::clone(&shared),
+                    )?
+                }
+                Err(err) => return Err(err),
+            };
         stream
             .play()
             .map_err(|e| AudioOutError::Stream(e.to_string()))?;
@@ -481,6 +529,11 @@ impl OfflineRenderer {
     /// See [`AudioOutput::play`].
     pub fn play(&self, start: u64, end: u64) {
         self.shared.play(start, end);
+    }
+
+    /// See [`AudioOutput::stop`].
+    pub fn stop(&self) {
+        self.shared.stop();
     }
 
     /// See [`AudioOutput::set_volume`].

@@ -590,7 +590,8 @@ impl Engine {
         }
     }
 
-    fn restart(&mut self, start: u64, end: u64, speed: f64) {
+    fn restart(&mut self, start: u64, end: u64, speed: f64, target_gain: f32) {
+        let was_playing = self.playing;
         self.total_frames = self.total_frames.max(self.source.total_frames());
         let end = end.min(self.total_frames);
         self.start = start.min(end);
@@ -620,6 +621,11 @@ impl Engine {
             self.skip = rs.output_delay();
         } else {
             self.skip = 0;
+        }
+        if !was_playing {
+            // Snap gain when starting from stopped so the first rendered callback is deterministic
+            // regardless of callback buffer size or prior stopped volume changes.
+            self.gain = target_gain;
         }
         self.playing = true;
     }
@@ -786,12 +792,13 @@ impl Engine {
         // before `restart()` sets `self.playing = true`.
         self.apply_eq_params(shared);
         let target_speed = shared.playback_speed();
+        let target_gain = shared.volume();
         if let Some((ver, seq, start, end, play)) = shared.try_read_command(self.cmd_version) {
             self.cmd_version = ver;
             if seq != self.applied_seq {
                 self.applied_seq = seq;
                 if play {
-                    self.restart(start, end, target_speed);
+                    self.restart(start, end, target_speed, target_gain);
                 } else {
                     self.playing = false;
                     self.speed_change_audible_ns = 0;
@@ -1262,7 +1269,7 @@ mod tests {
 
         shared.set_volume(0.0);
         shared.play(0, 96_000);
-        eng.render(&shared, &mut buf, 0, 0); // ramp from 1.0 to 0.0
+        eng.render(&shared, &mut buf, 0, 0);
         eng.render(&shared, &mut buf, 0, 0);
         assert!(buf.iter().all(|v| *v == 0.0));
 
@@ -1330,8 +1337,8 @@ mod tests {
         let mut out = [0.0f32; 2];
         let quad_to_stereo = ChannelMixer::new(ChannelLayout::Quad, ChannelLayout::Stereo);
         quad_to_stereo.mix_frames(&[0.2, 0.4, 0.6, 0.8], &mut out, &mut g, 0.0);
-        let exp_l = (0.2 + c * 0.6) / (1.0 + c);
-        let exp_r = (0.4 + c * 0.8) / (1.0 + c);
+        let exp_l = crate::layout::soft_limit(0.2 + c * 0.6);
+        let exp_r = crate::layout::soft_limit(0.4 + c * 0.8);
         assert!((out[0] - exp_l).abs() < 1e-6 && (out[1] - exp_r).abs() < 1e-6);
 
         let mut out6 = [9.0f32; 6];
@@ -1432,6 +1439,52 @@ mod tests {
         src.read_frames(0, &mut dry).unwrap();
         assert_eq!(rendered, dry);
         assert!(eng.eq.is_bit_identical_bypass());
+    }
+
+    #[test]
+    fn play_start_is_bit_exact_deterministic_across_runs() {
+        // Same-rate stereo, resampled 44.1->48 kHz, and 5.1(side)->stereo downmix must all render
+        // bit-identical samples from the very first callback across repeated Play Selection runs,
+        // even when callback buffer sizes differ or volume was changed while stopped.
+        for (rate, ch, src_layout) in [
+            (48_000u32, 2u16, ChannelLayout::Stereo),
+            (44_100u32, 2u16, ChannelLayout::Stereo),
+            (48_000u32, 6u16, ChannelLayout::Layout5Point1Side),
+        ] {
+            let src = tone_cache(rate, ch, u64::from(rate) * 2, 440.0);
+            let shared = Shared::new();
+            let mut eng =
+                Engine::new_with_layouts(src, 48_000, 2, src_layout, ChannelLayout::Stereo)
+                    .unwrap();
+
+            shared.set_volume(0.75);
+            shared.play(1_234, 1_234 + 9_600);
+            let mut run1 = Vec::new();
+            let mut b1 = vec![0.0f32; 480 * 2];
+            for _ in 0..10 {
+                eng.render(&shared, &mut b1, 0, 0);
+                run1.extend_from_slice(&b1);
+            }
+
+            shared.stop();
+            eng.render(&shared, &mut b1, 0, 0);
+
+            // Second run with different callback chunk size (320 frames) must produce identical
+            // sample stream from frame 0.
+            shared.play(1_234, 1_234 + 9_600);
+            let mut run2 = Vec::new();
+            let mut b2 = vec![0.0f32; 320 * 2];
+            for _ in 0..15 {
+                eng.render(&shared, &mut b2, 0, 0);
+                run2.extend_from_slice(&b2);
+            }
+
+            assert_eq!(run1.len(), run2.len());
+            assert_eq!(
+                run1, run2,
+                "play-start determinism failed for rate={rate}, layout={src_layout:?}"
+            );
+        }
     }
 
     #[test]

@@ -74,7 +74,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     Err(error) => {
                         println!("frame {frame}: D3D11VA fallback: {error}");
-                        active_hardware = false;
+                        if error.is_permanent_hardware_error() {
+                            active_hardware = false;
+                        }
                         false
                     }
                 }

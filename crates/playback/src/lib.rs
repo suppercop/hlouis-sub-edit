@@ -139,6 +139,11 @@ const SCRUB_NONE: u8 = 0;
 const SCRUB_FRAME: u8 = 1;
 const SCRUB_TIME_MS: u8 = 2;
 
+/// Rare per-tick slow-path flags (all zero during steady-state playback ticks).
+const TICK_FLAG_PENDING_SCRUB: u8 = 1 << 0;
+const TICK_FLAG_UNANCHORED: u8 = 1 << 1;
+const TICK_FLAG_CACHE_STALE: u8 = 1 << 2;
+
 /// Coalesced scrub state kept cache-line aligned for rapid slider drags.
 ///
 /// Time-based scrubs (`scrub_to_time_ms`) defer `Timecodes::time_ms_to_frame` until the scrub is
@@ -196,6 +201,7 @@ pub struct PlaybackController {
     looping: bool,
     audio_master_active: bool,
     last_notified_playing: bool,
+    tick_flags: u8,
     current_frame: u32,
     cached_frame: u32,
     last_notified_frame: u32,
@@ -203,6 +209,7 @@ pub struct PlaybackController {
     loop_start_frame: u32,
     loop_end_frame: u32,
     speed_quarters: u32,
+    prefetch_depth: usize,
 
     current_time_ms: i64,
     cur_frame_start_ms: i64,
@@ -249,11 +256,13 @@ impl PlaybackController {
             .frame_to_time_ms(total.saturating_sub(1), TimeType::End)
             .max(0);
         let speed_quarters = exact_speed_quarters(config.speed);
+        let prefetch_depth = config.prefetch_depth;
         let mut ctrl = Self {
             state: PlayState::Paused,
             looping: false,
             audio_master_active: false,
             last_notified_playing: false,
+            tick_flags: TICK_FLAG_CACHE_STALE,
             current_frame: 0,
             cached_frame: u32::MAX,
             last_notified_frame: u32::MAX,
@@ -261,6 +270,7 @@ impl PlaybackController {
             loop_start_frame: 0,
             loop_end_frame: total - 1,
             speed_quarters,
+            prefetch_depth,
             current_time_ms: init_ms,
             cur_frame_start_ms: init_ms,
             next_frame_start_ms: i64::MAX,
@@ -280,6 +290,24 @@ impl PlaybackController {
         };
         ctrl.update_frame_cache(0);
         ctrl
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn clear_scrub(&mut self) {
+        self.scrub.clear();
+        self.tick_flags &= !TICK_FLAG_PENDING_SCRUB;
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn exact_frame_ms(&self, frame: u32) -> i64 {
+        if let Timecodes::Vfr { timestamps_ms, .. } = &self.timecodes
+            && let Some(&ms) = timestamps_ms.get(frame as usize)
+        {
+            return ms;
+        }
+        self.timecodes.frame_to_time_ms(frame, TimeType::Exact)
     }
 
     #[inline]
@@ -340,11 +368,12 @@ impl PlaybackController {
         self.anchor_media_ms = pts;
         if self.is_playing() {
             self.anchor_wall_ns = UNANCHORED_WALL_NS;
+            self.tick_flags |= TICK_FLAG_UNANCHORED;
         }
         if pts != old_time_ms || self.current_frame != old_frame {
             self.last_notified_frame = u32::MAX;
         }
-        self.scrub.clear();
+        self.clear_scrub();
         self.scrub.max_frame = self.total_frames - 1;
         self.update_frame_cache(self.current_frame);
         if self.range_end_ms == old_end {
@@ -416,6 +445,7 @@ impl PlaybackController {
         if self.is_playing() {
             self.anchor_media_ms = self.current_time_ms;
             self.anchor_wall_ns = UNANCHORED_WALL_NS;
+            self.tick_flags |= TICK_FLAG_UNANCHORED;
             self.audio_master_active = false;
         }
         snapped
@@ -431,7 +461,7 @@ impl PlaybackController {
         }
         if self.is_playing() {
             let now_ns = clock.now_ns();
-            if self.anchor_wall_ns == UNANCHORED_WALL_NS {
+            if (self.tick_flags & TICK_FLAG_UNANCHORED) != 0 {
                 self.reanchor(now_ns, self.current_time_ms);
             } else {
                 let wall_delta_ns = now_ns.saturating_sub(self.anchor_wall_ns);
@@ -498,7 +528,7 @@ impl PlaybackController {
         if self.current_time_ms >= end_ms {
             self.current_frame = 0;
             self.current_time_ms = self.timecodes.frame_to_time_ms(0, TimeType::Exact).max(0);
-            self.scrub.clear();
+            self.clear_scrub();
             self.update_frame_cache(0);
         } else if self.cached_frame != self.current_frame {
             self.update_frame_cache(self.current_frame);
@@ -549,7 +579,7 @@ impl PlaybackController {
         let frame = self.clamp_frame(self.timecodes.time_ms_to_frame(s, TimeType::Start));
         self.current_frame = frame;
         self.current_time_ms = s;
-        self.scrub.clear();
+        self.clear_scrub();
         self.audio_master_active = false;
         self.update_frame_cache(frame);
         self.update_loop_bounds();
@@ -572,13 +602,15 @@ impl PlaybackController {
         let pts_ms = self.timecodes.frame_to_time_ms(f, TimeType::Exact).max(0);
         self.current_frame = f;
         self.current_time_ms = pts_ms;
-        self.scrub.clear();
+        self.clear_scrub();
         self.anchor_media_ms = pts_ms;
         self.audio_master_active = false;
         // Defer populating next/after_next frame timestamps until playback ticks.
         self.cached_frame = u32::MAX;
+        self.tick_flags |= TICK_FLAG_CACHE_STALE;
         if self.is_playing() {
             self.anchor_wall_ns = UNANCHORED_WALL_NS;
+            self.tick_flags |= TICK_FLAG_UNANCHORED;
         }
     }
 
@@ -682,6 +714,7 @@ impl PlaybackController {
             self.scrub.coalesced = self.scrub.coalesced.wrapping_add(1);
         } else {
             self.scrub.transition_kind(SCRUB_FRAME);
+            self.tick_flags |= TICK_FLAG_PENDING_SCRUB;
         }
     }
 
@@ -697,6 +730,7 @@ impl PlaybackController {
             self.scrub.coalesced = self.scrub.coalesced.wrapping_add(1);
         } else {
             self.scrub.transition_kind(SCRUB_TIME_MS);
+            self.tick_flags |= TICK_FLAG_PENDING_SCRUB;
         }
     }
 
@@ -708,10 +742,12 @@ impl PlaybackController {
             SCRUB_NONE => None,
             SCRUB_FRAME => {
                 self.scrub.pending_kind = SCRUB_NONE;
+                self.tick_flags &= !TICK_FLAG_PENDING_SCRUB;
                 Some(self.scrub.pending_frame)
             }
             _ => {
                 self.scrub.pending_kind = SCRUB_NONE;
+                self.tick_flags &= !TICK_FLAG_PENDING_SCRUB;
                 let ms = self.scrub.pending_time_ms.max(0);
                 Some(self.clamp_frame(self.timecodes.time_ms_to_frame(ms, TimeType::Exact)))
             }
@@ -732,6 +768,7 @@ impl PlaybackController {
         self.anchor_media_ms = pts_ms;
         self.audio_master_active = false;
         self.cached_frame = u32::MAX;
+        self.tick_flags |= TICK_FLAG_CACHE_STALE;
         if self.is_playing() {
             self.update_frame_cache_with_start(target, pts_ms);
             self.reanchor(clock.now_ns(), pts_ms);
@@ -797,12 +834,31 @@ impl PlaybackController {
                 self.update_frame_cache_with_start(target, pts_ms);
             } else {
                 self.cached_frame = u32::MAX;
+                self.tick_flags |= TICK_FLAG_CACHE_STALE;
             }
             present = true;
         }
         if playing {
             self.audio_master_active = false;
             self.reanchor(now_ns, self.current_time_ms);
+        }
+        present
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn prepare_tick_slow(&mut self, playing: bool, now_ns: u64) -> bool {
+        let mut present = false;
+        if (self.tick_flags & TICK_FLAG_PENDING_SCRUB) != 0 {
+            present = self.apply_pending_scrub(playing, now_ns);
+        }
+        if playing {
+            if (self.tick_flags & TICK_FLAG_UNANCHORED) != 0 {
+                self.reanchor(now_ns, self.anchor_media_ms);
+            }
+            if (self.tick_flags & TICK_FLAG_CACHE_STALE) != 0 {
+                self.update_frame_cache(self.current_frame);
+            }
         }
         present
     }
@@ -877,9 +933,30 @@ impl PlaybackController {
         (true, dropped_in_tick)
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
+    fn fill_decode_queue_wrap_cold(
+        start_f: u32,
+        loop_start: u32,
+        loop_end: u32,
+        out: &mut [u32],
+    ) -> usize {
+        let mut f = if start_f < loop_start || start_f > loop_end {
+            loop_start
+        } else {
+            start_f
+        };
+        for slot in out.iter_mut() {
+            *slot = f;
+            f = if f >= loop_end { loop_start } else { f + 1 };
+        }
+        out.len()
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     fn fill_decode_queue(&self, decode_queue_out: &mut [u32]) -> usize {
-        let depth = self.config.prefetch_depth.min(decode_queue_out.len());
+        let depth = self.prefetch_depth.min(decode_queue_out.len());
         if depth == 0 {
             return 0;
         }
@@ -896,20 +973,17 @@ impl PlaybackController {
                         *slot = start_f + offset as u32;
                     }
                 }
+                depth
             } else {
-                let mut f = if start_f < loop_start || start_f > loop_end {
-                    loop_start
-                } else {
-                    start_f
-                };
-                for slot in &mut decode_queue_out[..depth] {
-                    *slot = f;
-                    f = if f >= loop_end { loop_start } else { f + 1 };
-                }
+                Self::fill_decode_queue_wrap_cold(
+                    start_f,
+                    loop_start,
+                    loop_end,
+                    &mut decode_queue_out[..depth],
+                )
             }
-            depth
         } else {
-            let max_frame = self.scrub.max_frame;
+            let max_frame = self.total_frames - 1;
             let avail = ((max_frame - start_f) as usize + 1).min(depth);
             for (offset, slot) in decode_queue_out[..avail].iter_mut().enumerate() {
                 #[allow(clippy::cast_possible_truncation)]
@@ -924,6 +998,7 @@ impl PlaybackController {
     /// Advances playback by one UI/render tick, returning the frame to present, drop count,
     /// ahead-of-time decode requests (written into `decode_queue_out`), and audio-view position
     /// notification. **Zero heap allocations**, `< 200 ns`.
+    #[inline]
     pub fn tick(&mut self, clock: &dyn Clock, decode_queue_out: &mut [u32]) -> TickDecision {
         let mut present_frame = false;
         let mut dropped_in_tick = 0u32;
@@ -931,19 +1006,13 @@ impl PlaybackController {
         let playing = self.is_playing();
         let now_ns = if playing { clock.now_ns() } else { 0 };
 
-        // 1. Apply any coalesced scrub target first.
-        if self.scrub.pending_kind != SCRUB_NONE {
-            present_frame = self.apply_pending_scrub(playing, now_ns);
+        // 1. Handle rare pending scrub, unanchored clock, or stale frame cache in one check.
+        if self.tick_flags != 0 {
+            present_frame = self.prepare_tick_slow(playing, now_ns);
         }
 
         // 2. Advance media clock if playing.
         if playing {
-            if self.anchor_wall_ns == UNANCHORED_WALL_NS {
-                self.reanchor(now_ns, self.anchor_media_ms);
-            }
-            if self.cached_frame != self.current_frame {
-                self.update_frame_cache(self.current_frame);
-            }
             let wall_delta_ns = now_ns.saturating_sub(self.anchor_wall_ns);
             let elapsed_ms =
                 Self::elapsed_ms_from_ns(wall_delta_ns, self.config.speed, self.speed_quarters);
@@ -978,7 +1047,7 @@ impl PlaybackController {
                 self.cur_frame_start_ms = self.next_frame_start_ms;
                 self.next_frame_start_ms = self.after_next_frame_start_ms;
                 self.after_next_frame_start_ms = if next_f + 2 < self.total_frames {
-                    self.timecodes.frame_to_time_ms(next_f + 2, TimeType::Exact)
+                    self.exact_frame_ms(next_f + 2)
                 } else {
                     i64::MAX
                 };
@@ -1025,12 +1094,13 @@ impl PlaybackController {
     fn reanchor(&mut self, wall_ns: u64, media_ms: i64) {
         self.anchor_wall_ns = wall_ns;
         self.anchor_media_ms = media_ms;
+        self.tick_flags &= !TICK_FLAG_UNANCHORED;
     }
 
     #[inline(always)]
     #[allow(clippy::inline_always)]
     fn update_frame_cache(&mut self, frame: u32) {
-        let cur_ms = self.timecodes.frame_to_time_ms(frame, TimeType::Exact);
+        let cur_ms = self.exact_frame_ms(frame);
         self.update_frame_cache_with_start(frame, cur_ms);
     }
 
@@ -1038,14 +1108,15 @@ impl PlaybackController {
     #[allow(clippy::inline_always)]
     fn update_frame_cache_with_start(&mut self, frame: u32, cur_ms: i64) {
         self.cached_frame = frame;
+        self.tick_flags &= !TICK_FLAG_CACHE_STALE;
         self.cur_frame_start_ms = cur_ms;
         self.next_frame_start_ms = if frame + 1 < self.total_frames {
-            self.timecodes.frame_to_time_ms(frame + 1, TimeType::Exact)
+            self.exact_frame_ms(frame + 1)
         } else {
             i64::MAX
         };
         self.after_next_frame_start_ms = if frame + 2 < self.total_frames {
-            self.timecodes.frame_to_time_ms(frame + 2, TimeType::Exact)
+            self.exact_frame_ms(frame + 2)
         } else {
             i64::MAX
         };
@@ -1550,6 +1621,94 @@ mod tests {
         // Sub-ms advance check
         clk.advance_ns(500_000);
         let _ = pb.tick(&clk, &mut queue);
+    }
+
+    #[test]
+    fn vfr_tick_fast_path_matches_reference_across_seeks_scrubs_wraps_and_eof() {
+        // VFR timeline with alternating 33/42 ms intervals plus extrapolated tail beyond listed timestamps.
+        let mut ts = Vec::with_capacity(60);
+        let mut acc = 0i64;
+        for i in 0..60u32 {
+            ts.push(acc);
+            acc += if i % 3 == 0 { 33 } else { 42 };
+        }
+        let vfr = Timecodes::from_vfr_ms(ts).expect("vfr");
+        // total_frames > timestamps_ms.len() exercises extrapolated VFR tail too.
+        let total_frames = 64u32;
+        let mut pb = PlaybackController::new(
+            vfr.clone(),
+            total_frames,
+            vec![0, 20, 40],
+            PlaybackConfig::default(),
+        );
+        let clk = FakeClock::new(0);
+        let mut queue = [0u32; 4];
+
+        pb.set_looping(true);
+        pb.play(&clk);
+
+        // Steady-state ticks spanning 2 full loops (including wrap-around and extrapolated tail).
+        let end_ms = vfr.frame_to_time_ms(total_frames - 1, TimeType::End).max(0);
+        let mut ref_wall_ns = 0u64;
+        let mut ref_media_ms = 0i64;
+        for step in 0..350u64 {
+            clk.advance_ns(16_666_666);
+            let now = clk.now_ns();
+            let d = pb.tick(&clk, &mut queue);
+            assert_eq!(
+                pb.tick_flags, 0,
+                "tick_flags should be clear after steady tick {step}"
+            );
+            let mut target_ms = ref_media_ms + ((now - ref_wall_ns) / 1_000_000).cast_signed();
+            if target_ms >= end_ms {
+                target_ms %= end_ms;
+                ref_wall_ns = now;
+                ref_media_ms = target_ms;
+            }
+            let expected_frame = vfr
+                .time_ms_to_frame(target_ms, TimeType::Exact)
+                .min(total_frames - 1);
+            assert_eq!(d.current_time_ms, target_ms, "time mismatch at step {step}");
+            assert_eq!(
+                d.current_frame, expected_frame,
+                "frame mismatch at step {step}"
+            );
+            assert_eq!(d.decode_request_count, 4);
+            for (i, &q) in queue.iter().enumerate() {
+                assert_eq!(
+                    q,
+                    (expected_frame + u32::try_from(i).expect("idx")) % total_frames
+                );
+            }
+        }
+
+        // Edge case: seek while playing sets UNANCHORED + CACHE_STALE, then next tick clears both.
+        pb.seek_frame(15);
+        assert_ne!(pb.tick_flags, 0);
+        clk.advance_ms(100);
+        let d_seek = pb.tick(&clk, &mut queue);
+        assert_eq!(d_seek.current_frame, 15);
+        assert_eq!(pb.tick_flags, 0);
+
+        // Edge case: scrub to same frame while playing still reanchors and clears PENDING_SCRUB.
+        pb.scrub_to_frame(15);
+        assert_ne!(pb.tick_flags & TICK_FLAG_PENDING_SCRUB, 0);
+        clk.advance_ms(50);
+        let d_same = pb.tick(&clk, &mut queue);
+        assert_eq!(d_same.current_frame, 15);
+        assert_eq!(pb.tick_flags, 0);
+
+        // Edge case: scrub while paused sets CACHE_STALE; subsequent play + tick resolves cleanly.
+        pb.pause();
+        pb.scrub_to_time_ms(500);
+        let d_paused = pb.tick(&clk, &mut queue);
+        assert_eq!(
+            d_paused.current_frame,
+            vfr.time_ms_to_frame(500, TimeType::Exact)
+        );
+        assert!(d_paused.present_frame);
+        pb.play(&clk);
+        assert_eq!(pb.tick_flags, 0);
     }
 
     #[test]

@@ -5,7 +5,9 @@
 //!   Dolby Atmos) with graceful fallback to standard WASAPI.
 
 use crate::engine::{Engine, Shared};
-use crate::layout::{SpatialAudioDecision, select_spatial_bed};
+use crate::layout::{
+    MAX_MIX_CHANNELS, SpatialAudioDecision, select_spatial_bed_with_dynamic_count,
+};
 use crate::source::PcmSource;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
@@ -215,7 +217,8 @@ struct ISpatialAudioClientVtbl {
     get_static_object_position: *const c_void,
     get_native_static_object_type_mask:
         unsafe extern "system" fn(*mut ISpatialAudioClient, *mut u32) -> HRESULT,
-    get_max_dynamic_object_count: *const c_void,
+    get_max_dynamic_object_count:
+        unsafe extern "system" fn(*mut ISpatialAudioClient, *mut u32) -> HRESULT,
     get_supported_audio_object_format_enumerator: unsafe extern "system" fn(
         *mut ISpatialAudioClient,
         *mut *mut IAudioFormatEnumerator,
@@ -389,7 +392,7 @@ fn default_render_device() -> Option<*mut IMMDevice> {
 
 /// Queries the default WASAPI render endpoint's `WAVEFORMATEXTENSIBLE::dwChannelMask` so
 /// multichannel pass-through distinguishes e.g. `5.1(back)` (`0x3F`) vs `5.1(side)` (`0x60F`)
-/// vs `7.1` (`0x63F`). Returns `None` if unavailable or non-extensible.
+/// vs `7.1` (`0x63F`). Returns `None` if unavailable, non-extensible, or zero.
 #[must_use]
 pub(crate) fn default_device_channel_mask() -> Option<u32> {
     let _com = ComGuard::init_mta().ok()?;
@@ -426,7 +429,7 @@ pub(crate) fn default_device_channel_mask() -> Option<u32> {
         let fmt = *fmt_ptr;
         let result = if fmt.wFormatTag == WAVE_FORMAT_EXTENSIBLE_TAG && fmt.cbSize >= 22 {
             let ext = *(fmt_ptr.cast::<WAVEFORMATEXTENSIBLE>());
-            Some(ext.dwChannelMask)
+            (ext.dwChannelMask != 0).then_some(ext.dwChannelMask)
         } else {
             None
         };
@@ -539,7 +542,9 @@ fn run_spatial_thread(
         return;
     }
 
-    // Check if Windows spatial audio (Windows Sonic / Dolby Atmos) is enabled on this endpoint.
+    // Check if Windows spatial audio (Windows Sonic / Dolby Atmos) is actually enabled on this
+    // endpoint. `IsSpatialAudioStreamAvailable` can return S_OK even when Spatial Sound is OFF;
+    // `GetMaxDynamicObjectCount` returns 0 when Spatial Sound is OFF in Windows Settings.
     // SAFETY: `client` is a live `ISpatialAudioClient*`.
     let avail_hr = unsafe {
         ((*(*client).lp_vtbl).is_spatial_audio_stream_available)(
@@ -550,6 +555,18 @@ fn run_spatial_thread(
     };
     if avail_hr < 0 {
         // SAFETY: releasing `client` on unavailable spatial stream.
+        unsafe { release_com(client) };
+        let _ = init_tx.send(None);
+        return;
+    }
+
+    let mut max_dynamic = 0u32;
+    // SAFETY: `client` is live; `max_dynamic` is a writable stack local.
+    let dyn_hr = unsafe {
+        ((*(*client).lp_vtbl).get_max_dynamic_object_count)(client, &raw mut max_dynamic)
+    };
+    if dyn_hr < 0 || max_dynamic == 0 {
+        // SAFETY: releasing `client` when Windows Spatial Sound is disabled.
         unsafe { release_com(client) };
         let _ = init_tx.send(None);
         return;
@@ -572,7 +589,7 @@ fn run_spatial_thread(
         bed_layout,
         object_types,
         object_mask,
-    } = select_spatial_bed(src_layout, true, native_mask)
+    } = select_spatial_bed_with_dynamic_count(src_layout, true, native_mask, max_dynamic)
     else {
         // SAFETY: releasing `client` when bed selection falls back.
         unsafe { release_com(client) };
@@ -691,6 +708,12 @@ fn run_spatial_thread(
         return;
     }
 
+    // Keep static `ISpatialAudioObject` COM instances alive across passes so the spatializer
+    // does not tear down and re-ramp objects every 10 ms (which causes loudness loss and L/R
+    // channel imbalance). Only re-activate if `GetBuffer` reports resource invalidation.
+    let mut active_objects: [*mut ISpatialAudioObject; MAX_MIX_CHANNELS] =
+        [null_mut(); MAX_MIX_CHANNELS];
+
     while !stop.load(Ordering::Acquire) {
         // SAFETY: `event` is a live Win32 event handle owned by this thread until exit.
         let wait_res = unsafe { WaitForSingleObject(event, 100) };
@@ -723,40 +746,65 @@ fn run_spatial_thread(
             let now = shared.now_ns();
             engine.render(&shared, buf, now, period_ns);
 
-            for (ch_idx, &obj_type) in object_types.iter().enumerate() {
-                let mut obj: *mut ISpatialAudioObject = null_mut();
-                // SAFETY: `stream` is inside a `BeginUpdatingAudioObjects` pass and `obj_type`
-                // was included in `static_object_type_mask`.
-                let obj_hr = unsafe {
-                    ((*(*stream).lp_vtbl).activate_spatial_audio_object)(
-                        stream,
-                        obj_type,
-                        &raw mut obj,
-                    )
-                };
-                if obj_hr >= 0 && !obj.is_null() {
-                    let mut raw_buf: *mut u8 = null_mut();
-                    let mut byte_len = 0u32;
-                    // SAFETY: `obj` is a live `ISpatialAudioObject*` for this update pass.
-                    let buf_hr = unsafe {
-                        ((*(*obj).lp_vtbl).get_buffer)(obj, &raw mut raw_buf, &raw mut byte_len)
+            for (ch_idx, &obj_type) in object_types.iter().enumerate().take(MAX_MIX_CHANNELS) {
+                let slot = &mut active_objects[ch_idx];
+                if slot.is_null() {
+                    // SAFETY: `stream` is inside a `BeginUpdatingAudioObjects` pass and `obj_type`
+                    // was included in `static_object_type_mask`.
+                    let obj_hr = unsafe {
+                        ((*(*stream).lp_vtbl).activate_spatial_audio_object)(
+                            stream,
+                            obj_type,
+                            &raw mut *slot,
+                        )
                     };
-                    if buf_hr >= 0 && !raw_buf.is_null() {
-                        let dst_frames =
-                            (byte_len as usize / std::mem::size_of::<f32>()).min(frames);
-                        // SAFETY: `raw_buf` is a valid, 4-byte-aligned float32 buffer of
-                        // `byte_len` bytes owned by the spatial audio stream until
-                        // `EndUpdatingAudioObjects`.
-                        #[allow(clippy::cast_ptr_alignment)]
-                        let dst = unsafe {
-                            std::slice::from_raw_parts_mut(raw_buf.cast::<f32>(), dst_frames)
-                        };
-                        for (f, dst_sample) in dst.iter_mut().enumerate() {
-                            *dst_sample = buf[f * bed_ch_usize + ch_idx];
+                    if obj_hr < 0 {
+                        *slot = null_mut();
+                        continue;
+                    }
+                }
+                if slot.is_null() {
+                    continue;
+                }
+
+                let mut raw_buf: *mut u8 = null_mut();
+                let mut byte_len = 0u32;
+                // SAFETY: `*slot` is a live `ISpatialAudioObject*` kept alive across passes.
+                let mut buf_hr = unsafe {
+                    ((*(*(*slot)).lp_vtbl).get_buffer)(*slot, &raw mut raw_buf, &raw mut byte_len)
+                };
+                if buf_hr < 0 {
+                    // Object was invalidated by the audio engine: release and re-activate once.
+                    // SAFETY: releasing invalidated `ISpatialAudioObject*` and re-activating it
+                    // inside the current `BeginUpdatingAudioObjects` pass.
+                    unsafe {
+                        release_com(*slot);
+                        *slot = null_mut();
+                        let react_hr = ((*(*stream).lp_vtbl).activate_spatial_audio_object)(
+                            stream,
+                            obj_type,
+                            &raw mut *slot,
+                        );
+                        if react_hr >= 0 && !slot.is_null() {
+                            buf_hr = ((*(*(*slot)).lp_vtbl).get_buffer)(
+                                *slot,
+                                &raw mut raw_buf,
+                                &raw mut byte_len,
+                            );
                         }
                     }
-                    // SAFETY: releasing the per-pass `ISpatialAudioObject*`.
-                    unsafe { release_com(obj) };
+                }
+                if buf_hr >= 0 && !raw_buf.is_null() {
+                    let dst_frames = (byte_len as usize / std::mem::size_of::<f32>()).min(frames);
+                    // SAFETY: `raw_buf` is a valid, 4-byte-aligned float32 buffer of `byte_len`
+                    // bytes owned by the spatial audio stream until `EndUpdatingAudioObjects`.
+                    #[allow(clippy::cast_ptr_alignment)]
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(raw_buf.cast::<f32>(), dst_frames)
+                    };
+                    for (f, dst_sample) in dst.iter_mut().enumerate() {
+                        *dst_sample = buf[f * bed_ch_usize + ch_idx];
+                    }
                 }
             }
         }
@@ -773,6 +821,10 @@ fn run_spatial_thread(
     // SAFETY: stopping and releasing all COM/Win32 resources on the thread that created them.
     unsafe {
         let _ = ((*(*stream).lp_vtbl).stop)(stream);
+        for obj in &mut active_objects {
+            release_com(*obj);
+            *obj = null_mut();
+        }
         release_com(stream);
         CloseHandle(event);
     }

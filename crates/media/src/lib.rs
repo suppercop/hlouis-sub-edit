@@ -93,6 +93,21 @@ pub enum MediaError {
     FrameOutOfRange { frame: usize, total: usize },
 }
 
+impl MediaError {
+    /// Returns `true` when this error indicates permanent hardware-decode unavailability
+    /// (such as D3D11VA device creation failing on this adapter), rather than a single
+    /// frame seek/decode failure that can fall back to software for that request only.
+    #[must_use]
+    pub fn is_permanent_hardware_error(&self) -> bool {
+        matches!(
+            self,
+            Self::BestSource(msg)
+                if msg.contains("could not create a D3D11VA")
+                    || msg.contains("D3D11VA is disabled for this file")
+        )
+    }
+}
+
 /// Static metadata and frame index extracted after opening a video file.
 #[derive(Debug, Clone)]
 pub struct VideoInfo {

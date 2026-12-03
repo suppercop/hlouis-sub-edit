@@ -252,6 +252,48 @@ impl ChannelLayout {
     }
 }
 
+/// Resolves the WASAPI endpoint [`ChannelLayout`] from the negotiated channel count and optional
+/// `WAVEFORMATEXTENSIBLE::dwChannelMask`.
+///
+/// Always maps 1-channel endpoints to [`ChannelLayout::Mono`] and 2-channel endpoints to
+/// [`ChannelLayout::Stereo`] regardless of driver-specific channel mask quirks, and uses the
+/// WASAPI mask when non-zero for multichannel (`>= 3`) endpoints.
+#[must_use]
+pub const fn negotiate_endpoint_layout(
+    device_channels: u16,
+    device_channel_mask: Option<u32>,
+) -> ChannelLayout {
+    if device_channels <= 1 {
+        return ChannelLayout::Mono;
+    }
+    if device_channels == 2 {
+        return ChannelLayout::Stereo;
+    }
+    match device_channel_mask {
+        Some(mask) if mask != 0 => ChannelLayout::from_wasapi_mask(mask, device_channels),
+        _ => ChannelLayout::from_channel_count(device_channels),
+    }
+}
+
+/// Transparent soft-knee peak limiter for downmix rows whose coefficient L1 sum exceeds `1.0`.
+///
+/// Bit-exact identity for `|x| <= 0.95` so normal program material (-23 LUFS) passes through at
+/// exact ITU-R BS.775 / `FFmpeg` loudness with zero distortion, while smoothly compressing
+/// coherent full-scale peaks into `(0.95, 1.0)` with C1 continuity and zero clipping.
+#[inline]
+#[must_use]
+pub fn soft_limit(x: f32) -> f32 {
+    const KNEE: f32 = 0.95;
+    const HEADROOM: f32 = 1.0 - KNEE;
+    let ax = x.abs();
+    if ax <= KNEE {
+        return x;
+    }
+    let excess = ax - KNEE;
+    let limited = KNEE + HEADROOM * (excess / (HEADROOM + excess));
+    limited.copysign(x)
+}
+
 /// Decision made by spatial audio selection logic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpatialAudioDecision {
@@ -275,6 +317,28 @@ pub const fn spatial_object_mask(types: &[u32]) -> u32 {
         i += 1;
     }
     mask
+}
+
+/// Selects the static spatial bed for `src_layout` given the user's `spatial_enabled` preference,
+/// the endpoint's `native_object_mask` from `ISpatialAudioClient::GetNativeStaticObjectTypeMask`,
+/// and `max_dynamic_objects` from `ISpatialAudioClient::GetMaxDynamicObjectCount`.
+///
+/// Per Microsoft's Windows Spatial Sound specification, `GetMaxDynamicObjectCount` returns `0`
+/// whenever Windows Spatial Sound (Windows Sonic / Dolby Atmos) is OFF or unavailable on the
+/// endpoint, even if `IsSpatialAudioStreamAvailable` returns `S_OK`. Checking
+/// `max_dynamic_objects == 0` guarantees we always fall back to standard WASAPI downmix when
+/// Windows Spatial Sound is disabled.
+#[must_use]
+pub const fn select_spatial_bed_with_dynamic_count(
+    src_layout: ChannelLayout,
+    spatial_enabled: bool,
+    native_object_mask: u32,
+    max_dynamic_objects: u32,
+) -> SpatialAudioDecision {
+    if max_dynamic_objects == 0 {
+        return SpatialAudioDecision::FallbackStandardWasapi;
+    }
+    select_spatial_bed(src_layout, spatial_enabled, native_object_mask)
 }
 
 /// Selects the static spatial bed for `src_layout` given the user's `spatial_enabled` preference
@@ -344,9 +408,10 @@ pub const fn select_spatial_bed(
 /// Guarantees:
 /// - Equal-channel matching layouts set [`Self::is_identity`] so callers can take the zero-cost
 ///   direct copy path with no matrix multiplication.
-/// - Downmix matrices follow ITU-R BS.775 / `FFmpeg` `libswresample` defaults (`center = -3 dB`,
-///   `surround = -3 dB`, `lfe = 0.0`) normalized so every output row has `sum(|c|) <= 1.0`,
-///   preventing clipping on worst-case full-scale coherent signals.
+/// - Downmix matrices follow unattenuated ITU-R BS.775 / `FFmpeg` `libswresample` coefficients
+///   (`FL/FR = 1.0`, `center = -3 dB`, `surround = -3 dB`, `lfe = 0.0`) so loudness matches
+///   Aegisub's `FFmpeg` path, paired with a transparent soft-knee limiter ([`soft_limit`]) on
+///   rows whose L1 sum exceeds `1.0` so worst-case full-scale coherent signals never clip.
 /// - Pass-through mappings place each source speaker onto its exact WASAPI `WAVEFORMATEXTENSIBLE`
 ///   slot (including distinguishing `5.1` back surrounds vs `5.1(side)` side surrounds on 7.1).
 #[derive(Debug, Clone)]
@@ -357,6 +422,8 @@ pub struct ChannelMixer {
     matrix: [[f32; MAX_MIX_CHANNELS]; MAX_MIX_CHANNELS],
     /// `true` when `src_ch == dst_ch` and output channel `i` is `1.0 * input[i]`.
     is_identity: bool,
+    /// `true` when at least one output row has L1 norm `> 1.0`, enabling [`soft_limit`].
+    needs_limiter: bool,
 }
 
 impl ChannelMixer {
@@ -372,6 +439,7 @@ impl ChannelMixer {
                 dst_ch,
                 matrix: [[0.0; MAX_MIX_CHANNELS]; MAX_MIX_CHANNELS],
                 is_identity: src_ch == dst_ch,
+                needs_limiter: false,
             };
         }
 
@@ -383,15 +451,12 @@ impl ChannelMixer {
             _ => build_to_multichannel(src_layout, dst_layout, &mut matrix),
         }
 
-        // Normalize any row whose L1 norm exceeds 1.0 so worst-case full-scale coherent input
-        // can never clip.
-        for row in matrix.iter_mut().take(dst_ch) {
+        let mut needs_limiter = false;
+        for row in matrix.iter().take(dst_ch) {
             let sum: f32 = row.iter().take(src_ch).map(|c| c.abs()).sum();
             if sum > 1.0 + 1e-6 {
-                let inv = 1.0 / sum;
-                for c in row.iter_mut().take(src_ch) {
-                    *c *= inv;
-                }
+                needs_limiter = true;
+                break;
             }
         }
 
@@ -402,6 +467,7 @@ impl ChannelMixer {
             dst_ch,
             matrix,
             is_identity,
+            needs_limiter,
         }
     }
 
@@ -409,6 +475,12 @@ impl ChannelMixer {
     #[must_use]
     pub const fn is_identity(&self) -> bool {
         self.is_identity
+    }
+
+    /// `true` when at least one output row has L1 norm `> 1.0` and [`soft_limit`] is applied.
+    #[must_use]
+    pub const fn needs_limiter(&self) -> bool {
+        self.needs_limiter
     }
 
     /// Number of input channels.
@@ -437,7 +509,7 @@ impl ChannelMixer {
         }
     }
 
-    /// Sum of absolute coefficients for output channel `dst` (guaranteed `<= 1.0` for all valid rows).
+    /// Sum of absolute coefficients for output channel `dst`.
     #[must_use]
     pub fn row_abs_sum(&self, dst: usize) -> f32 {
         if dst < self.dst_ch && dst < MAX_MIX_CHANNELS && self.src_ch <= MAX_MIX_CHANNELS {
@@ -484,6 +556,7 @@ impl ChannelMixer {
                 self.mix_to_stereo(src, dst, gain, step);
                 return;
             }
+            let limit = self.needs_limiter;
             for (s, d) in src.chunks_exact(src_ch).zip(dst.chunks_exact_mut(dst_ch)) {
                 let g = *gain;
                 for (di, out_sample) in d.iter_mut().enumerate() {
@@ -492,7 +565,8 @@ impl ChannelMixer {
                     for (si, &in_sample) in s.iter().enumerate() {
                         acc += in_sample * row[si];
                     }
-                    *out_sample = acc * g;
+                    let shaped = if limit { soft_limit(acc) } else { acc };
+                    *out_sample = shaped * g;
                 }
                 *gain += step;
             }
@@ -528,10 +602,52 @@ impl ChannelMixer {
         let src_ch = self.src_ch;
         let row_l = &self.matrix[0];
         let row_r = &self.matrix[1];
+        let limit = self.needs_limiter;
 
         if step == 0.0 {
             let g = *gain;
+            if limit {
+                for (s, d) in src.chunks_exact(src_ch).zip(dst.as_chunks_mut::<2>().0) {
+                    let mut l = 0.0f32;
+                    let mut r = 0.0f32;
+                    for (si, &sample) in s.iter().enumerate() {
+                        l += sample * row_l[si];
+                        r += sample * row_r[si];
+                    }
+                    d[0] = soft_limit(l) * g;
+                    d[1] = soft_limit(r) * g;
+                }
+            } else {
+                for (s, d) in src.chunks_exact(src_ch).zip(dst.as_chunks_mut::<2>().0) {
+                    let mut l = 0.0f32;
+                    let mut r = 0.0f32;
+                    for (si, &sample) in s.iter().enumerate() {
+                        l += sample * row_l[si];
+                        r += sample * row_r[si];
+                    }
+                    d[0] = l * g;
+                    d[1] = r * g;
+                }
+            }
+            return;
+        }
+
+        if limit {
             for (s, d) in src.chunks_exact(src_ch).zip(dst.as_chunks_mut::<2>().0) {
+                let g = *gain;
+                let mut l = 0.0f32;
+                let mut r = 0.0f32;
+                for (si, &sample) in s.iter().enumerate() {
+                    l += sample * row_l[si];
+                    r += sample * row_r[si];
+                }
+                d[0] = soft_limit(l) * g;
+                d[1] = soft_limit(r) * g;
+                *gain += step;
+            }
+        } else {
+            for (s, d) in src.chunks_exact(src_ch).zip(dst.as_chunks_mut::<2>().0) {
+                let g = *gain;
                 let mut l = 0.0f32;
                 let mut r = 0.0f32;
                 for (si, &sample) in s.iter().enumerate() {
@@ -540,21 +656,8 @@ impl ChannelMixer {
                 }
                 d[0] = l * g;
                 d[1] = r * g;
+                *gain += step;
             }
-            return;
-        }
-
-        for (s, d) in src.chunks_exact(src_ch).zip(dst.as_chunks_mut::<2>().0) {
-            let g = *gain;
-            let mut l = 0.0f32;
-            let mut r = 0.0f32;
-            for (si, &sample) in s.iter().enumerate() {
-                l += sample * row_l[si];
-                r += sample * row_r[si];
-            }
-            d[0] = l * g;
-            d[1] = r * g;
-            *gain += step;
         }
     }
 }
@@ -574,7 +677,8 @@ fn check_identity(matrix: &[[f32; MAX_MIX_CHANNELS]; MAX_MIX_CHANNELS], ch: usiz
 /// Standard ITU-R BS.775 / `FFmpeg` `libswresample` downmix coefficients into stereo `[L, R]`.
 ///
 /// LFE uses `FFmpeg`'s default `lfe_mix_level = 0.0` (omitted); `FC` and surrounds use `-3 dB`
-/// (`FRAC_1_SQRT_2`). Row normalization (`sum(|c|) <= 1.0`) is applied by the caller.
+/// (`FRAC_1_SQRT_2`). Unattenuated ITU gains preserve loudness parity with Aegisub's `FFmpeg`
+/// downmix while [`soft_limit`] prevents clipping on full-scale coherent peaks.
 fn build_to_stereo(src: ChannelLayout, m: &mut [[f32; MAX_MIX_CHANNELS]; MAX_MIX_CHANNELS]) {
     let c = FRAC_1_SQRT_2;
     match src {
@@ -891,40 +995,41 @@ mod tests {
     }
 
     #[test]
-    fn downmix_to_stereo_never_clips_and_balances_center_and_surrounds() {
+    fn downmix_to_stereo_matches_itu_bs775_and_never_clips() {
         let c = FRAC_1_SQRT_2;
 
-        // 5.1(side) -> Stereo: dialogue (FC) is equal on L and R at -3 dB relative to FL/FR.
+        // 5.1(back) and 5.1(side) -> Stereo: exact ITU-R BS.775 unattenuated coefficients
+        // (FL/FR = 1.0, FC = -3 dB, SL/SR = -3 dB, LFE = 0.0) so loudness matches Aegisub.
         for layout in [
             ChannelLayout::Layout5Point1,
             ChannelLayout::Layout5Point1Side,
         ] {
             let mixer = ChannelMixer::new(layout, ChannelLayout::Stereo);
-            let norm = 1.0 + 2.0 * c;
-            assert!((mixer.coeff(0, 0) - 1.0 / norm).abs() < 1e-6);
-            assert!((mixer.coeff(1, 1) - 1.0 / norm).abs() < 1e-6);
-            // Center equal on L and R!
-            assert!((mixer.coeff(0, 2) - c / norm).abs() < 1e-6);
-            assert!((mixer.coeff(1, 2) - c / norm).abs() < 1e-6);
+            assert!(mixer.needs_limiter());
+            assert!((mixer.coeff(0, 0) - 1.0).abs() < 1e-6);
+            assert!((mixer.coeff(1, 1) - 1.0).abs() < 1e-6);
+            // Center equal on L and R at -3 dB.
+            assert!((mixer.coeff(0, 2) - c).abs() < 1e-6);
+            assert!((mixer.coeff(1, 2) - c).abs() < 1e-6);
             assert!((mixer.coeff(0, 2) - mixer.coeff(1, 2)).abs() < 1e-7);
             // LFE omitted (0.0).
             assert_eq!(mixer.coeff(0, 3), 0.0);
             assert_eq!(mixer.coeff(1, 3), 0.0);
-            // Surrounds balanced L vs R.
-            assert!((mixer.coeff(0, 4) - c / norm).abs() < 1e-6);
-            assert!((mixer.coeff(1, 5) - c / norm).abs() < 1e-6);
+            // Surrounds balanced L vs R at -3 dB.
+            assert!((mixer.coeff(0, 4) - c).abs() < 1e-6);
+            assert!((mixer.coeff(1, 5) - c).abs() < 1e-6);
             assert_eq!(mixer.coeff(0, 5), 0.0);
             assert_eq!(mixer.coeff(1, 4), 0.0);
 
-            // Centre-only dialogue signal plays identically on L & R (not left-only!).
-            let fc_only = [0.0f32, 0.0, 1.0, 0.0, 0.0, 0.0];
+            // Centre-only dialogue signal plays identically on L & R at -3 dB (0.7071).
+            let fc_only = [0.0f32, 0.0, 0.5, 0.0, 0.0, 0.0];
             let mut out = [0.0f32; 2];
             let mut g = 1.0;
             mixer.mix_frames(&fc_only, &mut out, &mut g, 0.0);
             assert!((out[0] - out[1]).abs() < 1e-7);
             assert!(
-                out[0] > 0.25,
-                "dialogue should be clearly audible, got {}",
+                (out[0] - 0.5 * c).abs() < 1e-6,
+                "dialogue must be at exact -3 dB ITU level, got {}",
                 out[0]
             );
         }
@@ -933,25 +1038,262 @@ mod tests {
         for layout in ALL_LAYOUTS {
             for target in [ChannelLayout::Stereo, ChannelLayout::Mono] {
                 let mixer = ChannelMixer::new(layout, target);
-                for d in 0..usize::from(target.channels()) {
-                    assert!(
-                        mixer.row_abs_sum(d) <= 1.0 + 1e-5,
-                        "{layout:?} -> {target:?} row {d} sum {} > 1.0",
-                        mixer.row_abs_sum(d)
-                    );
-                }
                 let src = vec![1.0f32; usize::from(layout.channels())];
                 let mut dst = vec![0.0f32; usize::from(target.channels())];
                 let mut g = 1.0;
                 mixer.mix_frames(&src, &mut dst, &mut g, 0.0);
                 for &s in &dst {
                     assert!(
-                        s.abs() <= 1.0 + 1e-5,
+                        s.abs() <= 1.0 + 1e-6,
                         "{layout:?} -> {target:?} clipped: {s}"
                     );
                 }
             }
         }
+    }
+
+    #[test]
+    fn per_layout_single_channel_isolation_and_no_silent_output_guard() {
+        let c = FRAC_1_SQRT_2;
+        let expected_tables: &[(ChannelLayout, &[(f32, f32)])] = &[
+            (ChannelLayout::Mono, &[(1.0, 1.0)]),
+            (ChannelLayout::Stereo, &[(1.0, 0.0), (0.0, 1.0)]),
+            (
+                ChannelLayout::Layout2Point1,
+                &[(1.0, 0.0), (0.0, 1.0), (0.0, 0.0)],
+            ),
+            (
+                ChannelLayout::Layout3Point0,
+                &[(1.0, 0.0), (0.0, 1.0), (c, c)],
+            ),
+            (
+                ChannelLayout::Quad,
+                &[(1.0, 0.0), (0.0, 1.0), (c, 0.0), (0.0, c)],
+            ),
+            (
+                ChannelLayout::Layout5Point0,
+                &[(1.0, 0.0), (0.0, 1.0), (c, c), (c, 0.0), (0.0, c)],
+            ),
+            (
+                ChannelLayout::Layout5Point1,
+                &[
+                    (1.0, 0.0),
+                    (0.0, 1.0),
+                    (c, c),
+                    (0.0, 0.0),
+                    (c, 0.0),
+                    (0.0, c),
+                ],
+            ),
+            (
+                ChannelLayout::Layout5Point1Side,
+                &[
+                    (1.0, 0.0),
+                    (0.0, 1.0),
+                    (c, c),
+                    (0.0, 0.0),
+                    (c, 0.0),
+                    (0.0, c),
+                ],
+            ),
+            (
+                ChannelLayout::Layout6Point1,
+                &[
+                    (1.0, 0.0),
+                    (0.0, 1.0),
+                    (c, c),
+                    (0.0, 0.0),
+                    (0.5, 0.5),
+                    (c, 0.0),
+                    (0.0, c),
+                ],
+            ),
+            (
+                ChannelLayout::Layout7Point1,
+                &[
+                    (1.0, 0.0),
+                    (0.0, 1.0),
+                    (c, c),
+                    (0.0, 0.0),
+                    (c, 0.0),
+                    (0.0, c),
+                    (c, 0.0),
+                    (0.0, c),
+                ],
+            ),
+        ];
+
+        for &(layout, expected) in expected_tables {
+            let mixer = ChannelMixer::new(layout, ChannelLayout::Stereo);
+            let ch = usize::from(layout.channels());
+            assert_eq!(ch, expected.len());
+            for (si, &(exp_l, exp_r)) in expected.iter().enumerate() {
+                let mut src = vec![0.0f32; ch];
+                // Use 0.5 amplitude (well inside soft_limit linear region <= 0.95).
+                src[si] = 0.5;
+                let mut out = [0.0f32; 2];
+                let mut g = 1.0;
+                mixer.mix_frames(&src, &mut out, &mut g, 0.0);
+                assert!(
+                    (out[0] - 0.5 * exp_l).abs() < 1e-6 && (out[1] - 0.5 * exp_r).abs() < 1e-6,
+                    "{layout:?} ch {si}: got {out:?}, expected ({}, {})",
+                    0.5 * exp_l,
+                    0.5 * exp_r
+                );
+            }
+
+            // No-output-channel-silent guard: feeding active signal on all channels must produce
+            // non-zero, balanced output on BOTH Left and Right.
+            let active = vec![0.25f32; ch];
+            let mut out = [0.0f32; 2];
+            let mut g = 1.0;
+            mixer.mix_frames(&active, &mut out, &mut g, 0.0);
+            assert!(out[0].abs() > 0.1, "{layout:?}: left channel silent!");
+            assert!(out[1].abs() > 0.1, "{layout:?}: right channel silent!");
+            assert!(
+                (out[0] - out[1]).abs() < 1e-6,
+                "{layout:?}: L/R imbalance on equal input: {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn surround_51_sine_per_channel_rms_and_balance() {
+        const SR: usize = 48_000;
+        const FRAMES: usize = SR / 10; // 100 ms
+        // Distinct mutually orthogonal frequencies per channel so power sums cleanly:
+        // FL=220, FR=330, FC=440, LFE=60, SL=550, SR=660 Hz at amplitude 0.25.
+        let freqs = [220.0f64, 330.0, 440.0, 60.0, 550.0, 660.0];
+        let amp = 0.25f64;
+        let mut src = vec![0.0f32; FRAMES * 6];
+        for f in 0..FRAMES {
+            let t = f as f64 / SR as f64;
+            for (ch, &freq) in freqs.iter().enumerate() {
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    src[f * 6 + ch] = (amp * (2.0 * std::f64::consts::PI * freq * t).sin()) as f32;
+                }
+            }
+        }
+
+        for layout in [
+            ChannelLayout::Layout5Point1Side,
+            ChannelLayout::Layout5Point1,
+        ] {
+            let mixer = ChannelMixer::new(layout, ChannelLayout::Stereo);
+            let mut dst = vec![0.0f32; FRAMES * 2];
+            let mut g = 1.0;
+            mixer.mix_frames(&src, &mut dst, &mut g, 0.0);
+
+            let (mut left_sq, mut right_sq) = (0.0f64, 0.0f64);
+            let (mut nz_left, mut nz_right) = (0usize, 0usize);
+            for &[l, r] in dst.as_chunks::<2>().0 {
+                if l != 0.0 {
+                    nz_left += 1;
+                }
+                if r != 0.0 {
+                    nz_right += 1;
+                }
+                left_sq += f64::from(l) * f64::from(l);
+                right_sq += f64::from(r) * f64::from(r);
+            }
+            assert!(
+                nz_left > FRAMES * 9 / 10,
+                "left channel mostly silent: {nz_left}"
+            );
+            assert!(
+                nz_right > FRAMES * 9 / 10,
+                "right channel mostly silent: {nz_right}"
+            );
+
+            let rms_left = (left_sq / FRAMES as f64).sqrt();
+            let rms_right = (right_sq / FRAMES as f64).sqrt();
+            // Expected ITU-R BS.775 RMS for uncorrelated equal-amp sines on FL/FR (1.0),
+            // FC (1/sqrt(2)), SL/SR (1/sqrt(2)):
+            // power_L = (amp^2 / 2) * (1^2 + 0.5 + 0.5) = amp^2 -> rms_L = amp = 0.25!
+            let expected_rms = amp;
+            let left_err_db = 20.0 * (rms_left / expected_rms).log10();
+            let right_err_db = 20.0 * (rms_right / expected_rms).log10();
+            let lr_imbalance_db = 20.0 * (rms_left / rms_right).log10().abs();
+            assert!(
+                left_err_db.abs() < 0.1,
+                "{layout:?} L RMS {rms_left:.4} ({left_err_db:+.2} dB vs ITU {expected_rms})"
+            );
+            assert!(
+                right_err_db.abs() < 0.1,
+                "{layout:?} R RMS {rms_right:.4} ({right_err_db:+.2} dB vs ITU {expected_rms})"
+            );
+            assert!(
+                lr_imbalance_db < 0.05,
+                "{layout:?} L-R imbalance {lr_imbalance_db:.3} dB"
+            );
+        }
+    }
+
+    #[test]
+    fn endpoint_negotiation_and_spatial_off_fallback() {
+        // Stereo endpoints ALWAYS negotiate Stereo regardless of mask quirks.
+        assert_eq!(negotiate_endpoint_layout(2, None), ChannelLayout::Stereo);
+        assert_eq!(negotiate_endpoint_layout(2, Some(0)), ChannelLayout::Stereo);
+        assert_eq!(
+            negotiate_endpoint_layout(2, Some(ChannelLayout::Stereo.wasapi_channel_mask())),
+            ChannelLayout::Stereo
+        );
+        assert_eq!(
+            negotiate_endpoint_layout(
+                2,
+                Some(ChannelLayout::Layout5Point1Side.wasapi_channel_mask())
+            ),
+            ChannelLayout::Stereo
+        );
+        // Mono endpoint.
+        assert_eq!(negotiate_endpoint_layout(1, None), ChannelLayout::Mono);
+        // Multichannel endpoints preserve WASAPI channel mask.
+        assert_eq!(
+            negotiate_endpoint_layout(6, Some(ChannelLayout::Layout5Point1.wasapi_channel_mask())),
+            ChannelLayout::Layout5Point1
+        );
+        assert_eq!(
+            negotiate_endpoint_layout(
+                6,
+                Some(ChannelLayout::Layout5Point1Side.wasapi_channel_mask())
+            ),
+            ChannelLayout::Layout5Point1Side
+        );
+        assert_eq!(
+            negotiate_endpoint_layout(6, Some(0)),
+            ChannelLayout::Layout5Point1Side
+        );
+        assert_eq!(
+            negotiate_endpoint_layout(8, Some(ChannelLayout::Layout7Point1.wasapi_channel_mask())),
+            ChannelLayout::Layout7Point1
+        );
+
+        // Windows Spatial Sound OFF: GetMaxDynamicObjectCount returns 0 even when
+        // GetNativeStaticObjectTypeMask advertises a 7.1 bed -> MUST fall back to WASAPI!
+        let full_71_mask = spatial_object_mask(SPATIAL_BED_7POINT1);
+        assert_eq!(
+            select_spatial_bed_with_dynamic_count(
+                ChannelLayout::Layout5Point1Side,
+                true,
+                full_71_mask,
+                0
+            ),
+            SpatialAudioDecision::FallbackStandardWasapi
+        );
+        // Windows Spatial Sound ON (e.g. Windows Sonic = 128, Dolby Atmos = 20) -> UseSpatial.
+        assert!(matches!(
+            select_spatial_bed_with_dynamic_count(
+                ChannelLayout::Layout5Point1Side,
+                true,
+                full_71_mask,
+                20
+            ),
+            SpatialAudioDecision::UseSpatial {
+                bed_layout: ChannelLayout::Layout5Point1Side,
+                ..
+            }
+        ));
     }
 
     #[test]

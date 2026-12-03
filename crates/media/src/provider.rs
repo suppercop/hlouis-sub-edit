@@ -431,6 +431,18 @@ pub struct HybridVideo {
     runtime_fallback_error: Option<MediaError>,
 }
 
+/// The scene tap for a new open: the caller's, else the activity's, else a fresh one; reset for
+/// the new video.
+fn scene_tap_for_open(opts: &HybridOptions) -> Arc<SceneTap> {
+    let scene_tap = opts
+        .scene_tap
+        .clone()
+        .or_else(|| opts.activity.as_ref().map(|a| Arc::clone(a.scene_tap())))
+        .unwrap_or_else(|| Arc::new(SceneTap::new()));
+    scene_tap.reset_for_new_video();
+    scene_tap
+}
+
 enum AudioState {
     Pending,
     Ready,
@@ -447,7 +459,7 @@ impl HybridVideo {
         cancel: &AtomicBool,
         on_progress: impl FnMut(i64, i64),
     ) -> Result<Self, MediaError> {
-        let (bs_opts, audio_opts) = index_options(path, opts)?;
+        let (bs_opts, audio_opts, existing_entries) = index_options(path, opts)?;
         let progress = Arc::new(Shared {
             audio: PhaseProgress::new(),
             video: PhaseProgress::new(),
@@ -456,18 +468,14 @@ impl HybridVideo {
             .cancel
             .clone()
             .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
-        let scene_tap = opts
-            .scene_tap
-            .clone()
-            .or_else(|| opts.activity.as_ref().map(|a| Arc::clone(a.scene_tap())))
-            .unwrap_or_else(|| Arc::new(SceneTap::new()));
-        scene_tap.reset_for_new_video();
+        let scene_tap = scene_tap_for_open(opts);
 
         let cached_audio = match Self::try_open_cached_video(
             path,
             opts,
             &bs_opts,
             &audio_opts,
+            &existing_entries,
             &progress,
             &bg_cancel,
             &scene_tap,
@@ -475,6 +483,12 @@ impl HybridVideo {
             CachedOpen::Hit(hybrid) => return Ok(*hybrid),
             CachedOpen::Miss(audio) => audio,
         };
+
+        if let Some(store) = &opts.store {
+            store
+                .ensure_dir_and_sweep()
+                .map_err(|e| MediaError::BestSource(format!("index cache: {e}")))?;
+        }
 
         let partial = PartialIndex::new()?;
         let quick_threads = bs_opts.threads.min(4);
@@ -548,11 +562,13 @@ impl HybridVideo {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_open_cached_video(
         path: &Path,
         opts: &HybridOptions,
         bs_opts: &BestSourceOptions,
         audio_opts: &BestSourceOptions,
+        existing_entries: &[PathBuf],
         progress: &Arc<Shared>,
         bg_cancel: &Arc<AtomicBool>,
         scene_tap: &Arc<SceneTap>,
@@ -560,17 +576,31 @@ impl HybridVideo {
         let Some(store) = &opts.store else {
             return Ok(CachedOpen::Miss(None));
         };
-        if !store.has_index(path) {
+        if existing_entries.is_empty() {
             return Ok(CachedOpen::Miss(None));
         }
-        if let Ok(bs) = BestSourceProvider::open_cached_only(path, bs_opts) {
-            let _ = store.touch(path);
+        // When both video and audio cached indices may exist, open them in parallel so
+        // cached audio loading does not stall the video first-frame path.
+        let (video_res, preopened_audio) = if opts.index_audio {
+            std::thread::scope(|scope| {
+                let audio_job =
+                    scope.spawn(|| BestSourceAudio::open_cached_only(path, audio_opts).ok());
+                let video_res = BestSourceProvider::open_cached_only(path, bs_opts);
+                let audio_res = audio_job.join().ok().flatten();
+                (video_res, audio_res)
+            })
+        } else {
+            (BestSourceProvider::open_cached_only(path, bs_opts), None)
+        };
+        if let Ok(bs) = video_res {
+            let _ = IndexStore::touch_paths(existing_entries);
             scene_tap.mark_verifier_unavailable();
             let hybrid = Self::finish_with_cached_video(
                 path,
                 opts,
                 bs,
                 audio_opts,
+                preopened_audio,
                 Arc::clone(progress),
                 Arc::clone(bg_cancel),
                 Arc::clone(scene_tap),
@@ -581,7 +611,9 @@ impl HybridVideo {
             if opts.instant_open && verify::available() {
                 // An isolated verifier can replace a bad video index under its writer
                 // lock. Deleting the cache here could remove a concurrent publication.
-                BestSourceAudio::open_cached_only(path, audio_opts).ok()
+                preopened_audio.or_else(|| BestSourceAudio::open_cached_only(path, audio_opts).ok())
+            } else if preopened_audio.is_some() {
+                preopened_audio
             } else {
                 salvage_cached_audio(store, path, opts.index_audio, audio_opts)
             }
@@ -591,11 +623,13 @@ impl HybridVideo {
         Ok(CachedOpen::Miss(cached_audio))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_with_cached_video(
         path: &Path,
         opts: &HybridOptions,
         bs: BestSourceProvider,
         audio_opts: &BestSourceOptions,
+        preopened_audio: Option<BestSourceAudio>,
         progress: Arc<Shared>,
         bg_cancel: Arc<AtomicBool>,
         scene_tap: Arc<SceneTap>,
@@ -606,12 +640,11 @@ impl HybridVideo {
         let mut audio_status = AudioState::NoAudio;
 
         if opts.index_audio {
-            match BestSourceAudio::open_cached_only(path, audio_opts) {
-                Ok(aud) => {
-                    audio = Some(aud);
-                    audio_status = AudioState::Ready;
-                }
-                Err(_) => match track_types(path) {
+            if let Some(aud) = preopened_audio {
+                audio = Some(aud);
+                audio_status = AudioState::Ready;
+            } else {
+                match track_types(path) {
                     Ok(types) if !types.contains(&bestsource_sys::AVMEDIA_TYPE_AUDIO) => {
                         audio_status = AudioState::NoAudio;
                     }
@@ -641,7 +674,7 @@ impl HybridVideo {
                     Err(e) => {
                         audio_status = AudioState::Failed(e.to_string());
                     }
-                },
+                }
             }
         }
 
@@ -1309,12 +1342,15 @@ impl VideoProvider for HybridVideo {
 fn index_options(
     path: &Path,
     opts: &HybridOptions,
-) -> Result<(BestSourceOptions, BestSourceOptions), MediaError> {
+) -> Result<(BestSourceOptions, BestSourceOptions, Vec<PathBuf>), MediaError> {
     let mut bs_opts = opts.bestsource.clone();
+    let mut existing_entries = Vec::new();
     if let Some(store) = &opts.store {
-        bs_opts.cache = store
-            .cache_for(path)
+        let (cache, entries) = store
+            .cache_and_entries_for_open(path)
             .map_err(|e| MediaError::BestSource(format!("index cache: {e}")))?;
+        bs_opts.cache = cache;
+        existing_entries = entries;
     }
     if bs_opts.threads <= 0 {
         bs_opts.threads = background_decode_threads();
@@ -1325,5 +1361,5 @@ fn index_options(
         cache: bs_opts.cache.clone(),
     };
 
-    Ok((bs_opts, audio_opts))
+    Ok((bs_opts, audio_opts, existing_entries))
 }
