@@ -16,7 +16,7 @@ pub mod reconcile;
 pub mod scene_detection;
 pub mod second_sub_bridge;
 mod spell_sync;
-pub mod style_manager_bridge;
+mod style_manager_bridge;
 pub mod transport;
 mod ui_state_sync;
 pub mod visual_tools_bridge;
@@ -163,7 +163,7 @@ pub struct EditorApp {
     pub mkv_source_path: Option<PathBuf>,
     pub autosave_cfg: AutosaveConfig,
     autosave_worker: Option<AutosaveWorker>,
-    autosave_worker_cfg: Option<(PathBuf, usize)>,
+    autosave_worker_cfg: Option<(PathBuf, usize, u32)>,
     autosave_in_flight: usize,
     autosave_enqueued_commit: Option<u64>,
     pub(crate) autosave_queue: VecDeque<(bool, u64)>,
@@ -432,21 +432,29 @@ impl EditorApp {
         self.finish_subtitle_open_hooks(&pending.path);
     }
 
-    /// Opens an `.ass`, `.ssa`, `.srt`, `.wav`, or `.mkv` file from disk (never silent on errors).
+    /// Opens an `.ass`, `.ssa`, `.srt`, `.sub`, `.txt`, `.ttxt`, `.vtt`, `.wav`, or Matroska
+    /// (`.mkv`, `.mks`, `.mka`) file from disk (never silent on errors).
     pub fn open_file(&mut self, path: &Path) -> Result<(), AppError> {
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-
-        if ext == "mkv" {
-            let _ = self.open_mkv_subtitles(path)?;
-            return Ok(());
-        }
-        if ext == "wav" {
-            self.open_wav_audio(path)?;
-            return Ok(());
+        if let Some(ext) = path.extension().and_then(|e| e.to_str())
+            && !ext.eq_ignore_ascii_case("ass")
+        {
+            if ext.eq_ignore_ascii_case("wav") {
+                self.open_wav_audio(path)?;
+                return Ok(());
+            }
+            if ext.eq_ignore_ascii_case("ssa")
+                || ext.eq_ignore_ascii_case("srt")
+                || ext.eq_ignore_ascii_case("sub")
+                || ext.eq_ignore_ascii_case("txt")
+                || ext.eq_ignore_ascii_case("ttxt")
+                || ext.eq_ignore_ascii_case("vtt")
+                || ext.eq_ignore_ascii_case("mkv")
+                || ext.eq_ignore_ascii_case("mks")
+                || ext.eq_ignore_ascii_case("mka")
+            {
+                self.close_confirmed = false;
+                return file_menu::open_subtitle_any_format(self, path, None);
+            }
         }
         self.close_confirmed = false;
         if dialogs_extra_bridge::open_subtitle_with_charset_check(self, path)?
@@ -619,9 +627,11 @@ impl EditorApp {
     }
 
     pub(crate) fn ensure_autosave_worker(&mut self) -> Result<&AutosaveWorker, AppError> {
+        self.autosave_cfg.max_age_days = self.shell.settings.autosave.max_age_days;
         let desired = (
             self.autosave_cfg.autosave_dir.clone(),
             self.autosave_cfg.max_keep,
+            self.autosave_cfg.max_age_days,
         );
         if self.autosave_worker.is_none() || self.autosave_worker_cfg.as_ref() != Some(&desired) {
             self.autosave_worker = Some(
@@ -1041,6 +1051,7 @@ impl EditorApp {
         self.shell
             .doc
             .set_undo_budget(undo_bytes, ass_core::DEFAULT_MIN_HISTORY_STEPS);
+        self.autosave_cfg.max_age_days = self.shell.settings.autosave.max_age_days;
         let aud = &self.shell.settings.audio;
         self.shell.audio.spectrum_mode = aud.spectrum;
         self.shell.audio.spectrum_freq_scale =

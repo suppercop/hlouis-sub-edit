@@ -873,6 +873,10 @@ fn parse_autosave(sc: &mut Scanner<'_>, dst: &mut AutosavePrefs) -> Option<()> {
                 mark_seen(&mut seen, 4)?;
                 dst.keep_count = usize::try_from(s.u64_val()?).ok()?;
             }
+            "max_age_days" => {
+                mark_seen(&mut seen, 5)?;
+                dst.max_age_days = u32::try_from(s.u64_val()?).ok()?;
+            }
             _ => return None,
         }
         Some(())
@@ -1135,7 +1139,7 @@ fn empty_strings_default() -> AppSettings {
         general: GeneralPrefs {
             language: String::new(),
             check_for_updates: true,
-            max_recent_files: 16,
+            max_recent_files: 10,
             undo_levels: 200,
             undo_memory_mb: 256,
             save_on_close: true,
@@ -1610,6 +1614,12 @@ fn try_parse_canonical(json: &str) -> Option<AppSettings> {
         return None;
     }
     out.autosave.keep_count = usize::try_from(s.u64_val()?).ok()?;
+    let pos_before_age = s.pos;
+    if s.comma_key_colon(br#""max_age_days""#) {
+        out.autosave.max_age_days = u32::try_from(s.u64_val()?).ok()?;
+    } else {
+        s.pos = pos_before_age;
+    }
     if !s.eat(b'}') {
         return None;
     }

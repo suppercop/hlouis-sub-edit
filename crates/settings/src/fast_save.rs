@@ -79,7 +79,7 @@ fn is_default_wave2_tail(s: &AppSettings) -> bool {
 #[inline]
 fn is_exact_default(s: &AppSettings) -> bool {
     let int_diff = u64::from(s.schema_version.wrapping_sub(CURRENT_SCHEMA_VERSION))
-        | u64::from(s.general.max_recent_files.wrapping_sub(16))
+        | u64::from(s.general.max_recent_files.wrapping_sub(10))
         | u64::from(s.general.undo_levels.wrapping_sub(200))
         | u64::from(s.general.undo_memory_mb.wrapping_sub(256))
         | u64::from(s.appearance.eye_comfort_strength.wrapping_sub(60))
@@ -117,8 +117,9 @@ fn is_exact_default(s: &AppSettings) -> bool {
         | s.timing.key_start_after.wrapping_sub(5).cast_unsigned()
         | s.timing.key_end_before.wrapping_sub(15).cast_unsigned()
         | s.timing.key_end_after.wrapping_sub(10).cast_unsigned()
-        | s.autosave.interval_seconds.wrapping_sub(60)
+        | s.autosave.interval_seconds.wrapping_sub(30)
         | (s.autosave.keep_count.wrapping_sub(10)) as u64
+        | u64::from(s.autosave.max_age_days.wrapping_sub(14))
         | u64::from(s.advanced.worker_threads)
         | (s.advanced.log_max_entries.wrapping_sub(10_000)) as u64;
     int_diff == 0
@@ -520,6 +521,10 @@ fn save_json_non_default(s: &AppSettings) -> Result<String, SettingsError> {
     push_bool(&mut out, s.autosave.backup_enabled);
     out.push_str(",\n    \"keep_count\": ");
     push_u64(&mut out, s.autosave.keep_count as u64);
+    if s.autosave.max_age_days != 14 {
+        out.push_str(",\n    \"max_age_days\": ");
+        push_u64(&mut out, u64::from(s.autosave.max_age_days));
+    }
     out.push_str("\n  },\n  \"paths\": {\n    \"autosave_dir\": ");
     push_str_json(&mut out, &s.paths.autosave_dir);
     out.push_str(",\n    \"autobackup_dir\": ");

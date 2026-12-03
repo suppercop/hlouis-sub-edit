@@ -1006,7 +1006,16 @@ impl EditorApp {
             "subtitle/save/as" => {
                 let name = self.shell.script_name.clone();
                 if let Some(dest) = self.file_dialogs.as_mut().and_then(|d| d.pick_save(&name)) {
-                    self.save_as(&dest)?;
+                    let is_non_ass = dest
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .and_then(subtitle_formats::SubtitleFormat::from_extension)
+                        .is_some_and(|fmt| fmt != subtitle_formats::SubtitleFormat::Ass);
+                    if is_non_ass {
+                        crate::file_menu::save_subtitle_any_format(self, &dest, "UTF-8")?;
+                    } else {
+                        self.save_as(&dest)?;
+                    }
                 }
             }
             "subtitle/open/video" => {

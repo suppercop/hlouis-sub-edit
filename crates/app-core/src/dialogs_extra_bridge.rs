@@ -276,22 +276,40 @@ pub fn process_pending_extra_actions(app: &mut EditorApp) {
     }
 
     if let Some((path, decoded_text)) = app.shell.pending_encoding_open.take() {
-        let result = match app.pending_encoding_stamp.take() {
-            Some((stamped_path, stamp)) if stamped_path == path => {
-                load_with_stamp(app, &path, &decoded_text, stamp)
+        let is_non_ass = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                !ext.eq_ignore_ascii_case("ass")
+                    && (subtitle_formats::SubtitleFormat::from_extension(ext).is_some()
+                        || subtitle_formats::SubtitleFormat::is_matroska_extension(ext))
+            });
+        if is_non_ass {
+            let _ = app.pending_encoding_stamp.take();
+            let enc = (!app.shell.choose_encoding.selected_encoding.is_empty())
+                .then(|| app.shell.choose_encoding.selected_encoding.clone());
+            if let Err(err) = crate::file_menu::open_subtitle_any_format(app, &path, enc.as_deref())
+            {
+                app.shell.status_message = format!("Open failed: {err}");
             }
-            _ => load_decoded_subtitle(app, &path, &decoded_text),
-        };
-        if let Err(err) = result {
-            app.shell.status_message = format!("Open failed: {err}");
         } else {
-            if app.pending_post_open.is_none() {
-                app.finish_subtitle_open_hooks(&path);
+            let result = match app.pending_encoding_stamp.take() {
+                Some((stamped_path, stamp)) if stamped_path == path => {
+                    load_with_stamp(app, &path, &decoded_text, stamp)
+                }
+                _ => load_decoded_subtitle(app, &path, &decoded_text),
+            };
+            if let Err(err) = result {
+                app.shell.status_message = format!("Open failed: {err}");
+            } else {
+                if app.pending_post_open.is_none() {
+                    app.finish_subtitle_open_hooks(&path);
+                }
+                app.shell.status_message = format!(
+                    "Opened '{}' ({})",
+                    app.shell.script_name, app.shell.choose_encoding.selected_encoding
+                );
             }
-            app.shell.status_message = format!(
-                "Opened '{}' ({})",
-                app.shell.script_name, app.shell.choose_encoding.selected_encoding
-            );
         }
     }
 }

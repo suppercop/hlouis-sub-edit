@@ -63,6 +63,7 @@ pub fn open_subtitle_any_format(
     app.close_confirmed = false;
     app.stage1_tracker.reset_lines();
     app.pending_reconcile = None;
+    app.pending_post_open = None;
 
     if is_ass {
         app.current_path = Some(path.to_path_buf());
@@ -70,6 +71,7 @@ pub fn open_subtitle_any_format(
             name.clone_into(&mut app.shell.script_name);
         }
     } else {
+        app.release_session_lock();
         app.current_path = None;
         let stem = path
             .file_stem()

@@ -122,7 +122,7 @@ impl Default for GeneralPrefs {
         Self {
             language: "en_US".to_owned(),
             check_for_updates: true,
-            max_recent_files: 16,
+            max_recent_files: 10,
             undo_levels: 200,
             undo_memory_mb: 256,
             save_on_close: true,
@@ -359,16 +359,34 @@ pub struct AutosavePrefs {
     pub on_every_change: bool,
     pub backup_enabled: bool,
     pub keep_count: usize,
+    /// Maximum age in days for retained autosave files (`0` = no age limit; default 14 days).
+    #[serde(
+        default = "default_max_age_days",
+        skip_serializing_if = "is_default_max_age_days"
+    )]
+    pub max_age_days: u32,
+}
+
+#[inline]
+const fn default_max_age_days() -> u32 {
+    14
+}
+
+#[inline]
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_default_max_age_days(v: &u32) -> bool {
+    *v == 14
 }
 
 impl Default for AutosavePrefs {
     fn default() -> Self {
         Self {
             enabled: true,
-            interval_seconds: 60,
+            interval_seconds: 30,
             on_every_change: false,
             backup_enabled: true,
             keep_count: 10,
+            max_age_days: 14,
         }
     }
 }
@@ -830,7 +848,7 @@ pub(crate) const DEFAULT_SETTINGS_JSON: &str = concat!(
     "  \"general\": {\n",
     "    \"language\": \"en_US\",\n",
     "    \"check_for_updates\": true,\n",
-    "    \"max_recent_files\": 16,\n",
+    "    \"max_recent_files\": 10,\n",
     "    \"undo_levels\": 200,\n",
     "    \"undo_memory_mb\": 256,\n",
     "    \"save_on_close\": true\n",
@@ -921,7 +939,7 @@ pub(crate) const DEFAULT_SETTINGS_JSON: &str = concat!(
     "  },\n",
     "  \"autosave\": {\n",
     "    \"enabled\": true,\n",
-    "    \"interval_seconds\": 60,\n",
+    "    \"interval_seconds\": 30,\n",
     "    \"on_every_change\": false,\n",
     "    \"backup_enabled\": true,\n",
     "    \"keep_count\": 10\n",
@@ -1099,6 +1117,7 @@ impl AppSettings {
         };
         self.autosave.interval_seconds = self.autosave.interval_seconds.clamp(5, 3600);
         self.autosave.keep_count = self.autosave.keep_count.clamp(1, 200);
+        self.autosave.max_age_days = self.autosave.max_age_days.min(3650);
         self.advanced.log_max_entries = self.advanced.log_max_entries.clamp(100, 500_000);
         let clamp_f64 = |v: f64, lo: f64, hi: f64, fallback: f64| {
             if v.is_finite() {
@@ -1287,6 +1306,30 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::rc::Rc;
+
+    #[test]
+    fn owner_defaults_30s_keep_10_14d_recent_10_fresh_and_legacy_load() {
+        let def = AppSettings::default();
+        assert_eq!(def.autosave.interval_seconds, 30);
+        assert_eq!(def.autosave.keep_count, 10);
+        assert_eq!(def.autosave.max_age_days, 14);
+        assert_eq!(def.general.max_recent_files, 10);
+
+        let fresh_json = def.save_json().expect("save default");
+        let fresh_loaded = AppSettings::load_json(&fresh_json).expect("load fresh");
+        assert_eq!(fresh_loaded.autosave.interval_seconds, 30);
+        assert_eq!(fresh_loaded.autosave.keep_count, 10);
+        assert_eq!(fresh_loaded.autosave.max_age_days, 14);
+        assert_eq!(fresh_loaded.general.max_recent_files, 10);
+
+        // Old settings file without max_age_days key loads with default 14 days.
+        let legacy_json = r#"{"schema_version":3,"autosave":{"enabled":true,"interval_seconds":30,"on_every_change":false,"backup_enabled":true,"keep_count":10}}"#;
+        let legacy_loaded = AppSettings::load_json(legacy_json).expect("load legacy");
+        assert_eq!(legacy_loaded.autosave.interval_seconds, 30);
+        assert_eq!(legacy_loaded.autosave.keep_count, 10);
+        assert_eq!(legacy_loaded.autosave.max_age_days, 14);
+        assert_eq!(legacy_loaded.general.max_recent_files, 10);
+    }
 
     #[test]
     fn spellcheck_tone_style_defaults_to_traditional_and_roundtrips() {
@@ -1486,6 +1529,7 @@ mod tests {
         custom.spellcheck.user_dictionary = vec!["Aegisub".to_owned(), "hlouis".to_owned()];
         custom.ui_state.window_width = Some(1440.0);
         custom.ui_state.dialogs_json = Some(r#"{"shift":100}"#.to_owned());
+        custom.autosave.max_age_days = 7;
         custom.playback_speed = 1.5;
         custom.audio_eq_enabled = true;
         custom.audio_eq_active_preset = "dialogue_clarity".to_owned();
@@ -1650,6 +1694,7 @@ mod tests {
         full.autosave.on_every_change = true;
         full.autosave.backup_enabled = false;
         full.autosave.keep_count = 25;
+        full.autosave.max_age_days = 30;
         full.paths.autosave_dir = "D:/subs/autosave".to_owned();
         full.paths.autobackup_dir = "D:/subs/backup".to_owned();
         full.paths.styles_catalog_dir = "D:/subs/catalog".to_owned();
@@ -1776,6 +1821,11 @@ mod tests {
             s.video.detached_video_x = i32::try_from(next_u32() % 400).unwrap_or(0) - 200;
             s.video.detached_video_y = i32::try_from(next_u32() % 400).unwrap_or(0) - 200;
             s.timing.adjacent_bias = f64::from(next_u32() % 100) / 100.0;
+            s.autosave.max_age_days = if next_u32() % 3 == 0 {
+                14
+            } else {
+                next_u32() % 60
+            };
             s.spellcheck.enabled = next_u32() % 2 == 0;
             s.spellcheck.tone_style =
                 tones[usize::try_from(next_u32()).unwrap_or(0) % tones.len()].to_owned();
