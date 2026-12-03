@@ -228,7 +228,6 @@ pub struct AudioPanelState {
     pixel_buf: Vec<Color32>,
     partial_pixel_buf: Vec<Color32>,
     shapes_buf: Vec<Shape>,
-    pcm_scratch: Vec<i16>,
     spectrum_renderer: Option<RealtimeSpectrumRenderer>,
     pub gpu_tile_lru: spectrum::TiledSpectrumLru,
     pub gpu_tile_worker: spectrum::AsyncSpectrumTileWorker,
@@ -348,40 +347,39 @@ const PEAK_TILE_COLS: usize = 128;
 const PEAK_TILE_COLS_I64: i64 = 128;
 const MAX_PEAK_TILES: usize = 64;
 
-/// Renders `col_range` with chunked PCM read buffering into `pcm_scratch` so overlapping FFT
-/// windows reuse the same provider read (100% bit-exact with per-window reads).
-fn render_spectrum_buffered(
-    renderer: &mut RealtimeSpectrumRenderer,
-    spec: SpectrumViewportSpec,
-    col_range: Range<usize>,
-    lut: &ColorLut,
-    provider: &dyn AudioColumnProvider,
-    pcm_scratch: &mut Vec<i16>,
-    out_rgba: &mut [Rgba8],
+/// Expands a coarse stride-4 spectrum buffer (`render_w * tex_h`) into full-width `Color32`
+/// pixels (`tex_w * tex_h`) by duplicating each source pixel across up to 4 horizontal columns.
+pub(crate) fn expand_coarse_spectrum_rgba(
+    src: &[Rgba8],
+    render_w: usize,
+    tex_w: usize,
+    tex_h: usize,
+    dst: &mut Vec<Color32>,
 ) {
-    pcm_scratch.clear();
-    let mut pcm_start = 0usize;
-    let _trace = perf_metrics::frame_trace::span("ui.spectrum_fft");
-    renderer.render_columns_range_with(
-        spec,
-        col_range,
-        lut,
-        |sample, count, out| {
-            if sample < pcm_start
-                || sample.saturating_add(count) > pcm_start.saturating_add(pcm_scratch.len())
-            {
-                pcm_start = sample;
-                provider.read_mono_i16(sample, count.max(8_192), pcm_scratch);
-            }
-            let offset = sample.saturating_sub(pcm_start);
-            out.clear();
-            if offset < pcm_scratch.len() {
-                let end = offset.saturating_add(count).min(pcm_scratch.len());
-                out.extend_from_slice(&pcm_scratch[offset..end]);
-            }
-        },
-        out_rgba,
-    );
+    const COARSE_STRIDE: usize = 4;
+    let total = tex_w.saturating_mul(tex_h);
+    dst.resize(total, Color32::TRANSPARENT);
+    if tex_w == 0 || tex_h == 0 || render_w == 0 {
+        return;
+    }
+    let full_groups = tex_w / COARSE_STRIDE;
+    let tail_cols = tex_w % COARSE_STRIDE;
+    for (src_row, dst_row) in src
+        .chunks_exact(render_w)
+        .zip(dst.chunks_exact_mut(tex_w))
+        .take(tex_h)
+    {
+        let (dst_chunks, dst_tail) = dst_row.as_chunks_mut::<COARSE_STRIDE>();
+        for (chunk, &c) in dst_chunks.iter_mut().zip(src_row.iter().take(full_groups)) {
+            let col32 = Color32::from_rgb(c.r, c.g, c.b);
+            *chunk = [col32; COARSE_STRIDE];
+        }
+        if tail_cols > 0
+            && let Some(&c) = src_row.get(full_groups)
+        {
+            dst_tail.fill(Color32::from_rgb(c.r, c.g, c.b));
+        }
+    }
 }
 
 impl AudioPanelState {
@@ -640,7 +638,6 @@ impl AudioPanelState {
             pixel_buf: Vec::new(),
             partial_pixel_buf: Vec::new(),
             shapes_buf: Vec::new(),
-            pcm_scratch: Vec::new(),
             spectrum_renderer: None,
             gpu_tile_lru: spectrum::TiledSpectrumLru::default(),
             gpu_tile_worker: spectrum::AsyncSpectrumTileWorker::new(),
@@ -1370,13 +1367,12 @@ pub fn show_audio_panel_with_snap(
                         .get_or_insert_with(|| RealtimeSpectrumRenderer::new(512));
                     renderer.set_cutoff_hz(cutoff_hz);
                     if let Some((_, ref lut)) = state.spectrum_lut {
-                        render_spectrum_buffered(
-                            renderer,
+                        let _trace = perf_metrics::frame_trace::span("ui.spectrum_fft");
+                        renderer.render_columns_range_with(
                             spec,
                             0..d,
                             lut,
-                            provider,
-                            &mut state.pcm_scratch,
+                            |s0, count, buf| provider.read_mono_i16(s0, count, buf),
                             &mut state.spectrum_rgba_buf[..strip_total],
                         );
                     }
@@ -1496,13 +1492,12 @@ pub fn show_audio_panel_with_snap(
                             .get_or_insert_with(|| RealtimeSpectrumRenderer::new(512));
                         renderer.set_cutoff_hz(cutoff_hz);
                         if let Some((_, ref lut)) = state.spectrum_lut {
-                            render_spectrum_buffered(
-                                renderer,
+                            let _trace = perf_metrics::frame_trace::span("ui.spectrum_fft");
+                            renderer.render_columns_range_with(
                                 spec,
                                 0..d,
                                 lut,
-                                provider,
-                                &mut state.pcm_scratch,
+                                |s0, count, buf| provider.read_mono_i16(s0, count, buf),
                                 &mut state.spectrum_rgba_buf[..strip_total],
                             );
                         }
@@ -1729,36 +1724,30 @@ pub fn show_audio_panel_with_snap(
                                 .get_or_insert_with(|| RealtimeSpectrumRenderer::new(512));
                             renderer.set_cutoff_hz(cutoff_hz);
                             if let Some((_, ref lut)) = state.spectrum_lut {
-                                render_spectrum_buffered(
-                                    renderer,
+                                let _trace = perf_metrics::frame_trace::span("ui.spectrum_fft");
+                                renderer.render_columns_range_with(
                                     spec,
                                     0..render_w,
                                     lut,
-                                    provider,
-                                    &mut state.pcm_scratch,
+                                    |s0, count, buf| provider.read_mono_i16(s0, count, buf),
                                     &mut state.spectrum_rgba_buf[..render_total],
                                 );
                             }
-                            state.pixel_buf.clear();
-                            state.pixel_buf.reserve(total);
                             if use_coarse {
-                                for y in 0..tex_h {
-                                    let src_row = y * render_w;
-                                    for cx in 0..render_w {
-                                        let c = state.spectrum_rgba_buf[src_row + cx];
-                                        let col32 = Color32::from_rgb(c.r, c.g, c.b);
-                                        let x0 = cx * COARSE_STRIDE;
-                                        let span_cols = COARSE_STRIDE.min(tex_w - x0);
-                                        for _ in 0..span_cols {
-                                            state.pixel_buf.push(col32);
-                                        }
-                                    }
-                                }
+                                expand_coarse_spectrum_rgba(
+                                    &state.spectrum_rgba_buf[..render_total],
+                                    render_w,
+                                    tex_w,
+                                    tex_h,
+                                    &mut state.pixel_buf,
+                                );
                                 computed_cols = render_w;
                                 state.spectrum_refine_cursor = 0;
                                 ui.ctx()
                                     .request_repaint_after(std::time::Duration::from_millis(8));
                             } else {
+                                state.pixel_buf.clear();
+                                state.pixel_buf.reserve(total);
                                 state.pixel_buf.extend(
                                     state.spectrum_rgba_buf[..total]
                                         .iter()

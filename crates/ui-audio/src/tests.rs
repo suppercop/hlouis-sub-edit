@@ -1677,89 +1677,45 @@ fn query_columns_cached_slice_copy_matches_per_column_lookup_across_tile_edges()
 
 #[test]
 #[allow(clippy::cast_possible_truncation)]
-fn render_spectrum_buffered_matches_direct_read_exact_across_boundaries() {
-    struct SlicePcmProvider {
-        samples: Vec<i16>,
-        sr: u32,
-    }
-    impl AudioColumnProvider for SlicePcmProvider {
-        fn duration_ms(&self) -> i64 {
-            3_000
-        }
-        fn sample_rate(&self) -> u32 {
-            self.sr
-        }
-        fn query_columns_into(
-            &self,
-            _start_ms: i64,
-            _end_ms: i64,
-            width_px: usize,
-            out: &mut Vec<PeakBucket>,
-        ) {
-            out.clear();
-            out.resize(
-                width_px,
-                PeakBucket {
-                    min: 0,
-                    max: 0,
-                    rms: 0,
-                },
-            );
-        }
-        fn read_mono_i16(&self, start_sample: usize, count: usize, out: &mut Vec<i16>) {
-            out.clear();
-            if start_sample >= self.samples.len() {
-                return;
+fn expand_coarse_spectrum_rgba_matches_naive_stride4_exact() {
+    for &(tex_w, tex_h) in &[
+        (0usize, 4usize),
+        (4, 0),
+        (1, 3),
+        (3, 2),
+        (4, 2),
+        (601, 5),
+        (602, 5),
+        (603, 5),
+        (2000, 4),
+    ] {
+        let render_w = tex_w.div_ceil(4);
+        let src: Vec<Rgba8> = (0..render_w * tex_h)
+            .map(|i| Rgba8 {
+                r: (i.wrapping_mul(37) & 0xff) as u8,
+                g: (i.wrapping_mul(73) & 0xff) as u8,
+                b: (i.wrapping_mul(113) & 0xff) as u8,
+                a: 255,
+            })
+            .collect();
+        let mut expected = Vec::with_capacity(tex_w * tex_h);
+        for y in 0..tex_h {
+            let src_row = y * render_w;
+            for cx in 0..render_w {
+                let c = src[src_row + cx];
+                let col32 = Color32::from_rgb(c.r, c.g, c.b);
+                let x0 = cx * 4;
+                let span_cols = 4usize.min(tex_w - x0);
+                for _ in 0..span_cols {
+                    expected.push(col32);
+                }
             }
-            let end = (start_sample + count).min(self.samples.len());
-            out.extend_from_slice(&self.samples[start_sample..end]);
         }
+        let mut actual = vec![Color32::RED; 7];
+        expand_coarse_spectrum_rgba(&src, render_w, tex_w, tex_h, &mut actual);
+        assert_eq!(
+            actual, expected,
+            "mismatch for tex_w={tex_w}, tex_h={tex_h}"
+        );
     }
-
-    let sr = 16_000u32;
-    // Intentionally stop at 24_000 samples (1.5 s) so columns near the end cross EOF.
-    let samples: Vec<i16> = (0..24_000usize)
-        .map(|i| {
-            let t = i as f32 / sr as f32;
-            (((std::f32::consts::TAU * 320.0 * t).sin() * 0.6
-                + (std::f32::consts::TAU * 1_450.0 * t).sin() * 0.4)
-                * 26_000.0) as i16
-        })
-        .collect();
-    let prov = SlicePcmProvider { samples, sr };
-    let pal = theme::palette(ThemeSpec::Dark);
-    let lut = ColorLut::build(SpectrumColorScheme::Perceptual, &pal);
-    let spec = SpectrumViewportSpec {
-        width_px: 120,
-        height_px: 64,
-        start_ms: 0,
-        end_ms: 2_000,
-        sample_rate: sr,
-        v_zoom: 1.4,
-        freq_scale: SpectrumFreqScale::Linear,
-    };
-    let total = spec.width_px * spec.height_px;
-    let mut direct_out = vec![pal.spectrum_stops[0]; total];
-    let mut buffered_out = vec![pal.spectrum_stops[0]; total];
-    let mut r_direct = RealtimeSpectrumRenderer::new(512);
-    let mut r_buffered = RealtimeSpectrumRenderer::new(512);
-    let mut scratch = Vec::new();
-
-    r_direct.render_columns_range_with(
-        spec,
-        0..spec.width_px,
-        &lut,
-        |s0, count, buf| prov.read_mono_i16(s0, count, buf),
-        &mut direct_out,
-    );
-    render_spectrum_buffered(
-        &mut r_buffered,
-        spec,
-        0..spec.width_px,
-        &lut,
-        &prov,
-        &mut scratch,
-        &mut buffered_out,
-    );
-    assert_eq!(buffered_out, direct_out);
 }

@@ -179,13 +179,6 @@ impl ScrubState {
             self.pending_kind = SCRUB_NONE;
         }
     }
-
-    #[cold]
-    #[inline(never)]
-    fn transition_kind(&mut self, new_kind: u8) {
-        self.coalesced += u64::from(self.pending_kind != SCRUB_NONE);
-        self.pending_kind = new_kind;
-    }
 }
 
 /// Sentinel `anchor_wall_ns` value indicating the next `tick()` must reanchor to `now_ns`.
@@ -210,6 +203,7 @@ pub struct PlaybackController {
     loop_end_frame: u32,
     speed_quarters: u32,
     prefetch_depth: usize,
+    last_kf_idx: usize,
 
     current_time_ms: i64,
     cur_frame_start_ms: i64,
@@ -232,7 +226,6 @@ pub struct PlaybackController {
     // Config & stats
     config: PlaybackConfig,
     total_dropped_frames: u64,
-    last_kf_idx: usize,
 
     // Cold/large timeline storage
     timecodes: Timecodes,
@@ -595,22 +588,40 @@ impl PlaybackController {
         self.seek_frame(clamped);
     }
 
+    #[cold]
+    #[inline(never)]
+    fn seek_frame_slow(&mut self) {
+        if (self.tick_flags & TICK_FLAG_PENDING_SCRUB) != 0 {
+            self.scrub.pending_kind = SCRUB_NONE;
+        }
+        self.cached_frame = u32::MAX;
+        if self.is_playing() {
+            self.anchor_wall_ns = UNANCHORED_WALL_NS;
+            self.tick_flags = TICK_FLAG_CACHE_STALE | TICK_FLAG_UNANCHORED;
+        } else {
+            self.tick_flags = TICK_FLAG_CACHE_STALE;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn scrub_transition_cold(&mut self, new_kind: u8) {
+        self.scrub.coalesced += u64::from(self.scrub.pending_kind != SCRUB_NONE);
+        self.scrub.pending_kind = new_kind;
+        self.tick_flags |= TICK_FLAG_PENDING_SCRUB;
+    }
+
     /// Seeks immediately to `frame`.
     #[inline]
     pub fn seek_frame(&mut self, frame: u32) {
-        let f = self.clamp_frame(frame);
+        let f = frame.min(self.total_frames - 1);
         let pts_ms = self.timecodes.frame_to_time_ms(f, TimeType::Exact).max(0);
         self.current_frame = f;
         self.current_time_ms = pts_ms;
-        self.clear_scrub();
         self.anchor_media_ms = pts_ms;
         self.audio_master_active = false;
-        // Defer populating next/after_next frame timestamps until playback ticks.
-        self.cached_frame = u32::MAX;
-        self.tick_flags |= TICK_FLAG_CACHE_STALE;
-        if self.is_playing() {
-            self.anchor_wall_ns = UNANCHORED_WALL_NS;
-            self.tick_flags |= TICK_FLAG_UNANCHORED;
+        if self.is_playing() || self.tick_flags != TICK_FLAG_CACHE_STALE {
+            self.seek_frame_slow();
         }
     }
 
@@ -652,25 +663,29 @@ impl PlaybackController {
     /// Seeks to the next or previous video keyframe relative to [`Self::current_frame`].
     #[inline]
     pub fn seek_keyframe(&mut self, forward: bool) -> u32 {
-        let len = self.keyframes.len();
-        if len == 0 {
+        let kfs = self.keyframes.as_slice();
+        if kfs.is_empty() {
             return self.current_frame;
         }
         let cur = self.current_frame;
         let idx = self.last_kf_idx;
-        let target = if idx < len && self.keyframes[idx] == cur {
+        let target = if kfs.get(idx) == Some(&cur) {
             if forward {
                 let next = idx + 1;
-                if next < len {
+                if let Some(&kf) = kfs.get(next) {
                     self.last_kf_idx = next;
-                    self.keyframes[next]
+                    kf
                 } else {
                     self.total_frames.saturating_sub(1)
                 }
             } else if idx > 0 {
                 let prev = idx - 1;
-                self.last_kf_idx = prev;
-                self.keyframes[prev]
+                if let Some(&kf) = kfs.get(prev) {
+                    self.last_kf_idx = prev;
+                    kf
+                } else {
+                    0
+                }
             } else {
                 0
             }
@@ -708,13 +723,11 @@ impl PlaybackController {
     #[inline(always)]
     #[allow(clippy::inline_always)]
     pub fn scrub_to_frame(&mut self, frame: u32) {
-        let f = self.clamp_frame(frame);
-        self.scrub.pending_frame = f;
+        self.scrub.pending_frame = frame;
         if self.scrub.pending_kind == SCRUB_FRAME {
             self.scrub.coalesced = self.scrub.coalesced.wrapping_add(1);
         } else {
-            self.scrub.transition_kind(SCRUB_FRAME);
-            self.tick_flags |= TICK_FLAG_PENDING_SCRUB;
+            self.scrub_transition_cold(SCRUB_FRAME);
         }
     }
 
@@ -729,8 +742,7 @@ impl PlaybackController {
         if self.scrub.pending_kind == SCRUB_TIME_MS {
             self.scrub.coalesced = self.scrub.coalesced.wrapping_add(1);
         } else {
-            self.scrub.transition_kind(SCRUB_TIME_MS);
-            self.tick_flags |= TICK_FLAG_PENDING_SCRUB;
+            self.scrub_transition_cold(SCRUB_TIME_MS);
         }
     }
 
@@ -743,7 +755,7 @@ impl PlaybackController {
             SCRUB_FRAME => {
                 self.scrub.pending_kind = SCRUB_NONE;
                 self.tick_flags &= !TICK_FLAG_PENDING_SCRUB;
-                Some(self.scrub.pending_frame)
+                Some(self.clamp_frame(self.scrub.pending_frame))
             }
             _ => {
                 self.scrub.pending_kind = SCRUB_NONE;
@@ -1797,5 +1809,46 @@ mod tests {
                 "pitch shifted at {speed}x: estimated {est_freq:.1} Hz vs {freq} Hz"
             );
         }
+    }
+
+    #[test]
+    fn seek_frame_and_keyframe_preserve_scrub_and_tick_flags() {
+        let tc = Timecodes::from_cfr(25, 1).unwrap();
+        let clock = FakeClock::new(1_000_000);
+        let mut pb = PlaybackController::new(
+            tc,
+            250,
+            vec![0, 50, 100, 150, 200],
+            PlaybackConfig::default(),
+        );
+
+        // Paused seek with a pending scrub must clear pending scrub and keep TICK_FLAG_CACHE_STALE.
+        pb.scrub_to_frame(75);
+        assert_ne!(pb.tick_flags & TICK_FLAG_PENDING_SCRUB, 0);
+        pb.seek_frame(100);
+        assert_eq!(pb.current_frame(), 100);
+        assert_eq!(pb.tick_flags, TICK_FLAG_CACHE_STALE);
+        assert_eq!(pb.commit_scrub(&clock), None);
+
+        // Keyframe navigation forward/backward including boundary clamping.
+        assert_eq!(pb.seek_keyframe(true), 150);
+        assert_eq!(pb.seek_keyframe(true), 200);
+        assert_eq!(pb.seek_keyframe(true), 249);
+        assert_eq!(pb.seek_keyframe(false), 200);
+        assert_eq!(pb.seek_keyframe(false), 150);
+
+        // Playing seek with a pending time-ms scrub must clear scrub and set UNANCHORED + CACHE_STALE.
+        pb.play(&clock);
+        pb.scrub_to_time_ms(1_200);
+        assert_ne!(pb.tick_flags & TICK_FLAG_PENDING_SCRUB, 0);
+        pb.seek_frame(50);
+        assert_eq!(pb.current_frame(), 50);
+        assert_eq!(pb.tick_flags, TICK_FLAG_CACHE_STALE | TICK_FLAG_UNANCHORED);
+        assert_eq!(pb.commit_scrub(&clock), None);
+        let mut q = [0u32; 4];
+        clock.advance_ms(40);
+        let dec = pb.tick(&clock, &mut q);
+        assert_eq!(dec.current_frame, 50);
+        assert_eq!(pb.tick_flags, 0);
     }
 }
