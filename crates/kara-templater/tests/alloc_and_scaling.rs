@@ -79,7 +79,7 @@ fn scaling_n_vs_2n() {
         },
     );
 
-    assert_eq!(gen1, 100);
-    assert_eq!(gen2, 200);
+    assert_eq!(gen1, 101);
+    assert_eq!(gen2, 201);
     assert!(d2 <= d1 * 5, "expected linear scaling: n={d1}ns 2n={d2}ns");
 }

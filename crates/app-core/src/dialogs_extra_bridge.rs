@@ -186,6 +186,9 @@ fn load_with_stamp(
     }
 
     let script = parse_ass(decoded_text).value;
+    let event_count = script
+        .events_section()
+        .map_or(0, ass_core::EventsSection::event_count);
     let mut document = DocumentController::new(script);
     document.associate_open_file(path, stamp);
     app.shell.doc = document;
@@ -197,12 +200,22 @@ fn load_with_stamp(
     app.close_confirmed = false;
     app.stage1_tracker.reset_lines();
     app.pending_reconcile = None;
+    app.pending_post_open = None;
     app.current_path = Some(path.to_path_buf());
     if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
         name.clone_into(&mut app.shell.script_name);
     }
-    app.acquire_session_lock_for_current_doc();
-    app.sync_ui_from_doc();
+    if event_count >= 2_000 && !app.shell.grid.filter.is_active() && app.second_sub.is_none() {
+        let deferred_lc = app.sync_ui_from_doc_first_screen();
+        app.pending_post_open = Some(crate::PendingPostOpen {
+            path: path.to_path_buf(),
+            needs_line_class: deferred_lc,
+            frame_rendered: false,
+        });
+    } else {
+        app.acquire_session_lock_for_current_doc();
+        app.sync_ui_from_doc();
+    }
     Ok(())
 }
 
@@ -272,7 +285,9 @@ pub fn process_pending_extra_actions(app: &mut EditorApp) {
         if let Err(err) = result {
             app.shell.status_message = format!("Open failed: {err}");
         } else {
-            app.finish_subtitle_open_hooks(&path);
+            if app.pending_post_open.is_none() {
+                app.finish_subtitle_open_hooks(&path);
+            }
             app.shell.status_message = format!(
                 "Opened '{}' ({})",
                 app.shell.script_name, app.shell.choose_encoding.selected_encoding

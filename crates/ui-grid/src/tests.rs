@@ -987,3 +987,109 @@ fn accesskit_tree_exposes_grid_table_and_visible_rows() {
         .expect("expected visible row #0 node");
     assert_eq!(unselected_row.is_selected(), Some(false));
 }
+
+#[test]
+fn column_header_edge_drag_resizes_start_column_and_persists_in_settings() {
+    let script = sample_script(50);
+    let mut state = SubtitleGridState::default();
+    state.sync_from_script(&script);
+    let start_idx = SubtitleGridState::column_index(GridColumn::Start);
+    let initial_start_w = state.column_widths[start_idx];
+    let ln_w = state.column_widths[SubtitleGridState::column_index(GridColumn::LineNumber)];
+
+    let pal = theme::palette(ThemeSpec::Light);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 400.0));
+
+    // Frame 1: render populated grid to establish header layout.
+    let _ = run_grid_frame(
+        &ctx,
+        screen,
+        Vec::new(),
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat,
+    );
+
+    // Default CentralPanel inner margin is 8.0 px on each side.
+    // Visible columns on sample_script: LineNumber (40.0), Start (74.0), End (74.0), Cps (34.0), Style (92.0), Text.
+    let start_edge_x = 8.0 + ln_w + initial_start_w;
+    let header_mid_y = 8.0 + state.row_height * 0.5;
+
+    // Frame 2: pointer down on the right edge of the Start header.
+    let _ = run_grid_frame(
+        &ctx,
+        screen,
+        vec![
+            egui::Event::PointerMoved(Pos2::new(start_edge_x, header_mid_y)),
+            egui::Event::PointerButton {
+                pos: Pos2::new(start_edge_x, header_mid_y),
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat,
+    );
+
+    // Frame 3: drag +40 px to the right.
+    let drag_dx = 40.0_f32;
+    let _ = run_grid_frame(
+        &ctx,
+        screen,
+        vec![egui::Event::PointerMoved(Pos2::new(
+            start_edge_x + drag_dx,
+            header_mid_y,
+        ))],
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat,
+    );
+
+    // Frame 4: release pointer button.
+    let _ = run_grid_frame(
+        &ctx,
+        screen,
+        vec![egui::Event::PointerButton {
+            pos: Pos2::new(start_edge_x + drag_dx, header_mid_y),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+        &script,
+        &mut state,
+        None,
+        &pal,
+        &cat,
+    );
+
+    let expected_w = initial_start_w + drag_dx;
+    assert!(
+        (state.column_widths[start_idx] - expected_w).abs() < 1.0,
+        "expected Start width ~{expected_w}, got {}",
+        state.column_widths[start_idx]
+    );
+
+    // Verify resized widths persist cleanly through settings::AppSettings::ui_state.grid_column_widths.
+    let mut prefs = settings::AppSettings::default();
+    prefs.ui_state.grid_column_widths = Some(state.column_widths);
+    let json = prefs.save_json().expect("save settings json");
+    let restored = settings::AppSettings::load_json(&json).expect("reload settings json");
+    let restored_w = restored
+        .ui_state
+        .grid_column_widths
+        .expect("grid_column_widths must be persisted")[start_idx];
+    assert!((restored_w - state.column_widths[start_idx]).abs() < 1e-3);
+}

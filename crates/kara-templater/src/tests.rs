@@ -79,12 +79,16 @@ fn corpus_of_16_classic_karaoke_templates() {
         base_header()
     );
     let (s1, r1) = run_ass_both(&ass1);
-    assert_eq!(r1.generated_fx_lines, 2);
-    assert!(fx_lines(&s1)[0].text().contains("\\pos(940,1050)"));
-    assert!(fx_lines(&s1)[0].text().contains("\\t(0,500,\\fscx120)}ka"));
-    assert!(fx_lines(&s1)[1].text().contains("\\pos(980,1050)"));
+    assert_eq!(r1.generated_fx_lines, 3);
+    assert_eq!(
+        fx_lines(&s1)[0].text(),
+        "{\\an5\\pos(920,1070)\\t(0,0,\\fscx120)}"
+    );
+    assert!(fx_lines(&s1)[1].text().contains("\\pos(940,1070)"));
+    assert!(fx_lines(&s1)[1].text().contains("\\t(0,500,\\fscx120)}ka"));
+    assert!(fx_lines(&s1)[2].text().contains("\\pos(980,1070)"));
     assert!(
-        fx_lines(&s1)[1]
+        fx_lines(&s1)[2]
             .text()
             .contains("\\t(500,1000,\\fscx120)}ra")
     );
@@ -97,10 +101,13 @@ fn corpus_of_16_classic_karaoke_templates() {
     );
     let (s2, _) = run_ass_both(&ass2);
     let f2 = fx_lines(&s2);
+    assert_eq!(f2.len(), 3);
     assert_eq!(f2[0].start().as_cs(), 200);
-    assert_eq!(f2[0].end().as_cs(), 260);
-    assert_eq!(f2[1].start().as_cs(), 260);
-    assert_eq!(f2[1].end().as_cs(), 300);
+    assert_eq!(f2[0].end().as_cs(), 200);
+    assert_eq!(f2[1].start().as_cs(), 200);
+    assert_eq!(f2[1].end().as_cs(), 260);
+    assert_eq!(f2[2].start().as_cs(), 260);
+    assert_eq!(f2[2].end().as_cs(), 300);
 
     // 3. retime("preline", -300, 0) + retime("postline", 0, 300)
     let ass3 = format!(
@@ -124,9 +131,9 @@ fn corpus_of_16_classic_karaoke_templates() {
     );
     let (s4, r4) = run_ass_both(&ass4);
     assert_eq!(r4.generated_fx_lines, 3);
-    assert_eq!(fx_lines(&s4)[0].text(), "{\\pos(930,1050)\\bord2}a");
-    assert_eq!(fx_lines(&s4)[1].text(), "{\\pos(950,1050)\\bord4}b");
-    assert_eq!(fx_lines(&s4)[2].text(), "{\\pos(970,1050)\\bord6}c");
+    assert_eq!(fx_lines(&s4)[0].text(), "{\\pos(930,1070)\\bord2}a");
+    assert_eq!(fx_lines(&s4)[1].text(), "{\\pos(950,1070)\\bord4}b");
+    assert_eq!(fx_lines(&s4)[2].text(), "{\\pos(970,1070)\\bord6}c");
 
     // 5. loop 4 particles with !j! and !maxj!
     let ass5 = format!(
@@ -135,8 +142,8 @@ fn corpus_of_16_classic_karaoke_templates() {
         base_header()
     );
     let (s5, r5) = run_ass_both(&ass5);
-    assert_eq!(r5.generated_fx_lines, 4);
-    assert_eq!(fx_lines(&s5)[3].text(), "{\\blur4}hi");
+    assert_eq!(r5.generated_fx_lines, 8);
+    assert_eq!(fx_lines(&s5)[7].text(), "{\\blur4}hi");
 
     // 6. maxloop(3) dynamic loop count
     let ass6 = format!(
@@ -145,7 +152,7 @@ fn corpus_of_16_classic_karaoke_templates() {
         base_header()
     );
     let (_, r6) = run_ass_both(&ass6);
-    assert_eq!(r6.generated_fx_lines, 3);
+    assert_eq!(r6.generated_fx_lines, 6);
 
     // 7. code once helper function + expression call
     let ass7 = format!(
@@ -155,7 +162,8 @@ fn corpus_of_16_classic_karaoke_templates() {
         base_header()
     );
     let (s7, _) = run_ass_both(&ass7);
-    assert_eq!(fx_lines(&s7)[0].text(), "{\\fs48}ok");
+    assert_eq!(fx_lines(&s7)[0].text(), "{\\fs48}");
+    assert_eq!(fx_lines(&s7)[1].text(), "{\\fs48}ok");
 
     // 8. relayer + restyle
     let ass8 = format!(
@@ -164,8 +172,8 @@ fn corpus_of_16_classic_karaoke_templates() {
         base_header()
     );
     let (s8, _) = run_ass_both(&ass8);
-    assert_eq!(fx_lines(&s8)[0].layer(), 5);
-    assert_eq!(fx_lines(&s8)[0].style(), "Romaji");
+    assert_eq!(fx_lines(&s8)[1].layer(), 5);
+    assert_eq!(fx_lines(&s8)[1].style(), "Romaji");
 
     // 9. fxgroup conditional gating
     let ass9 = format!(
@@ -176,8 +184,9 @@ fn corpus_of_16_classic_karaoke_templates() {
         base_header()
     );
     let (s9, r9) = run_ass_both(&ass9);
-    assert_eq!(r9.generated_fx_lines, 1);
-    assert_eq!(fx_lines(&s9)[0].text(), "{\\i1}z");
+    assert_eq!(r9.generated_fx_lines, 2);
+    assert_eq!(fx_lines(&s9)[0].text(), "{\\i1}");
+    assert_eq!(fx_lines(&s9)[1].text(), "{\\i1}z");
 
     // 10. noblank skips whitespace syllables
     let ass10 = format!(
@@ -205,7 +214,8 @@ fn corpus_of_16_classic_karaoke_templates() {
         base_header()
     );
     let (s12, _) = run_ass_both(&ass12);
-    assert_eq!(fx_lines(&s12)[0].text(), "{\\an5}{\\blur2}m");
+    assert_eq!(fx_lines(&s12)[0].text(), "{\\an5}{\\blur2}");
+    assert_eq!(fx_lines(&s12)[1].text(), "{\\an5}{\\blur2}m");
 
     // 13. template all matches any style
     let ass13 = format!(
@@ -233,16 +243,16 @@ fn corpus_of_16_classic_karaoke_templates() {
         base_header()
     );
     let (s15, r15) = run_ass_both(&ass15);
-    assert_eq!(r15.generated_fx_lines, 4);
-    assert_eq!(fx_lines(&s15)[3].end().as_cs(), 300);
+    assert_eq!(r15.generated_fx_lines, 6);
+    assert_eq!(fx_lines(&s15)[5].end().as_cs(), 300);
 
     // 16. Idempotent regeneration (strip old fx + restore karaoke + re-apply)
     let mut s16 = s1;
     let engine = KaraTemplater::new(EngineConfig::default());
     let r16 = engine.apply(&mut s16, &MonoExtents).expect("regen");
-    assert_eq!(r16.stripped_fx_lines, 2);
-    assert_eq!(r16.generated_fx_lines, 2);
-    assert_eq!(fx_lines(&s16).len(), 2);
+    assert_eq!(r16.stripped_fx_lines, 3);
+    assert_eq!(r16.generated_fx_lines, 3);
+    assert_eq!(fx_lines(&s16).len(), 3);
 }
 
 #[test]
@@ -256,10 +266,12 @@ fn code_syl_runs_once_per_syllable_and_controls_fxgroup() {
     );
     let (script, report) = run_ass_both(&ass);
     let fxs = fx_lines(&script);
-    assert_eq!(report.generated_fx_lines, 3);
-    assert_eq!(fxs[0].text(), r"{\t(1,1,\b1)}a");
-    assert_eq!(fxs[1].text(), r"{\t(2,2,\b1)}b");
-    assert_eq!(fxs[2].text(), r"{\i1}b");
+    assert_eq!(report.generated_fx_lines, 5);
+    assert_eq!(fxs[0].text(), r"{\t(1,1,\b1)}");
+    assert_eq!(fxs[1].text(), r"{\i1}");
+    assert_eq!(fxs[2].text(), r"{\t(2,2,\b1)}a");
+    assert_eq!(fxs[3].text(), r"{\t(3,3,\b1)}b");
+    assert_eq!(fxs[4].text(), r"{\i1}b");
 }
 
 #[test]
@@ -273,9 +285,9 @@ fn furi_preline_multi_retime_and_error_atomicity() {
     let ff = fx_lines(&sf);
     assert_eq!(ff.len(), 1);
     assert_eq!(ff[0].style(), "Romaji-furigana");
-    // Romaji has MarginL=40, MarginR=45, MarginV=50 -> center = (40 + 1875)/2 = 957.5,
-    // left = 957.5 - 10 = 947.5, top = 1080 - 50 - 40 = 990, furi middle = 990 - 20 = 970.
-    assert_eq!(ff[0].text(), r"{\pos(947.5,970)}ゆめ");
+    // Romaji has align=2 (bottom-center), MarginL=40, MarginR=45, MarginV=50 ->
+    // left = floor(947.5 + 0.5) = 948, y = sy = sbottom = ltop = 1080 - 50 - 40 = 990.
+    assert_eq!(ff[0].text(), r"{\pos(948,990)}ゆめ");
 
     let ass_pre = format!(
         "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template pre-line,{{\\fad(200,200)}}\n\
@@ -291,10 +303,11 @@ fn furi_preline_multi_retime_and_error_atomicity() {
         base_header()
     );
     let (sm, rm) = run_ass_both(&ass_multi);
-    assert_eq!(rm.generated_fx_lines, 2);
+    assert_eq!(rm.generated_fx_lines, 3);
     let fm = fx_lines(&sm);
-    assert_eq!((fm[0].start().as_cs(), fm[0].end().as_cs()), (100, 150));
-    assert_eq!((fm[1].start().as_cs(), fm[1].end().as_cs()), (150, 190));
+    assert_eq!((fm[0].start().as_cs(), fm[0].end().as_cs()), (100, 100));
+    assert_eq!((fm[1].start().as_cs(), fm[1].end().as_cs()), (100, 150));
+    assert_eq!((fm[2].start().as_cs(), fm[2].end().as_cs()), (150, 190));
 
     let ass_rt = format!(
         "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template line,!retime(\"syl\",0,0)!$sstart,$send,\n\
@@ -367,9 +380,9 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{\k50}bit
 "
     );
     let (script, report) = run_ass_both(&ass);
-    assert_eq!(report.generated_fx_lines, 1);
+    assert_eq!(report.generated_fx_lines, 2);
     assert_eq!(
-        fx_lines(&script)[0].text(),
+        fx_lines(&script)[1].text(),
         r"{\1c&H1234&\2c&HAB&\r16,1,78563412}bit"
     );
 }
@@ -388,7 +401,7 @@ fn parity_fixes_fxgroup_default_retime_delta_maxloop0_distinct_tables_and_vars()
     );
     let (script, report) = run_ass_both(&ass);
     let fxs = fx_lines(&script);
-    assert_eq!(report.generated_fx_lines, 4);
+    assert_eq!(report.generated_fx_lines, 6);
     assert!(fxs[0].text().starts_with("P:"));
     assert!(fxs[1].text().starts_with("L:1/1/Lead/Default/1920/1080"));
     assert_eq!(fxs[1].name(), "Lead");
@@ -396,8 +409,10 @@ fn parity_fixes_fxgroup_default_retime_delta_maxloop0_distinct_tables_and_vars()
         (fxs[1].margin_l(), fxs[1].margin_r(), fxs[1].margin_v()),
         (5, 6, 7)
     );
-    assert_eq!(fxs[2].text(), "1100,3200,1000,3000,hello!,1,yo");
-    assert_eq!(fxs[3].text(), "1100,3200,1000,3000,hello!,2,yo");
+    assert_eq!(fxs[2].text(), "1100,3200,1000,3000,hello!,1,");
+    assert_eq!(fxs[3].text(), "1100,3200,1000,3000,hello!,2,");
+    assert_eq!(fxs[4].text(), "1100,3200,1000,3000,hello!,1,yo");
+    assert_eq!(fxs[5].text(), "1100,3200,1000,3000,hello!,2,yo");
 }
 
 #[test]
@@ -409,8 +424,9 @@ fn syl_relative_times_full_float_precision_and_expr_var_expansion() {
     );
     let (script, _) = run_ass_both(&ass);
     let fxs = fx_lines(&script);
-    assert_eq!(fxs[0].text(), "0,500,500,250,0.25,1a");
-    assert_eq!(fxs[1].text(), "500,800,300,650,0.25,2b");
+    assert_eq!(fxs[0].text(), "0,0,0,0,0.25,0");
+    assert_eq!(fxs[1].text(), "0,500,500,250,0.25,1a");
+    assert_eq!(fxs[2].text(), "500,800,300,650,0.25,2b");
 }
 
 #[test]
@@ -451,8 +467,9 @@ fn keeptags_unclosed_brace_does_not_hang() {
         base_header()
     );
     let (script, report) = run_ass_both(&ass);
-    assert_eq!(report.generated_fx_lines, 1);
-    assert_eq!(fx_lines(&script)[0].text(), r"{\an5}{\i1}hi {unclosed");
+    assert_eq!(report.generated_fx_lines, 2);
+    assert_eq!(fx_lines(&script)[0].text(), r"{\an5}");
+    assert_eq!(fx_lines(&script)[1].text(), r"{\an5}{\i1}hi {unclosed");
 }
 
 #[test]
@@ -463,10 +480,12 @@ fn loopctl_j_j_terminates_and_excessive_loop_count_returns_error() {
         base_header()
     );
     let (script, report) = run_ass_both(&ass);
-    assert_eq!(report.generated_fx_lines, 2);
+    assert_eq!(report.generated_fx_lines, 4);
     let fxs = fx_lines(&script);
-    assert_eq!(fxs[0].text(), "J=1:a");
-    assert_eq!(fxs[1].text(), "J=2:a");
+    assert_eq!(fxs[0].text(), "J=1:");
+    assert_eq!(fxs[1].text(), "J=2:");
+    assert_eq!(fxs[2].text(), "J=1:a");
+    assert_eq!(fxs[3].text(), "J=2:a");
 
     let ass_big = format!(
         "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl loop 999999,{{\\b1}}\n\
@@ -489,10 +508,11 @@ fn fast_retime_updates_lua_line_table_for_subsequent_expressions() {
         base_header()
     );
     let (script, report) = run_ass_both(&ass);
-    assert_eq!(report.generated_fx_lines, 2);
+    assert_eq!(report.generated_fx_lines, 3);
     let fxs = fx_lines(&script);
-    assert_eq!(fxs[0].text(), "2000,2600,600:A");
-    assert_eq!(fxs[1].text(), "2600,3000,400:B");
+    assert_eq!(fxs[0].text(), "2000,2000,0:");
+    assert_eq!(fxs[1].text(), "2000,2600,600:A");
+    assert_eq!(fxs[2].text(), "2600,3000,400:B");
 }
 
 #[test]
@@ -505,8 +525,9 @@ fn w5_fast_path_equivalence_globals_shadowing_syntax_and_edge_cases() {
         base_header()
     );
     let (scc, _) = run_ass_both(&ass_code_char);
-    assert_eq!(fx_lines(&scc).len(), 1);
-    assert_eq!(fx_lines(&scc)[0].text(), "{\\b1}c");
+    assert_eq!(fx_lines(&scc).len(), 2);
+    assert_eq!(fx_lines(&scc)[0].text(), "{\\b1}");
+    assert_eq!(fx_lines(&scc)[1].text(), "{\\b1}c");
 
     // 2. Dynamic reassignment of `retime` via `_G` and `tenv` disables FastRetime.
     let ass_retime_override = format!(
@@ -516,8 +537,8 @@ fn w5_fast_path_equivalence_globals_shadowing_syntax_and_edge_cases() {
         base_header()
     );
     let (sro, _) = run_ass_both(&ass_retime_override);
-    assert_eq!(fx_lines(&sro)[0].start().as_cs(), 110);
-    assert_eq!(fx_lines(&sro)[0].end().as_cs(), 170);
+    assert_eq!(fx_lines(&sro)[1].start().as_cs(), 110);
+    assert_eq!(fx_lines(&sro)[1].end().as_cs(), 170);
 
     // 3. Aliased `L = line` sees `FastRetime` update AND second template does NOT see stale `line`.
     let ass_alias = format!(
@@ -529,10 +550,12 @@ fn w5_fast_path_equivalence_globals_shadowing_syntax_and_edge_cases() {
     );
     let (sal, _) = run_ass_both(&ass_alias);
     let fal = fx_lines(&sal);
-    assert_eq!(fal[0].text(), "2000:a");
-    assert_eq!(fal[1].text(), "2000:a");
-    assert_eq!(fal[2].text(), "2500:b");
-    assert_eq!(fal[3].text(), "2000:b");
+    assert_eq!(fal[0].text(), "2000:");
+    assert_eq!(fal[1].text(), "2000:");
+    assert_eq!(fal[2].text(), "2000:a");
+    assert_eq!(fal[3].text(), "2000:a");
+    assert_eq!(fal[4].text(), "2500:b");
+    assert_eq!(fal[5].text(), "2000:b");
 
     // 4. `maxloop(0)` followed by another template must reset Lua `maxj` back to 1.
     let ass_maxloop_reset = format!(
@@ -542,8 +565,9 @@ fn w5_fast_path_equivalence_globals_shadowing_syntax_and_edge_cases() {
         base_header()
     );
     let (smr, _) = run_ass_both(&ass_maxloop_reset);
-    assert_eq!(fx_lines(&smr).len(), 1);
-    assert_eq!(fx_lines(&smr)[0].text(), "1:1:x");
+    assert_eq!(fx_lines(&smr).len(), 2);
+    assert_eq!(fx_lines(&smr)[0].text(), "1:1:");
+    assert_eq!(fx_lines(&smr)[1].text(), "1:1:x");
 
     // 5. `loop 0` / `repeat 0` emits 0 lines; `nobase` keeps source Dialogue; `$margin_l` uses
     //    line's own style (Romaji MarginL=40, not Default MarginL=10).
@@ -554,8 +578,9 @@ fn w5_fast_path_equivalence_globals_shadowing_syntax_and_edge_cases() {
         base_header()
     );
     let (smisc, _) = run_ass_both(&ass_misc);
-    assert_eq!(fx_lines(&smisc).len(), 1);
-    assert_eq!(fx_lines(&smisc)[0].text(), "40,45,50:Tiếng");
+    assert_eq!(fx_lines(&smisc).len(), 2);
+    assert_eq!(fx_lines(&smisc)[0].text(), "40,45,50:");
+    assert_eq!(fx_lines(&smisc)[1].text(), "40,45,50:Tiếng");
     assert!(
         smisc
             .events()
@@ -571,7 +596,8 @@ fn w5_fast_path_equivalence_globals_shadowing_syntax_and_edge_cases() {
         base_header()
     );
     let (scfg, _) = run_ass_both(&ass_code_fxgroup);
-    assert_eq!(fx_lines(&scfg)[0].text(), "0:a");
+    assert_eq!(fx_lines(&scfg)[0].text(), "0:");
+    assert_eq!(fx_lines(&scfg)[1].text(), "0:a");
 
     // 7. Lua 5.1 syntax errors (`!+5!`, `!1--2!`, `!retime("syl",100,)!`, `!$start!`) MUST
     //    return Err on BOTH fast path and plain path (never silently folded!).
@@ -621,9 +647,10 @@ fn aegisub_sandbox_helpers_all_9_and_fast_plain_equivalence() {
     );
     let (smem, _) = run_ass_both(&ass_mem);
     let fmem = fx_lines(&smem);
-    assert_eq!(fmem.len(), 2);
-    assert_eq!(fmem[0].text(), "10,42,99,false,77,nil,nil,10:a");
-    assert_eq!(fmem[1].text(), "20,42,99,false,77,nil,nil,20:b");
+    assert_eq!(fmem.len(), 3);
+    assert_eq!(fmem[0].text(), "0,42,99,false,77,nil,nil,0:");
+    assert_eq!(fmem[1].text(), "10,42,99,false,77,nil,nil,10:a");
+    assert_eq!(fmem[2].text(), "20,42,99,false,77,nil,nil,20:b");
 
     // 2. `set_temp(name, value)`: emits empty string inside `!set_temp(...)!`, sets `tenv[name]`
     //    and global `name`, and even if used to shadow `retime`, fast path matches plain path.
@@ -635,9 +662,10 @@ fn aegisub_sandbox_helpers_all_9_and_fast_plain_equivalence() {
     );
     let (stemp, _) = run_ass_both(&ass_temp);
     let ftemp = fx_lines(&stemp);
-    assert_eq!(ftemp.len(), 2);
-    assert_eq!(ftemp[0].text(), "{\\pos(5,5)}x");
-    assert_eq!(ftemp[1].text(), "{\\pos(10,10)}y");
+    assert_eq!(ftemp.len(), 3);
+    assert_eq!(ftemp[0].text(), "{\\pos(0,0)}");
+    assert_eq!(ftemp[1].text(), "{\\pos(5,5)}x");
+    assert_eq!(ftemp[2].text(), "{\\pos(10,10)}y");
 
     // `set_temp("retime", ...)` must defeat FastRetime optimization so FAST == PLAIN.
     let ass_temp_retime = format!(
@@ -649,7 +677,7 @@ fn aegisub_sandbox_helpers_all_9_and_fast_plain_equivalence() {
     );
     let (strt, _) = run_ass_both(&ass_temp_retime);
     let ftrt = fx_lines(&strt);
-    assert_eq!(ftrt.len(), 1);
+    assert_eq!(ftrt.len(), 2);
     assert_eq!(ftrt[0].start().as_cs(), 30);
     assert_eq!(ftrt[0].end().as_cs(), 90);
 
@@ -665,7 +693,7 @@ fn aegisub_sandbox_helpers_all_9_and_fast_plain_equivalence() {
     );
     let (smath, _) = run_ass_both(&ass_math);
     assert_eq!(
-        fx_lines(&smath)[0].text(),
+        fx_lines(&smath)[1].text(),
         "0,0,5,10,10|10,10,15,20,20,75:m"
     );
 
@@ -681,7 +709,7 @@ fn aegisub_sandbox_helpers_all_9_and_fast_plain_equivalence() {
     );
     let (sfmt, _) = run_ass_both(&ass_fmt);
     assert_eq!(
-        fx_lines(&sfmt)[0].text(),
+        fx_lines(&sfmt)[1].text(),
         "&H0000FF&,&H00FF00&,&HFF0000&,&H80FF00&|&H00&,&H80&,&HFF&,&H00&,&HFF&:c"
     );
 
@@ -707,8 +735,107 @@ fn aegisub_sandbox_helpers_all_9_and_fast_plain_equivalence() {
     );
     let (sinterp, _) = run_ass_both(&ass_interp);
     assert_eq!(
-        fx_lines(&sinterp)[0].text(),
+        fx_lines(&sinterp)[1].text(),
         "&H102030&,&H12AB34&,&H7F7F7F&,&H3C3228&,&H112233&,&H7F7F7F&|\
          &H20&,&H4A&,&H7F&,&HF0&,&H80&,&H7F&:g"
     );
+}
+
+/// W6 golden parity test against Aegisub 3.5.1 `kara-templater.lua` + `karaskel.lua`:
+/// 100 source lines × two `{\k50}` syllables + one `template syl` line must emit 300 fx lines
+/// (per line: leading tag-only `syl[0]` + two syllable effects), with exact alignment-dependent
+/// `$x`/`$y` vs `$center`/`$middle` and `math.floor(v + 0.5)` rounding.
+///
+/// Assumed metric: `MonoExtents` (20 px per char, height 40 px, descent 8 px, `ext_lead` 0 px)
+/// on `PlayResX=1920, PlayResY=1080`, `Default` style `Alignment=2, MarginL=10, MarginR=10, MarginV=10`.
+#[test]
+fn aegisub_351_golden_100_lines_two_k50_syls_emits_300_fx_with_exact_pos() {
+    let mut src = String::from(base_header());
+    src.push_str(
+        "Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,{\\pos($x,$y)\\t($sstart,$send,\\fscx120)}\n",
+    );
+    for i in 0..100usize {
+        let start_s = i * 2;
+        let end_s = start_s + 2;
+        let _ = writeln!(
+            src,
+            "Dialogue: 0,0:{:02}:{:02}.00,0:{:02}:{:02}.00,Default,,0,0,0,karaoke,{{\\k50}}ka{{\\k50}}ra",
+            start_s / 60,
+            start_s % 60,
+            end_s / 60,
+            end_s % 60,
+        );
+    }
+
+    let (script, report) = run_ass_both(&src);
+    assert_eq!(report.processed_karaoke_lines, 100);
+    assert_eq!(report.generated_fx_lines, 300);
+    let fxs = fx_lines(&script);
+    assert_eq!(fxs.len(), 300);
+
+    // Expected Aegisub 3.5.1 output per line (4 chars * 20px = 80px wide, height = 40px):
+    // line.left = (1920 - 10 - 10 - 80)/2 + 10 = 920
+    // line.bottom = 1080 - 10 = 1070 (valign = "bottom" for Alignment=2 -> $y = 1070)
+    // syl[0] (""):   left=0, center=0  -> $x = floor(920 + 0 + 0.5) = 920, sstart=0, send=0
+    // syl[1] ("ka"): left=0, center=20 -> $x = floor(920 + 20 + 0.5) = 940, sstart=0, send=500
+    // syl[2] ("ra"): left=40,center=60 -> $x = floor(920 + 60 + 0.5) = 980, sstart=500, send=1000
+    for line_idx in 0..100usize {
+        let base = line_idx * 3;
+        assert_eq!(fxs[base].text(), "{\\pos(920,1070)\\t(0,0,\\fscx120)}");
+        assert_eq!(
+            fxs[base + 1].text(),
+            "{\\pos(940,1070)\\t(0,500,\\fscx120)}ka"
+        );
+        assert_eq!(
+            fxs[base + 2].text(),
+            "{\\pos(980,1070)\\t(500,1000,\\fscx120)}ra"
+        );
+    }
+
+    // With `noblank`, Aegisub's `is_syl_blank(syl)` skips `syl[0]` (duration == 0) -> 200 fx lines.
+    let src_noblank = src.replace("template syl,", "template syl noblank,");
+    let (script_nb, report_nb) = run_ass_both(&src_noblank);
+    assert_eq!(report_nb.generated_fx_lines, 200);
+    assert_eq!(fx_lines(&script_nb).len(), 200);
+    assert_eq!(
+        fx_lines(&script_nb)[0].text(),
+        "{\\pos(940,1070)\\t(0,500,\\fscx120)}ka"
+    );
+}
+
+#[test]
+fn aegisub_351_alignment_x_y_vs_center_middle_and_floor_rounding() {
+    // Test left-top (Alignment=7), center-middle (Alignment=5), and right-bottom (Alignment=3)
+    // with odd margin (MarginL=11) to verify `math.floor(v + 0.5)` rounding.
+    let ass = "\
+[Script Info]
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: LT,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,7,11,10,15,1
+Style: CM,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,5,11,10,15,1
+Style: RB,Arial,40,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,3,11,10,15,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl all noblank,$x,$y|$center,$middle|$syln:
+Dialogue: 0,0:00:01.00,0:00:02.00,LT,,0,0,0,karaoke,{\\k50}a{\\k50}b
+Dialogue: 0,0:00:02.00,0:00:03.00,CM,,0,0,0,karaoke,{\\k50}a{\\k50}b
+Dialogue: 0,0:00:03.00,0:00:04.00,RB,,0,0,0,karaoke,{\\k50}a{\\k50}b
+";
+    let (script, report) = run_ass_both(ass);
+    assert_eq!(report.generated_fx_lines, 6);
+    let fxs = fx_lines(&script);
+    // LT (align=7): left=11, top=15, middle=35. syl1("a"): left=0, center=10 -> x=11, y=15, center=21, middle=35
+    assert_eq!(fxs[0].text(), "11,15|21,35|2:a");
+    assert_eq!(fxs[1].text(), "31,15|41,35|2:b");
+    // CM (align=5): left=(1920-11-10-40)/2+11=940.5, middle=540. syl1: center=950.5->951
+    assert_eq!(fxs[2].text(), "951,540|951,540|2:a");
+    assert_eq!(fxs[3].text(), "971,540|971,540|2:b");
+    // RB (align=3): right=1910, left=1870, bottom=1065, middle=1045. syl1: right=20->x=1890, center=10->1880
+    assert_eq!(fxs[4].text(), "1890,1065|1880,1045|2:a");
+    assert_eq!(fxs[5].text(), "1910,1065|1900,1045|2:b");
 }

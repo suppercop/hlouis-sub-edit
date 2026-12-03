@@ -21,9 +21,7 @@ pub mod transport;
 mod ui_state_sync;
 pub mod visual_tools_bridge;
 
-use ass_core::{
-    AssEvent, AssStyle, AssTime, EditCommand, EventKind, ScriptFile, parse_ass, serialize_ass,
-};
+use ass_core::{AssEvent, AssTime, EditCommand, EventKind, ScriptFile, parse_ass, serialize_ass};
 use ass_tools::{
     FindReplaceOptions, JoinMode, ResampleOptions, SelectLinesOptions, ShiftAffect, ShiftAmount,
     ShiftDirection, ShiftOptions, ShiftTarget, SplitMode, TppOptions, find_and_replace, join_lines,
@@ -43,7 +41,7 @@ use egui::{Order, Ui};
 use hlouis_tools::{build_style_counts, clean_whitespace, quick_select_by_style};
 use i18n_catalog::Locale;
 use kara_templater::{EngineConfig, KaraTemplater, strip_fx_lines};
-use karaskel::{TextExtents, TextMetric};
+use karaskel::FontTextExtents;
 use media::{
     AudioColumnAdapter, AudioProvider, BasicFontProvider, DummyVideoProvider, FontProvider,
     PlainTextBoxRenderer, SubtitleRenderer, VideoProvider, VideoSupplierAdapter, WavAudioProvider,
@@ -62,18 +60,79 @@ use ui_dialogs::ActiveDialog;
 use ui_mkv_import::MkvImportDialogState;
 use ui_shell::AppShell;
 
-struct FallbackTextExtents;
-impl TextExtents for FallbackTextExtents {
-    fn extents(&self, style: &AssStyle, text: &str) -> TextMetric {
-        let h = style.fontsize().max(1.0);
-        let w = (text.chars().count() as f64) * h * 0.55;
-        TextMetric {
-            width: w,
-            height: h,
-            descent: h * 0.2,
-            ext_lead: 0.0,
+/// Builds the app's real TrueType/OpenType [`FontTextExtents`] provider for `script`, registering
+/// egui's bundled fonts (`Ubuntu-Light`, `Hack`) plus any matching system font files for styles
+/// referenced in `script` (falling back to scaled style metrics only when a font is unavailable).
+#[must_use]
+pub fn app_text_extents(script: &ScriptFile) -> FontTextExtents {
+    let mut provider = FontTextExtents::new();
+    let defs = egui::FontDefinitions::default();
+    for (name, data) in &defs.font_data {
+        let _ = provider.register_bytes(name, (*data.font).as_ref());
+        if name == "Hack" {
+            let _ = provider.register_bytes("Hack-Regular", (*data.font).as_ref());
         }
     }
+
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(windir) = std::env::var_os("WINDIR") {
+        search_dirs.push(PathBuf::from(windir).join("Fonts"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        search_dirs.push(
+            PathBuf::from(local)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Fonts"),
+        );
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        search_dirs.push(PathBuf::from("/usr/share/fonts"));
+    }
+
+    for style in script.styles() {
+        let fam = style.fontname().trim().trim_start_matches('@');
+        if fam.is_empty() || provider.face_for(fam).is_some() {
+            continue;
+        }
+        let candidates: &[&str] = match fam.to_ascii_lowercase().as_str() {
+            "arial" => &["arial.ttf", "Arial.ttf"],
+            "segoe ui" => &["segoeui.ttf", "SegoeUI.ttf"],
+            "times new roman" => &["times.ttf", "Times.ttf"],
+            "calibri" => &["calibri.ttf"],
+            "consolas" => &["consola.ttf"],
+            "tahoma" => &["tahoma.ttf"],
+            "verdana" => &["verdana.ttf"],
+            "trebuchet ms" => &["trebuc.ttf"],
+            _ => &[],
+        };
+        'search: for dir in &search_dirs {
+            for file in candidates {
+                let p = dir.join(file);
+                if p.is_file() && provider.register_file(fam, &p) {
+                    break 'search;
+                }
+            }
+            let truetype_path = dir.join(format!("{fam}.ttf"));
+            if truetype_path.is_file() && provider.register_file(fam, &truetype_path) {
+                break 'search;
+            }
+            let opentype_path = dir.join(format!("{fam}.otf"));
+            if opentype_path.is_file() && provider.register_file(fam, &opentype_path) {
+                break 'search;
+            }
+        }
+    }
+    provider
+}
+
+/// Post-open work deferred until after the first grid paint on large scripts (`>= 2,000` lines).
+#[derive(Debug, Clone)]
+pub(crate) struct PendingPostOpen {
+    pub(crate) path: PathBuf,
+    pub(crate) needs_line_class: bool,
+    pub(crate) frame_rendered: bool,
 }
 
 /// Errors returned by [`EditorApp`] file, media, and command operations (never silent).
@@ -162,6 +221,7 @@ pub struct EditorApp {
     pub(crate) second_sub_last_autosave_ns: u64,
     pub(crate) second_sub_range_sync_key: Option<(Option<usize>, u64, u64)>,
     pub(crate) last_open_dialog: Option<ActiveDialog>,
+    pub(crate) pending_post_open: Option<PendingPostOpen>,
 }
 
 impl EditorApp {
@@ -239,6 +299,7 @@ impl EditorApp {
             second_sub_last_autosave_ns: 0,
             second_sub_range_sync_key: None,
             last_open_dialog: None,
+            pending_post_open: None,
         };
         dialogs_extra_bridge::sync_video_details_from_provider(&mut app);
         app.rebuild_markers();
@@ -308,6 +369,7 @@ impl EditorApp {
             second_sub_last_autosave_ns: 0,
             second_sub_range_sync_key: None,
             last_open_dialog: None,
+            pending_post_open: None,
         };
         dialogs_exec::sync_properties_from_script(&mut app);
         app.init_ui_state_fingerprint();
@@ -329,6 +391,7 @@ impl EditorApp {
         self.autosave_enqueued_commit = None;
         self.stage1_tracker.reset_lines();
         self.pending_reconcile = None;
+        self.pending_post_open = None;
         self.release_session_lock();
         self.current_path = None;
         self.close_confirmed = false;
@@ -345,6 +408,28 @@ impl EditorApp {
         if let Some(ref mut sec) = self.second_sub {
             sec.set_active_line_filter(self.shell.grid.model.line_filter());
         }
+    }
+
+    /// Completes any post-open indexing / session-lock / hook work that was deferred past the
+    /// first frame on a large (`>= 2,000` lines) subtitle open.
+    pub fn flush_pending_post_open(&mut self) {
+        let Some(pending) = self.pending_post_open.take() else {
+            return;
+        };
+        if pending.needs_line_class {
+            self.shell
+                .grid
+                .finish_deferred_line_class(self.shell.doc.script());
+            if let Some(ref mut sec) = self.second_sub {
+                sec.sync_main_classes_from(self.shell.grid.model.line_class_index());
+            }
+        }
+        if self.shell.grid.has_any_comment() {
+            let folds = ass_core::extract_folds(self.shell.doc.script());
+            self.shell.grid.model.set_folds(folds);
+        }
+        self.acquire_session_lock_for_current_doc();
+        self.finish_subtitle_open_hooks(&pending.path);
     }
 
     /// Opens an `.ass`, `.ssa`, `.srt`, `.wav`, or `.mkv` file from disk (never silent on errors).
@@ -364,7 +449,9 @@ impl EditorApp {
             return Ok(());
         }
         self.close_confirmed = false;
-        if dialogs_extra_bridge::open_subtitle_with_charset_check(self, path)? {
+        if dialogs_extra_bridge::open_subtitle_with_charset_check(self, path)?
+            && self.pending_post_open.is_none()
+        {
             self.finish_subtitle_open_hooks(path);
         }
         Ok(())
@@ -443,6 +530,7 @@ impl EditorApp {
 
     /// Saves the active script to `dest` atomically via `autosave::write_atomic`.
     pub fn save_as(&mut self, dest: &Path) -> Result<(), AppError> {
+        self.flush_pending_post_open();
         let dest_key = autosave::canonical_path_hash(dest);
         fs::create_dir_all(&self.autosave_cfg.autosave_dir)?;
         let lock = fs::File::options()
@@ -653,6 +741,9 @@ impl EditorApp {
     /// Polls the autosave interval, drains completed off-thread snapshots, and enqueues a new
     /// atomic autosave on [`AutosaveWorker`] when due without blocking the UI thread on disk I/O.
     pub fn poll_autosave(&mut self, now_ns: u64) -> Result<Option<PathBuf>, AppError> {
+        if self.shell.doc.is_autosave_dirty() {
+            self.flush_pending_post_open();
+        }
         let mut completed: Option<PathBuf> = None;
         let mut first_err: Option<AppError> = None;
         if let Some(worker) = self.autosave_worker.as_ref() {
@@ -886,7 +977,9 @@ impl EditorApp {
         let wav = WavAudioProvider::from_path(wav_path).map_err(AppError::Audio)?;
         let dur = wav.duration_ms();
         let markers = TimelineMarkerIndex::new(Vec::new(), Vec::new());
+        let prev_link = self.shell.audio.link_zoom_volume;
         self.shell.attach_audio(dur, markers);
+        self.shell.audio.link_zoom_volume = prev_link;
         self.audio = Some(Box::new(wav));
         self.audio_path = Some(wav_path.to_path_buf());
         self.vad_cache.clear();
@@ -1007,14 +1100,19 @@ impl EditorApp {
 
     /// Re-synchronizes grid, edit box, and style manager lists from `shell.doc`.
     pub fn sync_ui_from_doc(&mut self) {
+        self.pending_post_open = None;
         self.last_audio_inactive_line = None;
         self.spell_sync.reset_keys();
         self.shell.grid.sync_from_script(self.shell.doc.script());
         if let Some(ref mut sec) = self.second_sub {
             sec.sync_main_classes_from(self.shell.grid.model.line_class_index());
         }
-        let folds = ass_core::extract_folds(self.shell.doc.script());
-        self.shell.grid.model.set_folds(folds);
+        if self.shell.grid.has_any_comment() {
+            let folds = ass_core::extract_folds(self.shell.doc.script());
+            self.shell.grid.model.set_folds(folds);
+        } else if !self.shell.grid.model.folds().is_empty() {
+            self.shell.grid.model.set_folds(Vec::new());
+        }
         if self.shell.grid.filter.is_active() {
             self.shell.grid.apply_quick_filter(self.shell.doc.script());
         }
@@ -1032,6 +1130,72 @@ impl EditorApp {
             .collect();
         self.shell.dialogs.script_styles = styles;
         dialogs_exec::sync_properties_from_script(self);
+    }
+
+    /// First-screen UI sync for large opens (`>= 2,000` lines): syncs the first 64 rows and
+    /// timings immediately while deferring full `LineClassIndex` and fold extraction until after
+    /// the first frame paints. Returns `true` if `LineClassIndex` was deferred.
+    pub(crate) fn sync_ui_from_doc_first_screen(&mut self) -> bool {
+        self.last_audio_inactive_line = None;
+        self.spell_sync.reset_keys();
+        let deferred_lc = self
+            .shell
+            .grid
+            .sync_from_script_first_screen(self.shell.doc.script());
+        if !deferred_lc {
+            if let Some(ref mut sec) = self.second_sub {
+                sec.sync_main_classes_from(self.shell.grid.model.line_class_index());
+            }
+            if self.shell.grid.has_any_comment() {
+                let folds = ass_core::extract_folds(self.shell.doc.script());
+                self.shell.grid.model.set_folds(folds);
+            } else if !self.shell.grid.model.folds().is_empty() {
+                self.shell.grid.model.set_folds(Vec::new());
+            }
+        }
+        self.shell
+            .grid
+            .model
+            .set_selection(self.shell.doc.active_line(), self.shell.doc.selection());
+        self.shell.editbox.active_line = None;
+        let styles: Vec<String> = self
+            .shell
+            .doc
+            .script()
+            .styles()
+            .map(|st| st.name().to_owned())
+            .collect();
+        self.shell.dialogs.script_styles = styles;
+        dialogs_exec::sync_properties_from_script(self);
+        deferred_lc
+    }
+
+    /// Fast UI sync for timing-only commits (`CommitType::TIMES`): updates grid timings/overlaps
+    /// and hydrated viewport rows without rebuilding `LineClassIndex`, folds, styles, or spellcheck.
+    fn sync_times_only_from_doc(&mut self) {
+        self.last_audio_inactive_line = None;
+        self.shell
+            .grid
+            .sync_times_from_script(self.shell.doc.script());
+        self.shell.editbox.active_line = None;
+    }
+
+    /// Fast UI sync for text-only commits (`CommitType::TEXT`): preserves grid timings/overlaps,
+    /// lazily invalidates hydrated text caches, and skips rebuilding styles/properties.
+    fn sync_text_only_from_doc(&mut self) {
+        self.last_audio_inactive_line = None;
+        self.spell_sync.reset_keys();
+        self.shell
+            .grid
+            .sync_text_from_script(self.shell.doc.script());
+        if let Some(ref mut sec) = self.second_sub {
+            sec.sync_main_classes_from(self.shell.grid.model.line_class_index());
+        }
+        if !self.shell.grid.model.folds().is_empty() {
+            let folds = ass_core::extract_folds(self.shell.doc.script());
+            self.shell.grid.model.set_folds(folds);
+        }
+        self.shell.editbox.active_line = None;
     }
 
     /// Executes a canonical command ID end-to-end against `document` and logic crates.
@@ -1547,7 +1711,7 @@ impl EditorApp {
                     ..EngineConfig::default()
                 };
                 let engine = KaraTemplater::new(cfg);
-                let metrics = FallbackTextExtents;
+                let metrics = app_text_extents(self.shell.doc.script());
                 let report = engine
                     .apply(&mut clone, &metrics)
                     .map_err(|e| AppError::Edit(e.to_string()))?;
@@ -1738,7 +1902,11 @@ impl EditorApp {
         forward: bool,
         all_rows: bool,
     ) -> Result<(), AppError> {
-        let sel_set: BTreeSet<usize> = self.shell.doc.selection().iter().copied().collect();
+        let sel_set: BTreeSet<usize> = if all_rows {
+            BTreeSet::new()
+        } else {
+            self.shell.doc.selection().iter().copied().collect()
+        };
         let opts = ShiftOptions {
             amount: ShiftAmount::TimeCs(amount_cs),
             direction: if forward {
@@ -1905,7 +2073,13 @@ impl EditorApp {
             .map_err(|e| AppError::Document(e.to_string()))?;
         self.stage1_tracker
             .record_commit_at_depth(self.shell.doc.undo_len(), tracked);
-        self.sync_ui_from_doc();
+        if commit_type == CommitType::TIMES {
+            self.sync_times_only_from_doc();
+        } else if commit_type == CommitType::TEXT {
+            self.sync_text_only_from_doc();
+        } else {
+            self.sync_ui_from_doc();
+        }
         Ok(())
     }
 
@@ -2189,6 +2363,13 @@ impl EditorApp {
 
     pub fn show(&mut self, ui: &mut Ui, clock: &dyn Clock) {
         let frame_now_ns = clock.now_ns();
+        if self
+            .pending_post_open
+            .as_ref()
+            .is_some_and(|p| p.frame_rendered)
+        {
+            self.flush_pending_post_open();
+        }
         self.media_pre_show(clock);
         self.sync_audio_snap_and_spans();
         let active_idx = self.shell.doc.active_line().unwrap_or(0);
@@ -2235,6 +2416,10 @@ impl EditorApp {
         }
         self.media_post_show(&ctx, clock);
         self.show_modal_prompts(&ctx);
+        if let Some(ref mut pending) = self.pending_post_open {
+            pending.frame_rendered = true;
+            ctx.request_repaint();
+        }
     }
 
     /// Applies the pending Stage-2 reconciliation proposal as one undo step and updates

@@ -86,7 +86,13 @@ fn apply_modify_event_text(
         .events_section_mut()
         .and_then(|sec| sec.get_event_mut(index))
         .ok_or(AssError::EventIndexOutOfRange(index))?;
-    text.clone_into(&mut ev.text);
+    if ev.text.capacity() >= text.len() {
+        // Fast in-place copy avoiding reallocation checks when existing buffer fits.
+        ev.text.clear();
+        ev.text.push_str(text);
+    } else {
+        text.clone_into(&mut ev.text);
+    }
     ev.clean_flags &= !CLEAN_TEXT_NO_CRLF;
     if ev.raw_line.is_some() {
         ev.raw_line = None;

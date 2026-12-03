@@ -544,14 +544,18 @@ pub struct SubtitleGridState {
     /// (bit 0 = Layer, 1 = Effect, 2 = `MarginL`, 3 = `MarginR`, 4 = `MarginV`, 5 = Actor).
     non_default_cols: u8,
     grid_rev: u64,
+    comment_rows: u32,
     /// Sparse index table (`u32::MAX` = unhydrated) into `hydrated_rows`: 0.8 MB for 200k rows
     /// instead of 38 MB of unhydrated `CachedRow` structs.
     row_cache_idx: Vec<u32>,
     hydrated_rows: Vec<CachedRow>,
+    timing_scratch: Vec<RowTiming>,
     style_interner: Vec<Arc<str>>,
     old_text_buf: String,
     old_markers_buf: InlineMarkers,
     context_menu_row: Option<usize>,
+    /// Column index (`0..12` into `column_widths`) currently being drag-resized in the header.
+    resizing_col: Option<usize>,
     galley_epoch: ui_theme::GalleyEpoch,
     header_galleys: [Option<CachedHeaderGalley>; 12],
     row_galley_cache: Vec<CachedGridRowGalleys>,
@@ -627,12 +631,15 @@ impl Default for SubtitleGridState {
             },
             non_default_cols: 0,
             grid_rev: 1,
+            comment_rows: 0,
             row_cache_idx: Vec::new(),
             hydrated_rows: Vec::new(),
+            timing_scratch: Vec::new(),
             style_interner: Vec::with_capacity(16),
             old_text_buf: String::with_capacity(128),
             old_markers_buf: InlineMarkers::default(),
             context_menu_row: None,
+            resizing_col: None,
             galley_epoch: ui_theme::GalleyEpoch::default(),
             header_galleys: std::array::from_fn(|_| None),
             row_galley_cache: vec![CachedGridRowGalleys::default(); 256],
@@ -731,24 +738,64 @@ impl SubtitleGridState {
         }
     }
 
+    /// Returns `true` if the most recently synced script contained at least one `Comment` event
+    /// (used to skip O(N) fold extraction on dialogue-only scripts).
+    #[inline]
+    #[must_use]
+    pub const fn has_any_comment(&self) -> bool {
+        self.comment_rows != 0
+    }
+
     /// Syncs the underlying [`GridModel`] timings and O(1) render cache from `script`,
     /// preserving any active quick-filter mask.
     pub fn sync_from_script(&mut self, script: &ScriptFile) {
+        self.sync_from_script_inner(script, true);
+    }
+
+    /// Fast first-screen sync for large scripts (`>= 2,000` lines): populates row count,
+    /// timings/overlaps, non-default column bits, and hydrates the first 64 rows, while deferring
+    /// the full `LineClassIndex::from_script` scan until [`Self::finish_deferred_line_class`] runs
+    /// after the first frame paints.
+    ///
+    /// Returns `true` if `LineClassIndex` was deferred and must be completed later.
+    pub fn sync_from_script_first_screen(&mut self, script: &ScriptFile) -> bool {
+        let count = script
+            .events_section()
+            .map_or(0, ass_core::EventsSection::event_count);
+        if count < 2_000 || self.filter.is_active() {
+            self.sync_from_script_inner(script, true);
+            return false;
+        }
+        self.sync_from_script_inner(script, false);
+        true
+    }
+
+    /// Completes the deferred `LineClassIndex` build after the first screen has been painted.
+    pub fn finish_deferred_line_class(&mut self, script: &ScriptFile) {
+        self.model
+            .set_line_class(LineClassIndex::from_script(script));
+    }
+
+    fn sync_from_script_inner(&mut self, script: &ScriptFile, build_line_class: bool) {
         self.grid_rev = self.grid_rev.wrapping_add(1);
         let rev = self.grid_rev;
         let count = script
             .events_section()
             .map_or(0, ass_core::EventsSection::event_count);
-        let mut rows = Vec::with_capacity(count);
+        let mut rows = std::mem::take(&mut self.timing_scratch);
+        rows.clear();
+        rows.reserve(count);
         self.row_cache_idx.clear();
         self.row_cache_idx.resize(count, u32::MAX);
         self.hydrated_rows.clear();
         self.hydrated_rows.reserve(count.min(64));
         self.non_default_cols = 0;
+        self.comment_rows = 0;
         self.last_vis_start = usize::MAX;
         for (idx, ev) in script.events().enumerate() {
             self.non_default_cols |= Self::event_non_default_bits(ev);
             let is_comment = ev.kind() == EventKind::Comment;
+            self.comment_rows += u32::from(is_comment);
             let start_cs = ev.start().as_cs();
             let end_cs = ev.end().as_cs();
             rows.push(RowTiming {
@@ -760,8 +807,100 @@ impl SubtitleGridState {
                 self.hydrate_row_with_text(idx, ev, ev.text(), rev);
             }
         }
-        self.model
-            .load_rows_with_class(&rows, LineClassIndex::from_script(script));
+        if build_line_class {
+            self.model
+                .load_rows_with_class(&rows, LineClassIndex::from_script(script));
+        } else {
+            self.model.load_rows(&rows);
+        }
+        self.timing_scratch = rows;
+        if self.filter.is_active() {
+            self.apply_quick_filter(script);
+        }
+        self.spell.all_dirty = true;
+        self.spell.clear();
+        self.spell.dirty_rows.clear();
+    }
+
+    /// Fast sync path for timing-only commits (`CommitType::TIMES`, e.g. Shift Times / TPP):
+    /// updates `OverlapIndex` in place without rebuilding `LineClassIndex`, selection, folds,
+    /// or spellcheck state, and refreshes only already-hydrated rows.
+    pub fn sync_times_from_script(&mut self, script: &ScriptFile) {
+        let count = script
+            .events_section()
+            .map_or(0, ass_core::EventsSection::event_count);
+        if count != self.model.row_count() || count != self.row_cache_idx.len() {
+            self.sync_from_script(script);
+            return;
+        }
+        self.grid_rev = self.grid_rev.wrapping_add(1);
+        let rev = self.grid_rev;
+        let mut rows = std::mem::take(&mut self.timing_scratch);
+        rows.clear();
+        rows.reserve(count);
+        for (idx, ev) in script.events().enumerate() {
+            let is_comment = ev.kind() == EventKind::Comment;
+            let start_cs = ev.start().as_cs();
+            let end_cs = ev.end().as_cs();
+            rows.push(RowTiming {
+                start_cs,
+                end_cs,
+                is_comment,
+            });
+            let slot_u32 = self.row_cache_idx[idx];
+            if slot_u32 != u32::MAX
+                && let Some(slot) = self.hydrated_rows.get_mut(slot_u32 as usize)
+                && (slot.start_cs != start_cs || slot.end_cs != end_cs)
+            {
+                let dur_changed =
+                    slot.end_cs.saturating_sub(slot.start_cs) != end_cs.saturating_sub(start_cs);
+                slot.start_cs = start_cs;
+                slot.end_cs = end_cs;
+                slot.meta_rev = rev;
+                if dur_changed && !slot.cps_exempt {
+                    let (new_cps, new_cps_exempt) = hydrate_row_text(
+                        ev.text(),
+                        is_comment,
+                        ev.effect(),
+                        start_cs,
+                        end_cs,
+                        &self.display_cfg,
+                        self.tag_marker,
+                        self.hide_karaoke_only_markers,
+                        &mut self.old_text_buf,
+                        &mut self.old_markers_buf,
+                    );
+                    slot.cps = new_cps;
+                    slot.cps_exempt = new_cps_exempt;
+                    slot.cps_rev = rev;
+                }
+            }
+        }
+        self.model.update_timings_only(&rows);
+        self.timing_scratch = rows;
+        if self.filter.overlaps_only {
+            self.apply_quick_filter(script);
+        }
+    }
+
+    /// Fast sync path for text-only commits (`CommitType::TEXT`, e.g. Replace All):
+    /// preserves `RowTiming` and `OverlapIndex`, lazily invalidates hydrated row text caches,
+    /// and only rebuilds `LineClassIndex` when a line filter is active.
+    pub fn sync_text_from_script(&mut self, script: &ScriptFile) {
+        let count = script
+            .events_section()
+            .map_or(0, ass_core::EventsSection::event_count);
+        if count != self.model.row_count() || count != self.row_cache_idx.len() {
+            self.sync_from_script(script);
+            return;
+        }
+        self.grid_rev = self.grid_rev.wrapping_add(1);
+        self.row_cache_idx.fill(u32::MAX);
+        self.hydrated_rows.clear();
+        if self.model.line_filter() != LineFilter::All {
+            self.model
+                .set_line_class(LineClassIndex::from_script(script));
+        }
         if self.filter.is_active() {
             self.apply_quick_filter(script);
         }

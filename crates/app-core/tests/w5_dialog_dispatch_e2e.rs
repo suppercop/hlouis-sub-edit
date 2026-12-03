@@ -233,7 +233,7 @@ fn e2e_karaoke_templater_dialog_generates_fx_and_is_undoable() {
 
     let mut app = click_button_and_pump(app, "Apply Karaoke Template");
 
-    // Counts were synced on open, and 3 fx lines were generated (one per syllable).
+    // Counts were synced on open, and 4 fx lines were generated (leading syl[0] + 3 syllables, matching Aegisub 3.5.1).
     assert_eq!(app.shell.dialogs.kara_template_count, 1);
     let fx_count = app
         .shell
@@ -243,8 +243,8 @@ fn e2e_karaoke_templater_dialog_generates_fx_and_is_undoable() {
         .filter(|e| e.kind() == EventKind::Dialogue && e.effect() == "fx")
         .count();
     assert_eq!(
-        fx_count, 3,
-        "expected 3 generated fx lines, log: {}",
+        fx_count, 4,
+        "expected 4 generated fx lines (syl[0] + 3 syllables), log: {}",
         app.shell.dialogs.kara_last_log
     );
     assert_eq!(
@@ -532,7 +532,7 @@ fn e2e_audio_sliders_and_view_settings_persist_across_restart_and_media_detach()
     app.shell.audio.viewport.ms_per_px = 12.0 / 5.5;
     app.shell.audio.v_zoom = 2.75;
     app.shell.audio.volume = 0.45;
-    app.shell.audio.link_zoom_volume = true;
+    app.shell.audio.link_zoom_volume = false;
     app.shell.audio.spectrum_mode = false;
     app.shell.layout_state.top_height_ratio = 0.48;
     app.shell.layout_state.video_width_ratio = 0.41;
@@ -545,6 +545,11 @@ fn e2e_audio_sliders_and_view_settings_persist_across_restart_and_media_detach()
 
     // save_settings must snapshot live UI state automatically.
     app.save_settings(&tmp).expect("save_settings");
+    let saved_json = std::fs::read_to_string(&tmp).expect("read saved json");
+    assert!(
+        saved_json.contains("\"audio_link_zoom_volume\": false"),
+        "false audio_link_zoom_volume must be persisted in saved JSON"
+    );
 
     // Restart into a brand-new app model and load settings from disk.
     let mut app2 = EditorApp::new_without_demo_media(ScriptFile::new_default());
@@ -554,7 +559,7 @@ fn e2e_audio_sliders_and_view_settings_persist_across_restart_and_media_detach()
     assert!((app2.shell.audio.viewport.ms_per_px - (12.0 / 5.5)).abs() < 1e-4);
     assert!((app2.shell.audio.v_zoom - 2.75).abs() < 1e-5);
     assert!((app2.shell.audio.volume - 0.45).abs() < 1e-5);
-    assert!(app2.shell.audio.link_zoom_volume);
+    assert!(!app2.shell.audio.link_zoom_volume);
     assert!(!app2.shell.audio.spectrum_mode);
     assert!((app2.shell.layout_state.top_height_ratio - 0.48).abs() < 1e-5);
     assert!((app2.shell.layout_state.video_width_ratio - 0.41).abs() < 1e-5);
@@ -571,8 +576,31 @@ fn e2e_audio_sliders_and_view_settings_persist_across_restart_and_media_detach()
     assert!((app2.shell.audio.viewport.ms_per_px - (12.0 / 5.5)).abs() < 1e-4);
     assert!((app2.shell.audio.v_zoom - 2.75).abs() < 1e-5);
     assert!((app2.shell.audio.volume - 0.45).abs() < 1e-5);
-    assert!(app2.shell.audio.link_zoom_volume);
+    assert!(!app2.shell.audio.link_zoom_volume);
     assert!(!app2.shell.audio.spectrum_mode);
+
+    // Opening a WAV audio file after relaunch must also keep `link_zoom_volume == false`.
+    let wav_path =
+        std::env::temp_dir().join(format!("hlouis_w6_link_persist_{}.wav", std::process::id()));
+    {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 8_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(&wav_path, spec).expect("create wav");
+        for _ in 0..800 {
+            w.write_sample(0i16).expect("write sample");
+        }
+        w.finalize().expect("finalize wav");
+    }
+    app2.open_wav_audio(&wav_path).expect("open_wav_audio");
+    assert!(
+        !app2.shell.audio.link_zoom_volume,
+        "opening audio must not reset link_zoom_volume"
+    );
+    let _ = std::fs::remove_file(&wav_path);
 
     // Migration of old settings JSON (missing the 4 newly appended UiStatePrefs fields).
     let old_json = r#"{"schema_version":1,"ui_state":{"audio_h_zoom_ms_per_px":4.0,"audio_v_zoom":1.8,"audio_volume":0.8}}"#;
@@ -583,7 +611,7 @@ fn e2e_audio_sliders_and_view_settings_persist_across_restart_and_media_detach()
     assert!((app3.shell.audio.h_zoom - 3.0).abs() < 1e-3);
     assert!((app3.shell.audio.v_zoom - 1.8).abs() < 1e-5);
     assert!((app3.shell.audio.volume - 0.8).abs() < 1e-5);
-    assert!(!app3.shell.audio.link_zoom_volume);
+    assert!(app3.shell.audio.link_zoom_volume);
     assert_eq!(app3.shell.layout_state.mode, layout::ViewMode::Full);
 
     let _ = std::fs::remove_file(&tmp);

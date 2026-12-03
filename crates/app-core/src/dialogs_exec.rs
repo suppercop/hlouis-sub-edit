@@ -6,7 +6,7 @@
 use crate::{AppError, EditorApp};
 use ass_core::{AssStyle, EditCommand, EventKind};
 use ass_tools::{AspectRatioMode, ResampleOptions, SearchScope, find_and_replace, shift_times};
-use dialogs_model::{JumpToMode, ShiftModeKind};
+use dialogs_model::{JumpToMode, ShiftAffectKind, ShiftModeKind};
 use document::CommitType;
 use script_props::{ScriptProperties, WrapStyle};
 use std::collections::BTreeSet;
@@ -221,30 +221,38 @@ pub(crate) fn try_run_dialog_command(app: &mut EditorApp, cmd_id: &str) -> Resul
 }
 
 fn apply_shift_times_dialog(app: &mut EditorApp) -> Result<(), AppError> {
-    let sel_set: BTreeSet<usize> = app.shell.doc.selection().iter().copied().collect();
+    let need_sel = matches!(
+        app.shell.dialogs.models.shift_times.affect,
+        ShiftAffectKind::Selected
+    );
+    let sel_set: BTreeSet<usize> = if need_sel {
+        app.shell.doc.selection().iter().copied().collect()
+    } else {
+        BTreeSet::new()
+    };
     let active = app.shell.doc.active_line().unwrap_or(0);
     let is_frames = matches!(
         app.shell.dialogs.models.shift_times.mode,
         ShiftModeKind::Frames
     );
-    let has_video = app.shell.playback.is_some();
-    let tc = app.active_video_timecodes();
-    let frame_times_cs: Vec<u32> = if is_frames {
-        if !has_video {
+    let (tc_opt, frame_times_cs): (Option<keyframes::Timecodes>, Vec<u32>) = if is_frames {
+        if app.shell.playback.is_none() {
             app.shell.dialogs.open = Some(ActiveDialog::ShiftTimes);
             return Err(AppError::Edit(
                 "frame-mode shift requires a loaded video".to_owned(),
             ));
         }
+        let tc = app.active_video_timecodes();
         let fc = app.stage1_timeline.as_ref().map_or_else(
             || app.video.frame_count(),
             |(m, _)| u32::try_from(m.pts_ns.len()).unwrap_or(u32::MAX),
         );
-        (0..fc)
+        let fts = (0..fc)
             .map(|f| tc.frame_to_time_cs(f, keyframes::TimeType::Exact))
-            .collect()
+            .collect();
+        (Some(tc), fts)
     } else {
-        Vec::new()
+        (None, Vec::new())
     };
 
     let opts = match app.shell.dialogs.models.shift_times.to_shift_options(
@@ -266,15 +274,13 @@ fn apply_shift_times_dialog(app: &mut EditorApp) -> Result<(), AppError> {
         }
     };
 
-    let mut shifted_indices = Vec::new();
-    collect_cmd_indices(&cmd, &mut shifted_indices);
-    let shifted_count = shifted_indices.len();
+    let shifted_count = count_cmd_events(&cmd);
     if shifted_count == 0 {
         "Shift Times: no lines changed.".clone_into(&mut app.shell.status_message);
         return Ok(());
     }
 
-    let tracked = if is_frames {
+    let tracked = if let Some(ref tc) = tc_opt {
         app.collect_time_edits_for_cmd(&cmd, |boundary, new_t, _| {
             let tt = match boundary {
                 crate::reconcile::BoundaryKind::Start => keyframes::TimeType::Start,
@@ -303,6 +309,16 @@ fn apply_shift_times_dialog(app: &mut EditorApp) -> Result<(), AppError> {
         .record_history(filename);
     app.shell.status_message = format!("Shifted {shifted_count} line(s).");
     Ok(())
+}
+
+#[inline]
+fn count_cmd_events(cmd: &EditCommand) -> usize {
+    match cmd {
+        EditCommand::ModifyEventTimes(v) => v.len(),
+        EditCommand::DeleteEvents(v) => v.len(),
+        EditCommand::Batch(items) => items.iter().map(count_cmd_events).sum(),
+        _ => 1,
+    }
 }
 
 fn apply_tpp_dialog(app: &mut EditorApp) -> Result<(), AppError> {
@@ -446,8 +462,12 @@ fn apply_replace_one_dialog(app: &mut EditorApp) -> Result<(), AppError> {
 }
 
 fn apply_replace_all_dialog(app: &mut EditorApp) -> Result<(), AppError> {
-    let sel_set: BTreeSet<usize> = app.shell.doc.selection().iter().copied().collect();
     let model = app.shell.dialogs.models.find_replace.clone();
+    let sel_set: BTreeSet<usize> = if model.selected_only {
+        app.shell.doc.selection().iter().copied().collect()
+    } else {
+        BTreeSet::new()
+    };
     let opts = model
         .to_find_replace_options(&sel_set)
         .map_err(|e| AppError::Edit(e.to_string()))?;

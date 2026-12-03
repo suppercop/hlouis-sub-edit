@@ -17,7 +17,7 @@ mod sandbox;
 mod tests;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::rc::Rc;
@@ -34,8 +34,12 @@ use thiserror::Error;
 
 use crate::parser::{normalize_expr_vars, parse_template_line};
 use crate::sandbox::{
-    LuaEnvTables, create_sandbox, install_tenv_helpers, set_furi_globals, set_line_globals,
-    set_syl_globals,
+    LuaEnvTables, LuaTableUsage, SYL_FIELD_ALL, SYL_FIELD_CENTER, SYL_FIELD_DURATION,
+    SYL_FIELD_END_TIME, SYL_FIELD_HEIGHT, SYL_FIELD_I, SYL_FIELD_INLINE_FX, SYL_FIELD_KDUR,
+    SYL_FIELD_LEFT, SYL_FIELD_MID_TIME, SYL_FIELD_POSTSPACE, SYL_FIELD_PRESPACE, SYL_FIELD_RIGHT,
+    SYL_FIELD_START_TIME, SYL_FIELD_TAG, SYL_FIELD_TEXT, SYL_FIELD_TEXT_SPACESTRIPPED,
+    SYL_FIELD_TEXT_STRIPPED, SYL_FIELD_WIDTH, SYL_FIELD_X, SYL_FIELD_Y, create_sandbox,
+    install_tenv_helpers, set_furi_globals, set_line_globals, set_syl_globals,
 };
 
 /// Maximum number of loop iterations permitted for a single template unit (`loop N`, `maxloop(N)`,
@@ -247,7 +251,9 @@ pub(crate) enum InlineVar {
     MarginR,
     MarginV,
     X,
+    Center,
     Y,
+    Middle,
     Left,
     Right,
     Top,
@@ -255,7 +261,9 @@ pub(crate) enum InlineVar {
     Width,
     Height,
     LX,
+    LCenter,
     LY,
+    LMiddle,
     LLeft,
     LRight,
     LTop,
@@ -352,16 +360,20 @@ impl InlineVar {
             "margin_l" => Self::MarginL,
             "margin_r" => Self::MarginR,
             "margin_v" => Self::MarginV,
-            "x" | "center" => Self::X,
-            "y" | "middle" => Self::Y,
+            "x" => Self::X,
+            "center" => Self::Center,
+            "y" => Self::Y,
+            "middle" => Self::Middle,
             "left" => Self::Left,
             "right" => Self::Right,
             "top" => Self::Top,
             "bottom" => Self::Bottom,
             "width" => Self::Width,
             "height" => Self::Height,
-            "lx" | "lcenter" => Self::LX,
-            "ly" | "lmiddle" => Self::LY,
+            "lx" => Self::LX,
+            "lcenter" => Self::LCenter,
+            "ly" => Self::LY,
+            "lmiddle" => Self::LMiddle,
             "lleft" => Self::LLeft,
             "lright" => Self::LRight,
             "ltop" => Self::LTop,
@@ -565,7 +577,7 @@ fn write_inline_var(
         InlineVar::SMid | InlineVar::CMid => push_i64(out, s_mid),
         InlineVar::KDur => push_i64(out, s_dur / 10),
         InlineVar::Si => push_usize(out, syl.map_or(0, |s| s.i)),
-        InlineVar::Sn => push_usize(out, karaskel_out.line_syllables(line).len()),
+        InlineVar::Sn => push_usize(out, karaskel_out.line_kara_count(line)),
         InlineVar::Li => push_usize(out, li),
         InlineVar::Ln => push_usize(out, ln),
         InlineVar::Ci => push_usize(out, ci),
@@ -579,21 +591,29 @@ fn write_inline_var(
             push_i64(out, v);
         }
         InlineVar::FDur => push_i64(out, furi.map_or(s_dur, |f| f.duration)),
-        InlineVar::FX | InlineVar::FCenter => {
-            format_num(out, furi.map_or(line.center, |f| line.left + f.center));
+        InlineVar::FX => {
+            format_floor_round(out, furi.map_or(line.x, |f| furi_x_coord(line, f)));
         }
-        InlineVar::FY | InlineVar::FMiddle => {
-            format_num(out, furi.map_or(line.middle, |f| f.middle));
+        InlineVar::FCenter => {
+            format_floor_round(out, furi.map_or(line.center, |f| line.left + f.center));
+        }
+        InlineVar::FY => {
+            format_floor_round(out, syl_y_coord(line, furi));
+        }
+        InlineVar::FMiddle => {
+            format_floor_round(out, furi.map_or(line.middle, |f| furi_middle(line, f)));
         }
         InlineVar::FLeft => {
-            format_num(out, furi.map_or(line.left, |f| line.left + f.left));
+            format_floor_round(out, furi.map_or(line.left, |f| line.left + f.left));
         }
         InlineVar::FRight => {
-            format_num(out, furi.map_or(line.right, |f| line.left + f.right));
+            format_floor_round(out, furi.map_or(line.right, |f| line.left + f.right));
         }
-        InlineVar::FTop => format_num(out, furi.map_or(line.top, |f| f.top)),
-        InlineVar::FBottom => format_num(out, furi.map_or(line.bottom, |f| f.bottom)),
-        InlineVar::FWidth => format_num(out, furi.map_or(line.width, |f| f.width)),
+        InlineVar::FTop => format_floor_round(out, furi.map_or(line.top, |f| furi_top(line, f))),
+        InlineVar::FBottom => {
+            format_floor_round(out, furi.map_or(line.bottom, |_| (line.top + 0.5).floor()));
+        }
+        InlineVar::FWidth => format_floor_round(out, furi.map_or(line.width, |f| f.width)),
         InlineVar::FHeight => format_num(out, furi.map_or(line.height, |f| f.height)),
         InlineVar::J => push_usize(out, j),
         InlineVar::MaxJ => push_usize(out, ctl.max_loops),
@@ -628,65 +648,94 @@ fn write_inline_var(
         }
         InlineVar::X => {
             let v = furi.map_or_else(
-                || syl.map_or(line.x, |s| line.left + s.center),
+                || syl.map_or(line.x, |s| syl_x_coord(line, s)),
+                |f| furi_x_coord(line, f),
+            );
+            format_floor_round(out, v);
+        }
+        InlineVar::Center => {
+            let v = furi.map_or_else(
+                || syl.map_or(line.center, |s| line.left + s.center),
                 |f| line.left + f.center,
             );
-            format_num(out, v);
+            format_floor_round(out, v);
         }
         InlineVar::Y => {
-            let v = furi.map_or_else(
-                || if syl.is_some() { line.middle } else { line.y },
-                |f| f.middle,
-            );
-            format_num(out, v);
+            let v = if syl.is_some() || furi.is_some() {
+                syl_y_coord(line, furi)
+            } else {
+                line.y
+            };
+            format_floor_round(out, v);
+        }
+        InlineVar::Middle => {
+            format_floor_round(out, furi.map_or(line.middle, |f| furi_middle(line, f)));
         }
         InlineVar::Left => {
             let v = furi.map_or_else(
                 || syl.map_or(line.left, |s| line.left + s.left),
                 |f| line.left + f.left,
             );
-            format_num(out, v);
+            format_floor_round(out, v);
         }
         InlineVar::Right => {
             let v = furi.map_or_else(
                 || syl.map_or(line.right, |s| line.left + s.right),
                 |f| line.left + f.right,
             );
-            format_num(out, v);
+            format_floor_round(out, v);
         }
-        InlineVar::Top => format_num(out, furi.map_or(line.top, |f| f.top)),
-        InlineVar::Bottom => format_num(out, furi.map_or(line.bottom, |f| f.bottom)),
+        InlineVar::Top => format_floor_round(out, furi.map_or(line.top, |f| furi_top(line, f))),
+        InlineVar::Bottom => {
+            format_floor_round(out, furi.map_or(line.bottom, |_| (line.top + 0.5).floor()));
+        }
         InlineVar::Width => {
             let v = furi.map_or_else(|| syl.map_or(line.width, |s| s.width), |f| f.width);
-            format_num(out, v);
+            format_floor_round(out, v);
         }
         InlineVar::Height => {
-            let v = furi.map_or_else(|| syl.map_or(line.height, |s| s.height), |f| f.height);
-            format_num(out, v);
+            if let Some(f) = furi {
+                format_num(out, f.height);
+            } else if let Some(s) = syl {
+                format_num(out, s.height);
+            } else {
+                format_floor_round(out, line.height);
+            }
         }
-        InlineVar::LX => format_num(out, line.center),
-        InlineVar::LY | InlineVar::SY | InlineVar::SMiddle | InlineVar::CY | InlineVar::CMiddle => {
-            format_num(out, line.middle);
+        InlineVar::LX => format_floor_round(out, line.x),
+        InlineVar::LCenter => format_floor_round(out, line.center),
+        InlineVar::LY => format_floor_round(out, line.y),
+        InlineVar::LMiddle => format_floor_round(out, line.middle),
+        InlineVar::LLeft => format_floor_round(out, line.left),
+        InlineVar::LRight => format_floor_round(out, line.right),
+        InlineVar::LTop => format_floor_round(out, line.top),
+        InlineVar::LBottom => format_floor_round(out, line.bottom),
+        InlineVar::LWidth => format_floor_round(out, line.width),
+        InlineVar::LHeight => format_floor_round(out, line.height),
+        InlineVar::SX | InlineVar::CX => {
+            format_floor_round(out, syl.map_or(line.x, |s| syl_x_coord(line, s)));
         }
-        InlineVar::LLeft => format_num(out, line.left),
-        InlineVar::LRight => format_num(out, line.right),
-        InlineVar::LTop | InlineVar::CTop | InlineVar::STop => format_num(out, line.top),
-        InlineVar::LBottom | InlineVar::CBottom | InlineVar::SBottom => {
-            format_num(out, line.bottom);
+        InlineVar::SCenter | InlineVar::CCenter => {
+            format_floor_round(out, syl.map_or(line.center, |s| line.left + s.center));
         }
-        InlineVar::LWidth => format_num(out, line.width),
-        InlineVar::LHeight => format_num(out, line.height),
-        InlineVar::SX | InlineVar::SCenter | InlineVar::CX | InlineVar::CCenter => {
-            format_num(out, syl.map_or(line.center, |s| line.left + s.center));
+        InlineVar::SY | InlineVar::CY => format_floor_round(out, syl_y_coord(line, furi)),
+        InlineVar::SMiddle | InlineVar::CMiddle => {
+            format_floor_round(out, furi.map_or(line.middle, |f| furi_middle(line, f)));
+        }
+        InlineVar::STop | InlineVar::CTop => {
+            format_floor_round(out, furi.map_or(line.top, |f| furi_top(line, f)));
+        }
+        InlineVar::SBottom | InlineVar::CBottom => {
+            format_floor_round(out, furi.map_or(line.bottom, |_| (line.top + 0.5).floor()));
         }
         InlineVar::SLeft | InlineVar::CLeft => {
-            format_num(out, syl.map_or(line.left, |s| line.left + s.left));
+            format_floor_round(out, syl.map_or(line.left, |s| line.left + s.left));
         }
         InlineVar::SRight | InlineVar::CRight => {
-            format_num(out, syl.map_or(line.right, |s| line.left + s.right));
+            format_floor_round(out, syl.map_or(line.right, |s| line.left + s.right));
         }
         InlineVar::SWidth | InlineVar::CWidth => {
-            format_num(out, syl.map_or(line.width, |s| s.width));
+            format_floor_round(out, syl.map_or(line.width, |s| s.width));
         }
         InlineVar::SHeight | InlineVar::CHeight => {
             format_num(out, syl.map_or(line.height, |s| s.height));
@@ -707,6 +756,64 @@ fn write_inline_var(
                 out.push_str(karaskel_out.line_text(line));
             }
         }
+    }
+}
+
+#[inline]
+fn syl_x_coord(line: &PreprocessedLine, syl: &KaraskelSyllable) -> f64 {
+    match line.alignment {
+        1 | 4 | 7 => line.left + syl.left,
+        3 | 6 | 9 => line.left + syl.right,
+        _ => line.left + syl.center,
+    }
+}
+
+#[inline]
+fn furi_x_coord(line: &PreprocessedLine, furi: &FuriganaEntry) -> f64 {
+    match line.alignment {
+        1 | 4 | 7 => line.left + furi.left,
+        3 | 6 | 9 => line.left + furi.right,
+        _ => line.left + furi.center,
+    }
+}
+
+#[inline]
+fn furi_top(line: &PreprocessedLine, furi: &FuriganaEntry) -> f64 {
+    (line.top + 0.5).floor() - furi.height
+}
+
+#[inline]
+fn furi_middle(line: &PreprocessedLine, furi: &FuriganaEntry) -> f64 {
+    (line.top + 0.5).floor() - furi.height * 0.5
+}
+
+#[inline]
+fn syl_y_coord(line: &PreprocessedLine, furi: Option<&FuriganaEntry>) -> f64 {
+    if let Some(f) = furi {
+        let ltop = (line.top + 0.5).floor();
+        match line.alignment {
+            7..=9 => ltop - f.height,
+            4..=6 => ltop - f.height * 0.5,
+            _ => ltop,
+        }
+    } else {
+        match line.alignment {
+            7..=9 => line.top,
+            4..=6 => line.middle,
+            _ => line.bottom,
+        }
+    }
+}
+
+/// Formats `v` rounded with Aegisub `kara-templater.lua` `math.floor(v + 0.5)`.
+#[inline]
+fn format_floor_round(out: &mut String, v: f64) {
+    let r = (v + 0.5).floor();
+    if r.is_finite() && r.abs() < 1e15 {
+        #[allow(clippy::cast_possible_truncation)]
+        push_i64(out, r as i64);
+    } else {
+        format_num(out, v);
     }
 }
 
@@ -813,6 +920,27 @@ pub struct KaraTemplater {
     config: EngineConfig,
 }
 
+#[inline]
+fn is_lua_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn contains_lua_ident(src: &str, ident: &str) -> bool {
+    let bytes = src.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = src[start..].find(ident) {
+        let pos = start + rel;
+        let end = pos + ident.len();
+        let prev_ok = pos == 0 || !is_lua_ident_byte(bytes[pos - 1]);
+        let next_ok = end == bytes.len() || !is_lua_ident_byte(bytes[end]);
+        if prev_ok && next_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
 fn may_mutate_env_globals(src: &str) -> bool {
     src.contains("retime")
         || src.contains("_G")
@@ -821,6 +949,99 @@ fn may_mutate_env_globals(src: &str) -> bool {
         || src.contains("_ENV")
         || src.contains("tenv")
         || src.contains("set_temp")
+}
+
+fn may_mutate_loop_vars(src: &str) -> bool {
+    may_mutate_env_globals(src)
+        || contains_lua_ident(src, "j")
+        || contains_lua_ident(src, "maxj")
+        || contains_lua_ident(src, "ci")
+        || contains_lua_ident(src, "cn")
+        || contains_lua_ident(src, "maxloop")
+        || contains_lua_ident(src, "loopctl")
+        || contains_lua_ident(src, "relayer")
+        || contains_lua_ident(src, "restyle")
+        || contains_lua_ident(src, "line")
+}
+
+fn syl_field_bit(field: &str) -> u32 {
+    match field {
+        "i" => SYL_FIELD_I,
+        "start_time" => SYL_FIELD_START_TIME,
+        "end_time" => SYL_FIELD_END_TIME,
+        "duration" => SYL_FIELD_DURATION,
+        "mid_time" => SYL_FIELD_MID_TIME,
+        "kdur" => SYL_FIELD_KDUR,
+        "tag" => SYL_FIELD_TAG,
+        "inline_fx" => SYL_FIELD_INLINE_FX,
+        "left" => SYL_FIELD_LEFT,
+        "center" => SYL_FIELD_CENTER,
+        "right" => SYL_FIELD_RIGHT,
+        "width" => SYL_FIELD_WIDTH,
+        "height" => SYL_FIELD_HEIGHT,
+        "x" => SYL_FIELD_X,
+        "y" => SYL_FIELD_Y,
+        "text" => SYL_FIELD_TEXT,
+        "text_stripped" => SYL_FIELD_TEXT_STRIPPED,
+        "prespace" => SYL_FIELD_PRESPACE,
+        "postspace" => SYL_FIELD_POSTSPACE,
+        "text_spacestripped" => SYL_FIELD_TEXT_SPACESTRIPPED,
+        _ => SYL_FIELD_ALL,
+    }
+}
+
+fn analyze_lua_table_usage<'a>(sources: impl Iterator<Item = &'a str>) -> LuaTableUsage {
+    let mut usage = LuaTableUsage {
+        need_line: false,
+        need_orgline: false,
+        need_basesyl: false,
+        syl_fields: 0,
+    };
+    for src in sources {
+        if src.contains("tenv")
+            || src.contains("_G")
+            || src.contains("_ENV")
+            || src.contains("rawget")
+            || src.contains("pairs")
+            || src.contains("next")
+            || src.contains("set_temp")
+            || src.contains("getfenv")
+            || src.contains("setfenv")
+        {
+            return LuaTableUsage::ALL;
+        }
+        if contains_lua_ident(src, "line") {
+            usage.need_line = true;
+        }
+        if contains_lua_ident(src, "orgline") {
+            usage.need_orgline = true;
+        }
+        if contains_lua_ident(src, "basesyl") {
+            usage.need_basesyl = true;
+        }
+        let bytes = src.as_bytes();
+        let mut start = 0usize;
+        while let Some(rel) = src[start..].find("syl") {
+            let pos = start + rel;
+            let end = pos + 3;
+            let prev_ok = pos == 0 || !is_lua_ident_byte(bytes[pos - 1]);
+            let next_ok = end == bytes.len() || !is_lua_ident_byte(bytes[end]);
+            if prev_ok && next_ok {
+                if end < bytes.len() && bytes[end] == b'.' {
+                    let fstart = end + 1;
+                    let mut fend = fstart;
+                    while fend < bytes.len() && is_lua_ident_byte(bytes[fend]) {
+                        fend += 1;
+                    }
+                    usage.syl_fields |= syl_field_bit(&src[fstart..fend]);
+                } else {
+                    usage.syl_fields = SYL_FIELD_ALL;
+                }
+            }
+            start = pos + 1;
+        }
+    }
+    usage
 }
 
 impl KaraTemplater {
@@ -879,15 +1100,12 @@ impl KaraTemplater {
             }
         }
 
-        // Work on a staged clone so any Lua/sandbox error leaves the caller's `script` intact.
-        let mut working = script.clone();
-        let stripped_fx_lines = strip_fx_lines(&mut working);
-        let meta = collect_head(&working, None);
+        let meta = collect_head(script, None);
 
         // 1. Collect and partition templates, code lines, and mixins.
         let mut parsed_templates: Vec<ParsedTemplate> = Vec::new();
         let mut expr_sources: Vec<(usize, String)> = Vec::new();
-        if let Some(ev_sec) = working.events_section() {
+        if let Some(ev_sec) = script.events_section() {
             for (idx, ev) in ev_sec.events().enumerate() {
                 if let Some(pt) = parse_template_line::<FAST>(idx, ev, &mut expr_sources) {
                     parsed_templates.push(pt);
@@ -911,7 +1129,9 @@ impl KaraTemplater {
         for (i, pt) in parsed_templates.iter().enumerate() {
             match pt.kind {
                 TemplateKind::Code => {
-                    loop_vars_may_mutate = true;
+                    if may_mutate_loop_vars(&pt.text) {
+                        loop_vars_may_mutate = true;
+                    }
                     if may_mutate_env_globals(&pt.text) {
                         retime_redefined = true;
                     }
@@ -956,6 +1176,35 @@ impl KaraTemplater {
             }
         }
 
+        let need_lua_tables = !FAST
+            || !code_line.is_empty()
+            || !code_syl.is_empty()
+            || !code_char.is_empty()
+            || !code_furi.is_empty()
+            || retime_redefined
+            || any_expr_segment;
+        let needs_lua_vm = need_lua_tables || !code_once.is_empty();
+
+        if !needs_lua_vm {
+            for pt in &parsed_templates {
+                if pt.loops > MAX_TEMPLATE_LOOPS {
+                    return Err(KaraError::LuaError {
+                        line_index: pt.line_index,
+                        message: format!(
+                            "template loop count {} exceeds limit ({MAX_TEMPLATE_LOOPS})",
+                            pt.loops
+                        ),
+                    });
+                }
+            }
+        }
+
+        // When Lua runs, work on a staged clone so any Lua/sandbox error leaves `script` intact.
+        // Pure-Rust runs are infallible past the loop-limit check above, so mutate in place.
+        let mut staged: Option<ScriptFile> = needs_lua_vm.then(|| script.clone());
+        let working: &mut ScriptFile = staged.as_mut().unwrap_or(script);
+        let stripped_fx_lines = strip_fx_lines(working);
+
         // Case-insensitive style lookup (linear scan for small style tables avoids HashMap + String allocs).
         let styles_list: Vec<&AssStyle> = working.styles().collect();
         let fallback_style = AssStyle::default();
@@ -973,20 +1222,11 @@ impl KaraTemplater {
         // 2. Preprocess karaoke lines via `karaskel`.
         let mut karaskel_out = KaraskelOutput::default();
         preprocess_script_into(
-            &working,
+            working,
             extents,
             self.config.generate_furigana,
             &mut karaskel_out,
         );
-
-        let need_lua_tables = !FAST
-            || !code_line.is_empty()
-            || !code_syl.is_empty()
-            || !code_char.is_empty()
-            || !code_furi.is_empty()
-            || retime_redefined
-            || any_expr_segment;
-        let needs_lua_vm = need_lua_tables || !code_once.is_empty();
 
         // 3. Lazily create sandboxed Lua VM only when Lua code or expressions actually run.
         let ctl_state = Rc::new(RefCell::new(LineControl {
@@ -1009,7 +1249,17 @@ impl KaraTemplater {
         let mut compiled_codes: HashMap<usize, Function> = HashMap::new();
         let lua_ctx: Option<(Lua, LuaEnvTables)> = if needs_lua_vm {
             let lua = create_sandbox(&self.config)?;
-            let tables = install_tenv_helpers(&lua, &meta, &ctl_state)?;
+            let lua_usage = if FAST {
+                let code_iter = parsed_templates
+                    .iter()
+                    .filter(|pt| pt.kind == TemplateKind::Code)
+                    .map(|pt| pt.text.as_str());
+                let expr_iter = expr_sources.iter().map(|(_, s)| s.as_str());
+                analyze_lua_table_usage(code_iter.chain(expr_iter))
+            } else {
+                LuaTableUsage::ALL
+            };
+            let tables = install_tenv_helpers(&lua, &meta, &ctl_state, lua_usage)?;
 
             // 4. Pre-compile every inline `!expr!` once.
             compiled_exprs.reserve(expr_sources.len());
@@ -1043,7 +1293,7 @@ impl KaraTemplater {
             // 5. Execute `code once` lines.
             for &idx in &code_once {
                 let pt = &parsed_templates[idx];
-                if fxgroup_enabled(Some(&lua), pt.fxgroup.as_deref())
+                if fxgroup_enabled(Some(&tables.fxgroup), pt.fxgroup.as_deref())
                     && let Some(f) = compiled_codes.get(&pt.line_index)
                 {
                     f.call::<()>(()).map_err(|e| KaraError::LuaError {
@@ -1060,14 +1310,19 @@ impl KaraTemplater {
 
         let lua_ref = lua_ctx.as_ref().map(|(l, _)| l);
         let tables_ref = lua_ctx.as_ref().map(|(_, t)| t);
-        let line_tbl_ref = tables_ref.map(|t| &t.line);
+        let fxgroup_ref = tables_ref.map(|t| &t.fxgroup);
 
         // 6. Execute templates for each karaoke line (matching Aegisub 3.5.1 loop structure).
         let est_generated = if tpl_syl_group.is_empty() {
+            let line_loops: usize = tpl_pre_line
+                .iter()
+                .chain(tpl_line.iter())
+                .map(|&idx| parsed_templates[idx].loops.min(1024))
+                .sum();
             karaskel_out
                 .lines
                 .len()
-                .saturating_mul(tpl_pre_line.len() + tpl_line.len())
+                .saturating_mul(line_loops)
                 .min(65_536)
         } else {
             let total_syls: usize = karaskel_out
@@ -1075,11 +1330,15 @@ impl KaraTemplater {
                 .iter()
                 .map(|l| karaskel_out.line_syllables(l).len())
                 .sum();
-            total_syls.saturating_mul(tpl_syl_group.len()).min(65_536)
+            let syl_loops: usize = tpl_syl_group
+                .iter()
+                .map(|&idx| parsed_templates[idx].loops.min(1024))
+                .sum();
+            total_syls.saturating_mul(syl_loops).min(65_536)
         };
         let mut generated: Vec<AssEvent> = Vec::with_capacity(est_generated);
         let mut processed_karaoke_lines = 0usize;
-        let mut karaoke_source_indices: HashSet<usize> = HashSet::new();
+        let mut karaoke_source_indices: Vec<usize> = Vec::with_capacity(karaskel_out.lines.len());
         let mut out_buf = String::with_capacity(256);
         let mut last_globals = (usize::MAX, usize::MAX, usize::MAX, usize::MAX);
         let ln = karaskel_out.lines.len();
@@ -1129,7 +1388,7 @@ impl KaraTemplater {
             for &cidx in &code_line {
                 let pt = &parsed_templates[cidx];
                 if style_matches(pt, orig_ev.style())
-                    && fxgroup_enabled(lua_ref, pt.fxgroup.as_deref())
+                    && fxgroup_enabled(fxgroup_ref, pt.fxgroup.as_deref())
                     && line_matches_fx(pt.fx.as_deref(), line, &karaskel_out)
                     && let Some(f) = compiled_codes.get(&pt.line_index)
                 {
@@ -1156,7 +1415,7 @@ impl KaraTemplater {
                 if !style_matches(pt, orig_ev.style()) {
                     continue;
                 }
-                if !fxgroup_enabled(lua_ref, pt.fxgroup.as_deref()) {
+                if !fxgroup_enabled(fxgroup_ref, pt.fxgroup.as_deref()) {
                     continue;
                 }
                 if pt.noblank && karaskel_out.line_text(line).trim().is_empty() {
@@ -1195,7 +1454,7 @@ impl KaraTemplater {
                         }
                         run_template_unit::<FAST>(
                             lua_ref,
-                            line_tbl_ref,
+                            tables_ref,
                             pt,
                             &mixins_buf,
                             &compiled_exprs,
@@ -1229,7 +1488,7 @@ impl KaraTemplater {
                     }
                     run_template_unit::<FAST>(
                         lua_ref,
-                        line_tbl_ref,
+                        tables_ref,
                         pt,
                         &mixins_buf,
                         &compiled_exprs,
@@ -1287,7 +1546,7 @@ impl KaraTemplater {
                     for &cidx in &code_syl {
                         let cp = &parsed_templates[cidx];
                         if style_matches(cp, orig_ev.style())
-                            && fxgroup_enabled(lua_ref, cp.fxgroup.as_deref())
+                            && fxgroup_enabled(fxgroup_ref, cp.fxgroup.as_deref())
                             && cp.fx.as_deref().is_none_or(|req| syl_fx == req)
                             && let Some(f) = compiled_codes.get(&cp.line_index)
                         {
@@ -1342,7 +1601,7 @@ impl KaraTemplater {
                             for &cc_idx in &code_char {
                                 let cp = &parsed_templates[cc_idx];
                                 if style_matches(cp, orig_ev.style())
-                                    && fxgroup_enabled(lua_ref, cp.fxgroup.as_deref())
+                                    && fxgroup_enabled(fxgroup_ref, cp.fxgroup.as_deref())
                                     && let Some(f) = compiled_codes.get(&cp.line_index)
                                 {
                                     f.call::<()>(()).map_err(|e| KaraError::LuaError {
@@ -1376,7 +1635,7 @@ impl KaraTemplater {
                             for &cf_idx in &code_furi {
                                 let cp = &parsed_templates[cf_idx];
                                 if style_matches(cp, orig_ev.style())
-                                    && fxgroup_enabled(lua_ref, cp.fxgroup.as_deref())
+                                    && fxgroup_enabled(fxgroup_ref, cp.fxgroup.as_deref())
                                     && let Some(f) = compiled_codes.get(&cp.line_index)
                                 {
                                     f.call::<()>(()).map_err(|e| KaraError::LuaError {
@@ -1397,10 +1656,13 @@ impl KaraTemplater {
                     // Execute matching `template syl` / `char` / `furi` rules for this syllable.
                     for &t_idx in &line_syl_tpls {
                         let pt = &parsed_templates[t_idx];
-                        if !fxgroup_enabled(lua_ref, pt.fxgroup.as_deref()) {
+                        if !fxgroup_enabled(fxgroup_ref, pt.fxgroup.as_deref()) {
                             continue;
                         }
-                        if pt.noblank && syl_text.trim().is_empty() && !pt.is_furi {
+                        if pt.noblank
+                            && (syl.duration <= 0 || syl_text.trim().is_empty())
+                            && !pt.is_furi
+                        {
                             continue;
                         }
                         if let Some(ref req_fx) = pt.fx
@@ -1444,7 +1706,7 @@ impl KaraTemplater {
                                 }
                                 run_template_unit::<FAST>(
                                     lua_ref,
-                                    line_tbl_ref,
+                                    tables_ref,
                                     pt,
                                     &mixins_buf,
                                     &compiled_exprs,
@@ -1495,7 +1757,7 @@ impl KaraTemplater {
                                 }
                                 run_template_unit::<FAST>(
                                     lua_ref,
-                                    line_tbl_ref,
+                                    tables_ref,
                                     pt,
                                     &mixins_buf,
                                     &compiled_exprs,
@@ -1536,7 +1798,7 @@ impl KaraTemplater {
                                 }
                                 run_template_unit::<FAST>(
                                     lua_ref,
-                                    line_tbl_ref,
+                                    tables_ref,
                                     pt,
                                     &mixins_buf,
                                     &compiled_exprs,
@@ -1586,7 +1848,7 @@ impl KaraTemplater {
                                     }
                                     run_template_unit::<FAST>(
                                         lua_ref,
-                                        line_tbl_ref,
+                                        tables_ref,
                                         pt,
                                         &mixins_buf,
                                         &compiled_exprs,
@@ -1633,7 +1895,7 @@ impl KaraTemplater {
                             }
                             run_template_unit::<FAST>(
                                 lua_ref,
-                                line_tbl_ref,
+                                tables_ref,
                                 pt,
                                 &mixins_buf,
                                 &compiled_exprs,
@@ -1667,7 +1929,7 @@ impl KaraTemplater {
             if matched_any {
                 processed_karaoke_lines += 1;
                 if matched_non_nobase {
-                    karaoke_source_indices.insert(line.line_index);
+                    karaoke_source_indices.push(line.line_index);
                 }
             }
         }
@@ -1681,12 +1943,11 @@ impl KaraTemplater {
                     ev_mut.set_effect_str("karaoke");
                 }
             }
-            ev_sec.reserve_entries(generated.len());
-            for fx_ev in generated {
-                ev_sec.push_event(fx_ev);
-            }
+            ev_sec.extend_events(generated);
         }
-        *script = working;
+        if let Some(done) = staged {
+            *script = done;
+        }
 
         Ok(RunReport {
             lint_diagnostics,
@@ -1718,14 +1979,11 @@ fn line_matches_fx(
 }
 
 #[inline]
-fn fxgroup_enabled(lua: Option<&Lua>, name: Option<&str>) -> bool {
+fn fxgroup_enabled(fxgroup_tbl: Option<&Table>, name: Option<&str>) -> bool {
     let Some(g) = name else {
         return true;
     };
-    let Some(lua) = lua else {
-        return true;
-    };
-    let Ok(tbl) = lua.globals().raw_get::<Table>("fxgroup") else {
+    let Some(tbl) = fxgroup_tbl else {
         return true;
     };
     // Aegisub 3.5.1: `fxgroup[name] ~= false` (nil defaults to true).
@@ -1767,36 +2025,22 @@ fn set_loop_globals<const FAST: bool>(
 fn emit_fx_event(
     ctl: &LineControl,
     orig_ev: &AssEvent,
-    out_buf: &str,
+    text: String,
     generated: &mut Vec<AssEvent>,
 ) {
     let start_cs = u32::try_from(ctl.start_ms.max(0).saturating_add(5) / 10).unwrap_or(u32::MAX);
     let end_cs = u32::try_from(ctl.end_ms.max(0).saturating_add(5) / 10).unwrap_or(u32::MAX);
-    let mut ev = AssEvent::dialogue(
+    generated.push(AssEvent::dialogue_fx(
+        ctl.layer,
         AssTime::from_cs(start_cs),
         AssTime::from_cs(end_cs),
-        out_buf,
-    );
-    if ctl.layer != 0 {
-        ev.set_layer(ctl.layer);
-    }
-    if ctl.style != "Default" {
-        ev.set_style_str(&ctl.style);
-    }
-    if !orig_ev.name().is_empty() {
-        ev.set_name_str(orig_ev.name());
-    }
-    if orig_ev.margin_l() != 0 {
-        ev.set_margin_l(orig_ev.margin_l());
-    }
-    if orig_ev.margin_r() != 0 {
-        ev.set_margin_r(orig_ev.margin_r());
-    }
-    if orig_ev.margin_v() != 0 {
-        ev.set_margin_v(orig_ev.margin_v());
-    }
-    ev.set_effect_str("fx");
-    generated.push(ev);
+        &ctl.style,
+        orig_ev.name(),
+        orig_ev.margin_l(),
+        orig_ev.margin_r(),
+        orig_ev.margin_v(),
+        text,
+    ));
 }
 
 #[inline]
@@ -1900,7 +2144,7 @@ fn evaluate_segments_pure(
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_template_unit<const FAST: bool>(
     lua: Option<&Lua>,
-    line_tbl: Option<&Table>,
+    tables: Option<&LuaEnvTables>,
     pt: &ParsedTemplate,
     mixins: &[&ParsedTemplate],
     compiled_exprs: &[Function],
@@ -1938,6 +2182,8 @@ fn run_template_unit<const FAST: bool>(
     let mut j = 1usize;
     let mut maxj = pt.loops;
     let mut iterations = 0usize;
+    let line_tbl = tables.map(|t| &t.line);
+    let fxgroup_tbl = tables.map(|t| &t.fxgroup);
     let unit_uses_lua = !FAST
         || retime_redefined
         || loop_vars_may_mutate
@@ -1975,6 +2221,21 @@ fn run_template_unit<const FAST: bool>(
         ctl.line_end_ms = line.end_ms;
         ctl.syl_start_ms = syl_start_ms;
         ctl.syl_end_ms = syl_end_ms;
+        generated.reserve(maxj);
+
+        let pre_unit_text: Option<&str> = if pt.notext {
+            Some("")
+        } else if let Some(ch) = char_text {
+            Some(ch)
+        } else if let Some(f) = furi {
+            Some(karaskel_out.furigana_text(f))
+        } else if let Some(s) = syl {
+            (!pt.keeptags).then(|| karaskel_out.syllable_text(s))
+        } else if !pt.keeptags && pt.class != TemplateClass::PreLine {
+            Some(karaskel_out.line_text(line))
+        } else {
+            None
+        };
 
         while j <= maxj {
             if pt.notime {
@@ -2009,7 +2270,7 @@ fn run_template_unit<const FAST: bool>(
                 out_buf,
             );
             for m in mixins {
-                if !fxgroup_enabled(lua, m.fxgroup.as_deref()) {
+                if !fxgroup_enabled(fxgroup_tbl, m.fxgroup.as_deref()) {
                     continue;
                 }
                 if let Some(ref req_fx) = m.fx {
@@ -2051,17 +2312,21 @@ fn run_template_unit<const FAST: bool>(
                     );
                 }
             }
-            append_unit_text(
-                pt,
-                line,
-                orig_ev,
-                syl,
-                furi,
-                char_text,
-                karaskel_out,
-                out_buf,
-            );
-            emit_fx_event(&ctl, orig_ev, out_buf.as_str(), generated);
+            if let Some(ut) = pre_unit_text {
+                out_buf.push_str(ut);
+            } else {
+                append_unit_text(
+                    pt,
+                    line,
+                    orig_ev,
+                    syl,
+                    furi,
+                    char_text,
+                    karaskel_out,
+                    out_buf,
+                );
+            }
+            emit_fx_event(&ctl, orig_ev, out_buf.clone(), generated);
             j += 1;
         }
         return Ok(());
@@ -2161,7 +2426,7 @@ fn run_template_unit<const FAST: bool>(
 
         // Apply matching mixins (prepend/append their evaluated tags).
         for m in mixins {
-            if !fxgroup_enabled(lua, m.fxgroup.as_deref()) {
+            if !fxgroup_enabled(fxgroup_tbl, m.fxgroup.as_deref()) {
                 continue;
             }
             if let Some(ref req_fx) = m.fx {
@@ -2240,7 +2505,7 @@ fn run_template_unit<const FAST: bool>(
 
         {
             let ctl = ctl_state.borrow();
-            emit_fx_event(&ctl, orig_ev, out_buf.as_str(), generated);
+            emit_fx_event(&ctl, orig_ev, out_buf.clone(), generated);
         }
 
         // Match Aegisub `kara-templater.lua`: `loopctl(new_j, new_maxj)` sets `j = new_j`

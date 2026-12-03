@@ -10,6 +10,9 @@ use super::{
     one_px_stroke, paint_tag_marker, populate_marker_xs, push_tag_marker_shapes, rgba, snap_px,
 };
 
+/// Half-width (px) of the hit zone around a column header edge for drag-resize / auto-fit.
+const RESIZE_HIT_HALF_PX: f32 = 5.0;
+
 /// Renders the virtualised subtitle grid into `ui`, returning any user-triggered [`GridAction`].
 pub fn show_subtitle_grid(
     ui: &mut Ui,
@@ -166,67 +169,74 @@ pub fn show_subtitle_grid_with_second_sub(
             .second_row_galley_cache
             .resize_with(256, CachedSecondRowGalley::default);
     }
-    let mut vis_cols: [(GridColumn, usize, f32, f32); 13] =
-        [(GridColumn::LineNumber, 0, 0.0, 0.0); 13];
-    let mut vis_col_count = 0usize;
-    let mut rel_x = 0.0_f32;
-    if show_second_col {
-        let mut fixed_w = 0.0_f32;
-        let mut has_text = false;
-        for &col in &state.column_order {
-            if !state.is_column_shown(col) {
-                continue;
-            }
-            if col == GridColumn::Text {
-                has_text = true;
-            } else if col != GridColumn::Second {
-                let col_idx = SubtitleGridState::column_index(col);
-                fixed_w += state.column_widths[col_idx];
-            }
-        }
-        let remaining = (avail_w - fixed_w).max(240.0);
-        let (text_w, second_w) = if has_text {
-            let half = (remaining * 0.5).max(120.0);
-            (half, (remaining - half).max(120.0))
-        } else {
-            (0.0, remaining.max(120.0))
-        };
-        for &col in &state.column_order {
-            if !state.is_column_shown(col) {
-                continue;
-            }
-            let col_idx = SubtitleGridState::column_index(col);
-            let col_w = match col {
-                GridColumn::Text => text_w,
-                GridColumn::Second => second_w,
-                _ => state.column_widths[col_idx],
-            };
-            vis_cols[vis_col_count] = (col, col_idx, rel_x, col_w);
-            vis_col_count += 1;
-            rel_x += col_w;
-        }
-    } else {
-        for &col in &state.column_order {
-            if col == GridColumn::Second || !state.is_column_shown(col) {
-                continue;
-            }
-            let col_idx = SubtitleGridState::column_index(col);
-            let col_w = if col == GridColumn::Text {
-                (avail_w - rel_x).max(120.0)
-            } else {
-                state.column_widths[col_idx]
-            };
-            vis_cols[vis_col_count] = (col, col_idx, rel_x, col_w);
-            vis_col_count += 1;
-            rel_x += col_w;
-        }
-    }
-    let active_cols = &vis_cols[..vis_col_count];
+    let mut vis_cols = [(GridColumn::LineNumber, 0usize, 0.0_f32, 0.0_f32); 13];
+    let mut vis_col_count = compute_vis_cols(state, avail_w, show_second_col, &mut vis_cols);
 
     // 2. Column header row (light blue in classic Light mode, matching Aegisub).
     let header_h = state.row_height;
     let (header_rect, header_resp) =
-        ui.allocate_exact_size(Vec2::new(avail_w, header_h), Sense::click());
+        ui.allocate_exact_size(Vec2::new(avail_w, header_h), Sense::click_and_drag());
+
+    // Column edge drag-resize & double-click auto-fit (zero heap allocations on steady frames).
+    let mut width_changed = false;
+    if header_resp.drag_started_by(egui::PointerButton::Primary) {
+        let press_x = ui
+            .input(|i| i.pointer.press_origin())
+            .or_else(|| header_resp.interact_pointer_pos())
+            .map(|p| p.x);
+        if let Some(px) = press_x
+            && let Some((_, col_idx)) = hit_test_column_edge(
+                &vis_cols[..vis_col_count],
+                header_rect.left(),
+                px,
+                RESIZE_HIT_HALF_PX,
+            )
+        {
+            state.resizing_col = Some(col_idx);
+        }
+    }
+    if header_resp.dragged_by(egui::PointerButton::Primary)
+        && let Some(col_idx) = state.resizing_col
+    {
+        let dx = header_resp.drag_delta().x;
+        if dx != 0.0 {
+            state.column_widths[col_idx] = (state.column_widths[col_idx] + dx).clamp(18.0, 2000.0);
+            width_changed = true;
+        }
+    }
+    if header_resp.drag_stopped() || !header_resp.dragged() {
+        state.resizing_col = None;
+    }
+    if header_resp.double_clicked_by(egui::PointerButton::Primary)
+        && let Some(pos) = header_resp.interact_pointer_pos()
+        && let Some((col, col_idx)) = hit_test_column_edge(
+            &vis_cols[..vis_col_count],
+            header_rect.left(),
+            pos.x,
+            RESIZE_HIT_HALF_PX,
+        )
+    {
+        let fit_w = auto_fit_column_width(&ctx, &font_body, catalog, script, state, col);
+        state.column_widths[col_idx] = fit_w.clamp(18.0, 2000.0);
+        width_changed = true;
+    }
+    if state.resizing_col.is_some()
+        || header_resp.hover_pos().is_some_and(|p| {
+            hit_test_column_edge(
+                &vis_cols[..vis_col_count],
+                header_rect.left(),
+                p.x,
+                RESIZE_HIT_HALF_PX,
+            )
+            .is_some()
+        })
+    {
+        ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    if width_changed {
+        vis_col_count = compute_vis_cols(state, avail_w, show_second_col, &mut vis_cols);
+    }
+    let active_cols = &vis_cols[..vis_col_count];
     let painter = ui.painter_at(header_rect);
     let header_bg = if use_classic_light {
         Color32::from_rgb(165, 207, 231)
@@ -608,12 +618,12 @@ pub fn show_subtitle_grid_with_second_sub(
                         | GridColumn::MarginL
                         | GridColumn::MarginR
                         | GridColumn::MarginV => true,
-                        GridColumn::Text if viewport_scrolled => {
+                        GridColumn::Text => {
                             (!has_spell_rows || !state.spell.rows.contains_key(&row_idx))
                                 && is_printable_ascii(&row.display_text)
                         }
-                        GridColumn::Actor if viewport_scrolled => is_printable_ascii(&row.actor),
-                        GridColumn::Effect if viewport_scrolled => is_printable_ascii(&row.effect),
+                        GridColumn::Actor => is_printable_ascii(&row.actor),
+                        GridColumn::Effect => is_printable_ascii(&row.effect),
                         _ => false,
                     };
                     if can_fast_ascii {
@@ -1727,4 +1737,135 @@ pub fn show_subtitle_grid_with_second_sub(
     }
 
     action
+}
+
+#[inline]
+fn compute_vis_cols(
+    state: &SubtitleGridState,
+    avail_w: f32,
+    show_second_col: bool,
+    vis_cols: &mut [(GridColumn, usize, f32, f32); 13],
+) -> usize {
+    let mut vis_col_count = 0usize;
+    let mut rel_x = 0.0_f32;
+    if show_second_col {
+        let mut fixed_w = 0.0_f32;
+        let mut has_text = false;
+        for &col in &state.column_order {
+            if !state.is_column_shown(col) {
+                continue;
+            }
+            if col == GridColumn::Text {
+                has_text = true;
+            } else if col != GridColumn::Second {
+                let col_idx = SubtitleGridState::column_index(col);
+                fixed_w += state.column_widths[col_idx];
+            }
+        }
+        let remaining = (avail_w - fixed_w).max(240.0);
+        let (text_w, second_w) = if has_text {
+            let half = (remaining * 0.5).max(120.0);
+            (half, (remaining - half).max(120.0))
+        } else {
+            (0.0, remaining.max(120.0))
+        };
+        for &col in &state.column_order {
+            if !state.is_column_shown(col) {
+                continue;
+            }
+            let col_idx = SubtitleGridState::column_index(col);
+            let col_w = match col {
+                GridColumn::Text => text_w,
+                GridColumn::Second => second_w,
+                _ => state.column_widths[col_idx],
+            };
+            vis_cols[vis_col_count] = (col, col_idx, rel_x, col_w);
+            vis_col_count += 1;
+            rel_x += col_w;
+        }
+    } else {
+        for &col in &state.column_order {
+            if col == GridColumn::Second || !state.is_column_shown(col) {
+                continue;
+            }
+            let col_idx = SubtitleGridState::column_index(col);
+            let col_w = if col == GridColumn::Text {
+                (avail_w - rel_x).max(120.0)
+            } else {
+                state.column_widths[col_idx]
+            };
+            vis_cols[vis_col_count] = (col, col_idx, rel_x, col_w);
+            vis_col_count += 1;
+            rel_x += col_w;
+        }
+    }
+    vis_col_count
+}
+
+#[inline]
+fn hit_test_column_edge(
+    active_cols: &[(GridColumn, usize, f32, f32)],
+    header_left: f32,
+    pointer_x: f32,
+    half_hit: f32,
+) -> Option<(GridColumn, usize)> {
+    for &(col, col_idx, x_rel, col_w) in active_cols {
+        if col == GridColumn::Second {
+            continue;
+        }
+        let edge_x = header_left + x_rel + col_w;
+        if (pointer_x - edge_x).abs() <= half_hit {
+            return Some((col, col_idx));
+        }
+    }
+    None
+}
+
+fn auto_fit_column_width(
+    ctx: &egui::Context,
+    font_body: &FontId,
+    catalog: &Catalog,
+    script: &ScriptFile,
+    state: &SubtitleGridState,
+    col: GridColumn,
+) -> f32 {
+    let header_label = catalog
+        .get(SubtitleGridState::column_header_key(col))
+        .unwrap_or("?");
+    let measure = |text: &str| -> f32 {
+        ctx.fonts_mut(|f| {
+            f.layout_no_wrap(text.to_owned(), font_body.clone(), Color32::WHITE)
+                .size()
+                .x
+        })
+    };
+    let mut max_w = measure(header_label);
+    let sample_limit = state.model.visible_row_count().min(200);
+    let sec = script.events_section();
+    for vis_idx in 0..sample_limit {
+        let Some(row_idx) = state.model.logical_row_at_visible(vis_idx) else {
+            continue;
+        };
+        let Some(ev) = sec.and_then(|s| s.get_event(row_idx)) else {
+            continue;
+        };
+        let cell_w = match col {
+            GridColumn::LineNumber => measure(&(row_idx + 1).to_string()),
+            GridColumn::Layer => measure(&ev.layer().to_string()),
+            GridColumn::Start => measure(&ev.start().to_string()),
+            GridColumn::End => measure(&ev.end().to_string()),
+            GridColumn::Style => measure(ev.style()),
+            GridColumn::Actor => measure(ev.name()),
+            GridColumn::Effect => measure(ev.effect()),
+            GridColumn::MarginL => measure(&ev.margin_l().to_string()),
+            GridColumn::MarginR => measure(&ev.margin_r().to_string()),
+            GridColumn::MarginV => measure(&ev.margin_v().to_string()),
+            GridColumn::Cps => measure("99"),
+            GridColumn::Text | GridColumn::Second => measure(ev.text()),
+        };
+        if cell_w > max_w {
+            max_w = cell_w;
+        }
+    }
+    (max_w + 14.0).clamp(18.0, 2000.0)
 }

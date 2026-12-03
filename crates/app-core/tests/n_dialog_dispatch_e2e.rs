@@ -272,17 +272,18 @@ fn apply_karaoke_template_generates_fx_lines_commits_undoably_and_reports_counts
         .events()
         .filter(|e| e.effect() == "fx")
         .count();
-    assert_eq!(fx_count, 5, "expected 5 generated syllable fx lines");
+    // Aegisub 3.5.1 also runs `template syl` on syl[0] (the empty pre-`\k` syllable): 2 lines -> 2 + 5.
+    assert_eq!(fx_count, 7, "expected 7 generated syllable fx lines");
     assert!(
         a.shell
             .dialogs
             .kara_last_log
-            .contains("generated 5 fx line(s)"),
+            .contains("generated 7 fx line(s)"),
         "kara_last_log={}",
         a.shell.dialogs.kara_last_log
     );
     assert!(
-        a.shell.status_message.contains("generated 5 fx line(s)"),
+        a.shell.status_message.contains("generated 7 fx line(s)"),
         "status_message={}",
         a.shell.status_message
     );
