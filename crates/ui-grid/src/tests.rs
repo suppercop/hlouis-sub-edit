@@ -422,10 +422,11 @@ fn compute_text_cps_counts_literal_backslashes() {
     assert_eq!(compute_text_cps(r"a\Nb", 0, 100), 2);
     assert_eq!(compute_text_cps(r"a\nb", 0, 100), 2);
     assert_eq!(compute_text_cps(r"a\hb", 0, 100), 2);
-    assert_eq!(compute_text_cps(r"a\xb", 0, 100), 4);
-    assert_eq!(compute_text_cps(r"a\\b", 0, 100), 4);
-    assert_eq!(compute_text_cps(r"a\", 0, 100), 2);
-    assert_eq!(compute_text_cps(r"a\{\i1}b", 0, 100), 3);
+    assert_eq!(compute_text_cps(r"a\xb", 0, 100), 3);
+    assert_eq!(compute_text_cps(r"a\b", 0, 100), 2);
+    assert_eq!(compute_text_cps(r"a\", 0, 100), 1);
+    assert_eq!(compute_text_cps(r"a\{\i1}b", 0, 100), 2);
+    assert_eq!(compute_text_cps("Naozumi...", 0, 102), 6);
 
     // Verify fused hydrate_row_text agrees with compute_text_cps.
     let cfg = GridDisplayConfig::default();
@@ -1092,4 +1093,18 @@ fn column_header_edge_drag_resizes_start_column_and_persists_in_settings() {
         .grid_column_widths
         .expect("grid_column_widths must be persisted")[start_idx];
     assert!((restored_w - state.column_widths[start_idx]).abs() < 1e-3);
+}
+
+#[test]
+fn text_column_width_is_respected_and_not_overridden_by_avail_w() {
+    let mut state = SubtitleGridState::default();
+    let text_idx = SubtitleGridState::column_index(GridColumn::Text);
+    state.column_widths[text_idx] = 463.0;
+    let mut vis = [(GridColumn::LineNumber, 0usize, 0.0_f32, 0.0_f32); 13];
+    let n = crate::render::compute_vis_cols_for_test(&state, 1280.0, false, &mut vis);
+    let text_col = vis[..n]
+        .iter()
+        .find(|(c, _, _, _)| *c == GridColumn::Text)
+        .expect("Text column visible");
+    assert!((text_col.3 - 463.0).abs() < 1e-3, "got {}", text_col.3);
 }

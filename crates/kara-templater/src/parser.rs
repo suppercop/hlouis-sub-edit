@@ -111,8 +111,13 @@ fn find_closing_bang(s: &str) -> Option<usize> {
     None
 }
 
-/// Replaces `$ci`, `$cn`, `$j`, `$maxj` outside Lua string literals without corrupting `$j2`.
-pub(crate) fn normalize_expr_vars(expr: &str) -> String {
+/// Replaces inline `$var` references outside Lua string literals with their Lua global
+/// identifiers (`j`/`maxj` for loop globals, `__iv_<name>` for all other `InlineVar`s) and
+/// records the non-loop `InlineVar`s referenced in `used_vars`.
+pub(crate) fn normalize_expr_vars_and_collect(
+    expr: &str,
+    used_vars: &mut Vec<InlineVar>,
+) -> String {
     let b = expr.as_bytes();
     let len = b.len();
     let mut out = String::with_capacity(len);
@@ -169,9 +174,18 @@ pub(crate) fn normalize_expr_vars(expr: &str) -> String {
                     end += 1;
                 }
                 let ident = &expr[i + 1..end];
-                if matches!(ident, "ci" | "cn" | "j" | "maxj") {
+                if let Some(var) = InlineVar::from_str_ci(ident) {
                     out.push_str(&expr[last..i]);
-                    out.push_str(ident);
+                    match var {
+                        InlineVar::J => out.push('j'),
+                        InlineVar::MaxJ => out.push_str("maxj"),
+                        other => {
+                            out.push_str(other.lua_global_ident());
+                            if !used_vars.contains(&other) {
+                                used_vars.push(other);
+                            }
+                        }
+                    }
                     last = end;
                 }
                 i = end;

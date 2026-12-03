@@ -264,3 +264,77 @@ fn audio_timing_revert_uses_shell_dialogue_timing_controller() {
     app.media_post_show(&ctx, &clock);
     assert_eq!(app.shell.audio.active_selection.end_ms, 2_450);
 }
+
+#[test]
+fn w7_lead_in_out_not_doubled_and_auto_commit_and_snap_scene() {
+    // 3a: When ui-audio already updated dialogue_timing & audio.active_selection, media_post_show
+    // must NOT apply AddLeadIn / AddLeadOut a second time.
+    let mut app = EditorApp::new_without_demo_media(build_demo_script(2));
+    app.select_line(0);
+    app.shell.settings.audio.lead_in_ms = 200;
+    app.shell.settings.audio.lead_out_ms = 300;
+    app.shell.dialogue_timing.set_audio_duration_ms(30_000);
+    app.shell.dialogue_timing.config.lead_in_ms = 200;
+    app.shell.dialogue_timing.config.lead_out_ms = 300;
+    let ctx = egui::Context::default();
+    let clock = ManualClock(AtomicU64::new(0));
+    app.media_post_show(&ctx, &clock);
+
+    app.shell
+        .dialogue_timing
+        .set_uncommitted_selection(1_000, 2_000);
+    app.shell.dialogue_timing.add_lead_in();
+    app.shell.audio.active_selection = app.shell.dialogue_timing.selection_ms();
+    app.shell.last_audio_action = Some(AudioPanelAction::AddLeadIn);
+    app.media_post_show(&ctx, &clock);
+    assert_eq!(app.shell.audio.active_selection.start_ms, 800);
+
+    app.shell.dialogue_timing.add_lead_out();
+    app.shell.audio.active_selection = app.shell.dialogue_timing.selection_ms();
+    app.shell.last_audio_action = Some(AudioPanelAction::AddLeadOut);
+    app.media_post_show(&ctx, &clock);
+    assert_eq!(app.shell.audio.active_selection.end_ms, 2_300);
+
+    // 3e: Preferences > Audio "Auto-commit timing changes" ON syncs into shell.audio.auto_commit
+    // on apply_settings and commits immediately on AudioPanelAction::SelectionChanged.
+    app.shell.settings.audio.auto_commit = true;
+    app.apply_settings_to_shell();
+    assert!(app.shell.audio.auto_commit);
+    app.shell.audio.active_selection = timing_controller::TimeRangeMs {
+        start_ms: 850,
+        end_ms: 2_350,
+    };
+    app.shell.last_audio_action = Some(AudioPanelAction::SelectionChanged(
+        app.shell.audio.active_selection,
+    ));
+    app.media_post_show(&ctx, &clock);
+    let ev0 = app.shell.doc.script().events().next().expect("ev0");
+    assert_eq!(ev0.start().as_ms(), 850);
+    assert_eq!(ev0.end().as_ms(), 2_350);
+
+    // 3b: time/snap/scene snaps start/end to surrounding keyframes (1:02.30-1:06.67 -> 1:02.04-1:04.04).
+    let tc = keyframes::Timecodes::from_cfr(24_000, 1_001).expect("23.976");
+    let mut script = ass_core::parse_ass(
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:01:02.30,0:01:06.67,Default,,0,0,0,,Line 7\n",
+    )
+    .value;
+    let _ = script.styles_section_mut();
+    let mut app_scene = EditorApp::new_without_demo_media(script);
+    app_scene.shell.loaded_timecodes = Some(tc);
+    app_scene.shell.loaded_keyframes = vec![0, 1488, 1536, 1632, 1680];
+    let mut pb = playback::PlaybackController::new(
+        keyframes::Timecodes::from_cfr(24_000, 1_001).expect("23.976"),
+        2000,
+        vec![0, 1488, 1536, 1632, 1680],
+        playback::PlaybackConfig::default(),
+    );
+    pb.seek_frame(1495);
+    app_scene.shell.playback = Some(pb);
+    app_scene.select_line(0);
+    app_scene
+        .execute_command("time/snap/scene")
+        .expect("time/snap/scene");
+    let ev7 = app_scene.shell.doc.script().events().next().expect("ev7");
+    assert_eq!(ev7.start().as_cs(), 6204, "1:02.04");
+    assert_eq!(ev7.end().as_cs(), 6404, "1:04.04");
+}

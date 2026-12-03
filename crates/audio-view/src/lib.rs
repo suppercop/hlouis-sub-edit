@@ -651,10 +651,11 @@ impl AudioFrameLayout {
         let ex = viewport.ms_to_x(selection.end_ms);
         let ds = (x - sx).abs();
         let de = (x - ex).abs();
-        if ds <= radius && ds <= de {
+        let marker_radius = if radius > 0.0 { radius.max(8.0) } else { 0.0 };
+        if ds <= marker_radius && ds <= de {
             return HitTarget::StartMarker;
         }
-        if de <= radius {
+        if de <= marker_radius {
             return HitTarget::EndMarker;
         }
 
@@ -1260,6 +1261,37 @@ mod tests {
         assert_eq!(
             hit_test_second_sub_handles(102.5, 6.0, Some(&short_ov), false),
             Some(HitTarget::SecondSubStartHandle)
+        );
+    }
+    #[test]
+    fn end_marker_hit_test_within_8px_does_not_fall_through_to_timeline() {
+        let mut vp = AudioViewport::new(1450.0, 10.0, 120_000);
+        vp.scroll_ms = 80_000.0;
+        vp.height_px = 120.0;
+        let sel = TimeRangeMs {
+            start_ms: 84_500,
+            end_ms: 86_000,
+        };
+        let markers = TimelineMarkerIndex::default();
+        let mut layout = AudioFrameLayout::default();
+        build_frame_layout(
+            &AudioFrameInput {
+                viewport: vp,
+                selection: sel,
+                inactive_spans: &[],
+                karaoke_boundaries_ms: &[],
+                active_karaoke_syllable: None,
+                video_marker: None,
+                play_cursor_ms: None,
+                markers: &markers,
+            },
+            None,
+            &mut layout,
+        );
+        let ex = vp.ms_to_x(86_000);
+        assert_eq!(
+            layout.hit_test(ex + 7.0, 50.0, 6.0, &vp, sel, &[]),
+            HitTarget::EndMarker
         );
     }
 }

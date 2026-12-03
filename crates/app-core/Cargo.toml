@@ -74,3 +74,6 @@ path = "src/bin/hlouis-ui-demo.rs"
 [[bench]]
 name = "open_save_20k"
 harness = false
+
+[target.'cfg(windows)'.dependencies]
+fonts-dwrite = { path = "../fonts-dwrite" }

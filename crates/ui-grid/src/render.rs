@@ -1750,32 +1750,20 @@ fn compute_vis_cols(
     let mut rel_x = 0.0_f32;
     if show_second_col {
         let mut fixed_w = 0.0_f32;
-        let mut has_text = false;
         for &col in &state.column_order {
-            if !state.is_column_shown(col) {
+            if !state.is_column_shown(col) || col == GridColumn::Second {
                 continue;
             }
-            if col == GridColumn::Text {
-                has_text = true;
-            } else if col != GridColumn::Second {
-                let col_idx = SubtitleGridState::column_index(col);
-                fixed_w += state.column_widths[col_idx];
-            }
+            let col_idx = SubtitleGridState::column_index(col);
+            fixed_w += state.column_widths[col_idx];
         }
-        let remaining = (avail_w - fixed_w).max(240.0);
-        let (text_w, second_w) = if has_text {
-            let half = (remaining * 0.5).max(120.0);
-            (half, (remaining - half).max(120.0))
-        } else {
-            (0.0, remaining.max(120.0))
-        };
+        let second_w = (avail_w - fixed_w).max(120.0);
         for &col in &state.column_order {
             if !state.is_column_shown(col) {
                 continue;
             }
             let col_idx = SubtitleGridState::column_index(col);
             let col_w = match col {
-                GridColumn::Text => text_w,
                 GridColumn::Second => second_w,
                 _ => state.column_widths[col_idx],
             };
@@ -1789,17 +1777,23 @@ fn compute_vis_cols(
                 continue;
             }
             let col_idx = SubtitleGridState::column_index(col);
-            let col_w = if col == GridColumn::Text {
-                (avail_w - rel_x).max(120.0)
-            } else {
-                state.column_widths[col_idx]
-            };
+            let col_w = state.column_widths[col_idx];
             vis_cols[vis_col_count] = (col, col_idx, rel_x, col_w);
             vis_col_count += 1;
             rel_x += col_w;
         }
     }
     vis_col_count
+}
+
+#[cfg(test)]
+pub(crate) fn compute_vis_cols_for_test(
+    state: &SubtitleGridState,
+    avail_w: f32,
+    show_second_col: bool,
+    vis_cols: &mut [(GridColumn, usize, f32, f32); 13],
+) -> usize {
+    compute_vis_cols(state, avail_w, show_second_col, vis_cols)
 }
 
 #[inline]

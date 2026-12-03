@@ -1279,7 +1279,15 @@ impl EditorApp {
             self.handle_video_action(act, clock);
         }
         if let Some(act) = self.shell.last_audio_action.take() {
-            self.handle_audio_action(act, clock);
+            let already_applied = matches!(
+                act,
+                AudioPanelAction::AddLeadIn | AudioPanelAction::AddLeadOut
+            ) && self.shell.dialogue_timing.selection_ms()
+                == self.shell.audio.active_selection;
+            if !already_applied {
+                self.handle_audio_action(act, clock);
+            }
+            // handled above
         }
 
         // Playback ended (range finished or user paused): silence the audio.

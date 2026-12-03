@@ -547,7 +547,9 @@ fn dialogue_timing_controller_and_snap_index_wired_through_shell_show() {
     let mut shell = AppShell::new(script);
     let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
     let kf24_start = tc.frame_to_time_ms(24, keyframes::TimeType::Start);
-    let kf48_end = tc.frame_to_time_ms(48, keyframes::TimeType::End);
+    // Aegisub 3.5.1 END rule: a line ending at keyframe 48 ends at the END time of frame 47
+    // (so the first frame of the next scene is not shown), e.g. kf 88.088 -> 88.07.
+    let kf48_end = tc.frame_to_time_ms(47, keyframes::TimeType::End);
     shell.attach_video(tc, 1_000, vec![0, 24, 48], 16, 9);
     shell.attach_audio(
         60_000,

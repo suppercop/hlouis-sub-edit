@@ -17,6 +17,7 @@ pub mod scene_detection;
 pub mod second_sub_bridge;
 mod spell_sync;
 mod style_manager_bridge;
+mod text_extents;
 pub mod transport;
 mod ui_state_sync;
 pub mod visual_tools_bridge;
@@ -41,7 +42,6 @@ use egui::{Order, Ui};
 use hlouis_tools::{build_style_counts, clean_whitespace, quick_select_by_style};
 use i18n_catalog::Locale;
 use kara_templater::{EngineConfig, KaraTemplater, strip_fx_lines};
-use karaskel::FontTextExtents;
 use media::{
     AudioColumnAdapter, AudioProvider, BasicFontProvider, DummyVideoProvider, FontProvider,
     PlainTextBoxRenderer, SubtitleRenderer, VideoProvider, VideoSupplierAdapter, WavAudioProvider,
@@ -55,77 +55,11 @@ use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use template_doctor::{fix_all_safe, lint_script};
+pub use text_extents::{AppTextExtents, app_text_extents};
 use thiserror::Error;
 use ui_dialogs::ActiveDialog;
 use ui_mkv_import::MkvImportDialogState;
 use ui_shell::AppShell;
-
-/// Builds the app's real TrueType/OpenType [`FontTextExtents`] provider for `script`, registering
-/// egui's bundled fonts (`Ubuntu-Light`, `Hack`) plus any matching system font files for styles
-/// referenced in `script` (falling back to scaled style metrics only when a font is unavailable).
-#[must_use]
-pub fn app_text_extents(script: &ScriptFile) -> FontTextExtents {
-    let mut provider = FontTextExtents::new();
-    let defs = egui::FontDefinitions::default();
-    for (name, data) in &defs.font_data {
-        let _ = provider.register_bytes(name, (*data.font).as_ref());
-        if name == "Hack" {
-            let _ = provider.register_bytes("Hack-Regular", (*data.font).as_ref());
-        }
-    }
-
-    let mut search_dirs: Vec<PathBuf> = Vec::new();
-    if let Some(windir) = std::env::var_os("WINDIR") {
-        search_dirs.push(PathBuf::from(windir).join("Fonts"));
-    }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        search_dirs.push(
-            PathBuf::from(local)
-                .join("Microsoft")
-                .join("Windows")
-                .join("Fonts"),
-        );
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        search_dirs.push(PathBuf::from("/usr/share/fonts"));
-    }
-
-    for style in script.styles() {
-        let fam = style.fontname().trim().trim_start_matches('@');
-        if fam.is_empty() || provider.face_for(fam).is_some() {
-            continue;
-        }
-        let candidates: &[&str] = match fam.to_ascii_lowercase().as_str() {
-            "arial" => &["arial.ttf", "Arial.ttf"],
-            "segoe ui" => &["segoeui.ttf", "SegoeUI.ttf"],
-            "times new roman" => &["times.ttf", "Times.ttf"],
-            "calibri" => &["calibri.ttf"],
-            "consolas" => &["consola.ttf"],
-            "tahoma" => &["tahoma.ttf"],
-            "verdana" => &["verdana.ttf"],
-            "trebuchet ms" => &["trebuc.ttf"],
-            _ => &[],
-        };
-        'search: for dir in &search_dirs {
-            for file in candidates {
-                let p = dir.join(file);
-                if p.is_file() && provider.register_file(fam, &p) {
-                    break 'search;
-                }
-            }
-            let truetype_path = dir.join(format!("{fam}.ttf"));
-            if truetype_path.is_file() && provider.register_file(fam, &truetype_path) {
-                break 'search;
-            }
-            let opentype_path = dir.join(format!("{fam}.otf"));
-            if opentype_path.is_file() && provider.register_file(fam, &opentype_path) {
-                break 'search;
-            }
-        }
-    }
-    provider
-}
 
 /// Post-open work deferred until after the first grid paint on large scripts (`>= 2,000` lines).
 #[derive(Debug, Clone)]
@@ -1056,6 +990,7 @@ impl EditorApp {
         self.shell.audio.spectrum_mode = aud.spectrum;
         self.shell.audio.spectrum_freq_scale =
             ui_audio::SpectrumFreqScale::from_u8(aud.spectrum_freq_scale);
+        self.shell.audio.auto_commit = aud.auto_commit;
         self.shell.audio.auto_snap_keyframes = aud.auto_snap_keyframes;
         self.shell.audio.snap_to_lines = aud.snap_to_lines;
         self.shell.audio.snap_distance_px = aud.snap_distance_px as f32;
@@ -1586,7 +1521,7 @@ impl EditorApp {
                 )?;
             }
             "time/snap/scene" => {
-                self.snap_selection_to_video_frames(&sel, active)?;
+                self.snap_selection_to_scene(&sel, active)?;
             }
             "time/continuous/start" | "time/continuous/end" => {
                 let mode = if cmd_id == "time/continuous/start" {
@@ -2232,6 +2167,88 @@ impl EditorApp {
         });
         if !matches!(&cmd, EditCommand::Batch(v) if v.is_empty()) {
             self.commit_and_sync_tracked("snap to video frames", cmd, CommitType::TIMES, &tracked)?;
+        }
+        Ok(())
+    }
+
+    fn snap_selection_to_scene(&mut self, sel: &[usize], active: usize) -> Result<(), AppError> {
+        let kfs = self.active_video_keyframes();
+        if kfs.is_empty() {
+            return self.snap_selection_to_video_frames(sel, active);
+        }
+        let tc = self.active_video_timecodes();
+        let cur_frame = self
+            .shell
+            .playback
+            .as_ref()
+            .map_or(0, playback::PlaybackController::current_frame);
+        let next_idx = kfs.partition_point(|&kf| kf <= cur_frame);
+        let prev_kf = next_idx.checked_sub(1).map_or(0, |i| kfs[i]);
+        let next_kf_end = kfs.get(next_idx).map_or_else(
+            || self.video.frame_count().saturating_sub(1).max(prev_kf),
+            |&kf| kf.saturating_sub(1).max(prev_kf),
+        );
+        let start_ms = u64::try_from(
+            tc.frame_to_time_ms(prev_kf, keyframes::TimeType::Start)
+                .max(0),
+        )
+        .unwrap_or(0);
+        let end_ms = u64::try_from(
+            tc.frame_to_time_ms(next_kf_end, keyframes::TimeType::End)
+                .max(0),
+        )
+        .unwrap_or(0);
+        let new_start = AssTime::from_ms_rounded(start_ms);
+        let new_end = AssTime::from_ms_rounded(end_ms).max(new_start);
+        let targets: Vec<usize> = if sel.is_empty() {
+            vec![active]
+        } else {
+            sel.to_vec()
+        };
+        let Some(sec) = self.shell.doc.script().events_section() else {
+            return Ok(());
+        };
+        let mut changes = Vec::with_capacity(targets.len());
+        let mut tracked = Vec::with_capacity(targets.len() * 2);
+        for &idx in &targets {
+            let Some(ev) = sec.get_event(idx) else {
+                continue;
+            };
+            let s_opt = (ev.start() != new_start).then_some(new_start);
+            let e_opt = (ev.end() != new_end).then_some(new_end);
+            if s_opt.is_some() || e_opt.is_some() {
+                changes.push(ass_core::EventTimeChange {
+                    index: idx,
+                    before_start: ev.start(),
+                    before_end: ev.end(),
+                    after_start: new_start,
+                    after_end: new_end,
+                });
+                if s_opt.is_some() {
+                    tracked.push((
+                        ev.stable_id(),
+                        reconcile::BoundaryKind::Start,
+                        reconcile::TimingProvenance::KeyframeSnapped { frame: prev_kf },
+                        new_start,
+                    ));
+                }
+                if e_opt.is_some() {
+                    tracked.push((
+                        ev.stable_id(),
+                        reconcile::BoundaryKind::End,
+                        reconcile::TimingProvenance::KeyframeSnapped { frame: next_kf_end },
+                        new_end,
+                    ));
+                }
+            }
+        }
+        if !changes.is_empty() {
+            self.commit_and_sync_tracked(
+                "snap to scene",
+                EditCommand::ModifyEventTimes(changes),
+                CommitType::TIMES,
+                &tracked,
+            )?;
         }
         Ok(())
     }

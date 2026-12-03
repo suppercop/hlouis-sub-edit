@@ -32,7 +32,7 @@ use mlua::{Function, Lua, Table, Value};
 use template_doctor::{Diagnostic, Severity, lint_script};
 use thiserror::Error;
 
-use crate::parser::{normalize_expr_vars, parse_template_line};
+use crate::parser::{normalize_expr_vars_and_collect, parse_template_line};
 use crate::sandbox::{
     LuaEnvTables, LuaTableUsage, SYL_FIELD_ALL, SYL_FIELD_CENTER, SYL_FIELD_DURATION,
     SYL_FIELD_END_TIME, SYL_FIELD_HEIGHT, SYL_FIELD_I, SYL_FIELD_INLINE_FX, SYL_FIELD_KDUR,
@@ -399,6 +399,120 @@ impl InlineVar {
             _ => return None,
         })
     }
+
+    pub(crate) const fn lua_global_ident(self) -> &'static str {
+        match self {
+            Self::Start => "__iv_start",
+            Self::End => "__iv_end",
+            Self::Dur => "__iv_dur",
+            Self::Mid => "__iv_mid",
+            Self::LStart => "__iv_lstart",
+            Self::LEnd => "__iv_lend",
+            Self::LDur => "__iv_ldur",
+            Self::LMid => "__iv_lmid",
+            Self::SStart => "__iv_sstart",
+            Self::SEnd => "__iv_send",
+            Self::SDur => "__iv_sdur",
+            Self::SMid => "__iv_smid",
+            Self::KDur => "__iv_kdur",
+            Self::Si => "__iv_si",
+            Self::Sn => "__iv_sn",
+            Self::Li => "__iv_li",
+            Self::Ln => "__iv_ln",
+            Self::Ci => "__iv_ci",
+            Self::Cn => "__iv_cn",
+            Self::CStart => "__iv_cstart",
+            Self::CEnd => "__iv_cend",
+            Self::CMid => "__iv_cmid",
+            Self::CDur => "__iv_cdur",
+            Self::CX => "__iv_cx",
+            Self::CY => "__iv_cy",
+            Self::CLeft => "__iv_cleft",
+            Self::CCenter => "__iv_ccenter",
+            Self::CRight => "__iv_cright",
+            Self::CTop => "__iv_ctop",
+            Self::CMiddle => "__iv_cmiddle",
+            Self::CBottom => "__iv_cbottom",
+            Self::CWidth => "__iv_cwidth",
+            Self::CHeight => "__iv_cheight",
+            Self::Fi => "__iv_fi",
+            Self::Fn => "__iv_fn",
+            Self::FStart => "__iv_fstart",
+            Self::FEnd => "__iv_fend",
+            Self::FMid => "__iv_fmid",
+            Self::FDur => "__iv_fdur",
+            Self::FX => "__iv_fx",
+            Self::FY => "__iv_fy",
+            Self::FLeft => "__iv_fleft",
+            Self::FCenter => "__iv_fcenter",
+            Self::FRight => "__iv_fright",
+            Self::FTop => "__iv_ftop",
+            Self::FMiddle => "__iv_fmiddle",
+            Self::FBottom => "__iv_fbottom",
+            Self::FWidth => "__iv_fwidth",
+            Self::FHeight => "__iv_fheight",
+            Self::J => "j",
+            Self::MaxJ => "maxj",
+            Self::Layer => "__iv_layer",
+            Self::Style => "__iv_style",
+            Self::LStyle => "__iv_lstyle",
+            Self::Actor => "__iv_actor",
+            Self::Effect => "__iv_effect",
+            Self::MarginL => "__iv_margin_l",
+            Self::MarginR => "__iv_margin_r",
+            Self::MarginV => "__iv_margin_v",
+            Self::X => "__iv_x",
+            Self::Center => "__iv_center",
+            Self::Y => "__iv_y",
+            Self::Middle => "__iv_middle",
+            Self::Left => "__iv_left",
+            Self::Right => "__iv_right",
+            Self::Top => "__iv_top",
+            Self::Bottom => "__iv_bottom",
+            Self::Width => "__iv_width",
+            Self::Height => "__iv_height",
+            Self::LX => "__iv_lx",
+            Self::LCenter => "__iv_lcenter",
+            Self::LY => "__iv_ly",
+            Self::LMiddle => "__iv_lmiddle",
+            Self::LLeft => "__iv_lleft",
+            Self::LRight => "__iv_lright",
+            Self::LTop => "__iv_ltop",
+            Self::LBottom => "__iv_lbottom",
+            Self::LWidth => "__iv_lwidth",
+            Self::LHeight => "__iv_lheight",
+            Self::SX => "__iv_sx",
+            Self::SY => "__iv_sy",
+            Self::SLeft => "__iv_sleft",
+            Self::SCenter => "__iv_scenter",
+            Self::SRight => "__iv_sright",
+            Self::STop => "__iv_stop",
+            Self::SMiddle => "__iv_smiddle",
+            Self::SBottom => "__iv_sbottom",
+            Self::SWidth => "__iv_swidth",
+            Self::SHeight => "__iv_sheight",
+            Self::ResX => "__iv_resx",
+            Self::ResY => "__iv_resy",
+            Self::Ascent => "__iv_ascent",
+            Self::Descent => "__iv_descent",
+            Self::ExtLead => "__iv_extlead",
+            Self::Text => "__iv_text",
+        }
+    }
+
+    const fn is_string_var(self) -> bool {
+        matches!(
+            self,
+            Self::Style | Self::LStyle | Self::Actor | Self::Effect | Self::Text
+        )
+    }
+
+    const fn is_ctl_mutable(self) -> bool {
+        matches!(
+            self,
+            Self::Start | Self::End | Self::Dur | Self::Mid | Self::Layer | Self::Style
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -755,6 +869,73 @@ fn write_inline_var(
             } else {
                 out.push_str(karaskel_out.line_text(line));
             }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn set_used_expr_inline_vars(
+    lua: &Lua,
+    used_vars: &[InlineVar],
+    only_ctl_mutable: bool,
+    iv_buf: &mut String,
+    line: &PreprocessedLine,
+    orig_ev: &AssEvent,
+    line_style: &AssStyle,
+    li: usize,
+    ln: usize,
+    syl: Option<&KaraskelSyllable>,
+    furi: Option<&FuriganaEntry>,
+    ctl: &LineControl,
+    j: usize,
+    maxj: usize,
+    ci: usize,
+    cn: usize,
+    fi: usize,
+    fn_count: usize,
+    char_text: Option<&str>,
+    meta: &ScriptMeta,
+    karaskel_out: &KaraskelOutput,
+) {
+    if used_vars.is_empty() {
+        return;
+    }
+    let globals = lua.globals();
+    for &var in used_vars {
+        if only_ctl_mutable && !var.is_ctl_mutable() {
+            continue;
+        }
+        iv_buf.clear();
+        write_inline_var(
+            var,
+            iv_buf,
+            line,
+            orig_ev,
+            line_style,
+            li,
+            ln,
+            syl,
+            furi,
+            ctl,
+            j,
+            maxj,
+            ci,
+            cn,
+            fi,
+            fn_count,
+            char_text,
+            meta,
+            karaskel_out,
+        );
+        let key = var.lua_global_ident();
+        if var.is_string_var() {
+            let _ = globals.raw_set(key, iv_buf.as_str());
+        } else if let Ok(v) = iv_buf.parse::<i64>() {
+            let _ = globals.raw_set(key, v);
+        } else if let Ok(v) = iv_buf.parse::<f64>() {
+            let _ = globals.raw_set(key, v);
+        } else {
+            let _ = globals.raw_set(key, iv_buf.as_str());
         }
     }
 }
@@ -1247,6 +1428,7 @@ impl KaraTemplater {
 
         let mut compiled_exprs: Vec<Function> = Vec::new();
         let mut compiled_codes: HashMap<usize, Function> = HashMap::new();
+        let mut used_expr_vars: Vec<InlineVar> = Vec::new();
         let lua_ctx: Option<(Lua, LuaEnvTables)> = if needs_lua_vm {
             let lua = create_sandbox(&self.config)?;
             let lua_usage = if FAST {
@@ -1264,7 +1446,7 @@ impl KaraTemplater {
             // 4. Pre-compile every inline `!expr!` once.
             compiled_exprs.reserve(expr_sources.len());
             for (line_idx, expr) in &expr_sources {
-                let normalized = normalize_expr_vars(expr);
+                let normalized = normalize_expr_vars_and_collect(expr, &mut used_expr_vars);
                 let chunk_src = format!("return ({normalized})");
                 let func =
                     lua.load(&chunk_src)
@@ -1340,6 +1522,7 @@ impl KaraTemplater {
         let mut processed_karaoke_lines = 0usize;
         let mut karaoke_source_indices: Vec<usize> = Vec::with_capacity(karaskel_out.lines.len());
         let mut out_buf = String::with_capacity(256);
+        let mut iv_buf = String::with_capacity(64);
         let mut last_globals = (usize::MAX, usize::MAX, usize::MAX, usize::MAX);
         let ln = karaskel_out.lines.len();
         let mut mixins_buf: Vec<&ParsedTemplate> = Vec::new();
@@ -1458,6 +1641,8 @@ impl KaraTemplater {
                             pt,
                             &mixins_buf,
                             &compiled_exprs,
+                            &used_expr_vars,
+                            &mut iv_buf,
                             &ctl_state,
                             retime_redefined,
                             loop_vars_may_mutate,
@@ -1492,6 +1677,8 @@ impl KaraTemplater {
                         pt,
                         &mixins_buf,
                         &compiled_exprs,
+                        &used_expr_vars,
+                        &mut iv_buf,
                         &ctl_state,
                         retime_redefined,
                         loop_vars_may_mutate,
@@ -1710,6 +1897,8 @@ impl KaraTemplater {
                                     pt,
                                     &mixins_buf,
                                     &compiled_exprs,
+                                    &used_expr_vars,
+                                    &mut iv_buf,
                                     &ctl_state,
                                     retime_redefined,
                                     loop_vars_may_mutate,
@@ -1761,6 +1950,8 @@ impl KaraTemplater {
                                     pt,
                                     &mixins_buf,
                                     &compiled_exprs,
+                                    &used_expr_vars,
+                                    &mut iv_buf,
                                     &ctl_state,
                                     retime_redefined,
                                     loop_vars_may_mutate,
@@ -1802,6 +1993,8 @@ impl KaraTemplater {
                                     pt,
                                     &mixins_buf,
                                     &compiled_exprs,
+                                    &used_expr_vars,
+                                    &mut iv_buf,
                                     &ctl_state,
                                     retime_redefined,
                                     loop_vars_may_mutate,
@@ -1852,6 +2045,8 @@ impl KaraTemplater {
                                         pt,
                                         &mixins_buf,
                                         &compiled_exprs,
+                                        &used_expr_vars,
+                                        &mut iv_buf,
                                         &ctl_state,
                                         retime_redefined,
                                         loop_vars_may_mutate,
@@ -1899,6 +2094,8 @@ impl KaraTemplater {
                                 pt,
                                 &mixins_buf,
                                 &compiled_exprs,
+                                &used_expr_vars,
+                                &mut iv_buf,
                                 &ctl_state,
                                 retime_redefined,
                                 loop_vars_may_mutate,
@@ -2012,11 +2209,9 @@ fn set_loop_globals<const FAST: bool>(
         last.1 = maxj;
     }
     if !FAST || last.2 != ci {
-        let _ = globals.raw_set("ci", ci);
         last.2 = ci;
     }
     if !FAST || last.3 != cn {
-        let _ = globals.raw_set("cn", cn);
         last.3 = cn;
     }
 }
@@ -2068,7 +2263,7 @@ fn append_unit_text(
         } else {
             out_buf.push_str(karaskel_out.syllable_text(s));
         }
-    } else if pt.keeptags || pt.class == TemplateClass::PreLine {
+    } else if pt.keeptags {
         if pt.nokeepbreak {
             append_without_linebreaks(orig_ev.text(), out_buf);
         } else {
@@ -2148,6 +2343,8 @@ fn run_template_unit<const FAST: bool>(
     pt: &ParsedTemplate,
     mixins: &[&ParsedTemplate],
     compiled_exprs: &[Function],
+    used_expr_vars: &[InlineVar],
+    iv_buf: &mut String,
     ctl_state: &Rc<RefCell<LineControl>>,
     retime_redefined: bool,
     loop_vars_may_mutate: bool,
@@ -2231,7 +2428,7 @@ fn run_template_unit<const FAST: bool>(
             Some(karaskel_out.furigana_text(f))
         } else if let Some(s) = syl {
             (!pt.keeptags).then(|| karaskel_out.syllable_text(s))
-        } else if !pt.keeptags && pt.class != TemplateClass::PreLine {
+        } else if !pt.keeptags {
             Some(karaskel_out.line_text(line))
         } else {
             None
@@ -2393,13 +2590,42 @@ fn run_template_unit<const FAST: bool>(
 
         if let Some(lua) = lua {
             set_loop_globals::<FAST>(lua, last_globals, j, maxj, ci, cn);
+            if !used_expr_vars.is_empty() {
+                let ctl = ctl_state.borrow();
+                set_used_expr_inline_vars(
+                    lua,
+                    used_expr_vars,
+                    false,
+                    iv_buf,
+                    line,
+                    orig_ev,
+                    line_style,
+                    li,
+                    ln,
+                    syl,
+                    furi,
+                    &ctl,
+                    j,
+                    maxj,
+                    ci,
+                    cn,
+                    fi,
+                    fn_count,
+                    char_text,
+                    meta,
+                    karaskel_out,
+                );
+            }
         }
 
         let mut line_tbl_dirty = false;
         out_buf.clear();
         evaluate_segments::<FAST>(
+            lua,
             pt,
             compiled_exprs,
+            used_expr_vars,
+            iv_buf,
             ctl_state,
             line_tbl,
             &mut line_tbl_dirty,
@@ -2446,8 +2672,11 @@ fn run_template_unit<const FAST: bool>(
                 || (!m.is_line_mode && !m.is_syl_mode && !m.is_furi);
             if applies {
                 evaluate_segments::<FAST>(
+                    lua,
                     m,
                     compiled_exprs,
+                    used_expr_vars,
+                    iv_buf,
                     ctl_state,
                     line_tbl,
                     &mut line_tbl_dirty,
@@ -2649,8 +2878,11 @@ fn write_scalar_lua_val(val: &Value, out: &mut String) {
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn evaluate_segments<const FAST: bool>(
+    lua: Option<&Lua>,
     pt: &ParsedTemplate,
     compiled_exprs: &[Function],
+    used_expr_vars: &[InlineVar],
+    iv_buf: &mut String,
     ctl_state: &Rc<RefCell<LineControl>>,
     line_tbl: Option<&Table>,
     line_tbl_dirty: &mut bool,
@@ -2762,6 +2994,34 @@ fn evaluate_segments<const FAST: bool>(
                         message: format!("runtime error in `retime`: {e}"),
                     })?;
                 }
+                if let Some(lua) = lua
+                    && !used_expr_vars.is_empty()
+                {
+                    let ctl = ctl_state.borrow();
+                    set_used_expr_inline_vars(
+                        lua,
+                        used_expr_vars,
+                        true,
+                        iv_buf,
+                        line,
+                        orig_ev,
+                        line_style,
+                        li,
+                        ln,
+                        syl,
+                        furi,
+                        &ctl,
+                        j,
+                        maxj,
+                        ci,
+                        cn,
+                        fi,
+                        fn_count,
+                        char_text,
+                        meta,
+                        karaskel_out,
+                    );
+                }
             }
             TemplateSegment::Expr { expr_index, raw } => {
                 if *line_tbl_dirty {
@@ -2772,6 +3032,35 @@ fn evaluate_segments<const FAST: bool>(
                         line_index: pt.line_index,
                         message: format!("runtime error in `!{raw}!`: {e}"),
                     })?;
+                    if let Some(lua) = lua
+                        && !used_expr_vars.is_empty()
+                        && ctl_state.borrow().line_tbl_dirty_from_ctl
+                    {
+                        let ctl = ctl_state.borrow();
+                        set_used_expr_inline_vars(
+                            lua,
+                            used_expr_vars,
+                            true,
+                            iv_buf,
+                            line,
+                            orig_ev,
+                            line_style,
+                            li,
+                            ln,
+                            syl,
+                            furi,
+                            &ctl,
+                            j,
+                            maxj,
+                            ci,
+                            cn,
+                            fi,
+                            fn_count,
+                            char_text,
+                            meta,
+                            karaskel_out,
+                        );
+                    }
                     match val {
                         Value::String(s) => {
                             if let Ok(st) = s.to_str() {

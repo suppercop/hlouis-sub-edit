@@ -1399,13 +1399,12 @@ fn count_segment_cps_chars(seg: &str) -> u32 {
                 if matches!(b, b'N' | b'n' | b'h') {
                     continue;
                 }
-                count += 1;
             }
             if b == b'\\' {
                 prev_bs = true;
                 continue;
             }
-            if !b.is_ascii_whitespace() {
+            if b.is_ascii_alphanumeric() {
                 count += 1;
             }
         }
@@ -1416,19 +1415,15 @@ fn count_segment_cps_chars(seg: &str) -> u32 {
                 if matches!(ch, 'N' | 'n' | 'h') {
                     continue;
                 }
-                count += 1;
             }
             if ch == '\\' {
                 prev_bs = true;
                 continue;
             }
-            if !ch.is_whitespace() {
+            if ch.is_alphanumeric() {
                 count += 1;
             }
         }
-    }
-    if prev_bs {
-        count += 1;
     }
     count
 }
@@ -1529,7 +1524,6 @@ fn hydrate_row_text(
     let dur_cs = end_cs.saturating_sub(start_cs);
     let cps = visible_chars
         .saturating_mul(100)
-        .saturating_add(dur_cs / 2)
         .checked_div(dur_cs)
         .unwrap_or(0);
     let cps_exempt = base_exempt || has_drawing_tag || visible_chars == 0;
@@ -1723,10 +1717,7 @@ fn compute_text_cps(text: &str, start_cs: u32, end_cs: u32) -> u32 {
             continue;
         }
         if ch == '{' {
-            if prev_bs {
-                visible_chars = visible_chars.saturating_add(1);
-                prev_bs = false;
-            }
+            prev_bs = false;
             in_tag = true;
             continue;
         }
@@ -1735,24 +1726,17 @@ fn compute_text_cps(text: &str, start_cs: u32, end_cs: u32) -> u32 {
             if matches!(ch, 'N' | 'n' | 'h') {
                 continue;
             }
-            visible_chars = visible_chars.saturating_add(1);
         }
         if ch == '\\' {
             prev_bs = true;
             continue;
         }
-        if !ch.is_whitespace() {
+        if ch.is_alphanumeric() {
             visible_chars = visible_chars.saturating_add(1);
         }
     }
-    if prev_bs {
-        visible_chars = visible_chars.saturating_add(1);
-    }
-    visible_chars.saturating_mul(100).saturating_add(dur_cs / 2) / dur_cs
+    visible_chars.saturating_mul(100) / dur_cs
 }
-
-/// Formats `total_cs` (`H:MM:SS.cc`, supporting arbitrarily large hour values up to `u32::MAX` cs)
-/// directly into a stack `[u8; 16]` without `core::fmt`.
 #[inline]
 #[allow(clippy::cast_possible_truncation)]
 fn format_ass_time_bytes(total_cs: u32, buf: &mut [u8; 16]) -> &[u8] {
