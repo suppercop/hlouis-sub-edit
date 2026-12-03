@@ -481,6 +481,7 @@ pub struct UiStatePrefs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_h_zoom: Option<f32>,
     /// Persisted audio link vertical-zoom-to-volume toggle (defaults to `true`, matching Aegisub and `AudioPanelState::default`).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub audio_link_zoom_volume: bool,
     /// Persisted subtitle grid column widths (`12` columns); `None` uses default widths.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -488,6 +489,17 @@ pub struct UiStatePrefs {
     /// Persisted layout view mode (`"Full"`, `"VideoAndSubs"`, `"AudioAndSubs"`, `"SubsOnly"`, or `""` for default `"Full"`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub layout_view_mode: String,
+}
+
+#[inline]
+const fn default_true() -> bool {
+    true
+}
+
+#[inline]
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_true(v: &bool) -> bool {
+    *v
 }
 
 impl UiStatePrefs {
@@ -789,8 +801,7 @@ pub(crate) const DEFAULT_UI_STATE_JSON: &str = concat!(
     "    \"export_strip_unused_styles\": false,\n",
     "    \"export_strip_comments\": false,\n",
     "    \"recent_video_for_sub\": {},\n",
-    "    \"recent_line_filter_for_sub\": {},\n",
-    "    \"audio_link_zoom_volume\": true\n",
+    "    \"recent_line_filter_for_sub\": {}\n",
     "  }"
 );
 
@@ -963,8 +974,7 @@ pub(crate) const DEFAULT_SETTINGS_JSON: &str = concat!(
     "    \"export_strip_unused_styles\": false,\n",
     "    \"export_strip_comments\": false,\n",
     "    \"recent_video_for_sub\": {},\n",
-    "    \"recent_line_filter_for_sub\": {},\n",
-    "    \"audio_link_zoom_volume\": true\n",
+    "    \"recent_line_filter_for_sub\": {}\n",
     "  },\n",
     "  \"playback_speed\": 1.0,\n",
     "  \"audio_eq_enabled\": false,\n",

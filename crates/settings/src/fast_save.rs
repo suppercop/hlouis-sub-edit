@@ -649,8 +649,9 @@ fn save_json_non_default(s: &AppSettings) -> Result<String, SettingsError> {
             out.push_str(",\n    \"audio_h_zoom\": ");
             push_f32(&mut out, hz);
         }
-        out.push_str(",\n    \"audio_link_zoom_volume\": ");
-        push_bool(&mut out, s.ui_state.audio_link_zoom_volume);
+        if !s.ui_state.audio_link_zoom_volume {
+            out.push_str(",\n    \"audio_link_zoom_volume\": false");
+        }
         if let Some(ref widths) = s.ui_state.grid_column_widths {
             out.push_str(",\n    \"grid_column_widths\": [\n");
             for (idx, &w) in widths.iter().enumerate() {

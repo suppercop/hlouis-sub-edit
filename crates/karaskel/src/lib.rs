@@ -798,7 +798,8 @@ fn preprocess_line_into(
     };
 
     let syl_start = out.syllables.len();
-    parse_syllables_into(event.text(), generate_furigana, furi_style.is_some(), out);
+    let contiguous =
+        parse_syllables_into(event.text(), generate_furigana, furi_style.is_some(), out);
     let syl_end = out.syllables.len();
 
     // Assemble stripped line text into `out.text_arena`.
@@ -806,25 +807,23 @@ fn preprocess_line_into(
     let line_text_range = if syl_start == syl_end {
         CompactRange::EMPTY
     } else {
-        let first_start = out.syllables[syl_start].text_range.start;
-        let mut expected = first_start;
-        let mut contiguous = true;
-        for syl in &out.syllables[syl_start..syl_end] {
-            let r = syl.text_range;
-            if r.start != expected {
-                contiguous = false;
-                break;
-            }
-            expected = r.end;
-        }
-        if contiguous {
+        let text_loop_start = if out.syllables[syl_start].text_range.len() == 0 {
+            syl_start + 1
+        } else {
+            syl_start
+        };
+        if text_loop_start >= syl_end {
+            CompactRange::EMPTY
+        } else if contiguous {
+            let first_start = out.syllables[text_loop_start].text_range.start;
+            let last_end = out.syllables[syl_end - 1].text_range.end;
             CompactRange {
                 start: first_start,
-                end: expected,
+                end: last_end,
             }
         } else {
             tmp_text.clear();
-            for syl in &out.syllables[syl_start..syl_end] {
+            for syl in &out.syllables[text_loop_start..syl_end] {
                 tmp_text.push_str(&out.text_arena[syl.text_range.to_range()]);
             }
             out.push_str(tmp_text)
@@ -886,7 +885,16 @@ fn preprocess_line_into(
     // `karaskel.lua`, where `line.left + syl.center` yields the screen X coordinate).
     // `syl.left`, `syl.center`, `syl.right`, `syl.width` exclude leading/trailing whitespace.
     let mut cursor_x = 0.0;
-    for s_idx in syl_start..syl_end {
+    let layout_start = if syl_start < syl_end
+        && out.syllables[syl_start].text_range.len() == 0
+        && out.syllables[syl_start].furigana_range.len() == 0
+    {
+        out.syllables[syl_start].height = lm.height;
+        syl_start + 1
+    } else {
+        syl_start
+    };
+    for s_idx in layout_start..syl_end {
         let (tr, pre_len, post_len, fr) = {
             let syl = &out.syllables[s_idx];
             (
@@ -1340,7 +1348,7 @@ fn flush_syl(
     pending_fx: &mut Option<&str>,
     cur_hl_start: &mut usize,
     cur_text_start: &mut usize,
-) {
+) -> bool {
     let start_time = *cur_ms;
     let end_time = start_time.saturating_add(*cur_dur_ms);
     let raw_end = out.text_arena.len();
@@ -1370,7 +1378,7 @@ fn flush_syl(
             highlights_range: hl_pos,
             furigana_range: furi_pos,
         });
-        return;
+        return true;
     }
 
     // Aegisub `karaskel.lua` multi-highlight syntax: a syllable whose trimmed text is `#` or
@@ -1416,11 +1424,13 @@ fn flush_syl(
         *cur_has_k = false;
         *cur_hl_start = hl_end;
         *cur_text_start = out.text_arena.len();
-        return;
+        return true;
     }
 
+    let mut contiguous = true;
     if let Some(fx) = pending_fx.take() {
         resolve_pending_fx(out, fx, cur_fx_range);
+        contiguous = false;
     }
 
     let furi_start = out.furigana.len();
@@ -1430,6 +1440,7 @@ fn flush_syl(
     {
         let first_pipe_abs = *cur_text_start + pipe_rel;
         final_text_end = first_pipe_abs;
+        contiguous = false;
         let mut seg_start = first_pipe_abs + 1;
         while seg_start < raw_end {
             let seg_end = out.text_arena[seg_start..raw_end]
@@ -1510,6 +1521,7 @@ fn flush_syl(
     *cur_has_k = false;
     *cur_hl_start = hl_end;
     *cur_text_start = out.text_arena.len();
+    contiguous
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1518,7 +1530,7 @@ fn parse_syllables_into(
     generate_furigana: bool,
     has_furi_style: bool,
     out: &mut KaraskelOutput,
-) {
+) -> bool {
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut pos = 0usize;
@@ -1535,13 +1547,10 @@ fn parse_syllables_into(
     let mut have_started = true;
     let mut syl_counter = 0usize;
     let line_syl_base = out.syllables.len();
+    let mut contiguous = true;
 
     while pos < len {
         if bytes[pos] == b'{' {
-            let mut close = pos + 1;
-            while close < len && bytes[close] != b'}' {
-                close += 1;
-            }
             // Fast path for the dominant `{\k<digits>}` / `{\K<digits>}` block (single pass).
             if pos + 4 < len
                 && bytes[pos + 1] == b'\\'
@@ -1559,21 +1568,51 @@ fn parse_syllables_into(
                 }
                 if k < len && bytes[k] == b'}' {
                     if have_started {
-                        flush_syl(
-                            out,
-                            generate_furigana,
-                            has_furi_style,
-                            line_syl_base,
-                            &mut syl_counter,
-                            &mut cur_ms,
-                            &mut cur_dur_ms,
-                            &mut cur_has_k,
-                            cur_tag,
-                            &mut cur_fx_range,
-                            &mut pending_fx,
-                            &mut cur_hl_start,
-                            &mut cur_text_start,
-                        );
+                        if !cur_has_k
+                            && cur_text_start == out.text_arena.len()
+                            && pending_fx.is_none()
+                        {
+                            let pos_r = CompactRange::from_usize(cur_text_start, cur_text_start);
+                            let hl_r = CompactRange::from_usize(cur_hl_start, out.highlights.len());
+                            let furi_r =
+                                CompactRange::from_usize(out.furigana.len(), out.furigana.len());
+                            out.syllables.push(KaraskelSyllable {
+                                i: 0,
+                                start_time: cur_ms,
+                                end_time: cur_ms,
+                                duration: 0,
+                                mid_time: cur_ms,
+                                kdur: 0,
+                                tag: cur_tag,
+                                text_range: pos_r,
+                                prespace_len: 0,
+                                postspace_len: 0,
+                                inline_fx_range: cur_fx_range,
+                                width: 0.0,
+                                height: 0.0,
+                                left: 0.0,
+                                center: 0.0,
+                                right: 0.0,
+                                highlights_range: hl_r,
+                                furigana_range: furi_r,
+                            });
+                        } else {
+                            contiguous &= flush_syl(
+                                out,
+                                generate_furigana,
+                                has_furi_style,
+                                line_syl_base,
+                                &mut syl_counter,
+                                &mut cur_ms,
+                                &mut cur_dur_ms,
+                                &mut cur_has_k,
+                                cur_tag,
+                                &mut cur_fx_range,
+                                &mut pending_fx,
+                                &mut cur_hl_start,
+                                &mut cur_text_start,
+                            );
+                        }
                     }
                     let dur = i64::from(cs) * 10;
                     let hl_start = cur_ms.saturating_add(cur_dur_ms);
@@ -1589,6 +1628,10 @@ fn parse_syllables_into(
                     pos = k + 1;
                     continue;
                 }
+            }
+            let mut close = pos + 1;
+            while close < len && bytes[close] != b'}' {
+                close += 1;
             }
             if close < len {
                 let mut i = pos + 1;
@@ -1606,7 +1649,7 @@ fn parse_syllables_into(
                         }
                         if let Some(kt_cs) = parse_kt_tag(part) {
                             if have_started {
-                                flush_syl(
+                                contiguous &= flush_syl(
                                     out,
                                     generate_furigana,
                                     has_furi_style,
@@ -1628,7 +1671,7 @@ fn parse_syllables_into(
                         }
                         if let Some((tag, cs)) = parse_k_tag(part) {
                             if have_started {
-                                flush_syl(
+                                contiguous &= flush_syl(
                                     out,
                                     generate_furigana,
                                     has_furi_style,
@@ -1697,7 +1740,7 @@ fn parse_syllables_into(
     }
 
     if have_started {
-        flush_syl(
+        contiguous &= flush_syl(
             out,
             generate_furigana,
             has_furi_style,
@@ -1713,6 +1756,7 @@ fn parse_syllables_into(
             &mut cur_text_start,
         );
     }
+    contiguous
 }
 
 #[inline]

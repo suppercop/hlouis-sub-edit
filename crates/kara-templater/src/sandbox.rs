@@ -288,17 +288,20 @@ pub(crate) fn install_tenv_helpers(
     // `retime(mode, start_adj, end_adj)`
     let ctl_retime = Rc::clone(ctl_state);
     let line_for_retime = line_tbl.clone();
+    let need_line_tbl = usage.need_line;
     let retime_fn = lua
         .create_function(
             move |_, (mode, s_adj, e_adj): (String, Option<f64>, Option<f64>)| {
                 let mut ctl = ctl_retime.borrow_mut();
                 if let Some(m) = RetimeMode::from_str(&mode) {
                     apply_retime_ctl(&mut ctl, m, s_adj.unwrap_or(0.0), e_adj.unwrap_or(0.0));
-                    let _ = line_for_retime.raw_set("start_time", ctl.start_ms);
-                    let _ = line_for_retime.raw_set("end_time", ctl.end_ms);
-                    let _ = line_for_retime
-                        .raw_set("duration", ctl.end_ms.saturating_sub(ctl.start_ms));
-                    ctl.line_tbl_dirty_from_ctl = true;
+                    if need_line_tbl {
+                        let _ = line_for_retime.raw_set("start_time", ctl.start_ms);
+                        let _ = line_for_retime.raw_set("end_time", ctl.end_ms);
+                        let _ = line_for_retime
+                            .raw_set("duration", ctl.end_ms.saturating_sub(ctl.start_ms));
+                        ctl.line_tbl_dirty_from_ctl = true;
+                    }
                 }
                 Ok("")
             },
@@ -313,8 +316,10 @@ pub(crate) fn install_tenv_helpers(
         .create_function(move |_, layer: i32| {
             let mut ctl = ctl_relayer.borrow_mut();
             ctl.layer = layer;
-            ctl.line_tbl_dirty_from_ctl = true;
-            let _ = line_for_relayer.raw_set("layer", layer);
+            if need_line_tbl {
+                ctl.line_tbl_dirty_from_ctl = true;
+                let _ = line_for_relayer.raw_set("layer", layer);
+            }
             Ok("")
         })
         .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
@@ -325,10 +330,12 @@ pub(crate) fn install_tenv_helpers(
     let line_for_restyle = line_tbl.clone();
     let restyle_fn = lua
         .create_function(move |_, style: String| {
-            let _ = line_for_restyle.raw_set("style", style.as_str());
+            if need_line_tbl {
+                let _ = line_for_restyle.raw_set("style", style.as_str());
+            }
             let mut ctl = ctl_restyle.borrow_mut();
             ctl.style = style;
-            ctl.line_tbl_dirty_from_ctl = true;
+            ctl.line_tbl_dirty_from_ctl = need_line_tbl;
             Ok("")
         })
         .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
