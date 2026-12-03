@@ -175,6 +175,19 @@ fn bench_ui_shell(c: &mut Criterion) {
             black_box(qt_shell.quick_timing_jump_to_next_speech());
         });
     });
+
+    // Recent-menu build benchmark with fresh state (10-entry MRU list).
+    let mut recent_state = ui_shell::file_menu_state::FileMenuState::default();
+    for i in 0..10usize {
+        recent_state.record_recent(std::path::PathBuf::from(format!(
+            "episode_{i:02}_vn_master.ass"
+        )));
+    }
+    c.bench_function("ui_shell_recent_menu_build", |b| {
+        b.iter(|| {
+            black_box(recent_state.build_recent_entries());
+        });
+    });
 }
 
 criterion_group!(benches, bench_ui_shell);

@@ -1,0 +1,21 @@
+[package]
+name = "subtitle-formats"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ass-core = { path = "../ass-core" }
+encoding_rs = "0.8"
+mkv-import = { path = "../mkv-import" }
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "subtitle_formats"
+harness = false
+
+[lints]
+workspace = true

@@ -72,7 +72,7 @@ const ALL_DIALOGS: &[(ActiveDialog, &str)] = &[
     (ActiveDialog::StyleManager, "Close"),
     (ActiveDialog::StyleEditor, "Cancel"),
     (ActiveDialog::Properties, "Cancel"),
-    (ActiveDialog::FontsCheck, "Close"),
+    (ActiveDialog::FontsCheck, "Cancel"),
     (ActiveDialog::JumpTo, "Cancel"),
     (ActiveDialog::Preferences, "Cancel"),
     (ActiveDialog::Hotkeys, "Close"),

@@ -1163,6 +1163,15 @@ impl EditorApp {
                     self.notify_status("No speech segment found after previous line");
                 }
             }
+            "subtitle/open/charset"
+            | "subtitle/open/recent"
+            | "file/open_autosave_selected"
+            | "app/new_window"
+            | "app/exit/force"
+            | "file/fonts_collector/start"
+            | "file/fonts_collector/browse" => {
+                crate::file_menu::run_file_menu_host_command(self, cmd, ctx)?;
+            }
             other => {
                 // Remaining IDs are handled by the editing command layer.
                 self.execute_command(other)?;

@@ -581,6 +581,18 @@ pub const COMMANDS: &[CommandMeta] = &[
         "command/keyframe.cpp",
     ),
     cmd(
+        "subtitle/attachment",
+        "cmd-subtitle-attachment",
+        "cmd-subtitle-attachment-help",
+        "command/subtitle.cpp",
+    ),
+    cmd(
+        "subtitle/export",
+        "cmd-subtitle-export",
+        "cmd-subtitle-export-help",
+        "command/subtitle.cpp",
+    ),
+    cmd(
         "subtitle/find",
         "cmd-subtitle-find",
         "cmd-subtitle-find-help",
@@ -626,6 +638,12 @@ pub const COMMANDS: &[CommandMeta] = &[
         "subtitle/open",
         "cmd-subtitle-open",
         "cmd-subtitle-open-help",
+        "command/subtitle.cpp",
+    ),
+    cmd(
+        "subtitle/open/autosave",
+        "cmd-subtitle-open-autosave",
+        "cmd-subtitle-open-autosave-help",
         "command/subtitle.cpp",
     ),
     cmd(

@@ -1,0 +1,520 @@
+//! Aegisub 3.5.1 Script Properties (`dialog_properties.cpp`), contextual Help dialog,
+//! and Unsaved Changes prompt.
+
+use crate::{DialogAction, labeled_drag_info};
+use ass_core::ScriptFile;
+use dialogs_model::{PropertiesDialog, ValidationError};
+use egui::{RichText, ScrollArea, Ui};
+use i18n_catalog::Catalog;
+use script_props::ScriptProperties;
+use theme::Palette;
+use ui_theme::rgba;
+
+/// Contextual help topic opened from a dialog's Help button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HelpTopic {
+    Properties,
+    Attachments,
+    FontsCollector,
+}
+
+/// Extra Aegisub 3.5.1 Script Properties fields and loaded-video metadata held alongside
+/// [`dialogs_model::PropertiesDialog`] without breaking its serialized schema.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PropertiesExtraState {
+    pub original_script: String,
+    pub translation: String,
+    pub editing: String,
+    pub timing: String,
+    pub synch_point: String,
+    pub updated_by: String,
+    pub update_details: String,
+    pub layout_res_x: u32,
+    pub layout_res_y: u32,
+    pub video_loaded: bool,
+    pub video_width: u32,
+    pub video_height: u32,
+    pub video_ycbcr_matrix: String,
+}
+
+impl PropertiesExtraState {
+    /// Populates both `self` and `props` from `script`'s `[Script Info]` section.
+    pub fn load_from_script(&mut self, props: &mut PropertiesDialog, script: &ScriptFile) {
+        let sp = ScriptProperties::from_script(script);
+        props.title = sp.title.unwrap_or_default();
+        props.play_res_x = sp.play_res_x;
+        props.play_res_y = sp.play_res_y;
+        props.wrap_style = sp.wrap_style.map_or(0, |w| w as u8);
+        props.scaled_border_and_shadow = sp.scaled_border_and_shadow.unwrap_or(true);
+        props.ycbcr_matrix = sp
+            .ycbcr_matrix
+            .map_or_else(|| "None".to_owned(), |m| m.as_str().to_owned());
+
+        self.original_script = sp.original_script;
+        self.translation = sp.original_translation;
+        self.editing = sp.original_editing;
+        self.timing = sp.original_timing;
+        self.synch_point = sp.synch_point;
+        self.updated_by = sp.updated_by;
+        self.update_details = sp.update_details;
+        self.layout_res_x = sp.layout_res_x.unwrap_or(0);
+        self.layout_res_y = sp.layout_res_y.unwrap_or(0);
+    }
+
+    /// Combines `props` and `self` into a validated [`ScriptProperties`].
+    ///
+    /// # Errors
+    /// Returns [`ValidationError`] if `props` fails validation.
+    pub fn to_script_properties(
+        &self,
+        props: &PropertiesDialog,
+    ) -> Result<ScriptProperties, ValidationError> {
+        let mut sp = props.to_script_properties()?;
+        sp.original_script.clone_from(&self.original_script);
+        sp.original_translation.clone_from(&self.translation);
+        sp.original_editing.clone_from(&self.editing);
+        sp.original_timing.clone_from(&self.timing);
+        sp.synch_point.clone_from(&self.synch_point);
+        sp.updated_by.clone_from(&self.updated_by);
+        sp.update_details.clone_from(&self.update_details);
+        sp.layout_res_x = (self.layout_res_x > 0).then_some(self.layout_res_x);
+        sp.layout_res_y = (self.layout_res_y > 0).then_some(self.layout_res_y);
+        Ok(sp)
+    }
+
+    /// Returns `true` when a video is loaded and its dimensions disagree with `props.play_res_x/y`.
+    #[must_use]
+    pub const fn has_resolution_mismatch(&self, props: &PropertiesDialog) -> bool {
+        self.video_loaded
+            && self.video_width > 0
+            && self.video_height > 0
+            && (props.play_res_x != self.video_width || props.play_res_y != self.video_height)
+    }
+
+    /// Returns `true` when a video is loaded and its YCbCr matrix disagrees with `props.ycbcr_matrix`.
+    #[must_use]
+    pub fn has_ycbcr_mismatch(&self, props: &PropertiesDialog) -> bool {
+        self.video_loaded
+            && !self.video_ycbcr_matrix.trim().is_empty()
+            && !props.ycbcr_matrix.trim().is_empty()
+            && !props.ycbcr_matrix.trim().eq_ignore_ascii_case("None")
+            && !props
+                .ycbcr_matrix
+                .trim()
+                .eq_ignore_ascii_case(self.video_ycbcr_matrix.trim())
+    }
+}
+
+const YCBCR_MATRICES: [&str; 9] = [
+    "None", "TV.601", "PC.601", "TV.709", "PC.709", "TV.240M", "PC.240M", "TV.FCC", "PC.FCC",
+];
+
+const WRAP_STYLES: [(u8, &str, &str); 4] = [
+    (
+        0,
+        "dlg-props-wrap-0",
+        "0: Smart wrapping, top line is wider",
+    ),
+    (
+        1,
+        "dlg-props-wrap-1",
+        "1: End-of-line word wrapping, only \\N breaks",
+    ),
+    (
+        2,
+        "dlg-props-wrap-2",
+        "2: No word wrapping, \\n \\N both break",
+    ),
+    (
+        3,
+        "dlg-props-wrap-3",
+        "3: Smart wrapping, bottom line is wider",
+    ),
+];
+
+/// Renders the Aegisub 3.5.1 Script Properties dialog.
+#[allow(clippy::too_many_lines)]
+pub fn show_properties_dialog(
+    ui: &mut Ui,
+    d: &mut PropertiesDialog,
+    extra: &mut PropertiesExtraState,
+    palette: &Palette,
+    catalog: &Catalog,
+) -> Option<DialogAction> {
+    let mut out = None;
+
+    // 1. Script section (all 8 Aegisub Script Info fields)
+    ui.group(|ui| {
+        ui.label(
+            RichText::new(catalog.get("dlg-props-section-script").unwrap_or("Script")).strong(),
+        );
+        egui::Grid::new("props_script_fields_grid")
+            .num_columns(2)
+            .spacing([8.0, 4.0])
+            .show(ui, |ui| {
+                let rows: [(&str, &str, &mut String); 8] = [
+                    ("dlg-props-field-title", "Title:", &mut d.title),
+                    (
+                        "dlg-props-field-original-script",
+                        "Original script:",
+                        &mut extra.original_script,
+                    ),
+                    (
+                        "dlg-props-field-translation",
+                        "Translation:",
+                        &mut extra.translation,
+                    ),
+                    ("dlg-props-field-editing", "Editing:", &mut extra.editing),
+                    ("dlg-props-field-timing", "Timing:", &mut extra.timing),
+                    (
+                        "dlg-props-field-synch-point",
+                        "Synch point:",
+                        &mut extra.synch_point,
+                    ),
+                    (
+                        "dlg-props-field-updated-by",
+                        "Updated by:",
+                        &mut extra.updated_by,
+                    ),
+                    (
+                        "dlg-props-field-update-details",
+                        "Update details:",
+                        &mut extra.update_details,
+                    ),
+                ];
+                for (key, fallback, value) in rows {
+                    let lbl = ui.label(catalog.get(key).unwrap_or(fallback));
+                    ui.add(egui::TextEdit::singleline(value).desired_width(300.0))
+                        .labelled_by(lbl.id);
+                    ui.end_row();
+                }
+            });
+    });
+
+    // 2. Resolution section (Script PlayRes, Layout LayoutRes, YCbCr Matrix + From video buttons)
+    ui.group(|ui| {
+        ui.label(
+            RichText::new(
+                catalog
+                    .get("dlg-props-section-resolution")
+                    .unwrap_or("Resolution"),
+            )
+            .strong(),
+        );
+        let from_video_lbl = catalog.get("dlg-props-from-video").unwrap_or("From video");
+        let vid_ready = extra.video_loaded;
+
+        egui::Grid::new("props_resolution_grid")
+            .num_columns(2)
+            .spacing([8.0, 4.0])
+            .show(ui, |ui| {
+                ui.label(catalog.get("dlg-props-script-res").unwrap_or("Script:"));
+                ui.horizontal(|ui| {
+                    let rx = ui.add(egui::DragValue::new(&mut d.play_res_x).range(0..=16384));
+                    rx.widget_info(|| {
+                        labeled_drag_info(ui.is_enabled(), f64::from(d.play_res_x), "PlayResX")
+                    });
+                    ui.label("x");
+                    let ry = ui.add(egui::DragValue::new(&mut d.play_res_y).range(0..=16384));
+                    ry.widget_info(|| {
+                        labeled_drag_info(ui.is_enabled(), f64::from(d.play_res_y), "PlayResY")
+                    });
+                    if ui
+                        .add_enabled(vid_ready, egui::Button::new(from_video_lbl))
+                        .clicked()
+                    {
+                        d.play_res_x = extra.video_width;
+                        d.play_res_y = extra.video_height;
+                    }
+                });
+                ui.end_row();
+
+                ui.label(catalog.get("dlg-props-layout-res").unwrap_or("Layout:"));
+                ui.horizontal(|ui| {
+                    let lx = ui.add(egui::DragValue::new(&mut extra.layout_res_x).range(0..=16384));
+                    lx.widget_info(|| {
+                        labeled_drag_info(
+                            ui.is_enabled(),
+                            f64::from(extra.layout_res_x),
+                            "LayoutResX",
+                        )
+                    });
+                    ui.label("x");
+                    let ly = ui.add(egui::DragValue::new(&mut extra.layout_res_y).range(0..=16384));
+                    ly.widget_info(|| {
+                        labeled_drag_info(
+                            ui.is_enabled(),
+                            f64::from(extra.layout_res_y),
+                            "LayoutResY",
+                        )
+                    });
+                    if ui
+                        .add_enabled(vid_ready, egui::Button::new(from_video_lbl))
+                        .clicked()
+                    {
+                        extra.layout_res_x = extra.video_width;
+                        extra.layout_res_y = extra.video_height;
+                    }
+                });
+                ui.end_row();
+
+                let ycbcr_lbl = ui.label(
+                    catalog
+                        .get("dlg-props-ycbcr-matrix")
+                        .unwrap_or("YCbCr Matrix:"),
+                );
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("props_ycbcr_matrix")
+                        .selected_text(if d.ycbcr_matrix.is_empty() {
+                            "None"
+                        } else {
+                            d.ycbcr_matrix.as_str()
+                        })
+                        .show_ui(ui, |ui| {
+                            for m in YCBCR_MATRICES {
+                                ui.selectable_value(&mut d.ycbcr_matrix, m.to_owned(), m);
+                            }
+                        })
+                        .response
+                        .labelled_by(ycbcr_lbl.id);
+                    if ui
+                        .add_enabled(vid_ready, egui::Button::new(from_video_lbl))
+                        .clicked()
+                    {
+                        if extra.video_ycbcr_matrix.trim().is_empty() {
+                            "None".clone_into(&mut d.ycbcr_matrix);
+                        } else {
+                            d.ycbcr_matrix.clone_from(&extra.video_ycbcr_matrix);
+                        }
+                    }
+                });
+                ui.end_row();
+            });
+
+        let res_mismatch = extra.has_resolution_mismatch(d);
+        let ycbcr_mismatch = extra.has_ycbcr_mismatch(d);
+        if res_mismatch || ycbcr_mismatch {
+            let mut parts = Vec::new();
+            if res_mismatch {
+                parts.push(format!(
+                    "Script resolution ({}x{}) does not match loaded video ({}x{})",
+                    d.play_res_x, d.play_res_y, extra.video_width, extra.video_height
+                ));
+            }
+            if ycbcr_mismatch {
+                parts.push(format!(
+                    "YCbCr Matrix ({}) does not match loaded video ({})",
+                    d.ycbcr_matrix, extra.video_ycbcr_matrix
+                ));
+            }
+            ui.colored_label(
+                rgba(palette.warning),
+                format!("Warning: {}", parts.join("; ")),
+            );
+        }
+    });
+
+    // 3. Options section (Wrap Style + Scale Border and Shadow)
+    ui.group(|ui| {
+        ui.label(
+            RichText::new(
+                catalog
+                    .get("dlg-props-section-options")
+                    .unwrap_or("Options"),
+            )
+            .strong(),
+        );
+        ui.horizontal(|ui| {
+            let wrap_lbl = ui.label(catalog.get("dlg-props-wrap-style").unwrap_or("Wrap Style:"));
+            let selected_idx = usize::from(d.wrap_style.min(3));
+            let (_, sel_key, sel_fallback) = WRAP_STYLES[selected_idx];
+            let selected_text = catalog.get(sel_key).unwrap_or(sel_fallback);
+            egui::ComboBox::from_id_salt("props_wrap_style")
+                .selected_text(selected_text)
+                .width(300.0)
+                .show_ui(ui, |ui| {
+                    for (code, key, fallback) in WRAP_STYLES {
+                        let text = catalog.get(key).unwrap_or(fallback);
+                        ui.selectable_value(&mut d.wrap_style, code, text);
+                    }
+                })
+                .response
+                .labelled_by(wrap_lbl.id);
+        });
+        ui.checkbox(
+            &mut d.scaled_border_and_shadow,
+            catalog
+                .get("dlg-props-scale-border-shadow")
+                .unwrap_or("Scale Border and Shadow"),
+        );
+    });
+
+    let valid = d.validate().is_ok();
+    if let Err(err) = d.validate() {
+        ui.colored_label(rgba(palette.error), err.to_string());
+    }
+    ui.separator();
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(
+                valid,
+                egui::Button::new(catalog.get("btn-ok").unwrap_or("OK")),
+            )
+            .clicked()
+        {
+            out = Some(DialogAction::ApplyProperties);
+        }
+        if ui
+            .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
+            .clicked()
+        {
+            out = Some(DialogAction::Close);
+        }
+        if ui
+            .button(catalog.get("btn-help").unwrap_or("Help"))
+            .clicked()
+        {
+            out = Some(DialogAction::OpenHelp(HelpTopic::Properties));
+        }
+    });
+
+    if out.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        out = Some(DialogAction::Close);
+    }
+
+    out
+}
+
+/// Renders the contextual Help dialog for a given [`HelpTopic`].
+pub fn show_help_dialog(ui: &mut Ui, topic: HelpTopic, catalog: &Catalog) -> Option<DialogAction> {
+    let mut out = None;
+
+    let (heading_key, heading_fallback, sections): (&str, &str, &[(&str, &str)]) = match topic {
+        HelpTopic::Properties => (
+            "dlg-help-properties-heading",
+            "Script Properties Help",
+            &[
+                (
+                    "dlg-help-properties-script",
+                    "Script metadata: Title, Original script, Translation, Editing, Timing, \
+                     Synch point, Updated by, and Update details are stored in [Script Info] \
+                     for attribution and version tracking.",
+                ),
+                (
+                    "dlg-help-properties-resolution",
+                    "Resolution: Script (PlayResX x PlayResY) sets the coordinate grid used by \
+                     libass for font sizes, margins, and \\pos/\\clip tags. Layout (LayoutResX x \
+                     LayoutResY) optionally separates layout aspect ratio from PlayRes. Click \
+                     'From video' when a video is loaded to match the video dimensions or YCbCr \
+                     color matrix.",
+                ),
+                (
+                    "dlg-help-properties-options",
+                    "Options: Wrap Style (0-3) controls automatic line breaking (default 0: \
+                     smart wrapping with wider top line). 'Scale Border and Shadow' scales \
+                     outline and shadow thickness proportionally with PlayRes.",
+                ),
+            ],
+        ),
+        HelpTopic::Attachments => (
+            "dlg-help-attachments-heading",
+            "Attachment List Help",
+            &[
+                (
+                    "dlg-help-attachments-overview",
+                    "Embedded Attachments: Displays all fonts ([Fonts]) and graphics ([Graphics]) \
+                     uuencoded inside the current ASS file, along with decoded size and group.",
+                ),
+                (
+                    "dlg-help-attachments-actions",
+                    "Actions: Use 'Attach Font' (.ttf/.otf/.ttc) or 'Attach Graphics' \
+                     (.bmp/.jpg/.gif/.png/.ico) to embed files into the script. Select an entry \
+                     in the list to enable 'Extract' (save back to disk) or 'Delete' (remove \
+                     from the script).",
+                ),
+            ],
+        ),
+        HelpTopic::FontsCollector => (
+            "dlg-help-fonts-heading",
+            "Fonts Collector Help",
+            &[
+                (
+                    "dlg-help-fonts-actions",
+                    "Actions: 'Check fonts for availability' scans all styles and override tags \
+                     for missing fonts and missing glyphs (including Vietnamese diacritics). \
+                     'Copy fonts to folder', 'Copy fonts to subtitle file's folder' (requires a \
+                     saved subtitle file), 'Copy fonts to zipped archive', and 'Attach fonts to \
+                     current subtitles' gather the required font files.",
+                ),
+                (
+                    "dlg-help-fonts-dest",
+                    "Destination & Log: Choose a destination folder or .zip path when copying or \
+                     archiving, then click 'Start!'. Missing fonts and missing glyphs are \
+                     highlighted in red in the log.",
+                ),
+            ],
+        ),
+    };
+
+    ui.label(RichText::new(catalog.get(heading_key).unwrap_or(heading_fallback)).strong());
+    ui.separator();
+    ScrollArea::vertical()
+        .id_salt("dialog_help_scroll")
+        .max_height(260.0)
+        .show(ui, |ui| {
+            for &(key, fallback) in sections {
+                ui.label(catalog.get(key).unwrap_or(fallback));
+                ui.add_space(6.0);
+            }
+        });
+    ui.separator();
+    if ui
+        .button(catalog.get("btn-close").unwrap_or("Close"))
+        .clicked()
+    {
+        out = Some(DialogAction::Close);
+    }
+
+    if out.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        out = Some(DialogAction::Close);
+    }
+
+    out
+}
+
+/// Renders the Unsaved Changes confirmation prompt (`Save`, `Don't save`, `Cancel`).
+pub fn show_unsaved_changes_prompt(ui: &mut Ui, catalog: &Catalog) -> Option<DialogAction> {
+    let mut out = None;
+
+    ui.label(catalog.get("dlg-unsaved-message").unwrap_or(
+        "The current subtitle file has unsaved changes. Save changes before continuing?",
+    ));
+    ui.add_space(8.0);
+    ui.separator();
+    ui.horizontal(|ui| {
+        if ui
+            .button(catalog.get("btn-save").unwrap_or("Save"))
+            .clicked()
+        {
+            out = Some(DialogAction::UnsavedSave);
+        }
+        if ui
+            .button(catalog.get("btn-dont-save").unwrap_or("Don't save"))
+            .clicked()
+        {
+            out = Some(DialogAction::UnsavedDontSave);
+        }
+        if ui
+            .button(catalog.get("btn-cancel").unwrap_or("Cancel"))
+            .clicked()
+        {
+            out = Some(DialogAction::UnsavedCancel);
+        }
+    });
+
+    if out.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        out = Some(DialogAction::UnsavedCancel);
+    }
+
+    out
+}

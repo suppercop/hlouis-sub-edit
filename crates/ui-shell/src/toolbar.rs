@@ -6,7 +6,7 @@ use egui::{
 use std::sync::Arc;
 use theme::Palette;
 use ui_theme::icon_atlas::{IconAtlasBuilder, slot_uv};
-use ui_theme::{rgba, snap_px};
+use ui_theme::{FileMenuIcon, draw_modern_toolbar_file_icon, rgba, snap_px};
 
 pub(crate) const TOOLBAR_ICON_COUNT: usize = 29;
 const BTN_SIZE: f32 = 20.0;
@@ -77,7 +77,7 @@ const TOOLBAR_BUTTONS: [ToolbarButtonDef; TOOLBAR_ICON_COUNT] = [
     ToolbarButtonDef {
         icon: ToolbarIcon::SaveAs,
         cmd_id: "subtitle/save/as",
-        tooltip: "Save subtitles as...",
+        tooltip: "Save subtitles as... (Ctrl+Shift+S)",
         sep_before: false,
     },
     ToolbarButtonDef {
@@ -253,16 +253,20 @@ const fn compute_toolbar_layout() -> ([f32; TOOLBAR_ICON_COUNT], [f32; 7], f32) 
 
 const TOOLBAR_LAYOUT: ([f32; TOOLBAR_ICON_COUNT], [f32; 7], f32) = compute_toolbar_layout();
 
+#[inline]
+const fn pack_rgba(c: theme::Rgba8) -> u32 {
+    u32::from_le_bytes([c.r, c.g, c.b, c.a])
+}
+
 #[derive(Default)]
 pub(crate) struct ToolbarStripCache {
     atlas: Option<egui::TextureHandle>,
-    atlas_key: Option<(u32, bool)>,
+    atlas_key: Option<(u32, u32, u32)>,
     mesh: Option<Arc<Mesh>>,
     mesh_key: Option<(u32, u32, u32, TextureId)>,
 }
 
 impl ToolbarStripCache {
-    /// Renders all 29 toolbar icons + 7 separators using a single egui interactive widget and a
     fn expose_toolbar_accesskit(
         ui: &mut Ui,
         strip_id: egui::Id,
@@ -285,10 +289,8 @@ impl ToolbarStripCache {
         clicked
     }
 
+    /// Renders all 29 toolbar icons + 7 separators using a single egui interactive widget and a
     /// single cached `Arc<Mesh>` (zero per-frame heap allocations in steady state).
-    ///
-    /// When AccessKit is enabled on the context, exposes each of the 29 toolbar buttons with its
-    /// accessible button role and label at zero cost when AccessKit is disabled.
     pub(crate) fn show(
         &mut self,
         ui: &mut Ui,
@@ -301,6 +303,7 @@ impl ToolbarStripCache {
             &mut self.atlas,
             &mut self.atlas_key,
             ppp,
+            pal,
             is_light,
         );
         let (btn_xs, sep_xs, total_w) = &TOOLBAR_LAYOUT;
@@ -411,11 +414,16 @@ impl ToolbarStripCache {
 fn ensure_toolbar_icon_atlas(
     ctx: &egui::Context,
     atlas_tex: &mut Option<egui::TextureHandle>,
-    atlas_key: &mut Option<(u32, bool)>,
+    atlas_key: &mut Option<(u32, u32, u32)>,
     ppp: f32,
+    pal: &Palette,
     is_light: bool,
 ) -> TextureId {
-    let key = (ppp.to_bits(), is_light);
+    let key = (
+        ppp.to_bits(),
+        pack_rgba(pal.text_primary),
+        pack_rgba(pal.focus_ring),
+    );
     if *atlas_key == Some(key)
         && let Some(ref tex) = *atlas_tex
     {
@@ -426,87 +434,45 @@ fn ensure_toolbar_icon_atlas(
     let slot_px = (16.0 * ppp.max(1.0)).round().clamp(16.0, 48.0) as usize;
     let mut atlas = IconAtlasBuilder::new(TOOLBAR_ICON_COUNT, slot_px);
 
-    // Modern, eye-comfort-friendly duotone palette (softened in Dark / Eye Comfort).
-    let blue = if is_light {
-        Color32::from_rgb(42, 114, 204)
-    } else {
-        Color32::from_rgb(104, 168, 236)
-    };
+    // Modern, theme-aware duotone palette derived from theme tokens (Light / Dark / Eye Comfort).
+    let blue = rgba(pal.focus_ring);
     let blue_soft = Color32::from_rgba_unmultiplied(blue.r(), blue.g(), blue.b(), 64);
-    let green = if is_light {
-        Color32::from_rgb(40, 152, 86)
-    } else {
-        Color32::from_rgb(98, 196, 134)
-    };
+    let green = rgba(pal.grid_cps_ok);
     let green_soft = Color32::from_rgba_unmultiplied(green.r(), green.g(), green.b(), 64);
-    let red = if is_light {
-        Color32::from_rgb(202, 66, 66)
-    } else {
-        Color32::from_rgb(228, 112, 112)
-    };
-    let amber = if is_light {
-        Color32::from_rgb(204, 138, 30)
-    } else {
-        Color32::from_rgb(228, 174, 82)
-    };
+    let red = rgba(pal.error);
+    let amber = rgba(pal.warning);
     let amber_soft = Color32::from_rgba_unmultiplied(amber.r(), amber.g(), amber.b(), 88);
     let purple = if is_light {
-        Color32::from_rgb(138, 76, 194)
+        rgba(pal.syntax_karaoke)
     } else {
-        Color32::from_rgb(176, 130, 224)
+        rgba(pal.syntax_tag_name)
     };
-    let teal = if is_light {
-        Color32::from_rgb(32, 144, 158)
-    } else {
-        Color32::from_rgb(96, 192, 206)
-    };
+    let teal = rgba(pal.syntax_tag_value);
     let teal_soft = Color32::from_rgba_unmultiplied(teal.r(), teal.g(), teal.b(), 64);
-    let neutral = if is_light {
-        Color32::from_rgb(76, 84, 98)
-    } else {
-        Color32::from_rgb(186, 194, 206)
-    };
+    let neutral = rgba(pal.text_secondary);
 
-    // 0: New (duotone page + green plus)
+    // 0..4, 15, 16: Modern unified vector File icons shared with the File menu.
     {
         let mut s = atlas.slot(ToolbarIcon::New as usize);
-        s.fill_rect(3.0, 1.8, 13.0, 14.2, 1.4, blue_soft);
-        s.stroke_rect(3.0, 1.8, 13.0, 14.2, 1.4, 1.4, blue);
-        s.line(8.0, 5.2, 8.0, 10.8, 1.8, green);
-        s.line(5.2, 8.0, 10.8, 8.0, 1.8, green);
+        draw_modern_toolbar_file_icon(&mut s, FileMenuIcon::NewSubtitles, pal);
     }
-    // 1: Open (duotone folder)
     {
         let mut s = atlas.slot(ToolbarIcon::Open as usize);
-        s.fill_rect(2.0, 3.2, 7.6, 6.2, 1.0, amber);
-        s.fill_rect(2.0, 5.0, 14.0, 13.2, 1.4, amber_soft);
-        s.stroke_rect(2.0, 5.0, 14.0, 13.2, 1.4, 1.4, amber);
+        draw_modern_toolbar_file_icon(&mut s, FileMenuIcon::OpenSubtitles, pal);
     }
-    // 2: Save (filled floppy disk)
     {
         let mut s = atlas.slot(ToolbarIcon::Save as usize);
-        s.fill_rect(2.4, 2.4, 13.6, 13.6, 1.5, blue);
-        s.fill_rect(4.8, 2.6, 11.2, 6.4, 0.5, Color32::WHITE);
-        s.fill_rect(4.6, 8.8, 11.4, 13.4, 0.7, Color32::from_rgb(232, 240, 250));
+        draw_modern_toolbar_file_icon(&mut s, FileMenuIcon::SaveSubtitles, pal);
     }
-    // 3: SaveAs (floppy + amber badge)
     {
         let mut s = atlas.slot(ToolbarIcon::SaveAs as usize);
-        s.fill_rect(2.0, 2.0, 12.6, 12.6, 1.4, blue);
-        s.fill_rect(4.2, 2.2, 10.2, 5.8, 0.5, Color32::WHITE);
-        s.fill_circle(12.2, 12.2, 3.0, amber);
+        draw_modern_toolbar_file_icon(&mut s, FileMenuIcon::SaveSubtitlesAs, pal);
     }
-    // 4: OpenMkv (purple container + vector M)
     {
         let mut s = atlas.slot(ToolbarIcon::OpenMkv as usize);
-        s.fill_rect(1.8, 3.0, 14.2, 13.0, 1.8, purple);
-        let w = Color32::WHITE;
-        s.line(4.4, 10.8, 4.4, 5.2, 1.5, w);
-        s.line(4.4, 5.2, 8.0, 9.0, 1.5, w);
-        s.line(8.0, 9.0, 11.6, 5.2, 1.5, w);
-        s.line(11.6, 5.2, 11.6, 10.8, 1.5, w);
+        draw_modern_toolbar_file_icon(&mut s, FileMenuIcon::OpenFromVideo, pal);
     }
-    // 5: OpenVideo (duotone frame + green play)
+    // 5: OpenVideo (duotone frame + play)
     {
         let mut s = atlas.slot(ToolbarIcon::OpenVideo as usize);
         s.fill_rect(2.0, 3.0, 14.0, 13.0, 1.6, blue_soft);
@@ -534,7 +500,7 @@ fn ensure_toolbar_icon_atlas(
         s.arc(6.0, 9.8, 2.6, 2.6, 1.57, 4.71, 1.9, blue);
         s.fill_tri([13.8, 7.2], [9.6, 4.0], [9.6, 10.4], blue);
     }
-    // 9: Cut (crisp red scissors)
+    // 9: Cut (crisp scissors)
     {
         let mut s = atlas.slot(ToolbarIcon::Cut as usize);
         s.line(4.5, 11.0, 12.8, 3.2, 1.6, red);
@@ -550,14 +516,14 @@ fn ensure_toolbar_icon_atlas(
         s.fill_rect(6.2, 5.0, 13.6, 13.8, 1.1, teal_soft);
         s.stroke_rect(6.2, 5.0, 13.6, 13.8, 1.1, 1.4, teal);
     }
-    // 11: Paste (amber clipboard + blue clip)
+    // 11: Paste (clipboard + clip)
     {
         let mut s = atlas.slot(ToolbarIcon::Paste as usize);
         s.fill_rect(3.2, 3.4, 12.8, 14.0, 1.4, amber_soft);
         s.stroke_rect(3.2, 3.4, 12.8, 14.0, 1.4, 1.4, amber);
         s.fill_rect(5.4, 1.8, 10.6, 4.6, 0.9, blue);
     }
-    // 12: FindReplace (teal lens + blue handle)
+    // 12: FindReplace (lens + handle)
     {
         let mut s = atlas.slot(ToolbarIcon::FindReplace as usize);
         s.fill_circle(6.8, 6.8, 4.0, teal_soft);
@@ -571,7 +537,7 @@ fn ensure_toolbar_icon_atlas(
         s.line(8.0, 2.8, 12.4, 13.2, 2.0, purple);
         s.line(5.2, 9.8, 10.8, 9.8, 1.6, blue);
     }
-    // 14: StyleEditor (vector A + small edit dot/brush)
+    // 14: StyleEditor (vector A + edit dot)
     {
         let mut s = atlas.slot(ToolbarIcon::StyleEditor as usize);
         s.line(2.8, 12.6, 6.4, 3.4, 1.8, purple);
@@ -579,19 +545,15 @@ fn ensure_toolbar_icon_atlas(
         s.line(4.2, 9.6, 8.6, 9.6, 1.4, purple);
         s.fill_circle(12.2, 10.8, 2.4, amber);
     }
-    // 15: Properties (3 coloured property bars)
+    // 15: Properties (modern unified FileMenuIcon::Properties)
     {
         let mut s = atlas.slot(ToolbarIcon::Properties as usize);
-        s.line(2.6, 4.0, 13.4, 4.0, 2.0, blue);
-        s.line(2.6, 8.0, 13.4, 8.0, 2.0, teal);
-        s.line(2.6, 12.0, 10.6, 12.0, 2.0, amber);
+        draw_modern_toolbar_file_icon(&mut s, FileMenuIcon::Properties, pal);
     }
-    // 16: Fonts (bold vector F)
+    // 16: Fonts (modern unified FileMenuIcon::FontsCollector)
     {
         let mut s = atlas.slot(ToolbarIcon::Fonts as usize);
-        s.line(4.6, 2.8, 4.6, 13.2, 2.1, red);
-        s.line(4.6, 3.0, 12.0, 3.0, 2.1, red);
-        s.line(4.6, 7.8, 10.4, 7.8, 1.9, red);
+        draw_modern_toolbar_file_icon(&mut s, FileMenuIcon::FontsCollector, pal);
     }
     // 17: Resample (duotone viewport + diagonal resize arrow)
     {
@@ -625,40 +587,40 @@ fn ensure_toolbar_icon_atlas(
             s.line(6.0, y, 13.4, y, 1.8, blue);
         }
     }
-    // 21: ContStart (left red bar + blue arrow)
+    // 21: ContStart (left bar + arrow)
     {
         let mut s = atlas.slot(ToolbarIcon::ContStart as usize);
         s.line(3.5, 3.2, 3.5, 12.8, 2.1, red);
         s.line(6.0, 8.0, 13.2, 8.0, 1.8, blue);
         s.fill_tri([5.2, 8.0], [8.6, 5.2], [8.6, 10.8], blue);
     }
-    // 22: ContEnd (right red bar + blue arrow)
+    // 22: ContEnd (right bar + arrow)
     {
         let mut s = atlas.slot(ToolbarIcon::ContEnd as usize);
         s.line(12.5, 3.2, 12.5, 12.8, 2.1, red);
         s.line(2.8, 8.0, 10.0, 8.0, 1.8, blue);
         s.fill_tri([10.8, 8.0], [7.4, 5.2], [7.4, 10.8], blue);
     }
-    // 23: SnapScene (purple keyframe line + amber diamond/dot)
+    // 23: SnapScene (keyframe line + dot)
     {
         let mut s = atlas.slot(ToolbarIcon::SnapScene as usize);
         s.line(8.0, 2.0, 8.0, 14.0, 2.0, purple);
         s.fill_circle(8.0, 8.0, 2.6, amber);
     }
-    // 24: JumpTo (crisp green right arrow)
+    // 24: JumpTo (right arrow)
     {
         let mut s = atlas.slot(ToolbarIcon::JumpTo as usize);
         s.line(2.6, 8.0, 10.4, 8.0, 2.0, green);
         s.fill_tri([13.6, 8.0], [8.6, 4.0], [8.6, 12.0], green);
     }
-    // 25: Karaoke (purple music note)
+    // 25: Karaoke (music note)
     {
         let mut s = atlas.slot(ToolbarIcon::Karaoke as usize);
         s.fill_circle(5.6, 11.6, 2.6, purple);
         s.line(7.8, 11.2, 7.8, 3.0, 1.9, purple);
         s.line(7.8, 3.2, 13.0, 4.8, 2.0, purple);
     }
-    // 26: Doctor (duotone green med cross)
+    // 26: Doctor (duotone cross)
     {
         let mut s = atlas.slot(ToolbarIcon::Doctor as usize);
         s.fill_rect(2.2, 2.2, 13.8, 13.8, 2.4, green_soft);
@@ -676,7 +638,7 @@ fn ensure_toolbar_icon_atlas(
         }
         s.line(4.4, 10.0, 11.6, 10.0, 1.6, amber);
     }
-    // 28: Preferences (gear ring + amber center)
+    // 28: Preferences (gear ring + center)
     {
         let mut s = atlas.slot(ToolbarIcon::Preferences as usize);
         s.fill_circle(8.0, 8.0, 5.0, blue_soft);

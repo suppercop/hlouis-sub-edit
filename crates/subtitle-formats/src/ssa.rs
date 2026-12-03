@@ -1,0 +1,721 @@
+//! `SubStation` Alpha v4 (`.ssa`) reader (upgrades SSA v4 -> ASS v4+) and writer (ASS v4+ -> SSA v4).
+//!
+//! Matches Aegisub 3.5.1 `src/subtitle_format_ssa.cpp` for SSA v4 serialization and alignment/color
+//! conversion (`AssToSsa` / `SsaToAss`).
+
+use crate::SubtitleFormatError;
+use ass_core::{
+    AssEvent, AssStyle, AssTime, EventKind, EventsSection, KeyValueEntry, KeyValueSection,
+    LineEnding, RawSection, ScriptFile, Section,
+};
+use std::fmt::Write as _;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SsaSection {
+    None,
+    ScriptInfo,
+    Styles,
+    Events,
+    Fonts,
+    Graphics,
+    Other,
+}
+
+/// Converts an SSA v4 alignment code (`1..=3` bottom, `5..=7` top, `9..=11` middle)
+/// to an ASS v4+ numpad alignment (`1..=9`).
+#[must_use]
+pub const fn ssa_to_ass_alignment(ssa: i32) -> i32 {
+    match ssa {
+        1 => 1,
+        3 => 3,
+        5 => 7,
+        6 => 8,
+        7 => 9,
+        9 => 4,
+        10 => 5,
+        11 => 6,
+        _ => 2,
+    }
+}
+
+/// Converts an ASS v4+ numpad alignment (`1..=9`) to an SSA v4 alignment code.
+#[must_use]
+pub const fn ass_to_ssa_alignment(ass: i32) -> i32 {
+    match ass {
+        1 => 1,
+        3 => 3,
+        4 => 9,
+        5 => 10,
+        6 => 11,
+        7 => 5,
+        8 => 6,
+        9 => 7,
+        _ => 2,
+    }
+}
+
+/// Converts an SSA v4 color (decimal BGR integer or `&H[AA]BBGGRR`) plus optional `AlphaLevel`
+/// into a canonical ASS v4+ `&HAABBGGRR` string.
+fn ssa_color_to_ass(raw: &str, alpha_level: Option<u8>) -> String {
+    let trimmed = raw.trim();
+    let parsed_val: Option<u32> = if let Some(hex) = trimmed
+        .strip_prefix("&H")
+        .or_else(|| trimmed.strip_prefix("&h"))
+    {
+        let hex_clean = hex.trim_end_matches('&');
+        u32::from_str_radix(hex_clean, 16).ok()
+    } else if let Ok(v) = trimmed.parse::<i64>() {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        Some(v as u32)
+    } else {
+        None
+    };
+
+    if let Some(val) = parsed_val {
+        let bgr = val & 0x00FF_FFFF;
+        let alpha = if let Some(a) = alpha_level {
+            u32::from(a)
+        } else {
+            (val >> 24) & 0xFF
+        };
+        format!("&H{alpha:02X}{bgr:06X}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Converts an ASS v4+ color (`&HAABBGGRR` or `&HBBGGRR`) to SSA v4 decimal BGR (`0..=16777215`),
+/// matching Aegisub's `agi::Color::GetSsaFormatted()`.
+fn ass_color_to_ssa(raw: &str) -> u32 {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("&H")
+        .or_else(|| trimmed.strip_prefix("&h"))
+    {
+        let hex_clean = hex.trim_end_matches('&');
+        if let Ok(v) = u32::from_str_radix(hex_clean, 16) {
+            return v & 0x00FF_FFFF;
+        }
+    }
+    if let Ok(v) = trimmed.parse::<i64>() {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        return (v as u32) & 0x00FF_FFFF;
+    }
+    0
+}
+
+fn format_ssa_float(v: f64, out: &mut String) {
+    if (v - v.round()).abs() < 1e-6 {
+        #[allow(clippy::cast_possible_truncation)]
+        let i = v.round() as i64;
+        let _ = write!(out, "{i}");
+    } else {
+        let _ = write!(out, "{v}");
+    }
+}
+
+fn push_no_commas(s: &str, out: &mut String) {
+    if !s.contains(',') {
+        out.push_str(s);
+        return;
+    }
+    for ch in s.chars() {
+        out.push(if ch == ',' { ';' } else { ch });
+    }
+}
+
+fn push_no_newlines(s: &str, out: &mut String) {
+    if !s.as_bytes().iter().any(|&b| b == b'\r' || b == b'\n') {
+        out.push_str(s);
+        return;
+    }
+    for ch in s.chars() {
+        if ch != '\r' && ch != '\n' {
+            out.push(ch);
+        }
+    }
+}
+
+/// Parses an SSA v4 script and upgrades it to a V4+ ASS [`ScriptFile`].
+#[allow(clippy::too_many_lines)]
+pub fn open_ssa(text: &str) -> Result<(ScriptFile, Vec<String>), SubtitleFormatError> {
+    if text.is_empty() {
+        return Err(SubtitleFormatError::EmptyInput);
+    }
+
+    let (has_bom, body) = match text.strip_prefix('\u{FEFF}') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let line_ending = if body.contains("\r\n") {
+        LineEnding::CrLf
+    } else {
+        LineEnding::Lf
+    };
+
+    let mut script = ScriptFile::new_default();
+    script.has_bom = has_bom;
+    script.line_ending = line_ending;
+    script.trailing_newline = body.ends_with('\n');
+    script.sections.clear();
+
+    let mut warnings = Vec::new();
+    let mut script_info = KeyValueSection {
+        header: "[Script Info]".to_owned(),
+        entries: Vec::new(),
+    };
+    let mut has_script_info = false;
+    let mut parsed_styles: Vec<AssStyle> = Vec::new();
+    let mut style_format: Vec<String> = Vec::new();
+    let mut events_section = EventsSection::new("[Events]".to_owned());
+    let mut event_format: Vec<String> = Vec::new();
+    let mut fonts_lines: Vec<String> = Vec::new();
+    let mut graphics_lines: Vec<String> = Vec::new();
+
+    let mut sec = SsaSection::None;
+
+    for (idx, raw_line) in body.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim();
+
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if trimmed.eq_ignore_ascii_case("[Script Info]") {
+                sec = SsaSection::ScriptInfo;
+                has_script_info = true;
+            } else if trimmed.eq_ignore_ascii_case("[V4 Styles]")
+                || trimmed.eq_ignore_ascii_case("[V4+ Styles]")
+            {
+                sec = SsaSection::Styles;
+            } else if trimmed.eq_ignore_ascii_case("[Events]") {
+                sec = SsaSection::Events;
+            } else if trimmed.eq_ignore_ascii_case("[Fonts]") {
+                sec = SsaSection::Fonts;
+            } else if trimmed.eq_ignore_ascii_case("[Graphics]") {
+                sec = SsaSection::Graphics;
+            } else {
+                sec = SsaSection::Other;
+            }
+            continue;
+        }
+
+        match sec {
+            SsaSection::None | SsaSection::Other => {}
+            SsaSection::ScriptInfo => {
+                if trimmed.is_empty() {
+                    script_info.entries.push(KeyValueEntry::Blank);
+                } else if trimmed.starts_with(';') || trimmed.starts_with("!:") {
+                    script_info
+                        .entries
+                        .push(KeyValueEntry::Comment(line.to_owned()));
+                } else if let Some((k, v)) = line.split_once(':') {
+                    let key = k.trim();
+                    let val = v.trim();
+                    let upgraded_val = if key.eq_ignore_ascii_case("ScriptType") {
+                        "v4.00+".to_owned()
+                    } else {
+                        val.to_owned()
+                    };
+                    script_info.entries.push(KeyValueEntry::KeyValue {
+                        key: key.to_owned(),
+                        separator: ": ".to_owned(),
+                        value: upgraded_val,
+                    });
+                } else {
+                    script_info
+                        .entries
+                        .push(KeyValueEntry::Raw(line.to_owned()));
+                }
+            }
+            SsaSection::Styles => {
+                if trimmed.is_empty() || trimmed.starts_with(';') {
+                    continue;
+                }
+                if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "Format:") {
+                    style_format = rest
+                        .split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .collect();
+                    continue;
+                }
+                if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "Style:") {
+                    let fields: Vec<&str> = rest.split(',').map(str::trim).collect();
+                    let st = parse_ssa_style(&style_format, &fields, line_no, &mut warnings);
+                    parsed_styles.push(st);
+                }
+            }
+            SsaSection::Events => {
+                if trimmed.is_empty() || trimmed.starts_with(';') {
+                    continue;
+                }
+                if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "Format:") {
+                    event_format = rest
+                        .split(',')
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .collect();
+                    continue;
+                }
+                let (kind, rest) =
+                    if let Some(r) = strip_prefix_ignore_ascii_case(trimmed, "Dialogue:") {
+                        (EventKind::Dialogue, r)
+                    } else if let Some(r) = strip_prefix_ignore_ascii_case(trimmed, "Comment:") {
+                        (EventKind::Comment, r)
+                    } else {
+                        continue;
+                    };
+                if let Some(ev) = parse_ssa_event(kind, &event_format, rest, line_no, &mut warnings)
+                {
+                    events_section.push_event(ev);
+                }
+            }
+            SsaSection::Fonts => {
+                fonts_lines.push(line.to_owned());
+            }
+            SsaSection::Graphics => {
+                graphics_lines.push(line.to_owned());
+            }
+        }
+    }
+
+    if !has_script_info {
+        script_info.set("Title", "Default Aegisub file");
+    }
+    script_info.set("ScriptType", "v4.00+");
+    script.sections.push(Section::ScriptInfo(script_info));
+
+    if parsed_styles.is_empty() {
+        parsed_styles.push(AssStyle::default());
+    }
+    let styles_sec = script.ensure_styles_section_mut();
+    for (idx, st) in parsed_styles.into_iter().enumerate() {
+        styles_sec.insert_style(idx, st);
+    }
+
+    if !fonts_lines.is_empty() {
+        script.sections.push(Section::Fonts(RawSection {
+            header: "[Fonts]".to_owned(),
+            lines: fonts_lines,
+        }));
+    }
+    if !graphics_lines.is_empty() {
+        script.sections.push(Section::Graphics(RawSection {
+            header: "[Graphics]".to_owned(),
+            lines: graphics_lines,
+        }));
+    }
+
+    if events_section.event_count() == 0 {
+        warnings.push("SSA file contains 0 subtitle events".to_owned());
+    }
+    script.sections.push(Section::Events(events_section));
+
+    Ok((script, warnings))
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_ssa_style(
+    format: &[String],
+    fields: &[&str],
+    line_no: usize,
+    warnings: &mut Vec<String>,
+) -> AssStyle {
+    let mut style = AssStyle::default();
+    let cols: &[&str] = if format.is_empty() {
+        &[
+            "name",
+            "fontname",
+            "fontsize",
+            "primarycolour",
+            "secondarycolour",
+            "tertiarycolour",
+            "backcolour",
+            "bold",
+            "italic",
+            "borderstyle",
+            "outline",
+            "shadow",
+            "alignment",
+            "marginl",
+            "marginr",
+            "marginv",
+            "alphalevel",
+            "encoding",
+        ]
+    } else {
+        &[]
+    };
+
+    let get_col = |i: usize| -> Option<&str> {
+        if format.is_empty() {
+            cols.get(i).copied()
+        } else {
+            format.get(i).map(String::as_str)
+        }
+    };
+
+    let mut alpha_level: Option<u8> = None;
+    for (i, &val) in fields.iter().enumerate() {
+        if get_col(i) == Some("alphalevel")
+            && let Ok(a) = val.parse::<i32>()
+        {
+            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+            {
+                alpha_level = Some(a.clamp(0, 255) as u8);
+            }
+        }
+    }
+
+    for (i, &val) in fields.iter().enumerate() {
+        let Some(col) = get_col(i) else {
+            break;
+        };
+        match col {
+            "name" => style.set_name(val),
+            "fontname" => style.set_fontname(val),
+            "fontsize" => {
+                if let Ok(v) = val.parse::<f64>() {
+                    style.set_fontsize(v);
+                } else {
+                    warnings.push(format!("line {line_no}: invalid SSA Fontsize `{val}`"));
+                }
+            }
+            "primarycolour" => style.set_primary_colour(ssa_color_to_ass(val, alpha_level)),
+            "secondarycolour" => style.set_secondary_colour(ssa_color_to_ass(val, alpha_level)),
+            "tertiarycolour" | "outlinecolour" => {
+                style.set_outline_colour(ssa_color_to_ass(val, alpha_level));
+            }
+            "backcolour" => style.set_back_colour(ssa_color_to_ass(val, alpha_level)),
+            "bold" => {
+                if let Ok(v) = val.parse::<i32>() {
+                    style.set_bold(if v == 0 { 0 } else { -1 });
+                }
+            }
+            "italic" => {
+                if let Ok(v) = val.parse::<i32>() {
+                    style.set_italic(if v == 0 { 0 } else { -1 });
+                }
+            }
+            "borderstyle" => {
+                if let Ok(v) = val.parse::<i32>() {
+                    style.set_border_style(v);
+                }
+            }
+            "outline" => {
+                if let Ok(v) = val.parse::<f64>() {
+                    style.set_outline(v);
+                }
+            }
+            "shadow" => {
+                if let Ok(v) = val.parse::<f64>() {
+                    style.set_shadow(v);
+                }
+            }
+            "alignment" => {
+                if let Ok(v) = val.parse::<i32>() {
+                    style.set_alignment(ssa_to_ass_alignment(v));
+                } else {
+                    warnings.push(format!("line {line_no}: invalid SSA Alignment `{val}`"));
+                }
+            }
+            "marginl" => {
+                if let Ok(v) = val.parse::<i32>() {
+                    style.set_margin_l(v);
+                }
+            }
+            "marginr" => {
+                if let Ok(v) = val.parse::<i32>() {
+                    style.set_margin_r(v);
+                }
+            }
+            "marginv" => {
+                if let Ok(v) = val.parse::<i32>() {
+                    style.set_margin_v(v);
+                }
+            }
+            "encoding" => {
+                if let Ok(v) = val.parse::<i32>() {
+                    style.set_encoding(v);
+                }
+            }
+            _ => {}
+        }
+    }
+    style
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_ssa_event(
+    kind: EventKind,
+    format: &[String],
+    rest: &str,
+    line_no: usize,
+    warnings: &mut Vec<String>,
+) -> Option<AssEvent> {
+    let default_cols = [
+        "marked", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect",
+        "text",
+    ];
+    let col_count = if format.is_empty() {
+        default_cols.len()
+    } else {
+        format.len()
+    };
+    if col_count == 0 {
+        return None;
+    }
+
+    let trimmed_rest = rest.strip_prefix(' ').unwrap_or(rest);
+    let mut fields: Vec<&str> = Vec::with_capacity(col_count);
+    let mut rem = trimmed_rest;
+    for _ in 0..col_count.saturating_sub(1) {
+        if let Some((head, tail)) = rem.split_once(',') {
+            fields.push(head);
+            rem = tail;
+        } else {
+            break;
+        }
+    }
+    fields.push(rem);
+
+    let mut layer = 0i32;
+    let mut start = AssTime::ZERO;
+    let mut end = AssTime::ZERO;
+    let mut style = "Default";
+    let mut name = "";
+    let mut margin_l = 0i32;
+    let mut margin_r = 0i32;
+    let mut margin_v = 0i32;
+    let mut effect = "";
+    let mut text = "";
+
+    for (i, &val) in fields.iter().enumerate() {
+        let col = if format.is_empty() {
+            default_cols.get(i).copied()
+        } else {
+            format.get(i).map(String::as_str)
+        };
+        let Some(col) = col else {
+            break;
+        };
+        match col {
+            "layer" => {
+                if let Ok(v) = val.trim().parse::<i32>() {
+                    layer = v;
+                }
+            }
+            "marked" => {
+                let stripped = strip_prefix_ignore_ascii_case(val.trim(), "marked=").unwrap_or(val);
+                if let Ok(v) = stripped.trim().parse::<i32>() {
+                    layer = v;
+                }
+            }
+            "start" => {
+                if let Some(t) = AssTime::parse_ass(val) {
+                    start = t;
+                } else {
+                    warnings.push(format!("line {line_no}: invalid SSA Start time `{val}`"));
+                }
+            }
+            "end" => {
+                if let Some(t) = AssTime::parse_ass(val) {
+                    end = t;
+                } else {
+                    warnings.push(format!("line {line_no}: invalid SSA End time `{val}`"));
+                }
+            }
+            "style" => style = val.trim(),
+            "name" | "actor" => name = val.trim(),
+            "marginl" => {
+                if let Ok(v) = val.trim().parse::<i32>() {
+                    margin_l = v;
+                }
+            }
+            "marginr" => {
+                if let Ok(v) = val.trim().parse::<i32>() {
+                    margin_r = v;
+                }
+            }
+            "marginv" => {
+                if let Ok(v) = val.trim().parse::<i32>() {
+                    margin_v = v;
+                }
+            }
+            "effect" => effect = val.trim(),
+            "text" => text = val,
+            _ => {}
+        }
+    }
+
+    let mut ev = AssEvent::dialogue(start, end, text);
+    ev.set_kind(kind);
+    ev.set_layer(layer);
+    if !style.is_empty() && style != "Default" {
+        ev.set_style(style);
+    }
+    if !name.is_empty() {
+        ev.set_name(name);
+    }
+    if margin_l != 0 {
+        ev.set_margin_l(margin_l);
+    }
+    if margin_r != 0 {
+        ev.set_margin_r(margin_r);
+    }
+    if margin_v != 0 {
+        ev.set_margin_v(margin_v);
+    }
+    if !effect.is_empty() {
+        ev.set_effect(effect);
+    }
+    Some(ev)
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s.is_char_boundary(prefix.len()) {
+        let (head, tail) = s.split_at(prefix.len());
+        if head.eq_ignore_ascii_case(prefix) {
+            return Some(tail);
+        }
+    }
+    None
+}
+
+/// Serializes a [`ScriptFile`] to SSA v4 format matching Aegisub 3.5.1 `subtitle_format_ssa.cpp`.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn write_ssa(script: &ScriptFile) -> String {
+    let nl = script.line_ending.as_str();
+    let event_count = script
+        .events_section()
+        .map_or(0, ass_core::EventsSection::event_count);
+    let mut out = String::with_capacity(512 + event_count * 72);
+
+    out.push_str("[Script Info]");
+    out.push_str(nl);
+    let mut wrote_script_type = false;
+    if let Some(info) = script.script_info() {
+        for entry in &info.entries {
+            match entry {
+                KeyValueEntry::KeyValue {
+                    key,
+                    separator,
+                    value,
+                } => {
+                    if key.eq_ignore_ascii_case("ScriptType") {
+                        out.push_str("ScriptType: v4.00");
+                        out.push_str(nl);
+                        wrote_script_type = true;
+                    } else {
+                        out.push_str(key);
+                        out.push_str(separator);
+                        out.push_str(value);
+                        out.push_str(nl);
+                    }
+                }
+                KeyValueEntry::Comment(c) | KeyValueEntry::Raw(c) => {
+                    out.push_str(c);
+                    out.push_str(nl);
+                }
+                KeyValueEntry::Blank => {}
+            }
+        }
+    }
+    if !wrote_script_type {
+        out.push_str("ScriptType: v4.00");
+        out.push_str(nl);
+    }
+
+    out.push_str(nl);
+    out.push_str("[V4 Styles]");
+    out.push_str(nl);
+    out.push_str("Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, TertiaryColour, BackColour, Bold, Italic, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, AlphaLevel, Encoding");
+    out.push_str(nl);
+
+    for st in script.styles() {
+        out.push_str("Style: ");
+        push_no_commas(st.name(), &mut out);
+        out.push(',');
+        push_no_commas(st.fontname(), &mut out);
+        out.push(',');
+        format_ssa_float(st.fontsize(), &mut out);
+        let prim = ass_color_to_ssa(st.primary_colour());
+        let sec = ass_color_to_ssa(st.secondary_colour());
+        let back = ass_color_to_ssa(st.back_colour());
+        let bold = if st.bold() != 0 { -1 } else { 0 };
+        let italic = if st.italic() != 0 { -1 } else { 0 };
+        let align = ass_to_ssa_alignment(st.alignment());
+        let _ = write!(
+            out,
+            ",{prim},{sec},0,{back},{bold},{italic},{},",
+            st.border_style()
+        );
+        format_ssa_float(st.outline(), &mut out);
+        out.push(',');
+        format_ssa_float(st.shadow(), &mut out);
+        let _ = write!(
+            out,
+            ",{align},{},{},{},0,{}",
+            st.margin_l(),
+            st.margin_r(),
+            st.margin_v(),
+            st.encoding()
+        );
+        out.push_str(nl);
+    }
+
+    for section in &script.sections {
+        if let Section::Fonts(raw) = section {
+            out.push_str(nl);
+            out.push_str("[Fonts]");
+            out.push_str(nl);
+            for l in &raw.lines {
+                out.push_str(l);
+                out.push_str(nl);
+            }
+        } else if let Section::Graphics(raw) = section {
+            out.push_str(nl);
+            out.push_str("[Graphics]");
+            out.push_str(nl);
+            for l in &raw.lines {
+                out.push_str(l);
+                out.push_str(nl);
+            }
+        }
+    }
+
+    out.push_str(nl);
+    out.push_str("[Events]");
+    out.push_str(nl);
+    out.push_str(
+        "Format: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    );
+    out.push_str(nl);
+
+    for ev in script.events() {
+        let prefix = match ev.kind() {
+            EventKind::Dialogue => "Dialogue: Marked=0,",
+            EventKind::Comment => "Comment: Marked=0,",
+        };
+        out.push_str(prefix);
+        ev.start().write_ass(&mut out);
+        out.push(',');
+        ev.end().write_ass(&mut out);
+        out.push(',');
+        push_no_commas(ev.style(), &mut out);
+        out.push(',');
+        push_no_commas(ev.name(), &mut out);
+        let _ = write!(
+            out,
+            ",{},{},{},",
+            ev.margin_l(),
+            ev.margin_r(),
+            ev.margin_v()
+        );
+        push_no_commas(ev.effect(), &mut out);
+        out.push(',');
+        push_no_newlines(ev.text(), &mut out);
+        out.push_str(nl);
+    }
+
+    out
+}

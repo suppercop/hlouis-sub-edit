@@ -282,6 +282,7 @@ dependencies = [
  "eframe",
  "egui",
  "egui_kittest",
+ "fonts",
  "frame-cache",
  "frame-tools",
  "hlouis-tools",
@@ -305,6 +306,7 @@ dependencies = [
  "spellcheck",
  "style-editor",
  "styles-catalog",
+ "subtitle-formats",
  "tempfile",
  "template-doctor",
  "theme",
@@ -1896,6 +1898,7 @@ version = "0.1.0"
 dependencies = [
  "ass-core",
  "criterion",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4394,6 +4397,7 @@ dependencies = [
  "line-class",
  "mkv-import",
  "mkv-subs",
+ "subtitle-formats",
  "tempfile",
  "thiserror 2.0.21",
 ]
@@ -4724,6 +4728,17 @@ dependencies = [
  "ass-core",
  "criterion",
  "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "subtitle-formats"
+version = "0.1.0"
+dependencies = [
+ "ass-core",
+ "criterion",
+ "encoding_rs",
+ "mkv-import",
  "thiserror 2.0.21",
 ]
 
@@ -5113,6 +5128,7 @@ dependencies = [
 name = "ui-dialogs"
 version = "0.1.0"
 dependencies = [
+ "ass-core",
  "commands",
  "criterion",
  "dialogs-model",
@@ -5121,6 +5137,7 @@ dependencies = [
  "hlouis-tools",
  "i18n-catalog",
  "mkv-import",
+ "script-props",
  "settings",
  "template-doctor",
  "theme",
@@ -5235,11 +5252,13 @@ dependencies = [
  "layout",
  "perf-metrics",
  "playback",
+ "recovery",
  "rfd",
  "script-props",
  "second-sub",
  "settings",
  "spellcheck",
+ "tempfile",
  "template-doctor",
  "theme",
  "timing-controller",

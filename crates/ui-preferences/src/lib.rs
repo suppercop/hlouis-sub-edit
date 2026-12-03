@@ -67,7 +67,13 @@ struct ChromeGalleyCache {
     sidebar: Option<[Arc<Galley>; 7]>,
     general_heading: Option<Arc<Galley>>,
     undo_label: Option<Arc<Galley>>,
+    max_recent_label: Option<Arc<Galley>>,
     update_check: Option<Arc<Galley>>,
+    autosave_heading: Option<Arc<Galley>>,
+    autosave_enabled: Option<Arc<Galley>>,
+    autosave_interval_label: Option<Arc<Galley>>,
+    autosave_keep_label: Option<Arc<Galley>>,
+    autosave_retention_info: Option<Arc<Galley>>,
     import_btn: Option<Arc<Galley>>,
     ok_btn: Option<Arc<Galley>>,
     cancel_btn: Option<Arc<Galley>>,
@@ -115,8 +121,50 @@ impl ChromeGalleyCache {
                 catalog.get("prefs-page-general").unwrap_or("General"),
                 &heading_font,
             ));
-            self.undo_label = Some(layout("Undo levels:", &body_font));
-            self.update_check = Some(layout("Opt-in update check", &body_font));
+            self.undo_label = Some(layout(
+                catalog.get("prefs-undo-levels").unwrap_or("Undo levels:"),
+                &body_font,
+            ));
+            self.max_recent_label = Some(layout(
+                catalog
+                    .get("prefs-max-recent-files")
+                    .unwrap_or("Max recent files:"),
+                &body_font,
+            ));
+            self.update_check = Some(layout(
+                catalog
+                    .get("prefs-update-check")
+                    .unwrap_or("Opt-in update check"),
+                &body_font,
+            ));
+            self.autosave_heading = Some(layout(
+                catalog.get("prefs-autosave-heading").unwrap_or("Autosave"),
+                &heading_font,
+            ));
+            self.autosave_enabled = Some(layout(
+                catalog
+                    .get("prefs-autosave-enabled")
+                    .unwrap_or("Enable autosave"),
+                &body_font,
+            ));
+            self.autosave_interval_label = Some(layout(
+                catalog
+                    .get("prefs-autosave-interval")
+                    .unwrap_or("Autosave interval (seconds):"),
+                &body_font,
+            ));
+            self.autosave_keep_label = Some(layout(
+                catalog
+                    .get("prefs-autosave-keep-count")
+                    .unwrap_or("Keep versions per file:"),
+                &body_font,
+            ));
+            self.autosave_retention_info = Some(layout(
+                catalog.get("prefs-autosave-retention").unwrap_or(
+                    "Snapshots are kept per file up to keep count (File > Open Autosaved Subtitles).",
+                ),
+                &body_font,
+            ));
             self.import_btn = Some(layout(
                 catalog
                     .get("prefs-import-aegisub")
@@ -308,9 +356,60 @@ fn show_general_page(ui: &mut Ui, state: &mut PreferencesDialogState, settings: 
             resp.labelled_by(id);
         }
     });
+    ui.horizontal(|ui| {
+        let lbl_id = state
+            .chrome_cache
+            .max_recent_label
+            .as_ref()
+            .map(|lbl| ui.label(Arc::clone(lbl)).id);
+        let resp =
+            ui.add(egui::DragValue::new(&mut settings.general.max_recent_files).range(1..=64));
+        if let Some(id) = lbl_id {
+            resp.labelled_by(id);
+        }
+    });
     if let Some(ref chk) = state.chrome_cache.update_check {
         ui.checkbox(&mut settings.general.check_for_updates, Arc::clone(chk));
     }
+
+    ui.separator();
+    if let Some(ref heading) = state.chrome_cache.autosave_heading {
+        ui.label(Arc::clone(heading));
+    }
+    if let Some(ref chk) = state.chrome_cache.autosave_enabled {
+        ui.checkbox(&mut settings.autosave.enabled, Arc::clone(chk));
+    }
+    ui.add_enabled_ui(settings.autosave.enabled, |ui| {
+        ui.horizontal(|ui| {
+            let lbl_id = state
+                .chrome_cache
+                .autosave_interval_label
+                .as_ref()
+                .map(|lbl| ui.label(Arc::clone(lbl)).id);
+            let resp = ui.add(
+                egui::DragValue::new(&mut settings.autosave.interval_seconds).range(10..=3600),
+            );
+            if let Some(id) = lbl_id {
+                resp.labelled_by(id);
+            }
+        });
+        ui.horizontal(|ui| {
+            let lbl_id = state
+                .chrome_cache
+                .autosave_keep_label
+                .as_ref()
+                .map(|lbl| ui.label(Arc::clone(lbl)).id);
+            let resp =
+                ui.add(egui::DragValue::new(&mut settings.autosave.keep_count).range(1..=100));
+            if let Some(id) = lbl_id {
+                resp.labelled_by(id);
+            }
+        });
+        if let Some(ref info) = state.chrome_cache.autosave_retention_info {
+            ui.label(Arc::clone(info));
+        }
+    });
+
     ui.separator();
     let import_clicked = state
         .chrome_cache
@@ -579,7 +678,10 @@ mod tests {
     fn preferences_settings_save_restart_restored() {
         let mut settings = AppSettings::default();
         settings.general.undo_levels = 500;
+        settings.general.max_recent_files = 24;
         settings.general.check_for_updates = true;
+        settings.autosave.interval_seconds = 120;
+        settings.autosave.keep_count = 15;
         settings.audio.lead_in_ms = 180;
         settings.audio.lead_out_ms = 240;
         settings.audio.snap_distance_px = 14;
@@ -595,7 +697,10 @@ mod tests {
         let mut restored = AppSettings::load_json(&json).expect("reload settings");
 
         assert_eq!(restored.general.undo_levels, 500);
+        assert_eq!(restored.general.max_recent_files, 24);
         assert!(restored.general.check_for_updates);
+        assert_eq!(restored.autosave.interval_seconds, 120);
+        assert_eq!(restored.autosave.keep_count, 15);
         assert_eq!(restored.audio.lead_in_ms, 180);
         assert_eq!(restored.audio.lead_out_ms, 240);
         assert_eq!(restored.audio.snap_distance_px, 14);

@@ -420,6 +420,7 @@ const KEY_LEFT: u16 = 267;
 const KEY_RIGHT: u16 = 268;
 const KEY_UP: u16 = 269;
 const KEY_DOWN: u16 = 270;
+const KEY_F2: u16 = 282;
 const KEY_F3: u16 = 283;
 
 const DEFAULT_HOTKEYS: &[(HotkeyContext, KeyChord, &str)] = &[
@@ -436,6 +437,11 @@ const DEFAULT_HOTKEYS: &[(HotkeyContext, KeyChord, &str)] = &[
     (
         HotkeyContext::Always,
         KeyChord::from_code(KeyChord::CTRL, b'S' as u16),
+        "subtitle/save",
+    ),
+    (
+        HotkeyContext::Always,
+        KeyChord::from_code(0, KEY_F2),
         "subtitle/save",
     ),
     (
@@ -1154,11 +1160,19 @@ pub fn default_menus() -> Vec<MenuGroup> {
             items: vec![
                 MenuItem::Command("subtitle/new"),
                 MenuItem::Command("subtitle/open"),
+                MenuItem::Command("subtitle/open/charset"),
+                MenuItem::Command("subtitle/open/video"),
+                MenuItem::Command("subtitle/open/autosave"),
                 MenuItem::Command("subtitle/save"),
                 MenuItem::Command("subtitle/save/as"),
+                MenuItem::Command("subtitle/export"),
+                // (Recent submenu is populated dynamically by the UI shell)
                 MenuItem::Separator,
                 MenuItem::Command("subtitle/properties"),
+                MenuItem::Command("subtitle/attachment"),
+                MenuItem::Command("tool/fonts_collector"),
                 MenuItem::Separator,
+                MenuItem::Command("app/new_window"),
                 MenuItem::Command("app/exit"),
             ],
         },
@@ -1318,6 +1332,46 @@ mod tests {
         }
         assert!(default_menus().len() >= 5);
         assert!(default_toolbars().len() >= 2);
+    }
+
+    #[test]
+    fn file_menu_matches_aegisub_3_5_1_order_and_hotkeys() {
+        let reg = CommandRegistry::new_default();
+        let menus = default_menus();
+        let file_menu = menus
+            .iter()
+            .find(|g| g.title == "File")
+            .expect("File menu group");
+        let expected = vec![
+            MenuItem::Command("subtitle/new"),
+            MenuItem::Command("subtitle/open"),
+            MenuItem::Command("subtitle/open/charset"),
+            MenuItem::Command("subtitle/open/video"),
+            MenuItem::Command("subtitle/open/autosave"),
+            MenuItem::Command("subtitle/save"),
+            MenuItem::Command("subtitle/save/as"),
+            MenuItem::Command("subtitle/export"),
+            MenuItem::Separator,
+            MenuItem::Command("subtitle/properties"),
+            MenuItem::Command("subtitle/attachment"),
+            MenuItem::Command("tool/fonts_collector"),
+            MenuItem::Separator,
+            MenuItem::Command("app/new_window"),
+            MenuItem::Command("app/exit"),
+        ];
+        assert_eq!(file_menu.items, expected);
+
+        for item in &file_menu.items {
+            if let MenuItem::Command(id) = item {
+                assert!(reg.get(id).is_some(), "File menu command missing: {id}");
+            }
+        }
+
+        let f2 = KeyChord::from_parts(0, "F2").expect("F2");
+        assert_eq!(
+            reg.lookup(HotkeyContext::Default, f2),
+            Some("subtitle/save")
+        );
     }
 
     #[test]

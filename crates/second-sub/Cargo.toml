@@ -16,6 +16,7 @@ edit-ops = { path = "../edit-ops" }
 line-class = { path = "../line-class" }
 mkv-import = { path = "../mkv-import" }
 mkv-subs = { path = "../mkv-subs" }
+subtitle-formats = { path = "../subtitle-formats" }
 thiserror.workspace = true
 
 [dev-dependencies]

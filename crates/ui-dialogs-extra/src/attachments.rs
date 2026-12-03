@@ -1,4 +1,4 @@
-//! Aegisub Attachments Manager (`[Fonts]` and `[Graphics]` embedded ASS attachments):
+//! Aegisub 3.5.1 Attachments Manager (`[Fonts]` and `[Graphics]` embedded ASS attachments):
 //! lossless ASS uuencode/uudecode, list, attach, extract, and delete.
 
 use ass_core::{EditCommand, RawSection, ScriptFile, Section};
@@ -8,6 +8,12 @@ use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
+
+/// Supported font attachment file extensions (matching Aegisub 3.5.1).
+pub const FONT_EXTENSIONS: &[&str] = &["ttf", "otf", "ttc"];
+
+/// Supported graphic attachment file extensions (matching Aegisub 3.5.1).
+pub const GRAPHIC_EXTENSIONS: &[&str] = &["bmp", "jpg", "jpeg", "gif", "png", "ico"];
 
 /// Kind of embedded ASS attachment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -406,6 +412,7 @@ pub enum AttachmentsAction {
         kind: AttachmentKind,
         filename: String,
     },
+    Help,
     Close,
 }
 
@@ -430,8 +437,7 @@ struct AttachmentsFingerprint {
 struct AttachmentsUiCache {
     fp: Option<AttachmentsFingerprint>,
     entries: Vec<AttachmentEntry>,
-    header: String,
-    rows: Vec<String>,
+    sizes: Vec<String>,
 }
 
 thread_local! {
@@ -514,26 +520,18 @@ impl AttachmentsUiCache {
             return;
         }
         list_attachments_into(script, &mut self.entries);
-        self.header.clear();
-        let _ = write!(
-            &mut self.header,
-            "Embedded Fonts & Graphics ({} attachment(s))",
-            self.entries.len()
-        );
-        self.rows.clear();
-        self.rows.reserve(self.entries.len());
+        self.sizes.clear();
+        self.sizes.reserve(self.entries.len());
         for entry in &self.entries {
-            let mut row = String::with_capacity(entry.filename.len() + 24);
-            let _ = write!(&mut row, "[{}]  {}  (", entry.kind.label(), entry.filename);
-            write_size(&mut row, entry.decoded_bytes);
-            row.push(')');
-            self.rows.push(row);
+            let mut sz = String::with_capacity(16);
+            write_size(&mut sz, entry.decoded_bytes);
+            self.sizes.push(sz);
         }
         self.fp = Some(fp);
     }
 }
 
-/// Renders the Attachments Manager dialog into `ui`.
+/// Renders the Aegisub 3.5.1 Attachment List dialog into `ui`.
 #[allow(clippy::too_many_lines)]
 pub fn show_attachments_manager(
     ui: &mut Ui,
@@ -557,31 +555,70 @@ pub fn show_attachments_manager(
             };
         }
 
-        ui.label(RichText::new(cache.header.as_str()).strong());
+        let col_name = catalog
+            .get("dlg-attachments-col-name")
+            .unwrap_or("Attachment name");
+        let col_size = catalog.get("dlg-attachments-col-size").unwrap_or("Size");
+        let col_group = catalog.get("dlg-attachments-col-group").unwrap_or("Group");
 
         ScrollArea::vertical()
             .id_salt("hlouis_attachments_list")
             .max_height(220.0)
             .show(ui, |ui| {
-                if cache.rows.is_empty() {
-                    ui.weak("No embedded fonts or graphics in this script.");
-                } else {
-                    for (i, row) in cache.rows.iter().enumerate() {
-                        let sel = state.selected == Some(i);
-                        if ui.selectable_label(sel, row.as_str()).clicked() {
-                            state.selected = Some(i);
+                egui::Grid::new("hlouis_attachments_table")
+                    .num_columns(3)
+                    .striped(true)
+                    .min_col_width(90.0)
+                    .spacing([16.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(col_name).strong());
+                        ui.label(RichText::new(col_size).strong());
+                        ui.label(RichText::new(col_group).strong());
+                        ui.end_row();
+
+                        for (i, (entry, size_str)) in
+                            cache.entries.iter().zip(cache.sizes.iter()).enumerate()
+                        {
+                            let sel = state.selected == Some(i);
+                            if ui.selectable_label(sel, entry.filename.as_str()).clicked() {
+                                state.selected = Some(i);
+                            }
+                            if ui.selectable_label(sel, size_str.as_str()).clicked() {
+                                state.selected = Some(i);
+                            }
+                            let group_lbl = match entry.kind {
+                                AttachmentKind::Font => catalog
+                                    .get("dlg-attachments-group-font")
+                                    .unwrap_or(entry.kind.label()),
+                                AttachmentKind::Graphic => catalog
+                                    .get("dlg-attachments-group-graphic")
+                                    .unwrap_or(entry.kind.label()),
+                            };
+                            if ui.selectable_label(sel, group_lbl).clicked() {
+                                state.selected = Some(i);
+                            }
+                            ui.end_row();
                         }
-                    }
+                    });
+                if cache.entries.is_empty() {
+                    ui.weak(
+                        catalog
+                            .get("dlg-attachments-empty")
+                            .unwrap_or("No embedded fonts or graphics in this script."),
+                    );
                 }
             });
 
         ui.separator();
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Attach Font...").clicked()
+            let attach_font_lbl = catalog
+                .get("dlg-attachments-attach-font")
+                .unwrap_or("Attach Font");
+            if ui.button(attach_font_lbl).clicked()
                 && !state.headless_no_rfd
                 && let Some(path) = rfd::FileDialog::new()
                     .set_title("Attach Font")
-                    .add_filter("Fonts", &["ttf", "otf", "ttc", "woff", "woff2"])
+                    .add_filter("Fonts", FONT_EXTENSIONS)
                     .pick_file()
             {
                 match read_attachment_file(&path) {
@@ -597,11 +634,15 @@ pub fn show_attachments_manager(
                     Err(err) => state.status_message = Some(err),
                 }
             }
-            if ui.button("Attach Graphic...").clicked()
+
+            let attach_gfx_lbl = catalog
+                .get("dlg-attachments-attach-graphics")
+                .unwrap_or("Attach Graphics");
+            if ui.button(attach_gfx_lbl).clicked()
                 && !state.headless_no_rfd
                 && let Some(path) = rfd::FileDialog::new()
-                    .set_title("Attach Graphic")
-                    .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "gif", "ico"])
+                    .set_title("Attach Graphics")
+                    .add_filter("Graphics", GRAPHIC_EXTENSIONS)
                     .pick_file()
             {
                 match read_attachment_file(&path) {
@@ -619,8 +660,9 @@ pub fn show_attachments_manager(
             }
 
             let has_sel = state.selected.is_some_and(|i| i < entry_count);
+            let extract_lbl = catalog.get("dlg-attachments-extract").unwrap_or("Extract");
             if ui
-                .add_enabled(has_sel, egui::Button::new("Extract..."))
+                .add_enabled(has_sel, egui::Button::new(extract_lbl))
                 .clicked()
                 && let Some(i) = state.selected
                 && let Some(entry) = cache.entries.get(i)
@@ -664,12 +706,23 @@ pub fn show_attachments_manager(
             }
 
             if ui
+                .button(catalog.get("btn-help").unwrap_or("Help"))
+                .clicked()
+            {
+                action = AttachmentsAction::Help;
+            }
+
+            if ui
                 .button(catalog.get("btn-close").unwrap_or("Close"))
                 .clicked()
             {
                 action = AttachmentsAction::Close;
             }
         });
+
+        if action == AttachmentsAction::None && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            action = AttachmentsAction::Close;
+        }
 
         if let Some(ref msg) = state.status_message {
             ui.small(msg);

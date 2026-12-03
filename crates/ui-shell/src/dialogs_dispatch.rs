@@ -1,6 +1,7 @@
 //! Dialog action handlers extracted from `AppShell` to keep `lib.rs` focused.
 
 use crate::AppShell;
+use crate::file_menu_state::UnsavedPendingAction;
 use ass_core::{EventKind, ScriptFile};
 use dialogs_model::StyleManagerAction;
 use hlouis_tools::clean_whitespace;
@@ -8,7 +9,7 @@ use i18n_catalog::Locale;
 use karaskel::{TemplateKind, classify_template_effect};
 use std::collections::BTreeSet;
 use template_doctor::{fix_all_safe, lint_script};
-use ui_dialogs::{ActiveDialog, DialogAction};
+use ui_dialogs::{ActiveDialog, DialogAction, HelpTopic};
 use ui_dialogs_extra::{
     AttachmentsAction, ChooseEncodingAction, FontsCheckAction, PasteOverAction, SortDialogAction,
     build_attach_command, build_delete_attachment_command,
@@ -187,6 +188,9 @@ impl AppShell {
                     ));
                 }
             }
+            AttachmentsAction::Help => {
+                self.dialogs.open = Some(ActiveDialog::Help(HelpTopic::Attachments));
+            }
             AttachmentsAction::Close => self.dialogs.open = None,
         }
     }
@@ -208,6 +212,17 @@ impl AppShell {
                 self.editbox.active_line = None;
                 self.grid.scroll_to_active();
                 self.status_message = format!("Jumped to line {}", idx + 1);
+            }
+            FontsCheckAction::Start => {
+                self.pending_commands
+                    .push("file/fonts_collector/start".to_owned());
+            }
+            FontsCheckAction::BrowseDestination => {
+                self.pending_commands
+                    .push("file/fonts_collector/browse".to_owned());
+            }
+            FontsCheckAction::Help => {
+                self.dialogs.open = Some(ActiveDialog::Help(HelpTopic::FontsCollector));
             }
             FontsCheckAction::Close => self.dialogs.open = None,
         }
@@ -432,6 +447,40 @@ impl AppShell {
             DialogAction::TemplateDoctorFixAllSafe => self.handle_template_doctor_fix_all_safe(),
             DialogAction::AudioEqChanged => {
                 // Live EQ updates apply immediately while keeping the window open.
+            }
+            DialogAction::OpenHelp(topic) => {
+                self.dialogs.open = Some(ActiveDialog::Help(*topic));
+            }
+            DialogAction::UnsavedSave => {
+                let next = self.file_menu.pending_unsaved_action.take();
+                self.dialogs.open = None;
+                self.pending_commands.push("subtitle/save".to_owned());
+                match next {
+                    Some(UnsavedPendingAction::NewSubtitles) => {
+                        self.pending_commands.push("subtitle/new".to_owned());
+                    }
+                    Some(UnsavedPendingAction::Exit) => {
+                        self.pending_commands.push("app/exit/force".to_owned());
+                    }
+                    None => {}
+                }
+            }
+            DialogAction::UnsavedDontSave => {
+                let next = self.file_menu.pending_unsaved_action.take();
+                self.dialogs.open = None;
+                match next {
+                    Some(UnsavedPendingAction::NewSubtitles) => {
+                        self.pending_commands.push("subtitle/new".to_owned());
+                    }
+                    Some(UnsavedPendingAction::Exit) => {
+                        self.pending_commands.push("app/exit/force".to_owned());
+                    }
+                    None => {}
+                }
+            }
+            DialogAction::UnsavedCancel => {
+                self.file_menu.pending_unsaved_action = None;
+                self.dialogs.open = None;
             }
         }
     }

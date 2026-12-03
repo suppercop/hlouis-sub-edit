@@ -316,3 +316,111 @@ recovery-unknown-time = unknown time
 mkv-import-preview-heading = Preview (first 5 lines)
 mkv-import-preview-empty = (No preview loaded yet)
 mkv-import-preview-select = Select a track to preview.
+
+# File menu rework
+menu-file-open-video = Open Subtitles from Video
+menu-file-open-autosave = Open Autosaved Subtitles...
+menu-file-export = Export Subtitles...
+menu-file-recent = Recent
+menu-file-recent-empty = (No recent files)
+menu-file-recent-missing = File not found on disk: { $path }
+menu-file-attachments = Attachments...
+menu-file-fonts-collector = Fonts Collector...
+menu-file-new-window = New Window
+menu-file-open-charset-tooltip = Use this when Open Subtitles shows broken or garbled characters because an older file is not Unicode or was detected with the wrong encoding. Pick the right character encoding here to load it cleanly.
+
+# Open Autosaved Subtitles dialog
+dlg-autosave-title = Open Autosaved Subtitles
+dlg-autosave-files = Files
+dlg-autosave-versions = Versions
+dlg-autosave-open = Open
+dlg-autosave-empty = No autosaved subtitle files found.
+
+# Export Subtitles dialog
+dlg-export-title = Export Subtitles
+dlg-export-filters = Filters
+dlg-export-filter-karaoke = Karaoke template
+dlg-export-filter-framerate = Transform Framerate
+dlg-export-filter-clean-tags = Clean Tags
+dlg-export-filter-fix-styles = Fix Styles
+dlg-export-filter-karaoke-desc = Runs karaoke template lines in the script to generate timed karaoke effects in the exported file.
+dlg-export-filter-framerate-desc = Converts subtitle timestamps from a source framerate to a target framerate when exporting.
+dlg-export-filter-clean-tags-desc = Removes redundant, empty, or malformed override tag blocks and merges consecutive tag blocks cleanly.
+dlg-export-filter-fix-styles-desc = Repairs missing or undefined style references by mapping them back to valid script styles.
+dlg-export-move-up = Move Up
+dlg-export-move-down = Move Down
+dlg-export-select-all = Select All
+dlg-export-select-none = Select None
+dlg-export-encoding = Text encoding:
+dlg-export-btn = Export...
+
+# Script Properties dialog (extended)
+dlg-props-script-group = Script
+dlg-props-original-script = Original script:
+dlg-props-translation = Translation:
+dlg-props-editing = Editing:
+dlg-props-timing = Timing:
+dlg-props-synch-point = Synch point:
+dlg-props-updated-by = Updated by:
+dlg-props-update-details = Update details:
+dlg-props-resolution-group = Resolution
+dlg-props-script-res = Script:
+dlg-props-layout-res = Layout:
+dlg-props-from-video = From video
+dlg-props-options-group = Options
+dlg-props-mismatch-warn = Warning: Script resolution does not match the loaded video resolution.
+
+# Attachment List dialog
+dlg-attach-title = Attachment List
+dlg-attach-col-name = Attachment name
+dlg-attach-col-size = Size
+dlg-attach-col-group = Group
+dlg-attach-font = Attach Font
+dlg-attach-graphics = Attach Graphics
+dlg-attach-extract = Extract
+dlg-attach-delete = Delete
+
+# Fonts Collector dialog (rework)
+dlg-fc-title = Fonts Collector
+dlg-fc-action = Action
+dlg-fc-check = Check fonts for availability
+dlg-fc-copy-folder = Copy fonts to folder
+dlg-fc-copy-script-folder = Copy fonts to subtitle file's folder
+dlg-fc-copy-zip = Copy fonts to zipped archive
+dlg-fc-attach = Attach fonts to subtitle file
+dlg-fc-destination = Destination
+dlg-fc-browse = Browse...
+dlg-fc-log = Log
+dlg-fc-start = Start!
+
+# [OWN] In-app Help dialogs
+help-properties-title = Script Properties Help
+help-properties-body = Script Properties stores header metadata and rendering settings saved inside the [Script Info] section of your ASS file. Script section: Title names the script; Original script, Translation, Editing, and Timing credit contributors; Synch point records the video release or sync reference; Updated by and Update details note later revisions. Resolution section: Script sets PlayResX and PlayResY (the coordinate grid used for positioning and font sizing); Layout sets LayoutResX and LayoutResY for aspect-ratio scaling; YCbCr Matrix records the color space used to match video colors; click From video beside any row to copy values from the currently loaded video. Options section: Wrap Style controls how long lines break automatically across rows; Scale Border and Shadow scales outline and shadow thickness proportionally with the video resolution. Click OK to save changes or Cancel to discard them.
+help-attachments-title = Attachment List Help
+help-attachments-body = Attachment List lets you embed font files and graphics directly inside an ASS subtitle script so they travel with the file. The table lists each attached file's Attachment name, decoded Size, and Group (Fonts or Graphics). Click Attach Font to embed TrueType or OpenType font files used by your styles; click Attach Graphics to embed images referenced by subtitle drawings. Select one or more rows and click Extract to save copies back to disk, or click Delete to remove the selected attachments from the script. Click Close when finished.
+help-fonts-collector-title = Fonts Collector Help
+help-fonts-collector-body = Fonts Collector scans every style and \fn override tag in your subtitle script to verify whether the required fonts are installed and package them for sharing. Action: choose Check fonts for availability to only report missing fonts or glyphs; Copy fonts to folder to copy matching font files into a chosen directory; Copy fonts to subtitle file's folder to place them next to the saved script; Copy fonts to zipped archive to bundle them into a single .zip file; or Attach fonts to subtitle file to embed them directly into the script. Destination: enter a target folder or archive path, or click Browse... to pick one (disabled when checking only or attaching directly). Log: displays found fonts, missing fonts, and any warnings or errors during collection. Click Start! to run the selected action, or Cancel to close the dialog.
+
+# Unsaved changes prompt & shared buttons
+dlg-unsaved-title = Unsaved Changes
+dlg-unsaved-body = Do you want to save changes to "{ $file }" before continuing?
+btn-save = Save
+btn-dont-save = Don't Save
+btn-help = Help
+btn-open = Open
+btn-start = Start!
+open-autosave-files = Files
+open-autosave-versions = Versions
+dlg-attachments-col-size = Size
+dlg-attachments-col-group = Group
+dlg-attachments-extract = Extract
+dlg-fonts-action-group = Action
+dlg-fonts-log-group = Log
+dlg-props-section-script = Script
+dlg-props-section-options = Options
+
+# W6 File menu (coordinator: keys used by the new dialogs)
+dlg-unsaved-message = The current subtitle file has unsaved changes. Save changes before continuing?
+prefs-undo-levels = Undo levels:
+prefs-autosave-heading = Autosave
+prefs-autosave-retention = Snapshots are kept per file up to keep count (File > Open Autosaved Subtitles).
