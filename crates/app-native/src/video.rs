@@ -102,21 +102,24 @@ impl NativeVideo {
         instant_open: bool,
         index_preferences: (bool, u64),
     ) -> Result<Self, String> {
-        let gpu = gpu
-            .map(|state| GpuPreview::new(state, ctx.clone()))
-            .transpose()
-            .map_err(|e| format!("could not start GPU preview: {e}"))?;
+        let has_gpu = gpu.is_some();
+        // Start the worker (cached index open + libass init + frame 0 decode) before compiling
+        // the wgpu YUV pipeline so GPU pipeline setup overlaps with file and index I/O.
         let handle = VideoPlayerHandle::spawn_inner(
             ass_text,
             index_preferences.0,
             index_preferences.1,
             ctx.clone(),
-            gpu.is_some(),
+            has_gpu,
             instant_open,
             PlaybackDrive::Transport,
         )
         .map_err(|e| e.to_string())?;
         handle.open_video(path.to_path_buf())?;
+        let gpu = gpu
+            .map(|state| GpuPreview::new(state, ctx.clone()))
+            .transpose()
+            .map_err(|e| format!("could not start GPU preview: {e}"))?;
         let timecodes =
             Timecodes::from_cfr(24_000, 1_001).map_err(|e| format!("timecodes: {e}"))?;
         Ok(Self {

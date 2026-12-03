@@ -612,7 +612,7 @@ fn decode_thread(
             match gate.state() {
                 GateState::Pending => {
                     let _ = tx.send(Msg::Progress("Waiting for the audio index ...".to_owned()));
-                    std::thread::sleep(Duration::from_millis(150));
+                    std::thread::sleep(Duration::from_millis(10));
                 }
                 GateState::Failed(m) => return Err(format!("audio index unavailable: {m}")),
                 GateState::Ready => break,
@@ -791,9 +791,9 @@ fn fill_priority(
     priority: &PriorityDecode,
     decode: &DecodeProgress<'_>,
 ) {
-    // Open alongside sequential decoding so the first scrub only has to seek and decode.
-    // This speculative open may fail transiently. Retry on demand and report that failure.
-    let mut audio = StreamingAudio::open(path).ok();
+    // Open lazily on the first priority scrub request so we do not contend for disk I/O and
+    // FFmpeg probing while the sequential decoder is producing block 0 for the first waveform.
+    let mut audio: Option<StreamingAudio> = None;
     let mut bytes = Vec::new();
     let mut pcm = Vec::new();
     loop {
@@ -921,7 +921,9 @@ fn fill(
         frame += got as u64;
         block += 1;
 
-        if !ready {
+        if ready {
+            decode.notify_data_changed(blocks, block_start..frame, false);
+        } else {
             let channels = u16::try_from(info.channels).map_err(|_| "too many audio channels")?;
             let initial_pyramid = blocks.snapshot_pyramid();
             if decode
@@ -968,7 +970,6 @@ fn fill(
             }
             ready = true;
         }
-        decode.notify_data_changed(blocks, block_start..frame, block == 1);
         if got < count {
             break;
         }

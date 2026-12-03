@@ -4,6 +4,9 @@ use super::{
 };
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
+const COARSE_FIRST_MIN_W: usize = 600;
+const COARSE_FIRST_STRIDE: usize = 4;
+
 pub(super) struct Job {
     pub key: TextureCacheKey,
     pub spec: SpectrumViewportSpec,
@@ -11,6 +14,9 @@ pub(super) struct Job {
     pub lut: ColorLut,
     pub cutoff_hz: f32,
     pub calibrate: bool,
+    /// When `true` on wide viewports (`width_px > 600`), emit a 4x coarse preview immediately
+    /// before refining to full resolution (aborting the full pass if a newer job arrives).
+    pub coarse_first: bool,
 }
 
 pub(super) struct SpectrumResult {
@@ -19,9 +25,11 @@ pub(super) struct SpectrumResult {
     pub current: bool,
 }
 
+type WorkerOutput = (u64, TextureCacheKey, ColorImage, bool);
+
 struct Connection {
     tx: Sender<(u64, Job)>,
-    rx: Receiver<(u64, TextureCacheKey, ColorImage)>,
+    rx: Receiver<WorkerOutput>,
 }
 
 /// One in-flight viewport is enough. Intermediate decode updates and scroll positions coalesce.
@@ -64,11 +72,11 @@ impl SpectrumWorker {
     /// rendered texture smoothly instead of flashing blank.
     pub fn poll_latest(&mut self) -> Option<SpectrumResult> {
         let rx = &self.connection.as_ref()?.rx;
-        let mut latest: Option<(u64, TextureCacheKey, ColorImage)> = None;
+        let mut latest: Option<WorkerOutput> = None;
         loop {
             match rx.try_recv() {
                 Ok(item) => {
-                    self.pending = false;
+                    self.pending = !item.3;
                     latest = Some(item);
                 }
                 Err(TryRecvError::Empty) => break,
@@ -80,12 +88,12 @@ impl SpectrumWorker {
                 }
             }
         }
-        let (revision, rendered_key, image) = latest?;
+        let (revision, rendered_key, image, is_final) = latest?;
         self.displayed = Some(rendered_key);
         Some(SpectrumResult {
             key: rendered_key,
             image,
-            current: revision == self.revision,
+            current: is_final && revision == self.revision,
         })
     }
 
@@ -130,15 +138,67 @@ impl SpectrumWorker {
     }
 }
 
-fn run(
-    jobs: &Receiver<(u64, Job)>,
-    results: &Sender<(u64, TextureCacheKey, ColorImage)>,
-    ctx: &egui::Context,
-) {
+fn render_spec(
+    renderer: &mut RealtimeSpectrumRenderer,
+    spec: SpectrumViewportSpec,
+    job: &Job,
+    pixels: &mut Vec<theme::Rgba8>,
+    pcm: &mut Vec<i16>,
+) -> Option<ColorImage> {
+    let pixel_count = spec.width_px.checked_mul(spec.height_px)?;
+    if pixel_count == 0 {
+        return None;
+    }
+    // Always fill with the background color so an early return in `render_columns_range_with`
+    // (e.g. `sample_rate == 0`) can never expose stale pixels from a previous job.
+    pixels.clear();
+    pixels.resize(pixel_count, job.lut.normal[0]);
+    pcm.clear();
+    let mut pcm_start = 0usize;
+    renderer.render_columns_range_with(
+        spec,
+        0..spec.width_px,
+        &job.lut,
+        |sample, count, out| {
+            // Reuse overlapping FFT windows inside a job. A fresh job rereads PCM
+            // so an Exact block can replace a previous Provisional or empty block.
+            if sample < pcm_start
+                || sample.saturating_add(count) > pcm_start.saturating_add(pcm.len())
+            {
+                pcm_start = sample;
+                (job.reader)(sample, count.max(8_192), pcm);
+            }
+            let offset = sample.saturating_sub(pcm_start);
+            out.clear();
+            if offset < pcm.len() {
+                let end = offset.saturating_add(count).min(pcm.len());
+                out.extend_from_slice(&pcm[offset..end]);
+            }
+        },
+        pixels,
+    );
+    Some(ColorImage::new(
+        [spec.width_px, spec.height_px],
+        pixels
+            .iter()
+            .map(|c| egui::Color32::from_rgb(c.r, c.g, c.b))
+            .collect(),
+    ))
+}
+
+fn run(jobs: &Receiver<(u64, Job)>, results: &Sender<WorkerOutput>, ctx: &egui::Context) {
     let mut renderer = RealtimeSpectrumRenderer::new(512);
     let mut pixels = Vec::new();
     let mut pcm = Vec::new();
-    while let Ok(mut current) = jobs.recv() {
+    let mut next_job: Option<(u64, Job)> = None;
+    loop {
+        let mut current = match next_job.take() {
+            Some(job) => job,
+            None => match jobs.recv() {
+                Ok(job) => job,
+                Err(_) => return,
+            },
+        };
         // Coalesce any queued viewport updates so only the latest job is rendered.
         while let Ok(newer) = jobs.try_recv() {
             current = newer;
@@ -146,52 +206,41 @@ fn run(
         let (revision, job) = current;
         let _trace = perf_metrics::frame_trace::span("worker.spectrum_fft");
         let spec = job.spec;
-        let Some(pixel_count) = spec.width_px.checked_mul(spec.height_px) else {
-            continue;
-        };
-        if pixel_count == 0 {
-            continue;
-        }
-        // Always fill with the background color so an early return in `render_columns_range_with`
-        // (e.g. `sample_rate == 0`) can never expose stale pixels from a previous job.
-        pixels.clear();
-        pixels.resize(pixel_count, job.lut.normal[0]);
         if job.calibrate {
             renderer.reset_calibration();
         }
         renderer.set_cutoff_hz(job.cutoff_hz);
-        pcm.clear();
-        let mut pcm_start = 0usize;
-        renderer.render_columns_range_with(
-            spec,
-            0..spec.width_px,
-            &job.lut,
-            |sample, count, out| {
-                // Reuse overlapping FFT windows inside a job. A fresh job rereads PCM
-                // so an Exact block can replace a previous Provisional or empty block.
-                if sample < pcm_start
-                    || sample.saturating_add(count) > pcm_start.saturating_add(pcm.len())
+
+        // On first paint of wide viewports, emit a 4x coarse preview immediately so the user
+        // sees the spectrum ~4x sooner while progressive decode is still running.
+        if job.coarse_first && spec.width_px > COARSE_FIRST_MIN_W && spec.sample_rate > 0 {
+            let coarse_spec = SpectrumViewportSpec {
+                width_px: spec.width_px.div_ceil(COARSE_FIRST_STRIDE),
+                ..spec
+            };
+            if let Some(coarse_img) =
+                render_spec(&mut renderer, coarse_spec, &job, &mut pixels, &mut pcm)
+            {
+                if results
+                    .send((revision, job.key, coarse_img, false))
+                    .is_err()
                 {
-                    pcm_start = sample;
-                    (job.reader)(sample, count.max(8_192), &mut pcm);
+                    return;
                 }
-                let offset = sample.saturating_sub(pcm_start);
-                out.clear();
-                if offset < pcm.len() {
-                    let end = offset.saturating_add(count).min(pcm.len());
-                    out.extend_from_slice(&pcm[offset..end]);
-                }
-            },
-            &mut pixels,
-        );
-        let image = ColorImage::new(
-            [spec.width_px, spec.height_px],
-            pixels
-                .iter()
-                .map(|c| egui::Color32::from_rgb(c.r, c.g, c.b))
-                .collect(),
-        );
-        if results.send((revision, job.key, image)).is_err() {
+                ctx.request_repaint();
+            }
+            // If a newer job already arrived (e.g. more decoded audio or scroll), skip the stale
+            // full-res pass and service the latest request immediately.
+            if let Ok(newer) = jobs.try_recv() {
+                next_job = Some(newer);
+                continue;
+            }
+        }
+
+        let Some(image) = render_spec(&mut renderer, spec, &job, &mut pixels, &mut pcm) else {
+            continue;
+        };
+        if results.send((revision, job.key, image, true)).is_err() {
             return;
         }
         ctx.request_repaint();
@@ -265,6 +314,7 @@ mod tests {
                 lut: dummy_lut(),
                 cutoff_hz: 0.0,
                 calibrate: true,
+                coarse_first: false,
             },
             &ctx,
         );
@@ -284,6 +334,7 @@ mod tests {
                 lut: dummy_lut(),
                 cutoff_hz: 0.0,
                 calibrate: true,
+                coarse_first: false,
             },
             &ctx,
         );
@@ -316,6 +367,7 @@ mod tests {
                 lut: dummy_lut(),
                 cutoff_hz: 0.0,
                 calibrate: true,
+                coarse_first: false,
             },
             &ctx,
         );
@@ -355,6 +407,7 @@ mod tests {
                 lut: lut.clone(),
                 cutoff_hz: 0.0,
                 calibrate: true,
+                coarse_first: false,
             },
             &ctx,
         );
@@ -378,10 +431,63 @@ mod tests {
                 lut,
                 cutoff_hz: 0.0,
                 calibrate: false,
+                coarse_first: false,
             },
             &ctx,
         );
         let res2 = wait_result(&mut worker, key2).expect("job 2 result");
         assert!(res2.image.pixels.iter().all(|&p| p == bg));
+    }
+
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn coarse_first_emits_preview_then_full_resolution() {
+        let ctx = egui::Context::default();
+        let mut worker = SpectrumWorker::default();
+        let lut = dummy_lut();
+        let reader: TilePcmReader = Arc::new(|start, count, out| {
+            out.clear();
+            out.extend((0..count).map(|i| (((start + i) as f32 * 0.1).sin() * 20_000.0) as i16));
+        });
+        let key = dummy_key(800, 64, 48_000);
+        worker.request(
+            Job {
+                key,
+                spec: SpectrumViewportSpec {
+                    width_px: 800,
+                    height_px: 64,
+                    start_ms: 0,
+                    end_ms: 1_000,
+                    sample_rate: 48_000,
+                    v_zoom: 1.4,
+                    freq_scale: SpectrumFreqScale::Linear,
+                },
+                reader,
+                lut,
+                cutoff_hz: 0.0,
+                calibrate: true,
+                coarse_first: true,
+            },
+            &ctx,
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut got_final = false;
+        while Instant::now() < deadline {
+            if let Some(res) = worker.poll(key) {
+                assert_eq!(res.image.size[1], 64);
+                if res.current {
+                    assert_eq!(res.image.size[0], 800);
+                    got_final = true;
+                    break;
+                }
+                assert_eq!(res.image.size[0], 200);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            got_final,
+            "coarse_first job must eventually emit final full-res image"
+        );
+        assert!(!worker.busy());
     }
 }

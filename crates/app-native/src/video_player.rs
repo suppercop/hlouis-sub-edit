@@ -660,7 +660,9 @@ impl WorkerState {
             }
             Err(err) => {
                 if let Some(evt_tx) = evt_tx {
-                    self.hardware_failed = true;
+                    if err.is_permanent_hardware_error() {
+                        self.hardware_failed = true;
+                    }
                     self.discard_lookahead();
                     let _ = evt_tx.send(PlayerEvent::HardwareFallback(err.to_string()));
                 }
@@ -1237,6 +1239,183 @@ fn step_playback(
     }
 }
 
+enum PredecodedFirstFrame {
+    Deferred,
+    Hardware(ReadyFrame),
+    Software {
+        rgba: Vec<u8>,
+        pts_ms: i64,
+        source_pts: Option<i64>,
+        width: u32,
+        height: u32,
+        exact: bool,
+        decode_ms: f32,
+    },
+    Error(String),
+}
+
+fn predecode_first_frame(
+    state: &mut WorkerState,
+    evt_tx: &mpsc::Sender<PlayerEvent>,
+    queued_frames: &AtomicUsize,
+) -> PredecodedFirstFrame {
+    if state.playback_drive == PlaybackDrive::Transport
+        && queued_frames.load(Ordering::Relaxed) >= MAX_QUEUED_FRAMES
+    {
+        state.deferred_frame = Some((0, false));
+        return PredecodedFirstFrame::Deferred;
+    }
+    state.deferred_frame = None;
+    state.pause_preindex_for_activity();
+    if let Some(video) = &state.video {
+        video.note_activity();
+    }
+    let cache_clean = !state.playing;
+    match state.decode_hardware(0, false, Some(evt_tx)) {
+        Ok(Some(frame)) => {
+            if cache_clean && let Some(rgba) = state.clean_paused_buffer(&frame.rgba) {
+                state.clean_paused_cache.push_back(CleanPausedFrame {
+                    frame_index: 0,
+                    source_pts: frame.source_pts,
+                    pts_ms: frame.pts_ms,
+                    width: frame.width,
+                    height: frame.height,
+                    rgba,
+                    yuv: frame.yuv.clone(),
+                });
+            }
+            return PredecodedFirstFrame::Hardware(frame);
+        }
+        Ok(None) => {}
+        Err(err) => return PredecodedFirstFrame::Error(err),
+    }
+
+    let mut rgba = state.buffer_pool.pop().unwrap_or_default();
+    let Some(video) = state.video.as_mut() else {
+        state.buffer_pool.push(rgba);
+        return PredecodedFirstFrame::Error("no video loaded".to_owned());
+    };
+    let (width, height) = (video.info().width, video.info().height);
+    if video.info().num_frames == 0 {
+        state.buffer_pool.push(rgba);
+        return PredecodedFirstFrame::Error("frame out of range".to_owned());
+    }
+    let t_decode = Instant::now();
+    let decode_res = video.decode_frame_into(0, &mut rgba);
+    if let Some(notice) = video.take_fallback_notice() {
+        let _ = evt_tx.send(PlayerEvent::ProviderNotice(notice));
+    }
+    let pts_ms = match decode_res {
+        Ok(pts) => pts,
+        Err(err) => {
+            state.buffer_pool.push(rgba);
+            return PredecodedFirstFrame::Error(err.to_string());
+        }
+    };
+    let decode_ms = t_decode.elapsed().as_secs_f32() * 1000.0;
+    let source_pts = video.presentation_ns(0);
+    let exact = video.decoded_frame_exact(0);
+    if cache_clean
+        && exact
+        && let Some(buf) = state.clean_paused_buffer(&rgba)
+    {
+        state.clean_paused_cache.push_back(CleanPausedFrame {
+            frame_index: 0,
+            source_pts,
+            pts_ms,
+            width,
+            height,
+            rgba: buf,
+            yuv: None,
+        });
+    }
+    PredecodedFirstFrame::Software {
+        rgba,
+        pts_ms,
+        source_pts,
+        width,
+        height,
+        exact,
+        decode_ms,
+    }
+}
+
+fn finish_first_frame(
+    state: &mut WorkerState,
+    predecoded: PredecodedFirstFrame,
+    evt_tx: &mpsc::Sender<PlayerEvent>,
+    queued_frames: &AtomicUsize,
+    ctx: &egui::Context,
+) {
+    let ready = match predecoded {
+        PredecodedFirstFrame::Deferred => return,
+        PredecodedFirstFrame::Error(err) => Err(err),
+        PredecodedFirstFrame::Hardware(frame) => state.render_hardware(frame),
+        PredecodedFirstFrame::Software {
+            mut rgba,
+            pts_ms,
+            source_pts,
+            width,
+            height,
+            exact,
+            decode_ms,
+        } => {
+            let t_render = Instant::now();
+            let render_res = match state.ensure_renderer(width, height) {
+                Ok(renderer) => {
+                    let _trace = perf_metrics::frame_trace::span("worker.rgba_overlay");
+                    renderer
+                        .render_and_blend_rgba(pts_ms, &mut rgba, width, height)
+                        .map_err(|e| e.to_string())
+                }
+                Err(err) => Err(err),
+            };
+            let render_ms = t_render.elapsed().as_secs_f32() * 1000.0;
+            match render_res {
+                Ok(_) => {
+                    let preview_image = (state.playback_drive == PlaybackDrive::Transport)
+                        .then(|| prepare_preview_image(&mut rgba, width, height));
+                    Ok(ReadyFrame {
+                        generation: state.generation,
+                        request: state.frame_request,
+                        frame_index: 0,
+                        pts_ms,
+                        source_pts,
+                        exact,
+                        width,
+                        height,
+                        rgba,
+                        preview_image,
+                        yuv: None,
+                        decode_ms,
+                        render_ms,
+                    })
+                }
+                Err(err) => {
+                    state.buffer_pool.push(rgba);
+                    Err(err)
+                }
+            }
+        }
+    };
+    match ready {
+        Ok(frame) => {
+            state.subtitle_redraw_pending = false;
+            state.current_frame = 0;
+            state.displayed_pts = Some(frame.pts_ms);
+            state.displayed_pts_ns = frame.source_pts;
+            state.displayed_exact = frame.exact;
+            queued_frames.fetch_add(1, Ordering::Relaxed);
+            let _ = evt_tx.send(PlayerEvent::Frame(frame));
+        }
+        Err(err) => {
+            let _ = evt_tx.send(PlayerEvent::Error(err));
+        }
+    }
+    state.trim_pool();
+    ctx.request_repaint();
+}
+
 // Reason: orchestrates sequential open, cancel, probe, fallback, and preindex transitions.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn handle_open_video(
@@ -1276,29 +1455,25 @@ fn handle_open_video(
         ..HybridOptions::default()
     };
     let mut last_report = Instant::now();
-    let (res, prebuilt_renderer) = if state.renderer.is_none() {
-        let ass_script = &mut state.ass_script;
-        std::thread::scope(|scope| {
-            // Overlap libass + DirectWrite font provider initialization with opening the video
-            // index so first-frame latency on indexed episodes does not pay both sequentially.
-            let renderer_job = scope.spawn(move || {
-                let mut r = AssSubRenderer::new(1920, 1080).map_err(|e| e.to_string())?;
-                apply_ass_content(&mut r, ass_script)?;
-                Ok::<AssSubRenderer, String>(r)
-            });
-            let open_res = HybridVideo::open(path, &opts, cancel, |current, total| {
-                if open_id == latest_open_id.load(Ordering::Acquire)
-                    && (last_report.elapsed() >= Duration::from_millis(50) || current == total)
-                {
-                    last_report = Instant::now();
-                    let _ = evt_tx.send(PlayerEvent::IndexingProgress { current, total });
-                    ctx.request_repaint();
-                }
-            });
-            (open_res, renderer_job.join().ok().and_then(Result::ok))
-        })
-    } else {
-        let open_res = HybridVideo::open(path, &opts, cancel, |current, total| {
+    let mut prebuilt_renderer = None;
+    let predecoded_first = std::thread::scope(|scope| {
+        // Overlap libass + DirectWrite font provider initialization with BOTH opening the video
+        // index AND decoding frame 0 (including D3D11VA device creation on the first frame) so
+        // first-frame latency on indexed episodes does not pay them sequentially.
+        let renderer_job = state.renderer.is_none().then(|| {
+            let mut ass_script =
+                std::mem::replace(&mut state.ass_script, AssContent::Memory(String::new()));
+            scope.spawn(move || {
+                let res = AssSubRenderer::new(1920, 1080)
+                    .map_err(|e| e.to_string())
+                    .and_then(|mut r| {
+                        apply_ass_content(&mut r, &mut ass_script)?;
+                        Ok(r)
+                    });
+                (ass_script, res)
+            })
+        });
+        let res = HybridVideo::open(path, &opts, cancel, |current, total| {
             if open_id == latest_open_id.load(Ordering::Acquire)
                 && (last_report.elapsed() >= Duration::from_millis(50) || current == total)
             {
@@ -1307,62 +1482,74 @@ fn handle_open_video(
                 ctx.request_repaint();
             }
         });
-        (open_res, None)
-    };
+        let predecoded = match res {
+            Ok(mut video) => {
+                if open_id == latest_open_id.load(Ordering::Acquire) {
+                    let notice = video.take_fallback_notice();
+                    let initial_progress = video.index_progress();
+                    let info = video.info().clone();
+                    let file_name = path.file_name().map_or_else(
+                        || path.display().to_string(),
+                        |n| n.to_string_lossy().into_owned(),
+                    );
+                    state.video = Some(video);
+                    state.hardware_failed = false;
+                    state.lookahead_limit = 0;
+                    state.audio_reported = false;
+                    state.current_video_path = Some(path.to_path_buf());
+                    state.displayed_pts = None;
+                    state.displayed_pts_ns = None;
+                    state.displayed_exact = false;
+                    state.current_frame = 0;
+                    state.preindex_attempted = false;
+                    let _ = evt_tx.send(PlayerEvent::VideoReady { info, file_name });
+                    ctx.request_repaint();
+                    if let Some(msg) = notice {
+                        let _ = evt_tx.send(PlayerEvent::ProviderNotice(msg));
+                    }
+                    // Cached / no-audio / index_audio=false files already know their audio outcome.
+                    report_audio_outcome(state, evt_tx, ctx);
+                    if let Some(p) = initial_progress {
+                        state.last_exact_report = Instant::now();
+                        let _ = evt_tx.send(PlayerEvent::ExactIndexing {
+                            phase: p.phase,
+                            fraction: p.fraction,
+                            eta_secs: p.eta.map(|d| d.as_secs()),
+                        });
+                    }
+                    Some(predecode_first_frame(state, evt_tx, queued_frames))
+                } else {
+                    None
+                }
+            }
+            Err(MediaError::Cancelled) => {
+                if open_id == latest_open_id.load(Ordering::Acquire) {
+                    let _ = evt_tx.send(PlayerEvent::IndexingCancelled);
+                    ctx.request_repaint();
+                }
+                None
+            }
+            Err(err) => {
+                if open_id == latest_open_id.load(Ordering::Acquire) {
+                    let _ = evt_tx.send(PlayerEvent::Error(err.to_string()));
+                    ctx.request_repaint();
+                }
+                None
+            }
+        };
+        if let Some(job) = renderer_job
+            && let Ok((ass_script, renderer_res)) = job.join()
+        {
+            state.ass_script = ass_script;
+            prebuilt_renderer = renderer_res.ok();
+        }
+        predecoded
+    });
     if let Some(renderer) = prebuilt_renderer {
         state.renderer = Some(renderer);
     }
-    match res {
-        Ok(mut video) => {
-            if open_id != latest_open_id.load(Ordering::Acquire) {
-                return;
-            }
-            let notice = video.take_fallback_notice();
-            let initial_progress = video.index_progress();
-            let info = video.info().clone();
-            let file_name = path.file_name().map_or_else(
-                || path.display().to_string(),
-                |n| n.to_string_lossy().into_owned(),
-            );
-            state.video = Some(video);
-            state.hardware_failed = false;
-            state.lookahead_limit = 0;
-            state.audio_reported = false;
-            state.current_video_path = Some(path.to_path_buf());
-            state.displayed_pts = None;
-            state.displayed_pts_ns = None;
-            state.displayed_exact = false;
-            state.current_frame = 0;
-            state.preindex_attempted = false;
-            let _ = evt_tx.send(PlayerEvent::VideoReady { info, file_name });
-            ctx.request_repaint();
-            if let Some(msg) = notice {
-                let _ = evt_tx.send(PlayerEvent::ProviderNotice(msg));
-            }
-            // Cached / no-audio / index_audio=false files already know their audio outcome.
-            report_audio_outcome(state, evt_tx, ctx);
-            if let Some(p) = initial_progress {
-                state.last_exact_report = Instant::now();
-                let _ = evt_tx.send(PlayerEvent::ExactIndexing {
-                    phase: p.phase,
-                    fraction: p.fraction,
-                    eta_secs: p.eta.map(|d| d.as_secs()),
-                });
-            }
-            emit_seek_frame(state, 0, evt_tx, queued_frames, ctx);
-        }
-        Err(MediaError::Cancelled) => {
-            if open_id == latest_open_id.load(Ordering::Acquire) {
-                let _ = evt_tx.send(PlayerEvent::IndexingCancelled);
-                ctx.request_repaint();
-            }
-        }
-        Err(err) => {
-            if open_id == latest_open_id.load(Ordering::Acquire) {
-                let _ = evt_tx.send(PlayerEvent::Error(err.to_string()));
-                ctx.request_repaint();
-            }
-        }
+    if let Some(predecoded) = predecoded_first {
+        finish_first_frame(state, predecoded, evt_tx, queued_frames, ctx);
     }
 }
 
@@ -2152,6 +2339,7 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        assert!(!state.hardware_failed);
         assert!(matches!(
             rx.try_recv(),
             Ok(PlayerEvent::HardwareFallback(_))

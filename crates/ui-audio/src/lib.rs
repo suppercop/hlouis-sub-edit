@@ -22,8 +22,8 @@ use audio_view::{
     TimelineMarkerIndex, build_frame_layout, build_second_sub_overlay, hit_test_second_sub_handles,
 };
 use egui::{
-    Align2, Color32, ColorImage, FontId, Galley, Pos2, Rect, Role, Sense, Stroke, TextureHandle,
-    TextureOptions, Ui, Vec2, WidgetInfo,
+    Align2, Color32, ColorImage, FontId, Galley, Pos2, Rect, Role, Sense, Shape, Stroke,
+    TextureHandle, TextureOptions, Ui, Vec2, WidgetInfo,
 };
 use i18n_catalog::Catalog;
 pub use karaoke_timing::KaraokeTimingController;
@@ -46,7 +46,7 @@ use timing_controller::{
 use ui_theme::{rgba, snap_px};
 
 use ruler::{RulerCacheKey, RulerLabelKey, paint_time_ruler};
-use toolbar::{AudioToolIcon, audio_tool_button, vertical_blue_slider};
+use toolbar::{AudioToolIcon, ToolbarColors, audio_tool_button, vertical_blue_slider};
 
 /// Trait supplying waveform peak columns (and optional mono PCM samples for the real FFT
 /// spectrogram) for a requested `[start_ms, end_ms]` range into caller-owned buffers, and
@@ -165,7 +165,6 @@ struct FrameLayoutCacheKey {
     lb_len: usize,
     lb_first: Option<i64>,
     lb_last: Option<i64>,
-    pyramid_ptr: usize,
 }
 
 /// Persistent UI state + cached waveform texture + reusable scratch buffers for the audio panel.
@@ -224,8 +223,11 @@ pub struct AudioPanelState {
     /// so waveform jumps reuse previously computed peaks instead of rescanning PCM.
     peak_tile_cache: VecDeque<((u64, i64), Vec<PeakBucket>)>,
     waveform_bg_lut: Vec<Color32>,
+    waveform_peak_lut: Vec<Color32>,
+    waveform_lut_key: Option<(usize, Color32, Color32, Color32)>,
     pixel_buf: Vec<Color32>,
     partial_pixel_buf: Vec<Color32>,
+    shapes_buf: Vec<Shape>,
     spectrum_renderer: Option<RealtimeSpectrumRenderer>,
     pub gpu_tile_lru: spectrum::TiledSpectrumLru,
     pub gpu_tile_worker: spectrum::AsyncSpectrumTileWorker,
@@ -258,6 +260,8 @@ pub struct AudioPanelState {
     ruler_sec_key: (Color32, u64),
     freq_scale_galleys: [Option<Arc<Galley>>; 3],
     freq_scale_galley_key: (Color32, u64),
+    snap_badge_galleys: [Option<Arc<Galley>>; 2],
+    snap_badge_galley_key: (Color32, u64),
 }
 
 impl Default for AudioPanelState {
@@ -342,6 +346,41 @@ fn snap_hint_from_result(snap: SnapResult) -> Option<SnapHint> {
 const PEAK_TILE_COLS: usize = 128;
 const PEAK_TILE_COLS_I64: i64 = 128;
 const MAX_PEAK_TILES: usize = 64;
+
+/// Expands a coarse stride-4 spectrum buffer (`render_w * tex_h`) into full-width `Color32`
+/// pixels (`tex_w * tex_h`) by duplicating each source pixel across up to 4 horizontal columns.
+pub(crate) fn expand_coarse_spectrum_rgba(
+    src: &[Rgba8],
+    render_w: usize,
+    tex_w: usize,
+    tex_h: usize,
+    dst: &mut Vec<Color32>,
+) {
+    const COARSE_STRIDE: usize = 4;
+    let total = tex_w.saturating_mul(tex_h);
+    dst.resize(total, Color32::TRANSPARENT);
+    if tex_w == 0 || tex_h == 0 || render_w == 0 {
+        return;
+    }
+    let full_groups = tex_w / COARSE_STRIDE;
+    let tail_cols = tex_w % COARSE_STRIDE;
+    for (src_row, dst_row) in src
+        .chunks_exact(render_w)
+        .zip(dst.chunks_exact_mut(tex_w))
+        .take(tex_h)
+    {
+        let (dst_chunks, dst_tail) = dst_row.as_chunks_mut::<COARSE_STRIDE>();
+        for (chunk, &c) in dst_chunks.iter_mut().zip(src_row.iter().take(full_groups)) {
+            let col32 = Color32::from_rgb(c.r, c.g, c.b);
+            *chunk = [col32; COARSE_STRIDE];
+        }
+        if tail_cols > 0
+            && let Some(&c) = src_row.get(full_groups)
+        {
+            dst_tail.fill(Color32::from_rgb(c.r, c.g, c.b));
+        }
+    }
+}
 
 impl AudioPanelState {
     /// Clears all cached GPU spectrum tiles and cancels any pending background tile jobs.
@@ -498,8 +537,8 @@ impl AudioPanelState {
         self.last_computed_columns = 0;
         if let Some(result) = self.spectrum_worker.poll_latest() {
             self.ring_head = 0;
-            self.last_computed_columns = result.key.width_px;
-            self.total_computed_columns += result.key.width_px as u64;
+            self.last_computed_columns = result.image.size[0];
+            self.total_computed_columns += result.image.size[0] as u64;
             self.texture_uploads += 1;
             if let Some(texture) = &mut self.texture {
                 texture.set(result.image, TextureOptions::NEAREST);
@@ -540,6 +579,7 @@ impl AudioPanelState {
             lut,
             cutoff_hz: self.spectrum_cutoff_hz,
             calibrate: self.needs_spectrum_calibration || self.texture.is_none(),
+            coarse_first: self.texture.is_none() && key.width_px > 600,
         };
         self.spectrum_worker.request(job, ui.ctx());
     }
@@ -593,8 +633,11 @@ impl AudioPanelState {
             prev_columns_buf: Vec::new(),
             peak_tile_cache: VecDeque::new(),
             waveform_bg_lut: Vec::new(),
+            waveform_peak_lut: Vec::new(),
+            waveform_lut_key: None,
             pixel_buf: Vec::new(),
             partial_pixel_buf: Vec::new(),
+            shapes_buf: Vec::new(),
             spectrum_renderer: None,
             gpu_tile_lru: spectrum::TiledSpectrumLru::default(),
             gpu_tile_worker: spectrum::AsyncSpectrumTileWorker::new(),
@@ -624,6 +667,8 @@ impl AudioPanelState {
             ruler_sec_key: (Color32::TRANSPARENT, 0),
             freq_scale_galleys: std::array::from_fn(|_| None),
             freq_scale_galley_key: (Color32::TRANSPARENT, 0),
+            snap_badge_galleys: [None, None],
+            snap_badge_galley_key: (Color32::TRANSPARENT, 0),
         }
     }
 
@@ -721,29 +766,35 @@ impl AudioPanelState {
         };
         out.clear();
         out.reserve(width_px);
-        // Cache the current tile index in `peak_tile_cache` across consecutive columns (O(tiles)
-        // instead of O(width_px * MAX_PEAK_TILES)).
-        let mut cached_tidx = i64::MIN;
-        let mut cached_pos: Option<usize> = None;
-        for x in 0..width_px {
-            let gcol = first_col.saturating_add(i64::try_from(x).unwrap_or(0));
-            let tidx = gcol.div_euclid(PEAK_TILE_COLS_I64);
-            if tidx != cached_tidx {
-                cached_tidx = tidx;
-                let key = (zoom_bits, tidx);
-                cached_pos = self.peak_tile_cache.iter().rposition(|(k, _)| *k == key);
+        let zero_bucket = PeakBucket {
+            min: 0,
+            max: 0,
+            rms: 0,
+        };
+        for tidx in first_tile..=last_tile {
+            let tile_start = tidx.saturating_mul(PEAK_TILE_COLS_I64);
+            let c0 = first_col.max(tile_start);
+            let c1 = last_col.min(tile_start.saturating_add(PEAK_TILE_COLS_I64));
+            if c1 <= c0 {
+                continue;
             }
             #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-            let off = gcol.rem_euclid(PEAK_TILE_COLS_I64) as usize;
-            let bucket = cached_pos
-                .and_then(|p| self.peak_tile_cache.get(p))
-                .and_then(|(_, cols)| cols.get(off).copied())
-                .unwrap_or(PeakBucket {
-                    min: 0,
-                    max: 0,
-                    rms: 0,
-                });
-            out.push(bucket);
+            let off0 = (c0 - tile_start) as usize;
+            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+            let off1 = (c1 - tile_start) as usize;
+            let want = off1 - off0;
+            let key = (zoom_bits, tidx);
+            if let Some((_, cols)) = self.peak_tile_cache.iter().rev().find(|(k, _)| *k == key) {
+                let start = off0.min(cols.len());
+                let end = off1.min(cols.len());
+                out.extend_from_slice(&cols[start..end]);
+                let copied = end - start;
+                if copied < want {
+                    out.resize(out.len() + (want - copied), zero_bucket);
+                }
+            } else {
+                out.resize(out.len() + want, zero_bucket);
+            }
         }
     }
 
@@ -806,17 +857,28 @@ impl AudioPanelState {
         let inv_mid = 1.0 / mid_y.max(1.0);
 
         if !self.spectrum_mode {
-            self.waveform_bg_lut.clear();
-            self.waveform_bg_lut.reserve(height_px);
-            for y in 0..height_px {
-                let dist = ((y as f32) - mid_y).abs() * inv_mid;
-                #[allow(clippy::cast_possible_truncation)]
-                let delta = (6.0 - dist * 12.0) as i16;
-                self.waveform_bg_lut.push(if y == mid_y_idx {
-                    zero_line_col
-                } else {
-                    shade_color(bg_base, delta)
-                });
+            let lut_key = (height_px, bg_base, zero_line_col, wave_peak);
+            if self.waveform_lut_key != Some(lut_key)
+                || self.waveform_bg_lut.len() != height_px
+                || self.waveform_peak_lut.len() != height_px
+            {
+                self.waveform_bg_lut.clear();
+                self.waveform_bg_lut.reserve(height_px);
+                self.waveform_peak_lut.clear();
+                self.waveform_peak_lut.reserve(height_px);
+                for y in 0..height_px {
+                    let dist = ((y as f32) - mid_y).abs() * inv_mid;
+                    #[allow(clippy::cast_possible_truncation)]
+                    let delta = (6.0 - dist * 12.0) as i16;
+                    self.waveform_bg_lut.push(if y == mid_y_idx {
+                        zero_line_col
+                    } else {
+                        shade_color(bg_base, delta)
+                    });
+                    self.waveform_peak_lut
+                        .push(blend_color(wave_peak, wave_rms, dist * 0.35));
+                }
+                self.waveform_lut_key = Some(lut_key);
             }
         }
 
@@ -871,9 +933,7 @@ impl AudioPanelState {
                     let bg_top = self.pixel_buf[top_i * width_px + x];
                     self.pixel_buf[top_i * width_px + x] = blend_color(bg_top, wave_peak, top_cov);
                     for y in (top_i + 1)..bot_i {
-                        let dist = ((y as f32) - mid_y).abs() * inv_mid;
-                        let col_y = blend_color(wave_peak, wave_rms, dist * 0.35);
-                        self.pixel_buf[y * width_px + x] = col_y;
+                        self.pixel_buf[y * width_px + x] = self.waveform_peak_lut[y];
                     }
                     let bg_bot = self.pixel_buf[bot_i * width_px + x];
                     self.pixel_buf[bot_i * width_px + x] = blend_color(bg_bot, wave_peak, bot_cov);
@@ -1005,8 +1065,8 @@ fn role_color(role: ColorRole, pal: &Palette) -> Color32 {
     }
 }
 
-fn paint_dashed_vertical_line(
-    painter: &egui::Painter,
+fn push_dashed_vertical_line(
+    shapes: &mut Vec<Shape>,
     x: f32,
     y_top: f32,
     y_bottom: f32,
@@ -1018,13 +1078,16 @@ fn paint_dashed_vertical_line(
     let mut y = y_top;
     while y < y_bottom {
         let y_end = (y + DASH_LEN).min(y_bottom);
-        painter.line_segment([Pos2::new(x, y), Pos2::new(x, y_end)], stroke);
+        shapes.push(Shape::line_segment(
+            [Pos2::new(x, y), Pos2::new(x, y_end)],
+            stroke,
+        ));
         y += step;
     }
 }
 
-fn paint_second_sub_overlay(
-    painter: &egui::Painter,
+fn push_second_sub_overlay(
+    shapes: &mut Vec<Shape>,
     rect: Rect,
     overlay: &SecondSubOverlay,
     ppp: f32,
@@ -1037,7 +1100,7 @@ fn paint_second_sub_overlay(
     for local_x in [overlay.start_x, overlay.end_x] {
         let sx = snap_px(rect.left() + local_x, ppp);
         if sx >= rect.left() && sx <= rect.right() {
-            paint_dashed_vertical_line(painter, sx, rect.top(), rect.bottom(), stroke);
+            push_dashed_vertical_line(shapes, sx, rect.top(), rect.bottom(), stroke);
         }
     }
     for h in [overlay.start_handle, overlay.end_handle] {
@@ -1046,7 +1109,7 @@ fn paint_second_sub_overlay(
             Pos2::new(rect.left() + h.x1, rect.top() + h.y1),
         );
         if hr.right() >= rect.left() && hr.left() <= rect.right() {
-            painter.rect_filled(hr, 2.0, handle_col);
+            shapes.push(Shape::rect_filled(hr, 2.0, handle_col));
         }
     }
 }
@@ -1120,8 +1183,7 @@ pub fn show_audio_panel_with_snap(
             ui.spacing_mut().item_spacing.y = 0.0;
 
             // 1. Dark top time ruler with repeating 1-major-interval tick tile & cached galleys.
-            let (ruler_rect, _) =
-                ui.allocate_exact_size(Vec2::new(canvas_w, ruler_h), Sense::hover());
+            let (_, ruler_rect) = ui.allocate_space(Vec2::new(canvas_w, ruler_h));
 
             state.viewport.width_px = canvas_w.max(1.0);
             state.viewport.height_px = wave_h.max(1.0);
@@ -1647,9 +1709,6 @@ pub fn show_audio_panel_with_snap(
                                     .spectrum_rgba_buf
                                     .resize(render_total, spec_floor_rgba);
                             }
-                            if state.pixel_buf.len() != total {
-                                state.pixel_buf.resize(total, bg32);
-                            }
                             let spec = SpectrumViewportSpec {
                                 width_px: render_w,
                                 height_px: tex_h,
@@ -1675,29 +1734,25 @@ pub fn show_audio_panel_with_snap(
                                 );
                             }
                             if use_coarse {
-                                for y in 0..tex_h {
-                                    let src_row = y * render_w;
-                                    let dst_row = y * tex_w;
-                                    for cx in 0..render_w {
-                                        let c = state.spectrum_rgba_buf[src_row + cx];
-                                        let col32 = Color32::from_rgb(c.r, c.g, c.b);
-                                        let x0 = cx * COARSE_STRIDE;
-                                        let x1 = (x0 + COARSE_STRIDE).min(tex_w);
-                                        state.pixel_buf[dst_row + x0..dst_row + x1].fill(col32);
-                                    }
-                                }
+                                expand_coarse_spectrum_rgba(
+                                    &state.spectrum_rgba_buf[..render_total],
+                                    render_w,
+                                    tex_w,
+                                    tex_h,
+                                    &mut state.pixel_buf,
+                                );
                                 computed_cols = render_w;
                                 state.spectrum_refine_cursor = 0;
                                 ui.ctx()
                                     .request_repaint_after(std::time::Duration::from_millis(8));
                             } else {
-                                for y in 0..tex_h {
-                                    let row = y * tex_w;
-                                    for x in 0..tex_w {
-                                        let c = state.spectrum_rgba_buf[row + x];
-                                        state.pixel_buf[row + x] = Color32::from_rgb(c.r, c.g, c.b);
-                                    }
-                                }
+                                state.pixel_buf.clear();
+                                state.pixel_buf.reserve(total);
+                                state.pixel_buf.extend(
+                                    state.spectrum_rgba_buf[..total]
+                                        .iter()
+                                        .map(|c| Color32::from_rgb(c.r, c.g, c.b)),
+                                );
                                 state.spectrum_refine_cursor = usize::MAX;
                             }
                         }
@@ -1897,11 +1952,6 @@ pub fn show_audio_panel_with_snap(
                         frame_end_ms: ms,
                     })
                 });
-            let pyramid_opt = if waveform_cache_missed {
-                provider.waveform_pyramid()
-            } else {
-                None
-            };
             let fl_key = FrameLayoutCacheKey {
                 width_bits: state.viewport.width_px.to_bits(),
                 height_bits: state.viewport.height_px.to_bits(),
@@ -1922,7 +1972,6 @@ pub fn show_audio_panel_with_snap(
                 lb_len: markers.line_boundaries_ms.len(),
                 lb_first: markers.line_boundaries_ms.first().copied(),
                 lb_last: markers.line_boundaries_ms.last().copied(),
-                pyramid_ptr: pyramid_opt.map_or(0, |p| std::ptr::from_ref(p) as usize),
             };
             if state.frame_layout_key != Some(fl_key) {
                 let input = AudioFrameInput {
@@ -1935,7 +1984,7 @@ pub fn show_audio_panel_with_snap(
                     karaoke_boundaries_ms: kara_bounds,
                     active_karaoke_syllable: active_kara_syl,
                 };
-                build_frame_layout(&input, pyramid_opt, &mut state.frame_layout);
+                build_frame_layout(&input, None, &mut state.frame_layout);
                 state.cached_start_on_kf =
                     is_on_keyframe(&markers.keyframes_ms, state.active_selection.start_ms);
                 state.cached_end_on_kf =
@@ -2030,9 +2079,14 @@ pub fn show_audio_panel_with_snap(
                 }
             }
 
+            // Batch all canvas overlay shapes into `state.shapes_buf` and flush with a single
+            // `painter.extend(...)` lock acquisition (0 heap allocations in steady state).
+            state.shapes_buf.clear();
+            let is_light = is_light_palette(palette);
+
             // Subtle VAD speech-region indicator bars along the bottom of the timeline.
             if !state.vad_segments.is_empty() {
-                let vad_col = if is_light_palette(palette) {
+                let vad_col = if is_light {
                     Color32::from_rgba_unmultiplied(32, 168, 116, 130)
                 } else {
                     Color32::from_rgba_unmultiplied(64, 210, 152, 110)
@@ -2048,11 +2102,11 @@ pub fn show_audio_panel_with_snap(
                     let x1 =
                         (rect.left() + state.viewport.ms_to_x(seg.end_ms)).clamp(x0, rect.right());
                     if x1 - x0 >= 1.0 {
-                        painter.rect_filled(
+                        state.shapes_buf.push(Shape::rect_filled(
                             Rect::from_min_max(Pos2::new(x0, bar_y0), Pos2::new(x1, bar_y1)),
                             1.0,
                             vad_col,
-                        );
+                        ));
                     }
                 }
             }
@@ -2062,11 +2116,16 @@ pub fn show_audio_panel_with_snap(
                     Pos2::new(rect.left() + span.rect.x0, rect.top() + span.rect.y0),
                     Pos2::new(rect.left() + span.rect.x1, rect.top() + span.rect.y1),
                 );
-                painter.rect_filled(sr, 0.0, role_color(span.role, palette));
+                state
+                    .shapes_buf
+                    .push(Shape::rect_filled(sr, 0.0, role_color(span.role, palette)));
             }
 
             // Pass 1: subtle line boundaries and video cursor.
             let thin_w = 1.0 / ppp.max(0.5);
+            let rect_left = rect.left();
+            let rect_top = rect.top();
+            let rect_bottom = rect.bottom();
             for m in &state.frame_layout.markers {
                 if matches!(
                     m.role,
@@ -2078,52 +2137,53 @@ pub fn show_audio_panel_with_snap(
                 ) {
                     continue;
                 }
-                let sx = snap_px(rect.left() + m.x, ppp);
-                painter.line_segment(
-                    [Pos2::new(sx, rect.top()), Pos2::new(sx, rect.bottom())],
+                let sx = snap_px(rect_left + m.x, ppp);
+                state.shapes_buf.push(Shape::line_segment(
+                    [Pos2::new(sx, rect_top), Pos2::new(sx, rect_bottom)],
                     Stroke::new(thin_w, role_color(m.role, palette)),
-                );
+                ));
             }
 
             // Pass 2: bright pink/magenta full-height keyframes drawn over waveform, spectrum & selection.
             let kf_w = (1.5 / ppp.max(0.5)).max(1.0);
+            let kf_stroke = Stroke::new(kf_w, role_color(ColorRole::KeyframeLine, palette));
             for m in &state.frame_layout.markers {
                 if m.role != ColorRole::KeyframeLine {
                     continue;
                 }
-                let sx = snap_px(rect.left() + m.x, ppp);
-                painter.line_segment(
-                    [Pos2::new(sx, rect.top()), Pos2::new(sx, rect.bottom())],
-                    Stroke::new(kf_w, role_color(m.role, palette)),
-                );
+                let sx = snap_px(rect_left + m.x, ppp);
+                state.shapes_buf.push(Shape::line_segment(
+                    [Pos2::new(sx, rect_top), Pos2::new(sx, rect_bottom)],
+                    kf_stroke,
+                ));
             }
 
             // Pass 2b: prominent karaoke syllable boundaries (theme karaoke divider + top notch).
             if state.karaoke_mode {
                 let kara_col = rgba(palette.audio_karaoke_label);
                 let kara_w = (2.0 / ppp.max(0.5)).max(1.5);
+                let kara_stroke = Stroke::new(kara_w, kara_col);
                 for m in &state.frame_layout.markers {
                     if m.role != ColorRole::KaraokeBoundary {
                         continue;
                     }
-                    let sx = snap_px(rect.left() + m.x, ppp);
-                    painter.line_segment(
-                        [Pos2::new(sx, rect.top()), Pos2::new(sx, rect.bottom())],
-                        Stroke::new(kara_w, kara_col),
-                    );
-                    painter.rect_filled(
-                        Rect::from_center_size(
-                            Pos2::new(sx, rect.top() + 3.0),
-                            Vec2::new(5.0, 6.0),
-                        ),
+                    let sx = snap_px(rect_left + m.x, ppp);
+                    state.shapes_buf.push(Shape::line_segment(
+                        [Pos2::new(sx, rect_top), Pos2::new(sx, rect_bottom)],
+                        kara_stroke,
+                    ));
+                    state.shapes_buf.push(Shape::rect_filled(
+                        Rect::from_center_size(Pos2::new(sx, rect_top + 3.0), Vec2::new(5.0, 6.0)),
                         1.0,
                         kara_col,
-                    );
+                    ));
                 }
             }
 
             // Pass 3: active selection start/end boundary lines + crisp corner notches (no Vec alloc).
             let edge_w = (2.0 / ppp.max(0.5)).max(1.5);
+            let snap_kf_w = (2.5 / ppp.max(0.5)).max(2.0);
+            let snap_kf_col = rgba(palette.audio_keyframe);
             let start_on_kf = state.cached_start_on_kf || state.start_snapped_keyframe_ms.is_some();
             let end_on_kf = state.cached_end_on_kf || state.end_snapped_keyframe_ms.is_some();
             for m in &state.frame_layout.markers {
@@ -2135,56 +2195,53 @@ pub fn show_audio_panel_with_snap(
                 ) {
                     continue;
                 }
-                let sx = snap_px(rect.left() + m.x, ppp);
+                let sx = snap_px(rect_left + m.x, ppp);
                 let snapped_to_kf = match m.role {
                     ColorRole::SelectionStartMarker => start_on_kf,
                     ColorRole::SelectionEndMarker => end_on_kf,
                     _ => false,
                 };
                 let col = if snapped_to_kf {
-                    rgba(palette.audio_keyframe)
+                    snap_kf_col
                 } else {
                     role_color(m.role, palette)
                 };
                 let w = if m.role == ColorRole::PlayCursor {
                     thin_w
                 } else if snapped_to_kf {
-                    (2.5 / ppp.max(0.5)).max(2.0)
+                    snap_kf_w
                 } else {
                     edge_w
                 };
-                painter.line_segment(
-                    [Pos2::new(sx, rect.top()), Pos2::new(sx, rect.bottom())],
+                state.shapes_buf.push(Shape::line_segment(
+                    [Pos2::new(sx, rect_top), Pos2::new(sx, rect_bottom)],
                     Stroke::new(w, col),
-                );
+                ));
                 if m.role == ColorRole::SelectionStartMarker {
-                    painter.rect_filled(
-                        Rect::from_min_size(Pos2::new(sx, rect.top()), Vec2::new(4.0, 4.0)),
+                    state.shapes_buf.push(Shape::rect_filled(
+                        Rect::from_min_size(Pos2::new(sx, rect_top), Vec2::new(4.0, 4.0)),
                         0.0,
                         col,
-                    );
-                    painter.rect_filled(
-                        Rect::from_min_size(
-                            Pos2::new(sx, rect.bottom() - 4.0),
-                            Vec2::new(4.0, 4.0),
-                        ),
+                    ));
+                    state.shapes_buf.push(Shape::rect_filled(
+                        Rect::from_min_size(Pos2::new(sx, rect_bottom - 4.0), Vec2::new(4.0, 4.0)),
                         0.0,
                         col,
-                    );
+                    ));
                 } else if m.role == ColorRole::SelectionEndMarker {
-                    painter.rect_filled(
-                        Rect::from_min_size(Pos2::new(sx - 4.0, rect.top()), Vec2::new(4.0, 4.0)),
+                    state.shapes_buf.push(Shape::rect_filled(
+                        Rect::from_min_size(Pos2::new(sx - 4.0, rect_top), Vec2::new(4.0, 4.0)),
                         0.0,
                         col,
-                    );
-                    painter.rect_filled(
+                    ));
+                    state.shapes_buf.push(Shape::rect_filled(
                         Rect::from_min_size(
-                            Pos2::new(sx - 4.0, rect.bottom() - 4.0),
+                            Pos2::new(sx - 4.0, rect_bottom - 4.0),
                             Vec2::new(4.0, 4.0),
                         ),
                         0.0,
                         col,
-                    );
+                    ));
                 }
             }
 
@@ -2201,7 +2258,10 @@ pub fn show_audio_panel_with_snap(
                 karaoke_active,
             );
             if let Some(ref ov) = second_sub_overlay {
-                paint_second_sub_overlay(&painter, rect, ov, ppp, palette);
+                push_second_sub_overlay(&mut state.shapes_buf, rect, ov, ppp, palette);
+            }
+            if !state.shapes_buf.is_empty() {
+                painter.extend(state.shapes_buf.drain(..));
             }
 
             // Interaction (Aegisub 3.5.1 semantics: audio_timing_dialogue.cpp & audio_timing_karaoke.cpp):
@@ -2240,15 +2300,25 @@ pub fn show_audio_panel_with_snap(
                 }
             }
 
-            let esc_pressed = !ui.ctx().egui_wants_keyboard_input()
-                && ui.input(|i| i.key_pressed(egui::Key::Escape));
-            if esc_pressed
-                && (state.dragging.is_some()
-                    || state.second_sub_drag.is_some()
-                    || timing
-                        .as_deref()
-                        .is_some_and(DialogueTimingController::is_dirty))
-            {
+            let can_escape = state.dragging.is_some()
+                || state.second_sub_drag.is_some()
+                || timing
+                    .as_deref()
+                    .is_some_and(DialogueTimingController::is_dirty);
+            let interact_pos = resp.interact_pointer_pos();
+            let (esc_pressed, shift_held, ctrl_held) = if can_escape || interact_pos.is_some() {
+                let wants_kb = can_escape && ui.ctx().egui_wants_keyboard_input();
+                ui.input(|i| {
+                    (
+                        can_escape && !wants_kb && i.key_pressed(egui::Key::Escape),
+                        i.modifiers.shift,
+                        i.modifiers.ctrl,
+                    )
+                })
+            } else {
+                (false, false, false)
+            };
+            if esc_pressed {
                 if state.second_sub_drag.take().is_some() && state.dragging.is_none() {
                     // Cancelled active second-sub handle drag without affecting main timing.
                 } else {
@@ -2263,10 +2333,9 @@ pub fn show_audio_panel_with_snap(
                     action = Some(AudioPanelAction::Revert);
                 }
             } else {
-                let (shift_held, ctrl_held) = ui.input(|i| (i.modifiers.shift, i.modifiers.ctrl));
-                let threshold_ms =
-                    threshold_ms_from_px(state.snap_distance_px, state.viewport.ms_per_px);
-                if let Some(pos) = resp.interact_pointer_pos() {
+                if let Some(pos) = interact_pos {
+                    let threshold_ms =
+                        threshold_ms_from_px(state.snap_distance_px, state.viewport.ms_per_px);
                     let local_x = pos.x - rect.left();
                     let local_y = pos.y - rect.top();
                     let raw_ms = state.viewport.x_to_ms(local_x).max(0);
@@ -2901,39 +2970,56 @@ pub fn show_audio_panel_with_snap(
                         rgba(palette.focus_ring)
                     };
                     let halo_col = with_alpha(badge_bg, 68);
-                    painter.rect_filled(
-                        Rect::from_center_size(
-                            Pos2::new(hx, rect.center().y),
-                            Vec2::new(7.0, rect.height()),
-                        ),
-                        0.0,
-                        halo_col,
-                    );
                     let badge_rect = Rect::from_min_size(
                         Pos2::new((hx + 3.0).min(rect.right() - 22.0), rect.top() + 3.0),
                         Vec2::new(20.0, 13.0),
                     );
-                    painter.rect_filled(badge_rect, 2.0, badge_bg);
-                    painter.text(
-                        badge_rect.center(),
-                        Align2::CENTER_CENTER,
-                        if hint.is_keyframe { "KF" } else { "LN" },
-                        FontId::proportional(8.5),
-                        rgba(palette.text_inverse),
-                    );
+                    let badge_text_col = rgba(palette.text_inverse);
+                    if state.snap_badge_galley_key != (badge_text_col, generation) {
+                        state.snap_badge_galleys = [None, None];
+                        state.snap_badge_galley_key = (badge_text_col, generation);
+                    }
+                    let bidx = usize::from(hint.is_keyframe);
+                    let galley = if let Some(ref existing) = state.snap_badge_galleys[bidx] {
+                        Arc::clone(existing)
+                    } else {
+                        let label = if hint.is_keyframe { "KF" } else { "LN" };
+                        let built = ui.fonts_mut(|f| {
+                            f.layout_no_wrap(
+                                label.to_owned(),
+                                FontId::proportional(8.5),
+                                badge_text_col,
+                            )
+                        });
+                        state.snap_badge_galleys[bidx] = Some(Arc::clone(&built));
+                        built
+                    };
+                    let gpos = Align2::CENTER_CENTER
+                        .anchor_size(badge_rect.center(), galley.size())
+                        .min;
+                    painter.extend([
+                        Shape::rect_filled(
+                            Rect::from_center_size(
+                                Pos2::new(hx, rect.center().y),
+                                Vec2::new(7.0, rect.height()),
+                            ),
+                            0.0,
+                            halo_col,
+                        ),
+                        Shape::rect_filled(badge_rect, 2.0, badge_bg),
+                        Shape::galley(gpos, galley, badge_text_col),
+                    ]);
                 }
             }
 
             // 3. Horizontal scrollbar under waveform/spectrum with draggable theme-accent thumb.
             let (sb_rect, sb_resp) =
                 ui.allocate_exact_size(Vec2::new(canvas_w, scrollbar_h), Sense::click_and_drag());
-            let sbp = ui.painter_at(sb_rect);
-            let sb_track_bg = if is_light_palette(palette) {
+            let sb_track_bg = if is_light {
                 shade_color(rgba(palette.panel_bg), -10)
             } else {
                 rgba(palette.grid_bg)
             };
-            sbp.rect_filled(sb_rect, 0.0, sb_track_bg);
             let total_dur = provider.duration_ms().max(1) as f64;
             let max_scroll = (total_dur - span_ms as f64).max(0.0);
             #[allow(clippy::cast_possible_truncation)]
@@ -2959,7 +3045,10 @@ pub fn show_audio_panel_with_snap(
                 Pos2::new(thumb_x, sb_rect.top() + 1.5),
                 Vec2::new(thumb_w, (scrollbar_h - 3.0).max(4.0)),
             );
-            sbp.rect_filled(thumb_rect, 2.0, rgba(palette.focus_ring));
+            ui.painter().extend([
+                Shape::rect_filled(sb_rect, 0.0, sb_track_bg),
+                Shape::rect_filled(thumb_rect, 2.0, rgba(palette.focus_ring)),
+            ]);
             if (sb_resp.clicked() || sb_resp.dragged())
                 && let Some(ppos) = sb_resp.interact_pointer_pos()
             {
@@ -2984,11 +3073,13 @@ pub fn show_audio_panel_with_snap(
         // Right-hand strip: 3 aligned vertical sliders (H-zoom, V-zoom, Volume) with blue bar
         // thumbs + Link icon toggle below them (matching Aegisub).
         ui.vertical(|ui| {
+            state.shapes_buf.clear();
             let slider_h = (total_canvas_h - 20.0).max(44.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 if vertical_blue_slider(
                     ui,
+                    &mut state.shapes_buf,
                     &mut state.h_zoom,
                     0.25..=8.0,
                     slider_h,
@@ -3000,6 +3091,7 @@ pub fn show_audio_panel_with_snap(
                 let prev_v = state.v_zoom;
                 vertical_blue_slider(
                     ui,
+                    &mut state.shapes_buf,
                     &mut state.v_zoom,
                     0.25..=4.0,
                     slider_h,
@@ -3012,6 +3104,7 @@ pub fn show_audio_panel_with_snap(
                 let prev_vol = state.volume;
                 vertical_blue_slider(
                     ui,
+                    &mut state.shapes_buf,
                     &mut state.volume,
                     0.0..=2.0,
                     slider_h,
@@ -3033,7 +3126,6 @@ pub fn show_audio_panel_with_snap(
                     "Link vertical zoom and volume",
                 )
             });
-            let lp = ui.painter();
             let is_light = is_light_palette(palette);
             let err_col = rgba(palette.error);
             let lbg = if state.link_zoom_volume {
@@ -3052,8 +3144,13 @@ pub fn show_audio_panel_with_snap(
             } else {
                 rgba(palette.border)
             };
-            lp.rect_filled(lr, 1.5, lbg);
-            lp.rect_stroke(lr, 1.5, Stroke::new(1.0, lbd), egui::StrokeKind::Inside);
+            state.shapes_buf.push(Shape::rect_filled(lr, 1.5, lbg));
+            state.shapes_buf.push(Shape::rect_stroke(
+                lr,
+                1.5,
+                Stroke::new(1.0, lbd),
+                egui::StrokeKind::Inside,
+            ));
 
             // Vector U-bracket link icon (theme accent core with dark contrast outline).
             let lc = lr.center();
@@ -3074,11 +3171,12 @@ pub fn show_audio_panel_with_snap(
                 ],
             ];
             for seg in u_segs {
-                lp.line_segment(seg, outline);
+                state.shapes_buf.push(Shape::line_segment(seg, outline));
             }
             for seg in u_segs {
-                lp.line_segment(seg, core);
+                state.shapes_buf.push(Shape::line_segment(seg, core));
             }
+            ui.painter().extend(state.shapes_buf.drain(..));
             if lresp.clicked() {
                 state.link_zoom_volume = !state.link_zoom_volume;
             }
@@ -3091,110 +3189,146 @@ pub fn show_audio_panel_with_snap(
     // Bottom ~20-icon Aegisub audio toolbar (coloured icons + toggles, no text words).
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 1.5;
+        let tcols = ToolbarColors::from_palette(palette);
+        let sep_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+        let push_sep = |ui: &mut Ui, shapes: &mut Vec<Shape>| {
+            let (_, sr) = ui.allocate_space(Vec2::new(6.0, 19.0));
+            let sx = snap_px(sr.center().x, ppp);
+            shapes.push(Shape::line_segment(
+                [Pos2::new(sx, sr.top()), Pos2::new(sx, sr.bottom())],
+                sep_stroke,
+            ));
+        };
+        state.shapes_buf.clear();
         if audio_tool_button(
             ui,
+            &mut state.shapes_buf,
             AudioToolIcon::PrevLine,
             false,
-            palette,
+            &tcols,
             "Previous line (Z)",
         ) {
             action = Some(AudioPanelAction::PrevLine);
         }
-        if audio_tool_button(ui, AudioToolIcon::NextLine, false, palette, "Next line (X)") {
-            action = Some(AudioPanelAction::NextLine);
-        }
-        ui.separator();
         if audio_tool_button(
             ui,
+            &mut state.shapes_buf,
+            AudioToolIcon::NextLine,
+            false,
+            &tcols,
+            "Next line (X)",
+        ) {
+            action = Some(AudioPanelAction::NextLine);
+        }
+        push_sep(ui, &mut state.shapes_buf);
+        if audio_tool_button(
+            ui,
+            &mut state.shapes_buf,
             AudioToolIcon::PlaySel,
             false,
-            palette,
+            &tcols,
             "Play selection (S)",
         ) {
             action = Some(AudioPanelAction::Play(PlayRangeKind::Selection));
         }
         if audio_tool_button(
             ui,
+            &mut state.shapes_buf,
             AudioToolIcon::PlayLine,
             false,
-            palette,
+            &tcols,
             "Play current line (R)",
         ) {
             action = Some(AudioPanelAction::Play(PlayRangeKind::CurrentLine));
         }
-        if audio_tool_button(ui, AudioToolIcon::Stop, false, palette, "Stop audio (H)") {
-            action = Some(AudioPanelAction::Stop);
-        }
-        ui.separator();
         if audio_tool_button(
             ui,
+            &mut state.shapes_buf,
+            AudioToolIcon::Stop,
+            false,
+            &tcols,
+            "Stop audio (H)",
+        ) {
+            action = Some(AudioPanelAction::Stop);
+        }
+        push_sep(ui, &mut state.shapes_buf);
+        if audio_tool_button(
+            ui,
+            &mut state.shapes_buf,
             AudioToolIcon::PlayBeforeStart,
             false,
-            palette,
+            &tcols,
             "Play 500ms before start (Q)",
         ) {
             action = Some(AudioPanelAction::Play(PlayRangeKind::BeforeStart500ms));
         }
         if audio_tool_button(
             ui,
+            &mut state.shapes_buf,
             AudioToolIcon::PlayAfterStart,
             false,
-            palette,
+            &tcols,
             "Play 500ms after start (E)",
         ) {
             action = Some(AudioPanelAction::Play(PlayRangeKind::AfterStart500ms));
         }
         if audio_tool_button(
             ui,
+            &mut state.shapes_buf,
             AudioToolIcon::PlayFirst500,
             false,
-            palette,
+            &tcols,
             "Play first 500ms of selection",
         ) {
             action = Some(AudioPanelAction::Play(PlayRangeKind::First500ms));
         }
         if audio_tool_button(
             ui,
+            &mut state.shapes_buf,
             AudioToolIcon::PlayLast500,
             false,
-            palette,
+            &tcols,
             "Play last 500ms of selection (D)",
         ) {
             action = Some(AudioPanelAction::Play(PlayRangeKind::Last500ms));
         }
         if audio_tool_button(
             ui,
+            &mut state.shapes_buf,
             AudioToolIcon::PlayBeforeEnd,
             false,
-            palette,
+            &tcols,
             "Play 500ms before end",
         ) {
             action = Some(AudioPanelAction::Play(PlayRangeKind::BeforeEnd500ms));
         }
         if audio_tool_button(
             ui,
+            &mut state.shapes_buf,
             AudioToolIcon::PlayAfterEnd,
             false,
-            palette,
+            &tcols,
             "Play 500ms after end (W)",
         ) {
             action = Some(AudioPanelAction::Play(PlayRangeKind::AfterEnd500ms));
         }
         if audio_tool_button(
             ui,
+            &mut state.shapes_buf,
             AudioToolIcon::PlayToEnd,
             false,
-            palette,
+            &tcols,
             "Play from selection to end of audio (T)",
         ) {
             action = Some(AudioPanelAction::PlayToEnd);
         }
-        ui.separator();
+        push_sep(ui, &mut state.shapes_buf);
         if audio_tool_button(
             ui,
+            &mut state.shapes_buf,
             AudioToolIcon::Commit,
             false,
-            palette,
+            &tcols,
             "Commit timing (G)",
         ) {
             action = Some(if state.karaoke_mode {
@@ -3205,14 +3339,22 @@ pub fn show_audio_panel_with_snap(
         }
         if audio_tool_button(
             ui,
+            &mut state.shapes_buf,
             AudioToolIcon::CommitNext,
             false,
-            palette,
+            &tcols,
             "Commit and go to next line",
         ) {
             action = Some(AudioPanelAction::CommitAndNext);
         }
-        if audio_tool_button(ui, AudioToolIcon::LeadIn, false, palette, "Add lead-in (C)") {
+        if audio_tool_button(
+            ui,
+            &mut state.shapes_buf,
+            AudioToolIcon::LeadIn,
+            false,
+            &tcols,
+            "Add lead-in (C)",
+        ) {
             if let Some(tc) = timing.as_deref_mut() {
                 tc.add_lead_in();
                 state.active_selection = tc.selection_ms();
@@ -3222,9 +3364,10 @@ pub fn show_audio_panel_with_snap(
         }
         if audio_tool_button(
             ui,
+            &mut state.shapes_buf,
             AudioToolIcon::LeadOut,
             false,
-            palette,
+            &tcols,
             "Add lead-out (V)",
         ) {
             if let Some(tc) = timing {
@@ -3234,39 +3377,43 @@ pub fn show_audio_panel_with_snap(
             }
             action = Some(AudioPanelAction::AddLeadOut);
         }
-        ui.separator();
+        push_sep(ui, &mut state.shapes_buf);
         if audio_tool_button(
             ui,
+            &mut state.shapes_buf,
             AudioToolIcon::AutoCommit,
             state.auto_commit,
-            palette,
+            &tcols,
             "Auto-commit changes",
         ) {
             state.auto_commit = !state.auto_commit;
         }
         if audio_tool_button(
             ui,
+            &mut state.shapes_buf,
             AudioToolIcon::AutoNext,
             state.auto_next,
-            palette,
+            &tcols,
             "Auto-go to next line on commit",
         ) {
             state.auto_next = !state.auto_next;
         }
         if audio_tool_button(
             ui,
+            &mut state.shapes_buf,
             AudioToolIcon::AutoScroll,
             state.auto_scroll,
-            palette,
+            &tcols,
             "Auto-scroll audio to active line",
         ) {
             state.auto_scroll = !state.auto_scroll;
         }
         if audio_tool_button(
             ui,
+            &mut state.shapes_buf,
             AudioToolIcon::Spectrum,
             state.spectrum_mode,
-            palette,
+            &tcols,
             "Toggle Spectrum / Waveform display",
         ) {
             state.spectrum_mode = !state.spectrum_mode;
@@ -3280,18 +3427,19 @@ pub fn show_audio_panel_with_snap(
                     "Spectrum frequency mapping (Linear / Log / Mel)",
                 )
             });
-            let fp = ui.painter();
             let fhovered = fresp.hovered();
             if fhovered {
-                fp.rect_filled(frect, 2.0, rgba(palette.hover));
-                fp.rect_stroke(
+                state
+                    .shapes_buf
+                    .push(Shape::rect_filled(frect, 2.0, tcols.hover));
+                state.shapes_buf.push(Shape::rect_stroke(
                     frect,
                     2.0,
-                    Stroke::new(1.0, rgba(palette.border)),
+                    Stroke::new(1.0, tcols.border),
                     egui::StrokeKind::Inside,
-                );
+                ));
             }
-            let fg = rgba(palette.text_primary);
+            let fg = tcols.fg;
             if state.freq_scale_galley_key != (fg, generation) {
                 state.freq_scale_galleys = std::array::from_fn(|_| None);
                 state.freq_scale_galley_key = (fg, generation);
@@ -3315,7 +3463,7 @@ pub fn show_audio_panel_with_snap(
                 built
             };
             let gpos = frect.center() - galley.size() * 0.5;
-            fp.galley(gpos, galley, fg);
+            state.shapes_buf.push(Shape::galley(gpos, galley, fg));
             if fresp.clicked() {
                 state.spectrum_freq_scale = state.spectrum_freq_scale.next();
             }
@@ -3325,9 +3473,10 @@ pub fn show_audio_panel_with_snap(
         }
         if audio_tool_button(
             ui,
+            &mut state.shapes_buf,
             AudioToolIcon::Karaoke,
             state.karaoke_mode,
-            palette,
+            &tcols,
             "Toggle Karaoke timing mode",
         ) {
             state.karaoke_mode = !state.karaoke_mode;
@@ -3335,13 +3484,15 @@ pub fn show_audio_panel_with_snap(
         let _ = karaoke;
         if audio_tool_button(
             ui,
+            &mut state.shapes_buf,
             AudioToolIcon::OptionsWrench,
             false,
-            palette,
+            &tcols,
             "Audio timing options",
         ) {
             action = Some(AudioPanelAction::OpenTimingOptions);
         }
+        ui.painter().extend(state.shapes_buf.drain(..));
     });
 
     action

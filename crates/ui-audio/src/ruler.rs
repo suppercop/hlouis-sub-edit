@@ -8,8 +8,8 @@
 use super::{AudioPanelState, align_up_ms, shade_color};
 use audio_view::compute_ruler_ticks;
 use egui::{
-    Color32, ColorImage, FontId, Pos2, Rect, TextureFilter, TextureOptions, TextureWrapMode, Ui,
-    Vec2,
+    Color32, ColorImage, FontId, Pos2, Rect, Shape, TextureFilter, TextureOptions, TextureWrapMode,
+    Ui, Vec2,
 };
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -291,12 +291,12 @@ pub(super) fn paint_time_ruler(
         }
         state.ruler_key = Some(rkey);
     }
-    for (rel_x, g) in &state.ruler_ticks {
-        let tx = snap_px(ruler_rect.left() + *rel_x, safe_ppp);
-        rp.galley(
-            Pos2::new(tx + 2.0, ruler_rect.top() + 1.0),
-            Arc::clone(g),
-            tick_col,
-        );
+    if !state.ruler_ticks.is_empty() {
+        let left = ruler_rect.left();
+        let top = ruler_rect.top() + 1.0;
+        rp.extend(state.ruler_ticks.iter().map(|(rel_x, g)| {
+            let tx = snap_px(left + *rel_x, safe_ppp);
+            Shape::galley(Pos2::new(tx + 2.0, top), Arc::clone(g), tick_col)
+        }));
     }
 }

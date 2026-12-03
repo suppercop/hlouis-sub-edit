@@ -1413,3 +1413,309 @@ fn align_up_ms_and_is_on_keyframe_handle_extreme_i64_without_overflow() {
     assert!(!is_on_keyframe(&[i64::MIN], i64::MAX));
     assert!(!is_on_keyframe(&[i64::MAX], i64::MIN));
 }
+
+/// Reference (uncached) waveform rasterizer matching the original per-pixel formula, used to
+/// verify that the cached-LUT fast path in `rasterize_columns_range` is 100% bit-exact.
+fn reference_rasterize_waveform(
+    columns: &[PeakBucket],
+    width_px: usize,
+    height_px: usize,
+    col_range: std::ops::Range<usize>,
+    v_zoom: f32,
+    palette: &theme::Palette,
+    out: &mut Vec<Color32>,
+) {
+    let total = width_px.saturating_mul(height_px);
+    let bg_base = ui_theme::rgba(palette.audio_bg);
+    if out.len() != total {
+        out.resize(total, bg_base);
+    }
+    if width_px == 0 || height_px == 0 {
+        return;
+    }
+    let c0 = col_range.start.min(width_px);
+    let c1 = col_range.end.min(width_px);
+    if c0 >= c1 {
+        return;
+    }
+    let mid_y_idx = height_px / 2;
+    let mid_y = (height_px as f32) * 0.5;
+    let wave_peak = ui_theme::rgba(palette.audio_waveform);
+    let wave_rms = brighten_color(wave_peak, 34);
+    let zero_line_col = blend_color(bg_base, ui_theme::rgba(palette.border), 0.42);
+    let max_y_f = (height_px - 1) as f32;
+    let inv_mid = 1.0 / mid_y.max(1.0);
+
+    for x in c0..c1 {
+        let col = columns.get(x).copied().unwrap_or(PeakBucket {
+            min: 0,
+            max: 0,
+            rms: 0,
+        });
+        for y in 0..height_px {
+            let dist = ((y as f32) - mid_y).abs() * inv_mid;
+            #[allow(clippy::cast_possible_truncation)]
+            let delta = (6.0 - dist * 12.0) as i16;
+            out[y * width_px + x] = if y == mid_y_idx {
+                zero_line_col
+            } else {
+                shade_color(bg_base, delta)
+            };
+        }
+        let max_f = (f32::from(col.max) / 32_768.0 * v_zoom).clamp(-1.0, 1.0);
+        let min_f = (f32::from(col.min) / 32_768.0 * v_zoom).clamp(-1.0, 1.0);
+        let y_hi = (mid_y - max_f * (mid_y - 1.0)).clamp(0.0, max_y_f);
+        let y_lo = (mid_y - min_f * (mid_y - 1.0)).clamp(0.0, max_y_f);
+        let y_top_f = y_hi.min(y_lo);
+        let y_bot_f = y_hi.max(y_lo);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let top_i = (y_top_f.floor() as usize).min(height_px - 1);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let bot_i = (y_bot_f.floor() as usize).min(height_px - 1);
+        if top_i == bot_i {
+            let cov = (y_bot_f - y_top_f).clamp(0.35, 1.0);
+            let bg_px = out[top_i * width_px + x];
+            out[top_i * width_px + x] = blend_color(bg_px, wave_peak, cov);
+        } else {
+            let top_cov = (1.0 - (y_top_f - top_i as f32)).clamp(0.0, 1.0);
+            let bot_cov = (y_bot_f - bot_i as f32).clamp(0.0, 1.0);
+            let bg_top = out[top_i * width_px + x];
+            out[top_i * width_px + x] = blend_color(bg_top, wave_peak, top_cov);
+            for y in (top_i + 1)..bot_i {
+                let dist = ((y as f32) - mid_y).abs() * inv_mid;
+                out[y * width_px + x] = blend_color(wave_peak, wave_rms, dist * 0.35);
+            }
+            let bg_bot = out[bot_i * width_px + x];
+            out[bot_i * width_px + x] = blend_color(bg_bot, wave_peak, bot_cov);
+        }
+        let rms_f = (f32::from(col.rms) / 32_768.0 * v_zoom).clamp(0.0, 1.0);
+        if rms_f > 0.002 {
+            let r_top_f = (mid_y - rms_f * (mid_y - 1.0)).clamp(0.0, max_y_f);
+            let r_bot_f = (mid_y + rms_f * (mid_y - 1.0)).clamp(0.0, max_y_f);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let r_top = (r_top_f.floor() as usize).min(height_px - 1);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let r_bot = (r_bot_f.floor() as usize).min(height_px - 1);
+            if r_top < r_bot {
+                let tc = (1.0 - (r_top_f - r_top as f32)).clamp(0.0, 1.0);
+                let bc = (r_bot_f - r_bot as f32).clamp(0.0, 1.0);
+                let p_top = out[r_top * width_px + x];
+                out[r_top * width_px + x] = blend_color(p_top, wave_rms, tc * 0.85);
+                for y in (r_top + 1)..r_bot {
+                    out[y * width_px + x] = wave_rms;
+                }
+                let p_bot = out[r_bot * width_px + x];
+                out[r_bot * width_px + x] = blend_color(p_bot, wave_rms, bc * 0.85);
+            }
+        }
+    }
+}
+
+#[test]
+fn waveform_rasterize_cached_luts_match_reference_exact_across_themes_heights_and_edges() {
+    let mut state = AudioPanelState::new(60_000);
+    state.spectrum_mode = false;
+    let edge_cols = vec![
+        PeakBucket {
+            min: 0,
+            max: 0,
+            rms: 0,
+        },
+        PeakBucket {
+            min: i16::MIN,
+            max: i16::MAX,
+            rms: 32_768,
+        },
+        PeakBucket {
+            min: 10_000,
+            max: -10_000,
+            rms: 1,
+        },
+        PeakBucket {
+            min: -120,
+            max: 120,
+            rms: 80,
+        },
+        PeakBucket {
+            min: -18_000,
+            max: 24_000,
+            rms: 12_000,
+        },
+        PeakBucket {
+            min: 5_000,
+            max: 22_000,
+            rms: 7_500,
+        },
+        PeakBucket {
+            min: -25_000,
+            max: -2_000,
+            rms: 9_000,
+        },
+        PeakBucket {
+            min: -500,
+            max: 500,
+            rms: 66,
+        },
+    ];
+    state.columns_buf = edge_cols.clone();
+
+    let themes = [
+        ThemeSpec::Dark,
+        ThemeSpec::Light,
+        ThemeSpec::EyeComfort {
+            base: theme::BaseTheme::Dark,
+            strength: 65,
+        },
+    ];
+    for theme in themes {
+        let pal = theme::palette(theme);
+        for height_px in [1usize, 2, 17, 120, 199] {
+            for v_zoom in [0.25f32, 1.4, 4.0] {
+                state.v_zoom = v_zoom;
+                let width_px = edge_cols.len();
+                let mut expected = Vec::new();
+                reference_rasterize_waveform(
+                    &edge_cols,
+                    width_px,
+                    height_px,
+                    0..width_px,
+                    v_zoom,
+                    &pal,
+                    &mut expected,
+                );
+                state.rasterize_columns_range(width_px, height_px, 0..width_px, &pal);
+                assert_eq!(
+                    state.pixel_buf, expected,
+                    "mismatch for theme={theme:?} h={height_px} v_zoom={v_zoom}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::cast_possible_wrap)]
+fn query_columns_cached_slice_copy_matches_per_column_lookup_across_tile_edges() {
+    struct DeterministicProvider {
+        truncate_at: Option<usize>,
+    }
+    impl AudioColumnProvider for DeterministicProvider {
+        fn duration_ms(&self) -> i64 {
+            1_000_000
+        }
+        fn query_columns_into(
+            &self,
+            start_ms: i64,
+            end_ms: i64,
+            width_px: usize,
+            out: &mut Vec<PeakBucket>,
+        ) {
+            out.clear();
+            let count = self.truncate_at.map_or(width_px, |t| width_px.min(t));
+            let span = (end_ms - start_ms).max(1);
+            let denom = i64::try_from(width_px.max(1)).unwrap_or(1);
+            for i in 0..count {
+                let t = start_ms + (span * i64::try_from(i).unwrap_or(0)) / denom;
+                #[allow(clippy::cast_possible_truncation)]
+                let v = ((t % 15_000) as i16).saturating_mul(2);
+                out.push(PeakBucket {
+                    min: v.saturating_neg(),
+                    max: v,
+                    rms: v.unsigned_abs() / 2,
+                });
+            }
+        }
+    }
+
+    let mut state = AudioPanelState::new(1_000_000);
+    state.viewport.ms_per_px = 5.0;
+    let prov = DeterministicProvider { truncate_at: None };
+
+    // Span across tile 0 -> tile 1 -> tile 2 (PEAK_TILE_COLS = 128 -> 640 ms per tile at 5 ms/px).
+    for (start_ms, width_px) in [(0, 1), (600, 20), (0, 300), (635, 130), (1_280, 128)] {
+        let end_ms = start_ms + i64::try_from(width_px).unwrap_or(0) * 5;
+        state.query_columns_cached(&prov, start_ms, end_ms, width_px, false);
+        assert_eq!(state.columns_buf.len(), width_px);
+
+        // Verify each column matches its exact tile slot.
+        let mut tile_buf = Vec::new();
+        let first_col = start_ms / 5;
+        for (x, &got) in state.columns_buf.iter().enumerate() {
+            let gcol = first_col + i64::try_from(x).unwrap_or(0);
+            let tidx = gcol.div_euclid(PEAK_TILE_COLS_I64);
+            #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+            let off = gcol.rem_euclid(PEAK_TILE_COLS_I64) as usize;
+            let t_start = tidx * PEAK_TILE_COLS_I64 * 5;
+            let t_end = (tidx + 1) * PEAK_TILE_COLS_I64 * 5;
+            prov.query_columns_into(t_start, t_end, PEAK_TILE_COLS, &mut tile_buf);
+            assert_eq!(
+                got, tile_buf[off],
+                "bucket mismatch at start_ms={start_ms} width={width_px} x={x}"
+            );
+        }
+    }
+
+    // Short provider response must zero-pad missing trailing columns cleanly.
+    let mut state_short = AudioPanelState::new(1_000_000);
+    state_short.viewport.ms_per_px = 5.0;
+    let short_prov = DeterministicProvider {
+        truncate_at: Some(10),
+    };
+    state_short.query_columns_cached(&short_prov, 0, 100, 20, true);
+    assert_eq!(state_short.partial_columns_buf.len(), 20);
+    for b in &state_short.partial_columns_buf[10..] {
+        assert_eq!(
+            *b,
+            PeakBucket {
+                min: 0,
+                max: 0,
+                rms: 0
+            }
+        );
+    }
+}
+
+#[test]
+#[allow(clippy::cast_possible_truncation)]
+fn expand_coarse_spectrum_rgba_matches_naive_stride4_exact() {
+    for &(tex_w, tex_h) in &[
+        (0usize, 4usize),
+        (4, 0),
+        (1, 3),
+        (3, 2),
+        (4, 2),
+        (601, 5),
+        (602, 5),
+        (603, 5),
+        (2000, 4),
+    ] {
+        let render_w = tex_w.div_ceil(4);
+        let src: Vec<Rgba8> = (0..render_w * tex_h)
+            .map(|i| Rgba8 {
+                r: (i.wrapping_mul(37) & 0xff) as u8,
+                g: (i.wrapping_mul(73) & 0xff) as u8,
+                b: (i.wrapping_mul(113) & 0xff) as u8,
+                a: 255,
+            })
+            .collect();
+        let mut expected = Vec::with_capacity(tex_w * tex_h);
+        for y in 0..tex_h {
+            let src_row = y * render_w;
+            for cx in 0..render_w {
+                let c = src[src_row + cx];
+                let col32 = Color32::from_rgb(c.r, c.g, c.b);
+                let x0 = cx * 4;
+                let span_cols = 4usize.min(tex_w - x0);
+                for _ in 0..span_cols {
+                    expected.push(col32);
+                }
+            }
+        }
+        let mut actual = vec![Color32::RED; 7];
+        expand_coarse_spectrum_rgba(&src, render_w, tex_w, tex_h, &mut actual);
+        assert_eq!(
+            actual, expected,
+            "mismatch for tex_w={tex_w}, tex_h={tex_h}"
+        );
+    }
+}

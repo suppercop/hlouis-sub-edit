@@ -216,9 +216,26 @@ impl IndexStore {
         Ok(IndexCache::File(self.dir.join(Self::key_for(video)?)))
     }
 
-    /// Index files belonging to `video` (one per indexed track).
-    pub fn entries_for(&self, video: &Path) -> io::Result<Vec<PathBuf>> {
+    /// Fast cache path + existing `.bsindex` entries for a single `key_for` computation,
+    /// avoiding redundant content hashing and directory sweeps on the cached-open hot path.
+    pub(crate) fn cache_and_entries_for_open(
+        &self,
+        video: &Path,
+    ) -> io::Result<(IndexCache, Vec<PathBuf>)> {
         let key = Self::key_for(video)?;
+        let entries = self.entries_for_key(&key)?;
+        Ok((IndexCache::File(self.dir.join(key)), entries))
+    }
+
+    /// Ensures the cache directory exists and sweeps stale `.tmp` staging directories.
+    pub(crate) fn ensure_dir_and_sweep(&self) -> io::Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        let _ = self.sweep_stale_tmp_dirs(DEFAULT_TMP_STALE_AGE);
+        Ok(())
+    }
+
+    /// Index files matching a precomputed content key.
+    pub(crate) fn entries_for_key(&self, key: &str) -> io::Result<Vec<PathBuf>> {
         let rd = match fs::read_dir(&self.dir) {
             Ok(rd) => rd,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -228,12 +245,27 @@ impl IndexStore {
         for e in rd.flatten() {
             if e.file_name()
                 .to_str()
-                .is_some_and(|n| matches_key_entry(n, &key))
+                .is_some_and(|n| matches_key_entry(n, key))
             {
                 out.push(e.path());
             }
         }
         Ok(out)
+    }
+
+    /// Marks already-resolved cache entry paths as recently used without re-hashing or rescanning.
+    pub(crate) fn touch_paths(paths: &[PathBuf]) -> io::Result<()> {
+        let now = SystemTime::now();
+        for p in paths {
+            File::options().write(true).open(p)?.set_modified(now)?;
+        }
+        Ok(())
+    }
+
+    /// Index files belonging to `video` (one per indexed track).
+    pub fn entries_for(&self, video: &Path) -> io::Result<Vec<PathBuf>> {
+        let key = Self::key_for(video)?;
+        self.entries_for_key(&key)
     }
 
     /// Whether some track of `video` has a cached index.
@@ -254,11 +286,8 @@ impl IndexStore {
 
     /// Marks `video`'s entries as recently used.
     pub fn touch(&self, video: &Path) -> io::Result<()> {
-        let now = SystemTime::now();
-        for p in self.entries_for(video)? {
-            File::options().write(true).open(&p)?.set_modified(now)?;
-        }
-        Ok(())
+        let entries = self.entries_for(video)?;
+        Self::touch_paths(&entries)
     }
 
     /// Deletes all cached `.bsindex` files belonging to `video` (e.g., before rebuilding after

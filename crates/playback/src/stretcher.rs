@@ -313,69 +313,14 @@ impl WsolaTimeStretcher {
 
         true
     }
-}
 
-impl AudioTimeStretcher for WsolaTimeStretcher {
-    fn set_speed(&mut self, speed: f64) {
-        self.speed = snap_playback_speed(speed);
-    }
-
-    #[inline]
-    fn speed(&self) -> f64 {
-        self.speed
-    }
-
-    #[inline]
-    fn sample_rate(&self) -> u32 {
-        self.sample_rate
-    }
-
-    #[inline]
-    fn channels(&self) -> usize {
-        self.channels
-    }
-
-    #[inline]
-    fn latency_frames(&self) -> usize {
-        if self.speed.to_bits() == DEFAULT_PLAYBACK_SPEED.to_bits()
-            && self.out_available() == 0
-            && !self.has_prev
-        {
-            0
-        } else {
-            self.syn_hop
-        }
-    }
-
-    fn reset(&mut self) {
-        self.in_frames = 0;
-        self.out_read = 0;
-        self.out_write = 0;
-        self.has_prev = false;
-        self.ana_pos = 0.0;
-        self.prev_tail.fill(0.0);
-    }
-
-    fn process(&mut self, input: &[f32], output: &mut [f32]) -> StretchOutcome {
+    #[inline(never)]
+    fn process_stretched(&mut self, input: &[f32], output: &mut [f32]) -> StretchOutcome {
         let ch = self.channels;
         let total_in_frames = input.len() / ch;
         let total_out_frames = output.len() / ch;
         if total_out_frames == 0 {
             return StretchOutcome::default();
-        }
-
-        // Exact bit-identical 1.0x pass-through when no WSOLA history is buffered.
-        if self.speed.to_bits() == DEFAULT_PLAYBACK_SPEED.to_bits()
-            && self.out_available() == 0
-            && self.in_frames == 0
-            && !self.has_prev
-        {
-            let n = total_in_frames.min(total_out_frames);
-            output[..n * ch].copy_from_slice(&input[..n * ch]);
-            return StretchOutcome {
-                input_frames_consumed: n,
-                output_frames_written: n,
-            };
         }
 
         let mut in_consumed = 0usize;
@@ -429,9 +374,107 @@ impl AudioTimeStretcher for WsolaTimeStretcher {
     }
 }
 
+impl AudioTimeStretcher for WsolaTimeStretcher {
+    fn set_speed(&mut self, speed: f64) {
+        self.speed = snap_playback_speed(speed);
+    }
+
+    #[inline]
+    fn speed(&self) -> f64 {
+        self.speed
+    }
+
+    #[inline]
+    fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    #[inline]
+    fn channels(&self) -> usize {
+        self.channels
+    }
+
+    #[inline]
+    fn latency_frames(&self) -> usize {
+        if self.speed.to_bits() == DEFAULT_PLAYBACK_SPEED.to_bits()
+            && self.out_available() == 0
+            && !self.has_prev
+        {
+            0
+        } else {
+            self.syn_hop
+        }
+    }
+
+    fn reset(&mut self) {
+        self.in_frames = 0;
+        self.out_read = 0;
+        self.out_write = 0;
+        self.has_prev = false;
+        self.ana_pos = 0.0;
+        self.prev_tail.fill(0.0);
+    }
+
+    #[inline]
+    fn process(&mut self, input: &[f32], output: &mut [f32]) -> StretchOutcome {
+        // Exact bit-identical 1.0x pass-through when no WSOLA history is buffered.
+        if self.speed.to_bits() == DEFAULT_PLAYBACK_SPEED.to_bits()
+            && self.out_read == self.out_write
+            && self.in_frames == 0
+            && !self.has_prev
+        {
+            let ch = self.channels;
+            let min_samples = input.len().min(output.len());
+            let (n, copy_len) = match ch {
+                2 => {
+                    let frames = min_samples >> 1;
+                    (frames, frames << 1)
+                }
+                1 => (min_samples, min_samples),
+                _ => {
+                    let frames = min_samples / ch;
+                    (frames, frames * ch)
+                }
+            };
+            if copy_len > 0 {
+                output[..copy_len].copy_from_slice(&input[..copy_len]);
+            }
+            return StretchOutcome {
+                input_frames_consumed: n,
+                output_frames_written: n,
+            };
+        }
+
+        self.process_stretched(input, output)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bypass_1_0x_fast_path_matches_all_channel_counts_and_unaligned_slices() {
+        for ch in [1usize, 2, 6, 8] {
+            let mut s = WsolaTimeStretcher::new(48_000, ch);
+            // Unaligned tail sample: must copy only whole frames and leave tail untouched.
+            let input: Vec<f32> = (0..(ch * 5 + ch.saturating_sub(1)))
+                .map(|i| i as f32 * 0.125)
+                .collect();
+            let mut output = vec![-9.0f32; ch * 4 + ch.saturating_sub(1)];
+            let res = s.process(&input, &mut output);
+            assert_eq!(res.input_frames_consumed, 4);
+            assert_eq!(res.output_frames_written, 4);
+            assert_eq!(&output[..ch * 4], &input[..ch * 4]);
+            for &tail in &output[ch * 4..] {
+                assert_eq!(tail.to_bits(), (-9.0f32).to_bits());
+            }
+
+            // Empty output slice returns 0 frames cleanly.
+            let empty_res = s.process(&input, &mut []);
+            assert_eq!(empty_res, StretchOutcome::default());
+        }
+    }
 
     #[test]
     fn extreme_sample_rate_and_nan_inf_inputs_are_safe() {
