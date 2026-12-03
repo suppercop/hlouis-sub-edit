@@ -161,6 +161,12 @@ foreach ($benchDir in $benchDirs) {
             if ((-not $Strict) -and $compareMode -and ($null -ne $baseMedianNs) -and ($null -ne $ciMedianVal) -and ([double]$ciMedianVal -gt 0.0)) {
                 $runnerFactor = [Math]::Max(1.0, $baseMedianNs / [double]$ciMedianVal)
             }
+            # Owner rule (#59): when main itself is over the ceiling on THIS runner, a PR breach is only a
+            # warning; the PR still fails if it is more than +$MaxRegressionPct% slower than main (same gate).
+            # Needed because some calibrated ceilings sit below their calibrated median.
+            if ((-not $Strict) -and $compareMode -and ($null -ne $baseMedianNs) -and ($baseMedianNs -gt $ciMaxNs)) {
+                $runnerFactor = [Math]::Max($runnerFactor, $baseMedianNs * (1.0 + $MaxRegressionPct / 100.0) / $ciMaxNs)
+            }
             $scaledMaxNs = $ciMaxNs * $runnerFactor
             if ($curMedianNs -gt $ciMaxNs -and $curMedianNs -le $scaledMaxNs) {
                 $statuses += "OVER_CEILING_SLOW_RUNNER"
