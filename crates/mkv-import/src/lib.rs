@@ -14,6 +14,7 @@
 
 use ass_core::{AssEvent, AssTime, ScriptFile, Section};
 use mkv_subs::{ExtractedTrack, MkvError, SubtitleCodec, TrackInfo, TrackType};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read, Seek};
 use thiserror::Error;
@@ -57,9 +58,9 @@ pub enum ImportOutput {
 pub struct TrackPickerRow {
     pub display_index: usize,
     pub track_number: u64,
-    pub codec_id: String,
+    pub codec_id: Cow<'static, str>,
     pub codec: SubtitleCodec,
-    pub language: String,
+    pub language: Cow<'static, str>,
     pub name: String,
     pub is_default: bool,
     pub is_forced: bool,
@@ -84,6 +85,47 @@ fn build_unselectable_codec(other: &SubtitleCodec) -> (SubtitleCodec, bool, Opti
 }
 
 #[inline]
+fn intern_codec_id(s: &str) -> Cow<'static, str> {
+    match s {
+        "S_TEXT/UTF8" => Cow::Borrowed("S_TEXT/UTF8"),
+        "S_TEXT/ASS" => Cow::Borrowed("S_TEXT/ASS"),
+        "S_TEXT/SSA" => Cow::Borrowed("S_TEXT/SSA"),
+        "S_TEXT/WEBVTT" => Cow::Borrowed("S_TEXT/WEBVTT"),
+        "S_HDMV/PGS" => Cow::Borrowed("S_HDMV/PGS"),
+        "S_VOBSUB" => Cow::Borrowed("S_VOBSUB"),
+        "S_DVBSUB" => Cow::Borrowed("S_DVBSUB"),
+        "S_TEXT/USF" => Cow::Borrowed("S_TEXT/USF"),
+        other => Cow::Owned(other.to_owned()),
+    }
+}
+
+#[inline]
+fn intern_language(s: &str) -> Cow<'static, str> {
+    match s {
+        "eng" => Cow::Borrowed("eng"),
+        "vie" => Cow::Borrowed("vie"),
+        "jpn" => Cow::Borrowed("jpn"),
+        "und" => Cow::Borrowed("und"),
+        "chi" => Cow::Borrowed("chi"),
+        "zho" => Cow::Borrowed("zho"),
+        "kor" => Cow::Borrowed("kor"),
+        "fra" => Cow::Borrowed("fra"),
+        "fre" => Cow::Borrowed("fre"),
+        "deu" => Cow::Borrowed("deu"),
+        "ger" => Cow::Borrowed("ger"),
+        "spa" => Cow::Borrowed("spa"),
+        "rus" => Cow::Borrowed("rus"),
+        "ita" => Cow::Borrowed("ita"),
+        "por" => Cow::Borrowed("por"),
+        "ara" => Cow::Borrowed("ara"),
+        "tha" => Cow::Borrowed("tha"),
+        "ind" => Cow::Borrowed("ind"),
+        "msa" => Cow::Borrowed("msa"),
+        other => Cow::Owned(other.to_owned()),
+    }
+}
+
+#[inline]
 fn build_picker_row(row_idx: usize, t: &TrackInfo, selected: bool) -> TrackPickerRow {
     let (codec, selectable, unselectable_reason) = match &t.subtitle_codec {
         SubtitleCodec::Ass => (SubtitleCodec::Ass, true, None),
@@ -92,17 +134,15 @@ fn build_picker_row(row_idx: usize, t: &TrackInfo, selected: bool) -> TrackPicke
         SubtitleCodec::WebVtt => (SubtitleCodec::WebVtt, true, None),
         other => build_unselectable_codec(other),
     };
-    let language = t
-        .language_bcp47
-        .as_deref()
-        .or(t.language.as_deref())
-        .unwrap_or("eng")
-        .to_owned();
+    let language = match t.language_bcp47.as_deref().or(t.language.as_deref()) {
+        Some(s) => intern_language(s),
+        None => Cow::Borrowed("eng"),
+    };
     let name = t.name.as_deref().map_or_else(String::new, str::to_owned);
     TrackPickerRow {
         display_index: row_idx + 1,
         track_number: t.number,
-        codec_id: t.codec_id.clone(),
+        codec_id: intern_codec_id(&t.codec_id),
         codec,
         language,
         name,
@@ -124,7 +164,10 @@ impl TrackPickerModel {
     /// the first selectable track if none is marked default).
     #[must_use]
     pub fn from_tracks(tracks: &[TrackInfo]) -> Self {
-        let mut subtitle_count = 0usize;
+        if tracks.is_empty() {
+            return Self::default();
+        }
+        let mut rows = Vec::with_capacity(tracks.len());
         let mut first_default = usize::MAX;
         let mut first_selectable = usize::MAX;
 
@@ -132,25 +175,17 @@ impl TrackPickerModel {
             if t.track_type != TrackType::Subtitle {
                 continue;
             }
-            if matches!(
-                t.subtitle_codec,
-                SubtitleCodec::Ass
-                    | SubtitleCodec::Ssa
-                    | SubtitleCodec::Srt
-                    | SubtitleCodec::WebVtt
-            ) {
+            let row_idx = rows.len();
+            let row = build_picker_row(row_idx, t, false);
+            if row.selectable {
                 if first_selectable == usize::MAX {
-                    first_selectable = subtitle_count;
+                    first_selectable = row_idx;
                 }
                 if t.is_default && first_default == usize::MAX {
-                    first_default = subtitle_count;
+                    first_default = row_idx;
                 }
             }
-            subtitle_count += 1;
-        }
-
-        if subtitle_count == 0 {
-            return Self::default();
+            rows.push(row);
         }
 
         let selected_idx = if first_default == usize::MAX {
@@ -158,25 +193,9 @@ impl TrackPickerModel {
         } else {
             first_default
         };
-
-        let rows = if subtitle_count == tracks.len() {
-            tracks
-                .iter()
-                .enumerate()
-                .map(|(row_idx, t)| build_picker_row(row_idx, t, row_idx == selected_idx))
-                .collect()
-        } else {
-            let mut out = Vec::with_capacity(subtitle_count);
-            let mut row_idx = 0usize;
-            for t in tracks {
-                if t.track_type != TrackType::Subtitle {
-                    continue;
-                }
-                out.push(build_picker_row(row_idx, t, row_idx == selected_idx));
-                row_idx += 1;
-            }
-            out
-        };
+        if let Some(row) = rows.get_mut(selected_idx) {
+            row.selected = true;
+        }
 
         Self {
             rows,
@@ -212,15 +231,15 @@ impl TrackPickerModel {
                 }
             }
 
-            let language = t
-                .language_bcp47
-                .or(t.language)
-                .unwrap_or_else(|| "eng".to_owned());
+            let language = match t.language_bcp47.or(t.language) {
+                Some(s) => Cow::Owned(s),
+                None => Cow::Borrowed("eng"),
+            };
 
             rows.push(TrackPickerRow {
                 display_index: row_idx + 1,
                 track_number: t.number,
-                codec_id: t.codec_id,
+                codec_id: Cow::Owned(t.codec_id),
                 codec: t.subtitle_codec,
                 language,
                 name: t.name.unwrap_or_default(),
@@ -359,11 +378,11 @@ impl TrackPickerModel {
             return Err(match &self.rows[pos].codec {
                 SubtitleCodec::UnsupportedImage(_) => ImportError::UnsupportedImageTrack {
                     track: track_number,
-                    codec: self.rows[pos].codec_id.clone(),
+                    codec: self.rows[pos].codec_id.clone().into_owned(),
                 },
                 _ => ImportError::UnsupportedTrack {
                     track: track_number,
-                    codec: self.rows[pos].codec_id.clone(),
+                    codec: self.rows[pos].codec_id.clone().into_owned(),
                 },
             });
         }

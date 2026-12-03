@@ -34,9 +34,9 @@ fn empty_filter_zero_alloc() {
     let row = TrackPickerRow {
         display_index: 0,
         track_number: 1,
-        codec_id: "S_TEXT/UTF8".to_owned(),
+        codec_id: std::borrow::Cow::Borrowed("S_TEXT/UTF8"),
         codec: SubtitleCodec::Srt,
-        language: "vie".to_owned(),
+        language: std::borrow::Cow::Borrowed("vie"),
         name: "Vietnamese".to_owned(),
         is_default: true,
         is_forced: false,

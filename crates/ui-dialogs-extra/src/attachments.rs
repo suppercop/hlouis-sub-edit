@@ -2,12 +2,14 @@
 //! lossless ASS uuencode/uudecode, list, attach, extract, and delete.
 
 use ass_core::{EditCommand, RawSection, ScriptFile, Section};
-use egui::{RichText, ScrollArea, Ui};
-use i18n_catalog::Catalog;
+use egui::{Color32, Galley, ScrollArea, Sense, TextStyle, Ui, Vec2};
+use i18n_catalog::{Catalog, Locale};
 use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
+use ui_theme::GalleyEpoch;
 
 /// Supported font attachment file extensions (matching Aegisub 3.5.1).
 pub const FONT_EXTENSIONS: &[&str] = &["ttf", "otf", "ttc"];
@@ -433,11 +435,42 @@ struct AttachmentsFingerprint {
     hash_b: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StaticAttKey {
+    epoch: u64,
+    locale: Locale,
+    body_size_bits: u32,
+    btn_size_bits: u32,
+    strong_color: Color32,
+    weak_color: Color32,
+}
+
+struct StaticAttGalleys {
+    col_name: Arc<Galley>,
+    col_size: Arc<Galley>,
+    col_group: Arc<Galley>,
+    group_font: Arc<Galley>,
+    group_graphic: Arc<Galley>,
+    empty_lbl: Arc<Galley>,
+    btn_attach_font: Arc<Galley>,
+    btn_attach_gfx: Arc<Galley>,
+    btn_extract: Arc<Galley>,
+    btn_delete: Arc<Galley>,
+    btn_help: Arc<Galley>,
+    btn_close: Arc<Galley>,
+}
+
 #[derive(Default)]
 struct AttachmentsUiCache {
+    epoch: GalleyEpoch,
+    static_key: Option<StaticAttKey>,
+    static_galleys: Option<StaticAttGalleys>,
     fp: Option<AttachmentsFingerprint>,
     entries: Vec<AttachmentEntry>,
     sizes: Vec<String>,
+    row_galleys: Vec<(Arc<Galley>, Arc<Galley>)>,
+    row_galleys_epoch: Option<u64>,
+    row_galleys_body_bits: u32,
 }
 
 thread_local! {
@@ -513,22 +546,202 @@ fn write_size(out: &mut String, bytes: usize) {
     }
 }
 
+fn build_static_att_galleys(
+    mut layout: impl FnMut(&str, &egui::FontId, Color32) -> Arc<Galley>,
+    catalog: &Catalog,
+    body_font: &egui::FontId,
+    btn_font: &egui::FontId,
+    strong_color: Color32,
+    weak_color: Color32,
+) -> StaticAttGalleys {
+    StaticAttGalleys {
+        col_name: layout(
+            catalog
+                .get("dlg-attachments-col-name")
+                .unwrap_or("Attachment name"),
+            body_font,
+            strong_color,
+        ),
+        col_size: layout(
+            catalog.get("dlg-attachments-col-size").unwrap_or("Size"),
+            body_font,
+            strong_color,
+        ),
+        col_group: layout(
+            catalog.get("dlg-attachments-col-group").unwrap_or("Group"),
+            body_font,
+            strong_color,
+        ),
+        group_font: layout(
+            catalog
+                .get("dlg-attachments-group-font")
+                .unwrap_or(AttachmentKind::Font.label()),
+            body_font,
+            Color32::PLACEHOLDER,
+        ),
+        group_graphic: layout(
+            catalog
+                .get("dlg-attachments-group-graphic")
+                .unwrap_or(AttachmentKind::Graphic.label()),
+            body_font,
+            Color32::PLACEHOLDER,
+        ),
+        empty_lbl: layout(
+            catalog
+                .get("dlg-attachments-empty")
+                .unwrap_or("No embedded fonts or graphics in this script."),
+            body_font,
+            weak_color,
+        ),
+        btn_attach_font: layout(
+            catalog
+                .get("dlg-attachments-attach-font")
+                .unwrap_or("Attach Font"),
+            btn_font,
+            Color32::PLACEHOLDER,
+        ),
+        btn_attach_gfx: layout(
+            catalog
+                .get("dlg-attachments-attach-graphics")
+                .unwrap_or("Attach Graphics"),
+            btn_font,
+            Color32::PLACEHOLDER,
+        ),
+        btn_extract: layout(
+            catalog.get("dlg-attachments-extract").unwrap_or("Extract"),
+            btn_font,
+            Color32::PLACEHOLDER,
+        ),
+        btn_delete: layout(
+            catalog.get("btn-delete").unwrap_or("Delete"),
+            btn_font,
+            Color32::PLACEHOLDER,
+        ),
+        btn_help: layout(
+            catalog.get("btn-help").unwrap_or("Help"),
+            btn_font,
+            Color32::PLACEHOLDER,
+        ),
+        btn_close: layout(
+            catalog.get("btn-close").unwrap_or("Close"),
+            btn_font,
+            Color32::PLACEHOLDER,
+        ),
+    }
+}
+
 impl AttachmentsUiCache {
-    fn sync(&mut self, script: &ScriptFile) {
+    fn sync(&mut self, ui: &Ui, script: &ScriptFile, catalog: &Catalog) {
+        let epoch_gen = self.epoch.sync(ui.ctx());
+        let style = ui.style();
+        let body_font = TextStyle::Body.resolve(style);
+        let btn_font = TextStyle::Button.resolve(style);
+        let visuals = ui.visuals();
+        let strong_color = visuals.strong_text_color();
+        let weak_color = visuals.weak_text_color();
+
+        let sk = StaticAttKey {
+            epoch: epoch_gen,
+            locale: catalog.locale(),
+            body_size_bits: body_font.size.to_bits(),
+            btn_size_bits: btn_font.size.to_bits(),
+            strong_color,
+            weak_color,
+        };
+        let static_dirty = self.static_key != Some(sk) || self.static_galleys.is_none();
+
         let fp = compute_attachments_fingerprint(script);
-        if self.fp == Some(fp) {
+        let data_dirty = self.fp != Some(fp);
+        if data_dirty {
+            list_attachments_into(script, &mut self.entries);
+            self.sizes.clear();
+            self.sizes.reserve(self.entries.len());
+            for entry in &self.entries {
+                let mut sz = String::with_capacity(16);
+                write_size(&mut sz, entry.decoded_bytes);
+                self.sizes.push(sz);
+            }
+            self.fp = Some(fp);
+        }
+
+        let rows_dirty = data_dirty
+            || self.row_galleys_epoch != Some(epoch_gen)
+            || self.row_galleys_body_bits != sk.body_size_bits
+            || self.row_galleys.len() != self.entries.len();
+
+        if !static_dirty && !rows_dirty {
             return;
         }
-        list_attachments_into(script, &mut self.entries);
-        self.sizes.clear();
-        self.sizes.reserve(self.entries.len());
-        for entry in &self.entries {
-            let mut sz = String::with_capacity(16);
-            write_size(&mut sz, entry.decoded_bytes);
-            self.sizes.push(sz);
-        }
-        self.fp = Some(fp);
+
+        ui.ctx().fonts_mut(|f| {
+            if static_dirty {
+                self.static_galleys = Some(build_static_att_galleys(
+                    |text, font, color| f.layout_no_wrap(text.to_owned(), font.clone(), color),
+                    catalog,
+                    &body_font,
+                    &btn_font,
+                    strong_color,
+                    weak_color,
+                ));
+                self.static_key = Some(sk);
+            }
+
+            if rows_dirty {
+                self.row_galleys.clear();
+                self.row_galleys.reserve(self.entries.len());
+                for (entry, size_str) in self.entries.iter().zip(self.sizes.iter()) {
+                    let name_g = f.layout_no_wrap(
+                        entry.filename.clone(),
+                        body_font.clone(),
+                        Color32::PLACEHOLDER,
+                    );
+                    let size_g =
+                        f.layout_no_wrap(size_str.clone(), body_font.clone(), Color32::PLACEHOLDER);
+                    self.row_galleys.push((name_g, size_g));
+                }
+                self.row_galleys_epoch = Some(epoch_gen);
+                self.row_galleys_body_bits = sk.body_size_bits;
+            }
+        });
     }
+}
+
+/// Paints a lightweight labeled button directly using a cached `Galley` without `add_enabled`
+/// child `Ui` scopes or `WidgetText` re-wrapping.
+fn fast_button(ui: &mut Ui, enabled: bool, galley: &Arc<Galley>) -> bool {
+    let pad = ui.spacing().button_padding;
+    let size = Vec2::new(
+        galley.size().x + pad.x * 2.0,
+        (galley.size().y + pad.y * 2.0).max(ui.spacing().interact_size.y),
+    );
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, galley.text()));
+    if ui.is_rect_visible(rect) {
+        let visuals = if enabled {
+            ui.style().interact(&resp)
+        } else {
+            &ui.visuals().widgets.noninteractive
+        };
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            visuals.corner_radius,
+            visuals.weak_bg_fill,
+            visuals.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
+        let text_pos = egui::pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, Arc::clone(galley), visuals.text_color());
+    }
+    enabled && resp.clicked()
 }
 
 /// Renders the Aegisub 3.5.1 Attachment List dialog into `ui`.
@@ -541,7 +754,7 @@ pub fn show_attachments_manager(
 ) -> AttachmentsAction {
     ATTACHMENTS_UI_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        cache.sync(script);
+        cache.sync(ui, script, catalog);
 
         let mut action = AttachmentsAction::None;
         let entry_count = cache.entries.len();
@@ -555,66 +768,116 @@ pub fn show_attachments_manager(
             };
         }
 
-        let col_name = catalog
-            .get("dlg-attachments-col-name")
-            .unwrap_or("Attachment name");
-        let col_size = catalog.get("dlg-attachments-col-size").unwrap_or("Size");
-        let col_group = catalog.get("dlg-attachments-col-group").unwrap_or("Group");
+        let Some(ref sg) = cache.static_galleys else {
+            return AttachmentsAction::None;
+        };
+
+        let row_h = (ui.text_style_height(&TextStyle::Body) + 6.0).max(20.0);
 
         ScrollArea::vertical()
             .id_salt("hlouis_attachments_list")
             .max_height(220.0)
             .show(ui, |ui| {
-                egui::Grid::new("hlouis_attachments_table")
-                    .num_columns(3)
-                    .striped(true)
-                    .min_col_width(90.0)
-                    .spacing([16.0, 4.0])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(col_name).strong());
-                        ui.label(RichText::new(col_size).strong());
-                        ui.label(RichText::new(col_group).strong());
-                        ui.end_row();
+                let total_w = ui.available_width().max(320.0);
+                let col_name_w = (total_w * 0.56).max(160.0);
+                let col_size_w = (total_w * 0.22).max(70.0);
+                let x_size = col_name_w;
+                let x_group = col_name_w + col_size_w;
 
-                        for (i, (entry, size_str)) in
-                            cache.entries.iter().zip(cache.sizes.iter()).enumerate()
-                        {
-                            let sel = state.selected == Some(i);
-                            if ui.selectable_label(sel, entry.filename.as_str()).clicked() {
-                                state.selected = Some(i);
-                            }
-                            if ui.selectable_label(sel, size_str.as_str()).clicked() {
-                                state.selected = Some(i);
-                            }
-                            let group_lbl = match entry.kind {
-                                AttachmentKind::Font => catalog
-                                    .get("dlg-attachments-group-font")
-                                    .unwrap_or(entry.kind.label()),
-                                AttachmentKind::Graphic => catalog
-                                    .get("dlg-attachments-group-graphic")
-                                    .unwrap_or(entry.kind.label()),
-                            };
-                            if ui.selectable_label(sel, group_lbl).clicked() {
-                                state.selected = Some(i);
-                            }
-                            ui.end_row();
-                        }
-                    });
-                if cache.entries.is_empty() {
-                    ui.weak(
-                        catalog
-                            .get("dlg-attachments-empty")
-                            .unwrap_or("No embedded fonts or graphics in this script."),
+                // Header row (cached strong galleys, zero per-frame shaping)
+                let (hdr_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(total_w, row_h), Sense::hover());
+                if ui.is_rect_visible(hdr_rect) {
+                    let painter = ui.painter();
+                    let visuals = ui.visuals();
+                    let y_off = (row_h - sg.col_name.size().y) * 0.5;
+                    painter.galley(
+                        egui::pos2(hdr_rect.min.x + 4.0, hdr_rect.min.y + y_off),
+                        Arc::clone(&sg.col_name),
+                        visuals.strong_text_color(),
                     );
+                    painter.galley(
+                        egui::pos2(hdr_rect.min.x + x_size + 4.0, hdr_rect.min.y + y_off),
+                        Arc::clone(&sg.col_size),
+                        visuals.strong_text_color(),
+                    );
+                    painter.galley(
+                        egui::pos2(hdr_rect.min.x + x_group + 4.0, hdr_rect.min.y + y_off),
+                        Arc::clone(&sg.col_group),
+                        visuals.strong_text_color(),
+                    );
+                }
+
+                // Data rows (single interactive row widget per entry, cached galleys)
+                let visuals = ui.visuals();
+                let sel_bg = visuals.selection.bg_fill;
+                let sel_text = visuals.selection.stroke.color;
+                let hover_bg = visuals.widgets.hovered.weak_bg_fill;
+                let stripe_bg = visuals.faint_bg_color;
+                let text_fg = visuals.text_color();
+
+                for (i, (entry, (name_g, size_g))) in cache
+                    .entries
+                    .iter()
+                    .zip(cache.row_galleys.iter())
+                    .enumerate()
+                {
+                    let sel = state.selected == Some(i);
+                    let (rect, resp) =
+                        ui.allocate_exact_size(Vec2::new(total_w, row_h), Sense::click());
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::Role::Button,
+                            true,
+                            sel,
+                            entry.filename.as_str(),
+                        )
+                    });
+                    if resp.clicked() {
+                        state.selected = Some(i);
+                    }
+                    if ui.is_rect_visible(rect) {
+                        let painter = ui.painter();
+                        if sel {
+                            painter.rect_filled(rect, 2.0, sel_bg);
+                        } else if resp.hovered() {
+                            painter.rect_filled(rect, 2.0, hover_bg);
+                        } else if i % 2 == 1 {
+                            painter.rect_filled(rect, 0.0, stripe_bg);
+                        }
+                        let fg = if sel { sel_text } else { text_fg };
+                        let y_off = (row_h - name_g.size().y) * 0.5;
+                        painter.galley(
+                            egui::pos2(rect.min.x + 4.0, rect.min.y + y_off),
+                            Arc::clone(name_g),
+                            fg,
+                        );
+                        painter.galley(
+                            egui::pos2(rect.min.x + x_size + 4.0, rect.min.y + y_off),
+                            Arc::clone(size_g),
+                            fg,
+                        );
+                        let group_g = match entry.kind {
+                            AttachmentKind::Font => &sg.group_font,
+                            AttachmentKind::Graphic => &sg.group_graphic,
+                        };
+                        painter.galley(
+                            egui::pos2(rect.min.x + x_group + 4.0, rect.min.y + y_off),
+                            Arc::clone(group_g),
+                            fg,
+                        );
+                    }
+                }
+
+                if cache.entries.is_empty() {
+                    ui.label(Arc::clone(&sg.empty_lbl));
                 }
             });
 
         ui.separator();
+        let mut invalidate_fp = false;
         ui.horizontal_wrapped(|ui| {
-            let attach_font_lbl = catalog
-                .get("dlg-attachments-attach-font")
-                .unwrap_or("Attach Font");
-            if ui.button(attach_font_lbl).clicked()
+            if fast_button(ui, true, &sg.btn_attach_font)
                 && !state.headless_no_rfd
                 && let Some(path) = rfd::FileDialog::new()
                     .set_title("Attach Font")
@@ -624,7 +887,7 @@ pub fn show_attachments_manager(
                 match read_attachment_file(&path) {
                     Ok((filename, bytes)) => {
                         state.status_message = Some(format!("Attached font '{filename}'."));
-                        cache.fp = None;
+                        invalidate_fp = true;
                         action = AttachmentsAction::AttachFile {
                             kind: AttachmentKind::Font,
                             filename,
@@ -635,10 +898,7 @@ pub fn show_attachments_manager(
                 }
             }
 
-            let attach_gfx_lbl = catalog
-                .get("dlg-attachments-attach-graphics")
-                .unwrap_or("Attach Graphics");
-            if ui.button(attach_gfx_lbl).clicked()
+            if fast_button(ui, true, &sg.btn_attach_gfx)
                 && !state.headless_no_rfd
                 && let Some(path) = rfd::FileDialog::new()
                     .set_title("Attach Graphics")
@@ -648,7 +908,7 @@ pub fn show_attachments_manager(
                 match read_attachment_file(&path) {
                     Ok((filename, bytes)) => {
                         state.status_message = Some(format!("Attached graphic '{filename}'."));
-                        cache.fp = None;
+                        invalidate_fp = true;
                         action = AttachmentsAction::AttachFile {
                             kind: AttachmentKind::Graphic,
                             filename,
@@ -660,10 +920,7 @@ pub fn show_attachments_manager(
             }
 
             let has_sel = state.selected.is_some_and(|i| i < entry_count);
-            let extract_lbl = catalog.get("dlg-attachments-extract").unwrap_or("Extract");
-            if ui
-                .add_enabled(has_sel, egui::Button::new(extract_lbl))
-                .clicked()
+            if fast_button(ui, has_sel, &sg.btn_extract)
                 && let Some(i) = state.selected
                 && let Some(entry) = cache.entries.get(i)
                 && !state.headless_no_rfd
@@ -686,39 +943,31 @@ pub fn show_attachments_manager(
                 }
             }
 
-            if ui
-                .add_enabled(
-                    has_sel,
-                    egui::Button::new(catalog.get("btn-delete").unwrap_or("Delete")),
-                )
-                .clicked()
+            if fast_button(ui, has_sel, &sg.btn_delete)
                 && let Some(i) = state.selected
                 && let Some(entry) = cache.entries.get(i)
             {
                 state.status_message = Some(format!("Deleted '{}'.", entry.filename));
                 let del_kind = entry.kind;
                 let del_name = entry.filename.clone();
-                cache.fp = None;
+                invalidate_fp = true;
                 action = AttachmentsAction::Delete {
                     kind: del_kind,
                     filename: del_name,
                 };
             }
 
-            if ui
-                .button(catalog.get("btn-help").unwrap_or("Help"))
-                .clicked()
-            {
+            if fast_button(ui, true, &sg.btn_help) {
                 action = AttachmentsAction::Help;
             }
 
-            if ui
-                .button(catalog.get("btn-close").unwrap_or("Close"))
-                .clicked()
-            {
+            if fast_button(ui, true, &sg.btn_close) {
                 action = AttachmentsAction::Close;
             }
         });
+        if invalidate_fp {
+            cache.fp = None;
+        }
 
         if action == AttachmentsAction::None && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             action = AttachmentsAction::Close;

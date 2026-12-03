@@ -786,9 +786,9 @@ mod tests {
         let row = TrackPickerRow {
             display_index: 1,
             track_number: 1,
-            codec_id: "S_TEXT/ASS".to_owned(),
+            codec_id: std::borrow::Cow::Borrowed("S_TEXT/ASS"),
             codec: mkv_subs::SubtitleCodec::Ass,
-            language: "VIE".to_owned(),
+            language: std::borrow::Cow::Borrowed("VIE"),
             name: "Tiếng Việt Signs".to_owned(),
             is_default: true,
             is_forced: false,

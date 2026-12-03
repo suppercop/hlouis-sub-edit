@@ -19,11 +19,11 @@ rfd = { workspace = true }
 script-props = { path = "../script-props" }
 styles-catalog = { path = "../styles-catalog" }
 frame-tools = { path = "../frame-tools" }
+ui-theme = { path = "../ui-theme" }
 
 [dev-dependencies]
 egui_kittest = "0.37.0"
 theme = { path = "../theme" }
-ui-theme = { path = "../ui-theme" }
 criterion.workspace = true
 
 [[bench]]
