@@ -768,6 +768,67 @@ impl WorkerState {
         None
     }
 
+    fn decode_hardware_for_render(
+        &mut self,
+        frame_index: usize,
+        cache_clean: bool,
+        playback: bool,
+        evt_tx: &mpsc::Sender<PlayerEvent>,
+    ) -> Result<Option<ReadyFrame>, String> {
+        let mut pre_overlay = None;
+        let decoded = if !playback
+            && self.hardware
+            && !self.hardware_failed
+            && self.renderer.is_some()
+            && let Some(video) = self.video.as_ref()
+            && let Some(&pts_ms) = video.info().frame_pts_ms.get(frame_index)
+        {
+            let (w, h) = (video.info().width, video.info().height);
+            let mut renderer = self.renderer.take();
+            let (decode_res, overlay_res) = std::thread::scope(|scope| {
+                let sub_job = scope.spawn(|| {
+                    let t = Instant::now();
+                    let overlay = renderer
+                        .as_mut()
+                        .and_then(|r| r.subtitle_overlay(pts_ms, w, h));
+                    (overlay, t.elapsed().as_secs_f32() * 1000.0)
+                });
+                let decode_res = self.decode_hardware(frame_index, playback, Some(evt_tx));
+                let overlay_res = sub_job.join().ok();
+                (decode_res, overlay_res)
+            });
+            self.renderer = renderer;
+            pre_overlay = overlay_res;
+            decode_res?
+        } else {
+            self.decode_hardware(frame_index, playback, Some(evt_tx))?
+        };
+        let Some(mut frame) = decoded else {
+            return Ok(None);
+        };
+        if cache_clean && let Some(rgba) = self.clean_paused_buffer(&frame.rgba) {
+            self.clean_paused_cache.push_back(CleanPausedFrame {
+                frame_index,
+                source_pts: frame.source_pts,
+                pts_ms: frame.pts_ms,
+                width: frame.width,
+                height: frame.height,
+                rgba,
+                yuv: frame.yuv.clone(),
+            });
+        }
+        if let Some((overlay, render_ms)) = pre_overlay {
+            if let Some(yuv) = &mut frame.yuv {
+                yuv.overlay = overlay;
+            }
+            frame.generation = self.generation;
+            frame.request = self.frame_request;
+            frame.render_ms = render_ms;
+            return Ok(Some(frame));
+        }
+        self.render_hardware(frame).map(Some)
+    }
+
     fn render_frame(
         &mut self,
         frame_index: usize,
@@ -812,19 +873,10 @@ impl WorkerState {
             self.clean_paused_cache.extend(cached);
             return self.render_hardware(frame);
         }
-        if let Some(frame) = self.decode_hardware(frame_index, playback, Some(evt_tx))? {
-            if cache_clean && let Some(rgba) = self.clean_paused_buffer(&frame.rgba) {
-                self.clean_paused_cache.push_back(CleanPausedFrame {
-                    frame_index,
-                    source_pts: frame.source_pts,
-                    pts_ms: frame.pts_ms,
-                    width: frame.width,
-                    height: frame.height,
-                    rgba,
-                    yuv: frame.yuv.clone(),
-                });
-            }
-            return self.render_hardware(frame);
+        if let Some(frame) =
+            self.decode_hardware_for_render(frame_index, cache_clean, playback, evt_tx)?
+        {
+            return Ok(frame);
         }
         self.render_software(frame_index, cache_clean, cached, evt_tx)
     }
@@ -1059,6 +1111,33 @@ fn coalesce_commands(cmds: Vec<PlayerCmd>) -> Vec<PlayerCmd> {
     out
 }
 
+fn prewarm_worker(
+    state: &mut WorkerState,
+    cmd_rx: &mpsc::Receiver<PlayerCmd>,
+    evt_tx: &mpsc::Sender<PlayerEvent>,
+    latest_open_id: &AtomicU64,
+    queued_frames: &AtomicUsize,
+    ctx: &egui::Context,
+    hardware: bool,
+) -> bool {
+    if let Ok(first_cmd) = cmd_rx.try_recv() {
+        return handle_command(first_cmd, state, evt_tx, latest_open_id, queued_frames, ctx);
+    }
+    std::thread::scope(|scope| {
+        let d3d_job = hardware.then(|| scope.spawn(media::BestSourceProvider::prewarm_d3d11));
+        if state.renderer.is_none()
+            && let Ok(mut r) = AssSubRenderer::new(1920, 1080)
+        {
+            let _ = apply_ass_content(&mut r, &mut state.ass_script);
+            state.renderer = Some(r);
+        }
+        if let Some(job) = d3d_job {
+            let _ = job.join();
+        }
+    });
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn worker_loop(
     cmd_rx: &mpsc::Receiver<PlayerCmd>,
@@ -1084,6 +1163,18 @@ fn worker_loop(
         playback_drive,
         activity,
     );
+
+    if !prewarm_worker(
+        &mut state,
+        cmd_rx,
+        evt_tx,
+        latest_open_id,
+        queued_frames,
+        ctx,
+        hardware,
+    ) {
+        return;
+    }
 
     loop {
         drain_recycled_buffers(&mut state, recycle_rx);
@@ -1460,6 +1551,8 @@ fn handle_open_video(
         // Overlap libass + DirectWrite font provider initialization with BOTH opening the video
         // index AND decoding frame 0 (including D3D11VA device creation on the first frame) so
         // first-frame latency on indexed episodes does not pay them sequentially.
+        let _d3d_job = (state.hardware && !state.hardware_failed)
+            .then(|| scope.spawn(media::BestSourceProvider::prewarm_d3d11));
         let renderer_job = state.renderer.is_none().then(|| {
             let mut ass_script =
                 std::mem::replace(&mut state.ass_script, AssContent::Memory(String::new()));

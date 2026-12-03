@@ -1052,6 +1052,11 @@ pub(crate) fn track_types(path: &Path) -> Result<Vec<i32>, MediaError> {
 }
 
 /// Sets `FFmpeg`'s log level for the whole process (`AV_LOG_*`).
+pub(crate) fn prewarm_d3d11() {
+    // SAFETY: `bs_d3d11_prewarm` is thread-safe and idempotent.
+    unsafe { sys::bs_d3d11_prewarm() };
+}
+
 pub(crate) fn set_ffmpeg_log_level(level: i32) {
     // SAFETY: av_log_set_level is a plain global setter.
     unsafe { sys::bs_set_ffmpeg_log_level(level) };

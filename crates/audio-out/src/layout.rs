@@ -276,10 +276,6 @@ pub const fn negotiate_endpoint_layout(
 }
 
 /// Transparent soft-knee peak limiter for downmix rows whose coefficient L1 sum exceeds `1.0`.
-///
-/// Bit-exact identity for `|x| <= 0.95` so normal program material (-23 LUFS) passes through at
-/// exact ITU-R BS.775 / `FFmpeg` loudness with zero distortion, while smoothly compressing
-/// coherent full-scale peaks into `(0.95, 1.0)` with C1 continuity and zero clipping.
 #[inline]
 #[must_use]
 pub fn soft_limit(x: f32) -> f32 {
@@ -408,10 +404,9 @@ pub const fn select_spatial_bed(
 /// Guarantees:
 /// - Equal-channel matching layouts set [`Self::is_identity`] so callers can take the zero-cost
 ///   direct copy path with no matrix multiplication.
-/// - Downmix matrices follow unattenuated ITU-R BS.775 / `FFmpeg` `libswresample` coefficients
-///   (`FL/FR = 1.0`, `center = -3 dB`, `surround = -3 dB`, `lfe = 0.0`) so loudness matches
-///   Aegisub's `FFmpeg` path, paired with a transparent soft-knee limiter ([`soft_limit`]) on
-///   rows whose L1 sum exceeds `1.0` so worst-case full-scale coherent signals never clip.
+/// - Downmix matrices follow `FFmpeg` `libswresample` (`rematrix_maxval = 1.0`) coefficients
+///   (`center = -3 dB`, `surround = -3 dB`, `lfe = 0.0`, normalized by `1 / max_row_sum` when
+///   `max_row_sum > 1.0`) so loudness and peak levels match Aegisub with zero clipping.
 /// - Pass-through mappings place each source speaker onto its exact WASAPI `WAVEFORMATEXTENSIBLE`
 ///   slot (including distinguishing `5.1` back surrounds vs `5.1(side)` side surrounds on 7.1).
 #[derive(Debug, Clone)]
@@ -674,11 +669,27 @@ fn check_identity(matrix: &[[f32; MAX_MIX_CHANNELS]; MAX_MIX_CHANNELS], ch: usiz
     true
 }
 
+/// Normalizes stereo matrix rows by `1 / max_row_sum` when `max_row_sum > 1.0`, matching
+/// `FFmpeg` `libswresample` (`rematrix_maxval = 1.0`) clip-free downmix normalization.
+fn normalize_stereo_rows(m: &mut [[f32; MAX_MIX_CHANNELS]; MAX_MIX_CHANNELS], src_ch: usize) {
+    let sum_l: f32 = m[0].iter().take(src_ch).map(|v| v.abs()).sum();
+    let sum_r: f32 = m[1].iter().take(src_ch).map(|v| v.abs()).sum();
+    let max_sum = sum_l.max(sum_r);
+    if max_sum > 1.0 + 1e-6 {
+        let scale = 1.0 / max_sum;
+        for row in m.iter_mut().take(2) {
+            for coeff in row.iter_mut().take(src_ch) {
+                *coeff *= scale;
+            }
+        }
+    }
+}
+
 /// Standard ITU-R BS.775 / `FFmpeg` `libswresample` downmix coefficients into stereo `[L, R]`.
 ///
 /// LFE uses `FFmpeg`'s default `lfe_mix_level = 0.0` (omitted); `FC` and surrounds use `-3 dB`
-/// (`FRAC_1_SQRT_2`). Unattenuated ITU gains preserve loudness parity with Aegisub's `FFmpeg`
-/// downmix while [`soft_limit`] prevents clipping on full-scale coherent peaks.
+/// (`FRAC_1_SQRT_2`), and rows with L1 sum `> 1.0` are normalized by `1 / max_row_sum`
+/// (`libswresample` `rematrix_maxval = 1.0`) to avoid clipping and match Aegisub loudness.
 fn build_to_stereo(src: ChannelLayout, m: &mut [[f32; MAX_MIX_CHANNELS]; MAX_MIX_CHANNELS]) {
     let c = FRAC_1_SQRT_2;
     match src {
@@ -759,6 +770,8 @@ fn build_to_stereo(src: ChannelLayout, m: &mut [[f32; MAX_MIX_CHANNELS]; MAX_MIX
             }
         }
     }
+    let src_ch = usize::from(src.channels()).min(MAX_MIX_CHANNELS);
+    normalize_stereo_rows(m, src_ch);
 }
 
 /// Builds a mono downmix row by folding the stereo downmix equally (`0.5 * L + 0.5 * R`).
@@ -995,41 +1008,45 @@ mod tests {
     }
 
     #[test]
-    fn downmix_to_stereo_matches_itu_bs775_and_never_clips() {
+    fn downmix_to_stereo_matches_swresample_and_never_clips() {
         let c = FRAC_1_SQRT_2;
+        let norm_51 = 1.0 / (1.0 + 2.0 * c);
+        let c_51 = c * norm_51;
 
-        // 5.1(back) and 5.1(side) -> Stereo: exact ITU-R BS.775 unattenuated coefficients
-        // (FL/FR = 1.0, FC = -3 dB, SL/SR = -3 dB, LFE = 0.0) so loudness matches Aegisub.
+        // 5.1(back) and 5.1(side) -> Stereo: exact FFmpeg libswresample normalized coefficients
+        // (FL/FR = 1/(1+sqrt(2)), FC = (1/sqrt(2))/(1+sqrt(2)), SL/SR = (1/sqrt(2))/(1+sqrt(2)), LFE = 0.0).
         for layout in [
             ChannelLayout::Layout5Point1,
             ChannelLayout::Layout5Point1Side,
         ] {
             let mixer = ChannelMixer::new(layout, ChannelLayout::Stereo);
-            assert!(mixer.needs_limiter());
-            assert!((mixer.coeff(0, 0) - 1.0).abs() < 1e-6);
-            assert!((mixer.coeff(1, 1) - 1.0).abs() < 1e-6);
-            // Center equal on L and R at -3 dB.
-            assert!((mixer.coeff(0, 2) - c).abs() < 1e-6);
-            assert!((mixer.coeff(1, 2) - c).abs() < 1e-6);
+            assert!(!mixer.needs_limiter());
+            assert!(mixer.row_abs_sum(0) <= 1.0 + 1e-6);
+            assert!(mixer.row_abs_sum(1) <= 1.0 + 1e-6);
+            assert!((mixer.coeff(0, 0) - norm_51).abs() < 1e-6);
+            assert!((mixer.coeff(1, 1) - norm_51).abs() < 1e-6);
+            // Center equal on L and R.
+            assert!((mixer.coeff(0, 2) - c_51).abs() < 1e-6);
+            assert!((mixer.coeff(1, 2) - c_51).abs() < 1e-6);
             assert!((mixer.coeff(0, 2) - mixer.coeff(1, 2)).abs() < 1e-7);
             // LFE omitted (0.0).
             assert_eq!(mixer.coeff(0, 3), 0.0);
             assert_eq!(mixer.coeff(1, 3), 0.0);
-            // Surrounds balanced L vs R at -3 dB.
-            assert!((mixer.coeff(0, 4) - c).abs() < 1e-6);
-            assert!((mixer.coeff(1, 5) - c).abs() < 1e-6);
+            // Surrounds balanced L vs R.
+            assert!((mixer.coeff(0, 4) - c_51).abs() < 1e-6);
+            assert!((mixer.coeff(1, 5) - c_51).abs() < 1e-6);
             assert_eq!(mixer.coeff(0, 5), 0.0);
             assert_eq!(mixer.coeff(1, 4), 0.0);
 
-            // Centre-only dialogue signal plays identically on L & R at -3 dB (0.7071).
+            // Centre-only dialogue signal plays identically on L & R at swresample normalized level.
             let fc_only = [0.0f32, 0.0, 0.5, 0.0, 0.0, 0.0];
             let mut out = [0.0f32; 2];
             let mut g = 1.0;
             mixer.mix_frames(&fc_only, &mut out, &mut g, 0.0);
             assert!((out[0] - out[1]).abs() < 1e-7);
             assert!(
-                (out[0] - 0.5 * c).abs() < 1e-6,
-                "dialogue must be at exact -3 dB ITU level, got {}",
+                (out[0] - 0.5 * c_51).abs() < 1e-6,
+                "dialogue must match swresample normalized level, got {}",
                 out[0]
             );
         }
@@ -1052,84 +1069,74 @@ mod tests {
         }
     }
 
+    fn swresample_expected_rows(layout: ChannelLayout) -> Vec<(f32, f32)> {
+        let c = FRAC_1_SQRT_2;
+        let s30 = 1.0 / (1.0 + c);
+        let s51 = 1.0 / (1.0 + 2.0 * c);
+        let s61 = 1.0 / (1.5 + 2.0 * c);
+        let s71 = 1.0 / (1.0 + 3.0 * c);
+
+        match layout {
+            ChannelLayout::Mono => vec![(1.0, 1.0)],
+            ChannelLayout::Stereo => vec![(1.0, 0.0), (0.0, 1.0)],
+
+            ChannelLayout::Layout2Point1 => vec![(1.0, 0.0), (0.0, 1.0), (0.0, 0.0)],
+
+            ChannelLayout::Layout3Point0 => vec![(s30, 0.0), (0.0, s30), (c * s30, c * s30)],
+
+            ChannelLayout::Quad => vec![(s30, 0.0), (0.0, s30), (c * s30, 0.0), (0.0, c * s30)],
+
+            ChannelLayout::Layout5Point0 => vec![
+                (s51, 0.0),
+                (0.0, s51),
+                (c * s51, c * s51),
+                (c * s51, 0.0),
+                (0.0, c * s51),
+            ],
+
+            ChannelLayout::Layout5Point1 | ChannelLayout::Layout5Point1Side => vec![
+                (s51, 0.0),
+                (0.0, s51),
+                (c * s51, c * s51),
+                (0.0, 0.0),
+                (c * s51, 0.0),
+                (0.0, c * s51),
+            ],
+
+            ChannelLayout::Layout6Point1 => vec![
+                (s61, 0.0),
+                (0.0, s61),
+                (c * s61, c * s61),
+                (0.0, 0.0),
+                (0.5 * s61, 0.5 * s61),
+                (c * s61, 0.0),
+                (0.0, c * s61),
+            ],
+
+            ChannelLayout::Layout7Point1 => vec![
+                (s71, 0.0),
+                (0.0, s71),
+                (c * s71, c * s71),
+                (0.0, 0.0),
+                (c * s71, 0.0),
+                (0.0, c * s71),
+                (c * s71, 0.0),
+                (0.0, c * s71),
+            ],
+
+            ChannelLayout::Custom(_) => Vec::new(),
+        }
+    }
+
     #[test]
     fn per_layout_single_channel_isolation_and_no_silent_output_guard() {
-        let c = FRAC_1_SQRT_2;
-        let expected_tables: &[(ChannelLayout, &[(f32, f32)])] = &[
-            (ChannelLayout::Mono, &[(1.0, 1.0)]),
-            (ChannelLayout::Stereo, &[(1.0, 0.0), (0.0, 1.0)]),
-            (
-                ChannelLayout::Layout2Point1,
-                &[(1.0, 0.0), (0.0, 1.0), (0.0, 0.0)],
-            ),
-            (
-                ChannelLayout::Layout3Point0,
-                &[(1.0, 0.0), (0.0, 1.0), (c, c)],
-            ),
-            (
-                ChannelLayout::Quad,
-                &[(1.0, 0.0), (0.0, 1.0), (c, 0.0), (0.0, c)],
-            ),
-            (
-                ChannelLayout::Layout5Point0,
-                &[(1.0, 0.0), (0.0, 1.0), (c, c), (c, 0.0), (0.0, c)],
-            ),
-            (
-                ChannelLayout::Layout5Point1,
-                &[
-                    (1.0, 0.0),
-                    (0.0, 1.0),
-                    (c, c),
-                    (0.0, 0.0),
-                    (c, 0.0),
-                    (0.0, c),
-                ],
-            ),
-            (
-                ChannelLayout::Layout5Point1Side,
-                &[
-                    (1.0, 0.0),
-                    (0.0, 1.0),
-                    (c, c),
-                    (0.0, 0.0),
-                    (c, 0.0),
-                    (0.0, c),
-                ],
-            ),
-            (
-                ChannelLayout::Layout6Point1,
-                &[
-                    (1.0, 0.0),
-                    (0.0, 1.0),
-                    (c, c),
-                    (0.0, 0.0),
-                    (0.5, 0.5),
-                    (c, 0.0),
-                    (0.0, c),
-                ],
-            ),
-            (
-                ChannelLayout::Layout7Point1,
-                &[
-                    (1.0, 0.0),
-                    (0.0, 1.0),
-                    (c, c),
-                    (0.0, 0.0),
-                    (c, 0.0),
-                    (0.0, c),
-                    (c, 0.0),
-                    (0.0, c),
-                ],
-            ),
-        ];
-
-        for &(layout, expected) in expected_tables {
+        for layout in ALL_LAYOUTS {
+            let expected = swresample_expected_rows(layout);
             let mixer = ChannelMixer::new(layout, ChannelLayout::Stereo);
             let ch = usize::from(layout.channels());
             assert_eq!(ch, expected.len());
             for (si, &(exp_l, exp_r)) in expected.iter().enumerate() {
                 let mut src = vec![0.0f32; ch];
-                // Use 0.5 amplitude (well inside soft_limit linear region <= 0.95).
                 src[si] = 0.5;
                 let mut out = [0.0f32; 2];
                 let mut g = 1.0;
@@ -1148,8 +1155,8 @@ mod tests {
             let mut out = [0.0f32; 2];
             let mut g = 1.0;
             mixer.mix_frames(&active, &mut out, &mut g, 0.0);
-            assert!(out[0].abs() > 0.1, "{layout:?}: left channel silent!");
-            assert!(out[1].abs() > 0.1, "{layout:?}: right channel silent!");
+            assert!(out[0].abs() > 0.05, "{layout:?}: left channel silent!");
+            assert!(out[1].abs() > 0.05, "{layout:?}: right channel silent!");
             assert!(
                 (out[0] - out[1]).abs() < 1e-6,
                 "{layout:?}: L/R imbalance on equal input: {out:?}"
@@ -1176,6 +1183,7 @@ mod tests {
             }
         }
 
+        let norm_51 = 1.0 / (1.0 + std::f64::consts::SQRT_2);
         for layout in [
             ChannelLayout::Layout5Point1Side,
             ChannelLayout::Layout5Point1,
@@ -1208,26 +1216,73 @@ mod tests {
 
             let rms_left = (left_sq / FRAMES as f64).sqrt();
             let rms_right = (right_sq / FRAMES as f64).sqrt();
-            // Expected ITU-R BS.775 RMS for uncorrelated equal-amp sines on FL/FR (1.0),
-            // FC (1/sqrt(2)), SL/SR (1/sqrt(2)):
-            // power_L = (amp^2 / 2) * (1^2 + 0.5 + 0.5) = amp^2 -> rms_L = amp = 0.25!
-            let expected_rms = amp;
+            // Expected libswresample normalized RMS: amp / (1 + sqrt(2)).
+            let expected_rms = amp * norm_51;
             let left_err_db = 20.0 * (rms_left / expected_rms).log10();
             let right_err_db = 20.0 * (rms_right / expected_rms).log10();
             let lr_imbalance_db = 20.0 * (rms_left / rms_right).log10().abs();
             assert!(
                 left_err_db.abs() < 0.1,
-                "{layout:?} L RMS {rms_left:.4} ({left_err_db:+.2} dB vs ITU {expected_rms})"
+                "{layout:?} L RMS {rms_left:.4} ({left_err_db:+.2} dB vs swresample {expected_rms:.4})"
             );
             assert!(
                 right_err_db.abs() < 0.1,
-                "{layout:?} R RMS {rms_right:.4} ({right_err_db:+.2} dB vs ITU {expected_rms})"
+                "{layout:?} R RMS {rms_right:.4} ({right_err_db:+.2} dB vs swresample {expected_rms:.4})"
             );
             assert!(
                 lr_imbalance_db < 0.05,
                 "{layout:?} L-R imbalance {lr_imbalance_db:.3} dB"
             );
         }
+    }
+
+    #[test]
+    fn loudness_parity_on_51_fixture_matches_swresample() {
+        const SR: usize = 48_000;
+        const FRAMES: usize = SR; // 1.0 s dialogue + music bed fixture
+        let mut src = vec![0.0f32; FRAMES * 6];
+        for f in 0..FRAMES {
+            let t = f as f64 / SR as f64;
+            let tau = 2.0 * std::f64::consts::PI;
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                // Dialogue-heavy FC + stereo music + surround ambience + hot LFE.
+                src[f * 6] = (0.35 * (tau * 220.0 * t).sin()) as f32;
+                src[f * 6 + 1] = (0.33 * (tau * 277.0 * t).sin()) as f32;
+                src[f * 6 + 2] = (0.50 * (tau * 440.0 * t).sin()) as f32;
+                src[f * 6 + 3] = (0.80 * (tau * 55.0 * t).sin()) as f32;
+                src[f * 6 + 4] = (0.20 * (tau * 550.0 * t).sin()) as f32;
+                src[f * 6 + 5] = (0.20 * (tau * 660.0 * t).sin()) as f32;
+            }
+        }
+
+        let norm = 1.0f64 / (1.0 + std::f64::consts::SQRT_2);
+        let c = std::f64::consts::FRAC_1_SQRT_2 * norm;
+        let mut ref_sq = 0.0f64;
+        for frame in src.as_chunks::<6>().0 {
+            let rl = f64::from(frame[0]) * norm + f64::from(frame[2]) * c + f64::from(frame[4]) * c;
+            let rr = f64::from(frame[1]) * norm + f64::from(frame[2]) * c + f64::from(frame[5]) * c;
+            ref_sq += f64::midpoint(rl * rl, rr * rr);
+        }
+        let ref_dbfs = 10.0 * (ref_sq / FRAMES as f64).log10();
+
+        let mixer = ChannelMixer::new(ChannelLayout::Layout5Point1Side, ChannelLayout::Stereo);
+        let mut dst = vec![0.0f32; FRAMES * 2];
+        let mut g = 1.0;
+        mixer.mix_frames(&src, &mut dst, &mut g, 0.0);
+
+        let mut out_sq = 0.0f64;
+        let mut peak = 0.0f32;
+        for &[l, r] in dst.as_chunks::<2>().0 {
+            peak = peak.max(l.abs()).max(r.abs());
+            out_sq += f64::midpoint(f64::from(l) * f64::from(l), f64::from(r) * f64::from(r));
+        }
+        let out_dbfs = 10.0 * (out_sq / FRAMES as f64).log10();
+        assert!(peak <= 1.0, "clipped at {peak}");
+        assert!(
+            (out_dbfs - ref_dbfs).abs() < 0.01,
+            "loudness {out_dbfs:.3} dBFS vs swresample ref {ref_dbfs:.3} dBFS"
+        );
     }
 
     #[test]

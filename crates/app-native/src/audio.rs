@@ -25,6 +25,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const BLOCK_FRAMES: usize = 65_536;
+/// Low-latency seek-to-play policy: decode target block first without lookbehind and cap wait at 12 ms.
+const PLAY_START_POLICY: PlayStartWaitPolicy = PlayStartWaitPolicy {
+    max_wait: Duration::from_millis(12),
+    radius_before: 0,
+    radius_after: 1,
+};
 /// RAM budget of the decoded PCM cache; older blocks spill to a temp file beyond it.
 const CACHE_RAM_BYTES: usize = 160 * 1024 * 1024;
 /// Minimum interval between coalesced `DataChanged` / repaint notifications (~60 Hz).
@@ -113,7 +119,8 @@ enum Msg {
 struct Loaded {
     cache: Arc<AudioCache<i16>>,
     spectrum_pcm: spectrum::TilePcmReader,
-    spectrum_worker: Option<SpectrumWorker>,
+    spectrum_tx: Mutex<Option<Sender<SpectrumChunk>>>,
+    spectrum_worker: std::sync::OnceLock<Option<SpectrumWorker>>,
     ui_pyramid: Arc<WaveformPyramid>,
     pyramid_pub: Arc<PyramidPublisher>,
     pyramid_generation: u64,
@@ -1083,7 +1090,13 @@ impl NativeAudio {
     }
 
     fn request_preview(&self, frame: u64) {
-        if self.pending_play.is_none() && self.out.as_ref().is_none_or(|out| !out.is_playing()) {
+        if self.pending_play.is_none()
+            && self.out.as_ref().is_none_or(|out| !out.is_playing())
+            && self.loaded.as_ref().is_none_or(|l| {
+                let frontier = l.cache.sequential_frontier();
+                frontier == 0 || frame >= frontier.saturating_add((BLOCK_FRAMES as u64) * 4)
+            })
+        {
             self.request_audio(frame);
         }
     }
@@ -1150,31 +1163,19 @@ impl NativeAudio {
             })
         };
         let (spec_tx, spec_rx) = mpsc::channel();
-        let spectrum_worker = match SpectrumWorker::spawn(
-            Arc::clone(&cache),
-            sample_rate,
-            channels,
-            spec_tx,
-            self.ctx.clone(),
-        ) {
-            Ok(worker) => {
-                let mut sc = self.scratch.borrow_mut();
-                sc.chunk = None;
-                sc.last_spectrum_req = None;
-                sc.spectrum_rx = Some(spec_rx);
-                Some(worker)
-            }
-            Err(err) => {
-                out.push(MediaEvent::Error(format!(
-                    "Audio spectrum worker unavailable: {err}"
-                )));
-                None
-            }
-        };
+        {
+            let mut sc = self.scratch.borrow_mut();
+            sc.chunk = None;
+            sc.last_spectrum_req = None;
+            sc.spectrum_rx = Some(spec_rx);
+        }
+        // Defer SpectrumWorker thread creation until spectrum mode is actually rendered so
+        // initial waveform paint does not contend on thread spawn.
         self.loaded = Some(Loaded {
             cache,
             spectrum_pcm,
-            spectrum_worker,
+            spectrum_tx: Mutex::new(Some(spec_tx)),
+            spectrum_worker: std::sync::OnceLock::new(),
             ui_pyramid: pyramid,
             pyramid_pub,
             pyramid_generation: 0,
@@ -1371,12 +1372,11 @@ impl AudioProvider for NativeAudio {
             });
             return;
         };
-        let decision =
-            PlayStartWaitPolicy::default().decide(s, loaded.total_frames, BLOCK_FRAMES, |_| {
-                loaded.priority.is_none()
-                    || s < loaded.cache.sequential_frontier()
-                    || loaded.cache.try_has_range(s, 1)
-            });
+        let decision = PLAY_START_POLICY.decide(s, loaded.total_frames, BLOCK_FRAMES, |_| {
+            loaded.priority.is_none()
+                || s < loaded.cache.sequential_frontier()
+                || loaded.cache.try_has_range(s, 1)
+        });
         match decision {
             PlayStartDecision::PlayNow => {
                 self.request_audio(s);
@@ -1470,7 +1470,26 @@ impl AudioProvider for NativeAudio {
                     .range_revision(c.start_frame, c.end_frame)
                     .is_ok_and(|rev| rev == c.revision)
         });
-        if !covered && let Some(worker) = &l.spectrum_worker {
+        let worker_opt = if covered {
+            &None
+        } else {
+            l.spectrum_worker.get_or_init(|| {
+                let tx = l
+                    .spectrum_tx
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()?;
+                SpectrumWorker::spawn(
+                    Arc::clone(&l.cache),
+                    l.sample_rate,
+                    self.channels.max(1),
+                    tx,
+                    self.ctx.clone(),
+                )
+                .ok()
+            })
+        };
+        if !covered && let Some(worker) = worker_opt {
             let c_s = want_s.saturating_sub(span);
             let c_e = want_e.saturating_add(span).min(l.total_frames);
             let revision = l.cache.range_revision(c_s, c_e).unwrap_or(0);
@@ -1741,9 +1760,6 @@ mod tests {
         let (_tx, rx) = mpsc::channel();
         let ctx = egui::Context::default();
         let (spec_tx, spec_rx) = mpsc::channel();
-        let spectrum_worker =
-            SpectrumWorker::spawn(Arc::clone(&cache), 48_000, 1, spec_tx, ctx.clone())
-                .expect("spectrum worker");
         let ui_pyramid = Arc::new(WaveformPyramid::new(48_000, 1).expect("pyr"));
         let audio = NativeAudio {
             rx,
@@ -1752,7 +1768,8 @@ mod tests {
             loaded: Some(Loaded {
                 cache: Arc::clone(&cache),
                 spectrum_pcm: Arc::new(|_, _, out| out.clear()),
-                spectrum_worker: Some(spectrum_worker),
+                spectrum_tx: Mutex::new(Some(spec_tx)),
+                spectrum_worker: std::sync::OnceLock::new(),
                 ui_pyramid,
                 pyramid_pub: Arc::new(PyramidPublisher::new()),
                 pyramid_generation: 0,

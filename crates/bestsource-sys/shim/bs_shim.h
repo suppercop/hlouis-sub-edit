@@ -116,6 +116,9 @@ typedef struct bs_display_frame {
     uint64_t lookahead_budget;
 } bs_display_frame;
 
+/* Pre-warms the shared D3D11VA hardware device on any thread (idempotent). */
+void bs_d3d11_prewarm(void);
+
 /* Plane pointers are valid until the next video decode call or close. */
 int bs_video_get_frame_d3d11(bs_video *v, int64_t n, int playback, bs_display_frame *out, char *err, size_t err_len);
 

@@ -46,7 +46,9 @@ use timing_controller::{
 use ui_theme::{rgba, snap_px};
 
 use ruler::{RulerCacheKey, RulerLabelKey, paint_time_ruler};
-use toolbar::{AudioToolIcon, ToolbarColors, audio_tool_button, vertical_blue_slider};
+use toolbar::{
+    AudioToolIcon, SliderColors, ToolbarColors, audio_tool_button, vertical_blue_slider,
+};
 
 /// Trait supplying waveform peak columns (and optional mono PCM samples for the real FFT
 /// spectrogram) for a requested `[start_ms, end_ms]` range into caller-owned buffers, and
@@ -167,6 +169,21 @@ struct FrameLayoutCacheKey {
     lb_last: Option<i64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OverlayShapesCacheKey {
+    fl_key: FrameLayoutCacheKey,
+    rect_min_x: u32,
+    rect_min_y: u32,
+    rect_max_x: u32,
+    rect_max_y: u32,
+    ppp_bits: u32,
+    palette_rev: u64,
+    karaoke_active: bool,
+    start_on_kf: bool,
+    end_on_kf: bool,
+    second_sub_range_ms: Option<(i64, i64)>,
+}
+
 /// Persistent UI state + cached waveform texture + reusable scratch buffers for the audio panel.
 #[allow(clippy::struct_excessive_bools)]
 pub struct AudioPanelState {
@@ -228,6 +245,10 @@ pub struct AudioPanelState {
     pixel_buf: Vec<Color32>,
     partial_pixel_buf: Vec<Color32>,
     shapes_buf: Vec<Shape>,
+    shapes_pass2: Vec<Shape>,
+    shapes_pass3: Vec<Shape>,
+    cached_overlay_shapes: Vec<Shape>,
+    overlay_shapes_key: Option<OverlayShapesCacheKey>,
     spectrum_renderer: Option<RealtimeSpectrumRenderer>,
     pub gpu_tile_lru: spectrum::TiledSpectrumLru,
     pub gpu_tile_worker: spectrum::AsyncSpectrumTileWorker,
@@ -638,6 +659,10 @@ impl AudioPanelState {
             pixel_buf: Vec::new(),
             partial_pixel_buf: Vec::new(),
             shapes_buf: Vec::new(),
+            shapes_pass2: Vec::new(),
+            shapes_pass3: Vec::new(),
+            cached_overlay_shapes: Vec::new(),
+            overlay_shapes_key: None,
             spectrum_renderer: None,
             gpu_tile_lru: spectrum::TiledSpectrumLru::default(),
             gpu_tile_worker: spectrum::AsyncSpectrumTileWorker::new(),
@@ -882,6 +907,16 @@ impl AudioPanelState {
             }
         }
 
+        let zero_peak_col = if self.spectrum_mode {
+            Color32::TRANSPARENT
+        } else {
+            for y in 0..height_px {
+                let row_off = y * width_px;
+                self.pixel_buf[row_off + c0..row_off + c1].fill(self.waveform_bg_lut[y]);
+            }
+            blend_color(self.waveform_bg_lut[mid_y_idx], wave_peak, 0.35)
+        };
+
         for x in c0..c1 {
             let col = self.columns_buf.get(x).copied().unwrap_or(PeakBucket {
                 min: 0,
@@ -905,9 +940,9 @@ impl AudioPanelState {
                     self.pixel_buf[y * width_px + x] = stops[stop_idx];
                 }
             } else {
-                // Subtle vertical background gradient + clear horizontal zero line.
-                for y in 0..height_px {
-                    self.pixel_buf[y * width_px + x] = self.waveform_bg_lut[y];
+                if col.min == 0 && col.max == 0 && col.rms == 0 {
+                    self.pixel_buf[mid_y_idx * width_px + x] = zero_peak_col;
+                    continue;
                 }
 
                 // Anti-aliased min/max peak envelope (no horizontal smoothing so transients stay sharp).
@@ -2079,173 +2114,7 @@ pub fn show_audio_panel_with_snap(
                 }
             }
 
-            // Batch all canvas overlay shapes into `state.shapes_buf` and flush with a single
-            // `painter.extend(...)` lock acquisition (0 heap allocations in steady state).
-            state.shapes_buf.clear();
             let is_light = is_light_palette(palette);
-
-            // Subtle VAD speech-region indicator bars along the bottom of the timeline.
-            if !state.vad_segments.is_empty() {
-                let vad_col = if is_light {
-                    Color32::from_rgba_unmultiplied(32, 168, 116, 130)
-                } else {
-                    Color32::from_rgba_unmultiplied(64, 210, 152, 110)
-                };
-                let bar_y0 = (rect.bottom() - 4.0).max(rect.top());
-                let bar_y1 = rect.bottom();
-                for seg in &state.vad_segments {
-                    if seg.end_ms < vis.start_ms || seg.start_ms > vis.end_ms {
-                        continue;
-                    }
-                    let x0 = (rect.left() + state.viewport.ms_to_x(seg.start_ms))
-                        .clamp(rect.left(), rect.right());
-                    let x1 =
-                        (rect.left() + state.viewport.ms_to_x(seg.end_ms)).clamp(x0, rect.right());
-                    if x1 - x0 >= 1.0 {
-                        state.shapes_buf.push(Shape::rect_filled(
-                            Rect::from_min_max(Pos2::new(x0, bar_y0), Pos2::new(x1, bar_y1)),
-                            1.0,
-                            vad_col,
-                        ));
-                    }
-                }
-            }
-
-            for span in &state.frame_layout.spans {
-                let sr = Rect::from_min_max(
-                    Pos2::new(rect.left() + span.rect.x0, rect.top() + span.rect.y0),
-                    Pos2::new(rect.left() + span.rect.x1, rect.top() + span.rect.y1),
-                );
-                state
-                    .shapes_buf
-                    .push(Shape::rect_filled(sr, 0.0, role_color(span.role, palette)));
-            }
-
-            // Pass 1: subtle line boundaries and video cursor.
-            let thin_w = 1.0 / ppp.max(0.5);
-            let rect_left = rect.left();
-            let rect_top = rect.top();
-            let rect_bottom = rect.bottom();
-            for m in &state.frame_layout.markers {
-                if matches!(
-                    m.role,
-                    ColorRole::KeyframeLine
-                        | ColorRole::SelectionStartMarker
-                        | ColorRole::SelectionEndMarker
-                        | ColorRole::PlayCursor
-                        | ColorRole::KaraokeBoundary
-                ) {
-                    continue;
-                }
-                let sx = snap_px(rect_left + m.x, ppp);
-                state.shapes_buf.push(Shape::line_segment(
-                    [Pos2::new(sx, rect_top), Pos2::new(sx, rect_bottom)],
-                    Stroke::new(thin_w, role_color(m.role, palette)),
-                ));
-            }
-
-            // Pass 2: bright pink/magenta full-height keyframes drawn over waveform, spectrum & selection.
-            let kf_w = (1.5 / ppp.max(0.5)).max(1.0);
-            let kf_stroke = Stroke::new(kf_w, role_color(ColorRole::KeyframeLine, palette));
-            for m in &state.frame_layout.markers {
-                if m.role != ColorRole::KeyframeLine {
-                    continue;
-                }
-                let sx = snap_px(rect_left + m.x, ppp);
-                state.shapes_buf.push(Shape::line_segment(
-                    [Pos2::new(sx, rect_top), Pos2::new(sx, rect_bottom)],
-                    kf_stroke,
-                ));
-            }
-
-            // Pass 2b: prominent karaoke syllable boundaries (theme karaoke divider + top notch).
-            if state.karaoke_mode {
-                let kara_col = rgba(palette.audio_karaoke_label);
-                let kara_w = (2.0 / ppp.max(0.5)).max(1.5);
-                let kara_stroke = Stroke::new(kara_w, kara_col);
-                for m in &state.frame_layout.markers {
-                    if m.role != ColorRole::KaraokeBoundary {
-                        continue;
-                    }
-                    let sx = snap_px(rect_left + m.x, ppp);
-                    state.shapes_buf.push(Shape::line_segment(
-                        [Pos2::new(sx, rect_top), Pos2::new(sx, rect_bottom)],
-                        kara_stroke,
-                    ));
-                    state.shapes_buf.push(Shape::rect_filled(
-                        Rect::from_center_size(Pos2::new(sx, rect_top + 3.0), Vec2::new(5.0, 6.0)),
-                        1.0,
-                        kara_col,
-                    ));
-                }
-            }
-
-            // Pass 3: active selection start/end boundary lines + crisp corner notches (no Vec alloc).
-            let edge_w = (2.0 / ppp.max(0.5)).max(1.5);
-            let snap_kf_w = (2.5 / ppp.max(0.5)).max(2.0);
-            let snap_kf_col = rgba(palette.audio_keyframe);
-            let start_on_kf = state.cached_start_on_kf || state.start_snapped_keyframe_ms.is_some();
-            let end_on_kf = state.cached_end_on_kf || state.end_snapped_keyframe_ms.is_some();
-            for m in &state.frame_layout.markers {
-                if !matches!(
-                    m.role,
-                    ColorRole::SelectionStartMarker
-                        | ColorRole::SelectionEndMarker
-                        | ColorRole::PlayCursor
-                ) {
-                    continue;
-                }
-                let sx = snap_px(rect_left + m.x, ppp);
-                let snapped_to_kf = match m.role {
-                    ColorRole::SelectionStartMarker => start_on_kf,
-                    ColorRole::SelectionEndMarker => end_on_kf,
-                    _ => false,
-                };
-                let col = if snapped_to_kf {
-                    snap_kf_col
-                } else {
-                    role_color(m.role, palette)
-                };
-                let w = if m.role == ColorRole::PlayCursor {
-                    thin_w
-                } else if snapped_to_kf {
-                    snap_kf_w
-                } else {
-                    edge_w
-                };
-                state.shapes_buf.push(Shape::line_segment(
-                    [Pos2::new(sx, rect_top), Pos2::new(sx, rect_bottom)],
-                    Stroke::new(w, col),
-                ));
-                if m.role == ColorRole::SelectionStartMarker {
-                    state.shapes_buf.push(Shape::rect_filled(
-                        Rect::from_min_size(Pos2::new(sx, rect_top), Vec2::new(4.0, 4.0)),
-                        0.0,
-                        col,
-                    ));
-                    state.shapes_buf.push(Shape::rect_filled(
-                        Rect::from_min_size(Pos2::new(sx, rect_bottom - 4.0), Vec2::new(4.0, 4.0)),
-                        0.0,
-                        col,
-                    ));
-                } else if m.role == ColorRole::SelectionEndMarker {
-                    state.shapes_buf.push(Shape::rect_filled(
-                        Rect::from_min_size(Pos2::new(sx - 4.0, rect_top), Vec2::new(4.0, 4.0)),
-                        0.0,
-                        col,
-                    ));
-                    state.shapes_buf.push(Shape::rect_filled(
-                        Rect::from_min_size(
-                            Pos2::new(sx - 4.0, rect_bottom - 4.0),
-                            Vec2::new(4.0, 4.0),
-                        ),
-                        0.0,
-                        col,
-                    ));
-                }
-            }
-
-            // Pass 4: Second Subtitle dashed markers + top-strip grab handles (hidden in karaoke mode).
             let karaoke_active = state.karaoke_mode || karaoke.is_some();
             if karaoke_active {
                 state.second_sub_drag = None;
@@ -2257,15 +2126,201 @@ pub fn show_audio_panel_with_snap(
                     .map(|(start_ms, end_ms)| TimeRangeMs { start_ms, end_ms }),
                 karaoke_active,
             );
-            if let Some(ref ov) = second_sub_overlay {
-                push_second_sub_overlay(&mut state.shapes_buf, rect, ov, ppp, palette);
-            }
-            if !state.shapes_buf.is_empty() {
-                painter.extend(state.shapes_buf.drain(..));
+            let start_on_kf = state.cached_start_on_kf || state.start_snapped_keyframe_ms.is_some();
+            let end_on_kf = state.cached_end_on_kf || state.end_snapped_keyframe_ms.is_some();
+            let ov_key = OverlayShapesCacheKey {
+                fl_key,
+                rect_min_x: rect.min.x.to_bits(),
+                rect_min_y: rect.min.y.to_bits(),
+                rect_max_x: rect.max.x.to_bits(),
+                rect_max_y: rect.max.y.to_bits(),
+                ppp_bits: ppp.to_bits(),
+                palette_rev,
+                karaoke_active,
+                start_on_kf,
+                end_on_kf,
+                second_sub_range_ms: state.second_sub_range_ms,
+            };
+            if state.vad_segments.is_empty() && state.overlay_shapes_key == Some(ov_key) {
+                if !state.cached_overlay_shapes.is_empty() {
+                    painter.extend(state.cached_overlay_shapes.iter().cloned());
+                }
+            } else {
+                state.shapes_buf.clear();
+                state.shapes_pass2.clear();
+                state.shapes_pass3.clear();
+
+                // Subtle VAD speech-region indicator bars along the bottom of the timeline.
+                if !state.vad_segments.is_empty() {
+                    let vad_col = if is_light {
+                        Color32::from_rgba_unmultiplied(32, 168, 116, 130)
+                    } else {
+                        Color32::from_rgba_unmultiplied(64, 210, 152, 110)
+                    };
+                    let bar_y0 = (rect.bottom() - 4.0).max(rect.top());
+                    let bar_y1 = rect.bottom();
+                    for seg in &state.vad_segments {
+                        if seg.end_ms < vis.start_ms || seg.start_ms > vis.end_ms {
+                            continue;
+                        }
+                        let x0 = (rect.left() + state.viewport.ms_to_x(seg.start_ms))
+                            .clamp(rect.left(), rect.right());
+                        let x1 = (rect.left() + state.viewport.ms_to_x(seg.end_ms))
+                            .clamp(x0, rect.right());
+                        if x1 - x0 >= 1.0 {
+                            state.shapes_buf.push(Shape::rect_filled(
+                                Rect::from_min_max(Pos2::new(x0, bar_y0), Pos2::new(x1, bar_y1)),
+                                1.0,
+                                vad_col,
+                            ));
+                        }
+                    }
+                }
+
+                for span in &state.frame_layout.spans {
+                    let sr = Rect::from_min_max(
+                        Pos2::new(rect.left() + span.rect.x0, rect.top() + span.rect.y0),
+                        Pos2::new(rect.left() + span.rect.x1, rect.top() + span.rect.y1),
+                    );
+                    state.shapes_buf.push(Shape::rect_filled(
+                        sr,
+                        0.0,
+                        role_color(span.role, palette),
+                    ));
+                }
+
+                let thin_w = 1.0 / ppp.max(0.5);
+                let rect_left = rect.left();
+                let rect_top = rect.top();
+                let rect_bottom = rect.bottom();
+                let kf_w = (1.5 / ppp.max(0.5)).max(1.0);
+                let kf_stroke = Stroke::new(kf_w, role_color(ColorRole::KeyframeLine, palette));
+                let kara_col = rgba(palette.audio_karaoke_label);
+                let kara_w = (2.0 / ppp.max(0.5)).max(1.5);
+                let kara_stroke = Stroke::new(kara_w, kara_col);
+                let edge_w = (2.0 / ppp.max(0.5)).max(1.5);
+                let snap_kf_w = (2.5 / ppp.max(0.5)).max(2.0);
+                let snap_kf_col = rgba(palette.audio_keyframe);
+                let kara_mode = state.karaoke_mode;
+                for m in &state.frame_layout.markers {
+                    let sx = snap_px(rect_left + m.x, ppp);
+                    match m.role {
+                        ColorRole::KeyframeLine => {
+                            state.shapes_pass2.push(Shape::line_segment(
+                                [Pos2::new(sx, rect_top), Pos2::new(sx, rect_bottom)],
+                                kf_stroke,
+                            ));
+                        }
+                        ColorRole::KaraokeBoundary => {
+                            if kara_mode {
+                                state.shapes_pass2.push(Shape::line_segment(
+                                    [Pos2::new(sx, rect_top), Pos2::new(sx, rect_bottom)],
+                                    kara_stroke,
+                                ));
+                                state.shapes_pass2.push(Shape::rect_filled(
+                                    Rect::from_center_size(
+                                        Pos2::new(sx, rect_top + 3.0),
+                                        Vec2::new(5.0, 6.0),
+                                    ),
+                                    1.0,
+                                    kara_col,
+                                ));
+                            }
+                        }
+                        ColorRole::SelectionStartMarker => {
+                            let col = if start_on_kf {
+                                snap_kf_col
+                            } else {
+                                role_color(m.role, palette)
+                            };
+                            let w = if start_on_kf { snap_kf_w } else { edge_w };
+                            state.shapes_pass3.push(Shape::line_segment(
+                                [Pos2::new(sx, rect_top), Pos2::new(sx, rect_bottom)],
+                                Stroke::new(w, col),
+                            ));
+                            state.shapes_pass3.push(Shape::rect_filled(
+                                Rect::from_min_size(Pos2::new(sx, rect_top), Vec2::new(4.0, 4.0)),
+                                0.0,
+                                col,
+                            ));
+                            state.shapes_pass3.push(Shape::rect_filled(
+                                Rect::from_min_size(
+                                    Pos2::new(sx, rect_bottom - 4.0),
+                                    Vec2::new(4.0, 4.0),
+                                ),
+                                0.0,
+                                col,
+                            ));
+                        }
+                        ColorRole::SelectionEndMarker => {
+                            let col = if end_on_kf {
+                                snap_kf_col
+                            } else {
+                                role_color(m.role, palette)
+                            };
+                            let w = if end_on_kf { snap_kf_w } else { edge_w };
+                            state.shapes_pass3.push(Shape::line_segment(
+                                [Pos2::new(sx, rect_top), Pos2::new(sx, rect_bottom)],
+                                Stroke::new(w, col),
+                            ));
+                            state.shapes_pass3.push(Shape::rect_filled(
+                                Rect::from_min_size(
+                                    Pos2::new(sx - 4.0, rect_top),
+                                    Vec2::new(4.0, 4.0),
+                                ),
+                                0.0,
+                                col,
+                            ));
+                            state.shapes_pass3.push(Shape::rect_filled(
+                                Rect::from_min_size(
+                                    Pos2::new(sx - 4.0, rect_bottom - 4.0),
+                                    Vec2::new(4.0, 4.0),
+                                ),
+                                0.0,
+                                col,
+                            ));
+                        }
+                        ColorRole::PlayCursor => {
+                            let col = role_color(m.role, palette);
+                            state.shapes_pass3.push(Shape::line_segment(
+                                [Pos2::new(sx, rect_top), Pos2::new(sx, rect_bottom)],
+                                Stroke::new(thin_w, col),
+                            ));
+                        }
+                        _ => {
+                            state.shapes_buf.push(Shape::line_segment(
+                                [Pos2::new(sx, rect_top), Pos2::new(sx, rect_bottom)],
+                                Stroke::new(thin_w, role_color(m.role, palette)),
+                            ));
+                        }
+                    }
+                }
+                state.shapes_buf.append(&mut state.shapes_pass2);
+                state.shapes_buf.append(&mut state.shapes_pass3);
+                if let Some(ref ov) = second_sub_overlay {
+                    push_second_sub_overlay(&mut state.shapes_buf, rect, ov, ppp, palette);
+                }
+                if state.vad_segments.is_empty()
+                    && state.dragging.is_none()
+                    && state.second_sub_drag.is_none()
+                {
+                    state.cached_overlay_shapes.clone_from(&state.shapes_buf);
+                    state.overlay_shapes_key = Some(ov_key);
+                }
+                if !state.shapes_buf.is_empty() {
+                    painter.extend(state.shapes_buf.drain(..));
+                }
             }
 
             // Interaction (Aegisub 3.5.1 semantics: audio_timing_dialogue.cpp & audio_timing_karaoke.cpp):
-            if let Some(hover_pos) = resp.hover_pos() {
+            if let Some(drag_target) = state.dragging {
+                ui.ctx().set_cursor_icon(match drag_target {
+                    DragTarget::Both { .. } => egui::CursorIcon::Grabbing,
+                    DragTarget::Start | DragTarget::End => egui::CursorIcon::ResizeHorizontal,
+                });
+            } else if state.second_sub_drag.is_some() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            } else if let Some(hover_pos) = resp.hover_pos() {
                 let hx = hover_pos.x - rect.left();
                 let hy = hover_pos.y - rect.top();
                 if hit_test_second_sub_handles(hx, hy, second_sub_overlay.as_ref(), karaoke_active)
@@ -3075,6 +3130,7 @@ pub fn show_audio_panel_with_snap(
         ui.vertical(|ui| {
             state.shapes_buf.clear();
             let slider_h = (total_canvas_h - 20.0).max(44.0);
+            let scols = SliderColors::from_palette(palette);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 if vertical_blue_slider(
@@ -3083,7 +3139,7 @@ pub fn show_audio_panel_with_snap(
                     &mut state.h_zoom,
                     0.25..=8.0,
                     slider_h,
-                    palette,
+                    &scols,
                     "Horizontal zoom",
                 ) {
                     state.viewport.ms_per_px = (12.0 / f64::from(state.h_zoom)).clamp(0.5, 200.0);
@@ -3095,7 +3151,7 @@ pub fn show_audio_panel_with_snap(
                     &mut state.v_zoom,
                     0.25..=4.0,
                     slider_h,
-                    palette,
+                    &scols,
                     "Vertical zoom",
                 );
                 if state.link_zoom_volume && (state.v_zoom - prev_v).abs() > f32::EPSILON {
@@ -3108,7 +3164,7 @@ pub fn show_audio_panel_with_snap(
                     &mut state.volume,
                     0.0..=2.0,
                     slider_h,
-                    palette,
+                    &scols,
                     "Volume",
                 );
                 if state.link_zoom_volume && (state.volume - prev_vol).abs() > f32::EPSILON {

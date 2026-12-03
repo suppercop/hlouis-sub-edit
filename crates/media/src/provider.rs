@@ -579,20 +579,9 @@ impl HybridVideo {
         if existing_entries.is_empty() {
             return Ok(CachedOpen::Miss(None));
         }
-        // When both video and audio cached indices may exist, open them in parallel so
-        // cached audio loading does not stall the video first-frame path.
-        let (video_res, preopened_audio) = if opts.index_audio {
-            std::thread::scope(|scope| {
-                let audio_job =
-                    scope.spawn(|| BestSourceAudio::open_cached_only(path, audio_opts).ok());
-                let video_res = BestSourceProvider::open_cached_only(path, bs_opts);
-                let audio_res = audio_job.join().ok().flatten();
-                (video_res, audio_res)
-            })
-        } else {
-            (BestSourceProvider::open_cached_only(path, bs_opts), None)
-        };
-        if let Ok(bs) = video_res {
+        // Open only the cached video index on the critical path; audio opens asynchronously
+        // via `finish_with_cached_video` so cached audio loading never stalls the first frame.
+        if let Ok(bs) = BestSourceProvider::open_cached_only(path, bs_opts) {
             let _ = IndexStore::touch_paths(existing_entries);
             scene_tap.mark_verifier_unavailable();
             let hybrid = Self::finish_with_cached_video(
@@ -600,7 +589,7 @@ impl HybridVideo {
                 opts,
                 bs,
                 audio_opts,
-                preopened_audio,
+                None,
                 Arc::clone(progress),
                 Arc::clone(bg_cancel),
                 Arc::clone(scene_tap),
@@ -611,9 +600,7 @@ impl HybridVideo {
             if opts.instant_open && verify::available() {
                 // An isolated verifier can replace a bad video index under its writer
                 // lock. Deleting the cache here could remove a concurrent publication.
-                preopened_audio.or_else(|| BestSourceAudio::open_cached_only(path, audio_opts).ok())
-            } else if preopened_audio.is_some() {
-                preopened_audio
+                BestSourceAudio::open_cached_only(path, audio_opts).ok()
             } else {
                 salvage_cached_audio(store, path, opts.index_audio, audio_opts)
             }

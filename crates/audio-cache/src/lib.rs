@@ -748,7 +748,11 @@ impl<S: PcmSample> AudioCache<S> {
             let tick = inner.revision_clock;
             inner.revision_clock = tick.wrapping_add(1);
 
-            let block_frame_len = self.samples_to_frames(samples.len()) as u64;
+            let block_frame_len = if samples.len() == self.block_samples {
+                self.config.block_frames as u64
+            } else {
+                self.samples_to_frames(samples.len()) as u64
+            };
             let bf = self.config.block_frames as u64;
             let block_end = (block_index as u64)
                 .saturating_mul(bf)

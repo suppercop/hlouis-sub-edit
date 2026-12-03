@@ -14,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 #include <d3d11.h>
 #include <dxgi1_4.h>
@@ -173,13 +174,15 @@ struct PartialIndexData {
     std::vector<int64_t> Keyframes;
 };
 
-// Persistent reusable D3D11 staging texture for zero-reallocation NV12/P010 readbacks.
+// Double-buffered persistent D3D11 staging textures for low-stall NV12/P010 readbacks.
 class D3D11StagingReadback {
     template <class T> using ComPtr = Microsoft::WRL::ComPtr<T>;
-    ComPtr<ID3D11Texture2D> Staging;
-    UINT Width = 0;
-    UINT Height = 0;
-    DXGI_FORMAT Format = DXGI_FORMAT_UNKNOWN;
+    static constexpr size_t kSlots = 2;
+    ComPtr<ID3D11Texture2D> Staging[kSlots];
+    UINT Width[kSlots]{};
+    UINT Height[kSlots]{};
+    DXGI_FORMAT Format[kSlots]{};
+    size_t NextSlot = 0;
 
     struct LockGuard {
         const AVD3D11VADeviceContext *Ctx;
@@ -195,10 +198,13 @@ class D3D11StagingReadback {
 
 public:
     void Reset() {
-        Staging.Reset();
-        Width = 0;
-        Height = 0;
-        Format = DXGI_FORMAT_UNKNOWN;
+        for (size_t i = 0; i < kSlots; ++i) {
+            Staging[i].Reset();
+            Width[i] = 0;
+            Height[i] = 0;
+            Format[i] = DXGI_FORMAT_UNKNOWN;
+        }
+        NextSlot = 0;
     }
 
     int Transfer(AVBufferRef *Device, AVFrame *Dst, const AVFrame *HWFrame) noexcept {
@@ -228,9 +234,12 @@ public:
             static_cast<UINT>(HWFrame->height) > SrcDesc.Height)
             return av_hwframe_transfer_data(Dst, HWFrame, 0);
 
+        const size_t Slot = NextSlot;
+        NextSlot = (NextSlot + 1) % kSlots;
         LockGuard Lock(D3D11);
-        if (!Staging || Width != SrcDesc.Width || Height != SrcDesc.Height || Format != SrcDesc.Format) {
-            Staging.Reset();
+        if (!Staging[Slot] || Width[Slot] != SrcDesc.Width || Height[Slot] != SrcDesc.Height ||
+            Format[Slot] != SrcDesc.Format) {
+            Staging[Slot].Reset();
             D3D11_TEXTURE2D_DESC StageDesc{};
             StageDesc.Width = SrcDesc.Width;
             StageDesc.Height = SrcDesc.Height;
@@ -240,17 +249,22 @@ public:
             StageDesc.SampleDesc.Count = 1;
             StageDesc.Usage = D3D11_USAGE_STAGING;
             StageDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-            if (FAILED(D3D11->device->CreateTexture2D(&StageDesc, nullptr, &Staging))) {
+            if (FAILED(D3D11->device->CreateTexture2D(&StageDesc, nullptr, &Staging[Slot]))) {
                 Reset();
                 return av_hwframe_transfer_data(Dst, HWFrame, 0);
             }
-            Width = SrcDesc.Width;
-            Height = SrcDesc.Height;
-            Format = SrcDesc.Format;
+            Width[Slot] = SrcDesc.Width;
+            Height[Slot] = SrcDesc.Height;
+            Format[Slot] = SrcDesc.Format;
         }
 
-        // Queue GPU DMA copy before allocating destination buffers so CPU allocation overlaps with copy.
-        D3D11->device_context->CopySubresourceRegion(Staging.Get(), 0, 0, 0, 0, SrcTex, Subresource, nullptr);
+        // Copy only the visible even-aligned region when the decoder surface has CTU padding.
+        const bool UseBox = (static_cast<UINT>(HWFrame->width) < SrcDesc.Width ||
+                             static_cast<UINT>(HWFrame->height) < SrcDesc.Height) &&
+                            (HWFrame->width & 1) == 0 && (HWFrame->height & 1) == 0;
+        D3D11_BOX VisibleBox{0, 0, 0, static_cast<UINT>(HWFrame->width), static_cast<UINT>(HWFrame->height), 1};
+        D3D11->device_context->CopySubresourceRegion(Staging[Slot].Get(), 0, 0, 0, 0, SrcTex, Subresource,
+                                                     UseBox ? &VisibleBox : nullptr);
 
         av_frame_unref(Dst);
         Dst->format = SwFmt;
@@ -260,7 +274,17 @@ public:
             return AVERROR(ENOMEM);
 
         D3D11_MAPPED_SUBRESOURCE Mapped{};
-        if (FAILED(D3D11->device_context->Map(Staging.Get(), 0, D3D11_MAP_READ, 0, &Mapped))) {
+        HRESULT Hr = D3D11->device_context->Map(Staging[Slot].Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &Mapped);
+        if (Hr == DXGI_ERROR_WAS_STILL_DRAWING) {
+            D3D11->device_context->Flush();
+            for (int Attempt = 0; Attempt < 64 && Hr == DXGI_ERROR_WAS_STILL_DRAWING; ++Attempt) {
+                std::this_thread::yield();
+                Hr = D3D11->device_context->Map(Staging[Slot].Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &Mapped);
+            }
+            if (Hr == DXGI_ERROR_WAS_STILL_DRAWING)
+                Hr = D3D11->device_context->Map(Staging[Slot].Get(), 0, D3D11_MAP_READ, 0, &Mapped);
+        }
+        if (FAILED(Hr)) {
             av_frame_unref(Dst);
             return AVERROR(EIO);
         }
@@ -283,10 +307,27 @@ public:
                 std::memcpy(Dst->data[1] + static_cast<size_t>(y) * Dst->linesize[1],
                             SrcUv + static_cast<size_t>(y) * SrcPitch, RowBytes);
         }
-        D3D11->device_context->Unmap(Staging.Get(), 0);
+        D3D11->device_context->Unmap(Staging[Slot].Get(), 0);
         return 0;
     }
 };
+
+std::mutex g_shared_d3d11_mu;
+AVBufferRef *g_shared_d3d11 = nullptr;
+
+bool HasSharedD3D11Device() noexcept {
+    std::lock_guard<std::mutex> Lock(g_shared_d3d11_mu);
+    return g_shared_d3d11 != nullptr;
+}
+
+AVBufferRef *GetOrCreateSharedD3D11Device() noexcept {
+    std::lock_guard<std::mutex> Lock(g_shared_d3d11_mu);
+    if (!g_shared_d3d11) {
+        if (av_hwdevice_ctx_create(&g_shared_d3d11, AV_HWDEVICE_TYPE_D3D11VA, nullptr, nullptr, 0) < 0)
+            return nullptr;
+    }
+    return av_buffer_ref(g_shared_d3d11);
+}
 
 thread_local AVBufferRef *g_d3d11_device = nullptr;
 thread_local bool *g_decoder_reset = nullptr;
@@ -294,6 +335,7 @@ thread_local int64_t g_previous_playback_frame = -1;
 thread_local D3D11StagingReadback *g_d3d11_staging = nullptr;
 thread_local int64_t g_target_display_pts = AV_NOPTS_VALUE;
 thread_local bool g_all_pts_strictly_increasing = false;
+thread_local const bs_video *g_current_bs_video = nullptr;
 
 struct ScopedDisplayDecoder {
     AVBufferRef *PreviousDevice = g_d3d11_device;
@@ -302,16 +344,19 @@ struct ScopedDisplayDecoder {
     D3D11StagingReadback *PreviousStaging = g_d3d11_staging;
     int64_t PreviousTargetPts = g_target_display_pts;
     bool PreviousAllPtsIncreasing = g_all_pts_strictly_increasing;
+    const bs_video *PreviousVideo = g_current_bs_video;
 
     ScopedDisplayDecoder(AVBufferRef *Device, bool &Reset, int64_t PreviousPlaybackFrame = -1,
                          D3D11StagingReadback *Staging = nullptr,
-                         int64_t TargetPts = AV_NOPTS_VALUE, bool AllPtsStrictlyIncreasing = false) {
+                         int64_t TargetPts = AV_NOPTS_VALUE, bool AllPtsStrictlyIncreasing = false,
+                         const bs_video *Video = nullptr) {
         g_d3d11_device = Device;
         g_decoder_reset = &Reset;
         g_previous_playback_frame = PreviousPlaybackFrame;
         g_d3d11_staging = Staging;
         g_target_display_pts = TargetPts;
         g_all_pts_strictly_increasing = AllPtsStrictlyIncreasing;
+        g_current_bs_video = Video;
     }
     ~ScopedDisplayDecoder() {
         g_d3d11_device = PreviousDevice;
@@ -320,6 +365,7 @@ struct ScopedDisplayDecoder {
         g_d3d11_staging = PreviousStaging;
         g_target_display_pts = PreviousTargetPts;
         g_all_pts_strictly_increasing = PreviousAllPtsIncreasing;
+        g_current_bs_video = PreviousVideo;
     }
 };
 
@@ -467,15 +513,8 @@ bool IsSequentialDisplayFrame(int64_t N) noexcept {
     return bs_rust_is_sequential_display_frame(g_previous_playback_frame, N) != 0;
 }
 
-bool CanIdentifyAnchorByPts() noexcept {
-    return g_d3d11_device && g_all_pts_strictly_increasing;
-}
-
-bool ShouldSkipD3D11Readback(int64_t FramePts) noexcept {
-    return g_d3d11_device && g_all_pts_strictly_increasing &&
-           FramePts != AV_NOPTS_VALUE && g_target_display_pts != AV_NOPTS_VALUE &&
-           FramePts != g_target_display_pts;
-}
+bool CanIdentifyAnchorByPts() noexcept;
+bool ShouldSkipD3D11Readback(int64_t FramePts) noexcept;
 
 int TransferD3D11Frame(AVFrame *Dst, const AVFrame *HWFrame) noexcept {
     if (g_d3d11_staging && g_d3d11_device)
@@ -496,6 +535,21 @@ int ProbeStreamInfo(AVFormatContext *Format) {
     std::call_once(LogInstalled, [] { av_log_set_callback(BestSourceLog); });
     const AVFormatContext *Previous = g_stream_probe;
     g_stream_probe = Format;
+    // Matroska headers already carry the video codec parameters needed when reopening a cached index.
+    if (g_video_cache_probe && Format && Format->iformat && Format->iformat->name &&
+        Format->duration > 0 && !strcmp(Format->iformat->name, "matroska,webm")) {
+        for (unsigned i = 0; i < Format->nb_streams; ++i) {
+            const AVStream *St = Format->streams[i];
+            const AVCodecParameters *Par = St->codecpar;
+            if (Par && Par->codec_type == AVMEDIA_TYPE_VIDEO &&
+                !(St->disposition & AV_DISPOSITION_ATTACHED_PIC) &&
+                Par->codec_id != AV_CODEC_ID_NONE && Par->width > 0 && Par->height > 0 &&
+                St->time_base.den > 0) {
+                g_stream_probe = Previous;
+                return 0;
+            }
+        }
+    }
     // When opening a cached video index, avoid probing audio/subtitle/attachment streams
     // (font attachments with AV_CODEC_ID_NONE otherwise force FFmpeg to read up to probesize).
     std::vector<AVDiscard> PrevDiscard;
@@ -591,6 +645,7 @@ struct bs_video {
     bool ActiveDecoderIsD3D11 = false;
     bool CheckedPtsMonotonic = false;
     bool AllPtsStrictlyIncreasing = false;
+    bool AllPtsNonDecreasing = false;
     int64_t LastDisplayFrame = -1;
     DisplayMemoryBudget DisplayBudget;
     D3D11StagingReadback Staging;
@@ -605,22 +660,51 @@ struct bs_video {
         const int64_t NumFrames = Src ? Src->GetVideoProperties().NumFrames : 0;
         if (NumFrames <= 0) {
             AllPtsStrictlyIncreasing = false;
+            AllPtsNonDecreasing = false;
             return;
         }
         int64_t Prev = Src->GetFrameInfo(0).PTS;
         if (Prev == AV_NOPTS_VALUE) {
             AllPtsStrictlyIncreasing = false;
+            AllPtsNonDecreasing = false;
             return;
         }
+        bool StrictlyIncreasing = true;
         for (int64_t i = 1; i < NumFrames; ++i) {
             const int64_t Cur = Src->GetFrameInfo(i).PTS;
-            if (Cur == AV_NOPTS_VALUE || Cur <= Prev) {
+            if (Cur == AV_NOPTS_VALUE || Cur < Prev) {
                 AllPtsStrictlyIncreasing = false;
+                AllPtsNonDecreasing = false;
                 return;
             }
+            if (Cur == Prev)
+                StrictlyIncreasing = false;
             Prev = Cur;
         }
-        AllPtsStrictlyIncreasing = true;
+        AllPtsStrictlyIncreasing = StrictlyIncreasing;
+        AllPtsNonDecreasing = true;
+    }
+
+    bool IsUniqueSortedPts(int64_t Pts) const noexcept {
+        if (!AllPtsNonDecreasing || !Src || Pts == AV_NOPTS_VALUE)
+            return false;
+        const int64_t NumFrames = Src->GetVideoProperties().NumFrames;
+        int64_t Lo = 0;
+        int64_t Hi = NumFrames;
+        while (Lo < Hi) {
+            const int64_t Mid = Lo + (Hi - Lo) / 2;
+            if (Src->GetFrameInfo(Mid).PTS < Pts)
+                Lo = Mid + 1;
+            else
+                Hi = Mid;
+        }
+        if (Lo >= NumFrames || Src->GetFrameInfo(Lo).PTS != Pts)
+            return false;
+        if (Lo > 0 && Src->GetFrameInfo(Lo - 1).PTS == Pts)
+            return false;
+        if (Lo + 1 < NumFrames && Src->GetFrameInfo(Lo + 1).PTS == Pts)
+            return false;
+        return true;
     }
 
     void ResetHardwareRequestState() {
@@ -650,6 +734,23 @@ struct bs_video {
 
     ~bs_video() { CloseDisplay(); }
 };
+
+namespace bs_shim_hooks {
+bool CanIdentifyAnchorByPts() noexcept {
+    return g_d3d11_device &&
+           (g_all_pts_strictly_increasing || (g_current_bs_video && g_current_bs_video->AllPtsNonDecreasing));
+}
+
+bool ShouldSkipD3D11Readback(int64_t FramePts) noexcept {
+    if (!g_d3d11_device || FramePts == AV_NOPTS_VALUE || g_target_display_pts == AV_NOPTS_VALUE ||
+        FramePts == g_target_display_pts) {
+        return false;
+    }
+    if (g_all_pts_strictly_increasing)
+        return true;
+    return g_current_bs_video && g_current_bs_video->IsUniqueSortedPts(FramePts);
+}
+} // namespace bs_shim_hooks
 
 struct bs_audio {
     std::unique_ptr<BestAudioSource> Src;
@@ -778,6 +879,11 @@ extern "C" int bs_video_open(const char *path_utf8, int track, int threads, int 
                                       progress, progress_user, out, err, err_len);
 }
 
+extern "C" void bs_d3d11_prewarm(void) {
+    if (AVBufferRef *Ref = GetOrCreateSharedD3D11Device())
+        av_buffer_unref(&Ref);
+}
+
 extern "C" int bs_video_open_cached(const char *path_utf8, int track, int threads, int cache_mode,
                                     const char *cache_path_utf8, bs_video **out, char *err, size_t err_len) {
     if (!out || !path_utf8) {
@@ -785,7 +891,14 @@ extern "C" int bs_video_open_cached(const char *path_utf8, int track, int thread
         return BS_ERR;
     }
     *out = nullptr;
-    return Guard(err, err_len, [&]() -> int {
+    std::thread PrewarmThread;
+    if (!HasSharedD3D11Device()) {
+        try {
+            PrewarmThread = std::thread([] { bs_d3d11_prewarm(); });
+        } catch (...) {
+        }
+    }
+    const int rc = Guard(err, err_len, [&]() -> int {
         ScopedCacheOnlyGuard CacheGuard(true);
         ScopedVideoCacheProbe VideoProbe;
         auto V = std::make_unique<bs_video>();
@@ -795,6 +908,9 @@ extern "C" int bs_video_open_cached(const char *path_utf8, int track, int thread
         *out = V.release();
         return BS_OK;
     });
+    if (PrewarmThread.joinable())
+        PrewarmThread.join();
+    return rc;
 }
 
 extern "C" void bs_video_close(bs_video *v) {
@@ -914,7 +1030,8 @@ extern "C" int bs_video_get_frame_d3d11(bs_video *v, int64_t n, int playback, bs
         if (!v->D3D11) {
             if (v->D3D11DeviceInitFailed)
                 throw BestSourceHWDecoderException("D3D11VA is disabled for this file");
-            if (av_hwdevice_ctx_create(&v->D3D11, AV_HWDEVICE_TYPE_D3D11VA, nullptr, nullptr, 0) < 0) {
+            v->D3D11 = GetOrCreateSharedD3D11Device();
+            if (!v->D3D11) {
                 v->D3D11DeviceInitFailed = true;
                 throw BestSourceHWDecoderException("could not create a D3D11VA video device");
             }
@@ -932,7 +1049,7 @@ extern "C" int bs_video_get_frame_d3d11(bs_video *v, int64_t n, int playback, bs
         const auto Previous = playback ? v->LastDisplayFrame : -1;
         v->LastDisplayFrame = -1;
         ScopedDisplayDecoder Scope(v->D3D11, v->ResetDecoder, Previous,
-                                   &v->Staging, TargetInfo.PTS, v->AllPtsStrictlyIncreasing);
+                                   &v->Staging, TargetInfo.PTS, v->AllPtsStrictlyIncreasing, v);
         v->DisplayFrame.reset();
         v->DisplayFrame.reset(v->Src->GetFrame(n));
         if (!v->DisplayFrame)

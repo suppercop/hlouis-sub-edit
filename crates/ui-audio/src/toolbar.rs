@@ -53,13 +53,39 @@ impl ToolbarColors {
 /// consistent and legible. Appends shapes into `shapes` so the caller flushes all right-strip
 /// controls in a single `Painter::extend` call.
 #[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+pub(super) struct SliderColors {
+    pub track_bg: Color32,
+    pub border: Color32,
+    pub thumb_fill: Color32,
+    pub thumb_bd: Color32,
+}
+
+impl SliderColors {
+    #[inline]
+    pub(super) fn from_palette(pal: &Palette) -> Self {
+        let is_light = is_light_palette(pal);
+        let thumb_fill = rgba(pal.focus_ring);
+        Self {
+            track_bg: if is_light {
+                shade_color(rgba(pal.panel_bg), -10)
+            } else {
+                rgba(pal.grid_bg)
+            },
+            border: rgba(pal.border),
+            thumb_fill,
+            thumb_bd: shade_color(thumb_fill, -32),
+        }
+    }
+}
+
 pub(super) fn vertical_blue_slider(
     ui: &mut Ui,
     shapes: &mut Vec<Shape>,
     value: &mut f32,
     range: std::ops::RangeInclusive<f32>,
     height: f32,
-    pal: &Palette,
+    cols: &SliderColors,
     tooltip: &str,
 ) -> bool {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(16.0, height), Sense::click_and_drag());
@@ -79,29 +105,21 @@ pub(super) fn vertical_blue_slider(
     let current_val = f64::from(*value);
     resp.widget_info(|| WidgetInfo::slider(ui.is_enabled(), current_val, tooltip));
     let frac = ((*value - min_v) / (max_v - min_v).max(f32::EPSILON)).clamp(0.0, 1.0);
-    let is_light = is_light_palette(pal);
     let track = Rect::from_center_size(rect.center(), Vec2::new(3.5, (height - 4.0).max(8.0)));
-    let track_bg = if is_light {
-        shade_color(rgba(pal.panel_bg), -10)
-    } else {
-        rgba(pal.grid_bg)
-    };
-    shapes.push(Shape::rect_filled(track, 1.0, track_bg));
+    shapes.push(Shape::rect_filled(track, 1.0, cols.track_bg));
     shapes.push(Shape::rect_stroke(
         track,
         1.0,
-        Stroke::new(0.8, rgba(pal.border)),
+        Stroke::new(0.8, cols.border),
         egui::StrokeKind::Inside,
     ));
     let thumb_y = rect.bottom() - 5.0 - frac * (height - 10.0).max(1.0);
     let thumb = Rect::from_center_size(Pos2::new(rect.center().x, thumb_y), Vec2::new(14.0, 7.0));
-    let thumb_fill = rgba(pal.focus_ring);
-    let thumb_bd = shade_color(thumb_fill, -32);
-    shapes.push(Shape::rect_filled(thumb, 0.5, thumb_fill));
+    shapes.push(Shape::rect_filled(thumb, 0.5, cols.thumb_fill));
     shapes.push(Shape::rect_stroke(
         thumb,
         0.5,
-        Stroke::new(0.8, thumb_bd),
+        Stroke::new(0.8, cols.thumb_bd),
         egui::StrokeKind::Inside,
     ));
     if resp.hovered() {

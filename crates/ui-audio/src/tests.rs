@@ -1719,3 +1719,61 @@ fn expand_coarse_spectrum_rgba_matches_naive_stride4_exact() {
         );
     }
 }
+
+#[test]
+fn waveform_rasterize_partial_range_matches_reference_exact() {
+    let mut state = AudioPanelState::new(60_000);
+    state.spectrum_mode = false;
+    state.columns_buf = vec![
+        PeakBucket {
+            min: 0,
+            max: 0,
+            rms: 0,
+        },
+        PeakBucket {
+            min: -12_000,
+            max: 14_000,
+            rms: 6_000,
+        },
+        PeakBucket {
+            min: 0,
+            max: 0,
+            rms: 0,
+        },
+        PeakBucket {
+            min: -28_000,
+            max: 25_000,
+            rms: 15_000,
+        },
+        PeakBucket {
+            min: -400,
+            max: 400,
+            rms: 120,
+        },
+        PeakBucket {
+            min: 0,
+            max: 0,
+            rms: 0,
+        },
+    ];
+    let pal = theme::palette(ThemeSpec::Dark);
+    let width_px = state.columns_buf.len();
+    for height_px in [64usize, 101] {
+        let mut expected = vec![Color32::TRANSPARENT; width_px * height_px];
+        reference_rasterize_waveform(
+            &state.columns_buf,
+            width_px,
+            height_px,
+            1..5,
+            1.4,
+            &pal,
+            &mut expected,
+        );
+        state.pixel_buf = vec![Color32::TRANSPARENT; width_px * height_px];
+        state.rasterize_columns_range(width_px, height_px, 1..5, &pal);
+        assert_eq!(
+            state.pixel_buf, expected,
+            "partial range mismatch h={height_px}"
+        );
+    }
+}

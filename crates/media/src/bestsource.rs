@@ -192,6 +192,11 @@ impl BestSourceProvider {
         RawBsVideo::version()
     }
 
+    /// Pre-warms the shared D3D11VA hardware device on any thread (idempotent).
+    pub fn prewarm_d3d11() {
+        raw::prewarm_d3d11();
+    }
+
     /// Sets the `FFmpeg` log level used by `BestSource` (`AV_LOG_*`, e.g. 16 = error).
     pub fn set_ffmpeg_log_level(level: i32) {
         raw::set_ffmpeg_log_level(level);

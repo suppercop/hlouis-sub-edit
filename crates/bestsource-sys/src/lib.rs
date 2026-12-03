@@ -187,6 +187,7 @@ unsafe extern "C" {
         keyframe: *mut u8,
         count: i64,
     ) -> c_int;
+    pub fn bs_d3d11_prewarm();
     pub fn bs_video_get_frame_d3d11(
         v: *mut bs_video,
         n: i64,

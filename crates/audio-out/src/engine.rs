@@ -581,6 +581,10 @@ impl Engine {
         self.dev_rate
     }
 
+    const fn is_actively_playing(&self) -> bool {
+        self.playing && self.emitted < self.target
+    }
+
     fn finish_pending_eq_disable(&mut self) {
         if self.eq_pending_disable {
             self.eq.set_all_gains_db([0.0; BAND_COUNT]);
@@ -591,7 +595,7 @@ impl Engine {
     }
 
     fn restart(&mut self, start: u64, end: u64, speed: f64, target_gain: f32) {
-        let was_playing = self.playing;
+        let was_playing = self.is_actively_playing();
         self.total_frames = self.total_frames.max(self.source.total_frames());
         let end = end.min(self.total_frames);
         self.start = start.min(end);
@@ -636,7 +640,7 @@ impl Engine {
             self.eq.set_auto_headroom(params.auto_headroom);
             if params.enabled {
                 self.eq_pending_disable = false;
-                if !self.playing {
+                if !self.is_actively_playing() {
                     // Stopped: snap immediately so the first rendered sample after `play()` uses
                     // the exact EQ settings with no ramp or residual from prior state.
                     self.eq.set_enabled(true);
@@ -654,7 +658,7 @@ impl Engine {
                     self.eq.set_all_gains_db(params.bands_db);
                 }
             } else if self.eq.is_enabled() {
-                if self.playing {
+                if self.is_actively_playing() {
                     // Click-free live disable: ramp smoothly to flat unity, then bypass once settled.
                     self.eq.set_all_gains_db([0.0; BAND_COUNT]);
                     self.eq_pending_disable = true;
@@ -668,7 +672,9 @@ impl Engine {
                 }
             }
         }
-        if self.eq_pending_disable && (!self.playing || self.eq.is_bit_identical_bypass()) {
+        if self.eq_pending_disable
+            && (!self.is_actively_playing() || self.eq.is_bit_identical_bypass())
+        {
             self.finish_pending_eq_disable();
         }
     }
@@ -1337,8 +1343,9 @@ mod tests {
         let mut out = [0.0f32; 2];
         let quad_to_stereo = ChannelMixer::new(ChannelLayout::Quad, ChannelLayout::Stereo);
         quad_to_stereo.mix_frames(&[0.2, 0.4, 0.6, 0.8], &mut out, &mut g, 0.0);
-        let exp_l = crate::layout::soft_limit(0.2 + c * 0.6);
-        let exp_r = crate::layout::soft_limit(0.4 + c * 0.8);
+        let s = 1.0 / (1.0 + c);
+        let exp_l = (0.2 + c * 0.6) * s;
+        let exp_r = (0.4 + c * 0.8) * s;
         assert!((out[0] - exp_l).abs() < 1e-6 && (out[1] - exp_r).abs() < 1e-6);
 
         let mut out6 = [9.0f32; 6];
@@ -1510,5 +1517,38 @@ mod tests {
         let snap = shared.snapshot();
         assert_eq!(snap.stretcher_latency_frames, 0);
         assert!(snap.src_pos_at_cb >= pos_mid);
+    }
+    #[test]
+    fn play_after_natural_completion_snaps_eq_and_gain_deterministically() {
+        let src = tone_cache(48_000, 2, 48_000, 440.0);
+        let shared = Shared::new();
+        let mut eng = Engine::new(src, 48_000, 2).unwrap();
+        let mut buf = vec![0.0f32; 480 * 2];
+
+        // First run with EQ off: let it finish naturally without calling stop().
+        shared.play(1_200, 3_600);
+        let mut run1 = Vec::new();
+        for _ in 0..8 {
+            eng.render(&shared, &mut buf, 0, 0);
+            run1.extend_from_slice(&buf);
+        }
+
+        // Enable EQ, play, let finish, then disable EQ while idle (not stopped explicitly).
+        shared.set_eq(true, [6.0; BAND_COUNT]);
+        shared.play(1_200, 3_600);
+        for _ in 0..8 {
+            eng.render(&shared, &mut buf, 0, 0);
+        }
+        shared.set_eq(false, [0.0; BAND_COUNT]);
+        eng.render(&shared, &mut buf, 0, 0);
+
+        // Second run must be bit-identical to run1 from sample 0.
+        shared.play(1_200, 3_600);
+        let mut run2 = Vec::new();
+        for _ in 0..8 {
+            eng.render(&shared, &mut buf, 0, 0);
+            run2.extend_from_slice(&buf);
+        }
+        assert_eq!(run1, run2);
     }
 }

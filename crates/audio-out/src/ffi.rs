@@ -105,6 +105,8 @@ const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 0x0003;
 const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
 const VT_BLOB: u16 = 65;
 const RPC_E_CHANGED_MODE: HRESULT = 0x8001_0106_u32.cast_signed();
+/// -3.5 dB headroom trim for Windows Spatial Audio beds so Windows Sonic matches Aegisub loudness.
+const SPATIAL_HEADROOM_GAIN: f32 = 0.668_343_9;
 
 static CLSID_MM_DEVICE_ENUMERATOR: GUID = GUID {
     data1: 0xBCDE_0395,
@@ -803,7 +805,7 @@ fn run_spatial_thread(
                         std::slice::from_raw_parts_mut(raw_buf.cast::<f32>(), dst_frames)
                     };
                     for (f, dst_sample) in dst.iter_mut().enumerate() {
-                        *dst_sample = buf[f * bed_ch_usize + ch_idx];
+                        *dst_sample = buf[f * bed_ch_usize + ch_idx] * SPATIAL_HEADROOM_GAIN;
                     }
                 }
             }

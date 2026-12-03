@@ -1,5 +1,5 @@
 //! Owner trial acceptance tests for multichannel audio downmix, loudness parity with Aegisub's
-//! ITU-R BS.775 / `FFmpeg` path, spatial-OFF WASAPI fallback, and play-start determinism.
+//! `FFmpeg` `libswresample` path, spatial-OFF WASAPI fallback, and play-start determinism.
 
 use audio_cache::{AudioCache, AudioCacheConfig};
 use audio_out::{
@@ -50,30 +50,34 @@ fn owner_trial_w6_51_downmix_balance_loudness_and_no_silence() {
     const FRAMES: usize = 48_000 / 2;
     const AMP: f64 = 0.25;
 
-    for (name, mask, channels, expected_layout) in [
+    for (name, mask, channels, expected_layout, surround_count) in [
         (
             "eac3_51_side",
             MASK_5POINT1_SIDE,
             6u16,
             ChannelLayout::Layout5Point1Side,
+            2.0f32,
         ),
         (
             "ac3_51_back",
             MASK_5POINT1_BACK,
             6u16,
             ChannelLayout::Layout5Point1,
+            2.0f32,
         ),
         (
             "aac_51_default",
             0u64,
             6u16,
             ChannelLayout::Layout5Point1Side,
+            2.0f32,
         ),
         (
             "surround_71",
             MASK_7POINT1,
             8u16,
             ChannelLayout::Layout7Point1,
+            3.0f32,
         ),
     ] {
         let layout = ChannelLayout::from_ffmpeg_mask(mask, channels);
@@ -125,10 +129,11 @@ fn owner_trial_w6_51_downmix_balance_loudness_and_no_silence() {
         assert!(lr_db < 0.05, "{name}: L-R imbalance {lr_db:.3} dB");
 
         let mixer = ChannelMixer::new(layout, ChannelLayout::Stereo);
-        assert!((mixer.coeff(0, 0) - 1.0).abs() < 1e-6);
-        assert!((mixer.coeff(1, 1) - 1.0).abs() < 1e-6);
-        assert!((mixer.coeff(0, 2) - FRAC_1_SQRT_2).abs() < 1e-6);
-        assert!((mixer.coeff(1, 2) - FRAC_1_SQRT_2).abs() < 1e-6);
+        let norm = 1.0 / (1.0 + surround_count * FRAC_1_SQRT_2);
+        assert!((mixer.coeff(0, 0) - norm).abs() < 1e-6);
+        assert!((mixer.coeff(1, 1) - norm).abs() < 1e-6);
+        assert!((mixer.coeff(0, 2) - FRAC_1_SQRT_2 * norm).abs() < 1e-6);
+        assert!((mixer.coeff(1, 2) - FRAC_1_SQRT_2 * norm).abs() < 1e-6);
 
         // Windows Spatial Sound OFF (max_dynamic_objects == 0) MUST fall back to WASAPI.
         assert_eq!(
