@@ -39,6 +39,11 @@ impl SmallStr {
         buf: *b"Default\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
     };
 
+    pub(crate) const FX: Self = Self::Inline {
+        len: 2,
+        buf: *b"fx\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+    };
+
     #[inline]
     pub(crate) fn from_str_slice(s: &str) -> Self {
         let bytes = s.as_bytes();
@@ -1134,6 +1139,22 @@ impl EventsSection {
         self.entries.push(EventEntry::Event(event));
     }
 
+    /// Appends a batch of `AssEvent` items to the end of `[Events]` in one reservation pass.
+    pub fn extend_events(&mut self, events: Vec<AssEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        self.emit_format_if_missing = true;
+        let base = self.entries.len();
+        let count = events.len();
+        self.event_positions.reserve(count);
+        self.entries.reserve(count);
+        self.event_positions
+            .extend((base..base + count).map(to_u32_pos));
+        self.entries
+            .extend(events.into_iter().map(EventEntry::Event));
+    }
+
     /// Removes all entries and clears the event index.
     pub fn clear(&mut self) {
         self.emit_format_if_missing = true;
@@ -1541,6 +1562,53 @@ impl AssEvent {
             text: text.into(),
             clean_flags: CLEAN_CSV_FIELDS,
             ..Self::default()
+        }
+    }
+
+    /// Creates a generated `Dialogue` event with `Effect = "fx"` directly in one pass, avoiding
+    /// redundant setter calls and intermediate allocations on karaoke template emission hot paths.
+    #[inline]
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn dialogue_fx(
+        layer: i32,
+        start: AssTime,
+        end: AssTime,
+        style: &str,
+        name: &str,
+        margin_l: i32,
+        margin_r: i32,
+        margin_v: i32,
+        text: String,
+    ) -> Self {
+        let is_default_style = style == "Default";
+        let is_empty_name = name.is_empty();
+        let dirty_csv = (!is_default_style && style.contains([',', '\r', '\n']))
+            || (!is_empty_name && name.contains([',', '\r', '\n']));
+        let clean_flags = if dirty_csv { 0 } else { CLEAN_CSV_FIELDS };
+        Self {
+            stable_id: next_event_id(),
+            kind: EventKind::Dialogue,
+            clean_flags,
+            layer,
+            start,
+            end,
+            style: if is_default_style {
+                SmallStr::DEFAULT_STYLE
+            } else {
+                SmallStr::from_str_slice(style)
+            },
+            name: if is_empty_name {
+                SmallStr::EMPTY
+            } else {
+                SmallStr::from_str_slice(name)
+            },
+            margin_l,
+            margin_r,
+            margin_v,
+            effect: SmallStr::FX,
+            text,
+            raw_line: None,
         }
     }
 

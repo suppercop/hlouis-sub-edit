@@ -9,6 +9,9 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod font_metrics;
+pub use font_metrics::{FontFaceMetrics, FontTextExtents};
+
 use ass_core::{AssEvent, AssStyle, EventKind, ScriptFile};
 use std::ops::Range;
 

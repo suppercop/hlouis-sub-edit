@@ -123,12 +123,55 @@ function interpolate_alpha(pct, alpha1, alpha2)
 end
 "#;
 
+pub(crate) const SYL_FIELD_I: u32 = 1 << 0;
+pub(crate) const SYL_FIELD_START_TIME: u32 = 1 << 1;
+pub(crate) const SYL_FIELD_END_TIME: u32 = 1 << 2;
+pub(crate) const SYL_FIELD_DURATION: u32 = 1 << 3;
+pub(crate) const SYL_FIELD_MID_TIME: u32 = 1 << 4;
+pub(crate) const SYL_FIELD_KDUR: u32 = 1 << 5;
+pub(crate) const SYL_FIELD_TAG: u32 = 1 << 6;
+pub(crate) const SYL_FIELD_INLINE_FX: u32 = 1 << 7;
+pub(crate) const SYL_FIELD_LEFT: u32 = 1 << 8;
+pub(crate) const SYL_FIELD_CENTER: u32 = 1 << 9;
+pub(crate) const SYL_FIELD_RIGHT: u32 = 1 << 10;
+pub(crate) const SYL_FIELD_WIDTH: u32 = 1 << 11;
+pub(crate) const SYL_FIELD_HEIGHT: u32 = 1 << 12;
+pub(crate) const SYL_FIELD_X: u32 = 1 << 13;
+pub(crate) const SYL_FIELD_Y: u32 = 1 << 14;
+pub(crate) const SYL_FIELD_TEXT: u32 = 1 << 15;
+pub(crate) const SYL_FIELD_TEXT_STRIPPED: u32 = 1 << 16;
+pub(crate) const SYL_FIELD_PRESPACE: u32 = 1 << 17;
+pub(crate) const SYL_FIELD_POSTSPACE: u32 = 1 << 18;
+pub(crate) const SYL_FIELD_TEXT_SPACESTRIPPED: u32 = 1 << 19;
+pub(crate) const SYL_FIELD_ALL: u32 = (1 << 20) - 1;
+
+/// Static Lua-table access summary used by the fast path to skip populating unreferenced
+/// `line`/`orgline`/`syl`/`basesyl` fields when no dynamic environment access is present.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LuaTableUsage {
+    pub(crate) need_line: bool,
+    pub(crate) need_orgline: bool,
+    pub(crate) need_basesyl: bool,
+    pub(crate) syl_fields: u32,
+}
+
+impl LuaTableUsage {
+    pub(crate) const ALL: Self = Self {
+        need_line: true,
+        need_orgline: true,
+        need_basesyl: true,
+        syl_fields: SYL_FIELD_ALL,
+    };
+}
+
 #[derive(Clone)]
 pub(crate) struct LuaEnvTables {
     pub(crate) line: Table,
     pub(crate) orgline: Table,
     pub(crate) syl: Table,
     pub(crate) basesyl: Table,
+    pub(crate) fxgroup: Table,
+    pub(crate) usage: LuaTableUsage,
 }
 
 /// Converts a Lua `f64` to a wrapping 32-bit signed integer matching `LuaJIT` `bit.tobit`.
@@ -207,6 +250,7 @@ pub(crate) fn install_tenv_helpers(
     lua: &Lua,
     meta: &ScriptMeta,
     ctl_state: &Rc<RefCell<LineControl>>,
+    usage: LuaTableUsage,
 ) -> Result<LuaEnvTables, KaraError> {
     let globals = lua.globals();
     let _ = globals.raw_set("tenv", globals.clone());
@@ -222,7 +266,7 @@ pub(crate) fn install_tenv_helpers(
     let fxgroup_tbl = lua
         .create_table()
         .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
-    let _ = globals.raw_set("fxgroup", fxgroup_tbl);
+    let _ = globals.raw_set("fxgroup", fxgroup_tbl.clone());
 
     let line_tbl = lua
         .create_table_with_capacity(0, 24)
@@ -434,6 +478,8 @@ pub(crate) fn install_tenv_helpers(
         orgline: orgline_tbl,
         syl: syl_tbl,
         basesyl: basesyl_tbl,
+        fxgroup: fxgroup_tbl,
+        usage,
     })
 }
 
@@ -478,8 +524,12 @@ pub(crate) fn set_line_globals(
     orig_ev: &AssEvent,
     karaskel_out: &KaraskelOutput,
 ) {
-    populate_line_table(&tables.line, line, orig_ev, karaskel_out);
-    populate_line_table(&tables.orgline, line, orig_ev, karaskel_out);
+    if tables.usage.need_line {
+        populate_line_table(&tables.line, line, orig_ev, karaskel_out);
+    }
+    if tables.usage.need_orgline {
+        populate_line_table(&tables.orgline, line, orig_ev, karaskel_out);
+    }
 }
 
 fn populate_syl_table(
@@ -489,30 +539,74 @@ fn populate_syl_table(
     syl_text: &str,
     syl_fx: &str,
     karaskel_out: &KaraskelOutput,
+    fields: u32,
 ) {
-    let prespace = karaskel_out.syllable_prespace(syl);
-    let postspace = karaskel_out.syllable_postspace(syl);
-    let text_spacestripped = karaskel_out.syllable_text_spacestripped(syl);
-    let _ = tbl.raw_set("i", syl.i);
-    let _ = tbl.raw_set("start_time", syl.start_time);
-    let _ = tbl.raw_set("end_time", syl.end_time);
-    let _ = tbl.raw_set("duration", syl.duration);
-    let _ = tbl.raw_set("mid_time", syl.mid_time);
-    let _ = tbl.raw_set("kdur", syl.kdur);
-    let _ = tbl.raw_set("tag", syl.tag);
-    let _ = tbl.raw_set("inline_fx", syl_fx);
-    let _ = tbl.raw_set("left", syl.left);
-    let _ = tbl.raw_set("center", syl.center);
-    let _ = tbl.raw_set("right", syl.right);
-    let _ = tbl.raw_set("width", syl.width);
-    let _ = tbl.raw_set("height", syl.height);
-    let _ = tbl.raw_set("x", line.left + syl.center);
-    let _ = tbl.raw_set("y", line.middle);
-    let _ = tbl.raw_set("text", syl_text);
-    let _ = tbl.raw_set("text_stripped", syl_text);
-    let _ = tbl.raw_set("prespace", prespace);
-    let _ = tbl.raw_set("postspace", postspace);
-    let _ = tbl.raw_set("text_spacestripped", text_spacestripped);
+    if fields == 0 {
+        return;
+    }
+    if fields & SYL_FIELD_I != 0 {
+        let _ = tbl.raw_set("i", syl.i);
+    }
+    if fields & SYL_FIELD_START_TIME != 0 {
+        let _ = tbl.raw_set("start_time", syl.start_time);
+    }
+    if fields & SYL_FIELD_END_TIME != 0 {
+        let _ = tbl.raw_set("end_time", syl.end_time);
+    }
+    if fields & SYL_FIELD_DURATION != 0 {
+        let _ = tbl.raw_set("duration", syl.duration);
+    }
+    if fields & SYL_FIELD_MID_TIME != 0 {
+        let _ = tbl.raw_set("mid_time", syl.mid_time);
+    }
+    if fields & SYL_FIELD_KDUR != 0 {
+        let _ = tbl.raw_set("kdur", syl.kdur);
+    }
+    if fields & SYL_FIELD_TAG != 0 {
+        let _ = tbl.raw_set("tag", syl.tag);
+    }
+    if fields & SYL_FIELD_INLINE_FX != 0 {
+        let _ = tbl.raw_set("inline_fx", syl_fx);
+    }
+    if fields & SYL_FIELD_LEFT != 0 {
+        let _ = tbl.raw_set("left", syl.left);
+    }
+    if fields & SYL_FIELD_CENTER != 0 {
+        let _ = tbl.raw_set("center", syl.center);
+    }
+    if fields & SYL_FIELD_RIGHT != 0 {
+        let _ = tbl.raw_set("right", syl.right);
+    }
+    if fields & SYL_FIELD_WIDTH != 0 {
+        let _ = tbl.raw_set("width", syl.width);
+    }
+    if fields & SYL_FIELD_HEIGHT != 0 {
+        let _ = tbl.raw_set("height", syl.height);
+    }
+    if fields & SYL_FIELD_X != 0 {
+        let _ = tbl.raw_set("x", line.left + syl.center);
+    }
+    if fields & SYL_FIELD_Y != 0 {
+        let _ = tbl.raw_set("y", line.middle);
+    }
+    if fields & SYL_FIELD_TEXT != 0 {
+        let _ = tbl.raw_set("text", syl_text);
+    }
+    if fields & SYL_FIELD_TEXT_STRIPPED != 0 {
+        let _ = tbl.raw_set("text_stripped", syl_text);
+    }
+    if fields & SYL_FIELD_PRESPACE != 0 {
+        let _ = tbl.raw_set("prespace", karaskel_out.syllable_prespace(syl));
+    }
+    if fields & SYL_FIELD_POSTSPACE != 0 {
+        let _ = tbl.raw_set("postspace", karaskel_out.syllable_postspace(syl));
+    }
+    if fields & SYL_FIELD_TEXT_SPACESTRIPPED != 0 {
+        let _ = tbl.raw_set(
+            "text_spacestripped",
+            karaskel_out.syllable_text_spacestripped(syl),
+        );
+    }
 }
 
 pub(crate) fn set_syl_globals(
@@ -523,8 +617,29 @@ pub(crate) fn set_syl_globals(
     syl_fx: &str,
     karaskel_out: &KaraskelOutput,
 ) {
-    populate_syl_table(&tables.syl, line, syl, syl_text, syl_fx, karaskel_out);
-    populate_syl_table(&tables.basesyl, line, syl, syl_text, syl_fx, karaskel_out);
+    let fields = tables.usage.syl_fields;
+    if fields != 0 {
+        populate_syl_table(
+            &tables.syl,
+            line,
+            syl,
+            syl_text,
+            syl_fx,
+            karaskel_out,
+            fields,
+        );
+    }
+    if tables.usage.need_basesyl {
+        populate_syl_table(
+            &tables.basesyl,
+            line,
+            syl,
+            syl_text,
+            syl_fx,
+            karaskel_out,
+            SYL_FIELD_ALL,
+        );
+    }
 }
 
 fn populate_furi_table(
@@ -562,5 +677,7 @@ pub(crate) fn set_furi_globals(
     furi_text: &str,
 ) {
     populate_furi_table(&tables.syl, line, syl_i, furi, furi_text);
-    populate_furi_table(&tables.basesyl, line, syl_i, furi, furi_text);
+    if tables.usage.need_basesyl {
+        populate_furi_table(&tables.basesyl, line, syl_i, furi, furi_text);
+    }
 }

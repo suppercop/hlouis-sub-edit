@@ -749,6 +749,34 @@ impl SubtitleGridState {
     /// Syncs the underlying [`GridModel`] timings and O(1) render cache from `script`,
     /// preserving any active quick-filter mask.
     pub fn sync_from_script(&mut self, script: &ScriptFile) {
+        self.sync_from_script_inner(script, true);
+    }
+
+    /// Fast first-screen sync for large scripts (`>= 2,000` lines): populates row count,
+    /// timings/overlaps, non-default column bits, and hydrates the first 64 rows, while deferring
+    /// the full `LineClassIndex::from_script` scan until [`Self::finish_deferred_line_class`] runs
+    /// after the first frame paints.
+    ///
+    /// Returns `true` if `LineClassIndex` was deferred and must be completed later.
+    pub fn sync_from_script_first_screen(&mut self, script: &ScriptFile) -> bool {
+        let count = script
+            .events_section()
+            .map_or(0, ass_core::EventsSection::event_count);
+        if count < 2_000 || self.filter.is_active() {
+            self.sync_from_script_inner(script, true);
+            return false;
+        }
+        self.sync_from_script_inner(script, false);
+        true
+    }
+
+    /// Completes the deferred `LineClassIndex` build after the first screen has been painted.
+    pub fn finish_deferred_line_class(&mut self, script: &ScriptFile) {
+        self.model
+            .set_line_class(LineClassIndex::from_script(script));
+    }
+
+    fn sync_from_script_inner(&mut self, script: &ScriptFile, build_line_class: bool) {
         self.grid_rev = self.grid_rev.wrapping_add(1);
         let rev = self.grid_rev;
         let count = script
@@ -779,8 +807,12 @@ impl SubtitleGridState {
                 self.hydrate_row_with_text(idx, ev, ev.text(), rev);
             }
         }
-        self.model
-            .load_rows_with_class(&rows, LineClassIndex::from_script(script));
+        if build_line_class {
+            self.model
+                .load_rows_with_class(&rows, LineClassIndex::from_script(script));
+        } else {
+            self.model.load_rows(&rows);
+        }
         self.timing_scratch = rows;
         if self.filter.is_active() {
             self.apply_quick_filter(script);
