@@ -457,6 +457,10 @@ fn populate_line_table(
     let _ = tbl.raw_set("height", line.height);
     let _ = tbl.raw_set("x", line.x);
     let _ = tbl.raw_set("y", line.y);
+    let _ = tbl.raw_set("halign", line.halign());
+    let _ = tbl.raw_set("valign", line.valign());
+    let _ = tbl.raw_set("hcenter", line.center);
+    let _ = tbl.raw_set("vcenter", line.middle);
     let _ = tbl.raw_set("style", orig_ev.style());
     let _ = tbl.raw_set("actor", orig_ev.name());
     let _ = tbl.raw_set("effect", orig_ev.effect());

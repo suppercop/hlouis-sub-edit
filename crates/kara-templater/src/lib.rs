@@ -247,7 +247,9 @@ pub(crate) enum InlineVar {
     MarginR,
     MarginV,
     X,
+    Center,
     Y,
+    Middle,
     Left,
     Right,
     Top,
@@ -255,7 +257,9 @@ pub(crate) enum InlineVar {
     Width,
     Height,
     LX,
+    LCenter,
     LY,
+    LMiddle,
     LLeft,
     LRight,
     LTop,
@@ -352,16 +356,20 @@ impl InlineVar {
             "margin_l" => Self::MarginL,
             "margin_r" => Self::MarginR,
             "margin_v" => Self::MarginV,
-            "x" | "center" => Self::X,
-            "y" | "middle" => Self::Y,
+            "x" => Self::X,
+            "center" => Self::Center,
+            "y" => Self::Y,
+            "middle" => Self::Middle,
             "left" => Self::Left,
             "right" => Self::Right,
             "top" => Self::Top,
             "bottom" => Self::Bottom,
             "width" => Self::Width,
             "height" => Self::Height,
-            "lx" | "lcenter" => Self::LX,
-            "ly" | "lmiddle" => Self::LY,
+            "lx" => Self::LX,
+            "lcenter" => Self::LCenter,
+            "ly" => Self::LY,
+            "lmiddle" => Self::LMiddle,
             "lleft" => Self::LLeft,
             "lright" => Self::LRight,
             "ltop" => Self::LTop,
@@ -565,7 +573,7 @@ fn write_inline_var(
         InlineVar::SMid | InlineVar::CMid => push_i64(out, s_mid),
         InlineVar::KDur => push_i64(out, s_dur / 10),
         InlineVar::Si => push_usize(out, syl.map_or(0, |s| s.i)),
-        InlineVar::Sn => push_usize(out, karaskel_out.line_syllables(line).len()),
+        InlineVar::Sn => push_usize(out, karaskel_out.line_kara_count(line)),
         InlineVar::Li => push_usize(out, li),
         InlineVar::Ln => push_usize(out, ln),
         InlineVar::Ci => push_usize(out, ci),
@@ -579,21 +587,29 @@ fn write_inline_var(
             push_i64(out, v);
         }
         InlineVar::FDur => push_i64(out, furi.map_or(s_dur, |f| f.duration)),
-        InlineVar::FX | InlineVar::FCenter => {
-            format_num(out, furi.map_or(line.center, |f| line.left + f.center));
+        InlineVar::FX => {
+            format_floor_round(out, furi.map_or(line.x, |f| furi_x_coord(line, f)));
         }
-        InlineVar::FY | InlineVar::FMiddle => {
-            format_num(out, furi.map_or(line.middle, |f| f.middle));
+        InlineVar::FCenter => {
+            format_floor_round(out, furi.map_or(line.center, |f| line.left + f.center));
+        }
+        InlineVar::FY => {
+            format_floor_round(out, syl_y_coord(line, furi));
+        }
+        InlineVar::FMiddle => {
+            format_floor_round(out, furi.map_or(line.middle, |f| furi_middle(line, f)));
         }
         InlineVar::FLeft => {
-            format_num(out, furi.map_or(line.left, |f| line.left + f.left));
+            format_floor_round(out, furi.map_or(line.left, |f| line.left + f.left));
         }
         InlineVar::FRight => {
-            format_num(out, furi.map_or(line.right, |f| line.left + f.right));
+            format_floor_round(out, furi.map_or(line.right, |f| line.left + f.right));
         }
-        InlineVar::FTop => format_num(out, furi.map_or(line.top, |f| f.top)),
-        InlineVar::FBottom => format_num(out, furi.map_or(line.bottom, |f| f.bottom)),
-        InlineVar::FWidth => format_num(out, furi.map_or(line.width, |f| f.width)),
+        InlineVar::FTop => format_floor_round(out, furi.map_or(line.top, |f| furi_top(line, f))),
+        InlineVar::FBottom => {
+            format_floor_round(out, furi.map_or(line.bottom, |_| (line.top + 0.5).floor()));
+        }
+        InlineVar::FWidth => format_floor_round(out, furi.map_or(line.width, |f| f.width)),
         InlineVar::FHeight => format_num(out, furi.map_or(line.height, |f| f.height)),
         InlineVar::J => push_usize(out, j),
         InlineVar::MaxJ => push_usize(out, ctl.max_loops),
@@ -628,65 +644,94 @@ fn write_inline_var(
         }
         InlineVar::X => {
             let v = furi.map_or_else(
-                || syl.map_or(line.x, |s| line.left + s.center),
+                || syl.map_or(line.x, |s| syl_x_coord(line, s)),
+                |f| furi_x_coord(line, f),
+            );
+            format_floor_round(out, v);
+        }
+        InlineVar::Center => {
+            let v = furi.map_or_else(
+                || syl.map_or(line.center, |s| line.left + s.center),
                 |f| line.left + f.center,
             );
-            format_num(out, v);
+            format_floor_round(out, v);
         }
         InlineVar::Y => {
-            let v = furi.map_or_else(
-                || if syl.is_some() { line.middle } else { line.y },
-                |f| f.middle,
-            );
-            format_num(out, v);
+            let v = if syl.is_some() || furi.is_some() {
+                syl_y_coord(line, furi)
+            } else {
+                line.y
+            };
+            format_floor_round(out, v);
+        }
+        InlineVar::Middle => {
+            format_floor_round(out, furi.map_or(line.middle, |f| furi_middle(line, f)));
         }
         InlineVar::Left => {
             let v = furi.map_or_else(
                 || syl.map_or(line.left, |s| line.left + s.left),
                 |f| line.left + f.left,
             );
-            format_num(out, v);
+            format_floor_round(out, v);
         }
         InlineVar::Right => {
             let v = furi.map_or_else(
                 || syl.map_or(line.right, |s| line.left + s.right),
                 |f| line.left + f.right,
             );
-            format_num(out, v);
+            format_floor_round(out, v);
         }
-        InlineVar::Top => format_num(out, furi.map_or(line.top, |f| f.top)),
-        InlineVar::Bottom => format_num(out, furi.map_or(line.bottom, |f| f.bottom)),
+        InlineVar::Top => format_floor_round(out, furi.map_or(line.top, |f| furi_top(line, f))),
+        InlineVar::Bottom => {
+            format_floor_round(out, furi.map_or(line.bottom, |_| (line.top + 0.5).floor()));
+        }
         InlineVar::Width => {
             let v = furi.map_or_else(|| syl.map_or(line.width, |s| s.width), |f| f.width);
-            format_num(out, v);
+            format_floor_round(out, v);
         }
         InlineVar::Height => {
-            let v = furi.map_or_else(|| syl.map_or(line.height, |s| s.height), |f| f.height);
-            format_num(out, v);
+            if let Some(f) = furi {
+                format_num(out, f.height);
+            } else if let Some(s) = syl {
+                format_num(out, s.height);
+            } else {
+                format_floor_round(out, line.height);
+            }
         }
-        InlineVar::LX => format_num(out, line.center),
-        InlineVar::LY | InlineVar::SY | InlineVar::SMiddle | InlineVar::CY | InlineVar::CMiddle => {
-            format_num(out, line.middle);
+        InlineVar::LX => format_floor_round(out, line.x),
+        InlineVar::LCenter => format_floor_round(out, line.center),
+        InlineVar::LY => format_floor_round(out, line.y),
+        InlineVar::LMiddle => format_floor_round(out, line.middle),
+        InlineVar::LLeft => format_floor_round(out, line.left),
+        InlineVar::LRight => format_floor_round(out, line.right),
+        InlineVar::LTop => format_floor_round(out, line.top),
+        InlineVar::LBottom => format_floor_round(out, line.bottom),
+        InlineVar::LWidth => format_floor_round(out, line.width),
+        InlineVar::LHeight => format_floor_round(out, line.height),
+        InlineVar::SX | InlineVar::CX => {
+            format_floor_round(out, syl.map_or(line.x, |s| syl_x_coord(line, s)));
         }
-        InlineVar::LLeft => format_num(out, line.left),
-        InlineVar::LRight => format_num(out, line.right),
-        InlineVar::LTop | InlineVar::CTop | InlineVar::STop => format_num(out, line.top),
-        InlineVar::LBottom | InlineVar::CBottom | InlineVar::SBottom => {
-            format_num(out, line.bottom);
+        InlineVar::SCenter | InlineVar::CCenter => {
+            format_floor_round(out, syl.map_or(line.center, |s| line.left + s.center));
         }
-        InlineVar::LWidth => format_num(out, line.width),
-        InlineVar::LHeight => format_num(out, line.height),
-        InlineVar::SX | InlineVar::SCenter | InlineVar::CX | InlineVar::CCenter => {
-            format_num(out, syl.map_or(line.center, |s| line.left + s.center));
+        InlineVar::SY | InlineVar::CY => format_floor_round(out, syl_y_coord(line, furi)),
+        InlineVar::SMiddle | InlineVar::CMiddle => {
+            format_floor_round(out, furi.map_or(line.middle, |f| furi_middle(line, f)));
+        }
+        InlineVar::STop | InlineVar::CTop => {
+            format_floor_round(out, furi.map_or(line.top, |f| furi_top(line, f)));
+        }
+        InlineVar::SBottom | InlineVar::CBottom => {
+            format_floor_round(out, furi.map_or(line.bottom, |_| (line.top + 0.5).floor()));
         }
         InlineVar::SLeft | InlineVar::CLeft => {
-            format_num(out, syl.map_or(line.left, |s| line.left + s.left));
+            format_floor_round(out, syl.map_or(line.left, |s| line.left + s.left));
         }
         InlineVar::SRight | InlineVar::CRight => {
-            format_num(out, syl.map_or(line.right, |s| line.left + s.right));
+            format_floor_round(out, syl.map_or(line.right, |s| line.left + s.right));
         }
         InlineVar::SWidth | InlineVar::CWidth => {
-            format_num(out, syl.map_or(line.width, |s| s.width));
+            format_floor_round(out, syl.map_or(line.width, |s| s.width));
         }
         InlineVar::SHeight | InlineVar::CHeight => {
             format_num(out, syl.map_or(line.height, |s| s.height));
@@ -707,6 +752,64 @@ fn write_inline_var(
                 out.push_str(karaskel_out.line_text(line));
             }
         }
+    }
+}
+
+#[inline]
+fn syl_x_coord(line: &PreprocessedLine, syl: &KaraskelSyllable) -> f64 {
+    match line.alignment {
+        1 | 4 | 7 => line.left + syl.left,
+        3 | 6 | 9 => line.left + syl.right,
+        _ => line.left + syl.center,
+    }
+}
+
+#[inline]
+fn furi_x_coord(line: &PreprocessedLine, furi: &FuriganaEntry) -> f64 {
+    match line.alignment {
+        1 | 4 | 7 => line.left + furi.left,
+        3 | 6 | 9 => line.left + furi.right,
+        _ => line.left + furi.center,
+    }
+}
+
+#[inline]
+fn furi_top(line: &PreprocessedLine, furi: &FuriganaEntry) -> f64 {
+    (line.top + 0.5).floor() - furi.height
+}
+
+#[inline]
+fn furi_middle(line: &PreprocessedLine, furi: &FuriganaEntry) -> f64 {
+    (line.top + 0.5).floor() - furi.height * 0.5
+}
+
+#[inline]
+fn syl_y_coord(line: &PreprocessedLine, furi: Option<&FuriganaEntry>) -> f64 {
+    if let Some(f) = furi {
+        let ltop = (line.top + 0.5).floor();
+        match line.alignment {
+            7..=9 => ltop - f.height,
+            4..=6 => ltop - f.height * 0.5,
+            _ => ltop,
+        }
+    } else {
+        match line.alignment {
+            7..=9 => line.top,
+            4..=6 => line.middle,
+            _ => line.bottom,
+        }
+    }
+}
+
+/// Formats `v` rounded with Aegisub `kara-templater.lua` `math.floor(v + 0.5)`.
+#[inline]
+fn format_floor_round(out: &mut String, v: f64) {
+    let r = (v + 0.5).floor();
+    if r.is_finite() && r.abs() < 1e15 {
+        #[allow(clippy::cast_possible_truncation)]
+        push_i64(out, r as i64);
+    } else {
+        format_num(out, v);
     }
 }
 
@@ -1400,7 +1503,10 @@ impl KaraTemplater {
                         if !fxgroup_enabled(lua_ref, pt.fxgroup.as_deref()) {
                             continue;
                         }
-                        if pt.noblank && syl_text.trim().is_empty() && !pt.is_furi {
+                        if pt.noblank
+                            && (syl.duration <= 0 || syl_text.trim().is_empty())
+                            && !pt.is_furi
+                        {
                             continue;
                         }
                         if let Some(ref req_fx) = pt.fx

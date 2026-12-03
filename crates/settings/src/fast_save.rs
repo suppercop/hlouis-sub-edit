@@ -48,7 +48,7 @@ fn is_default_ui_state(u: &UiStatePrefs) -> bool {
         && u.recent_video_for_sub.is_empty()
         && u.recent_line_filter_for_sub.is_empty()
         && u.audio_h_zoom.is_none()
-        && !u.audio_link_zoom_volume
+        && u.audio_link_zoom_volume
         && u.grid_column_widths.is_none()
         && u.layout_view_mode.is_empty()
         && u.sort_key.as_bytes() == b"Start"
@@ -649,9 +649,8 @@ fn save_json_non_default(s: &AppSettings) -> Result<String, SettingsError> {
             out.push_str(",\n    \"audio_h_zoom\": ");
             push_f32(&mut out, hz);
         }
-        if s.ui_state.audio_link_zoom_volume {
-            out.push_str(",\n    \"audio_link_zoom_volume\": true");
-        }
+        out.push_str(",\n    \"audio_link_zoom_volume\": ");
+        push_bool(&mut out, s.ui_state.audio_link_zoom_volume);
         if let Some(ref widths) = s.ui_state.grid_column_widths {
             out.push_str(",\n    \"grid_column_widths\": [\n");
             for (idx, &w) in widths.iter().enumerate() {

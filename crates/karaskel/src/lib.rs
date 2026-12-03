@@ -298,7 +298,33 @@ pub struct PreprocessedLine {
     pub bottom: f64,
     pub x: f64,
     pub y: f64,
+    /// Effective style alignment (`1..=9`), matching `line.styleref.align` in `karaskel.lua`.
+    pub alignment: u8,
     pub(crate) syllables_range: CompactRange,
+}
+
+impl PreprocessedLine {
+    /// Horizontal alignment (`"left"`, `"center"`, or `"right"`), matching `line.halign` in `karaskel.lua`.
+    #[inline]
+    #[must_use]
+    pub const fn halign(&self) -> &'static str {
+        match self.alignment {
+            1 | 4 | 7 => "left",
+            3 | 6 | 9 => "right",
+            _ => "center",
+        }
+    }
+
+    /// Vertical alignment (`"top"`, `"middle"`, or `"bottom"`), matching `line.valign` in `karaskel.lua`.
+    #[inline]
+    #[must_use]
+    pub const fn valign(&self) -> &'static str {
+        match self.alignment {
+            7..=9 => "top",
+            4..=6 => "middle",
+            _ => "bottom",
+        }
+    }
 }
 
 /// `kara-templater.lua` template/code/mixin kind.
@@ -411,6 +437,14 @@ impl KaraskelOutput {
     #[must_use]
     pub fn line_syllables(&self, line: &PreprocessedLine) -> &[KaraskelSyllable] {
         &self.syllables[line.syllables_range.to_range()]
+    }
+
+    /// Returns the number of `\k`-tagged syllables on `line` (`line.kara.n` in Aegisub
+    /// `karaskel.lua`, excluding the 0-th pre-karaoke syllable).
+    #[inline]
+    #[must_use]
+    pub fn line_kara_count(&self, line: &PreprocessedLine) -> usize {
+        self.line_syllables(line).last().map_or(0, |s| s.i)
     }
 
     /// Returns the raw text of `syl` (including leading/trailing spaces).
@@ -673,7 +707,7 @@ pub fn preprocess_script_into(
         .events_section()
         .map_or(0, ass_core::EventsSection::event_count);
     out.lines.reserve(ev_count);
-    out.syllables.reserve(ev_count * 16);
+    out.syllables.reserve(ev_count * 21);
     out.highlights.reserve(ev_count * 16);
     out.text_arena.reserve(ev_count * 48);
 
@@ -859,6 +893,15 @@ fn preprocess_line_into(
                 syl.furigana_range,
             )
         };
+        if tr.start == tr.end && fr.start == fr.end {
+            let syl = &mut out.syllables[s_idx];
+            syl.width = 0.0;
+            syl.height = lm.height;
+            syl.left = cursor_x;
+            syl.center = cursor_x;
+            syl.right = cursor_x;
+            continue;
+        }
         let core_start = tr.start + pre_len;
         let core_end = tr.end - post_len;
 
@@ -1070,6 +1113,7 @@ fn preprocess_line_into(
         bottom,
         x,
         y,
+        alignment: u8::try_from(an).unwrap_or(2),
         syllables_range: CompactRange::from_usize(syl_start, syl_end),
     });
 }
@@ -1298,6 +1342,34 @@ fn flush_syl(
     let end_time = start_time.saturating_add(*cur_dur_ms);
     let raw_end = out.text_arena.len();
 
+    // Fast path for the common empty 0-th pre-karaoke syllable (`{\k...}` at start of line).
+    if !*cur_has_k && *cur_text_start == raw_end && pending_fx.is_none() {
+        let pos = CompactRange::from_usize(raw_end, raw_end);
+        let hl_pos = CompactRange::from_usize(*cur_hl_start, out.highlights.len());
+        let furi_pos = CompactRange::from_usize(out.furigana.len(), out.furigana.len());
+        out.syllables.push(KaraskelSyllable {
+            i: 0,
+            start_time,
+            end_time,
+            duration: 0,
+            mid_time: start_time,
+            kdur: 0,
+            tag: cur_tag,
+            text_range: pos,
+            prespace_len: 0,
+            postspace_len: 0,
+            inline_fx_range: *cur_fx_range,
+            width: 0.0,
+            height: 0.0,
+            left: 0.0,
+            center: 0.0,
+            right: 0.0,
+            highlights_range: hl_pos,
+            furigana_range: furi_pos,
+        });
+        return;
+    }
+
     // Aegisub `karaskel.lua` multi-highlight syntax: a syllable whose trimmed text is `#` or
     // fullwidth `＃` merges its timing slice as an additional highlight on the preceding syllable.
     let raw_slice = &out.text_arena[*cur_text_start..raw_end];
@@ -1455,7 +1527,9 @@ fn parse_syllables_into(
     let mut cur_has_k = false;
     let mut cur_hl_start = out.highlights.len();
     let mut cur_text_start = out.text_arena.len();
-    let mut have_started = false;
+    // In Aegisub `aegisub.parse_karaoke_data` + `karaskel.preproc_line_text`, the 0-th
+    // pre-karaoke syllable (`kara[0]`) always exists even when the line begins with `{\k...}`.
+    let mut have_started = true;
     let mut syl_counter = 0usize;
     let line_syl_base = out.syllables.len();
 
@@ -1747,28 +1821,34 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Romaji,,0,0,0,,{\\k50\\-glow}夢|<ゆめ{\\k30
         assert_eq!(out.lines.len(), 1);
         let line = &out.lines[0];
         let syls = out.line_syllables(line);
-        assert_eq!(syls.len(), 3);
-        assert_eq!(syls[0].i, 1);
-        assert_eq!(out.syllable_text(&syls[0]), "夢");
-        assert_eq!(out.syllable_fx(&syls[0]), "glow");
+        assert_eq!(syls.len(), 4);
+        assert_eq!(out.line_kara_count(line), 3);
+        assert_eq!(syls[0].i, 0);
+        assert_eq!(out.syllable_text(&syls[0]), "");
         assert!((syls[0].left - 0.0).abs() < 1e-6);
+        assert_eq!(syls[1].i, 1);
+        assert_eq!(out.syllable_text(&syls[1]), "夢");
+        assert_eq!(out.syllable_fx(&syls[1]), "glow");
+        assert!((syls[1].left - 0.0).abs() < 1e-6);
+        assert_eq!(line.halign(), "center");
+        assert_eq!(line.valign(), "bottom");
 
-        let f0 = &out.syllable_furigana(&syls[0])[0];
+        let f0 = &out.syllable_furigana(&syls[1])[0];
         assert_eq!(out.furigana_text(f0), "ゆめ");
         assert_eq!(f0.align, FuriganaAlign::Left);
         assert!(f0.used_furigana_style);
-        assert!((f0.left - syls[0].left).abs() < 1e-6);
+        assert!((f0.left - syls[1].left).abs() < 1e-6);
         assert!(f0.bottom <= line.top + 1e-6);
         assert!(f0.top < line.top);
 
-        let f1 = &out.syllable_furigana(&syls[1])[0];
+        let f1 = &out.syllable_furigana(&syls[2])[0];
         assert_eq!(f1.align, FuriganaAlign::Right);
-        assert!((f1.right - syls[1].right).abs() < 1e-6);
+        assert!((f1.right - syls[2].right).abs() < 1e-6);
 
-        let f2 = &out.syllable_furigana(&syls[2])[0];
+        let f2 = &out.syllable_furigana(&syls[3])[0];
         assert_eq!(f2.align, FuriganaAlign::ForceCenter);
-        assert_eq!(out.syllable_highlights(&syls[2]).len(), 2);
-        assert_eq!(syls[2].duration, 1000);
+        assert_eq!(out.syllable_highlights(&syls[3]).len(), 2);
+        assert_eq!(syls[3].duration, 1000);
     }
 
     #[test]
@@ -1791,20 +1871,26 @@ Dialogue: 0,0:00:03.00,0:00:05.00,Default,,0,0,0,,{\\k50}{\\k40}a{\\k0}
         let out = preprocess_script(&script, &MonoExtents, true);
 
         let syls0 = out.line_syllables(&out.lines[0]);
-        assert_eq!(syls0.len(), 1);
-        assert_eq!(out.syllable_text(&syls0[0]), "hi {unclosed");
+        assert_eq!(syls0.len(), 2);
+        assert_eq!(syls0[0].i, 0);
+        assert_eq!(out.syllable_text(&syls0[0]), "");
+        assert_eq!(out.syllable_text(&syls0[1]), "hi {unclosed");
 
         let syls1 = out.line_syllables(&out.lines[1]);
-        assert_eq!(syls1.len(), 3);
+        assert_eq!(syls1.len(), 4);
+        assert_eq!(syls1[0].i, 0);
         assert_eq!(out.syllable_text(&syls1[0]), "");
         assert_eq!(syls1[0].start_time, 0);
-        assert_eq!(syls1[0].duration, 500);
-        assert_eq!(out.syllable_text(&syls1[1]), "a");
-        assert_eq!(syls1[1].start_time, 500);
-        assert_eq!(syls1[1].duration, 400);
-        assert_eq!(out.syllable_text(&syls1[2]), "");
-        assert_eq!(syls1[2].start_time, 900);
-        assert_eq!(syls1[2].duration, 0);
+        assert_eq!(syls1[0].duration, 0);
+        assert_eq!(out.syllable_text(&syls1[1]), "");
+        assert_eq!(syls1[1].start_time, 0);
+        assert_eq!(syls1[1].duration, 500);
+        assert_eq!(out.syllable_text(&syls1[2]), "a");
+        assert_eq!(syls1[2].start_time, 500);
+        assert_eq!(syls1[2].duration, 400);
+        assert_eq!(out.syllable_text(&syls1[3]), "");
+        assert_eq!(syls1[3].start_time, 900);
+        assert_eq!(syls1[3].duration, 0);
     }
 
     #[test]
@@ -1881,7 +1967,7 @@ Dialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,{\\k50}東京|とう|!きょ�
         assert!(tpl.modifiers.nokeepbreak);
         assert_eq!(tpl.modifiers.loop_count, Some(2));
 
-        let syl = &out.line_syllables(&out.lines[0])[0];
+        let syl = &out.line_syllables(&out.lines[0])[1];
         assert_eq!(out.syllable_text(syl), "東京");
         let furis = out.syllable_furigana(syl);
         assert_eq!(furis.len(), 2);
@@ -1936,11 +2022,12 @@ Dialogue: 0,0:00:01.00,0:00:03.00,AB,,0,0,0,,{\\k50}a{\\k20\\-glow}#{\\k30}b
         assert_eq!(out.meta.res_x, 384.0);
         assert_eq!(out.meta.res_y, 288.0);
         let syls = out.line_syllables(&out.lines[0]);
-        assert_eq!(syls.len(), 2);
-        assert_eq!(out.syllable_text(&syls[0]), "a");
-        assert_eq!(syls[0].duration, 700);
-        assert_eq!(out.syllable_text(&syls[1]), "b");
-        assert_eq!(out.syllable_fx(&syls[1]), "glow");
+        assert_eq!(syls.len(), 3);
+        assert_eq!(syls[0].i, 0);
+        assert_eq!(out.syllable_text(&syls[1]), "a");
+        assert_eq!(syls[1].duration, 700);
+        assert_eq!(out.syllable_text(&syls[2]), "b");
+        assert_eq!(out.syllable_fx(&syls[2]), "glow");
     }
 
     #[test]
@@ -1967,30 +2054,35 @@ Dialogue: 0,0:00:12.00,0:00:15.00,Default,,0,0,0,,{\\k20}short{\\k20}exact_16_by
 
         // 1. \kt sets absolute karaoke timer offset for subsequent syllables.
         let s0 = out.line_syllables(&out.lines[0]);
-        assert_eq!(s0.len(), 3);
-        assert_eq!((s0[0].start_time, s0[0].end_time), (0, 300));
-        assert_eq!((s0[1].start_time, s0[1].end_time), (1000, 1200));
-        assert_eq!((s0[2].start_time, s0[2].end_time), (2000, 2400));
-        assert_eq!(s0[2].tag, "kf");
+        assert_eq!(s0.len(), 4);
+        assert_eq!(s0[0].i, 0);
+        assert_eq!((s0[1].start_time, s0[1].end_time), (0, 300));
+        assert_eq!((s0[2].start_time, s0[2].end_time), (1000, 1200));
+        assert_eq!((s0[3].start_time, s0[3].end_time), (2000, 2400));
+        assert_eq!(s0[3].tag, "kf");
 
         // 2. `#` followed by Japanese fullwidth space U+3000 or NBSP U+00A0 merges as highlight.
         let s1 = out.line_syllables(&out.lines[1]);
-        assert_eq!(s1.len(), 1);
-        assert_eq!(out.syllable_text(&s1[0]), "星");
-        assert_eq!(s1[0].duration, 1000);
-        assert_eq!(out.syllable_highlights(&s1[0]).len(), 3);
+        assert_eq!(s1.len(), 2);
+        assert_eq!(s1[0].i, 0);
+        assert_eq!(out.syllable_text(&s1[1]), "星");
+        assert_eq!(s1[1].duration, 1000);
+        assert_eq!(out.syllable_highlights(&s1[1]).len(), 3);
 
         // 3. RTL Arabic & Hebrew UTF-8 syllables preserve text & widths cleanly.
         let s2 = out.line_syllables(&out.lines[2]);
-        assert_eq!(s2.len(), 2);
-        assert_eq!(out.syllable_text(&s2[0]), "مرحبا");
-        assert_eq!(out.syllable_text(&s2[1]), "שלום");
-        assert!((s2[0].width - 50.0).abs() < 1e-6);
-        assert!((s2[1].width - 40.0).abs() < 1e-6);
+        assert_eq!(s2.len(), 3);
+        assert_eq!(s2[0].i, 0);
+        assert_eq!(out.syllable_text(&s2[1]), "مرحبا");
+        assert_eq!(out.syllable_text(&s2[2]), "שלום");
+        assert!((s2[1].width - 50.0).abs() < 1e-6);
+        assert!((s2[2].width - 40.0).abs() < 1e-6);
 
-        // 4. Empty dialogue line produces 0 syllables and 0 width without panicking.
+        // 4. Empty dialogue line produces only the empty 0-th syllable (`kara.n == 0`) and 0 width.
         let s3 = out.line_syllables(&out.lines[3]);
-        assert_eq!(s3, []);
+        assert_eq!(s3.len(), 1);
+        assert_eq!(s3[0].i, 0);
+        assert_eq!(out.line_kara_count(&out.lines[3]), 0);
         assert_eq!(out.line_text(&out.lines[3]), "");
         assert!((out.lines[3].width - 0.0).abs() < 1e-6);
 

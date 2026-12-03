@@ -342,16 +342,18 @@ impl ScriptFile {
 
     /// Returns a reference to the `[Events]` section, if present.
     #[must_use]
+    #[inline]
     pub fn events_section(&self) -> Option<&EventsSection> {
-        self.sections.iter().find_map(|s| match s {
+        self.sections.iter().rev().find_map(|s| match s {
             Section::Events(sec) => Some(sec),
             _ => None,
         })
     }
 
     /// Returns a mutable reference to the `[Events]` section, if present.
+    #[inline]
     pub fn events_section_mut(&mut self) -> Option<&mut EventsSection> {
-        self.sections.iter_mut().find_map(|s| match s {
+        self.sections.iter_mut().rev().find_map(|s| match s {
             Section::Events(sec) => Some(sec),
             _ => None,
         })

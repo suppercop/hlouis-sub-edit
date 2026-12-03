@@ -471,7 +471,9 @@ impl EditorApp {
     fn handle_audio_ready(&mut self, duration_ms: i64) {
         self.shell.audio_indexing_progress = None;
         let markers = std::mem::take(&mut self.shell.audio_markers);
+        let prev_link = self.shell.audio.link_zoom_volume;
         self.shell.attach_audio(duration_ms, markers);
+        self.shell.audio.link_zoom_volume = prev_link;
         self.rebuild_markers();
         if let Some(range) = self.transport.pending_audio.take() {
             let start = self

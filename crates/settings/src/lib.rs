@@ -480,8 +480,7 @@ pub struct UiStatePrefs {
     /// Persisted audio horizontal zoom slider value (`0.25..=8.0`); `None` migrates from `audio_h_zoom_ms_per_px`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_h_zoom: Option<f32>,
-    /// Persisted audio link vertical-zoom-to-volume toggle.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// Persisted audio link vertical-zoom-to-volume toggle (defaults to `true`, matching Aegisub and `AudioPanelState::default`).
     pub audio_link_zoom_volume: bool,
     /// Persisted subtitle grid column widths (`12` columns); `None` uses default widths.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -555,7 +554,7 @@ impl Default for UiStatePrefs {
             recent_video_for_sub: std::collections::BTreeMap::new(),
             recent_line_filter_for_sub: std::collections::BTreeMap::new(),
             audio_h_zoom: None,
-            audio_link_zoom_volume: false,
+            audio_link_zoom_volume: true,
             grid_column_widths: None,
             layout_view_mode: String::new(),
         }
@@ -790,7 +789,8 @@ pub(crate) const DEFAULT_UI_STATE_JSON: &str = concat!(
     "    \"export_strip_unused_styles\": false,\n",
     "    \"export_strip_comments\": false,\n",
     "    \"recent_video_for_sub\": {},\n",
-    "    \"recent_line_filter_for_sub\": {}\n",
+    "    \"recent_line_filter_for_sub\": {},\n",
+    "    \"audio_link_zoom_volume\": true\n",
     "  }"
 );
 
@@ -963,7 +963,8 @@ pub(crate) const DEFAULT_SETTINGS_JSON: &str = concat!(
     "    \"export_strip_unused_styles\": false,\n",
     "    \"export_strip_comments\": false,\n",
     "    \"recent_video_for_sub\": {},\n",
-    "    \"recent_line_filter_for_sub\": {}\n",
+    "    \"recent_line_filter_for_sub\": {},\n",
+    "    \"audio_link_zoom_volume\": true\n",
     "  },\n",
     "  \"playback_speed\": 1.0,\n",
     "  \"audio_eq_enabled\": false,\n",
@@ -1372,21 +1373,92 @@ mod tests {
     fn ui_state_view_prefs_save_restart_restore() {
         let mut s = AppSettings::default();
         s.ui_state.audio_h_zoom = Some(2.5);
-        s.ui_state.audio_link_zoom_volume = true;
+        s.ui_state.audio_link_zoom_volume = false;
         s.ui_state.grid_column_widths = Some([40.0; 12]);
         s.ui_state.layout_view_mode = "AudioAndSubs".to_owned();
         let json = s.save_json().expect("save");
         assert_eq!(json, serde_json::to_string_pretty(&s).expect("serde"));
+        assert!(
+            json.contains("\"audio_link_zoom_volume\": false"),
+            "false audio_link_zoom_volume must be explicitly written to JSON"
+        );
         let back = AppSettings::load_json(&json).expect("load");
         assert_eq!(back.ui_state.audio_h_zoom, Some(2.5));
-        assert!(back.ui_state.audio_link_zoom_volume);
+        assert!(!back.ui_state.audio_link_zoom_volume);
         assert_eq!(back.ui_state.grid_column_widths, Some([40.0; 12]));
         assert_eq!(back.ui_state.layout_view_mode, "AudioAndSubs");
         // Defaults stay off the wire and come back as defaults.
         let def = AppSettings::load_json(&AppSettings::default().save_json().expect("save"))
             .expect("load default");
         assert_eq!(def.ui_state.audio_h_zoom, None);
+        assert!(def.ui_state.audio_link_zoom_volume);
         assert_eq!(def.ui_state.layout_view_mode, "");
+    }
+
+    #[test]
+    fn ui_state_all_fields_roundtrip_default_and_non_default() {
+        // 1. Default values round-trip identically (and match serde output).
+        let def = AppSettings::default();
+        let def_json = def.save_json().expect("save default");
+        assert_eq!(
+            def_json,
+            serde_json::to_string_pretty(&def).expect("serde default")
+        );
+        let def_back = AppSettings::load_json(&def_json).expect("load default");
+        assert_eq!(def_back.ui_state, def.ui_state);
+
+        // 2. Every single UiStatePrefs field set to a non-default value round-trips identically.
+        let mut s = AppSettings::default();
+        let mut recent_vid = std::collections::BTreeMap::new();
+        recent_vid.insert("a.ass".to_owned(), "a.mkv".to_owned());
+        let mut recent_flt = std::collections::BTreeMap::new();
+        recent_flt.insert("a.ass".to_owned(), "karaoke".to_owned());
+        s.ui_state = UiStatePrefs {
+            audio_h_zoom_ms_per_px: 12.5,
+            audio_v_zoom: 2.25,
+            audio_volume: 0.65,
+            audio_spectrum_mode: false,
+            top_height_ratio: 0.45,
+            video_width_ratio: 0.38,
+            audio_height_ratio: 0.64,
+            video_zoom_fit: false,
+            video_zoom_tenths: 1500,
+            window_width: Some(1440.0),
+            window_height: Some(900.0),
+            window_x: Some(120.0),
+            window_y: Some(80.0),
+            window_maximized: true,
+            dialogs_json: Some("{\"shift_ms\":1500}".to_owned()),
+            sort_key: "Style".to_owned(),
+            sort_reverse: true,
+            sort_selected_only: true,
+            export_format: "Srt".to_owned(),
+            export_fps_enabled: true,
+            export_fps_mode: "VfrToCfr".to_owned(),
+            export_input_fps: 29.97,
+            export_output_fps: 24.0,
+            export_fps_reverse: true,
+            export_clean_enabled: false,
+            export_strip_garbage: false,
+            export_strip_extra_info: false,
+            export_strip_unused_styles: true,
+            export_strip_comments: true,
+            recent_video_for_sub: recent_vid,
+            recent_line_filter_for_sub: recent_flt,
+            audio_h_zoom: Some(3.25),
+            audio_link_zoom_volume: false,
+            grid_column_widths: Some([
+                36.0, 42.0, 88.0, 88.0, 62.0, 92.0, 74.0, 74.0, 44.0, 44.0, 44.0, 420.0,
+            ]),
+            layout_view_mode: "VideoAndSubs".to_owned(),
+        };
+        let nondef_json = s.save_json().expect("save non-default");
+        assert_eq!(
+            nondef_json,
+            serde_json::to_string_pretty(&s).expect("serde non-default")
+        );
+        let nondef_back = AppSettings::load_json(&nondef_json).expect("load non-default");
+        assert_eq!(nondef_back.ui_state, s.ui_state);
     }
 
     #[test]

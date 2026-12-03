@@ -65,12 +65,15 @@ use ui_shell::AppShell;
 struct FallbackTextExtents;
 impl TextExtents for FallbackTextExtents {
     fn extents(&self, style: &AssStyle, text: &str) -> TextMetric {
-        let h = style.fontsize().max(1.0);
-        let w = (text.chars().count() as f64) * h * 0.55;
+        let base_h = style.fontsize().max(1.0);
+        let scale_x = style.scale_x() / 100.0;
+        let scale_y = style.scale_y() / 100.0;
+        let n = text.chars().count() as f64;
+        let w = (n * base_h * 0.55 + n * style.spacing()) * scale_x;
         TextMetric {
             width: w,
-            height: h,
-            descent: h * 0.2,
+            height: base_h * scale_y,
+            descent: base_h * scale_y * 0.2,
             ext_lead: 0.0,
         }
     }
@@ -886,7 +889,9 @@ impl EditorApp {
         let wav = WavAudioProvider::from_path(wav_path).map_err(AppError::Audio)?;
         let dur = wav.duration_ms();
         let markers = TimelineMarkerIndex::new(Vec::new(), Vec::new());
+        let prev_link = self.shell.audio.link_zoom_volume;
         self.shell.attach_audio(dur, markers);
+        self.shell.audio.link_zoom_volume = prev_link;
         self.audio = Some(Box::new(wav));
         self.audio_path = Some(wav_path.to_path_buf());
         self.vad_cache.clear();
@@ -1013,8 +1018,12 @@ impl EditorApp {
         if let Some(ref mut sec) = self.second_sub {
             sec.sync_main_classes_from(self.shell.grid.model.line_class_index());
         }
-        let folds = ass_core::extract_folds(self.shell.doc.script());
-        self.shell.grid.model.set_folds(folds);
+        if self.shell.grid.has_any_comment() {
+            let folds = ass_core::extract_folds(self.shell.doc.script());
+            self.shell.grid.model.set_folds(folds);
+        } else if !self.shell.grid.model.folds().is_empty() {
+            self.shell.grid.model.set_folds(Vec::new());
+        }
         if self.shell.grid.filter.is_active() {
             self.shell.grid.apply_quick_filter(self.shell.doc.script());
         }
@@ -1032,6 +1041,34 @@ impl EditorApp {
             .collect();
         self.shell.dialogs.script_styles = styles;
         dialogs_exec::sync_properties_from_script(self);
+    }
+
+    /// Fast UI sync for timing-only commits (`CommitType::TIMES`): updates grid timings/overlaps
+    /// and hydrated viewport rows without rebuilding `LineClassIndex`, folds, styles, or spellcheck.
+    fn sync_times_only_from_doc(&mut self) {
+        self.last_audio_inactive_line = None;
+        self.shell
+            .grid
+            .sync_times_from_script(self.shell.doc.script());
+        self.shell.editbox.active_line = None;
+    }
+
+    /// Fast UI sync for text-only commits (`CommitType::TEXT`): preserves grid timings/overlaps,
+    /// lazily invalidates hydrated text caches, and skips rebuilding styles/properties.
+    fn sync_text_only_from_doc(&mut self) {
+        self.last_audio_inactive_line = None;
+        self.spell_sync.reset_keys();
+        self.shell
+            .grid
+            .sync_text_from_script(self.shell.doc.script());
+        if let Some(ref mut sec) = self.second_sub {
+            sec.sync_main_classes_from(self.shell.grid.model.line_class_index());
+        }
+        if !self.shell.grid.model.folds().is_empty() {
+            let folds = ass_core::extract_folds(self.shell.doc.script());
+            self.shell.grid.model.set_folds(folds);
+        }
+        self.shell.editbox.active_line = None;
     }
 
     /// Executes a canonical command ID end-to-end against `document` and logic crates.
@@ -1738,7 +1775,11 @@ impl EditorApp {
         forward: bool,
         all_rows: bool,
     ) -> Result<(), AppError> {
-        let sel_set: BTreeSet<usize> = self.shell.doc.selection().iter().copied().collect();
+        let sel_set: BTreeSet<usize> = if all_rows {
+            BTreeSet::new()
+        } else {
+            self.shell.doc.selection().iter().copied().collect()
+        };
         let opts = ShiftOptions {
             amount: ShiftAmount::TimeCs(amount_cs),
             direction: if forward {
@@ -1905,7 +1946,13 @@ impl EditorApp {
             .map_err(|e| AppError::Document(e.to_string()))?;
         self.stage1_tracker
             .record_commit_at_depth(self.shell.doc.undo_len(), tracked);
-        self.sync_ui_from_doc();
+        if commit_type == CommitType::TIMES {
+            self.sync_times_only_from_doc();
+        } else if commit_type == CommitType::TEXT {
+            self.sync_text_only_from_doc();
+        } else {
+            self.sync_ui_from_doc();
+        }
         Ok(())
     }
 

@@ -609,6 +609,28 @@ impl GridModel {
         }
     }
 
+    /// Fast path for timing-only commits (`CommitType::TIMES`): updates [`OverlapIndex`] in place
+    /// without rebuilding `LineClassIndex`, selection bitset, or `visible_map`.
+    ///
+    /// Falls back to [`Self::load_rows`] if `rows.len() != self.row_count()`.
+    pub fn update_timings_only(&mut self, rows: &[RowTiming]) {
+        if rows.len() != self.row_count() {
+            self.load_rows(rows);
+            return;
+        }
+        self.overlap.rebuild(rows);
+    }
+
+    /// Replaces the cached [`LineClassIndex`] without rebuilding timings or selection.
+    pub fn set_line_class(&mut self, line_class: LineClassIndex) {
+        self.line_class = line_class;
+        if self.line_filter != LineFilter::All {
+            self.rebuild_visible_map();
+            self.sync_visible_subset_flag();
+            self.ensure_active_row_visible();
+        }
+    }
+
     /// Loads events and classifies every line in a single pass, building pre-computed Dialogue and
     /// Karaoke index lists for O(1) filter switching.
     pub fn load_script(&mut self, script: &ScriptFile) {
@@ -1343,6 +1365,12 @@ impl GridModel {
     #[must_use]
     pub fn selected_indices(&self) -> Vec<usize> {
         let n = self.row_count();
+        if self.single_is_active {
+            return match self.active_row {
+                Some(r) if r < n => vec![r],
+                _ => Vec::new(),
+            };
+        }
         let mut out = Vec::with_capacity(self.selected_count);
         for (wi, &word_init) in self.selected_bits.iter().enumerate() {
             let mut w = word_init;

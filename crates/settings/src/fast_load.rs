@@ -1235,7 +1235,7 @@ fn empty_strings_default() -> AppSettings {
             recent_video_for_sub: BTreeMap::new(),
             recent_line_filter_for_sub: BTreeMap::new(),
             audio_h_zoom: None,
-            audio_link_zoom_volume: false,
+            audio_link_zoom_volume: true,
             grid_column_widths: None,
             layout_view_mode: String::new(),
         },
@@ -1810,6 +1810,18 @@ fn try_parse_canonical(json: &str) -> Option<AppSettings> {
         s.parse_string_map(&mut out.ui_state.recent_video_for_sub)?;
         if s.comma_key_colon(br#""recent_line_filter_for_sub""#) {
             s.parse_string_map(&mut out.ui_state.recent_line_filter_for_sub)?;
+            let pos_before_hz = s.pos;
+            if s.comma_key_colon(br#""audio_h_zoom""#) {
+                out.ui_state.audio_h_zoom = Some(s.f32_val()?);
+            } else {
+                s.pos = pos_before_hz;
+            }
+            let pos_before_link = s.pos;
+            if s.comma_key_colon(br#""audio_link_zoom_volume""#) {
+                out.ui_state.audio_link_zoom_volume = s.bool_val()?;
+            } else {
+                s.pos = pos_before_link;
+            }
             if !s.eat(b'}') {
                 return None;
             }
