@@ -1423,6 +1423,32 @@ fn find_tag_arg_end(inner: &str, start: usize) -> usize {
     i
 }
 
+fn find_top_level_backslash(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut in_bang = false;
+    while i < len {
+        if in_bang {
+            if bytes[i] == b'!' {
+                in_bang = false;
+            } else if is_lua_string_start(bytes, i) {
+                i = skip_lua_string(bytes, i);
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        match bytes[i] {
+            b'!' => in_bang = true,
+            b'\\' => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 #[allow(clippy::too_many_lines)]
 fn lint_known_tag_args(
     line_index: usize,
@@ -1570,9 +1596,12 @@ fn lint_known_tag_args(
             }
         }
         "t" => {
-            if let Some(bs_pos) = inner.find('\\') {
+            if let Some(bs_pos) = find_top_level_backslash(inner) {
                 let prefix = &inner[..bs_pos];
-                let prefix_commas = prefix.bytes().filter(|&b| b == b',').count();
+                let prefix_commas = split_top_level_commas(prefix)
+                    .as_slice()
+                    .len()
+                    .saturating_sub(1);
                 if prefix_commas > 3 {
                     out.push(Diagnostic {
                         line_index,
@@ -1782,9 +1811,19 @@ fn skip_lua_comment(bytes: &[u8], i: usize) -> usize {
     k
 }
 
-/// Replaces `$ci`, `$cn`, `$j`, `$maxj` outside string literals and comments with space-padded
-/// identifiers (` ci`, ` cn`, ` j`, ` maxj`) matching `kara-templater`'s inline expression
-/// normalization while preserving exact character column offsets for diagnostics.
+#[inline]
+fn is_known_inline_var(ident: &str) -> bool {
+    let mut buf = [0u8; 32];
+    if let Some(lower) = ascii_lower_stack(ident, &mut buf) {
+        KNOWN_INLINE_VARS.binary_search(&lower).is_ok()
+    } else {
+        let owned = ident.to_ascii_lowercase();
+        KNOWN_INLINE_VARS.binary_search(&owned.as_str()).is_ok()
+    }
+}
+
+/// Replaces known inline `$var`s outside string literals and comments with valid Lua
+/// identifiers while preserving exact character column offsets for diagnostics.
 fn normalize_inline_expr_vars_for_parse(expr: &str) -> String {
     let b = expr.as_bytes();
     let len = b.len();
@@ -1808,10 +1847,14 @@ fn normalize_inline_expr_vars_for_parse(expr: &str) -> String {
                     end += 1;
                 }
                 let ident = &expr[i + 1..end];
-                if matches!(ident, "ci" | "cn" | "j" | "maxj") {
+                if !ident.is_empty() && is_known_inline_var(ident) {
                     out.push_str(&expr[last..i]);
-                    out.push(' ');
-                    out.push_str(ident);
+                    if ident.eq_ignore_ascii_case("end") {
+                        out.push_str("_end");
+                    } else {
+                        out.push(' ');
+                        out.push_str(ident);
+                    }
                     last = end;
                 }
                 i = end;

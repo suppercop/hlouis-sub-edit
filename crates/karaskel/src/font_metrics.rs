@@ -241,7 +241,12 @@ impl FontFaceMetrics {
     #[must_use]
     pub fn measure(&self, style: &AssStyle, text: &str) -> TextMetric {
         let fontsize = style.fontsize().max(1.0);
-        let scale_em = fontsize / f64::from(self.units_per_em);
+        let cell_units = self.ascent + self.descent;
+        let scale_em = if cell_units > 0 {
+            fontsize / f64::from(cell_units)
+        } else {
+            fontsize / f64::from(self.units_per_em)
+        };
         let scale_x = style.scale_x() / 100.0;
         let scale_y = style.scale_y() / 100.0;
         let spacing = style.spacing();

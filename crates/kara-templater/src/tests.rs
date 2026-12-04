@@ -289,13 +289,14 @@ fn furi_preline_multi_retime_and_error_atomicity() {
     // left = floor(947.5 + 0.5) = 948, y = sy = sbottom = ltop = 1080 - 50 - 40 = 990.
     assert_eq!(ff[0].text(), r"{\pos(948,990)}ゆめ");
 
+    // Aegisub 3.5.1 `pre-line` strips karaoke tags unless `keeptags` is set.
     let ass_pre = format!(
         "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template pre-line,{{\\fad(200,200)}}\n\
          Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}ka{{\\k50}}ra\n",
         base_header()
     );
     let (sp, _) = run_ass_both(&ass_pre);
-    assert_eq!(fx_lines(&sp)[0].text(), r"{\fad(200,200)}{\k50}ka{\k50}ra");
+    assert_eq!(fx_lines(&sp)[0].text(), r"{\fad(200,200)}kara");
 
     let ass_multi = format!(
         "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl multi,!retime(\"syl\",0,0)!{{\\b1}}\n\
@@ -348,7 +349,7 @@ fn sandbox_blocks_io_os_loadlib_require_and_infinite_loops() {
     assert!(matches!(err, KaraError::LuaError { line_index: 0, .. }));
 
     let ass_req = format!(
-        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,assert(require == nil and load == nil and loadstring == nil and collectgarbage == nil)\n\
+        "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,code once,assert(require == nil and load == nil and loadstring == nil and collectgarbage == nil and os.execute == nil)\n\
          Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
         base_header()
     );
@@ -599,9 +600,9 @@ fn w5_fast_path_equivalence_globals_shadowing_syntax_and_edge_cases() {
     assert_eq!(fx_lines(&scfg)[0].text(), "0:");
     assert_eq!(fx_lines(&scfg)[1].text(), "0:a");
 
-    // 7. Lua 5.1 syntax errors (`!+5!`, `!1--2!`, `!retime("syl",100,)!`, `!$start!`) MUST
+    // 7. Lua 5.1 syntax errors (`!+5!`, `!1--2!`, `!retime("syl",100,)!`, `!$unknown_var!`) MUST
     //    return Err on BOTH fast path and plain path (never silently folded!).
-    for bad_expr in ["!+5!", "!1--2!", "!retime(\"syl\",100,)!", "!$start!"] {
+    for bad_expr in ["!+5!", "!1--2!", "!retime(\"syl\",100,)!", "!$unknown_var!"] {
         let ass_bad = format!(
             "{}Comment: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,template syl,{bad_expr}\n\
              Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,karaoke,{{\\k50}}a\n",
@@ -838,4 +839,72 @@ Dialogue: 0,0:00:03.00,0:00:04.00,RB,,0,0,0,karaoke,{\\k50}a{\\k50}b
     // RB (align=3): right=1910, left=1870, bottom=1065, middle=1045. syl1: right=20->x=1890, center=10->1880
     assert_eq!(fxs[4].text(), "1890,1065|1880,1045|2:a");
     assert_eq!(fxs[5].text(), "1910,1065|1900,1045|2:b");
+}
+
+#[test]
+fn real_style_template_kinds_run_with_aegisub_semantics() {
+    // Self-made fixture modelled on a real-world karaoke project (no owner content): covers
+    // code once (_G.os.time, helper functions, state tables), code line (_G.unicode.len, ci/cn),
+    // pre-line notext loop with \clip / meta.res_x / orgline.text_stripped, $ldur arithmetic,
+    // syl notext noblank, char noblank (move / pos / boolean "\\fad" expression),
+    // syl notext noblank loop with state helpers, line noblank, start2syl retime.
+    let ass = r#"[Script Info]
+ScriptType: v4.00+
+PlayResX: 1920
+PlayResY: 1080
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: KA,Arial,64,&H00FFFFFF,&H000000FF,&H00101010,&H00000000,0,0,0,0,100,100,1,0,1,2.5,0,8,80,80,30,1
+Style: KB,Arial,64,&H00FFFFFF,&H000000FF,&H00101010,&H00000000,0,0,0,0,100,100,0,0,1,2.5,0,2,80,80,40,1
+Style: KC,Verdana,60,&H00FFFFFF,&H000000FF,&H00101010,&H00000000,-1,0,0,0,100,100,1,0,1,2.5,0,8,80,80,30,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Comment: 0,0:00:00.00,0:00:00.00,KA,,0,0,0,code once,assert(_G.os.time() >= 0); math.randomseed(4242); pal = {"&H40C0FF&","&HFF8040&","&H80FF80&","&HF0F0F0&"}; bar = "m 0 0 l 80 0 l 80 3 l 0 3"; spark = "m 40 0 l 46 34 l 80 40 l 46 46 l 40 80 l 34 46 l 0 40 l 34 34"; chip = "m 0 5 l 12 0 l 9 8 l 0 5"; st = {}; function keep(k,v) st[k] = v; return v end
+Comment: 1,0:00:00.00,0:00:00.00,KA,,0,0,0,template pre-line notext loop 6,!retime("line",-40,0)!{\an5\move(!$lcenter+math.random(-40,40)!,$lmiddle,!$lcenter+math.random(-10,10)!,$lmiddle,0,110)\clip(0,!math.floor(line.top+(j-1)*$lheight/6)!,!meta.res_x!,!math.floor(line.top+j*$lheight/6)!)\1c!pal[(j%4)+1]!\3c&H101010&\bord2\blur0.8\shad0\alpha&H10&\t(80,110,\alpha&HFF&)}!orgline.text_stripped!
+Comment: 3,0:00:00.00,0:00:00.00,KA,,0,0,0,template pre-line notext loop 10,!retime("line",-40,0)!{\an5\move(!$lcenter+math.random(-math.floor($lwidth*0.5),math.floor($lwidth*0.5))!,!$lmiddle+math.random(-math.floor($lheight*0.4),math.floor($lheight*0.4))!,!$lcenter+math.random(-math.floor($lwidth*0.3),math.floor($lwidth*0.3))!,!$lmiddle+math.random(-math.floor($lheight*0.4),math.floor($lheight*0.4))!,0,120)\1c!pal[(j%4)+1]!\bord0\blur0.5\shad0\fscx!math.random(10,math.max(20,math.floor($lwidth*0.3)))!\fscy!math.random(40,160)!\alpha&H10&\t(80,120,\alpha&HFF&)\p1}!bar!
+Comment: 3,0:00:00.00,0:00:00.00,KA,,0,0,0,template pre-line notext loop 4,!retime("line",-40,0)!{\an5\move(!$lcenter+math.random(-math.floor($lwidth*0.4),math.floor($lwidth*0.4))!,!$lmiddle+math.random(-math.floor($lheight*0.4),math.floor($lheight*0.4))!,!$lcenter+math.random(-math.floor($lwidth*0.5),math.floor($lwidth*0.5))!,!$lmiddle+math.random(-math.floor($lheight*0.4),math.floor($lheight*0.4))!,!$ldur-80!,$ldur)\1c!pal[((j+1)%4)+1]!\bord0\blur0.5\shad0\fscx!math.random(12,math.max(24,math.floor($lwidth*0.35)))!\fscy!math.random(40,150)!\alpha&HFF&\t(!$ldur-80!,!$ldur-50!,\alpha&H20&)\t(!$ldur-20!,$ldur,\alpha&HFF&)\p1}!bar!
+Comment: 1,0:00:00.00,0:00:00.00,KA,,0,0,0,template syl notext noblank,!retime("syl",0,syl.end_time >= line.duration and 0 or 40)!{\an5\pos($scenter,$smiddle)\1c!pal[(($si-1)%2)+1]!\bord0\blur6\alpha&H40&\shad0\fscx!math.floor(syl.width+20)!\fscy!math.floor(syl.height*1.2)!\fad(15,70)\t(0,$sdur,\fscx!math.floor(syl.width+40)!\fscy!math.floor(syl.height*1.5)!\alpha&HFF&)\p1}!spark!
+Comment: 1,0:00:00.00,0:00:00.00,KA,,0,0,0,template char noblank,!retime("syl",0,0)!{\an5\move(!$center-7!,$middle,$center,$middle,0,!math.min(90,$dur)!)\1c&H40C0FF&\3c&H101010&\bord2\blur1\shad0\alpha&H40&\fscx130\fscy130\t(0,!math.min(90,$dur)!,\fscx100\fscy100\alpha&HFF&)}
+Comment: 2,0:00:00.00,0:00:00.00,KA,,0,0,0,template char noblank,!retime("syl",0,0)!{\an5\pos($center,$middle)\1c&HFF8040&\3c&H101010&\4c&H000000&\4a&H60&\bord3\blur0.3\xshad2\yshad2\fscx130\fscy130\frz!math.random(-5,5)!\t(0,!math.max(30,math.floor($dur*0.5))!,\fscx110\fscy110\frz0\bord2.8)\t(!math.max(30,math.floor($dur*0.5))!,$dur,\fscx100\fscy100\1c&HFFFFFF&\bord2.5)!(syl.end_time >= line.duration) and "\\fad(0,40)" or ""!}
+Comment: 3,0:00:00.00,0:00:00.00,KA,,0,0,0,template syl notext noblank loop 4,!retime("syl",0,syl.end_time >= line.duration and 0 or math.random(70,140))!{\an5\move(!$scenter+math.random(-math.floor(syl.width/2)-3,math.floor(syl.width/2)+3)!,!$smiddle+math.random(-6,6)!,!$scenter+math.random(12,36)*((j%2==0) and 1 or -1)!,!$smiddle+math.random(-24,24)!)\1c&HFFFFFF&\3c!pal[(($si+j)%4)+1]!\bord1.2\blur1.4\shad0\fscx!keep("sz",math.random(50,100))!\fscy!st.sz!\frz!math.random(-30,30)!\fad(15,100)\t(\frz!math.random(-60,60)!)\p1}!chip!
+Comment: 2,0:00:00.00,0:00:00.00,KB,,0,0,0,template line noblank,!retime("line",-40,0)!{\an5\pos($lcenter,$lmiddle)\1c&HFFFFFF&\3c&H101010&\4c&H000000&\4a&H60&\bord3\blur0.3\xshad2\yshad2\alpha&HFF&\t(40,60,\alpha&H00&)\fad(0,40)}
+Comment: 0,0:00:00.00,0:00:00.00,KC,,0,0,0,code once,tone = {"&HE0A0FF&","&HA0C0FF&","&HFFB0D0&","&HB0E0FF&"}; disc = "m 40 0 b 94 0 94 80 40 80 b -14 80 -14 0 40 0"; kite = "m 8 0 l 16 8 l 8 16 l 0 8"; mem = {}; tmap = {}; tn = 0; function put(k,v) mem[k] = v; return v end; function pick(t) if not tmap[t] then tn = tn + 1; tmap[t] = tone[((tn-1)%4)+1] end; return tmap[t] end
+Comment: 0,0:00:00.00,0:00:00.00,KC,,0,0,0,code line,ci = { 0, 0 }; cn = _G.unicode.len((orgline.text_stripped:gsub(" ",""))); function bump(i) ci[i] = ci[i] + 1; return "" end
+Comment: 1,0:00:00.00,0:00:00.00,KC,,0,0,0,template pre-line notext,!retime("line",-40,0)!{\an5\pos($lcenter,$lmiddle)\1c!pick(line.start_time)!\bord0\blur10\alpha&HFF&\shad0\fscx!math.floor($lwidth*0.6)!\fscy!math.floor($lheight*1.05)!\t(0,70,\alpha&H70&)\t(70,!math.min(300,$ldur)!,\fscx!math.floor($lwidth*0.9)!\fscy!math.floor($lheight*1.3)!\alpha&HFF&)\p1}!disc!
+Comment: 2,0:00:00.00,0:00:00.00,KC,,0,0,0,template char noblank,!bump(1)!!retime("start2syl",-40,0)!{\an5\1c&HFFFFFF&\3c&HA050D0&\bord2\blur3\shad0\fscx96\fscy96\fad(70,0)\move($center,!$middle+4!,$center,$middle,0,!math.min(120,$dur)!)\t(0,!math.min(120,$dur)!,\fscx100\fscy100\blur1.8)}
+Dialogue: 0,0:01:10.00,0:01:12.52,KA,,0,0,0,karaoke,{\k24}Ka{\k15}ze {\k8}no{\k18}ri
+Dialogue: 0,0:01:10.00,0:01:12.52,KB,,0,0,0,karaoke,Gió lên
+Dialogue: 0,0:05:20.00,0:05:24.76,KC,,0,0,0,karaoke,{\k41}Ki{\k30}n
+"#;
+    let (script, report) = run_ass(ass);
+    // KA: 6 + 10 + 4 (pre-line loops) + 4 syls (syl) + 8 chars * 2 (char) + 4 syls * 4 (syl loop) = 56
+    // KB: 1 (line)
+    // KC: 1 (pre-line) + 3 chars (char) = 4
+    assert_eq!(report.generated_fx_lines, 61);
+    let fxs = fx_lines(&script);
+    assert_eq!(fxs.len(), 61);
+    // KA pre-line notext: start retimed -40 ms (0:01:09.96), Layer 1.
+    // [UPGRADE] Aegisub 3.5.1 ignores `notext` on pre-line templates and appends the stripped line
+    // text anyway (text shown twice, or text glued after a \p1 drawing). Owner rule: Aegisub bugs
+    // are fixed, not copied - `notext` is honoured, so the text appears exactly once here.
+    assert_eq!(fxs[0].layer(), 1);
+    assert_eq!(fxs[0].start().as_cs(), 6996);
+    assert_eq!(fxs[0].end().as_cs(), 7252);
+    assert_eq!(fxs[0].style(), "KA");
+    assert_eq!(fxs[0].effect(), "fx");
+    assert!(fxs[0].text().ends_with("}Kaze nori"));
+    assert_eq!(fxs[0].text().matches("Kaze nori").count(), 1);
+    // Third pre-line template ($ldur = 2520): !$ldur-80! = 2440, $ldur = 2520
+    assert!(fxs[16].text().contains("2440,2520)"));
+    assert!(fxs[16].text().ends_with("}m 0 0 l 80 0 l 80 3 l 0 3"));
+    assert!(!fxs[16].text().contains("Kaze nori"));
+    // KB line noblank
+    assert_eq!(fxs[56].style(), "KB");
+    assert!(fxs[56].text().ends_with("Gió lên"));
+    // KC pre-line notext ends with its drawing, no line text appended
+    assert_eq!(fxs[57].style(), "KC");
+    assert!(fxs[57].text().ends_with("b -14 80 -14 0 40 0"));
+    assert!(!fxs[57].text().contains("Kin"));
 }

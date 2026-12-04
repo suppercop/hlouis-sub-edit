@@ -283,6 +283,7 @@ dependencies = [
  "egui",
  "egui_kittest",
  "fonts",
+ "fonts-dwrite",
  "frame-cache",
  "frame-tools",
  "hlouis-tools",
@@ -1910,6 +1911,7 @@ dependencies = [
  "fonts",
  "thiserror 2.0.21",
  "windows",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

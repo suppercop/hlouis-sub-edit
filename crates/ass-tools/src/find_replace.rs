@@ -95,7 +95,7 @@ impl<'a> SearchMatcher<'a> {
     #[inline]
     fn may_match_line(&mut self, text: &str) -> Result<bool, ToolsError> {
         match self {
-            Self::Exact(q) => Ok(text.contains(*q)),
+            Self::Exact(q) => Ok(find_exact_bytes(text.as_bytes(), q.as_bytes()).is_some()),
             Self::AsciiIcase {
                 lower,
                 has_unicode_fold,
@@ -127,6 +127,45 @@ fn ensure_fallback_regex<'r>(
         *slot = Some(re);
     }
     Ok(slot.as_ref().unwrap_or_else(|| unreachable!()))
+}
+
+#[inline]
+fn find_exact_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let nlen = needle.len();
+    if nlen == 0 || nlen > haystack.len() {
+        return None;
+    }
+    let first = needle[0];
+    let last = needle[nlen - 1];
+    let end = haystack.len() - nlen;
+    let scan = &haystack[..=end];
+    let (chunks, _) = scan.as_chunks::<8>();
+    let mut i = 0usize;
+    for &chunk in chunks {
+        let w = u64::from_ne_bytes(chunk);
+        if crate::swar_has_byte(w, first) {
+            for j in 0..8 {
+                let pos = i + j;
+                if haystack[pos] == first
+                    && haystack[pos + nlen - 1] == last
+                    && (nlen <= 2 || haystack[pos + 1..pos + nlen - 1] == needle[1..nlen - 1])
+                {
+                    return Some(pos);
+                }
+            }
+        }
+        i += 8;
+    }
+    while i <= end {
+        if haystack[i] == first
+            && haystack[i + nlen - 1] == last
+            && (nlen <= 2 || haystack[i + 1..i + nlen - 1] == needle[1..nlen - 1])
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 #[inline]
@@ -314,23 +353,25 @@ fn replace_skipping_tags(
     // `{` or `\`, replace directly without scanning override blocks or re-searching.
     match matcher {
         SearchMatcher::Exact(query) => {
-            let Some(first_pos) = text.find(*query) else {
+            let qbytes = query.as_bytes();
+            let bytes = text.as_bytes();
+            let Some(first_pos) = find_exact_bytes(bytes, qbytes) else {
                 return Ok(None);
             };
-            if !crate::contains_either_byte_swar(text.as_bytes(), b'{', b'\\') {
+            if !crate::contains_either_byte_swar(bytes, b'{', b'\\') {
                 let mut out = String::with_capacity(text.len() + 16);
                 out.push_str(&text[..first_pos]);
                 out.push_str(replacement);
-                let mut last = first_pos + query.len();
+                let mut last = first_pos + qbytes.len();
                 let mut count = 1usize;
-                while text.len() - last >= query.len() {
-                    let Some(rel) = text[last..].find(*query) else {
+                while bytes.len() - last >= qbytes.len() {
+                    let Some(rel) = find_exact_bytes(&bytes[last..], qbytes) else {
                         break;
                     };
                     let pos = last + rel;
                     out.push_str(&text[last..pos]);
                     out.push_str(replacement);
-                    last = pos + query.len();
+                    last = pos + qbytes.len();
                     count += 1;
                 }
                 out.push_str(&text[last..]);
@@ -466,19 +507,28 @@ fn apply_plain_replace(
 ) -> Result<(), ToolsError> {
     match matcher {
         SearchMatcher::Exact(query) => {
-            let mut iter = plain.match_indices(*query).peekable();
-            if iter.peek().is_none() {
+            let qbytes = query.as_bytes();
+            let bytes = plain.as_bytes();
+            let Some(first) = find_exact_bytes(bytes, qbytes) else {
                 return Ok(());
-            }
+            };
             if out.capacity() == 0 {
                 out.reserve(full_text.len() + 16);
             }
             out.push_str(&full_text[*copied_until..plain_start]);
-            let mut last = 0usize;
-            for (start, matched) in iter {
+            let qlen = qbytes.len();
+            out.push_str(&plain[..first]);
+            out.push_str(replacement);
+            *total += 1;
+            let mut last = first + qlen;
+            while bytes.len() - last >= qlen {
+                let Some(rel) = find_exact_bytes(&bytes[last..], qbytes) else {
+                    break;
+                };
+                let start = last + rel;
                 out.push_str(&plain[last..start]);
                 out.push_str(replacement);
-                last = start + matched.len();
+                last = start + qlen;
                 *total += 1;
             }
             out.push_str(&plain[last..]);
@@ -591,21 +641,43 @@ fn replace_segment(
 ) -> Result<Option<(String, usize)>, ToolsError> {
     match matcher {
         SearchMatcher::Exact(query) => {
-            let mut iter = input.match_indices(*query).peekable();
-            if iter.peek().is_none() {
+            let qbytes = query.as_bytes();
+            let bytes = input.as_bytes();
+            let Some(first) = find_exact_bytes(bytes, qbytes) else {
                 return Ok(None);
-            }
-            let mut out = String::with_capacity(input.len() + 16);
-            let mut last = 0usize;
-            let mut count = 0usize;
-            for (start, matched) in iter {
-                out.push_str(&input[last..start]);
+            };
+            let qlen = qbytes.len();
+            let rest_start = first + qlen;
+            if let Some(rel) = find_exact_bytes(&bytes[rest_start..], qbytes) {
+                let second = rest_start + rel;
+                let extra = replacement.len().saturating_sub(qlen).saturating_mul(2);
+                let mut out = String::with_capacity(input.len() + extra);
+                out.push_str(&input[..first]);
                 out.push_str(replacement);
-                last = start + matched.len();
-                count += 1;
+                out.push_str(&input[rest_start..second]);
+                out.push_str(replacement);
+                let mut count = 2usize;
+                let mut last = second + qlen;
+                while bytes.len() - last >= qlen {
+                    let Some(rel2) = find_exact_bytes(&bytes[last..], qbytes) else {
+                        break;
+                    };
+                    let start = last + rel2;
+                    out.push_str(&input[last..start]);
+                    out.push_str(replacement);
+                    last = start + qlen;
+                    count += 1;
+                }
+                out.push_str(&input[last..]);
+                Ok(Some((out, count)))
+            } else {
+                let out_len = input.len() - qlen + replacement.len();
+                let mut out = String::with_capacity(out_len);
+                out.push_str(&input[..first]);
+                out.push_str(replacement);
+                out.push_str(&input[rest_start..]);
+                Ok(Some((out, 1)))
             }
-            out.push_str(&input[last..]);
-            Ok(Some((out, count)))
         }
         SearchMatcher::AsciiIcase {
             lower,

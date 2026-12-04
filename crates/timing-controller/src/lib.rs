@@ -245,7 +245,10 @@ impl SnapIndex {
 
         let mut kf_end: Vec<i64> = keyframe_frames
             .iter()
-            .map(|&f| timecodes.frame_to_time_ms(f, TimeType::End))
+            .filter_map(|&f| {
+                f.checked_sub(1)
+                    .map(|prev| timecodes.frame_to_time_ms(prev, TimeType::End))
+            })
             .collect();
         if !kf_end.is_sorted() {
             kf_end.sort_unstable();
@@ -675,6 +678,37 @@ impl SnapIndex {
             cfg,
             exclude_line,
             false,
+            None,
+            None,
+        )
+    }
+
+    /// Snaps an end-marker `target_ms` against enabled snap sources within `threshold_ms`,
+    /// using end-midpoint keyframes and ignoring line boundaries owned exclusively by `exclude_line`.
+    #[inline]
+    #[must_use]
+    pub fn snap_excluding_end(
+        &self,
+        target_ms: i64,
+        threshold_ms: i64,
+        video_pos_ms: Option<i64>,
+        cfg: &TimingControllerConfig,
+        disable_snap: bool,
+        exclude_line: Option<usize>,
+    ) -> SnapResult {
+        if disable_snap || threshold_ms <= 0 {
+            return SnapResult {
+                snapped_ms: target_ms,
+                source: None,
+            };
+        }
+        self.snap_excluding_kind_max_d(
+            target_ms,
+            threshold_ms.cast_unsigned(),
+            video_pos_ms,
+            cfg,
+            exclude_line,
+            true,
             None,
             None,
         )
@@ -1523,7 +1557,7 @@ mod tests {
         );
 
         // DragTarget::Both snaps end edge to keyframe 120's End midpoint (around 5026 ms).
-        let kf120_end = tc.frame_to_time_ms(120, TimeType::End);
+        let kf120_end = tc.frame_to_time_ms(119, TimeType::End);
         ctrl.begin_drag(DragTarget::Both {
             anchor_offset_ms: 0,
         });
@@ -1597,7 +1631,10 @@ mod tests {
             let snap_idx = SnapIndex::build_with_timecodes(&script, frames, &tc);
             for &frame in frames {
                 let expected_start = tc.frame_to_time_ms(frame, TimeType::Start);
-                let expected_end = tc.frame_to_time_ms(frame, TimeType::End);
+                if frame == 0 {
+                    continue;
+                }
+                let expected_end = tc.frame_to_time_ms(frame - 1, TimeType::End);
 
                 let mut ctrl =
                     DialogueTimingController::new(TimingControllerConfig::default(), 60_000);
@@ -1634,10 +1671,27 @@ mod tests {
                         .as_cs();
                 assert_eq!(
                     tc.time_cs_to_frame(end_cs, TimeType::End),
-                    frame,
+                    frame - 1,
                     "{label} end cs roundtrip f={frame}"
                 );
             }
         }
+    }
+    #[test]
+    fn end_marker_keyframe_snap_matches_aegisub_88_088_to_88_07() {
+        let tc = Timecodes::from_cfr(24_000, 1_001).expect("23.976");
+        let script = ass_core::parse_ass(
+            "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:01:27.90,0:01:28.65,Default,,0,0,0,,Line 10\n",
+        ).value;
+        let ev = script.events().next().expect("ev").clone();
+        let snap_idx = SnapIndex::build_with_timecodes(&script, &[2112], &tc);
+        let mut ctrl = DialogueTimingController::new(TimingControllerConfig::default(), 120_000);
+        ctrl.select_line(0, &ev);
+        ctrl.begin_drag(DragTarget::End);
+        let res = ctrl.update_drag(88_050, 30, false, &snap_idx);
+        assert_eq!(res.source, Some(SnapSource::Keyframe));
+        let cs =
+            AssTime::from_ms_rounded(u64::try_from(res.snapped_ms.max(0)).unwrap_or(0)).as_cs();
+        assert_eq!(cs, 8807, "88.088 end snap must be 1:28.07, not 1:28.11");
     }
 }

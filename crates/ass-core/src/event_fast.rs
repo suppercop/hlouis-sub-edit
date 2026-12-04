@@ -41,7 +41,9 @@ impl AssEvent {
     pub fn set_style_str(&mut self, value: &str) {
         self.style = SmallStr::from_str_slice(value);
         self.clean_flags &= !CLEAN_CSV_FIELDS;
-        self.raw_line = None;
+        if self.raw_line.is_some() {
+            self.raw_line = None;
+        }
     }
 
     /// Sets `name` (Actor) directly from `&str` without allocating an intermediate `String` for
@@ -50,7 +52,9 @@ impl AssEvent {
     pub fn set_name_str(&mut self, value: &str) {
         self.name = SmallStr::from_str_slice(value);
         self.clean_flags &= !CLEAN_CSV_FIELDS;
-        self.raw_line = None;
+        if self.raw_line.is_some() {
+            self.raw_line = None;
+        }
     }
 
     /// Sets `effect` directly from `&str` without allocating an intermediate `String` for short
@@ -59,15 +63,26 @@ impl AssEvent {
     pub fn set_effect_str(&mut self, value: &str) {
         self.effect = SmallStr::from_str_slice(value);
         self.clean_flags &= !CLEAN_CSV_FIELDS;
-        self.raw_line = None;
+        if self.raw_line.is_some() {
+            self.raw_line = None;
+        }
     }
 
     /// Sets `text` directly from `&str`, reusing the existing `String` capacity when possible.
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     pub fn set_text_str(&mut self, value: &str) {
-        value.clone_into(&mut self.text);
+        if self.text.capacity() >= value.len() {
+            // Fast in-place copy avoiding reallocation checks when existing buffer fits.
+            self.text.clear();
+            self.text.push_str(value);
+        } else {
+            value.clone_into(&mut self.text);
+        }
         self.clean_flags &= !CLEAN_TEXT_NO_CRLF;
-        self.raw_line = None;
+        if self.raw_line.is_some() {
+            self.raw_line = None;
+        }
     }
 
     /// Returns the raw UTF-8 bytes of `style` without re-validating UTF-8 on inline `SmallStr`.
@@ -174,5 +189,39 @@ impl AssEvent {
             },
             raw_line: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::model::{AssEvent, CLEAN_TEXT_NO_CRLF};
+    use crate::time::AssTime;
+
+    #[test]
+    fn set_text_str_reuses_capacity_and_clears_raw_line_cache() {
+        let mut ev = AssEvent::dialogue(
+            AssTime::ZERO,
+            AssTime::from_cs(100),
+            "0123456789abcdef0123456789abcdef",
+        );
+        let initial_cap = ev.text.capacity();
+        let initial_ptr = ev.text.as_ptr();
+        ev.clean_flags = CLEAN_TEXT_NO_CRLF;
+        ev.raw_line = Some("Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,old".into());
+
+        // Shorter/equal update fits existing capacity without reallocating and clears caches.
+        ev.set_text_str("short");
+        assert_eq!(ev.text(), "short");
+        assert_eq!(ev.text.capacity(), initial_cap);
+        assert_eq!(ev.text.as_ptr(), initial_ptr);
+        assert_eq!(ev.clean_flags & CLEAN_TEXT_NO_CRLF, 0);
+        assert!(ev.raw_line.is_none());
+
+        // Larger update grows buffer cleanly while preserving None raw_line.
+        let long = "x".repeat(initial_cap + 32);
+        ev.set_text_str(&long);
+        assert_eq!(ev.text(), long);
+        assert!(ev.text.capacity() >= long.len());
+        assert!(ev.raw_line.is_none());
     }
 }

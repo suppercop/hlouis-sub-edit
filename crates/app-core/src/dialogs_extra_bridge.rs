@@ -158,12 +158,11 @@ fn load_with_stamp(
     decoded_text: &str,
     stamp: DiskStamp,
 ) -> Result<(), AppError> {
-    let ext = path
+    if path
         .extension()
         .and_then(|e| e.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if ext == "srt" {
+        .is_some_and(|e| e.eq_ignore_ascii_case("srt"))
+    {
         let script = parse_srt_to_script(decoded_text)?;
         app.shell.doc = DocumentController::new(script);
         app.transport.invalidate();
