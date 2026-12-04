@@ -710,3 +710,93 @@ fn save_preferences_dialog_action_syncs_audio_auto_commit_live() {
     assert!(shell.audio.auto_commit);
     assert!(shell.dialogue_timing.config.auto_commit);
 }
+
+#[test]
+fn standalone_shell_undo_redo_syncs_audio_markers_and_dialogue_timing() {
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    sec.insert_event(
+        0,
+        AssEvent::dialogue(AssTime::from_cs(4_550), AssTime::from_cs(4_620), "Row 2"),
+    );
+
+    let mut shell = AppShell::new(script);
+    assert!(!shell.hosted_by_app_core);
+    shell.audio.active_selection = timing_controller::TimeRangeMs {
+        start_ms: 45_500,
+        end_ms: 46_200,
+    };
+
+    // Commit start drag -300 ms (45.50 -> 45.20) and add an uncommitted sub-cs offset + snap hint.
+    shell
+        .doc
+        .commit(
+            "audio timing",
+            ass_core::EditCommand::ModifyEventTime(ass_core::EventTimeChange {
+                index: 0,
+                before_start: AssTime::from_cs(4_550),
+                before_end: AssTime::from_cs(4_620),
+                after_start: AssTime::from_cs(4_520),
+                after_end: AssTime::from_cs(4_620),
+            }),
+            document::CommitType::TIMES,
+        )
+        .expect("commit");
+    shell.audio.active_selection = timing_controller::TimeRangeMs {
+        start_ms: 45_203,
+        end_ms: 46_200,
+    };
+    shell.audio.start_snapped_keyframe_ms = Some(45_200);
+    shell.audio.active_snap_hint = Some(ui_audio::SnapHint {
+        time_ms: 45_200,
+        is_keyframe: true,
+    });
+    shell.editbox.active_line = Some(0);
+
+    // Undo in standalone AppShell must revert doc, audio markers, dialogue_timing, and snap hints.
+    shell.execute_command("edit/undo");
+    let ev = shell
+        .doc
+        .script()
+        .events_section()
+        .and_then(|s| s.get_event(0))
+        .expect("ev0");
+    assert_eq!(ev.start(), AssTime::from_cs(4_550));
+    assert_eq!(ev.end(), AssTime::from_cs(4_620));
+    assert_eq!(
+        shell.audio.active_selection,
+        timing_controller::TimeRangeMs {
+            start_ms: 45_500,
+            end_ms: 46_200,
+        }
+    );
+    assert_eq!(
+        shell.dialogue_timing.selection_ms(),
+        timing_controller::TimeRangeMs {
+            start_ms: 45_500,
+            end_ms: 46_200,
+        }
+    );
+    assert!(shell.audio.start_snapped_keyframe_ms.is_none());
+    assert!(shell.audio.end_snapped_keyframe_ms.is_none());
+    assert!(shell.audio.active_snap_hint.is_none());
+    assert!(shell.editbox.active_line.is_none());
+
+    // Add another sub-cs offset before Redo -> Redo must force-sync back to 45.20..46.20 cleanly.
+    shell.audio.active_selection.start_ms = 45_504;
+    shell.execute_command("edit/redo");
+    assert_eq!(
+        shell.audio.active_selection,
+        timing_controller::TimeRangeMs {
+            start_ms: 45_200,
+            end_ms: 46_200,
+        }
+    );
+    assert_eq!(
+        shell.dialogue_timing.selection_ms(),
+        timing_controller::TimeRangeMs {
+            start_ms: 45_200,
+            end_ms: 46_200,
+        }
+    );
+}

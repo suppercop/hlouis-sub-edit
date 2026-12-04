@@ -208,6 +208,10 @@ pub struct AppShell {
     pub second_sub_ui: SecondSubShellUi,
     cached_filter_status: line_filter_ui::CachedFilterStatus,
     pub file_menu: file_menu_state::FileMenuState,
+    /// When `true` (set by `app_core::EditorApp`), `"edit/undo"` and `"edit/redo"` are queued into
+    /// `pending_commands` so `EditorApp` handles `second_sub`, `stage1_tracker`, and full UI/audio
+    /// synchronization on the same frame.
+    pub hosted_by_app_core: bool,
 }
 
 impl AppShell {
@@ -308,9 +312,39 @@ impl AppShell {
             second_sub_ui: SecondSubShellUi::default(),
             cached_filter_status: line_filter_ui::CachedFilterStatus::default(),
             file_menu: file_menu_state::FileMenuState::default(),
+            hosted_by_app_core: false,
         };
         shell.sync_audio_from_prefs();
         shell
+    }
+
+    /// Unconditionally resets audio waveform markers, snap hints, `dialogue_timing`, and edit-box
+    /// cache to match the active document event (used after Undo/Redo even when an uncommitted
+    /// sub-centisecond audio marker offset was present).
+    pub fn sync_audio_selection_on_undo_redo(&mut self) {
+        self.editbox.active_line = None;
+        self.cached_active_timing = None;
+        self.dialogue_timing_sync_key = None;
+        self.audio.dragging = None;
+        self.audio.start_snapped_keyframe_ms = None;
+        self.audio.end_snapped_keyframe_ms = None;
+        self.audio.active_snap_hint = None;
+        if let Some(active) = self.doc.active_line()
+            && let Some(ev) = self
+                .doc
+                .script()
+                .events_section()
+                .and_then(|s| s.get_event(active))
+        {
+            let s = i64::from(ev.start().as_cs()) * 10;
+            let e = (i64::from(ev.end().as_cs()) * 10).max(s);
+            self.audio.active_selection = timing_controller::TimeRangeMs {
+                start_ms: s,
+                end_ms: e,
+            };
+            self.dialogue_timing.select_line(active, ev);
+            self.dialogue_timing_sync_key = Some((active, self.doc.non_text_revision()));
+        }
     }
 
     /// Synchronizes live audio panel and timing controller options from `self.settings.audio`.
@@ -726,15 +760,26 @@ impl AppShell {
             return;
         }
         match cmd_id {
+            "edit/undo" | "edit/redo" if self.hosted_by_app_core => {
+                self.pending_commands.push(cmd_id.to_owned());
+            }
             "edit/undo" => {
                 if let Ok(Some(desc)) = self.doc.undo() {
                     self.grid.sync_from_script(self.doc.script());
+                    self.grid
+                        .model
+                        .set_selection(self.doc.active_line(), self.doc.selection());
+                    self.sync_audio_selection_on_undo_redo();
                     self.status_message = format!("Undo: {desc}");
                 }
             }
             "edit/redo" => {
                 if let Ok(Some(desc)) = self.doc.redo() {
                     self.grid.sync_from_script(self.doc.script());
+                    self.grid
+                        .model
+                        .set_selection(self.doc.active_line(), self.doc.selection());
+                    self.sync_audio_selection_on_undo_redo();
                     self.status_message = format!("Redo: {desc}");
                 }
             }
@@ -1655,12 +1700,16 @@ impl AppShell {
                                     pb.toggle_play(clock);
                                     self.last_video_action = Some(ui_video::VideoPanelAction::Stop);
                                 }
-                                let sel = self.grid.model.selected_indices();
-                                let act_row = active.or_else(|| sel.first().copied());
-                                if !sel.is_empty() {
-                                    self.doc.set_selection(act_row, &sel);
-                                } else if let Some(row) = act_row {
+                                if let Some(row) = self.grid.model.single_selected_active() {
                                     self.doc.set_selection(Some(row), &[row]);
+                                } else {
+                                    let sel = self.grid.model.selected_indices();
+                                    let act_row = active.or_else(|| sel.first().copied());
+                                    if !sel.is_empty() {
+                                        self.doc.set_selection(act_row, &sel);
+                                    } else if let Some(row) = act_row {
+                                        self.doc.set_selection(Some(row), &[row]);
+                                    }
                                 }
                             }
                             GridAction::Command(cmd) => self.execute_command(cmd),

@@ -1108,3 +1108,162 @@ fn text_column_width_is_respected_and_not_overridden_by_avail_w() {
         .expect("Text column visible");
     assert!((text_col.3 - 463.0).abs() < 1e-3, "got {}", text_col.3);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn overflowing_ascii_and_non_ascii_cells_do_not_fragment_batches_per_row() {
+    let mut ascii_script = ScriptFile::new_default();
+    let sec = ascii_script.ensure_events_section_mut();
+    for i in 0..100u32 {
+        sec.insert_event(
+            i as usize,
+            AssEvent::dialogue(
+                AssTime::from_cs(i * 100),
+                AssTime::from_cs(i * 100 + 90),
+                format!(
+                    r"{{\an5}}Overflowing ASCII subtitle dialogue line number #{i} that easily exceeds 480 logical pixels wide across the grid"
+                ),
+            ),
+        );
+    }
+
+    let mut state = SubtitleGridState::default();
+    state.sync_from_script(&ascii_script);
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cat = Catalog::for_locale(Locale::En);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 420.0));
+
+    let clip_runs = |shapes: &[egui::epaint::ClippedShape]| -> usize {
+        let mut runs = 0usize;
+        let mut prev: Option<Rect> = None;
+        for cs in shapes {
+            if prev != Some(cs.clip_rect) {
+                runs += 1;
+                prev = Some(cs.clip_rect);
+            }
+        }
+        runs
+    };
+    let visit_texts = |shapes: &[egui::epaint::ClippedShape],
+                       f: &mut dyn FnMut(Rect, &egui::epaint::TextShape)| {
+        fn walk(clip: Rect, shape: &Shape, f: &mut dyn FnMut(Rect, &egui::epaint::TextShape)) {
+            match shape {
+                Shape::Text(ts) => f(clip, ts),
+                Shape::Vec(v) => {
+                    for s in v {
+                        walk(clip, s, f);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in shapes {
+            walk(cs.clip_rect, &cs.shape, f);
+        }
+    };
+
+    // Frame 1: warm up scroll viewport; Frame 2: Key::End cold-scrolls to bottom rows so
+    // `fast_ascii` renders all visible Text rows and stops cleanly at col_w without per-row clips.
+    let _ = run_grid_frame(
+        &ctx,
+        screen,
+        vec![],
+        &ascii_script,
+        &mut state,
+        None,
+        &pal,
+        &cat,
+    );
+    let end_key = vec![egui::Event::Key {
+        key: Key::End,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }];
+    let (out_ascii, _) = run_grid_frame(
+        &ctx,
+        screen,
+        end_key,
+        &ascii_script,
+        &mut state,
+        None,
+        &pal,
+        &cat,
+    );
+    let ascii_runs = clip_runs(&out_ascii.shapes);
+    assert!(
+        ascii_runs <= 8,
+        "overflowing ASCII cells fragmented painter into {ascii_runs} clip runs (expected O(1) <= 8)"
+    );
+    let text_col_right = 8.0 + 40.0 + 74.0 + 74.0 + 34.0 + 92.0 + 480.0;
+    let mut checked_ascii_glyphs = 0usize;
+    visit_texts(&out_ascii.shapes, &mut |_clip, ts| {
+        if ts.pos.y > 30.0 && ts.pos.x > 312.0 {
+            checked_ascii_glyphs += 1;
+            assert!(
+                ts.pos.x + ts.galley.size().x <= text_col_right + 1.0,
+                "ASCII glyph overflowed Text column right edge: {} + {} > {}",
+                ts.pos.x,
+                ts.galley.size().x,
+                text_col_right
+            );
+        }
+    });
+    assert!(
+        checked_ascii_glyphs > 20,
+        "expected overflowing ASCII glyphs to be painted"
+    );
+
+    // Non-ASCII overflowing rows (Galley path) must batch into one column clip instead of 1/row.
+    let mut non_ascii_script = ScriptFile::new_default();
+    let nsec = non_ascii_script.ensure_events_section_mut();
+    for i in 0..100u32 {
+        nsec.insert_event(
+            i as usize,
+            AssEvent::dialogue(
+                AssTime::from_cs(i * 100),
+                AssTime::from_cs(i * 100 + 90),
+                format!(
+                    "Phụ đề tiếng Việt rất dài vượt quá bốn trăm tám mươi pixel chiều ngang ở dòng số #{i} (Ầ, ữ, ỗ)"
+                ),
+            ),
+        );
+    }
+    state.sync_from_script(&non_ascii_script);
+    let (out_non_ascii, _) = run_grid_frame(
+        &ctx,
+        screen,
+        vec![],
+        &non_ascii_script,
+        &mut state,
+        None,
+        &pal,
+        &cat,
+    );
+    let non_ascii_runs = clip_runs(&out_non_ascii.shapes);
+    assert!(
+        non_ascii_runs <= ascii_runs + 2,
+        "overflowing non-ASCII cells fragmented painter into {non_ascii_runs} clip runs (ascii={ascii_runs})"
+    );
+    let mut checked_non_ascii = 0usize;
+    visit_texts(&out_non_ascii.shapes, &mut |clip, ts| {
+        if ts.pos.y > 30.0 && ts.pos.x > 312.0 {
+            checked_non_ascii += 1;
+            assert!(
+                clip.max.x <= text_col_right + 1.0,
+                "non-ASCII galley clip rect missed Text column edge: {} > {}",
+                clip.max.x,
+                text_col_right
+            );
+        }
+    });
+    assert!(
+        checked_non_ascii >= 10,
+        "expected non-ASCII overflowing rows"
+    );
+}

@@ -1373,6 +1373,18 @@ impl GridModel {
         self.selected_count
     }
 
+    /// If exactly one row is selected and equals `active_row`, returns `Some(row)` in O(1)
+    /// without allocating a `Vec<usize>`.
+    #[inline]
+    #[must_use]
+    pub const fn single_selected_active(&self) -> Option<usize> {
+        if self.single_is_active {
+            self.active_row
+        } else {
+            None
+        }
+    }
+
     /// Returns `true` if `row` is selected.
     #[inline]
     #[must_use]
@@ -1425,6 +1437,8 @@ impl GridModel {
         }
         self.active_row = clamped_active;
         self.anchor_row = clamped_active;
+        self.single_is_active =
+            self.selected_count == 1 && clamped_active.is_some_and(|a| self.is_selected(a));
     }
 
     /// Plain click: selects only `row` and sets both active & anchor.
@@ -1500,6 +1514,7 @@ impl GridModel {
         }
         self.active_row = Some(row);
         self.anchor_row = Some(anchor);
+        self.single_is_active = self.selected_count == 1 && self.is_selected(row);
     }
 
     /// Ctrl+click: toggles `row`, NEVER leaving zero rows selected.
@@ -1513,6 +1528,7 @@ impl GridModel {
         if self.is_selected(row) {
             if self.selected_count <= 1 {
                 self.active_row = Some(row);
+                self.single_is_active = true;
                 return;
             }
             self.set_bit(row, false);
@@ -1524,6 +1540,8 @@ impl GridModel {
             self.active_row = Some(row);
             self.anchor_row = Some(row);
         }
+        self.single_is_active =
+            self.selected_count == 1 && self.active_row.is_some_and(|a| self.is_selected(a));
     }
 
     /// Selects all visible rows in O(N/64) (~1 µs for 200,000 rows), or O(V) when filtered.
@@ -2284,5 +2302,42 @@ mod tests {
         assert_eq!(model.active_row(), Some(0));
         model.select_all();
         assert_eq!(model.selected_indices(), vec![0, 2, 3, 5]);
+    }
+
+    #[test]
+    fn single_selected_active_tracks_exact_single_row_state() {
+        let mut model = GridModel::new();
+        assert_eq!(model.single_selected_active(), None);
+
+        let rows: Vec<RowTiming> = (0..10u32)
+            .map(|i| RowTiming {
+                start_cs: i * 100,
+                end_cs: i * 100 + 80,
+                is_comment: false,
+            })
+            .collect();
+        model.load_rows(&rows);
+        assert_eq!(model.single_selected_active(), Some(0));
+
+        model.key_move(KeyNav::End, false, 5);
+        assert_eq!(model.single_selected_active(), Some(9));
+
+        model.shift_click(7);
+        assert_eq!(model.single_selected_active(), None);
+
+        model.click(4);
+        assert_eq!(model.single_selected_active(), Some(4));
+
+        model.ctrl_click(6);
+        assert_eq!(model.single_selected_active(), None);
+
+        model.ctrl_click(4);
+        assert_eq!(model.single_selected_active(), Some(6));
+
+        model.set_selection(Some(2), &[2]);
+        assert_eq!(model.single_selected_active(), Some(2));
+
+        model.select_all();
+        assert_eq!(model.single_selected_active(), None);
     }
 }

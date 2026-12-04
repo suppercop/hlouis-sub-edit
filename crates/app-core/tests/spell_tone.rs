@@ -151,13 +151,13 @@ fn normalize_whole_script_is_one_undo_step() {
     assert_eq!(after[1], r"{\an8\fnhoà}Tòa án\Nlũy tre");
     assert_eq!(after[2], "Hoàng hôn, quý giá.");
     assert_eq!(after[3], "Tùy ý khỏe không");
-    app.shell.execute_command("edit/undo");
+    app.execute_command("edit/undo").expect("undo");
     assert_eq!(texts(&app), before, "one undo restores every line");
-    app.shell.execute_command("edit/redo");
+    app.execute_command("edit/redo").expect("redo");
     assert_eq!(texts(&app), after);
     app.shell.execute_command("edit/normalize_tone_marks");
     assert_eq!(texts(&app), after, "already normalized: nothing changes");
-    app.shell.execute_command("edit/undo");
+    app.execute_command("edit/undo").expect("undo no-op");
     assert_eq!(texts(&app), before, "the no-op added no undo step");
 }
 
@@ -174,7 +174,7 @@ fn normalize_selection_only_touches_selected_lines_and_nfd() {
     assert_eq!(after[0], "Hòa bình");
     assert_eq!(after[1], "thủy thủ", "NFD input becomes NFC");
     assert_eq!(after[2], "Toà án", "unselected line untouched");
-    app.shell.execute_command("edit/undo");
+    app.execute_command("edit/undo").expect("undo selection");
     assert_eq!(texts(&app), before);
 }
 

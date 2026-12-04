@@ -664,3 +664,141 @@ fn w7h_fix1_auto_commit_on_release_prefs_sync_and_undo_restores_selection() {
         i64::try_from(orig_end_ms).unwrap_or(0)
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn shell_execute_command_undo_redo_through_app_core_syncs_audio_markers_and_sub_cs() {
+    let raw = concat!(
+        "[Script Info]\n",
+        "ScriptType: v4.00+\n\n",
+        "[Events]\n",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+        "Dialogue: 0,0:00:40.00,0:00:42.00,Default,,0,0,0,,Line 1\n",
+        "Dialogue: 0,0:00:45.50,0:00:46.20,Default,,0,0,0,,Line 2\n",
+    );
+    let mut app = EditorApp::new_without_demo_media(parse_ass(raw).value);
+    assert!(app.shell.hosted_by_app_core);
+    app.select_line(1);
+
+    let ctx = egui::Context::default();
+    let clock = ManualClock(AtomicU64::new(0));
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1000.0, 600.0));
+    let step_gui = |app: &mut EditorApp| {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                app.show(ui, &clock);
+            },
+        );
+        out.textures_delta.clear();
+        out.viewport_output
+            .values()
+            .any(|v| v.repaint_delay.is_zero())
+    };
+
+    // Frame 1: syncs row 1 (45.50..46.20) to audio markers & dialogue_timing.
+    let _ = step_gui(&mut app);
+    assert_eq!(
+        app.shell.audio.active_selection,
+        timing_controller::TimeRangeMs {
+            start_ms: 45_500,
+            end_ms: 46_200,
+        }
+    );
+
+    // Drag start -300 ms (45.20..46.20) and commit through auto_commit on release.
+    app.shell.audio.dragging = None;
+    app.shell.audio.active_selection = timing_controller::TimeRangeMs {
+        start_ms: 45_200,
+        end_ms: 46_200,
+    };
+    app.shell.last_audio_action = Some(AudioPanelAction::SelectionChanged(
+        app.shell.audio.active_selection,
+    ));
+    let _ = step_gui(&mut app);
+    assert_eq!(app.shell.doc.undo_len(), 1);
+    let ev1_committed = app
+        .shell
+        .doc
+        .script()
+        .events_section()
+        .and_then(|s| s.get_event(1))
+        .expect("ev1");
+    assert_eq!(ev1_committed.start(), AssTime::from_cs(4_520));
+
+    // Simulate an uncommitted sub-centisecond nudge (+3 ms) and snap hint before Undo.
+    app.shell.audio.active_selection.start_ms = 45_203;
+    app.shell.audio.start_snapped_keyframe_ms = Some(45_200);
+    app.shell.audio.active_snap_hint = Some(ui_audio::SnapHint {
+        time_ms: 45_200,
+        is_keyframe: true,
+    });
+
+    // Real GUI path: menu/toolbar/Ctrl+Z calls `app.shell.execute_command("edit/undo")`, which
+    // forwards through `pending_commands` into `EditorApp::execute_command` on the same frame!
+    app.shell.execute_command("edit/undo");
+    let repaint_requested = step_gui(&mut app);
+    assert!(
+        repaint_requested,
+        "pending_commands undo must request immediate repaint for widgets"
+    );
+
+    let ev1_undone = app
+        .shell
+        .doc
+        .script()
+        .events_section()
+        .and_then(|s| s.get_event(1))
+        .expect("ev1 undone");
+    assert_eq!(ev1_undone.start(), AssTime::from_cs(4_550));
+    assert_eq!(ev1_undone.end(), AssTime::from_cs(4_620));
+    assert_eq!(
+        app.shell.audio.active_selection,
+        timing_controller::TimeRangeMs {
+            start_ms: 45_500,
+            end_ms: 46_200,
+        },
+        "audio waveform markers must revert to 45.50..46.20 (no stale 45.20 or sub-cs residue)"
+    );
+    assert_eq!(
+        app.shell.dialogue_timing.selection_ms(),
+        timing_controller::TimeRangeMs {
+            start_ms: 45_500,
+            end_ms: 46_200,
+        }
+    );
+    assert!(app.shell.audio.start_snapped_keyframe_ms.is_none());
+    assert!(app.shell.audio.end_snapped_keyframe_ms.is_none());
+    assert!(app.shell.audio.active_snap_hint.is_none());
+
+    // Uncommitted sub-cs offset (-4 ms) before Redo must also be cleared cleanly on Redo.
+    app.shell.audio.active_selection.start_ms = 45_496;
+    app.shell.execute_command("edit/redo");
+    let _ = step_gui(&mut app);
+
+    let ev1_redone = app
+        .shell
+        .doc
+        .script()
+        .events_section()
+        .and_then(|s| s.get_event(1))
+        .expect("ev1 redone");
+    assert_eq!(ev1_redone.start(), AssTime::from_cs(4_520));
+    assert_eq!(
+        app.shell.audio.active_selection,
+        timing_controller::TimeRangeMs {
+            start_ms: 45_200,
+            end_ms: 46_200,
+        }
+    );
+    assert_eq!(
+        app.shell.dialogue_timing.selection_ms(),
+        timing_controller::TimeRangeMs {
+            start_ms: 45_200,
+            end_ms: 46_200,
+        }
+    );
+}

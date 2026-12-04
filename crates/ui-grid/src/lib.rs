@@ -135,6 +135,27 @@ impl InlineMarkerXs {
     }
 }
 
+/// Deferred clipped cell galley collected during Pass 3 so overflowing cells never split the
+/// unclipped frame shape batch mid-loop.
+#[derive(Clone)]
+struct ClippedCellGalley {
+    col_idx: usize,
+    tall_clip: Option<Rect>,
+    pos: Pos2,
+    galley: Arc<Galley>,
+    color: Color32,
+}
+
+impl std::fmt::Debug for ClippedCellGalley {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClippedCellGalley")
+            .field("col_idx", &self.col_idx)
+            .field("tall_clip", &self.tall_clip)
+            .field("pos", &self.pos)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Header label galley kept across frames; valid only for the [`ui_theme::GalleyEpoch`]
 /// generation it was laid out in.
 #[derive(Clone)]
@@ -572,6 +593,10 @@ pub struct SubtitleGridState {
     last_vis_start: usize,
     /// Reusable shape batch buffer flushed once per frame via `Painter::extend` (1 lock vs 1000+).
     paint_scratch: Vec<Shape>,
+    /// Reusable batch buffer for overflowing `Text` cells clipped once across the whole `Text` column.
+    overflow_text_shapes: Vec<Shape>,
+    /// Reusable buffer for overflowing non-`Text` (or vertically tall) cells flushed after `paint_scratch`.
+    clipped_cells_scratch: Vec<ClippedCellGalley>,
     second_header_galley: Option<CachedHeaderGalley>,
     second_row_galley_cache: Vec<CachedSecondRowGalley>,
     second_unmatched_galley: Option<(u32, u64, Arc<Galley>)>,
@@ -653,7 +678,9 @@ impl Default for SubtitleGridState {
             time_galley_cache: vec![CachedTimeGalley::default(); 256],
             ascii_galleys: AsciiGalleyCache::default(),
             last_vis_start: usize::MAX,
-            paint_scratch: Vec::with_capacity(1024),
+            paint_scratch: Vec::with_capacity(2048),
+            overflow_text_shapes: Vec::new(),
+            clipped_cells_scratch: Vec::new(),
             second_header_galley: None,
             second_row_galley_cache: Vec::new(),
             second_unmatched_galley: None,
@@ -1631,43 +1658,6 @@ fn hydrate_row_text(
         .unwrap_or(0);
     let cps_exempt = base_exempt || has_drawing_tag || visible_chars == 0;
     (cps, cps_exempt)
-}
-
-/// Paints a small, low-contrast vector hidden-tag marker (never a Unicode symbol glyph).
-fn paint_tag_marker(
-    p: &egui::Painter,
-    center: Pos2,
-    marker: HiddenTagMarker,
-    diameter: f32,
-    color: Color32,
-) {
-    match marker {
-        HiddenTagMarker::AegisubCircle => {
-            p.circle_stroke(center, diameter * 0.48, Stroke::new(1.1, color));
-        }
-        HiddenTagMarker::SmallDot => {
-            p.circle_filled(center, diameter * 0.40, color);
-        }
-        HiddenTagMarker::AegisubSun => {
-            let core_r = diameter * 0.22;
-            let r0 = diameter * 0.30;
-            let r1 = diameter * 0.52;
-            p.circle_filled(center, core_r, color);
-            let st = Stroke::new(0.85, color);
-            for i in 0..8u8 {
-                let a = f32::from(i) * std::f32::consts::FRAC_PI_4;
-                let (sa, ca) = a.sin_cos();
-                p.line_segment(
-                    [
-                        Pos2::new(center.x + ca * r0, center.y + sa * r0),
-                        Pos2::new(center.x + ca * r1, center.y + sa * r1),
-                    ],
-                    st,
-                );
-            }
-        }
-        HiddenTagMarker::None => {}
-    }
 }
 
 /// Pushes vector hidden-tag marker shapes into `out` without acquiring a `Painter` lock.

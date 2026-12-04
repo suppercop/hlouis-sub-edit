@@ -971,11 +971,15 @@ impl EditorApp {
     /// Handles command IDs the shell forwards (open/save/audio...). Failures are always shown.
     fn handle_pending_commands(&mut self, ctx: &egui::Context, clock: &dyn Clock) {
         let cmds = std::mem::take(&mut self.shell.pending_commands);
+        let ran = !cmds.is_empty();
         for cmd in cmds {
             let res = self.run_host_command(&cmd, ctx, clock);
             if let Err(e) = res {
                 self.notify_error(format!("{cmd}: {e}"));
             }
+        }
+        if ran {
+            ctx.request_repaint();
         }
     }
 

@@ -164,6 +164,7 @@ impl EditorApp {
     #[must_use]
     pub fn new(script: ScriptFile) -> Self {
         let mut shell = AppShell::new(script);
+        shell.hosted_by_app_core = true;
         let dummy_video = DummyVideoProvider::new(320, 180, 24_000, 120);
         shell.attach_video(
             dummy_video.timecodes().clone(),
@@ -248,6 +249,7 @@ impl EditorApp {
     #[must_use]
     pub fn new_without_demo_media(script: ScriptFile) -> Self {
         let mut shell = AppShell::new(script);
+        shell.hosted_by_app_core = true;
         let fonts: Box<dyn FontProvider> = Box::new(BasicFontProvider::default());
         shell.available_fonts = fonts.available_fonts();
         let base_dir = std::env::temp_dir().join("hlouis-sub-edit");
@@ -1229,6 +1231,7 @@ impl EditorApp {
                     self.stage1_tracker
                         .on_undo_to_depth(self.shell.doc.undo_len());
                     self.sync_ui_from_doc();
+                    self.shell.sync_audio_selection_on_undo_redo();
                     self.shell.status_message = format!("Undo: {desc}");
                 }
             }
@@ -1253,6 +1256,7 @@ impl EditorApp {
                     self.stage1_tracker
                         .on_redo_to_depth(self.shell.doc.undo_len());
                     self.sync_ui_from_doc();
+                    self.shell.sync_audio_selection_on_undo_redo();
                     self.shell.status_message = format!("Redo: {desc}");
                 }
             }
