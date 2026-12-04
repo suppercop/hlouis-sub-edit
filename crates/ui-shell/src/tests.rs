@@ -547,7 +547,9 @@ fn dialogue_timing_controller_and_snap_index_wired_through_shell_show() {
     let mut shell = AppShell::new(script);
     let tc = Timecodes::from_cfr(24_000, 1_001).expect("cfr");
     let kf24_start = tc.frame_to_time_ms(24, keyframes::TimeType::Start);
-    let kf48_end = tc.frame_to_time_ms(48, keyframes::TimeType::End);
+    // Aegisub 3.5.1 END rule: a line ending at keyframe 48 ends at the END time of frame 47
+    // (so the first frame of the next scene is not shown), e.g. kf 88.088 -> 88.07.
+    let kf48_end = tc.frame_to_time_ms(47, keyframes::TimeType::End);
     shell.attach_video(tc, 1_000, vec![0, 24, 48], 16, 9);
     shell.attach_audio(
         60_000,
@@ -689,5 +691,209 @@ fn shell_sync_from_script_preserves_active_quick_filter_mask() {
         shell.grid.model.visible_row_count(),
         2,
         "quick-filter mask must survive grid.sync_from_script"
+    );
+}
+
+#[test]
+fn save_preferences_dialog_action_syncs_audio_auto_commit_live() {
+    let mut shell = AppShell::new(ScriptFile::new_default());
+    assert!(shell.audio.auto_commit);
+    assert!(shell.dialogue_timing.config.auto_commit);
+
+    shell.settings.audio.auto_commit = false;
+    shell.handle_dialog_action(&ui_dialogs::DialogAction::SavePreferences);
+    assert!(!shell.audio.auto_commit);
+    assert!(!shell.dialogue_timing.config.auto_commit);
+
+    shell.settings.audio.auto_commit = true;
+    shell.handle_dialog_action(&ui_dialogs::DialogAction::SavePreferences);
+    assert!(shell.audio.auto_commit);
+    assert!(shell.dialogue_timing.config.auto_commit);
+}
+
+#[test]
+fn standalone_shell_undo_redo_syncs_audio_markers_and_dialogue_timing() {
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    sec.insert_event(
+        0,
+        AssEvent::dialogue(AssTime::from_cs(4_550), AssTime::from_cs(4_620), "Row 2"),
+    );
+
+    let mut shell = AppShell::new(script);
+    assert!(!shell.hosted_by_app_core);
+    shell.audio.active_selection = timing_controller::TimeRangeMs {
+        start_ms: 45_500,
+        end_ms: 46_200,
+    };
+
+    // Commit start drag -300 ms (45.50 -> 45.20) and add an uncommitted sub-cs offset + snap hint.
+    shell
+        .doc
+        .commit(
+            "audio timing",
+            ass_core::EditCommand::ModifyEventTime(ass_core::EventTimeChange {
+                index: 0,
+                before_start: AssTime::from_cs(4_550),
+                before_end: AssTime::from_cs(4_620),
+                after_start: AssTime::from_cs(4_520),
+                after_end: AssTime::from_cs(4_620),
+            }),
+            document::CommitType::TIMES,
+        )
+        .expect("commit");
+    shell.audio.active_selection = timing_controller::TimeRangeMs {
+        start_ms: 45_203,
+        end_ms: 46_200,
+    };
+    shell.audio.start_snapped_keyframe_ms = Some(45_200);
+    shell.audio.active_snap_hint = Some(ui_audio::SnapHint {
+        time_ms: 45_200,
+        is_keyframe: true,
+    });
+    shell.editbox.active_line = Some(0);
+
+    // Undo in standalone AppShell must revert doc, audio markers, dialogue_timing, and snap hints.
+    shell.execute_command("edit/undo");
+    let ev = shell
+        .doc
+        .script()
+        .events_section()
+        .and_then(|s| s.get_event(0))
+        .expect("ev0");
+    assert_eq!(ev.start(), AssTime::from_cs(4_550));
+    assert_eq!(ev.end(), AssTime::from_cs(4_620));
+    assert_eq!(
+        shell.audio.active_selection,
+        timing_controller::TimeRangeMs {
+            start_ms: 45_500,
+            end_ms: 46_200,
+        }
+    );
+    assert_eq!(
+        shell.dialogue_timing.selection_ms(),
+        timing_controller::TimeRangeMs {
+            start_ms: 45_500,
+            end_ms: 46_200,
+        }
+    );
+    assert!(shell.audio.start_snapped_keyframe_ms.is_none());
+    assert!(shell.audio.end_snapped_keyframe_ms.is_none());
+    assert!(shell.audio.active_snap_hint.is_none());
+    assert!(shell.editbox.active_line.is_none());
+
+    // Add another sub-cs offset before Redo -> Redo must force-sync back to 45.20..46.20 cleanly.
+    shell.audio.active_selection.start_ms = 45_504;
+    shell.execute_command("edit/redo");
+    assert_eq!(
+        shell.audio.active_selection,
+        timing_controller::TimeRangeMs {
+            start_ms: 45_200,
+            end_ms: 46_200,
+        }
+    );
+    assert_eq!(
+        shell.dialogue_timing.selection_ms(),
+        timing_controller::TimeRangeMs {
+            start_ms: 45_200,
+            end_ms: 46_200,
+        }
+    );
+}
+
+#[test]
+fn key_home_end_without_media_settles_in_one_frame_without_trailing_repaint() {
+    let mut script = ScriptFile::new_default();
+    let sec = script.ensure_events_section_mut();
+    for i in 0..100u32 {
+        sec.insert_event(
+            i as usize,
+            AssEvent::dialogue(
+                AssTime::from_cs(i * 100),
+                AssTime::from_cs(i * 100 + 80),
+                format!("Line #{i}"),
+            ),
+        );
+    }
+
+    let mut shell = AppShell::new(script);
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1120.0, 640.0));
+    let run_frame = |sh: &mut AppShell, events: Vec<egui::Event>| {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                sh.show(ui, None, None, &ZeroClock);
+            },
+        );
+        out.textures_delta.clear();
+        out.viewport_output
+            .values()
+            .any(|v| v.repaint_delay.is_zero())
+    };
+
+    // Warm up until ScrollArea and startup animations settle with no media attached.
+    for _ in 0..20 {
+        let repaint = run_frame(&mut shell, Vec::new());
+        if !repaint && !ctx.has_requested_repaint() {
+            break;
+        }
+    }
+    assert!(
+        !ctx.has_requested_repaint(),
+        "AppShell failed to settle idle: {:?}",
+        ctx.repaint_causes()
+    );
+    assert_eq!(shell.doc.active_line(), Some(0));
+
+    let _ = run_frame(
+        &mut shell,
+        vec![egui::Event::Key {
+            key: egui::Key::End,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert_eq!(shell.doc.active_line(), Some(99));
+    assert_eq!(shell.grid.model.active_row(), Some(99));
+    assert!(shell.grid.spell.last_visible_range.contains(&99));
+    let _ = run_frame(&mut shell, Vec::new());
+    let end_causes = ctx.repaint_causes();
+    assert!(
+        end_causes.iter().all(|c| c.file.ends_with("context.rs")),
+        "AppShell Key::End without media queued unexpected repaint: {end_causes:?}"
+    );
+    for _ in 0..4 {
+        if !ctx.has_requested_repaint() {
+            break;
+        }
+        let _ = run_frame(&mut shell, Vec::new());
+    }
+    assert!(!ctx.has_requested_repaint());
+
+    let _ = run_frame(
+        &mut shell,
+        vec![egui::Event::Key {
+            key: egui::Key::Home,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    assert_eq!(shell.doc.active_line(), Some(0));
+    assert_eq!(shell.grid.model.active_row(), Some(0));
+    assert!(shell.grid.spell.last_visible_range.contains(&0));
+    let _ = run_frame(&mut shell, Vec::new());
+    let home_causes = ctx.repaint_causes();
+    assert!(
+        home_causes.iter().all(|c| c.file.ends_with("context.rs")),
+        "AppShell Key::Home without media queued unexpected repaint: {home_causes:?}"
     );
 }

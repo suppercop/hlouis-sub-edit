@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ass_core::AssEvent;
 use karaskel::{FuriganaEntry, KaraskelOutput, KaraskelSyllable, PreprocessedLine, ScriptMeta};
@@ -186,6 +186,7 @@ fn lua_f64_to_i32(x: f64) -> i32 {
     u.cast_signed()
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn create_sandbox(config: &EngineConfig) -> Result<Lua, KaraError> {
     let lua = Lua::new();
     #[cfg(feature = "luajit")]
@@ -222,6 +223,105 @@ pub(crate) fn create_sandbox(config: &EngineConfig) -> Result<Lua, KaraError> {
             let _ = pkg.raw_set(field, Value::Nil);
         }
     }
+
+    // Install safe `os` subset (`os.time`, `os.clock`, `os.difftime`) for Aegisub templates
+    // (e.g. `math.randomseed(_G.os.time())`) without exposing process/filesystem APIs.
+    let os_tbl = lua
+        .create_table_with_capacity(0, 3)
+        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+    let os_time = lua
+        .create_function(|_, ()| {
+            let secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            #[allow(clippy::cast_possible_wrap)]
+            Ok(secs as i64)
+        })
+        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+    let clock_start = Instant::now();
+    let os_clock = lua
+        .create_function(move |_, ()| Ok(clock_start.elapsed().as_secs_f64()))
+        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+    let os_difftime = lua
+        .create_function(|_, (t2, t1): (f64, f64)| Ok(t2 - t1))
+        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+    let _ = os_tbl.raw_set("time", os_time);
+    let _ = os_tbl.raw_set("clock", os_clock);
+    let _ = os_tbl.raw_set("difftime", os_difftime);
+    let _ = globals.raw_set("os", os_tbl);
+
+    // Install Aegisub `unicode` library (`unicode.len`, `unicode.chars`, `unicode.sub`,
+    // `unicode.to_upper_case`, `unicode.to_lower_case`).
+    let unicode_tbl = lua
+        .create_table_with_capacity(0, 5)
+        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+    let u_len = lua
+        .create_function(|_, s: mlua::LuaString| {
+            let text = s.to_str().map_err(mlua::Error::external)?;
+            #[allow(clippy::cast_possible_wrap)]
+            Ok(text.chars().count() as i64)
+        })
+        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+    let u_sub = lua
+        .create_function(|_, (s, i, j): (mlua::LuaString, isize, Option<isize>)| {
+            let text = s.to_str().map_err(mlua::Error::external)?;
+            let count = text.chars().count().cast_signed();
+            let start = if i < 0 {
+                (count + i + 1).max(1)
+            } else {
+                i.max(1)
+            };
+            let end = match j {
+                None => count,
+                Some(jv) if jv < 0 => count + jv + 1,
+                Some(jv) => jv.min(count),
+            };
+            if start > end || start > count {
+                return Ok(String::new());
+            }
+            let skip = (start - 1).cast_unsigned();
+            let take = (end - start + 1).cast_unsigned();
+            Ok(text.chars().skip(skip).take(take).collect::<String>())
+        })
+        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+    let u_upper = lua
+        .create_function(|_, s: mlua::LuaString| {
+            let text = s.to_str().map_err(mlua::Error::external)?;
+            Ok(text.to_uppercase())
+        })
+        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+    let u_lower = lua
+        .create_function(|_, s: mlua::LuaString| {
+            let text = s.to_str().map_err(mlua::Error::external)?;
+            Ok(text.to_lowercase())
+        })
+        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+    let u_chars = lua
+        .create_function(|lua, s: mlua::LuaString| {
+            let owned = s.to_str().map_err(mlua::Error::external)?.to_owned();
+            let mut byte_idx = 0usize;
+            lua.create_function_mut(move |_, ()| {
+                if byte_idx >= owned.len() {
+                    return Ok(None);
+                }
+                let ch = owned[byte_idx..].chars().next();
+                if let Some(c) = ch {
+                    let next = byte_idx + c.len_utf8();
+                    let slice = owned[byte_idx..next].to_owned();
+                    byte_idx = next;
+                    Ok(Some(slice))
+                } else {
+                    Ok(None)
+                }
+            })
+        })
+        .map_err(|e| KaraError::SandboxInit(e.to_string()))?;
+    let _ = unicode_tbl.raw_set("len", u_len);
+    let _ = unicode_tbl.raw_set("sub", u_sub);
+    let _ = unicode_tbl.raw_set("to_upper_case", u_upper);
+    let _ = unicode_tbl.raw_set("to_lower_case", u_lower);
+    let _ = unicode_tbl.raw_set("chars", u_chars);
+    let _ = globals.raw_set("unicode", unicode_tbl);
 
     let inst_counter = Arc::new(AtomicU64::new(0));
     let start_time = Instant::now();

@@ -1030,6 +1030,7 @@ impl EditorApp {
             }
             AudioPanelAction::SelectionChanged(_) => {
                 if self.shell.audio.auto_commit
+                    && self.shell.audio.dragging.is_none()
                     && let Err(e) = self.execute_command("audio/commit")
                 {
                     self.notify_error(format!("Commit failed: {e}"));
@@ -1078,11 +1079,15 @@ impl EditorApp {
     /// Handles command IDs the shell forwards (open/save/audio...). Failures are always shown.
     fn handle_pending_commands(&mut self, ctx: &egui::Context, clock: &dyn Clock) {
         let cmds = std::mem::take(&mut self.shell.pending_commands);
+        let ran = !cmds.is_empty();
         for cmd in cmds {
             let res = self.run_host_command(&cmd, ctx, clock);
             if let Err(e) = res {
                 self.notify_error(format!("{cmd}: {e}"));
             }
+        }
+        if ran {
+            ctx.request_repaint();
         }
     }
 
@@ -1387,7 +1392,15 @@ impl EditorApp {
             self.handle_video_action(act, clock);
         }
         if let Some(act) = self.shell.last_audio_action.take() {
-            self.handle_audio_action(act, clock);
+            let already_applied = matches!(
+                act,
+                AudioPanelAction::AddLeadIn | AudioPanelAction::AddLeadOut
+            ) && self.shell.dialogue_timing.selection_ms()
+                == self.shell.audio.active_selection;
+            if !already_applied {
+                self.handle_audio_action(act, clock);
+            }
+            // handled above
         }
 
         // Playback ended (range finished or user paused): silence the audio.

@@ -110,8 +110,8 @@ impl AsciiGalleyCache {
     }
 
     /// Pushes shapes for a printable-ASCII text cell (with optional inline hidden-tag markers)
-    /// directly from the pre-shaped cache, returning an optional final partially-overflowing
-    /// glyph `(pos, galley)` that the caller can paint with `cell_rect` clipping.
+    /// directly from the pre-shaped cache, stopping cleanly at `cx + col_w` so overflowing glyphs
+    /// never break the frame's unclipped shape batch.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_text_with_markers(
         &self,
@@ -126,7 +126,7 @@ impl AsciiGalleyCache {
         cy: f32,
         col_w: f32,
         color: Color32,
-    ) -> Option<(Pos2, Arc<Galley>)> {
+    ) {
         let mut dx = cx + 4.0;
         let max_x = cx + col_w;
         let dy = cy - self.height * 0.5;
@@ -148,12 +148,14 @@ impl AsciiGalleyCache {
                         marker_d,
                         marker_col,
                     );
+                    dx += marker_adv;
+                    m_idx += 1;
+                } else {
+                    return;
                 }
-                dx += marker_adv;
-                m_idx += 1;
             }
             if dx >= max_x {
-                return None;
+                return;
             }
             if !(0x20..=0x7E).contains(&b) {
                 continue;
@@ -163,11 +165,11 @@ impl AsciiGalleyCache {
                     dx += adv;
                     continue;
                 }
-                if dx + adv <= max_x {
+                if dx + adv <= max_x && dx + g.size().x <= max_x {
                     shapes.push(Shape::galley(Pos2::new(dx, dy), Arc::clone(g), color));
                     dx += adv;
                 } else {
-                    return Some((Pos2::new(dx, dy), Arc::clone(g)));
+                    return;
                 }
             }
         }
@@ -185,11 +187,11 @@ impl AsciiGalleyCache {
             dx += marker_adv;
             m_idx += 1;
         }
-        None
     }
 
-    /// Pushes shapes for a printable-ASCII string cell (Actor / Effect) without markers,
-    /// returning an optional partially-overflowing glyph for `cell_rect` clipping.
+    /// Pushes shapes for a printable-ASCII string cell (`Actor` / `Effect` / `Second`) without
+    /// markers, stopping cleanly at `cx + col_w` without breaking the frame's unclipped shape
+    /// batch.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn push_plain_ascii(
         &self,
@@ -199,13 +201,13 @@ impl AsciiGalleyCache {
         cy: f32,
         col_w: f32,
         color: Color32,
-    ) -> Option<(Pos2, Arc<Galley>)> {
+    ) {
         let mut dx = cx + 4.0;
         let max_x = cx + col_w;
         let dy = cy - self.height * 0.5;
         for &b in text.as_bytes() {
             if dx >= max_x {
-                return None;
+                return;
             }
             if !(0x20..=0x7E).contains(&b) {
                 continue;
@@ -215,14 +217,13 @@ impl AsciiGalleyCache {
                     dx += adv;
                     continue;
                 }
-                if dx + adv <= max_x {
+                if dx + adv <= max_x && dx + g.size().x <= max_x {
                     shapes.push(Shape::galley(Pos2::new(dx, dy), Arc::clone(g), color));
                     dx += adv;
                 } else {
-                    return Some((Pos2::new(dx, dy), Arc::clone(g)));
+                    return;
                 }
             }
         }
-        None
     }
 }

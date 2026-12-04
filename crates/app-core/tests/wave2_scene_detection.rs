@@ -204,16 +204,16 @@ fn feature_b_wired_apis_jump_end_revert_snap_budget_and_align() {
     // 2. SnapIndex::build_with_timecodes (Start vs End keyframe midpoint snapping).
     // Frame 24 is a keyframe on DummyVideoProvider (24000/1001 fps).
     let kf24_start_ms = tc.frame_to_time_ms(24, TimeType::Start);
-    let kf24_end_ms = tc.frame_to_time_ms(24, TimeType::End);
-    assert_ne!(kf24_start_ms, kf24_end_ms);
+    let kf48_end_ms = tc.frame_to_time_ms(47, TimeType::End);
+    assert_ne!(kf24_start_ms, kf48_end_ms);
     let snapped_start = app.snap_boundary_ms(kf24_start_ms + 3, 50);
     assert_eq!(snapped_start, Some(kf24_start_ms));
 
-    // Drag End boundary near kf24_end_ms -> snaps to kf24_end_ms (End midpoint)!
+    // Drag End boundary near kf48_end_ms -> snaps to kf24_end_ms (End midpoint)!
     app.begin_audio_timing_drag(DragTarget::End);
-    let drag_res = app.update_audio_timing_drag(kf24_end_ms + 2, 50, false);
-    assert_eq!(drag_res.snapped_ms, kf24_end_ms);
-    assert_eq!(app.shell.audio.active_selection.end_ms, kf24_end_ms);
+    let drag_res = app.update_audio_timing_drag(kf48_end_ms + 2, 50, false);
+    assert_eq!(drag_res.snapped_ms, kf48_end_ms);
+    assert_eq!(app.shell.audio.active_selection.end_ms, kf48_end_ms);
 
     // 3. DialogueTimingController::revert cancels drag without polluting undo history.
     let undo_before = app.shell.doc.undo_len();

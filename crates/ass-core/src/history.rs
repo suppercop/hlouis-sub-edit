@@ -2,7 +2,7 @@
 //! and a bounded memory budget.
 
 use crate::AssError;
-use crate::model::{AssEvent, AssStyle, CLEAN_TEXT_NO_CRLF, RawSection, ScriptFile, Section};
+use crate::model::{AssEvent, AssStyle, EventEntry, RawSection, ScriptFile, Section};
 use crate::time::AssTime;
 use std::collections::VecDeque;
 
@@ -76,7 +76,8 @@ pub enum EditCommand {
     Batch(Vec<EditCommand>),
 }
 
-#[inline]
+#[inline(always)]
+#[allow(clippy::inline_always)]
 fn apply_modify_event_text(
     script: &mut ScriptFile,
     index: usize,
@@ -86,17 +87,7 @@ fn apply_modify_event_text(
         .events_section_mut()
         .and_then(|sec| sec.get_event_mut(index))
         .ok_or(AssError::EventIndexOutOfRange(index))?;
-    if ev.text.capacity() >= text.len() {
-        // Fast in-place copy avoiding reallocation checks when existing buffer fits.
-        ev.text.clear();
-        ev.text.push_str(text);
-    } else {
-        text.clone_into(&mut ev.text);
-    }
-    ev.clean_flags &= !CLEAN_TEXT_NO_CRLF;
-    if ev.raw_line.is_some() {
-        ev.raw_line = None;
-    }
+    ev.set_text_str(text);
     Ok(())
 }
 
@@ -246,17 +237,16 @@ impl EditCommand {
                 Ok(())
             }
             Self::Batch(cmds) => {
-                let saved_endings = script.line_endings.clone();
-                for (applied, cmd) in cmds.iter().enumerate() {
-                    if let Err(err) = cmd.apply(script) {
-                        for prev in cmds[..applied].iter().rev() {
-                            let _ = prev.revert(script);
-                        }
-                        script.line_endings = saved_endings;
-                        return Err(err);
+                let start = if matches!(cmds.first(), Some(Self::ModifyEventText { .. })) {
+                    let done = apply_modify_text_batch(script, cmds, true)?;
+                    if done == cmds.len() {
+                        return Ok(());
                     }
-                }
-                Ok(())
+                    done
+                } else {
+                    0
+                };
+                apply_batch_range(script, cmds, start)
             }
         }
     }
@@ -376,18 +366,16 @@ impl EditCommand {
                 Ok(())
             }
             Self::Batch(cmds) => {
-                let saved_endings = script.line_endings.clone();
-                for (reverted, cmd) in cmds.iter().rev().enumerate() {
-                    if let Err(err) = cmd.revert(script) {
-                        let start = cmds.len() - reverted;
-                        for prev in &cmds[start..] {
-                            let _ = prev.apply(script);
-                        }
-                        script.line_endings = saved_endings;
-                        return Err(err);
+                let rev_done = if matches!(cmds.last(), Some(Self::ModifyEventText { .. })) {
+                    let done = apply_modify_text_batch(script, cmds, false)?;
+                    if done == cmds.len() {
+                        return Ok(());
                     }
-                }
-                Ok(())
+                    done
+                } else {
+                    0
+                };
+                revert_batch_range(script, cmds, rev_done)
             }
         }
     }
@@ -499,6 +487,170 @@ fn raw_section_heap_bytes(sec: Option<&RawSection>) -> usize {
     })
 }
 
+fn apply_batch_range(
+    script: &mut ScriptFile,
+    cmds: &[EditCommand],
+    start: usize,
+) -> Result<(), AssError> {
+    let saved_endings = script.line_endings.clone();
+    for (offset, cmd) in cmds[start..].iter().enumerate() {
+        if let Err(err) = cmd.apply(script) {
+            let applied = start + offset;
+            for prev in cmds[..applied].iter().rev() {
+                let _ = prev.revert(script);
+            }
+            script.line_endings = saved_endings;
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+fn revert_batch_range(
+    script: &mut ScriptFile,
+    cmds: &[EditCommand],
+    rev_done: usize,
+) -> Result<(), AssError> {
+    let saved_endings = script.line_endings.clone();
+    let tail_end = cmds.len() - rev_done;
+    for (offset, cmd) in cmds[..tail_end].iter().rev().enumerate() {
+        if let Err(err) = cmd.revert(script) {
+            let start = tail_end - offset;
+            for prev in &cmds[start..] {
+                let _ = prev.apply(script);
+            }
+            script.line_endings = saved_endings;
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
+/// Applies/reverts a contiguous prefix (or reverse suffix) of `ModifyEventText` commands in a
+/// single pass with zero `line_endings` churn, returning how many leading/trailing elements were
+/// processed before hitting a non-`ModifyEventText` command (or `cmds.len()` if uniform).
+fn apply_modify_text_batch(
+    script: &mut ScriptFile,
+    cmds: &[EditCommand],
+    forward: bool,
+) -> Result<usize, AssError> {
+    let Some(sec) = script.events_section_mut() else {
+        let probe = if forward { cmds.first() } else { cmds.last() };
+        let first_idx = match probe {
+            Some(EditCommand::ModifyEventText { index, .. }) => *index,
+            _ => 0,
+        };
+        return Err(AssError::EventIndexOutOfRange(first_idx));
+    };
+    if let Some(entries) = sec.entries_mut_dense() {
+        apply_modify_text_batch_dense(entries, cmds, forward)
+    } else {
+        apply_modify_text_batch_sparse(sec, cmds, forward)
+    }
+}
+
+fn apply_modify_text_batch_dense(
+    entries: &mut [EventEntry],
+    cmds: &[EditCommand],
+    forward: bool,
+) -> Result<usize, AssError> {
+    if forward {
+        for (applied, cmd) in cmds.iter().enumerate() {
+            let EditCommand::ModifyEventText { index, after, .. } = cmd else {
+                return Ok(applied);
+            };
+            if let Some(EventEntry::Event(ev)) = entries.get_mut(*index) {
+                ev.set_text_str(after);
+            } else {
+                for prev in cmds[..applied].iter().rev() {
+                    if let EditCommand::ModifyEventText {
+                        index: pi, before, ..
+                    } = prev
+                        && let Some(EventEntry::Event(ev)) = entries.get_mut(*pi)
+                    {
+                        ev.set_text_str(before);
+                    }
+                }
+                return Err(AssError::EventIndexOutOfRange(*index));
+            }
+        }
+    } else {
+        for (reverted, cmd) in cmds.iter().rev().enumerate() {
+            let EditCommand::ModifyEventText { index, before, .. } = cmd else {
+                return Ok(reverted);
+            };
+            if let Some(EventEntry::Event(ev)) = entries.get_mut(*index) {
+                ev.set_text_str(before);
+            } else {
+                let start = cmds.len() - reverted;
+                for prev in &cmds[start..] {
+                    if let EditCommand::ModifyEventText {
+                        index: pi, after, ..
+                    } = prev
+                        && let Some(EventEntry::Event(ev)) = entries.get_mut(*pi)
+                    {
+                        ev.set_text_str(after);
+                    }
+                }
+                return Err(AssError::EventIndexOutOfRange(*index));
+            }
+        }
+    }
+    Ok(cmds.len())
+}
+
+#[cold]
+#[inline(never)]
+fn apply_modify_text_batch_sparse(
+    sec: &mut crate::model::EventsSection,
+    cmds: &[EditCommand],
+    forward: bool,
+) -> Result<usize, AssError> {
+    if forward {
+        for (applied, cmd) in cmds.iter().enumerate() {
+            let EditCommand::ModifyEventText { index, after, .. } = cmd else {
+                return Ok(applied);
+            };
+            if let Some(ev) = sec.get_event_mut(*index) {
+                ev.set_text_str(after);
+            } else {
+                for prev in cmds[..applied].iter().rev() {
+                    if let EditCommand::ModifyEventText {
+                        index: pi, before, ..
+                    } = prev
+                        && let Some(ev) = sec.get_event_mut(*pi)
+                    {
+                        ev.set_text_str(before);
+                    }
+                }
+                return Err(AssError::EventIndexOutOfRange(*index));
+            }
+        }
+    } else {
+        for (reverted, cmd) in cmds.iter().rev().enumerate() {
+            let EditCommand::ModifyEventText { index, before, .. } = cmd else {
+                return Ok(reverted);
+            };
+            if let Some(ev) = sec.get_event_mut(*index) {
+                ev.set_text_str(before);
+            } else {
+                let start = cmds.len() - reverted;
+                for prev in &cmds[start..] {
+                    if let EditCommand::ModifyEventText {
+                        index: pi, after, ..
+                    } = prev
+                        && let Some(ev) = sec.get_event_mut(*pi)
+                    {
+                        ev.set_text_str(after);
+                    }
+                }
+                return Err(AssError::EventIndexOutOfRange(*index));
+            }
+        }
+    }
+    Ok(cmds.len())
+}
+
 fn apply_time_changes(
     sec: &mut crate::model::EventsSection,
     changes: &[EventTimeChange],
@@ -509,6 +661,20 @@ fn apply_time_changes(
         if ch.index >= count {
             return Err(AssError::EventIndexOutOfRange(ch.index));
         }
+    }
+    if let Some(entries) = sec.entries_mut_dense() {
+        for ch in changes {
+            if let Some(EventEntry::Event(ev)) = entries.get_mut(ch.index) {
+                let (s, e) = if forward {
+                    (ch.after_start, ch.after_end)
+                } else {
+                    (ch.before_start, ch.before_end)
+                };
+                ev.set_start(s);
+                ev.set_end(e);
+            }
+        }
+        return Ok(());
     }
     for ch in changes {
         let Some(ev) = sec.get_event_mut(ch.index) else {
@@ -1252,5 +1418,221 @@ Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Timed
             "LF-primary script should serialize with uniform LF after structural edit"
         );
         assert!(out.contains("Dialogue: 0,0:00:00.00,0:00:00.50,Default,,0,0,0,,Inserted\n"));
+    }
+
+    #[test]
+    fn batch_modify_event_text_fast_path_apply_revert_and_error_rollback() {
+        let raw = "\
+[Script Info]
+ScriptType: v4.00+
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line A
+Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Line B
+Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,Line C
+";
+        let mut script = crate::parse_ass(raw).value;
+        let cmd = EditCommand::Batch(vec![
+            EditCommand::ModifyEventText {
+                index: 0,
+                before: "Line A".to_owned(),
+                after: "Edited A".to_owned(),
+            },
+            EditCommand::ModifyEventText {
+                index: 2,
+                before: "Line C".to_owned(),
+                after: "Edited C".to_owned(),
+            },
+        ]);
+        let mut history = UndoHistory::default();
+        history.execute(&mut script, cmd).expect("apply batch");
+        assert_eq!(
+            script
+                .events_section()
+                .expect("sec")
+                .get_event(0)
+                .expect("e0")
+                .text(),
+            "Edited A"
+        );
+        assert_eq!(
+            script
+                .events_section()
+                .expect("sec")
+                .get_event(1)
+                .expect("e1")
+                .text(),
+            "Line B"
+        );
+        assert_eq!(
+            script
+                .events_section()
+                .expect("sec")
+                .get_event(2)
+                .expect("e2")
+                .text(),
+            "Edited C"
+        );
+
+        assert!(history.undo(&mut script).expect("undo batch"));
+        assert_eq!(
+            script
+                .events_section()
+                .expect("sec")
+                .get_event(0)
+                .expect("e0")
+                .text(),
+            "Line A"
+        );
+        assert_eq!(
+            script
+                .events_section()
+                .expect("sec")
+                .get_event(2)
+                .expect("e2")
+                .text(),
+            "Line C"
+        );
+
+        let bad_batch = EditCommand::Batch(vec![
+            EditCommand::ModifyEventText {
+                index: 0,
+                before: "Line A".to_owned(),
+                after: "Partial".to_owned(),
+            },
+            EditCommand::ModifyEventText {
+                index: 99,
+                before: "X".to_owned(),
+                after: "Y".to_owned(),
+            },
+        ]);
+        assert!(matches!(
+            bad_batch.apply(&mut script),
+            Err(AssError::EventIndexOutOfRange(99))
+        ));
+        assert_eq!(
+            script
+                .events_section()
+                .expect("sec")
+                .get_event(0)
+                .expect("e0")
+                .text(),
+            "Line A",
+            "failed batch must roll back prior ModifyEventText edits"
+        );
+    }
+
+    fn event_text(script: &ScriptFile, index: usize) -> &str {
+        script
+            .events_section()
+            .expect("sec")
+            .get_event(index)
+            .expect("event")
+            .text()
+    }
+
+    #[test]
+    fn batch_text_only_preserves_mixed_line_endings() {
+        let mixed_lf = "[Script Info]\nScriptType: v4.00+\r\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line A\nDialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Line B\n";
+        let mut script = crate::parse_ass(mixed_lf).value;
+        assert!(script.line_endings.is_some());
+
+        let mut history = UndoHistory::default();
+        let text_only = EditCommand::Batch(vec![
+            EditCommand::ModifyEventText {
+                index: 0,
+                before: "Line A".to_owned(),
+                after: "Edited A".to_owned(),
+            },
+            EditCommand::ModifyEventText {
+                index: 1,
+                before: "Line B".to_owned(),
+                after: "Edited B".to_owned(),
+            },
+        ]);
+        history.execute(&mut script, text_only).expect("text batch");
+        assert!(
+            script.line_endings.is_some(),
+            "ModifyEventText-only batch must preserve line_endings"
+        );
+        assert!(history.undo(&mut script).expect("undo text batch"));
+        assert!(script.line_endings.is_some());
+        assert_eq!(event_text(&script, 0), "Line A");
+        assert!(history.redo(&mut script).expect("redo text batch"));
+        assert_eq!(event_text(&script, 1), "Edited B");
+    }
+
+    #[test]
+    fn batch_mixed_commands_and_atomic_rollback() {
+        let mixed_lf = "[Script Info]\nScriptType: v4.00+\r\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Line A\nDialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Line B\n";
+        let mut script = crate::parse_ass(mixed_lf).value;
+        let mut history = UndoHistory::default();
+
+        // Failing mixed batch `[ModifyEventText, InsertEvent(out_of_range)]`:
+        // leading text change + preserved line_endings must both roll back.
+        let bad_forward = EditCommand::Batch(vec![
+            EditCommand::ModifyEventText {
+                index: 0,
+                before: "Line A".to_owned(),
+                after: "Transient".to_owned(),
+            },
+            EditCommand::InsertEvent {
+                index: 99,
+                event: AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(50), "OutOfRange"),
+            },
+        ]);
+        assert!(matches!(
+            bad_forward.apply(&mut script),
+            Err(AssError::EventIndexOutOfRange(99))
+        ));
+        assert!(script.line_endings.is_some());
+        assert_eq!(event_text(&script, 0), "Line A");
+
+        // Failing mixed batch on revert `[DeleteEvent(out_of_range), ModifyEventText]`:
+        // trailing text revert must be re-applied cleanly and line_endings restored.
+        let bad_reverse = EditCommand::Batch(vec![
+            EditCommand::DeleteEvent {
+                index: 99,
+                event: AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(50), "Missing"),
+            },
+            EditCommand::ModifyEventText {
+                index: 0,
+                before: "Before".to_owned(),
+                after: "Line A".to_owned(),
+            },
+        ]);
+        assert!(matches!(
+            bad_reverse.revert(&mut script),
+            Err(AssError::EventIndexOutOfRange(99))
+        ));
+        assert!(script.line_endings.is_some());
+        assert_eq!(event_text(&script, 0), "Line A");
+
+        // Valid mixed batch `[ModifyEventText, InsertEvent, ModifyEventText]` round-trips.
+        let mixed_ok = EditCommand::Batch(vec![
+            EditCommand::ModifyEventText {
+                index: 0,
+                before: "Line A".to_owned(),
+                after: "Mix A".to_owned(),
+            },
+            EditCommand::InsertEvent {
+                index: 1,
+                event: AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(50), "Inserted"),
+            },
+            EditCommand::ModifyEventText {
+                index: 2,
+                before: "Line B".to_owned(),
+                after: "Mix B".to_owned(),
+            },
+        ]);
+        history.execute(&mut script, mixed_ok).expect("mixed ok");
+        assert_eq!(script.events_section().expect("sec").event_count(), 3);
+        assert_eq!(event_text(&script, 0), "Mix A");
+        assert_eq!(event_text(&script, 2), "Mix B");
+        assert!(history.undo(&mut script).expect("undo mixed ok"));
+        assert_eq!(script.events_section().expect("sec").event_count(), 2);
+        assert_eq!(event_text(&script, 0), "Line A");
+        assert_eq!(event_text(&script, 1), "Line B");
     }
 }

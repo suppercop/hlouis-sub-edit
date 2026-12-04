@@ -402,6 +402,7 @@ impl AppShell {
                     .sync_from_prefs(&self.settings.appearance, self.system_is_dark, 12 * 60);
                 self.grid
                     .apply_interface_prefs(&self.settings.interface, self.doc.script());
+                self.sync_audio_from_prefs();
                 self.pending_error = None;
                 self.dialogs.open = None;
             }

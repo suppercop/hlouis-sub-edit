@@ -208,6 +208,10 @@ pub struct AppShell {
     pub second_sub_ui: SecondSubShellUi,
     cached_filter_status: line_filter_ui::CachedFilterStatus,
     pub file_menu: file_menu_state::FileMenuState,
+    /// When `true` (set by `app_core::EditorApp`), `"edit/undo"` and `"edit/redo"` are queued into
+    /// `pending_commands` so `EditorApp` handles `second_sub`, `stage1_tracker`, and full UI/audio
+    /// synchronization on the same frame.
+    pub hosted_by_app_core: bool,
 }
 
 impl AppShell {
@@ -230,7 +234,7 @@ impl AppShell {
         let cached_palette_rev = theme.revision();
         let catalog = Catalog::for_locale(Locale::En);
         let cached_menu_labels = CachedMenuLabels::from_catalog(&catalog);
-        Self {
+        let mut shell = Self {
             doc,
             settings: AppSettings::default(),
             layout_state: LayoutState::default(),
@@ -308,7 +312,57 @@ impl AppShell {
             second_sub_ui: SecondSubShellUi::default(),
             cached_filter_status: line_filter_ui::CachedFilterStatus::default(),
             file_menu: file_menu_state::FileMenuState::default(),
+            hosted_by_app_core: false,
+        };
+        shell.sync_audio_from_prefs();
+        shell
+    }
+
+    /// Unconditionally resets audio waveform markers, snap hints, `dialogue_timing`, and edit-box
+    /// cache to match the active document event (used after Undo/Redo even when an uncommitted
+    /// sub-centisecond audio marker offset was present).
+    pub fn sync_audio_selection_on_undo_redo(&mut self) {
+        self.editbox.active_line = None;
+        self.cached_active_timing = None;
+        self.dialogue_timing_sync_key = None;
+        self.audio.dragging = None;
+        self.audio.start_snapped_keyframe_ms = None;
+        self.audio.end_snapped_keyframe_ms = None;
+        self.audio.active_snap_hint = None;
+        if let Some(active) = self.doc.active_line()
+            && let Some(ev) = self
+                .doc
+                .script()
+                .events_section()
+                .and_then(|s| s.get_event(active))
+        {
+            let s = i64::from(ev.start().as_cs()) * 10;
+            let e = (i64::from(ev.end().as_cs()) * 10).max(s);
+            self.audio.active_selection = timing_controller::TimeRangeMs {
+                start_ms: s,
+                end_ms: e,
+            };
+            self.dialogue_timing.select_line(active, ev);
+            self.dialogue_timing_sync_key = Some((active, self.doc.non_text_revision()));
         }
+    }
+
+    /// Synchronizes live audio panel and timing controller options from `self.settings.audio`.
+    pub fn sync_audio_from_prefs(&mut self) {
+        let aud = &self.settings.audio;
+        self.audio.spectrum_mode = aud.spectrum;
+        self.audio.spectrum_freq_scale =
+            ui_audio::SpectrumFreqScale::from_u8(aud.spectrum_freq_scale);
+        self.audio.auto_commit = aud.auto_commit;
+        self.audio.auto_snap_keyframes = aud.auto_snap_keyframes;
+        self.audio.snap_to_lines = aud.snap_to_lines;
+        self.audio.snap_distance_px = aud.snap_distance_px as f32;
+        self.audio.spectrum_cutoff_hz = aud.spectrum_cutoff.max(0) as f32;
+        self.dialogue_timing.config.auto_commit = aud.auto_commit;
+        self.dialogue_timing.config.lead_in_ms = aud.lead_in_ms;
+        self.dialogue_timing.config.lead_out_ms = aud.lead_out_ms;
+        self.dialogue_timing.config.snap_to_keyframes = aud.auto_snap_keyframes;
+        self.dialogue_timing.config.snap_to_lines = aud.snap_to_lines;
     }
 
     /// Number of times active-line start/end timings were queried from the script.
@@ -706,15 +760,26 @@ impl AppShell {
             return;
         }
         match cmd_id {
+            "edit/undo" | "edit/redo" if self.hosted_by_app_core => {
+                self.pending_commands.push(cmd_id.to_owned());
+            }
             "edit/undo" => {
                 if let Ok(Some(desc)) = self.doc.undo() {
                     self.grid.sync_from_script(self.doc.script());
+                    self.grid
+                        .model
+                        .set_selection(self.doc.active_line(), self.doc.selection());
+                    self.sync_audio_selection_on_undo_redo();
                     self.status_message = format!("Undo: {desc}");
                 }
             }
             "edit/redo" => {
                 if let Ok(Some(desc)) = self.doc.redo() {
                     self.grid.sync_from_script(self.doc.script());
+                    self.grid
+                        .model
+                        .set_selection(self.doc.active_line(), self.doc.selection());
+                    self.sync_audio_selection_on_undo_redo();
                     self.status_message = format!("Redo: {desc}");
                 }
             }
@@ -1475,13 +1540,12 @@ impl AppShell {
                     }
                     if let Some(ap) = audio_provider {
                         self.ensure_snap_index();
-                        self.dialogue_timing.config.auto_commit = self.settings.audio.auto_commit;
+                        self.dialogue_timing.config.auto_commit = self.audio.auto_commit;
                         self.dialogue_timing.config.lead_in_ms = self.settings.audio.lead_in_ms;
                         self.dialogue_timing.config.lead_out_ms = self.settings.audio.lead_out_ms;
                         self.dialogue_timing.config.snap_to_keyframes =
-                            self.settings.audio.auto_snap_keyframes;
-                        self.dialogue_timing.config.snap_to_lines =
-                            self.settings.audio.snap_to_lines;
+                            self.audio.auto_snap_keyframes;
+                        self.dialogue_timing.config.snap_to_lines = self.audio.snap_to_lines;
                         self.dialogue_timing.config.go_to_next_on_commit = self.audio.auto_next;
                         self.audio.spectrum_cutoff_hz =
                             self.settings.audio.spectrum_cutoff.max(0) as f32;
@@ -1636,12 +1700,16 @@ impl AppShell {
                                     pb.toggle_play(clock);
                                     self.last_video_action = Some(ui_video::VideoPanelAction::Stop);
                                 }
-                                let sel = self.grid.model.selected_indices();
-                                let act_row = active.or_else(|| sel.first().copied());
-                                if !sel.is_empty() {
-                                    self.doc.set_selection(act_row, &sel);
-                                } else if let Some(row) = act_row {
+                                if let Some(row) = self.grid.model.single_selected_active() {
                                     self.doc.set_selection(Some(row), &[row]);
+                                } else {
+                                    let sel = self.grid.model.selected_indices();
+                                    let act_row = active.or_else(|| sel.first().copied());
+                                    if !sel.is_empty() {
+                                        self.doc.set_selection(act_row, &sel);
+                                    } else if let Some(row) = act_row {
+                                        self.doc.set_selection(Some(row), &[row]);
+                                    }
                                 }
                             }
                             GridAction::Command(cmd) => self.execute_command(cmd),
@@ -2010,6 +2078,7 @@ impl AppShell {
                     );
                     self.grid
                         .apply_interface_prefs(&self.settings.interface, self.doc.script());
+                    self.sync_audio_from_prefs();
                     self.dialogs.open = None;
                 }
                 PrefsDialogAction::Cancel => {

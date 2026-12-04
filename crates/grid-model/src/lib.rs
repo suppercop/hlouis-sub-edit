@@ -256,6 +256,46 @@ impl OverlapIndex {
         }
     }
 
+    /// O(N) fast path for uniform timing shifts (e.g. `Shift Times` without clamping at `0` or
+    /// `u32::MAX`). Updates `rows`, `sorted_starts`, and `prefix_max_end` in place while keeping
+    /// pairwise overlaps unchanged. Returns `false` if any row changed length, `is_comment`, or
+    /// shifted by a different delta so the caller can fall back to [`Self::rebuild`].
+    pub fn try_uniform_shift(&mut self, rows: &[RowTiming]) -> bool {
+        let Some(&first_new) = rows.first() else {
+            return self.rows.is_empty();
+        };
+        let Some(&first_old) = self.rows.first() else {
+            return false;
+        };
+        if rows.len() != self.rows.len() {
+            return false;
+        }
+        let delta = i64::from(first_new.start_cs) - i64::from(first_old.start_cs);
+        for (before, after) in self.rows.iter().zip(rows.iter()) {
+            if before.is_comment != after.is_comment
+                || i64::from(after.start_cs) - i64::from(before.start_cs) != delta
+                || i64::from(after.end_cs) - i64::from(before.end_cs) != delta
+            {
+                return false;
+            }
+        }
+        self.rows.copy_from_slice(rows);
+        if delta != 0 {
+            #[allow(clippy::cast_sign_loss)]
+            let delta_hi = (delta as u64) << 32;
+            for packed in &mut self.sorted_starts {
+                *packed = packed.wrapping_add(delta_hi);
+            }
+            for max_end in &mut self.prefix_max_end {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                {
+                    *max_end = (i64::from(*max_end) + delta) as u32;
+                }
+            }
+        }
+        true
+    }
+
     #[inline]
     fn is_active_timing(t: RowTiming) -> bool {
         !t.is_comment && t.end_cs > t.start_cs
@@ -618,7 +658,9 @@ impl GridModel {
             self.load_rows(rows);
             return;
         }
-        self.overlap.rebuild(rows);
+        if !self.overlap.try_uniform_shift(rows) {
+            self.overlap.rebuild(rows);
+        }
     }
 
     /// Replaces the cached [`LineClassIndex`] without rebuilding timings or selection.
@@ -1244,6 +1286,14 @@ impl GridModel {
         changed
     }
 
+    /// Takes the existing filter-mask buffer (cleared, retaining capacity) so callers can reuse
+    /// its allocation across consecutive filter updates.
+    pub fn take_filter_mask_buf(&mut self) -> Vec<u8> {
+        let mut buf = self.filter_mask.take().unwrap_or_default();
+        buf.clear();
+        buf
+    }
+
     /// Sets or clears the quick-filter mask (`1` = visible, `0` = hidden).
     pub fn set_filter_mask(&mut self, mask: Option<Vec<u8>>) {
         self.filter_mask = mask.filter(|m| m.len() == self.row_count());
@@ -1298,6 +1348,22 @@ impl GridModel {
             return;
         }
         let n = self.row_count();
+        let use_line_filter = self.line_filter != LineFilter::All && self.line_class.len() == n;
+        let mut vis = self.visible_map.take().unwrap_or_default();
+        vis.clear();
+        if !has_collapsed
+            && !use_line_filter
+            && let Some(mask) = &self.filter_mask
+        {
+            for (row, &m) in mask.iter().enumerate() {
+                if m != 0 {
+                    vis.push(row);
+                }
+            }
+            self.visible_map = Some(vis);
+            self.sync_visible_subset_flag();
+            return;
+        }
         let mut diff = if has_collapsed {
             vec![0i32; n + 1]
         } else {
@@ -1311,10 +1377,8 @@ impl GridModel {
                 }
             }
         }
-        let use_line_filter = self.line_filter != LineFilter::All && self.line_class.len() == n;
         let classes = self.line_class.classes();
         let lf = self.line_filter;
-        let mut vis = Vec::with_capacity(n);
         let mut depth = 0i32;
         for row in 0..n {
             if has_collapsed {
@@ -1349,6 +1413,18 @@ impl GridModel {
     #[must_use]
     pub const fn selected_count(&self) -> usize {
         self.selected_count
+    }
+
+    /// If exactly one row is selected and equals `active_row`, returns `Some(row)` in O(1)
+    /// without allocating a `Vec<usize>`.
+    #[inline]
+    #[must_use]
+    pub const fn single_selected_active(&self) -> Option<usize> {
+        if self.single_is_active {
+            self.active_row
+        } else {
+            None
+        }
     }
 
     /// Returns `true` if `row` is selected.
@@ -1403,6 +1479,8 @@ impl GridModel {
         }
         self.active_row = clamped_active;
         self.anchor_row = clamped_active;
+        self.single_is_active =
+            self.selected_count == 1 && clamped_active.is_some_and(|a| self.is_selected(a));
     }
 
     /// Plain click: selects only `row` and sets both active & anchor.
@@ -1422,6 +1500,7 @@ impl GridModel {
                 bits[row_w] = 1u64 << (row & 63);
                 self.active_row = Some(row);
                 self.anchor_row = Some(row);
+                self.single_is_active = true;
                 return;
             }
         }
@@ -1432,10 +1511,13 @@ impl GridModel {
     #[inline(never)]
     fn click_slow(&mut self, row: usize) {
         self.clear_selection();
-        self.set_bit(row, true);
-        self.active_row = Some(row);
-        self.anchor_row = Some(row);
-        self.single_is_active = true;
+        if let Some(word) = self.selected_bits.get_mut(row >> 6) {
+            *word = 1u64 << (row & 63);
+            self.selected_count = 1;
+            self.active_row = Some(row);
+            self.anchor_row = Some(row);
+            self.single_is_active = true;
+        }
     }
 
     /// Shift+click: selects inclusive visible range `[anchor..=row]`.
@@ -1478,6 +1560,7 @@ impl GridModel {
         }
         self.active_row = Some(row);
         self.anchor_row = Some(anchor);
+        self.single_is_active = self.selected_count == 1 && self.is_selected(row);
     }
 
     /// Ctrl+click: toggles `row`, NEVER leaving zero rows selected.
@@ -1491,6 +1574,7 @@ impl GridModel {
         if self.is_selected(row) {
             if self.selected_count <= 1 {
                 self.active_row = Some(row);
+                self.single_is_active = true;
                 return;
             }
             self.set_bit(row, false);
@@ -1502,6 +1586,8 @@ impl GridModel {
             self.active_row = Some(row);
             self.anchor_row = Some(row);
         }
+        self.single_is_active =
+            self.selected_count == 1 && self.active_row.is_some_and(|a| self.is_selected(a));
     }
 
     /// Selects all visible rows in O(N/64) (~1 µs for 200,000 rows), or O(V) when filtered.
@@ -1528,6 +1614,7 @@ impl GridModel {
             if self.active_row.is_none() {
                 self.active_row = Some(0);
             }
+            self.single_is_active = n == 1;
             self.all_rows_selected = true;
             return;
         }
@@ -1538,7 +1625,7 @@ impl GridModel {
             self.selected_bits[full_words] = (1u64 << rem) - 1;
         }
         self.selected_count = n;
-        self.single_is_active = false;
+        self.single_is_active = n == 1;
         if self.active_row.is_none() {
             self.active_row = Some(0);
         }
@@ -1562,10 +1649,10 @@ impl GridModel {
                 self.selected_bits[r >> 6] |= 1u64 << (r & 63);
             }
             self.selected_count = vis.len();
-            self.single_is_active = false;
             if self.active_row.is_none() {
                 self.active_row = vis.first().copied();
             }
+            self.single_is_active = vis.len() == 1 && self.active_row == vis.first().copied();
         }
     }
 
@@ -2262,5 +2349,207 @@ mod tests {
         assert_eq!(model.active_row(), Some(0));
         model.select_all();
         assert_eq!(model.selected_indices(), vec![0, 2, 3, 5]);
+    }
+
+    #[test]
+    fn single_selected_active_tracks_exact_single_row_state() {
+        let mut model = GridModel::new();
+        assert_eq!(model.single_selected_active(), None);
+
+        let rows: Vec<RowTiming> = (0..10u32)
+            .map(|i| RowTiming {
+                start_cs: i * 100,
+                end_cs: i * 100 + 80,
+                is_comment: false,
+            })
+            .collect();
+        model.load_rows(&rows);
+        assert_eq!(model.single_selected_active(), Some(0));
+
+        model.key_move(KeyNav::End, false, 5);
+        assert_eq!(model.single_selected_active(), Some(9));
+
+        model.shift_click(7);
+        assert_eq!(model.single_selected_active(), None);
+
+        model.click(4);
+        assert_eq!(model.single_selected_active(), Some(4));
+
+        model.ctrl_click(6);
+        assert_eq!(model.single_selected_active(), None);
+
+        model.ctrl_click(4);
+        assert_eq!(model.single_selected_active(), Some(6));
+
+        model.set_selection(Some(2), &[2]);
+        assert_eq!(model.single_selected_active(), Some(2));
+
+        model.select_all();
+        assert_eq!(model.single_selected_active(), None);
+    }
+
+    #[test]
+    fn uniform_shift_fast_path_matches_rebuild_and_clamped_shift_falls_back() {
+        let base = vec![
+            RowTiming {
+                start_cs: 500,
+                end_cs: 700,
+                is_comment: false,
+            },
+            RowTiming {
+                start_cs: 650,
+                end_cs: 800,
+                is_comment: false,
+            },
+            RowTiming {
+                start_cs: 900,
+                end_cs: 1_100,
+                is_comment: false,
+            },
+            // Unsorted start + comment + zero-duration edge cases.
+            RowTiming {
+                start_cs: 680,
+                end_cs: 920,
+                is_comment: true,
+            },
+            RowTiming {
+                start_cs: 400,
+                end_cs: 450,
+                is_comment: false,
+            },
+            RowTiming {
+                start_cs: 850,
+                end_cs: 850,
+                is_comment: false,
+            },
+        ];
+        let assert_matches_fresh = |fast: &GridModel, rows: &[RowTiming]| {
+            let mut fresh = GridModel::new();
+            fresh.load_rows(rows);
+            assert_eq!(fast.overlap.overlaps, fresh.overlap.overlaps);
+            assert_eq!(fast.overlap.sorted_starts, fresh.overlap.sorted_starts);
+            assert_eq!(fast.overlap.prefix_max_end, fresh.overlap.prefix_max_end);
+            assert_eq!(fast.overlap.rows, fresh.overlap.rows);
+        };
+
+        let mut model = GridModel::new();
+        model.load_rows(&base);
+
+        // 1. Zero-delta shift hits fast path and keeps state identical.
+        assert!(model.overlap.try_uniform_shift(&base));
+        assert_matches_fresh(&model, &base);
+
+        // 2. Uniform forward shift (+350 cs) updates timings in O(N) identically to rebuild.
+        let fwd: Vec<RowTiming> = base
+            .iter()
+            .map(|r| RowTiming {
+                start_cs: r.start_cs + 350,
+                end_cs: r.end_cs + 350,
+                is_comment: r.is_comment,
+            })
+            .collect();
+        assert!(model.overlap.try_uniform_shift(&fwd));
+        assert_matches_fresh(&model, &fwd);
+
+        // 3. Unclamped uniform backward shift (-150 cs from fwd) hits fast path identically.
+        let back_unclamped: Vec<RowTiming> = fwd
+            .iter()
+            .map(|r| RowTiming {
+                start_cs: r.start_cs - 150,
+                end_cs: r.end_cs - 150,
+                is_comment: r.is_comment,
+            })
+            .collect();
+        assert!(model.overlap.try_uniform_shift(&back_unclamped));
+        assert_matches_fresh(&model, &back_unclamped);
+
+        // Follow-up incremental single-row edit after fast-path shift remains exact.
+        let edited_row = RowTiming {
+            start_cs: 600,
+            end_cs: 900,
+            is_comment: false,
+        };
+        let mut after_edit = back_unclamped.clone();
+        after_edit[2] = edited_row;
+        model.update_row_timing(2, edited_row);
+        assert_matches_fresh(&model, &after_edit);
+
+        // 4. Clamped-at-zero backward shift (-750 cs) introduces new overlap -> must fall back.
+        let back_clamped: Vec<RowTiming> = after_edit
+            .iter()
+            .map(|r| RowTiming {
+                start_cs: r.start_cs.saturating_sub(750),
+                end_cs: r.end_cs.saturating_sub(750),
+                is_comment: r.is_comment,
+            })
+            .collect();
+        assert!(!model.overlap.try_uniform_shift(&back_clamped));
+        model.update_timings_only(&back_clamped);
+        assert_matches_fresh(&model, &back_clamped);
+    }
+
+    #[test]
+    fn select_all_single_row_and_filtered_single_row_update_single_selected_active() {
+        let mut model = GridModel::new();
+        let single_row = [RowTiming {
+            start_cs: 0,
+            end_cs: 100,
+            is_comment: false,
+        }];
+        model.load_rows(&single_row);
+        assert_eq!(model.single_selected_active(), Some(0));
+
+        model.clear_selection();
+        assert_eq!(model.single_selected_active(), None);
+
+        model.select_all();
+        assert_eq!(model.single_selected_active(), Some(0));
+        // Second call hits the all_rows_selected early return cleanly.
+        model.select_all();
+        assert_eq!(model.single_selected_active(), Some(0));
+
+        // Filtered 1-row subset: if active_row is hidden (Some(0)) while only row 1 is visible,
+        // single_selected_active must stay None; when active_row is None it selects row 1.
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        sec.push_event(AssEvent::dialogue(
+            ass_core::AssTime::from_cs(0),
+            ass_core::AssTime::from_cs(100),
+            r"{\an8}Dialogue 0".to_owned(),
+        ));
+        let mut karaoke_ev = AssEvent::dialogue(
+            ass_core::AssTime::from_cs(120),
+            ass_core::AssTime::from_cs(220),
+            r"{\k30}Ka".to_owned(),
+        );
+        karaoke_ev.set_style("OP-Romaji".to_owned());
+        sec.push_event(karaoke_ev);
+
+        model.load_script(&script);
+        model.set_line_filter(LineFilter::Karaoke);
+        model.set_selection(Some(0), &[0]);
+        model.select_all();
+        assert_eq!(model.selected_indices(), vec![1]);
+        assert_eq!(model.single_selected_active(), None);
+
+        model.set_selection(None, &[]);
+        model.select_all();
+        assert_eq!(model.active_row(), Some(1));
+        assert_eq!(model.single_selected_active(), Some(1));
+
+        // Large-model click across different bitset words via fast & slow paths.
+        let many: Vec<RowTiming> = (0..200u32)
+            .map(|i| RowTiming {
+                start_cs: i * 10,
+                end_cs: i * 10 + 5,
+                is_comment: false,
+            })
+            .collect();
+        model.load_rows(&many);
+        model.click(130);
+        assert_eq!(model.single_selected_active(), Some(130));
+        model.clear_selection();
+        model.click(130);
+        assert_eq!(model.single_selected_active(), Some(130));
     }
 }

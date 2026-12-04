@@ -639,3 +639,7 @@ mod tests {
         assert!(!is_font_file(Path::new("noext")));
     }
 }
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod gdi_extents;

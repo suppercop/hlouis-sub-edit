@@ -197,5 +197,52 @@ fn bench_kara_templater_no_clone(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_kara_templater, bench_kara_templater_no_clone);
+fn bench_kara_templater_real_style_6500_fx(c: &mut Criterion) {
+    // Self-made templates (no owner content) with the syntax and fx volume of a real karaoke
+    // episode: ~6,500 fx rows.
+    let mut src = String::from(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n\
+         [V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n\
+         Style: KA,Arial,64,&H00FFFFFF,&H000000FF,&H00101010,&H00000000,0,0,0,0,100,100,1,0,1,2.5,0,8,80,80,30,1\n\n\
+         [Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+    );
+    src.push_str(
+        r#"Comment: 0,0:00:00.00,0:00:00.00,KA,,0,0,0,code once,assert(_G.os.time() >= 0); math.randomseed(_G.os.time()); pal = {"&H40C0FF&","&HFF8040&","&H80FF80&","&HF0F0F0&"}; bar = "m 0 0 l 80 0 l 80 3 l 0 3"; spark = "m 40 0 l 46 34 l 80 40 l 46 46 l 40 80 l 34 46 l 0 40 l 34 34"; chip = "m 0 5 l 12 0 l 9 8 l 0 5"; st = {}; function keep(k,v) st[k] = v; return v end
+Comment: 1,0:00:00.00,0:00:00.00,KA,,0,0,0,template pre-line notext loop 6,!retime("line",-40,0)!{\an5\move(!$lcenter+math.random(-40,40)!,$lmiddle,!$lcenter+math.random(-10,10)!,$lmiddle,0,110)\clip(0,!math.floor(line.top+(j-1)*$lheight/6)!,!meta.res_x!,!math.floor(line.top+j*$lheight/6)!)\1c!pal[(j%4)+1]!\3c&H101010&\bord2\blur0.8\shad0\alpha&H10&\t(80,110,\alpha&HFF&)}!orgline.text_stripped!
+Comment: 3,0:00:00.00,0:00:00.00,KA,,0,0,0,template pre-line notext loop 10,!retime("line",-40,0)!{\an5\move(!$lcenter+math.random(-math.floor($lwidth*0.5),math.floor($lwidth*0.5))!,!$lmiddle+math.random(-math.floor($lheight*0.4),math.floor($lheight*0.4))!,!$lcenter+math.random(-math.floor($lwidth*0.3),math.floor($lwidth*0.3))!,!$lmiddle+math.random(-math.floor($lheight*0.4),math.floor($lheight*0.4))!,0,120)\1c!pal[(j%4)+1]!\bord0\blur0.5\shad0\fscx!math.random(10,math.max(20,math.floor($lwidth*0.3)))!\fscy!math.random(40,160)!\alpha&H10&\t(80,120,\alpha&HFF&)\p1}!bar!
+Comment: 3,0:00:00.00,0:00:00.00,KA,,0,0,0,template pre-line notext loop 4,!retime("line",-40,0)!{\an5\move(!$lcenter+math.random(-math.floor($lwidth*0.4),math.floor($lwidth*0.4))!,!$lmiddle+math.random(-math.floor($lheight*0.4),math.floor($lheight*0.4))!,!$lcenter+math.random(-math.floor($lwidth*0.5),math.floor($lwidth*0.5))!,!$lmiddle+math.random(-math.floor($lheight*0.4),math.floor($lheight*0.4))!,!$ldur-80!,$ldur)\1c!pal[((j+1)%4)+1]!\bord0\blur0.5\shad0\fscx!math.random(12,math.max(24,math.floor($lwidth*0.35)))!\fscy!math.random(40,150)!\alpha&HFF&\t(!$ldur-80!,!$ldur-50!,\alpha&H20&)\t(!$ldur-20!,$ldur,\alpha&HFF&)\p1}!bar!
+Comment: 1,0:00:00.00,0:00:00.00,KA,,0,0,0,template syl notext noblank,!retime("syl",0,syl.end_time >= line.duration and 0 or 40)!{\an5\pos($scenter,$smiddle)\1c!pal[(($si-1)%2)+1]!\bord0\blur6\alpha&H40&\shad0\fscx!math.floor(syl.width+20)!\fscy!math.floor(syl.height*1.2)!\fad(15,70)\t(0,$sdur,\fscx!math.floor(syl.width+40)!\fscy!math.floor(syl.height*1.5)!\alpha&HFF&)\p1}!spark!
+Comment: 1,0:00:00.00,0:00:00.00,KA,,0,0,0,template char noblank,!retime("syl",0,0)!{\an5\move(!$center-7!,$middle,$center,$middle,0,!math.min(90,$dur)!)\1c&H40C0FF&\3c&H101010&\bord2\blur1\shad0\alpha&H40&\fscx130\fscy130\t(0,!math.min(90,$dur)!,\fscx100\fscy100\alpha&HFF&)}
+Comment: 2,0:00:00.00,0:00:00.00,KA,,0,0,0,template char noblank,!retime("syl",0,0)!{\an5\pos($center,$middle)\1c&HFF8040&\3c&H101010&\4c&H000000&\4a&H60&\bord3\blur0.3\xshad2\yshad2\fscx130\fscy130\frz!math.random(-5,5)!\t(0,!math.max(30,math.floor($dur*0.5))!,\fscx110\fscy110\frz0\bord2.8)\t(!math.max(30,math.floor($dur*0.5))!,$dur,\fscx100\fscy100\1c&HFFFFFF&\bord2.5)!(syl.end_time >= line.duration) and "\\fad(0,40)" or ""!}
+Comment: 3,0:00:00.00,0:00:00.00,KA,,0,0,0,template syl notext noblank loop 4,!retime("syl",0,syl.end_time >= line.duration and 0 or math.random(70,140))!{\an5\move(!$scenter+math.random(-math.floor(syl.width/2)-3,math.floor(syl.width/2)+3)!,!$smiddle+math.random(-6,6)!,!$scenter+math.random(12,36)*((j%2==0) and 1 or -1)!,!$smiddle+math.random(-24,24)!)\1c&HFFFFFF&\3c!pal[(($si+j)%4)+1]!\bord1.2\blur1.4\shad0\fscx!keep("sz",math.random(50,100))!\fscy!st.sz!\frz!math.random(-30,30)!\fad(15,100)\t(\frz!math.random(-60,60)!)\p1}!chip!
+Comment: 2,0:00:00.00,0:00:00.00,KA,,0,0,0,template char noblank,!retime("start2syl",-40,0)!{\an5\pos($center,$middle)\1c&HFFFFFF&\3c&H101010&\4c&H000000&\4a&H60&\bord3\blur0.3\xshad2\yshad2\alpha&HFF&\t(!math.min(40,$dur)!,!math.min(60,$dur)!,\alpha&H00&)}
+Comment: 2,0:00:00.00,0:00:00.00,KA,,0,0,0,template char noblank,!retime("syl2end",0,0)!{\an5\pos($center,$middle)\1c&HFFFFFF&\3c&H101010&\4c&H000000&\4a&H60&\bord3\blur0.3\xshad2\yshad2\fad(0,40)}
+"#,
+    );
+    for i in 0..26 {
+        let _ = writeln!(
+            src,
+            "Dialogue: 0,0:02:{:02}.00,0:02:{:02}.50,KA,,0,0,0,karaoke,{{\\k24}}Ka{{\\k15}}ze {{\\k8}}no{{\\k18}}ri{{\\k11}}ni {{\\k15}}to{{\\k15}}bu {{\\k23}}ha{{\\k10}}na {{\\k30}}bi{{\\k27}}ra{{\\k7}}ga {{\\k10}}ma{{\\k22}}u{{\\k17}}yo",
+            i * 2,
+            i * 2 + 2
+        );
+    }
+    let script = parse_ass(&src).value;
+    let engine = KaraTemplater::new(EngineConfig::default());
+    c.bench_function("kara_templater_real_style_6500_fx", |b| {
+        b.iter_batched(
+            || script.clone(),
+            |mut s| {
+                let _ = black_box(engine.apply(&mut s, &MonoExtents));
+            },
+            BatchSize::LargeInput,
+        );
+    });
+}
+criterion_group!(
+    benches,
+    bench_kara_templater,
+    bench_kara_templater_no_clone,
+    bench_kara_templater_real_style_6500_fx
+);
 criterion_main!(benches);
