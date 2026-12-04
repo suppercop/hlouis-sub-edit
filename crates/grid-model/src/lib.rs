@@ -1500,6 +1500,7 @@ impl GridModel {
                 bits[row_w] = 1u64 << (row & 63);
                 self.active_row = Some(row);
                 self.anchor_row = Some(row);
+                self.single_is_active = true;
                 return;
             }
         }
@@ -1510,10 +1511,13 @@ impl GridModel {
     #[inline(never)]
     fn click_slow(&mut self, row: usize) {
         self.clear_selection();
-        self.set_bit(row, true);
-        self.active_row = Some(row);
-        self.anchor_row = Some(row);
-        self.single_is_active = true;
+        if let Some(word) = self.selected_bits.get_mut(row >> 6) {
+            *word = 1u64 << (row & 63);
+            self.selected_count = 1;
+            self.active_row = Some(row);
+            self.anchor_row = Some(row);
+            self.single_is_active = true;
+        }
     }
 
     /// Shift+click: selects inclusive visible range `[anchor..=row]`.
@@ -1610,6 +1614,7 @@ impl GridModel {
             if self.active_row.is_none() {
                 self.active_row = Some(0);
             }
+            self.single_is_active = n == 1;
             self.all_rows_selected = true;
             return;
         }
@@ -1620,7 +1625,7 @@ impl GridModel {
             self.selected_bits[full_words] = (1u64 << rem) - 1;
         }
         self.selected_count = n;
-        self.single_is_active = false;
+        self.single_is_active = n == 1;
         if self.active_row.is_none() {
             self.active_row = Some(0);
         }
@@ -1644,10 +1649,10 @@ impl GridModel {
                 self.selected_bits[r >> 6] |= 1u64 << (r & 63);
             }
             self.selected_count = vis.len();
-            self.single_is_active = false;
             if self.active_row.is_none() {
                 self.active_row = vis.first().copied();
             }
+            self.single_is_active = vis.len() == 1 && self.active_row == vis.first().copied();
         }
     }
 
@@ -2481,5 +2486,70 @@ mod tests {
         assert!(!model.overlap.try_uniform_shift(&back_clamped));
         model.update_timings_only(&back_clamped);
         assert_matches_fresh(&model, &back_clamped);
+    }
+
+    #[test]
+    fn select_all_single_row_and_filtered_single_row_update_single_selected_active() {
+        let mut model = GridModel::new();
+        let single_row = [RowTiming {
+            start_cs: 0,
+            end_cs: 100,
+            is_comment: false,
+        }];
+        model.load_rows(&single_row);
+        assert_eq!(model.single_selected_active(), Some(0));
+
+        model.clear_selection();
+        assert_eq!(model.single_selected_active(), None);
+
+        model.select_all();
+        assert_eq!(model.single_selected_active(), Some(0));
+        // Second call hits the all_rows_selected early return cleanly.
+        model.select_all();
+        assert_eq!(model.single_selected_active(), Some(0));
+
+        // Filtered 1-row subset: if active_row is hidden (Some(0)) while only row 1 is visible,
+        // single_selected_active must stay None; when active_row is None it selects row 1.
+        let mut script = ScriptFile::new_default();
+        let sec = script.ensure_events_section_mut();
+        sec.push_event(AssEvent::dialogue(
+            ass_core::AssTime::from_cs(0),
+            ass_core::AssTime::from_cs(100),
+            r"{\an8}Dialogue 0".to_owned(),
+        ));
+        let mut karaoke_ev = AssEvent::dialogue(
+            ass_core::AssTime::from_cs(120),
+            ass_core::AssTime::from_cs(220),
+            r"{\k30}Ka".to_owned(),
+        );
+        karaoke_ev.set_style("OP-Romaji".to_owned());
+        sec.push_event(karaoke_ev);
+
+        model.load_script(&script);
+        model.set_line_filter(LineFilter::Karaoke);
+        model.set_selection(Some(0), &[0]);
+        model.select_all();
+        assert_eq!(model.selected_indices(), vec![1]);
+        assert_eq!(model.single_selected_active(), None);
+
+        model.set_selection(None, &[]);
+        model.select_all();
+        assert_eq!(model.active_row(), Some(1));
+        assert_eq!(model.single_selected_active(), Some(1));
+
+        // Large-model click across different bitset words via fast & slow paths.
+        let many: Vec<RowTiming> = (0..200u32)
+            .map(|i| RowTiming {
+                start_cs: i * 10,
+                end_cs: i * 10 + 5,
+                is_comment: false,
+            })
+            .collect();
+        model.load_rows(&many);
+        model.click(130);
+        assert_eq!(model.single_selected_active(), Some(130));
+        model.clear_selection();
+        model.click(130);
+        assert_eq!(model.single_selected_active(), Some(130));
     }
 }
