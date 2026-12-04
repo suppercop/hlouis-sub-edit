@@ -1,6 +1,6 @@
 //! PCM sources the output engine pulls from.
 
-use crate::layout::ChannelLayout;
+use crate::layout::{ChannelLayout, DownmixLevels};
 use audio_cache::AudioCache;
 
 /// Interleaved PCM the audio callback pulls from.
@@ -24,20 +24,36 @@ pub trait PcmSource: Send + Sync + 'static {
     fn channel_layout(&self) -> ChannelLayout {
         ChannelLayout::from_channel_count(self.channels())
     }
+
+    /// Stream downmix levels (`AV_FRAME_DATA_DOWNMIX_INFO` or ITU `-3 dB` defaults).
+    fn downmix_levels(&self) -> DownmixLevels {
+        DownmixLevels::default()
+    }
 }
 
-/// Wraps any [`PcmSource`] (or `Arc<S>`) with an explicit [`ChannelLayout`] such as the `FFmpeg`
-/// `AVChannelLayout.u.mask` reported by `BestSource` / `StreamingAudio`.
+/// Wraps any [`PcmSource`] (or `Arc<S>`) with an explicit [`ChannelLayout`] and optional
+/// [`DownmixLevels`] such as those reported by `BestSource` / `StreamingAudio`.
 pub struct LayoutPcmSource<S> {
     inner: S,
     layout: ChannelLayout,
+    downmix: DownmixLevels,
 }
 
 impl<S> LayoutPcmSource<S> {
-    /// Attaches `layout` to `inner` without copying PCM data.
+    /// Attaches `layout` (with default `-3 dB` mix levels) to `inner` without copying PCM data.
     #[must_use]
-    pub const fn new(inner: S, layout: ChannelLayout) -> Self {
-        Self { inner, layout }
+    pub fn new(inner: S, layout: ChannelLayout) -> Self {
+        Self::with_downmix(inner, layout, DownmixLevels::default())
+    }
+
+    /// Attaches `layout` and stream-supplied `downmix` coefficients to `inner`.
+    #[must_use]
+    pub const fn with_downmix(inner: S, layout: ChannelLayout, downmix: DownmixLevels) -> Self {
+        Self {
+            inner,
+            layout,
+            downmix,
+        }
     }
 }
 
@@ -61,6 +77,10 @@ impl<S: PcmSource> PcmSource for LayoutPcmSource<S> {
     fn channel_layout(&self) -> ChannelLayout {
         self.layout
     }
+
+    fn downmix_levels(&self) -> DownmixLevels {
+        self.downmix
+    }
 }
 
 impl<S: PcmSource> PcmSource for std::sync::Arc<S> {
@@ -82,6 +102,10 @@ impl<S: PcmSource> PcmSource for std::sync::Arc<S> {
 
     fn channel_layout(&self) -> ChannelLayout {
         (**self).channel_layout()
+    }
+
+    fn downmix_levels(&self) -> DownmixLevels {
+        (**self).downmix_levels()
     }
 }
 

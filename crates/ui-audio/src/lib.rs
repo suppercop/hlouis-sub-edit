@@ -46,7 +46,9 @@ use timing_controller::{
 use ui_theme::{rgba, snap_px};
 
 use ruler::{RulerCacheKey, RulerLabelKey, paint_time_ruler};
-use toolbar::{AudioToolIcon, ToolbarColors, audio_tool_button, vertical_blue_slider};
+use toolbar::{
+    AudioToolIcon, SliderColors, ToolbarColors, audio_tool_button, vertical_blue_slider,
+};
 
 /// Trait supplying waveform peak columns (and optional mono PCM samples for the real FFT
 /// spectrogram) for a requested `[start_ms, end_ms]` range into caller-owned buffers, and
@@ -593,7 +595,7 @@ impl AudioPanelState {
             spectrum_freq_scale: SpectrumFreqScale::Linear,
             spectrum_cutoff_hz: 0.0,
             karaoke_mode: false,
-            auto_commit: false,
+            auto_commit: true,
             auto_next: true,
             auto_scroll: true,
             auto_snap_keyframes: true,
@@ -882,6 +884,19 @@ impl AudioPanelState {
             }
         }
 
+        let small_scroll = !self.spectrum_mode && (c1 - c0) <= 128;
+        let zero_peak_col = if self.spectrum_mode {
+            Color32::TRANSPARENT
+        } else {
+            if small_scroll {
+                for y in 0..height_px {
+                    let row_off = y * width_px;
+                    self.pixel_buf[row_off + c0..row_off + c1].fill(self.waveform_bg_lut[y]);
+                }
+            }
+            blend_color(self.waveform_bg_lut[mid_y_idx], wave_peak, 0.35)
+        };
+
         for x in c0..c1 {
             let col = self.columns_buf.get(x).copied().unwrap_or(PeakBucket {
                 min: 0,
@@ -905,9 +920,14 @@ impl AudioPanelState {
                     self.pixel_buf[y * width_px + x] = stops[stop_idx];
                 }
             } else {
-                // Subtle vertical background gradient + clear horizontal zero line.
-                for y in 0..height_px {
-                    self.pixel_buf[y * width_px + x] = self.waveform_bg_lut[y];
+                if !small_scroll {
+                    for y in 0..height_px {
+                        self.pixel_buf[y * width_px + x] = self.waveform_bg_lut[y];
+                    }
+                }
+                if col.min == 0 && col.max == 0 && col.rms == 0 {
+                    self.pixel_buf[mid_y_idx * width_px + x] = zero_peak_col;
+                    continue;
                 }
 
                 // Anti-aliased min/max peak envelope (no horizontal smoothing so transients stay sharp).
@@ -925,18 +945,18 @@ impl AudioPanelState {
 
                 if top_i == bot_i {
                     let cov = (y_bot_f - y_top_f).clamp(0.35, 1.0);
-                    let bg_px = self.pixel_buf[top_i * width_px + x];
+                    let bg_px = self.waveform_bg_lut[top_i];
                     self.pixel_buf[top_i * width_px + x] = blend_color(bg_px, wave_peak, cov);
                 } else {
                     let top_cov = (1.0 - (y_top_f - top_i as f32)).clamp(0.0, 1.0);
                     let bot_cov = (y_bot_f - bot_i as f32).clamp(0.0, 1.0);
-                    let bg_top = self.pixel_buf[top_i * width_px + x];
-                    self.pixel_buf[top_i * width_px + x] = blend_color(bg_top, wave_peak, top_cov);
+                    self.pixel_buf[top_i * width_px + x] =
+                        blend_color(self.waveform_bg_lut[top_i], wave_peak, top_cov);
                     for y in (top_i + 1)..bot_i {
                         self.pixel_buf[y * width_px + x] = self.waveform_peak_lut[y];
                     }
-                    let bg_bot = self.pixel_buf[bot_i * width_px + x];
-                    self.pixel_buf[bot_i * width_px + x] = blend_color(bg_bot, wave_peak, bot_cov);
+                    self.pixel_buf[bot_i * width_px + x] =
+                        blend_color(self.waveform_bg_lut[bot_i], wave_peak, bot_cov);
                 }
 
                 // Inner RMS energy layer (brighter core with anti-aliased edges).
@@ -2180,12 +2200,12 @@ pub fn show_audio_panel_with_snap(
                 }
             }
 
-            // Pass 3: active selection start/end boundary lines + crisp corner notches (no Vec alloc).
+            // Pass 3: crisp play cursor + solid red/blue selection edges & grab handles.
+            let start_on_kf = state.cached_start_on_kf || state.start_snapped_keyframe_ms.is_some();
+            let end_on_kf = state.cached_end_on_kf || state.end_snapped_keyframe_ms.is_some();
             let edge_w = (2.0 / ppp.max(0.5)).max(1.5);
             let snap_kf_w = (2.5 / ppp.max(0.5)).max(2.0);
             let snap_kf_col = rgba(palette.audio_keyframe);
-            let start_on_kf = state.cached_start_on_kf || state.start_snapped_keyframe_ms.is_some();
-            let end_on_kf = state.cached_end_on_kf || state.end_snapped_keyframe_ms.is_some();
             for m in &state.frame_layout.markers {
                 if !matches!(
                     m.role,
@@ -2196,22 +2216,24 @@ pub fn show_audio_panel_with_snap(
                     continue;
                 }
                 let sx = snap_px(rect_left + m.x, ppp);
-                let snapped_to_kf = match m.role {
-                    ColorRole::SelectionStartMarker => start_on_kf,
-                    ColorRole::SelectionEndMarker => end_on_kf,
-                    _ => false,
-                };
-                let col = if snapped_to_kf {
-                    snap_kf_col
-                } else {
-                    role_color(m.role, palette)
-                };
-                let w = if m.role == ColorRole::PlayCursor {
-                    thin_w
-                } else if snapped_to_kf {
-                    snap_kf_w
-                } else {
-                    edge_w
+                let (w, col) = match m.role {
+                    ColorRole::PlayCursor => (thin_w, role_color(m.role, palette)),
+                    ColorRole::SelectionStartMarker => (
+                        if start_on_kf { snap_kf_w } else { edge_w },
+                        if start_on_kf {
+                            snap_kf_col
+                        } else {
+                            role_color(m.role, palette)
+                        },
+                    ),
+                    _ => (
+                        if end_on_kf { snap_kf_w } else { edge_w },
+                        if end_on_kf {
+                            snap_kf_col
+                        } else {
+                            role_color(m.role, palette)
+                        },
+                    ),
                 };
                 state.shapes_buf.push(Shape::line_segment(
                     [Pos2::new(sx, rect_top), Pos2::new(sx, rect_bottom)],
@@ -2265,7 +2287,14 @@ pub fn show_audio_panel_with_snap(
             }
 
             // Interaction (Aegisub 3.5.1 semantics: audio_timing_dialogue.cpp & audio_timing_karaoke.cpp):
-            if let Some(hover_pos) = resp.hover_pos() {
+            if let Some(drag_target) = state.dragging {
+                ui.ctx().set_cursor_icon(match drag_target {
+                    DragTarget::Both { .. } => egui::CursorIcon::Grabbing,
+                    DragTarget::Start | DragTarget::End => egui::CursorIcon::ResizeHorizontal,
+                });
+            } else if state.second_sub_drag.is_some() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            } else if let Some(hover_pos) = resp.hover_pos() {
                 let hx = hover_pos.x - rect.left();
                 let hy = hover_pos.y - rect.top();
                 if hit_test_second_sub_handles(hx, hy, second_sub_overlay.as_ref(), karaoke_active)
@@ -3213,6 +3242,7 @@ pub fn show_audio_panel_with_snap(
         ui.vertical(|ui| {
             state.shapes_buf.clear();
             let slider_h = (total_canvas_h - 20.0).max(44.0);
+            let scols = SliderColors::from_palette(palette);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 if vertical_blue_slider(
@@ -3221,7 +3251,7 @@ pub fn show_audio_panel_with_snap(
                     &mut state.h_zoom,
                     0.25..=8.0,
                     slider_h,
-                    palette,
+                    &scols,
                     "Horizontal zoom",
                 ) {
                     state.viewport.ms_per_px = (12.0 / f64::from(state.h_zoom)).clamp(0.5, 200.0);
@@ -3233,7 +3263,7 @@ pub fn show_audio_panel_with_snap(
                     &mut state.v_zoom,
                     0.25..=4.0,
                     slider_h,
-                    palette,
+                    &scols,
                     "Vertical zoom",
                 );
                 if state.link_zoom_volume && (state.v_zoom - prev_v).abs() > f32::EPSILON {
@@ -3246,7 +3276,7 @@ pub fn show_audio_panel_with_snap(
                     &mut state.volume,
                     0.0..=2.0,
                     slider_h,
-                    palette,
+                    &scols,
                     "Volume",
                 );
                 if state.link_zoom_volume && (state.volume - prev_vol).abs() > f32::EPSILON {

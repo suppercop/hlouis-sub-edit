@@ -75,6 +75,10 @@ typedef struct bs_audio_props {
     int64_t num_frames;
     double start_time; /* seconds */
     uint64_t channel_layout;
+    int has_downmix_info;
+    double center_mix_level;
+    double surround_mix_level;
+    double lfe_mix_level;
 } bs_audio_props;
 
 int bs_version(void);
@@ -115,6 +119,9 @@ typedef struct bs_display_frame {
     int coefficients[4];
     uint64_t lookahead_budget;
 } bs_display_frame;
+
+/* Pre-warms the shared D3D11VA hardware device on any thread (idempotent). */
+void bs_d3d11_prewarm(void);
 
 /* Plane pointers are valid until the next video decode call or close. */
 int bs_video_get_frame_d3d11(bs_video *v, int64_t n, int playback, bs_display_frame *out, char *err, size_t err_len);

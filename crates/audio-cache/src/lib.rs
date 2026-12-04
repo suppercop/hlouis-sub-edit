@@ -369,13 +369,9 @@ impl<S: PcmSample> AudioCache<S> {
         let num_blocks = usize::try_from(num_blocks_u64)
             .map_err(|_| AudioCacheError::InvalidConfig("total_frames exceeds address space"))?;
 
-        let spill_file = if let Some(ref dir) = config.spill_dir {
-            std::fs::create_dir_all(dir)?;
-            // Windows closes this delete-on-close file even after forced termination.
-            Some(tempfile::tempfile_in(dir)?)
-        } else {
-            None
-        };
+        // Create spill directory and delete-on-close spill file lazily on first eviction so
+        // startup never touches disk I/O while the track fits in RAM.
+        let spill_file = None;
 
         let initial_total = config.total_frames;
         let mut slots = Vec::with_capacity(num_blocks);
@@ -442,6 +438,16 @@ impl<S: PcmSample> AudioCache<S> {
             samples >> shift
         } else {
             samples / usize::from(self.config.channels)
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn frames_to_samples(&self, frames: usize) -> usize {
+        if let Some(shift) = self.channels_shift {
+            frames << shift
+        } else {
+            frames * usize::from(self.config.channels)
         }
     }
 
@@ -748,7 +754,11 @@ impl<S: PcmSample> AudioCache<S> {
             let tick = inner.revision_clock;
             inner.revision_clock = tick.wrapping_add(1);
 
-            let block_frame_len = self.samples_to_frames(samples.len()) as u64;
+            let block_frame_len = if samples.len() == self.block_samples {
+                self.config.block_frames as u64
+            } else {
+                self.samples_to_frames(samples.len()) as u64
+            };
             let bf = self.config.block_frames as u64;
             let block_end = (block_index as u64)
                 .saturating_mul(bf)
@@ -810,13 +820,17 @@ impl<S: PcmSample> AudioCache<S> {
             if mark_referenced && !slot.referenced.load(Ordering::Relaxed) {
                 slot.referenced.store(true, Ordering::Relaxed);
             }
-            let src_end = (src_start + dst.len()).min(data.len());
+            if let Some(end) = src_start.checked_add(dst.len())
+                && end <= data.len()
+            {
+                dst.copy_from_slice(&data[src_start..end]);
+                return;
+            }
+            let src_end = src_start.saturating_add(dst.len()).min(data.len());
             if src_start < src_end {
                 let copy_len = src_end - src_start;
                 dst[..copy_len].copy_from_slice(&data[src_start..src_end]);
-                if copy_len < dst.len() {
-                    dst[copy_len..].fill(S::default());
-                }
+                dst[copy_len..].fill(S::default());
             } else {
                 dst.fill(S::default());
             }
@@ -874,7 +888,6 @@ impl<S: PcmSample> AudioCache<S> {
     /// Returns [`AudioCacheError`] on lock poisoning or disk-spill read failure.
     #[inline]
     pub fn read_frames(&self, start_frame: u64, out: &mut [S]) -> Result<usize, AudioCacheError> {
-        let ch = usize::from(self.config.channels);
         let req_frames = self.samples_to_frames(out.len());
         let total_frames = self.total_frames.load(Ordering::Acquire);
         if req_frames == 0 || start_frame >= total_frames {
@@ -883,6 +896,7 @@ impl<S: PcmSample> AudioCache<S> {
         let avail = usize::try_from(total_frames - start_frame)
             .unwrap_or(req_frames)
             .min(req_frames);
+        let avail_samples = self.frames_to_samples(avail);
         let last_frame = start_frame + avail as u64 - 1;
         let first_block = self.frame_to_block(start_frame);
         let last_block = self.frame_to_block(last_frame);
@@ -898,32 +912,49 @@ impl<S: PcmSample> AudioCache<S> {
             if first_block == last_block {
                 match inner.slots.get(first_block) {
                     Some(slot) if slot.data.is_some() => {
-                        let in_block = self.frame_in_block(start_frame);
+                        let in_samples = self.frames_to_samples(self.frame_in_block(start_frame));
                         Self::copy_slot_slice(
                             Some(slot),
-                            in_block * ch,
-                            &mut out[..avail * ch],
+                            in_samples,
+                            &mut out[..avail_samples],
                             true,
                         );
                         return Ok(avail);
                     }
                     Some(slot) if slot.on_disk => {}
                     _ => {
-                        out[..avail * ch].fill(S::default());
+                        out[..avail_samples].fill(S::default());
                         return Ok(avail);
                     }
                 }
             } else if first_block + 1 == last_block {
                 let s0 = inner.slots.get(first_block);
                 let s1 = inner.slots.get(last_block);
+                let in_block = self.frame_in_block(start_frame);
+                let first_take = self.config.block_frames - in_block;
+                let in_samples = self.frames_to_samples(in_block);
+                let split = self.frames_to_samples(first_take);
+                if let (Some(sl0), Some(sl1)) = (s0, s1)
+                    && let (Some(d0), Some(d1)) = (&sl0.data, &sl1.data)
+                {
+                    let rem = avail_samples - split;
+                    if in_samples + split <= d0.len() && rem <= d1.len() {
+                        if !sl0.referenced.load(Ordering::Relaxed) {
+                            sl0.referenced.store(true, Ordering::Relaxed);
+                        }
+                        if !sl1.referenced.load(Ordering::Relaxed) {
+                            sl1.referenced.store(true, Ordering::Relaxed);
+                        }
+                        out[..split].copy_from_slice(&d0[in_samples..in_samples + split]);
+                        out[split..avail_samples].copy_from_slice(&d1[..rem]);
+                        return Ok(avail);
+                    }
+                }
                 let needs_reload = s0.is_some_and(|s| s.data.is_none() && s.on_disk)
                     || s1.is_some_and(|s| s.data.is_none() && s.on_disk);
                 if !needs_reload {
-                    let in_block = self.frame_in_block(start_frame);
-                    let first_take = self.config.block_frames - in_block;
-                    let split = first_take * ch;
-                    Self::copy_slot_slice(s0, in_block * ch, &mut out[..split], true);
-                    Self::copy_slot_slice(s1, 0, &mut out[split..avail * ch], true);
+                    Self::copy_slot_slice(s0, in_samples, &mut out[..split], true);
+                    Self::copy_slot_slice(s1, 0, &mut out[split..avail_samples], true);
                     return Ok(avail);
                 }
             } else {
@@ -988,6 +1019,13 @@ impl<S: PcmSample> AudioCache<S> {
         if let Some(ref data) = inner.slots[idx].data {
             S::write_le_bytes(data, &mut inner.io_scratch);
         }
+        if inner.spill_file.is_none()
+            && let Some(ref dir) = self.config.spill_dir
+        {
+            std::fs::create_dir_all(dir)?;
+            // Windows closes this delete-on-close file even after forced termination.
+            inner.spill_file = Some(tempfile::tempfile_in(dir)?);
+        }
         if let Some(ref mut file) = inner.spill_file {
             #[cfg(unix)]
             {
@@ -1016,7 +1054,7 @@ impl<S: PcmSample> AudioCache<S> {
         }
         // Write to spill file BEFORE mutating slot state so an I/O error leaves the RAM block
         // intact and avoids zombie slots.
-        if inner.spill_file.is_some() && !inner.slots[idx].on_disk {
+        if self.config.spill_dir.is_some() && !inner.slots[idx].on_disk {
             self.spill_slot_to_disk(inner, idx)?;
         }
 
@@ -1645,6 +1683,42 @@ mod tests {
             cache.read_frames(block_frames as u64, &mut out),
             Err(AudioCacheError::Io(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
         ));
+    }
+
+    #[test]
+    fn lazy_spill_dir_not_created_before_eviction() {
+        let dir = tempdir().expect("tmp");
+        let spill_root = dir.path().join("lazy-spill-nested");
+        let block_frames = 128usize;
+        let block_bytes = block_frames * 2;
+        let mut cfg = AudioCacheConfig::new(48_000, 1, (block_frames * 2) as u64, block_bytes);
+        cfg.block_frames = block_frames;
+        cfg.spill_dir = Some(spill_root.clone());
+        let cache = AudioCache::<i16>::new(cfg).expect("cache");
+
+        // Opening and filling within the RAM budget must NOT touch the filesystem.
+        cache
+            .put_block(0, vec![11; block_frames].into_boxed_slice())
+            .expect("b0");
+        assert!(
+            !spill_root.exists(),
+            "spill_dir must stay uncreated before eviction"
+        );
+        assert!(cache.inner.read().expect("lock").spill_file.is_none());
+
+        // Exceeding max_ram_bytes spills block 0 lazily and creates spill_dir + spill_file.
+        cache
+            .put_block(1, vec![22; block_frames].into_boxed_slice())
+            .expect("b1");
+        assert!(
+            spill_root.exists(),
+            "spill_dir must exist after first eviction"
+        );
+        assert!(cache.inner.read().expect("lock").spill_file.is_some());
+
+        let mut out = [0i16; 16];
+        assert_eq!(cache.read_frames(0, &mut out).expect("reload b0"), 16);
+        assert_eq!(out, [11; 16]);
     }
 
     #[test]

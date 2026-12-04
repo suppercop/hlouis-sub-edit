@@ -153,6 +153,16 @@ fn selection_overlay_markers_and_keyframes_are_painted_in_both_modes() {
     }
 }
 
+/// Regression: `Auto-commit changes` defaults ON (`true`) to match `AudioSettings` and Aegisub.
+#[test]
+fn auto_commit_enabled_by_default() {
+    let state = AudioPanelState::new(30_000);
+    assert!(
+        state.auto_commit,
+        "Auto-commit changes must default ON to match AudioSettings and TimingControllerConfig"
+    );
+}
+
 /// Regression: the cached ruler labels must never survive a font-atlas rebuild.
 #[test]
 fn ruler_galleys_are_fresh_after_atlas_rebuild() {
@@ -1718,6 +1728,202 @@ fn expand_coarse_spectrum_rgba_matches_naive_stride4_exact() {
             "mismatch for tex_w={tex_w}, tex_h={tex_h}"
         );
     }
+}
+
+#[test]
+fn waveform_rasterize_partial_range_matches_reference_exact() {
+    let mut state = AudioPanelState::new(60_000);
+    state.spectrum_mode = false;
+    state.columns_buf = vec![
+        PeakBucket {
+            min: 0,
+            max: 0,
+            rms: 0,
+        },
+        PeakBucket {
+            min: -12_000,
+            max: 14_000,
+            rms: 6_000,
+        },
+        PeakBucket {
+            min: 0,
+            max: 0,
+            rms: 0,
+        },
+        PeakBucket {
+            min: -28_000,
+            max: 25_000,
+            rms: 15_000,
+        },
+        PeakBucket {
+            min: -400,
+            max: 400,
+            rms: 120,
+        },
+        PeakBucket {
+            min: 0,
+            max: 0,
+            rms: 0,
+        },
+    ];
+    let pal = theme::palette(ThemeSpec::Dark);
+    let width_px = state.columns_buf.len();
+    for height_px in [64usize, 101] {
+        let mut expected = vec![Color32::TRANSPARENT; width_px * height_px];
+        reference_rasterize_waveform(
+            &state.columns_buf,
+            width_px,
+            height_px,
+            1..5,
+            1.4,
+            &pal,
+            &mut expected,
+        );
+        state.pixel_buf = vec![Color32::TRANSPARENT; width_px * height_px];
+        state.rasterize_columns_range(width_px, height_px, 1..5, &pal);
+        assert_eq!(
+            state.pixel_buf, expected,
+            "partial range mismatch h={height_px}"
+        );
+    }
+}
+
+fn probe_transport_button_sequence(
+    icon: super::toolbar::AudioToolIcon,
+) -> (bool, bool, bool, bool, bool, bool) {
+    use super::toolbar::{ToolbarColors, audio_tool_button};
+
+    let pal = theme::palette(ThemeSpec::Dark);
+    let cols = ToolbarColors::from_palette(&pal);
+    let ctx = egui::Context::default();
+    ctx.set_fonts(ui_theme::build_font_definitions(
+        &ui_theme::FontConfig::default(),
+    ));
+    let step = |events: Vec<egui::Event>| -> bool {
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(128.0, 64.0))),
+            events,
+            ..Default::default()
+        };
+        let mut fired = false;
+        let mut out = ctx.run_ui(raw, |ui| {
+            let mut shapes = Vec::new();
+            fired = audio_tool_button(ui, &mut shapes, icon, false, &cols, "Transport");
+            ui.painter().extend(shapes);
+        });
+        out.textures_delta.clear();
+        fired
+    };
+
+    let center = Pos2::new(9.5, 9.5);
+    assert!(!step(Vec::new()));
+    let on_down = step(vec![
+        egui::Event::PointerMoved(center),
+        egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    let on_hold = step(vec![egui::Event::PointerMoved(center)]);
+    let on_up = step(vec![egui::Event::PointerButton {
+        pos: center,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    let on_tap = step(vec![
+        egui::Event::PointerMoved(center),
+        egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+        egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    let _ = step(vec![egui::Event::Key {
+        key: egui::Key::Tab,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    let on_enter = step(vec![egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    let on_secondary = step(vec![
+        egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+        egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    (on_down, on_hold, on_up, on_tap, on_enter, on_secondary)
+}
+
+#[test]
+fn immediate_transport_buttons_fire_once_on_press_without_release_double_fire() {
+    use super::toolbar::AudioToolIcon;
+
+    for immediate in [
+        AudioToolIcon::PlaySel,
+        AudioToolIcon::PlayLine,
+        AudioToolIcon::Stop,
+        AudioToolIcon::PlayBeforeStart,
+        AudioToolIcon::PlayAfterStart,
+        AudioToolIcon::PlayFirst500,
+        AudioToolIcon::PlayLast500,
+        AudioToolIcon::PlayBeforeEnd,
+        AudioToolIcon::PlayAfterEnd,
+        AudioToolIcon::PlayToEnd,
+    ] {
+        let (down, hold, up, tap, enter, secondary) = probe_transport_button_sequence(immediate);
+        assert!(down, "immediate button must fire on primary pointer press");
+        assert!(!hold, "immediate button must not re-fire while held");
+        assert!(
+            !up,
+            "immediate button must not double-fire on pointer release"
+        );
+        assert!(
+            tap,
+            "immediate button must fire once on same-frame press+release"
+        );
+        assert!(
+            enter,
+            "immediate button must still activate on keyboard/AccessKit"
+        );
+        assert!(
+            !secondary,
+            "secondary mouse button must not trigger transport"
+        );
+    }
+
+    // Non-transport navigation button keeps release-click semantics.
+    let (down, _hold, up, tap, enter, secondary) =
+        probe_transport_button_sequence(AudioToolIcon::PrevLine);
+    assert!(!down, "PrevLine must wait until click release");
+    assert!(up, "PrevLine must fire on click release");
+    assert!(tap);
+    assert!(enter);
+    assert!(!secondary);
 }
 
 #[test]

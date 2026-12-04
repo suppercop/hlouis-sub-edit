@@ -192,6 +192,11 @@ impl BestSourceProvider {
         RawBsVideo::version()
     }
 
+    /// Pre-warms the shared D3D11VA hardware device on any thread (idempotent).
+    pub fn prewarm_d3d11() {
+        raw::prewarm_d3d11();
+    }
+
     /// Sets the `FFmpeg` log level used by `BestSource` (`AV_LOG_*`, e.g. 16 = error).
     pub fn set_ffmpeg_log_level(level: i32) {
         raw::set_ffmpeg_log_level(level);
@@ -261,6 +266,7 @@ impl BestSourceProvider {
     /// Opens the selected video track strictly from an existing valid on-disk index cache.
     /// Fails immediately without indexing if the cache is missing, stale, or corrupted.
     pub fn open_cached_only(path: &Path, opts: &BestSourceOptions) -> Result<Self, MediaError> {
+        raw::prewarm_d3d11();
         let (cache_mode, cache_path) = opts.cache.mode_and_path();
         let args = OpenArgs {
             path,
@@ -547,6 +553,12 @@ impl BestSourceAudio {
             num_samples: u64::try_from(p.num_samples).map_err(|_| MediaError::InvalidMetadata)?,
             start_time_s: p.start_time,
             channel_layout: p.channel_layout,
+            downmix_info: crate::AudioDownmixInfo::from_ffmpeg_props(
+                p.has_downmix_info != 0,
+                p.center_mix_level,
+                p.surround_mix_level,
+                p.lfe_mix_level,
+            ),
         };
         if info.sample_rate == 0 || info.channels == 0 || info.bytes_per_sample == 0 {
             return Err(MediaError::InvalidMetadata);

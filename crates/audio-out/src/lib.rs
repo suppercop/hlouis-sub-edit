@@ -26,8 +26,21 @@ mod source;
 pub use audio_eq::BAND_COUNT as EQ_BAND_COUNT;
 pub use ffi::{cycles_per_second, process_cpu_cycles, process_cpu_time};
 pub use layout::{
-    ChannelLayout, ChannelMixer, SpatialAudioDecision, negotiate_endpoint_layout,
-    select_spatial_bed, select_spatial_bed_with_dynamic_count, soft_limit,
+    CH_BACK_CENTER, CH_BACK_LEFT, CH_BACK_RIGHT, CH_BOTTOM_FRONT_CENTER, CH_BOTTOM_FRONT_LEFT,
+    CH_BOTTOM_FRONT_RIGHT, CH_FRONT_CENTER, CH_FRONT_LEFT, CH_FRONT_LEFT_OF_CENTER, CH_FRONT_RIGHT,
+    CH_FRONT_RIGHT_OF_CENTER, CH_LOW_FREQUENCY, CH_LOW_FREQUENCY_2, CH_SIDE_LEFT, CH_SIDE_RIGHT,
+    CH_STEREO_LEFT, CH_STEREO_RIGHT, CH_SURROUND_DIRECT_LEFT, CH_SURROUND_DIRECT_RIGHT,
+    CH_TOP_BACK_CENTER, CH_TOP_BACK_LEFT, CH_TOP_BACK_RIGHT, CH_TOP_CENTER, CH_TOP_FRONT_CENTER,
+    CH_TOP_FRONT_LEFT, CH_TOP_FRONT_RIGHT, CH_TOP_SIDE_LEFT, CH_TOP_SIDE_RIGHT, CH_WIDE_LEFT,
+    CH_WIDE_RIGHT, ChannelLayout, ChannelMixer, DownmixLevels, MASK_2POINT1, MASK_3POINT0,
+    MASK_3POINT1, MASK_4POINT0, MASK_4POINT1, MASK_5POINT0_BACK, MASK_5POINT0_SIDE,
+    MASK_5POINT1_BACK, MASK_5POINT1_SIDE, MASK_5POINT1POINT2, MASK_6POINT0, MASK_6POINT1,
+    MASK_6POINT1_BACK, MASK_7POINT0, MASK_7POINT1, MASK_7POINT1_WIDE, MASK_7POINT1POINT2,
+    MASK_7POINT1POINT4, MASK_MONO, MASK_QUAD, MASK_QUAD_SIDE, MASK_STEREO,
+    SPATIAL_BED_6POINT1_BACK, SPATIAL_BED_7POINT1POINT4, SpatialAudioDecision,
+    negotiate_endpoint_layout, select_spatial_bed, select_spatial_bed_with_dynamic_count,
+    soft_limit, spatial_bed_candidates, spatial_bed_gain, spatial_bed_gain_for_client,
+    stereo_downmix_norm,
 };
 pub use source::{LayoutPcmSource, PcmSource};
 
@@ -119,8 +132,42 @@ impl PlaybackStats {
 
 enum OutputBackend {
     Cpal(cpal::Stream),
+    // Held only to keep the low-latency WASAPI render thread alive; dropping it stops the stream.
+    LowLatency(#[allow(dead_code)] ffi::WasapiLowLatencyStream),
     // Held only to keep the spatial render thread alive; dropping it stops the stream.
     Spatial(#[allow(dead_code)] ffi::SpatialAudioStream),
+}
+
+/// Lock-free handle allowing a background audio seek decoder to trigger playback
+/// immediately when a target block enters cache without waiting for a UI repaint tick.
+#[derive(Clone)]
+pub struct PlaybackTrigger {
+    shared: Arc<Shared>,
+    stopped_at: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl std::fmt::Debug for PlaybackTrigger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlaybackTrigger").finish_non_exhaustive()
+    }
+}
+
+impl PlaybackTrigger {
+    /// Starts playback of source frames `[start, end)` immediately.
+    pub fn play(&self, start: u64, end: u64) {
+        self.stopped_at.store(start, Ordering::Relaxed);
+        self.shared.play(start, end);
+    }
+
+    /// Stops playback.
+    pub fn stop(&self) {
+        self.shared.stop();
+    }
+
+    /// Moves the end of the current play range without restarting playback.
+    pub fn set_end(&self, end: u64) {
+        self.shared.set_end(end);
+    }
 }
 
 /// An open output stream playing from a [`PcmSource`].
@@ -133,7 +180,7 @@ pub struct AudioOutput {
     info: OutputInfo,
     src_rate: u32,
     dev_rate: u32,
-    stopped_at: std::sync::atomic::AtomicU64,
+    stopped_at: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl std::fmt::Debug for AudioOutput {
@@ -199,30 +246,52 @@ impl AudioOutput {
         source: Arc<dyn PcmSource>,
         options: OutputOptions,
     ) -> Result<Self, AudioOutError> {
-        if options.spatial_audio && source.channel_layout().is_surround() {
-            let shared = Arc::new(Shared::new());
-            if let Some((spatial, sinfo)) =
+        let shared = Arc::new(Shared::new());
+        let src_rate = source.sample_rate().max(1);
+        if options.spatial_audio
+            && source.channel_layout().is_surround()
+            && let Some((spatial, sinfo)) =
                 ffi::SpatialAudioStream::try_open(Arc::clone(&source), Arc::clone(&shared))
-            {
-                let src_rate = source.sample_rate().max(1);
-                let info = OutputInfo {
-                    device_name: "Windows Spatial Audio".to_owned(),
-                    device_rate: sinfo.device_rate,
-                    device_channels: sinfo.device_channels,
-                    sample_format: "f32".to_owned(),
-                    source_rate: src_rate,
-                    resampling: src_rate != sinfo.device_rate,
-                    spatial_audio: true,
-                };
-                return Ok(Self {
-                    backend: OutputBackend::Spatial(spatial),
-                    shared,
-                    info,
-                    src_rate,
-                    dev_rate: sinfo.device_rate,
-                    stopped_at: std::sync::atomic::AtomicU64::new(0),
-                });
-            }
+        {
+            let info = OutputInfo {
+                device_name: "Windows Spatial Audio".to_owned(),
+                device_rate: sinfo.device_rate,
+                device_channels: sinfo.device_channels,
+                sample_format: "f32".to_owned(),
+                source_rate: src_rate,
+                resampling: src_rate != sinfo.device_rate,
+                spatial_audio: true,
+            };
+            return Ok(Self {
+                backend: OutputBackend::Spatial(spatial),
+                shared,
+                info,
+                src_rate,
+                dev_rate: sinfo.device_rate,
+                stopped_at: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            });
+        }
+
+        if let Some((low_lat, linfo)) =
+            ffi::WasapiLowLatencyStream::try_open(Arc::clone(&source), Arc::clone(&shared))
+        {
+            let info = OutputInfo {
+                device_name: "Windows WASAPI Low-Latency".to_owned(),
+                device_rate: linfo.device_rate,
+                device_channels: linfo.device_channels,
+                sample_format: "f32".to_owned(),
+                source_rate: src_rate,
+                resampling: src_rate != linfo.device_rate,
+                spatial_audio: false,
+            };
+            return Ok(Self {
+                backend: OutputBackend::LowLatency(low_lat),
+                shared,
+                info,
+                src_rate,
+                dev_rate: linfo.device_rate,
+                stopped_at: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            });
         }
 
         let host = cpal::default_host();
@@ -230,7 +299,17 @@ impl AudioOutput {
             .default_output_device()
             .ok_or(AudioOutError::NoDevice)?;
         let dev_mask = ffi::default_device_channel_mask();
-        Self::open_device_inner(&device, source, dev_mask)
+        let (stream, info) =
+            open_cpal_stream_with_shared(&device, source, dev_mask, Arc::clone(&shared))?;
+        let dev_rate = info.device_rate;
+        Ok(Self {
+            backend: OutputBackend::Cpal(stream),
+            shared,
+            info,
+            src_rate,
+            dev_rate,
+            stopped_at: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        })
     }
 
     /// Opens `device` (see [`AudioOutput::open_default`]).
@@ -249,76 +328,28 @@ impl AudioOutput {
         source: Arc<dyn PcmSource>,
         dev_channel_mask: Option<u32>,
     ) -> Result<Self, AudioOutError> {
-        let supported = device
-            .default_output_config()
-            .map_err(|e| AudioOutError::Config(e.to_string()))?;
-        let device_name = device
-            .description()
-            .map_or_else(|_| "(unknown device)".to_owned(), |d| d.name().to_owned());
-        let format = supported.sample_format();
-        let supported_buf = *supported.buffer_size();
-        let mut config = supported.config();
-
-        let src_rate = source.sample_rate().max(1);
-        let dev_rate = config.sample_rate;
-        let src_layout = source.channel_layout();
-        let dev_layout = negotiate_endpoint_layout(config.channels, dev_channel_mask);
-        let engine = Engine::new_with_layouts(
-            Arc::clone(&source),
-            dev_rate,
-            config.channels,
-            src_layout,
-            dev_layout,
-        )
-        .map_err(|e| AudioOutError::Resampler(e.to_string()))?;
         let shared = Arc::new(Shared::new());
-        let info = OutputInfo {
-            device_name,
-            device_rate: dev_rate,
-            device_channels: config.channels,
-            sample_format: format.to_string(),
-            source_rate: engine.source_rate(),
-            resampling: engine.source_rate() != engine.device_rate(),
-            spatial_audio: false,
-        };
-
-        // Request the minimum low-latency shared-mode buffer (~5 ms) and fall back to WASAPI's
-        // default buffer if the driver rejects the fixed size.
-        config.buffer_size = select_low_latency_buffer_size(supported_buf, dev_rate);
-        let stream =
-            match build_stream_for_format(device, format, &config, engine, Arc::clone(&shared)) {
-                Ok(s) => s,
-                Err(_) if !matches!(config.buffer_size, cpal::BufferSize::Default) => {
-                    config.buffer_size = cpal::BufferSize::Default;
-                    let fallback_engine = Engine::new_with_layouts(
-                        source,
-                        dev_rate,
-                        config.channels,
-                        src_layout,
-                        dev_layout,
-                    )
-                    .map_err(|e| AudioOutError::Resampler(e.to_string()))?;
-                    build_stream_for_format(
-                        device,
-                        format,
-                        &config,
-                        fallback_engine,
-                        Arc::clone(&shared),
-                    )?
-                }
-                Err(err) => return Err(err),
-            };
-        stream
-            .play()
-            .map_err(|e| AudioOutError::Stream(e.to_string()))?;
+        let src_rate = source.sample_rate().max(1);
+        let (stream, info) =
+            open_cpal_stream_with_shared(device, source, dev_channel_mask, Arc::clone(&shared))?;
+        let dev_rate = info.device_rate;
         Ok(Self {
             backend: OutputBackend::Cpal(stream),
             shared,
             info,
             src_rate,
             dev_rate,
-            stopped_at: std::sync::atomic::AtomicU64::new(0),
+            stopped_at: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         })
+    }
+
+    /// Returns a thread-safe [`PlaybackTrigger`] bound to this output stream.
+    #[must_use]
+    pub fn trigger(&self) -> PlaybackTrigger {
+        PlaybackTrigger {
+            shared: Arc::clone(&self.shared),
+            stopped_at: Arc::clone(&self.stopped_at),
+        }
     }
 
     /// Description of the opened stream.
@@ -462,7 +493,7 @@ impl AudioOutput {
             OutputBackend::Cpal(stream) => stream
                 .pause()
                 .map_err(|e| AudioOutError::Stream(e.to_string())),
-            OutputBackend::Spatial(_) => {
+            OutputBackend::LowLatency(_) | OutputBackend::Spatial(_) => {
                 self.shared.stop();
                 Ok(())
             }
@@ -536,6 +567,11 @@ impl OfflineRenderer {
         self.shared.stop();
     }
 
+    /// See [`AudioOutput::set_end`].
+    pub fn set_end(&self, end: u64) {
+        self.shared.set_end(end);
+    }
+
     /// See [`AudioOutput::set_volume`].
     pub fn set_volume(&self, volume: f32) {
         self.shared.set_volume(volume);
@@ -570,6 +606,79 @@ fn latency_ns(info: &cpal::OutputCallbackInfo) -> u64 {
             .as_nanos(),
     )
     .unwrap_or(0)
+}
+
+fn open_cpal_stream_with_shared(
+    device: &cpal::Device,
+    source: Arc<dyn PcmSource>,
+    dev_channel_mask: Option<u32>,
+    shared: Arc<Shared>,
+) -> Result<(cpal::Stream, OutputInfo), AudioOutError> {
+    let supported = device
+        .default_output_config()
+        .map_err(|e| AudioOutError::Config(e.to_string()))?;
+    let device_name = device
+        .description()
+        .map_or_else(|_| "(unknown device)".to_owned(), |d| d.name().to_owned());
+    let format = supported.sample_format();
+    let supported_buf = *supported.buffer_size();
+    let mut config = supported.config();
+
+    let dev_rate = config.sample_rate;
+    let src_layout = source.channel_layout();
+    let dev_layout = negotiate_endpoint_layout(config.channels, dev_channel_mask);
+    let mut engine = Engine::new_with_layouts(
+        Arc::clone(&source),
+        dev_rate,
+        config.channels,
+        src_layout,
+        dev_layout,
+    )
+    .map_err(|e| AudioOutError::Resampler(e.to_string()))?;
+    engine.set_end_fade_enabled(true);
+    let info = OutputInfo {
+        device_name,
+        device_rate: dev_rate,
+        device_channels: config.channels,
+        sample_format: format.to_string(),
+        source_rate: engine.source_rate(),
+        resampling: engine.source_rate() != engine.device_rate(),
+        spatial_audio: false,
+    };
+
+    // Request the minimum low-latency shared-mode buffer (~5 ms) and fall back to WASAPI's
+    // default buffer if the driver rejects the fixed size.
+    config.buffer_size = select_low_latency_buffer_size(supported_buf, dev_rate);
+    let stream = match build_stream_for_format(device, format, &config, engine, Arc::clone(&shared))
+    {
+        Ok(s) => s,
+        Err(_) if !matches!(config.buffer_size, cpal::BufferSize::Default) => {
+            config.buffer_size = cpal::BufferSize::Default;
+            let mut fallback_engine =
+                Engine::new_with_layouts(source, dev_rate, config.channels, src_layout, dev_layout)
+                    .map_err(|e| AudioOutError::Resampler(e.to_string()))?;
+            fallback_engine.set_end_fade_enabled(true);
+            build_stream_for_format(device, format, &config, fallback_engine, shared)?
+        }
+        Err(err) => return Err(err),
+    };
+    stream
+        .play()
+        .map_err(|e| AudioOutError::Stream(e.to_string()))?;
+    Ok((stream, info))
+}
+
+pub(crate) fn open_default_cpal_with_shared(
+    source: Arc<dyn PcmSource>,
+    shared: Arc<Shared>,
+) -> Result<cpal::Stream, AudioOutError> {
+    let host = cpal::default_host();
+    let device = host
+        .default_output_device()
+        .ok_or(AudioOutError::NoDevice)?;
+    let dev_mask = ffi::default_device_channel_mask();
+    let (stream, _) = open_cpal_stream_with_shared(&device, source, dev_mask, shared)?;
+    Ok(stream)
 }
 
 fn on_error(err: &cpal::Error) {
@@ -611,8 +720,8 @@ where
 {
     let channels = u64::from(config.channels.max(1));
     let ch_usize = usize::from(config.channels.max(1));
-    // Pre-sized for 200 ms of 8-channel audio; avoids heap allocation in the real-time callback.
-    let mut scratch = vec![0.0f32; 48_000 / 5 * 8];
+    // Pre-sized for 200 ms at output channel count (minimum 8 ch); avoids heap allocation in callback.
+    let mut scratch = vec![0.0f32; (48_000 / 5) * ch_usize.max(8)];
     device
         .build_output_stream(
             *config,

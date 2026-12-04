@@ -5,7 +5,9 @@
 use audio_eq::BAND_COUNT;
 use playback::{DEFAULT_PLAYBACK_SPEED, snap_playback_speed};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, Once, PoisonError};
+
+static STARTUP_D3D11_PREWARM: Once = Once::new();
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct EqSnapshot {
@@ -59,6 +61,11 @@ impl NativeAudioControl {
     /// audio enabled.
     #[must_use]
     pub fn new() -> Self {
+        STARTUP_D3D11_PREWARM.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("hlouis-startup-d3d11-prewarm".to_owned())
+                .spawn(media::BestSourceProvider::prewarm_d3d11);
+        });
         Self {
             inner: Arc::new(Inner {
                 speed_bits: AtomicU64::new(DEFAULT_PLAYBACK_SPEED.to_bits()),
