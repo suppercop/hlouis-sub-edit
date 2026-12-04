@@ -46,6 +46,7 @@ pub(crate) struct Shared {
     cmd_start: AtomicU64,
     cmd_end: AtomicU64,
     cmd_play: AtomicBool,
+    wake_event: Mutex<usize>,
     volume_bits: AtomicU32,
     // Snapped playback speed (`0.5..=2.0`, default `1.0`).
     cmd_speed_bits: AtomicU64,
@@ -127,6 +128,7 @@ impl Shared {
             cmd_start: AtomicU64::new(0),
             cmd_end: AtomicU64::new(0),
             cmd_play: AtomicBool::new(false),
+            wake_event: Mutex::new(0),
             volume_bits: AtomicU32::new(1.0f32.to_bits()),
             cmd_speed_bits: AtomicU64::new(DEFAULT_PLAYBACK_SPEED.to_bits()),
             eq_write_lock: Mutex::new(()),
@@ -163,35 +165,59 @@ impl Shared {
         u64::try_from(self.base.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
 
-    /// Requests playback of source frames `[start, end)`; returns the command sequence number.
-    pub(crate) fn play(&self, start: u64, end: u64) -> u64 {
-        let _guard = self
-            .cmd_write_lock
+    pub(crate) fn set_wake_event(&self, raw_handle: usize) {
+        let mut guard = self
+            .wake_event
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let v = self.cmd_version.load(Ordering::Relaxed);
-        self.cmd_version.store(v.wrapping_add(1), Ordering::Relaxed);
-        fence(Ordering::Release);
-        self.cmd_start.store(start, Ordering::Relaxed);
-        self.cmd_end.store(end.max(start), Ordering::Relaxed);
-        self.cmd_play.store(true, Ordering::Relaxed);
-        let seq = self.cmd_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        self.cmd_version.store(v.wrapping_add(2), Ordering::Release);
+        *guard = raw_handle;
+    }
+
+    pub(crate) fn signal_wake(&self) {
+        let guard = self
+            .wake_event
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        crate::ffi::signal_event_handle(*guard);
+    }
+
+    /// Requests playback of source frames `[start, end)`; returns the command sequence number.
+    pub(crate) fn play(&self, start: u64, end: u64) -> u64 {
+        let seq = {
+            let _guard = self
+                .cmd_write_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let v = self.cmd_version.load(Ordering::Relaxed);
+            self.cmd_version.store(v.wrapping_add(1), Ordering::Relaxed);
+            fence(Ordering::Release);
+            self.cmd_start.store(start, Ordering::Relaxed);
+            self.cmd_end.store(end.max(start), Ordering::Relaxed);
+            self.cmd_play.store(true, Ordering::Relaxed);
+            let seq = self.cmd_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            self.cmd_version.store(v.wrapping_add(2), Ordering::Release);
+            seq
+        };
+        self.signal_wake();
         seq
     }
 
     /// Requests a stop; returns the command sequence number.
     pub(crate) fn stop(&self) -> u64 {
-        let _guard = self
-            .cmd_write_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let v = self.cmd_version.load(Ordering::Relaxed);
-        self.cmd_version.store(v.wrapping_add(1), Ordering::Relaxed);
-        fence(Ordering::Release);
-        self.cmd_play.store(false, Ordering::Relaxed);
-        let seq = self.cmd_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        self.cmd_version.store(v.wrapping_add(2), Ordering::Release);
+        let seq = {
+            let _guard = self
+                .cmd_write_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let v = self.cmd_version.load(Ordering::Relaxed);
+            self.cmd_version.store(v.wrapping_add(1), Ordering::Relaxed);
+            fence(Ordering::Release);
+            self.cmd_play.store(false, Ordering::Relaxed);
+            let seq = self.cmd_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            self.cmd_version.store(v.wrapping_add(2), Ordering::Release);
+            seq
+        };
+        self.signal_wake();
         seq
     }
 
@@ -591,7 +617,7 @@ impl Engine {
         self.dev_rate
     }
 
-    const fn is_actively_playing(&self) -> bool {
+    pub(crate) const fn is_actively_playing(&self) -> bool {
         self.playing && self.emitted < self.target
     }
 
@@ -1707,5 +1733,34 @@ mod tests {
             after_disable.extend_from_slice(&buf);
         }
         assert_eq!(dry, after_disable);
+    }
+
+    #[test]
+    fn engine_is_actively_playing_transitions_cleanly_on_play_and_stop() {
+        let src = tone_cache(48_000, 2, 48_000 * 2, 440.0);
+        let shared = Shared::new();
+        let mut eng =
+            Engine::new_with_layouts(src, 48_000, 2, ChannelLayout::Stereo, ChannelLayout::Stereo)
+                .unwrap();
+        let mut buf = vec![0.0f32; 480 * 2];
+
+        assert!(!eng.is_actively_playing());
+        shared.play(0, 2_400);
+        eng.render(&shared, &mut buf, 0, 0);
+        assert!(eng.is_actively_playing());
+
+        for _ in 0..8 {
+            eng.render(&shared, &mut buf, 0, 0);
+        }
+        assert!(!eng.is_actively_playing());
+
+        shared.play(0, 48_000);
+        eng.render(&shared, &mut buf, 0, 0);
+        assert!(eng.is_actively_playing());
+        shared.stop();
+        for _ in 0..6 {
+            eng.render(&shared, &mut buf, 0, 0);
+        }
+        assert!(!eng.is_actively_playing());
     }
 }

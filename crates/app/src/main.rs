@@ -190,12 +190,16 @@ impl eframe::App for EditorShell {
 
 fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
+    if std::env::var_os("HLOUIS_VSYNC").is_none() {
+        wgpu_options.surface.present_mode = wgpu::PresentMode::AutoNoVsync;
+    }
+    wgpu_options.surface.desired_maximum_frame_latency = Some(1);
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = wgpu_options.wgpu_setup {
         if std::env::var_os("WGPU_BACKEND").is_none() {
             setup.instance_descriptor.backends = wgpu::Backends::DX12 | wgpu::Backends::GL;
         }
         if std::env::var_os("WGPU_POWER_PREF").is_none() {
-            setup.power_preference = wgpu::PowerPreference::LowPower;
+            setup.power_preference = wgpu::PowerPreference::HighPerformance;
         }
         setup.device_descriptor = Arc::new(|adapter| {
             let base_limits = if adapter.get_info().backend == wgpu::Backend::Gl {

@@ -14,7 +14,7 @@ use crate::{FfmsVideo, MediaError, VideoInfo};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -424,6 +424,52 @@ struct Shared {
     video: PhaseProgress,
 }
 
+/// Signals background index workers once frame 0 has decoded (or on upgrade wait/drop),
+/// avoiding disk/CPU contention during first-frame presentation without stalling tests.
+struct FirstFrameGate {
+    done: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl FirstFrameGate {
+    fn new() -> Self {
+        Self {
+            done: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn signal(&self) {
+        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*done {
+            *done = true;
+            self.cv.notify_all();
+        }
+    }
+
+    fn wait_briefly(&self, max_wait: Duration, cancel: &AtomicBool) {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
+        let deadline = Instant::now() + max_wait;
+        while !*done && !cancel.load(Ordering::Relaxed) {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let (guard, timeout) = self
+                .cv
+                .wait_timeout(done, rem)
+                .unwrap_or_else(PoisonError::into_inner);
+            done = guard;
+            if timeout.timed_out() {
+                break;
+            }
+        }
+    }
+}
+
 enum AudioResult {
     Ready(BestSourceAudio),
     NoAudio,
@@ -461,6 +507,7 @@ pub struct HybridVideo {
     worker: Option<JoinHandle<()>>,
     cancel: Arc<AtomicBool>,
     progress: Arc<Shared>,
+    first_frame_gate: Arc<FirstFrameGate>,
     store: Option<IndexStore>,
     path: PathBuf,
     video_track: i32,
@@ -522,12 +569,7 @@ impl HybridVideo {
             CachedOpen::Miss(audio) => audio,
         };
 
-        if let Some(store) = &opts.store {
-            store
-                .ensure_dir_and_sweep()
-                .map_err(|e| MediaError::BestSource(format!("index cache: {e}")))?;
-        }
-
+        let first_frame_gate = Arc::new(FirstFrameGate::new());
         let partial = PartialIndex::new()?;
         let quick_threads = bs_opts.threads.min(4);
         let (mut active, fallback_notice) = open_fast_provider(
@@ -574,6 +616,7 @@ impl HybridVideo {
             partial: Some(partial.clone()),
             bg_cancel: Arc::clone(&bg_cancel),
             progress: Arc::clone(&progress),
+            first_frame_gate: Arc::clone(&first_frame_gate),
             audio_indexing: Arc::clone(&audio_indexing),
             vtx: Some(vtx),
             atx,
@@ -594,6 +637,7 @@ impl HybridVideo {
             worker: Some(worker),
             cancel: bg_cancel,
             progress,
+            first_frame_gate,
             store: opts.store.clone(),
             path: path.to_path_buf(),
             video_track: opts.bestsource.track,
@@ -667,6 +711,7 @@ impl HybridVideo {
         let mut worker = None;
         let mut audio_status = AudioState::NoAudio;
         let audio_indexing = Arc::new(AtomicBool::new(false));
+        let first_frame_gate = Arc::new(FirstFrameGate::new());
 
         if opts.index_audio {
             if let Some(aud) = preopened_audio {
@@ -691,6 +736,7 @@ impl HybridVideo {
                     partial: None,
                     bg_cancel: Arc::clone(&bg_cancel),
                     progress: Arc::clone(&progress),
+                    first_frame_gate: Arc::clone(&first_frame_gate),
                     audio_indexing: Arc::clone(&audio_indexing),
                     vtx: None,
                     atx,
@@ -715,6 +761,7 @@ impl HybridVideo {
             worker,
             cancel: bg_cancel,
             progress,
+            first_frame_gate,
             store: opts.store.clone(),
             path: path.to_path_buf(),
             video_track: opts.bestsource.track,
@@ -970,6 +1017,7 @@ impl HybridVideo {
 
     /// Blocks until the background worker (video + audio) finishes, then updates both states.
     pub fn wait_upgrade(&mut self) -> UpgradeStatus {
+        self.first_frame_gate.signal();
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
@@ -1160,6 +1208,7 @@ struct WorkerArgs {
     partial: Option<PartialIndex>,
     bg_cancel: Arc<AtomicBool>,
     progress: Arc<Shared>,
+    first_frame_gate: Arc<FirstFrameGate>,
     audio_indexing: Arc<AtomicBool>,
     vtx: Option<mpsc::Sender<Result<BestSourceProvider, MediaError>>>,
     atx: mpsc::Sender<AudioResult>,
@@ -1293,6 +1342,25 @@ fn spawn_index_worker(args: WorkerArgs) -> Result<JoinHandle<()>, MediaError> {
         .name("bestsource-index".to_owned())
         .spawn(move || {
             set_index_priority(args.priority);
+            args.first_frame_gate
+                .wait_briefly(Duration::from_millis(40), &args.bg_cancel);
+            if args.bg_cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Some(store) = &args.store
+                && args.vtx.is_some()
+                && let Err(e) = store.ensure_dir_and_sweep()
+            {
+                let msg = format!("index cache: {e}");
+                args.audio_indexing.store(false, Ordering::Release);
+                let _ = args
+                    .atx
+                    .send(AudioResult::Failed(MediaError::BestSource(msg.clone())));
+                if let Some(tx) = &args.vtx {
+                    let _ = tx.send(Err(MediaError::BestSource(msg)));
+                }
+                return;
+            }
             if let Some((track, tx)) = &args.packet {
                 let result = scan_packets(&args.path, *track, &args.bg_cancel);
                 let _ = tx.send(result);
@@ -1333,6 +1401,7 @@ fn spawn_index_worker(args: WorkerArgs) -> Result<JoinHandle<()>, MediaError> {
 impl Drop for HybridVideo {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
+        self.first_frame_gate.signal();
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
@@ -1353,14 +1422,22 @@ impl VideoProvider for HybridVideo {
         &mut self,
         frame_index: usize,
     ) -> Result<Option<crate::bestsource::DisplayFrame<'_>>, MediaError> {
-        self.active.decode_d3d11(frame_index)
+        let res = self.active.decode_d3d11(frame_index);
+        if matches!(res, Ok(Some(_))) {
+            self.first_frame_gate.signal();
+        }
+        res
     }
 
     fn decode_d3d11_playback(
         &mut self,
         frame_index: usize,
     ) -> Result<Option<crate::bestsource::DisplayFrame<'_>>, MediaError> {
-        self.active.decode_d3d11_playback(frame_index)
+        let res = self.active.decode_d3d11_playback(frame_index);
+        if matches!(res, Ok(Some(_))) {
+            self.first_frame_gate.signal();
+        }
+        res
     }
 
     fn kind(&self) -> ProviderKind {
@@ -1384,11 +1461,13 @@ impl VideoProvider for HybridVideo {
         frame_index: usize,
         out_rgba: &mut Vec<u8>,
     ) -> Result<i64, MediaError> {
-        match self.active.decode_frame_into(frame_index, out_rgba) {
+        let res = match self.active.decode_frame_into(frame_index, out_rgba) {
             Ok(pts) => Ok(pts),
             Err(err @ (MediaError::Cancelled | MediaError::FrameOutOfRange { .. })) => Err(err),
             Err(err) => self.fallback_after_decode_error(frame_index, out_rgba, err),
-        }
+        };
+        self.first_frame_gate.signal();
+        res
     }
 
     fn next_keyframe(&self, current: usize) -> Option<usize> {

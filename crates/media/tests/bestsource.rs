@@ -1198,3 +1198,177 @@ fn h264_long_gop_seeks_at_frame_43_and_136_match_sequential() {
         }
     }
 }
+
+fn assert_quick_yuv_frame0(
+    dir: &Path,
+    name: &str,
+    encoder: &str,
+    extra: &[&str],
+    expected_depth: u32,
+) {
+    let path = dir.join(format!("{name}.mkv"));
+    let mut args = vec![
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x120:rate=24",
+        "-frames:v",
+        "8",
+        "-c:v",
+        encoder,
+        "-enc_time_base",
+        "1:1000",
+    ];
+    args.extend_from_slice(extra);
+    args.push(path.to_str().expect("utf8 path"));
+    run_ffmpeg(&args);
+
+    let mut bs = open_bs(&path);
+    let map = bs.time_map().expect("bs time_map").clone();
+    let raw_pts = bs.info().frame_pts_ms.clone();
+    let mut planar = PlanarFrame::default();
+    bs.decode_planar_into(0, &mut planar)
+        .expect("bs planar frame 0");
+
+    let mut quick = QuickVideo::open(&path, -1, 0).expect("quick open");
+    assert!(
+        quick
+            .apply_packet_map(map, &raw_pts, (1, 1000))
+            .expect("apply packet map")
+    );
+
+    {
+        let display = quick
+            .decode_d3d11(0)
+            .expect("frame 0 d3d11 fast path")
+            .expect("frame 0 display pack present without D3D11VA reopen");
+        assert_eq!(display.depth, expected_depth, "{name} bit depth");
+        assert_eq!((display.width, display.height), (160, 120));
+        assert_eq!(display.pts_ms, raw_pts[0]);
+
+        let (mut y_packed, mut uv_packed) = (Vec::new(), Vec::new());
+        display.planes[0].copy_packed_to(&mut y_packed);
+        display.planes[1].copy_packed_to(&mut uv_packed);
+
+        if expected_depth == 8 {
+            assert_eq!(y_packed, planar.planes[0], "{name} NV12 Y plane parity");
+            assert_eq!(uv_packed.len(), planar.planes[1].len() * 2);
+            for (i, (&u, &v)) in planar.planes[1]
+                .iter()
+                .zip(planar.planes[2].iter())
+                .enumerate()
+            {
+                assert_eq!(uv_packed[2 * i], u, "{name} NV12 U[{i}]");
+                assert_eq!(uv_packed[2 * i + 1], v, "{name} NV12 V[{i}]");
+            }
+        } else {
+            assert_eq!(y_packed.len(), planar.planes[0].len());
+            for (i, (packed_bytes, ref_bytes)) in y_packed
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(planar.planes[0].as_chunks::<2>().0.iter())
+                .enumerate()
+            {
+                let got = u16::from_le_bytes(*packed_bytes);
+                let expected = (u16::from_le_bytes(*ref_bytes) & 0x3FF) << 6;
+                assert_eq!(got, expected, "{name} P010 Y[{i}]");
+            }
+            assert_eq!(uv_packed.len(), planar.planes[1].len() * 2);
+            let u_ref = planar.planes[1].as_chunks::<2>().0;
+            let v_ref = planar.planes[2].as_chunks::<2>().0;
+            let uv_got = uv_packed.as_chunks::<2>().0;
+            for (i, (&u_b, &v_b)) in u_ref.iter().zip(v_ref.iter()).enumerate() {
+                let got_u = u16::from_le_bytes(uv_got[2 * i]);
+                let got_v = u16::from_le_bytes(uv_got[2 * i + 1]);
+                assert_eq!(
+                    got_u,
+                    (u16::from_le_bytes(u_b) & 0x3FF) << 6,
+                    "{name} P010 U[{i}]"
+                );
+                assert_eq!(
+                    got_v,
+                    (u16::from_le_bytes(v_b) & 0x3FF) << 6,
+                    "{name} P010 V[{i}]"
+                );
+            }
+        }
+    }
+
+    // When hardware D3D11VA is available, stepping past frame 0 must cleanly transition
+    // into the hardware Display decoder without resetting or failing.
+    if let Ok(Some(f1)) = quick.decode_d3d11(1) {
+        assert_eq!((f1.width, f1.height, f1.pts_ms), (160, 120, raw_pts[1]));
+    }
+}
+
+#[test]
+fn quick_video_frame_zero_yuv_pack_matches_planar_nv12_and_p010() {
+    if ffmpeg().is_none() {
+        return;
+    }
+    let dir = work_dir().join("quick-frame0-yuv");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("fixture dir");
+
+    for &(name, encoder, extra, expected_depth) in &[
+        (
+            "nv12",
+            "libopenh264",
+            &["-pix_fmt", "yuv420p", "-g", "6"][..],
+            8,
+        ),
+        (
+            "p010",
+            "libaom-av1",
+            &["-cpu-used", "8", "-pix_fmt", "yuv420p10le", "-g", "4"][..],
+            10,
+        ),
+    ] {
+        assert_quick_yuv_frame0(&dir, name, encoder, extra, expected_depth);
+    }
+}
+
+#[test]
+fn open_cached_only_eager_d3d11_interoperates_with_sw_fallback() {
+    let Some(clip) = cfr_clip() else { return };
+    let cache_dir = work_dir().join("cached-eager-d3d11");
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    std::fs::create_dir_all(&cache_dir).expect("cache dir");
+    let opts = BestSourceOptions {
+        cache: IndexCache::Dir(cache_dir),
+        ..BestSourceOptions::default()
+    };
+
+    let bs =
+        BestSourceProvider::open_with_progress(clip, &opts, &AtomicBool::new(false), |_, _| {})
+            .expect("seed index cache");
+    drop(bs);
+
+    let mut cached = BestSourceProvider::open_cached_only(clip, &opts).expect("open cached");
+    let expected_pts = cached.info().frame_pts_ms.clone();
+    let mut sw0 = Vec::new();
+    let mut sw1 = Vec::new();
+    let p0 = cached.decode_frame_into(0, &mut sw0).expect("sw frame 0");
+    assert_eq!(p0, expected_pts[0]);
+
+    let has_d3d11 = if let Ok(d0) = cached.decode_d3d11(0) {
+        assert_eq!(
+            (d0.width, d0.height, d0.pts_ms),
+            (320, 240, expected_pts[0])
+        );
+        true
+    } else {
+        false
+    };
+    if has_d3d11 {
+        // Switching back to software decode and then returning to D3D11VA must keep parity.
+        let p1 = cached.decode_frame_into(1, &mut sw1).expect("sw frame 1");
+        assert_eq!(p1, expected_pts[1]);
+        let d2 = cached.decode_d3d11(2).expect("d3d11 resume frame 2");
+        assert_eq!(
+            (d2.width, d2.height, d2.pts_ms),
+            (320, 240, expected_pts[2])
+        );
+    }
+}

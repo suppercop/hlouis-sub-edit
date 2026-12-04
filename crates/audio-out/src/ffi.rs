@@ -6,8 +6,8 @@
 
 use crate::engine::{Engine, Shared};
 use crate::layout::{
-    MAX_MIX_CHANNELS, SPATIAL_SURROUND_OBJ_MASK, spatial_bed_candidates, spatial_bed_gain,
-    spatial_object_mask,
+    MAX_MIX_CHANNELS, SPATIAL_SURROUND_OBJ_MASK, spatial_bed_candidates,
+    spatial_bed_gain_for_client, spatial_object_mask,
 };
 use crate::source::PcmSource;
 use std::ffi::c_void;
@@ -16,15 +16,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_OBJECT_0};
-use windows_sys::Win32::Media::Audio::{WAVEFORMATEX, WAVEFORMATEXTENSIBLE};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::Media::Audio::{
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+};
 use windows_sys::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentThread, GetProcessTimes, SetEvent,
-    WaitForSingleObject,
+    SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL, WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows_sys::Win32::System::WindowsProgramming::{QueryProcessCycleTime, QueryThreadCycleTime};
 use windows_sys::core::{GUID, HRESULT};
@@ -105,7 +107,15 @@ const AUDIO_CATEGORY_MEDIA: i32 = 11;
 const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 0x0003;
 const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
 const VT_BLOB: u16 = 65;
+const AUDCLNT_BUFFERFLAGS_SILENT: u32 = 0x2;
 const RPC_E_CHANGED_MODE: HRESULT = 0x8001_0106_u32.cast_signed();
+
+pub(crate) fn signal_event_handle(raw: usize) {
+    if raw != 0 {
+        // SAFETY: callers clear the stored handle before closing it under the same mutex.
+        unsafe { SetEvent(raw as HANDLE) };
+    }
+}
 
 static KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID = GUID {
     data1: 0x0000_0003,
@@ -145,6 +155,18 @@ static IID_IAUDIO_CLIENT: GUID = GUID {
     data2: 0xDBFA,
     data3: 0x4C32,
     data4: [0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2],
+};
+static IID_IAUDIO_CLIENT3: GUID = GUID {
+    data1: 0x7ED4_EE07,
+    data2: 0x8E67,
+    data3: 0x4CD4,
+    data4: [0x8C, 0x1A, 0x2B, 0x7A, 0x59, 0x87, 0xAD, 0x42],
+};
+static IID_IAUDIO_RENDER_CLIENT: GUID = GUID {
+    data1: 0xF294_ACFC,
+    data2: 0x3146,
+    data3: 0x4483,
+    data4: [0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2],
 };
 static IID_ISPATIAL_AUDIO_CLIENT: GUID = GUID {
     data1: 0xBBF8_E066,
@@ -215,6 +237,61 @@ struct IAudioClientVtbl {
 #[repr(C)]
 struct IAudioClient {
     lp_vtbl: *const IAudioClientVtbl,
+}
+
+#[repr(C)]
+struct IAudioClient3Vtbl {
+    base: IUnknownVtbl,
+    initialize: *const c_void,
+    get_buffer_size: unsafe extern "system" fn(*mut IAudioClient3, *mut u32) -> HRESULT,
+    get_stream_latency: *const c_void,
+    get_current_padding: unsafe extern "system" fn(*mut IAudioClient3, *mut u32) -> HRESULT,
+    is_format_supported: *const c_void,
+    get_mix_format:
+        unsafe extern "system" fn(*mut IAudioClient3, *mut *mut WAVEFORMATEX) -> HRESULT,
+    get_device_period: *const c_void,
+    start: unsafe extern "system" fn(*mut IAudioClient3) -> HRESULT,
+    stop: unsafe extern "system" fn(*mut IAudioClient3) -> HRESULT,
+    reset: *const c_void,
+    set_event_handle: unsafe extern "system" fn(*mut IAudioClient3, HANDLE) -> HRESULT,
+    get_service:
+        unsafe extern "system" fn(*mut IAudioClient3, *const GUID, *mut *mut c_void) -> HRESULT,
+    is_offload_capable: *const c_void,
+    set_client_properties: *const c_void,
+    get_buffer_size_limits: *const c_void,
+    get_shared_mode_engine_period: unsafe extern "system" fn(
+        *mut IAudioClient3,
+        *const WAVEFORMATEX,
+        *mut u32,
+        *mut u32,
+        *mut u32,
+        *mut u32,
+    ) -> HRESULT,
+    get_current_shared_mode_engine_period: *const c_void,
+    initialize_shared_audio_stream: unsafe extern "system" fn(
+        *mut IAudioClient3,
+        u32,
+        u32,
+        *const WAVEFORMATEX,
+        *const GUID,
+    ) -> HRESULT,
+}
+
+#[repr(C)]
+struct IAudioClient3 {
+    lp_vtbl: *const IAudioClient3Vtbl,
+}
+
+#[repr(C)]
+struct IAudioRenderClientVtbl {
+    base: IUnknownVtbl,
+    get_buffer: unsafe extern "system" fn(*mut IAudioRenderClient, u32, *mut *mut u8) -> HRESULT,
+    release_buffer: unsafe extern "system" fn(*mut IAudioRenderClient, u32, u32) -> HRESULT,
+}
+
+#[repr(C)]
+struct IAudioRenderClient {
+    lp_vtbl: *const IAudioRenderClientVtbl,
 }
 
 #[repr(C)]
@@ -660,7 +737,8 @@ fn try_activate_bed_stream(
     None
 }
 
-fn open_enabled_spatial_client() -> Option<(*mut ISpatialAudioClient, u32, Vec<ObjectFormat>)> {
+fn open_enabled_spatial_client() -> Option<(*mut ISpatialAudioClient, u32, u32, Vec<ObjectFormat>)>
+{
     let device = default_render_device()?;
     let endpoint_channels = query_device_mix_channels(device);
     let mut client: *mut ISpatialAudioClient = null_mut();
@@ -728,11 +806,11 @@ fn open_enabled_spatial_client() -> Option<(*mut ISpatialAudioClient, u32, Vec<O
         return None;
     }
 
-    Some((client, native_mask, formats))
+    Some((client, native_mask, max_dynamic, formats))
 }
 
 fn try_activate_spatial_client(source: &Arc<dyn PcmSource>) -> Option<ActivatedSpatialStream> {
-    let (client, native_mask, formats) = open_enabled_spatial_client()?;
+    let (client, native_mask, max_dynamic, formats) = open_enabled_spatial_client()?;
 
     let src_layout = source.channel_layout();
     for &(bed_layout, object_types) in spatial_bed_candidates(src_layout) {
@@ -775,7 +853,11 @@ fn try_activate_spatial_client(source: &Arc<dyn PcmSource>) -> Option<ActivatedS
                         bed_layout,
                         max_frames,
                         engine,
-                        spatial_bed_gain: spatial_bed_gain(bed_layout),
+                        spatial_bed_gain: spatial_bed_gain_for_client(
+                            bed_layout,
+                            source.downmix_levels(),
+                            max_dynamic,
+                        ),
                     });
                 }
                 // SAFETY: engine creation failed after activating `stream`; release cleanly.
@@ -1085,4 +1167,569 @@ fn query_supported_f32_object_formats(client: *mut ISpatialAudioClient) -> Vec<O
     unsafe { release_com(enumerator) };
     simple.extend(extensible);
     simple
+}
+
+// ---------------------------------------------------------------------------
+// Event-driven IAudioClient3 low-latency WASAPI shared-mode stream (no idle backlog)
+// ---------------------------------------------------------------------------
+
+pub(crate) struct LowLatencyStreamInfo {
+    pub device_rate: u32,
+    pub device_channels: u16,
+}
+
+pub(crate) struct WasapiLowLatencyStream {
+    stop: Arc<AtomicBool>,
+    shared: Arc<Shared>,
+    thread: Option<JoinHandle<()>>,
+}
+
+struct ActivatedLowLatency {
+    client: *mut IAudioClient3,
+    render_client: *mut IAudioRenderClient,
+    audio_event: HANDLE,
+    wake_event: HANDLE,
+    buffer_frames: u32,
+    period_frames: u32,
+    dev_rate: u32,
+    dev_channels: u16,
+    dev_ch_usize: usize,
+    engine: Engine,
+    last_cmd_seq: u64,
+}
+
+impl WasapiLowLatencyStream {
+    pub(crate) fn try_open(
+        source: Arc<dyn PcmSource>,
+        shared: Arc<Shared>,
+    ) -> Option<(Self, LowLatencyStreamInfo)> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let shared_thread = Arc::clone(&shared);
+        let (init_tx, init_rx) = mpsc::sync_channel::<Option<LowLatencyStreamInfo>>(1);
+
+        let thread = std::thread::Builder::new()
+            .name("hlouis-wasapi-ll".into())
+            .spawn(move || {
+                run_low_latency_thread(source, shared_thread, stop_thread, init_tx);
+            })
+            .ok()?;
+
+        if let Ok(Some(info)) = init_rx.recv() {
+            Some((
+                Self {
+                    stop,
+                    shared,
+                    thread: Some(thread),
+                },
+                info,
+            ))
+        } else {
+            let _ = thread.join();
+            None
+        }
+    }
+}
+
+impl Drop for WasapiLowLatencyStream {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.shared.signal_wake();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn activate_audio_client3(device: *mut IMMDevice) -> *mut IAudioClient3 {
+    let mut client: *mut IAudioClient3 = null_mut();
+    // SAFETY: `device` is a live `IMMDevice*`; `IID_IAUDIO_CLIENT3` is static.
+    let hr = unsafe {
+        ((*(*device).lp_vtbl).activate)(
+            device,
+            &raw const IID_IAUDIO_CLIENT3,
+            CLSCTX_ALL,
+            null_mut(),
+            (&raw mut client).cast::<*mut c_void>(),
+        )
+    };
+    if hr < 0 { null_mut() } else { client }
+}
+
+fn parse_mix_format_f32(fmt_ptr: *const WAVEFORMATEX) -> Option<(u16, u32, Option<u32>)> {
+    if fmt_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `fmt_ptr` was allocated by `IAudioClient::GetMixFormat` and holds at least
+    // `WAVEFORMATEX` (and `WAVEFORMATEXTENSIBLE` when `wFormatTag == 0xFFFE && cbSize >= 22`).
+    let (fmt, dev_mask, is_float) = unsafe {
+        let f = *fmt_ptr;
+        if f.wBitsPerSample != 32 || f.nChannels == 0 || f.nSamplesPerSec == 0 {
+            return None;
+        }
+        if f.wFormatTag == WAVE_FORMAT_IEEE_FLOAT_TAG {
+            (f, None, true)
+        } else if f.wFormatTag == WAVE_FORMAT_EXTENSIBLE_TAG && f.cbSize >= 22 {
+            let ext = *(fmt_ptr.cast::<WAVEFORMATEXTENSIBLE>());
+            let mask = (ext.dwChannelMask != 0).then_some(ext.dwChannelMask);
+            (
+                f,
+                mask,
+                guid_eq(ext.SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT),
+            )
+        } else {
+            return None;
+        }
+    };
+    is_float.then_some((fmt.nChannels, fmt.nSamplesPerSec, dev_mask))
+}
+
+unsafe fn close_low_latency_resources(act: &mut ActivatedLowLatency, shared: &Shared) {
+    shared.set_wake_event(0);
+    if !act.client.is_null() {
+        // SAFETY: stopping and releasing `IAudioClient3*` on the owning thread.
+        unsafe {
+            let _ = ((*(*act.client).lp_vtbl).stop)(act.client);
+        }
+    }
+    // SAFETY: releasing COM pointers and Win32 handles owned exclusively by `act`.
+    unsafe {
+        release_com(act.render_client);
+        act.render_client = null_mut();
+        release_com(act.client);
+        act.client = null_mut();
+        if !act.audio_event.is_null() {
+            CloseHandle(act.audio_event);
+            act.audio_event = null_mut();
+        }
+        if !act.wake_event.is_null() {
+            CloseHandle(act.wake_event);
+            act.wake_event = null_mut();
+        }
+    }
+}
+
+/// # Safety
+/// Every non-null COM pointer or Win32 event handle must be exclusively owned by the caller.
+unsafe fn release_low_latency_raw(
+    render_client: *mut IAudioRenderClient,
+    client: *mut IAudioClient3,
+    audio_event: HANDLE,
+    wake_event: HANDLE,
+) {
+    // SAFETY: caller guarantees exclusive ownership of non-null COM pointers and event handles.
+    unsafe {
+        release_com(render_client);
+        release_com(client);
+        if !audio_event.is_null() {
+            CloseHandle(audio_event);
+        }
+        if !wake_event.is_null() {
+            CloseHandle(wake_event);
+        }
+    }
+}
+
+fn open_initialized_audio_client3() -> Option<(*mut IAudioClient3, u32, u16, u32, Option<u32>)> {
+    let device = default_render_device()?;
+    let mut client = activate_audio_client3(device);
+    if client.is_null() {
+        // SAFETY: releasing `device` when `IAudioClient3` is unavailable.
+        unsafe { release_com(device) };
+        return None;
+    }
+
+    let mut fmt_ptr: *mut WAVEFORMATEX = null_mut();
+    // SAFETY: `client` is a live `IAudioClient3*`.
+    let fmt_hr = unsafe { ((*(*client).lp_vtbl).get_mix_format)(client, &raw mut fmt_ptr) };
+    let parsed = if fmt_hr >= 0 {
+        parse_mix_format_f32(fmt_ptr)
+    } else {
+        None
+    };
+    let Some((dev_channels, dev_rate, dev_mask)) = parsed else {
+        // SAFETY: freeing `fmt_ptr` if non-null and releasing COM pointers on failure.
+        unsafe {
+            if !fmt_ptr.is_null() {
+                CoTaskMemFree(fmt_ptr.cast::<c_void>());
+            }
+            release_com(client);
+            release_com(device);
+        }
+        return None;
+    };
+
+    let (mut default_period, mut fundamental, mut min_period, mut max_period) =
+        (0u32, 0u32, 0u32, 0u32);
+    // SAFETY: `client` is live and `fmt_ptr` is readable until freed below.
+    let per_hr = unsafe {
+        ((*(*client).lp_vtbl).get_shared_mode_engine_period)(
+            client,
+            fmt_ptr,
+            &raw mut default_period,
+            &raw mut fundamental,
+            &raw mut min_period,
+            &raw mut max_period,
+        )
+    };
+    if per_hr < 0 || default_period == 0 {
+        // SAFETY: cleanup COM format & objects on unsupported period query.
+        unsafe {
+            CoTaskMemFree(fmt_ptr.cast::<c_void>());
+            release_com(client);
+            release_com(device);
+        }
+        return None;
+    }
+
+    let periods = if min_period > 0 && min_period != default_period {
+        [min_period, default_period]
+    } else {
+        [default_period, 0]
+    };
+
+    let mut chosen_period = 0u32;
+    for (idx, &period) in periods.iter().enumerate() {
+        if period == 0 {
+            continue;
+        }
+        if idx > 0 {
+            // Re-activate a clean client if the minimum period attempt was rejected.
+            // SAFETY: releasing failed `client` before activating a fresh `IAudioClient3`.
+            unsafe { release_com(client) };
+            client = activate_audio_client3(device);
+            if client.is_null() {
+                break;
+            }
+        }
+        // CRITICAL: Never pass AUDCLNT_STREAMOPTIONS_RAW so endpoint APO/spatializer processing
+        // matches W6 baseline LUFS/RMS on Stereo and Mono streams.
+        // SAFETY: `client` and `fmt_ptr` are valid; null session GUID selects default session.
+        let init_hr = unsafe {
+            ((*(*client).lp_vtbl).initialize_shared_audio_stream)(
+                client,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                period,
+                fmt_ptr,
+                null(),
+            )
+        };
+        if init_hr >= 0 {
+            chosen_period = period;
+            break;
+        }
+    }
+
+    // SAFETY: finished with `fmt_ptr` and `device`.
+    unsafe {
+        CoTaskMemFree(fmt_ptr.cast::<c_void>());
+        release_com(device);
+    }
+    if chosen_period == 0 || client.is_null() {
+        // SAFETY: releasing `client` on failed stream initialization.
+        unsafe { release_com(client) };
+        return None;
+    }
+
+    Some((client, chosen_period, dev_channels, dev_rate, dev_mask))
+}
+
+fn prime_and_start_low_latency_stream(
+    client: *mut IAudioClient3,
+    render_client: *mut IAudioRenderClient,
+    buffer_frames: u32,
+    chosen_period: u32,
+) -> bool {
+    // Prime exactly one minimum hardware period of silence before Start() to satisfy WASAPI's
+    // event-driven contract without creating a 50-100 ms silence backlog.
+    let prefill = chosen_period.min(buffer_frames);
+    if prefill > 0 {
+        let mut raw_buf: *mut u8 = null_mut();
+        // SAFETY: `render_client` is valid; requesting `prefill <= buffer_frames`.
+        let gb_hr = unsafe {
+            ((*(*render_client).lp_vtbl).get_buffer)(render_client, prefill, &raw mut raw_buf)
+        };
+        if gb_hr < 0 {
+            return false;
+        }
+        // SAFETY: balanced with `GetBuffer(prefill)`.
+        let rb_hr = unsafe {
+            ((*(*render_client).lp_vtbl).release_buffer)(
+                render_client,
+                prefill,
+                AUDCLNT_BUFFERFLAGS_SILENT,
+            )
+        };
+        if rb_hr < 0 {
+            return false;
+        }
+    }
+    // SAFETY: `client` is initialized, primed, and bound to `audio_event`.
+    let start_hr = unsafe { ((*(*client).lp_vtbl).start)(client) };
+    start_hr >= 0
+}
+
+fn try_activate_low_latency(source: &Arc<dyn PcmSource>) -> Option<ActivatedLowLatency> {
+    let (client, chosen_period, dev_channels, dev_rate, dev_mask) =
+        open_initialized_audio_client3()?;
+
+    let mut buffer_frames = 0u32;
+    // SAFETY: `client` is initialized.
+    let buf_hr = unsafe { ((*(*client).lp_vtbl).get_buffer_size)(client, &raw mut buffer_frames) };
+    // SAFETY: creating two auto-reset unsignaled Win32 event handles.
+    let audio_event = unsafe { CreateEventW(null(), 0, 0, null()) };
+    // SAFETY: creating auto-reset unsignaled wake event handle.
+    let wake_event = unsafe { CreateEventW(null(), 0, 0, null()) };
+    if buf_hr < 0 || buffer_frames == 0 || audio_event.is_null() || wake_event.is_null() {
+        // SAFETY: releasing incomplete stream handles cleanly.
+        unsafe { release_low_latency_raw(null_mut(), client, audio_event, wake_event) };
+        return None;
+    }
+
+    // SAFETY: `client` is initialized with `AUDCLNT_STREAMFLAGS_EVENTCALLBACK`.
+    let evt_hr = unsafe { ((*(*client).lp_vtbl).set_event_handle)(client, audio_event) };
+    let mut render_client: *mut IAudioRenderClient = null_mut();
+    // SAFETY: `client` is live; `IID_IAUDIO_RENDER_CLIENT` is static.
+    let svc_hr = unsafe {
+        ((*(*client).lp_vtbl).get_service)(
+            client,
+            &raw const IID_IAUDIO_RENDER_CLIENT,
+            (&raw mut render_client).cast::<*mut c_void>(),
+        )
+    };
+    if evt_hr < 0 || svc_hr < 0 || render_client.is_null() {
+        // SAFETY: releasing handles on `SetEventHandle` / `GetService` failure.
+        unsafe { release_low_latency_raw(render_client, client, audio_event, wake_event) };
+        return None;
+    }
+
+    let dev_layout = crate::layout::negotiate_endpoint_layout(dev_channels, dev_mask);
+    let Ok(mut engine) = Engine::new_with_layouts(
+        Arc::clone(source),
+        dev_rate,
+        dev_channels,
+        source.channel_layout(),
+        dev_layout,
+    ) else {
+        // SAFETY: releasing stream resources if resampler/engine setup fails.
+        unsafe { release_low_latency_raw(render_client, client, audio_event, wake_event) };
+        return None;
+    };
+    engine.set_end_fade_enabled(true);
+
+    if !prime_and_start_low_latency_stream(client, render_client, buffer_frames, chosen_period) {
+        // SAFETY: cleanup on prefill or Start() failure.
+        unsafe { release_low_latency_raw(render_client, client, audio_event, wake_event) };
+        return None;
+    }
+
+    Some(ActivatedLowLatency {
+        client,
+        render_client,
+        audio_event,
+        wake_event,
+        buffer_frames,
+        period_frames: chosen_period,
+        dev_rate,
+        dev_channels,
+        dev_ch_usize: usize::from(dev_channels),
+        engine,
+        last_cmd_seq: 0,
+    })
+}
+
+fn recover_low_latency_stream(
+    source: &Arc<dyn PcmSource>,
+    shared: &Arc<Shared>,
+    stop: &AtomicBool,
+    act: &mut ActivatedLowLatency,
+) -> bool {
+    // SAFETY: release old client and clear `wake_event` on `Shared` before recreating.
+    unsafe { close_low_latency_resources(act, shared) };
+    std::thread::sleep(Duration::from_millis(20));
+    if stop.load(Ordering::Acquire) {
+        return false;
+    }
+    if let Some(reopened) = try_activate_low_latency(source) {
+        *act = reopened;
+        shared.set_wake_event(act.wake_event as usize);
+        return true;
+    }
+    if let Ok(cpal_fallback) =
+        crate::open_default_cpal_with_shared(Arc::clone(source), Arc::clone(shared))
+    {
+        while !stop.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        drop(cpal_fallback);
+    }
+    false
+}
+
+#[allow(clippy::needless_pass_by_value)]
+fn run_low_latency_thread(
+    source: Arc<dyn PcmSource>,
+    shared: Arc<Shared>,
+    stop: Arc<AtomicBool>,
+    init_tx: mpsc::SyncSender<Option<LowLatencyStreamInfo>>,
+) {
+    let Ok(_com) = ComGuard::init_mta() else {
+        let _ = init_tx.send(None);
+        return;
+    };
+
+    // SAFETY: elevating audio pump thread priority to avoid scheduling jitter on short seeks.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    }
+
+    let Some(mut act) = try_activate_low_latency(&source) else {
+        let _ = init_tx.send(None);
+        return;
+    };
+
+    shared.set_wake_event(act.wake_event as usize);
+    let info = LowLatencyStreamInfo {
+        device_rate: act.dev_rate,
+        device_channels: act.dev_channels,
+    };
+    if init_tx.send(Some(info)).is_err() {
+        // SAFETY: caller dropped before receiving; release cleanly.
+        unsafe { close_low_latency_resources(&mut act, &shared) };
+        return;
+    }
+
+    while !stop.load(Ordering::Acquire) {
+        let handles = [act.audio_event, act.wake_event];
+        // SAFETY: both `HANDLE`s are live Win32 events owned by `act` until loop exit.
+        let wait_res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 100) };
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        if wait_res != WAIT_OBJECT_0 && wait_res != WAIT_OBJECT_0 + 1 && wait_res != WAIT_TIMEOUT {
+            continue;
+        }
+
+        let t0 = Instant::now();
+        let mut padding = 0u32;
+        // SAFETY: `act.client` is a live `IAudioClient3*`.
+        let pad_hr =
+            unsafe { ((*(*act.client).lp_vtbl).get_current_padding)(act.client, &raw mut padding) };
+        let invalidated = if pad_hr < 0 {
+            true
+        } else {
+            let avail = act.buffer_frames.saturating_sub(padding);
+            let cmd_seq = shared.command_seq();
+            let active = cmd_seq != act.last_cmd_seq || act.engine.is_actively_playing();
+            // Zero-silence-backlog rule: when idle, cap queued silence at 1 minimum period; when
+            // playing or starting playback, keep up to 3 periods queued to avoid underruns.
+            let target_queued = if active {
+                act.period_frames.saturating_mul(3).min(act.buffer_frames)
+            } else {
+                act.period_frames.min(act.buffer_frames)
+            };
+            let want = target_queued.saturating_sub(padding).min(avail);
+            if want > 0 {
+                let mut raw_buf: *mut u8 = null_mut();
+                // SAFETY: `act.render_client` is live; `want <= avail = buffer_frames - padding`.
+                let gb_hr = unsafe {
+                    ((*(*act.render_client).lp_vtbl).get_buffer)(
+                        act.render_client,
+                        want,
+                        &raw mut raw_buf,
+                    )
+                };
+                if gb_hr < 0 || raw_buf.is_null() {
+                    true
+                } else {
+                    let sample_len = (want as usize).saturating_mul(act.dev_ch_usize);
+                    // SAFETY: WASAPI `GetBuffer` returns an `f32`-aligned float render buffer for
+                    // IEEE float mix formats covering `want * nChannels` floats.
+                    #[allow(clippy::cast_ptr_alignment)]
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(raw_buf.cast::<f32>(), sample_len)
+                    };
+                    let lat_ns =
+                        (u64::from(padding) * 1_000_000_000) / u64::from(act.dev_rate.max(1));
+                    let now = shared.now_ns();
+                    act.engine.render(&shared, dst, now, lat_ns);
+                    act.last_cmd_seq = cmd_seq;
+                    // SAFETY: balanced with `GetBuffer(want)`.
+                    let rb_hr = unsafe {
+                        ((*(*act.render_client).lp_vtbl).release_buffer)(act.render_client, want, 0)
+                    };
+                    let busy = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    shared.record_callback(busy, u64::from(want));
+                    rb_hr < 0
+                }
+            } else {
+                false
+            }
+        };
+
+        if invalidated && !stop.load(Ordering::Acquire) {
+            if recover_low_latency_stream(&source, &shared, &stop, &mut act) {
+                continue;
+            }
+            return;
+        }
+    }
+
+    // SAFETY: stopping and releasing all COM/Win32 handles on the thread that created them.
+    unsafe { close_low_latency_resources(&mut act, &shared) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_wake_event_signaled_on_play_and_cleared_on_unregister() {
+        let shared = Shared::new();
+        // SAFETY: unnamed auto-reset unsignaled event handle created for test and closed below.
+        let event = unsafe { CreateEventW(null(), 0, 0, null()) };
+        assert!(!event.is_null());
+
+        shared.set_wake_event(event as usize);
+        shared.play(10, 200);
+        // SAFETY: `event` is live and should be signaled immediately by `Shared::play`.
+        let wait_signaled = unsafe { WaitForSingleObject(event, 0) };
+        assert_eq!(wait_signaled, WAIT_OBJECT_0);
+
+        // Clearing the wake handle prevents signaling after release.
+        shared.set_wake_event(0);
+        shared.play(20, 300);
+        // SAFETY: auto-reset event was consumed by previous wait and must remain unsignaled.
+        let wait_cleared = unsafe { WaitForSingleObject(event, 0) };
+        assert_eq!(wait_cleared, WAIT_TIMEOUT);
+
+        // SAFETY: closing test event handle after `set_wake_event(0)`.
+        unsafe { CloseHandle(event) };
+    }
+
+    #[test]
+    fn wasapi_low_latency_stream_opens_or_errors_cleanly_on_headless() {
+        use crate::layout::ChannelLayout;
+        use crate::source::LayoutPcmSource;
+        use audio_cache::{AudioCache, AudioCacheConfig};
+
+        let cfg = AudioCacheConfig::new(48_000, 2, 48_000, 1024 * 1024);
+        let cache = Arc::new(AudioCache::<i16>::new(cfg).expect("audio cache"));
+        cache
+            .put_block(0, vec![0i16; 65_536 * 2].into_boxed_slice())
+            .expect("silent block");
+        let source: Arc<dyn PcmSource> =
+            Arc::new(LayoutPcmSource::new(cache, ChannelLayout::Stereo));
+        let shared = Arc::new(Shared::new());
+
+        if let Some((stream, info)) = WasapiLowLatencyStream::try_open(source, Arc::clone(&shared))
+        {
+            assert!(info.device_rate >= 8_000);
+            assert!(info.device_channels >= 1);
+            shared.play(0, 480);
+            std::thread::sleep(Duration::from_millis(5));
+            shared.stop();
+            drop(stream);
+        }
+    }
 }

@@ -598,10 +598,20 @@ pub const fn spatial_bed_candidates(
 }
 
 /// Calibrated per-object gain applied to discrete `ISpatialAudioClient` static bed objects so
-/// Windows Sonic / Dolby Atmos / DTS:X loudness matches Aegisub and calibrated stereo downmix
-/// (`1 / sqrt(1 + 0.5 * (non_lfe_channels - 1))`, `-4.77 dB` for 5.0/5.1 beds).
+/// Windows Sonic / Dolby Atmos / DTS:X / Off loudness matches Aegisub without clipping while
+/// keeping mono and stereo at strict unity (`1.0`).
+///
+/// - Base scale is [`stereo_downmix_norm(bed_layout, levels)`], honouring stream
+///   `AV_FRAME_DATA_DOWNMIX_INFO` identically across Spatial and standard downmix outputs.
+/// - When `max_dynamic_objects >= 128` (e.g. Windows Sonic's 128-object spatializer, which sums the
+///   center object without a `-3 dB` ITU-R BS.775 stereo pan attenuation) and `bed_layout` has
+///   `non_lfe > 2`, applies an extra `FRAC_1_SQRT_2` (`-3.01 dB`) trim.
 #[must_use]
-pub fn spatial_bed_gain(bed_layout: ChannelLayout) -> f32 {
+pub fn spatial_bed_gain_for_client(
+    bed_layout: ChannelLayout,
+    levels: DownmixLevels,
+    max_dynamic_objects: u32,
+) -> f32 {
     let mask = bed_layout.ffmpeg_mask();
     let total = if mask != 0 {
         mask.count_ones()
@@ -613,7 +623,18 @@ pub fn spatial_bed_gain(bed_layout: ChannelLayout) -> f32 {
     if non_lfe <= 2 {
         return 1.0;
     }
-    (1.0 + 0.5 * (non_lfe - 1) as f32).sqrt().recip()
+    let base = stereo_downmix_norm(bed_layout, levels);
+    if max_dynamic_objects >= 128 {
+        base * FRAC_1_SQRT_2
+    } else {
+        base
+    }
+}
+
+/// Default calibrated spatial bed gain (`max_dynamic_objects = 0`, default [`DownmixLevels`]).
+#[must_use]
+pub fn spatial_bed_gain(bed_layout: ChannelLayout) -> f32 {
+    spatial_bed_gain_for_client(bed_layout, DownmixLevels::default(), 0)
 }
 
 /// Selects the static spatial bed for `src_layout` given the user's `spatial_enabled` preference
@@ -995,13 +1016,13 @@ fn check_identity(matrix: &[[f32; MAX_MIX_CHANNELS]; MAX_MIX_CHANNELS], ch: usiz
     true
 }
 
-fn stereo_matrix_max_row_energy(
+fn stereo_matrix_max_row_abs_sum(
     m: &[[f32; MAX_MIX_CHANNELS]; MAX_MIX_CHANNELS],
     src_ch: usize,
 ) -> f32 {
-    let err_l: f32 = m[0].iter().take(src_ch).map(|&v| v * v).sum();
-    let err_r: f32 = m[1].iter().take(src_ch).map(|&v| v * v).sum();
-    err_l.max(err_r)
+    let sum_l: f32 = m[0].iter().take(src_ch).map(|&v| v.abs()).sum();
+    let sum_r: f32 = m[1].iter().take(src_ch).map(|&v| v.abs()).sum();
+    sum_l.max(sum_r)
 }
 
 fn fill_stereo_unnormalized(
@@ -1059,34 +1080,31 @@ fn fill_stereo_unnormalized(
     count
 }
 
-/// Returns the power-preserving RMS stereo downmix normalization scale
-/// (`1 / sqrt(max_row_energy)`) for `src` and `levels` (`1.0` for mono/stereo/2.1).
-///
-/// Preserves ITU-R BS.775 acoustic loudness (`~-23.5 LUFS` on E-AC3 5.1) instead of
-/// over-attenuating dialogue with an L1 row-sum normalization, while [`soft_limit`] prevents
-/// sample clipping whenever the L1 row sum exceeds `1.0`.
+/// Returns the `FFmpeg` `libswresample` (`rematrix_maxval = 1.0`) L1 stereo downmix normalization
+/// scale (`1 / max_row_abs_sum`) for `src` and `levels` (`1.0` for mono/stereo/2.1).
 #[must_use]
 pub fn stereo_downmix_norm(src: ChannelLayout, levels: DownmixLevels) -> f32 {
     let mut m = [[0.0f32; MAX_MIX_CHANNELS]; MAX_MIX_CHANNELS];
     let src_ch = fill_stereo_unnormalized(src, levels.sanitized(), &mut m);
-    let max_energy = stereo_matrix_max_row_energy(&m, src_ch);
-    if max_energy > 1.0 + 1e-6 {
-        max_energy.sqrt().recip()
+    let max_abs = stereo_matrix_max_row_abs_sum(&m, src_ch);
+    if max_abs > 1.0 + 1e-6 {
+        max_abs.recip()
     } else {
         1.0
     }
 }
 
-/// Power-preserving ITU-R BS.775 / `FFmpeg` downmix coefficients into stereo `[L, R]`.
+/// `FFmpeg` `libswresample` (`rematrix_maxval = 1.0`) L1-normalized ITU-R BS.775 downmix
+/// coefficients into stereo `[L, R]`.
 fn build_to_stereo(
     src: ChannelLayout,
     levels: DownmixLevels,
     m: &mut [[f32; MAX_MIX_CHANNELS]; MAX_MIX_CHANNELS],
 ) {
     let src_ch = fill_stereo_unnormalized(src, levels, m);
-    let max_energy = stereo_matrix_max_row_energy(m, src_ch);
-    if max_energy > 1.0 + 1e-6 {
-        let scale = max_energy.sqrt().recip();
+    let max_abs = stereo_matrix_max_row_abs_sum(m, src_ch);
+    if max_abs > 1.0 + 1e-6 {
+        let scale = max_abs.recip();
         for row in m.iter_mut().take(2) {
             for coeff in row.iter_mut().take(src_ch) {
                 *coeff *= scale;
@@ -1549,7 +1567,7 @@ mod tests {
     #[test]
     fn downmix_to_stereo_preserves_power_and_never_clips() {
         let c = FRAC_1_SQRT_2;
-        let norm_51 = FRAC_1_SQRT_2;
+        let norm_51 = (1.0 + std::f32::consts::SQRT_2).recip();
         let c_51 = c * norm_51;
 
         for layout in [
@@ -1557,7 +1575,7 @@ mod tests {
             ChannelLayout::Layout5Point1Side,
         ] {
             let mixer = ChannelMixer::new(layout, ChannelLayout::Stereo);
-            assert!(mixer.needs_limiter());
+            assert!(!mixer.needs_limiter());
             assert!((mixer.coeff(0, 0) - norm_51).abs() < 1e-6);
             assert!((mixer.coeff(1, 1) - norm_51).abs() < 1e-6);
             // Center equal on L and R.
@@ -1573,7 +1591,7 @@ mod tests {
             assert_eq!(mixer.coeff(0, 5), 0.0);
             assert_eq!(mixer.coeff(1, 4), 0.0);
 
-            // Centre-only dialogue signal plays identically on L & R at calibrated RMS level.
+            // Centre-only dialogue signal plays identically on L & R at swresample level.
             let fc_only = [0.0f32, 0.0, 0.5, 0.0, 0.0, 0.0];
             let mut out = [0.0f32; 2];
             let mut g = 1.0;
@@ -1581,7 +1599,7 @@ mod tests {
             assert!((out[0] - out[1]).abs() < 1e-7);
             assert!(
                 (out[0] - 0.5 * c_51).abs() < 1e-6,
-                "dialogue must match RMS normalized level, got {}",
+                "dialogue must match swresample normalized level, got {}",
                 out[0]
             );
         }
@@ -1604,12 +1622,12 @@ mod tests {
         }
     }
 
-    fn rms_expected_rows(layout: ChannelLayout) -> Vec<(f32, f32)> {
+    fn swresample_expected_rows(layout: ChannelLayout) -> Vec<(f32, f32)> {
         let c = FRAC_1_SQRT_2;
-        let s30 = 1.5f32.sqrt().recip();
-        let s51 = FRAC_1_SQRT_2;
-        let s61 = 2.25f32.sqrt().recip();
-        let s71 = 2.5f32.sqrt().recip();
+        let s30 = (1.0 + c).recip();
+        let s51 = (1.0 + 2.0 * c).recip();
+        let s61 = (1.5 + 2.0 * c).recip();
+        let s71 = (1.0 + 3.0 * c).recip();
 
         match layout {
             ChannelLayout::Mono => vec![(1.0, 1.0)],
@@ -1676,7 +1694,7 @@ mod tests {
     #[test]
     fn per_layout_single_channel_isolation_and_no_silent_output_guard() {
         for layout in ALL_LAYOUTS {
-            let expected = rms_expected_rows(layout);
+            let expected = swresample_expected_rows(layout);
             let mixer = ChannelMixer::new(layout, ChannelLayout::Stereo);
             let ch = usize::from(layout.channels());
             assert_eq!(ch, expected.len());
@@ -1728,7 +1746,7 @@ mod tests {
             }
         }
 
-        let norm_51 = std::f64::consts::FRAC_1_SQRT_2;
+        let norm_51 = 1.0 / (1.0 + std::f64::consts::SQRT_2);
         for layout in [
             ChannelLayout::Layout5Point1Side,
             ChannelLayout::Layout5Point1,
@@ -1801,7 +1819,7 @@ mod tests {
             }
         }
 
-        let norm = std::f64::consts::FRAC_1_SQRT_2;
+        let norm = 1.0 / (1.0 + std::f64::consts::SQRT_2);
         let c = std::f64::consts::FRAC_1_SQRT_2 * norm;
         let mut ref_sq = 0.0f64;
         for frame in src.as_chunks::<6>().0 {
@@ -2055,12 +2073,12 @@ mod tests {
         let mut out = [0.0f32; 2];
         m40.mix_frames(&[0.0, 0.0, 0.5, 0.0], &mut out, &mut g, 0.0);
         assert!(
-            (out[0] - out[1]).abs() < 1e-6 && out[0] > 0.2,
+            (out[0] - out[1]).abs() < 1e-6 && out[0] > 0.15,
             "4.0 FC dialogue must center equally on L & R, got {out:?}"
         );
         m40.mix_frames(&[0.0, 0.0, 0.0, 0.5], &mut out, &mut g, 0.0);
         assert!(
-            (out[0] - out[1]).abs() < 1e-6 && out[0] > 0.15,
+            (out[0] - out[1]).abs() < 1e-6 && out[0] > 0.1,
             "4.0 BC surround must center equally on L & R, got {out:?}"
         );
 
@@ -2152,9 +2170,54 @@ mod tests {
             assert!(dst[0].abs() > 0.05 && dst[1].abs() > 0.05);
         }
 
-        // Spatial bed gain for 5.1 must calibrate near -4.77 dB (1 / sqrt(3)).
+        // Spatial bed gain for 5.1 must equal L1 swresample norm (1 / (1 + sqrt(2))) for Atmos/Off
+        // and trim by FRAC_1_SQRT_2 for 128-dynamic Windows Sonic, while preserving Stereo/Mono 1.0.
         let g51 = spatial_bed_gain(ChannelLayout::Layout5Point1Side);
-        assert!((g51 - 3.0f32.sqrt().recip()).abs() < 1e-6);
+        let expected_51 = (1.0 + std::f32::consts::SQRT_2).recip();
+        assert!((g51 - expected_51).abs() < 1e-6);
         assert!((spatial_bed_gain(ChannelLayout::Stereo) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn spatial_bed_gain_equal_loudness_across_modes_and_layouts() {
+        let default = DownmixLevels::default();
+        let eac3 = DownmixLevels {
+            center_mix_level: 10.0f32.powf(-4.5 / 20.0),
+            surround_mix_level: 0.5,
+            lfe_mix_level: 0.0,
+        };
+        let layout_714 = ChannelLayout::from_ffmpeg_mask(MASK_7POINT1POINT4, 12);
+
+        for layout in [
+            ChannelLayout::Layout5Point1,
+            ChannelLayout::Layout5Point1Side,
+            ChannelLayout::Layout6Point1,
+            ChannelLayout::Layout6Point1Back,
+            ChannelLayout::Layout7Point1,
+            layout_714,
+        ] {
+            for levels in [default, eac3] {
+                let stereo_norm = stereo_downmix_norm(layout, levels);
+                let atmos_spk = spatial_bed_gain_for_client(layout, levels, 0);
+                let atmos_hp = spatial_bed_gain_for_client(layout, levels, 116);
+                let sonic = spatial_bed_gain_for_client(layout, levels, 128);
+
+                assert!((atmos_spk - stereo_norm).abs() < 1e-6);
+                assert!((atmos_hp - stereo_norm).abs() < 1e-6);
+                assert!((sonic - stereo_norm * FRAC_1_SQRT_2).abs() < 1e-6);
+            }
+        }
+
+        for stereo_or_mono in [
+            ChannelLayout::Mono,
+            ChannelLayout::Stereo,
+            ChannelLayout::Layout2Point1,
+        ] {
+            for max_dyn in [0u32, 116, 128] {
+                assert!(
+                    (spatial_bed_gain_for_client(stereo_or_mono, eac3, max_dyn) - 1.0).abs() < 1e-6
+                );
+            }
+        }
     }
 }

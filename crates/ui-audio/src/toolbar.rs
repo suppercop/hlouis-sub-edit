@@ -475,7 +475,27 @@ pub(super) fn audio_tool_button(
             ));
         }
     }
-    let clicked = resp.clicked();
+    let immediate_press = matches!(
+        icon,
+        AudioToolIcon::PlaySel
+            | AudioToolIcon::PlayLine
+            | AudioToolIcon::Stop
+            | AudioToolIcon::PlayBeforeStart
+            | AudioToolIcon::PlayAfterStart
+            | AudioToolIcon::PlayFirst500
+            | AudioToolIcon::PlayLast500
+            | AudioToolIcon::PlayBeforeEnd
+            | AudioToolIcon::PlayAfterEnd
+            | AudioToolIcon::PlayToEnd
+    );
+    let clicked = if immediate_press {
+        let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
+        (primary_pressed
+            && (resp.is_pointer_button_down_on() || resp.clicked_by(egui::PointerButton::Primary)))
+            || (resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary))
+    } else {
+        resp.clicked()
+    };
     if hovered {
         let _ = resp.on_hover_text(tooltip);
     }

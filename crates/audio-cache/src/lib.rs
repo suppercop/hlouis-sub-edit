@@ -369,13 +369,9 @@ impl<S: PcmSample> AudioCache<S> {
         let num_blocks = usize::try_from(num_blocks_u64)
             .map_err(|_| AudioCacheError::InvalidConfig("total_frames exceeds address space"))?;
 
-        let spill_file = if let Some(ref dir) = config.spill_dir {
-            std::fs::create_dir_all(dir)?;
-            // Windows closes this delete-on-close file even after forced termination.
-            Some(tempfile::tempfile_in(dir)?)
-        } else {
-            None
-        };
+        // Create spill directory and delete-on-close spill file lazily on first eviction so
+        // startup never touches disk I/O while the track fits in RAM.
+        let spill_file = None;
 
         let initial_total = config.total_frames;
         let mut slots = Vec::with_capacity(num_blocks);
@@ -1023,6 +1019,13 @@ impl<S: PcmSample> AudioCache<S> {
         if let Some(ref data) = inner.slots[idx].data {
             S::write_le_bytes(data, &mut inner.io_scratch);
         }
+        if inner.spill_file.is_none()
+            && let Some(ref dir) = self.config.spill_dir
+        {
+            std::fs::create_dir_all(dir)?;
+            // Windows closes this delete-on-close file even after forced termination.
+            inner.spill_file = Some(tempfile::tempfile_in(dir)?);
+        }
         if let Some(ref mut file) = inner.spill_file {
             #[cfg(unix)]
             {
@@ -1051,7 +1054,7 @@ impl<S: PcmSample> AudioCache<S> {
         }
         // Write to spill file BEFORE mutating slot state so an I/O error leaves the RAM block
         // intact and avoids zombie slots.
-        if inner.spill_file.is_some() && !inner.slots[idx].on_disk {
+        if self.config.spill_dir.is_some() && !inner.slots[idx].on_disk {
             self.spill_slot_to_disk(inner, idx)?;
         }
 
@@ -1680,6 +1683,42 @@ mod tests {
             cache.read_frames(block_frames as u64, &mut out),
             Err(AudioCacheError::Io(ref e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
         ));
+    }
+
+    #[test]
+    fn lazy_spill_dir_not_created_before_eviction() {
+        let dir = tempdir().expect("tmp");
+        let spill_root = dir.path().join("lazy-spill-nested");
+        let block_frames = 128usize;
+        let block_bytes = block_frames * 2;
+        let mut cfg = AudioCacheConfig::new(48_000, 1, (block_frames * 2) as u64, block_bytes);
+        cfg.block_frames = block_frames;
+        cfg.spill_dir = Some(spill_root.clone());
+        let cache = AudioCache::<i16>::new(cfg).expect("cache");
+
+        // Opening and filling within the RAM budget must NOT touch the filesystem.
+        cache
+            .put_block(0, vec![11; block_frames].into_boxed_slice())
+            .expect("b0");
+        assert!(
+            !spill_root.exists(),
+            "spill_dir must stay uncreated before eviction"
+        );
+        assert!(cache.inner.read().expect("lock").spill_file.is_none());
+
+        // Exceeding max_ram_bytes spills block 0 lazily and creates spill_dir + spill_file.
+        cache
+            .put_block(1, vec![22; block_frames].into_boxed_slice())
+            .expect("b1");
+        assert!(
+            spill_root.exists(),
+            "spill_dir must exist after first eviction"
+        );
+        assert!(cache.inner.read().expect("lock").spill_file.is_some());
+
+        let mut out = [0i16; 16];
+        assert_eq!(cache.read_frames(0, &mut out).expect("reload b0"), 16);
+        assert_eq!(out, [11; 16]);
     }
 
     #[test]

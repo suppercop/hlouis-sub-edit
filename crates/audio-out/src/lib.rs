@@ -39,7 +39,8 @@ pub use layout::{
     MASK_7POINT1POINT4, MASK_MONO, MASK_QUAD, MASK_QUAD_SIDE, MASK_STEREO,
     SPATIAL_BED_6POINT1_BACK, SPATIAL_BED_7POINT1POINT4, SpatialAudioDecision,
     negotiate_endpoint_layout, select_spatial_bed, select_spatial_bed_with_dynamic_count,
-    soft_limit, spatial_bed_candidates, spatial_bed_gain, stereo_downmix_norm,
+    soft_limit, spatial_bed_candidates, spatial_bed_gain, spatial_bed_gain_for_client,
+    stereo_downmix_norm,
 };
 pub use source::{LayoutPcmSource, PcmSource};
 
@@ -131,6 +132,8 @@ impl PlaybackStats {
 
 enum OutputBackend {
     Cpal(cpal::Stream),
+    // Held only to keep the low-latency WASAPI render thread alive; dropping it stops the stream.
+    LowLatency(#[allow(dead_code)] ffi::WasapiLowLatencyStream),
     // Held only to keep the spatial render thread alive; dropping it stops the stream.
     Spatial(#[allow(dead_code)] ffi::SpatialAudioStream),
 }
@@ -238,30 +241,52 @@ impl AudioOutput {
         source: Arc<dyn PcmSource>,
         options: OutputOptions,
     ) -> Result<Self, AudioOutError> {
-        if options.spatial_audio && source.channel_layout().is_surround() {
-            let shared = Arc::new(Shared::new());
-            if let Some((spatial, sinfo)) =
+        let shared = Arc::new(Shared::new());
+        let src_rate = source.sample_rate().max(1);
+        if options.spatial_audio
+            && source.channel_layout().is_surround()
+            && let Some((spatial, sinfo)) =
                 ffi::SpatialAudioStream::try_open(Arc::clone(&source), Arc::clone(&shared))
-            {
-                let src_rate = source.sample_rate().max(1);
-                let info = OutputInfo {
-                    device_name: "Windows Spatial Audio".to_owned(),
-                    device_rate: sinfo.device_rate,
-                    device_channels: sinfo.device_channels,
-                    sample_format: "f32".to_owned(),
-                    source_rate: src_rate,
-                    resampling: src_rate != sinfo.device_rate,
-                    spatial_audio: true,
-                };
-                return Ok(Self {
-                    backend: OutputBackend::Spatial(spatial),
-                    shared,
-                    info,
-                    src_rate,
-                    dev_rate: sinfo.device_rate,
-                    stopped_at: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-                });
-            }
+        {
+            let info = OutputInfo {
+                device_name: "Windows Spatial Audio".to_owned(),
+                device_rate: sinfo.device_rate,
+                device_channels: sinfo.device_channels,
+                sample_format: "f32".to_owned(),
+                source_rate: src_rate,
+                resampling: src_rate != sinfo.device_rate,
+                spatial_audio: true,
+            };
+            return Ok(Self {
+                backend: OutputBackend::Spatial(spatial),
+                shared,
+                info,
+                src_rate,
+                dev_rate: sinfo.device_rate,
+                stopped_at: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            });
+        }
+
+        if let Some((low_lat, linfo)) =
+            ffi::WasapiLowLatencyStream::try_open(Arc::clone(&source), Arc::clone(&shared))
+        {
+            let info = OutputInfo {
+                device_name: "Windows WASAPI Low-Latency".to_owned(),
+                device_rate: linfo.device_rate,
+                device_channels: linfo.device_channels,
+                sample_format: "f32".to_owned(),
+                source_rate: src_rate,
+                resampling: src_rate != linfo.device_rate,
+                spatial_audio: false,
+            };
+            return Ok(Self {
+                backend: OutputBackend::LowLatency(low_lat),
+                shared,
+                info,
+                src_rate,
+                dev_rate: linfo.device_rate,
+                stopped_at: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            });
         }
 
         let host = cpal::default_host();
@@ -269,7 +294,17 @@ impl AudioOutput {
             .default_output_device()
             .ok_or(AudioOutError::NoDevice)?;
         let dev_mask = ffi::default_device_channel_mask();
-        Self::open_device_inner(&device, source, dev_mask)
+        let (stream, info) =
+            open_cpal_stream_with_shared(&device, source, dev_mask, Arc::clone(&shared))?;
+        let dev_rate = info.device_rate;
+        Ok(Self {
+            backend: OutputBackend::Cpal(stream),
+            shared,
+            info,
+            src_rate,
+            dev_rate,
+            stopped_at: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        })
     }
 
     /// Opens `device` (see [`AudioOutput::open_default`]).
@@ -453,7 +488,7 @@ impl AudioOutput {
             OutputBackend::Cpal(stream) => stream
                 .pause()
                 .map_err(|e| AudioOutError::Stream(e.to_string())),
-            OutputBackend::Spatial(_) => {
+            OutputBackend::LowLatency(_) | OutputBackend::Spatial(_) => {
                 self.shared.stop();
                 Ok(())
             }

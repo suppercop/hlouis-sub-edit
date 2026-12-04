@@ -181,6 +181,7 @@ class D3D11StagingReadback {
     template <class T> using ComPtr = Microsoft::WRL::ComPtr<T>;
     static constexpr size_t kSlots = 2;
     ComPtr<ID3D11Texture2D> Staging[kSlots];
+    ID3D11Device *OwnerDevice = nullptr;
     UINT Width[kSlots]{};
     UINT Height[kSlots]{};
     DXGI_FORMAT Format[kSlots]{};
@@ -206,6 +207,7 @@ public:
             Height[i] = 0;
             Format[i] = DXGI_FORMAT_UNKNOWN;
         }
+        OwnerDevice = nullptr;
         NextSlot = 0;
     }
 
@@ -217,6 +219,10 @@ public:
         const auto *D3D11 = static_cast<const AVD3D11VADeviceContext *>(DevCtx->hwctx);
         if (!D3D11 || !D3D11->device || !D3D11->device_context)
             return av_hwframe_transfer_data(Dst, HWFrame, 0);
+        if (OwnerDevice != D3D11->device) {
+            Reset();
+            OwnerDevice = D3D11->device;
+        }
         auto *SrcTex = reinterpret_cast<ID3D11Texture2D *>(HWFrame->data[0]);
         const UINT Subresource = static_cast<UINT>(reinterpret_cast<uintptr_t>(HWFrame->data[1]));
         D3D11_TEXTURE2D_DESC SrcDesc{};
@@ -305,6 +311,53 @@ public:
 
 std::mutex g_shared_d3d11_mu;
 AVBufferRef *g_shared_d3d11 = nullptr;
+IDXGIAdapter3 *g_shared_adapter3 = nullptr;
+bool g_shared_luid_valid = false;
+int32_t g_shared_luid_high = 0;
+uint32_t g_shared_luid_low = 0;
+
+struct StagingPool {
+    std::mutex Mu;
+    std::vector<D3D11StagingReadback *> Free;
+};
+
+StagingPool &GetStagingPool() noexcept {
+    // Intentionally heap-allocated so COM staging textures never run atexit destructors under the
+    // Windows loader lock during process shutdown.
+    static auto *Pool = new StagingPool();
+    return *Pool;
+}
+
+struct ScopedPooledStaging {
+    D3D11StagingReadback *Ptr = nullptr;
+    ScopedPooledStaging() noexcept {
+        try {
+            auto &Pool = GetStagingPool();
+            std::lock_guard<std::mutex> Lock(Pool.Mu);
+            if (!Pool.Free.empty()) {
+                Ptr = Pool.Free.back();
+                Pool.Free.pop_back();
+                return;
+            }
+        } catch (...) {
+        }
+        Ptr = new (std::nothrow) D3D11StagingReadback();
+    }
+    ~ScopedPooledStaging() {
+        if (!Ptr)
+            return;
+        try {
+            auto &Pool = GetStagingPool();
+            std::lock_guard<std::mutex> Lock(Pool.Mu);
+            if (Pool.Free.size() < 4) {
+                Pool.Free.push_back(Ptr);
+                return;
+            }
+        } catch (...) {
+        }
+        delete Ptr;
+    }
+};
 
 bool HasSharedD3D11Device() noexcept {
     std::lock_guard<std::mutex> Lock(g_shared_d3d11_mu);
@@ -316,8 +369,38 @@ AVBufferRef *GetOrCreateSharedD3D11Device() noexcept {
     if (!g_shared_d3d11) {
         if (av_hwdevice_ctx_create(&g_shared_d3d11, AV_HWDEVICE_TYPE_D3D11VA, nullptr, nullptr, 0) < 0)
             return nullptr;
+        const auto *Context = reinterpret_cast<const AVHWDeviceContext *>(g_shared_d3d11->data);
+        const auto *D3D11 = Context ? static_cast<const AVD3D11VADeviceContext *>(Context->hwctx) : nullptr;
+        if (D3D11 && D3D11->device) {
+            Microsoft::WRL::ComPtr<IDXGIDevice> DxgiDevice;
+            Microsoft::WRL::ComPtr<IDXGIAdapter> Adapter;
+            if (SUCCEEDED(D3D11->device->QueryInterface(IID_PPV_ARGS(&DxgiDevice))) &&
+                SUCCEEDED(DxgiDevice->GetAdapter(&Adapter))) {
+                Microsoft::WRL::ComPtr<IDXGIAdapter3> Adapter3;
+                if (SUCCEEDED(Adapter.As(&Adapter3)))
+                    g_shared_adapter3 = Adapter3.Detach();
+                DXGI_ADAPTER_DESC Desc{};
+                if (SUCCEEDED(Adapter->GetDesc(&Desc))) {
+                    g_shared_luid_high = static_cast<int32_t>(Desc.AdapterLuid.HighPart);
+                    g_shared_luid_low = static_cast<uint32_t>(Desc.AdapterLuid.LowPart);
+                    g_shared_luid_valid = true;
+                }
+            }
+        }
     }
     return av_buffer_ref(g_shared_d3d11);
+}
+
+bool TryGetCachedSharedAdapter(const AVBufferRef *Device, Microsoft::WRL::ComPtr<IDXGIAdapter3> &AdapterOut,
+                               int32_t &High, uint32_t &Low, bool &HasLuid) noexcept {
+    std::lock_guard<std::mutex> Lock(g_shared_d3d11_mu);
+    if (!g_shared_d3d11 || !Device || Device->data != g_shared_d3d11->data)
+        return false;
+    AdapterOut = g_shared_adapter3;
+    High = g_shared_luid_high;
+    Low = g_shared_luid_low;
+    HasLuid = g_shared_luid_valid;
+    return AdapterOut != nullptr || HasLuid;
 }
 
 thread_local AVBufferRef *g_d3d11_device = nullptr;
@@ -386,6 +469,14 @@ public:
         Reset();
         if (!Device || !Device->data)
             return;
+        int32_t CachedHigh = 0;
+        uint32_t CachedLow = 0;
+        bool CachedHasLuid = false;
+        if (TryGetCachedSharedAdapter(Device, Adapter3, CachedHigh, CachedLow, CachedHasLuid)) {
+            if (CachedHasLuid)
+                bs_rust_display_budget_set_luid(Rust, CachedHigh, CachedLow);
+            return;
+        }
         const auto *Context = reinterpret_cast<const AVHWDeviceContext *>(Device->data);
         const auto *D3D11 = static_cast<const AVD3D11VADeviceContext *>(Context->hwctx);
         if (!D3D11 || !D3D11->device)
@@ -425,6 +516,35 @@ thread_local bool g_abort_on_cache_miss = false;
 thread_local bool g_video_cache_probe = false;
 thread_local const AVFormatContext *g_stream_probe = nullptr;
 thread_local bool g_stream_audio = false;
+
+struct QuickProbeMeta {
+    bool Active = false;
+    int64_t DurationUs = 0;
+    std::vector<AVRational> AvgFrameRate;
+    std::vector<AVRational> RFrameRate;
+};
+thread_local QuickProbeMeta g_quick_probe_meta;
+
+struct ScopedQuickProbeMeta {
+    QuickProbeMeta Prev = std::move(g_quick_probe_meta);
+    ScopedQuickProbeMeta() {
+        g_quick_probe_meta = {};
+        g_quick_probe_meta.Active = true;
+    }
+    ~ScopedQuickProbeMeta() { g_quick_probe_meta = std::move(Prev); }
+};
+
+void CaptureQuickProbeMeta(const AVFormatContext *Format) {
+    if (!g_quick_probe_meta.Active || !Format)
+        return;
+    g_quick_probe_meta.DurationUs = Format->duration;
+    g_quick_probe_meta.AvgFrameRate.resize(Format->nb_streams);
+    g_quick_probe_meta.RFrameRate.resize(Format->nb_streams);
+    for (unsigned i = 0; i < Format->nb_streams; ++i) {
+        g_quick_probe_meta.AvgFrameRate[i] = Format->streams[i]->avg_frame_rate;
+        g_quick_probe_meta.RFrameRate[i] = Format->streams[i]->r_frame_rate;
+    }
+}
 
 struct ScopedAudioProbe {
     bool Previous = g_stream_audio;
@@ -508,8 +628,13 @@ bool CanIdentifyAnchorByPts() noexcept;
 bool ShouldSkipD3D11Readback(int64_t FramePts) noexcept;
 
 int TransferD3D11Frame(AVFrame *Dst, const AVFrame *HWFrame) noexcept {
-    if (g_d3d11_staging && g_d3d11_device)
-        return g_d3d11_staging->Transfer(g_d3d11_device, Dst, HWFrame);
+    if (g_d3d11_device) {
+        if (g_d3d11_staging)
+            return g_d3d11_staging->Transfer(g_d3d11_device, Dst, HWFrame);
+        ScopedPooledStaging Pooled;
+        if (Pooled.Ptr)
+            return Pooled.Ptr->Transfer(g_d3d11_device, Dst, HWFrame);
+    }
     return av_hwframe_transfer_data(Dst, HWFrame, 0);
 }
 
@@ -536,6 +661,7 @@ int ProbeStreamInfo(AVFormatContext *Format) {
                 !(St->disposition & AV_DISPOSITION_ATTACHED_PIC) &&
                 Par->codec_id != AV_CODEC_ID_NONE && Par->width > 0 && Par->height > 0 &&
                 St->time_base.den > 0) {
+                CaptureQuickProbeMeta(Format);
                 g_stream_probe = Previous;
                 return 0;
             }
@@ -557,6 +683,8 @@ int ProbeStreamInfo(AVFormatContext *Format) {
         }
     }
     const int Result = avformat_find_stream_info(Format, nullptr);
+    if (Result >= 0)
+        CaptureQuickProbeMeta(Format);
     if (!PrevDiscard.empty() && Format) {
         for (unsigned i = 0; i < Format->nb_streams && i < PrevDiscard.size(); ++i)
             Format->streams[i]->discard = PrevDiscard[i];
@@ -566,22 +694,44 @@ int ProbeStreamInfo(AVFormatContext *Format) {
 }
 
 int ProbeAudioStreamInfo(AVFormatContext *Format, int Track) {
-    // Matroska provides the PCM layout and codec initialization in its headers.
-    // Skip probing unrelated streams when opening the independent PCM decoder.
-    if (g_stream_audio && Format && Format->iformat && Format->iformat->name &&
-        Format->duration > 0 && !strcmp(Format->iformat->name, "matroska,webm")) {
+    int Selected = -1;
+    if (g_stream_audio && Format) {
+        int Rel = Track;
         for (unsigned i = 0; i < Format->nb_streams; ++i) {
             const auto *p = Format->streams[i]->codecpar;
             if (!p || p->codec_type != AVMEDIA_TYPE_AUDIO)
                 continue;
-            if (Track < 0 ? ++Track != 0 : i != static_cast<unsigned>(Track))
+            if (Rel < 0 ? ++Rel != 0 : i != static_cast<unsigned>(Track))
                 continue;
-            if (p->codec_id != AV_CODEC_ID_NONE && p->sample_rate > 0 && p->ch_layout.nb_channels > 0)
-                return 0;
+            Selected = static_cast<int>(i);
             break;
         }
+        // Matroska provides the PCM layout and codec initialization in its headers.
+        // Skip probing unrelated streams when opening the independent PCM decoder.
+        if (Selected >= 0 && Format->iformat && Format->iformat->name && Format->duration > 0 &&
+            !strcmp(Format->iformat->name, "matroska,webm")) {
+            const auto *p = Format->streams[Selected]->codecpar;
+            if (p && p->codec_id != AV_CODEC_ID_NONE && p->sample_rate > 0 &&
+                p->ch_layout.nb_channels > 0)
+                return 0;
+        }
     }
-    return ProbeStreamInfo(Format);
+    // Avoid probing video, font attachments, or unrelated audio tracks on selected streaming audio open.
+    std::vector<AVDiscard> PrevDiscard;
+    if (g_stream_audio && Format && Selected >= 0 && Format->nb_streams > 0) {
+        PrevDiscard.resize(Format->nb_streams);
+        for (unsigned i = 0; i < Format->nb_streams; ++i) {
+            PrevDiscard[i] = Format->streams[i]->discard;
+            if (static_cast<int>(i) != Selected)
+                Format->streams[i]->discard = AVDISCARD_ALL;
+        }
+    }
+    const int Result = ProbeStreamInfo(Format);
+    if (!PrevDiscard.empty() && Format) {
+        for (unsigned i = 0; i < Format->nb_streams && i < PrevDiscard.size(); ++i)
+            Format->streams[i]->discard = PrevDiscard[i];
+    }
+    return Result;
 }
 
 void OnFrameIndexed(int64_t pts, bool keyframe, const AVFrame *frame) noexcept {
@@ -640,7 +790,6 @@ struct bs_video {
     std::vector<int64_t> UniqueSortedPtsFallback;
     int64_t LastDisplayFrame = -1;
     DisplayMemoryBudget DisplayBudget;
-    D3D11StagingReadback Staging;
     std::unique_ptr<BestVideoFrame> DisplayFrame;
     bs_cancel_cb CancelCb = nullptr;
     void *CancelUser = nullptr;
@@ -751,7 +900,6 @@ struct bs_video {
 
     void CloseDisplay() {
         DisplayFrame.reset();
-        Staging.Reset();
         av_buffer_unref(&D3D11);
         DisplayBudget.Reset();
         ActiveDecoderIsD3D11 = false;
@@ -969,9 +1117,30 @@ extern "C" int bs_video_open_cached(const char *path_utf8, int track, int thread
         ScopedCacheOnlyGuard CacheGuard(true);
         ScopedVideoCacheProbe VideoProbe;
         auto V = std::make_unique<bs_video>();
-        V->Src = std::make_unique<BestVideoSource>(CreateProbablyUTF8Path(path_utf8), false, std::nullopt, track, 0,
-                                                   ThreadsOf(threads), cache_mode, CachePathOf(cache_path_utf8),
-                                                   nullptr, nullptr);
+        if (HasSharedD3D11Device()) {
+            V->D3D11 = GetOrCreateSharedD3D11Device();
+            if (V->D3D11) {
+                V->DisplayBudget.Open(V->D3D11);
+                V->ActiveDecoderIsD3D11 = true;
+                V->ResetDecoder = false;
+            }
+        }
+        try {
+            ScopedDisplayDecoder Scope(V->D3D11, V->ResetDecoder, -1, nullptr, AV_NOPTS_VALUE, false, V.get());
+            V->Src = std::make_unique<BestVideoSource>(CreateProbablyUTF8Path(path_utf8), false, std::nullopt, track, 0,
+                                                       ThreadsOf(threads), cache_mode, CachePathOf(cache_path_utf8),
+                                                       nullptr, nullptr);
+            if (V->ActiveDecoderIsD3D11)
+                V->Src->SetSeekPreRoll(0);
+        } catch (const BestSourceHWDecoderException &) {
+            V->CloseDisplay();
+            V->D3D11DeviceInitFailed = true;
+            V->ResetDecoder = false;
+            ScopedDisplayDecoder Scope(nullptr, V->ResetDecoder, -1, nullptr, AV_NOPTS_VALUE, false, V.get());
+            V->Src = std::make_unique<BestVideoSource>(CreateProbablyUTF8Path(path_utf8), false, std::nullopt, track, 0,
+                                                       ThreadsOf(threads), cache_mode, CachePathOf(cache_path_utf8),
+                                                       nullptr, nullptr);
+        }
         *out = V.release();
         return BS_OK;
     });
@@ -1120,7 +1289,7 @@ extern "C" int bs_video_get_frame_d3d11(bs_video *v, int64_t n, int playback, bs
         const auto Previous = playback ? v->LastDisplayFrame : -1;
         v->LastDisplayFrame = -1;
         ScopedDisplayDecoder Scope(v->D3D11, v->ResetDecoder, Previous,
-                                   &v->Staging, TargetInfo.PTS, v->AllPtsStrictlyIncreasing, v);
+                                   nullptr, TargetInfo.PTS, v->AllPtsStrictlyIncreasing, v);
         v->DisplayFrame.reset();
         v->DisplayFrame.reset(v->Src->GetFrame(n));
         if (!v->DisplayFrame)
@@ -1622,12 +1791,98 @@ struct bs_quick {
     std::shared_ptr<PartialIndexData> Partial;
     RgbaConverter Conv;
     AVBufferRef *D3D11 = nullptr;
+    AVFrame *FallbackDisplayFrame = nullptr;
     std::unique_ptr<bs_quick> Display;
     DisplayMemoryBudget DisplayBudget;
     ~bs_quick() {
         Display.reset();
         av_buffer_unref(&D3D11);
+        av_frame_free(&FallbackDisplayFrame);
         av_frame_free(&Last);
+    }
+
+    bool PrepareFallbackDisplayFrame(const AVFrame *Src) {
+        if (!Src || Src->width <= 0 || Src->height <= 0 || !Src->data[0] || !Src->data[1] || !Src->data[2])
+            return false;
+        AVPixelFormat DstFmt = AV_PIX_FMT_NONE;
+        if (Src->format == AV_PIX_FMT_YUV420P)
+            DstFmt = AV_PIX_FMT_NV12;
+        else if (Src->format == AV_PIX_FMT_YUV420P10LE)
+            DstFmt = AV_PIX_FMT_P010LE;
+        else
+            return false;
+
+        if (!FallbackDisplayFrame || FallbackDisplayFrame->format != DstFmt ||
+            FallbackDisplayFrame->width != Src->width || FallbackDisplayFrame->height != Src->height) {
+            av_frame_free(&FallbackDisplayFrame);
+            AVFrame *F = av_frame_alloc();
+            if (!F)
+                return false;
+            F->format = DstFmt;
+            F->width = Src->width;
+            F->height = Src->height;
+            if (av_frame_get_buffer(F, 32) < 0) {
+                av_frame_free(&F);
+                return false;
+            }
+            FallbackDisplayFrame = F;
+        }
+        if (av_frame_make_writable(FallbackDisplayFrame) < 0)
+            return false;
+
+        const int W = Src->width;
+        const int H = Src->height;
+        const int CW = (W + 1) / 2;
+        const int CH = (H + 1) / 2;
+        if (DstFmt == AV_PIX_FMT_NV12) {
+            for (int y = 0; y < H; ++y) {
+                std::memcpy(FallbackDisplayFrame->data[0] +
+                                static_cast<ptrdiff_t>(y) * FallbackDisplayFrame->linesize[0],
+                            Src->data[0] + static_cast<ptrdiff_t>(y) * Src->linesize[0],
+                            static_cast<size_t>(W));
+            }
+            for (int y = 0; y < CH; ++y) {
+                const uint8_t *Su = Src->data[1] + static_cast<ptrdiff_t>(y) * Src->linesize[1];
+                const uint8_t *Sv = Src->data[2] + static_cast<ptrdiff_t>(y) * Src->linesize[2];
+                uint8_t *Duv = FallbackDisplayFrame->data[1] +
+                               static_cast<ptrdiff_t>(y) * FallbackDisplayFrame->linesize[1];
+                for (int x = 0; x < CW; ++x) {
+                    Duv[2 * x] = Su[x];
+                    Duv[2 * x + 1] = Sv[x];
+                }
+            }
+        } else {
+            for (int y = 0; y < H; ++y) {
+                const auto *Sy = reinterpret_cast<const uint16_t *>(
+                    Src->data[0] + static_cast<ptrdiff_t>(y) * Src->linesize[0]);
+                auto *Dy = reinterpret_cast<uint16_t *>(
+                    FallbackDisplayFrame->data[0] +
+                    static_cast<ptrdiff_t>(y) * FallbackDisplayFrame->linesize[0]);
+                for (int x = 0; x < W; ++x) {
+                    Dy[x] = static_cast<uint16_t>((Sy[x] & 0x3FFu) << 6);
+                }
+            }
+            for (int y = 0; y < CH; ++y) {
+                const auto *Su = reinterpret_cast<const uint16_t *>(
+                    Src->data[1] + static_cast<ptrdiff_t>(y) * Src->linesize[1]);
+                const auto *Sv = reinterpret_cast<const uint16_t *>(
+                    Src->data[2] + static_cast<ptrdiff_t>(y) * Src->linesize[2]);
+                auto *Duv = reinterpret_cast<uint16_t *>(
+                    FallbackDisplayFrame->data[1] +
+                    static_cast<ptrdiff_t>(y) * FallbackDisplayFrame->linesize[1]);
+                for (int x = 0; x < CW; ++x) {
+                    Duv[2 * x] = static_cast<uint16_t>((Su[x] & 0x3FFu) << 6);
+                    Duv[2 * x + 1] = static_cast<uint16_t>((Sv[x] & 0x3FFu) << 6);
+                }
+            }
+        }
+        FallbackDisplayFrame->pts = Src->pts;
+        FallbackDisplayFrame->best_effort_timestamp = Src->best_effort_timestamp;
+        FallbackDisplayFrame->colorspace = Src->colorspace;
+        FallbackDisplayFrame->color_range = Src->color_range;
+        FallbackDisplayFrame->color_primaries = Src->color_primaries;
+        FallbackDisplayFrame->color_trc = Src->color_trc;
+        return true;
     }
 
     static int64_t PtsOf(const AVFrame *F) {
@@ -1910,6 +2165,7 @@ extern "C" int bs_quick_open(const char *path_utf8, int track, int threads, bs_q
     *out = nullptr;
     return Guard(err, err_len, [&]() -> int {
         ScopedVideoCacheProbe VideoProbe;
+        ScopedQuickProbeMeta QuickMeta;
         auto Q = std::make_unique<bs_quick>();
         Q->SourcePath = CreateProbablyUTF8Path(path_utf8);
         Q->TrackArg = track;
@@ -1919,10 +2175,19 @@ extern "C" int bs_quick_open(const char *path_utf8, int track, int threads, bs_q
                                                   ThreadsOf(threads), Opts, nullptr);
         Q->Dec->GetVideoProperties(Q->VP);
         Q->Track = Q->Dec->GetTrack();
-        {
-            /* The container header (no stream probing, so this is cheap) has the frame rate as
-               the muxer wrote it (the codec context can report e.g. 24000/1 for MPEG-4 ASP) and,
-               for Matroska, the only duration (there is no per-stream one). */
+        if (Q->Track >= 0 && static_cast<size_t>(Q->Track) < g_quick_probe_meta.AvgFrameRate.size()) {
+            const AVRational Avg = g_quick_probe_meta.AvgFrameRate[static_cast<size_t>(Q->Track)];
+            const AVRational RRate = g_quick_probe_meta.RFrameRate[static_cast<size_t>(Q->Track)];
+            const AVRational R = Avg.num > 0 && Avg.den > 0 ? Avg : RRate;
+            if (R.num > 0 && R.den > 0) {
+                Q->VP.FPS.Num = R.num;
+                Q->VP.FPS.Den = R.den;
+            }
+            if (Q->VP.Duration <= 0 && g_quick_probe_meta.DurationUs > 0)
+                Q->VP.Duration = av_rescale_q(g_quick_probe_meta.DurationUs, AV_TIME_BASE_Q,
+                                              AVRational{Q->VP.TimeBase.Num, Q->VP.TimeBase.Den});
+        } else {
+            /* Fallback container header open only if LWVideoDecoder bypassed ProbeStreamInfo. */
             AVFormatContext *Ctx = nullptr;
             if (avformat_open_input(&Ctx, path_utf8, nullptr, nullptr) == 0) {
                 if (Q->Track >= 0 && Q->Track < static_cast<int>(Ctx->nb_streams)) {
@@ -2036,6 +2301,15 @@ extern "C" int bs_quick_get_frame_d3d11(bs_quick *q, int64_t n, bs_display_frame
         if (!q || !out)
             throw BestSourceException("null D3D11VA argument");
         *out = {};
+        if (n == 0 && !q->Display && q->Last && q->LastN == 0 &&
+            q->Last->width == q->Width && q->Last->height == q->Height) {
+            const auto Timing = q->SnapshotPartial(0);
+            if ((!Timing.IsExact || bs_quick::PtsOf(q->Last) == Timing.TargetPts) &&
+                q->PrepareFallbackDisplayFrame(q->Last)) {
+                WriteDisplayFrame(q->FallbackDisplayFrame, 0, out);
+                return BS_OK;
+            }
+        }
         if (!q->D3D11) {
             q->D3D11 = GetOrCreateSharedD3D11Device();
             if (!q->D3D11)
