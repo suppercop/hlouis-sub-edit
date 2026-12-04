@@ -1221,6 +1221,66 @@ impl EventsSection {
         }
     }
 
+    /// Returns mutable access to raw entries only when every entry in `entries` is a parsed
+    /// `EventEntry::Event` in 1-to-1 order (`entries.len() == event_positions.len()`).
+    #[inline]
+    pub fn entries_mut_dense(&mut self) -> Option<&mut [EventEntry]> {
+        if self.entries.len() == self.event_positions.len() {
+            self.emit_format_if_missing = true;
+            Some(&mut self.entries)
+        } else {
+            None
+        }
+    }
+
+    /// Compacts events in a single pass, retaining every event for which `keep(&mut ev)` returns
+    /// `true` and updating `event_positions` in place. Returns the number of removed events.
+    #[inline]
+    pub fn retain_events_in_place(&mut self, mut keep: impl FnMut(&mut AssEvent) -> bool) -> usize {
+        self.emit_format_if_missing = true;
+        if self.entries.len() == self.event_positions.len() {
+            let before = self.entries.len();
+            self.entries.retain_mut(|entry| match entry {
+                EventEntry::Event(ev) => keep(ev),
+                _ => true,
+            });
+            let after = self.entries.len();
+            let removed = before - after;
+            if removed > 0 {
+                self.event_positions.truncate(after);
+            }
+            return removed;
+        }
+        let mut w = 0usize;
+        let mut removed = 0usize;
+        let n = self.entries.len();
+        self.event_positions.clear();
+        for r in 0..n {
+            let keep_it = match &mut self.entries[r] {
+                EventEntry::Event(ev) => {
+                    let ok = keep(ev);
+                    if ok {
+                        self.event_positions.push(to_u32_pos(w));
+                    } else {
+                        removed += 1;
+                    }
+                    ok
+                }
+                _ => true,
+            };
+            if keep_it {
+                if w != r {
+                    self.entries.swap(w, r);
+                }
+                w += 1;
+            }
+        }
+        if removed > 0 {
+            self.entries.truncate(w);
+        }
+        removed
+    }
+
     /// Gets a mutable event by logical event index in O(1).
     #[inline]
     pub fn get_event_mut(&mut self, idx: usize) -> Option<&mut AssEvent> {
@@ -1878,5 +1938,57 @@ mod event_index_tests {
         assert_index_invariant(sec);
         assert_eq!(sec.event_count(), 1);
         assert_eq!(sec.entry_index_of_event(0), Some(1));
+    }
+
+    #[test]
+    fn retain_events_in_place_compacts_dense_and_sparse_preserving_event_positions() {
+        let mut dense = EventsSection::new("[Events]");
+        for i in 0..6u32 {
+            let mut ev = AssEvent::dialogue(
+                AssTime::from_cs(i * 100),
+                AssTime::from_cs(i * 100 + 80),
+                format!("ev{i}"),
+            );
+            if i % 2 == 1 {
+                ev.set_effect("fx".to_owned());
+            } else {
+                ev.set_kind(EventKind::Comment);
+                ev.set_effect("karaoke".to_owned());
+            }
+            dense.push_event(ev);
+        }
+        let removed = dense.retain_events_in_place(|ev| {
+            if ev.effect() == "fx" {
+                false
+            } else {
+                ev.set_kind(EventKind::Dialogue);
+                true
+            }
+        });
+        assert_eq!(removed, 3);
+        assert_index_invariant(&dense);
+        assert_eq!(dense.event_count(), 3);
+        assert!(dense.entries_mut_dense().is_some());
+        assert_eq!(dense.get_event(0).expect("0").text(), "ev0");
+        assert_eq!(dense.get_event(1).expect("1").text(), "ev2");
+        assert_eq!(dense.get_event(2).expect("2").text(), "ev4");
+        assert_eq!(dense.get_event(1).expect("1").kind(), EventKind::Dialogue);
+
+        let mut sparse = EventsSection::new("[Events]");
+        sparse.push_entry(EventEntry::Comment("; header comment".to_owned()));
+        let mut fx = AssEvent::dialogue(AssTime::ZERO, AssTime::from_cs(50), "drop");
+        fx.set_effect("fx".to_owned());
+        sparse.push_event(fx);
+        sparse.push_entry(EventEntry::Raw("Unknown: keep".to_owned()));
+        sparse.push_event(AssEvent::dialogue(
+            AssTime::from_cs(50),
+            AssTime::from_cs(100),
+            "keep",
+        ));
+        let removed_sparse = sparse.retain_events_in_place(|ev| ev.effect() != "fx");
+        assert_eq!(removed_sparse, 1);
+        assert_index_invariant(&sparse);
+        assert_eq!(sparse.event_count(), 1);
+        assert_eq!(sparse.entry_index_of_event(0), Some(2));
     }
 }

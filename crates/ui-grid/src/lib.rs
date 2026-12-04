@@ -19,7 +19,7 @@ mod fast_ascii;
 mod quick_filter;
 mod render;
 
-use ass_core::{AssEvent, AssTime, EventKind, ScriptFile};
+use ass_core::{AssEvent, AssTime, EventEntry, EventKind, ScriptFile};
 use egui::{
     Align, Color32, FontId, Galley, Key, Layout, Popup, PopupAnchor, PopupKind, Pos2, Rect,
     ScrollArea, Sense, SetOpenCommand, Shape, Stroke, Ui, Vec2,
@@ -212,6 +212,7 @@ struct CachedSecondRowGalley {
     generation: u64,
     matched: bool,
     galley: Option<Arc<Galley>>,
+    ascii_text: Option<String>,
 }
 
 impl Default for CachedSecondRowGalley {
@@ -227,6 +228,7 @@ impl Default for CachedSecondRowGalley {
             generation: 0,
             matched: false,
             galley: None,
+            ascii_text: None,
         }
     }
 }
@@ -549,6 +551,7 @@ pub struct SubtitleGridState {
     /// instead of 38 MB of unhydrated `CachedRow` structs.
     row_cache_idx: Vec<u32>,
     hydrated_rows: Vec<CachedRow>,
+    hydrated_indices: Vec<u32>,
     timing_scratch: Vec<RowTiming>,
     style_interner: Vec<Arc<str>>,
     old_text_buf: String,
@@ -634,6 +637,7 @@ impl Default for SubtitleGridState {
             comment_rows: 0,
             row_cache_idx: Vec::new(),
             hydrated_rows: Vec::new(),
+            hydrated_indices: Vec::with_capacity(64),
             timing_scratch: Vec::new(),
             style_interner: Vec::with_capacity(16),
             old_text_buf: String::with_capacity(128),
@@ -714,6 +718,7 @@ impl SubtitleGridState {
         let style = Self::intern_style(&mut self.style_interner, ev.style());
         if let Ok(slot_u32) = u32::try_from(self.hydrated_rows.len())
             && slot_u32 != u32::MAX
+            && let Ok(row_u32) = u32::try_from(row_idx)
         {
             self.hydrated_rows.push(CachedRow {
                 meta_rev: rev,
@@ -734,6 +739,7 @@ impl SubtitleGridState {
                 display_text,
                 marker_offsets: markers,
             });
+            self.hydrated_indices.push(row_u32);
             self.row_cache_idx[row_idx] = slot_u32;
         }
     }
@@ -779,34 +785,65 @@ impl SubtitleGridState {
     fn sync_from_script_inner(&mut self, script: &ScriptFile, build_line_class: bool) {
         self.grid_rev = self.grid_rev.wrapping_add(1);
         let rev = self.grid_rev;
-        let count = script
-            .events_section()
-            .map_or(0, ass_core::EventsSection::event_count);
+        let events_sec = script.events_section();
+        let count = events_sec.map_or(0, ass_core::EventsSection::event_count);
         let mut rows = std::mem::take(&mut self.timing_scratch);
         rows.clear();
         rows.reserve(count);
-        self.row_cache_idx.clear();
-        self.row_cache_idx.resize(count, u32::MAX);
+        if self.row_cache_idx.len() == count {
+            for &row_idx in &self.hydrated_indices {
+                if let Some(slot) = self.row_cache_idx.get_mut(row_idx as usize) {
+                    *slot = u32::MAX;
+                }
+            }
+        } else {
+            self.row_cache_idx.clear();
+            self.row_cache_idx.resize(count, u32::MAX);
+        }
         self.hydrated_rows.clear();
+        self.hydrated_indices.clear();
         self.hydrated_rows.reserve(count.min(64));
-        self.non_default_cols = 0;
-        self.comment_rows = 0;
+        let mut non_default_cols = 0u8;
+        let mut comment_rows = 0u32;
         self.last_vis_start = usize::MAX;
-        for (idx, ev) in script.events().enumerate() {
-            self.non_default_cols |= Self::event_non_default_bits(ev);
-            let is_comment = ev.kind() == EventKind::Comment;
-            self.comment_rows += u32::from(is_comment);
-            let start_cs = ev.start().as_cs();
-            let end_cs = ev.end().as_cs();
-            rows.push(RowTiming {
-                start_cs,
-                end_cs,
-                is_comment,
-            });
-            if idx < 64 {
-                self.hydrate_row_with_text(idx, ev, ev.text(), rev);
+        if let Some(sec) = events_sec {
+            let entries = sec.entries();
+            if entries.len() == count {
+                for entry in entries {
+                    if let EventEntry::Event(ev) = entry {
+                        non_default_cols |= Self::event_non_default_bits(ev);
+                        let is_comment = ev.kind() == EventKind::Comment;
+                        comment_rows += u32::from(is_comment);
+                        rows.push(RowTiming {
+                            start_cs: ev.start().as_cs(),
+                            end_cs: ev.end().as_cs(),
+                            is_comment,
+                        });
+                    }
+                }
+                for (idx, entry) in entries.iter().take(64).enumerate() {
+                    if let EventEntry::Event(ev) = entry {
+                        self.hydrate_row_with_text(idx, ev, ev.text(), rev);
+                    }
+                }
+            } else {
+                for (idx, ev) in sec.events().enumerate() {
+                    non_default_cols |= Self::event_non_default_bits(ev);
+                    let is_comment = ev.kind() == EventKind::Comment;
+                    comment_rows += u32::from(is_comment);
+                    rows.push(RowTiming {
+                        start_cs: ev.start().as_cs(),
+                        end_cs: ev.end().as_cs(),
+                        is_comment,
+                    });
+                    if idx < 64 {
+                        self.hydrate_row_with_text(idx, ev, ev.text(), rev);
+                    }
+                }
             }
         }
+        self.non_default_cols = non_default_cols;
+        self.comment_rows = comment_rows;
         if build_line_class {
             self.model
                 .load_rows_with_class(&rows, LineClassIndex::from_script(script));
@@ -822,13 +859,56 @@ impl SubtitleGridState {
         self.spell.dirty_rows.clear();
     }
 
+    #[inline]
+    fn refresh_hydrated_row_timing(&mut self, idx: usize, ev: &AssEvent, rev: u64) {
+        let Some(&slot_u32) = self.row_cache_idx.get(idx) else {
+            return;
+        };
+        if slot_u32 == u32::MAX {
+            return;
+        }
+        let is_comment = ev.kind() == EventKind::Comment;
+        let start_cs = ev.start().as_cs();
+        let end_cs = ev.end().as_cs();
+        if let Some(slot) = self.hydrated_rows.get_mut(slot_u32 as usize)
+            && (slot.start_cs != start_cs || slot.end_cs != end_cs)
+        {
+            let dur_changed =
+                slot.end_cs.saturating_sub(slot.start_cs) != end_cs.saturating_sub(start_cs);
+            slot.start_cs = start_cs;
+            slot.end_cs = end_cs;
+            slot.meta_rev = rev;
+            if dur_changed && !slot.cps_exempt {
+                let (new_cps, new_cps_exempt) = hydrate_row_text(
+                    ev.text(),
+                    is_comment,
+                    ev.effect(),
+                    start_cs,
+                    end_cs,
+                    &self.display_cfg,
+                    self.tag_marker,
+                    self.hide_karaoke_only_markers,
+                    &mut self.old_text_buf,
+                    &mut self.old_markers_buf,
+                );
+                slot.cps = new_cps;
+                slot.cps_exempt = new_cps_exempt;
+                slot.cps_rev = rev;
+            }
+        }
+    }
+
     /// Fast sync path for timing-only commits (`CommitType::TIMES`, e.g. Shift Times / TPP):
     /// updates `OverlapIndex` in place without rebuilding `LineClassIndex`, selection, folds,
     /// or spellcheck state, and refreshes only already-hydrated rows.
     pub fn sync_times_from_script(&mut self, script: &ScriptFile) {
-        let count = script
-            .events_section()
-            .map_or(0, ass_core::EventsSection::event_count);
+        let Some(sec) = script.events_section() else {
+            if self.model.row_count() != 0 {
+                self.sync_from_script(script);
+            }
+            return;
+        };
+        let count = sec.event_count();
         if count != self.model.row_count() || count != self.row_cache_idx.len() {
             self.sync_from_script(script);
             return;
@@ -838,41 +918,35 @@ impl SubtitleGridState {
         let mut rows = std::mem::take(&mut self.timing_scratch);
         rows.clear();
         rows.reserve(count);
-        for (idx, ev) in script.events().enumerate() {
-            let is_comment = ev.kind() == EventKind::Comment;
-            let start_cs = ev.start().as_cs();
-            let end_cs = ev.end().as_cs();
-            rows.push(RowTiming {
-                start_cs,
-                end_cs,
-                is_comment,
-            });
-            let slot_u32 = self.row_cache_idx[idx];
-            if slot_u32 != u32::MAX
-                && let Some(slot) = self.hydrated_rows.get_mut(slot_u32 as usize)
-                && (slot.start_cs != start_cs || slot.end_cs != end_cs)
-            {
-                let dur_changed =
-                    slot.end_cs.saturating_sub(slot.start_cs) != end_cs.saturating_sub(start_cs);
-                slot.start_cs = start_cs;
-                slot.end_cs = end_cs;
-                slot.meta_rev = rev;
-                if dur_changed && !slot.cps_exempt {
-                    let (new_cps, new_cps_exempt) = hydrate_row_text(
-                        ev.text(),
-                        is_comment,
-                        ev.effect(),
-                        start_cs,
-                        end_cs,
-                        &self.display_cfg,
-                        self.tag_marker,
-                        self.hide_karaoke_only_markers,
-                        &mut self.old_text_buf,
-                        &mut self.old_markers_buf,
-                    );
-                    slot.cps = new_cps;
-                    slot.cps_exempt = new_cps_exempt;
-                    slot.cps_rev = rev;
+        let entries = sec.entries();
+        if entries.len() == count {
+            for entry in entries {
+                if let EventEntry::Event(ev) = entry {
+                    rows.push(RowTiming {
+                        start_cs: ev.start().as_cs(),
+                        end_cs: ev.end().as_cs(),
+                        is_comment: ev.kind() == EventKind::Comment,
+                    });
+                }
+            }
+            for hi in 0..self.hydrated_indices.len() {
+                let idx = self.hydrated_indices[hi] as usize;
+                if let Some(EventEntry::Event(ev)) = entries.get(idx) {
+                    self.refresh_hydrated_row_timing(idx, ev, rev);
+                }
+            }
+        } else {
+            for ev in sec.events() {
+                rows.push(RowTiming {
+                    start_cs: ev.start().as_cs(),
+                    end_cs: ev.end().as_cs(),
+                    is_comment: ev.kind() == EventKind::Comment,
+                });
+            }
+            for hi in 0..self.hydrated_indices.len() {
+                let idx = self.hydrated_indices[hi] as usize;
+                if let Some(ev) = sec.get_event(idx) {
+                    self.refresh_hydrated_row_timing(idx, ev, rev);
                 }
             }
         }
@@ -895,7 +969,12 @@ impl SubtitleGridState {
             return;
         }
         self.grid_rev = self.grid_rev.wrapping_add(1);
-        self.row_cache_idx.fill(u32::MAX);
+        for &row_idx in &self.hydrated_indices {
+            if let Some(slot) = self.row_cache_idx.get_mut(row_idx as usize) {
+                *slot = u32::MAX;
+            }
+        }
+        self.hydrated_indices.clear();
         self.hydrated_rows.clear();
         if self.model.line_filter() != LineFilter::All {
             self.model
@@ -1061,11 +1140,35 @@ impl SubtitleGridState {
         let effect_n = FilterNeedle::compile(&self.filter.effect);
         let text_n = FilterNeedle::compile(&self.filter.text);
         let overlaps_only = self.filter.overlaps_only;
-        let mut mask = Vec::with_capacity(sec.event_count());
+        let count = sec.event_count();
+        let mut mask = self.model.take_filter_mask_buf();
+        if mask.capacity() < count {
+            mask.reserve(count - mask.len());
+        }
+        let entries = sec.entries();
         if !overlaps_only && style_n.is_none() && actor_n.is_none() && effect_n.is_none() {
             if let Some(ref tn) = text_n {
-                for ev in sec.events() {
-                    mask.push(u8::from(tn.matches(ev.text())));
+                if entries.len() == count {
+                    for entry in entries {
+                        if let EventEntry::Event(ev) = entry {
+                            mask.push(u8::from(tn.matches(ev.text())));
+                        }
+                    }
+                } else {
+                    for ev in sec.events() {
+                        mask.push(u8::from(tn.matches(ev.text())));
+                    }
+                }
+            }
+        } else if entries.len() == count {
+            for (idx, entry) in entries.iter().enumerate() {
+                if let EventEntry::Event(ev) = entry {
+                    let pass = (!overlaps_only || self.model.is_overlapping(idx))
+                        && style_n.as_ref().is_none_or(|n| n.matches(ev.style()))
+                        && actor_n.as_ref().is_none_or(|n| n.matches(ev.name()))
+                        && effect_n.as_ref().is_none_or(|n| n.matches(ev.effect()))
+                        && text_n.as_ref().is_none_or(|n| n.matches(ev.text()));
+                    mask.push(u8::from(pass));
                 }
             }
         } else {

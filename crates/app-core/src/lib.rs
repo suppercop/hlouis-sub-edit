@@ -1076,6 +1076,7 @@ impl EditorApp {
             .collect();
         self.shell.dialogs.script_styles = styles;
         dialogs_exec::sync_properties_from_script(self);
+        self.sync_audio_selection_from_active_line();
     }
 
     /// First-screen UI sync for large opens (`>= 2,000` lines): syncs the first 64 rows and
@@ -1113,6 +1114,7 @@ impl EditorApp {
             .collect();
         self.shell.dialogs.script_styles = styles;
         dialogs_exec::sync_properties_from_script(self);
+        self.sync_audio_selection_from_active_line();
         deferred_lc
     }
 
@@ -1124,6 +1126,48 @@ impl EditorApp {
             .grid
             .sync_times_from_script(self.shell.doc.script());
         self.shell.editbox.active_line = None;
+        self.sync_audio_selection_from_active_line();
+    }
+
+    /// Keeps `shell.audio.active_selection` and `dialogue_timing` aligned with the active
+    /// document event after Undo, Redo, Shift Times, or line switches when no drag is active.
+    fn sync_audio_selection_from_active_line(&mut self) {
+        if self.shell.audio.dragging.is_some() {
+            return;
+        }
+        if let Some(active) = self.shell.doc.active_line()
+            && let Some(ev) = self
+                .shell
+                .doc
+                .script()
+                .events_section()
+                .and_then(|s| s.get_event(active))
+        {
+            let s = i64::from(ev.start().as_cs()) * 10;
+            let e = (i64::from(ev.end().as_cs()) * 10).max(s);
+            let cur = self.shell.audio.active_selection;
+            let rounded_cur_s = i64::try_from(
+                AssTime::from_ms_rounded(u64::try_from(cur.start_ms.max(0)).unwrap_or(0)).as_ms(),
+            )
+            .unwrap_or(i64::MAX);
+            let rounded_cur_e = i64::try_from(
+                AssTime::from_ms_rounded(u64::try_from(cur.end_ms.max(0)).unwrap_or(0)).as_ms(),
+            )
+            .unwrap_or(i64::MAX)
+            .max(rounded_cur_s);
+            if self.transport.last_active_line != Some(active)
+                || rounded_cur_s != s
+                || rounded_cur_e != e
+            {
+                self.shell.audio.active_selection = timing_controller::TimeRangeMs {
+                    start_ms: s,
+                    end_ms: e,
+                };
+                self.shell.audio.start_snapped_keyframe_ms = None;
+                self.shell.audio.end_snapped_keyframe_ms = None;
+                self.shell.dialogue_timing.select_line(active, ev);
+            }
+        }
     }
 
     /// Fast UI sync for text-only commits (`CommitType::TEXT`): preserves grid timings/overlaps,

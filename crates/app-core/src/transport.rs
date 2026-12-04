@@ -922,6 +922,7 @@ impl EditorApp {
             }
             AudioPanelAction::SelectionChanged(_) => {
                 if self.shell.audio.auto_commit
+                    && self.shell.audio.dragging.is_none()
                     && let Err(e) = self.execute_command("audio/commit")
                 {
                     self.notify_error(format!("Commit failed: {e}"));

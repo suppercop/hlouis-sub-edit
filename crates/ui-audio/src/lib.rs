@@ -2339,6 +2339,34 @@ pub fn show_audio_panel_with_snap(
                     let local_x = pos.x - rect.left();
                     let local_y = pos.y - rect.top();
                     let raw_ms = state.viewport.x_to_ms(local_x).max(0);
+                    let grab_off_id = resp.id.with("marker_grab_off_px");
+                    let was_dragging = state.dragging.is_some()
+                        || state.karaoke_dragging_boundary.is_some()
+                        || state.second_sub_drag.is_some();
+                    let any_drag_event =
+                        resp.drag_started() || resp.dragged() || resp.drag_stopped();
+                    let allow_plain_click = !was_dragging && !any_drag_event;
+                    let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
+                    let origin_x = origin.x - rect.left();
+                    let origin_y = origin.y - rect.top();
+                    let origin_ms = state.viewport.x_to_ms(origin_x).max(0);
+                    let classify_press_hit = |layout: &AudioFrameLayout,
+                                              vp: &AudioViewport,
+                                              sel: TimeRangeMs,
+                                              k_bounds: &[i64],
+                                              px: f32,
+                                              py: f32|
+                     -> HitTarget {
+                        let hit = layout.hit_test(px, py, 6.0, vp, sel, k_bounds);
+                        if hit == HitTarget::StartMarker
+                            && sel.start_ms == sel.end_ms
+                            && px > vp.ms_to_x(sel.end_ms)
+                        {
+                            HitTarget::EndMarker
+                        } else {
+                            hit
+                        }
+                    };
 
                     if resp.clicked_by(egui::PointerButton::Middle) {
                         let sel = state.active_selection;
@@ -2354,7 +2382,7 @@ pub fn show_audio_panel_with_snap(
                             }
                         };
                         action = Some(AudioPanelAction::PlayRange(range));
-                    } else if resp.clicked_by(egui::PointerButton::Primary) {
+                    } else if allow_plain_click && resp.clicked_by(egui::PointerButton::Primary) {
                         let mut handled_kara = hit_test_second_sub_handles(
                             local_x,
                             local_y,
@@ -2389,8 +2417,28 @@ pub fn show_audio_panel_with_snap(
                             }
                         }
                         if !handled_kara {
-                            let hint =
-                                if let (Some(tc), Some(si)) = (timing.as_deref_mut(), snap_index) {
+                            let click_k_bounds = if state.karaoke_mode {
+                                karaoke
+                                    .as_deref()
+                                    .map_or(&[][..], KaraokeTimingController::boundaries_ms)
+                            } else {
+                                &[]
+                            };
+                            let press_target = classify_press_hit(
+                                &state.frame_layout,
+                                &state.viewport,
+                                state.active_selection,
+                                click_k_bounds,
+                                origin_x,
+                                origin_y,
+                            );
+                            if !matches!(
+                                press_target,
+                                HitTarget::StartMarker | HitTarget::EndMarker
+                            ) {
+                                let hint = if let (Some(tc), Some(si)) =
+                                    (timing.as_deref_mut(), snap_index)
+                                {
                                     let snap = si.snap_excluding(
                                         raw_ms,
                                         threshold_ms,
@@ -2399,15 +2447,23 @@ pub fn show_audio_panel_with_snap(
                                         shift_held,
                                         Some(tc.active_line_index()),
                                     );
-                                    let next_end = tc.selection_ms().end_ms.max(snap.snapped_ms);
-                                    tc.set_uncommitted_selection(snap.snapped_ms, next_end);
+                                    let prev_end = tc.selection_ms().end_ms;
+                                    let (next_start, next_end) = if snap.snapped_ms > prev_end {
+                                        (prev_end, snap.snapped_ms)
+                                    } else {
+                                        (snap.snapped_ms, prev_end)
+                                    };
+                                    tc.set_uncommitted_selection(next_start, next_end);
                                     state.active_selection = tc.selection_ms();
                                     snap_hint_from_result(snap)
                                 } else {
                                     let (ms, hint) = apply_snap(raw_ms, shift_held, state, markers);
-                                    state.active_selection.start_ms = ms;
-                                    if state.active_selection.end_ms < ms {
+                                    let prev_end = state.active_selection.end_ms;
+                                    if ms > prev_end {
+                                        state.active_selection.start_ms = prev_end;
                                         state.active_selection.end_ms = ms;
+                                    } else {
+                                        state.active_selection.start_ms = ms;
                                     }
                                     if let Some(tc) = timing.as_deref_mut() {
                                         tc.set_uncommitted_selection(
@@ -2417,13 +2473,15 @@ pub fn show_audio_panel_with_snap(
                                     }
                                     hint
                                 };
-                            state.start_snapped_keyframe_ms =
-                                hint.filter(|h| h.is_keyframe).map(|h| h.time_ms);
-                            state.active_snap_hint = hint;
-                            action =
-                                Some(AudioPanelAction::SelectionChanged(state.active_selection));
+                                state.start_snapped_keyframe_ms =
+                                    hint.filter(|h| h.is_keyframe).map(|h| h.time_ms);
+                                state.active_snap_hint = hint;
+                                action = Some(AudioPanelAction::SelectionChanged(
+                                    state.active_selection,
+                                ));
+                            }
                         }
-                    } else if resp.clicked_by(egui::PointerButton::Secondary) {
+                    } else if allow_plain_click && resp.clicked_by(egui::PointerButton::Secondary) {
                         let mut handled_kara = false;
                         if state.karaoke_mode
                             && let Some(k) = karaoke.as_deref_mut()
@@ -2451,23 +2509,53 @@ pub fn show_audio_panel_with_snap(
                             }
                         }
                         if !handled_kara {
-                            let hint =
-                                if let (Some(tc), Some(si)) = (timing.as_deref_mut(), snap_index) {
+                            let click_k_bounds = if state.karaoke_mode {
+                                karaoke
+                                    .as_deref()
+                                    .map_or(&[][..], KaraokeTimingController::boundaries_ms)
+                            } else {
+                                &[]
+                            };
+                            let press_target = classify_press_hit(
+                                &state.frame_layout,
+                                &state.viewport,
+                                state.active_selection,
+                                click_k_bounds,
+                                origin_x,
+                                origin_y,
+                            );
+                            if !matches!(
+                                press_target,
+                                HitTarget::StartMarker | HitTarget::EndMarker
+                            ) {
+                                let hint = if let (Some(tc), Some(si)) =
+                                    (timing.as_deref_mut(), snap_index)
+                                {
+                                    let snap = si.snap_excluding_end(
+                                        raw_ms,
+                                        threshold_ms,
+                                        tc.video_marker().map(|v| v.frame_end_ms),
+                                        &tc.config,
+                                        shift_held,
+                                        Some(tc.active_line_index()),
+                                    );
                                     let prev_start = tc.selection_ms().start_ms;
-                                    if raw_ms < prev_start {
-                                        tc.set_uncommitted_selection(raw_ms, raw_ms);
-                                    }
-                                    tc.begin_drag(DragTarget::End);
-                                    let snap = tc.update_drag(raw_ms, threshold_ms, shift_held, si);
-                                    let sel = tc.selection_ms();
-                                    tc.set_uncommitted_selection(sel.start_ms, sel.end_ms);
+                                    let (next_start, next_end) = if snap.snapped_ms < prev_start {
+                                        (snap.snapped_ms, prev_start)
+                                    } else {
+                                        (prev_start, snap.snapped_ms)
+                                    };
+                                    tc.set_uncommitted_selection(next_start, next_end);
                                     state.active_selection = tc.selection_ms();
                                     snap_hint_from_result(snap)
                                 } else {
                                     let (ms, hint) = apply_snap(raw_ms, shift_held, state, markers);
-                                    state.active_selection.end_ms = ms;
-                                    if state.active_selection.start_ms > ms {
+                                    let prev_start = state.active_selection.start_ms;
+                                    if ms < prev_start {
                                         state.active_selection.start_ms = ms;
+                                        state.active_selection.end_ms = prev_start;
+                                    } else {
+                                        state.active_selection.end_ms = ms;
                                     }
                                     if let Some(tc) = timing.as_deref_mut() {
                                         tc.set_uncommitted_selection(
@@ -2477,15 +2565,18 @@ pub fn show_audio_panel_with_snap(
                                     }
                                     hint
                                 };
-                            state.end_snapped_keyframe_ms =
-                                hint.filter(|h| h.is_keyframe).map(|h| h.time_ms);
-                            state.active_snap_hint = hint;
-                            action =
-                                Some(AudioPanelAction::SelectionChanged(state.active_selection));
+                                state.end_snapped_keyframe_ms =
+                                    hint.filter(|h| h.is_keyframe).map(|h| h.time_ms);
+                                state.active_snap_hint = hint;
+                                action = Some(AudioPanelAction::SelectionChanged(
+                                    state.active_selection,
+                                ));
+                            }
                         }
                     }
 
                     if resp.drag_started_by(egui::PointerButton::Secondary) && !state.karaoke_mode {
+                        ui.data_mut(|d| d.insert_temp(grab_off_id, 0.0_f32));
                         state.dragging = Some(DragTarget::End);
                         let hint = if let (Some(tc), Some(si)) = (timing.as_deref_mut(), snap_index)
                         {
@@ -2510,10 +2601,6 @@ pub fn show_audio_panel_with_snap(
                         state.active_snap_hint = hint;
                         action = Some(AudioPanelAction::SelectionChanged(state.active_selection));
                     } else if resp.drag_started_by(egui::PointerButton::Primary) {
-                        let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
-                        let origin_x = origin.x - rect.left();
-                        let origin_y = origin.y - rect.top();
-                        let origin_ms = state.viewport.x_to_ms(origin_x).max(0);
                         if let Some(hit) = hit_test_second_sub_handles(
                             origin_x,
                             origin_y,
@@ -2522,6 +2609,7 @@ pub fn show_audio_panel_with_snap(
                         ) {
                             state.second_sub_drag = Some(hit == HitTarget::SecondSubEndHandle);
                         } else if ctrl_held {
+                            ui.data_mut(|d| d.insert_temp(grab_off_id, 0.0_f32));
                             let target = DragTarget::Both {
                                 anchor_offset_ms: origin_ms - state.active_selection.start_ms,
                             };
@@ -2537,13 +2625,13 @@ pub fn show_audio_panel_with_snap(
                             } else {
                                 &[]
                             };
-                            match state.frame_layout.hit_test(
-                                origin_x,
-                                origin_y,
-                                6.0,
+                            match classify_press_hit(
+                                &state.frame_layout,
                                 &state.viewport,
                                 state.active_selection,
                                 drag_k_bounds,
+                                origin_x,
+                                origin_y,
                             ) {
                                 HitTarget::SyllableBoundary(b_idx) => {
                                     if state.karaoke_mode
@@ -2554,18 +2642,29 @@ pub fn show_audio_panel_with_snap(
                                     }
                                 }
                                 HitTarget::StartMarker => {
+                                    let marker_x =
+                                        state.viewport.ms_to_x(state.active_selection.start_ms);
+                                    ui.data_mut(|d| {
+                                        d.insert_temp(grab_off_id, origin_x - marker_x);
+                                    });
                                     state.dragging = Some(DragTarget::Start);
                                     if let Some(tc) = timing.as_deref_mut() {
                                         tc.begin_drag(DragTarget::Start);
                                     }
                                 }
                                 HitTarget::EndMarker => {
+                                    let marker_x =
+                                        state.viewport.ms_to_x(state.active_selection.end_ms);
+                                    ui.data_mut(|d| {
+                                        d.insert_temp(grab_off_id, origin_x - marker_x);
+                                    });
                                     state.dragging = Some(DragTarget::End);
                                     if let Some(tc) = timing.as_deref_mut() {
                                         tc.begin_drag(DragTarget::End);
                                     }
                                 }
                                 HitTarget::SelectionBody => {
+                                    ui.data_mut(|d| d.insert_temp(grab_off_id, 0.0_f32));
                                     let target = DragTarget::Both {
                                         anchor_offset_ms: origin_ms
                                             - state.active_selection.start_ms,
@@ -2576,11 +2675,12 @@ pub fn show_audio_panel_with_snap(
                                     }
                                 }
                                 HitTarget::SyllableLabel(_) | HitTarget::Timeline => {
+                                    ui.data_mut(|d| d.insert_temp(grab_off_id, 0.0_f32));
                                     let hint = if let (Some(tc), Some(si)) =
                                         (timing.as_deref_mut(), snap_index)
                                     {
                                         let snap = si.snap_excluding(
-                                            raw_ms,
+                                            origin_ms,
                                             threshold_ms,
                                             tc.video_marker().map(|v| v.frame_start_ms),
                                             &tc.config,
@@ -2595,7 +2695,7 @@ pub fn show_audio_panel_with_snap(
                                         snap_hint_from_result(snap)
                                     } else {
                                         let (ms, hint) =
-                                            apply_snap(raw_ms, shift_held, state, markers);
+                                            apply_snap(origin_ms, shift_held, state, markers);
                                         state.active_selection.start_ms = ms;
                                         if state.active_selection.end_ms < ms {
                                             state.active_selection.end_ms = ms;
@@ -2623,7 +2723,10 @@ pub fn show_audio_panel_with_snap(
                         }
                     }
 
-                    if resp.dragged() {
+                    let drag_active_now = state.dragging.is_some()
+                        || state.karaoke_dragging_boundary.is_some()
+                        || state.second_sub_drag.is_some();
+                    if resp.dragged() || (resp.drag_stopped() && drag_active_now) {
                         if let Some(is_end) = state.second_sub_drag {
                             if let Some((mut s, mut e)) = state.second_sub_range_ms {
                                 if is_end {
@@ -2652,11 +2755,23 @@ pub fn show_audio_panel_with_snap(
                                 shift_held,
                             );
                         } else if let Some(target) = state.dragging {
+                            let grab_off_px =
+                                if matches!(target, DragTarget::Start | DragTarget::End) {
+                                    ui.data(|d| d.get_temp::<f32>(grab_off_id)).unwrap_or(0.0)
+                                } else {
+                                    0.0
+                                };
+                            let adj_ms = state.viewport.x_to_ms(local_x - grab_off_px).max(0);
+                            let drag_ms = if matches!(target, DragTarget::Both { .. }) {
+                                raw_ms
+                            } else {
+                                adj_ms
+                            };
                             if let (Some(tc), Some(si)) = (timing.as_deref_mut(), snap_index) {
                                 if tc.active_drag().is_none() {
                                     tc.begin_drag(target);
                                 }
-                                let snap = tc.update_drag(raw_ms, threshold_ms, shift_held, si);
+                                let snap = tc.update_drag(drag_ms, threshold_ms, shift_held, si);
                                 state.active_selection = tc.selection_ms();
                                 state.active_snap_hint = snap_hint_from_result(snap);
                                 let kf_ms = (snap.source == Some(SnapSource::Keyframe))
@@ -2687,7 +2802,7 @@ pub fn show_audio_panel_with_snap(
                                 match target {
                                     DragTarget::Start => {
                                         let (ms, hint) =
-                                            apply_snap(raw_ms, shift_held, state, markers);
+                                            apply_snap(drag_ms, shift_held, state, markers);
                                         state.active_snap_hint = hint;
                                         state.start_snapped_keyframe_ms =
                                             hint.filter(|h| h.is_keyframe).map(|h| h.time_ms);
@@ -2696,7 +2811,7 @@ pub fn show_audio_panel_with_snap(
                                     }
                                     DragTarget::End => {
                                         let (ms, hint) =
-                                            apply_snap(raw_ms, shift_held, state, markers);
+                                            apply_snap(drag_ms, shift_held, state, markers);
                                         state.active_snap_hint = hint;
                                         state.end_snapped_keyframe_ms =
                                             hint.filter(|h| h.is_keyframe).map(|h| h.time_ms);
@@ -2732,6 +2847,7 @@ pub fn show_audio_panel_with_snap(
                     }
 
                     if resp.drag_stopped() {
+                        ui.data_mut(|d| d.insert_temp(grab_off_id, 0.0_f32));
                         if state.second_sub_drag.take().is_some() {
                             if let Some((s, e)) = state.second_sub_range_ms {
                                 action = Some(AudioPanelAction::SecondSubTiming {
@@ -2747,22 +2863,46 @@ pub fn show_audio_panel_with_snap(
                                 k.end_drag_boundary();
                                 action = Some(AudioPanelAction::KaraokeCommit);
                             }
+                            let had_marker_drag = state.dragging.take().is_some();
                             if let Some(tc) = timing.as_deref_mut() {
                                 let sel = tc.selection_ms();
                                 tc.set_uncommitted_selection(sel.start_ms, sel.end_ms);
                                 state.active_selection = tc.selection_ms();
                             }
-                            state.dragging = None;
                             state.active_snap_hint = None;
+                            if had_marker_drag {
+                                action = Some(AudioPanelAction::SelectionChanged(
+                                    state.active_selection,
+                                ));
+                            }
                         }
                     }
-                } else if resp.drag_stopped() && state.second_sub_drag.take().is_some() {
-                    if let Some((s, e)) = state.second_sub_range_ms {
-                        action = Some(AudioPanelAction::SecondSubTiming {
-                            start_ms: s,
-                            end_ms: e,
-                            commit: true,
-                        });
+                } else if resp.drag_stopped() {
+                    if state.second_sub_drag.take().is_some() {
+                        if let Some((s, e)) = state.second_sub_range_ms {
+                            action = Some(AudioPanelAction::SecondSubTiming {
+                                start_ms: s,
+                                end_ms: e,
+                                commit: true,
+                            });
+                        }
+                    } else {
+                        if state.karaoke_dragging_boundary.take().is_some()
+                            && let Some(k) = karaoke.as_deref_mut()
+                        {
+                            k.end_drag_boundary();
+                            action = Some(AudioPanelAction::KaraokeCommit);
+                        }
+                        if state.dragging.take().is_some() {
+                            if let Some(tc) = timing.as_deref_mut() {
+                                let sel = tc.selection_ms();
+                                tc.set_uncommitted_selection(sel.start_ms, sel.end_ms);
+                                state.active_selection = tc.selection_ms();
+                            }
+                            action =
+                                Some(AudioPanelAction::SelectionChanged(state.active_selection));
+                        }
+                        state.active_snap_hint = None;
                     }
                 } else if state.dragging.is_none()
                     && state.karaoke_dragging_boundary.is_none()

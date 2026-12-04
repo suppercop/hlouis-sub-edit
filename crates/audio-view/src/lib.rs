@@ -651,11 +651,10 @@ impl AudioFrameLayout {
         let ex = viewport.ms_to_x(selection.end_ms);
         let ds = (x - sx).abs();
         let de = (x - ex).abs();
-        let marker_radius = if radius > 0.0 { radius.max(8.0) } else { 0.0 };
-        if ds <= marker_radius && ds <= de {
+        if ds <= radius && ds <= de {
             return HitTarget::StartMarker;
         }
-        if de <= marker_radius {
+        if de <= radius {
             return HitTarget::EndMarker;
         }
 
@@ -1290,8 +1289,12 @@ mod tests {
         );
         let ex = vp.ms_to_x(86_000);
         assert_eq!(
-            layout.hit_test(ex + 7.0, 50.0, 6.0, &vp, sel, &[]),
+            layout.hit_test(ex + 7.0, 50.0, 8.0, &vp, sel, &[]),
             HitTarget::EndMarker
+        );
+        assert_eq!(
+            layout.hit_test(ex + 7.0, 50.0, 6.0, &vp, sel, &[]),
+            HitTarget::Timeline
         );
     }
 }

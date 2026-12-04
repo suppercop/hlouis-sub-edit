@@ -561,20 +561,28 @@ pub fn strip_fx_lines(script: &mut ScriptFile) -> usize {
     let Some(ev_sec) = script.events_section_mut() else {
         return 0;
     };
-    let mut to_remove = Vec::new();
-    for (idx, ev) in ev_sec.events_mut().enumerate() {
-        let eff = ev.effect().trim();
-        if eff.eq_ignore_ascii_case("fx") {
-            to_remove.push(idx);
-        } else if ev.kind() == EventKind::Comment && eff.eq_ignore_ascii_case("karaoke") {
-            ev.set_kind(EventKind::Dialogue);
+    ev_sec.retain_events_in_place(|ev| {
+        let raw_eff = ev.effect();
+        let is_fx = if raw_eff.len() == 2 {
+            raw_eff.eq_ignore_ascii_case("fx")
+        } else {
+            raw_eff.trim().eq_ignore_ascii_case("fx")
+        };
+        if is_fx {
+            return false;
         }
-    }
-    let removed = to_remove.len();
-    if removed > 0 {
-        let _ = ev_sec.remove_events_by_sorted_indices(&to_remove);
-    }
-    removed
+        if ev.kind() == EventKind::Comment {
+            let is_kara = if raw_eff.len() == 7 {
+                raw_eff.eq_ignore_ascii_case("karaoke")
+            } else {
+                raw_eff.trim().eq_ignore_ascii_case("karaoke")
+            };
+            if is_kara {
+                ev.set_kind(EventKind::Dialogue);
+            }
+        }
+        true
+    })
 }
 
 /// Appends decimal representation of `v` into `out` using a stack buffer (no `core::fmt`).

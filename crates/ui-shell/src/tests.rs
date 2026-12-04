@@ -693,3 +693,20 @@ fn shell_sync_from_script_preserves_active_quick_filter_mask() {
         "quick-filter mask must survive grid.sync_from_script"
     );
 }
+
+#[test]
+fn save_preferences_dialog_action_syncs_audio_auto_commit_live() {
+    let mut shell = AppShell::new(ScriptFile::new_default());
+    assert!(shell.audio.auto_commit);
+    assert!(shell.dialogue_timing.config.auto_commit);
+
+    shell.settings.audio.auto_commit = false;
+    shell.handle_dialog_action(&ui_dialogs::DialogAction::SavePreferences);
+    assert!(!shell.audio.auto_commit);
+    assert!(!shell.dialogue_timing.config.auto_commit);
+
+    shell.settings.audio.auto_commit = true;
+    shell.handle_dialog_action(&ui_dialogs::DialogAction::SavePreferences);
+    assert!(shell.audio.auto_commit);
+    assert!(shell.dialogue_timing.config.auto_commit);
+}

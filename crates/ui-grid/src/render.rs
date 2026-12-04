@@ -551,15 +551,67 @@ pub fn show_subtitle_grid_with_second_sub(
             // Serve shared-cache hits immediately (even on cold rows) without taking `fonts_mut`.
             for &(col, col_idx, _, _) in active_cols {
                 if col == GridColumn::Second {
-                    if let Some(sec) = second_sub_active
-                        && !state
-                            .second_row_galley_cache
-                            .get(slot_idx)
-                            .is_some_and(|s| {
-                                s.matches_key(row_idx, row, sec, font_bits, generation)
-                            })
-                    {
-                        needs_shaping = true;
+                    if let Some(sec) = second_sub_active {
+                        let sec_index_rev = sec.index.revision();
+                        let sec_commit_id = sec.doc.commit_id();
+                        let sec_slot = &mut state.second_row_galley_cache[slot_idx];
+                        if !sec_slot.matches_key(row_idx, row, sec, font_bits, generation) {
+                            if viewport_scrolled {
+                                let matched_text = events_sec
+                                    .and_then(|s| s.get_event(row_idx))
+                                    .and_then(|ev| sec.best_match_text_for_main_event(row_idx, ev));
+                                match matched_text {
+                                    Some((_, txt)) if is_printable_ascii(txt) => {
+                                        let mut buf =
+                                            sec_slot.ascii_text.take().unwrap_or_default();
+                                        buf.clear();
+                                        buf.push_str(txt);
+                                        sec_slot.row_idx = row_idx;
+                                        sec_slot.row_start_cs = row.start_cs;
+                                        sec_slot.row_end_cs = row.end_cs;
+                                        sec_slot.row_is_comment = row.is_comment;
+                                        sec_slot.second_index_rev = sec_index_rev;
+                                        sec_slot.second_commit_id = sec_commit_id;
+                                        sec_slot.font_bits = font_bits;
+                                        sec_slot.generation = generation;
+                                        sec_slot.matched = true;
+                                        sec_slot.galley = None;
+                                        sec_slot.ascii_text = Some(buf);
+                                    }
+                                    None if let Some((fb, cached_gen, ref g)) =
+                                        state.second_unmatched_galley
+                                        && fb == font_bits
+                                        && cached_gen == generation =>
+                                    {
+                                        sec_slot.row_idx = row_idx;
+                                        sec_slot.row_start_cs = row.start_cs;
+                                        sec_slot.row_end_cs = row.end_cs;
+                                        sec_slot.row_is_comment = row.is_comment;
+                                        sec_slot.second_index_rev = sec_index_rev;
+                                        sec_slot.second_commit_id = sec_commit_id;
+                                        sec_slot.font_bits = font_bits;
+                                        sec_slot.generation = generation;
+                                        sec_slot.matched = false;
+                                        sec_slot.galley = Some(Arc::clone(g));
+                                        sec_slot.ascii_text = None;
+                                    }
+                                    _ => {
+                                        needs_shaping = true;
+                                    }
+                                }
+                            } else {
+                                needs_shaping = true;
+                            }
+                        } else if !viewport_scrolled
+                            && sec_slot.galley.is_none()
+                            && sec_slot.matched
+                            && sec_slot
+                                .ascii_text
+                                .as_deref()
+                                .is_some_and(|t| !t.is_empty())
+                        {
+                            needs_shaping = true;
+                        }
                     }
                     continue;
                 }
@@ -704,6 +756,7 @@ pub fn show_subtitle_grid_with_second_sub(
                                         };
                                         (false, Some(dash))
                                     };
+                                    let prev_ascii = sec_slot.ascii_text.take();
                                     *sec_slot = CachedSecondRowGalley {
                                         row_idx,
                                         row_start_cs: row.start_cs,
@@ -715,7 +768,22 @@ pub fn show_subtitle_grid_with_second_sub(
                                         generation,
                                         matched,
                                         galley,
+                                        ascii_text: prev_ascii,
                                     };
+                                    if let Some(ref mut buf) = sec_slot.ascii_text {
+                                        buf.clear();
+                                    }
+                                } else if !viewport_scrolled
+                                    && sec_slot.galley.is_none()
+                                    && sec_slot.matched
+                                    && let Some(txt) = sec_slot.ascii_text.as_deref()
+                                    && !txt.is_empty()
+                                {
+                                    sec_slot.galley = Some(f.layout_no_wrap(
+                                        txt.to_owned(),
+                                        font_body.clone(),
+                                        Color32::PLACEHOLDER,
+                                    ));
                                 }
                             }
                             continue;
@@ -1085,29 +1153,48 @@ pub fn show_subtitle_grid_with_second_sub(
                     if let Some(sec) = second_sub_active
                         && let Some(sec_slot) = state.second_row_galley_cache.get(slot_idx)
                         && sec_slot.matches_key(row_idx, row, sec, font_bits, generation)
-                        && let Some(ref cell_galley) = sec_slot.galley
                     {
-                        let gsize = cell_galley.size();
                         let sec_col = if sec_slot.matched {
                             second_matched_col
                         } else {
                             second_unmatched_col
                         };
-                        if gsize.x + 4.0 > col_w {
+                        if let Some(ref cell_galley) = sec_slot.galley {
+                            let gsize = cell_galley.size();
+                            if gsize.x + 4.0 > col_w {
+                                if !shapes.is_empty() {
+                                    body_painter.extend(shapes.drain(..));
+                                }
+                                body_painter.with_clip_rect(cell_rect).galley(
+                                    Pos2::new(cx + 4.0, cy - gsize.y * 0.5),
+                                    Arc::clone(cell_galley),
+                                    sec_col,
+                                );
+                            } else {
+                                shapes.push(Shape::galley(
+                                    Pos2::new(cx + 4.0, cy - gsize.y * 0.5),
+                                    Arc::clone(cell_galley),
+                                    sec_col,
+                                ));
+                            }
+                        } else if sec_slot.matched
+                            && let Some(ref txt) = sec_slot.ascii_text
+                            && !txt.is_empty()
+                            && let Some((pos, g)) = state.ascii_galleys.push_plain_ascii(
+                                &mut shapes,
+                                txt,
+                                cx,
+                                cy,
+                                col_w,
+                                sec_col,
+                            )
+                        {
                             if !shapes.is_empty() {
                                 body_painter.extend(shapes.drain(..));
                             }
-                            body_painter.with_clip_rect(cell_rect).galley(
-                                Pos2::new(cx + 4.0, cy - gsize.y * 0.5),
-                                Arc::clone(cell_galley),
-                                sec_col,
-                            );
-                        } else {
-                            shapes.push(Shape::galley(
-                                Pos2::new(cx + 4.0, cy - gsize.y * 0.5),
-                                Arc::clone(cell_galley),
-                                sec_col,
-                            ));
+                            body_painter
+                                .with_clip_rect(cell_rect)
+                                .galley(pos, g, sec_col);
                         }
                     }
                     continue;

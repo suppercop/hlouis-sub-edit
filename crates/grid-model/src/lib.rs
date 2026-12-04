@@ -1244,6 +1244,14 @@ impl GridModel {
         changed
     }
 
+    /// Takes the existing filter-mask buffer (cleared, retaining capacity) so callers can reuse
+    /// its allocation across consecutive filter updates.
+    pub fn take_filter_mask_buf(&mut self) -> Vec<u8> {
+        let mut buf = self.filter_mask.take().unwrap_or_default();
+        buf.clear();
+        buf
+    }
+
     /// Sets or clears the quick-filter mask (`1` = visible, `0` = hidden).
     pub fn set_filter_mask(&mut self, mask: Option<Vec<u8>>) {
         self.filter_mask = mask.filter(|m| m.len() == self.row_count());
@@ -1298,6 +1306,22 @@ impl GridModel {
             return;
         }
         let n = self.row_count();
+        let use_line_filter = self.line_filter != LineFilter::All && self.line_class.len() == n;
+        let mut vis = self.visible_map.take().unwrap_or_default();
+        vis.clear();
+        if !has_collapsed
+            && !use_line_filter
+            && let Some(mask) = &self.filter_mask
+        {
+            for (row, &m) in mask.iter().enumerate() {
+                if m != 0 {
+                    vis.push(row);
+                }
+            }
+            self.visible_map = Some(vis);
+            self.sync_visible_subset_flag();
+            return;
+        }
         let mut diff = if has_collapsed {
             vec![0i32; n + 1]
         } else {
@@ -1311,10 +1335,8 @@ impl GridModel {
                 }
             }
         }
-        let use_line_filter = self.line_filter != LineFilter::All && self.line_class.len() == n;
         let classes = self.line_class.classes();
         let lf = self.line_filter;
-        let mut vis = Vec::with_capacity(n);
         let mut depth = 0i32;
         for row in 0..n {
             if has_collapsed {

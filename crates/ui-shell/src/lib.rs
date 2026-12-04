@@ -230,7 +230,7 @@ impl AppShell {
         let cached_palette_rev = theme.revision();
         let catalog = Catalog::for_locale(Locale::En);
         let cached_menu_labels = CachedMenuLabels::from_catalog(&catalog);
-        Self {
+        let mut shell = Self {
             doc,
             settings: AppSettings::default(),
             layout_state: LayoutState::default(),
@@ -308,7 +308,27 @@ impl AppShell {
             second_sub_ui: SecondSubShellUi::default(),
             cached_filter_status: line_filter_ui::CachedFilterStatus::default(),
             file_menu: file_menu_state::FileMenuState::default(),
-        }
+        };
+        shell.sync_audio_from_prefs();
+        shell
+    }
+
+    /// Synchronizes live audio panel and timing controller options from `self.settings.audio`.
+    pub fn sync_audio_from_prefs(&mut self) {
+        let aud = &self.settings.audio;
+        self.audio.spectrum_mode = aud.spectrum;
+        self.audio.spectrum_freq_scale =
+            ui_audio::SpectrumFreqScale::from_u8(aud.spectrum_freq_scale);
+        self.audio.auto_commit = aud.auto_commit;
+        self.audio.auto_snap_keyframes = aud.auto_snap_keyframes;
+        self.audio.snap_to_lines = aud.snap_to_lines;
+        self.audio.snap_distance_px = aud.snap_distance_px as f32;
+        self.audio.spectrum_cutoff_hz = aud.spectrum_cutoff.max(0) as f32;
+        self.dialogue_timing.config.auto_commit = aud.auto_commit;
+        self.dialogue_timing.config.lead_in_ms = aud.lead_in_ms;
+        self.dialogue_timing.config.lead_out_ms = aud.lead_out_ms;
+        self.dialogue_timing.config.snap_to_keyframes = aud.auto_snap_keyframes;
+        self.dialogue_timing.config.snap_to_lines = aud.snap_to_lines;
     }
 
     /// Number of times active-line start/end timings were queried from the script.
@@ -1475,13 +1495,12 @@ impl AppShell {
                     }
                     if let Some(ap) = audio_provider {
                         self.ensure_snap_index();
-                        self.dialogue_timing.config.auto_commit = self.settings.audio.auto_commit;
+                        self.dialogue_timing.config.auto_commit = self.audio.auto_commit;
                         self.dialogue_timing.config.lead_in_ms = self.settings.audio.lead_in_ms;
                         self.dialogue_timing.config.lead_out_ms = self.settings.audio.lead_out_ms;
                         self.dialogue_timing.config.snap_to_keyframes =
-                            self.settings.audio.auto_snap_keyframes;
-                        self.dialogue_timing.config.snap_to_lines =
-                            self.settings.audio.snap_to_lines;
+                            self.audio.auto_snap_keyframes;
+                        self.dialogue_timing.config.snap_to_lines = self.audio.snap_to_lines;
                         self.dialogue_timing.config.go_to_next_on_commit = self.audio.auto_next;
                         self.audio.spectrum_cutoff_hz =
                             self.settings.audio.spectrum_cutoff.max(0) as f32;
@@ -2010,6 +2029,7 @@ impl AppShell {
                     );
                     self.grid
                         .apply_interface_prefs(&self.settings.interface, self.doc.script());
+                    self.sync_audio_from_prefs();
                     self.dialogs.open = None;
                 }
                 PrefsDialogAction::Cancel => {

@@ -683,6 +683,37 @@ impl SnapIndex {
         )
     }
 
+    /// Snaps an end-marker `target_ms` against enabled snap sources within `threshold_ms`,
+    /// using end-midpoint keyframes and ignoring line boundaries owned exclusively by `exclude_line`.
+    #[inline]
+    #[must_use]
+    pub fn snap_excluding_end(
+        &self,
+        target_ms: i64,
+        threshold_ms: i64,
+        video_pos_ms: Option<i64>,
+        cfg: &TimingControllerConfig,
+        disable_snap: bool,
+        exclude_line: Option<usize>,
+    ) -> SnapResult {
+        if disable_snap || threshold_ms <= 0 {
+            return SnapResult {
+                snapped_ms: target_ms,
+                source: None,
+            };
+        }
+        self.snap_excluding_kind_max_d(
+            target_ms,
+            threshold_ms.cast_unsigned(),
+            video_pos_ms,
+            cfg,
+            exclude_line,
+            true,
+            None,
+            None,
+        )
+    }
+
     #[inline(always)]
     #[allow(clippy::inline_always)]
     #[allow(clippy::too_many_arguments)]
