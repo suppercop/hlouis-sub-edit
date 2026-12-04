@@ -595,7 +595,7 @@ impl AudioPanelState {
             spectrum_freq_scale: SpectrumFreqScale::Linear,
             spectrum_cutoff_hz: 0.0,
             karaoke_mode: false,
-            auto_commit: false,
+            auto_commit: true,
             auto_next: true,
             auto_scroll: true,
             auto_snap_keyframes: true,

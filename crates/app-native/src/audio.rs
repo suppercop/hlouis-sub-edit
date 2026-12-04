@@ -487,6 +487,20 @@ impl PriorityDecode {
             .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
+    fn update_play_end(&self, id: u64, end: u64) -> bool {
+        let mut guard = self
+            .pending_play
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(p) = guard.as_mut()
+            && p.id == id
+        {
+            p.end = end.max(p.start);
+            return true;
+        }
+        false
+    }
+
     fn fire_ready_play(&self, block: usize) -> bool {
         let mut guard = self
             .pending_play
@@ -1649,6 +1663,27 @@ impl AudioProvider for NativeAudio {
             o.stop();
         }
     }
+    fn set_end_ms(&mut self, end_ms: i64) {
+        let Some(loaded) = &self.loaded else {
+            return;
+        };
+        let e = self.frames_for_ms(end_ms).min(loaded.total_frames);
+        if let Some(pending) = &mut self.pending_play {
+            let new_end = e.max(pending.start);
+            pending.end = new_end;
+            if let Some(priority) = &loaded.priority
+                && !priority.update_play_end(pending.id, new_end)
+                && let Some(output) = &self.out
+            {
+                output.set_end(new_end);
+                self.pending_play = None;
+            }
+            return;
+        }
+        if let Some(output) = &self.out {
+            output.set_end(e);
+        }
+    }
     fn play_pending(&self) -> bool {
         self.pending_play.is_some()
     }
@@ -2461,6 +2496,66 @@ mod tests {
         assert_eq!(audio.frames_for_ms(1), 44);
         assert_eq!(audio.frames_for_ms(5), 221);
         assert_eq!(audio.frames_for_ms(10), 441);
+    }
+
+    #[test]
+    fn native_audio_set_end_ms_updates_pending_play_without_restarting() {
+        const SR: u32 = 44_100;
+        let mut cfg = AudioCacheConfig::new(SR, 2, u64::from(SR), 64 << 10);
+        cfg.block_frames = BLOCK_FRAMES;
+        let cache = Arc::new(AudioCache::<i16>::new(cfg).expect("cache"));
+        let (_tx, rx) = mpsc::channel();
+        let (spec_tx, spec_rx) = mpsc::channel();
+        let mut audio = NativeAudio {
+            rx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            thread: None,
+            loaded: Some(Loaded {
+                cache,
+                spectrum_pcm: Arc::new(|_, _, out| out.clear()),
+                spectrum_tx: Mutex::new(Some(spec_tx)),
+                spectrum_worker: std::sync::OnceLock::new(),
+                ui_pyramid: Arc::new(WaveformPyramid::new(SR, 2).expect("pyr")),
+                pyramid_pub: Arc::new(PyramidPublisher::new()),
+                pyramid_generation: 0,
+                sample_rate: SR,
+                total_frames: u64::from(SR),
+                priority: None,
+            }),
+            out: None,
+            channels: 2,
+            scratch: RefCell::new(Scratch {
+                chunk: None,
+                spectrum_rx: Some(spec_rx),
+                last_spectrum_req: None,
+                cached_lut: None,
+                rgba: Vec::new(),
+                pcm: Vec::new(),
+                peaks: Vec::new(),
+            }),
+            volume: 1.0,
+            control: NativeAudioControl::new(),
+            applied_speed_bits: DEFAULT_PLAYBACK_SPEED.to_bits(),
+            applied_volume_bits: 1.0f32.to_bits(),
+            applied_eq_version: 0,
+            ctx: egui::Context::default(),
+            pending_play: None,
+        };
+
+        audio.play(100, 400);
+        let p = audio.pending_play.as_ref().expect("pending play armed");
+        assert_eq!(p.start, 4_410);
+        assert_eq!(p.end, 17_640);
+
+        audio.set_end_ms(800);
+        let p = audio.pending_play.as_ref().expect("still pending");
+        assert_eq!(p.start, 4_410);
+        assert_eq!(p.end, 35_280);
+
+        audio.set_end_ms(50);
+        let p = audio.pending_play.as_ref().expect("clamped pending");
+        assert_eq!(p.start, 4_410);
+        assert_eq!(p.end, 4_410);
     }
 
     fn spawn_gated_streaming_fill(

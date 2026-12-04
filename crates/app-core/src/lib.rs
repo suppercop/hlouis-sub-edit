@@ -1011,6 +1011,7 @@ impl EditorApp {
     /// Saves [`AppSettings`] to `path` atomically.
     pub fn save_settings(&mut self, path: &Path) -> Result<(), AppError> {
         self.snapshot_ui_state_into_settings();
+        self.shell.settings.audio.auto_commit = self.shell.audio.auto_commit;
         if self.settings_path.as_deref() == Some(path) {
             self.ui_state_persist
                 .save(path, &self.shell.settings, true)
@@ -1059,6 +1060,8 @@ impl EditorApp {
         self.shell.audio.auto_snap_keyframes = aud.auto_snap_keyframes;
         self.shell.audio.snap_to_lines = aud.snap_to_lines;
         self.shell.audio.snap_distance_px = aud.snap_distance_px as f32;
+        self.shell.audio.auto_commit = aud.auto_commit;
+        self.shell.dialogue_timing.config.auto_commit = aud.auto_commit;
         let sc = &self.shell.settings.spellcheck;
         self.shell.editbox.spellcheck_enabled = sc.enabled;
         self.shell.grid.spell.enabled = sc.enabled;

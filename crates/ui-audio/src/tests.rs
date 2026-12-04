@@ -153,6 +153,16 @@ fn selection_overlay_markers_and_keyframes_are_painted_in_both_modes() {
     }
 }
 
+/// Regression: `Auto-commit changes` defaults ON (`true`) to match `AudioSettings` and Aegisub.
+#[test]
+fn auto_commit_enabled_by_default() {
+    let state = AudioPanelState::new(30_000);
+    assert!(
+        state.auto_commit,
+        "Auto-commit changes must default ON to match AudioSettings and TimingControllerConfig"
+    );
+}
+
 /// Regression: the cached ruler labels must never survive a font-atlas rebuild.
 #[test]
 fn ruler_galleys_are_fresh_after_atlas_rebuild() {

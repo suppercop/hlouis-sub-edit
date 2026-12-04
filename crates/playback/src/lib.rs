@@ -396,6 +396,12 @@ impl PlaybackController {
 
     #[inline]
     #[must_use]
+    pub const fn range_end_ms(&self) -> i64 {
+        self.range_end_ms
+    }
+
+    #[inline]
+    #[must_use]
     pub const fn total_dropped_frames(&self) -> u64 {
         self.total_dropped_frames
     }
@@ -573,6 +579,31 @@ impl PlaybackController {
         self.update_frame_cache(frame);
         self.update_loop_bounds();
         self.reanchor(clock.now_ns(), s);
+    }
+
+    /// Updates the active playback range end timestamp (`end_ms`) without restarting playback.
+    ///
+    /// When non-looping playback has already reached or passed the updated end (or `end_ms` is at
+    /// or before the range start), playback pauses immediately.
+    pub fn set_range_end_ms(&mut self, end_ms: i64, clock: &dyn Clock) {
+        let clamped = end_ms.max(self.range_start_ms);
+        self.range_end_ms = clamped;
+        self.update_loop_bounds();
+        if self.is_playing() && !self.looping {
+            let elapsed_ms = if self.anchor_wall_ns == UNANCHORED_WALL_NS {
+                0
+            } else {
+                let wall_delta = clock.now_ns().saturating_sub(self.anchor_wall_ns);
+                Self::elapsed_ms_from_ns(wall_delta, self.config.speed, self.speed_quarters)
+            };
+            let cur_ms = self
+                .current_time_ms
+                .max(self.anchor_media_ms.saturating_add(elapsed_ms));
+            if clamped <= self.range_start_ms || cur_ms >= clamped {
+                self.state = PlayState::Paused;
+                self.audio_master_active = false;
+            }
+        }
     }
 
     /// Steps forward or backward by `delta` frames (typically `+1` or `-1`) and pauses.
@@ -1876,5 +1907,90 @@ mod tests {
         let dec = pb.tick(&clock, &mut q);
         assert_eq!(dec.current_frame, 50);
         assert_eq!(pb.tick_flags, 0);
+    }
+
+    #[test]
+    fn set_range_end_ms_extends_active_line_playback_past_original_end() {
+        let tc = Timecodes::from_cfr(25, 1).unwrap();
+        let clock = FakeClock::new(10_000_000);
+        let mut pb = PlaybackController::new(tc, 250, vec![0], PlaybackConfig::default());
+        let mut q = [0u32; 4];
+
+        pb.play_line(1_000, 2_000, false, &clock);
+        assert!(pb.is_playing());
+        assert_eq!(pb.range_end_ms(), 2_000);
+
+        clock.advance_ms(800);
+        let dec = pb.tick(&clock, &mut q);
+        assert!(!dec.reached_end);
+        assert!(pb.is_playing());
+        assert_eq!(pb.current_time_ms(), 1_800);
+
+        // Extend range end mid-playback to 3_000 ms without restarting from 1_000 ms.
+        pb.set_range_end_ms(3_000, &clock);
+        assert!(pb.is_playing());
+        assert_eq!(pb.range_end_ms(), 3_000);
+        assert_eq!(pb.current_time_ms(), 1_800);
+
+        // Advance past original 2_000 ms end -> keeps playing seamlessly.
+        clock.advance_ms(600);
+        let dec2 = pb.tick(&clock, &mut q);
+        assert!(!dec2.reached_end);
+        assert!(pb.is_playing());
+        assert_eq!(pb.current_time_ms(), 2_400);
+
+        // Advance to extended 3_000 ms end -> stops cleanly.
+        clock.advance_ms(650);
+        let dec3 = pb.tick(&clock, &mut q);
+        assert!(dec3.reached_end);
+        assert!(!pb.is_playing());
+        assert_eq!(pb.current_time_ms(), 3_000);
+    }
+
+    #[test]
+    fn set_range_end_ms_shortens_ahead_and_behind_playhead() {
+        let tc = Timecodes::from_cfr(25, 1).unwrap();
+        let clock = FakeClock::new(10_000_000);
+        let mut pb = PlaybackController::new(tc, 250, vec![0], PlaybackConfig::default());
+        let mut q = [0u32; 4];
+
+        // 1) Shorten ahead of current playhead: stays playing until new end, stops there.
+        pb.play_line(1_000, 4_000, false, &clock);
+        clock.advance_ms(500);
+        let _ = pb.tick(&clock, &mut q);
+        assert_eq!(pb.current_time_ms(), 1_500);
+
+        pb.set_range_end_ms(2_200, &clock);
+        assert!(pb.is_playing());
+        assert_eq!(pb.range_end_ms(), 2_200);
+
+        clock.advance_ms(400);
+        let dec1 = pb.tick(&clock, &mut q);
+        assert!(!dec1.reached_end);
+        assert!(pb.is_playing());
+        assert_eq!(pb.current_time_ms(), 1_900);
+
+        clock.advance_ms(400);
+        let dec2 = pb.tick(&clock, &mut q);
+        assert!(dec2.reached_end);
+        assert!(!pb.is_playing());
+        assert_eq!(pb.current_time_ms(), 2_200);
+
+        // 2) Shorten behind current playhead: pauses immediately.
+        pb.play_line(1_000, 4_000, false, &clock);
+        clock.advance_ms(1_500);
+        let _ = pb.tick(&clock, &mut q);
+        assert_eq!(pb.current_time_ms(), 2_500);
+        assert!(pb.is_playing());
+
+        pb.set_range_end_ms(2_000, &clock);
+        assert!(!pb.is_playing());
+        assert_eq!(pb.range_end_ms(), 2_000);
+
+        // 3) Shorten to/before range start: pauses immediately even on clock advance without tick.
+        pb.play_line(1_000, 4_000, false, &clock);
+        pb.set_range_end_ms(900, &clock);
+        assert!(!pb.is_playing());
+        assert_eq!(pb.range_end_ms(), 1_000);
     }
 }

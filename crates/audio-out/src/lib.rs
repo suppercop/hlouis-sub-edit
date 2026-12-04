@@ -163,6 +163,11 @@ impl PlaybackTrigger {
     pub fn stop(&self) {
         self.shared.stop();
     }
+
+    /// Moves the end of the current play range without restarting playback.
+    pub fn set_end(&self, end: u64) {
+        self.shared.set_end(end);
+    }
 }
 
 /// An open output stream playing from a [`PcmSource`].
@@ -560,6 +565,11 @@ impl OfflineRenderer {
     /// See [`AudioOutput::stop`].
     pub fn stop(&self) {
         self.shared.stop();
+    }
+
+    /// See [`AudioOutput::set_end`].
+    pub fn set_end(&self, end: u64) {
+        self.shared.set_end(end);
     }
 
     /// See [`AudioOutput::set_volume`].
